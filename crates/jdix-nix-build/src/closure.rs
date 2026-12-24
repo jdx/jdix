@@ -1,7 +1,11 @@
 //! Realise a flake closure: substitute what a binary cache has, build the rest.
 
 use crate::derivation::store::{private_dir, relocate_objects, store_dir, store_name};
-use crate::derivation::{Download, InlineMirrors, fetch_input, supplied_nar_hash};
+use crate::derivation::{
+    Download, InlineMirrors, Refusal, fetch_input, supplied_nar_hash, validate_fixed_build_json,
+};
+#[cfg(target_os = "linux")]
+use crate::sandbox::NetworkHelper;
 use crate::{BuildError, BuildGraph, Input, LocalObject, MaxJobs, PublicGoProxy, StoreInputs};
 use BuildError::{Invalid, Unsupported};
 use execute::Realization;
@@ -72,6 +76,7 @@ pub struct ClosurePlan {
     cached: Vec<CachedOutput>,
     fetches: Vec<String>,
     builds: Vec<String>,
+    network_builds: Vec<String>,
     graph: Option<BuildGraph>,
     public_go_proxy: Option<PublicGoProxy>,
     /// For a development shell, the store paths it uses directly: the
@@ -114,6 +119,8 @@ pub(crate) struct LocalInputs<'a> {
     pub(crate) sandboxed: bool,
     pub(crate) cores: Option<u32>,
     pub(crate) max_jobs: Option<MaxJobs>,
+    /// See [ClosureOptions::with_fixed_builders].
+    pub(crate) fixed_builders: bool,
 }
 
 impl<'a> FixedOutputNars<'a> {
@@ -293,6 +300,7 @@ impl ClosurePlan {
                 sandboxed: !options.without_sandbox,
                 cores: options.cores,
                 max_jobs: options.max_jobs,
+                fixed_builders: options.fixed_builders,
             },
             fetch,
         )
@@ -332,6 +340,7 @@ impl ClosurePlan {
             sandboxed,
             cores,
             max_jobs,
+            fixed_builders,
         } = inputs;
         for path in sources.keys() {
             if !closure.sources.contains(path)
@@ -413,7 +422,9 @@ impl ClosurePlan {
         // Uncached fixed outputs, with the mirrors list each one reads, or
         // why its fetcher is unsupported. A sibling with the same output may
         // still be fetchable, so that is decided per output path below.
-        let mut fixed: BTreeMap<&str, Result<Download, String>> = BTreeMap::new();
+        let mut fixed: BTreeMap<&str, Result<Download, Refusal>> = BTreeMap::new();
+        // Fixed outputs whose own builder runs, by base name.
+        let mut run = BTreeSet::new();
         let mut supplied = BTreeMap::new();
         let mut required_sources = BTreeSet::new();
         let mut bindings = BTreeMap::new();
@@ -514,6 +525,7 @@ impl ClosurePlan {
                 break;
             }
             let mut refused = None;
+            let mut started = Vec::new();
             fetchable.retry();
             for (&out_path, siblings) in &by_out {
                 // A fallback recipe only if no other sibling works, and prefer
@@ -549,6 +561,9 @@ impl ClosurePlan {
                     refused = refused.or(reason);
                     continue;
                 };
+                if reads.builder {
+                    started.push(drv);
+                }
                 if let Some(list) = &reads.mirrors {
                     let path = format!("{STORE}{}", list.name);
                     match list.origin {
@@ -583,8 +598,24 @@ impl ClosurePlan {
                 preferred.insert(base(drv).to_owned());
                 chosen_outs.insert(out_path, drv);
             }
+            for drv in started {
+                // From here on this is a build like any other.
+                fixed.remove(drv);
+                run.insert(base(drv).to_owned());
+                for (input, names) in &derivations.edges[drv].drvs {
+                    wanted
+                        .entry(input.as_str())
+                        .or_default()
+                        .extend(names.iter().map(String::as_str));
+                }
+            }
             if wanted.is_empty() {
                 match refused {
+                    // Everything a native fetcher can do is planned, so
+                    // builders may now provide the rest.
+                    Some(_) if fixed_builders && !fetchable.runs_builders() => {
+                        fetchable.run_builders();
+                    }
                     Some(reason) => return Err(Unsupported(reason)),
                     None => break,
                 }
@@ -723,6 +754,7 @@ impl ClosurePlan {
                 cached,
                 fetches: Vec::new(),
                 builds: Vec::new(),
+                network_builds: Vec::new(),
                 graph: None,
                 public_go_proxy: None,
                 shell_inputs,
@@ -834,6 +866,11 @@ impl ClosurePlan {
             &derivations.edges,
             &mut local_sources,
         )?;
+        #[cfg(target_os = "linux")]
+        let network = match run.is_empty() || !sandboxed {
+            true => None,
+            false => Some(cache.network_helper()?),
+        };
         let sandbox_paths = shell
             .into_iter()
             .map(|shell| ("/bin/sh".to_owned(), shell))
@@ -887,6 +924,7 @@ impl ClosurePlan {
             builds,
             &inputs,
             &preferred,
+            &run,
             &inline_mirrors,
         )?
         .with_pinned_outputs(closure.imported_outputs.clone())?
@@ -895,6 +933,13 @@ impl ClosurePlan {
             Some(max_jobs) => graph.with_max_jobs(max_jobs),
             None => graph,
         };
+        #[cfg(target_os = "linux")]
+        let graph = graph.with_network(network);
+        let network_builds = graph
+            .order()
+            .filter(|name| run.contains(*name))
+            .map(|name| format!("{STORE}{name}"))
+            .collect();
         let (fetches, builds) = graph
             .order()
             .map(|name| format!("{STORE}{name}"))
@@ -907,6 +952,7 @@ impl ClosurePlan {
             cached,
             fetches,
             builds,
+            network_builds,
             graph: Some(graph),
             public_go_proxy: public_go_proxy.cloned(),
             shell_inputs,
@@ -942,6 +988,14 @@ impl ClosurePlan {
     /// the package last. Empty when the package itself is cached.
     pub fn builds(&self) -> &[String] {
         &self.builds
+    }
+
+    /// Those of [Self::builds] whose builders have network access: fixed
+    /// outputs that no native fetcher supports. Empty unless
+    /// [ClosureOptions::with_fixed_builders] or
+    /// [PlanOptions::with_fixed_builders] allows them.
+    pub fn network_builds(&self) -> &[String] {
+        &self.network_builds
     }
 
     /// Every installed object, including cached outputs, their runtime
@@ -1219,7 +1273,7 @@ impl<'a> Derivations<'a> {
         &self,
         drv: &str,
         public_go_proxy: Option<&PublicGoProxy>,
-    ) -> Result<Result<Download, String>, BuildError> {
+    ) -> Result<Result<Download, Refusal>, BuildError> {
         let json = serde_json::to_string(&self.closure.derivations[drv].json)?;
         let declared = self.output(drv, "out")?;
         let mut input_outputs = BTreeMap::new();
@@ -1238,7 +1292,10 @@ impl<'a> Derivations<'a> {
         let proxy = public_go_proxy.filter(|policy| policy.permits_derivation(drv));
         let uncached = |reason| format!("{drv} is not in the binary cache: {reason}");
         match fetch_input(base(drv), &json, declared, &input_outputs, proxy) {
-            Ok(recipe) => Ok(recipe.map_err(uncached)),
+            Ok(recipe) => Ok(recipe.map_err(|refusal| Refusal {
+                reason: uncached(refusal.reason),
+                ..refusal
+            })),
             Err(Unsupported(reason)) => Err(Unsupported(uncached(reason))),
             Err(e) => Err(e),
         }
@@ -1258,6 +1315,17 @@ impl<'a> Derivations<'a> {
         json.get("outputs")
             .and_then(Value::as_object)
             .is_some_and(|o| o.values().any(|o| o.get("hash").is_some()))
+    }
+
+    /// Whether the builder of the fixed output `drv` can run, or why not.
+    fn check_fixed_builder(&self, drv: &str) -> Result<(), String> {
+        if let Some(input) = &self.edges[drv].dynamic {
+            return Err(format!("{drv} uses dynamic outputs of {input}"));
+        }
+        serde_json::to_string(&self.closure.derivations[drv].json)
+            .map_err(BuildError::from)
+            .and_then(|json| validate_fixed_build_json(base(drv), &json))
+            .map_err(|error| format!("{drv}: its builder cannot run: {error}"))
     }
 
     /// Reject what the executor cannot build with a clear reason, before
@@ -1939,6 +2007,28 @@ impl<T: CacheTransport> Cache<'_, T> {
             return Ok(true);
         }
         self.transport.probe(path)
+    }
+
+    /// `pasta`, which gives a fixed-output builder its own network, from the
+    /// binary cache or else the host. A pinned release behaves the same on
+    /// every host, while a cache of one's own may lack it.
+    #[cfg(target_os = "linux")]
+    fn network_helper(&mut self) -> Result<NetworkHelper, BuildError> {
+        if let Some(path) = NetworkHelper::PINNED
+            && self.probe(path)?
+        {
+            self.install(path)?;
+            let object = &self.objects[path];
+            let libraries = object
+                .references
+                .iter()
+                .filter_map(|reference| self.objects.get(reference))
+                .map(|object| object.path.as_path());
+            if let Some(helper) = NetworkHelper::from_store(&object.path, libraries) {
+                return Ok(helper);
+            }
+        }
+        NetworkHelper::from_host()
     }
 
     fn install(&mut self, path: &str) -> Result<(), BuildError> {

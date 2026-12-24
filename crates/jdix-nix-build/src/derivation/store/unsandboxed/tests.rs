@@ -107,6 +107,8 @@ impl Fixture {
             kept: Default::default(),
             kept_closure: Default::default(),
             configd: false,
+            pin: None,
+            network: None,
         }
     }
 

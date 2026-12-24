@@ -588,3 +588,26 @@ fn a_dev_shell_downloads_an_approved_go_module_then_restores_offline() {
     assert!(restore(&proxy).is_err());
     assert_eq!(upstream.requested(), [URL]);
 }
+
+/// A builder would contact the proxy without the approval.
+#[test]
+fn fixed_builders_do_not_replace_the_approval() {
+    let (closure, _) = fixture();
+    let mut cache = FakeCache::new();
+    populate(&mut cache, b"", &[BUSYBOX]);
+    let dirs = Dirs::new();
+    let error = ClosurePlan::new(
+        &closure,
+        Some("out"),
+        &cache.client(),
+        dirs.build_dirs(),
+        ClosureOptions::new().with_fixed_builders(),
+        |key| cache.fetch(key),
+    )
+    .err()
+    .unwrap();
+    assert!(
+        matches!(&error, BuildError::Unsupported(m) if m.contains("requires host approval")),
+        "{error}"
+    );
+}

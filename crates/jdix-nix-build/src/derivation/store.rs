@@ -125,6 +125,12 @@ pub struct StorePlan {
     /// the builder environment, which `passAsFile` can move it out of.
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub(crate) configd: bool,
+    /// The hash of a fixed output. Its builder has network access, and
+    /// [Self::audit] holds the result to the hash.
+    pub(crate) pin: Option<crate::derivation::Pin>,
+    /// Gives such a builder its network.
+    #[cfg(target_os = "linux")]
+    pub(crate) network: Option<crate::sandbox::NetworkHelper>,
 }
 
 /// Structured attributes with an `exportReferencesGraph`.
@@ -680,6 +686,14 @@ impl StorePlan {
             env.insert(name.into(), "/build".into());
             build_paths.insert(name.into());
         }
+        for name in drv.impure_variables() {
+            // Like the number of cores, not part of the recipe ID: whatever
+            // these say, the output has to match its hash.
+            match std::env::var(name) {
+                Ok(value) => env.insert(name.to_owned(), value),
+                Err(_) => env.remove(name),
+            };
+        }
         env.insert("NIX_LOG_FD".into(), "2".into());
         env.insert("TERM".into(), "xterm-256color".into());
 
@@ -708,6 +722,9 @@ impl StorePlan {
                 .env
                 .get("__sandboxProfile")
                 .is_some_and(|profile| crate::derivation::configd_profile(profile)),
+            pin: drv.pin.clone(),
+            #[cfg(target_os = "linux")]
+            network: None,
         })
     }
 
@@ -853,6 +870,22 @@ impl StorePlan {
         fs::write(etc.join("hosts"), "127.0.0.1 localhost\n::1 localhost\n")
     }
 
+    /// What programs need to look up hosts. The name servers are those that
+    /// `pasta` answers for, see [crate::sandbox::name_servers].
+    #[cfg(target_os = "linux")]
+    fn write_network_etc(etc: &Path) -> io::Result<()> {
+        let servers: String = crate::sandbox::name_servers()
+            .iter()
+            .map(|server| format!("nameserver {server}\n"))
+            .collect();
+        fs::write(etc.join("resolv.conf"), servers)?;
+        fs::write(etc.join("nsswitch.conf"), "hosts: files dns\n")?;
+        fs::write(
+            etc.join("services"),
+            "ssh 22/tcp\ndomain 53/tcp\ndomain 53/udp\nhttp 80/tcp\nhttps 443/tcp\ngit 9418/tcp\n",
+        )
+    }
+
     #[cfg(not(target_os = "macos"))]
     fn run(&self) -> Result<Built, BuildError> {
         let store = self.directory.join("store");
@@ -862,6 +895,10 @@ impl StorePlan {
             fs::create_dir(dir)?;
         }
         Self::write_etc(&etc)?;
+        #[cfg(target_os = "linux")]
+        if self.pin.is_some() {
+            Self::write_network_etc(&etc)?;
+        }
         for (file, text) in &self.build_files {
             let path = build.join(file);
             fs::write(&path, text)?;
@@ -871,6 +908,21 @@ impl StorePlan {
                 fs::set_permissions(&path, fs::Permissions::from_mode(0o644))?;
             }
         }
+        // The network lives as long as this holds it.
+        #[cfg(target_os = "linux")]
+        let (mut command, _network) = match (&self.pin, &self.network) {
+            (None, _) => (self.isolate(&store, &build, &etc)?, None),
+            (Some(_), Some(helper)) => {
+                let (command, network) = self.isolate_networked(&store, &build, &etc, helper)?;
+                (command, Some(network))
+            }
+            (Some(_), None) => {
+                return Err(Unsupported(
+                    "a fixed-output builder without a network".into(),
+                ));
+            }
+        };
+        #[cfg(not(target_os = "linux"))]
         let mut command = self.isolate(&store, &build, &etc)?;
         command.stdin(std::process::Stdio::null());
         let status = log::run(

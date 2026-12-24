@@ -27,8 +27,8 @@ mod structured;
 pub(crate) use fixed::downloadable;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) use fixed::{
-    Download, FixedSource, InlineMirrors, MAX_MIRRORS, fetch_input, read_list, supplied_nar_hash,
-    write_text_mirrors,
+    Download, FixedSource, InlineMirrors, MAX_MIRRORS, Pin, Refusal, fetch_input, read_list,
+    supplied_nar_hash, write_text_mirrors,
 };
 pub use fixed::{Fetcher, PublicGoProxy};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -63,6 +63,24 @@ const PLAIN_ATTRS: [&str; 6] = [
 /// which it sets when cross-compiling. The names contain the target platform.
 const CRANE_PREFIX: &str = "__CRANE_EXPORT_";
 
+/// The host variables a fixed-output builder may read when its derivation
+/// lists them in `impureEnvVars`. Any derivation can list any name, and these
+/// builders have network access, so a token in the environment of whoever runs
+/// jdix must not reach one.
+const IMPURE_VARIABLES: [&str; 11] = [
+    "http_proxy",
+    "https_proxy",
+    "ftp_proxy",
+    "all_proxy",
+    "no_proxy",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "FTP_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "GOPROXY",
+];
+
 /// Whether `key` starts with `__` but is known to be an ordinary attribute.
 fn plain_attr(key: &str) -> bool {
     PLAIN_ATTRS.contains(&key) || key.starts_with(CRANE_PREFIX)
@@ -94,6 +112,10 @@ struct Derivation {
         skip_serializing_if = "Option::is_none"
     )]
     structured_attrs: Option<serde_json::Map<String, serde_json::Value>>,
+    /// The hash of a fixed output whose builder runs, see
+    /// [Derivation::parse_fixed]. Never part of the document itself.
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pin: Option<Pin>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -168,6 +190,40 @@ impl Derivation {
         })
     }
 
+    /// Parse a fixed-output derivation whose own builder will run. Its output
+    /// path follows from the name and hash, and [Self::pin] keeps the hash the
+    /// result must have.
+    fn parse_fixed(name: &str, json: &str) -> Result<Self, BuildError> {
+        let (pin, out) = Pin::parse(name, json)?;
+        let mut value: serde_json::Value = serde_json::from_str(json)?;
+        value["outputs"] = serde_json::json!({ "out": { "path": out } });
+        let mut drv: Self = serde_json::from_value(value)?;
+        drv.pin = Some(pin);
+        Ok(drv)
+    }
+
+    /// Host variables that a fixed-output derivation asks for and that
+    /// [IMPURE_VARIABLES] allows.
+    fn impure_variables(&self) -> Vec<&str> {
+        let names: Vec<&str> = match (&self.pin, &self.structured_attrs) {
+            (None, _) => Vec::new(),
+            (_, Some(attrs)) => attrs
+                .get("impureEnvVars")
+                .and_then(|names| names.as_array())
+                .map(|names| names.iter().filter_map(|name| name.as_str()).collect())
+                .unwrap_or_default(),
+            (_, None) => self
+                .env
+                .get("impureEnvVars")
+                .map(|names| names.split_whitespace().collect())
+                .unwrap_or_default(),
+        };
+        names
+            .into_iter()
+            .filter(|name| IMPURE_VARIABLES.contains(name))
+            .collect()
+    }
+
     fn validate(&self, name: &str) -> Result<(), BuildError> {
         self.validate_build(name, Purpose::Build)
     }
@@ -240,7 +296,10 @@ impl Derivation {
                 &self.env,
                 fields,
                 &outputs,
-                purpose != Purpose::DevRoot,
+                structured::Checks {
+                    outputs: purpose != Purpose::DevRoot,
+                    fixed: self.pin.is_some(),
+                },
             );
         }
         // Without an `outputs` attribute, Nix declares only `out`. With one,
@@ -313,6 +372,9 @@ impl Derivation {
                 | "disallowedReferences"
                 | "disallowedRequisites"
                     if purpose != Purpose::Build => {}
+                // Checked against the output when it was parsed.
+                "outputHash" | "outputHashMode" | "outputHashAlgo" | "impureEnvVars"
+                    if self.pin.is_some() => {}
                 references::ATTRIBUTE
                 | "allowedReferences"
                 | "allowedRequisites"
@@ -762,6 +824,12 @@ impl BuildPlan {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn validate_store_build_json(name: &str, text: &str) -> Result<(), BuildError> {
     Derivation::parse(name, text)?.validate_store_build(name)
+}
+
+/// Whether the builder of a fixed-output derivation can run, or why not.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn validate_fixed_build_json(name: &str, text: &str) -> Result<(), BuildError> {
+    Derivation::parse_fixed(name, text)?.validate_store_build(name)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

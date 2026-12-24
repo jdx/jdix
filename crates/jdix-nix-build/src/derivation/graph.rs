@@ -90,6 +90,9 @@ pub struct BuildGraph {
     cores: Option<u32>,
     max_jobs: Option<MaxJobs>,
     pinned_outputs: BTreeMap<String, String>,
+    /// Gives fixed-output builders their network.
+    #[cfg(target_os = "linux")]
+    network: Option<crate::sandbox::NetworkHelper>,
     nodes: Vec<Node>,
 }
 
@@ -154,6 +157,7 @@ impl BuildGraph {
             builds,
             inputs,
             preferred,
+            &BTreeSet::new(),
             &InlineMirrors::new(),
         )
     }
@@ -161,13 +165,15 @@ impl BuildGraph {
     /// Like [Self::from_json_preferring] with several roots, as a
     /// development shell's inputs need. Every derivation must be reachable
     /// from one of them. [Self::order] ends with the last root unless
-    /// another root depends on it.
+    /// another root depends on it. The builders of the fixed outputs in `run`,
+    /// which must be among those in `preferred`, run with network access.
     pub(crate) fn from_json_roots(
         json: &[u8],
         roots: &[&str],
         builds: &Path,
         inputs: &StoreInputs,
         preferred: &BTreeSet<String>,
+        run: &BTreeSet<String>,
         inline_mirrors: &InlineMirrors,
     ) -> Result<Self, BuildError> {
         if !cfg!(any(target_os = "linux", target_os = "macos")) {
@@ -197,10 +203,14 @@ impl BuildGraph {
         let mut drvs = BTreeMap::new();
         let mut raw_fixed = Vec::new();
         for (name, value) in doc.derivations {
-            if is_fixed(value.get()) {
+            let fixed = is_fixed(value.get());
+            if fixed && !run.contains(&name) {
                 raw_fixed.push((name, value));
             } else {
-                let drv = Derivation::parse(&name, value.get())?;
+                let drv = match fixed {
+                    true => Derivation::parse_fixed(&name, value.get())?,
+                    false => Derivation::parse(&name, value.get())?,
+                };
                 drv.validate_store_build(&name)?;
                 for (output, out) in &drv.outputs {
                     input_outputs
@@ -233,12 +243,12 @@ impl BuildGraph {
         // fallback last.
         let mut by_out: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for (name, recipe) in &drvs {
-            if let Recipe::Fixed(fixed) = recipe {
-                by_out
-                    .entry(fixed.out.clone())
-                    .or_default()
-                    .push(name.clone());
-            }
+            let out = match recipe {
+                Recipe::Fixed(fixed) => &fixed.out,
+                Recipe::Build(drv) if drv.pin.is_some() => &drv.outputs["out"].path,
+                Recipe::Build(_) => continue,
+            };
+            by_out.entry(out.clone()).or_default().push(name.clone());
         }
         let mut aliases: BTreeMap<String, String> = BTreeMap::new();
         let mut aliased = Vec::new();
@@ -262,7 +272,8 @@ impl BuildGraph {
             };
             let canonical = names
                 .iter()
-                .find(|n| preferred.contains(*n))
+                .find(|n| run.contains(*n))
+                .or_else(|| names.iter().find(|n| preferred.contains(*n)))
                 .or_else(|| names.iter().filter(|n| ready(n)).min_by_key(rank))
                 .or_else(|| names.iter().find(|n| bound(n)))
                 .unwrap_or(&names[0])
@@ -561,7 +572,9 @@ impl BuildGraph {
         let mut pool = pool;
         for name in order {
             let recipe = drvs.remove(&name).unwrap();
-            if let Recipe::Build(drv) = &recipe {
+            if let Recipe::Build(drv) = &recipe
+                && drv.pin.is_none()
+            {
                 pool.add_input_addressed(drv.outputs.values().map(|o| o.path.clone()));
             }
             let edges = match &recipe {
@@ -608,6 +621,8 @@ impl BuildGraph {
             cores: inputs.cores,
             max_jobs: None,
             pinned_outputs: BTreeMap::new(),
+            #[cfg(target_os = "linux")]
+            network: None,
             nodes,
         })
     }
@@ -621,6 +636,12 @@ impl BuildGraph {
         self.pool.check_pinned(&pinned_outputs)?;
         self.pinned_outputs = pinned_outputs;
         Ok(self)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn with_network(mut self, network: Option<crate::sandbox::NetworkHelper>) -> Self {
+        self.network = network;
+        self
     }
 
     /// Record outputs of input-addressed derivations outside the graph, by

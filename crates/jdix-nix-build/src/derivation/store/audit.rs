@@ -25,6 +25,14 @@ impl StorePlan {
             let audit = output::audit_store(&path, &candidates)?;
             audits.insert(name.as_str(), audit);
         }
+        if let Some(pin) = &self.pin {
+            for (name, audit) in &audits {
+                pin.check(
+                    &self.directory.join(&self.outputs[*name]),
+                    &audit.references,
+                )?;
+            }
+        }
         self.check_cycles(&audits)?;
         let nar_hashes = audits
             .iter()

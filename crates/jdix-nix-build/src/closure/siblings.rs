@@ -7,7 +7,7 @@ use super::{
     local_file,
 };
 use crate::derivation::{
-    Download, MAX_MIRRORS, read_list, validate_store_build_json, write_text_mirrors,
+    Download, MAX_MIRRORS, Refusal, read_list, validate_store_build_json, write_text_mirrors,
 };
 use crate::{BuildError, Input, PublicGoProxy, ShallowGitSources};
 use BuildError::{Invalid, Unsupported};
@@ -38,6 +38,8 @@ pub(super) struct Reads<'a> {
     /// The derivation outputs that a fetcher reads its lockfile from, as the
     /// full `.drv` path and the output's name.
     pub(super) outputs: Vec<(&'a str, &'a str)>,
+    /// Its own builder supplies the output, with all its inputs.
+    pub(super) builder: bool,
     /// The uncached derivations it reads, each with its [Siblings::key].
     needs: Vec<(&'a str, &'a str)>,
 }
@@ -50,7 +52,7 @@ pub(super) struct PlanState<'p, 'a> {
     /// The supplied archives that the plan uses, by output path.
     pub(super) supplied: &'p BTreeMap<&'a str, (FixedHash, &'a [u8])>,
     /// The needed fixed outputs, or why a fetcher is unsupported.
-    pub(super) needed: &'p BTreeMap<&'a str, Result<Download, String>>,
+    pub(super) needed: &'p BTreeMap<&'a str, Result<Download, Refusal>>,
     /// The chosen derivation of each fixed output path that has one.
     pub(super) chosen: &'p BTreeMap<&'a str, &'a str>,
     /// The needed derivations of the other output paths.
@@ -80,6 +82,8 @@ pub(super) struct Siblings<'a, 's> {
     checked: BTreeMap<&'a str, Checked<'a>>,
     texts: BTreeMap<String, Result<(), String>>,
     lists: BTreeMap<Input, Rc<MirrorList>>,
+    /// Whether the builder of a fixed output without a native fetcher counts.
+    builders: bool,
 }
 
 impl<'a, 's> Siblings<'a, 's> {
@@ -97,7 +101,18 @@ impl<'a, 's> Siblings<'a, 's> {
             checked: BTreeMap::new(),
             texts: BTreeMap::new(),
             lists: BTreeMap::new(),
+            builders: false,
         }
+    }
+
+    /// From now on, let the builder of a fixed output supply it if no native
+    /// fetcher can.
+    pub(super) fn run_builders(&mut self) {
+        self.builders = true;
+    }
+
+    pub(super) fn runs_builders(&self) -> bool {
+        self.builders
     }
 
     /// Look again at what was unavailable, as the plan has grown.
@@ -228,9 +243,12 @@ impl<'a, 's> Siblings<'a, 's> {
                     .derivations
                     .recipe(drv, self.public_go_proxy)
                     .unwrap_or_else(|e| {
-                        Err(match e {
-                            Unsupported(reason) => reason,
-                            e => e.to_string(),
+                        Err(Refusal {
+                            reason: match e {
+                                Unsupported(reason) => reason,
+                                e => e.to_string(),
+                            },
+                            runnable: false,
                         })
                     });
                 &parsed
@@ -240,7 +258,18 @@ impl<'a, 's> Siblings<'a, 's> {
             Ok(download) => self
                 .fetch(drv, download, state, sources, cache)?
                 .map(Rc::new),
-            Err(reason) => Err(reason.clone()),
+            Err(refusal) if self.builders && refusal.runnable => {
+                match self.derivations.check_fixed_builder(drv) {
+                    Ok(()) => self.inputs(drv, state, sources, cache)?.map(|reads| {
+                        Rc::new(Reads {
+                            builder: true,
+                            ..reads
+                        })
+                    }),
+                    Err(reason) => Err(reason),
+                }
+            }
+            Err(refusal) => Err(refusal.reason.clone()),
         };
         self.checked.insert(drv, checked.clone());
         Ok(checked)
@@ -261,6 +290,18 @@ impl<'a, 's> Siblings<'a, 's> {
         {
             return Ok(Err(format!("{drv} is neither cached nor buildable")));
         }
+        self.inputs(drv, state, sources, cache)
+    }
+
+    /// What a builder of `drv` reads: all of its inputs.
+    fn inputs<T: CacheTransport>(
+        &mut self,
+        drv: &'a str,
+        state: &PlanState<'_, 'a>,
+        sources: &mut Sources<'s>,
+        cache: &mut Cache<'_, T>,
+    ) -> Result<Result<Reads<'a>, String>, BuildError> {
+        let derivations = self.derivations;
         let edges = &derivations.edges[drv];
         for src in &edges.srcs {
             if let Err(reason) = self.source(src, drv, state, sources, cache)? {
@@ -280,6 +321,7 @@ impl<'a, 's> Siblings<'a, 's> {
         Ok(Ok(Reads {
             mirrors: None,
             outputs: Vec::new(),
+            builder: false,
             needs,
         }))
     }
@@ -314,6 +356,7 @@ impl<'a, 's> Siblings<'a, 's> {
         let mut reads = Reads {
             mirrors,
             outputs: Vec::new(),
+            builder: false,
             needs: Vec::new(),
         };
         for input in download.sources() {

@@ -62,7 +62,7 @@ When a derivation output is absent from your configured binary caches, `jdix` bu
 
 - **Linux:** Mounts the private store read-only at `/nix/store` inside a Bubblewrap user/mount/network/PID/IPC namespace (`--unshare-all --unshare-user --die-with-parent --cap-drop ALL`) with cleared environment and closed ambient file descriptors.
 - **macOS:** Runs inside a default-deny Seatbelt (`sandbox-exec`) profile where paths enter only as `-D` parameters (never interpolated into profile text), using `/usr/bin/env` as a trampoline to preserve derivation variables across SIP.
-- Supports fixed-output derivations (FODs), multiple outputs, `__structuredAttrs`, `allowedReferences`/`disallowedReferences` reference audits, and output-hash verification before publication.
+- Supports fixed-output derivations (FODs), by downloading them itself or else by running their builder with network access, multiple outputs, `__structuredAttrs`, `allowedReferences`/`disallowedReferences` reference audits, and output-hash verification before publication.
 
 ### Private store & binary relocator (`jdix-store`, `jdix-relocate`)
 

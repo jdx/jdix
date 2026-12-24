@@ -426,6 +426,125 @@ pub(crate) enum FixedSource {
     Download,
 }
 
+/// The pinned hash of a fixed output that its own builder produces.
+#[derive(Clone)]
+pub(crate) struct Pin {
+    drv: String,
+    method: Method,
+    hash: Hash,
+}
+
+impl Pin {
+    /// The pin of the fixed-output derivation `drv` and its output's base
+    /// name. MD5 and SHA-1 only identify an output that a signature vouches
+    /// for, so no builder runs for them.
+    pub(super) fn parse(drv: &str, json: &str) -> Result<(Self, String), BuildError> {
+        let fixed = Fixed::parse(drv, json, &BTreeMap::new(), &InlineMirrors::new())?;
+        if matches!(fixed.hash, Hash::Sha1(_) | Hash::Md5(_)) {
+            return Err(Unsupported(format!(
+                "fixed-output derivation {drv}: unsupported local build for legacy output hash"
+            )));
+        }
+        let pin = Self {
+            drv: fixed.drv,
+            method: fixed.method,
+            hash: fixed.hash,
+        };
+        Ok((pin, fixed.out))
+    }
+
+    fn failed(&self, reason: &str) -> BuildError {
+        BuildError::Fixed {
+            drv: self.drv.clone(),
+            reason: reason.into(),
+        }
+    }
+
+    /// Check a built output. As in Nix, it may not refer to any store path.
+    pub(super) fn check(
+        &self,
+        path: &Path,
+        references: &BTreeSet<String>,
+    ) -> Result<(), BuildError> {
+        if !self.matches(path)? {
+            // What to write in the expression, as Nix reports it too.
+            let actual = match self.hash {
+                Hash::Sha512(_) => Hash::Sha512(match self.method {
+                    Method::Nar => nar_digest::<Sha512>(path)?.into(),
+                    Method::Flat => file_digest::<Sha512>(&mut fs::File::open(path)?)?.into(),
+                }),
+                _ => Hash::Sha256(match self.method {
+                    Method::Nar => nar_digest::<Sha256>(path)?.into(),
+                    Method::Flat => file_digest::<Sha256>(&mut fs::File::open(path)?)?.into(),
+                }),
+            };
+            return Err(self.failed(&format!(
+                "hash mismatch, expected {}, but the builder produced {}",
+                self.hash.sri(),
+                actual.sri()
+            )));
+        }
+        match references.first() {
+            Some(reference) => Err(self.failed(&format!(
+                "a fixed output may not refer to a store path, but this one refers to {reference}"
+            ))),
+            None => Ok(()),
+        }
+    }
+
+    /// Whether a local tree has the pinned output hash.
+    fn matches(&self, path: &Path) -> Result<bool, BuildError> {
+        Ok(match (self.method, self.hash) {
+            (Method::Nar, Hash::Sha256(h)) => nar_digest::<Sha256>(path)?[..] == h,
+            (Method::Nar, Hash::Sha512(h)) => nar_digest::<Sha512>(path)?[..] == h,
+            (_, Hash::Sha1(_) | Hash::Md5(_)) => {
+                return Err(Unsupported(format!(
+                    "fixed-output derivation {}: unsupported local verification for legacy output hash",
+                    self.drv
+                )));
+            }
+            (Method::Flat, hash) => {
+                let meta = path.symlink_metadata()?;
+                if !meta.is_file() || executable(&meta) {
+                    return Err(self.failed("expected a non-executable regular file"));
+                }
+                let mut file = fs::File::open(path)?;
+                match hash {
+                    Hash::Sha256(h) => file_digest::<Sha256>(&mut file)?[..] == h,
+                    Hash::Sha512(h) => file_digest::<Sha512>(&mut file)?[..] == h,
+                    Hash::Sha1(_) | Hash::Md5(_) => unreachable!(),
+                }
+            }
+        })
+    }
+}
+
+impl std::fmt::Debug for Pin {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("Pin").field(&self.hash.sri()).finish()
+    }
+}
+
+/// Part of the recipe ID of a build.
+impl serde::Serialize for Pin {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let method = match self.method {
+            Method::Flat => "flat",
+            Method::Nar => "nar",
+        };
+        (method, self.hash.sri()).serialize(serializer)
+    }
+}
+
+/// Why a fixed output has no native download.
+#[derive(Debug, Clone)]
+pub(crate) struct Refusal {
+    pub(crate) reason: String,
+    /// Whether its own builder may run instead. Not if the host has yet to
+    /// allow the download: the builder would do the same without asking.
+    pub(crate) runnable: bool,
+}
+
 /// A fixed-output derivation in a graph.
 pub(super) struct Fixed {
     drv: String,
@@ -483,7 +602,7 @@ pub(crate) fn fetch_input(
     declared: &str,
     input_outputs: &BTreeMap<Input, String>,
     public_go_proxy: Option<&PublicGoProxy>,
-) -> Result<Result<Download, String>, BuildError> {
+) -> Result<Result<Download, Refusal>, BuildError> {
     let fixed = planned_fixed(drv, json, declared, input_outputs)?;
     let undecided = public_go_proxy.is_some_and(PublicGoProxy::is_undecided);
     Ok(match fixed.recipe {
@@ -499,8 +618,14 @@ pub(crate) fn fetch_input(
                 ..recipe
             },
         }),
-        Ok(_) => Err(format!("{drv}: {UNAPPROVED}")),
-        Err(reason) => Err(format!("fixed-output derivation {drv}: {reason}")),
+        Ok(_) => Err(Refusal {
+            reason: format!("{drv}: {UNAPPROVED}"),
+            runnable: false,
+        }),
+        Err(reason) => Err(Refusal {
+            reason: format!("fixed-output derivation {drv}: {reason}"),
+            runnable: true,
+        }),
     })
 }
 
@@ -1338,28 +1463,15 @@ impl Fixed {
 
     /// Whether a local tree has the pinned output hash.
     fn matches(&self, path: &Path) -> Result<bool, BuildError> {
-        Ok(match (self.method, self.hash) {
-            (Method::Nar, Hash::Sha256(h)) => nar_digest::<Sha256>(path)?[..] == h,
-            (Method::Nar, Hash::Sha512(h)) => nar_digest::<Sha512>(path)?[..] == h,
-            (_, Hash::Sha1(_) | Hash::Md5(_)) => {
-                return Err(Unsupported(format!(
-                    "fixed-output derivation {}: unsupported local verification for legacy output hash",
-                    self.drv
-                )));
-            }
-            (Method::Flat, hash) => {
-                let meta = path.symlink_metadata()?;
-                if !meta.is_file() || executable(&meta) {
-                    return Err(self.failed("expected a non-executable regular file"));
-                }
-                let mut file = fs::File::open(path)?;
-                match hash {
-                    Hash::Sha256(h) => file_digest::<Sha256>(&mut file)?[..] == h,
-                    Hash::Sha512(h) => file_digest::<Sha512>(&mut file)?[..] == h,
-                    Hash::Sha1(_) | Hash::Md5(_) => unreachable!(),
-                }
-            }
-        })
+        self.pin().matches(path)
+    }
+
+    fn pin(&self) -> Pin {
+        Pin {
+            drv: self.drv.clone(),
+            method: self.method,
+            hash: self.hash,
+        }
     }
 
     fn download(

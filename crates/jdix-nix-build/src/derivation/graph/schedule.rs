@@ -92,6 +92,10 @@ impl<'g> Walk<'g> {
         let identity = serde_json::to_vec(&("graph-v2", &node.name, drv))?;
         let mut plan = StorePlan::prepare(drv, &identity, &context, &self.bindings(node))?;
         plan.keep(node.kept.clone(), &self.pool)?;
+        #[cfg(target_os = "linux")]
+        {
+            plan.network = self.graph.network.clone();
+        }
         Ok(plan)
     }
 

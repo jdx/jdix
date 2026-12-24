@@ -39,6 +39,7 @@ pub struct ClosureOptions<'a> {
     pub(crate) without_sandbox: bool,
     pub(crate) cores: Option<u32>,
     pub(crate) max_jobs: Option<MaxJobs>,
+    pub(crate) fixed_builders: bool,
 }
 
 impl<'a> ClosureOptions<'a> {
@@ -51,6 +52,7 @@ impl<'a> ClosureOptions<'a> {
             without_sandbox: false,
             cores: None,
             max_jobs: None,
+            fixed_builders: false,
         }
     }
 
@@ -80,6 +82,24 @@ impl<'a> ClosureOptions<'a> {
     #[must_use]
     pub const fn without_sandbox(mut self) -> Self {
         self.without_sandbox = true;
+        self
+    }
+
+    /// Run the builder of an uncached fixed output that no native fetcher
+    /// supports, instead of refusing the plan. Such a builder is sandboxed like
+    /// any other, but has network access, as in Nix. Its output must match the
+    /// pinned hash and refer to no store path. Only derivations that
+    /// [super::ClosurePlan::network_builds] lists do this.
+    ///
+    /// On Linux the builder gets a network of its own, which reaches neither
+    /// the host's loopback services nor its abstract sockets. That needs
+    /// `pasta`, from the binary cache or else at `/usr/bin/pasta`.
+    ///
+    /// A Go module that a [PublicGoProxy] has yet to allow is never left to a
+    /// builder.
+    #[must_use]
+    pub const fn with_fixed_builders(mut self) -> Self {
+        self.fixed_builders = true;
         self
     }
 
@@ -144,6 +164,7 @@ pub struct PlanOptions<'a> {
     pub(crate) shallow_git: Option<&'a ShallowGitSources<'a>>,
     pub(crate) cores: Option<u32>,
     pub(crate) max_jobs: Option<MaxJobs>,
+    pub(crate) fixed_builders: bool,
     #[cfg(target_os = "linux")]
     pub(crate) go_vendors: &'a [crate::GoVendorInput<'a>],
 }
@@ -159,6 +180,7 @@ impl<'a> PlanOptions<'a> {
             shallow_git: None,
             cores: None,
             max_jobs: None,
+            fixed_builders: false,
             #[cfg(target_os = "linux")]
             go_vendors: &[],
         }
@@ -179,6 +201,24 @@ impl<'a> PlanOptions<'a> {
     #[must_use]
     pub const fn with_max_jobs(mut self, max_jobs: MaxJobs) -> Self {
         self.max_jobs = Some(max_jobs);
+        self
+    }
+
+    /// Run the builder of an uncached fixed output that no native fetcher
+    /// supports, instead of refusing the plan. Such a builder is sandboxed like
+    /// any other, but has network access, as in Nix. Its output must match the
+    /// pinned hash and refer to no store path. Only derivations that
+    /// [super::ClosurePlan::network_builds] lists do this.
+    ///
+    /// On Linux the builder gets a network of its own, which reaches neither
+    /// the host's loopback services nor its abstract sockets. That needs
+    /// `pasta`, from the binary cache or else at `/usr/bin/pasta`.
+    ///
+    /// A Go module that a [PublicGoProxy] has yet to allow is never left to a
+    /// builder.
+    #[must_use]
+    pub const fn with_fixed_builders(mut self) -> Self {
+        self.fixed_builders = true;
         self
     }
 

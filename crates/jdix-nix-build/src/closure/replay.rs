@@ -636,6 +636,7 @@ impl RecordedPlan {
                 sandboxed: true,
                 cores: options.cores,
                 max_jobs: options.max_jobs,
+                fixed_builders: options.fixed_builders,
             },
             transport,
         )?;
@@ -690,7 +691,10 @@ impl RecordedPlan {
                 return Err(Invalid(format!("inconsistent local outputs for {drv}")));
             }
             for (name, path) in &node.outputs {
-                if outputs[name]["path"].as_str() != Some(super::store_name(path)?) {
+                // A fixed output has a hash there. The graph derived its path.
+                if !plan.network_builds().contains(drv)
+                    && outputs[name]["path"].as_str() != Some(super::store_name(path)?)
+                {
                     return Err(Invalid(format!("inconsistent local output for {drv}")));
                 }
                 built.push(LocalBuild {
@@ -1196,6 +1200,7 @@ impl LocalBuildReceipt {
             shallow_git: options.shallow_git,
             cores: options.cores,
             max_jobs: options.max_jobs,
+            fixed_builders: options.fixed_builders,
             #[cfg(target_os = "linux")]
             go_vendors: &[],
         };

@@ -74,6 +74,7 @@ impl ClosurePlan {
                 sandboxed: !options.without_sandbox,
                 cores: options.cores,
                 max_jobs: options.max_jobs,
+                fixed_builders: options.fixed_builders,
             },
             fetch,
         )
@@ -161,6 +162,7 @@ impl LocalFlake {
                 sandboxed: true,
                 cores: options.cores,
                 max_jobs: options.max_jobs,
+                fixed_builders: options.fixed_builders,
             },
             fetch,
         )

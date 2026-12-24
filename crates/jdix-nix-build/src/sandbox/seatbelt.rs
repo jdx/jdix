@@ -142,6 +142,27 @@ const HOST_SHELL: &str = r#"(allow process-exec file-read*
 const CONFIGD: &str = r#"(allow mach-lookup (global-name "com.apple.SystemConfiguration.configd"))
 "#;
 
+/// Connections to other hosts, for the builder of a fixed output. The later
+/// rule wins, and `localhost` stands for every address of this host, so its
+/// services stay out of reach. The same rules with `ip` in place of `tcp` and
+/// `udp` do not deny anything. The socket is the system's resolver.
+const NETWORK: &str = r#"(allow system-socket)
+(allow network-outbound (remote tcp "*:*") (remote udp "*:*"))
+(deny network-outbound (remote tcp "localhost:*") (remote udp "localhost:*"))
+(allow network-outbound (literal "/private/var/run/mDNSResponder"))
+(allow file-read*
+  (literal "/private/etc/hosts")
+  (literal "/private/etc/resolv.conf")
+  (literal "/private/etc/services")
+  (literal "/private/var/run/resolv.conf"))
+(allow file-read-metadata
+  (literal "/etc")
+  (literal "/private/etc")
+  (literal "/private/var")
+  (literal "/private/var/run")
+  (literal "/var"))
+"#;
+
 fn profile(read: &[PathBuf], write: &[PathBuf]) -> Profile {
     let mut profile = Profile {
         text: format!("{BASE}(allow process-exec file-read* (literal \"{ENV}\"))\n"),
@@ -175,6 +196,8 @@ pub(crate) struct StoreGrants {
     pub host_shell: bool,
     /// See [CONFIGD].
     pub configd: bool,
+    /// See [NETWORK].
+    pub network: bool,
 }
 
 pub(super) fn isolate(plan: &BuildPlan, builder: &Command) -> Result<Command, BuildError> {
@@ -212,6 +235,9 @@ pub(crate) fn isolate_store_command(
     }
     if grants.configd {
         profile.text.push_str(CONFIGD);
+    }
+    if grants.network {
+        profile.text.push_str(NETWORK);
     }
     launch(profile, cwd, builder)
 }
@@ -312,6 +338,29 @@ pub(crate) mod tests {
         // A staged root may itself be a link into another staged root.
         std::os::unix::fs::symlink("tool", store.join("alias")).unwrap();
         plan(store, script)
+    }
+
+    /// The rule that keeps this host's services out of reach depends on how
+    /// Seatbelt matches addresses, so ask it.
+    #[test]
+    fn network_builds_cannot_reach_this_host() {
+        let listeners = ["127.0.0.1", "::1"]
+            .map(|address| (address, std::net::TcpListener::bind((address, 0)).unwrap()));
+        let connects = |rules: &str, address: &str, port: u16| {
+            Command::new(LAUNCHER)
+                .arg("-p")
+                .arg(format!("(version 1)(allow default)(deny network*){rules}"))
+                .args(["/usr/bin/nc", "-z", "-w", "5", address, &port.to_string()])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        };
+        for (address, listener) in &listeners {
+            let port = listener.local_addr().unwrap().port();
+            assert!(connects("(allow network-outbound)", address, port));
+            assert!(!connects(NETWORK, address, port), "{address}");
+        }
     }
 
     #[test]

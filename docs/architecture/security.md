@@ -218,11 +218,20 @@ Every local build runs under `/usr/bin/bwrap` with:
 - Cleared environment (`env_clear`) and closed ambient file descriptors (`fdguard`)
 - Only declared inputs mounted read-only at `/nix/store/<path>`, plus a private writable build directory and `/dev` + `/proc`
 
+### Fixed outputs with network access
+
+jdix downloads most fixed outputs itself. For a fetcher it does not know, it runs the derivation's own builder in the same sandbox, with network access, as Nix does. Such a builder can contact any host on the internet or the local network, and send what it can read: its declared inputs.
+
+- jdix lists these builds with `(with network access)` before they start, and refuses them with `--offline` or `--no-build`.
+- The output must match the pinned hash and may not refer to any store path.
+- Of the host's environment, only proxy variables and `GOPROXY` are passed on, and only if the derivation lists them in `impureEnvVars`.
+- On Linux the builder gets its own network namespace, connected by `pasta`. On both systems, services on this machine are out of reach.
+
 ### macOS (Seatbelt)
 
 Every local build runs under `/usr/bin/sandbox-exec` with:
 
-- Default-deny profile blocking network access, IPC, Mach services (except narrowly scoped derivations requesting `configd`), host files, and process-table sysctls (`kern.proc`)
+- Default-deny profile blocking network access (except for the fixed outputs above), IPC, Mach services (except narrowly scoped derivations requesting `configd`), host files, and process-table sysctls (`kern.proc`)
 - Signals allowed only to processes in the same sandbox, not to your other processes, the launcher or another build (a build can still find out whether a process ID is in use)
 - All filesystem paths supplied strictly as `-D` parameters rather than interpolated into profile text
 - `/usr/bin/env` trampoline to pass derivation variables safely across SIP
