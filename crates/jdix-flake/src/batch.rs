@@ -37,6 +37,10 @@ const MAX_FLAKES: usize = 8;
 /// graph, and none waits for memory in the queue.
 const MAX_SAVED: usize = 8;
 
+/// The most bytes of fetched sources that lookups of evaluations hold at once,
+/// apart from the last one's.
+const MAX_SAVED_SOURCES: usize = 256 << 20;
+
 /// Whether to open another flake before its turn. A flake keeps up to a quarter
 /// of the files this process may open, and the package before it may build.
 fn files_to_spare() -> bool {
@@ -130,9 +134,10 @@ impl Session {
         let mut opened: Vec<(&FlakeRef, Opened)> = Vec::new();
         let mut slots = Vec::new();
         let mut saved = 0;
+        let mut sources = 0;
         let mut failed = None;
         for package in packages {
-            if saved == MAX_SAVED {
+            if saved == MAX_SAVED || sources >= MAX_SAVED_SOURCES {
                 break;
             }
             let known = opened
@@ -166,10 +171,12 @@ impl Session {
                 }
             };
             let new = &mut opened[index].1;
+            let fetches = Arc::new(self.fetches());
             let found = self.find(
                 &new.flake,
                 &new.inputs.applied,
                 Installable::Package(&package.attr),
+                &fetches,
             );
             if matches!(found, Found::Evaluate(_)) && new.inputs.fetched().is_none() {
                 match self.fetch(new, slots.is_empty()) {
@@ -190,8 +197,12 @@ impl Session {
                     }
                 }
             }
-            saved += usize::from(matches!(found, Found::Saved(_)));
-            slots.push((index, package.attr.as_str(), found));
+            if matches!(found, Found::Saved(_)) {
+                saved += 1;
+            }
+            // Also without a match, as the evaluation then uses what was fetched.
+            sources += fetches.fetched().map(|(_, nar)| nar.len()).sum::<usize>();
+            slots.push((index, package.attr.as_str(), fetches, found));
         }
 
         let system = self.system();
@@ -199,8 +210,7 @@ impl Session {
         let downloads = Downloads::default();
         let mut jobs = VecDeque::new();
         let mut waiting = Vec::new();
-        for (index, attr, found) in slots {
-            let fetches = Arc::new(self.fetches());
+        for (index, attr, fetches, found) in slots {
             let turn = match found {
                 Found::Saved(resolved) => Turn::Saved(resolved),
                 Found::Evaluate(saving) => {
