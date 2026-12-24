@@ -1496,6 +1496,78 @@ mod tests {
             const { std::cell::Cell::new(None) };
     }
 
+    /// Files that this process has open without close-on-exec, as a program that
+    /// uses jdix can. Only for a test that runs [alone](crate::test_support::alone):
+    /// what a concurrent one starts would inherit them.
+    #[cfg(target_os = "linux")]
+    pub(super) struct OpenFiles {
+        reader: io::PipeReader,
+        files: Vec<std::os::fd::OwnedFd>,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl OpenFiles {
+        /// One end of a pipe, at the numbers of all descriptors that jdix gives
+        /// to a sandbox, and as [Self::last] far above them.
+        pub(super) fn new() -> Self {
+            use rustix::io::{FdFlags, fcntl_dupfd_cloexec, fcntl_setfd};
+            let (reader, writer) = io::pipe().unwrap();
+            let numbers = std::iter::repeat_n(3, 30).chain([300]);
+            let files: Vec<_> = numbers
+                .map(|least| fcntl_dupfd_cloexec(&writer, least).unwrap())
+                .collect();
+            for file in &files {
+                fcntl_setfd(file, FdFlags::empty()).unwrap();
+            }
+            Self { reader, files }
+        }
+
+        pub(super) fn last(&self) -> i32 {
+            std::os::fd::AsRawFd::as_raw_fd(self.files.last().unwrap())
+        }
+
+        /// Close them here. Whether no other process has one, or closes it
+        /// within the time: `spawn` can return while the kernel still closes the
+        /// files of the new program. One that ended has none, so whatever could
+        /// have inherited them must still run.
+        pub(super) fn only_here(&mut self, seconds: i64) -> bool {
+            use rustix::event::{PollFd, PollFlags, Timespec, poll};
+            self.files.clear();
+            let mut fds = [PollFd::new(&self.reader, PollFlags::IN)];
+            let limit = Timespec {
+                tv_sec: seconds,
+                tv_nsec: 0,
+            };
+            poll(&mut fds, Some(&limit)).unwrap();
+            fds[0].revents().contains(PollFlags::HUP)
+        }
+    }
+
+    /// The other sandboxes have such a test in [watch].
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_probe_gets_no_file_that_jdix_has_open() {
+        use std::os::unix::fs::PermissionsExt;
+        if !crate::test_support::alone() {
+            return;
+        }
+        let open = OpenFiles::new();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bwrap");
+        let script = format!(
+            "#!/bin/sh\n[ -e /proc/$$/fd/{} ] || echo none\n",
+            open.last()
+        );
+        fs::write(&path, script).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        let cell = Mutex::new(None);
+        let probe = launcher_output(&path, "--help", |_| true, &cell, Duration::from_secs(60));
+        let Some((_, Probe::Ran(Some(output)))) = probe else {
+            panic!("no output");
+        };
+        assert_eq!(output, "none\n");
+    }
+
     pub(super) fn store_plan(name: &str) -> StorePlan {
         StorePlan {
             id: "fixture".into(),
