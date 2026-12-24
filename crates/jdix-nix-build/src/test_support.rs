@@ -6,10 +6,11 @@ mod temp;
 #[cfg(unix)]
 pub(crate) use temp::TempDir;
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+// Only the graph tests use it, which run on Linux.
+#[cfg(target_os = "linux")]
 #[path = "../tests/support/child.rs"]
 mod child;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(target_os = "linux")]
 pub(crate) use child::{child, is_child};
 
 /// A temporary directory that a test can leave sealed outputs in.
