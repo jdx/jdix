@@ -11,10 +11,10 @@
 //! does that. The output is therefore made without them, and a wrong hash names
 //! the packages that may have some.
 
-use super::composer_deps::Context;
+use super::deps::Context;
+use super::deps::{Attributes, MAX_COLLECTIONS, read_lock, write_file};
 use super::mix_deps::Counted;
-use super::npm_deps::{Attributes, MAX_COLLECTIONS, read_lock, write_file};
-use super::php::{Object, Value};
+use super::ordered_json::{Object, Value};
 use super::{
     Json, Kind, Method, Recipe, RequestTransport, STDENV_HOOKS, STORE, SourceInput, Upstream,
     downloadable, materialize, set_mode, source_directory, source_input, source_root,

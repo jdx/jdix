@@ -22,29 +22,21 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
-mod beneath;
 mod cargo_vendor;
-mod composer_deps;
-mod composer_vendor;
+mod deps;
 mod fetchpatch;
 mod go_modules;
 mod go_proxy;
 mod mix_deps;
-mod npm_deps;
 mod nupkg;
-mod php;
-mod pnpm_deps;
+mod ordered_json;
 mod pypi;
 mod swiftpm_deps;
 mod tar;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod unzip;
-mod yaml;
 mod yarn_classic;
-mod yarn_deps;
 use cargo_vendor::CargoVendorStaging;
-use composer_deps::ComposerDeps;
-use composer_vendor::ComposerVendor;
 use fetchpatch::{FetchPatch, MAX_PATCH};
 use go_modules::GoModules;
 use go_proxy::GoModule;
@@ -52,12 +44,9 @@ pub use go_proxy::PublicGoProxy;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use go_proxy::{GoProxyInput, GoProxyLimits, GoProxyRequest};
 use mix_deps::MixDeps;
-use npm_deps::NpmDeps;
-use pnpm_deps::PnpmDeps;
 use pypi::PypiFetch;
 use swiftpm_deps::SwiftPmDeps;
 use yarn_classic::YarnClassic;
-use yarn_deps::YarnDeps;
 
 const POLICY: &str = "mise-pkg-nix-build-fixed-v1";
 /// Largest flat or single-file download.
@@ -320,18 +309,8 @@ enum Kind {
     Inline(Vec<u8>),
     /// nixpkgs `rustPlatform.fetchCargoVendor` staging directory.
     CargoVendorStaging(CargoVendorStaging),
-    /// nixpkgs `fetchNpmDeps` npm cache directory.
-    NpmDeps(NpmDeps),
-    /// nixpkgs `fetchPnpmDeps` pnpm store.
-    PnpmDeps(Box<PnpmDeps>),
     /// nixpkgs `fetchYarnDeps` offline cache of Yarn 1.
     YarnClassic(YarnClassic),
-    /// nixpkgs `fetchYarnBerryDeps` offline cache.
-    YarnDeps(YarnDeps),
-    /// nixpkgs `mkComposerRepository` package repository.
-    ComposerDeps(ComposerDeps),
-    /// nixpkgs `mkComposerVendor` vendor directory.
-    ComposerVendor(Box<ComposerVendor>),
     /// The vendor directory of nixpkgs `buildGoModule`.
     GoModules(Box<GoModules>),
     /// The packages and repositories of nixpkgs' `fetchMixDeps`.
@@ -348,12 +327,7 @@ impl Kind {
     fn sources(&self) -> Vec<&SourceInput> {
         match self {
             Kind::CargoVendorStaging(staging) => vec![&staging.src],
-            Kind::NpmDeps(deps) => vec![&deps.src],
-            Kind::PnpmDeps(deps) => vec![&deps.src],
             Kind::YarnClassic(deps) => vec![&deps.src],
-            Kind::YarnDeps(deps) => deps.sources(),
-            Kind::ComposerDeps(deps) => deps.sources(),
-            Kind::ComposerVendor(vendor) => vendor.sources(),
             Kind::GoModules(modules) => modules.sources(),
             Kind::MixDeps(deps) => deps.sources(),
             Kind::SwiftPmDeps(deps) => deps.sources(),
@@ -687,7 +661,7 @@ impl Download {
         }
     }
 
-    /// The declared inputs a dependency fetcher (such as `fetchNpmDeps`) reads,
+    /// The declared inputs a dependency fetcher (such as `fetchCargoVendor`) reads,
     /// such as the `src` with its lockfile.
     pub(crate) fn sources(&self) -> impl Iterator<Item = &Input> {
         self.recipe.kind.sources().into_iter().map(|src| &src.input)
@@ -1265,24 +1239,8 @@ impl Fixed {
                     let matches = |path: &Path| self.matches(path);
                     cargo_vendor::realize(&self.drv, staging, pool, &path, &matches, upstream)?;
                 }
-                Kind::NpmDeps(deps) => {
-                    npm_deps::realize(&self.drv, deps, pool, &path, upstream)?;
-                }
-                Kind::PnpmDeps(deps) => {
-                    ignored = pnpm_deps::realize(&self.drv, deps, pool, &path, upstream)?;
-                }
                 Kind::YarnClassic(deps) => {
                     yarn_classic::realize(&self.drv, deps, pool, &path, upstream)?;
-                }
-                Kind::YarnDeps(deps) => {
-                    yarn_deps::realize(&self.drv, deps, pool, &path, upstream)?;
-                }
-                Kind::ComposerDeps(deps) => {
-                    composer_deps::realize(&self.drv, deps, pool, &path, upstream)?;
-                }
-                Kind::ComposerVendor(vendor) => {
-                    let matches = |path: &Path| self.matches(path);
-                    composer_vendor::realize(&self.drv, vendor, pool, &path, &matches, upstream)?;
                 }
                 Kind::GoModules(modules) => {
                     let policy = go_proxy.expect("authorized above");
@@ -1572,12 +1530,7 @@ impl Fixed {
             Kind::Git(_) => unreachable!("git fetch outputs are handled in fill"),
             Kind::Inline(_) => unreachable!("inline fixed outputs are handled in fill"),
             Kind::CargoVendorStaging(_)
-            | Kind::NpmDeps(_)
-            | Kind::PnpmDeps(_)
             | Kind::YarnClassic(_)
-            | Kind::YarnDeps(_)
-            | Kind::ComposerDeps(_)
-            | Kind::ComposerVendor(_)
             | Kind::GoModules(_)
             | Kind::MixDeps(_)
             | Kind::SwiftPmDeps(_) => {
@@ -2651,12 +2604,7 @@ fn dependencies(
 ) -> Option<Result<Recipe, String>> {
     [
         cargo_vendor::recipe,
-        npm_deps::recipe,
-        pnpm_deps::recipe,
         yarn_classic::recipe,
-        yarn_deps::recipe,
-        composer_deps::recipe,
-        composer_vendor::recipe,
         go_modules::recipe,
         mix_deps::recipe,
         swiftpm_deps::recipe,

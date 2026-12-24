@@ -8,7 +8,7 @@
 //! hash here, and the caller checks the NAR hash of the whole directory against
 //! the derivation's pinned `outputHash`.
 
-use super::npm_deps::{
+use super::deps::{
     Attributes, Integrity, MAX_PACKAGES, MAX_TARBALL, MAX_TOTAL, normal_url, read_file, write_file,
 };
 use super::{

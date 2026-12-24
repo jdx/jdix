@@ -1222,10 +1222,6 @@ impl Glob {
         glob
     }
 
-    pub(super) fn is_supported(&self) -> bool {
-        self.supported
-    }
-
     /// Whether it matches all of `text`. Each comparison takes one of `steps`.
     pub(super) fn matches(&self, text: &[u8], steps: &mut Steps) -> io::Result<bool> {
         let atoms = self.atoms.as_slice();

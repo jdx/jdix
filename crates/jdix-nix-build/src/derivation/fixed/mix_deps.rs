@@ -22,8 +22,8 @@ mod hex;
 mod project;
 mod resolve;
 
-use super::composer_deps::Context;
-use super::npm_deps::{Attributes, normal_url, read_file, read_lock, write_file};
+use super::deps::Context;
+use super::deps::{Attributes, normal_url, read_file, read_lock, write_file};
 use super::tar::MAX_TEXT;
 use super::{
     Json, Kind, Method, Recipe, STDENV_HOOKS, STORE, SourceInput, Upstream, downloadable, set_mode,

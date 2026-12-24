@@ -5,9 +5,6 @@
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 #![cfg_attr(target_os = "macos", allow(dead_code, unused_imports))]
 
-#[cfg(target_os = "linux")]
-#[path = "closure/composer_deps.rs"]
-mod composer_deps;
 #[path = "closure/develop.rs"]
 mod develop;
 #[cfg(target_os = "linux")]
@@ -46,12 +43,6 @@ mod mix_deps;
 #[cfg(target_os = "linux")]
 #[path = "closure/multi.rs"]
 mod multi;
-#[cfg(target_os = "linux")]
-#[path = "closure/npm_deps.rs"]
-mod npm_deps;
-#[cfg(target_os = "linux")]
-#[path = "closure/pnpm_deps.rs"]
-mod pnpm_deps;
 #[cfg(target_os = "linux")]
 #[path = "closure/program.rs"]
 mod program;
@@ -2427,6 +2418,3 @@ fn sandboxed_build_reads_discarded_drv_source_closure_and_replays_offline() {
 #[cfg(target_os = "linux")]
 #[path = "closure/generated.rs"]
 mod generated;
-#[cfg(target_os = "linux")]
-#[path = "closure/yarn_deps.rs"]
-mod yarn_deps;
