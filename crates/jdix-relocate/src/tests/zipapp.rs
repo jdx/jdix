@@ -457,6 +457,46 @@ fn an_elf_image_with_another_zip_is_refused() {
     refused("clean", &elf_with(&Zip::new(String::new()).build()));
 }
 
+/// ZIP readers accept some headers that don't look like any here. The end
+/// record gives such an archive away.
+#[test]
+fn an_elf_image_with_another_zip_of_unusual_headers_is_refused() {
+    let path = &jq()[0].store_path;
+    for deflated in [false, true] {
+        for (what, name, version) in [
+            ("empty name", "", 20),
+            ("NUL", "a\0b", 20),
+            ("version", "a", 64),
+        ] {
+            let mut zip = Zip::new(String::new());
+            zip.members = vec![member(name, path.repeat(20).into_bytes(), deflated)];
+            let mut other = zip.build();
+            other[4] = version;
+            let central = memchr::memmem::rfind(&other, b"PK\x01\x02").unwrap();
+            other[central + 6] = version;
+            refused(what, &elf_with(&other));
+            refused(what, &elf_with(&[&*other, &[0; 70 << 10]].concat()));
+            // With the ordinary one as its comment.
+            let clean = Zip::new(String::new()).build();
+            let cut = other.len() - "a comment".len();
+            let len = (clean.len() as u16).to_le_bytes();
+            let outer = [&other[..cut - 2], &len, &clean].concat();
+            refused(what, &elf_with_only(&outer));
+            // With a signature record between the directory and the end.
+            let end = memchr::memmem::rfind(&other, b"PK\x05\x06").unwrap();
+            let signed = [&other[..end], b"PK\x05\x05\x03\0abc", &other[end..]].concat();
+            refused(what, &elf_with(&signed));
+            // In a member, also with its directory in an earlier piece.
+            for before in [0, (64 << 10) - 40] {
+                let mut outer = Zip::new(String::new());
+                let jar = [&vec![7; before], &*other].concat();
+                outer.members.push(member("jar", jar, true));
+                refused(what, &elf_around(&mut outer, 9));
+            }
+        }
+    }
+}
+
 /// A program that reads ZIP files has the signatures in its code and data.
 #[test]
 fn the_signatures_of_a_zip_alone_are_no_archive() {

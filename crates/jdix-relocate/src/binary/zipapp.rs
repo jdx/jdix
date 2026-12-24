@@ -41,7 +41,9 @@ pub(super) fn in_elf(bytes: &[u8]) -> Option<Range<usize>> {
     }
     let archive = Archive::find(bytes)?;
     // Another archive, before this one or in its comment, has checksums too.
-    let only = headers(bytes).all(|at| archive.headers.binary_search(&at).is_ok());
+    // Its headers alone show it, or its end record if they look like none.
+    let only = headers(bytes).all(|at| archive.headers.binary_search(&at).is_ok())
+        && super::end_records(bytes).all(|at| at == archive.end);
     (only && archive.is_sound(bytes, Inside::Everything)).then_some(archive.range)
 }
 
@@ -82,6 +84,25 @@ fn headers(bytes: &[u8]) -> impl Iterator<Item = usize> + '_ {
     })
 }
 
+/// Whether a ZIP archive with members ends in `bytes`, which start `before`
+/// bytes into some contents. The central directory may be out of reach, so the
+/// numbers in the end record must make sense instead.
+fn has_end_record(bytes: &[u8], before: u64) -> bool {
+    memmem::find_iter(bytes, b"PK\x05\x06").any(|at| {
+        let Some(record) = bytes.get(at..at + END) else {
+            return false;
+        };
+        let (count, size) = (short(record, 8), u64::from(word(record, 12)));
+        // A ZIP64 locator, or this disk, the only one, with every member.
+        at >= 20 && bytes[at - 20..].starts_with(b"PK\x06\x07")
+            || record[4..8] == [0; 4]
+                && count != 0
+                && short(record, 10) == count
+                && size >= (CENTRAL * count) as u64
+                && size <= before + at as u64
+    })
+}
+
 /// Whether there is a store reference in UTF-16, of either byte order: from
 /// the first slash to the last character, every other byte is zero in both.
 fn has_wide_reference(bytes: &[u8]) -> bool {
@@ -103,7 +124,7 @@ fn is_packed(head: &[u8]) -> bool {
         b"\x04\x22\x4d\x18",   // LZ4
         b"7z\xbc\xaf\x27\x1c", // 7-Zip
         b"\x5d\0\0",           // LZMA
-        b"PK\x05\x06",         // an empty ZIP; others have [headers]
+        b"PK\x05\x06",         // a ZIP without members
     ];
     // RFC 1950. `x^` is also text, but few files start with it.
     let zlib = matches!(head, [0x78, 0x01 | 0x5e | 0x9c | 0xda, ..]);
@@ -118,6 +139,8 @@ struct Archive<'a> {
     members: Vec<Member<'a>>,
     /// Where the central directory starts.
     central: usize,
+    /// Where the end record starts.
+    end: usize,
     /// Where each header of a member starts, sorted.
     headers: Vec<usize>,
 }
@@ -235,6 +258,7 @@ impl<'a> Archive<'a> {
             range: first..stop,
             members,
             central,
+            end,
             headers,
         })
     }
@@ -299,7 +323,8 @@ impl Member<'_> {
             let read_so_far = &buffer[..filled];
             let hides = inside == Inside::Everything
                 && (written == 0 && is_packed(read_so_far)
-                    || headers(read_so_far).next().is_some());
+                    || headers(read_so_far).next().is_some()
+                    || has_end_record(read_so_far, stream.total_out() - filled as u64));
             if hides || inside.is_in(read_so_far) || stream.total_out() > u64::from(self.size) {
                 return None;
             }

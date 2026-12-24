@@ -356,30 +356,55 @@ pub(crate) fn checksummed_archive(
     let base = len - window;
     let mut tail = vec![0; window as usize];
     read_at(base, &mut tail)?;
-    // Signature records, by the offset where each ends.
-    let mut signatures = std::collections::HashMap::<usize, Vec<usize>>::new();
-    for at in memchr::memmem::find_iter(&tail, b"PK\x05\x05") {
-        if let Some(&[low, high]) = tail.get(at + 4..at + 6) {
-            let end = at + 6 + usize::from(u16::from_le_bytes([low, high]));
-            signatures.entry(end).or_default().push(at);
-        }
-    }
+    let signatures = SignatureRecords::new(&tail);
     let first = window.saturating_sub(END) as usize;
     for at in memchr::memmem::rfind_iter(&tail[first..], b"PK\x05\x06") {
-        let at = first + at;
+        if signatures.ends_archive(&tail, first + at, base, &mut read_at)? {
+            return Ok(Some("ZIP"));
+        }
+    }
+    Ok(None)
+}
+
+/// The digital signature records of ZIP files in some bytes, by the offset
+/// where each ends.
+struct SignatureRecords(std::collections::HashMap<usize, Vec<usize>>);
+
+impl SignatureRecords {
+    fn new(bytes: &[u8]) -> Self {
+        let mut records = std::collections::HashMap::<usize, Vec<usize>>::new();
+        for at in memchr::memmem::find_iter(bytes, b"PK\x05\x05") {
+            if let Some(&[low, high]) = bytes.get(at + 4..at + 6) {
+                let end = at + 6 + usize::from(u16::from_le_bytes([low, high]));
+                records.entry(end).or_default().push(at);
+            }
+        }
+        Self(records)
+    }
+
+    /// Whether the ZIP end record at `at` has its central directory or, in
+    /// ZIP64, its locator in place. `tail` is the file from offset `base` on;
+    /// `read_at` reads what is before it.
+    fn ends_archive(
+        &self,
+        tail: &[u8],
+        at: usize,
+        base: u64,
+        mut read_at: impl FnMut(u64, &mut [u8]) -> io::Result<()>,
+    ) -> io::Result<bool> {
         let Some(record) = tail.get(at..at + 22) else {
-            continue;
+            return Ok(false);
         };
         // The ZIP64 end record and its locator sit between the central
         // directory and this record, which may hold no real size.
         if at >= 20 && tail[at - 20..].starts_with(b"PK\x06\x07") {
-            return Ok(Some("ZIP"));
+            return Ok(true);
         }
         let size = u64::from(u32::from_le_bytes(record[12..16].try_into().unwrap()));
         if size < 4 {
-            continue;
+            return Ok(false);
         }
-        let ends = std::iter::once(at).chain(signatures.get(&at).into_iter().flatten().copied());
+        let ends = std::iter::once(at).chain(self.0.get(&at).into_iter().flatten().copied());
         for end in ends {
             let Some(start) = (base + end as u64).checked_sub(size) else {
                 continue;
@@ -390,11 +415,21 @@ pub(crate) fn checksummed_archive(
                 None => read_at(start, &mut entry)?,
             }
             if entry == *b"PK\x01\x02" {
-                return Ok(Some("ZIP"));
+                return Ok(true);
             }
         }
+        Ok(false)
     }
-    Ok(None)
+}
+
+/// Where each ZIP end record is that [SignatureRecords::ends_archive].
+fn end_records(bytes: &[u8]) -> impl Iterator<Item = usize> + '_ {
+    let signatures = SignatureRecords::new(bytes);
+    memchr::memmem::find_iter(bytes, b"PK\x05\x06").filter(move |&at| {
+        // Nothing is before the first byte.
+        let nothing = |_, _: &mut [u8]| Err(io::ErrorKind::UnexpectedEof.into());
+        (signatures.ends_archive(bytes, at, 0, nothing)).unwrap_or(true)
+    })
 }
 
 // The checksum field holds the octal sum of the header's bytes, counting
