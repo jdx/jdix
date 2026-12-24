@@ -1,0 +1,122 @@
+{
+  "derivation": {
+    "args": [
+      "-e",
+      "/nix/store/22222222222222222222222222222222-default-builder.sh"
+    ],
+    "builder": "/nix/store/11111111111111111111111111111111-busybox/bin/bash",
+    "env": {
+      "buildPhase": "runHook preBuild\n\nyarnLock=${yarnLock:=$PWD/yarn.lock}\nyarn-berry-fetcher fetch $yarnLock $missingHashes\n\nrunHook postBuild\n",
+      "builder": "/nix/store/11111111111111111111111111111111-busybox/bin/sh",
+      "dontFixup": "1",
+      "dontInstall": "1",
+      "missingHashes": "/nix/store/88888888888888888888888888888888-missing.json",
+      "name": "offline",
+      "nativeBuildInputs": "/nix/store/33333333333333333333333333333333-yarn-berry-4-fetcher-1.3.1",
+      "out": "/nix/store/h4p9bzy2zzwa6223gkwlx35gxymls8fl-offline",
+      "outputHash": "sha256-8GIfNgT4jK1W3nxtx/JT1ENnK9yUicpBEV5bcxiuZPs=",
+      "outputHashMode": "recursive",
+      "src": "/nix/store/55555555555555555555555555555555-source",
+      "system": "x86_64-linux"
+    },
+    "inputs": {
+      "drvs": {},
+      "srcs": [
+        "22222222222222222222222222222222-default-builder.sh",
+        "55555555555555555555555555555555-source",
+        "88888888888888888888888888888888-missing.json"
+      ]
+    },
+    "name": "offline",
+    "outputs": {
+      "out": {
+        "hash": "sha256-8GIfNgT4jK1W3nxtx/JT1ENnK9yUicpBEV5bcxiuZPs=",
+        "method": "nar"
+      }
+    },
+    "system": "x86_64-linux",
+    "version": 4
+  },
+  "output": "/nix/store/h4p9bzy2zzwa6223gkwlx35gxymls8fl-offline",
+  "receipts": {
+    "package": "{\"version\":9,\"inputs\":{\"snapshot\":\"sha256-VO8KzRYOgpVx36ZrJgyhKBIqs/LCSt75RVaCYxQv9TY=\",\"git\":null,\"attribute\":\"packages.x86_64-linux.default\",\"drv\":\"/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-src.txt.drv\",\"target\":{\"Package\":\"out\"},\"store_path\":\"/nix/store/h4p9bzy2zzwa6223gkwlx35gxymls8fl-offline\",\"go_vendors\":[],\"narinfos\":{\"55555555555555555555555555555555.narinfo\":\"StorePath: /nix/store/55555555555555555555555555555555-source\\nURL: nar/0cp7a4a7islcki83vda22fwywb1hkl52pai1ssgkl0r7rs97m69z.nar\\nCompression: none\\nFileHash: sha256:0cp7a4a7islcki83vda22fwywb1hkl52pai1ssgkl0r7rs97m69z\\nFileSize: 464\\nNarHash: sha256:0cp7a4a7islcki83vda22fwywb1hkl52pai1ssgkl0r7rs97m69z\\nNarSize: 464\\nReferences: \\nSig: test:SU6SvSMdT0QWYLb8cDWjd8dRyNMIV1RNl3bK7qGKeS84Zq+UVmAyMh9u/W+uMIsDMtQcaE39ea8PwuzC9YeCDQ==\\n\",\"88888888888888888888888888888888.narinfo\":\"StorePath: /nix/store/88888888888888888888888888888888-missing.json\\nURL: nar/1qv86z6h4pw3k1q008pf29cpj8jvcbaa0dnw48ryjmsjhf3g5lbv.nar\\nCompression: none\\nFileHash: sha256:1qv86z6h4pw3k1q008pf29cpj8jvcbaa0dnw48ryjmsjhf3g5lbv\\nFileSize: 264\\nNarHash: sha256:1qv86z6h4pw3k1q008pf29cpj8jvcbaa0dnw48ryjmsjhf3g5lbv\\nNarSize: 264\\nReferences: \\nSig: test:NIMtxu2qvK3n1Z3Fe3UJga7+RNjvpj/CJEXBhIigMaqJHCvgQNa6shhcEs2RGLo1iKlvaRHoMRXeL2pZc4I5Dw==\\n\",\"h4p9bzy2zzwa6223gkwlx35gxymls8fl.narinfo\":null}},\"built\":[],\"fetched\":[{\"drv\":\"/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-src.txt.drv\",\"store_path\":\"/nix/store/h4p9bzy2zzwa6223gkwlx35gxymls8fl-offline\",\"nar_hash\":\"sha256:1yv4mqc76nsy250wm2clvhmnfhylagrcfvbwvrbav37q0hv1yqph\"}]}",
+    "shell": "{\"version\":9,\"inputs\":{\"snapshot\":\"sha256-VO8KzRYOgpVx36ZrJgyhKBIqs/LCSt75RVaCYxQv9TY=\",\"git\":null,\"attribute\":\"packages.x86_64-linux.default\",\"drv\":\"/nix/store/cccccccccccccccccccccccccccccccc-hello.drv\",\"target\":\"DevShell\",\"store_path\":\"\",\"go_vendors\":[],\"narinfos\":{\"11111111111111111111111111111111.narinfo\":\"StorePath: /nix/store/11111111111111111111111111111111-busybox\\nURL: nar/0pgg3yy26r2p84zr3n41s87bmwlj6vw2bidb6qavv1laiw9hv897.nar\\nCompression: none\\nFileHash: sha256:0pgg3yy26r2p84zr3n41s87bmwlj6vw2bidb6qavv1laiw9hv897\\nFileSize: 864\\nNarHash: sha256:0pgg3yy26r2p84zr3n41s87bmwlj6vw2bidb6qavv1laiw9hv897\\nNarSize: 864\\nReferences: \\nSig: test:zid04bkhVQszVa9z3VDpVUwkSK0wikVRUyLfq1tmObEyTZkrJ/Bm3zu3Ig5LlV+57llHfcky8isANR6jH4xzAA==\\n\",\"22222222222222222222222222222222.narinfo\":\"StorePath: /nix/store/22222222222222222222222222222222-builder.sh\\nURL: nar/0pzbb8v4dy7dyyh2i718dyr52zrv8c1vszrp8dh7cw2z4zgsxjdj.nar\\nCompression: none\\nFileHash: sha256:0pzbb8v4dy7dyyh2i718dyr52zrv8c1vszrp8dh7cw2z4zgsxjdj\\nFileSize: 784\\nNarHash: sha256:0pzbb8v4dy7dyyh2i718dyr52zrv8c1vszrp8dh7cw2z4zgsxjdj\\nNarSize: 784\\nReferences: \\nSig: test:xtN6vACeL2ndC5WnKTkJrxzzY6AGVBl/dJjBK+5Ef0CgUmWsDSpsQliPw8wMSuo+99EjvADQu5OdBOAg852ODw==\\n\",\"44444444444444444444444444444444.narinfo\":\"StorePath: /nix/store/44444444444444444444444444444444-stdenv\\nURL: nar/1vx8a7bw9avc3fj7qad6m90d5kxmmfzhfccdkklsi3wgvszd7d5z.nar\\nCompression: none\\nFileHash: sha256:1vx8a7bw9avc3fj7qad6m90d5kxmmfzhfccdkklsi3wgvszd7d5z\\nFileSize: 296\\nNarHash: sha256:1vx8a7bw9avc3fj7qad6m90d5kxmmfzhfccdkklsi3wgvszd7d5z\\nNarSize: 296\\nReferences: 11111111111111111111111111111111-busybox\\nSig: test:TdJW1p+CqhI0Y6W2ClIaUO1u6NH1+dck4DFBG0vI1JJHDm3qVbfAeZ4MWo28gMD2aH57asbhrQIVPQmV5x5xAg==\\n\",\"55555555555555555555555555555555.narinfo\":\"StorePath: /nix/store/55555555555555555555555555555555-source\\nURL: nar/0cp7a4a7islcki83vda22fwywb1hkl52pai1ssgkl0r7rs97m69z.nar\\nCompression: none\\nFileHash: sha256:0cp7a4a7islcki83vda22fwywb1hkl52pai1ssgkl0r7rs97m69z\\nFileSize: 464\\nNarHash: sha256:0cp7a4a7islcki83vda22fwywb1hkl52pai1ssgkl0r7rs97m69z\\nNarSize: 464\\nReferences: \\nSig: test:SU6SvSMdT0QWYLb8cDWjd8dRyNMIV1RNl3bK7qGKeS84Zq+UVmAyMh9u/W+uMIsDMtQcaE39ea8PwuzC9YeCDQ==\\n\",\"66666666666666666666666666666666.narinfo\":\"StorePath: /nix/store/66666666666666666666666666666666-tool\\nURL: nar/08v977y9vif17x0z1cwjhv4qsj1hzdh4p7gqsf26wqzc56q3dy05.nar\\nCompression: none\\nFileHash: sha256:08v977y9vif17x0z1cwjhv4qsj1hzdh4p7gqsf26wqzc56q3dy05\\nFileSize: 560\\nNarHash: sha256:08v977y9vif17x0z1cwjhv4qsj1hzdh4p7gqsf26wqzc56q3dy05\\nNarSize: 560\\nReferences: 11111111111111111111111111111111-busybox\\nSig: test:3HGVe8cL8/j/6GBWYc08bNG3XrELNI+BCvnXDRlepVUL2aaDBvU39R0S6Kt2M4m3d31ATZ9o68aCUgVkX0dmDw==\\n\",\"88888888888888888888888888888888.narinfo\":\"StorePath: /nix/store/88888888888888888888888888888888-missing.json\\nURL: nar/1qv86z6h4pw3k1q008pf29cpj8jvcbaa0dnw48ryjmsjhf3g5lbv.nar\\nCompression: none\\nFileHash: sha256:1qv86z6h4pw3k1q008pf29cpj8jvcbaa0dnw48ryjmsjhf3g5lbv\\nFileSize: 264\\nNarHash: sha256:1qv86z6h4pw3k1q008pf29cpj8jvcbaa0dnw48ryjmsjhf3g5lbv\\nNarSize: 264\\nReferences: \\nSig: test:NIMtxu2qvK3n1Z3Fe3UJga7+RNjvpj/CJEXBhIigMaqJHCvgQNa6shhcEs2RGLo1iKlvaRHoMRXeL2pZc4I5Dw==\\n\",\"h4p9bzy2zzwa6223gkwlx35gxymls8fl.narinfo\":null}},\"built\":[],\"fetched\":[{\"drv\":\"/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-src.txt.drv\",\"store_path\":\"/nix/store/h4p9bzy2zzwa6223gkwlx35gxymls8fl-offline\",\"nar_hash\":\"sha256:1yv4mqc76nsy250wm2clvhmnfhylagrcfvbwvrbav37q0hv1yqph\"}]}",
+    "source": "{\"version\":9,\"inputs\":{\"snapshot\":\"sha256-VO8KzRYOgpVx36ZrJgyhKBIqs/LCSt75RVaCYxQv9TY=\",\"git\":null,\"attribute\":\"packages.x86_64-linux.default\",\"drv\":\"/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-src.txt.drv\",\"target\":{\"Source\":\"out\"},\"store_path\":\"/nix/store/h4p9bzy2zzwa6223gkwlx35gxymls8fl-offline\",\"go_vendors\":[],\"narinfos\":{\"55555555555555555555555555555555.narinfo\":\"StorePath: /nix/store/55555555555555555555555555555555-source\\nURL: nar/0cp7a4a7islcki83vda22fwywb1hkl52pai1ssgkl0r7rs97m69z.nar\\nCompression: none\\nFileHash: sha256:0cp7a4a7islcki83vda22fwywb1hkl52pai1ssgkl0r7rs97m69z\\nFileSize: 464\\nNarHash: sha256:0cp7a4a7islcki83vda22fwywb1hkl52pai1ssgkl0r7rs97m69z\\nNarSize: 464\\nReferences: \\nSig: test:SU6SvSMdT0QWYLb8cDWjd8dRyNMIV1RNl3bK7qGKeS84Zq+UVmAyMh9u/W+uMIsDMtQcaE39ea8PwuzC9YeCDQ==\\n\",\"88888888888888888888888888888888.narinfo\":\"StorePath: /nix/store/88888888888888888888888888888888-missing.json\\nURL: nar/1qv86z6h4pw3k1q008pf29cpj8jvcbaa0dnw48ryjmsjhf3g5lbv.nar\\nCompression: none\\nFileHash: sha256:1qv86z6h4pw3k1q008pf29cpj8jvcbaa0dnw48ryjmsjhf3g5lbv\\nFileSize: 264\\nNarHash: sha256:1qv86z6h4pw3k1q008pf29cpj8jvcbaa0dnw48ryjmsjhf3g5lbv\\nNarSize: 264\\nReferences: \\nSig: test:NIMtxu2qvK3n1Z3Fe3UJga7+RNjvpj/CJEXBhIigMaqJHCvgQNa6shhcEs2RGLo1iKlvaRHoMRXeL2pZc4I5Dw==\\n\",\"h4p9bzy2zzwa6223gkwlx35gxymls8fl.narinfo\":null}},\"built\":[],\"fetched\":[{\"drv\":\"/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-src.txt.drv\",\"store_path\":\"/nix/store/h4p9bzy2zzwa6223gkwlx35gxymls8fl-offline\",\"nar_hash\":\"sha256:1yv4mqc76nsy250wm2clvhmnfhylagrcfvbwvrbav37q0hv1yqph\"}]}"
+  },
+  "sources": [
+    "/nix/store/22222222222222222222222222222222-default-builder.sh",
+    "/nix/store/55555555555555555555555555555555-source",
+    "/nix/store/88888888888888888888888888888888-missing.json"
+  ],
+  "trees": {
+    "builds/7dcd8775ab9d0e4634eea3e9cb4997787f6aa4d4a9b07ba77e2fd74c57abf223": {
+      "mode": "700"
+    },
+    "builds/7dcd8775ab9d0e4634eea3e9cb4997787f6aa4d4a9b07ba77e2fd74c57abf223/h4p9bzy2zzwa6223gkwlx35gxymls8fl-offline": {
+      "mode": "555"
+    },
+    "builds/7dcd8775ab9d0e4634eea3e9cb4997787f6aa4d4a9b07ba77e2fd74c57abf223/h4p9bzy2zzwa6223gkwlx35gxymls8fl-offline/cache": {
+      "mode": "555"
+    },
+    "builds/7dcd8775ab9d0e4634eea3e9cb4997787f6aa4d4a9b07ba77e2fd74c57abf223/h4p9bzy2zzwa6223gkwlx35gxymls8fl-offline/cache/one-npm-1.0.0-d8f6d3c816-10c0.zip": {
+      "base64": "UEsDBBQAAAAAAECu1ggAAAAAAAAAAAAAAAANAAAAbm9kZV9tb2R1bGVzL1BLAwQUAAAAAABArtYIAAAAAAAAAAAAAAAAEQAAAG5vZGVfbW9kdWxlcy9vbmUvUEsDBAoAAAAAAECu1ghDv6ajAgAAAAIAAAAdAAAAbm9kZV9tb2R1bGVzL29uZS9wYWNrYWdlLmpzb257fVBLAQI/AxQAAAAAAECu1ggAAAAAAAAAAAAAAAANAAAAAAAAAAAAAADtQQAAAABub2RlX21vZHVsZXMvUEsBAj8DFAAAAAAAQK7WCAAAAAAAAAAAAAAAABEAAAAAAAAAAAAAAO1BKwAAAG5vZGVfbW9kdWxlcy9vbmUvUEsBAj8DCgAAAAAAQK7WCEO/pqMCAAAAAgAAAB0AAAAAAAAAAAAAAKSBWgAAAG5vZGVfbW9kdWxlcy9vbmUvcGFja2FnZS5qc29uUEsFBgAAAAADAAMAxQAAAJcAAAAAAA==",
+      "mode": "444"
+    },
+    "builds/7dcd8775ab9d0e4634eea3e9cb4997787f6aa4d4a9b07ba77e2fd74c57abf223/h4p9bzy2zzwa6223gkwlx35gxymls8fl-offline/missing-hashes.json": {
+      "mode": "444",
+      "text": "{\"one@npm:1.0.0\":\"e8c6dcebb105990c592393a267585cb5355843339d82b39024dafcc0bb65b95a6bae1dd3baf472d925282f0f605f08b7126dd5892d5bf0ea3d21a07ec6aa22d6\"}"
+    },
+    "builds/7dcd8775ab9d0e4634eea3e9cb4997787f6aa4d4a9b07ba77e2fd74c57abf223/h4p9bzy2zzwa6223gkwlx35gxymls8fl-offline/yarn.lock": {
+      "mode": "444",
+      "text": "__metadata:\n  version: 8\n  cacheKey: 10c0\n\n\"one@npm:^1.0.0\":\n  version: 1.0.0\n  resolution: \"one@npm:1.0.0\"\n  conditions: os=linux\n  languageName: node\n  linkType: hard\n"
+    },
+    "store/11111111111111111111111111111111-busybox": {
+      "mode": "555"
+    },
+    "store/11111111111111111111111111111111-busybox/bin": {
+      "mode": "555"
+    },
+    "store/11111111111111111111111111111111-busybox/bin/chmod": {
+      "link": "sh"
+    },
+    "store/11111111111111111111111111111111-busybox/bin/mkdir": {
+      "link": "sh"
+    },
+    "store/11111111111111111111111111111111-busybox/bin/sh": {
+      "mode": "555",
+      "text": ""
+    },
+    "store/22222222222222222222222222222222-builder.sh": {
+      "mode": "444",
+      "text": "set -eu\nbin=/nix/store/11111111111111111111111111111111-busybox/bin\n$bin/mkdir -p \"$out/bin\"\ncase \"$role\" in\ntool)\n  printf '#!%s/sh\\necho \"tool says $1\"\\n' \"$bin\" > \"$out/bin/tool\"\n  $bin/chmod +x \"$out/bin/tool\"\n  ;;\npackage)\n  $bin/mkdir -p \"$out/share\"\n  IFS= read -r line < \"$stdenv/setup\"\n  printf '%s\\n' \"$line\" > \"$out/share/setup\"\n  IFS= read -r line < \"$src\"\n  printf '%s\\n' \"$line\" > \"$out/share/src\"\n  if [ -n \"${keep_src:-}\" ]; then printf '%s\\n' \"$src\" > \"$out/share/src-path\"; fi\n  /bin/sh -c 'echo sandbox-sh' > \"$out/share/sh\"\n  printf '#!%s/sh\\nexec %s/bin/tool \"$@\"\\n' \"$bin\" \"$tool\" > \"$out/bin/hello\"\n  $bin/chmod +x \"$out/bin/hello\"\n  ;;\nesac\n"
+    },
+    "store/44444444444444444444444444444444-stdenv": {
+      "mode": "555"
+    },
+    "store/44444444444444444444444444444444-stdenv/setup": {
+      "mode": "444",
+      "text": "stdenv setup\n"
+    },
+    "store/55555555555555555555555555555555-source": {
+      "mode": "555"
+    },
+    "store/55555555555555555555555555555555-source/yarn.lock": {
+      "mode": "444",
+      "text": "__metadata:\n  version: 8\n  cacheKey: 10c0\n\n\"one@npm:^1.0.0\":\n  version: 1.0.0\n  resolution: \"one@npm:1.0.0\"\n  conditions: os=linux\n  languageName: node\n  linkType: hard\n"
+    },
+    "store/66666666666666666666666666666666-tool": {
+      "mode": "555"
+    },
+    "store/66666666666666666666666666666666-tool/bin": {
+      "mode": "555"
+    },
+    "store/66666666666666666666666666666666-tool/bin/tool": {
+      "mode": "555",
+      "text": "#!/nix/store/11111111111111111111111111111111-busybox/bin/sh\necho cached\n"
+    },
+    "store/88888888888888888888888888888888-missing.json": {
+      "mode": "444",
+      "text": "{\"one@npm:1.0.0\":\"e8c6dcebb105990c592393a267585cb5355843339d82b39024dafcc0bb65b95a6bae1dd3baf472d925282f0f605f08b7126dd5892d5bf0ea3d21a07ec6aa22d6\"}"
+    }
+  }
+}

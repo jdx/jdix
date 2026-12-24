@@ -10,6 +10,8 @@ mod develop;
 #[cfg(target_os = "linux")]
 #[path = "closure/directory.rs"]
 mod directory;
+#[path = "closure/earlier.rs"]
+mod earlier;
 #[cfg(target_os = "linux")]
 #[path = "closure/fetchgit.rs"]
 mod fetchgit;

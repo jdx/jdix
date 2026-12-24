@@ -123,6 +123,8 @@ pub(crate) struct LocalInputs<'a> {
     pub(crate) max_jobs: Option<MaxJobs>,
     /// See [ClosureOptions::with_fixed_builders].
     pub(crate) fixed_builders: FixedBuilders,
+    /// What the receipt to replay lists as fetched. None is fetched again.
+    pub(crate) recorded: &'a [FetchedOutput],
 }
 
 impl<'a> FixedOutputNars<'a> {
@@ -304,6 +306,7 @@ impl ClosurePlan {
                 cores: options.cores,
                 max_jobs: options.max_jobs,
                 fixed_builders: options.fixed_builders,
+                recorded: &[],
             },
             fetch,
         )
@@ -344,7 +347,9 @@ impl ClosurePlan {
             cores,
             max_jobs,
             fixed_builders,
+            recorded,
         } = inputs;
+        let recorded: BTreeSet<&str> = recorded.iter().map(|output| base(&output.drv)).collect();
         for path in sources.keys() {
             if !closure.sources.contains(path)
                 || closure.derivations.contains_key(path)
@@ -437,7 +442,8 @@ impl ClosurePlan {
         let mut preferred = BTreeSet::new();
         let mut chosen_outs: BTreeMap<&str, &str> = BTreeMap::new();
         let mut inline_mirrors = InlineMirrors::new();
-        let mut fetchable = Siblings::new(&derivations, fixed_nars, git, public_go_proxy);
+        let mut fetchable =
+            Siblings::new(&derivations, fixed_nars, git, public_go_proxy, &recorded);
         loop {
             let mut found_paths: Vec<&str> = Vec::new();
             for &drv in derivations.order.iter().rev() {
@@ -496,7 +502,7 @@ impl ClosurePlan {
                     }
                     // Only an unsupported fetcher can be left to a sibling with
                     // the same output path.
-                    fixed.insert(drv, derivations.recipe(drv, public_go_proxy)?);
+                    fixed.insert(drv, derivations.recipe(drv, public_go_proxy, &recorded)?);
                     local.push(drv);
                     continue;
                 }
@@ -963,7 +969,7 @@ impl ClosurePlan {
             builds,
             &inputs,
             &preferred,
-            &run,
+            (&run, &recorded),
             &inline_mirrors,
         )?
         .with_pinned_outputs(closure.imported_outputs.clone())?
@@ -1314,6 +1320,7 @@ impl<'a> Derivations<'a> {
         &self,
         drv: &str,
         public_go_proxy: Option<&PublicGoProxy>,
+        recorded: &BTreeSet<&str>,
     ) -> Result<Result<Download, Refusal>, BuildError> {
         let json = serde_json::to_string(&self.closure.derivations[drv].json)?;
         let declared = self.output(drv, "out")?;
@@ -1332,7 +1339,8 @@ impl<'a> Derivations<'a> {
         }
         let proxy = public_go_proxy.filter(|policy| policy.permits_derivation(drv));
         let uncached = |reason| format!("{drv} is not in the binary cache: {reason}");
-        match fetch_input(base(drv), &json, declared, &input_outputs, proxy) {
+        let recorded = recorded.contains(base(drv));
+        match fetch_input(base(drv), &json, declared, &input_outputs, proxy, recorded) {
             Ok(recipe) => Ok(recipe.map_err(|refusal| Refusal {
                 reason: uncached(refusal.reason),
                 ..refusal

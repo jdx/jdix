@@ -159,7 +159,7 @@ impl BuildGraph {
             builds,
             inputs,
             preferred,
-            &BTreeSet::new(),
+            (&BTreeSet::new(), &BTreeSet::new()),
             &InlineMirrors::new(),
         )
     }
@@ -168,14 +168,15 @@ impl BuildGraph {
     /// development shell's inputs need. Every derivation must be reachable
     /// from one of them. [Self::order] ends with the last root unless
     /// another root depends on it. The builders of the fixed outputs in `run`,
-    /// which must be among those in `preferred`, run with network access.
+    /// which must be among those in `preferred`, run with network access. A
+    /// receipt lists those in `recorded` as fetched, see [Fixed::recorded].
     pub(crate) fn from_json_roots(
         json: &[u8],
         roots: &[&str],
         builds: &Path,
         inputs: &StoreInputs,
         preferred: &BTreeSet<String>,
-        run: &BTreeSet<String>,
+        (run, recorded): (&BTreeSet<String>, &BTreeSet<&str>),
         inline_mirrors: &InlineMirrors,
     ) -> Result<Self, BuildError> {
         if !cfg!(any(target_os = "linux", target_os = "macos")) {
@@ -228,7 +229,10 @@ impl BuildGraph {
             }
         }
         for (name, value) in raw_fixed {
-            let fixed = Fixed::parse(&name, value.get(), &input_outputs, inline_mirrors)?;
+            let mut fixed = Fixed::parse(&name, value.get(), &input_outputs, inline_mirrors)?;
+            if recorded.contains(name.as_str()) {
+                fixed = fixed.recorded(value.get(), &input_outputs)?;
+            }
             drvs.insert(name, Recipe::Fixed(fixed));
         }
         if roots.is_empty() {

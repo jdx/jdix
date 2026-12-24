@@ -23,7 +23,7 @@ fn graph(builds: &Path, inputs: &StoreInputs) -> BuildGraph {
         builds,
         inputs,
         &run,
-        &run,
+        (&run, &Default::default()),
         &Default::default(),
     )
     .unwrap()
