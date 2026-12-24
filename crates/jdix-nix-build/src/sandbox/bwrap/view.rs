@@ -728,6 +728,125 @@ mod tests {
         }
     }
 
+    /// The modes a builder sees with Nix 2.36.0. `/opt/tool` stands for the
+    /// parent of any sandbox path, such as `/bin`.
+    const MODES: &str = "\
+/ 750
+/nix 755
+/nix/store 1775
+/build 700
+/tmp 1777
+/etc 555
+/etc/passwd 644
+/etc/group 644
+/etc/hosts 644
+/dev 755
+/dev/shm 1777
+/opt 755
+/opt/tool 755
+";
+    /// The modes that Bubblewrap before 0.5.0 leaves instead: these in any
+    /// sandbox, and these too in a shell, whose directories it makes itself.
+    const KEPT_MODES: [&str; 4] = ["/ 755", "/tmp 755", "/etc 755", "/dev/shm 755"];
+    const KEPT_IN_SHELLS: [&str; 2] = ["/nix/store 755", "/build 755"];
+
+    /// Compare what [PRINT_MODES] and `rest` print with [MODES] or, if the
+    /// host's Bubblewrap can't change modes, with what it leaves.
+    fn check_modes(printed: &str, shell: bool, rest: &str, what: &str) {
+        // Without an answer the modes are asked for, so they must be there.
+        let changes = super::super::Launcher::ask().has("--chmod") != Some(false);
+        let kept: Vec<_> = match (changes, shell) {
+            (true, _) => Vec::new(),
+            (false, false) => KEPT_MODES.to_vec(),
+            (false, true) => [&KEPT_MODES[..], &KEPT_IN_SHELLS].concat(),
+        };
+        let path = |line: &str| line.split(' ').next().unwrap().to_owned();
+        let expected: String = MODES
+            .lines()
+            // No shell has a `/tmp`.
+            .filter(|line| !shell || path(line) != "/tmp")
+            .map(|line| {
+                kept.iter()
+                    .find(|kept| path(kept) == path(line))
+                    .unwrap_or(&line)
+                    .to_string()
+                    + "\n"
+            })
+            .collect();
+        // It makes this one for its first mount there, some builds with 700.
+        let printed = match changes {
+            true => printed.to_owned(),
+            false => printed.replace("/etc 700\n", "/etc 755\n"),
+        };
+        assert_eq!(printed, expected + rest, "{what}");
+    }
+
+    const PRINT_MODES: &str = "stat -c '%n %a' / /nix /nix/store /build /tmp /etc \
+        /etc/passwd /etc/group /etc/hosts /dev /dev/shm /opt /opt/tool";
+
+    /// The output of [store_plan].
+    const OUT: &str = "cccccccccccccccccccccccccccccccc-out";
+
+    #[test]
+    #[ignore = "a helper process of the test below"]
+    fn builds_and_shells_under_a_umask() {
+        let Ok(umask) = std::env::var(EXPECTED) else {
+            return;
+        };
+        let host = tempfile::tempdir().unwrap();
+        for (count, view) in [(3, false), (3, true), (VIEW_PATHS, true)] {
+            FORCED.set(Some(view));
+            let mut plan = plan(host.path(), count);
+            // Its directories are made for it.
+            plan.sandbox_paths
+                .push(("/opt/tool/sh".into(), "/bin/sh".into()));
+            plan.sandbox_paths.sort();
+            let etc = host.path().join(format!("etc-{count}-{view}"));
+            fs::create_dir(&etc).unwrap();
+            StorePlan::write_etc(&etc).unwrap();
+            plan.args = vec!["-c".into()];
+            let (mut command, _) = plan.dev_command(&etc, None, None, None, 1).unwrap();
+            command.arg(format!("{PRINT_MODES}; umask; touch /etc/x /x /nix/x"));
+            let (stdout, stderr) = output(command);
+            let what = format!("{count} {view}");
+            // A shell keeps the umask of its user.
+            check_modes(&stdout, true, &format!("{umask}\n"), &what);
+            assert_eq!(stderr.matches("Read-only file system").count(), 3);
+
+            plan.args.push(format!(
+                "{{ {PRINT_MODES}; umask; mkdir /build/d; touch /build/f
+                stat -c %a /build/d /build/f; }} > /nix/store/{OUT}
+                ! touch /etc/x /x /nix/x 2>/dev/null"
+            ));
+            let directory = host.path().join(format!("build-{count}-{view}"));
+            plan.directory = directory.clone();
+            plan.execute_trusted().unwrap();
+            let text = fs::read_to_string(directory.join(OUT)).unwrap();
+            check_modes(&text, false, "0022\n755\n644\n", &what);
+            // The private directories are gone.
+            assert_eq!(fs::read_dir(directory).unwrap().count(), 1);
+        }
+    }
+
+    #[test]
+    fn modes_are_those_of_nixs_sandbox_under_any_umask() {
+        if unavailable() {
+            return;
+        }
+        for umask in ["0022", "0077", "0000"] {
+            let run = Command::new("/bin/sh")
+                .args(["-c", "umask $1; exec \"$2\" --exact --ignored sandbox::bwrap::view::tests::builds_and_shells_under_a_umask"])
+                .args(["sh", umask])
+                .arg(std::env::current_exe().unwrap())
+                .env(EXPECTED, umask)
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&run.stdout);
+            assert!(run.status.success(), "{umask}: {stdout}");
+            assert!(stdout.contains("1 passed"), "{umask}: {stdout}");
+        }
+    }
+
     #[test]
     fn a_build_that_gets_no_view_starts_as_usual() {
         if unavailable() {
@@ -924,7 +1043,8 @@ mod tests {
         // fit, so what Bubblewrap accepted without one still starts.
         for (spare, watched) in [(0, false), (2, false), (3, true)] {
             let command = command(most - spare).unwrap();
-            assert_eq!(command.get_program() == "/bin/sh", watched, "{spare}");
+            let status = command.get_args().any(|arg| arg == "--json-status-fd");
+            assert_eq!(status, watched, "{spare}");
             assert_eq!(output(command), direct, "{spare}");
         }
         // What fits neither way is refused.

@@ -13,7 +13,7 @@
 //! was about to start when jdix died can still run for some milliseconds in its
 //! sandbox, until this has ended it.
 
-use super::{HELP, LAUNCHER, MAX_ARGUMENTS, Probe, count_arguments, launcher_output};
+use super::{LAUNCHER, Launcher, MAX_ARGUMENTS, count_arguments};
 use command_fds::{CommandFdExt, FdMapping};
 use std::ffi::OsStr;
 use std::io;
@@ -50,10 +50,11 @@ pub(super) fn become_program(closed: &str) -> String {
 /// can't start another process ends, and then its trap starts the program, or
 /// goes on without one. Bash first tries for 15 seconds, so without a watcher
 /// the program only starts if jdix is still the parent.
-fn start() -> String {
+fn start(umask: &str) -> String {
     let program = become_program("5<&- 6<&-");
     format!(
         r#"
+{umask}
 run() {{
 if [ -z "$!" ] && read -r stat </proc/self/stat; then
   case $stat in "$$ "*") "?" $jdix "*) ;; "$$ "*) trap - EXIT; exit 1;; esac
@@ -137,16 +138,22 @@ read -r child <&4 && kill -9 "$inner"
 
 /// `sandbox`, which starts Bubblewrap, with `mappings` attached and a watcher
 /// beside it if that is possible. The process it starts still becomes
-/// Bubblewrap. `more` is as for [count_arguments].
+/// Bubblewrap. `more` is as for [count_arguments]. A `build` runs with the umask
+/// Nix gives its builders, whatever jdix's own is. Anything else inherits it,
+/// and so does a build on a host without [SHELL]: only a program between jdix
+/// and Bubblewrap can set it without changing it for all of jdix.
 pub(super) fn watched(
+    launcher: &Launcher,
     sandbox: Command,
     mut mappings: Vec<FdMapping>,
     more: usize,
+    build: bool,
 ) -> io::Result<Command> {
+    let umask = if build { "umask 022" } else { "" };
     let mut command = sandbox;
-    if can_watch(&command, more) {
+    if can_watch(launcher, &command, more) {
         let mut watched = Command::new(SHELL);
-        watched.env_clear().args(["-c", &start(), "sh", WATCH]);
+        watched.env_clear().args(["-c", &start(umask), "sh", WATCH]);
         watched.arg(std::process::id().to_string());
         let mut found = false;
         for arg in std::iter::once(command.get_program()).chain(command.get_args()) {
@@ -171,6 +178,15 @@ pub(super) fn watched(
             });
         }
         command = watched;
+    } else if build && Path::new(SHELL).exists() {
+        let mut shell = Command::new(SHELL);
+        shell
+            .env_clear()
+            .args(["-c", &format!("{umask}\n{}", become_program("")), "sh"])
+            .arg(command.get_program())
+            .args(command.get_args());
+        agent_bridle_fdguard::deny_inherited_fds(&mut shell);
+        command = shell;
     }
     if !mappings.is_empty() {
         command.fd_mappings(mappings).map_err(io::Error::other)?;
@@ -180,18 +196,11 @@ pub(super) fn watched(
 
 /// A sandbox that starts without a watcher must not fail with one: the host
 /// needs no other program or Bubblewrap version, and a command with no room
-/// for [OPTIONS] keeps its arguments.
-fn can_watch(command: &Command, more: usize) -> bool {
-    let help = match launcher_output("--help", &HELP) {
-        Some((_, Probe::Ran(Some(help)))) => help,
-        _ => return false,
-    };
-    let listed = |option: &str| {
-        help.lines()
-            .any(|line| line.split_whitespace().next() == Some(option))
-    };
-    listed(OPTIONS[0])
-        && listed(OPTIONS[1])
+/// for [OPTIONS] keeps its arguments. Nor is there one if Bubblewrap gave no
+/// answer: the watcher only adds to `--die-with-parent`.
+fn can_watch(launcher: &Launcher, command: &Command, more: usize) -> bool {
+    launcher.has(OPTIONS[0]) == Some(true)
+        && launcher.has(OPTIONS[1]) == Some(true)
         && Path::new(SHELL).exists()
         && Path::new("/proc/self/stat").exists()
         && count_arguments(command, more) + OPTIONS.len() <= MAX_ARGUMENTS
@@ -828,8 +837,10 @@ mod tests {
         let first = build(root.path(), 10, script);
         assert_eq!(first.get_program(), SHELL);
         assert_eq!(starter(&first), LAUNCHER);
-        let mut plain = Command::new(LAUNCHER);
-        plain.env_clear().args(bubblewrap_arguments(&first));
+        let mut plain = Command::new(SHELL);
+        plain
+            .args(["-c", "umask 022; exec env -i \"$@\"", "sh", LAUNCHER])
+            .args(bubblewrap_arguments(&first));
         let run = |mut command: Command| {
             let input = root.path().join("input");
             fs::write(&input, "input").unwrap();
@@ -890,7 +901,7 @@ mod tests {
             for (jdix, expected) in [(std::process::id(), "[a b][c]"), (1, "")] {
                 let mut command = Command::new("/usr/bin/prlimit");
                 command.args(["--nproc=1", "--"]).arg(&shell);
-                command.args(["-c", &start(), "sh", WATCH, &jdix.to_string()]);
+                command.args(["-c", &start(""), "sh", WATCH, &jdix.to_string()]);
                 command.args(["/usr/bin/printf", "[%s]", "a b", "c"]);
                 attach(&mut command);
                 let output = command.output().unwrap();
