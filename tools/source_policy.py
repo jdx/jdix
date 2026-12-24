@@ -182,8 +182,11 @@ def limited(scopes):
 
 def scopes_of(query):
     """The repositories and owners that a GitHub query names, or None if they may not limit all of it."""
-    bare = re.sub(r'"(?:\\.|[^"\\])*"', ' "" ', query)
-    if bare.count('"') % 2 or re.search(r"(?<!\w)(?:OR|AND|NOT)(?!\w)|[()|\\]", bare, re.I):
+    # Nobody knows here whether GitHub reads a backslash as an escape, or a scope that touches a quoted text.
+    if "\\" in query or any(re.findall(r'"[^"]*"(?=(\S?))', query)):
+        return None
+    bare = re.sub(r'"[^"]*"', ' "" ', query)
+    if bare.count('"') % 2 or re.search(r"(?<!\w)(?:OR|AND|NOT)(?!\w)|[()|]", bare, re.I):
         return None
     scopes = []
     for word in re.split(r"[ \t\r\n]+", bare):
@@ -207,7 +210,7 @@ def scopes_of_url(url):
     except ValueError:
         return None
     given, place = dict(fields), (parts.netloc.lower(), parts.path)
-    if (parts.scheme not in ("http", "https") or len(given) != len(fields) or re.search(r"[\s{}\[\]\\#]", url)
+    if (parts.scheme not in ("http", "https") or len(given) != len(fields) or re.search(r"[\s{}\[\]\\#;]", url)
             or place != ("api.github.com", "/search/code") and (place != ("github.com", "/search") or given.get("type") != "code")
             or not given.keys() <= {"q", "type", "p", "page", "per_page", "sort", "order"}):
         return None
@@ -215,7 +218,9 @@ def scopes_of_url(url):
 
 
 def options(words, valued, plain):
-    """(option, value) for these words, with None as the option of an argument, or None if an option is unknown."""
+    """(option, value) for these words, with None as the option of an argument, or None if an option is unknown.
+
+    A valued option that ends in = has its value in the same word."""
     found, words = [], list(words)
     while words:
         word = words.pop(0)
@@ -231,6 +236,8 @@ def options(words, valued, plain):
                     return None
                 value = words.pop(0)
             found.append((name, value))
+        elif f"{name}=" in valued and "=" in word:
+            found.append((name, word.partition("=")[2]))
         elif word not in plain and (word.startswith("--") or not all(f"-{letter}" in plain for letter in word[1:])):
             return None
     return found
@@ -367,7 +374,7 @@ READERS = {
 FILTERS = {"head", "tail", "wc", "grep"}
 GIT = {
     "grep": ({"-e", "-A", "-B", "-C", "-m"}, letters("nilLcvwhHEFPqI")),
-    "log": ({"-n", "-S", "-G", "--grep", "--author", "--since", "--until", "--format"},
+    "log": ({"-n", "-S", "-G", "--grep", "--author", "--since", "--until", "--format="},
             letters("0123456789i") | {"--oneline", "--all", "--stat", "--name-only"}),
     "commit": ({"-m", "-F", "--message", "--file"}, letters("aqs") | {"--amend", "--no-edit", "--allow-empty"}),
     "add": (set(), {"-A"}),
@@ -399,8 +406,9 @@ def only_mentions(words):
     found = options(rest, *known) if known else None
     if found is None:
         return False
-    # A clone of an implementation is no place for this, and a pull request there is no text. Others can be a pattern.
-    places += [value for option, value in found if option is None and (name in ("cd", "gh") or re.match(r"[/.]", value))]
+    # A clone of an implementation is no place for this, and a pull request there is no text. For some programs, others can be a pattern.
+    paths = name in ("cd", "gh", "cat", "head", "tail", "ls")
+    places += [value for option, value in found if option is None and (paths or re.match(r"[/.]", value))]
     return not any(UPSTREAM.search(place) for place in places)
 
 

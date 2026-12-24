@@ -141,9 +141,11 @@ class Refusal(unittest.TestCase):
         self.check("mcp__github__search_code", "query", [
             "parse a derivation language:rust", "nix store org:NixOS", "nix store repo:jdx/jdix repo:lix-project/lix",
             "nix store repo:jdx/jdix OR user:example", "nix store -repo:jdx/jdix", "nix store NOT repo:jdx/jdix",
+            "nix \"a\\\" repo:jdx/jdix \" repo:cachix/devenv \"b\"", "nix \"a\\\\\" repo:example/sample", "nix \"a\"repo:example/sample",
             "nix store \"repo:jdx/jdix", "nix store \"repo:example/sample\"", "nix store repo:example/tvix",
         ], [
             "nix store repo:jdx/jdix", "seatbelt profile language:rust", "nix store repo:jdx/jdix org:example",
+            "\"nix store\" repo:example/sample", "repo:example/sample \"nix store\" \"a b\"", "\"nix (a OR b)\" repo:example/sample",
             "nix store repo:NixOS/nixpkgs", "nix store repo:jdx/jdix -repo:jdx/mise",
         ])
         # A tool that is not known to use the scopes of GitHub.
@@ -206,6 +208,9 @@ class Refusal(unittest.TestCase):
             "gh search code nix --repo example/sample | sort",
             "gh search code nix --repo example/sample; curl https://example.org",
             "curl -G 'https://api.github.com/search/code?q=nix+repo:example/sample#' --data-urlencode 'q=nix repo:cachix/devenv'",
+            "curl 'https://api.github.com/search/code?q=nix+%22a%5C%22+repo:example/sample+%22'",
+            "gh api 'search/code?q=nix+%22a%22repo:example/sample'",
+            "curl 'https://api.github.com/search/code?q=nix+repo:example/sample;q=nix'",
             "curl -H @nix 'https://api.github.com/search/code?q=nix+repo:example/sample'",
             "curl -o nix 'https://api.github.com/search/code?q=nix+repo:example/sample'",
             "gh search code 'nix --owner jdx'",
@@ -266,6 +271,9 @@ class Refusal(unittest.TestCase):
             "=gh search code nix",
             "cd /src/NixOS/nix && cat a",
             "cat a $X/NixOS/nix/a",
+            "git log --format --output=x; gh pr create --title a --body 'NixOS/nix is refused'",
+            "cat src/NixOS/nix/a; gh pr create --title a --body b",
+            "ls NixOS/nix; gh pr create --title a --body b",
             "eval 'gh search code nix'",
             "echo 'gh search code nix' | sh",
             "echo 'gh search code nix' | tee a.sh",
@@ -300,6 +308,7 @@ class Refusal(unittest.TestCase):
             "rg -n 'curl https://github.com/NixOS/nix' notes 2>/dev/null | head -5 | wc -l",
             "echo 'do not run gh search code nix'",
             "git commit -m 'docs: say that gh search code nix is refused'",
+            "git log --format='a b' -5; gh issue comment 1 --body 'NixOS/nix is refused'",
             "git log --oneline --grep='curl https://github.com/NixOS/nix' | wc -l",
             "gh issue comment 1 --body 'gh search code nix is refused'",
             "gh pr create --title 'docs: a rule' --body 'NixOS/nix is refused'",
