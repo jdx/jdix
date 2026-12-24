@@ -182,6 +182,18 @@ pub trait TrustPolicy {
         Ok(false)
     }
 
+    /// Whether the builders of `derivations` may run for `flake`: fixed outputs
+    /// that jdix can't fetch itself, and that no store or cache has. They run in
+    /// the sandbox, but with network access, so they can send their inputs
+    /// anywhere. None of them has started. An error stops the build, and should
+    /// name them. The default allows none.
+    fn network_builds(&self, _flake: &source::Flake, derivations: &[String]) -> Result<()> {
+        Err(Error::msg(format!(
+            "these builders need network access, which the program that uses jdix does not allow:\n  {}",
+            derivations.join("\n  ")
+        )))
+    }
+
     /// Which modules of `requests` a build of `flake` may ask the public Go proxy
     /// for. `None` or an error stops the build, and so does a list without one
     /// that the build requires. Nothing has been sent for them yet, and the name

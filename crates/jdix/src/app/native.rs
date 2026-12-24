@@ -718,6 +718,7 @@ pub fn run(argv: &[OsString]) -> Result<()> {
                         globals: Globals::default(),
                         config: super::config::Config::default(),
                         typed: None,
+                        loads: false,
                     };
                     super::trust::trust(&ctx, cmd)
                 }
@@ -747,6 +748,7 @@ pub fn run(argv: &[OsString]) -> Result<()> {
         globals,
         config,
         typed: None,
+        loads: matches!(cli.command, Verb::Env(_)),
     };
     super::strict::tell(&ctx);
     // A no uses no caches, and must not depend on what the project asks for.

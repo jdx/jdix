@@ -77,6 +77,10 @@ impl<T: TrustPolicy> TrustPolicy for Trust<T> {
         Ok(applied)
     }
 
+    fn network_builds(&self, flake: &Flake, derivations: &[String]) -> jdix_flake::Result<()> {
+        self.inner.network_builds(flake, derivations)
+    }
+
     fn go_modules(
         &self,
         flake: &Flake,

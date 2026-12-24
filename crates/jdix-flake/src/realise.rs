@@ -1462,6 +1462,15 @@ impl Session {
         }
     }
 
+    /// Ask the [TrustPolicy] about the builders in `plan` that have network
+    /// access, before any of its builds starts.
+    pub(crate) fn check_network_trust(&self, flake: &Flake, plan: &ClosurePlan) -> Result<()> {
+        match plan.network_builds() {
+            [] => Ok(()),
+            derivations => self.trust.network_builds(flake, derivations),
+        }
+    }
+
     /// Whether a build can use `logical` without a cache or a builder:
     /// it is realised, or a recorded substitution can replay it. The
     /// record is not verified here.
@@ -1592,6 +1601,7 @@ impl Session {
         task.finish();
         check_no_build_for_plan(self.no_build, recorded.plan().builds())?;
         check_offline_for_plan(self.settings.offline, recorded.plan())?;
+        self.check_network_trust(flake, recorded.plan())?;
         check_sandbox_for_plan(recorded.plan().builds(), require_sandbox)?;
         announce(&*self.report, recorded.plan());
         let mut send = self.sender();

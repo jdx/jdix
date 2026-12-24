@@ -23,6 +23,7 @@ use jdix_nix_build::LocalFlake;
 use jdix_trust::{Answer, Change, TrustStore, check_owner};
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 
 /// The project whose code would run.
 pub struct Source<'a> {
@@ -140,7 +141,7 @@ fn git_files(root: &Path) -> std::io::Result<Vec<PathBuf>> {
 
 /// Who runs the command.
 #[derive(Clone, Copy, Default)]
-struct Who {
+pub struct Who {
     ci: bool,
     /// The command, if a person typed it.
     typed: Option<&'static str>,
@@ -153,17 +154,20 @@ impl Who {
         if cfg!(test) {
             return Self::default();
         }
-        let situation = jdix_ui::Situation::detect();
-        let can_ask = super::asks_about_code();
-        // `eval "$(jdix env)"` has two terminals.
-        let alone = || std::io::stdout().is_terminal() && leads_terminal();
-        let hidden = || jdix_ui::signs_turned_off(|name| std::env::var_os(name));
         Self {
-            ci: situation.ci,
-            typed: ctx.typed.filter(|_| can_ask && alone() && !hidden()),
-            can_ask,
+            ci: jdix_ui::Situation::detect().ci,
+            typed: ctx.typed.filter(|_| a_person_types()),
+            can_ask: super::asks_about_code(),
         }
     }
+}
+
+/// Whether a person typed this command, whichever it is.
+fn a_person_types() -> bool {
+    // `eval "$(jdix env)"` has two terminals.
+    let alone = || std::io::stdout().is_terminal() && leads_terminal();
+    let hidden = || jdix_ui::signs_turned_off(|name| std::env::var_os(name));
+    super::asks_about_code() && alone() && !hidden()
 }
 
 /// Whether this process leads the terminal's foreground process group. A shell
@@ -266,12 +270,18 @@ fn record_typed(
     Ok(())
 }
 
+/// Says so once for each project: builders and variables both ask.
 fn tell_ci(source: &Source<'_>) -> Result<()> {
+    static SAID: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
     let root = trust::env_project(source.root)?;
-    tell(&format!(
-        "jdix: CI is set, so {} is trusted for this run",
-        shown(&root)
-    ));
+    let mut said = SAID.lock().unwrap_or_else(PoisonError::into_inner);
+    if !said.contains(&root) {
+        tell(&format!(
+            "jdix: CI is set, so {} is trusted for this run",
+            shown(&root)
+        ));
+        said.push(root);
+    }
     Ok(())
 }
 
@@ -420,6 +430,119 @@ fn hook_in(store: &TrustStore, captured: &Captured, source: &Source<'_>, who: Wh
             "not running the shellHook of {name}: {root} is not trusted.\nReview it in 'jdix env --json' (variable shellHook). If you trust its code, run:\n  {command}"
         ),
     }))
+}
+
+/// Which projects may start builders with network access: fixed outputs that
+/// jdix can't fetch itself. Such a builder can send its inputs, which can be the
+/// project's files, anywhere.
+pub enum Network {
+    /// Any project, for a command that builds because somebody asked for it.
+    Any,
+    /// Only one whose code may run, for what a shell runs when somebody enters
+    /// a directory.
+    Trusted {
+        who: Who,
+        /// With strict trust, only code that is built already has a yes.
+        strict: bool,
+    },
+}
+
+impl Network {
+    pub fn new(ctx: &Context) -> Self {
+        let in_envrc = std::env::var_os("DIRENV_IN_ENVRC").is_some();
+        // `nix print-dev-env` never trusts a project, so typing it is enough.
+        let asked = ctx.typed.is_none() && a_person_types();
+        match in_envrc || ctx.loads && !asked {
+            true => Self::Trusted {
+                who: Who::now(ctx),
+                strict: strict::undecided(ctx),
+            },
+            false => Self::Any,
+        }
+    }
+
+    /// Fail unless the builders of `derivations` may start for `flake`.
+    pub fn check(&self, flake: &Flake, derivations: &[String]) -> Result<()> {
+        let Self::Trusted { who, strict } = *self else {
+            return Ok(());
+        };
+        let why = match Source::new(flake) {
+            Some(source) => match trust::store_if_any()? {
+                Some(store) => network_in(&store, &source, who, strict)?,
+                None => network_unrecorded(&source, who, strict)?,
+            },
+            None => Some(
+                "this flake is not a local project, so it can't be trusted. To use it anyway, run 'jdix dev' with it yourself first, or 'jdix build' for a package".into(),
+            ),
+        };
+        why.map_or(Ok(()), |why| Err(not_started(derivations, &why)))
+    }
+}
+
+fn not_started(derivations: &[String], why: &str) -> Error {
+    let list: String = derivations
+        .iter()
+        .map(|drv| format!("\n  {}", visible(drv)))
+        .collect();
+    Error::msg(format!(
+        "not starting builders that need network access:{list}\n{why}"
+    ))
+}
+
+/// Why `source` may not start builders with network access, if it may not.
+fn network_in(
+    store: &TrustStore,
+    source: &Source<'_>,
+    who: Who,
+    strict: bool,
+) -> Result<Option<String>> {
+    // Neither a typed command nor CI is a yes with strict trust.
+    let who = if strict { Who::default() } else { who };
+    let (verdict, standing) = decide(store, source, who, false)?;
+    let command = source.command(&standing);
+    let root = shown(&trust::env_project(source.root)?);
+    let trusted = format!("If you trust its code, run:\n  {command}");
+    let why = match verdict {
+        Verdict::Ignored(why) | Verdict::Unclear(why) => why,
+        _ if strict => format!(
+            "With strict trust, 'jdix trust' builds and records the code of {root}. Run this, with '--attribute <ATTR>' for anything but its default dev shell:\n  {command}"
+        ),
+        Verdict::Foreign(why) => format!("{why}. {trusted}"),
+        Verdict::Untrusted => format!("{root} is not trusted. {trusted}"),
+        Verdict::Trusted => return still_trusted(store, source),
+        Verdict::ThisRun => {
+            tell_ci(source)?;
+            return still_trusted(store, source);
+        }
+        Verdict::Record(typed) => {
+            record_typed(store, source, &standing, typed)?;
+            return still_trusted(store, source);
+        }
+    };
+    Ok(Some(why))
+}
+
+/// None, unless an ignore came just now.
+fn still_trusted(store: &TrustStore, source: &Source<'_>) -> Result<Option<String>> {
+    trust::not_ignored_in(store, source.root)?;
+    Ok(None)
+}
+
+/// [network_in] without a place for records.
+fn network_unrecorded(source: &Source<'_>, who: Who, strict: bool) -> Result<Option<String>> {
+    let around = trust::env_project(source.root)?;
+    let mut why = None;
+    if who.ci && !strict {
+        why = source.foreign(&around, true);
+        if why.is_none() {
+            tell_ci(source)?;
+            return Ok(None);
+        }
+    }
+    let why = why.unwrap_or_else(|| format!("{} is not trusted", shown(&around)));
+    Ok(Some(format!(
+        "{why}. To trust it, set HOME or JDIX_TRUST_DIR, so that jdix has a place to record that"
+    )))
 }
 
 /// What applies a dev shell without running its hook.
@@ -585,5 +708,60 @@ pub mod testing {
         let whole = strict::copy(captured);
         let source = source(&whole, false);
         variables_in(store, captured, &source, Who::default(), Vars::Command)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const DRVS: [&str; 2] = ["/nix/store/a-one.drv", "/nix/store/b-two.drv"];
+
+    #[test]
+    fn only_a_trusted_project_starts_network_builds() {
+        let _watchdog = crate::app::watchdog::Watchdog::start();
+        let nobody = Who::default();
+        let ci = Who { ci: true, ..nobody };
+        let typed = Who {
+            typed: Some("jdix env"),
+            can_ask: true,
+            ..nobody
+        };
+        let cases = [
+            // Answer, who, strict trust, whether they start, the answer after it.
+            (None, nobody, false, false, None),
+            (None, ci, false, true, None),
+            (None, typed, false, true, Some(Answer::Trusted)),
+            (Some(Answer::Trusted), nobody, false, true, None),
+            (Some(Answer::Revoked), nobody, false, false, None),
+            (Some(Answer::Declined), nobody, false, false, None),
+            (Some(Answer::Declined), ci, false, false, None),
+            (Some(Answer::Declined), typed, false, false, None),
+            (Some(Answer::Trusted), typed, true, false, None),
+            (None, ci, true, false, None),
+        ];
+        for (i, (answer, who, strict, starts, after)) in cases.into_iter().enumerate() {
+            let dir = tempfile::tempdir().unwrap();
+            let base = dir.path().canonicalize().unwrap();
+            let root = base.join("project");
+            std::fs::create_dir(&root).unwrap();
+            let store = TrustStore::new(base.join("trust")).unwrap();
+            if let Some(answer) = answer {
+                store.set_answer(&root, answer, "test").unwrap();
+            }
+            let source = Source {
+                root: &root,
+                flake: ".",
+                path_source: true,
+                files: None,
+            };
+            let why = network_in(&store, &source, who, strict).unwrap();
+            assert_eq!(why.is_none(), starts, "{i}: {why:?}");
+            assert_eq!(store.answer(&root).unwrap(), after.or(answer), "{i}");
+            let Some(why) = why else { continue };
+            let err = not_started(&DRVS.map(String::from), &why).to_string();
+            assert!(err.contains("jdix trust"), "{i}: {err}");
+            assert!(DRVS.iter().all(|drv| err.contains(drv)), "{i}: {err}");
+        }
     }
 }
