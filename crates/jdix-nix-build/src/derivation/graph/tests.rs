@@ -1,6 +1,7 @@
 use super::*;
 use crate::LocalObject;
 use crate::derivation::store::{Built, Context, nix32, placeholder};
+use crate::test_support::{TempDir, temp_dir};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{fs, os::unix::fs::PermissionsExt, path::Path};
@@ -66,7 +67,7 @@ fn document() -> Value {
 
 #[test]
 fn replay_checks_every_recipe_and_output_in_dependency_order() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = temp_dir();
     let (builds, inputs) = fixture(&tmp.path().canonicalize().unwrap(), b"never executed");
     let graph = BuildGraph::from_json(
         &serde_json::to_vec(&document()).unwrap(),
@@ -83,7 +84,7 @@ fn replay_checks_every_recipe_and_output_in_dependency_order() {
             fs::create_dir(&plan.directory)?;
             let path = plan.output_paths()["out"].clone();
             fs::write(&path, b"local")?;
-            crate::output::canonicalize(&path, 0)?;
+            crate::output::canonicalize(&path)?;
             paths.push(path);
             let built = plan.audit()?;
             let output = &built.outputs["out"];
@@ -148,7 +149,7 @@ fn plan_seed(
 
 #[test]
 fn reference_graphs_are_files_in_the_build_directory() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = temp_dir();
     let (builds, mut inputs) = fixture(&tmp.path().canonicalize().unwrap(), b"not executed");
     // Only the sandbox uses this object.
     let shell = "/nix/store/cccccccccccccccccccccccccccccccc-shell";
@@ -194,7 +195,7 @@ fn reference_graphs_are_files_in_the_build_directory() {
 
 #[test]
 fn structured_reference_graphs_are_rendered_before_the_build() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = temp_dir();
     let (builds, mut inputs) = fixture(&tmp.path().canonicalize().unwrap(), b"not executed");
     let tool = &mut inputs.objects[0];
     let digest = crate::output::nar_digest::<Sha256>(&tool.path).unwrap();
@@ -274,7 +275,7 @@ fn structured_reference_graphs_are_rendered_before_the_build() {
 
 #[test]
 fn text_right_after_a_bound_store_path_is_not_part_of_its_name() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = temp_dir();
     let (builds, inputs) = fixture(&tmp.path().canonicalize().unwrap(), b"not executed");
     let context = Context {
         builds: &builds,
@@ -312,7 +313,7 @@ fn text_right_after_a_bound_store_path_is_not_part_of_its_name() {
 
 #[test]
 fn an_unsandboxed_build_has_its_own_recipe_and_directory() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = temp_dir();
     let (builds, inputs) = fixture(&tmp.path().canonicalize().unwrap(), b"not executed");
     let pool = Pool::new(&inputs.objects).unwrap();
     let mut doc = document();
@@ -336,7 +337,7 @@ fn an_unsandboxed_build_has_its_own_recipe_and_directory() {
 
 #[test]
 fn build_cores_sets_env_without_changing_identity() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = temp_dir();
     let (builds, inputs) = fixture(&tmp.path().canonicalize().unwrap(), b"not executed");
     let pool = Pool::new(&inputs.objects).unwrap();
     let mut doc = document();
@@ -369,7 +370,7 @@ fn build_cores_sets_env_without_changing_identity() {
 
 #[test]
 fn plans_only_a_complete_acyclic_graph_before_running_anything() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = temp_dir();
     let (builds, inputs) = fixture(&tmp.path().canonicalize().unwrap(), b"not executed");
     let plan = |doc: &Value, root: &str, inputs: &StoreInputs| {
         BuildGraph::from_json(&serde_json::to_vec(doc).unwrap(), root, &builds, inputs)
@@ -417,7 +418,7 @@ fn plans_only_a_complete_acyclic_graph_before_running_anything() {
             fs::create_dir(&plan.directory)?;
             let path = &plan.output_paths()["out"];
             fs::write(path, "")?;
-            crate::output::canonicalize(path, 0)?;
+            crate::output::canonicalize(path)?;
             plan.audit()
         })
         .unwrap();
@@ -447,10 +448,12 @@ fn plans_only_a_complete_acyclic_graph_before_running_anything() {
 #[test]
 #[ignore = "requires Linux Bubblewrap and MISE_PKG_TEST_STATIC_SH pointing to a trusted static shell"]
 fn isolated_diamond_builds_once_and_rechecks_reused_outputs() {
-    let tmp = tempfile::Builder::new()
-        .permissions(fs::Permissions::from_mode(0o700))
-        .tempdir()
-        .unwrap();
+    let tmp = TempDir::from(
+        tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap(),
+    );
     let shell = fs::read(std::env::var_os("MISE_PKG_TEST_STATIC_SH").unwrap()).unwrap();
     let (builds, inputs) = fixture(&tmp.path().canonicalize().unwrap(), &shell);
     let plan = |doc: &Value| {
@@ -514,10 +517,12 @@ fn isolated_diamond_builds_once_and_rechecks_reused_outputs() {
 fn isolated_builds_overlap_and_keep_their_logs_apart() {
     use jdix_core::progress::{Event, Recorder};
 
-    let tmp = tempfile::Builder::new()
-        .permissions(fs::Permissions::from_mode(0o700))
-        .tempdir()
-        .unwrap();
+    let tmp = TempDir::from(
+        tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap(),
+    );
     let shell = fs::read(std::env::var_os("MISE_PKG_TEST_STATIC_SH").unwrap()).unwrap();
     let (builds, inputs) = fixture(&tmp.path().canonicalize().unwrap(), &shell);
     std::os::unix::fs::symlink("sh", inputs.objects[0].path.join("bin/sleep")).unwrap();
@@ -558,14 +563,16 @@ fn isolated_builds_overlap_and_keep_their_logs_apart() {
 /// The sandbox test in tests/store.rs runs a builder that does the same.
 #[test]
 fn an_input_hash_under_another_name_references_the_input() {
-    let tmp = tempfile::Builder::new()
-        .permissions(fs::Permissions::from_mode(0o700))
-        .tempdir()
-        .unwrap();
+    let tmp = TempDir::from(
+        tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap(),
+    );
     let root = tmp.path().canonicalize().unwrap();
     let (builds, mut inputs) = fixture(&root, b"never executed");
     let tool = &mut inputs.objects[0];
-    crate::output::canonicalize(&tool.path, 0).unwrap();
+    crate::output::canonicalize(&tool.path).unwrap();
     tool.nar_hash = nix32(
         &crate::output::nar_digest::<Sha256>(&tool.path)
             .unwrap()
@@ -579,7 +586,7 @@ fn an_input_hash_under_another_name_references_the_input() {
             fs::create_dir(&plan.directory)?;
             let path = plan.output_paths()["out"].clone();
             fs::write(&path, format!("{renamed}\n"))?;
-            crate::output::canonicalize(&path, 0)?;
+            crate::output::canonicalize(&path)?;
             plan.audit()
         })
         .unwrap()["out"]
@@ -618,7 +625,7 @@ fn an_input_hash_under_another_name_references_the_input() {
 // Only the opt-in sandbox test above launches a builder.
 #[test]
 fn reuse_requires_verified_dependencies_and_propagates_input_changes() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = temp_dir();
     let (builds, mut inputs) = fixture(&tmp.path().canonicalize().unwrap(), b"not executed");
     let doc = serde_json::to_vec(&document()).unwrap();
     let plan = |inputs: &StoreInputs| BuildGraph::from_json(&doc, ROOT, &builds, inputs).unwrap();
@@ -643,7 +650,7 @@ fn reuse_requires_verified_dependencies_and_propagates_input_changes() {
         fs::create_dir(&plan.directory)?;
         // Each output refers to the tool, so it stays in the closure.
         fs::write(&path, format!("{name} {TOOL}/bin/sh"))?;
-        crate::output::canonicalize(&path, 0)?;
+        crate::output::canonicalize(&path)?;
         let built = plan.audit()?;
         let output = &built.outputs["out"];
         assert_eq!(output.object.references, BTreeSet::from([TOOL.to_owned()]));
@@ -692,7 +699,7 @@ fn reuse_requires_verified_dependencies_and_propagates_input_changes() {
 
 #[test]
 fn a_derivation_sets_the_home_of_its_store_build() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = temp_dir();
     let (builds, inputs) = fixture(&tmp.path().canonicalize().unwrap(), b"not executed");
     let pool = Pool::new(&inputs.objects).unwrap();
     let context = Context {
@@ -737,7 +744,7 @@ fn a_derivation_sets_the_home_of_its_store_build() {
 
 #[test]
 fn bin_sh_builder_requires_sandbox_shell_or_unsandboxed() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = temp_dir();
     let (builds, inputs) = fixture(&tmp.path().canonicalize().unwrap(), b"not executed");
     let pool = Pool::new(&inputs.objects).unwrap();
     let mut doc = document();

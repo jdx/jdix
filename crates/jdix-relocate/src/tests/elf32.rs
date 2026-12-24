@@ -1,4 +1,4 @@
-//! 32-bit x86 ELF files, checked as strictly as 64-bit ones.
+//! 32-bit x86 and ARM ELF files, checked as strictly as 64-bit ones.
 
 use super::{jq, support};
 use crate::{Report, binary, paths::Paths};
@@ -56,9 +56,46 @@ fn rewrites_the_interpreter_and_runpath() {
 }
 
 #[test]
+fn rewrites_arm_files_with_the_same_checks() {
+    let source = &jq()[0].store_path;
+    let paths = Paths::new(Path::new("/home/user/.p"), &jq()).unwrap();
+    let local = paths.by_source[source].display().to_string();
+    let file = |root: &str| {
+        let mut bytes = support::elf32(&format!("{root}/lib/ld-linux-armhf.so.3"), root);
+        bytes[18] = 40;
+        bytes[39] = 5; // EF_ARM_EABI_VER5
+        bytes
+    };
+    let mut bytes = file(source);
+    assert_eq!(rewrite(&mut bytes).unwrap().elf_files_changed, 1);
+    assert_eq!(bytes, file(&local));
+
+    for (kind, patch) in [
+        (ErrorKind::InvalidData, (STRTAB_ENTRY + 4, 0x10)),
+        (ErrorKind::InvalidData, (INTERP + FILE_SIZE, 4)),
+        (ErrorKind::InvalidData, (NULL_ENTRY, 1)),
+        (ErrorKind::Unsupported, (LOAD, 0)),
+    ] {
+        let arm = |bytes: &mut Vec<u8>| {
+            bytes[18] = 40;
+            put(patch.0, patch.1)(bytes);
+        };
+        assert_eq!(refused(arm), kind);
+    }
+    // Big-endian ARM, and objects, which only the linker reads.
+    for (at, value) in [(5, 2), (16, 1)] {
+        let other = |bytes: &mut Vec<u8>| {
+            bytes[18] = 40;
+            bytes[at] = value;
+        };
+        assert_eq!(refused(other), ErrorKind::Unsupported);
+    }
+}
+
+#[test]
 fn refuses_other_machines_classes_and_byte_orders() {
-    // ARM, PowerPC, MIPS and x32, which is ELF32 for EM_X86_64.
-    for machine in [40, 20, 8, 62, 0] {
+    // PowerPC, MIPS and x32, which is ELF32 for EM_X86_64.
+    for machine in [20, 8, 62, 0] {
         assert_eq!(refused(|b| b[18] = machine), ErrorKind::Unsupported);
     }
     assert_eq!(refused(|b| b[5] = 2), ErrorKind::Unsupported);

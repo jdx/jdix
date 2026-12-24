@@ -7,6 +7,71 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.4.0](https://github.com/jdx/jdix/compare/jdix-nix-build-v1.3.0...jdix-nix-build-v1.4.0) - 2026-12-24
+
+### Added
+
+- say how to repair a lock that disagrees with flake.nix ([#1001](https://github.com/jdx/jdix/pull/1001))
+- *(nix-build)* lock tarballs to the server's immutable link ([#964](https://github.com/jdx/jdix/pull/964))
+- *(cli)* add jdix check and jdix build --all ([#965](https://github.com/jdx/jdix/pull/965))
+- *(cli)* get public Go modules without a question ([#983](https://github.com/jdx/jdix/pull/983))
+- *(cli)* respect GOPRIVATE, GONOPROXY and GOPROXY for Go modules ([#972](https://github.com/jdx/jdix/pull/972))
+- *(cli)* allow Go module fetches with go-proxy grants ([#958](https://github.com/jdx/jdix/pull/958))
+- *(nix-build)* lock inputs at relative paths ([#951](https://github.com/jdx/jdix/pull/951))
+- *(nix-build)* repack GitHub archives in fetchPnpmDeps ([#949](https://github.com/jdx/jdix/pull/949))
+- *(flake)* skip evaluation when a local flake is unchanged ([#915](https://github.com/jdx/jdix/pull/915))
+- *(nix-build)* realize fetchPnpmDeps with pnpm 12 natively ([#939](https://github.com/jdx/jdix/pull/939))
+- *(nix-build)* fetch Go modules for proxyVendor ([#935](https://github.com/jdx/jdix/pull/935))
+- *(nix-build)* fetch the dependencies of SwiftPM projects natively ([#846](https://github.com/jdx/jdix/pull/846))
+- *(nix-build)* vendor Go modules for older nixpkgs ([#933](https://github.com/jdx/jdix/pull/933))
+- *(nix-build)* vendor Composer packages at branch versions ([#849](https://github.com/jdx/jdix/pull/849))
+- *(nix-build)* realize fetchPnpmDeps with pnpm 11 natively ([#848](https://github.com/jdx/jdix/pull/848))
+- *(nix-build)* support every form of fetchCargoVendor's staging derivation ([#927](https://github.com/jdx/jdix/pull/927))
+- *(nix-build)* fetch the dependencies of Mix projects natively ([#833](https://github.com/jdx/jdix/pull/833))
+- *(nix-build)* vendor Go modules natively ([#831](https://github.com/jdx/jdix/pull/831))
+- *(nix-build)* read pnpm lockfiles that follow pnpm's own document ([#922](https://github.com/jdx/jdix/pull/922))
+- *(nix-build)* evaluate flakes whose unused inputs cannot be fetched ([#803](https://github.com/jdx/jdix/pull/803))
+- *(nix-build)* build independent derivations concurrently ([#906](https://github.com/jdx/jdix/pull/906))
+
+### Fixed
+
+- *(nix-build)* make the directories of built outputs read-only like Nix ([#1011](https://github.com/jdx/jdix/pull/1011))
+- *(lock)* keep the entries of inputs that only outputs names ([#1005](https://github.com/jdx/jdix/pull/1005))
+- *(nix-build)* give the sandbox's directories the modes Nix gives them ([#997](https://github.com/jdx/jdix/pull/997))
+- *(lock)* accept encoded URLs and extra slashes as Nix does ([#990](https://github.com/jdx/jdix/pull/990))
+- *(nix-build)* accept the links of printing, resolved and NVIDIA in NixOS ([#996](https://github.com/jdx/jdix/pull/996))
+- *(flake)* name the files and lock that Git does not track ([#967](https://github.com/jdx/jdix/pull/967))
+- *(lock)* read and record pinned tarball and file inputs as Nix does ([#978](https://github.com/jdx/jdix/pull/978))
+- *(nix-build)* accept the links of NixOS systems in build outputs ([#969](https://github.com/jdx/jdix/pull/969))
+- *(flake)* check every parameter of a flake reference ([#959](https://github.com/jdx/jdix/pull/959))
+- *(nix-build)* end a sandbox whose jdix died during its setup on Linux ([#955](https://github.com/jdx/jdix/pull/955))
+- *(nix-build)* accept links to /dev/null in build outputs ([#960](https://github.com/jdx/jdix/pull/960))
+- *(nix-build)* count a process whose main thread has exited ([#948](https://github.com/jdx/jdix/pull/948))
+- *(nix-build)* run sandboxes with thousands of store paths on Linux ([#947](https://github.com/jdx/jdix/pull/947))
+- hide credentials of URLs in messages ([#944](https://github.com/jdx/jdix/pull/944))
+- *(nix-build)* try another recipe when one refuses its input ([#942](https://github.com/jdx/jdix/pull/942))
+- *(nix-build)* let sudo run next to an unsandboxed build ([#940](https://github.com/jdx/jdix/pull/940))
+- *(nix-build)* keep overrides and relative parents when locking ([#936](https://github.com/jdx/jdix/pull/936))
+- *(nix-build)* normalize fetchpatch2 patches as patchutils 0.4.2 does ([#928](https://github.com/jdx/jdix/pull/928))
+- *(nix-build)* rename a pnpm function so that main compiles again ([#931](https://github.com/jdx/jdix/pull/931))
+- *(nix-build)* accept plain attributes that start with two underscores ([#930](https://github.com/jdx/jdix/pull/930))
+- *(nix-build)* read a fetcher's src that ends in a slash ([#929](https://github.com/jdx/jdix/pull/929))
+- *(nix-build)* bound the work of native fetchers ([#917](https://github.com/jdx/jdix/pull/917))
+
+### Other
+
+- *(nix-build)* hold a sandbox still while the watcher tests kill jdix ([#998](https://github.com/jdx/jdix/pull/998))
+- *(nix-build)* start builds with hundreds of store paths faster on Linux ([#988](https://github.com/jdx/jdix/pull/988))
+- *(nix-build)* repeat the kernel's lookup of a chain of 40 links ([#986](https://github.com/jdx/jdix/pull/986))
+- *(nix-build)* list a sandbox's processes without starting one ([#982](https://github.com/jdx/jdix/pull/982))
+- *(nix-build)* start the shared lock test's child without a PATH search ([#979](https://github.com/jdx/jdix/pull/979))
+- *(nix-build)* ignore other programs' mounts in the view test ([#952](https://github.com/jdx/jdix/pull/952))
+- *(nix-build)* audit outputs with many files faster ([#924](https://github.com/jdx/jdix/pull/924))
+- *(real-flakes)* use smoke commands that the programs accept ([#941](https://github.com/jdx/jdix/pull/941))
+- *(nix-build)* delete the build directory beside the output audit ([#926](https://github.com/jdx/jdix/pull/926))
+- *(store)* install registry closures concurrently and in batches ([#914](https://github.com/jdx/jdix/pull/914))
+- *(real-flakes)* refresh the aarch64-darwin scoreboard ([#932](https://github.com/jdx/jdix/pull/932))
+
 ## [1.3.0](https://github.com/jdx/jdix/compare/jdix-nix-build-v1.2.0...jdix-nix-build-v1.3.0) - 2026-12-23
 
 ### Added

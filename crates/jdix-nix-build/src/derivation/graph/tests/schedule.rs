@@ -111,7 +111,7 @@ fn write(plan: StorePlan) -> Result<Built, BuildError> {
     let path = plan.output_paths()["out"].clone();
     let uses: Vec<_> = plan.closure.keys().map(|n| format!("{STORE}{n}")).collect();
     fs::write(&path, uses.join("\n"))?;
-    crate::output::canonicalize(&path, 0)?;
+    crate::output::canonicalize(&path)?;
     plan.audit()
 }
 
@@ -554,7 +554,7 @@ fn a_replay_refuses_a_changed_output_at_any_place_in_the_graph() {
             let mut text = fs::read(path).unwrap();
             text.push(b'\n');
             fs::write(path, text).unwrap();
-            crate::output::canonicalize(path, 0).unwrap();
+            crate::output::canonicalize(path).unwrap();
             let error = replay().unwrap_err();
             assert!(
                 matches!(&error, BuildError::Output(changed) if changed == path),

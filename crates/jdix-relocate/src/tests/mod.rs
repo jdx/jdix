@@ -1,6 +1,8 @@
 mod archive;
 mod archive_arrays;
+mod archive_constants;
 mod beam;
+mod big_endian;
 mod clone;
 mod compact;
 mod context;
@@ -30,6 +32,7 @@ mod ocaml;
 mod ocaml_archive;
 mod phar;
 mod sealed;
+mod shared_tables;
 mod shell;
 #[cfg(target_os = "macos")]
 mod sign;

@@ -975,7 +975,7 @@ fn github_names_never_replace_lock_pins() {
 }
 
 #[test]
-fn implicit_flake_utils_requires_the_exact_indirect_pin_and_required_argument() {
+fn implicit_flake_utils_requires_the_exact_indirect_pin_and_an_argument() {
     let source = "{ outputs = { self, flake-utils, ... }: {}; }";
     let mut graph = lock();
     graph["nodes"]["app"]["inputs"] = json!({"flake-utils":"helpers_2"});
@@ -985,7 +985,10 @@ fn implicit_flake_utils_requires_the_exact_indirect_pin_and_required_argument() 
     node["locked"]["repo"] = json!("flake-utils");
     let lock = graph.to_string();
     assert_eq!(reconcile(source, &lock).unwrap(), resolve(&lock).unwrap());
-    for pattern in ["{ self, ... }", "{ self, flake-utils ? null, ... }", "args"] {
+    // As in Nix, an argument with a default is an input as well.
+    let default = source.replace("flake-utils,", "flake-utils ? throw \"default\",");
+    assert_eq!(reconcile(&default, &lock), resolve(&lock));
+    for pattern in ["{ self, ... }", "args"] {
         let changed = source.replace("{ self, flake-utils, ... }", pattern);
         assert!(reconcile(&changed, &lock).is_err(), "{changed}");
     }
@@ -1001,16 +1004,20 @@ fn implicit_flake_utils_requires_the_exact_indirect_pin_and_required_argument() 
     ] {
         let mut changed = graph.clone();
         changed["nodes"]["helpers_2"][part][key] = value;
-        assert!(
-            reconcile(source, &changed.to_string()).is_err(),
-            "{part}.{key}"
-        );
+        for source in [source, &default] {
+            assert!(
+                reconcile(source, &changed.to_string()).is_err(),
+                "{part}.{key}"
+            );
+        }
     }
     let mut other = graph.clone();
     other["nodes"]["app"]["inputs"] = json!({"alias":"helpers_2"});
-    assert!(reconcile(&source.replace("flake-utils", "alias"), &other.to_string()).is_err());
     graph["nodes"]["helpers_2"]["flake"] = json!(false);
-    assert!(reconcile(source, &graph.to_string()).is_err());
+    for source in [source, &default] {
+        assert!(reconcile(&source.replace("flake-utils", "alias"), &other.to_string()).is_err());
+        assert!(reconcile(source, &graph.to_string()).is_err());
+    }
 }
 
 // Checked with Nix 2.36.0, which takes the name as a registry ID and keeps the lock.

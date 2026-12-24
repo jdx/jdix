@@ -4,6 +4,9 @@ use super::*;
 use serde_json::{Value, json};
 
 const HOST: &str = "https://src.example";
+const NIXPKGS: &str = "github:NixOS/nixpkgs/1111111111111111111111111111111111111111";
+/// The value of `leaf` and that of `nixpkgs`.
+const BOTH: &str = r#""${inputs.leaf.v} ${inputs.nixpkgs.v}""#;
 
 struct Project {
     fx: Fixture,
@@ -52,11 +55,17 @@ impl Project {
             ("/top.tar.gz", flake(&top, "app")),
             (
                 "/arg.tar.gz",
-                with_argument(&flake(&input("leaf", "a"), "leaf")),
+                with_argument(&flake(&input("leaf", "a"), BOTH)),
             ),
         ];
         let files = files.into_iter().map(|(name, text)| (name, tarball(&text)));
-        let proxy = serve(files.collect(), &ca);
+        let mut files: BTreeMap<_, _> = files.map(|(k, v)| (k.to_owned(), v)).collect();
+        let nixpkgs = NIXPKGS
+            .replace("github:", "/")
+            .replace("pkgs/", "pkgs/archive/");
+        let source = tarball(&flake("", r#""nixpkgs""#));
+        files.insert(format!("{nixpkgs}.tar.gz"), source);
+        let (proxy, _) = serve_as(&["src.example", "github.com"], files, &ca);
         Self { fx, ca, proxy }
     }
 
@@ -207,6 +216,69 @@ fn a_command_repairs_the_lock_of_an_input_of_an_input() {
     );
 }
 
+/// Only the arguments of `outputs` name `nixpkgs`. jdix keeps the entry that Nix wrote.
+#[test]
+fn a_command_keeps_an_input_that_only_an_argument_names() {
+    let project = Project::new();
+    let nixpkgs = |path: &str| {
+        let path = path.replace('/', ".inputs.");
+        format!(r#"inputs.{path}.url = "{NIXPKGS}"; "#)
+    };
+    let named = |nodes: &mut Value| {
+        nodes["nixpkgs"]["original"] = json!({"type": "indirect", "id": "nixpkgs"});
+    };
+    let write = |inputs: &str| {
+        let text = with_argument(&flake(inputs, BOTH));
+        fs::write(project.fx.flake.join("flake.nix"), text).unwrap();
+    };
+    write(&(input("leaf", "a") + &nixpkgs("nixpkgs")));
+    project.lock();
+    project.edit(named);
+    write(&input("leaf", "b"));
+    project.repaired(
+        r#"flake.nix has "HOST/b.tar.gz", but flake.lock has "HOST/a.tar.gz""#,
+        "lock",
+        "b nixpkgs",
+    );
+    // The lock has an input that flake.nix does not declare.
+    write(&(input("leaf", "b") + &input("more", "a")));
+    assert_success(&project.jdix(&project.fx.flake, &["lock"]));
+    write(&input("leaf", "b"));
+    project.repaired(
+        r#"flake.nix does not declare it, but flake.lock has "HOST/a.tar.gz""#,
+        "lock",
+        "b nixpkgs",
+    );
+
+    // Below an input.
+    let arg = input("arg", "arg");
+    project.write(
+        &(arg.clone() + &nixpkgs("arg/nixpkgs") + &input("arg/leaf", "b")),
+        "arg",
+    );
+    project.lock();
+    project.edit(named);
+    project.write(&arg, "arg");
+    let says = r#"the flake.nix of "arg" has "HOST/a.tar.gz", but flake.lock has "HOST/b.tar.gz""#;
+    project.repaired(says, "update arg", "a nixpkgs");
+
+    // An override of the root gives it a source.
+    for source in [
+        nixpkgs("own") + &follows("arg/nixpkgs", "own"),
+        nixpkgs("arg/nixpkgs"),
+    ] {
+        project.write(&(arg.clone() + &source + &input("arg/leaf", "b")), "arg");
+        project.lock();
+        project.write(&(arg.clone() + &source), "arg");
+        project.repaired(says, "update arg", "a nixpkgs");
+    }
+    // Without the override, that entry is not one of a registry.
+    project.write(&arg, "arg");
+    let error = project.error();
+    let says = r#"input "arg/nixpkgs" does not match its lock declaration"#;
+    assert!(error.contains(says), "{error}");
+}
+
 #[test]
 fn a_command_repairs_a_flake_in_the_same_source() {
     let project = Project::new();
@@ -308,33 +380,6 @@ fn other_mismatches_name_no_command() {
     refused(&format!(
         "flake.nix does not fully say where it comes from, {locked}"
     ));
-
-    // Nor does it lock an input that only the arguments of `outputs` name, so
-    // a new lock would lack that of the root, or that of `arg`.
-    let nixpkgs = json!({
-        "locked": {"type": "github", "owner": "NixOS", "repo": "nixpkgs",
-            "rev": "1".repeat(40), "lastModified": 1,
-            "narHash": "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="},
-        "original": {"type": "indirect", "id": "nixpkgs"},
-    });
-    project.write(&input("leaf", "a"), "leaf");
-    project.lock();
-    project.edit(|nodes| {
-        nodes["root"]["inputs"]["nixpkgs"] = json!("nixpkgs");
-        nodes["nixpkgs"] = nixpkgs.clone();
-    });
-    let path = project.fx.flake.join("flake.nix");
-    fs::write(&path, with_argument(&flake(&input("leaf", "b"), "leaf"))).unwrap();
-    refused(&format!(r#"flake.nix has "{HOST}/b.tar.gz", {locked}"#));
-
-    project.write(&(input("arg", "arg") + &input("arg/leaf", "b")), "arg");
-    project.lock();
-    project.edit(|nodes| {
-        nodes["arg"]["inputs"]["nixpkgs"] = json!("nixpkgs");
-        nodes["nixpkgs"] = nixpkgs;
-    });
-    project.write(&input("arg", "arg"), "arg");
-    refused(r#"input "arg/leaf" does not match its lock declaration: the flake.nix of "arg" has"#);
 
     // The lock is not the user's to change, or the command would need the same option.
     project.write(&(mid.clone() + &input("mid/leaf", "b")), "mid");
