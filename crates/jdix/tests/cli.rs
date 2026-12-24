@@ -9,6 +9,7 @@ mod go_proxy;
 #[cfg(target_os = "linux")]
 mod gpu;
 mod inputs;
+mod rebuilds;
 mod support;
 mod trust;
 mod untracked;
