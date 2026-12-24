@@ -307,13 +307,14 @@ mod linux_tests {
 
     #[test]
     fn a_host_without_a_shell_still_sets_the_umask_of_nix() {
-        use nix::sched::{CloneFlags, unshare};
         use rustix::{fs::Mode, process::umask};
         let dir = tempfile::tempdir().unwrap();
         // A thread of its own, so that this umask reaches no other test.
         std::thread::scope(|scope| {
             let test = scope.spawn(|| {
-                unshare(CloneFlags::CLONE_FS).unwrap();
+                if !crate::sandbox::own_umask() {
+                    return;
+                }
                 umask(Mode::from_raw_mode(0o077));
                 crate::sandbox::hide_shells();
                 let build = || {

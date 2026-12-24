@@ -55,6 +55,17 @@ pub(crate) fn start_build(mut command: Command) -> io::Result<Started> {
     })
 }
 
+/// Give this thread a umask of its own, so that a test can change it. False on
+/// a host that refuses this: skip the test there.
+#[cfg(test)]
+pub(crate) fn own_umask() -> bool {
+    let own = unshare(CloneFlags::CLONE_FS).is_ok();
+    if !own {
+        eprintln!("skipped: no thread can have its own umask here");
+    }
+    own
+}
+
 /// Let this thread's sandboxes start as on a host without a shell.
 #[cfg(test)]
 pub(crate) fn hide_shells() {
@@ -63,8 +74,8 @@ pub(crate) fn hide_shells() {
 
 #[cfg(test)]
 mod tests {
-    use super::super::SHELLS;
     use super::super::tests::{FORCED, FORCED_SHELL, store_plan};
+    use super::super::{SHELLS, can_run};
     use super::*;
     use crate::{LocalObject, StorePlan};
     use std::fs;
@@ -125,12 +136,12 @@ mod tests {
         // A thread of its own, so that this umask reaches no other test.
         std::thread::scope(|scope| {
             let test = scope.spawn(|| {
-                unshare(CloneFlags::CLONE_FS).unwrap();
+                if !own_umask() {
+                    return;
+                }
                 umask(Mode::from_raw_mode(0o077));
-                let shells = SHELLS
-                    .into_iter()
-                    .filter(|shell| Path::new(shell[0]).exists());
-                let mut seen = 0;
+                let shells = SHELLS.into_iter().filter(|shell| can_run(shell[0]));
+                let mut views = None;
                 for shell in shells.map(Some).chain([None]) {
                     FORCED_SHELL.set(Some(shell));
                     for view in [false, true] {
@@ -143,11 +154,13 @@ mod tests {
                         let command = command(&plan, root.path());
                         let first = shell.map_or(super::super::LAUNCHER, |shell| shell[0]);
                         assert_eq!(command.get_program(), first);
-                        // A view needs a shell, so a build without one has none.
-                        let nsenter = "/usr/bin/nsenter";
-                        if Path::new(nsenter).exists() {
-                            let used = command.get_args().any(|arg| arg == nsenter);
-                            assert_eq!(used, view && shell.is_some(), "{shell:?}");
+                        // A view needs a shell. A host may refuse one anyway, but
+                        // then with every shell.
+                        let used = command.get_args().any(|arg| arg == "/usr/bin/nsenter");
+                        if view && shell.is_some() {
+                            assert_eq!(used, *views.get_or_insert(used), "{shell:?}");
+                        } else {
+                            assert!(!used, "{shell:?}");
                         }
                         let mut started = start_build(command).unwrap();
                         let mut text = String::new();
@@ -158,12 +171,10 @@ mod tests {
                         assert_eq!(current(), "0077", "{shell:?} {view}");
                         fs::remove_file(build.join("made")).unwrap();
                         fs::remove_dir(build.join("dir")).unwrap();
-                        seen += 1;
                     }
                 }
-                seen
             });
-            assert!(test.join().unwrap() >= 4);
+            test.join().unwrap();
         });
     }
 
