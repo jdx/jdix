@@ -74,6 +74,16 @@ impl<'a> ClosureOptions<'a> {
         self
     }
 
+    /// [Self::with_fixed_builders], but run a stand-in for `pasta` from the
+    /// cache without a check of its contents.
+    #[cfg(feature = "_test-support")]
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn with_unpinned_network_helper(mut self) -> Self {
+        self.fixed_builders = FixedBuilders::RunUnpinned;
+        self
+    }
+
     /// Plan builds to run on the host without a sandbox, skipping sandbox
     /// `/bin/sh` resolution during planning.
     ///
@@ -141,9 +151,23 @@ pub(crate) enum FixedBuilders {
     Refuse,
     /// Run its builder.
     Run,
+    /// Run its builder, with whatever the cache has at the path of `pasta`.
+    #[cfg(feature = "_test-support")]
+    RunUnpinned,
     /// Plan as for [Self::Run], for outputs that a receipt has already. Nothing
     /// runs, so the host may lack what a builder needs.
     Replay,
+}
+
+#[cfg(target_os = "linux")]
+impl FixedBuilders {
+    /// Whether tests stand in for `pasta`.
+    pub(crate) fn any_helper(self) -> bool {
+        #[cfg(feature = "_test-support")]
+        return self == Self::RunUnpinned;
+        #[cfg(not(feature = "_test-support"))]
+        false
+    }
 }
 
 /// Type-erased source view over [LockedFetches] for [PlanOptions].

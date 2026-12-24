@@ -174,7 +174,8 @@ const NETWORK: &str = r#"(allow system-socket)
 /// whatever `TMPDIR` says. The user's own pnpm shares it, so a builder may only
 /// have plain files there: no links, and no directory, which could be moved
 /// there with links in it. Neither may it make the directory itself, for the
-/// same reason, so this does. pnpm sets its mode each time. Nothing if it is
+/// same reason, so this does. It may take a lock that is there, as pnpm must,
+/// but not remove or replace it, since two could then hold the same one. pnpm sets its mode each time. Nothing if it is
 /// not a directory of the user.
 fn pnpm_locks(uid: u32) -> io::Result<Option<String>> {
     let locks = format!("/private/tmp/pnpm-store-operation-locks-{uid}");
@@ -188,9 +189,9 @@ fn pnpm_locks(uid: u32) -> io::Result<Option<String>> {
     }
     Ok(Some(format!(
         "(allow file-read* file-write-mode (literal \"{locks}\"))
-(allow file-read* file-write*
+(allow file-read* file-write-create file-write-data file-write-mode
   (require-all (regex #\"^{locks}/[^/]+$\") (vnode-type REGULAR-FILE)))
-(deny file-link (subpath \"{locks}\"))
+(deny file-link file-write-unlink (subpath \"{locks}\"))
 "
     )))
 }
@@ -420,13 +421,17 @@ pub(crate) mod tests {
         let directory = run(&format!(
             "mkdir {build}/d && ln -s /etc {build}/d/l && mv {build}/d {path}/d"
         ));
-        let removed = run(&format!("rm {path}/lock && rmdir {path}"));
+        let removed = run(&format!("rm {path}/lock"));
+        let replaced = run(&format!(
+            "echo x > {build}/n && mv -f {build}/n {path}/lock"
+        ));
+        let gone = run(&format!("rmdir {path}")) || !locks.join("lock").exists();
         let within = run(&format!("ln {build}/a {build}/b"));
         let other = run(&format!("mkdir {}", name(NOBODY - 1)));
         fs::remove_dir_all(&locks).unwrap();
         assert!(written);
         assert!(!symlink && !hard_link && !moved && !other);
-        assert!(!directory && !removed);
+        assert!(!directory && !removed && !replaced && !gone);
         assert!(within, "a builder may link its own files");
     }
 

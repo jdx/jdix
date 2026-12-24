@@ -1203,7 +1203,7 @@ impl LocalBuildReceipt {
             max_jobs: options.max_jobs,
             fixed_builders: match options.fixed_builders {
                 FixedBuilders::Refuse => FixedBuilders::Refuse,
-                FixedBuilders::Run | FixedBuilders::Replay => FixedBuilders::Replay,
+                _ => FixedBuilders::Replay,
             },
             #[cfg(target_os = "linux")]
             go_vendors: &[],
