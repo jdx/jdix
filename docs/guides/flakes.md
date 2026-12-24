@@ -265,7 +265,7 @@ Anything else, such as an unreadable entry, also means a new evaluation. Each ru
 
 A reused evaluation does not fetch the locked inputs or check them again. They were checked when it was saved, and they are checked before a local build uses them. To check them now, for example in CI, run `jdix ls` or `jdix eval`. Both fail if an input does not match its hash in `flake.lock`. They cannot check an input that is unavailable, and they fail then only if the evaluation needs it.
 
-A flake's code can also fetch a source itself, for example with `builtins.fetchTree`, by a commit or a hash. Each run gets every such source again, from the cache or by download, and checks its contents and its time. If one is missing offline or is not the same as before, the flake is evaluated again. An evaluation that fetched from a URL that may hold a secret is never saved.
+A flake's code can also fetch a source itself, for example with `builtins.fetchTree`, by a commit or a hash. Each run gets every such source again, from the cache or by download, and checks its contents and its time. If one is missing offline or is not the same as before, the flake is evaluated again. An evaluation that fetched from a URL with a password or an unknown query parameter is never saved. jdix does not recognize a secret in the path of a URL, so such a URL is saved in the cache, which only you can read.
 
 These are evaluated every time:
 

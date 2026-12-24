@@ -37,7 +37,7 @@ const MAX_FLAKES: usize = 8;
 /// graph, and none waits for memory in the queue.
 const MAX_SAVED: usize = 8;
 
-/// The most bytes of fetched sources that saved evaluations hold at once,
+/// The most bytes of fetched sources that lookups of evaluations hold at once,
 /// apart from the last one's.
 const MAX_SAVED_SOURCES: usize = 256 << 20;
 
@@ -199,8 +199,9 @@ impl Session {
             }
             if matches!(found, Found::Saved(_)) {
                 saved += 1;
-                sources += fetches.fetched().map(|(_, nar)| nar.len()).sum::<usize>();
             }
+            // Also without a match, as the evaluation then uses what was fetched.
+            sources += fetches.fetched().map(|(_, nar)| nar.len()).sum::<usize>();
             slots.push((index, package.attr.as_str(), fetches, found));
         }
 

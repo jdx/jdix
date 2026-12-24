@@ -1018,7 +1018,9 @@ enum StoredRequest {
 impl StoredFetch {
     fn new(fetch: &TracedFetch) -> Option<Self> {
         let (nar_hash, last_modified) = fetch.found.clone()?;
-        // Write no secret to the cache directory.
+        // Keep a password or an unknown parameter out of the cache directory. A
+        // secret in the path is not recognized. It comes from the flake's code,
+        // and only the user can read the entry.
         let url = fetch.request.url();
         if redact::url(&url) != url {
             return None;
