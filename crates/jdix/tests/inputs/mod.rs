@@ -572,19 +572,22 @@ fn settings_of_an_input_are_neither_applied_nor_mentioned() {
         write_flake(&fx, &format!(r#"url = "{url}";"#), "{}", "{}");
         fs::remove_file(fx.flake.join("flake.lock")).unwrap();
         assert_success(&jdix(&["lock"]));
-        for accept in [None, Some("--accept-flake-config")] {
-            let mut eval = vec!["eval", "--raw", ".#needs"];
-            eval.extend(accept);
-            let mut build = vec!["build", "--dry-run", ".#one"];
-            build.extend(accept);
-            seen.push([eval, build].map(|args| {
-                let out = jdix(&args);
-                (out.status.code(), stdout(&out), stderr(&out))
-            }));
-        }
+        // Only the commands named as Nix's have the option.
+        let accept = "--accept-flake-config";
+        let commands: [&[&str]; 4] = [
+            &["eval", "--raw", ".#needs"],
+            &["build", "--dry-run", ".#one"],
+            &["nix", "eval", accept, "--raw", ".#needs"],
+            &["nix", "build", accept, "--dry-run", ".#one"],
+        ];
+        seen.push(commands.map(|args| {
+            let out = jdix(args);
+            assert_success(&out);
+            (stdout(&out), stderr(&out))
+        }));
     }
-    assert_eq!(seen[0][0], (Some(0), "lib".into(), String::new()));
-    assert_eq!(seen[..2], seen[2..]);
+    assert_eq!(seen[0][0], ("lib".into(), String::new()));
+    assert_eq!(seen[0], seen[1]);
     let requests = requests.lock().unwrap();
     assert!(requests.iter().any(|to| to.contains("src.example")));
     assert!(
