@@ -3,6 +3,10 @@
 # including one with merge conflicts.
 name: dependency-updates
 
+# An issue_comment run holds main's secrets. The action refuses a box on a pull
+# request from a fork or from a branch that is not mise's own, and it checks out
+# main, never the pull request's code.
+# arbitre ignore=dangerous-triggers
 on:
   workflow_dispatch:
     inputs:
