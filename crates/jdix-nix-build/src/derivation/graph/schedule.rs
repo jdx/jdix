@@ -4,7 +4,7 @@
 //! a receipt of every build that succeeded and report the results in graph
 //! order. They differ only in when a node may start.
 
-use super::{BUILDING, BuildCache, BuildGraph, Limits, MaxJobs, Node, Recipe, edge};
+use super::{BUILDING, BuildCache, BuildGraph, Limits, MaxJobs, Node, Recipe, edge, host_value};
 use crate::derivation::fixed::{Fetcher, Fixed, FixedSource};
 use crate::derivation::store::{Built, Context, Pool, StoreOutputs, StorePlan, nix32};
 use crate::derivation::{Derivation, STORE};
@@ -174,6 +174,7 @@ impl BuildGraph {
         fetcher: Option<&mut Fetcher<'_>>,
         execute: impl Fn(StorePlan) -> Result<Built, BuildError> + Sync,
     ) -> Result<Vec<NodeOutputs>, BuildError> {
+        self.check_host_values(host_value)?;
         let limits = Limits::new(self.max_jobs, self.cores, self.builds());
         if limits.jobs > 1 {
             self.run_concurrently(BUILDING, cache, fetcher, limits, execute)

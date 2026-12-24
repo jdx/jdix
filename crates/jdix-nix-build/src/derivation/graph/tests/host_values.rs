@@ -1,0 +1,69 @@
+//! What a builder with network access gets from the host's environment.
+use super::*;
+use jdix_store::{derivation::FixedHash, identity::FixedOutput};
+
+/// `left`, which needs `seed`, as a fixed output whose own builder runs.
+fn graph(builds: &Path, inputs: &StoreInputs) -> BuildGraph {
+    let mut doc = document();
+    let hash = FixedHash::Flat([0; 32]);
+    let path = FixedOutput::from_hash("left", hash).unwrap().path;
+    let left = &mut doc["derivations"][LEFT];
+    left["env"]["out"] = json!(path);
+    left["env"]["impureEnvVars"] = json!("GOPROXY HOME");
+    left["outputs"]["out"] = json!({ "hash": hash.sri(), "method": hash.method() });
+    doc["derivations"][ROOT]["env"]["LEFT"] = json!(path);
+    let run = BTreeSet::from([LEFT.to_owned()]);
+    BuildGraph::from_json_roots(
+        &serde_json::to_vec(&doc).unwrap(),
+        &[ROOT],
+        builds,
+        inputs,
+        &run,
+        &run,
+        &Default::default(),
+    )
+    .unwrap()
+}
+
+#[test]
+fn a_refused_value_stops_the_graph_before_any_build() {
+    const VALUE: &str = "https://go.example/path-of-the-proxy";
+    // Setting a variable is only safe for another process.
+    if std::env::var("GOPROXY").as_deref() != Ok(VALUE) {
+        let name = std::thread::current().name().unwrap().to_owned();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &name])
+            .env("GOPROXY", VALUE)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    let tmp = temp_dir();
+    let (builds, inputs) = fixture(&tmp.path().canonicalize().unwrap(), b"never executed");
+    let graph = graph(&builds, &inputs);
+    let error = graph
+        .execute(&mut BuildCache::default(), None, |plan| {
+            panic!("{} started", plan.recipe_id())
+        })
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(error.contains("GOPROXY"), "{error}");
+    assert!(!error.contains("path-of-the-proxy"), "{error}");
+}
+
+#[test]
+fn only_values_that_a_builder_asks_for_are_checked() {
+    let tmp = temp_dir();
+    let (builds, inputs) = fixture(&tmp.path().canonicalize().unwrap(), b"never executed");
+    let check = |graph: &BuildGraph, set: &str| {
+        graph.check_host_values(|name| (name == set).then(|| "https://go.example/path".into()))
+    };
+    let with_builder = graph(&builds, &inputs);
+    assert!(check(&with_builder, "GOPROXY").is_err());
+    assert!(check(&with_builder, "https_proxy").is_ok());
+    let doc = serde_json::to_vec(&document()).unwrap();
+    let without = BuildGraph::from_json(&doc, ROOT, &builds, &inputs).unwrap();
+    assert!(check(&without, "GOPROXY").is_ok());
+}
