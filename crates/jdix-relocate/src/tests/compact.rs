@@ -87,6 +87,24 @@ fn no_name_continues_another_if_that_can_be_avoided() {
     }
 }
 
+/// There are not enough digits for each of 47 objects to have its own, but the
+/// names with only one byte can.
+#[test]
+fn short_names_get_digits_of_their_own() {
+    let mut objects: Vec<_> = (0..20).map(|i| object(i, "p?q=1")).collect();
+    objects.extend((20..40).map(|i| object(i, "php-8.5")));
+    objects.extend((40..47).map(|i| object(i, "x")));
+    let names = names(43, &objects);
+    let (long, short) = names.split_at(40);
+    for short in short {
+        assert_eq!(short.len(), 1);
+        assert!(
+            !long.iter().any(|long| long.starts_with(short)),
+            "{names:?}"
+        );
+    }
+}
+
 #[test]
 fn names_are_independent_of_input_order() {
     let objects = jq();

@@ -210,3 +210,154 @@ fn only_relocated_words_of_a_movable_program_are_addresses() {
     relocated(43, &text, X86_64, code).unwrap_err();
     relocated_as(43, &text, X86_64, code, |file| file[16] = 3).unwrap();
 }
+
+/// Numbers in the data of a program with a fixed address can look like
+/// addresses in its first page, where the path of the interpreter is. No
+/// linker lets another string share that.
+#[test]
+fn a_number_that_looks_like_an_address_in_the_interpreter_is_none() {
+    let text = format!("{GCC}\0");
+    let part = text.find("gcc-16").unwrap();
+    // The interpreter is the text itself, or another string.
+    for (interpreter, refused) in [(TEXT, false), (0x200, true)] {
+        let set = |file: &mut Vec<u8>| {
+            let size = (file.len() - TEXT) as u64;
+            file[128..136].copy_from_slice(&(interpreter as u64).to_le_bytes());
+            file[152..160].copy_from_slice(&size.to_le_bytes());
+        };
+        let new = relocated_as(43, &text, X86_64, pointer(part), set);
+        assert_eq!(new.is_err(), refused, "{new:?}");
+    }
+}
+
+/// Segments that all have the whole file would multiply the work.
+#[test]
+fn segments_that_repeat_the_file_are_refused_first() {
+    const SEGMENTS: usize = 200;
+    let text = format!("{GCC}/lib/x\0").repeat(1 << 14);
+    let repeat = |file: &mut Vec<u8>| {
+        let at = file.len() as u64;
+        let segment = file[64..120].to_vec();
+        file.extend(segment.repeat(SEGMENTS));
+        file[32..40].copy_from_slice(&at.to_le_bytes());
+        file[56..58].copy_from_slice(&(SEGMENTS as u16).to_le_bytes());
+    };
+    let start = std::time::Instant::now();
+    let error = relocated_as(43, &text, X86_64, |_, _| Vec::new(), repeat).unwrap_err();
+    assert!(error.to_string().contains("segments"), "{error}");
+    assert!(start.elapsed().as_secs() < 20);
+}
+
+/// Code for i386 counts from its global offset table, which only the section
+/// headers name if the loader does not need it.
+#[test]
+fn an_i386_program_finds_its_offset_table_by_its_sections() {
+    let text = format!("{GCC}\0");
+    let part = text.find("gcc-16").unwrap();
+    const HEADER: usize = 52;
+    const SEGMENT: usize = 32;
+    const SECTION: usize = 40;
+    let table = 0x3000_u32;
+    let put = |file: &mut Vec<u8>, at: usize, words: &[u32]| {
+        for (i, word) in words.iter().enumerate() {
+            file[at + i * 4..][..4].copy_from_slice(&word.to_le_bytes());
+        }
+    };
+    let object = StoreObject {
+        store_path: GCC.into(),
+        nar_hash: format!("sha256:{}", "0".repeat(52)),
+    };
+    // Without `add`, any section with data can be the table.
+    for (flags, base, refused) in [
+        (3, None, true),
+        (2, None, false),
+        (3, Some(table), true),
+        (3, Some(0x3800), false),
+    ] {
+        let mut file = vec![0; TEXT];
+        file.extend(text.as_bytes());
+        file[..7].copy_from_slice(b"\x7fELF\x01\x01\x01");
+        file[16..20].copy_from_slice(&[3, 0, 3, 0]);
+        put(&mut file, 20, &[1, 0, HEADER as u32, 0x100, 0]);
+        // Another section with data.
+        put(
+            &mut file,
+            0x100 + 3 * SECTION,
+            &[0, 1, 3, 0x3800, 0x300, 4, 0, 0, 4, 0],
+        );
+        for (at, size) in [HEADER, SEGMENT, 1, SECTION, 4, 0].into_iter().enumerate() {
+            file[40 + at * 2..][..2].copy_from_slice(&(size as u16).to_le_bytes());
+        }
+        let size = file.len() as u32;
+        put(&mut file, HEADER, &[1, 0, 0, 0, size, size, 5, 0x1000]);
+        // The code, and a section with data or constants.
+        put(
+            &mut file,
+            0x100 + SECTION,
+            &[0, 1, 6, CODE as u32, CODE as u32, 16, 0, 0, 1, 0],
+        );
+        put(
+            &mut file,
+            0x100 + 2 * SECTION,
+            &[0, 1, flags, table, 0x300, 4, 0, 0, 4, 0],
+        );
+        // `lea ...(%ebx), %eax`
+        let distance = (TEXT + part) as u32;
+        file[CODE + 10..CODE + 12].copy_from_slice(&[0x8d, 0x83]);
+        put(&mut file, CODE + 12, &[distance.wrapping_sub(table)]);
+        if let Some(base) = base {
+            // `call` and `pop %ebx`, then `add $..., %ebx`
+            file[CODE + 1..CODE + 4].copy_from_slice(&[0x5b, 0x81, 0xc3]);
+            put(&mut file, CODE + 4, &[base - (CODE as u32 + 1)]);
+        }
+        let source = private();
+        let tree = input(source.path(), &object);
+        fs::create_dir(&tree).unwrap();
+        fs::write(tree.join("file"), &file).unwrap();
+        let prefix = private_prefix(43);
+        let objects = std::slice::from_ref(&object);
+        let report = relocate(source.path(), prefix.path(), prefix.path(), objects);
+        assert_eq!(report.is_err(), refused, "{report:?}");
+    }
+}
+
+/// Vector loads copy text without its address in a register. One in the lost
+/// part is a string of its own, unless the code also copies the start of the
+/// path.
+#[test]
+fn a_copy_of_a_whole_path_is_no_string_of_its_own() {
+    let text = format!("{GCC}/lib/x\0");
+    let part = text.find("gcc-16").unwrap();
+    // `movups ...(%rip), %xmm0`
+    let x86 = |parts: &[usize]| {
+        let parts = parts.to_vec();
+        move |here: u64, text: u64| {
+            let load = |(i, &at): (usize, &usize)| {
+                let next = here + 7 * (i as u64 + 1);
+                let distance = (text + at as u64).wrapping_sub(next) as u32;
+                [&[0x0f, 0x10, 0x05][..], &distance.to_le_bytes()].concat()
+            };
+            parts.iter().enumerate().flat_map(load).collect()
+        }
+    };
+    // `adrp x1, ...` and `ldr x0, [x1, ...]`
+    let arm = |parts: &[usize]| {
+        let parts = parts.to_vec();
+        move |here: u64, text: u64| {
+            let page = ((text >> 12) - (here >> 12)) as u32;
+            let adrp = 0x9000_0001 | (page & 3) << 29 | (page >> 2) << 5;
+            let load = |&at: &usize| {
+                let to = (text + at as u64) as u32 & 0xfff;
+                [adrp, 0xf940_0020 | (to >> 3) << 10]
+            };
+            let code = parts.iter().flat_map(load);
+            code.flat_map(u32::to_le_bytes).collect()
+        }
+    };
+    let error = relocated(43, &text, X86_64, x86(&[part])).unwrap_err();
+    assert!(error.to_string().contains("shares the end"), "{error}");
+    relocated(43, &text, X86_64, x86(&[part, 32, 16, 0])).unwrap();
+    // The whole name is lost from here on, so 48 is in the lost part.
+    relocated(50, &text, AARCH64, arm(&[48])).unwrap_err();
+    relocated(50, &text, AARCH64, arm(&[0, 8, 48])).unwrap();
+}

@@ -21,6 +21,7 @@ use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Variables the script leaves out, as upstream does: the shell sets them.
 const NOT_IN_SCRIPT: &[&str] = &[
@@ -145,7 +146,14 @@ struct Kept<C> {
     /// a record from before this field.
     #[serde(default)]
     transform_version: u32,
+    /// When a capture by this version failed last, in seconds since 1970.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    failed: Option<u64>,
 }
+
+/// How long an outdated capture is used before the next attempt to replace it,
+/// which can take a build.
+const RETRY_SECS: u64 = 3600;
 
 /// The flake and attribute a capture was requested for, which a hook grant
 /// names.
@@ -880,8 +888,17 @@ fn capture_flake(
     let current = saved
         .as_ref()
         .is_some_and(|saved| saved.transform_version == jdix_relocate::TRANSFORM_VERSION);
+    let now = SystemTime::now().duration_since(UNIX_EPOCH);
+    let now = now.map_or(0, |now| now.as_secs());
+    let failed = |saved: &Kept<Captured>| {
+        (saved.failed).is_some_and(|at| (at..at.saturating_add(RETRY_SECS)).contains(&now))
+    };
     let captured = match saved {
         Some(saved) if current => saved.captured,
+        Some(saved) if failed(&saved) => {
+            session.report.warn("an earlier jdix made this development shell, and some of its programs can show wrong text; it could not be relocated again within the last hour");
+            saved.captured
+        }
         saved => {
             let captured = dev_shell_plan(session, &evaluation, &runtime, &fetches)
                 .and_then(|plan| capture_plan(session, &plan, &closure.drv_path, &runtime));
@@ -889,7 +906,10 @@ fn capture_flake(
                 (Ok(captured), _) => captured,
                 // The shell of an earlier version still works, for example
                 // offline without what a new one needs.
-                (Err(err), Some(saved)) => {
+                (Err(err), Some(mut saved)) => {
+                    saved.failed = Some(now);
+                    // Without the note, the next start tries again.
+                    let _ = runtime.publish(&saved);
                     session.report.warn(&format!(
                         "could not relocate this development shell again, so it stays as an earlier jdix made it, and some of its programs can show wrong text: {err}"
                     ));
@@ -1056,6 +1076,7 @@ fn capture_plan(
     runtime.publish(&Kept {
         captured: &captured,
         transform_version: jdix_relocate::TRANSFORM_VERSION,
+        failed: None,
     })?;
     Ok(captured)
 }

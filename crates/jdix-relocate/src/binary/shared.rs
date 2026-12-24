@@ -15,14 +15,17 @@
 //! What counts as a reference is an address in the data and what compilers
 //! generate for x86 and arm64 to get the address of a string. A program that
 //! can be loaded anywhere has relocations for the addresses in its data, so
-//! any other number there is none. The part before the name is not looked at:
+//! any other number there is none. With a fixed address a number can only look
+//! like one. No linker shares the path of the program's interpreter or the
+//! names for the loader, which are at low addresses, so a number that looks
+//! like an address in those is not one either. The part before the name is not looked at:
 //! compilers also take addresses there, to copy a path in pieces.
 use crate::paths::{NAME_AT, Paths, next_reference};
 use crate::source::Source;
 use crate::unsupported;
 use object::read::elf::{Dyn, FileHeader, ProgramHeader, SectionHeader};
 use object::{Endianness, elf, pod};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::ops::Range;
 
@@ -30,6 +33,14 @@ use std::ops::Range;
 const CHUNK: usize = 1 << 20;
 /// More than the longest reference and its instruction context.
 const OVERLAP: usize = 1 << 13;
+/// How many bytes of code can copy a path in pieces.
+const COPY: u64 = 256;
+/// How many uses of paths with a lost part to keep. They take 16 MiB.
+const MOST_USES: usize = 1 << 20;
+/// How many segments to look for each reference in. Linkers write up to ten.
+const MOST_SEGMENTS: usize = 256;
+/// How many sections of an i386 file can be its global offset table.
+const MOST_TABLES: usize = 256;
 /// How many arm64 instructions after an `adrp` one can add to its result.
 const ADRP_REACH: usize = 64;
 
@@ -52,7 +63,73 @@ pub(super) fn check(file: &(impl Source + ?Sized), paths: &Paths) -> io::Result<
 /// The addresses of the lost parts, in order, with the reference of each.
 struct Lost(Vec<(Range<u64>, String)>);
 
+/// What code does with an address: put it in a register, or load the text at
+/// it.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Use {
+    Address,
+    Load,
+}
+
+/// Code that uses a path with a lost part, by its address and the number of
+/// the part.
+#[derive(Default)]
+struct Uses {
+    /// Uses of what is before the name.
+    starts: Vec<(u64, usize)>,
+    /// Loads of the lost part.
+    loads: Vec<(u64, usize)>,
+}
+
 impl Lost {
+    /// Refuse code at `code` that gets the address `to` in one of the parts. A
+    /// load from there can also be a piece of a copy of the path, so keep it
+    /// for [Self::finish].
+    fn used(&self, uses: &mut Uses, code: u64, to: u64, how: Use, paths: &Paths) -> io::Result<()> {
+        let path = |part: &Range<u64>| part.start - NAME_AT as u64..part.end;
+        let after = self.0.partition_point(|(part, _)| path(part).start <= to);
+        let Some(at) = after
+            .checked_sub(1)
+            .filter(|&at| path(&self.0[at].0).contains(&to))
+        else {
+            return Ok(());
+        };
+        if to < self.0[at].0.start {
+            uses.starts.push((code, at));
+        } else if how == Use::Load {
+            uses.loads.push((code, at));
+        } else {
+            return self.refuse(to, paths);
+        }
+        if uses.starts.len() + uses.loads.len() > MOST_USES {
+            return Err(unsupported(
+                "too many uses of store paths in the code of an ELF file",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Refuse a load of a lost part with no use of the start of the same path
+    /// nearby.
+    fn finish(&self, mut uses: Uses, paths: &Paths) -> io::Result<()> {
+        uses.starts
+            .sort_unstable_by_key(|&(code, part)| (part, code));
+        for (code, part) in uses.loads {
+            let from = (part, code.saturating_sub(COPY));
+            let first = uses
+                .starts
+                .partition_point(|&(code, part)| (part, code) < from);
+            let near = uses
+                .starts
+                .get(first)
+                .is_some_and(|&(start, other)| other == part && start <= code.saturating_add(COPY));
+            if !near {
+                self.refuse(self.0[part].0.start, paths)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Refuse a reference to `address` if that is in one of the parts.
     fn refuse(&self, address: u64, paths: &Paths) -> io::Result<()> {
         let after = self.0.partition_point(|(part, _)| part.start <= address);
@@ -105,6 +182,7 @@ fn check_class<Elf: FileHeader<Endian = Endianness>>(
     };
     let mut segments = Vec::new();
     let mut dynamic = Vec::new();
+    let mut interpreter = 0..0;
     for segment in headers {
         let (offset, size) = segment.file_range(endian);
         if segment.p_type(endian) == elf::PT_DYNAMIC
@@ -117,6 +195,9 @@ fn check_class<Elf: FileHeader<Endian = Endianness>>(
                 .collect();
         }
         let end = offset.checked_add(size);
+        if segment.p_type(endian) == elf::PT_INTERP {
+            interpreter = offset..end.unwrap_or(offset);
+        }
         if segment.p_type(endian) == elf::PT_LOAD
             && end.is_some_and(|end| end <= file.size() as u64)
         {
@@ -128,7 +209,19 @@ fn check_class<Elf: FileHeader<Endian = Endianness>>(
             });
         }
     }
-    let lost = lost(file, paths, &segments)?;
+    // Each part of the file is only looked at a few times.
+    let total = |parts: &[Segment]| parts.iter().fold(0, |n, part| part.size.saturating_add(n));
+    if total(&segments) / 2 > file.size() || segments.len() > MOST_SEGMENTS {
+        return Err(unsupported(
+            "overlapping or too many segments in an ELF file",
+        ));
+    }
+    let value = |tag| dynamic.iter().find(|entry| entry.0 == tag);
+    let names = value(elf::DT_STRTAB).map_or(0, |entry| entry.1);
+    let names = names..names.saturating_add(value(elf::DT_STRSZ).map_or(0, |entry| entry.1));
+    let lost = lost(file, paths, &segments, |offset, address| {
+        interpreter.contains(&offset) || names.contains(&address)
+    })?;
     if lost.0.is_empty() {
         return Ok(());
     }
@@ -164,16 +257,28 @@ fn check_class<Elf: FileHeader<Endian = Endianness>>(
     });
     let mut code: Vec<_> = sections.collect();
     // Without sections, or with ones that overlap, look at the segments.
-    let total = |parts: &[Segment]| parts.iter().fold(0, |n, part| part.size.saturating_add(n));
-    if total(&segments) / 2 > file.size() {
-        return Err(unsupported("overlapping segments in an ELF file"));
-    }
     if code.is_empty() || total(&code) > file.size() {
         code.clear();
         code.extend(segments.iter().filter(|segment| segment.code).cloned());
     }
-    let got = dynamic.iter().find(|(tag, _)| *tag == elf::DT_PLTGOT);
-    let got = got.map(|(_, got)| *got);
+    // Code for i386 counts from the global offset table. It is the start of a
+    // section with data, which the dynamic section names only if the loader
+    // needs it.
+    let data = headers.iter().filter(|section| {
+        let flags = section.sh_flags(endian).0;
+        machine == elf::EM_386 && flags & elf::SHF_WRITE.0 != 0
+    });
+    let mut tables: Vec<u64> = data
+        .map(|section| section.sh_addr(endian).into())
+        .chain(value(elf::DT_PLTGOT).map(|entry| entry.1))
+        .collect();
+    tables.sort_unstable();
+    tables.dedup();
+    if tables.len() > MOST_TABLES {
+        return Err(unsupported(
+            "too many sections with data in an i386 ELF file",
+        ));
+    }
     if fixed {
         for segment in &segments {
             windows(file, segment, |bytes, address| {
@@ -181,22 +286,31 @@ fn check_class<Elf: FileHeader<Endian = Endianness>>(
             })?;
         }
     }
+    // Functions add the distance to the table to their own address. If some do
+    // that for one of the sections, the others are not it.
+    let mut used = BTreeSet::new();
+    for code in code.iter().filter(|_| machine == elf::EM_386) {
+        windows(file, code, |bytes, address| {
+            used.extend(added(bytes, address, &tables));
+            Ok(())
+        })?;
+    }
+    if !used.is_empty() {
+        tables = used.into_iter().collect();
+    }
+    let mut uses = Uses::default();
     for code in code.iter().filter(|_| little) {
         windows(file, code, |bytes, address| {
-            let x86 = |got, long| {
-                x86(bytes, address, got, long, fixed, |to| {
-                    lost.refuse(to, paths)
-                })
-            };
+            let mut found = |code, to, how| lost.used(&mut uses, code, to, how, paths);
             match machine {
-                elf::EM_X86_64 => x86(None, true),
-                elf::EM_386 => x86(got, false),
-                elf::EM_AARCH64 => arm64(bytes, address, |to| lost.refuse(to, paths)),
+                elf::EM_X86_64 => x86(bytes, address, &tables, true, fixed, found),
+                elf::EM_386 => x86(bytes, address, &tables, false, fixed, found),
+                elf::EM_AARCH64 => arm64(bytes, address, &mut found),
                 _ => Ok(()),
             }
         })?;
     }
-    Ok(())
+    lost.finish(uses, paths)
 }
 
 /// Call `look` with each part of a segment and its address. Each part repeats
@@ -219,8 +333,32 @@ fn windows(
     Ok(())
 }
 
-/// Where the names of the references lose their start.
-fn lost(file: &(impl Source + ?Sized), paths: &Paths, segments: &[Segment]) -> io::Result<Lost> {
+/// The `tables` whose address i386 code computes: `call` gives the address of
+/// the next instruction, and an `add` of a constant follows soon.
+fn added(bytes: &[u8], address: u64, tables: &[u64]) -> Vec<u64> {
+    const BETWEEN: u64 = 16;
+    let mut found = Vec::new();
+    for (at, code) in bytes.windows(6).enumerate() {
+        let value = match *code {
+            [0x05, a, b, c, d, _] | [0x81, 0xc0..=0xc7, a, b, c, d] => [a, b, c, d],
+            _ => continue,
+        };
+        let here = address.wrapping_add(at as u64);
+        let to = here.wrapping_add(u32::from_le_bytes(value).into()) & u64::from(u32::MAX);
+        let first = tables.partition_point(|&table| table < to.saturating_sub(BETWEEN));
+        found.extend(tables[first..].iter().take_while(|&&table| table <= to));
+    }
+    found
+}
+
+/// Where the names of the references lose their start, without those that are
+/// `private` by their offset and address.
+fn lost(
+    file: &(impl Source + ?Sized),
+    paths: &Paths,
+    segments: &[Segment],
+    private: impl Fn(u64, u64) -> bool,
+) -> io::Result<Lost> {
     let mut known = BTreeMap::<String, usize>::new();
     let mut parts = BTreeMap::new();
     let mut at = 0;
@@ -254,6 +392,9 @@ fn lost(file: &(impl Source + ?Sized), paths: &Paths, segments: &[Segment]) -> i
             for segment in segments {
                 if (segment.offset..segment.offset + segment.size).contains(&start) {
                     let address = segment.address + (start - segment.offset) as u64;
+                    if private(start as u64, address) {
+                        continue;
+                    }
                     let part = address + NAME_AT as u64..address + kept as u64;
                     parts.insert(part.start, (part, key.to_owned()));
                 }
@@ -417,29 +558,42 @@ fn pointers(
     Ok(())
 }
 
-/// `lea` of an address relative to the instruction or the global offset table
-/// `got`. With a fixed address, moves and pushes of a constant. Instructions have no
+/// `lea` of an address relative to the instruction or one of the global offset
+/// `tables`, or a vector load from there. With a fixed address, moves and pushes
+/// of a constant. Instructions have no
 /// alignment, so look at every byte.
 fn x86(
     bytes: &[u8],
     address: u64,
-    got: Option<u64>,
+    tables: &[u64],
     long: bool,
     fixed: bool,
-    mut found: impl FnMut(u64) -> io::Result<()>,
+    mut found: impl FnMut(u64, u64, Use) -> io::Result<()>,
 ) -> io::Result<()> {
-    for at in 1..bytes.len().saturating_sub(4) {
+    for at in 1..bytes.len().saturating_sub(3) {
         let value = u32::from_le_bytes(bytes[at..at + 4].try_into().expect("four bytes"));
         let signed = i64::from(value.cast_signed());
         let (before, rm) = (at.checked_sub(2).map(|at| bytes[at]), bytes[at - 1]);
-        if before == Some(0x8d) && long && rm & 0xc7 == 0x05 {
-            let next = address.wrapping_add(at as u64 + 4);
-            found(next.wrapping_add_signed(signed))?;
-        } else if before == Some(0x8d)
-            && rm & 0xc0 == 0x80
-            && let Some(got) = got
-        {
-            found(got.wrapping_add_signed(signed) & u64::from(u32::MAX))?;
+        let here = address.wrapping_add(at as u64);
+        // `movups`, `movaps`, `movdqa` and their AVX forms copy text without
+        // its address in a register. Shorter text is part of an instruction.
+        let load = matches!(before, Some(0x10 | 0x28 | 0x6f))
+            && (at >= 3 && bytes[at - 3] == 0x0f || at >= 4 && bytes[at - 4] == 0xc5);
+        let how = match before {
+            Some(0x8d) => Some(Use::Address),
+            _ => load.then_some(Use::Load),
+        };
+        if let Some(how) = how {
+            if long && rm & 0xc7 == 0x05 {
+                found(here, here.wrapping_add(4).wrapping_add_signed(signed), how)?;
+            } else if fixed && rm & 0xc7 == 0x05 {
+                found(here, value.into(), how)?;
+            } else if !long && rm & 0xc0 == 0x80 {
+                for table in tables {
+                    let to = table.wrapping_add_signed(signed) & u64::from(u32::MAX);
+                    found(here, to, how)?;
+                }
+            }
         }
         // A move to memory has up to six bytes between its opcode and the
         // constant.
@@ -450,7 +604,7 @@ fn x86(
                     .zip(&bytes[at.saturating_sub(7) + 1..])
                     .any(|(&opcode, &rm)| opcode == 0xc7 && rm & 0x38 == 0));
         if constant {
-            found(value.into())?;
+            found(here, value.into(), Use::Address)?;
         }
     }
     Ok(())
@@ -460,20 +614,20 @@ fn x86(
 fn arm64(
     bytes: &[u8],
     address: u64,
-    mut found: impl FnMut(u64) -> io::Result<()>,
+    mut found: impl FnMut(u64, u64, Use) -> io::Result<()>,
 ) -> io::Result<()> {
     let skip = (address.wrapping_neg() % 4) as usize;
     let mut pages = [None; 32];
     let (code, _) = bytes.get(skip..).unwrap_or_default().as_chunks::<4>();
     for (at, code) in code.iter().enumerate() {
         let code = u32::from_le_bytes(*code);
+        let here = address.wrapping_add((skip + at * 4) as u64);
         let to = (code & 31) as usize;
         if code & 0x1f00_0000 == 0x1000_0000 {
-            let here = address.wrapping_add((skip + at * 4) as u64);
             let distance = (code >> 5 & 0x7_ffff) << 2 | code >> 29 & 3;
             let distance = i64::from((distance << 11).cast_signed() >> 11);
             if code >> 31 == 0 {
-                found(here.wrapping_add_signed(distance))?;
+                found(here, here.wrapping_add_signed(distance), Use::Address)?;
             } else {
                 let page = (here & !0xfff).wrapping_add_signed(distance << 12);
                 pages[to] = Some((at, page));
@@ -484,7 +638,26 @@ fn arm64(
             && let Some((set, page)) = pages[(code >> 5 & 31) as usize]
             && at - set <= ADRP_REACH
         {
-            found(page.wrapping_add((code >> 10 & 0xfff).into()))?;
+            found(
+                here,
+                page.wrapping_add((code >> 10 & 0xfff).into()),
+                Use::Address,
+            )?;
+        }
+        // A load of text has the end of the address in it, in units of its
+        // size.
+        if code & 0x3b40_0000 == 0x3940_0000 || code & 0x3b80_0000 == 0x3980_0000 {
+            let vector = code & 0x0480_0000 == 0x0480_0000;
+            let scale = if vector { 4 } else { code >> 30 };
+            if let Some((set, page)) = pages[(code >> 5 & 31) as usize]
+                && at - set <= ADRP_REACH
+            {
+                found(
+                    here,
+                    page.wrapping_add(u64::from(code >> 10 & 0xfff) << scale),
+                    Use::Load,
+                )?;
+            }
         }
         // What was in a register is gone after arithmetic (not a compare,
         // which writes to 31) or a load, and after a call or a return.

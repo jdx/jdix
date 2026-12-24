@@ -3919,16 +3919,26 @@ fn a_shell_of_an_earlier_version_opens_when_it_cannot_be_captured_again() {
         let out = fx.jdix().args(["env", "--json"]).output().unwrap();
         assert_success(&out);
         assert!(stdout(&out).contains("kept"));
-        stderr(&out).contains("could not relocate this development shell again")
+        let warnings = stderr(&out);
+        let now = warnings.contains("could not relocate this development shell again");
+        (now, warnings.contains("within the last hour"))
     };
-    assert!(!open());
+    assert_eq!(open(), (false, false));
     let runtime = Runtime::open(&fx.root, &format!("devenv-v2:{drv}")).unwrap();
     let mut kept: serde_json::Value = runtime.read().unwrap().unwrap();
     let version = kept.as_object_mut().unwrap().remove("transform_version");
     assert!(version.is_some());
     runtime.publish(&kept).unwrap();
     drop(runtime);
-    assert!(open());
+    assert_eq!(open(), (true, false));
+    // Not each start tries again, but a later one does.
+    assert_eq!(open(), (false, true));
+    let runtime = Runtime::open(&fx.root, &format!("devenv-v2:{drv}")).unwrap();
+    let mut kept: serde_json::Value = runtime.read().unwrap().unwrap();
+    kept["failed"] = 1.into();
+    runtime.publish(&kept).unwrap();
+    drop(runtime);
+    assert_eq!(open(), (true, false));
 }
 
 /// A kept shell is found by its derivation, which the inputs decide, so an

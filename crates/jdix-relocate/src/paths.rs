@@ -265,7 +265,13 @@ impl Paths {
         let mut names = BTreeSet::new();
         // BTreeMap visits full store paths in canonical order regardless of
         // the caller's traversal order. Adding an object can change ranks.
-        for (rank, (path, nar_hash)) in sources.into_iter().enumerate() {
+        let mut ranked: Vec<_> = sources.into_iter().enumerate().collect();
+        if !hashed && !whole {
+            // A short alias blocks all longer ones that start with it, so it
+            // is chosen first.
+            ranked.sort_by_key(|(_, (path, _))| path.len());
+        }
+        for (rank, (path, nar_hash)) in ranked {
             let len = path.len() - (root.len() + 1);
             let named = |digits: String| {
                 let rest = &path[path.len() - (len - digits.len())..];
@@ -285,9 +291,12 @@ impl Paths {
                     )));
                 }
                 let digits = digits.max(room.min(len));
-                // At most all other names have the first of these.
+                // At most all other names have the first of these. The others
+                // differ in the first digit.
+                let ranks = 32_usize.saturating_pow(digits as u32);
                 let mut free = (0..=names.len())
-                    .map(|n| (rank + n) % 32_usize.saturating_pow(digits as u32))
+                    .chain((1..32).map(|n| ranks / 32 * n))
+                    .map(|n| rank.wrapping_add(n) % ranks)
                     .map(|rank| named(rank_digits(digits, rank)))
                     .filter(|alias| !names.contains(&alias.to_ascii_lowercase()));
                 // If possible one that no other name continues: a reference
@@ -361,23 +370,6 @@ impl Paths {
                 "prefix cannot fit dangling store reference {key} (maximum {} bytes; at most {MAX_PREFIX_LEN} bytes fits every store path), use a shorter prefix",
                 key.len() - 2
             )));
-        }
-        let mut found = dangling.found.lock().unwrap_or_else(|e| e.into_inner());
-        let (found, bytes) = &mut *found;
-        if !found.contains(key) {
-            if found.len() == MAX_DANGLING {
-                return Err(unsupported(format!(
-                    "more than {MAX_DANGLING} dangling store references"
-                )));
-            }
-            if *bytes + key.len() > MAX_DANGLING_BYTES {
-                return Err(unsupported(format!(
-                    "more than {MAX_DANGLING_BYTES} bytes of dangling store references, at {}-...",
-                    &key[..STORE.len() + 32]
-                )));
-            }
-            *bytes += key.len();
-            found.insert(key.to_owned());
         }
         let mut target = dangling.prefix.clone();
         target.push(b'/');
@@ -607,10 +599,40 @@ impl Paths {
             offset = range.end;
             let key = std::str::from_utf8(&bytes[start..offset]).unwrap();
             let target = self.replacement(key)?;
+            self.record_dangling(key)?;
             bytes[start..offset].copy_from_slice(&target);
             last = Some(offset);
         }
         Ok(last)
+    }
+
+    /// Note a reference that [Self::rewrite] points at a path that does not
+    /// exist.
+    fn record_dangling(&self, key: &str) -> io::Result<()> {
+        let Some(dangling) = &self.dangling else {
+            return Ok(());
+        };
+        if self.target(key).is_some() || self.suffixed(key)?.is_some() {
+            return Ok(());
+        }
+        let mut found = dangling.found.lock().unwrap_or_else(|e| e.into_inner());
+        let (found, bytes) = &mut *found;
+        if !found.contains(key) {
+            if found.len() == MAX_DANGLING {
+                return Err(unsupported(format!(
+                    "more than {MAX_DANGLING} dangling store references"
+                )));
+            }
+            if *bytes + key.len() > MAX_DANGLING_BYTES {
+                return Err(unsupported(format!(
+                    "more than {MAX_DANGLING_BYTES} bytes of dangling store references, at {}-...",
+                    &key[..STORE.len() + 32]
+                )));
+            }
+            *bytes += key.len();
+            found.insert(key.to_owned());
+        }
+        Ok(())
     }
 
     /// What [Self::rewrite] writes over the scanned reference `key`, as long
