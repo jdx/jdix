@@ -31,6 +31,11 @@ fn stage(setup: &str) -> (Fixture, LocalFlake) {
 /// Stage a shell whose Bash directory also holds copies of Bash at the
 /// `extra` paths, each executable or not.
 fn stage_with(setup: &str, extra: &[(&str, bool)]) -> (Fixture, LocalFlake) {
+    stage_bash("/bin/bash", setup, extra)
+}
+
+/// [stage_with] with the host's Bash at `bash` as the shell's own.
+fn stage_bash(bash: &str, setup: &str, extra: &[(&str, bool)]) -> (Fixture, LocalFlake) {
     let mut fixture = Fixture::new();
     let root = fixture.tmp.path().canonicalize().unwrap();
     let system = host_system();
@@ -52,7 +57,7 @@ fn stage_with(setup: &str, extra: &[(&str, bool)]) -> (Fixture, LocalFlake) {
             .unwrap()
             .outputs["out"]
     };
-    let bash = crate::sandbox::signed_copy("/bin/bash");
+    let bash = crate::sandbox::signed_copy(bash);
     let chmod = crate::sandbox::signed_copy("/bin/chmod");
     let boot = output("boot-");
     fixture.add_nar(
@@ -480,4 +485,104 @@ fn reused_inputs_capture_the_setup_environment_as_data() {
             .unwrap(),
         env
     );
+}
+
+/// macOS has only Bash 3.2, which a capture refuses, and its
+/// sandbox hides the libraries of a package manager's Bash.
+#[test]
+#[ignore = "requires MISE_PKG_TEST_BASH pointing to a trusted Bash 4.4 or later that links only macOS's own libraries"]
+fn captures_the_environment_setup_left_without_running_the_hook() {
+    use crate::{DevEnvironment, ShellVariable};
+    let bash = std::env::var("MISE_PKG_TEST_BASH").expect("MISE_PKG_TEST_BASH");
+    let (fixture, _) = stage_bash(
+        &bash,
+        r#"
+# Setup sees the hook as data, and may extend it.
+[[ $shellHook == "exit 77" && $HOME == /homeless-shelter ]]
+shellHook+="; echo from-setup"
+[[ ! -r /etc/hosts && $PWD == "$NIX_BUILD_TOP" ]]
+export PATH="$nativeBuildInputs"
+export LEAKED="-I$PWD/include"
+plain=$'two\nlines \\ $PATH'
+declare -a list=('a b' '' "$PWD/x")
+declare -a none=()
+declare -A map=([@]=at ['a b']="$out")
+eval "greet() { cd $PWD; }"
+trap 'echo debug-trap' DEBUG
+echo setup-diagnostic
+"#,
+        &[("sh", true)],
+    );
+    let objects = dev_shell_inputs(
+        &fixture.closure,
+        &fixture.client,
+        &fixture.store,
+        &BTreeMap::new(),
+        |key| fixture.fetch(key),
+    )
+    .unwrap();
+    let plan = DevShellPlan::new(&fixture.closure, &objects).unwrap();
+    let inputs = fixture.prefix.parent().unwrap().join("i");
+    fs::DirBuilder::new().mode(0o700).create(&inputs).unwrap();
+    let capture = || -> (DevEnvironment, String) {
+        let environment = plan
+            .environment_reused_trusted(&inputs, &fixture.prefix)
+            .unwrap();
+        // Nothing is left of the directory that the values name.
+        assert_eq!(fixture.prefix.read_dir().unwrap().count(), 0);
+        let out = &environment.outputs["out"];
+        let root = &fixture.closure.derivations[&fixture.closure.drv_path];
+        assert_eq!(environment.outputs.len(), 1);
+        assert_eq!(out.store_path, root.outputs["out"]);
+        let build = out.path.strip_suffix("/out").unwrap().to_owned();
+        assert!(Path::new(&build).starts_with(&fixture.prefix), "{build}");
+
+        let variables = &environment.variables;
+        let exported = |value: &str| ShellVariable::Exported(value.into());
+        for name in ["HOME", "PWD", "NIX_BUILD_TOP", "TMPDIR", "TEMP"] {
+            assert_eq!(variables[name], exported(&build), "{name}");
+        }
+        assert_eq!(variables["out"], exported(&out.path));
+        assert_eq!(variables["BIN_DIR"], exported(&format!("{}/bin", out.path)));
+        assert_eq!(variables["LEAKED"], exported(&format!("-I{build}/include")));
+        assert_eq!(variables["shellHook"], exported("exit 77; echo from-setup"));
+        assert_eq!(variables["IN_NIX_SHELL"], exported("pure"));
+        assert_eq!(variables["storeHint"], exported("/nix/store/"));
+        // The inputs already have their paths on the host.
+        for name in ["PATH", "stdenv", "NIX_STORE"] {
+            let ShellVariable::Exported(path) = &variables[name] else {
+                panic!("{name}: {:?}", variables[name]);
+            };
+            assert!(Path::new(path).starts_with(&inputs), "{name}: {path}");
+            assert!(Path::new(path).is_dir(), "{name}: {path}");
+        }
+        assert_eq!(
+            variables["plain"],
+            ShellVariable::Var("two\nlines \\ $PATH".into())
+        );
+        assert_eq!(
+            variables["list"],
+            ShellVariable::Array(vec!["a b".into(), "".into(), format!("{build}/x")])
+        );
+        assert_eq!(variables["none"], ShellVariable::Array(vec![]));
+        assert_eq!(
+            variables["map"],
+            ShellVariable::Associative(BTreeMap::from([
+                ("@".into(), "at".into()),
+                ("a b".into(), out.path.clone()),
+            ]))
+        );
+        for internal in ["RANDOM", "BASHPID", "mise_dev_argv", "mise_capture_fd"] {
+            assert!(!variables.contains_key(internal), "{internal}");
+        }
+        assert_eq!(
+            environment.functions,
+            BTreeMap::from([("greet".into(), format!("{{ \n    cd {build}\n}}"))])
+        );
+        (environment, build)
+    };
+    let (_, first) = capture();
+    // The second one reuses the inputs, in another directory.
+    let (_, second) = capture();
+    assert_ne!(first, second);
 }
