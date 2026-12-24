@@ -17,7 +17,8 @@
 
 use super::network::{Network, NetworkHelper};
 use super::{
-    BuildError, LAUNCHER, SandboxError, SandboxHint, diagnostic, shell, watch::become_program,
+    BuildError, LAUNCHER, SandboxError, SandboxHint, devices, diagnostic, shell,
+    watch::become_program,
 };
 use command_fds::FdMapping;
 use std::collections::BTreeSet;
@@ -30,7 +31,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
 const NSENTER: &str = "/usr/bin/nsenter";
-const MOUNT: &str = "/bin/mount";
+pub(super) const MOUNT: &str = "/bin/mount";
 
 /// The directory of a [View] without one on the host. No sandbox mounts the
 /// host's `/sys`, so the copy can put an empty tmpfs there.
@@ -47,6 +48,17 @@ const NET_FD: i32 = 4;
 /// It needs a few more of them than Bubblewrap alone, and the kernel frees
 /// them late, so near a low limit the build itself could no longer start.
 const SPARE_NAMESPACES: u64 = 1000;
+
+/// Whether the host has the programs that prepare a view.
+pub(super) fn check_programs() -> Result<(), String> {
+    match [NSENTER, MOUNT]
+        .iter()
+        .find(|program| !Path::new(program).exists())
+    {
+        None => Ok(()),
+        Some(program) => Err(format!("{program} is missing (install util-linux)")),
+    }
+}
 
 /// Whether every limit on the namespaces of a sandbox leaves room for a view,
 /// with `read` for the files of namespaces(7). A limit that can't be read
@@ -90,6 +102,24 @@ impl View {
         Ok(Self::prepare(directory, objects, false)?.0)
     }
 
+    /// The namespaces of `holder`, with its network if that is its own.
+    pub(super) fn of(holder: &Holder, network: bool) -> io::Result<Self> {
+        let open = |entry| File::open(holder.proc(entry));
+        Ok(Self {
+            user: open("ns/user")?,
+            mounts: open("ns/mnt")?,
+            network: network.then(|| open("ns/net")).transpose()?,
+        })
+    }
+
+    pub(super) fn try_clone(&self) -> io::Result<Self> {
+        Ok(Self {
+            user: self.user.try_clone()?,
+            mounts: self.mounts.try_clone()?,
+            network: self.network.as_ref().map(File::try_clone).transpose()?,
+        })
+    }
+
     /// The view, and the process that so far keeps its namespaces.
     fn prepare(
         directory: Option<&Path>,
@@ -109,11 +139,7 @@ impl View {
             let paths = super::SHELLS.map(|shell| shell[0]).join(", ");
             return Err(fail(&format!("this host has no shell ({paths})")));
         }
-        for program in [NSENTER, MOUNT] {
-            if !Path::new(program).exists() {
-                return Err(fail(&format!("{program} is missing (install util-linux)")));
-            }
-        }
+        check_programs().map_err(|error| fail(&error))?;
         if let Some((mount, object)) = mount_below(objects)? {
             return Err(fail(&format!(
                 "{} is mounted below {}, which only a small closure can show",
@@ -122,6 +148,9 @@ impl View {
             )));
         }
         let holder = Holder::start(directory.is_none(), network).map_err(|error| fail(&error))?;
+        if devices::owned() {
+            devices::mount(&holder)?;
+        }
         holder.check_nesting()?.map_err(|error| fail(&error))?;
         let directory = match directory {
             Some(directory) => fs::canonicalize(directory)?,
@@ -131,14 +160,7 @@ impl View {
         let filled = Self::fill(&holder, &directory, objects, &mut created);
         let view = filled.and_then(|failure| match failure {
             Some(message) => Err(fail(&message)),
-            None => Ok(Self {
-                user: File::open(holder.proc("ns/user"))?,
-                mounts: File::open(holder.proc("ns/mnt"))?,
-                network: match network {
-                    true => Some(File::open(holder.proc("ns/net"))?),
-                    false => None,
-                },
-            }),
+            None => Ok(Self::of(&holder, network)?),
         });
         let error = match view {
             Ok(view) => return Ok((view, holder)),
@@ -222,7 +244,7 @@ impl View {
     /// the same process. It needs [Self::mappings]. The shell may export
     /// variables of its own, so Bubblewrap must clear the environment.
     /// With `network`, that of [Self::networked].
-    pub(super) fn command(program: &[&str], network: bool) -> Command {
+    pub(super) fn command(program: &[impl AsRef<OsStr>], network: bool) -> Command {
         let mut command = Command::new(NSENTER);
         command
             .arg(format!("--user=/proc/self/fd/{USER_FD}"))
@@ -237,10 +259,15 @@ impl View {
             // Without a shell, [Self::prepare] fails before this is started.
             .args(shell().unwrap_or(super::SHELLS[0]))
             .arg("-c")
-            .arg(become_program(&closed))
+            .arg(devices::REOPEN.to_owned() + &become_program(&closed))
             .arg("sh")
             .args(program);
         command
+    }
+
+    /// Whether a command with `mappings` starts in a view.
+    pub(super) fn is_in(mappings: &[FdMapping]) -> bool {
+        mappings.iter().any(|mapping| mapping.child_fd == MOUNT_FD)
     }
 
     pub(super) fn mappings(self) -> impl Iterator<Item = FdMapping> {
@@ -306,7 +333,7 @@ impl Holder {
     }
 
     /// `program` in the namespaces, as root there.
-    fn enter(&self, program: &str) -> Command {
+    pub(super) fn enter(&self, program: &str) -> Command {
         self.enter_namespaces(&[("--user=", "ns/user"), ("--mount=", "ns/mnt")], program)
     }
 
@@ -334,7 +361,7 @@ impl Holder {
     /// Whether the build's Bubblewrap can create its namespaces in here: it
     /// needs one more level than for a small closure. The inner error is
     /// Bubblewrap's.
-    fn check_nesting(&self) -> io::Result<Result<(), String>> {
+    pub(super) fn check_nesting(&self) -> io::Result<Result<(), String>> {
         let output = self
             .enter(LAUNCHER)
             .args(super::ISOLATION)

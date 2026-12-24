@@ -3,6 +3,8 @@
 #[cfg(target_os = "linux")]
 use super::Workspace;
 #[cfg(target_os = "linux")]
+mod devices;
+#[cfg(target_os = "linux")]
 mod filter;
 #[cfg(target_os = "linux")]
 pub(crate) mod network;
@@ -682,12 +684,25 @@ fn launch(
 #[cfg(target_os = "linux")]
 fn watched(
     launcher: &Launcher,
-    sandbox: Command,
-    mappings: Vec<command_fds::FdMapping>,
+    mut sandbox: Command,
+    mut mappings: Vec<command_fds::FdMapping>,
     more: usize,
     build: bool,
 ) -> Result<Command, BuildError> {
     settings::check()?;
+    // A view for a closure or a network has these mounts already.
+    if !view::View::is_in(&mappings)
+        && let Some(view) = devices::view()?
+    {
+        let program: Vec<&OsStr> = std::iter::once(sandbox.get_program())
+            .chain(sandbox.get_args())
+            .collect();
+        let mut inside = view::View::command(&program, false);
+        inside.env_clear();
+        agent_bridle_fdguard::deny_inherited_fds(&mut inside);
+        mappings.extend(view.mappings());
+        sandbox = inside;
+    }
     Ok(watch::watched(launcher, sandbox, mappings, more, build)?)
 }
 

@@ -437,6 +437,8 @@ docker run --security-opt seccomp=unconfined --security-opt apparmor=unconfined 
 
 `--privileged` also works. Each option weakens the container's isolation from its host.
 
+If the user that runs jdix owns the device files in `/dev`, as root does, jdix mounts them read-only in a private copy of the host's mounts and starts every sandbox inside it. Programs can still use the devices, but not change the files. This needs `/usr/bin/nsenter`, `/bin/mount` and `/bin/sh`, for which those of BusyBox suffice, and one more level of user namespaces.
+
 Bubblewrap takes at most 9,000 arguments, and each store path needs three. For a closure that doesn't fit (more than about 2,900 store paths), jdix first mounts the paths read-only in a private copy of the host's mounts and starts the sandbox inside it. The sandbox shows the same paths, modes and mounts as for a small closure. This needs `/usr/bin/nsenter`, `/bin/mount` (both from util-linux) and `/bin/sh`, and one more level of user namespaces. `fs.mount-max` still limits a closure, to just under 50,000 store paths by default; a larger one is refused before the build starts.
 
 `tools/linux-sandbox-matrix.sh` records which operations work in each of these environments, with the error each failure prints, by running a mise build with mise-pkg on a fixture flake.

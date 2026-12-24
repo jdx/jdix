@@ -1,0 +1,315 @@
+//! Keeps the host's device files as they are.
+//!
+//! A sandbox gets the host's own `/dev/null` and similar files. Who may change
+//! their mode, owner or times depends on the user alone, not on capabilities.
+//! So if jdix runs as the user that owns them, usually root, a read-only mount
+//! covers each one. That refuses such changes and still lets programs read and
+//! write the device. Bubblewrap has no option for it: its read-only mounts
+//! also refuse to open devices. It keeps the ones it finds, though, so this
+//! prepares them in a private copy of the host's mounts, and the sandbox starts
+//! in there. The host's own mounts never change.
+
+use super::view::{Holder, View};
+use super::{ISOLATION, LAUNCHER, SandboxError, SandboxHint, diagnostic, shell, view};
+use command_fds::CommandFdExt;
+use std::collections::BTreeMap;
+use std::fs;
+use std::os::unix::fs::MetadataExt;
+use std::process::{Command, Stdio};
+use std::sync::OnceLock;
+
+/// The host's devices in a sandbox. [check] refuses any other.
+const DEVICES: [&str; 6] = [
+    "/dev/null",
+    "/dev/zero",
+    "/dev/full",
+    "/dev/random",
+    "/dev/urandom",
+    "/dev/tty",
+];
+
+/// Reopen standard streams that are the host's `/dev/null`: a descriptor
+/// leads to the mount it was opened on.
+pub(super) const REOPEN: &str = "
+[ /proc/self/fd/0 -ef /dev/null ] && exec 0<>/dev/null
+[ /proc/self/fd/1 -ef /dev/null ] && exec 1<>/dev/null
+[ /proc/self/fd/2 -ef /dev/null ] && exec 2<>/dev/null
+";
+
+/// Whether this process has the user that owns one of the devices. If this
+/// can't tell, the answer is yes.
+pub(super) fn owned() -> bool {
+    static OWNED: OnceLock<bool> = OnceLock::new();
+    *OWNED.get_or_init(|| {
+        let user = rustix::process::geteuid().as_raw();
+        DEVICES
+            .iter()
+            .any(|device| fs::metadata(device).map_or(true, |meta| meta.uid() == user))
+    })
+}
+
+/// The namespaces to start a sandbox in that has no [View] of its own, or
+/// none if the devices belong to somebody else.
+pub(super) fn view() -> Result<Option<View>, SandboxError> {
+    if !owned() {
+        return Ok(None);
+    }
+    static PREPARED: OnceLock<View> = OnceLock::new();
+    if PREPARED.get().is_none() {
+        let view = prepare()?;
+        check(&view)?;
+        let _ = PREPARED.set(view);
+    }
+    let view = PREPARED.get().map(View::try_clone).transpose();
+    view.map_err(|error| fail(&error.to_string()))
+}
+
+fn prepare() -> Result<View, SandboxError> {
+    view::check_programs().map_err(|error| fail(&error))?;
+    let holder = Holder::start(false, false).map_err(|error| refused(&error))?;
+    mount(&holder)?;
+    let nested = holder.check_nesting();
+    nested
+        .map_err(|error| fail(&error.to_string()))?
+        .map_err(|error| refused(&error))?;
+    View::of(&holder, false).map_err(|error| fail(&error.to_string()))
+}
+
+/// Mount the devices read-only in the namespace of `holder`.
+pub(super) fn mount(holder: &Holder) -> Result<(), SandboxError> {
+    let run = |options: &str, paths: &[&str]| {
+        let output = holder
+            .enter(view::MOUNT)
+            .args(["-n", "-o", options])
+            .args(paths)
+            .output()
+            .map_err(|error| fail(&error.to_string()))?;
+        if output.status.success() {
+            return Ok(());
+        }
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        Err(fail(&diagnostic(&stderr, "mount failed")))
+    };
+    let mounts = || {
+        fs::read_to_string(holder.proc("mountinfo"))
+            .map(|text| options(&text))
+            .map_err(|error| fail(&error.to_string()))
+    };
+    for device in DEVICES {
+        run("bind", &[device, device])?;
+    }
+    // The kernel refuses to drop options that the host has set.
+    let before = mounts()?;
+    for device in DEVICES {
+        let kept = before.get(device).map_or("", String::as_str);
+        let mut options = vec!["remount", "bind", "ro"];
+        options.extend(
+            kept.split(',')
+                .filter(|option| !["", "rw"].contains(option)),
+        );
+        run(&options.join(","), &[device])?;
+    }
+    let after = mounts()?;
+    match DEVICES.iter().find(|device| !is_read_only(&after, device)) {
+        None => Ok(()),
+        Some(device) => Err(fail(&format!("{device} is not read-only"))),
+    }
+}
+
+/// The options of the last mount at each path, from text in the format of
+/// proc_pid_mountinfo(5).
+fn options(text: &str) -> BTreeMap<String, String> {
+    text.lines()
+        .filter_map(|line| {
+            let mut fields = line.split(' ').skip(4);
+            Some((fields.next()?.to_owned(), fields.next()?.to_owned()))
+        })
+        .collect()
+}
+
+fn is_read_only(mounts: &BTreeMap<String, String>, path: &str) -> bool {
+    mounts
+        .get(path)
+        .is_some_and(|options| options.split(',').any(|option| option == "ro"))
+}
+
+/// Ask a process in `view` for the mount of its standard input, and then a
+/// sandbox there for its devices. Both print their mounts.
+fn check(view: &View) -> Result<(), SandboxError> {
+    const OUTSIDE: &str = r#"exec 3<&0
+while read -r name value; do
+  [ "$name" != mnt_id: ] || echo "$value"
+done < /proc/self/fdinfo/3
+exec 3<&-
+echo
+while read -r line; do echo "$line"; done < /proc/self/mountinfo
+echo
+exec "$@""#;
+    const INSIDE: &str = r#"for file in /dev/*; do
+  [ -L "$file" ] || [ -d "$file" ] || echo "$file"
+done
+echo
+while read -r line; do echo "$line"; done < /proc/self/mountinfo"#;
+    let shell = shell().ok_or_else(|| fail("this host has no shell"))?;
+    let mut program = shell.to_vec();
+    program.extend(["-c", OUTSIDE, "sh", LAUNCHER, "--clearenv"]);
+    let mut command = View::command(&program, false);
+    command
+        .env_clear()
+        .args(["--ro-bind", "/", "/"])
+        .args(ISOLATION)
+        .arg("--")
+        .args(shell)
+        .args(["-c", INSIDE])
+        .stdin(Stdio::null());
+    let output = run(command, view)?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(refused(&diagnostic(&stderr, "bwrap failed")));
+    }
+    match writable(&String::from_utf8_lossy(&output.stdout)) {
+        None => Ok(()),
+        Some(device) => Err(fail(&format!("{device} is not read-only"))),
+    }
+}
+
+/// Run `command`, from [View::command], in `view`.
+fn run(mut command: Command, view: &View) -> Result<std::process::Output, SandboxError> {
+    agent_bridle_fdguard::deny_inherited_fds(&mut command);
+    let view = view.try_clone().map_err(|error| fail(&error.to_string()))?;
+    command
+        .fd_mappings(view.mappings().collect())
+        .map_err(|error| fail(&error.to_string()))?;
+    command.output().map_err(SandboxError::Launch)
+}
+
+/// The first device in what [check] prints that has no read-only mount.
+fn writable(text: &str) -> Option<String> {
+    let parts: Vec<&str> = text.splitn(4, "\n\n").collect();
+    let &[input, outside, devices, inside] = parts.as_slice() else {
+        return Some("/dev".into());
+    };
+    let own = outside
+        .lines()
+        .find(|line| line.split(' ').next() == Some(input));
+    if !own.is_some_and(|line| {
+        options(line)
+            .keys()
+            .any(|path| is_read_only(&options(line), path))
+    }) {
+        return Some("the standard input".into());
+    }
+    // It always has this one.
+    if !devices.lines().any(|device| device == DEVICES[0]) {
+        return Some(DEVICES[0].into());
+    }
+    let mounts = options(inside);
+    let open = devices
+        .lines()
+        .find(|device| !is_read_only(&mounts, device));
+    open.map(String::from)
+}
+
+/// The hints are about hosts that refuse namespaces, so only a failure of
+/// Bubblewrap gets one, see [refused].
+fn fail(reason: &str) -> SandboxError {
+    SandboxError::Setup {
+        hint: SandboxHint::Unknown,
+        message: message(reason),
+    }
+}
+
+fn refused(reason: &str) -> SandboxError {
+    let message = message(reason);
+    SandboxError::Setup {
+        hint: SandboxHint::for_failure(&message),
+        message,
+    }
+}
+
+fn message(reason: &str) -> String {
+    format!("could not mount the devices read-only: {reason}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Asks for the mode, owner and time that a file already has.
+    const CHANGES: &str = r#"for file in /dev/null /dev/zero /dev/full /dev/random /dev/urandom /dev/tty /proc/self/fd/0; do
+  chmod "$(stat -Lc %a "$file")" "$file"
+  chown "$(stat -Lc %u "$file")" "$file"
+  touch -cr "$file" "$file"
+done 2>&1"#;
+
+    fn sandbox(view: &View, script: &str) -> String {
+        let mut command = View::command(&[LAUNCHER, "--clearenv"], false);
+        command
+            .args(["--ro-bind", "/", "/"])
+            .args(ISOLATION)
+            .args(["--setenv", "LC_ALL", "C"])
+            .args(["--", "/bin/sh", "-c", script])
+            .stdin(Stdio::null());
+        let output = run(command, view).unwrap();
+        String::from_utf8(output.stdout).unwrap()
+    }
+
+    #[test]
+    fn devices_work_and_cannot_be_changed() {
+        if crate::check_sandbox().is_err() {
+            return;
+        }
+        let view = prepare().unwrap();
+        check(&view).unwrap();
+        let text = sandbox(&view, CHANGES);
+        let refused = text.matches("Read-only file system").count();
+        assert_eq!((refused, text.lines().count()), (21, 21), "{text}");
+        // Also for a program that makes a namespace of its own, if it can.
+        let nested = "unshare -Ur true 2>/dev/null || { echo none; exit; }
+            unshare -Urm sh -c 'mount -o remount,bind,rw /dev/null; umount /dev/null
+            chmod 666 /dev/null' 2>&1";
+        let text = sandbox(&view, nested);
+        assert!(
+            text == "none\n" || text.contains("Read-only file system"),
+            "{text}"
+        );
+        let used = "echo x > /dev/null && echo x > /dev/zero && : <> /dev/null
+            echo x 2>/dev/null > /dev/full || echo full
+            for file in zero full random urandom; do head -c 3 /dev/$file | wc -c; done
+            cat /dev/null; cat; ls -l /dev/null | cut -c 1-10";
+        assert_eq!(sandbox(&view, used), "full\n3\n3\n3\n3\ncrw-rw-rw-\n");
+    }
+
+    #[test]
+    fn only_the_owner_of_the_devices_gets_a_view() {
+        if crate::check_sandbox().is_err() {
+            return;
+        }
+        assert_eq!(view().unwrap().is_some(), owned());
+    }
+
+    #[test]
+    fn every_device_needs_a_read_only_mount() {
+        let mount = |id: u32, path: &str, options: &str| {
+            format!("{id} 80 0:5 /x {path} {options},nosuid - tmpfs tmpfs rw\n")
+        };
+        let text = |input: &str, null: &str, tty: &str| {
+            format!(
+                "90\n\n{}{}\n/dev/null\n/dev/tty\n\n{}{}",
+                mount(89, "/", "rw"),
+                mount(90, "/dev/null", input),
+                mount(91, "/dev/null", null),
+                mount(92, "/dev/tty", tty),
+            )
+        };
+        assert_eq!(writable(&text("ro", "ro", "ro")), None);
+        for (text, expected) in [
+            (text("rw", "ro", "ro"), "the standard input"),
+            (text("ro", "rw", "ro"), "/dev/null"),
+            (text("ro", "ro", "rw"), "/dev/tty"),
+            (String::new(), "/dev"),
+        ] {
+            assert_eq!(writable(&text).as_deref(), Some(expected));
+        }
+    }
+}
