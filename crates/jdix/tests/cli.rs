@@ -2051,7 +2051,15 @@ fn programs_behind_a_system_link_are_not_the_packages() {
     let fx = Fixture::new();
     let tree = Node::Dir(vec![("bin", Node::Link("/var/lib/cups"))]);
     fx.publish("hello", &tree, &fx.trusted);
-    fx.publish("fail", &fail_tree(), &fx.trusted);
+    let Node::Dir(mut tree) = fail_tree() else {
+        unreachable!()
+    };
+    let Node::Dir(bin) = &mut tree[0].1 else {
+        unreachable!()
+    };
+    let broken = b"#!/no-such-interpreter\n".to_vec();
+    bin.insert(0, ("broken", Node::File(broken, true)));
+    fx.publish("fail", &Node::Dir(tree), &fx.trusted);
     let out = fx
         .jdix()
         .args(["x", ".#hello", "--", "no-such-program"])
@@ -2067,7 +2075,7 @@ fn programs_behind_a_system_link_are_not_the_packages() {
         use std::os::unix::fs::PermissionsExt;
         let host = fx.base.join("cups");
         fs::create_dir(&host).unwrap();
-        for name in ["hello", "fail"] {
+        for name in ["hello", "fail", "broken"] {
             fs::write(host.join(name), "#!/bin/sh\necho the host\n").unwrap();
             fs::set_permissions(host.join(name), fs::Permissions::from_mode(0o755)).unwrap();
         }
@@ -2117,6 +2125,16 @@ fn programs_behind_a_system_link_are_not_the_packages() {
             .output()
             .unwrap();
         assert_eq!(out.status.code(), Some(3), "{}", stderr(&out));
+        // Also if that one doesn't start.
+        let out = bwrap(env!("CARGO_BIN_EXE_jdix"))
+            .args(["x", ".#fail", ".#hello", "--", "broken"])
+            .output()
+            .unwrap();
+        assert_failure(
+            &out,
+            1,
+            "error: unable to execute 'broken': No such file or directory\n",
+        );
     }
 }
 
