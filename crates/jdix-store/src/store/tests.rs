@@ -615,6 +615,31 @@ fn rejects_descendants_that_only_fit_under_a_short_stage_name() {
     assert_eq!(fs::read_dir(&store).unwrap().count(), 0);
 }
 
+// What a process that dies while [jdix_core::sealed] has a directory opened up
+// leaves behind: before the rename a stage, after it an unsealed object.
+#[test]
+fn a_publication_that_died_opened_up_is_cleared_or_refused() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = temp.path().join("store");
+    private_dir(&store).unwrap();
+    let writable = fs::Permissions::from_mode(0o755);
+    let stage = Stage::new(&store, NAME.len()).unwrap().dir.keep();
+    fs::create_dir(stage.join("bin")).unwrap();
+    fs::set_permissions(stage.join("bin"), fs::Permissions::from_mode(0o555)).unwrap();
+    fs::set_permissions(&stage, writable.clone()).unwrap();
+    let archive = tree("bin", "bin");
+    let cache = Cache::new(&archive, &archive);
+    let object = store.join(NAME);
+    cache.install(&store).unwrap();
+    assert!(!stage.exists());
+    assert_eq!(object.metadata().unwrap().mode() & 0o7777, 0o555);
+
+    fs::set_permissions(&object, writable).unwrap();
+    assert!(cache.install(&store).is_err());
+    // Refused, not taken for the object or changed.
+    assert_eq!(object.metadata().unwrap().mode() & 0o7777, 0o755);
+}
+
 #[test]
 fn stalled_cleanup_does_not_block_an_unrelated_install() {
     let temp = tempfile::tempdir().unwrap();

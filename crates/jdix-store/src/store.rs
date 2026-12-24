@@ -1165,7 +1165,7 @@ fn try_lock_stage(path: &Path) -> io::Result<Option<StoreLock>> {
 struct Stage {
     // Drop the temporary tree before releasing the lock, including on errors.
     dir: tempfile::TempDir,
-    _lock: StoreLock,
+    lock: StoreLock,
 }
 
 impl Stage {
@@ -1176,7 +1176,7 @@ impl Stage {
                 .rand_bytes(len - STAGE_PREFIX.len())
                 .tempdir_in(store)?;
             if let Some(lock) = try_lock_stage(dir.path())? {
-                return Ok(Self { dir, _lock: lock });
+                return Ok(Self { dir, lock });
             }
             // A sweep claimed the still-empty directory between mkdir and
             // lock. Leave removal to that sweep and choose another name.
@@ -2140,7 +2140,9 @@ fn verify_staged(
 /// holds any publication lock.
 fn rename_staged(staged: &mut Staged, path: &Path, links: &nar::Links) -> io::Result<bool> {
     let renamed = links.check_deferred(&staged.deferred).and_then(|()| {
-        match jdix_core::sealed::rename_path_noreplace(&staged.tree, path) {
+        // The stage's lock is on the tree itself if that is a directory.
+        let lock = &staged.stage.lock;
+        match jdix_core::sealed::rename_path_noreplace_locked(lock, &staged.tree, path) {
             Ok(()) => Ok(true),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(false),
             Err(e) => Err(e),
