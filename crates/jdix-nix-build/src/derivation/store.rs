@@ -1166,6 +1166,22 @@ pub(crate) fn remove_tree(path: &Path) -> io::Result<()> {
     }
 }
 
+/// The options in the value of `JAVA_TOOL_OPTIONS`: separated by white space,
+/// except within single or double quotes, which are not part of them.
+fn java_options(value: &str) -> Vec<String> {
+    let mut options = vec![String::new()];
+    let mut quote = None;
+    for char in value.chars() {
+        match quote {
+            Some(end) if char == end => quote = None,
+            None if matches!(char, '"' | '\'') => quote = Some(char),
+            None if char.is_ascii_whitespace() => options.push(String::new()),
+            _ => options.last_mut().unwrap().push(char),
+        }
+    }
+    options
+}
+
 /// Settings for the builder of a fixed output in the macOS sandbox, which only
 /// gives it IPv4 connections to other hosts. The derivation's own values win.
 fn settle_network(env: &mut BTreeMap<String, String>) {
@@ -1179,7 +1195,12 @@ fn settle_network(env: &mut BTreeMap<String, String>) {
     env.entry("DOTNET_SYSTEM_NET_DISABLEIPV6".into())
         .or_insert_with(|| "1".into());
     let java = env.entry("JAVA_TOOL_OPTIONS".into()).or_default();
-    if !java.contains("java.net.preferIPv4Stack") {
+    let chosen = java_options(java).iter().any(|option| {
+        option
+            .strip_prefix("-Djava.net.preferIPv4Stack")
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('='))
+    });
+    if !chosen {
         if !java.is_empty() {
             java.push(' ');
         }
@@ -1329,12 +1350,24 @@ mod tests {
             (None, ipv4.to_owned()),
             (Some(""), ipv4.to_owned()),
             (Some("-Xmx1g"), format!("-Xmx1g {ipv4}")),
-            (
-                Some("-Djava.net.preferIPv4Stack=false"),
-                "-Djava.net.preferIPv4Stack=false".to_owned(),
-            ),
         ] {
             assert_eq!(settled("JAVA_TOOL_OPTIONS", given), expected);
+        }
+        for own in [
+            "-Djava.net.preferIPv4Stack=false",
+            "-Xmx1g\t-Djava.net.preferIPv4Stack",
+            "'-Djava.net.preferIPv4Stack=true' -Xmx1g",
+            "-Djava.net.\"preferIPv4Stack\"=false",
+        ] {
+            assert_eq!(settled("JAVA_TOOL_OPTIONS", Some(own)), own);
+        }
+        for other in [
+            "-Djava.net.preferIPv4StackSize=1",
+            "-Dmy.java.net.preferIPv4Stack=true",
+            "-Dnote='uses -Djava.net.preferIPv4Stack=true'",
+        ] {
+            let expected = format!("{other} {ipv4}");
+            assert_eq!(settled("JAVA_TOOL_OPTIONS", Some(other)), expected);
         }
         for name in ["DOTNET_SYSTEM_NET_DISABLEIPV6", "MIX_OS_CONCURRENCY_LOCK"] {
             assert!(settled(name, None).len() == 1);

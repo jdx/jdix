@@ -148,14 +148,14 @@ const CONFIGD: &str = r#"(allow mach-lookup (global-name "com.apple.SystemConfig
 /// IPv4 to other hosts, and names from the system's resolver through its
 /// socket. `localhost` stands for every address that this host has at that
 /// moment, so its services stay out of reach. IPv6, also for IPv4 addresses,
-/// and UDP stay closed.
+/// and UDP stay closed. Nothing here is about opening a socket: without a rule
+/// Seatbelt allows that for IP and Unix sockets, and for no other family.
 ///
 /// Later rules win. How Seatbelt combines address filters is not documented,
 /// so any change, also by a later part of the profile, needs the tests below on
 /// every supported macOS. `settle_network` in `derivation/store.rs` tells
 /// programs that would use IPv6.
-const NETWORK: &str = r#"(allow system-socket)
-(allow network-outbound (remote tcp4 "*:*") (remote udp4 "*:*"))
+const NETWORK: &str = r#"(allow network-outbound (remote tcp4 "*:*") (remote udp4 "*:*"))
 (deny network-outbound (remote tcp "localhost:*") (remote udp "localhost:*"))
 (deny network-outbound (remote udp "*:*"))
 (allow network-outbound (literal "/private/var/run/mDNSResponder"))
@@ -332,7 +332,8 @@ fn launch(profile: Profile, cwd: &Path, builder: &Command) -> Result<Command, Bu
 pub(crate) mod tests {
     use super::*;
     use rustix::net::sockopt::set_socket_broadcast;
-    use rustix::net::{AddressFamily, SendFlags, SocketType, sendto, socket};
+    use rustix::net::{AddressFamily, Protocol, SendFlags, SocketType, sendto, socket};
+    use std::ffi::OsStr;
     use std::io::Write;
     use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV6, TcpListener, TcpStream, UdpSocket};
     use std::os::unix::fs::PermissionsExt;
@@ -456,30 +457,58 @@ pub(crate) mod tests {
     fn the_network_rules_are_the_tested_ones() {
         assert_eq!(
             NETWORK,
-            "(allow system-socket)\n\
-             (allow network-outbound (remote tcp4 \"*:*\") (remote udp4 \"*:*\"))\n\
+            "(allow network-outbound (remote tcp4 \"*:*\") (remote udp4 \"*:*\"))\n\
              (deny network-outbound (remote tcp \"localhost:*\") (remote udp \"localhost:*\"))\n\
              (deny network-outbound (remote udp \"*:*\"))\n\
              (allow network-outbound (literal \"/private/var/run/mDNSResponder\"))\n"
         );
         assert!(!NETWORK_SERVICES.contains("network"));
+        assert!(!NETWORK_SERVICES.contains("socket"));
     }
 
     /// Set to the targets in the sandboxed process of the test below.
     const TARGETS: &str = "JDIX_TEST_TARGETS";
+    /// The path of the target `unix`.
+    const UNIX_TARGET: &str = "JDIX_TEST_UNIX_TARGET";
+
+    /// This test in the sandbox, with `rules` and the variables `env`. Returns
+    /// what it prints up to `end`. The program is a copy in `dir`, since the
+    /// target directory may be one that the sandbox sees under another path.
+    fn run_probe(dir: &Path, rules: &str, env: &[(&str, &OsStr)], end: &str) -> String {
+        let probe = dir.join("probe");
+        if !probe.exists() {
+            fs::copy(std::env::current_exe().unwrap(), &probe).unwrap();
+        }
+        let mut profile = profile(&[], &[dir.to_owned()]);
+        profile.text.push_str(rules);
+        let mut builder = Command::new(&probe);
+        builder
+            .env_clear()
+            .envs(env.iter().copied())
+            .args(["--exact", "--nocapture"])
+            .arg(std::thread::current().name().unwrap());
+        let output = launch(profile, dir, &builder).unwrap().output().unwrap();
+        // One that didn't start or finish says nothing about the rules.
+        assert!(output.status.success(), "{output:?}");
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert!(text.contains(end), "{text}");
+        text
+    }
 
     /// How Seatbelt matches addresses is not documented, so ask it.
     #[test]
     fn network_builds_cannot_reach_this_host() {
         if let Ok(targets) = std::env::var(TARGETS) {
-            return targets.split(' ').for_each(contact);
+            targets.split(' ').for_each(contact);
+            return println!("tried all");
         }
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().canonicalize().unwrap();
         let (sender, received) = std::sync::mpsc::channel();
         let v4 = listen("0.0.0.0", &sender);
         let v6 = listen("::", &sender);
-        let path = dir.join("socket");
+        // Neither character may break the probe.
+        let path = dir.join("a =socket");
         let unix = UnixListener::bind(&path).unwrap();
         std::thread::spawn({
             let sender = sender.clone();
@@ -490,7 +519,7 @@ pub(crate) mod tests {
                 }
             }
         });
-        let mut targets = vec![format!("unix={}", path.display())];
+        let mut targets = vec!["unix".to_owned()];
         for address in host_addresses() {
             let port = if address.contains(':') && !address.contains("::ffff:") {
                 v6
@@ -500,21 +529,14 @@ pub(crate) mod tests {
             targets.extend(["tcp", "udp"].map(|kind| format!("{kind}={address}={port}")));
         }
 
-        let test = std::env::current_exe().unwrap();
+        let joined = targets.join(" ");
         let reached = |rules: &str| {
-            let mut profile = profile(std::slice::from_ref(&test), std::slice::from_ref(&dir));
-            profile.text.push_str(rules);
-            let mut builder = Command::new(&test);
-            builder
-                .env_clear()
-                .env(TARGETS, targets.join(" "))
-                .args(["--exact", "--nocapture"])
-                .arg(std::thread::current().name().unwrap());
-            let output = launch(profile, &dir, &builder).unwrap().output().unwrap();
-            assert!(output.status.success(), "{output:?}");
-            let text = String::from_utf8(output.stdout).unwrap();
-            // It got to the end.
-            assert_eq!(text.matches("tried ").count(), targets.len(), "{text}");
+            let env = [
+                (TARGETS, OsStr::new(&joined)),
+                (UNIX_TARGET, path.as_os_str()),
+            ];
+            let text = run_probe(&dir, rules, &env, "tried all");
+            assert_eq!(text.matches("tried ").count(), targets.len() + 1, "{text}");
             let moment = std::time::Duration::from_millis(500);
             std::iter::from_fn(|| received.recv_timeout(moment).ok()).collect::<BTreeSet<String>>()
         };
@@ -535,6 +557,62 @@ pub(crate) mod tests {
             reached(&[NETWORK, NETWORK_SERVICES].concat()),
             BTreeSet::new()
         );
+    }
+
+    /// Set in the sandboxed process of the test below.
+    const OPEN_ALL: &str = "JDIX_TEST_OPEN_ALL";
+
+    #[test]
+    fn network_builds_only_open_ip_and_unix_sockets() {
+        if std::env::var_os(OPEN_ALL).is_some() {
+            return open_all();
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().canonicalize().unwrap();
+        let opened = |rules: &str| {
+            let text = run_probe(&dir, rules, &[(OPEN_ALL, OsStr::new("1"))], "tried all");
+            text.lines()
+                .filter_map(|line| line.strip_prefix("opened "))
+                .map(|line| line.split_once(' ').unwrap())
+                .map(|(family, kind)| (family.parse().unwrap(), kind.parse().unwrap()))
+                .collect::<BTreeSet<(u16, u32)>>()
+        };
+        let expected: BTreeSet<_> = [
+            AddressFamily::UNIX,
+            AddressFamily::INET,
+            AddressFamily::INET6,
+        ]
+        .into_iter()
+        .flat_map(|family| {
+            [SocketType::STREAM, SocketType::DGRAM].map(|kind| (family.as_raw(), kind.as_raw()))
+        })
+        .collect();
+        // The attempts work: Seatbelt is what refuses the others.
+        let all = opened(&[NETWORK, "(allow system-socket)"].concat());
+        assert!(
+            all.is_superset(&expected) && all.len() > expected.len(),
+            "{all:?}"
+        );
+        assert_eq!(opened(&[NETWORK, NETWORK_SERVICES].concat()), expected);
+    }
+
+    /// Try to open a socket of each family, type and protocol.
+    fn open_all() {
+        println!();
+        for family in 0..=255 {
+            for kind in 0..=8 {
+                let opens = (0..=255).any(|protocol| {
+                    let protocol = std::num::NonZeroU32::new(protocol);
+                    let (family, kind) =
+                        (AddressFamily::from_raw(family), SocketType::from_raw(kind));
+                    socket(family, kind, protocol.map(Protocol::from_raw)).is_ok()
+                });
+                if opens {
+                    println!("opened {family} {kind}");
+                }
+            }
+        }
+        println!("tried all");
     }
 
     /// Report what arrives at `address` over TCP and UDP. Returns the port.
@@ -622,7 +700,8 @@ pub(crate) mod tests {
     fn contact(target: &str) {
         let parts: Vec<&str> = target.split('=').collect();
         match parts[..] {
-            ["unix", path] => {
+            ["unix"] => {
+                let path = std::env::var_os(UNIX_TARGET).unwrap();
                 if let Ok(mut stream) = UnixStream::connect(path) {
                     let _ = stream.write_all(target.as_bytes());
                 }

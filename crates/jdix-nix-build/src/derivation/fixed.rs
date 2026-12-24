@@ -427,17 +427,6 @@ impl Pin {
         Ok((pin, fixed.out))
     }
 
-    /// Why the builder may have failed on macOS, see the network rules of the
-    /// sandbox there. A download it can't make rarely says so itself.
-    #[cfg(any(target_os = "macos", test))]
-    pub(super) fn builder_failed(&self, status: std::process::ExitStatus) -> BuildError {
-        self.failed(&format!(
-            "builder failed with {status}. On macOS, jdix only gives such a builder IPv4 TCP \
-             connections to other machines: a download over IPv6 or UDP, or from this machine, \
-             fails"
-        ))
-    }
-
     fn failed(&self, reason: &str) -> BuildError {
         BuildError::Fixed {
             drv: self.drv.clone(),
@@ -2885,23 +2874,6 @@ fn parse_inline_shell_file(script: &str) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[cfg(unix)]
-    #[test]
-    fn a_failed_builder_on_macos_names_the_limits_of_its_network() {
-        use std::os::unix::process::ExitStatusExt;
-        let pin = Pin {
-            drv: "source.drv".into(),
-            method: Method::Flat,
-            hash: Hash::Sha256([0; 32]),
-        };
-        let error = pin.builder_failed(std::process::ExitStatus::from_raw(7 << 8));
-        assert!(matches!(&error, BuildError::Fixed { drv, .. } if drv == "source.drv"));
-        let text = error.to_string();
-        assert!(
-            text.contains("exit status: 7") && text.contains("only gives such a builder IPv4 TCP")
-        );
-    }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
