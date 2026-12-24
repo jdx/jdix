@@ -300,9 +300,13 @@ pub fn parse_installable(text: &str, home: Option<&Path>) -> Result<Installable>
 /// Whether a `scheme://` URL can be requested as far as its port goes. In
 /// `https://user:pass`, the port is the begin of a password.
 fn valid_port(url: &str) -> bool {
-    let Some((_, rest)) = url.split_once("://") else {
+    let Some((scheme, rest)) = url.split_once("://") else {
         return true;
     };
+    // The `://` in `path:./a://b:c` or `./a://b:c` is a part of a local path.
+    if scheme == "path" || scheme.contains([':', '/']) {
+        return true;
+    }
     let authority = rest.split(['/', '?']).next().unwrap_or(rest);
     let place = authority.rsplit('@').next().unwrap_or(authority);
     // The colons of an IPv6 address are in brackets.
@@ -408,9 +412,9 @@ mod tests {
             "gitlab",
         ] {
             for at in ["@", "%40", "%2540"] {
-                for password in ["12#SECRET", "SECRET#x", "a/SECRET#b/SECRET", "a?b#SECRET"] {
-                    let text = format!("{scheme}://user:{password}{at}h.example/x.tar.gz");
-                    if password.starts_with("12") && scheme.to_lowercase().contains("http") {
+                for part in ["12#SECRET", "SECRET#x", "a/SECRET#b/SECRET", "a?b#SECRET"] {
+                    let text = format!("{scheme}://user:{part}{at}h.example/x.tar.gz");
+                    if part.starts_with("12") && scheme.to_lowercase().contains("http") {
                         // `user:12` can be a host with a port.
                         continue;
                     }
@@ -437,6 +441,8 @@ mod tests {
             "git+file:///a:b/c",
             "github:o/r",
             "path:/a:b",
+            "path:./a://b:src",
+            "./a://b:src",
         ] {
             let text = format!("{flake}#\"pkg@1:2\"");
             match parse_installable(&text, None).unwrap() {

@@ -72,10 +72,11 @@ fn shown(link: &str) -> Option<String> {
 fn claimed_hashes(link: &str) -> impl Iterator<Item = String> {
     let link = link.split('#').next().unwrap_or(link);
     let query = link.split_once('?').map_or("", |(_, query)| query);
-    query.split('&').filter_map(move |part| {
+    query.split('&').filter_map(|part| {
         let (name, value) = part.split_once('=')?;
-        decode(link, name).ok().filter(|name| name == "narHash")?;
-        let hash = decode(link, value).ok()?;
+        // No error is shown, so it need not quote the link.
+        decode("", name).ok().filter(|name| name == "narHash")?;
+        let hash = decode("", value).ok()?;
         canonical_nar_hash(&hash).map(|_| hash)
     })
 }
