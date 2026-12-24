@@ -1013,6 +1013,79 @@ fn implicit_flake_utils_requires_the_exact_indirect_pin_and_required_argument() 
     assert!(reconcile(source, &graph.to_string()).is_err());
 }
 
+// Checked with Nix 2.36.0, which takes the name as a registry ID and keeps the lock.
+#[test]
+fn an_input_declared_without_a_source_is_the_registry_input_of_its_name() {
+    let lib = pin();
+    let parts = json!({
+        "inputs": {"nixpkgs-lib": ["lib"]},
+        "original": {"type":"indirect","id":"flake-parts"},
+        "locked": {"type":"github","owner":"hercules-ci","repo":"flake-parts","rev":REV,
+                   "narHash":"sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}
+    });
+    let graph = json!({"version":7,"root":"app","nodes":{
+        "app":{"inputs":{"lib":"lib","flake-parts":"parts"}}, "lib":lib, "parts":parts
+    }});
+    let source = |inputs: &str| flake(&format!(r#"lib.url = "github:tools/helpers"; {inputs}"#));
+    let follows = r#"flake-parts.inputs.nixpkgs-lib.follows = "lib";"#;
+    for inputs in [
+        follows,
+        r#"flake-parts = { flake = true; inputs.nixpkgs-lib.follows = "lib"; };"#,
+        "flake-parts = { };",
+        "flake-parts.flake = true;",
+    ] {
+        let lock = graph.to_string();
+        assert_eq!(
+            reconcile(&source(inputs), &lock),
+            Ok(resolve(&lock).unwrap()),
+            "{inputs}"
+        );
+    }
+    let mismatch = Err(Error::DeclarationMismatch("flake-parts".into()));
+    for inputs in [
+        // Without any declaration, only an outputs argument names an input.
+        "",
+        r#"flake-parts.follows = "lib";"#,
+        r#"flake-parts.inputs.nixpkgs-lib.follows = "flake-parts";"#,
+        r#"flake-parts.inputs.nixpkgs-lib.url = "github:tools/helpers";"#,
+        r#"flake-parts = { url = "github:hercules-ci/flake-parts"; };"#,
+        r#"flake-parts = { type = "indirect"; id = "other"; };"#,
+    ] {
+        assert_eq!(
+            reconcile(&source(inputs), &graph.to_string()),
+            mismatch,
+            "{inputs}"
+        );
+    }
+    assert!(reconcile(&source("flake-parts.flake = 1;"), &graph.to_string()).is_err());
+    for original in [
+        json!({"type":"github","owner":"hercules-ci","repo":"flake-parts"}),
+        json!({"type":"indirect","id":"flake-parts","ref":"main"}),
+        json!({"type":"indirect","id":"flake-parts","rev":REV}),
+        json!({"type":"indirect","id":"flake-utils"}),
+    ] {
+        let mut other = graph.clone();
+        other["nodes"]["parts"]["original"] = original.clone();
+        assert!(
+            reconcile(&source(follows), &other.to_string()).is_err(),
+            "{original}"
+        );
+    }
+    let mut other = graph.clone();
+    other["nodes"]["parts"]["locked"]["owner"] = json!("demo");
+    assert!(reconcile(&source(follows), &other.to_string()).is_err());
+    // The ID is the input's name, not that of the locked flake.
+    let mut other = graph.clone();
+    other["nodes"]["app"]["inputs"] = json!({"lib":"lib","parts":"parts"});
+    assert_eq!(
+        reconcile(
+            &source(r#"parts.inputs.nixpkgs-lib.follows = "lib";"#),
+            &other.to_string()
+        ),
+        Err(Error::DeclarationMismatch("parts".into()))
+    );
+}
+
 #[test]
 fn bare_nixpkgs_requires_a_matching_indirect_pin_without_a_ref() {
     let root = "{ outputs = { self, nixpkgs }: {}; }";
