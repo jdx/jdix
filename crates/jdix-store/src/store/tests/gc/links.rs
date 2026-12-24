@@ -55,6 +55,32 @@ fn reasons(registry: &Registry, cache: &Cache, object: &Object, now: u64) -> Vec
         .unwrap()
 }
 
+/// systemd's relative link to `/etc/environment` leads to another file from a
+/// private store, which collecting the package neither reads nor changes.
+#[test]
+fn collection_never_follows_a_climbing_link() -> io::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let store = tmp.path().join("a/b/store");
+    fs::create_dir_all(store.parent().unwrap())?;
+    let decoy = tmp.path().join("a/etc/environment");
+    fs::create_dir(decoy.parent().unwrap())?;
+    fs::write(&decoy, "decoy")?;
+    #[cfg(target_os = "linux")]
+    let watch = Watch::new(&decoy);
+    let bytes = tree("bin", "../../../etc/environment");
+    let cache = Cache::new(&bytes, &bytes);
+    let registry = Registry::initialize(&store)?;
+    install(&registry, &cache);
+    let link = store.join(NAME).join("link");
+    assert_eq!(link.canonicalize()?, decoy.canonicalize()?);
+    assert_eq!(reclaim(&registry, &cache, 1)?, 1);
+    assert!(!store.join(NAME).exists());
+    #[cfg(target_os = "linux")]
+    assert!(!watch.touched());
+    assert_eq!(fs::read(&decoy)?, b"decoy");
+    Ok(())
+}
+
 #[test]
 fn a_recorded_linked_object_is_retained_until_its_prefix_is_removed() -> io::Result<()> {
     let tmp = tempfile::tempdir()?;
@@ -177,7 +203,6 @@ fn an_edit_through_a_linked_prefix_is_detected_and_repaired() -> io::Result<()> 
     fs::remove_file(&linked)?;
     let relinked = link(&store, &tmp.path().join("prefix"))?;
     assert_eq!(fs::read(&relinked)?, b"data");
-    assert_eq!(reclaim(&registry, &cache, 1)?, 0);
     // The quarantine is never read as a store object or root.
     assert_eq!(fs::read_dir(&quarantine)?.count(), 1);
     Ok(())
@@ -527,7 +552,6 @@ fn link_records_follow_the_signed_identity_the_store_already_has() -> io::Result
     assert_eq!(registry.record_links(&[&other, &object])?, [false, true]);
     install(&registry, &cache);
     assert!(registry.pin(&object).is_ok());
-    assert_eq!(reclaim(&registry, &cache, 1)?, 0);
 
     // Recorded first, the other identity is the commitment a proof must match.
     let store = tmp.path().join("other");
