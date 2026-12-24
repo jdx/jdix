@@ -34,7 +34,7 @@ impl Project {
     /// The leaves `a` and `b`; `mid`, with the input `leaf`; `dep`, with the
     /// input `x`; `app`, which gives its own `x` to `dep`; and `top` above both.
     fn new() -> Self {
-        let fx = Fixture::in_memory();
+        let fx = Fixture::new();
         let ca = fx.base.join("ca.pem");
         let app = input("x", "b") + &input("dep", "dep") + &follows("dep/x", "x");
         let top = input("mid", "mid") + &input("app", "app") + &input("app/x", "a");
