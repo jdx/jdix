@@ -311,7 +311,7 @@ fn valid_port(url: &str) -> bool {
     let place = authority.rsplit('@').next().unwrap_or(authority);
     // The colons of an IPv6 address are in brackets.
     match place.rsplit(']').next().and_then(|end| end.split_once(':')) {
-        Some((_, port)) => port.bytes().all(|b| b.is_ascii_digit()),
+        Some((_, port)) => !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()),
         None => true,
     }
 }
@@ -412,7 +412,13 @@ mod tests {
             "gitlab",
         ] {
             for at in ["@", "%40", "%2540"] {
-                for part in ["12#SECRET", "SECRET#x", "a/SECRET#b/SECRET", "a?b#SECRET"] {
+                for part in [
+                    "12#SECRET",
+                    "#SECRET",
+                    "SECRET#x",
+                    "a/SECRET#b/SECRET",
+                    "a?b#SECRET",
+                ] {
                     let text = format!("{scheme}://user:{part}{at}h.example/x.tar.gz");
                     if part.starts_with("12") && scheme.to_lowercase().contains("http") {
                         // `user:12` can be a host with a port.
