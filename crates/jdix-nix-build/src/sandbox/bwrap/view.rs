@@ -722,6 +722,89 @@ mod tests {
         }
     }
 
+    /// The modes a builder sees with Nix 2.36.0. `/opt/tool` stands for the
+    /// parent of any sandbox path, such as `/bin`.
+    const MODES: &str = "\
+/ 750
+/nix 755
+/nix/store 1775
+/build 700
+/tmp 1777
+/etc 555
+/etc/passwd 644
+/etc/group 644
+/etc/hosts 644
+/dev 755
+/dev/shm 1777
+/opt 755
+/opt/tool 755
+";
+    const PRINT_MODES: &str = "stat -c '%n %a' / /nix /nix/store /build /tmp /etc \
+        /etc/passwd /etc/group /etc/hosts /dev /dev/shm /opt /opt/tool";
+
+    /// The output of [store_plan].
+    const OUT: &str = "cccccccccccccccccccccccccccccccc-out";
+
+    #[test]
+    #[ignore = "a helper process of the test below"]
+    fn builds_and_shells_under_a_umask() {
+        let Ok(umask) = std::env::var(EXPECTED) else {
+            return;
+        };
+        let host = tempfile::tempdir().unwrap();
+        for (count, view) in [(3, false), (3, true), (VIEW_PATHS, true)] {
+            FORCED.set(Some(view));
+            let mut plan = plan(host.path(), count);
+            // Its directories are made for it.
+            plan.sandbox_paths
+                .push(("/opt/tool/sh".into(), "/bin/sh".into()));
+            plan.sandbox_paths.sort();
+            let etc = host.path().join(format!("etc-{count}-{view}"));
+            fs::create_dir(&etc).unwrap();
+            StorePlan::write_etc(&etc).unwrap();
+            plan.args = vec!["-c".into()];
+            let (mut command, _) = plan.dev_command(&etc, None, None, None, 1).unwrap();
+            command.arg(format!("{PRINT_MODES}; umask; touch /etc/x /x /nix/x"));
+            let (stdout, stderr) = output(command);
+            // No shell has a `/tmp`, and it keeps the umask of its user.
+            let modes = MODES.replace("/tmp 1777\n", "");
+            assert_eq!(stdout, format!("{modes}{umask}\n"), "{count} {view}");
+            assert_eq!(stderr.matches("Read-only file system").count(), 3);
+
+            plan.args.push(format!(
+                "{{ {PRINT_MODES}; umask; mkdir /build/d; touch /build/f
+                stat -c %a /build/d /build/f; }} > /nix/store/{OUT}
+                ! touch /etc/x /x /nix/x 2>/dev/null"
+            ));
+            let directory = host.path().join(format!("build-{count}-{view}"));
+            plan.directory = directory.clone();
+            plan.execute_trusted().unwrap();
+            let text = fs::read_to_string(directory.join(OUT)).unwrap();
+            assert_eq!(text, format!("{MODES}0022\n755\n644\n"), "{count} {view}");
+            // The private directories are gone.
+            assert_eq!(fs::read_dir(directory).unwrap().count(), 1);
+        }
+    }
+
+    #[test]
+    fn modes_are_those_of_nixs_sandbox_under_any_umask() {
+        if unavailable() {
+            return;
+        }
+        for umask in ["0022", "0077", "0000"] {
+            let run = Command::new("/bin/sh")
+                .args(["-c", "umask $1; exec \"$2\" --exact --ignored sandbox::bwrap::view::tests::builds_and_shells_under_a_umask"])
+                .args(["sh", umask])
+                .arg(std::env::current_exe().unwrap())
+                .env(EXPECTED, umask)
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&run.stdout);
+            assert!(run.status.success(), "{umask}: {stdout}");
+            assert!(stdout.contains("1 passed"), "{umask}: {stdout}");
+        }
+    }
+
     #[test]
     fn a_build_that_gets_no_view_starts_as_usual() {
         if unavailable() {
@@ -918,7 +1001,8 @@ mod tests {
         // fit, so what Bubblewrap accepted without one still starts.
         for (spare, watched) in [(0, false), (2, false), (3, true)] {
             let command = command(most - spare).unwrap();
-            assert_eq!(command.get_program() == "/bin/sh", watched, "{spare}");
+            let status = command.get_args().any(|arg| arg == "--json-status-fd");
+            assert_eq!(status, watched, "{spare}");
             assert_eq!(output(command), direct, "{spare}");
         }
         // What fits neither way is refused.

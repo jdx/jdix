@@ -275,6 +275,20 @@ fn bounded_output(mut command: Command, limit: Duration) -> Option<String> {
     status.success().then(|| text.trim().to_owned())
 }
 
+/// Whether the host's Bubblewrap has `option`.
+fn launcher_lists(option: &str) -> bool {
+    match launcher_output("--help", &HELP) {
+        Some((_, Probe::Ran(Some(help)))) => lists(&help, option),
+        _ => false,
+    }
+}
+
+/// Whether `help`, the output of `bwrap --help`, lists `option`.
+fn lists(help: &str, option: &str) -> bool {
+    help.lines()
+        .any(|line| line.split_whitespace().next() == Some(option))
+}
+
 /// Refuse a command that passes an option the host's Bubblewrap lacks,
 /// naming the release that added it, rather than let Bubblewrap fail with
 /// "Unknown option". `hidden` names options passed outside the command line,
@@ -395,14 +409,10 @@ fn missing_option(
         options.push(option);
         args.by_ref().take(count).for_each(drop);
     }
-    let listed = |option: &str| {
-        help.lines()
-            .any(|line| line.split_whitespace().next() == Some(option))
-    };
     options
         .into_iter()
         .filter_map(|arg| NEWER_OPTIONS.iter().find(|(option, _)| *option == arg))
-        .find(|(option, _)| !listed(option))
+        .find(|(option, _)| !lists(help, option))
         .copied()
 }
 
@@ -509,6 +519,7 @@ fn launch(
         launch.command,
         launch.mappings,
         launch.more,
+        directory.is_some(),
     )?)
 }
 
@@ -542,6 +553,37 @@ fn guarded_sandbox(mut command: Command) -> Command {
     #[cfg(target_os = "linux")]
     agent_bridle_fdguard::deny_inherited_fds(&mut command);
     command
+}
+
+/// Give `path`, which the sandbox made, the mode it has in Nix's sandbox. A
+/// builder can copy these modes into its output, as an initrd does with
+/// `/nix`. Bubblewrap before 0.5.0 can't, and then `path` keeps its own mode.
+/// `path` must not be a mount of a host directory.
+fn chmod(sandbox: &mut Command, mode: &str, path: &str) {
+    if launcher_lists("--chmod") {
+        sandbox.args(["--chmod", mode, path]);
+    }
+}
+
+/// Make the directories that hold `paths`. Bubblewrap would give those it
+/// makes for a mount mode 0700, but these get 0755 as in Nix's sandbox. One
+/// that exists stays as it is.
+fn make_parents<'a>(sandbox: &mut Command, paths: impl IntoIterator<Item = &'a str>) {
+    let parents: std::collections::BTreeSet<_> = paths
+        .into_iter()
+        .flat_map(|path| Path::new(path).ancestors().skip(1))
+        .filter(|parent| parent.parent().is_some())
+        .collect();
+    for parent in parents {
+        sandbox.arg("--dir").arg(parent);
+    }
+}
+
+/// The last steps for a sandbox with `/etc`: modes, and a read-only root.
+fn finish_root(sandbox: &mut Command) {
+    chmod(sandbox, "0555", "/etc");
+    chmod(sandbox, "0750", "/");
+    sandbox.args(["--remount-ro", "/"]);
 }
 
 fn run_probe(system: bool, program: &str) -> io::Result<std::process::Output> {
@@ -588,7 +630,7 @@ pub(super) fn isolate(plan: &BuildPlan, builder: &Command) -> Result<Command, Bu
     check_arguments(count_arguments(&sandbox, 0), plan.inputs.len())?;
     require_options(&sandbox, &[])?;
     #[cfg(target_os = "linux")]
-    let sandbox = watch::watched(sandbox, Vec::new(), 0)?;
+    let sandbox = watch::watched(sandbox, Vec::new(), 0, true)?;
     Ok(sandbox)
 }
 
@@ -611,6 +653,8 @@ pub(crate) fn program_command(
             "--clearenv",
             "--remount-ro",
             "/proc",
+            "--dir",
+            "/nix",
             "--dir",
             "/nix/store",
             "--size",
@@ -714,6 +758,8 @@ pub(crate) fn go_vendor_command(
         "--remount-ro",
         "/proc",
         "--dir",
+        "/nix",
+        "--dir",
         "/nix/store",
         "--size",
         "536870912",
@@ -778,6 +824,7 @@ pub(crate) fn go_vendor_command(
             },
         ],
         0,
+        true,
     )?;
     sandbox.process_group(0).stdin(Stdio::null());
     Ok((
@@ -923,6 +970,9 @@ impl StorePlan {
         // Nix's Linux sandbox and preventing ENOENT for builders/tests that
         // hardcode /tmp instead of $TMPDIR.
         sandbox.args(["--tmpfs", "/tmp"]);
+        chmod(sandbox, "1777", "/tmp");
+        chmod(sandbox, "1777", "/dev/shm");
+        sandbox.args(["--dir", "/nix"]);
         // A view brings the closure with this mount, so nothing may come
         // between the two.
         sandbox.arg("--bind").arg(store).arg("/nix/store");
@@ -996,12 +1046,16 @@ impl StorePlan {
     ) -> Result<Launch, BuildError> {
         use command_fds::FdMapping;
         let mut sandbox = closure_sandbox(closure, &[LAUNCHER]);
-        sandbox.args(["--tmpfs", "/build", "--dir", "/nix/store"]);
+        sandbox.args(["--tmpfs", "/build", "--dir", "/nix", "--dir", "/nix/store"]);
+        chmod(&mut sandbox, "0700", "/build");
+        chmod(&mut sandbox, "1777", "/dev/shm");
         let mut mappings = Vec::new();
         match closure {
             Closure::Direct => self.mount_closure(&mut sandbox)?,
             Closure::View => bind_view(&mut sandbox),
         }
+        // Without a store of its own, a sandbox made this directory.
+        chmod(&mut sandbox, "1775", "/nix/store");
         let mut fd = FREE_FD;
         self.mount_sandbox_paths(&mut sandbox);
         let (mut more, mut hidden): (usize, &[&str]) = (0, &[]);
@@ -1074,7 +1128,10 @@ impl StorePlan {
     ) -> Result<Command, BuildError> {
         let mut sandbox = sandbox_command();
         sandbox.args(["--tmpfs", "/build"]);
+        chmod(&mut sandbox, "0700", "/build");
+        chmod(&mut sandbox, "1777", "/dev/shm");
         sandbox.arg("--ro-bind").arg(inputs).arg(inputs);
+        make_parents(&mut sandbox, ["/bin/sh"]);
         sandbox.arg("--ro-bind").arg(builder).arg("/bin/sh");
         let mut mappings = Vec::new();
         for (index, (name, text)) in files.iter().enumerate() {
@@ -1091,12 +1148,13 @@ impl StorePlan {
                 .arg(etc.join(file))
                 .arg(format!("/etc/{file}"));
         }
-        sandbox.args(["--remount-ro", "/", "--chdir", "/build"]);
+        finish_root(&mut sandbox);
+        sandbox.args(["--chdir", "/build"]);
         for (key, value) in env {
             sandbox.arg("--setenv").arg(key).arg(value);
         }
         sandbox.arg("--").arg(builder).args(&self.args);
-        Ok(watch::watched(sandbox, mappings, more)?)
+        Ok(watch::watched(sandbox, mappings, more, false)?)
     }
 
     fn mount_closure(&self, sandbox: &mut Command) -> io::Result<()> {
@@ -1120,6 +1178,7 @@ impl StorePlan {
     }
 
     fn mount_sandbox_paths(&self, sandbox: &mut Command) {
+        make_parents(sandbox, self.sandbox_paths.iter().map(|(path, _)| &**path));
         for (target, source) in &self.sandbox_paths {
             sandbox.arg("--ro-bind").arg(source).arg(target);
         }
@@ -1132,7 +1191,8 @@ impl StorePlan {
                 .arg(etc.join(file))
                 .arg(format!("/etc/{file}"));
         }
-        sandbox.args(["--remount-ro", "/", "--chdir", "/build"]);
+        finish_root(&mut sandbox);
+        sandbox.args(["--chdir", "/build"]);
         for (key, value) in &self.env {
             sandbox.arg("--setenv").arg(key).arg(value);
         }
@@ -1208,8 +1268,8 @@ mod tests {
             .chain(command.get_args())
             .map(|arg| arg.to_str().unwrap());
         match args.next() {
-            // The shell, `-c`, two scripts around `sh`, and a process ID.
-            Some("/bin/sh") => args.nth(5).unwrap(),
+            // The shell, `-c`, scripts and a process ID.
+            Some("/bin/sh") => args.find(|arg| arg.starts_with('/')).unwrap(),
             program => program.unwrap(),
         }
     }
@@ -1343,6 +1403,8 @@ mod tests {
                 "/private/builds/fixture/etc/passwd",
                 "/etc/passwd",
             ],
+            &["--dir", "/nix"],
+            &["--dir", "/bin"],
             &["--remount-ro", "/", "--chdir", "/build"],
         ] {
             assert!(
