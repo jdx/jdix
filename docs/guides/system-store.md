@@ -28,7 +28,7 @@ Nix binaries embed `/nix/store/<32-char-hash>-<name>` paths in ELF `RPATH`/inter
 - **Safety:** Checksummed archives (ZIP, JAR, tar) whose checksums would be invalidated by byte rewriting are detected and refused rather than silently corrupted. A script followed by a ZIP, such as an Erlang escript or a Python zipapp, is accepted when only the script names store paths: no checksum covers the script, and `jdix` inflates the members to check that none names one. That check reads one level: an archive or compressed file inside a member isn't unpacked. An ELF program or library with one ZIP in its data, such as MuPDF's hyphenation patterns, is accepted under the same condition, but refused if it has a second ZIP, or if a member is itself an archive or compressed file or names a store path in UTF-16.
 
 ::: tip Short prefix hint
-Fixed-width rewriting requires your prefix path to be shorter than the shortest store path in the closure (~45 bytes). If your `$HOME` is long, `jdix` automatically falls back to `~/.mpkg`, or you can set `JDIX_ROOT` / `MISE_NIX_ROOT` to any short private directory.
+Fixed-width rewriting requires your prefix path to be shorter than the shortest store path in the closure (~45 bytes). `jdix` uses `~/.jdix` by default. If your `$HOME` is long, set `JDIX_ROOT` / `MISE_NIX_ROOT` to any short private directory.
 :::
 
 ## Opt-in single-user `/nix/store`

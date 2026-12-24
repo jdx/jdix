@@ -24,7 +24,7 @@ Or with standalone `jdix`:
 jdix dev -- cargo test
 ```
 
-Cache `~/.local/share/jdix/store` and `~/.cache/jdix` across runs for fast warm builds. On self-hosted runners where you control the host, running `jdix store setup` once unlocks zero-relocation `/nix/store` speed.
+Cache `~/.jdix` and `~/.cache/jdix` across runs for fast warm builds. On self-hosted runners where you control the host, running `jdix store setup` once unlocks zero-relocation `/nix/store` speed.
 
 ### Trust in CI
 
