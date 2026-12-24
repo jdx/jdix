@@ -20,6 +20,11 @@ fn flake(inputs: &str, value: &str) -> String {
     format!("{{ {inputs} outputs = inputs: {{ v = {value}; }}; }}")
 }
 
+/// `flake` with an input `nixpkgs` that only the arguments of `outputs` name.
+fn with_argument(flake: &str) -> String {
+    flake.replace("= inputs:", "= inputs@{ nixpkgs, ... }:")
+}
+
 fn input(path: &str, url: &str) -> String {
     let path = path.replace('/', ".inputs.");
     format!(r#"inputs.{path}.url = "{HOST}/{url}.tar.gz"; "#)
@@ -45,6 +50,10 @@ impl Project {
             ("/dep.tar.gz", flake(&input("x", "a"), "x")),
             ("/app.tar.gz", flake(&app, "dep")),
             ("/top.tar.gz", flake(&top, "app")),
+            (
+                "/arg.tar.gz",
+                with_argument(&flake(&input("leaf", "a"), "leaf")),
+            ),
         ];
         let files = files.into_iter().map(|(name, text)| (name, tarball(&text)));
         let proxy = serve(files.collect(), &ca);
@@ -299,6 +308,33 @@ fn other_mismatches_name_no_command() {
     refused(&format!(
         "flake.nix does not fully say where it comes from, {locked}"
     ));
+
+    // Nor does it lock an input that only the arguments of `outputs` name, so
+    // a new lock would lack that of the root, or that of `arg`.
+    let nixpkgs = json!({
+        "locked": {"type": "github", "owner": "NixOS", "repo": "nixpkgs",
+            "rev": "1".repeat(40), "lastModified": 1,
+            "narHash": "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="},
+        "original": {"type": "indirect", "id": "nixpkgs"},
+    });
+    project.write(&input("leaf", "a"), "leaf");
+    project.lock();
+    project.edit(|nodes| {
+        nodes["root"]["inputs"]["nixpkgs"] = json!("nixpkgs");
+        nodes["nixpkgs"] = nixpkgs.clone();
+    });
+    let path = project.fx.flake.join("flake.nix");
+    fs::write(&path, with_argument(&flake(&input("leaf", "b"), "leaf"))).unwrap();
+    refused(&format!(r#"flake.nix has "{HOST}/b.tar.gz", {locked}"#));
+
+    project.write(&(input("arg", "arg") + &input("arg/leaf", "b")), "arg");
+    project.lock();
+    project.edit(|nodes| {
+        nodes["arg"]["inputs"]["nixpkgs"] = json!("nixpkgs");
+        nodes["nixpkgs"] = nixpkgs;
+    });
+    project.write(&input("arg", "arg"), "arg");
+    refused(r#"input "arg/leaf" does not match its lock declaration: the flake.nix of "arg" has"#);
 
     // The lock is not the user's to change, or the command would need the same option.
     project.write(&(mid.clone() + &input("mid/leaf", "b")), "mid");
