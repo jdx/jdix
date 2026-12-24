@@ -18,8 +18,9 @@ cargo-deny = { version = "latest", lazy = true }
 communique = { version = "latest", minimum_release_age = "0s" }
 hk = { version = "latest", minimum_release_age = "0s" }
 arbitre = { version = "latest", minimum_release_age = "0s" }
-# Relocks .github/workflows/actions.lock when the actions group below runs.
-gh-actions-lock = { version = "latest", lazy = true }
+# Relocks .github/workflows/actions.lock when the actions group below runs. Not
+# lazy, because the upgrade action installs only the tools that aren't.
+gh-actions-lock = "latest"
 mr-boxington = { version = "latest", minimum_release_age = "0s" }
 tak = { version = "latest", minimum_release_age = "0s", lazy = true }
 

@@ -18,6 +18,7 @@ use serde_json::Value;
 use serde_json::{Map, json};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
@@ -57,14 +58,41 @@ const INERT: &[(&str, &str)] = &[
     ("PS4", "+ "),
 ];
 
+/// Bash's own variables that no assignment changes. They describe a shell,
+/// so no other program gets them from a capture.
+const READ_ONLY: &[&str] = &[
+    "BASHOPTS",
+    "BASH_VERSINFO",
+    "EUID",
+    "PPID",
+    "SHELLOPTS",
+    "UID",
+];
+
+/// Whether a shell can have a variable of this name. No other name can end up
+/// in a capture, and none may end up in a script.
+fn is_variable_name(name: &str) -> bool {
+    name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        && name.bytes().next().is_some_and(|b| !b.is_ascii_digit())
+}
+
 /// Whether a captured variable makes a shell or another program run code
 /// its value chooses (see [jdix_core::is_code_bearing]). One that is not
 /// exported still counts: it can set a prompt, and it replaces the value of
 /// a variable the caller already exports. There only the exact uppercase
-/// name does anything, so stdenv's own `env` array is not `ENV`.
+/// name does anything, so stdenv's own `env` array is not `ENV`, except for
+/// the lowercase names that hooks and prompt tools read in the shell itself.
 fn code_bearing(name: &str, var: &Value) -> bool {
-    jdix_core::is_code_bearing(name)
-        && (var["type"] == "exported" || !name.bytes().any(|b| b.is_ascii_lowercase()))
+    var["value"]
+        .as_str()
+        .map_or(jdix_core::is_code_bearing(name), |value| {
+            jdix_core::carries_code(name, value)
+        })
+        && (var["type"] == "exported"
+            || !name.bytes().any(|b| b.is_ascii_lowercase())
+            || name.ends_with("_functions")
+            || name.starts_with("starship_")
+            || name.starts_with('_'))
         && !INERT
             .iter()
             .any(|(inert, value)| *inert == name && var["value"] == *value)
@@ -151,13 +179,16 @@ impl Captured {
 
     /// Remove the variables that carry code or steer jdix, mise, Nix or Go,
     /// except those in `accepted`, and return the names removed, sorted.
-    /// `SHELL` and `XDG_DATA_DIRS` are removed too but not returned. stdenv sets
-    /// the first in every shell to its own Bash, and `jdix dev` and mise start
-    /// what it names. Shells load completions from the second, which stdenv
-    /// sets in most shells. A caller that applies or prints the
-    /// shell without running its approved hook does this first, whatever
-    /// form it uses. `accepted` holds the user's `env:<VAR>` grants, never
-    /// names a project chose.
+    ///
+    /// The Bash functions are removed too, except `<name>` for an accepted
+    /// `BASH_FUNC_<name>`, and so are `SHELL`, `BASH` and `XDG_DATA_DIRS`.
+    /// `SHELL` and `BASH` name the shell's own Bash, which `jdix dev` and mise
+    /// start. Shells load completions from `XDG_DATA_DIRS`. None of these is
+    /// returned, since stdenv sets them in most shells.
+    ///
+    /// A caller that applies or prints the shell without running its approved
+    /// hook does this first, whatever form it uses. `accepted` holds the
+    /// user's `env:<VAR>` grants, never names a project chose.
     pub fn data_only(&mut self, accepted: &[&str]) -> Vec<String> {
         let mut removed: Vec<String> = self
             .code_bearing()
@@ -171,11 +202,18 @@ impl Captured {
             for name in &removed {
                 vars.remove(name);
             }
-            for name in ["SHELL", "XDG_DATA_DIRS"] {
+            for name in ["BASH", "SHELL", "XDG_DATA_DIRS"] {
                 if !accepted.iter().any(|n| n.eq_ignore_ascii_case(name)) {
                     vars.remove(name);
                 }
             }
+        }
+        if let Some(functions) = self.env["bashFunctions"].as_object_mut() {
+            functions.retain(|name, _| {
+                accepted
+                    .iter()
+                    .any(|n| n.strip_prefix("BASH_FUNC_") == Some(name))
+            });
         }
         removed
     }
@@ -193,9 +231,11 @@ impl Captured {
 
     /// The Bash script, running the shell hook only when `hook` is set.
     /// Without the hook, nothing in it runs package code: its commands run
-    /// before the captured `PATH` and functions are in place. It still sets
-    /// every captured variable: call [Self::data_only] first to leave out
-    /// those that carry code or steer the user's tools.
+    /// before the captured `PATH` and functions are in place, and it leaves
+    /// the caller's integer variables alone, since Bash evaluates what they
+    /// are set to. It still sets every other captured variable and function:
+    /// call [Self::data_only] first to leave out those that carry code or
+    /// steer the user's tools.
     pub fn script_with(&self, cwd: &Path, hook: bool) -> String {
         let mut out = String::from("unset shellHook\nPATH=${PATH:-}\nnix_saved_PATH=\"$PATH\"\n");
         // Without a value to put before it, the caller's stays as it is.
@@ -211,8 +251,28 @@ impl Captured {
         let local = |text: &str| self.local(cwd, text);
         if let Some(vars) = self.env["variables"].as_object() {
             for (name, var) in vars {
-                if NOT_IN_SCRIPT.contains(&name.as_str()) || (!hook && name == "shellHook") {
+                if NOT_IN_SCRIPT.contains(&name.as_str())
+                    || READ_ONLY.contains(&name.as_str())
+                    || !is_variable_name(name)
+                    || (!hook && name == "shellHook")
+                {
                     continue;
+                }
+                // Bash before 4 has no associative arrays and evaluates the keys
+                // as numbers, so it leaves them out. `BASH_VERSINFO` is
+                // read-only in every Bash.
+                let associative = var["type"] == "associative";
+                if associative {
+                    out += "if [[ ${BASH_VERSINFO[0]} -ge 4 ]]; then\n";
+                }
+                // An integer turns the empty string into a number, whichever
+                // Bash this is and however the variable became one. Then it
+                // gets its own value back. `printf` only fails for a
+                // read-only one, where an assignment would end the script.
+                if !hook {
+                    out += &format!(
+                        "nix_saved_value=${{{name}-}}\nif builtin printf -v {name} %s '' 2>/dev/null; then\nif [[ -n ${name} ]]; then {name}=$nix_saved_value; else\n"
+                    );
                 }
                 match (var["type"].as_str(), &var["value"]) {
                     (Some("exported"), Value::String(v)) => {
@@ -240,9 +300,20 @@ impl Captured {
                         }
                         out += ")\n";
                     }
-                    _ => {}
+                    _ if hook && !associative => {}
+                    // Something has to follow the check above.
+                    _ => out += ":\n",
+                }
+                if !hook {
+                    out += "fi; fi\n";
+                }
+                if associative {
+                    out += "fi\n";
                 }
             }
+        }
+        if !hook {
+            out += "unset nix_saved_value\n";
         }
         out += "PATH=\"$PATH${nix_saved_PATH:+:$nix_saved_PATH}\"\n";
         if data_dirs {
@@ -347,12 +418,62 @@ impl Captured {
             return Vec::new();
         };
         vars.iter()
-            .filter(|(name, _)| !NOT_IN_SCRIPT.contains(&name.as_str()))
+            .filter(|(name, _)| !NOT_IN_SCRIPT.contains(&name.as_str()) && is_variable_name(name))
             .filter_map(|(name, var)| match (var["type"].as_str(), &var["value"]) {
                 (Some("exported"), Value::String(v)) => Some((name.clone(), self.local(cwd, v))),
                 _ => None,
             })
             .collect()
+    }
+
+    /// The environment of a program started in this shell from one that has
+    /// `caller`, without a Bash that loads it: what [Self::script_with]
+    /// without the hook would leave exported, except for functions. Call
+    /// [Self::data_only] first. `temporary` is the program's own directory
+    /// for temporary files.
+    pub fn environment(
+        &self,
+        cwd: &Path,
+        caller: impl IntoIterator<Item = (OsString, OsString)>,
+        temporary: &Path,
+    ) -> BTreeMap<OsString, OsString> {
+        let mut env: BTreeMap<OsString, OsString> = caller.into_iter().collect();
+        for name in ["NIX_BUILD_TOP", "TMP", "TMPDIR", "TEMP", "TEMPDIR"] {
+            env.insert(name.into(), temporary.into());
+        }
+        env.remove(OsStr::new("shellHook"));
+        for (name, var) in self.env["variables"].as_object().into_iter().flatten() {
+            if NOT_IN_SCRIPT.contains(&name.as_str())
+                || READ_ONLY.contains(&name.as_str())
+                || !is_variable_name(name)
+                || name == "shellHook"
+            {
+                continue;
+            }
+            let key = OsStr::new(name);
+            // One that is not exported replaces what the caller exports, and
+            // an array cannot be exported at all.
+            let exported = var["type"] == "exported";
+            match &var["value"] {
+                Value::String(value) if exported || env.contains_key(key) => {
+                    let mut value = OsString::from(self.local(cwd, value));
+                    if ["PATH", "XDG_DATA_DIRS"].contains(&name.as_str())
+                        && let Some(old) = env.get(key).filter(|old| !old.is_empty())
+                    {
+                        if !value.is_empty() {
+                            value.push(":");
+                        }
+                        value.push(old);
+                    }
+                    env.insert(key.into(), value);
+                }
+                Value::Array(_) | Value::Object(_) => {
+                    env.remove(key);
+                }
+                _ => {}
+            }
+        }
+        env
     }
 
     /// The `shellHook` text, when the shell has one.
@@ -362,7 +483,8 @@ impl Captured {
             .filter(|hook| !hook.is_empty())
     }
 
-    /// The host path of the shell's Bash, for `develop`.
+    /// The host path of the shell's Bash, for `develop`. The flake chose it,
+    /// so [Self::data_only] leaves it out.
     pub fn bash(&self) -> Option<PathBuf> {
         let value = self.env["variables"]["BASH"]["value"].as_str()?;
         let path = PathBuf::from(value);
@@ -1327,20 +1449,244 @@ eval \"${shellHook:-}\"
         }
     }
 
+    // On macOS this is Bash 3.2.
     #[test]
-    fn data_only_leaves_out_shell_without_naming_it() {
-        for kind in ["exported", "var"] {
+    fn a_hook_free_script_never_evaluates_a_value_in_any_bash() {
+        let dir = tempfile::tempdir().unwrap();
+        let mark = dir.path().join("ran");
+        let value = format!("BASH_VERSINFO[$(/usr/bin/touch {})0]", mark.display());
+        let mut shell = captured();
+        shell.env["bashFunctions"] = json!({});
+        let vars = shell.env["variables"].as_object_mut().unwrap();
+        vars.clear();
+        for name in ["COUNT", "FIXED", "PLAIN", "SHADOWED"] {
+            vars.insert(name.into(), json!({ "type": "exported", "value": value }));
+        }
+        for name in jdix_core::NUMERIC {
+            vars.insert(
+                (*name).into(),
+                json!({ "type": "exported", "value": value }),
+            );
+        }
+        vars.insert("KEPT".into(), json!({ "type": "var", "value": "new" }));
+        for name in ["LINENO", "LIST", "SECONDS"] {
+            vars.insert(name.into(), json!({ "type": "array", "value": [value] }));
+        }
+        vars.insert(
+            "ZLAST".into(),
+            json!({ "type": "exported", "value": "set" }),
+        );
+        // Not filtered: what a grant lets through is not evaluated either.
+        let script = shell.script_with(Path::new("/work"), false);
+        for before in [
+            "",
+            "unset HISTCMD LINENO OPTIND RANDOM SECONDS\n",
+            "declare -ir FIXED=8\n",
+            "set -eu\n",
+        ] {
+            // Bash 3.2 leaves a function that sets a read-only variable, as
+            // with a plain assignment.
+            if cfg!(target_os = "macos") && before.contains("FIXED") {
+                continue;
+            }
+            let check = format!(
+                "{before}declare -i COUNT=5 LIST=6 SHADOWED=7\nexport KEPT=old\n\
+                 apply() {{\n{script}\n}}\n\
+                 shadow() {{ local SHADOWED=x; unset SHADOWED; apply; }}\nshadow\n\
+                 echo \"$COUNT $SHADOWED ${{#FIXED}} $PLAIN $ZLAST\"\n/usr/bin/env | /usr/bin/grep KEPT\n"
+            );
+            // A read-only one stays, and the script goes on.
+            let fixed = if before.contains("FIXED") {
+                1
+            } else {
+                value.len()
+            };
+            let output = std::process::Command::new("/bin/bash")
+                .args(["--noprofile", "--norc", "-c", &check])
+                .output()
+                .unwrap();
+            let errors = String::from_utf8_lossy(&output.stderr);
+            assert!(!mark.exists(), "{before}{errors}");
+            assert_eq!(
+                String::from_utf8_lossy(&output.stdout),
+                format!("5 7 {fixed} {value} set\nKEPT=new\n"),
+                "{before}{errors}"
+            );
+        }
+    }
+
+    // On macOS this is Bash 3.2, which has no associative arrays.
+    #[test]
+    fn a_key_is_never_evaluated_in_any_bash() {
+        let dir = tempfile::tempdir().unwrap();
+        let mark = dir.path().join("ran");
+        let key = format!("BASH_VERSINFO[$(/usr/bin/touch {})0]", mark.display());
+        let mut shell = captured();
+        shell.env["variables"] = json!({
+            "BASH_VERSINFO": { "type": "array", "value": ["9"] },
+            "MAP": { "type": "associative", "value": { &key: key, "b c": "x" } },
+            "ODD": { "type": "associative", "value": "x" },
+            "LIST": { "type": "array", "value": [format!("[{key}]=x")] },
+            "ZLAST": { "type": "exported", "value": "set" },
+            "shellHook": { "type": "exported", "value": "echo hook $ZLAST" },
+        });
+        for hook in [false, true] {
+            let script = shell.script_with(Path::new("/work"), hook);
+            // The text too, for a host without an old Bash.
+            assert!(!script.contains("BASH_VERSINFO=("), "{script}");
+            for name in ["MAP", "ODD"] {
+                let map = script.find(&format!("{name}=(")).into_iter();
+                for at in map.chain(script.find(&format!("printf -v {name} "))) {
+                    let guard = "\nif [[ ${BASH_VERSINFO[0]} -ge 4 ]]; then\n";
+                    let before = script[..at].rfind(guard).unwrap();
+                    assert!(!script[before..at].contains("\nfi\n"), "{script}");
+                }
+            }
+            // The caller's stays in an old Bash.
+            let check = format!(
+                "MAP=mine\n{script}\necho \"${{BASH_VERSINFO[0]}}\"\n\
+                 if [[ ${{BASH_VERSINFO[0]}} -ge 4 ]]; then echo \"${{MAP[b c]}}\"; else echo \"$MAP\"; fi\n\
+                 echo \"${{LIST[0]}} $ZLAST\"\n"
+            );
+            let output = std::process::Command::new("/bin/bash")
+                .args(["--noprofile", "--norc", "-c", &check])
+                .output()
+                .unwrap();
+            let errors = String::from_utf8_lossy(&output.stderr);
+            assert!(!mark.exists(), "{hook}: {errors}");
+            assert_eq!(errors, "", "{hook}");
+            let text = String::from_utf8_lossy(&output.stdout);
+            let mut lines = text.lines();
+            if hook {
+                assert_eq!(lines.next(), Some("hook set"));
+            }
+            let map = match lines.next().unwrap() {
+                "3" => "mine",
+                _ => "x",
+            };
+            assert_eq!(lines.next(), Some(map), "{hook}");
+            assert_eq!(lines.next(), Some(&*format!("[{key}]=x set")), "{hook}");
+        }
+    }
+
+    #[test]
+    fn data_only_knows_lowercase_hooks_and_ordinary_values() {
+        let mut shell = captured();
+        let vars = shell.env["variables"].as_object_mut().unwrap();
+        for (name, kind, value) in [
+            ("OPTIND", "var", json!("1")),
+            ("preConfigureHooks", "array", json!(["x"])),
+            ("prompt", "var", json!("x")),
+        ] {
+            vars.insert(name.into(), json!({ "type": kind, "value": value }));
+        }
+        let hooks = [
+            "__atuin_prompt_command",
+            "__bp_inside_precmd",
+            "__fzf_awk",
+            "__vsc_original_prompt_command",
+            "_omp_executable",
+            "chpwd_functions",
+            "precmd_functions",
+            "starship_precmd_user_func",
+        ];
+        for name in hooks {
+            vars.insert(name.into(), json!({ "type": "var", "value": "x" }));
+        }
+        assert_eq!(shell.data_only(&[]), hooks);
+        assert!(shell.env["variables"]["prompt"].is_object());
+        shell.env["variables"]["OPTIND"]["value"] = json!("x");
+        assert_eq!(shell.data_only(&[]), ["OPTIND"]);
+        assert_eq!(shell.env["bashFunctions"], json!({}));
+    }
+
+    #[test]
+    fn data_only_leaves_out_the_shells_bash_without_naming_it() {
+        let program = std::env::current_exe().unwrap().display().to_string();
+        for (kind, name, other) in [
+            ("exported", "SHELL", "BASH"),
+            ("var", "SHELL", "BASH"),
+            ("exported", "BASH", "SHELL"),
+            ("var", "BASH", "SHELL"),
+        ] {
             let mut shell = captured();
             let vars = shell.env["variables"].as_object_mut().unwrap();
-            for name in ["SHELL", "shell"] {
-                vars.insert(name.into(), json!({ "type": kind, "value": "/x/sh" }));
+            for name in [name, other, "shell"] {
+                vars.insert(name.into(), json!({ "type": kind, "value": program }));
             }
-            assert!(shell.data_only(&["SHELL"]).is_empty());
-            assert!(shell.env["variables"]["SHELL"].is_object());
+            assert!(shell.bash().is_some());
+            assert!(shell.data_only(&[name]).is_empty());
+            assert!(shell.env["variables"][name].is_object());
+            assert!(shell.env["variables"][other].is_null());
             assert!(shell.data_only(&["CI"]).is_empty());
-            assert!(shell.env["variables"]["SHELL"].is_null());
+            assert!(shell.env["variables"][name].is_null());
             assert!(shell.env["variables"]["shell"].is_object());
+            assert!(shell.bash().is_none());
         }
+    }
+
+    #[test]
+    fn a_programs_environment_is_what_the_script_exports() {
+        let mut shell = captured();
+        let vars = shell.env["variables"].as_object_mut().unwrap();
+        for (name, kind, value) in [
+            ("PATH", "exported", json!("/s/bin")),
+            ("XDG_DATA_DIRS", "exported", json!("/s/share")),
+            ("TMPDIR", "exported", json!("/build")),
+            ("shellHook", "exported", json!("x")),
+            ("SHELLOPTS", "exported", json!("xtrace")),
+            ("A B", "exported", json!("x")),
+            ("set_by_caller", "var", json!("/nix/store/aaaa-shell/x")),
+            ("plain", "var", json!("x")),
+            ("list_of_caller", "array", json!(["x"])),
+        ] {
+            vars.insert(name.into(), json!({ "type": kind, "value": value }));
+        }
+        let run = |caller: &[(&str, &str)]| {
+            let caller = caller.iter().map(|(k, v)| (k.into(), v.into()));
+            shell
+                .environment(Path::new("/work"), caller, Path::new("/t"))
+                .into_iter()
+                .map(|(k, v)| format!("{}={}", k.display(), v.display()))
+                .collect::<Vec<_>>()
+        };
+        let shells = [
+            "FOO=it's",
+            "NIX_BUILD_TOP=/t",
+            "PATH=/s/bin",
+            "TEMP=/t",
+            "TEMPDIR=/t",
+            "TMP=/t",
+            "TMPDIR=/t",
+            "XDG_DATA_DIRS=/s/share",
+            "flags=-L/work/outputs/out/lib",
+            "out=/work/outputs/out",
+        ];
+        assert_eq!(run(&[]), shells);
+        assert_eq!(run(&[("PATH", ""), ("XDG_DATA_DIRS", "")]), shells);
+        let env = run(&[
+            ("BASH_FUNC_mine%%", "() { :; }"),
+            ("FOO", "mine"),
+            ("PATH", "/usr/bin:/bin"),
+            ("TMPDIR", "/mine"),
+            ("list_of_caller", "mine"),
+            ("set_by_caller", "mine"),
+            ("shellHook", "mine"),
+        ]);
+        let mut expected = shells.map(str::to_owned).to_vec();
+        expected[2] = "PATH=/s/bin:/usr/bin:/bin".into();
+        expected.insert(0, "BASH_FUNC_mine%%=() { :; }".into());
+        expected.push("set_by_caller=/work/outputs/out/x".into());
+        assert_eq!(env, expected);
+
+        // An empty search path must not turn into the current directory.
+        shell.env["variables"]["PATH"]["value"] = json!("");
+        let env = shell.environment(
+            Path::new("/work"),
+            [("PATH".into(), "/bin".into())],
+            Path::new("/t"),
+        );
+        assert_eq!(env[OsStr::new("PATH")], "/bin");
     }
 
     #[test]

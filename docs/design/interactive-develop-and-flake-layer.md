@@ -489,7 +489,7 @@ classifies them in `jdix_core::is_code_bearing` (`crates/jdix-core/src/env_code.
 
 | Group | Names | Why |
 |---|---|---|
-| Shell startup | `BASH_ENV`, `ENV`, `HOME`, `ZDOTDIR`, `FPATH`, `XDG_CONFIG_HOME`, `STARSHIP_CONFIG` | the next shell, or its prompt, reads startup files or config from there |
+| Shell startup | `BASH_ENV`, `ENV`, `HOME`, `ZDOTDIR`, `FPATH`, `XDG_CONFIG_HOME`, `STARSHIP_*` | the next shell, or its prompt, reads startup files or config from there |
 | Prompts | `PROMPT_COMMAND`, `PS0`–`PS4`, `PROMPT`, `PROMPT2`–`PROMPT4`, `RPROMPT`, `RPROMPT2`, `RPS1`, `RPS2` | evaluated by the user's interactive shell (prompt expansion runs `$(…)`) |
 | Exported functions | `BASH_FUNC_*`, any name containing `%%` | bash imports them as functions |
 | Dynamic loader | `LD_*`, `DYLD_*`, `NIX_LD`, `NIX_LD_*` | preloads, audit modules, library search paths and nix-ld's loader reach every dynamically linked host program |

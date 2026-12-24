@@ -1,5 +1,5 @@
 use crate::BuildError;
-use jdix_core::progress::Task;
+use jdix_core::{progress::Task, redact};
 use jdix_nix_eval::locked_inputs::{self, FetchPin, Forge, Location};
 use jdix_store::source::{LargeSource, PinnedArchive, TarballLimits, TarballWork};
 use sha2::{Digest, Sha256};
@@ -116,7 +116,7 @@ impl GitSourceInfo {
 /// Archive downloads are plain GETs. A `git` input adds the smart HTTP
 /// requests of Git's protocol version 2: a GET of `info/refs` and POSTs to
 /// `git-upload-pack`, each with the headers given here.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Request<'a> {
     /// An HTTPS URL.
@@ -141,6 +141,21 @@ pub struct Request<'a> {
     /// for a Go module, whose name can be private. A transport that follows
     /// redirects has to refuse any other host before it sends anything there.
     pub hosts: Option<&'a [&'a str]>,
+}
+
+/// Leaves out what can have a credential: user info, the values of headers and
+/// queries, the body and the server's links.
+impl std::fmt::Debug for Request<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let headers: Vec<_> = self.headers.iter().map(|(name, _)| name).collect();
+        let final_url = self.final_url.and_then(OnceLock::get);
+        f.debug_struct("Request")
+            .field("url", &redact::url(self.url))
+            .field("headers", &headers)
+            .field("final_url", &final_url.map(|url| redact::url(url)))
+            .field("hosts", &self.hosts)
+            .finish_non_exhaustive()
+    }
 }
 
 impl FetchedSources {

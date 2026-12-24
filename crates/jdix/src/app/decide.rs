@@ -9,7 +9,7 @@
 //! 6. A command that a person types trusts it, records that and says so. See
 //!    [Who::now] for what counts as that.
 //! 7. For any other, a `shellHook` needs an answer, and `jdix env` and `jdix x`
-//!    leave out the variables that carry code or steer.
+//!    leave out the functions and the variables that carry code or steer.
 //!
 //! What ran without a question in every release, such as `jdix run`, needs no
 //! answer in 4 and 7 either.
@@ -433,8 +433,9 @@ pub enum Vars {
     Loaded,
 }
 
-/// Without a yes, leave out of `captured` the variables that carry code or steer
-/// jdix, mise, Nix or Go, except those that an old grant names. Returns the
+/// Without a yes, leave out of `captured` its Bash, its functions and the
+/// variables that carry code or steer jdix, mise, Nix or Go, except those that an
+/// old grant names. Returns the
 /// warning about that. This is for when strict trust doesn't decide.
 pub fn variables(
     ctx: &Context,
@@ -443,7 +444,7 @@ pub fn variables(
     vars: Vars,
 ) -> Result<Option<String>> {
     let Some(source) = Source::new(flake) else {
-        let left_out = captured.data_only(&[]);
+        let left_out = data_only(captured, &[]);
         return Ok(warning(
             &left_out,
             "this flake is not a local project, so it can't be trusted",
@@ -451,7 +452,7 @@ pub fn variables(
     };
     let who = Who::now(ctx);
     let Some(store) = trust::store_if_any()? else {
-        return variables_unrecorded(captured, &source, who, vars);
+        return variables_unrecorded(captured, &source, who);
     };
     variables_in(&store, captured, &source, who, vars)
 }
@@ -462,11 +463,10 @@ fn variables_unrecorded(
     captured: &mut Captured,
     source: &Source<'_>,
     who: Who,
-    vars: Vars,
 ) -> Result<Option<String>> {
     let around = trust::env_project(source.root)?;
     let mut data = strict::copy(captured);
-    let left_out = data.data_only(&[]);
+    let left_out = data_only(&mut data, &[]);
     let mut why = None;
     if who.ci {
         why = source.foreign(&around, true);
@@ -476,12 +476,20 @@ fn variables_unrecorded(
         }
     }
     let why = why.unwrap_or_else(|| format!("{} is not trusted", shown(&around)));
-    if vars == Vars::Command {
-        strict::without_bash(&mut data);
-    }
     *captured = data;
     let how = "To trust it, set HOME or JDIX_TRUST_DIR, so that jdix has a place to record that";
     Ok(warning(&left_out, &format!("{why}. {how}")))
+}
+
+/// [Captured::data_only], with a word for the functions if other names are left
+/// out too. Nearly every shell has functions, so they alone are no news.
+fn data_only(captured: &mut Captured, accepted: &[&str]) -> Vec<String> {
+    let before = strict::functions(captured);
+    let mut left_out = captured.data_only(accepted);
+    if !left_out.is_empty() && strict::functions(captured) < before {
+        left_out.push("its functions".into());
+    }
+    left_out
 }
 
 fn warning(left_out: &[String], why: &str) -> Option<String> {
@@ -504,7 +512,7 @@ fn variables_in(
         .map(jdix_trust::ProjectGrants::env_names)
         .unwrap_or_default();
     let mut data = strict::copy(captured);
-    let left_out = data.data_only(&accepted);
+    let left_out = data_only(&mut data, &accepted);
     if let Verdict::Record(command) = verdict {
         verdict = match record_typed(store, source, &standing, command) {
             Ok(()) => Verdict::Trusted,
@@ -538,7 +546,8 @@ fn variables_in(
             Some(format!("{root} is not trusted. {trusted} {command}"))
         }
     };
-    // Nothing that starts here may be the project's. A record that isn't
+    // An old grant can name the Bash and functions. Nothing that starts here may
+    // be the project's. A record that isn't
     // understood may have been an ignore.
     let lasting = matches!(verdict, Verdict::Ignored(_) | Verdict::Unclear(_));
     if vars == Vars::Command || lasting {

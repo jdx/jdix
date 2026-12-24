@@ -492,7 +492,7 @@ fn direct_declaration(
     }
     let url = literal(declaration, "url")?;
     let plain = ["http://", "https://", "file://"];
-    if !plain.iter().any(|scheme| url.starts_with(scheme)) || direct::names_archive(url) {
+    if !plain.iter().any(|scheme| url.starts_with(scheme)) || super::names_archive(url) {
         return Ok(true);
     }
     let original = node.original.as_ref().ok_or(Error::InvalidLock)?;

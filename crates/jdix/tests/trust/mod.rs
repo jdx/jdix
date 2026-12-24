@@ -412,7 +412,10 @@ fn a_no_stops_hooks_and_variables_in_every_command() {
                 // A shell loads `jdix env` on every `cd`.
                 let silent = flag == "--ignore" && args[0] == "env";
                 assert_eq!(err.is_empty(), silent, "{args:?}: {err}");
-                assert!(silent || err.contains("PYTHONPATH from"), "{err}");
+                assert!(
+                    silent || err.contains("PYTHONPATH, its functions from"),
+                    "{err}"
+                );
             }
         }
         let shown = done(&fx, &["--show"]);

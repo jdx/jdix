@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::io::{IsTerminal, Write};
 use std::os::unix::process::CommandExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// An OS error as `strerror` prints it, without Rust's `(os error N)`.
@@ -189,7 +189,7 @@ pub struct Enter {
     pub keep: Vec<String>,
     pub profile: Option<PathBuf>,
     /// Without a yes to the project, leave out the variables that carry code
-    /// or steer jdix, mise, Nix or Go.
+    /// or steer jdix, mise, Nix or Go, and the functions.
     pub data_only: bool,
     /// Supply Mesa, as `--gpu` asks.
     pub gpu: bool,
@@ -242,8 +242,30 @@ pub fn enter(ctx: &Context, enter: Enter, argv: Option<Vec<OsString>>) -> Result
     if hook || !data_only {
         decide::still(&flake)?;
     }
-    let script = captured.script_with(&cwd, hook);
     let gcroot = captured.dir(&session.root).display().to_string();
+    let argv = argv.filter(|argv| !argv.is_empty());
+    let kept = || -> Vec<(OsString, OsString)> {
+        enter
+            .keep
+            .iter()
+            .filter_map(|name| std::env::var_os(name).map(|v| (name.into(), v)))
+            .collect()
+    };
+    // Only a yes keeps the shell's own Bash. Without one, nothing but the
+    // command starts.
+    if enter.data_only
+        && !hook
+        && captured.bash().is_none()
+        && let Some(argv) = &argv
+    {
+        let caller = if enter.ignore_environment {
+            kept()
+        } else {
+            std::env::vars_os().collect()
+        };
+        return exec_data(&captured, &cwd, &gcroot, caller, &drivers, argv);
+    }
+    let script = captured.script_with(&cwd, hook);
     let prompt = prompt(ctx, &session.applied.borrow());
     let user_shell = std::env::var_os("SHELL")
         .filter(|shell| !shell.is_empty())
@@ -251,7 +273,7 @@ pub fn enter(ctx: &Context, enter: Enter, argv: Option<Vec<OsString>>) -> Result
     // A command, or a non-Bash login shell, runs from the file's last line,
     // which nothing the environment or the shell hook sets can change.
     let tail: Option<Vec<OsString>> = match (argv, enter.shell, user_shell) {
-        (Some(argv), _, _) if !argv.is_empty() => Some(argv),
+        (Some(argv), _, _) => Some(argv),
         // stdenv sets SHELL to its own Bash, so the user's comes from here.
         (_, DevShell::User, Some(shell)) => Some(vec![shell]),
         _ => None,
@@ -273,12 +295,7 @@ pub fn enter(ctx: &Context, enter: Enter, argv: Option<Vec<OsString>>) -> Result
     let bash = captured.bash().unwrap_or_else(|| PathBuf::from("bash"));
     let mut command = Command::new(&bash);
     if enter.ignore_environment {
-        let kept: Vec<(String, OsString)> = enter
-            .keep
-            .iter()
-            .filter_map(|name| std::env::var_os(name).map(|v| (name.clone(), v)))
-            .collect();
-        command.env_clear().envs(kept);
+        command.env_clear().envs(kept());
     }
     // Exported here, so that Bash exports what the file assigns.
     command.envs(drivers.variables.iter().map(|(name, value)| (name, value)));
@@ -294,6 +311,87 @@ pub fn enter(ctx: &Context, enter: Enter, argv: Option<Vec<OsString>>) -> Result
     // Bash never started, so nothing else removes the file.
     let _ = std::fs::remove_file(&rcfile);
     failed
+}
+
+/// Run `argv` with the variables of a data-only shell. No Bash loads them, so
+/// the only program that starts is the one the user names. Like a shell, exits
+/// with 127 when there is no such program and 126 when it cannot start.
+fn exec_data(
+    captured: &devenv::Captured,
+    cwd: &std::path::Path,
+    gcroot: &str,
+    caller: Vec<(OsString, OsString)>,
+    drivers: &gpu::Drivers,
+    argv: &[OsString],
+) -> Result<()> {
+    // Kept for the program, and private, as the script's `mktemp -d` is.
+    let private = std::os::unix::fs::PermissionsExt::from_mode(0o700);
+    let temporary = tempfile::Builder::new()
+        .prefix("nix-shell.")
+        .permissions(private)
+        .tempdir()?;
+    let mut env = captured.environment(cwd, caller, temporary.path());
+    env.insert("NIX_GCROOT".into(), gcroot.into());
+    for (name, value) in &drivers.variables {
+        env.insert(name.into(), value.clone());
+    }
+    let libraries = OsStr::new(gpu::LIBRARIES);
+    if let Some(path) = drivers.library_path(env.get(libraries).map(|path| &**path)) {
+        env.insert(libraries.into(), path);
+    }
+    let temporary = temporary.keep();
+    let mut command = Command::new(&argv[0]);
+    command.args(&argv[1..]).env_clear().envs(&env);
+    super::hold::before_exec();
+    let mut err = command.exec();
+    if err.raw_os_error() == Some(rustix::io::Errno::NOEXEC.raw_os_error())
+        && let Some(mut command) = as_script(argv, &env)
+    {
+        err = command.exec();
+    }
+    let _ = std::fs::remove_dir(&temporary);
+    super::print_error(&Error::msg(format!(
+        "unable to execute '{}': {}",
+        argv[0].to_string_lossy(),
+        strerror(&err)
+    )));
+    Err(Error::Exit(if err.kind() == std::io::ErrorKind::NotFound {
+        127
+    } else {
+        126
+    }))
+}
+
+/// The command that runs `argv` in `/bin/sh`, for a script without a `#!`
+/// line. A shell does this, and so does `execvp` in glibc and on macOS, but
+/// not in musl. None when the file is no script.
+fn as_script(argv: &[OsString], env: &BTreeMap<OsString, OsString>) -> Option<Command> {
+    use std::io::Read;
+    use std::os::unix::ffi::OsStrExt;
+    let program = Path::new(&argv[0]);
+    let runs = |path: &PathBuf| {
+        path.is_file() && rustix::fs::access(path, rustix::fs::Access::EXEC_OK).is_ok()
+    };
+    let file = if argv[0].as_bytes().contains(&b'/') {
+        program.to_owned()
+    } else {
+        std::env::split_paths(env.get(OsStr::new("PATH"))?)
+            .map(|dir| dir.join(program))
+            .find(runs)?
+    };
+    // Like Bash, take a file with a NUL in its first line for a binary.
+    let mut head = Vec::new();
+    let opened = std::fs::File::open(&file).ok()?;
+    opened.take(128).read_to_end(&mut head).ok()?;
+    if head.iter().take_while(|b| **b != b'\n').any(|b| *b == 0) {
+        return None;
+    }
+    let mut command = Command::new("/bin/sh");
+    // With a directory in front, so that it is never an option. An absolute
+    // path replaces the `.`.
+    command.arg(Path::new(".").join(&file));
+    command.args(&argv[1..]).env_clear().envs(env);
+    Some(command)
 }
 
 /// The line of the rc file that puts the drivers' libraries after whatever the
@@ -417,8 +515,8 @@ fn prompt(ctx: &Context, applied: &jdix_flake::nix_config::Applied) -> String {
 
 /// `jdix env`: the dev shell's environment for Bash, zsh, fish or as JSON.
 /// Every form is data only, JSON included, since its readers apply it too.
-/// Only a yes to the project brings in the variables that carry code or steer
-/// jdix, mise, Nix or Go.
+/// Only a yes to the project brings in the functions and the variables that
+/// carry code or steer jdix, mise, Nix or Go.
 pub fn env(ctx: &Context, cmd: super::native::Env) -> Result<()> {
     let chosen = [cmd.bash, cmd.zsh, cmd.fish, cmd.json];
     if chosen.iter().filter(|c| **c).count() > 1 {
@@ -457,10 +555,16 @@ pub fn env(ctx: &Context, cmd: super::native::Env) -> Result<()> {
         for (name, value) in captured.exported(&cwd) {
             let line = match (cmd.fish, name.as_str()) {
                 (false, "PATH" | "XDG_DATA_DIRS") => format!(
-                    "export {name}={}\"${{{name}:+:${name}}}\"",
+                    "[[ ${{(t){name}-}} == integer* || ${{(t){name}-}} == float* ]] || export {name}={}\"${{{name}:+:${name}}}\"",
                     devenv::quote(&value)
                 ),
-                (false, _) => format!("export {name}={}", devenv::quote(&value)),
+                // zsh evaluates what an integer variable is set to, and that
+                // can run a command. The type of zsh's own ones shows only
+                // while they are set, but an integer never stays empty.
+                (false, _) => format!(
+                    "if [[ ${{(t){name}-}} != integer* && ${{(t){name}-}} != float* ]]; then {name}=; [[ -n \"${name}\" ]] || export {name}={}; fi",
+                    devenv::quote(&value)
+                ),
                 (true, "PATH" | "XDG_DATA_DIRS") => {
                     let parts: Vec<String> = value.split(':').map(fish_quote).collect();
                     format!("set -gx {name} {} ${name}", parts.join(" "))
@@ -483,6 +587,40 @@ fn fish_quote(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Called directly, since glibc and macOS never get here by themselves.
+    #[test]
+    fn a_script_without_an_interpreter_runs_in_sh() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let file = |name: &str, bytes: &[u8], mode: u32| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, bytes).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            path
+        };
+        let script = b"echo \"$1|$2|$NAME\"\n";
+        std::fs::create_dir(dir.path().join("first")).unwrap();
+        file("first/script", b"exit 3\n", 0o644);
+        let absolute = file("script", script, 0o755);
+        file("-c", script, 0o755);
+        file("binary", b"\x7fELF\0\0\necho wrong\n", 0o755);
+        file("empty", b"", 0o755);
+        let path = std::env::join_paths([dir.path().join("first"), dir.path().into()]).unwrap();
+        let env = BTreeMap::from([("PATH".into(), path), ("NAME".into(), "value".into())]);
+        let run = |program: &OsStr| {
+            let argv = [program.to_owned(), "it's".into(), "-n".into()];
+            let output = as_script(&argv, &env)?.output().unwrap();
+            assert!(output.status.success(), "{program:?}: {output:?}");
+            Some(String::from_utf8(output.stdout).unwrap())
+        };
+        for program in ["script".as_ref(), "-c".as_ref(), absolute.as_os_str()] {
+            assert_eq!(run(program).unwrap(), "it's|-n|value\n", "{program:?}");
+        }
+        assert_eq!(run("empty".as_ref()).unwrap(), "");
+        assert_eq!(run("binary".as_ref()), None);
+        assert_eq!(run("missing".as_ref()), None);
+    }
 
     #[test]
     fn the_exec_line_survives_what_the_environment_sets() {

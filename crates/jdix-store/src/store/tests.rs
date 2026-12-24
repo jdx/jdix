@@ -849,6 +849,21 @@ fn only_the_links_nixos_makes_may_leave_the_store() {
         "/etc/zoneinfo/",
         "/etc/zoneinfo/../passwd",
         "/etc/passwd",
+        "/var/lib/cups/",
+        "/var/lib//cups",
+        "/var/lib/cups/x",
+        "/var/lib/cups/../cups",
+        "/var/lib",
+        "../../var/lib/cups",
+        "/run/systemd/resolve/stub-resolv.conf/",
+        "/run/systemd/resolve/resolv.conf/x",
+        "/run/systemd/resolve",
+        "../../run/systemd/resolve/resolv.conf",
+        "/run/opengl-driver/share/egl/egl_external_platform.d",
+        "/run/opengl-driver/share/egl/egl_external_platform.d//",
+        "/run/opengl-driver/share/egl/egl_external_platform.d/x",
+        "/run/opengl-driver/share/egl/",
+        "../../run/opengl-driver/share/egl/egl_external_platform.d/",
     ] {
         let temp = tempfile::tempdir().unwrap();
         let store = temp.path().join("store");
@@ -860,13 +875,17 @@ fn only_the_links_nixos_makes_may_leave_the_store() {
         "/proc/mounts",
         "/etc/fonts/fonts.conf",
         "/etc/zoneinfo/Europe/Berlin",
+        "/var/lib/cups",
+        "/run/systemd/resolve/stub-resolv.conf",
+        "/run/systemd/resolve/resolv.conf",
+        "/run/opengl-driver/share/egl/egl_external_platform.d/",
     ] {
         let temp = tempfile::tempdir().unwrap();
         let store = temp.path().join("store");
         let bytes = tree("bin", target);
         let installed = install(&bytes, &store).unwrap();
         let link = installed[0].path.join("link");
-        assert_eq!(fs::read_link(&link).unwrap(), Path::new(target));
+        assert_eq!(fs::read_link(&link).unwrap().as_os_str(), target);
         assert_eq!(link.symlink_metadata().unwrap().mtime(), 1);
         assert_eq!(install(&bytes, &store).unwrap(), installed);
         fs::set_permissions(&installed[0].path, fs::Permissions::from_mode(0o700)).unwrap();
@@ -880,6 +899,20 @@ fn only_the_links_nixos_makes_may_leave_the_store() {
         ("/proc/mounts", true),
         ("/etc/zoneinfo/UTC", false),
         ("/etc/zoneinfo/UTC", true),
+        ("/var/lib/cups", false),
+        ("/var/lib/cups", true),
+        ("/run/systemd/resolve/stub-resolv.conf", false),
+        ("/run/systemd/resolve/stub-resolv.conf", true),
+        ("/run/systemd/resolve/resolv.conf", false),
+        ("/run/systemd/resolve/resolv.conf", true),
+        (
+            "/run/opengl-driver/share/egl/egl_external_platform.d/",
+            false,
+        ),
+        (
+            "/run/opengl-driver/share/egl/egl_external_platform.d/",
+            true,
+        ),
     ] {
         let bytes = nar(&["(", "type", "symlink", "target", target, ")"]);
         let cache = Cache::new(&bytes, &bytes);

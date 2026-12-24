@@ -1326,6 +1326,80 @@ fn a_nar_hash_pin_must_be_a_string() {
 }
 
 #[test]
+fn the_list_of_changes_shows_no_credential() {
+    let shown = |url: &str| {
+        let url = url.to_owned();
+        LockTarget::Locked {
+            url,
+            last_modified: None,
+        }
+        .to_string()
+    };
+    for at in ["@", "%40", "%2540"] {
+        let url = format!("github:o/r/{REV_A}?dir=user:SECRET{at}h");
+        assert_eq!(shown(&url), "'github:***'");
+    }
+    let url = format!("github:o/r/{REV_A}?dir=sub&narHash=sha256-a%2Bb%3D");
+    assert_eq!(shown(&url), format!("'{url}'"));
+}
+
+// Beside a type, the URL is requested as it is written, so a server can answer `&` and
+// `%26` differently. Without one, both are requested as `%26`.
+#[test]
+fn a_typed_url_with_another_path_is_locked_again() {
+    let base = "https://example.org";
+    let flake = |kind: &str, url: &str| {
+        format!(
+            r#"{{ inputs.n = {{ {kind}url = "{base}/{url}"; flake = false; }};
+                outputs = _: {{ }}; }}"#
+        )
+    };
+    let send = |_: &Request<'_>| Ok::<_, io::Error>(io::Cursor::new(b"data".to_vec()));
+    let relock = |kind: &str, old: &str, new: &str| {
+        let first = FlakeLocker::new(&flake(kind, old), None).resolve(send);
+        let first = first.unwrap().lock().to_owned();
+        let declared = flake(kind, new);
+        let second = FlakeLocker::new(&declared, Some(&first))
+            .resolve(send)
+            .unwrap();
+        let kept = second.lock() == first;
+        // Evaluation reads no recorded URL with one of these as it is.
+        if !json(&first)["nodes"]["n"]["locked"]["url"]
+            .as_str()
+            .unwrap()
+            .contains(['&', '+'])
+        {
+            let accepted = jdix_nix_eval::locked_inputs::reconcile(&declared, &first).is_ok();
+            assert_eq!(accepted, kept, "{kind}{old} {new}");
+        }
+        (
+            kept,
+            json(second.lock())["nodes"]["n"]["locked"]["url"].clone(),
+        )
+    };
+    let file = r#"type = "file"; "#;
+    for (old, new) in [("a%26b", "a&b"), ("a&b", "a%26b"), ("a&b?x=1", "a%26b?x=1")] {
+        assert_eq!(
+            relock(file, old, new),
+            (false, format!("{base}/{new}").into())
+        );
+        assert!(relock("", old, new).0, "{old} {new}");
+    }
+    // Nix and older releases keep these, so their locks still work.
+    for (old, new) in [("a~b", "a%7Eb"), ("a+b", "a%2Bb"), ("a&b?x=1", "a&b?x=1")] {
+        assert_eq!(
+            relock(file, old, new),
+            (true, format!("{base}/{old}").into())
+        );
+    }
+    // An older jdix recorded a URL without a type as it was written.
+    let written = FlakeLocker::new(&flake(file, "a&b"), None).resolve(send);
+    let written = written.unwrap().lock().to_owned();
+    let kept = FlakeLocker::new(&flake("", "a&b"), Some(&written)).resolve(send);
+    assert_eq!(kept.unwrap().lock(), written);
+}
+
+#[test]
 fn locks_the_null_device_without_opening_it() {
     // The hash Nix 2.36.0 locks for an empty file.
     let hash = "sha256-d6xi4mKdjkX2JFicDIv5niSzpyI0m/Hnm8GGAIU04kY=";
@@ -1720,8 +1794,9 @@ fn a_query_is_locked_and_compared_as_nix_writes_it() {
             ("?a=1&a=2", "?a=1", true),
             ("?%61=1", "?a=1", true),
             ("?a=%2fx", "?a=/x", true),
-            // The evaluator reads no value that stays encoded.
-            ("?b=1&a=1+2", "?a=1%2B2&b=1", false),
+            ("?b=1&a=1+2", "?a=1%2B2&b=1", true),
+            // The evaluator reads no `%` in a value.
+            ("?b=1&a=%25", "?a=%25&b=1", false),
         ] {
             let url = format!("{address}{sent}");
             let mut fake = Fake::default();
@@ -1922,6 +1997,27 @@ fn evaluation_accepts_the_lock_of_any_parameters() {
             "%00",
             "0000000000000000000000000000000000000000",
         ];
+        let base = match below(3) {
+            0 => {
+                let paths = [
+                    "a.tar%2Egz",
+                    "a%2etar.gz",
+                    "a%2Fb.tar.gz",
+                    "a+b",
+                    "a%7eb.tar.gz",
+                    "a%25b",
+                    "%2E%2E/a",
+                    "a b",
+                    "a%zz",
+                    "a%2",
+                    "a|b.tar.gz",
+                    "x/%2e/a.tar.gz",
+                    "a%5Cb",
+                ];
+                format!("https://example.com/{}", paths[below(paths.len())])
+            }
+            _ => (*base).to_owned(),
+        };
         // Few names, so that most are repeated.
         let used = [names[below(names.len())], names[below(names.len())]];
         let query: Vec<_> = (0..1 + below(4))
@@ -1982,6 +2078,94 @@ fn evaluation_accepts_the_lock_of_any_parameters() {
         locked > 500 && repeated > 200 && refused > 200,
         "{locked} {repeated} {refused}"
     );
+}
+
+// Nix 2.36.0 locks a tarball at the decoded URL. An older jdix locked a file at the
+// escaped one. That input is unavailable, but the flake still evaluates.
+#[test]
+fn an_escaped_archive_name_is_locked_as_nix_does() {
+    use crate::LocalFlake;
+    use crate::sources::fetch::cache::Disabled;
+    use jdix_nix_eval::verified::{Attribute, AttributeRequest};
+
+    let url = "https://example.com/data.tar.gz";
+    let mut fake = Fake::default();
+    let archive = github_tarball(REV_A, &[("flake.nix", LEAF)], TIME);
+    let other = "https://example.com/data%2Ftar.gz";
+    for url in [url, other] {
+        fake.bodies.insert(url.into(), archive.clone());
+    }
+    // The hash of the archive as a file.
+    let flake =
+        format!("{{ inputs.t = {{ url = \"file+{url}\"; flake = false; }}; outputs = _: {{ }}; }}");
+    let file = FlakeLocker::new(&flake, None)
+        .resolve(|request| fake.send(request))
+        .unwrap();
+    let file = json(file.lock())["nodes"]["t"]["locked"]["narHash"].clone();
+    for escaped in ["data.tar%2Egz", "d%61ta%2etar.g%7a"] {
+        for flag in ["", "flake = false;"] {
+            let flake = format!(
+                "{{ inputs.t = {{ url = \"https://example.com/{escaped}\"; {flag} }}; \
+                 outputs = {{ self, t }}: {{ v = 7; }}; }}"
+            );
+            let new = FlakeLocker::new(&flake, None)
+                .resolve(|request| fake.send(request))
+                .unwrap();
+            let lock = json(new.lock());
+            assert_eq!(
+                lock["nodes"]["t"]["original"],
+                serde_json::json!({"type": "tarball", "url": url})
+            );
+            assert_eq!(evaluates(&fake, &flake, new.lock()), Ok(true), "{flake}");
+            // Another type or another file is another input.
+            let changed = |kind: &str, url: &str| {
+                let mut lock = lock.clone();
+                for part in ["original", "locked"] {
+                    lock["nodes"]["t"][part]["type"] = kind.into();
+                    lock["nodes"]["t"][part]["url"] = url.into();
+                }
+                if kind == "file" {
+                    lock["nodes"]["t"]["locked"]["narHash"] = file.clone();
+                    lock["nodes"]["t"]["locked"]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("lastModified");
+                }
+                lock.to_string()
+            };
+            assert!(evaluates(&fake, &flake, &changed("tarball", other)).is_err());
+            if !flag.is_empty() {
+                assert!(evaluates(&fake, &flake, &changed("file", url)).is_err());
+                let old = changed("file", &format!("https://example.com/{escaped}"));
+                let dir = tempfile::tempdir().unwrap();
+                std::fs::write(dir.path().join("flake.nix"), &flake).unwrap();
+                std::fs::write(dir.path().join("flake.lock"), &old).unwrap();
+                let root = LocalFlake::snapshot(dir.path(), |_| true).unwrap();
+                let inputs = root
+                    .fetch_available(&Disabled, |request| fake.send(request))
+                    .unwrap();
+                assert!(inputs.unavailable().contains_key("t"));
+                let request = AttributeRequest::new(Attribute::Fragment("v"));
+                root.evaluate_attribute(&inputs, "x86_64-linux", request, None)
+                    .unwrap();
+                let new = FlakeLocker::new(&flake, Some(&old))
+                    .resolve(|request| fake.send(request))
+                    .unwrap();
+                assert_eq!(json(new.lock()), lock);
+            }
+        }
+    }
+    // Beside a type, Nix locks the URL as it is written.
+    let typed = "https://example.com/data.tar%2Egz";
+    fake.bodies.insert(typed.into(), archive);
+    let flake = format!(
+        "{{ inputs.t = {{ type = \"tarball\"; url = \"{typed}\"; }}; outputs = _: {{ }}; }}"
+    );
+    let new = FlakeLocker::new(&flake, None)
+        .resolve(|request| fake.send(request))
+        .unwrap();
+    let lock = json(new.lock());
+    assert_eq!(lock["nodes"]["t"]["original"]["url"], typed);
 }
 
 // The first of a repeated parameter counts, also if it is then ignored.

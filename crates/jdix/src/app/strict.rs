@@ -313,17 +313,19 @@ pub fn copy(captured: &Captured) -> Captured {
     }
 }
 
-/// Leave out the dev shell's own Bash and its functions. Returns whether it had
-/// any functions.
-pub fn without_bash(captured: &mut Captured) -> bool {
+/// Leave out the dev shell's own Bash and its functions, whatever grants there
+/// are.
+pub fn without_bash(captured: &mut Captured) {
     if let Some(vars) = captured.env["variables"].as_object_mut() {
         vars.remove("BASH");
     }
-    let had = captured.env["bashFunctions"]
-        .as_object()
-        .is_some_and(|functions| !functions.is_empty());
     captured.env["bashFunctions"] = json!({});
-    had
+}
+
+/// How many functions the dev shell has.
+pub fn functions(captured: &Captured) -> usize {
+    let functions = captured.env["bashFunctions"].as_object();
+    functions.map_or(0, serde_json::Map::len)
 }
 
 /// Without a yes to the dev shell, leave out its Bash, its functions and the
@@ -344,7 +346,7 @@ pub fn data_only(
     known(ctx)?;
     let mut data = copy(captured);
     let mut left_out = data.data_only(&[]);
-    if without_bash(&mut data) {
+    if functions(captured) > 0 {
         left_out.push("its functions".into());
     }
     let why = match left_out.is_empty() {

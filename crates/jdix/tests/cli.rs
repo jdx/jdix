@@ -3730,16 +3730,20 @@ fn dev_shell_variables(hook: Option<&str>) -> serde_json::Value {
     variables
 }
 
-/// [keep_dev_shell] with exactly these variables.
+/// [keep_dev_shell] with exactly these variables. Returns its derivation.
 #[cfg(target_os = "linux")]
-fn keep_dev_shell_of(fx: &Fixture, variables: serde_json::Value) {
+fn keep_dev_shell_of(fx: &Fixture, variables: serde_json::Value) -> String {
     let functions = serde_json::json!({ "greet": " \n    echo captured\n" });
-    keep_dev_shell_with(fx, variables, functions);
+    keep_dev_shell_with(fx, variables, functions)
 }
 
 /// [keep_dev_shell_of] with exactly these functions.
 #[cfg(target_os = "linux")]
-fn keep_dev_shell_with(fx: &Fixture, variables: serde_json::Value, functions: serde_json::Value) {
+fn keep_dev_shell_with(
+    fx: &Fixture,
+    variables: serde_json::Value,
+    functions: serde_json::Value,
+) -> String {
     let system = support::system();
     let path = fx.flake.join("flake.nix");
     let text = fs::read_to_string(&path).unwrap().replacen(
@@ -3750,6 +3754,7 @@ fn keep_dev_shell_with(fx: &Fixture, variables: serde_json::Value, functions: se
     fs::write(&path, text).unwrap();
     let drv = fx.eval_raw(&format!(".#devShells.{system}.default.drvPath"));
     keep_capture_with(fx, &drv, variables, functions);
+    drv
 }
 
 /// Keep a capture of `variables` for the dev shell whose derivation is `drv`.
@@ -3876,7 +3881,7 @@ fn left_out(fx: &Fixture, names: &[&str]) -> String {
         return String::new();
     }
     format!(
-        "warning: left out {} from the dev shell: {root} is not trusted. If you trust its code, run: \
+        "warning: left out {}, its functions from the dev shell: {root} is not trusted. If you trust its code, run: \
          jdix trust {root}\n",
         names.join(", ")
     )
@@ -4227,7 +4232,7 @@ fn a_data_only_shell_keeps_the_callers_steering_variables() {
     assert!(text.contains("NODE=/s/bin/node\n"), "{text}");
     assert!(text.contains("GOFLAGS=-mod=vendor -trimpath\n"), "{text}");
     assert!(
-        stderr(&out).contains("left out GONOPROXY, GOPRIVATE from"),
+        stderr(&out).contains("left out GONOPROXY, GOPRIVATE, its functions from"),
         "{}",
         stderr(&out)
     );
@@ -4287,7 +4292,7 @@ fn a_data_only_shell_gives_nothing_to_a_direnv_hook() {
         "{text}"
     );
     assert!(
-        warnings.contains("left out DIRENV_CONFIG, DIRENV_DIFF, DIRENV_DIR from"),
+        warnings.contains("left out DIRENV_CONFIG, DIRENV_DIFF, DIRENV_DIR, its functions from"),
         "{warnings}"
     );
     // The stand-in does obey them in the whole shell.
@@ -4412,6 +4417,7 @@ fn env_json_keeps_its_shape_without_code() {
         let removed = whole["variables"].as_object_mut().unwrap().remove(name);
         assert!(removed.is_some(), "{name}");
     }
+    whole["bashFunctions"] = serde_json::json!({});
     assert_eq!(env, whole);
     assert_eq!(env["variables"]["shellHook"]["value"], "echo hook-ran");
     assert_eq!(env["variables"]["HOME"]["value"], "/build");
@@ -4829,48 +4835,533 @@ fn a_shell_without_a_hook_is_whole_only_in_dev_and_the_shim() {
 fn applying_a_data_only_shell_keeps_the_callers_code() {
     let fx = Fixture::new();
     keep_dev_shell(&fx, None);
-    let script = "greet() { echo mine; }; export -f greet; export PYTHONPATH=/mine\n\
+    let bash = |script: &str| {
+        let out = fx
+            .command("bash")
+            .env("JDIX", env!("CARGO_BIN_EXE_jdix"))
+            .args(["-c", script])
+            .output()
+            .unwrap();
+        assert_success(&out);
+        stdout(&out)
+    };
+    let mine = "greet() { echo mine; }; export -f greet; export PYTHONPATH=/mine\n\
          eval \"$(\"$JDIX\" env 2>/dev/null)\"\n\
          greet; /usr/bin/env\n";
-    let out = fx
-        .command("bash")
-        .env("JDIX", env!("CARGO_BIN_EXE_jdix"))
-        .args(["-c", script])
-        .output()
-        .unwrap();
-    assert_success(&out);
-    let text = stdout(&out);
-    assert!(text.starts_with("captured\n"), "{text}");
+    let x = "greet() { echo mine; }; export -f greet; exec \"$JDIX\" x -- /usr/bin/env";
+    let text = bash(mine);
+    assert!(text.starts_with("mine\n"), "{text}");
     assert!(text.contains("PYTHONPATH=/mine\n"), "{text}");
-    assert!(!text.contains("BASH_FUNC_greet"), "{text}");
+    assert!(bash(x).contains("BASH_FUNC_greet%%=() {  echo mine\n}"));
 
+    // A function the user allowed replaces it, and is not passed on.
+    for args in [["--allow", "project"], ["--allow", "env:BASH_FUNC_greet"]] {
+        assert_success(&fx.jdix().arg("trust").args(args).output().unwrap());
+    }
+    let text = bash(mine);
+    assert!(text.starts_with("captured\n"), "{text}");
+    assert!(!text.contains("BASH_FUNC_greet"), "{text}");
     // `set -a` exports new functions. The caller's setting stays on.
-    let script = "set -ae; eval \"$(\"$JDIX\" env 2>/dev/null)\"\n\
-         greet; [[ $- == *a* ]] || exit 3\n/usr/bin/env\n";
-    let out = fx
-        .command("bash")
-        .env("JDIX", env!("CARGO_BIN_EXE_jdix"))
-        .args(["-c", script])
-        .output()
-        .unwrap();
-    assert_success(&out);
-    let text = stdout(&out);
+    let text = bash(
+        "set -ae; eval \"$(\"$JDIX\" env 2>/dev/null)\"\n\
+         greet; [[ $- == *a* ]] || exit 3\n/usr/bin/env\n",
+    );
     assert!(text.starts_with("captured\n"), "{text}");
     assert!(!text.contains("BASH_FUNC_"), "{text}");
-    let out = fx
-        .command("bash")
-        .env("JDIX", env!("CARGO_BIN_EXE_jdix"))
-        .args([
-            "-c",
-            "greet() { echo mine; }; export -f greet; exec \"$JDIX\" x -- /usr/bin/env",
-        ])
-        .output()
-        .unwrap();
+    // No Bash loads the shell for `x`, so the caller's own stays there.
+    assert!(bash(x).contains("BASH_FUNC_greet%%=() {  echo mine\n}"));
+}
+
+/// Functions with the name of a command or of the caller's prompt function
+/// come in only when the user allows them.
+#[cfg(target_os = "linux")]
+#[test]
+fn env_leaves_out_shell_functions_until_they_are_allowed() {
+    use sha2::{Digest, Sha256};
+    let fx = Fixture::new();
+    let hook = "true";
+    let exported = |value: &str| serde_json::json!({ "type": "exported", "value": value });
+    let drv = keep_dev_shell_of(
+        &fx,
+        serde_json::json!({ "PATH": exported("/s/bin"), "shellHook": exported(hook) }),
+    );
+    let functions = serde_json::json!({
+        "ls": " \n    echo from-the-shell\n",
+        "show_prompt": " \n    echo from-the-shell\n",
+    });
+    keep_capture_with(
+        &fx,
+        &drv,
+        serde_json::json!({ "PATH": exported("/s/bin"), "shellHook": exported(hook) }),
+        functions.clone(),
+    );
+    let trust = |args: &[&str]| {
+        assert_success(&fx.jdix().arg("trust").args(args).output().unwrap());
+    };
+    // What `ls` and the prompt print after the shell is applied.
+    let run = |args: &str| {
+        let script = format!(
+            "show_prompt() {{ echo prompt; }}; PROMPT_COMMAND=show_prompt\n\
+             eval \"$(\"$JDIX\" env {args})\"\nls -d /\neval \"$PROMPT_COMMAND\"\n"
+        );
+        let out = fx
+            .command("bash")
+            .env("JDIX", env!("CARGO_BIN_EXE_jdix"))
+            .args(["-c", &script])
+            .output()
+            .unwrap();
+        assert_success(&out);
+        assert_eq!(stderr(&out), "", "{args}");
+        stdout(&out)
+    };
+    let json = || {
+        let out = fx.jdix().args(["env", "--json"]).output().unwrap();
+        assert_success(&out);
+        let env: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+        env["bashFunctions"].clone()
+    };
+    for trusted in [false, true] {
+        if trusted {
+            trust(&["--allow", "project"]);
+        }
+        assert_eq!(run(""), "/\nprompt\n");
+        assert_eq!(json(), serde_json::json!({}));
+    }
+    // A grant is for one exact name, since functions differ by case.
+    trust(&["--allow", "env:BASH_FUNC_LS"]);
+    assert_eq!(run("--bash"), "/\nprompt\n");
+    trust(&["--allow", "env:BASH_FUNC_ls"]);
+    assert_eq!(run("--bash"), "from-the-shell\nprompt\n");
+    assert_eq!(json(), serde_json::json!({ "ls": functions["ls"] }));
+    // So is a revoke.
+    trust(&["--revoke", "env:BASH_FUNC_LS"]);
+    assert_eq!(run("--bash"), "from-the-shell\nprompt\n");
+    trust(&["--revoke", "env:BASH_FUNC_ls"]);
+    assert_eq!(run("--bash"), "/\nprompt\n");
+    let grant = format!(
+        "hook:.#devShells.{}.default=sha256:{}",
+        support::system(),
+        hex::encode(Sha256::digest(hook))
+    );
+    trust(&["--allow", &grant]);
+    assert_eq!(run("--hook"), "from-the-shell\nfrom-the-shell\n");
+    assert_eq!(run(""), "/\nprompt\n");
+    // A yes to the project brings in all of them.
+    trust(&[]);
+    assert_eq!(run(""), "from-the-shell\nfrom-the-shell\n");
+    assert_eq!(json(), functions);
+    // The Nix-compatible command prints them, as Nix documents.
+    let out = fx.shim().args(["print-dev-env"]).output().unwrap();
     assert_success(&out);
-    // The caller's own function, and nothing of the shell.
-    let text = stdout(&out);
-    assert!(text.contains("echo mine"), "{text}");
-    assert!(!text.contains("captured"), "{text}");
+    assert!(stdout(&out).contains("show_prompt ()"));
+}
+
+/// An executable shell script at `path`.
+#[cfg(target_os = "linux")]
+fn shell_script(path: &Path, text: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::write(path, format!("#!/bin/sh\n{text}\n")).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// `jdix x` starts the program the user names and no other: not the Bash that
+/// the shell names, and none from the caller's `PATH` either.
+#[cfg(target_os = "linux")]
+#[test]
+fn x_starts_only_the_program_it_is_given() {
+    let fx = Fixture::new();
+    let mark = fx.base.join("ran");
+    let bin = fx.base.join("shell-bin");
+    fs::create_dir(&bin).unwrap();
+    for name in ["bash", "mktemp", "rm", "sh"] {
+        shell_script(&bin.join(name), &format!(": > '{}'", mark.display()));
+    }
+    shell_script(&bin.join("from-the-shell"), "exec /usr/bin/env");
+    fs::write(bin.join("not-executable"), "").unwrap();
+    let theirs = bin.join("bash").display().to_string();
+    let exported = |value: &str| serde_json::json!({ "type": "exported", "value": value });
+    keep_dev_shell_of(
+        &fx,
+        serde_json::json!({
+            "PATH": exported(&bin.display().to_string()),
+            "BASH": { "type": "var", "value": theirs },
+            "SHELL": exported(&theirs),
+            "CONFIG_SHELL": exported(&theirs),
+            "stdenv": exported(&bin.display().to_string()),
+            "GOROOT": exported("/s/go"),
+        }),
+    );
+    for args in ENV_FORMATS {
+        let out = fx.jdix().args(args).output().unwrap();
+        assert_success(&out);
+        assert_eq!(stderr(&out), "", "{args:?}");
+        let text = stdout(&out);
+        assert!(text.contains("CONFIG_SHELL"), "{args:?}: {text}");
+        for line in ["\nBASH=", " BASH=", " BASH ", "\"BASH\""] {
+            assert!(!text.contains(line), "{args:?}: {text}");
+        }
+    }
+    let x = |path: &str, program: &str| {
+        let mut jdix = fx.jdix();
+        let out = jdix
+            .args(["x", "--", program])
+            .env("PATH", path)
+            .output()
+            .unwrap();
+        assert!(!mark.exists(), "{program} with PATH={path}");
+        out
+    };
+    for path in ["/usr/bin:/bin", "/nonexistent", ""] {
+        for program in ["/usr/bin/env", "from-the-shell"] {
+            let out = x(path, program);
+            assert_success(&out);
+            assert_eq!(stderr(&out), "");
+            let text = stdout(&out);
+            let own = bin.display();
+            let expected = match path {
+                "" => format!("PATH={own}\n"),
+                _ => format!("PATH={own}:{path}\n"),
+            };
+            assert!(text.contains(&expected), "{text}");
+            assert!(text.contains("GOROOT=/s/go\n"), "{text}");
+            assert!(text.contains("NIX_GCROOT=/"), "{text}");
+            let temporary = text.lines().find_map(|l| l.strip_prefix("TMPDIR="));
+            let metadata = fs::metadata(temporary.unwrap()).unwrap();
+            assert!(metadata.is_dir(), "{text}");
+            let mode = std::os::unix::fs::PermissionsExt::mode(&metadata.permissions());
+            assert_eq!(mode & 0o777, 0o700, "{text}");
+            fs::remove_dir(temporary.unwrap()).unwrap();
+        }
+    }
+    // A script without a `#!` line runs in `/bin/sh`.
+    let plain = bin.join("plain-script");
+    fs::write(&plain, "echo \"plain $GOROOT\"\n").unwrap();
+    fs::set_permissions(&plain, fs::metadata(bin.join("sh")).unwrap().permissions()).unwrap();
+    let out = x("/usr/bin:/bin", "plain-script");
+    assert_success(&out);
+    assert_eq!(stdout(&out), "plain /s/go\n");
+    // As a shell reports them.
+    assert_failure(
+        &x("/usr/bin:/bin", "no-such-program"),
+        127,
+        "error: unable to execute 'no-such-program': No such file or directory\n",
+    );
+    assert_failure(
+        &x("/usr/bin:/bin", "not-executable"),
+        126,
+        "error: unable to execute 'not-executable': Permission denied\n",
+    );
+    // A grant lets the variable through. It still starts nothing here.
+    for args in [["--allow", "project"], ["--allow", "env:BASH"]] {
+        assert_success(&fx.jdix().arg("trust").args(args).output().unwrap());
+    }
+    assert_success(&x("/usr/bin:/bin", "/usr/bin/env"));
+    let out = fx.jdix().arg("env").output().unwrap();
+    assert!(stdout(&out).contains(&format!("BASH='{theirs}'")));
+}
+
+/// Variables that prompt and shell tools run or evaluate, and those of the
+/// user's shell history, sorted.
+#[cfg(target_os = "linux")]
+const PROMPT_TOOLS: [&str; 27] = [
+    "FZF_DEFAULT_OPTS",
+    "HISTFILE",
+    "HISTFILESIZE",
+    "HISTSIZE",
+    "ITERM_ORIG_PS1",
+    "KITTY_CLONE_SOURCE_CODE",
+    "KITTY_IS_CLONE_LAUNCH",
+    "POSH_CONFIG",
+    "POWERLEVEL9K_CUSTOM_X",
+    "PROMPT_EOL_MARK",
+    "SAVEHIST",
+    "STARSHIP_START_TIME",
+    "VSCODE_PYTHON_BASH_ACTIVATE",
+    "VSCODE_PYTHON_FISH_ACTIVATE",
+    "VSCODE_PYTHON_ZSH_ACTIVATE",
+    "_ZO_FZF_OPTS",
+    "__atuin_prompt_command",
+    "__bp_inside_precmd",
+    "__fish_ls_command",
+    "__fzf_awk",
+    "__p9k_x",
+    "__vsc_original_prompt_command",
+    "_omp_executable",
+    "_p9k__x",
+    "chpwd_functions",
+    "periodic_functions",
+    "starship_precmd_user_func",
+];
+
+/// No format sets what the caller's prompt tools run, exported or not.
+#[cfg(target_os = "linux")]
+#[test]
+fn env_and_x_leave_out_what_prompt_tools_run() {
+    let fx = Fixture::new();
+    let mark = fx.base.join("ran");
+    let program = fx.base.join("program");
+    shell_script(&program, &format!(": > '{}'", mark.display()));
+    let variables = |kind: &str| {
+        let mut variables = serde_json::json!({
+            "PATH": { "type": "exported", "value": "/s/bin" },
+        });
+        for name in PROMPT_TOOLS {
+            let value = match name {
+                "PROMPT_EOL_MARK" => format!("$({})", program.display()),
+                "STARSHIP_START_TIME" | "__bp_inside_precmd" => {
+                    format!("x[$({})]", program.display())
+                }
+                // Even a plain number.
+                "HISTFILESIZE" | "HISTSIZE" | "SAVEHIST" => "0".into(),
+                _ => program.display().to_string(),
+            };
+            variables[name] = serde_json::json!({ "type": kind, "value": value });
+        }
+        variables
+    };
+    let drv = keep_dev_shell_of(&fx, variables("exported"));
+    let expected = left_out(&fx, &PROMPT_TOOLS);
+    // What these tools do with their variables, as their init scripts have it.
+    let bash = "eval \"$(\"$JDIX\" env 2>/dev/null)\"\n\
+         \"${starship_precmd_user_func-:}\"; \"${_omp_executable-:}\"\n\
+         : $((1 - STARSHIP_START_TIME)); (( __bp_inside_precmd > 0 ))\n\
+         \"${__fzf_awk-:}\"; eval -- \"${__atuin_prompt_command-}\"; :";
+    let zsh = "setopt promptsubst; eval \"$(\"$JDIX\" env --zsh 2>/dev/null)\"\n\
+         print -P -- \"${PROMPT_EOL_MARK-}\"";
+    let fish = "$JDIX env --fish 2>/dev/null | source; ls / >/dev/null";
+    for kind in ["exported", "var"] {
+        keep_capture(&fx, &drv, variables(kind));
+        for args in ENV_FORMATS
+            .into_iter()
+            .chain([&["x", "--", "/usr/bin/env"][..]])
+        {
+            let out = fx.jdix().args(args).output().unwrap();
+            assert_success(&out);
+            assert_eq!(stderr(&out), expected, "{kind} {args:?}");
+            let text = stdout(&out);
+            for name in PROMPT_TOOLS {
+                assert!(!text.contains(name), "{kind} {args:?} {name}: {text}");
+            }
+        }
+        for (shell, flags, script) in [
+            ("bash", "-c", bash),
+            ("zsh", "-fc", zsh),
+            ("fish", "-c", fish),
+        ] {
+            // Not every host has zsh and fish.
+            if shell != "bash" && !Path::new("/usr/bin").join(shell).exists() {
+                continue;
+            }
+            let out = fx
+                .command(shell)
+                .env("JDIX", env!("CARGO_BIN_EXE_jdix"))
+                .args([flags, script])
+                .output()
+                .unwrap();
+            assert_success(&out);
+            assert!(!mark.exists(), "{kind} {shell}");
+        }
+    }
+}
+
+/// Variables that Bash or zsh reads as a number.
+#[cfg(target_os = "linux")]
+const NUMERIC: [&str; 30] = [
+    "BAUD",
+    "COLUMNS",
+    "DIRSTACKSIZE",
+    "EGID",
+    "ERRNO",
+    "EUID",
+    "FUNCNEST",
+    "GID",
+    "HISTCMD",
+    "KEYTIMEOUT",
+    "LINENO",
+    "LINES",
+    "LISTMAX",
+    "LOGCHECK",
+    "MAILCHECK",
+    "MENUSCROLL",
+    "OPTIND",
+    "PERIOD",
+    "RANDOM",
+    "REPORTMEMORY",
+    "REPORTTIME",
+    "SECONDS",
+    "SHLVL",
+    "SRANDOM",
+    "TMOUT",
+    "TRY_BLOCK_ERROR",
+    "TRY_BLOCK_INTERRUPT",
+    "UID",
+    "ZFTP_TMOUT",
+    "ZLE_RPROMPT_INDENT",
+];
+
+/// Every value stays text in each shell that evaluates it, whatever it holds
+/// and whatever the caller's variables are.
+#[cfg(target_os = "linux")]
+#[test]
+fn values_stay_text_in_the_shell_that_evaluates_env() {
+    let fx = Fixture::new();
+    let mark = fx.base.join("ran");
+    let run = format!("$(/usr/bin/touch {})", mark.display());
+    let mut variables = serde_json::json!({
+        "PATH": { "type": "exported", "value": format!("/s/bin:{run}") },
+        "XDG_DATA_DIRS": { "type": "exported", "value": format!("/s/share:{run}") },
+        "LAST": { "type": "exported", "value": "set" },
+    });
+    let values = [
+        run.clone(),
+        format!("';{run};'"),
+        format!("'';{run};''"),
+        format!("\\';{run};\\'"),
+        format!("\\\\'\n{run}\n#'"),
+        format!("\";{run};\""),
+        format!("({run})"),
+        format!("`/usr/bin/touch {}`", mark.display()),
+        format!("path[{run}]"),
+    ];
+    for (n, value) in values.iter().enumerate() {
+        for kind in ["exported", "var"] {
+            variables[format!("V{n}_{kind}")] = serde_json::json!({ "type": kind, "value": value });
+        }
+        variables[format!("L{n}")] = serde_json::json!({ "type": "array", "value": [value] });
+        variables[format!("M{n}")] =
+            serde_json::json!({ "type": "associative", "value": { value: value } });
+    }
+    // Numbers of the shells, and some of the caller's own. A subscript of an
+    // array that exists is evaluated.
+    let subscript = format!("path[{run}1]");
+    let numeric = |variables: &mut serde_json::Value, kind: &str| {
+        let value = match kind {
+            "array" => serde_json::json!([subscript]),
+            "associative" => serde_json::json!({ "a": subscript }),
+            _ => serde_json::json!(subscript),
+        };
+        for name in NUMERIC {
+            variables[name] = serde_json::json!({ "type": kind, "value": value });
+        }
+    };
+    for name in ["MY_COUNT", "MY_EMPTY"] {
+        variables[name] = serde_json::json!({ "type": "exported", "value": subscript });
+    }
+    for (name, kind) in [("MY_LIST", "array"), ("MY_VAR", "var")] {
+        let value = match kind {
+            "array" => serde_json::json!([subscript]),
+            _ => serde_json::json!(subscript),
+        };
+        variables[name] = serde_json::json!({ "type": kind, "value": value });
+    }
+    // Names no shell can have.
+    for name in [
+        format!("A;{run}"),
+        format!("A{run}"),
+        format!("A[{run}]"),
+        "A B".into(),
+        "9A".into(),
+        String::new(),
+    ] {
+        variables[name] = serde_json::json!({ "type": "exported", "value": "x" });
+    }
+    let drv = keep_dev_shell_of(&fx, variables.clone());
+    let integers = "MY_COUNT=1 MY_EMPTY MY_LIST MY_VAR=1";
+    // Bash and zsh have these by themselves. An unset one has no type, but is
+    // a number again as soon as it is set.
+    let unset = "unset COLUMNS ERRNO HISTSIZE KEYTIMEOUT LINES LISTMAX MAILCHECK OPTIND \
+                 RANDOM SAVEHIST SECONDS SRANDOM TRY_BLOCK_ERROR ZLE_RPROMPT_INDENT; ";
+    let bash = format!(
+        "declare -i {integers}; eval \"$(\"$JDIX\" env)\"\n\
+         printf '%s|' \"$LAST\" \"$MY_COUNT\" \"$V2_exported\"; :"
+    );
+    let zsh = format!(
+        "typeset -i {integers}; eval \"$(\"$JDIX\" env --zsh)\"\n\
+         printf '%s|' \"$LAST\" \"$MY_COUNT\" \"$V2_exported\"; :"
+    );
+    let fish = "$JDIX env --fish | source\nprintf '%s|' $LAST 1 $V2_exported; true";
+    let scripts = [
+        ("bash", "-c", bash.clone()),
+        ("bash", "-uc", bash.clone()),
+        ("bash", "-ic", bash.clone()),
+        ("bash", "-c", format!("set -o posix; {bash}")),
+        ("zsh", "-fc", zsh.clone()),
+        ("zsh", "-fuc", zsh.clone()),
+        ("zsh", "-fic", zsh.clone()),
+        ("zsh", "-fc", format!("setopt rcquotes; {zsh}")),
+        ("bash", "-c", format!("{unset}{bash}")),
+        ("zsh", "-fc", format!("{unset}{zsh}")),
+        ("zsh", "-fic", format!("{unset}{zsh}")),
+        ("zsh", "-fc", format!("unset PATH XDG_DATA_DIRS; {zsh}")),
+        ("fish", "-c", fish.to_owned()),
+    ];
+    let has = |program: &str| Path::new("/usr/bin").join(program).exists();
+    let evaluate = |what: &str| {
+        for (program, flags, script) in &scripts {
+            // One of Bash and zsh is enough for the types that aren't exported.
+            let every = ["exported", "allowed"].contains(&what);
+            if !every && !flags.ends_with("uc") {
+                continue;
+            }
+            // Not every host has zsh and fish.
+            if *program != "bash" && !has(program) {
+                continue;
+            }
+            // An interactive shell stops when it has a terminal but isn't in the
+            // foreground, as under a test runner. A session of its own has none.
+            let out = fx
+                .command("setsid")
+                .env("JDIX", env!("CARGO_BIN_EXE_jdix"))
+                .args(["-w", program, flags, script])
+                .output()
+                .unwrap();
+            assert!(!mark.exists(), "{what} {program} {flags}: {}", stderr(&out));
+            let expected = format!("set|1|{}|", values[2]);
+            assert_eq!(
+                stdout(&out),
+                expected,
+                "{program} {flags}: {}",
+                stderr(&out)
+            );
+        }
+    };
+    // zsh reads some of these only later, with an ordinary command.
+    let zsh_x = [
+        "x",
+        "--",
+        "zsh",
+        "-fc",
+        "cd /; pushd /usr; /usr/bin/true; :",
+    ];
+    let x = |what: &str| {
+        for args in [&["x", "--", "/usr/bin/env"][..], &zsh_x] {
+            if args.contains(&"zsh") && !has("zsh") {
+                continue;
+            }
+            assert_success(&fx.jdix().args(args).output().unwrap());
+            assert!(!mark.exists(), "{what} {args:?}");
+        }
+    };
+    for kind in ["exported", "var", "array", "associative"] {
+        numeric(&mut variables, kind);
+        keep_capture(&fx, &drv, variables.clone());
+        evaluate(kind);
+        x(kind);
+        let out = fx.jdix().args(["env", "--json"]).output().unwrap();
+        for name in NUMERIC {
+            assert!(!stdout(&out).contains(&format!("\"{name}\"")), "{name}");
+            assert!(stderr(&out).contains(&format!(" {name},")), "{name}");
+        }
+    }
+    // Setting one that is allowed evaluates nothing either.
+    let grants: Vec<String> = NUMERIC.iter().map(|n| format!("env:{n}")).collect();
+    let mut trust = fx.jdix();
+    trust.args(["trust", "--allow", "project"]);
+    trust.args(grants.iter().flat_map(|g| ["--allow", g]));
+    assert_success(&trust.output().unwrap());
+    numeric(&mut variables, "exported");
+    keep_capture(&fx, &drv, variables);
+    evaluate("allowed");
 }
 
 #[test]
@@ -4878,6 +5369,14 @@ fn no_output_shows_the_secret_of_a_url() {
     let fx = Fixture::new();
     let dir = fx.base.join("secret");
     fs::create_dir(&dir).unwrap();
+    let own = fx.base.join("own");
+    fs::create_dir(&own).unwrap();
+    fs::write(
+        own.join("flake.nix"),
+        "{ inputs.dep.url = \"github:o/r\"; outputs = _: { }; }\n",
+    )
+    .unwrap();
+    let own = own.to_str().unwrap();
     for url in [
         "https://user:SECRET@h.example/a.tar.gz",
         "https://h.example/a.tar.gz?token=SECRET",
@@ -4888,6 +5387,31 @@ fn no_output_shows_the_secret_of_a_url() {
         "https://user:12'SECRET@h.example/a.tar.gz",
         "git+https://user:12 SECRET@h.example/a",
         "git+https://user:12'SECRET@h.example/a?ref=x",
+        "github://SECRET@github.com/o/r",
+        "github://SECRET/x@github.com/o/r",
+        "github://SECRET#x@github.com/o/r",
+        "github://user:SECRET@github.com/o/r",
+        "github://user:SECRET/x@github.com/o/r",
+        "github://user:SECRET/x@[::1]/o/r",
+        "gitlab://SECRET/x@gitlab.com/o/r",
+        "gitlab://user:SECRET/x@gitlab.com/o/r",
+        "sourcehut://user:SECRET/x@git.sr.ht/~o/r",
+        "github:o/r?host=user:SECRET/x@github.com",
+        "github:o/r?ref=user%3ASECRET%40github.com",
+        "github:o/SECRET@github.com/a..b",
+        "github:o/SECRET%40github.com/a..b",
+        "github:o/r?ref=user%253ASECRET%2540github.com",
+        "github:o/r?rev=user%3ASECRET%40github.com",
+        "github:o/r?dir=user%3ASECRET%40github.com",
+        "git+https://h.example/a?ref=user%3ASECRET%40h",
+        "gitlab://SECRET#x@gitlab.com/o/r",
+        "sourcehut://SECRET#x%40git.sr.ht/~o/r",
+        "flake://SECRET#x@h/r",
+        "GitHub://SECRET/x@github.com/o/r",
+        "https://user:pa#SECRET@h.example/x.tar.gz",
+        "git+https://user:pa#SECRET@h.example/x",
+        "gitlab:SECRET/x%2540gitlab.com/o/r",
+        "gitlab://SECRET/x%2540gitlab.com/o/r",
     ] {
         fs::write(
             dir.join("flake.nix"),
@@ -4899,6 +5423,28 @@ fn no_output_shows_the_secret_of_a_url() {
             vec!["--offline", "-v", "prefetch", url],
             vec!["--offline", "-v", "metadata", url],
             vec!["--offline", "-v", "build", url],
+            vec!["--offline", "-v", "info", url],
+            vec!["trust", url],
+            vec!["trust", "--ignore", url],
+            vec!["--offline", "-v", "eval", url],
+            vec![
+                "--offline",
+                "-v",
+                "build",
+                own,
+                "--override-input",
+                "dep",
+                url,
+            ],
+            vec![
+                "--offline",
+                "-v",
+                "eval",
+                own,
+                "--override-input",
+                "dep",
+                url,
+            ],
         ] {
             let out = fx.jdix().current_dir(&dir).args(&args).output().unwrap();
             assert!(!out.status.success(), "{args:?}");
