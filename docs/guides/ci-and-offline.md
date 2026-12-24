@@ -140,6 +140,7 @@ jdix run --offline .#app -- --version
 - **Throttled & non-blocking:** Routine collection checks at most once every 24 hours (`gc-interval-hours`) and skips silently if another process is using the store. Low-space collection triggered when free space drops below `min-free` bypasses `gc-interval-hours`.
 - **Grace period (LRU):** Keeps unrooted outputs for 7 days since last use (`gc-grace-days`) so recently reused `jdix run`, `jdix x`, and `jdix dev` closures stay warm.
 - **Disk-space thresholds:** Honors `min-free` and `max-free` (from `config.toml` or `nix.conf`), evicting oldest unrooted outputs when free space drops below `min-free`.
+- **Local builds:** Keeps the signed objects that a local build used as long as the build's directory in `local` exists, so that the next edit needs no download. An earlier jdix (1.5 or older) that uses the same directory doesn't know about them and may remove them. They are then downloaded again.
 - **Opt-out:** Set `auto-gc = false` in `$XDG_CONFIG_HOME/jdix/config.toml` or export `JDIX_AUTO_GC=false`.
 
 You can also run collection manually at any time:

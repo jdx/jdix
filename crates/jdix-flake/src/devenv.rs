@@ -6,7 +6,9 @@
 //! Later calls reuse that record, so shell activation (direnv) never runs
 //! package code.
 use crate::flakeref::{FlakeRef, Installable};
-use crate::realise::{Evaluation, MARKER, Marker, Missing, Prefix, Runtime, Session};
+use crate::realise::{
+    Evaluation, Local, MARKER, Marker, Missing, Prefix, Runtime, Session, Shared,
+};
 use crate::source::Flake;
 use crate::{Error, Result, store};
 use jdix_core::progress::Task;
@@ -976,12 +978,14 @@ fn dev_shell_plan(
             .map_err(|err| crate::realise::receipt_replay_error(&closure.drv_path, err));
     }
     let substituter = session.substituter();
-    let result = snapshot.dev_shell_recorded_concurrent(
-        closure,
-        &session.client.borrow(),
-        &runtime.store,
-        |key| substituter.get(key),
-    );
+    let result = session.repairing(&runtime.store, || {
+        snapshot.dev_shell_recorded_concurrent(
+            closure,
+            &session.client.borrow(),
+            &runtime.store,
+            |key| substituter.get(key),
+        )
+    });
     substituter.flush_debug(&*session.report);
     match result {
         Ok((plan, receipt)) => {
@@ -992,7 +996,7 @@ fn dev_shell_plan(
             session.report.debug(&format!(
                 "building the development shell's inputs: {substitution}"
             ));
-            local_plan(session, evaluation, fetches)
+            local_plan(session, evaluation, runtime, fetches)
         }
     }
 }
@@ -1000,6 +1004,7 @@ fn dev_shell_plan(
 fn local_plan(
     session: &Session,
     evaluation: &Evaluation,
+    runtime: &Runtime,
     fetches: &jdix_nix_build::LockedFetches<'_, crate::realise::Send>,
 ) -> Result<DevShellPlan> {
     let snapshot = &evaluation.flake.snapshot;
@@ -1020,7 +1025,8 @@ fn local_plan(
         }
     }
     let key = hex::encode(Sha256::digest(closure.drv_path.as_bytes()));
-    let work = session.root.join("local").join(format!("shell-{key}"));
+    let build = format!("shell-{key}");
+    let work = session.root.join("local").join(&build);
     crate::realise::remove_tree(&work)?;
     let (store, builds) = (work.join("store"), work.join("builds"));
     crate::fs::private_dir(&store)?;
@@ -1031,7 +1037,8 @@ fn local_plan(
         .with_public_go_proxy(&go_proxy)
         .with_fixed_builders()
         .with_inputs(inputs)
-        .with_fetches(fetches);
+        .with_fetches(fetches)
+        .with_signed_store(&runtime.store);
     if let Some(cores) = session.settings.cores {
         options = options.with_cores(cores);
     }
@@ -1039,23 +1046,31 @@ fn local_plan(
         options = options.with_max_jobs(max_jobs);
     }
     let substituter = session.substituter();
-    let recorded = snapshot.plan_dev_shell_recorded_concurrent(
-        closure,
-        &session.client.borrow(),
-        jdix_nix_build::BuildDirs::new(&store, &builds),
-        options,
-        |key: &str| substituter.get(key),
-    );
+    let recorded = session.repairing(&runtime.store, || {
+        snapshot.plan_dev_shell_recorded_concurrent(
+            closure,
+            &session.client.borrow(),
+            jdix_nix_build::BuildDirs::new(&store, &builds),
+            options,
+            |key: &str| substituter.get(key),
+        )
+    });
     substituter.flush_debug(&*session.report);
     let recorded = recorded?;
     session.warn_skipped(&evaluation.flake, inputs);
     crate::realise::check_offline_for_plan(session.settings.offline, recorded.plan())?;
     session.check_network_trust(&evaluation.flake, recorded.plan())?;
     crate::realise::announce(&*session.report, recorded.plan());
+    let shared = Shared::new(build, recorded.plan());
     let mut send = session.sender();
     let (plan, _receipt) = session.asking_for_go_modules(&evaluation.flake, |ask| {
         recorded.realize_dev_shell_trusted_choosing(closure, |request| send(request), ask)
     })?;
+    // The next change of the project most likely needs the same objects.
+    runtime.publish_for(
+        &format!("shell-objects:{}", closure.drv_path),
+        &Local::shell(shared),
+    )?;
     Ok(plan)
 }
 

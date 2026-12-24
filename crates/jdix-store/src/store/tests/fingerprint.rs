@@ -1172,3 +1172,64 @@ fn a_symlink_root_is_recorded_on_publish_and_reused_without_hashing() {
     assert_eq!(reuse(), 0);
     make_writable(&store.join(&DEP[PREFIX.len()..]), 0).unwrap();
 }
+
+/// An object that no longer has its signed contents fails every install, until
+/// it is removed. The next install downloads it.
+#[test]
+fn a_damaged_object_is_removed_with_its_fingerprint() {
+    let fixture = Fixture::new();
+    Fixture::settle();
+    fixture.edit(b"DATA");
+    assert!(fixture.install().is_err());
+    let root = format!("{PREFIX}{NAME}");
+    assert!(remove_damaged(&fixture.store, &root).unwrap());
+    assert!(!fixture.object().exists());
+    assert!(!fixture.manifest().exists());
+    assert!(!remove_damaged(&fixture.store, &root).unwrap());
+    assert_eq!(fixture.reuse().unwrap(), 0);
+    assert_eq!(fs::read(fixture.object().join("bin")).unwrap(), b"data");
+    // A directory without permissions hides nothing.
+    fs::set_permissions(fixture.object(), fs::Permissions::from_mode(0o000)).unwrap();
+    assert!(fixture.install().is_err());
+    assert!(remove_damaged(&fixture.store, &root).unwrap());
+    assert_eq!(fixture.reuse().unwrap(), 0);
+
+    for bad in ["/nix/store/../store", NAME, "/nix/store/x"] {
+        assert!(remove_damaged(&fixture.store, bad).is_err(), "{bad}");
+    }
+    fs::create_dir(fixture.store.join(".mise-pkg-roots-v1")).unwrap();
+    assert!(remove_damaged(&fixture.store, &root).is_err());
+    assert!(fixture.object().exists());
+}
+
+/// If the process dies while it removes an object, the object is already gone
+/// from its path, and the next install clears the rest.
+#[test]
+fn an_interrupted_removal_leaves_no_object() {
+    let fixture = Fixture::new();
+    CRASH_REMOVING.set(true);
+    assert!(remove_damaged(&fixture.store, &format!("{PREFIX}{NAME}")).is_err());
+    assert!(!fixture.object().exists());
+    assert!(!fixture.manifest().exists());
+    assert_eq!(fs::read_dir(&fixture.store).unwrap().count(), 1);
+    assert_eq!(fixture.reuse().unwrap(), 0);
+    let names: Vec<_> = fs::read_dir(&fixture.store)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(names, [NAME]);
+}
+
+/// Removal waits for an install that holds the store, as in another process.
+#[test]
+fn removal_waits_for_running_installs() {
+    let fixture = Fixture::new();
+    let install = private_dir(&fixture.store).unwrap();
+    let (store, root) = (fixture.store.clone(), format!("{PREFIX}{NAME}"));
+    let removal = std::thread::spawn(move || remove_damaged(&store, &root));
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(fixture.object().exists());
+    drop(install);
+    assert!(removal.join().unwrap().unwrap());
+    assert!(!fixture.object().exists());
+}

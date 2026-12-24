@@ -215,6 +215,24 @@ Upper and lower case make no difference: `https_proxy` is left out too, and a gr
 - Multiple users do not share a writable store.
 - When opting into `/nix/store`, `jdix` verifies ownership, permissions, and the `/nix/.mise-pkg-store` user marker, and refuses any store managed by Nix or owned by another user.
 
+### Objects shared between builds
+
+Objects that a binary cache signed are in one store, `runtime/store` in jdix's directory, for packages, development shells and local builds. So a build after an edit downloads and unpacks only what is new. A project's sources, `.drv` files, downloads by hash and build outputs can hold secrets, so a local build keeps them in its own directory, and no other project's build uses them. The one exception is a development shell whose inputs are all in the cache: its sources are in `runtime/store` too, where no builder of another project can see them.
+
+| When | What jdix checks |
+|---|---|
+| An object comes in | The signature, and the SHA-256 of its whole contents |
+| Each use | The signature again, and for every file of the object that its type, inode, size, mode, owner, link count, modification and change time, and link target are the same as when its contents were last hashed. If anything differs, jdix hashes the whole contents again |
+
+A normal user can't set a file's change time, so an edit shows even if it restores everything else. These checks do **not** notice:
+
+- corruption on the disk itself (bit rot), where no file is written
+- a change by root, or by writing to the disk directly, that keeps or restores the change time
+
+A builder can't reach the store or the record of these checks. On Linux it sees only its own inputs, mounted read-only. On macOS it gets copies of them, and its profile allows no access to the store.
+
+If the contents of an object are wrong, jdix says so, removes it and downloads it again before it builds anything. Offline, it stops with an error instead.
+
 ## Build sandboxing
 
 ### Linux (Bubblewrap)

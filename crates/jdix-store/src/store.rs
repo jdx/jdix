@@ -329,6 +329,73 @@ pub fn forget_verbatim_fingerprints(store: &Path) -> io::Result<()> {
     fingerprint::forget_all(store)
 }
 
+/// Remove the object `store_path` and its fingerprint from a private verbatim
+/// `store`, so that the next install downloads it again. For an object that an
+/// install refused because it no longer has its signed contents: installs never
+/// replace one themselves. Returns whether there was an object.
+///
+/// Waits for the installs into `store` that are running, and holds others off.
+/// Someone who only reads the store isn't noticed, so keep those out yourself.
+/// The object leaves its path in one step. If this process dies after that, the
+/// next install removes the rest.
+///
+/// Refuses, before changing anything there, an object with a file of another
+/// user or that a build writes in place, the system store, and a store with a
+/// [crate::gc::Registry], which has [crate::gc::Registry::repair].
+pub fn remove_damaged(store: &Path, store_path: &str) -> io::Result<bool> {
+    crate::metadata::path_hash(store_path).ok_or_else(|| invalid("invalid store path"))?;
+    let name = &store_path[PREFIX.len()..];
+    let store = store.canonicalize()?;
+    if crate::system::guard(&store)? {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "the system store has its own repair",
+        ));
+    }
+    let _activity = StoreLock::exclusive(open_private(&store)?)?;
+    if store.join(".mise-pkg-roots-v1").symlink_metadata().is_ok() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "use Registry::repair for a registry-managed store",
+        ));
+    }
+    clear_stages(&store)?;
+    claim::refuse_claimed(&store, name)?;
+    let path = store.join(name);
+    let meta = match path.symlink_metadata() {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        meta => meta?,
+    };
+    // Also makes every directory searchable, so that nothing hides below one.
+    owner::ownership(&path, true)?.require_own()?;
+    fingerprint::forget_one(&store, name)?;
+    if meta.is_dir() {
+        // Under a stage's name, a later install clears what is left.
+        let stage = tempfile::Builder::new()
+            .prefix(STAGE_PREFIX)
+            .rand_bytes(40 - STAGE_PREFIX.len())
+            .make_in(&store, |stage| fs::rename(&path, stage))?;
+        let (_, stage) = stage.into_parts();
+        #[cfg(test)]
+        if CRASH_REMOVING.take() {
+            let _ = stage.keep();
+            return Err(invalid("stopped while removing"));
+        }
+        make_writable(&stage, 0)?;
+        fs::remove_dir_all(&stage)?;
+    } else {
+        fs::remove_file(&path)?;
+    }
+    fsync(File::open(&store)?)?;
+    Ok(true)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Make the next [remove_damaged] on this thread stop halfway.
+    static CRASH_REMOVING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// Publish a local object, such as a build output, verbatim at
 /// `<store>/<name>` from its uncompressed NAR, which must hash to
 /// `(nar_size, nar_hash)`. An existing object must match the same hash.

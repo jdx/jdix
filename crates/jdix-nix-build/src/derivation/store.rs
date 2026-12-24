@@ -234,6 +234,15 @@ pub(crate) fn store_dir(path: &Path) -> Result<bool, BuildError> {
     Ok(false)
 }
 
+impl LocalObject {
+    /// Whether both are the same object, wherever their copies are.
+    pub(crate) fn same_contents(&self, other: &Self) -> bool {
+        self.store_path == other.store_path
+            && self.nar_hash == other.nar_hash
+            && self.references == other.references
+    }
+}
+
 /// Whether `path` is an object at its original path in a valid system store.
 fn in_system_store(path: &Path) -> Result<bool, BuildError> {
     if !path.parent().is_some_and(system::is_system_store) {
