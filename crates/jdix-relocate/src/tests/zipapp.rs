@@ -1,8 +1,9 @@
-//! A script before a ZIP archive is outside the archive's checksums, so it is
-//! rewritten if nothing in the archive names a store path.
+//! A script before a ZIP archive and an ELF image around one are outside the
+//! archive's checksums, so they are rewritten if nothing in the archive names a
+//! store path.
 
 use super::store::{TOOL, sources, store_dir};
-use super::{input, jq, private, relocate};
+use super::{input, jq, private, relocate, support};
 use crate::{Report, binary, paths::Paths, relocate_store, restore_store};
 use flate2::{Compression, Crc, write::DeflateEncoder};
 use std::fs;
@@ -343,4 +344,69 @@ fn a_zip_whose_script_names_no_store_path_is_unchanged() {
         assert!(!binary::rewrite(&mut data, &paths, &mut Report::default()).unwrap());
         assert_eq!(data, file);
     }
+}
+
+/// An ELF image with a ZIP in its data, and `after` behind it.
+fn elf_around(zip: &mut Zip, after: usize) -> Vec<u8> {
+    let path = &jq()[0].store_path;
+    zip.script = support::elf(&format!("{path}/lib/ld.so"), &format!("{path}/lib"));
+    let mut file = zip.build();
+    file.extend(vec![0; after]);
+    file
+}
+
+/// As in MuPDF's library, whose hyphenation patterns end 15 KB before the file.
+#[test]
+fn an_elf_image_around_a_zip_is_rewritten() {
+    for (own_offsets, after) in [(true, 0), (true, 1), (true, 15_510), (false, 0), (false, 9)] {
+        let mut zip = Zip {
+            own_offsets,
+            ..Zip::new(String::new())
+        };
+        let file = elf_around(&mut zip, after);
+        assert!(binary::archive_in(&file).unwrap() == Some("ZIP"));
+        for paths in both() {
+            let mut expected = zip.script.clone();
+            assert!(!binary::rewrite(&mut expected, &paths, &mut Report::default()).unwrap());
+            assert_ne!(expected, zip.script);
+            expected.extend(&file[zip.script.len()..]);
+            let mut data = file.clone();
+            let mut report = Report::default();
+            assert!(!binary::rewrite(&mut data, &paths, &mut report).unwrap());
+            assert!(data == expected, "{own_offsets} {after}");
+            assert_eq!(report.elf_files_changed, 1);
+        }
+    }
+}
+
+#[test]
+fn an_elf_image_around_a_zip_with_a_reference_or_damage_is_refused() {
+    let path = &jq()[0].store_path;
+    let zip = || Zip::new(String::new());
+    for deflated in [false, true] {
+        let mut zip = zip();
+        zip.members
+            .push(member("data", path.repeat(2).into_bytes(), deflated));
+        refused("member", &elf_around(&mut zip, 9));
+    }
+    let mut name = zip();
+    name.members.push(member(path, "", false));
+    refused("name", &elf_around(&mut name, 9));
+    let mut comment = zip();
+    comment.comment = path.clone().into_bytes();
+    refused("comment", &elf_around(&mut comment, 9));
+
+    let mut zip = zip();
+    let file = elf_around(&mut zip, 9);
+    let start = zip.script.len();
+    let central = memchr::memmem::find(&file, b"PK\x01\x02").unwrap();
+    // The CRC-32 in either header, a stored member's text and a gap.
+    let text = memchr::memmem::find(&file, b"stored text").unwrap();
+    for at in [start + 14, central + 16, text] {
+        let mut damaged = file.clone();
+        damaged[at] ^= 1;
+        refused(&format!("byte {at}"), &damaged);
+    }
+    refused("gap", &[&file[..central], b"x", &file[central..]].concat());
+    refused("cut comment", &file[..file.len() - 10]);
 }

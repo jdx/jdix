@@ -24,6 +24,7 @@ use memchr::memmem;
 use object::read::elf::{Dyn, FileHeader, ProgramHeader, SectionHeader};
 use object::read::macho::{FatArch, LoadCommandVariant, MachHeader, MachOFatFile};
 use object::{LittleEndian, elf, macho, pod};
+use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 use std::fs::File;
 use std::io;
@@ -42,9 +43,10 @@ pub fn rewrite(bytes: &mut [u8], paths: &Paths, report: &mut Report) -> io::Resu
 /// A ZIP or tar archive's checksums cover the bytes a rewrite changes, so a
 /// file that is also one is refused if anything changed, whatever its
 /// leading bytes made of it. The kind comes from the original bytes, which
-/// a rewrite could make look like an archive. Only a script before a ZIP is
-/// outside its checksums ([zipapp::script]). The checksum of a V8 startup
-/// snapshot in a program is recorded again.
+/// a rewrite could make look like an archive. Only a script before a ZIP
+/// ([zipapp::script]) and an ELF image around one ([zipapp::in_elf]) are
+/// outside its checksums. The checksum of a V8 startup snapshot in a program
+/// is recorded again.
 pub(crate) fn rewrite_file(
     bytes: &mut [u8],
     paths: &Paths,
@@ -63,6 +65,12 @@ pub(crate) fn rewrite_file(
             ..Rewritten::changed(changed)
         });
     }
+    // The archive must stay as it is, byte for byte.
+    let embedded = if archive == Some("ZIP") && paths::next_reference(bytes, 0).is_some() {
+        zipapp::in_elf(bytes).map(|range| (Sha256::digest(&bytes[range.clone()]), range))
+    } else {
+        None
+    };
     let snapshots = if is_program(bytes) && paths::next_reference(bytes, 0).is_some() {
         snapshot::find(bytes)
     } else {
@@ -86,7 +94,9 @@ pub(crate) fn rewrite_file(
         report.python_source_hashes_changed += 1;
         rewritten.changed = true;
     }
-    if let (true, Some(kind)) = (rewritten.changed, archive) {
+    if let (true, Some(kind)) = (rewritten.changed, archive)
+        && !embedded.is_some_and(|(digest, range)| Sha256::digest(&bytes[range]) == digest)
+    {
         return Err(stale_archive(kind));
     }
     Ok(rewritten)
