@@ -420,6 +420,13 @@ fn local_addresses(net: &Path) -> io::Result<BTreeSet<Range>> {
     Ok(found)
 }
 
+/// Whether `address` is one that [close_off] keeps out of a builder's reach, as
+/// it leads to this machine. False if that can't be told.
+pub(crate) fn is_local_address(address: IpAddr) -> bool {
+    local_addresses(Path::new("/proc/self/net"))
+        .is_ok_and(|own| own.iter().any(|range| contains(range, &address)))
+}
+
 /// The IPv4 broadcast addresses of the network that `net` in `/proc` describes.
 fn broadcasts(net: &Path) -> io::Result<BTreeSet<Range>> {
     let mut found = ranges_v4(&read_if_exists(&net.join("fib_trie"))?, "BROADCAST");

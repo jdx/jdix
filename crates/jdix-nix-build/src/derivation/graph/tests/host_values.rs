@@ -54,7 +54,7 @@ fn a_refused_value_stops_the_graph_before_any_build() {
 }
 
 #[test]
-fn only_values_that_a_builder_asks_for_are_checked() {
+fn only_values_that_a_builder_gets_are_checked() {
     let tmp = temp_dir();
     let (builds, inputs) = fixture(&tmp.path().canonicalize().unwrap(), b"never executed");
     let check = |graph: &BuildGraph, set: &str| {
@@ -62,10 +62,13 @@ fn only_values_that_a_builder_asks_for_are_checked() {
     };
     let with_builder = graph(&builds, &inputs);
     assert!(check(&with_builder, "GOPROXY").is_err());
-    assert!(check(&with_builder, "https_proxy").is_ok());
+    // It gets a proxy without asking, but nothing else.
+    assert!(check(&with_builder, "https_proxy").is_err());
+    assert!(check(&with_builder, "HOME").is_ok());
     let doc = serde_json::to_vec(&document()).unwrap();
     let without = BuildGraph::from_json(&doc, ROOT, &builds, &inputs).unwrap();
     assert!(check(&without, "GOPROXY").is_ok());
+    assert!(check(&without, "https_proxy").is_ok());
 }
 
 /// A plan can wait while the settings change.

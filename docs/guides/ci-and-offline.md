@@ -56,6 +56,10 @@ With [`strict-trust`](../architecture/security.md#strict-trust), a yes covers on
 
 `jdix` asks a question only when stdin and stderr are both terminals, `CI` is unset or `0`/`false`, no AI coding agent runs the command, and `JDIX_PROMPT` (or `MISE_PROMPT`) is not `false`. CI systems such as Buildkite give steps a pseudo-terminal that nobody types into, which is why `CI` alone turns questions off. A command that needs a confirmation it cannot get fails with the exact command to run, such as `jdix store setup --yes`. For caches, [name them beforehand](#caches-in-ci). In CI and for agents, progress is printed as plain lines instead of spinners.
 
+### Proxies
+
+`jdix` itself uses `https_proxy` or `all_proxy`, and passes all proxy variables to builders with [network access](../architecture/security.md#fixed-outputs-with-network-access). Those can't reach the machine that `jdix` runs on. So if the proxy is on `localhost` or another address of that machine, a build that needs such a builder is refused. Use a proxy on another host, or a binary cache that has the output.
+
 ### Linux containers & Bubblewrap
 
 On Linux, local builds run inside Bubblewrap (`/usr/bin/bwrap`) with unprivileged user namespaces (`--unshare-all --unshare-user`).

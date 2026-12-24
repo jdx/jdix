@@ -97,7 +97,13 @@ fn an_output_that_is_there_needs_no_builder() {
     go.allow(&[]);
     let err = go.kept(PRIVATE_ALL, &["build", ".#both"]);
     assert!(err.contains(REFUSED), "{err}");
-    let out = go.jdix(&["build", ".#both"]);
+    // The proxy of these tests is on this machine, where no builder reaches it.
+    let build = |vars: &[(&str, &str)], args: &[&str]| {
+        let mut command = go.fx.jdix();
+        command.envs(vars.iter().copied()).args(args);
+        command.output().unwrap()
+    };
+    let out = build(&[], &["build", ".#both"]);
     if !out.status.success() {
         // Such as no pasta. Then no builder with network access can start.
         let err = stderr(&out);
@@ -106,7 +112,7 @@ fn an_output_that_is_there_needs_no_builder() {
         return;
     }
     for args in [&["build", ".#both"][..], &["build", "--offline", ".#both"]] {
-        let again = go.with(PRIVATE_ALL, args);
+        let again = build(PRIVATE_ALL, args);
         assert_success(&again);
         assert_eq!(stdout(&again), stdout(&out));
     }

@@ -1597,6 +1597,38 @@ fn a_builder_with_go_is_refused_if_modules_are_private() {
     assert!(result.unwrap().network_builds().is_empty());
 }
 
+/// Nothing is installed for a builder that can't reach the user's proxy.
+#[test]
+fn a_proxy_on_this_machine_stops_the_plan() {
+    const NAME: &str = "fixed::a_proxy_on_this_machine_stops_the_plan";
+    const PROXY: &str = "http://localhost:3128";
+    // The environment is that of a whole process.
+    if std::env::var("all_proxy").as_deref() != Ok(PROXY) {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", NAME, "--test-threads=1"])
+            .env("all_proxy", PROXY)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    let mut cache = FakeCache::new();
+    populate(&mut cache, b"", &[BUSYBOX, BUILDER, STDENV, TOOL]);
+    add_passt(&mut cache);
+    let error = plan_with_builders(&Dirs::new(), &with_custom_fetcher("exit 1"), &cache)
+        .err()
+        .unwrap();
+    assert!(
+        matches!(&error, BuildError::Unsupported(m) if m.contains("the proxy in all_proxy")),
+        "{error}"
+    );
+    assert!(!cache.requested(PASST));
+    // No builder runs here, and jdix can use it for its own downloads.
+    let mut cache = FakeCache::new();
+    populate(&mut cache, b"", &[BUSYBOX, BUILDER, STDENV, TOOL]);
+    plan_with_builders(&Dirs::new(), &super::closure(), &cache).unwrap();
+}
+
 /// `pasta` runs on the host, so a trusted key for packages is not enough.
 #[cfg(target_os = "linux")]
 #[test]

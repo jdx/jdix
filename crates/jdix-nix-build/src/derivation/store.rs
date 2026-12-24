@@ -861,7 +861,7 @@ impl StorePlan {
             // Like the number of cores, not part of the recipe ID: whatever
             // these say, the output has to match its hash. A value of the
             // derivation's own stays if the host has none.
-            if let Ok(value) = std::env::var(&name) {
+            if let Some(value) = super::host_value(&name) {
                 super::check_impure_value(&name, &value)?;
                 self.env.insert(name, value);
             }

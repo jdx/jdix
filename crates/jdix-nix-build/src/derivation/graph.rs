@@ -1,8 +1,9 @@
 use super::fixed::{Fetcher, Fixed, FixedSource, InlineMirrors, declared_out, is_fixed};
 use super::go_builder::GoBuilder;
+use super::proxy::Lookup;
 use super::store::{Built, Pool, StoreInputs, StoreOutputs, StorePlan, check_references};
 use super::store::{LocalObject, check_sandbox_paths, private_dir};
-use super::{Derivation, STORE};
+use super::{Derivation, STORE, host_value};
 use crate::output::nar_size;
 use crate::{BuildError, Input};
 use BuildError::{Invalid, Unsupported};
@@ -700,11 +701,12 @@ impl BuildGraph {
         Ok(root(self.execute(cache, None, StorePlan::execute_built)?))
     }
 
-    /// Fail if any builder would get a value of the host that it may not have.
+    /// Fail if any builder would get a value of the host that it may not have,
+    /// or a proxy that it can't reach.
     /// Each builder looks again when it starts, but by then others have run.
     fn check_host_values(&self, var: impl Fn(&str) -> Option<String>) -> Result<(), BuildError> {
         self.nodes.iter().try_for_each(|node| match &node.recipe {
-            Recipe::Build(drv) => drv.check_impure_values(&var),
+            Recipe::Build(drv) => drv.check_impure_values(&var, Lookup::Yes),
             Recipe::Fixed(_) => Ok(()),
         })
     }
@@ -919,11 +921,6 @@ impl BuildGraph {
         }
         Ok((outputs, effective))
     }
-}
-
-/// A variable of the host, for a builder.
-fn host_value(name: &str) -> Option<String> {
-    std::env::var(name).ok()
 }
 
 /// The outputs of the last node, the requested root.
