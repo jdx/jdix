@@ -26,8 +26,13 @@ pub(super) fn check(drv: &str, set: &[(&str, String)], lookup: Lookup) -> Result
         let url = match *name {
             // Hosts that need no proxy.
             "no_proxy" | "NO_PROXY" => continue,
-            // Go asks the others only if the first one answers.
-            super::GOPROXY => value.split([',', '|']).next().unwrap_or_default(),
+            // Go skips empty entries. It asks a later one only if those before
+            // it have no answer, so it may need none on this machine. If it
+            // does, it reports a refused connection at once and does not hang.
+            super::GOPROXY => value
+                .split([',', '|'])
+                .find(|entry| !entry.trim().is_empty())
+                .unwrap_or_default(),
             _ => value,
         };
         let host = host(url);
@@ -73,8 +78,10 @@ fn host(url: &str) -> String {
 }
 
 fn is_scheme(text: &str) -> bool {
-    let text = text.to_ascii_lowercase();
-    ["http", "https", "ftp"].contains(&text.as_str()) || text.starts_with("socks")
+    let known = [
+        "http", "https", "ftp", "socks", "socks4", "socks4a", "socks5", "socks5h",
+    ];
+    known.iter().any(|scheme| text.eq_ignore_ascii_case(scheme))
 }
 
 fn is_here(host: &str, lookup: Lookup) -> bool {

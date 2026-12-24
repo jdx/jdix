@@ -76,7 +76,7 @@ fn store_relative(target: &str) -> Option<&str> {
 /// Follow a store path to its private file or directory as the builder would
 /// see it: absolute links through `/nix/store` and relative links between
 /// objects stay inside the mounted closure. Anything else is rejected.
-pub(super) fn resolve(
+pub(in crate::derivation) fn resolve(
     source: &str,
     closure: &BTreeMap<String, LocalObject>,
 ) -> Result<PathBuf, BuildError> {

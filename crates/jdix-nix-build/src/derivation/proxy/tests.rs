@@ -85,12 +85,28 @@ fn a_proxy_elsewhere_is_not() {
         refused("no_proxy", "localhost,127.0.0.1", Lookup::Yes),
         None
     );
-    // Go asks the second one only after an answer of the first.
-    let list = "https://proxy.example,http://localhost:3000";
-    assert_eq!(refused("GOPROXY", list, Lookup::No), None);
-    assert!(refused("GOPROXY", "http://localhost:3000,direct", Lookup::No).is_some());
-    for word in ["direct", "off"] {
-        assert_eq!(refused("GOPROXY", word, Lookup::No), None);
+}
+
+/// Go skips empty entries, and may never need a later one.
+#[test]
+fn only_the_first_go_proxy_has_to_be_elsewhere() {
+    for list in [
+        "http://localhost:3000,direct",
+        ",http://localhost:3000",
+        "|http://localhost:3000",
+        " ,| ,http://localhost:3000|https://proxy.example",
+    ] {
+        assert!(refused("GOPROXY", list, Lookup::No).is_some(), "{list}");
+    }
+    for list in [
+        "https://proxy.example,http://localhost:3000",
+        "https://proxy.example|http://localhost:3000",
+        ",https://proxy.example,http://localhost:3000",
+        "direct",
+        "off",
+        ",",
+    ] {
+        assert_eq!(refused("GOPROXY", list, Lookup::No), None, "{list}");
     }
 }
 
@@ -114,6 +130,9 @@ fn hosts_are_found_in_every_form() {
         ("http://[FE80::1%25eth0]:80", "fe80::1"),
         ("fe80::1%eth0", "fe80::1"),
         ("http://user:pass@host:80", "host"),
+        ("socks.corp:1080", "socks.corp"),
+        ("socks-proxy:1080", "socks-proxy"),
+        ("SOCKS5h:proxy:1080", "proxy"),
     ] {
         assert_eq!(host(url), expected, "{url}");
     }

@@ -2,6 +2,8 @@ use super::*;
 use crate::test_support::temp_dir;
 use serde_json::json;
 use std::fs;
+use std::os::unix::fs::symlink;
+use std::path::Path;
 
 const HASH: &str = "11111111111111111111111111111111";
 const PRIVATE: &[(&str, &str)] = &[("GOPRIVATE", "git.corp.example")];
@@ -16,7 +18,7 @@ fn builder(name: &str, edit: impl FnOnce(&mut Value)) -> GoBuilder {
         "args": ["-e", format!("{STORE}{HASH}-default-builder.sh")],
         "env": {
             "impureEnvVars": "http_proxy https_proxy",
-            "installPhase": "npm ci --cargo --go\ncp -r node_modules $out # let it go now",
+            "installPhase": "npm ci --cargo --go\ncp -r node_modules $out # let it go now, see bazel docs - bazel - go",
             "nativeBuildInputs": format!("{STORE}{HASH}-nodejs-24.1.0 {STORE}{HASH}-cargo-modules-1.0"),
             "GOOS": "linux",
         },
@@ -34,6 +36,21 @@ fn builder(name: &str, edit: impl FnOnce(&mut Value)) -> GoBuilder {
     let text = drv.to_string();
     let drv = Derivation::parse_fixed(&format!("{HASH}-{name}.drv"), &text).unwrap();
     GoBuilder::new("the.drv", &drv).unwrap()
+}
+
+fn object(name: &str, path: &Path) -> LocalObject {
+    LocalObject {
+        store_path: format!("{STORE}{HASH}-{name}"),
+        nar_hash: String::new(),
+        path: path.to_owned(),
+        references: Default::default(),
+    }
+}
+
+fn inputs(objects: &[&LocalObject]) -> BTreeMap<String, LocalObject> {
+    let base = |object: &LocalObject| object.store_path[STORE.len()..].to_owned();
+    let objects = objects.iter();
+    objects.map(|&found| (base(found), found.clone())).collect()
 }
 
 /// Reads no file of the user who runs the tests.
@@ -64,7 +81,7 @@ fn a_builder_without_go_starts_with_any_settings() {
         // They are not even read.
         let unread = |name: &str| panic!("{name} was read");
         builder.check(unread).unwrap();
-        builder.check_inputs([], unread).unwrap();
+        builder.check_inputs(&inputs(&[]), unread).unwrap();
     }
 }
 
@@ -131,6 +148,12 @@ fn every_sign_of_go_counts() {
             drv["inputs"]["drvs"][format!("{HASH}-bazel-7.6.0.drv")] =
                 json!({ "outputs": ["out"], "dynamicOutputs": {} });
         }),
+        ("Bazel with a flag", |drv| {
+            drv["env"]["buildPhase"] = json!("bazel --batch $command");
+        }),
+        ("Bazel over two lines", |drv| {
+            drv["env"]["buildPhase"] = json!("bazel \\\n  build //...");
+        }),
         ("a variable of Go", |drv| {
             drv["env"]["GOFLAGS"] = json!("-mod=mod");
         }),
@@ -188,12 +211,7 @@ fn names_of_go() {
 fn a_toolchain_that_only_the_finished_inputs_show_counts() {
     let builder = builder("fetched", |_| {});
     let tmp = temp_dir();
-    let object = |name: &str, path: &str| LocalObject {
-        store_path: format!("{STORE}{HASH}-{name}"),
-        nar_hash: String::new(),
-        path: tmp.path().join(path),
-        references: Default::default(),
-    };
+    let object = |name: &str, path: &str| object(name, &tmp.path().join(path));
     let programs = [
         "bin/go",
         "bin/go1.25",
@@ -210,7 +228,7 @@ fn a_toolchain_that_only_the_finished_inputs_show_counts() {
         let program = tmp.path().join(program.replace('/', "-")).join(program);
         fs::create_dir_all(program.parent().unwrap()).unwrap();
         // Its target exists only in the sandbox.
-        std::os::unix::fs::symlink("/nix/store/missing/go", program).unwrap();
+        symlink("/nix/store/missing/go", program).unwrap();
     }
     fs::create_dir_all(tmp.path().join("node/bin")).unwrap();
     for program in ["node", "gofmt-like", "google", "go-task"] {
@@ -218,13 +236,13 @@ fn a_toolchain_that_only_the_finished_inputs_show_counts() {
     }
     let plain = object("nodejs-24", "node");
     let unread = |name: &str| panic!("{name} was read");
-    builder.check_inputs([&plain], unread).unwrap();
+    builder.check_inputs(&inputs(&[&plain]), unread).unwrap();
     let mut with_go = vec![object("go-1.25.4", "missing")];
     with_go.extend(programs.map(|program| object("tools", &program.replace('/', "-"))));
     for object in &with_go {
-        let inputs = [&plain, object];
-        builder.check_inputs(inputs, vars(&[])).unwrap();
-        let error = builder.check_inputs(inputs, vars(PRIVATE)).unwrap_err();
+        let inputs = inputs(&[&plain, object]);
+        builder.check_inputs(&inputs, vars(&[])).unwrap();
+        let error = builder.check_inputs(&inputs, vars(PRIVATE)).unwrap_err();
         assert!(error.to_string().contains(&object.store_path), "{error}");
     }
 }
@@ -366,7 +384,7 @@ fn an_unnoticed_go_downloads_nothing_if_names_are_private() {
         // Nobody knows what these say.
         &[("GOENV", "relative")],
     ] {
-        npm.check_inputs([], vars(set)).unwrap();
+        npm.check_inputs(&inputs(&[]), vars(set)).unwrap();
         assert_eq!(npm.variables(vars(set)), NO_DOWNLOADS, "{set:?}");
     }
     for set in [&[][..], &[("GOPRIVATE", "none")]] {
@@ -379,4 +397,82 @@ fn an_unnoticed_go_downloads_nothing_if_names_are_private() {
     let set = [("GOPROXY", "https://go.corp.example")];
     go.check(vars(&set)).unwrap();
     assert!(go.variables(vars(&set)).is_empty());
+}
+
+/// Links lead where they do in the sandbox.
+#[test]
+fn a_link_leads_to_other_inputs_but_not_to_this_machine() {
+    let builder = builder("fetched", |_| {});
+    let tmp = temp_dir();
+    let dir = |name: &str| {
+        let dir = tmp.path().join(name);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    };
+    fs::write(dir("machine/bin").join("go"), "").unwrap();
+    fs::write(dir("unwrapped/programs").join("go"), "").unwrap();
+    let unwrapped = object("unwrapped", &dir("unwrapped"));
+    let machine = tmp.path().join("machine");
+    for (at, (target, found)) in [
+        // Out of the store, by an absolute and a relative path.
+        (machine.join("bin").to_str().unwrap(), false),
+        ("../machine/bin", false),
+        ("../../machine/bin", false),
+        (
+            "/nix/store/22222222222222222222222222222222-missing/bin",
+            false,
+        ),
+        (&format!("{STORE}{HASH}-unwrapped/programs"), true),
+        (&format!("../{HASH}-unwrapped/programs"), true),
+        ("lib/programs", true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let tools = dir(&format!("tools-{at}"));
+        symlink(target, tools.join("bin")).unwrap();
+        fs::create_dir_all(tools.join("lib/programs")).unwrap();
+        if target == "lib/programs" {
+            fs::write(tools.join("lib/programs/go"), "").unwrap();
+        }
+        let tools = object("tools", &tools);
+        let inputs = inputs(&[&tools, &unwrapped]);
+        let result = builder.check_inputs(&inputs, vars(PRIVATE));
+        assert_eq!(result.is_err(), found, "{target}");
+    }
+    // A parent directory that is a link, and a whole object that is one.
+    let tools = dir("tools-usr");
+    symlink(&machine, tools.join("usr")).unwrap();
+    symlink(&machine, tmp.path().join("whole")).unwrap();
+    for path in [tools, tmp.path().join("whole")] {
+        let tools = object("tools", &path);
+        builder
+            .check_inputs(&inputs(&[&tools]), vars(PRIVATE))
+            .unwrap();
+    }
+}
+
+/// As Hermit does.
+#[test]
+fn a_project_may_keep_go_in_its_source() {
+    let source = format!("{HASH}-project");
+    let builder = builder("pnpm-deps", |drv| {
+        drv["inputs"]["srcs"] = json!([source]);
+    });
+    let tmp = temp_dir();
+    fs::create_dir(tmp.path().join("bin")).unwrap();
+    for program in ["go", "bazel"] {
+        fs::write(tmp.path().join("bin").join(program), "").unwrap();
+    }
+    let project = object("project", tmp.path());
+    builder
+        .check_inputs(&inputs(&[&project]), vars(PRIVATE))
+        .unwrap();
+    assert_eq!(builder.variables(vars(PRIVATE)), NO_DOWNLOADS);
+    // The same files as the output of a derivation, and a source that is Go.
+    for name in ["tools", "go-1.25.4"] {
+        let tools = object(name, tmp.path());
+        let result = builder.check_inputs(&inputs(&[&tools]), vars(PRIVATE));
+        assert!(result.is_err(), "{name}");
+    }
 }

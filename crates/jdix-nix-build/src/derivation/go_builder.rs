@@ -8,12 +8,12 @@
 //!
 //! None of that finds every Go, so any other builder gets [NO_DOWNLOADS] then. A
 //! script can still override those.
+use super::store::mounts::resolve;
 use super::{Derivation, STORE};
 use crate::{BuildError, GoSettings, LocalObject};
 use serde_json::Value;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
-use std::path::Path;
 
 /// Variables that only concern Go and where it gets modules from. `GOOS` and
 /// `GOARCH` are also used without Go.
@@ -71,6 +71,12 @@ const PROGRAMS: [&str; 12] = [
     "usr/local/go/bin",
 ];
 
+/// Commands of Bazel that may get modules, or that show that it is used.
+const BAZEL_COMMANDS: [&str; 12] = [
+    "aquery", "build", "coverage", "cquery", "fetch", "info", "mod", "query", "run", "sync",
+    "test", "vendor",
+];
+
 /// Where Go itself comes from.
 const DOWNLOADS: [&str; 6] = [
     "dl.google.com/go",
@@ -94,6 +100,8 @@ pub(crate) struct GoBuilder {
     drv: String,
     /// Why it may run Go, as far as its derivation tells.
     evidence: Option<String>,
+    /// The base names of its plain sources.
+    sources: BTreeSet<String>,
     /// It gets the `GOPROXY` of the host, and nothing in the derivation seems
     /// to change it.
     gets_proxy: bool,
@@ -122,6 +130,7 @@ impl GoBuilder {
         Some(Self {
             drv: path.to_owned(),
             evidence: words.evidence,
+            sources: drv.inputs.srcs.iter().cloned().collect(),
             gets_proxy: drv.impure_variables().contains(&"GOPROXY") && !words.sets_proxy,
         })
     }
@@ -136,21 +145,26 @@ impl GoBuilder {
     }
 
     /// Like [Self::check], now that everything the builder sees is there.
-    pub(super) fn check_inputs<'a>(
+    /// `closure` has that by base name. A project can keep `bin/go` in Git
+    /// without using it in this builder, so programs in a plain source don't
+    /// count. [Self::variables] are for those.
+    pub(super) fn check_inputs(
         &self,
-        objects: impl IntoIterator<Item = &'a LocalObject>,
+        closure: &BTreeMap<String, LocalObject>,
         var: impl Fn(&str) -> Option<OsString>,
     ) -> Result<(), BuildError> {
         if self.evidence.is_some() {
             return self.check(var);
         }
-        let with_go = objects.into_iter().find(|object| {
-            let base = object.store_path.strip_prefix(STORE);
-            base.and_then(|base| base.get(33..)).is_some_and(is_go)
-                || PROGRAMS.iter().any(|dir| has_go(&object.path.join(dir)))
+        let with_go = closure.iter().find(|(base, _)| {
+            base.get(33..).is_some_and(is_go)
+                || !self.sources.contains(*base)
+                    && PROGRAMS
+                        .iter()
+                        .any(|dir| has_go(&format!("{STORE}{base}/{dir}"), closure))
         });
         match with_go {
-            Some(object) => {
+            Some((_, object)) => {
                 self.check_settings(&format!("{} is among its inputs", object.store_path), var)
             }
             None => Ok(()),
@@ -294,12 +308,16 @@ impl Words {
                 }
                 continue;
             }
-            // `go` is also a word.
-            let used = dir.ends_with("bin")
-                || program.starts_with("bazel") && dir.is_empty()
-                || parts
-                    .peek()
-                    .is_some_and(|next| next.starts_with('-') || COMMANDS.contains(next));
+            // Both names are also words in a comment.
+            let commands: &[&str] = match program.starts_with("bazel") {
+                true => &BAZEL_COMMANDS,
+                false => &COMMANDS,
+            };
+            let used = dir == "bin"
+                || dir.ends_with("/bin")
+                || parts.peek().is_some_and(|next| {
+                    next.starts_with('-') && next.len() > 1 || commands.contains(next)
+                });
             if used {
                 self.found(|| format!("it runs {program}"));
             }
@@ -325,9 +343,14 @@ fn is_program(name: &str) -> bool {
     ["go", "bazel", "bazelisk"].into_iter().any(known)
 }
 
-/// Whether `dir` has such a program. A link to it may only resolve inside the
-/// sandbox.
-fn has_go(dir: &Path) -> bool {
+/// Whether the directory `dir` of the store has such a program. Links on the way
+/// lead where they do in the sandbox, to objects of `closure` in the private
+/// store. One that leaves the store leads nowhere, never to a directory of this
+/// machine. The program itself can be any link.
+fn has_go(dir: &str, closure: &BTreeMap<String, LocalObject>) -> bool {
+    let Ok(dir) = resolve(dir, closure) else {
+        return false;
+    };
     let entries = std::fs::read_dir(dir).into_iter().flatten().flatten();
     entries
         .map(|entry| entry.file_name())
@@ -335,8 +358,9 @@ fn has_go(dir: &Path) -> bool {
 }
 
 /// Whether a package of this name has a Go toolchain or Go modules: `go-1.25.4`,
-/// `golang-1.25`, `gomod2nix`, `NAME-go-modules`. Bazel counts too. Not `cargo-modules`, or
-/// `go-ethereum-1.2`, which may be the source of something else.
+/// `golang-1.25`, `gomod2nix`, `NAME-go-modules`. Bazel counts too. Not
+/// `cargo-modules`, or `go-ethereum-1.2`, which may be the source of something
+/// else.
 fn is_go(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
     let modules = name.match_indices("go").any(|(at, _)| {

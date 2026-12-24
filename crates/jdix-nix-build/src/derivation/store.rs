@@ -18,7 +18,7 @@ mod audit;
 #[cfg(target_os = "macos")]
 mod darwin;
 mod log;
-mod mounts;
+pub(super) mod mounts;
 #[cfg(target_os = "linux")]
 mod unsandboxed;
 mod variables;
@@ -855,7 +855,7 @@ impl StorePlan {
             crate::sandbox::check_linux32()?;
         }
         if let Some(builder) = &self.go {
-            builder.check_inputs(self.closure.values(), |name| std::env::var_os(name))?;
+            builder.check_inputs(&self.closure, |name| std::env::var_os(name))?;
         }
         for name in std::mem::take(&mut self.host_variables) {
             // Like the number of cores, not part of the recipe ID: whatever
