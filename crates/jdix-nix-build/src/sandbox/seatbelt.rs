@@ -174,7 +174,8 @@ const NETWORK: &str = r#"(allow system-socket)
 /// whatever `TMPDIR` says. The user's own pnpm shares it, so a builder may only
 /// have plain files there: no links, and no directory, which could be moved
 /// there with links in it. Neither may it make the directory itself, for the
-/// same reason, so this does. pnpm sets its mode each time. Nothing if it is not a directory of the user.
+/// same reason, so this does. pnpm sets its mode each time. Nothing if it is
+/// not a directory of the user.
 fn pnpm_locks(uid: u32) -> io::Result<Option<String>> {
     let locks = format!("/private/tmp/pnpm-store-operation-locks-{uid}");
     match fs::DirBuilder::new().mode(0o700).create(&locks) {
