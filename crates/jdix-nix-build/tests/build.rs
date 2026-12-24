@@ -199,6 +199,7 @@ fn hashes_contents_and_accepts_links_into_staged_inputs() {
         "/run/systemd/resolve/stub-resolv.conf",
         "/run/systemd/resolve/resolv.conf",
         "/run/opengl-driver/share/egl/egl_external_platform.d/",
+        "/etc/environment",
     ] {
         let f = Fixture::new(&format!(
             r#"/bin/mkdir "$out"; /bin/ln -s {target} "$out/link""#
@@ -225,6 +226,9 @@ fn failures_never_publish_or_keep_partial_results() {
         r#"/bin/mkdir "$out"; /bin/ln -s /bin/sh "$out/escape""#,
         r#"/bin/ln -s /bin/sh "$out""#,
         r#"/bin/ln -s /dev/null "$out""#,
+        r#"/bin/ln -s /etc/environment "$out""#,
+        // Never at /nix/store, so it would lead somewhere else.
+        r#"/bin/mkdir "$out"; /bin/ln -s ../../../etc/environment "$out/link""#,
         r#"/bin/mkdir "$out"; /bin/ln -s /dev//null "$out/unit""#,
         r#"/bin/ln -s ../tool/bin/sh "$out""#,
         r#"printf '%s' "$NIX_BUILD_TOP/file" > "$out""#,
