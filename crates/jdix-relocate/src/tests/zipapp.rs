@@ -560,8 +560,8 @@ fn a_member_in_any_form_of_zlib_is_refused() {
 #[test]
 fn a_member_in_any_form_of_lzma_is_refused() {
     // 3, 0, 2 are the usual lc, lp and pb.
-    for properties in [0x5d, 0, 0x5e, 0xd0, 224] {
-        for dictionary in [4096, 6144, 1 << 16, 3 << 19, 1 << 23, 5001, u32::MAX] {
+    for properties in [0x5d, 0, 0x5e, 0xd0, 216] {
+        for dictionary in [0, 4096, 6144, 1 << 16, 3 << 19, 1 << 23, 5001, u32::MAX] {
             for contents in [u64::MAX, 1, 600, 5 << 30] {
                 let mut file = vec![properties];
                 file.extend(dictionary.to_le_bytes());
@@ -586,9 +586,11 @@ fn data_that_is_no_lzma_is_accepted() {
         table,
         b"]\n".to_vec(),
         b"a text without any zeros".to_vec(),
-        // No such properties, no dictionary, no contents, or too many.
+        // A program.
+        [&support::elf("/lib/ld.so", "/lib")[..], &[0; 9]].concat(),
+        // No such properties, no contents, or too many.
         b"\xe1\0\x10\0\0\x01\0\0\0\0\0\0\0\0rest".to_vec(),
-        b"\x5e\0\0\0\0\x01\0\0\0\0\0\0\0\0rest".to_vec(),
+        b"\xe0\0\x10\0\0\x01\0\0\0\0\0\0\0\0rest".to_vec(),
         b"\x5e\0\x10\0\0\0\0\0\0\0\0\0\0\0rest".to_vec(),
         b"\x5e\0\x10\0\0\x01\0\0\0\0\0\0\x01\0rest".to_vec(),
         // The data starts with something else.

@@ -155,16 +155,20 @@ fn is_packed(head: &[u8]) -> bool {
 /// that of the contents, or all ones if it isn't known. The compressed data
 /// starts with a zero. Text has no zeros, and other data seldom fits.
 fn is_lzma(head: &[u8]) -> bool {
+    if head.starts_with(b"\x5d\0\0") {
+        return true;
+    }
     let Some((header, [0, ..])) = head.split_at_checked(13) else {
-        return head.starts_with(b"\x5d\0\0");
+        return false;
     };
-    let dictionary = u32::from_le_bytes(header[1..5].try_into().unwrap());
+    // They are (pb * 5 + lp) * 9 + lc. liblzma has no lc + lp above 4, which
+    // tells ELF files apart.
+    let (literal, position) = (header[0] % 45 % 9, header[0] % 45 / 9);
     let contents = u64::from_le_bytes(header[5..].try_into().unwrap());
-    header.starts_with(b"\x5d\0\0")
-        || header[0] < 9 * 5 * 5
-            && dictionary != 0
-            // No sizes beyond 256 GiB.
-            && (contents == u64::MAX || (1..1 << 38).contains(&contents))
+    header[0] < 9 * 5 * 5
+        && literal + position <= 4
+        // No sizes beyond 256 GiB.
+        && (contents == u64::MAX || (1..1 << 38).contains(&contents))
 }
 
 /// Whether contents that start with `head` are a zlib stream, as RFC 1950
