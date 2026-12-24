@@ -81,7 +81,7 @@ A derivation with `__structuredAttrs = true` is built as Nix 2.36 builds it. Its
 
 The file contents follow the official binary byte for byte, including its quirks. Numbers in `.attrs.sh` are truncated to 32 bits. A float appears there only if it is integral in single precision. `true` becomes `1` and `false` an empty word. The one known difference is in `.attrs.json`: floats use the shortest digits that read back exactly, where Nix's JSON library occasionally prints a longer form, such as `9.999999999999999e+22` for `1e23`.
 
-Non-empty `impureEnvVars`, `unsafeDiscardReferences`, `outputHash*` and `__`-prefixed attributes return `BuildError::Unsupported`. The `outputs` list must name each output of the derivation once. `passAsFile` is an ordinary attribute here and creates no files. A store path in an attribute that is not an input is plain text, as in Nix.
+Non-empty `unsafeDiscardReferences`, `outputHash*` and `__`-prefixed attributes return `BuildError::Unsupported`. The `outputs` list must name each output of the derivation once. `passAsFile` is an ordinary attribute here and creates no files. A store path in an attribute that is not an input is plain text, as in Nix. `impureEnvVars` only has an effect on [fixed outputs](#running-the-builder). In any other derivation, with or without structured attributes, it is an ordinary attribute, and its builder gets no variable of the host.
 
 `outputChecks` is enforced as in Nix 2.36. Each entry applies to the output it names and may hold `allowedReferences`, `allowedRequisites`, `disallowedReferences`, `disallowedRequisites` and `maxSize`:
 

@@ -171,3 +171,37 @@ fn a_finished_builder_does_not_stop_the_graph() {
     assert_eq!(graph.finished(&mut cache), BTreeSet::from([SEED, RIGHT]));
     refused(&mut cache);
 }
+
+/// Only a fixed output is held to a hash whatever its builder reads.
+#[test]
+fn an_ordinary_builder_gets_nothing_of_the_host() {
+    let tmp = temp_dir();
+    let (builds, inputs) = fixture(&tmp.path().canonicalize().unwrap(), b"never executed");
+    let plan = |listed: Option<&str>| {
+        let mut doc = document();
+        if let Some(listed) = listed {
+            doc["derivations"][SEED]["env"]["impureEnvVars"] = json!(listed);
+        }
+        let doc = serde_json::to_vec(&doc).unwrap();
+        let graph = BuildGraph::from_json(&doc, ROOT, &builds, &inputs).unwrap();
+        let mut seed = None;
+        let result = graph.run(&mut BuildCache::default(), None, |plan| {
+            seed = Some(plan);
+            Err(Invalid("not built".into()))
+        });
+        assert!(result.is_err());
+        seed.unwrap()
+    };
+    let without = plan(None);
+    let with = plan(Some("PATH GOPROXY https_proxy"));
+    assert!(with.pin.is_none() && with.host_variables.is_empty() && with.go.is_none());
+    let mut env = with.env.clone();
+    assert_eq!(
+        env.remove("impureEnvVars").as_deref(),
+        Some("PATH GOPROXY https_proxy")
+    );
+    assert_eq!(env, without.env);
+    // It is part of the recipe like any attribute, and the same each time.
+    assert_ne!(with.id, without.id);
+    assert_eq!(with.id, plan(Some("PATH GOPROXY https_proxy")).id);
+}
