@@ -384,6 +384,56 @@ GITHUB = ({"-t", "--title", "-b", "--body", "-F", "--body-file", "-B", "--base",
           {"-d", "--draft"})
 
 
+def option_values(words, letter, *names):
+    """The values of an option with these names, whose short form can end a group of letters, as in -aF."""
+    for word, after in zip(words, [*words[1:], ""]):
+        name, equals, value = word.partition("=")
+        if name in names:
+            yield value if equals else after
+        elif short := re.fullmatch(rf"-[A-Za-z]*?{letter}(.*)", word, re.S):
+            yield short[1] or after
+
+
+def read_paths(words):
+    """The paths that a command reads or goes to, as far as its words say. A pattern to search for is none."""
+    name, rest, places = words[0], words[1:], []
+    if name == "git":
+        while rest and rest[0].startswith("-"):
+            option, equals, value = rest[0].partition("=")
+            valued = not equals and option in ("-C", "-c", "--git-dir", "--work-tree")
+            if option in ("-C", "--git-dir", "--work-tree"):
+                places += [value] if equals else rest[1:2]
+            rest = rest[2 if valued else 1:]
+        name, rest = f"git {rest[0]}" if rest else name, rest[1:]
+    if name in ("cd", "pushd", "cat", "head", "tail", "less", "wc", "ls"):
+        places += [word for word in rest if not word.startswith("-")]
+    elif name == "find":
+        places += rest[:next((n for n, word in enumerate(rest) if word.startswith("-")), None)]
+    elif name in ("grep", "egrep", "fgrep", "rg", "sed", "git grep"):
+        known = GIT["grep"] if name == "git grep" else READERS.get(name)
+        found = options(rest, *known) if known else None
+        if found is not None:
+            others, given = [value for option, value in found if option is None], any(option in ("-e", "-f") for option, _ in found)
+        else:
+            # Not all options are known here. A number is the value of one.
+            others = [word for word in rest if not word.startswith("-") and not word.isdigit()]
+            given = any(re.match(r"-[A-Za-z]*[ef]|--(?:regexp|expression|file)\b", word) for word in rest)
+        # Without an option for the pattern, it is the first of them.
+        places += others if given else others[1:]
+        places += option_values(rest, "f", "--file") if name != "sed" else ()
+    elif name == "git commit":
+        places += option_values(rest, "F", "--file", "--template")
+    elif name == "gh" and rest[:1] != ["api"]:
+        places += option_values(rest, "F", "--body-file", "--notes-file")
+    return places
+
+
+def clone_in(places):
+    """The repository of an implementation if one of these paths has its name, or None."""
+    found = [UPSTREAM.search(place) for place in places]
+    return next((match[0] for match in found if match), None)
+
+
 def only_mentions(words):
     """Whether a command only reads local files or prints its words, so that nothing in it is fetched or run."""
     name, rest = words[0], words[1:]
@@ -406,10 +456,10 @@ def only_mentions(words):
     found = options(rest, *known) if known else None
     if found is None:
         return False
-    # A clone of an implementation is no place for this, and a pull request there is no text. For some programs, others can be a pattern.
+    # A clone of an implementation is no place for this, and a pull request there is no text. Others can be a pattern.
     paths = name in ("cd", "gh", "cat", "head", "tail", "ls")
     places += [value for option, value in found if option is None and (paths or re.match(r"[/.]", value))]
-    return not any(UPSTREAM.search(place) for place in places)
+    return not clone_in(places + read_paths(words))
 
 
 def harmless(script):
@@ -424,6 +474,20 @@ def harmless(script):
 # Reading in a directory with the name of such a repository.
 CLONE = re.compile(r"""(?:^|[\s;|&(])(?:cd|pushd|-C|(?:cat|head|tail|less|grep|rg|sed|find|ls)\s(?:[^;|&\n]*\s)?)\s*["']?((?:[~./]|\$\w)[^\s"';|&()]*)
                          | --(?:git-dir|work-tree)[= ]["']?([^\s"';|&()]*)""", re.X)
+# The same for a relative path, which can also be a pattern or a text. So this takes the words of the command.
+READING = re.compile(r"""(?:^|[\n;|&({`]|\s-c[ ]+["'])[ \t]*(?:(?:do|then|else|if|while|until|time|command|exec|env|sudo|nice|nohup|timeout[ ]+\S+|\w+=\S*)[ \t]+)*
+                           ((?:cd|pushd|cat|head|tail|less|wc|ls|find|grep|egrep|fgrep|rg|sed|git|gh)
+                            (?:[ \t]+(?:'[^']*'|"(?:\\.|[^"\\])*"|\\.|[^\s;|&()<>'"\\`])+)+)""", re.X | re.S)
+ARGUMENT = re.compile(r"""(?:'[^']*'|"(?:\\.|[^"\\])*"|\\.|[^\s'"\\])+""", re.S)
+
+
+def clone_read(script):
+    """The repository of an implementation if a command of this script reads in a directory with its name, or None."""
+    places = [found[1] or found[2] or "" for found in CLONE.finditer(script)]
+    for command in READING.finditer(script):
+        places += read_paths([re.sub("""["']""", "", word) for word in ARGUMENT.findall(command[1])])
+    # An address is no path. The usual check looks at those.
+    return clone_in(place for place in places if "://" not in place)
 
 
 # Sites with documentation. Results come from their subdomains too, and posts of
@@ -484,9 +548,8 @@ def refusal(tool, tool_input):
     if shell:
         if len(texts) == 1 and harmless(texts[0]):
             return None
-        for found in CLONE.finditer(text):
-            if clone := UPSTREAM.search(found[1] or found[2] or ""):
-                return f"{clone[0]} serves the source of a Nix implementation." + HINTS["text"]
+        if clone := clone_read(text):
+            return f"{clone} serves the source of a Nix implementation." + HINTS["text"]
         # The shell joins such lines before it reads the command.
         text = re.sub(r"(?<!\\)((?:\\\\)*)\\\n", r"\1", text)
     if not shell and tool != "WebFetch" and not tool.startswith("mcp__"):
@@ -762,20 +825,81 @@ ENOUGH = 3
 ENOUGH_CHANGES = 2
 
 
-def check(path, prints, own):
-    """Findings in one transcript."""
+PERSISTED = re.compile(r"([\w.-]+)/tool-results/([\w.-]+)")
+
+
+def blocks(record):
+    message = record.get("message") if isinstance(record, dict) else None
+    content = message.get("content") if isinstance(message, dict) else None
+    return [block for block in content if isinstance(block, dict)] if isinstance(content, list) else []
+
+
+def web_searches(record):
+    """How many web searches about Nix a transcript record has."""
+    found = calls(record) if isinstance(record, dict) else ()
+    return sum(tool == "WebSearch" and bool(TOPIC.search("\n".join(strings(given)))) for tool, given in found)
+
+
+# The tools whose results are in files beside transcripts, as {(session, file):
+# names}, and the sessions that have a web search about Nix.
+Stored = namedtuple("Stored", "tools searched")
+
+
+def stored_by(paths):
+    """Link the files with large results beside these transcripts to their calls.
+
+    A session also has those of its subagents, and only the record of the call names the file."""
+    tools, searched = defaultdict(set), set()
+    for path in paths:
+        names = {}
+        with path.open(errors="replace") as lines:
+            for line in lines:
+                if '"tool_use"' not in line and "/tool-results/" not in line:
+                    continue
+                try:
+                    record = json.loads(line)
+                except ValueError:
+                    continue
+                if web_searches(record):
+                    searched.update([path.stem, *path.parts])
+                for block in blocks(record):
+                    if block.get("type") == "tool_use":
+                        names[block.get("id")] = block.get("name")
+                    elif block.get("type") == "tool_result":
+                        text = next(strings(block.get("content")), "")
+                        # Only the note that stands for a stored result, not another text with such a path.
+                        if text.startswith("<persisted-output>") and (found := PERSISTED.search(text)):
+                            tools[found[1], found[2]].add(names.get(block.get("tool_use_id")))
+    return Stored(dict(tools), searched)
+
+
+def few_lines(path, place, record, searches, stored):
+    """The parts of a transcript record in which one known line is enough.
+
+    Nobody chose the pages that a web search quotes, and it quotes little of each."""
+    if isinstance(place, int):
+        results = [block for block in blocks(record) if block.get("type") == "tool_result"]
+        web = [block for block in results if block.get("tool_use_id") in searches]
+        # Details beside the results are of this one if there are no others.
+        return [record] if web and len(web) == len(results) else web
+    tools = stored.tools.get((path.stem, place), {None})
+    # Without a link, a stored result can be from any call of the session.
+    return [record] if "WebSearch" in tools or None in tools and path.stem in stored.searched else []
+
+
+def check(path, prints, own, stored=None):
+    """Findings in one transcript. Without the links of stored_by(), only its own web searches count for stored results."""
     names, known = prints
     seen, total, searches = set(), defaultdict(set), set()
+    # The stored results come after all records.
+    stored, alone = stored or Stored({}, set()), not stored
     for place, record in records(path):
         for tool, given in calls(record) if isinstance(record, dict) else ():
             if reason := refusal(tool, given):
                 yield Finding(place, "call", reason, {digest(json.dumps([tool, given], sort_keys=True))})
-        message = record.get("message") if isinstance(record, dict) else None
-        content = message.get("content") if isinstance(message, dict) else None
-        blocks = [block for block in content if isinstance(block, dict)] if isinstance(content, list) else []
-        searches |= {block.get("id") for block in blocks if block.get("name") == "WebSearch"}
-        # Nobody chose the pages that a web search quotes, and it quotes little of each. So one line is enough.
-        web = any(block.get("type") == "tool_result" and block.get("tool_use_id") in searches for block in blocks)
+        if alone and web_searches(record):
+            stored.searched.add(path.stem)
+        searches |= {block.get("id") for block in blocks(record) if block.get("name") == "WebSearch"}
         found, quoted = defaultdict(set), set()
         for text in strings(record):
             quoted.update(quotes(text))
@@ -789,9 +913,12 @@ def check(path, prints, own):
         if not quoted <= seen:
             seen |= quoted
             yield Finding(place, "trace", f"{len(quoted)} lines quoted from a built-in file", quoted)
-        if len(keys) >= (1 if web else ENOUGH) and not keys <= seen:
+        if len(keys) < ENOUGH:
+            keys &= {digest(candidate) for part in few_lines(path, place, record, searches, stored) if keys
+                     for text in strings(part) for candidate in candidates(text)}
+        if keys and not keys <= seen:
             seen |= keys
-            most = sorted(found, key=lambda name: -len(found[name]))[:3]
+            most = sorted((name for name in found if found[name] & keys), key=lambda name: -len(found[name]))[:3]
             yield Finding(place, "content", f"{len(keys)} lines known from {', '.join(most)}", keys)
     # Source can also arrive a line or two at a time.
     for name, keys in total.items():
@@ -819,14 +946,18 @@ def scan(paths):
         return 1
     # Lines that main already has say nothing about a session.
     own = lines_of("origin/main") if prints[1] else set()
-    bad = 0
+    bad, stored = 0, stored_by(paths)
     for path in paths:
         # Content comes first, so that the limit below can't hide it.
-        findings = sorted(check(path, prints, own), key=lambda finding: finding.kind == "call")
+        findings = sorted(check(path, prints, own, stored), key=lambda finding: finding.kind == "call")
         bad += bool(findings)
         content = sum(finding.kind != "call" for finding in findings)
         # Name clean transcripts too, to show which sessions were checked.
         print(f"{path}: {content} content, {len(findings) - content} call")
+        # Those are only allowed because known lines in their results are found.
+        if not prints[1] and (count := sum(web_searches(record) for _, record in records(path))):
+            print(f"{path}: {count} web searches about Nix without the check of their results, which needs {FINGERPRINTS}")
+            bad += not findings
         for finding in findings[:20]:
             print(f"{path}:{finding.place}: {finding.kind}: {finding.text}")
         if len(findings) > 20:

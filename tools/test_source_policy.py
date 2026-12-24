@@ -315,6 +315,97 @@ class Refusal(unittest.TestCase):
             "cat notes/nix.md; grep -c 'search/code' notes/nix.md",
         ])
 
+    def test_files_that_hold_a_message(self):
+        self.check("Bash", "command", [
+            "git commit -F /src/NixOS/nix/a",
+            "git commit --file=../NixOS/nix/a && git log -1",
+            "git commit -qF NixOS/nix/a; cat .git/COMMIT_EDITMSG",
+            "git commit -aFNixOS/nix/a",
+            "git -C work commit --file NixOS/nix/a",
+            "git commit -F $X/NixOS/nix/a",
+            "git commit --template NixOS/nix/a",
+            "gh pr create --title a --body-file NixOS/nix/a",
+            "gh issue comment 1 -F ../lix-project/lix/a",
+            "gh pr edit 1 --body-file=$X/NixOS/nix/a",
+            "gh pr comment 1 -FNixOS/nix/a",
+            "gh issue edit 1 --body-file=NixOS/nix/a",
+            "gh issue create --title a -F=NixOS/nix/a",
+            "grep -fNixOS/nix/a notes",
+            "grep --file=NixOS/nix/a notes",
+            "rg --file NixOS/nix/a notes",
+            "grep -f NixOS/nix/a notes",
+            "rg -f NixOS/nix/a notes",
+        ], [
+            "git commit -F notes/message.txt && git log -1",
+            "git commit -m 'docs: NixOS/nix' -m 'no -F NixOS/nix here'",
+            "gh pr create --title 'NixOS/nix is refused' --body-file notes/body.md",
+            "gh issue comment 1 --body 'see NixOS/nix' && gh pr edit 1 --body=NixOS/nix",
+            "gh issue comment 1 -Fnotes/body.md -t 'about NixOS/nix'",
+            "grep -f notes/patterns NixOS.md",
+        ])
+
+    def test_relative_paths_into_a_clone(self):
+        self.check("Bash", "command", [
+            "cd NixOS/nix",
+            "cd NixOS/nix && git grep parse",
+            "cd src/NixOS/nix/src; ls",
+            "cd 'NixOS/nix'",
+            "pushd NixOS/nix",
+            "cat NixOS/nix/a",
+            "cat a 'src/NixOS/nix/a'",
+            "head -n 5 NixOS/nix/a",
+            "tail -5 github.com/NixOS/nix/a",
+            "wc -l NixOS/nix/a",
+            "ls NixOS/nix",
+            "git -C NixOS/nix log",
+            "git -C lix-project/lix grep parse",
+            "git --git-dir=NixOS/nix/.git log",
+            "git --git-dir NixOS/nix/.git log",
+            "find NixOS/nix -name a",
+            "for f in a b; do cat NixOS/nix/$f; done",
+            "if true; then cd NixOS/nix; fi",
+            "X=a cat NixOS/nix/a > b",
+            "sudo cat NixOS/nix/a",
+            "timeout 5 cat NixOS/nix/a",
+            "bash -c 'cat NixOS/nix/a'",
+            "echo $(cat NixOS/nix/a)",
+            "true && cat NixOS/nix/a | sort",
+        ], [
+            "cd nix && ls",
+            "cat notes/nix/a",
+            "find . -path '*NixOS/nix*'",
+            "echo cat NixOS/nix/a",
+            "cd ../nixpkgs && git log -5",
+            "cat docs/NixOS/nixpkgs/a",
+        ])
+
+    def test_relative_paths_of_searches(self):
+        self.check("Bash", "command", [
+            "grep parse NixOS/nix/a",
+            "grep -rn parse src/NixOS/nix",
+            "grep -rn 'NixOS/nix' NixOS/nix/src",
+            "grep -rn -A 3 parse notes NixOS/nix",
+            "grep -e parse NixOS/nix/a",
+            "grep -rnA3 parse NixOS/nix",
+            "rg parse NixOS/nix",
+            "rg -t cpp parse -- NixOS/nix",
+            "git grep parse -- NixOS/nix",
+            "sed -n 1,5p NixOS/nix/a",
+            "grep parse NixOS/nix/a > b",
+        ], [
+            "grep -rn NixOS/nix notes",
+            "grep -rn 'NixOS/nix' notes crates | head -5",
+            "grep -A 3 NixOS/nix notes",
+            "grep -rnA3 NixOS/nix notes",
+            "grep -e NixOS/nix -e lix-project/lix notes",
+            "rg -n -g a.md NixOS/nix notes",
+            "git grep NixOS/nix",
+            "git grep -n NixOS/nix -- notes",
+            "grep -rn 'NixOS/nix' notes > found.txt",
+            "for f in a b; do grep NixOS/nix $f; done",
+            "sed -n s/NixOS/nix/p notes",
+        ])
+
     def test_plain_scripts(self):
         for script, commands in (
             ("a 'b c'\"d\" ''e; f 2>/dev/null | g 2>&1 && h\n\ni;", [[["a", "b cd", "e"]], [["f"], ["g"]], [["h"]], [["i"]]]),
@@ -477,6 +568,91 @@ class Scan(unittest.TestCase):
         self.assertIn("session.jsonl:2: content: 1 lines known from sample:a.c", output)
         self.assertIn("1 content, 0 call", output)
         self.assertFalse(self.scan(*records("Read", file_path="a.md"))[0])
+
+    def test_one_known_line_beside_a_web_search(self):
+        def record(search, read, **more):
+            texts = (("s", search), ("r", read))
+            return {**more, "type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": ident, "content": text} for ident, text in texts]}}
+
+        used = {"message": {"content": [{"type": "tool_use", "id": "s", "name": "WebSearch", "input": {"query": "seatbelt profile"}},
+                                        {"type": "tool_use", "id": "r", "name": "Read", "input": {"file_path": "a.md"}}]}}
+        # Only the result of the search has the low limit.
+        self.assertFalse(self.scan(used, record("nothing", self.LINES[0]))[0])
+        self.assertFalse(self.scan(used, record("nothing", "\n".join(self.LINES[:2])))[0])
+        self.assertIn(":2: content: 3 lines", self.scan(used, record("nothing", "\n".join(self.LINES[:3])))[1])
+        self.assertIn(":2: content: 1 lines", self.scan(used, record(self.LINES[0], "nothing"))[1])
+        self.assertIn(":2: content: 1 lines", self.scan(used, record(self.LINES[0], self.LINES[1]))[1])
+        self.assertIn(":2: content: 3 lines", self.scan(used, record(self.LINES[0], "\n".join(self.LINES[1:3])))[1])
+        # The details beside a single result are of that result.
+        alone = record("nothing", "")
+        del alone["message"]["content"][1]
+        self.assertIn(":2: content: 1 lines", self.scan(used, {**alone, "toolUseResult": {"results": [self.LINES[0]]}})[1])
+
+    def test_web_searches_need_the_fingerprints(self):
+        search = {"message": {"content": [{"type": "tool_use", "id": "t", "name": "WebSearch",
+                                           "input": {"query": "nix output checks", "allowed_domains": ["nix.dev"]}}]}}
+        codex = {"payload": {"type": "web_search_call", "action": {"query": "nix output checks", "allowed_domains": ["nix.dev"]}}}
+        other = json.loads(json.dumps(search).replace("nix output checks", "seatbelt profile").replace("nix.dev", "example.org"))
+        for record in (search, codex, other):
+            self.assertFalse(self.scan(record)[0])
+        for damage in (policy.FINGERPRINTS.unlink, lambda: policy.FINGERPRINTS.write_text('{"files": [], "lines": {}}')):
+            damage()
+            with contextlib.redirect_stderr(io.StringIO()):
+                for record in (search, codex):
+                    code, output = self.scan(record, record)
+                    self.assertTrue(code)
+                    self.assertIn("session.jsonl: 2 web searches about Nix without the check of their results", output)
+                self.assertFalse(self.scan(other)[0])
+                self.assertFalse(self.scan(self.result("nothing"))[0])
+
+    def test_one_known_line_in_a_stored_result(self):
+        # The session has the stored results of its subagents too, and only the record of the call names the file.
+        session, agent = self.root / "session.jsonl", self.root / "session/subagents/agent-a.jsonl"
+        stored = self.root / "session/tool-results/large.txt"
+        for path in (agent, stored):
+            path.parent.mkdir(parents=True)
+        def call(tool, name="large.txt", start="<persisted-output>\n", ident="t"):
+            result = self.result(f"{start}Saved to: {self.root}/session/tool-results/{name}\n\nPreview")
+            result["message"]["content"][0]["tool_use_id"] = "t"
+            return [{"message": {"content": [{"type": "tool_use", "id": ident, "name": tool, "input": {}}]}}, result]
+
+        def flagged(own, other, lines=1):
+            stored.write_text("\n".join(["a", *self.LINES[:lines]]))
+            for path, records in ((session, own), (agent, other)):
+                path.write_text("".join(json.dumps(record) + "\n" for record in records))
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                code = policy.scan([session, agent])
+            self.assertEqual("session.jsonl:large.txt: content" in output.getvalue(), bool(code))
+            self.assertNotIn("synthetic", output.getvalue())
+            return bool(code)
+
+        nothing = [self.result("nothing")]
+        search = [{"message": {"content": [{"type": "tool_use", "id": "s", "name": "WebSearch",
+                                            "input": {"query": "nix output checks", "allowed_domains": ["nix.dev"]}}]}}]
+        self.assertTrue(flagged(call("WebSearch"), nothing))
+        self.assertTrue(flagged(nothing, call("WebSearch")))
+        # The output of another tool keeps the limit.
+        self.assertFalse(flagged(call("Bash"), nothing))
+        self.assertFalse(flagged(nothing, call("Bash")))
+        self.assertFalse(flagged(nothing, call("Bash"), lines=2))
+        self.assertTrue(flagged(nothing, call("Bash"), lines=3))
+        self.assertFalse(flagged(search, call("Bash")))
+        self.assertTrue(flagged(call("WebSearch"), call("Bash")))
+        # Without a link that is clear, one line is enough if the session has a web search about Nix.
+        for unclear in (nothing, call("Bash", name="other.txt"), call("Bash", start="see "), call("Bash", ident="u")):
+            self.assertTrue(flagged(nothing, search + unclear))
+            self.assertTrue(flagged(search, unclear))
+            self.assertFalse(flagged(nothing, unclear))
+            self.assertTrue(flagged(nothing, unclear, lines=3))
+        other = json.loads(json.dumps(search).replace("nix output checks", "seatbelt profile").replace("nix.dev", "example.org"))
+        self.assertFalse(flagged(other, nothing))
+        # For a caller that gives no links, the web searches of this transcript count.
+        prints = json.loads(policy.FINGERPRINTS.read_text())
+        for records, expected in ((nothing, []), (search, [("large.txt", "content")])):
+            flagged(records, nothing)
+            found = policy.check(session, (prints["files"], prints["lines"]), set())
+            self.assertEqual([(entry.place, entry.kind) for entry in found], expected)
 
     def test_known_lines_over_several_records(self):
         code, output = self.scan(*map(self.result, self.LINES[:3]))
