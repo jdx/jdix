@@ -217,3 +217,37 @@ fn file_backed_reads_apply_the_pin_and_every_limit() {
         Err(ReadNarError::Invalid(_))
     ));
 }
+
+#[test]
+fn a_reader_returns_the_checked_bytes_in_order() {
+    let (dir, nar) = tree();
+    let pin = nar_hash(&nar);
+    let memory = limits().verify_nar(nar.clone(), &pin).unwrap();
+    let lazy = limits().read_nar_file(write(&dir, &nar), &pin).unwrap();
+    for archive in [&memory, &lazy] {
+        for step in [7, BLOCK + 1, 3 * CHUNK] {
+            let (mut reader, mut read) = (archive.reader(), Vec::new());
+            let mut buf = vec![0; step];
+            loop {
+                match reader.read(&mut buf).unwrap() {
+                    0 => break,
+                    n => read.extend_from_slice(&buf[..n]),
+                }
+            }
+            assert!(read == nar, "{step}");
+        }
+    }
+    // Changed bytes are never returned.
+    let at = CHUNK + 5;
+    let file = File::options()
+        .write(true)
+        .open(dir.path().join("input.nar"))
+        .unwrap();
+    file.write_all_at(&[!nar[at]], at as u64).unwrap();
+    let mut read = Vec::new();
+    let err = lazy.reader().read_to_end(&mut read).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    assert!(read.len() <= at && nar.starts_with(&read));
+    file.set_len(at as u64).unwrap();
+    assert!(lazy.reader().read_to_end(&mut Vec::new()).is_err());
+}
