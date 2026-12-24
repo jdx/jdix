@@ -2,6 +2,7 @@
 pub(crate) mod adhoc;
 mod archive;
 mod beam;
+mod constants;
 pub(crate) mod fontconfig;
 mod info;
 mod jimage;

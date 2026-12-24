@@ -322,7 +322,9 @@ impl Report {
 /// compiled by `ocamlopt`, when the whole unit reads as OCaml blocks and no
 /// relocation touches the string, with the source file names in the frame
 /// table after such a unit, when the table points at them; in BSD archives,
-/// the C string section of unsigned arm64 Mach-O objects. These members are
+/// the C string section of unsigned arm64 Mach-O objects. One text is also
+/// changed that GCC copies from constants of 16 bytes: Clang's resource
+/// directory, in its function `GetResourcesPath`. These members are
 /// linker inputs and are never individually signed. Compressed sections, including GCC's LTO
 /// bytecode in fat objects, keep the original paths: a link that uses that
 /// bytecode compiles them in. An ELF relocatable object outside an archive
