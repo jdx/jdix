@@ -17,6 +17,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::{Arc, Mutex};
 
+mod mismatch;
+
 const LIB: &str = r#"{ outputs = { self }: { name = "lib"; }; }"#;
 
 fn lib_tree() -> Node {

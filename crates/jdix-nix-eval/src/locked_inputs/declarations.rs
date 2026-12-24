@@ -2,6 +2,7 @@ mod direct;
 mod registry;
 mod structured;
 
+use super::mismatch::InputMismatch;
 use super::source::{component, revision, subdirectory};
 use super::wire::{Input, Lock};
 use super::{Error, Forge, Graph, Source, Unavailable, resolve_lock, wire};
@@ -152,7 +153,11 @@ pub fn reconcile(source: &str, lock: &str) -> Result<Graph, Error> {
         },
         &BTreeMap::new(),
         &mut BTreeSet::new(),
-    )?;
+    )
+    .map_err(|err| match err {
+        Error::InputMismatch(mismatch) => Error::DeclarationMismatch(mismatch.name()),
+        err => err,
+    })?;
     Ok(graph)
 }
 
@@ -235,35 +240,49 @@ pub(super) fn check_inputs(
         return Err(Error::DeclarationMismatch("self.submodules".into()));
     }
     let root_options = options.filter(|_| prefix.is_empty()).unwrap_or_default();
-    for name in inputs.keys() {
+    let mismatch = |name: &str| InputMismatch::new(prefix, &[name]);
+    for (name, binding) in inputs {
         if name == "self" && options.is_some() {
             continue;
         }
         if !edges.contains_key(name) {
-            return Err(Error::DeclarationMismatch(name.clone()));
+            let mut missing = mismatch(name);
+            // A declaration that evaluation does not read is no reason to fail otherwise.
+            if let Ok(declaration) = value(binding).and_then(nested_fields) {
+                missing = missing.compare(declaration, None, raw);
+                missing.relock = missing.declared.is_some();
+            }
+            return Err(Error::InputMismatch(Box::new(missing)));
         }
     }
     for (name, edge) in edges {
-        let mismatch = || Error::DeclarationMismatch(name.clone());
         let Some(binding) = inputs.get(name) else {
             // Only a required outputs argument can introduce a dependency.
             // A direct edge needs the same bare indirect ID as the argument.
             // For follows, the parent already checked the exact replacement.
+            let params = match root.get("outputs").map(value).transpose()? {
+                Some(Expr::Lambda(lambda)) => match &lambda.param {
+                    Param::Fields { names, .. } => Some(names),
+                    _ => None,
+                },
+                _ => None,
+            };
+            let argument = params.and_then(|names| names.get(name));
             let implicit = match edge {
                 Input::Direct(id) => {
                     raw.nodes[id].flake && urls.get(id.as_str()).is_some_and(|url| url == name)
                 }
                 Input::Follows(path) => overridden.contains(name) && !path.is_empty(),
             };
-            if implicit
-                && name != "self"
-                && let Some(Expr::Lambda(lambda)) = root.get("outputs").map(value).transpose()?
-                && let Param::Fields { names, .. } = &lambda.param
-                && matches!(names.get(name), Some((None, _)))
-            {
+            if implicit && name != "self" && matches!(argument, Some((None, _))) {
                 continue;
             }
-            return Err(mismatch());
+            // An argument would be locked, too.
+            let undeclared = match argument {
+                None => mismatch(name).undeclared(edge, raw),
+                Some(_) => mismatch(name),
+            };
+            return Err(Error::InputMismatch(Box::new(undeclared)));
         };
         let declaration = nested_fields(value(binding)?)?;
         let matches = match edge {
@@ -271,9 +290,6 @@ pub(super) fn check_inputs(
                 let flake = raw.nodes[id].flake;
                 if let Some(binding) = declaration.get("inputs") {
                     let overrides = nested_fields(value(binding)?)?;
-                    if !flake {
-                        return Err(mismatch());
-                    }
                     let ctx = OverrideContext {
                         raw,
                         urls,
@@ -282,7 +298,10 @@ pub(super) fn check_inputs(
                         root_input: name,
                         ancestor_overrides: overridden_by_node,
                     };
-                    check_input_overrides(&ctx, id, overrides, &mut children, 0, &mismatch)?;
+                    if !flake {
+                        return Err(ctx.mismatch(&[name]));
+                    }
+                    check_input_overrides(&ctx, id, overrides, &mut children, &[name])?;
                 }
                 if overridden.contains(name) {
                     overridden_declaration_valid(declaration)?
@@ -299,7 +318,8 @@ pub(super) fn check_inputs(
             Input::Follows(path) => follows(declaration, prefix, path)?,
         };
         if !matches {
-            return Err(mismatch());
+            let mismatch = mismatch(name).compare(declaration, Some(edge), raw);
+            return Err(Error::InputMismatch(Box::new(mismatch)));
         }
     }
     Ok(CheckedInputs {
@@ -319,18 +339,26 @@ struct OverrideContext<'a> {
     ancestor_overrides: &'a BTreeMap<String, BTreeSet<String>>,
 }
 
+impl OverrideContext<'_> {
+    fn mismatch(&self, path: &[&str]) -> Error {
+        Error::InputMismatch(Box::new(InputMismatch::new(self.prefix, path)))
+    }
+}
+
+// `path` leads from the declaring flake to the one with these overridden inputs.
 fn check_input_overrides(
     ctx: &OverrideContext<'_>,
     target_id: &str,
     overrides: &Fields,
     children: &mut BTreeMap<String, BTreeSet<String>>,
-    depth: usize,
-    mismatch: &impl Fn() -> Error,
+    path: &[&str],
 ) -> Result<(), Error> {
-    if depth >= MAX_OVERRIDE_DEPTH || overrides.is_empty() {
-        return Err(mismatch());
+    let depth = path.len();
+    if depth > MAX_OVERRIDE_DEPTH || overrides.is_empty() {
+        return Err(ctx.mismatch(path));
     }
     for (dep, binding) in overrides {
+        let path = &[path, &[dep.as_str()]].concat();
         let fields = nested_fields(value(binding)?)?;
         if ctx
             .ancestor_overrides
@@ -338,12 +366,24 @@ fn check_input_overrides(
             .is_some_and(|set| set.contains(dep))
         {
             if !overridden_declaration_valid(fields)? {
-                return Err(mismatch());
+                return Err(ctx.mismatch(path));
             }
             continue;
         }
-        match ctx.raw.nodes[target_id].inputs.get(dep) {
-            Some(Input::Follows(path)) if follows(fields, ctx.prefix, path)? => {
+        let edge = ctx.raw.nodes[target_id].inputs.get(dep);
+        let differs = || {
+            // One without a source only overrides inputs further down.
+            if !["url", "type", "follows"]
+                .iter()
+                .any(|key| fields.contains_key(key))
+            {
+                return ctx.mismatch(path);
+            }
+            let mismatch = InputMismatch::new(ctx.prefix, path).compare(fields, edge, ctx.raw);
+            Error::InputMismatch(Box::new(mismatch))
+        };
+        match edge {
+            Some(Input::Follows(target)) if follows(fields, ctx.prefix, target)? => {
                 children
                     .entry(target_id.to_owned())
                     .or_default()
@@ -354,21 +394,21 @@ fn check_input_overrides(
                     && let Some(nested_binding) = fields.get("inputs")
                 {
                     if !ctx.raw.nodes[dep_id].flake {
-                        return Err(mismatch());
+                        return Err(ctx.mismatch(path));
                     }
                     let nested = nested_fields(value(nested_binding)?)?;
-                    check_input_overrides(ctx, dep_id, nested, children, depth + 1, mismatch)?;
+                    check_input_overrides(ctx, dep_id, nested, children, path)?;
                 } else {
                     let node = &ctx.raw.nodes[dep_id];
                     if !direct_declaration(fields, ctx.urls, dep_id, node, ctx.prefix)? {
-                        return Err(mismatch());
+                        return Err(differs());
                     }
                     if let Some(nested_binding) = fields.get("inputs") {
                         if !ctx.raw.nodes[dep_id].flake {
-                            return Err(mismatch());
+                            return Err(ctx.mismatch(path));
                         }
                         let nested = nested_fields(value(nested_binding)?)?;
-                        check_input_overrides(ctx, dep_id, nested, children, depth + 1, mismatch)?;
+                        check_input_overrides(ctx, dep_id, nested, children, path)?;
                     }
                     children
                         .entry(target_id.to_owned())
@@ -384,12 +424,8 @@ fn check_input_overrides(
             None if only(fields, "inputs")?
                 && override_name(dep)
                 && let Some(nested_binding) = fields.get("inputs")
-                && stale_nested_overrides(
-                    ctx,
-                    nested_fields(value(nested_binding)?)?,
-                    depth + 1,
-                )? => {}
-            _ => return Err(mismatch()),
+                && stale_nested_overrides(ctx, nested_fields(value(nested_binding)?)?, depth)? => {}
+            _ => return Err(differs()),
         }
     }
     Ok(())

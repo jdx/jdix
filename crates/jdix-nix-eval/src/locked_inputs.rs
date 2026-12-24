@@ -19,6 +19,7 @@ mod fetch;
 mod file;
 mod forge;
 mod git;
+mod mismatch;
 mod release;
 mod source;
 mod trees;
@@ -46,6 +47,7 @@ pub use fetch::{FetchPin, Location, fetch_pins};
 #[cfg(feature = "verified-sources")]
 pub(crate) use fetch::{KeptHash, KeptSource, kept_hashes};
 pub use forge::{ForeignHost, forge_host, forge_path};
+pub use mismatch::{InputMismatch, InputSource};
 pub use release::nixos_release_path;
 #[cfg(feature = "verified-sources")]
 pub(crate) use source::sha256_sri as valid_nar_hash;
@@ -93,6 +95,9 @@ pub enum Error {
     InvalidLock,
     Flake(crate::Error),
     DeclarationMismatch(String),
+    /// As [Self::DeclarationMismatch], where the sources of all flakes are
+    /// known, with what the two files say.
+    InputMismatch(Box<InputMismatch>),
     /// The root flake sets `inputs.self.submodules = true`, but its source
     /// was supplied without the files of its Git submodules.
     MissingSubmodules,
@@ -155,6 +160,7 @@ impl Error {
         matches!(self, Self::AtNode { error, .. } if matches!(
             **error,
             Self::DeclarationMismatch(_)
+                | Self::InputMismatch(_)
                 | Self::Flake(crate::Error::Unsupported("implicit flake inputs"))
         ))
     }
@@ -167,6 +173,7 @@ impl fmt::Display for Error {
             Self::DeclarationMismatch(name) => {
                 write!(f, "input {name:?} does not match its lock declaration")
             }
+            Self::InputMismatch(mismatch) => mismatch.fmt(f),
             Self::MissingSubmodules => f.write_str(
                 "the flake sets inputs.self.submodules = true, but its source has no submodule files",
             ),

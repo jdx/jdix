@@ -94,9 +94,9 @@ fn inputs_of_an_input_must_match_its_own_declarations() {
         run(inputs, &|_| {}).unwrap(),
         "/nix/store/al23hhx6mszz2ggm03k4z74c8ia90kxj-child.drv"
     );
-    let refused = |name: &str| {
+    let refused = |input: &str, says: &str| {
         Err(format!(
-            "checking flake inputs: flake node \"mid\": input \"{name}\" does not match its lock declaration"
+            "checking flake inputs: flake node \"mid\": input \"mid/{input}\" does not match its lock declaration: the flake.nix of \"mid\" has {says}"
         ))
     };
     // A branch in flake.nix, but a commit in the lock, as after a removed override.
@@ -104,13 +104,28 @@ fn inputs_of_an_input_must_match_its_own_declarations() {
     let pinned = |nodes: &mut super::Value| {
         nodes["lib"]["original"]["rev"] = json!(super::REV);
     };
-    assert_eq!(run(&branch, &pinned), refused("lib"));
+    assert_eq!(
+        run(&branch, &pinned),
+        refused(
+            "lib",
+            &format!(
+                r#""github:example/lib/main", but flake.lock has "github:example/lib/{}""#,
+                super::REV
+            )
+        )
+    );
     // The lock gives the input another dependency than flake.nix does.
     let lost = |nodes: &mut super::Value| {
         nodes["other"] = nodes["lib"].clone();
         nodes["parts"]["inputs"]["lib"] = json!("other");
     };
-    assert_eq!(run(inputs, &lost), refused("flake-parts"));
+    assert_eq!(
+        run(inputs, &lost),
+        refused(
+            "flake-parts/lib",
+            r#"follows "mid/lib", but flake.lock has "github:example/lib""#
+        )
+    );
 }
 
 #[test]
