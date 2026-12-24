@@ -23,6 +23,8 @@ struct Object {
     beyond: usize,
     /// More symbols for the function, and how long the end of its name is.
     symbols: (usize, usize),
+    /// The start and size of another function in the code.
+    other: Option<(usize, usize)>,
     /// Headers for one more section: their type, flags and number, and what
     /// it holds.
     repeated: (u64, u64, usize, Vec<u8>),
@@ -79,6 +81,13 @@ impl Object {
         symbols[54] = 1; // of the code
         put(&mut symbols, 64, (self.code.len() - self.outside) as u64, 8);
         symbols.extend(symbols[48..].repeat(self.symbols.0));
+        if let Some((start, size)) = self.other {
+            let mut other = symbols[48..72].to_vec();
+            put(&mut other, 0, 0, 4); // no name
+            put(&mut other, 8, start as u64, 8);
+            put(&mut other, 16, size as u64, 8);
+            symbols.extend(other);
+        }
         let mut bytes = vec![0; 64];
         bytes[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
         let mut table = vec![0; 64];
@@ -357,5 +366,56 @@ fn work_that_grows_faster_than_the_object_is_refused() {
             ..object.clone()
         };
         refused(case, object.library());
+    }
+}
+
+#[test]
+fn a_copy_that_leaves_the_function_is_refused() {
+    let object = with(&resource_dir(ROOT));
+    let end = object.code.len();
+    let start = object.uses[1].0 - 4;
+    accepted(|root| {
+        let mut object = with(&resource_dir(root));
+        object.code.push(0xc3);
+        object.outside = 1;
+        object.other = Some((end, 1));
+        object.library()
+    });
+    for outside in 1..=4 {
+        let object = Object {
+            outside,
+            ..object.clone()
+        };
+        refused("the last store", object.library());
+    }
+    for other in [(end - 4, 4), (end - 1, 0), (0, start + 1), (start + 9, 1)] {
+        let object = Object {
+            other: Some(other),
+            ..object.clone()
+        };
+        refused("another function", object.library());
+    }
+}
+
+#[test]
+fn another_relocation_of_the_copy_is_refused() {
+    let object = with(&resource_dir(ROOT));
+    let start = object.uses[1].0 - 4;
+    // One without a symbol, which writes four bytes.
+    let relocated = |root: &str, at: usize| {
+        let mut entry = vec![0; 24];
+        put(&mut entry, 0, at as u64, 8);
+        put(&mut entry, 8, 2, 8);
+        Object {
+            repeated: (4, 0x40, 1, entry),
+            ..with(&resource_dir(root))
+        }
+        .library()
+    };
+    let end = object.code.len();
+    accepted(|root| relocated(root, start - 4));
+    accepted(|root| relocated(root, end));
+    for at in start - 3..end {
+        refused("another relocation", relocated(ROOT, at));
     }
 }

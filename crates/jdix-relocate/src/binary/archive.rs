@@ -568,7 +568,7 @@ fn is_constants<S: SectionHeader<Endian = LE>>(section: &S) -> bool {
 /// How many bytes a relocation in an object writes at most. The types with four
 /// are the ones in tables of numbers, such as a `switch` statement's, which can
 /// end where an array starts. No other type writes more than eight.
-fn written(machine: elf::Machine, kind: elf::RelocationType) -> usize {
+pub(super) fn written(machine: elf::Machine, kind: elf::RelocationType) -> usize {
     match (machine, kind) {
         (elf::EM_386, elf::R_386_32 | elf::R_386_PC32 | elf::R_386_GOTOFF)
         | (

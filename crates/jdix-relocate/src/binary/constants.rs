@@ -32,6 +32,7 @@
 //! `llvm::sys::path::is_absolute`, the function copies it to the string it
 //! returns. The binaries were those of nixpkgs for 21.1.7, 21.1.8 and 22.1.8.
 //! In LLVM 19 the text is an argument from two callers, so it is not read.
+use super::archive::written;
 use crate::paths::{SHORTEST_REFERENCE, next_reference};
 use object::read::elf::{FileHeader, Rela, SectionHeader, SectionTable, Sym, SymbolTable};
 use object::{LittleEndian as LE, SectionIndex, SymbolIndex, elf};
@@ -108,16 +109,18 @@ pub(super) fn is_split<S: SectionHeader<Endian = LE>>(section: &S) -> bool {
 /// ...
 /// ```
 ///
-/// `constant` gives the place of what a field loads.
+/// `constant` gives the place of what a field loads. Also returns the range of
+/// these instructions.
 fn copy(
     code: &[u8],
     data: &[u8],
     field: usize,
     constant: impl Fn(usize) -> Option<usize>,
-) -> Option<Text> {
+) -> Option<(Text, Range<usize>)> {
     const LOAD: &[u8] = &[0x66, 0x0f, 0x6f, 0x05];
     let holds = |at: usize, bytes: &[u8]| code.get(at..)?.strip_prefix(bytes);
-    let mut at = field.checked_sub(LOAD.len())?;
+    let start = field.checked_sub(LOAD.len())?;
+    let mut at = start;
     let mut text = Text {
         parts: Vec::new(),
         bytes: Vec::new(),
@@ -146,7 +149,7 @@ fn copy(
         text.parts.push((place, position));
         text.bytes.extend_from_slice(&bytes[overlap..]);
     }
-    Some(text)
+    Some((text, start..at))
 }
 
 /// Whether a text is `lib/clang/<major version>` in a store object. So all
@@ -162,15 +165,15 @@ fn is_resource_dir(text: &[u8]) -> bool {
     })
 }
 
-/// Whether each of `fields` in a section is in `function` and no other.
-fn are_in<H: FileHeader<Endian = LE>>(
+/// Whether all of `code` in a section is in `function` and in no other.
+fn is_in<H: FileHeader<Endian = LE>>(
     symbols: &SymbolTable<'_, H>,
     data: &[u8],
     section: usize,
-    fields: &[usize],
+    code: &Range<usize>,
     function: &[u8],
 ) -> Option<bool> {
-    let mut found = vec![false; fields.len()];
+    let mut found = false;
     // Symbols can share a long name, which each of them reads to its end.
     let mut unread = data.len();
     for (index, symbol) in symbols.enumerate() {
@@ -181,20 +184,44 @@ fn are_in<H: FileHeader<Endian = LE>>(
         }
         let start = usize::try_from(symbol.st_value(LE).into()).ok()?;
         let size = usize::try_from(symbol.st_size(LE).into()).ok()?;
-        let code = start..start.checked_add(size)?;
-        if !fields.iter().any(|field| code.contains(field)) {
+        let end = start.checked_add(size)?;
+        // One without a size still starts there.
+        if start >= code.end || end.max(start.checked_add(1)?) <= code.start {
             continue;
         }
         let name = symbol.name(LE, symbols.strings()).ok()?;
         unread = unread.checked_sub(name.len())?;
-        if !name.starts_with(function) {
+        if start > code.start || end < code.end || !name.starts_with(function) {
             return Some(false);
         }
-        for (field, found) in fields.iter().zip(&mut found) {
-            *found |= code.contains(field);
+        found = true;
+    }
+    Some(found)
+}
+
+/// How many relocations write to `code` in a section. [uses] has limited the
+/// size of the tables.
+fn relocations<H: FileHeader<Endian = LE>>(
+    header: &H,
+    sections: &SectionTable<'_, H>,
+    data: &[u8],
+    section: usize,
+    code: &Range<usize>,
+) -> Option<usize> {
+    let mut count = 0;
+    for table in sections.iter() {
+        if table.sh_type(LE) != elf::SHT_RELA || table.sh_info(LE) as usize != section {
+            continue;
+        }
+        for entry in table.rela(LE, data).ok()??.0 {
+            let start = usize::try_from(entry.r_offset(LE).into()).ok()?;
+            let size = written(header.e_machine(LE), entry.r_type(LE, false));
+            if start < code.end && start.checked_add(size)? > code.start {
+                count += 1;
+            }
         }
     }
-    Some(found.into_iter().all(|found| found))
+    Some(count)
 }
 
 /// The uses of the constants in section `index`, which lies at `range`. Only
@@ -267,7 +294,7 @@ pub(super) fn text<H: FileHeader<Endian = LE>>(
     let first = range.start + memchr::memmem::find(constants, STORE)?;
     let start = uses.iter().find(|other| other.at == first)?;
     let code = sections.section(SectionIndex(start.code)).ok()?;
-    let text = copy(code.data(LE, data).ok()?, data, start.field, |field| {
+    let (text, copied) = copy(code.data(LE, data).ok()?, data, start.field, |field| {
         let found = uses
             .iter()
             .find(|other| (other.code, other.field) == (start.code, field));
@@ -277,15 +304,16 @@ pub(super) fn text<H: FileHeader<Endian = LE>>(
             .filter(|at| (at - range.start).is_multiple_of(SIZE))
     })?;
     is_resource_dir(&text.bytes).then_some(())?;
-    let mut fields = Vec::new();
     for &(at, _) in &text.parts {
         // Other instructions can use a part of a constant.
         let mut uses = uses.iter().filter(|other| other.at.abs_diff(at) < SIZE);
         let only = uses.next()?;
         (uses.next().is_none() && only.code == start.code).then_some(())?;
-        fields.push(only.field);
     }
-    are_in(&symbols, data, start.code, &fields, function)?.then_some(())?;
+    // Nothing but the address of each constant is filled in later.
+    (relocations(header, sections, data, start.code, &copied)? == text.parts.len()
+        && is_in(&symbols, data, start.code, &copied, function)?)
+    .then_some(())?;
     // Section headers can share a name and their data as well.
     let mut unread = data.len();
     let names = sections.section(SectionIndex(header.shstrndx(LE, data).ok()? as usize));
