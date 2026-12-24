@@ -1821,7 +1821,14 @@ fn is_below(path: &[String], above: &[String]) -> bool {
 }
 
 fn fetch_key(original: &Attrs, flake: bool) -> String {
-    format!("{flake}{}", Value::Object(original.clone()))
+    format!("{flake}{}", sorted(original.clone()))
+}
+
+/// The attributes as JSON with sorted keys, also if serde_json's `preserve_order` is on.
+fn sorted(attrs: Attrs) -> Value {
+    let mut value = Value::Object(attrs);
+    value.sort_all_objects();
+    value
 }
 
 /// Whether a reference reads an absolute path of this machine. The null device
@@ -1984,8 +1991,8 @@ pub fn prefetch_flake<R: Read>(
     let mut locked = source.locked;
     locked.remove("narHash");
     Ok(Prefetched {
-        locked: Value::Object(locked),
-        original: Value::Object(original),
+        locked: sorted(locked),
+        original: sorted(original),
         nar_hash: source.nar_hash,
         store_path,
     })
@@ -2040,8 +2047,8 @@ pub fn fetch_flake<R: Read>(
     }
     Ok(FetchedFlake {
         flake,
-        locked: Value::Object(source.locked),
-        original: Value::Object(original),
+        locked: sorted(source.locked),
+        original: sorted(original),
         nar_hash: source.nar_hash,
         store_path,
     })
@@ -2068,13 +2075,15 @@ impl Prefetched {
 
     /// The `--json` document, compact with sorted keys, without a newline.
     pub fn json(&self) -> String {
-        serde_json::json!({
+        let mut document = serde_json::json!({
             "hash": self.nar_hash,
             "locked": self.locked,
             "original": self.original,
             "storePath": self.store_path,
-        })
-        .to_string()
+        });
+        // Its fields are public, so a caller can have changed them.
+        document.sort_all_objects();
+        document.to_string()
     }
 }
 
@@ -2168,7 +2177,8 @@ fn flag(attrs: &Attrs, key: &str) -> bool {
 }
 
 fn only(attrs: &Attrs, allowed: &[&str], label: &str) -> Result<(), BuildError> {
-    match attrs.keys().find(|key| !allowed.contains(&key.as_str())) {
+    let others = attrs.keys().filter(|key| !allowed.contains(&key.as_str()));
+    match others.min() {
         Some(key) => Err(BuildError::Unsupported(format!(
             "input '{label}': attribute '{key}' of a {} input",
             optional(attrs, "type").unwrap_or("typeless")

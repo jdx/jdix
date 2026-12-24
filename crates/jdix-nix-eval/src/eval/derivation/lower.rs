@@ -175,6 +175,8 @@ impl Recorded {
         if let Some(attrs) = self.structured {
             json["structuredAttrs"] = Value::Object(attrs);
         }
+        // Does nothing unless a crate of the program enables `preserve_order`.
+        json.sort_all_objects();
         ((Rc::unwrap_or_clone(self.outputs), json), self.aterm)
     }
 

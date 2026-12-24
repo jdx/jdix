@@ -8,7 +8,8 @@ use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// The attributes of a flake reference, keyed as in a lock's `original`
-/// and `locked` sets. JSON objects keep their keys sorted.
+/// and `locked` sets. Sort the keys before they get into a text: with serde_json's
+/// `preserve_order`, which any crate of a program can enable, they are not.
 pub(super) type Attrs = Map<String, Value>;
 
 /// The null device as a file input: the two spellings Nix 2.36 keeps as they
@@ -825,9 +826,12 @@ pub(super) fn to_url(attrs: &Attrs) -> String {
         }
         other => (format!("{other}:"), &["type"]),
     };
-    let query: Vec<String> = attrs
+    let shown = attrs
         .iter()
-        .filter(|(key, _)| !skip.contains(&key.as_str()))
+        .filter(|(key, _)| !skip.contains(&key.as_str()));
+    let query: Vec<String> = shown
+        .collect::<BTreeMap<_, _>>()
+        .into_iter()
         .map(|(key, value)| format!("{}={}", encode(key), query_value(value)))
         .collect();
     if query.is_empty() {
@@ -1247,6 +1251,27 @@ mod tests {
         assert_eq!(to_url(&locked), "git+https://***@example.com/r");
         let locked = attrs(json!({"type": "tarball", "url": "https://user:secret@example.com/a"}));
         assert_eq!(to_url(&locked), "tarball+https://***@example.com/a");
+    }
+
+    #[test]
+    fn a_url_and_json_have_sorted_attributes_whatever_the_map_has() {
+        // With serde_json's `preserve_order`, `test:json-order` in mise.toml, the
+        // map keeps this order.
+        let locked = attrs(json!({
+            "url": "https://example.com/r", "type": "git", "shallow": true, "rev": "26a6", "dir": "a",
+        }));
+        let url = "git+https://example.com/r?dir=a&rev=26a6&shallow=1";
+        assert_eq!(to_url(&locked), url);
+        let fetched = super::super::Prefetched {
+            locked: Value::Object(locked),
+            original: json!({ "type": "indirect", "id": "x" }),
+            nar_hash: "h".into(),
+            store_path: "p".into(),
+        };
+        assert_eq!(
+            fetched.json(),
+            r#"{"hash":"h","locked":{"dir":"a","rev":"26a6","shallow":true,"type":"git","url":"https://example.com/r"},"original":{"id":"x","type":"indirect"},"storePath":"p"}"#
+        );
     }
 
     #[test]

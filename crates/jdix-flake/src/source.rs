@@ -123,7 +123,7 @@ impl Flake {
         if let Some(remote) = &self.remote {
             let mut m = remote.locked.as_object().cloned().unwrap_or_default();
             m.insert("__final".into(), true.into());
-            return serde_json::Value::Object(m);
+            return sorted(m);
         }
         let mut m = serde_json::Map::new();
         m.insert("__final".into(), true.into());
@@ -164,7 +164,7 @@ impl Flake {
         if !self.flake_dir.is_empty() {
             m.insert("dir".into(), self.flake_dir.clone().into());
         }
-        serde_json::Value::Object(m)
+        sorted(m)
     }
 
     /// The `original` attributes.
@@ -189,7 +189,7 @@ impl Flake {
                 m.insert("type".into(), "path".into());
             }
         }
-        serde_json::Value::Object(m)
+        sorted(m)
     }
 
     /// The `resolved` attributes.
@@ -199,6 +199,14 @@ impl Flake {
         }
         self.original_json()
     }
+}
+
+/// A JSON object with sorted keys, also if a crate of the program enables
+/// serde_json's `preserve_order`.
+pub(crate) fn sorted(map: serde_json::Map<String, serde_json::Value>) -> serde_json::Value {
+    let mut value = serde_json::Value::Object(map);
+    value.sort_all_objects();
+    value
 }
 
 /// Percent-encode a path or query value for a flake URL, as upstream's

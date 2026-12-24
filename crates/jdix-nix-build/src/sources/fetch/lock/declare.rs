@@ -342,7 +342,7 @@ fn declaration(name: &str, value: &Value, depth: usize) -> Result<Declaration, B
         }
     }
     if let Some(relative) = url.and_then(relative_url) {
-        if let Some(key) = attrs.keys().next() {
+        if let Some(key) = attrs.keys().min() {
             return Err(invalid(format!(
                 "input '{name}': '{key}' beside a relative path"
             )));

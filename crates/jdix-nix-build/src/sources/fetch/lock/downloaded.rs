@@ -102,6 +102,7 @@ fn input_paths(lock: &Value) -> BTreeMap<&str, Vec<String>> {
             .as_object()
             .into_iter()
             .flatten()
+            .collect::<BTreeMap<_, _>>()
         {
             if let Some(target) = target.as_str()
                 && seen.insert(target)

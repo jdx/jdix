@@ -87,7 +87,10 @@ fn github(repo: &str, hash: &str) -> Value {
 fn lock(nodes: Value, root_inputs: Value) -> String {
     let mut nodes = nodes;
     nodes["root"] = json!({ "inputs": root_inputs });
-    json!({ "version": 7, "root": "root", "nodes": nodes }).to_string()
+    // Nix writes sorted keys, and the order is in the hash of the source.
+    let mut lock = json!({ "version": 7, "root": "root", "nodes": nodes });
+    lock.sort_all_objects();
+    lock.to_string()
 }
 
 fn closure(
@@ -1355,6 +1358,9 @@ fn legacy_packages_and_import_give_the_same_closure() {
     assert_eq!(legacy.outputs(), &greet.outputs);
 
     let document = legacy.to_json();
+    let mut sorted = document.clone();
+    sorted.sort_all_objects();
+    assert_eq!(document.to_string(), sorted.to_string());
     assert_eq!(document["version"], 4);
     assert_eq!(document["derivations"][bare(&legacy.drv_path)], *json);
 }

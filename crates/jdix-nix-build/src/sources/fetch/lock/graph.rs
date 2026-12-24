@@ -201,8 +201,11 @@ impl Graph {
         lock.insert("nodes".into(), Value::Object(nodes));
         lock.insert("root".into(), "root".into());
         lock.insert("version".into(), 7.into());
-        let mut text = serde_json::to_string_pretty(&Value::Object(lock))
-            .expect("JSON values always serialize");
+        let mut lock = Value::Object(lock);
+        // A program that enables serde_json's `preserve_order` would keep the order
+        // of insertion.
+        lock.sort_all_objects();
+        let mut text = serde_json::to_string_pretty(&lock).expect("JSON values always serialize");
         text.push('\n');
         text
     }

@@ -6,7 +6,7 @@ use usage_config::{PropMeta, Ty, Value as ConfigValue};
 
 /// Print the JSON Schema for jdix configuration files.
 pub fn run() -> Result<()> {
-    let schema = build_schema();
+    let schema = super::sorted(build_schema());
     println!("{}", serde_json::to_string_pretty(&schema)?);
     Ok(())
 }
