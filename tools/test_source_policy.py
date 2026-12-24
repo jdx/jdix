@@ -1,6 +1,8 @@
 import contextlib
 import io
 import json
+import random
+import shutil
 import os
 from pathlib import Path
 import subprocess
@@ -192,6 +194,20 @@ class Refusal(unittest.TestCase):
             "for r in a b; do gh search code nix --repo example/$r; done",
             "GH_HOST=example.org gh search code nix --repo example/sample",
             "gh api search/code -f q=nix",
+            "gh api search/code -X GET -f 'q=nix\\\" repo:example/sample'",
+            "gh search code nix --repo example/sample --repo NixOS/nix&>/dev/null",
+            "gh search code nix --repo example/sample --repo NixOS/nix 2>&-",
+            "gh search code nix --repo example/sample $=X",
+            "gh search code nix --repo example/sample \"$~X\" $^X",
+            "GH_PAGER='sh a.sh' gh search code nix --repo example/sample",
+            "PAGER=a gh search code nix --repo example/sample",
+            "GH_TOKEN=x gh search code nix --repo example/sample",
+            "gh search code nix --repo example/sample > nix.txt",
+            "gh search code nix --repo example/sample | sort",
+            "gh search code nix --repo example/sample; curl https://example.org",
+            "curl -G 'https://api.github.com/search/code?q=nix+repo:example/sample#' --data-urlencode 'q=nix repo:cachix/devenv'",
+            "curl -H @nix 'https://api.github.com/search/code?q=nix+repo:example/sample'",
+            "curl -o nix 'https://api.github.com/search/code?q=nix+repo:example/sample'",
             "gh search code 'nix --owner jdx'",
             "gh search code '\"repo:jdx/jdix\" nix'",
             "gh search code nix '\"repo:jdx/jdix\"'",
@@ -220,6 +236,8 @@ class Refusal(unittest.TestCase):
             "gh search code nix --repo NixOS/nixpkgs --extension nix",
             "gh search code nix --repo nix-community/home-manager",
             "gh search code nix --repo nix-rust/nix",
+            "GH_PAGER=cat gh search code nix --repo example/sample 2>&1 | grep -c path",
+            "cd notes && gh search code 'nix store' --repo example/sample",
             "gh search code nix --repo example/sample; gh search code flake --owner example",
             "gh api '/search/code?q=nix+repo:jdx/jdix+repo:example/sample'",
             "gh api -X GET search/code -f q='nix repo:example/sample' --jq .total_count",
@@ -230,6 +248,24 @@ class Refusal(unittest.TestCase):
     def test_commands_that_only_mention_a_search(self):
         self.check("Bash", "command", [
             "sh -c 'gh search code nix'",
+            "gh search code nix\\",
+            "cd x && curl https://github.com/NixOS/nix\\",
+            "curl https://example.org https://github.com/NixOS/nix&>/dev/null",
+            "sed -n 1p '-e e gh search code nix' a",
+            "git grep -1O'gh search code nix' x",
+            "echo 'curl https://github.com/NixOS/nix' | sort '-o a b'; nice sh 'a b'",
+            "echo 'gh search code nix' | uniq -- - -a; nice sh -a",
+            "test -v 'a[$(gh search code nix)]'",
+            "git commit -m https://github.com/NixOS/nix; git log -1 --format=%s | curl -K -",
+            "git commit -m https://github.com/NixOS/nix; curl -K .git/COMMIT_EDITMSG",
+            "gh issue comment 1 --body https://github.com/NixOS/nix; gh issue view 1 --comments | nice sh",
+            "path=(.); gh issue comment 1 --body https://github.com/NixOS/nix",
+            "gh pr comment 1 -R NixOS/nix --body text",
+            "gh pr comment https://github.com/NixOS/nix/pull/1 --body text",
+            "grep x a || gh search code nix # x",
+            "=gh search code nix",
+            "cd /src/NixOS/nix && cat a",
+            "cat a $X/NixOS/nix/a",
             "eval 'gh search code nix'",
             "echo 'gh search code nix' | sh",
             "echo 'gh search code nix' | tee a.sh",
@@ -261,7 +297,7 @@ class Refusal(unittest.TestCase):
         ], [
             "grep -rn 'gh search code nix' notes",
             "grep -rn 'gh search code' notes/nix | head -5",
-            "rg -n 'curl https://github.com/NixOS/nix' notes 2>/dev/null | sort | uniq -c",
+            "rg -n 'curl https://github.com/NixOS/nix' notes 2>/dev/null | head -5 | wc -l",
             "echo 'do not run gh search code nix'",
             "git commit -m 'docs: say that gh search code nix is refused'",
             "git log --oneline --grep='curl https://github.com/NixOS/nix' | wc -l",
@@ -269,6 +305,60 @@ class Refusal(unittest.TestCase):
             "gh pr create --title 'docs: a rule' --body 'NixOS/nix is refused'",
             "cat notes/nix.md; grep -c 'search/code' notes/nix.md",
         ])
+
+    def test_plain_scripts(self):
+        for script, commands in (
+            ("a 'b c'\"d\" ''e; f 2>/dev/null | g 2>&1 && h\n\ni;", [[["a", "b cd", "e"]], [["f"], ["g"]], [["h"]], [["i"]]]),
+            ("a '# ~ * ? [ ( { < > & ; |' \"'\"", [[["a", "# ~ * ? [ ( { < > & ; |", "'"]]]),
+            ("a 'b\nc'", [[["a", "b\nc"]]]),
+            ("a ''", [[["a", ""]]]),
+        ):
+            self.assertEqual(policy.plain_commands(script), commands)
+        for script in ("a $b", "a \"$b\"", "a '$b'", "a `b`", "a '`'", "a \\", "a '\\'", "a \"!b\"", "a !b", "a ~", "a *", "a b?", "a [b]", "a {b,c}",
+                       "a #b", "a ^b", "a %b", "a (b)", "a =b", "a ''=b", "a > b", "a >b", "a 2>b", "a 2>&-", "a b2>&1", "a 22>&1", "a 2>&1b", "a 2>/dev/nullb",
+                       "a 2> /dev/null", "a &", "a & b", "a &> b", "a &>/dev/null", "a |& b", "a || b", "a <b", "a << b", "a <<< b", "a ;; b", "; a", "&& a",
+                       "a &&", "a &&\nb", "a |", "a |\nb", "| a", "a && ; b", "2>&1 a", "2>&1", "a 'b", "a \"b", "a\tb", "a\rb", "a \0", "a \u00a0", "a \u00e9"):
+            self.assertIsNone(policy.plain_commands(script), ascii(script))
+
+    def test_plain_scripts_are_the_same_in_shells(self):
+        # Random scripts of a function that prints its arguments. There are no programs, and only plain scripts run.
+        pieces = [*"ab1-_./:=,@+", " ", " ", " a", " -a", " 2>&1", " 2>/dev/null", "''", '""', "'a b'", '"a  b"', "'\"'", '"\'"', "'#~*?[](){}<>^%&;|'", "'a\nb'",
+                  " #", "~", "*", "$", "\\", "!", "&", "|", ";", "\n", "=a", "2>&1", "&&"]
+        joins = ["; ", ";", "\n", " && ", "&&", " | ", "|", "\n\n", " ;\n"]
+        chance = random.Random(1)
+        scripts = {}
+        while len(scripts) < 3000:
+            script = "p " + "".join(chance.choices(pieces, k=chance.randrange(1, 7)))
+            for _ in range(chance.randrange(3)):
+                script += chance.choice(joins) + "p " + "".join(chance.choices(pieces, k=chance.randrange(1, 7)))
+            found = policy.plain_commands(script)
+            if found and all(words[0] == "p" for pipeline in found for words in pipeline):
+                scripts[script] = ["".join(f"{word}\1" for word in words[1:]) for pipeline in found for words in pipeline]
+        # The command after a pipe waits for the end of the one before it, so they print in order.
+        run = """exec 3>&1; p() { while read -r _; do :; done; for a; do printf '%s\1' "$a" >&3; done; printf '\2' >&3; }
+                 for script; do eval "$script" >/dev/null 2>&1; wait; printf '\\003'; done"""
+        shells = [(shutil.which(name), option) for name, option in (("bash", "--norc"), ("zsh", "-f"), ("dash", "-u")) if shutil.which(name)]
+        self.assertTrue(shells)
+        with tempfile.TemporaryDirectory() as directory:
+            for shell, option in shells:
+                result = subprocess.run([shell, option, "-c", run, "x", *scripts], env={"PATH": "/nonexistent"}, cwd=directory,
+                                        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, text=True)
+                seen = [part.split("\2")[:-1] for part in result.stdout.split("\3")[:-1]]
+                self.assertEqual(len(seen), len(scripts), shell)
+                for (script, expected), words in zip(scripts.items(), seen):
+                    self.assertEqual(words, expected, (shell, ascii(script)))
+
+    def test_refusals_say_how_a_call_passes(self):
+        for tool, given, part in (
+            ("Bash", {"command": "gh search code nix"}, "the whole command is plain"),
+            ("Bash", {"command": "cat <<'EOF' | nix run a\nNixOS/nix\nEOF"}, "write the text into a file"),
+            ("WebSearch", {"query": "nix output checks"}, "allowed_domains only has"),
+        ):
+            reason = policy.refusal(tool, given)
+            self.assertIn(part, reason)
+            # The text without the hint is that of the earlier hook.
+            self.assertEqual(len(policy.answers(tool, given)), 2)
+            self.assertTrue(any(part not in answer for answer in policy.answers(tool, given)))
 
     def test_container_refusals_name_the_harness(self):
         reason = policy.refusal("Bash", {"command": "docker run --rm nixos/nix nix eval --expr 1"})
