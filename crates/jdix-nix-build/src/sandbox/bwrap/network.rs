@@ -47,6 +47,8 @@ pub(crate) struct Pinned {
 pub(crate) struct NetworkHelper {
     program: PathBuf,
     args: Vec<OsString>,
+    /// This only stands in for `pasta` in a test, and needs nothing.
+    stand_in: bool,
 }
 
 impl NetworkHelper {
@@ -97,20 +99,32 @@ impl NetworkHelper {
                 libraries.into(),
                 program.into(),
             ],
+            stand_in: false,
         })
     }
 
-    pub(crate) fn from_host() -> Result<Self, BuildError> {
-        if !Path::new(HOST_PASTA).exists() {
-            return Err(BuildError::Unsupported(format!(
-                "a fixed-output builder needs pasta for its network, which neither the binary \
-                 cache nor {HOST_PASTA} has (install passt)"
-            )));
-        }
-        Ok(Self {
+    /// The host's own. [Self::check_host] refuses a build if there is none.
+    pub(crate) fn from_host() -> Self {
+        Self {
             program: HOST_PASTA.into(),
             args: Vec::new(),
-        })
+            stand_in: false,
+        }
+    }
+
+    #[cfg(feature = "_test-support")]
+    pub(crate) fn standing_in(mut self) -> Self {
+        self.stand_in = true;
+        self
+    }
+
+    /// Refuse the fixed outputs `builds` on a host that can't connect a
+    /// builder.
+    pub(crate) fn check_host(&self, builds: &[String]) -> Result<(), BuildError> {
+        if self.stand_in {
+            return Ok(());
+        }
+        check_needs(builds, &self.program, Path::new(DEVICE), ip().is_some())
     }
 
     /// Connect the network namespace of `holder`.
@@ -157,32 +171,45 @@ impl NetworkHelper {
     }
 }
 
-/// Refuse the fixed outputs `builds` on a host that can't connect a builder.
-pub(crate) fn check_device<'a>(
-    builds: impl IntoIterator<Item = &'a str>,
-) -> Result<(), BuildError> {
-    check_device_at(Path::new(DEVICE), &builds.into_iter().collect::<Vec<_>>())
-}
-
-fn check_device_at(device: &Path, builds: &[&str]) -> Result<(), BuildError> {
-    if builds.is_empty() {
-        return Ok(());
+/// Refuse the fixed outputs `builds` if the host lacks one of the others, and
+/// name all that is missing.
+fn check_needs(builds: &[String], pasta: &Path, device: &Path, ip: bool) -> Result<(), BuildError> {
+    let mut needs = Vec::new();
+    if !pasta.exists() {
+        needs.push(format!(
+            "pasta, which neither the binary cache nor {HOST_PASTA} has (install passt)"
+        ));
     }
     // Opening it changes nothing: an interface takes another call.
-    let error = match fs::File::options().read(true).write(true).open(device) {
-        Ok(_) => return Ok(()),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => "is missing here".to_owned(),
-        Err(error) => format!("can't be opened here ({error})"),
-    };
+    if let Err(error) = fs::File::options().read(true).write(true).open(device) {
+        let problem = match error.kind() {
+            io::ErrorKind::NotFound => "is missing here".to_owned(),
+            _ => format!("can't be opened here ({error})"),
+        };
+        let device = device.display();
+        needs.push(format!(
+            "{device}, which {problem} (in Docker or Podman, start the container with --device \
+             {device}; elsewhere, load the kernel module tun)"
+        ));
+    }
+    if !ip {
+        needs.push(
+            "ip from iproute2, which is not installed here (install the package iproute2, on \
+             Fedora iproute)"
+                .to_owned(),
+        );
+    }
+    if needs.is_empty() {
+        return Ok(());
+    }
     let mut named = builds[..builds.len().min(3)].join(", ");
     if builds.len() > 3 {
         named += &format!(" and {} more", builds.len() - 3);
     }
-    let device = device.display();
     Err(BuildError::Unsupported(format!(
-        "not in the binary cache, and built with network access: {named}. For that jdix needs \
-         {device}, which {error}. In Docker or Podman, start the container with --device \
-         {device}. Elsewhere, load the kernel module tun. See {DEVICE_DOCS}"
+        "not in the binary cache, and built with network access: {named}. For that jdix needs {}. \
+         See {DEVICE_DOCS}",
+        needs.join(", and ")
     )))
 }
 
@@ -235,8 +262,17 @@ fn close_off(holder: &Holder, host: &BTreeSet<Range>) -> Result<(), BuildError> 
     written.map_err(|error| failed(&error))
 }
 
+/// The host's `ip`, if it is the one of iproute2. BusyBox has another one,
+/// which lacks options.
 pub(super) fn ip() -> Option<&'static str> {
-    IP.into_iter().find(|ip| Path::new(ip).exists())
+    IP.into_iter().find(|ip| {
+        Command::new(ip)
+            .arg("-V")
+            .env_clear()
+            .stdin(Stdio::null())
+            .output()
+            .is_ok_and(|output| String::from_utf8_lossy(&output.stdout).contains("iproute2"))
+    })
 }
 
 /// The name of the interface that `pasta` made: the only one besides the
@@ -303,11 +339,11 @@ fn local_v6(routes: &str) -> BTreeSet<Range> {
         .collect()
 }
 
+/// The namespaces exist by then, so no hint about those fits.
 fn failed(error: &impl std::fmt::Display) -> BuildError {
-    let message = format!("could not give a fixed-output builder a network: {error}");
     SandboxError::Setup {
-        hint: SandboxHint::for_failure(&message),
-        message,
+        hint: SandboxHint::Unknown,
+        message: format!("could not give a fixed-output builder a network: {error}"),
     }
     .into()
 }
@@ -381,25 +417,42 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_missing_device_is_named_with_the_packages() {
+    fn everything_that_is_missing_is_named_with_the_packages() {
         let tmp = tempfile::tempdir().unwrap();
         let missing = tmp.path().join("tun");
-        assert!(check_device_at(&missing, &[]).is_ok());
-        assert!(check_device_at(Path::new("/dev/null"), &["a.drv"]).is_ok());
-        let message = |device: &Path, builds: &[&str]| {
-            check_device_at(device, builds).unwrap_err().to_string()
+        let present = Path::new("/dev/null");
+        assert!(check_needs(&["a.drv".into()], present, present, true).is_ok());
+        let message = |builds: &[&str], device: &Path, ip| {
+            let builds: Vec<String> = builds.iter().map(|&name| name.into()).collect();
+            check_needs(&builds, present, device, ip)
+                .unwrap_err()
+                .to_string()
         };
-        let one = message(&missing, &["a.drv"]);
-        assert!(one.contains("network access: a.drv. For"), "{one}");
         let option = format!("--device {}", missing.display());
+        let device = message(&["a.drv"], &missing, true);
+        assert!(device.contains("network access: a.drv. For"), "{device}");
+        assert!(device.contains("is missing here") && device.contains(&option));
+        assert!(!device.contains("iproute2"), "{device}");
+        let ip = message(&["a.drv"], present, false);
+        assert!(ip.contains("iproute2") && !ip.contains("--device"), "{ip}");
+        let both = message(&["a", "b", "c", "d", "e"], &missing, false);
         assert!(
-            one.contains("is missing here") && one.contains(&option),
-            "{one}"
+            both.contains("iproute2") && both.contains(&option),
+            "{both}"
         );
-        let five = message(&missing, &["a", "b", "c", "d", "e"]);
-        assert!(five.contains("a, b, c and 2 more"), "{five}");
-        let closed = message(tmp.path(), &["a.drv"]);
+        assert!(both.contains("a, b, c and 2 more"), "{both}");
+        let all = check_needs(&["a.drv".into()], &missing, &missing, false).unwrap_err();
+        let all = all.to_string();
+        assert!(all.contains("install passt") && all.contains("iproute2") && all.contains(&option));
+        let closed = message(&["a.drv"], tmp.path(), true);
         assert!(closed.contains("can't be opened here"), "{closed}");
+    }
+
+    #[test]
+    fn a_failed_connection_has_no_hint_about_namespaces() {
+        let error = failed(&"pasta failed").to_string();
+        assert!(!error.contains("Bubblewrap needs"), "{error}");
+        assert!(!error.contains("unconfined"), "{error}");
     }
 
     #[test]

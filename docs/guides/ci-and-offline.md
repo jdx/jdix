@@ -66,7 +66,15 @@ On Linux, local builds run inside Bubblewrap (`/usr/bin/bwrap`) with unprivilege
 
 #### Packages that download with their own builder
 
-Some packages have a dependency download that `jdix` can't do itself. The npm, pnpm, Yarn Berry and Composer dependencies of nixpkgs' builders are the most common ones. If such a download is not in a binary cache, its own builder runs, in the sandbox and [with network access](../architecture/security.md#fixed-outputs-with-network-access). On Linux that needs the device `/dev/net/tun`. Linux hosts and virtual machines have it, but containers don't by default. `jdix` then stops before it downloads or builds a package, and names the ones that need the device.
+Some packages have a dependency download that `jdix` can't do itself. The npm, pnpm, Yarn Berry and Composer dependencies of nixpkgs' builders are the most common ones. If such a download is not in a binary cache, its own builder runs, in the sandbox and [with network access](../architecture/security.md#fixed-outputs-with-network-access). On Linux that needs the device `/dev/net/tun` and the program `ip` from iproute2. Linux hosts and virtual machines have the device, but containers don't by default, and many images lack `ip`. `jdix` then stops before it builds anything, says what is missing, and names the packages that need it. By then it has downloaded the sources of the flake and what the build needs from the binary cache.
+
+Install these packages in the image:
+
+- **Debian / Ubuntu:** `apt-get install -y bubblewrap iproute2`
+- **Fedora:** `dnf install -y bubblewrap iproute`
+- **Alpine:** `apk add bubblewrap iproute2 util-linux-misc mount`. The `ip`, `nsenter` and `mount` of BusyBox lack options that `jdix` needs.
+
+Then give the container the device:
 
 - **Docker / Podman:** add `--device /dev/net/tun` to the options above:
 

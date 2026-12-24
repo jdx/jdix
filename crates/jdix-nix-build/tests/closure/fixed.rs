@@ -1554,12 +1554,18 @@ fn a_cache_cannot_replace_the_network_helper() {
         |key| cache.fetch(key),
     );
     assert!(cache.requested(PASST));
-    // The host's own is the only other one.
-    if std::path::Path::new("/usr/bin/pasta").exists() {
-        assert!(plan.is_ok());
-    } else {
-        let error = plan.err().unwrap();
-        assert!(error.to_string().contains("needs pasta"), "{error}");
+    // The host's own is the only other one. If it is missing, only a build is
+    // refused.
+    let plan = plan.unwrap();
+    if !std::path::Path::new("/usr/bin/pasta").exists() {
+        let result = plan.execute_trusted(
+            &mut BuildCache::default(),
+            |url: &str| Err::<&[u8], _>(std::io::Error::other(url.to_owned())),
+            &dirs.prefix,
+            &dirs.prefix,
+        );
+        let error = result.err().unwrap().to_string();
+        assert!(error.contains("jdix needs pasta"), "{error}");
     }
 }
 

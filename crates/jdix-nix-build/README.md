@@ -437,7 +437,7 @@ docker run --security-opt seccomp=unconfined --security-opt apparmor=unconfined 
 
 `--privileged` also works. Each option weakens the container's isolation from its host.
 
-The builder of a fixed output with network access also needs the device `/dev/net/tun`: add `--device /dev/net/tun`, which works in Docker and Podman. Without the device, a plan with such a builder is refused before anything is downloaded for it.
+The builder of a fixed output with network access also needs the device `/dev/net/tun` and `ip` from iproute2. Add `--device /dev/net/tun`, which works in Docker and Podman, and install the package `iproute2` (on Fedora `iproute`). If one is missing, jdix refuses such a plan before it builds anything.
 
 Bubblewrap takes at most 9,000 arguments, and each store path needs three. For a closure that doesn't fit (more than about 2,900 store paths), jdix first mounts the paths read-only in a private copy of the host's mounts and starts the sandbox inside it. The sandbox shows the same paths, modes and mounts as for a small closure. This needs `/usr/bin/nsenter`, `/bin/mount` (both from util-linux) and `/bin/sh`, and one more level of user namespaces. `fs.mount-max` still limits a closure, to just under 50,000 store paths by default; a larger one is refused before the build starts.
 

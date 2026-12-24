@@ -5,7 +5,7 @@ use crate::derivation::{
     Download, InlineMirrors, Refusal, fetch_input, supplied_nar_hash, validate_fixed_build_json,
 };
 #[cfg(target_os = "linux")]
-use crate::sandbox::{NetworkHelper, check_device};
+use crate::sandbox::NetworkHelper;
 use crate::{BuildError, BuildGraph, Input, LocalObject, MaxJobs, PublicGoProxy, StoreInputs};
 use BuildError::{Invalid, Unsupported};
 use execute::Realization;
@@ -650,13 +650,6 @@ impl ClosurePlan {
             }
         }
 
-        // Before any download that a refusal would waste.
-        check_network_builds(sandboxed, !run.is_empty())?;
-        #[cfg(target_os = "linux")]
-        if fixed_builders != FixedBuilders::Replay && !fixed_builders.any_helper() {
-            check_device(run.iter().map(String::as_str))?;
-        }
-
         let store_path = match output {
             Some(output) => derivations.output(root, output)?.to_owned(),
             None => String::new(),
@@ -883,6 +876,7 @@ impl ClosurePlan {
                 )?;
             }
         }
+        check_network_builds(sandboxed, !run.is_empty())?;
         // Only a sandboxed build or a development shell needs a shell.
         let shell = match needs_sandbox_shell(
             output.is_none(),
@@ -904,7 +898,11 @@ impl ClosurePlan {
         #[cfg(target_os = "linux")]
         let network = match run.is_empty() {
             true => None,
-            false => network_for(fixed_builders, cache.network_helper(fixed_builders))?,
+            false => {
+                let helper = cache.network_helper(fixed_builders)?;
+                // A replay starts no builder.
+                (fixed_builders != FixedBuilders::Replay).then_some(helper)
+            }
         };
         let sandbox_paths = shell
             .into_iter()
@@ -2092,10 +2090,14 @@ impl<T: CacheTransport> Cache<'_, T> {
             if let (Some(passt), Some(libc)) = (object(pinned.passt), object(pinned.libc))
                 && let Some(helper) = NetworkHelper::from_store(passt, libc)
             {
+                #[cfg(feature = "_test-support")]
+                if builders.any_helper() {
+                    return Ok(helper.standing_in());
+                }
                 return Ok(helper);
             }
         }
-        NetworkHelper::from_host()
+        Ok(NetworkHelper::from_host())
     }
 
     fn install(&mut self, path: &str) -> Result<(), BuildError> {
@@ -2466,19 +2468,6 @@ fn check_network_builds(sandboxed: bool, any: bool) -> Result<(), BuildError> {
     Ok(())
 }
 
-/// The helper for the plan's network builds, which only a replay can do
-/// without.
-#[cfg(target_os = "linux")]
-fn network_for(
-    builders: FixedBuilders,
-    helper: Result<NetworkHelper, BuildError>,
-) -> Result<Option<NetworkHelper>, BuildError> {
-    match helper {
-        Err(Unsupported(_)) if builders == FixedBuilders::Replay => Ok(None),
-        helper => helper.map(Some),
-    }
-}
-
 fn needs_sandbox_shell(dev_shell: bool, sandboxed: bool, has_local_build: bool) -> bool {
     dev_shell || (sandboxed && has_local_build)
 }
@@ -2635,19 +2624,6 @@ mod tests {
             check_network_builds(false, true),
             Err(Unsupported(message)) if message.contains("always run in the sandbox")
         ));
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn only_a_replay_does_without_the_network_helper() {
-        let missing = || Err(Unsupported("no pasta".into()));
-        assert!(network_for(FixedBuilders::Run, missing()).is_err());
-        assert!(matches!(
-            network_for(FixedBuilders::Replay, missing()),
-            Ok(None)
-        ));
-        let broken = Err(Invalid("bad narinfo".into()));
-        assert!(network_for(FixedBuilders::Replay, broken).is_err());
     }
 
     #[test]
