@@ -1,4 +1,4 @@
-use super::super::network::NetworkHelper;
+use super::super::network::{NetworkHelper, ip};
 use super::super::tests::{FORCED as VIEW, bubblewrap_arguments, store_plan};
 use super::super::{LAUNCHER, MAX_ARGUMENTS, probe_by, run_probe, sandbox_command};
 use super::*;
@@ -132,7 +132,7 @@ fn builders_with_a_network_get_the_same_answers() {
     let host = tempfile::tempdir().unwrap();
     let root = host.path();
     let Some(plan) = build(root) else { return };
-    if !chosen() {
+    if !chosen() || ip().is_none() {
         return;
     }
     for file in ["resolv.conf", "nsswitch.conf", "services"] {
@@ -153,7 +153,7 @@ fn builders_with_a_network_get_the_same_answers() {
         let store = root.join(format!("store-{filter}"));
         fs::create_dir(&store).unwrap();
         let (mut command, _network) = plan
-            .isolate_networked(&store, &root.join("build"), &root.join("etc"), &helper)
+            .isolate_networked(&store, &root.join("build"), &root.join("etc"), &helper, &[])
             .unwrap();
         let output = command.stdin(Stdio::null()).output().unwrap();
         assert!(output.status.success(), "{output:?}");

@@ -81,6 +81,21 @@ const IMPURE_VARIABLES: [&str; 11] = [
     "GOPROXY",
 ];
 
+/// The `value` of the host for a variable of [IMPURE_VARIABLES] that a builder
+/// is about to get. One with a password is refused rather than left out:
+/// without its `GOPROXY`, Go would ask the public proxy for private modules.
+fn check_impure_value(name: &str, value: &str) -> Result<(), BuildError> {
+    // User and password come before an `@`, which these have no other use for.
+    if value.contains('@') {
+        return Err(Unsupported(format!(
+            "a fixed-output builder asks for {name}, which has a user name or password here. \
+             The builder has network access and could send it anywhere. Unset {name}, or use a \
+             proxy that needs no password"
+        )));
+    }
+    Ok(())
+}
+
 /// Whether `key` starts with `__` but is known to be an ordinary attribute.
 fn plain_attr(key: &str) -> bool {
     PLAIN_ATTRS.contains(&key) || key.starts_with(CRANE_PREFIX)
@@ -884,6 +899,30 @@ mod path_tests {
             let dir = root.join(name);
             std::fs::create_dir(&dir).unwrap();
             assert!(physical(&dir).is_err(), "{name}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_builder_gets_a_password_of_the_host() {
+        for (name, value) in [
+            ("https_proxy", "http://proxy.example:3128"),
+            ("no_proxy", "localhost,.example.org"),
+            ("GOPROXY", "https://proxy.golang.org,direct"),
+        ] {
+            check_impure_value(name, value).unwrap();
+        }
+        for (name, value) in [
+            ("https_proxy", "http://user:pass/word@proxy.example:3128"),
+            ("all_proxy", "user@proxy.example"),
+            ("GOPROXY", "https://token@go.example,direct"),
+        ] {
+            let error = check_impure_value(name, value).unwrap_err().to_string();
+            assert!(error.contains(name) && !error.contains(value), "{error}");
         }
     }
 }

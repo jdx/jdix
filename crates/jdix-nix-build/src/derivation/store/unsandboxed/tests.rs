@@ -109,6 +109,7 @@ impl Fixture {
             kept_closure: Default::default(),
             configd: false,
             pin: None,
+            host_variables: Vec::new(),
             network: None,
         }
     }

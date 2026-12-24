@@ -132,6 +132,8 @@ pub struct StorePlan {
     /// The hash of a fixed output. Its builder has network access, and
     /// [Self::audit] holds the result to the hash.
     pub(crate) pin: Option<crate::derivation::Pin>,
+    /// The variables such a builder gets from the host.
+    pub(crate) host_variables: Vec<String>,
     /// Gives such a builder its network.
     #[cfg(target_os = "linux")]
     pub(crate) network: Option<crate::sandbox::NetworkHelper>,
@@ -690,14 +692,6 @@ impl StorePlan {
             env.insert(name.into(), "/build".into());
             build_paths.insert(name.into());
         }
-        for name in drv.impure_variables() {
-            // Like the number of cores, not part of the recipe ID: whatever
-            // these say, the output has to match its hash. A value of the
-            // derivation's own stays if the host has none.
-            if let Ok(value) = std::env::var(name) {
-                env.insert(name.to_owned(), value);
-            }
-        }
         // Mix takes its lock with a socket on the loopback interface, which a
         // macOS sandbox can't have to itself. Nothing else uses this build's
         // directories, so it needs no lock.
@@ -734,6 +728,11 @@ impl StorePlan {
                 .get("__sandboxProfile")
                 .is_some_and(|profile| crate::derivation::configd_profile(profile)),
             pin: drv.pin.clone(),
+            host_variables: drv
+                .impure_variables()
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
             #[cfg(target_os = "linux")]
             network: None,
         })
@@ -856,6 +855,15 @@ impl StorePlan {
         if self.linux32 {
             crate::sandbox::check_linux32()?;
         }
+        for name in std::mem::take(&mut self.host_variables) {
+            // Like the number of cores, not part of the recipe ID: whatever
+            // these say, the output has to match its hash. A value of the
+            // derivation's own stays if the host has none.
+            if let Ok(value) = std::env::var(&name) {
+                super::check_impure_value(&name, &value)?;
+                self.env.insert(name, value);
+            }
+        }
         match fs::create_dir(&self.directory) {
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
                 return Err(BuildError::Occupied(self.directory));
@@ -894,11 +902,11 @@ impl StorePlan {
         Ok(())
     }
 
-    /// What programs need to look up hosts. The name servers are those that
-    /// `pasta` answers for, see [crate::sandbox::name_servers].
+    /// What programs need to look up hosts at `servers`, for which `pasta`
+    /// answers, see [crate::sandbox::name_servers].
     #[cfg(target_os = "linux")]
-    fn write_network_etc(etc: &Path) -> io::Result<()> {
-        let servers: String = crate::sandbox::name_servers()
+    fn write_network_etc(etc: &Path, servers: &[String]) -> io::Result<()> {
+        let servers: String = servers
             .iter()
             .map(|server| format!("nameserver {server}\n"))
             .collect();
@@ -932,8 +940,13 @@ impl StorePlan {
         }
         Self::write_etc(&etc)?;
         #[cfg(target_os = "linux")]
+        let servers = match self.pin {
+            Some(_) => crate::sandbox::name_servers()?,
+            None => Vec::new(),
+        };
+        #[cfg(target_os = "linux")]
         if self.pin.is_some() {
-            Self::write_network_etc(&etc)?;
+            Self::write_network_etc(&etc, &servers)?;
         }
         for (file, text) in &self.build_files {
             let path = build.join(file);
@@ -949,7 +962,8 @@ impl StorePlan {
         let (mut command, _network) = match (&self.pin, &self.network) {
             (None, _) => (self.isolate(&store, &build, &etc)?, None),
             (Some(_), Some(helper)) => {
-                let (command, network) = self.isolate_networked(&store, &build, &etc, helper)?;
+                let (command, network) =
+                    self.isolate_networked(&store, &build, &etc, helper, &servers)?;
                 (command, Some(network))
             }
             (Some(_), None) => {

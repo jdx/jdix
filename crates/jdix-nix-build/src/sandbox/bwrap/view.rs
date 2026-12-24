@@ -72,9 +72,10 @@ impl View {
         directory: &Path,
         objects: &[(&str, &Path)],
         helper: &NetworkHelper,
+        servers: &[String],
     ) -> Result<(Self, Network), BuildError> {
         let (view, holder) = Self::prepare(Some(directory), objects, true)?;
-        Ok((view, helper.connect(holder)?))
+        Ok((view, helper.connect(holder, servers)?))
     }
 
     /// Mount each object read-only under its name in `directory`, or in
