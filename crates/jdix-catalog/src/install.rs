@@ -32,7 +32,7 @@ pub(crate) fn record(
     })
 }
 
-// Relocation transform 2 assigns compact base32 aliases per path width.
+// In a long prefix, relocation numbers the objects per path width in base32.
 // Reserve a slash and enough digits for the highest zero-based rank.
 fn prefix_limit(lengths: impl Iterator<Item = usize>) -> Result<usize> {
     let mut counts = BTreeMap::<usize, usize>::new();

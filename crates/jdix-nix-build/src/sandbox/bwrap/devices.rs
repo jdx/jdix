@@ -15,6 +15,7 @@ use command_fds::CommandFdExt;
 use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::MetadataExt;
+use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 
@@ -38,7 +39,7 @@ pub(super) const REOPEN: &str = "
 
 /// Whether this process has the user that owns one of the devices. If this
 /// can't tell, the answer is yes.
-pub(super) fn owned() -> bool {
+fn owned() -> bool {
     static OWNED: OnceLock<bool> = OnceLock::new();
     *OWNED.get_or_init(|| {
         let user = rustix::process::geteuid().as_raw();
@@ -48,10 +49,21 @@ pub(super) fn owned() -> bool {
     })
 }
 
+/// Whether sandboxes need the mounts. Unit tests choose, so that they compare
+/// the same commands whoever runs them.
+pub(super) fn wanted() -> bool {
+    #[cfg(test)]
+    if let Some(wanted) = tests::WANTED.get() {
+        return wanted;
+    }
+    owned()
+}
+
 /// The namespaces to start a sandbox in that has no [View] of its own, or
 /// none if the devices belong to somebody else.
 pub(super) fn view() -> Result<Option<View>, SandboxError> {
-    if !owned() {
+    // Without Bubblewrap the sandbox can't start, and that error is clearer.
+    if !wanted() || !Path::new(LAUNCHER).exists() {
         return Ok(None);
     }
     static PREPARED: OnceLock<View> = OnceLock::new();
@@ -233,7 +245,15 @@ fn message(reason: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::super::tests::{FORCED, store_plan};
     use super::*;
+    use std::cell::Cell;
+
+    std::thread_local! {
+        /// Whether sandboxes get the mounts, or None for what users get.
+        pub(in super::super) static WANTED: Cell<Option<bool>> =
+            const { Cell::new(Some(false)) };
+    }
 
     /// Asks for the mode, owner and time that a file already has.
     const CHANGES: &str = r#"for file in /dev/null /dev/zero /dev/full /dev/random /dev/urandom /dev/tty /proc/self/fd/0; do
@@ -281,11 +301,42 @@ done 2>&1"#;
     }
 
     #[test]
-    fn only_the_owner_of_the_devices_gets_a_view() {
+    fn builds_of_every_size_get_the_mounts() {
         if crate::check_sandbox().is_err() {
             return;
         }
+        WANTED.set(None);
         assert_eq!(view().unwrap().is_some(), owned());
+        for wanted in [false, true] {
+            WANTED.set(Some(wanted));
+            for large in [false, true] {
+                FORCED.set(Some(large));
+                let root = tempfile::tempdir().unwrap();
+                let mut plan = store_plan("unused");
+                plan.closure.clear();
+                plan.sandbox_paths = ["/usr", "/bin", "/lib", "/lib64"]
+                    .into_iter()
+                    .filter(|path| Path::new(path).exists())
+                    .map(|path| (path.into(), path.into()))
+                    .collect();
+                plan.builder = "/bin/sh".into();
+                plan.args = vec!["-c".into(), CHANGES.into()];
+                plan.env = [("PATH", "/usr/bin:/bin"), ("LC_ALL", "C")]
+                    .map(|(name, value)| (name.to_owned(), value.to_owned()))
+                    .into();
+                let [store, build, etc] = ["store", "build", "etc"].map(|dir| {
+                    let dir = root.path().join(dir);
+                    fs::create_dir(&dir).unwrap();
+                    dir
+                });
+                crate::StorePlan::write_etc(&etc).unwrap();
+                let mut command = plan.isolate(&store, &build, &etc).unwrap();
+                let output = command.stdin(Stdio::null()).output().unwrap();
+                let text = String::from_utf8(output.stdout).unwrap();
+                let refused = text.matches("Read-only file system").count();
+                assert_eq!(refused, if wanted { 21 } else { 0 }, "{large}: {text}");
+            }
+        }
     }
 
     #[test]

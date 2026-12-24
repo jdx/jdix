@@ -48,7 +48,7 @@ fn file_backed_archives_index_and_read_like_resident_ones() {
     let memory = limits().verify_nar(nar.clone(), &pin).unwrap();
     for parallel in [true, false] {
         let archive = limits()
-            .read_nar_file_with(write(&dir, &nar), &pin, parallel)
+            .read_nar_file_with(write(&dir, &nar), Some(&pin), parallel)
             .unwrap();
         assert!(!archive.is_resident());
         assert_eq!(archive.nar_size(), nar.len());
@@ -110,7 +110,7 @@ fn archives_ending_on_a_chunk_boundary_keep_their_size() {
         let memory = limits().verify_nar(nar.clone(), &pin).unwrap();
         for parallel in [true, false] {
             let archive = limits()
-                .read_nar_file_with(write(&dir, &nar), &pin, parallel)
+                .read_nar_file_with(write(&dir, &nar), Some(&pin), parallel)
                 .unwrap();
             assert_eq!(archive.nar_size(), size, "{size}");
             assert_eq!(archive.nar().unwrap(), nar);
@@ -196,7 +196,7 @@ fn file_backed_reads_apply_the_pin_and_every_limit() {
         ] {
             let result = TarballLimits { nar_bytes, entries }.read_nar_file_with(
                 write(&dir, &nar),
-                &pin,
+                Some(&pin),
                 parallel,
             );
             assert_eq!(result.is_ok(), ok, "{nar_bytes} {entries}");

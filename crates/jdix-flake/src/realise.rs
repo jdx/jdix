@@ -265,6 +265,11 @@ impl Session {
         crate::flakeref::parse_installable(text, self.settings.home.as_deref())
     }
 
+    /// Where large downloads are kept while they are unpacked.
+    pub fn spool(&self) -> jdix_store::source::Spool {
+        self.cache.spool()
+    }
+
     /// A transport for locked inputs and the sources evaluation fetches.
     pub fn sender(&self) -> Send {
         let http = self.http.clone();
@@ -379,7 +384,8 @@ impl Session {
             Some(lock) => lock,
             None => {
                 let mut send = self.sender();
-                let locker = override_locker(flake, &self.overrides)?;
+                let locker =
+                    override_locker(flake, &self.overrides)?.with_spool(self.cache.spool());
                 let outcome =
                     locker.resolve_with_source(&flake.snapshot, |request| send(request))?;
                 for warning in outcome.warnings() {
@@ -887,6 +893,18 @@ pub struct Marker {
     pub path: PathBuf,
 }
 
+/// How a prefix keeps its [Marker]. jdix 1.4 and earlier read and wrote only
+/// the marker itself.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct KeptMarker {
+    #[serde(flatten)]
+    pub(crate) marker: Marker,
+    /// The [jdix_relocate::TRANSFORM_VERSION] that made the prefix, or zero in
+    /// a marker from before this field.
+    #[serde(default)]
+    pub(crate) transform_version: u32,
+}
+
 pub const MARKER: &str = "marker.json";
 
 #[derive(Serialize, Deserialize)]
@@ -1145,9 +1163,12 @@ impl Prefix {
         let mut marker = tempfile::NamedTempFile::new_in(&self.dir)?;
         serde_json::to_writer(
             &mut marker,
-            &Marker {
-                logical: logical.to_owned(),
-                path: path.to_owned(),
+            &KeptMarker {
+                marker: Marker {
+                    logical: logical.to_owned(),
+                    path: path.to_owned(),
+                },
+                transform_version: jdix_relocate::TRANSFORM_VERSION,
             },
         )?;
         marker.as_file().sync_all()?;
@@ -2272,6 +2293,51 @@ mod tests {
         assert!(failed.is_err());
         drop(prefix);
         assert!(!kept.exists());
+    }
+
+    #[test]
+    fn a_prefix_of_this_version_is_found_before_an_earlier_one() {
+        const LOGICAL: &str = "/nix/store/x";
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let mut prefixes = [(); 3].map(|()| Prefix::new(&root).unwrap());
+        for prefix in &mut prefixes {
+            let path = prefix.path();
+            prefix.retain(LOGICAL, &path).unwrap();
+        }
+        let find = || {
+            let found = crate::store::find_realised(&root, LOGICAL)
+                .unwrap()
+                .unwrap();
+            let outdated = crate::store::is_outdated(&root, &found);
+            (found.path, outdated)
+        };
+        // As jdix 1.4 wrote it, in all but one and then in all.
+        for (at, prefix) in prefixes.iter().enumerate() {
+            for other in &prefixes {
+                let marker = Marker {
+                    logical: LOGICAL.into(),
+                    path: other.path(),
+                };
+                let marker = KeptMarker {
+                    marker,
+                    transform_version: jdix_relocate::TRANSFORM_VERSION,
+                };
+                let mut marker = serde_json::to_value(marker).unwrap();
+                if other.id() != prefix.id() {
+                    marker.as_object_mut().unwrap().remove("transform_version");
+                }
+                fs::write(other.dir.join(MARKER), marker.to_string()).unwrap();
+            }
+            assert_eq!(find(), (prefix.path(), false), "{at}");
+        }
+        let last = prefixes[2].dir.join(MARKER);
+        let marker = Marker {
+            logical: LOGICAL.into(),
+            path: prefixes[2].path(),
+        };
+        fs::write(last, serde_json::to_vec(&marker).unwrap()).unwrap();
+        assert!(find().1);
     }
 
     #[test]

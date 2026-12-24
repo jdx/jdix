@@ -395,9 +395,14 @@ fn an_update_reads_relative_flakes_in_another_local_flake() {
                 nar_bytes: 1 << 20,
                 entries: 100,
             };
-            let source =
-                resolve_source(&mut |r: &Request<'_>| offline(r), &original, limits, "mine")
-                    .unwrap();
+            let source = resolve_source(
+                &mut |r: &Request<'_>| offline(r),
+                &original,
+                limits,
+                None,
+                "mine",
+            )
+            .unwrap();
             let mine = json!({ "original": original, "locked": source.locked });
             let root = tempfile::tempdir().unwrap();
             write(root.path(), &[("flake.nix", &text)]);
@@ -449,9 +454,15 @@ fn an_update_reads_relative_flakes_in_another_local_flake() {
         };
         let mut original = reference::parse(&url).unwrap();
         let locked = |original: &Attrs| {
-            resolve_source(&mut |r: &Request<'_>| offline(r), original, limits, "mine")
-                .unwrap()
-                .locked
+            resolve_source(
+                &mut |r: &Request<'_>| offline(r),
+                original,
+                limits,
+                None,
+                "mine",
+            )
+            .unwrap()
+            .locked
         };
         let new = locked(&original);
         original.insert("rev".into(), rev.into());

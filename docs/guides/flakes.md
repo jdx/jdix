@@ -200,6 +200,8 @@ jdix eval --expr '1 + 2' --json
 - `builtins.getFlake "https://HOST/PATH.tar.gz?narHash=sha256-..."`, optionally with `dir=`, under the same rules. The server may report a commit and a time for the tarball that `jdix` does not see, so a flake that reads its own `rev`, `shortRev`, `revCount`, `lastModified` or `lastModifiedDate` is refused, as is one whose result depends on whether the first three exist
 - `builtins.getFlake "path:/nix/store/...-source?narHash=sha256-..."`, optionally with `dir=`, under the same rules for inputs. The path must be the root of your flake's source, of one of its locked inputs or of a tree fetched during the same evaluation, and the hash must be the hash of that tree. This lets a flake in a subdirectory load the flake at the root of the same source with `"path:${self.sourceInfo}?narHash=${self.narHash}"`, after `builtins.unsafeDiscardStringContext`. As in Nix, the loaded flake has no `rev`, `lastModified` or `narHash`. Any other local path is refused, and so is a wrong hash, which Nix ignores
 
+Large archives of locked inputs are downloaded and unpacked in the [cache directory](../cli/configuration.md#cache-dir), not in memory, also while `jdix` locks them. For a moment they need free space there for the download and about twice the unpacked size. Git inputs, `jdix prefetch` and a flake that you name directly by a remote reference still need the memory for their whole contents. If the disk is full, `jdix` stops and names the directory.
+
 ### Channels and other moving tarballs
 
 An input can follow a NixOS channel through its tarball instead of `github:NixOS/nixpkgs`:

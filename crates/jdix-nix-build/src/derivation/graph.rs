@@ -639,6 +639,15 @@ impl BuildGraph {
     }
 
     #[cfg(target_os = "linux")]
+    pub(crate) fn check_network(&self, builds: &[String]) -> Result<(), BuildError> {
+        match &self.network {
+            Some(helper) if !builds.is_empty() => helper.check_host(builds),
+            _ => Ok(()),
+        }
+    }
+
+    /// Set what gives fixed-output builders their network.
+    #[cfg(target_os = "linux")]
     pub(crate) fn with_network(mut self, network: Option<crate::sandbox::NetworkHelper>) -> Self {
         self.network = network;
         self

@@ -17,21 +17,26 @@ impl LimitExceeded {
 
     /// Whether `err` holds this error, or another [io::Error] that does.
     pub fn is_in(err: &io::Error) -> bool {
-        let mut next = err
-            .get_ref()
-            .map(|err| err as &(dyn std::error::Error + 'static));
-        while let Some(err) = next {
-            if err.is::<Self>() {
-                return true;
-            }
-            // An io::Error skips the error it holds in its own source().
-            next = match err.downcast_ref::<io::Error>() {
-                Some(err) => err.get_ref().map(|err| err as _),
-                None => err.source(),
-            };
-        }
-        false
+        holds::<Self>(err)
     }
+}
+
+/// Whether `err` holds an error of this type, or another [io::Error] that does.
+pub(crate) fn holds<E: std::error::Error + 'static>(err: &io::Error) -> bool {
+    let mut next = err
+        .get_ref()
+        .map(|err| err as &(dyn std::error::Error + 'static));
+    while let Some(err) = next {
+        if err.is::<E>() {
+            return true;
+        }
+        // An io::Error skips the error it holds in its own source().
+        next = match err.downcast_ref::<io::Error>() {
+            Some(err) => err.get_ref().map(|err| err as _),
+            None => err.source(),
+        };
+    }
+    false
 }
 
 impl From<LimitExceeded> for io::Error {

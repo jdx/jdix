@@ -194,6 +194,12 @@ pub(super) fn probe() -> Result<SandboxCheck, SandboxError> {
     let (check, _filter) = probe_by(run_probe);
     #[cfg(target_os = "linux")]
     filter::choose(_filter);
+    // What refuses a build besides a failure of this probe.
+    #[cfg(target_os = "linux")]
+    if matches!(check, Ok(SandboxCheck::Verified)) {
+        settings::check()?;
+        devices::view()?;
+    }
     check
 }
 

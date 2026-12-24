@@ -148,7 +148,7 @@ impl View {
             )));
         }
         let holder = Holder::start(directory.is_none(), network).map_err(|error| fail(&error))?;
-        if devices::owned() {
+        if devices::wanted() {
             devices::mount(&holder)?;
         }
         holder.check_nesting()?.map_err(|error| fail(&error))?;

@@ -9,6 +9,7 @@ use crate::flakeref::{FlakeRef, Installable};
 use crate::realise::{Evaluation, MARKER, Marker, Missing, Prefix, Runtime, Session};
 use crate::source::Flake;
 use crate::{Error, Result, store};
+use jdix_core::progress::Task;
 use jdix_nix_build::{
     DevEnvironment, DevShellPlan, DevShellReceipt, Installable as Select, ShellVariable,
     check_sandbox,
@@ -21,6 +22,7 @@ use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Variables the script leaves out, as upstream does: the shell sets them.
 const NOT_IN_SCRIPT: &[&str] = &[
@@ -134,6 +136,25 @@ pub struct Captured {
     #[serde(skip)]
     pub origin: Option<Origin>,
 }
+
+/// How a capture is kept. jdix 1.4 and earlier read and wrote only the capture
+/// itself.
+#[derive(Serialize, Deserialize)]
+struct Kept<C> {
+    #[serde(flatten)]
+    captured: C,
+    /// The [jdix_relocate::TRANSFORM_VERSION] that made the prefix, or zero in
+    /// a record from before this field.
+    #[serde(default)]
+    transform_version: u32,
+    /// When a capture by this version failed last, in seconds since 1970.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    failed: Option<u64>,
+}
+
+/// How long an outdated capture is used before the next attempt to replace it,
+/// which can take a build.
+const RETRY_SECS: u64 = 3600;
 
 /// The flake and attribute a capture was requested for, which a hook grant
 /// names.
@@ -862,17 +883,46 @@ fn capture_flake(
 
     let identity = format!("devenv-v2:{}", closure.drv_path);
     let runtime = Runtime::open(&session.root, &identity)?;
-    if let Some(saved) = runtime.read::<Captured>()?
-        && kept(&session.root, &saved.prefix, &closure.drv_path)
-    {
-        drop(runtime);
-        session.maybe_auto_gc();
-        let saved = with_origin(saved);
-        return Ok((saved, evaluation.flake));
-    }
-
-    let plan = dev_shell_plan(session, &evaluation, &runtime, &fetches)?;
-    let captured = capture_plan(session, &plan, closure.drv_path.as_str(), &runtime)?;
+    let saved = runtime
+        .read::<Kept<Captured>>()?
+        .filter(|saved| kept(&session.root, &saved.captured.prefix, &closure.drv_path));
+    let current = saved
+        .as_ref()
+        .is_some_and(|saved| saved.transform_version == jdix_relocate::TRANSFORM_VERSION);
+    let now = SystemTime::now().duration_since(UNIX_EPOCH);
+    let now = now.map_or(0, |now| now.as_secs());
+    let failed = |saved: &Kept<Captured>| {
+        (saved.failed).is_some_and(|at| (at..at.saturating_add(RETRY_SECS)).contains(&now))
+    };
+    let captured = match saved {
+        Some(saved) if current => saved.captured,
+        Some(saved) if failed(&saved) => {
+            session.report.warn("an earlier jdix made this development shell, and some of its programs can show wrong text; it could not be relocated again within the last hour");
+            saved.captured
+        }
+        saved => {
+            let captured = dev_shell_plan(session, &evaluation, &runtime, &fetches)
+                .and_then(|plan| capture_plan(session, &plan, &closure.drv_path, &runtime));
+            match (captured, saved) {
+                (Ok(captured), _) => captured,
+                // The shell of an earlier version still works, for example
+                // offline without what a new one needs.
+                (Err(err), Some(mut saved)) => {
+                    // Without the note, the next start tries again. It should
+                    // after one that was not allowed to build or download.
+                    if !session.no_build && !session.settings.offline {
+                        saved.failed = Some(now);
+                        let _ = runtime.publish(&saved);
+                    }
+                    session.report.warn(&format!(
+                        "could not relocate this development shell again, so it stays as an earlier jdix made it, and some of its programs can show wrong text: {err}"
+                    ));
+                    saved.captured
+                }
+                (Err(err), None) => return Err(err),
+            }
+        }
+    };
     drop(runtime);
     session.maybe_auto_gc();
     let captured = with_origin(captured);
@@ -1024,11 +1074,17 @@ fn capture_plan(
     drv_path: &str,
     runtime: &Runtime,
 ) -> Result<Captured> {
+    let task = Task::start("relocating the development shell");
     let (env, mut prefix) = capture_environment(session, plan)?;
+    task.finish();
     let captured = record(&env, session.settings.cores, prefix.id())?;
     keepable(&captured)?;
     prefix.retain(drv_path, &prefix.path())?;
-    runtime.publish(&captured)?;
+    runtime.publish(&Kept {
+        captured: &captured,
+        transform_version: jdix_relocate::TRANSFORM_VERSION,
+        failed: None,
+    })?;
     Ok(captured)
 }
 

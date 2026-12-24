@@ -70,36 +70,50 @@ fn a_suffix_maps_through_the_longest_object_and_never_onto_another() {
     assert_eq!(other_bytes.len(), other.len());
     assert!(other_bytes.starts_with(b"/home/user/.p/_"));
     assert!(paths.dangling().contains(&other));
-    // Under a 50-byte prefix, jq-1.8.2's alias is `A` and jq-1.8.2-bin's is
-    // `AAAAA`. `A` and a suffix `AAAA` would spell the second, so refuse,
-    // in either case, as macOS volumes ignore it.
+    // Under a 50-byte prefix, jq-1.8.2's alias is a single letter. The aliases
+    // of others start with another one, so no suffix can spell them.
     let long = format!("/{}", "x".repeat(49));
     let paths = Paths::new(Path::new(&long), &objects).unwrap();
     assert_eq!(paths.by_source[jq], Path::new(&long).join("A"));
-    assert_eq!(
-        paths.by_source[&objects[5].store_path],
-        Path::new(&long).join("AAAAA")
-    );
-    // libidn2's alias is `AAAAAB`, which `AAAAB-config` spells before its `-`.
-    for suffix in [
-        "AAAA",
-        "aaaa",
-        "AAAA?x=1",
-        "AAAA-config",
-        "AAAA.d",
-        "AAAAB-config",
-    ] {
-        let error = paths
-            .rewrite(&mut format!("{jq}{suffix}").into_bytes())
-            .unwrap_err();
-        assert_eq!(error.kind(), ErrorKind::Unsupported, "{error}");
-    }
-    // Its own alias before a separator, and another alias continued by more
-    // alias bytes, name nothing else.
-    for suffix in ["AAAB", "?x=1", "AAAC-config"] {
+    for suffix in ["-bin", "AAAA", "?x=1", "AAAA-config", ".d"] {
         let mut text = format!("{jq}{suffix}").into_bytes();
         assert!(paths.rewrite(&mut text).unwrap());
         assert_eq!(text, format!("{long}/A{suffix}").as_bytes());
+    }
+    // With more objects than letters, some aliases do. Refuse those, in either
+    // case, as macOS volumes ignore it.
+    let object = |i: usize, name: &str| {
+        let digit = |i: usize| char::from(crate::paths::NIX32[i % 32]);
+        crate::StoreObject {
+            store_path: format!(
+                "/nix/store/{}{}{}-{name}",
+                "0".repeat(30),
+                digit(i / 32),
+                digit(i)
+            ),
+            nar_hash: objects[0].nar_hash.clone(),
+        }
+    };
+    let mut many: Vec<_> = (0..32).map(|i| object(i, "x")).collect();
+    many.push(object(32, "xyz"));
+    let long = format!("/{}", "x".repeat(42));
+    let paths = Paths::new(Path::new(&long), &many).unwrap();
+    let last = paths.by_source[&many[32].store_path].file_name().unwrap();
+    let last = last.to_str().unwrap();
+    let first = many.iter().find(|object| {
+        let alias = paths.by_source[&object.store_path].file_name().unwrap();
+        last.starts_with(alias.to_str().unwrap())
+    });
+    let first = &first.unwrap().store_path;
+    for rest in [&last[1..], &last[1..].to_ascii_uppercase()] {
+        for end in ["", "?x=1", "-config", ".d"] {
+            let error = paths
+                .rewrite(&mut format!("{first}{rest}{end}").into_bytes())
+                .unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::Unsupported, "{error}");
+        }
+        let mut text = format!("{first}{rest}more").into_bytes();
+        assert!(paths.rewrite(&mut text).unwrap());
     }
 }
 
