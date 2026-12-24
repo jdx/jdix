@@ -145,36 +145,49 @@ pub(super) fn probe() -> Result<SandboxCheck, SandboxError> {
 /// whether that filter works here, or None if these runs can't tell.
 ///
 /// A filter never makes a host fail the check: whatever fails with it is tried
-/// without. Only a run that works then says that the filter is the cause, and
-/// one more run with it that this wasn't a passing failure.
+/// without. It only counts as not working if Bubblewrap then says so itself in
+/// one more run. Any other failure is no answer: the filter takes a descriptor
+/// more, which may be what is missing at the moment.
 fn probe_by(
     run: impl Fn(bool, &str, bool) -> io::Result<std::process::Output>,
 ) -> (Result<SandboxCheck, SandboxError>, Option<bool>) {
     let host_true = ["/usr/bin/true", "/bin/true"]
         .into_iter()
         .find(|path| Path::new(path).is_file());
+    // Bubblewrap's message names the call that the kernel refused.
+    let answer = |output: io::Result<std::process::Output>, works: &dyn Fn(&_) -> bool| {
+        let output = output.ok()?;
+        let refused = || String::from_utf8_lossy(&output.stderr).contains("PR_SET_SECCOMP");
+        if works(&output) {
+            Some(true)
+        } else {
+            refused().then_some(false)
+        }
+    };
     if let Some(program) = host_true {
-        let runs = |filter| run(true, program, filter).is_ok_and(|output| output.status.success());
-        if runs(true) {
+        let succeeds = |output: &std::process::Output| output.status.success();
+        let runs = |filter| run(true, program, filter);
+        if runs(true).is_ok_and(|output| succeeds(&output)) {
             return (Ok(SandboxCheck::Verified), Some(true));
         }
-        if runs(false) {
-            return (Ok(SandboxCheck::Verified), Some(runs(true)));
+        if runs(false).is_ok_and(|output| succeeds(&output)) {
+            return (Ok(SandboxCheck::Verified), answer(runs(true), &succeeds));
         }
     }
     // Nothing is mounted at this path, so a working sandbox reaches a failed
     // `execvp`. Only a failure before that point refuses a build.
     let run = |filter| run(false, "/usr/bin/true", filter);
-    let reached = |output: &io::Result<std::process::Output>| {
-        output
-            .as_ref()
-            .is_ok_and(|output| String::from_utf8_lossy(&output.stderr).contains("bwrap: execvp "))
+    let reached = |output: &std::process::Output| {
+        String::from_utf8_lossy(&output.stderr).contains("bwrap: execvp ")
     };
-    if reached(&run(true)) {
+    if run(true).is_ok_and(|output| reached(&output)) {
         return (Ok(SandboxCheck::Unverified), Some(true));
     }
     let output = run(false);
-    let filter = reached(&output).then(|| reached(&run(true)));
+    let filter = match &output {
+        Ok(output) if reached(output) => answer(run(true), &reached),
+        _ => None,
+    };
     let check = match output {
         Err(error) => launch_failure(error),
         Ok(output) => {
@@ -1021,6 +1034,10 @@ impl StorePlan {
     /// writable private `/nix/store` that receives the output. Bubblewrap
     /// creates empty mount points for the objects in that directory, and so
     /// does [view::View] for a large closure.
+    ///
+    /// Start the command only once: Bubblewrap reads the filter for system
+    /// calls from a descriptor whose offset all starts share, so a second one
+    /// would find an empty filter and fail.
     pub(crate) fn isolate(
         &self,
         store: &Path,

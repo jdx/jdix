@@ -123,8 +123,9 @@ pub(super) fn mapping() -> io::Result<command_fds::FdMapping> {
 }
 
 /// Whether builds on this host get the filter. The first probe that can tell
-/// decides for the whole process, so builds can't differ, and none is ever
-/// repeated without it.
+/// decides for the whole process, and no build is ever repeated without it.
+/// Where it is chosen, a build still starts without it if it can't be prepared
+/// or its arguments are the ones too many for Bubblewrap.
 static CHOSEN: OnceLock<bool> = OnceLock::new();
 
 /// Keep the answer of a probe, if it is the first.
@@ -134,8 +135,8 @@ pub(super) fn choose(works: Option<bool>) {
     }
 }
 
-/// Whether a build gets the filter. As long as no probe could tell, it starts
-/// without one, as it would on a host that has none.
+/// Whether a build gets the filter. As long as no probe could tell, each build
+/// asks again and starts without one, as it would on a host that has none.
 pub(super) fn chosen() -> bool {
     #[cfg(test)]
     if let Some(forced) = tests::FORCED.get() {

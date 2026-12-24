@@ -1,5 +1,5 @@
 use super::super::tests::{FORCED as VIEW, bubblewrap_arguments, store_plan};
-use super::super::{LAUNCHER, probe_by, run_probe, sandbox_command};
+use super::super::{LAUNCHER, MAX_ARGUMENTS, probe_by, run_probe, sandbox_command};
 use super::*;
 use crate::{LocalObject, SandboxCheck, SandboxError, StorePlan};
 use command_fds::CommandFdExt;
@@ -145,6 +145,46 @@ fn a_host_without_filters_builds_as_before() {
     assert_eq!(args.iter().filter(|arg| **arg == "--seccomp").count(), 1);
 }
 
+#[test]
+fn a_build_that_only_fits_without_the_filter_starts_without_it() {
+    let host = tempfile::tempdir().unwrap();
+    let root = host.path();
+    let Some(mut plan) = build(root) else { return };
+    if !chosen() {
+        return;
+    }
+    // No view can show a path with mounts below it, so this build starts
+    // directly, as all do on a host without `nsenter`.
+    let name = "dddddddddddddddddddddddddddddddd-mounts";
+    let mut object = plan.closure.values().next().unwrap().clone();
+    object.store_path = format!("/nix/store/{name}");
+    object.path = "/dev".into();
+    plan.closure.insert(name.to_owned(), object);
+    let command = |plan: &StorePlan, filter| {
+        FORCED.set(Some(filter));
+        plan.isolate(&root.join("store"), &root.join("build"), &root.join("etc"))
+    };
+    let count = bubblewrap_arguments(&command(&plan, false).unwrap()).len();
+    // The filter takes two arguments.
+    for (spare, filtered) in [(2, true), (1, false), (0, false)] {
+        plan.args = vec!["x".into(); MAX_ARGUMENTS - count - spare];
+        let mut command = command(&plan, true).unwrap();
+        let args = bubblewrap_arguments(&command);
+        assert_eq!(args.contains(&"--seccomp"), filtered, "{spare}");
+        assert!(args.len() <= MAX_ARGUMENTS);
+        let output = command.stdin(Stdio::null()).output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let text = String::from_utf8(output.stdout).unwrap();
+        let answer = if filtered { "EPERM, 644" } else { "ok, 4755" };
+        let line = format!("\nfchmodat 4755: {answer}\n");
+        assert!(text.contains(&line), "{spare}: {text}");
+    }
+    // One more fits neither way, and the error is the usual one.
+    plan.args.push("x".into());
+    let error = command(&plan, true).unwrap_err().to_string();
+    assert!(error.contains("could not mount 2 store paths"), "{error}");
+}
+
 /// An answer to a probe: whether it gets the system directories and the filter.
 type Answer = fn(system: bool, filter: bool, earlier: usize) -> io::Result<Output>;
 
@@ -190,6 +230,28 @@ fn a_probe_falls_back_only_if_the_filter_is_what_fails() {
     });
     assert!(matches!(check, Ok(SandboxCheck::Verified)));
     assert_eq!(filter, Some(true));
+    // Runs with the filter can't be started, as with too few descriptors: that
+    // is no answer, so a later probe can still choose it.
+    let (check, filter, _) = probe(|_, filter, _| match filter {
+        true => Err(io::Error::from_raw_os_error(24)),
+        false => output(0, ""),
+    });
+    assert!(matches!(check, Ok(SandboxCheck::Verified)));
+    assert_eq!(filter, None);
+    let (check, filter, _) = probe(|system, filter, _| match (system, filter) {
+        (_, true) => Err(io::Error::from_raw_os_error(24)),
+        (true, false) => output(127, "true: not found"),
+        (false, false) => output(1, REACHED),
+    });
+    assert!(matches!(check, Ok(SandboxCheck::Unverified)));
+    assert_eq!(filter, None);
+    // Neither does Bubblewrap when it fails for another reason.
+    let (check, filter, _) = probe(|_, filter, _| match filter {
+        true => output(1, "bwrap: open: Too many open files\n"),
+        false => output(0, ""),
+    });
+    assert!(matches!(check, Ok(SandboxCheck::Verified)));
+    assert_eq!(filter, None);
     // The host's `true` can't run in a sandbox, with and without filters.
     let (check, filter, _) = probe(|system, _, _| match system {
         true => output(127, "true: not found"),
@@ -266,4 +328,38 @@ fn every_jump_stays_inside_the_program() {
     }
     let last = instructions.last().unwrap();
     assert_eq!(u16::from_ne_bytes([last[0], last[1]]), RETURN);
+}
+
+/// Run by the test below with a low limit on descriptors.
+#[test]
+#[ignore = "a helper process of the test below"]
+fn probes_with_few_descriptors() {
+    println!("answer {:?}", probe_by(run_probe).1);
+}
+
+#[test]
+fn too_few_descriptors_never_say_that_the_filter_fails() {
+    if !matches!(crate::check_sandbox(), Ok(SandboxCheck::Verified)) || !chosen() {
+        return;
+    }
+    let name = "sandbox::bwrap::filter::tests::probes_with_few_descriptors";
+    let mut unsure = 0;
+    for limit in 5..=24 {
+        let output = Command::new("/bin/sh")
+            .args([
+                "-c",
+                "ulimit -n $1; exec \"$2\" --exact --ignored --nocapture $3",
+            ])
+            .arg("sh")
+            .arg(limit.to_string())
+            .arg(std::env::current_exe().unwrap())
+            .arg(name)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(!text.contains("answer Some(false)"), "{limit}: {text}");
+        unsure += usize::from(text.contains("answer None"));
+    }
+    assert!(unsure > 0);
 }
