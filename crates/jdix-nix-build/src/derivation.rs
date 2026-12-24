@@ -290,14 +290,19 @@ impl Derivation {
         names
     }
 
-    /// Fail if this builder would get a value of the host that it may not have,
-    /// see [check_impure_value], or would use a proxy on this machine, which it
-    /// can't reach. `var` reads a variable of the host.
+    /// Fail if this builder would go around the proxy of the user, would get a
+    /// value of the host that it may not have, see [check_impure_value], or
+    /// would use a proxy on this machine, which it can't reach. `var` reads a
+    /// variable of the host.
     fn check_impure_values(
         &self,
         var: impl Fn(&str) -> Option<String>,
         lookup: proxy::Lookup,
     ) -> Result<(), BuildError> {
+        // First, as another proxy would not help it.
+        if let Some(builder) = proxy::Downloader::new(self) {
+            builder.check(&var)?;
+        }
         let names = self.impure_variables().into_iter();
         let set: Vec<_> = names.filter_map(|name| Some((name, var(name)?))).collect();
         for (name, value) in &set {
@@ -910,8 +915,8 @@ pub(crate) fn validate_store_build_json(name: &str, text: &str) -> Result<(), Bu
 
 /// Fail if the builder of this fixed output could not start with the
 /// environment of this process: it may ask for Go modules that the user's Go
-/// settings keep private, would get a secret, or would use a proxy that it can't
-/// reach. `path` is that of the derivation. This looks up no host.
+/// settings keep private, would get a secret, or would go around the user's
+/// proxy or can't reach it. `path` is that of the derivation. This looks up no host.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn check_fixed_builder(path: &str, name: &str, text: &str) -> Result<(), BuildError> {
     let drv = Derivation::parse_fixed(name, text)?;

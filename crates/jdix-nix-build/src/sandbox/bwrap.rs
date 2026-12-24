@@ -1683,6 +1683,7 @@ mod tests {
             pin: None,
             host_variables: Vec::new(),
             go: None,
+            downloader: None,
             #[cfg(target_os = "linux")]
             network: None,
         }

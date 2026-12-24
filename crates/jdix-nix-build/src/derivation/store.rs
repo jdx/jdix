@@ -136,6 +136,8 @@ pub struct StorePlan {
     pub(crate) host_variables: Vec<String>,
     /// Whether such a builder may get Go modules.
     pub(crate) go: Option<super::go_builder::GoBuilder>,
+    /// What such a builder downloads with, if it may not use proxies.
+    pub(crate) downloader: Option<super::proxy::Downloader>,
     /// Gives such a builder its network.
     #[cfg(target_os = "linux")]
     pub(crate) network: Option<crate::sandbox::NetworkHelper>,
@@ -732,6 +734,7 @@ impl StorePlan {
                 .map(str::to_owned)
                 .collect(),
             go: super::go_builder::GoBuilder::new(&drv.name, drv),
+            downloader: super::proxy::Downloader::new(drv),
             #[cfg(target_os = "linux")]
             network: None,
         })
@@ -856,6 +859,9 @@ impl StorePlan {
         }
         if let Some(builder) = &self.go {
             builder.check_inputs(&self.closure, |name| std::env::var_os(name))?;
+        }
+        if let Some(builder) = &self.downloader {
+            builder.check(super::host_value)?;
         }
         for name in std::mem::take(&mut self.host_variables) {
             // Like the number of cores, not part of the recipe ID: whatever

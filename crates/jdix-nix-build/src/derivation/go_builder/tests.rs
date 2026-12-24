@@ -476,3 +476,38 @@ fn a_project_may_keep_go_in_its_source() {
         assert!(result.is_err(), "{name}");
     }
 }
+
+#[test]
+fn a_variable_as_the_first_argument_makes_a_call() {
+    let reason = |script: &str| {
+        let builder = builder("fetched", |drv| drv["env"]["buildPhase"] = json!(script));
+        builder.check(vars(PRIVATE)).err().map(|e| e.to_string())
+    };
+    for program in ["go", "bazel", "bazelisk"] {
+        for arguments in [
+            " $flags build",
+            " ${flags[@]} build",
+            " \"$@\"",
+            " $*",
+            " $(cat flags)",
+            "\t@flags@ build",
+            " \\\n  $flags",
+            "\" \"$@\"",
+        ] {
+            let error = reason(&format!("cd x\n{program}{arguments}"));
+            let error = error.unwrap_or_else(|| panic!("{program}{arguments}"));
+            assert!(error.contains(&format!("(it runs {program})")), "{error}");
+        }
+        for text in [
+            "# see {} docs",
+            "# see {}",
+            "# {} \n$x",
+            "# {}: $x",
+            "echo {}$x",
+            "echo {} @ home",
+            "echo {} $",
+        ] {
+            assert_eq!(reason(&text.replace("{}", program)), None, "{text}");
+        }
+    }
+}

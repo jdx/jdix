@@ -1,11 +1,15 @@
 //! What a builder with network access gets from the host's environment.
 use super::*;
+use crate::test_support::child;
 use jdix_store::{derivation::FixedHash, identity::FixedOutput};
+
+/// The content of [graph]'s fixed output.
+const LEFT_OUT: &str = "fetched";
 
 /// `left`, which needs `seed`, as a fixed output whose own builder runs.
 fn graph(builds: &Path, inputs: &StoreInputs) -> BuildGraph {
     let mut doc = document();
-    let hash = FixedHash::Flat([0; 32]);
+    let hash = FixedHash::Flat(Sha256::digest(LEFT_OUT).into());
     let path = FixedOutput::from_hash("left", hash).unwrap().path;
     let left = &mut doc["derivations"][LEFT];
     left["env"]["out"] = json!(path);
@@ -31,11 +35,7 @@ fn a_refused_value_stops_the_graph_before_any_build() {
     // Setting a variable is only safe for another process.
     if std::env::var("GOPROXY").as_deref() != Ok(VALUE) {
         let name = std::thread::current().name().unwrap().to_owned();
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", &name])
-            .env("GOPROXY", VALUE)
-            .status()
-            .unwrap();
+        let status = child(&name).env("GOPROXY", VALUE).status().unwrap();
         assert!(status.success());
         return;
     }
@@ -58,7 +58,9 @@ fn only_values_that_a_builder_gets_are_checked() {
     let tmp = temp_dir();
     let (builds, inputs) = fixture(&tmp.path().canonicalize().unwrap(), b"never executed");
     let check = |graph: &BuildGraph, set: &str| {
-        graph.check_host_values(|name| (name == set).then(|| "https://go.example/path".into()))
+        graph.check_host_values(&BTreeSet::new(), |name| {
+            (name == set).then(|| "https://go.example/path".into())
+        })
     };
     let with_builder = graph(&builds, &inputs);
     assert!(check(&with_builder, "GOPROXY").is_err());
@@ -77,11 +79,8 @@ fn private_go_modules_stop_the_graph_before_any_build() {
     // Setting a variable is only safe for another process.
     if std::env::var("GOPRIVATE").as_deref() != Ok("private.example") {
         let name = std::thread::current().name().unwrap().to_owned();
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", &name])
+        let status = child(&name)
             .env("GOPRIVATE", "private.example")
-            .env("GOENV", "off")
-            .env_remove("GOPROXY")
             .status()
             .unwrap();
         assert!(status.success());
@@ -102,4 +101,74 @@ fn private_go_modules_stop_the_graph_before_any_build() {
         error.contains(LEFT) && error.contains("GOPRIVATE says"),
         "{error}"
     );
+}
+
+/// Settings can change after a builder with network access has run. Only what
+/// still has to run counts, but not if the finished output is no longer right.
+#[test]
+fn a_finished_builder_does_not_stop_the_graph() {
+    const CASE: &str = "JDIX_TEST_FINISHED_CASE";
+    // Setting a variable is only safe for another process.
+    if std::env::var_os(CASE).is_none() {
+        let name = std::thread::current().name().unwrap().to_owned();
+        for (key, value) in [
+            ("GOPRIVATE", "private.example"),
+            ("all_proxy", "http://localhost:3128"),
+            ("https_proxy", "http://me:secret@proxy.example"),
+        ] {
+            let status = child(&name).env(CASE, "1").env(key, value).status();
+            assert!(status.unwrap().success(), "{key}");
+        }
+        return;
+    }
+    let tmp = temp_dir();
+    let (builds, inputs) = fixture(&tmp.path().canonicalize().unwrap(), b"never executed");
+    let graph = graph(&builds, &inputs);
+    let left = std::sync::Mutex::new(PathBuf::new());
+    let build = |plan: StorePlan| {
+        let path = plan.output_paths()["out"].clone();
+        let text = match plan.env["name"].as_str() {
+            "left" => {
+                *left.lock().unwrap() = path.clone();
+                LEFT_OUT
+            }
+            name => name,
+        };
+        fs::create_dir(&plan.directory)?;
+        fs::write(&path, text)?;
+        crate::output::canonicalize(&path)?;
+        plan.audit()
+    };
+    let fresh = |cache: &mut BuildCache, root: bool| {
+        // This walk checks no settings, as if they had been set since.
+        let result = graph.run(cache, None, |plan| match plan.env["name"].as_str() {
+            "root" if !root => Err(Invalid("not yet".into())),
+            _ => build(plan),
+        });
+        assert_eq!(result.is_ok(), root);
+    };
+    let mut cache = BuildCache::default();
+    let refused = |cache: &mut BuildCache| {
+        let error = graph.execute(cache, None, |plan| panic!("{} started", plan.env["name"]));
+        assert!(matches!(error, Err(Unsupported(_))));
+    };
+    refused(&mut cache);
+    fresh(&mut cache, false);
+    assert_eq!(
+        graph.finished(&mut cache),
+        BTreeSet::from([SEED, LEFT, RIGHT])
+    );
+    graph
+        .execute(&mut cache, None, |plan| {
+            assert_eq!(plan.env["name"], "root");
+            build(plan)
+        })
+        .unwrap();
+    let path = left.lock().unwrap().clone();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+    fs::write(&path, "tampered").unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o444)).unwrap();
+    // What depends on it no longer counts either.
+    assert_eq!(graph.finished(&mut cache), BTreeSet::from([SEED, RIGHT]));
+    refused(&mut cache);
 }
