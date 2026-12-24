@@ -39,6 +39,9 @@ fn a_proxy_on_this_machine_is_refused() {
         "http://127.1:3128",
         "http://0x7f000001:3128",
         "http://2130706433:3128",
+        "http:127.0.0.1:3128",
+        "http:/localhost:3128",
+        "socks5:127.0.0.1",
     ]
     .map(String::from)
     .into();
@@ -68,6 +71,8 @@ fn a_proxy_elsewhere_is_not() {
         "http://localhost.example:3128",
         "http://notlocalhost:3128",
         "http://127.example:3128",
+        "http:proxy.example:3128",
+        "http:3128",
     ] {
         assert_eq!(refused("http_proxy", url, Lookup::No), None, "{url}");
     }
@@ -86,6 +91,17 @@ fn a_proxy_elsewhere_is_not() {
     assert!(refused("GOPROXY", "http://localhost:3000,direct", Lookup::No).is_some());
     for word in ["direct", "off"] {
         assert_eq!(refused("GOPROXY", word, Lookup::No), None);
+    }
+}
+
+#[test]
+fn a_name_is_looked_up_once() {
+    let found = Mutex::new(BTreeMap::new());
+    for here in [false, true] {
+        let host = here.to_string();
+        assert_eq!(remembered(&found, &host, |_| here), here);
+        let again = |_: &str| panic!("looked up again");
+        assert_eq!(remembered(&found, &host, again), here);
     }
 }
 

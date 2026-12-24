@@ -1790,3 +1790,63 @@ fn a_fixed_output_builder_is_held_to_its_hash() {
         "{error}"
     );
 }
+
+/// Go in a builder that nothing gave away fails rather than to send a private
+/// name. The settings themselves are not for the builder either.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires Linux Bubblewrap and MISE_PKG_TEST_STATIC_SH pointing to a trusted static BusyBox"]
+fn a_builder_without_a_sign_of_go_gets_go_switched_off() {
+    const NAME: &str = "fixed::a_builder_without_a_sign_of_go_gets_go_switched_off";
+    const CHILD: &str = "JDIX_TEST_GO_OFF_CHILD";
+    // The environment is that of a whole process.
+    if std::env::var_os(CHILD).is_none() {
+        let run = |goprivate: &str| {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", NAME, "--include-ignored", "--nocapture"])
+                .env(CHILD, "1")
+                .env("GOPRIVATE", goprivate)
+                .env("GOENV", "off")
+                .env_remove("GOPROXY")
+                .env_remove("GONOPROXY")
+                .env_remove("GONOSUMDB")
+                .output()
+                .unwrap();
+            let log = String::from_utf8_lossy(&output.stderr).into_owned();
+            assert!(output.status.success(), "{log}");
+            let find = |start: &str| {
+                let line = log.lines().find_map(|line| line.strip_prefix(start));
+                line.unwrap_or_else(|| panic!("{log}")).to_owned()
+            };
+            (find("go is "), find("recipe "))
+        };
+        let (off, recipe) = run("private.example");
+        assert_eq!(off, "off off .");
+        let (unset, same) = run("");
+        assert_eq!(unset, "  .");
+        // The recipe says nothing about the settings.
+        assert_eq!(recipe, same);
+        return;
+    }
+    let shell = fs::read(std::env::var_os("MISE_PKG_TEST_STATIC_SH").unwrap()).unwrap();
+    let mut cache = FakeCache::new();
+    populate(&mut cache, &shell, &[BUSYBOX, BUILDER, STDENV, TOOL]);
+    add_passt(&mut cache);
+    // Their names in the script would be a sign of Go.
+    let closure = with_custom_fetcher(
+        "go=GO; eval \"all=\\\"\\$\"$go\"PROXY \\$\"$go\"SUMDB \\$\"$go\"PRIVATE.\\\"\"\n\
+         echo \"go is $all\" >&2\necho 'fetched source' > $out\n",
+    );
+    let dirs = Dirs::new();
+    let package = plan_with_builders(&dirs, &closure, &cache)
+        .unwrap()
+        .execute_trusted(
+            &mut BuildCache::default(),
+            no_upstream,
+            &dirs.prefix,
+            &dirs.prefix,
+        )
+        .unwrap();
+    let built = package.built.iter().find(|built| built.drv == SRC_DRV);
+    eprintln!("recipe {}", built.unwrap().recipe_id);
+}

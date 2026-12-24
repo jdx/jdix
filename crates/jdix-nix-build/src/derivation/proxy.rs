@@ -3,8 +3,9 @@
 //! Its network leads to none of the addresses of this machine, so a program in
 //! it would fail for no visible reason, or wait forever.
 use crate::BuildError;
+use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv6Addr, ToSocketAddrs};
-use std::sync::mpsc;
+use std::sync::{Mutex, PoisonError, mpsc};
 use std::time::Duration;
 
 /// How long a name server may take. The build itself has to look up the same
@@ -50,7 +51,13 @@ pub(super) fn check(drv: &str, set: &[(&str, String)], lookup: Lookup) -> Result
 /// brackets and the zone of an IPv6 address.
 fn host(url: &str) -> String {
     let url = url.trim();
-    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+    // Some programs also take `http:127.0.0.1`.
+    let rest = match url.split_once(':') {
+        Some((scheme, rest)) if rest.starts_with("//") || is_scheme(scheme) => {
+            rest.trim_start_matches('/')
+        }
+        _ => url,
+    };
     let place = rest.split(['/', '\\', '?', '#']).next().unwrap_or_default();
     let place = place.rsplit('@').next().unwrap_or_default();
     let host = match place.strip_prefix('[') {
@@ -63,6 +70,11 @@ fn host(url: &str) -> String {
     };
     let host = host.split('%').next().unwrap_or_default();
     host.strip_suffix('.').unwrap_or(host).to_ascii_lowercase()
+}
+
+fn is_scheme(text: &str) -> bool {
+    let text = text.to_ascii_lowercase();
+    ["http", "https", "ftp"].contains(&text.as_str()) || text.starts_with("socks")
 }
 
 fn is_here(host: &str, lookup: Lookup) -> bool {
@@ -81,6 +93,28 @@ fn is_here(host: &str, lookup: Lookup) -> bool {
     if lookup == Lookup::No && !host.split('.').all(number) {
         return false;
     }
+    static FOUND: Mutex<BTreeMap<String, bool>> = Mutex::new(BTreeMap::new());
+    remembered(&FOUND, host, resolves_here)
+}
+
+/// The answer for `host`, which is looked up once for all builders of this
+/// process: a name server may not answer at all. What a builder can reach does
+/// not depend on it.
+fn remembered(
+    found: &Mutex<BTreeMap<String, bool>>,
+    host: &str,
+    find: impl FnOnce(&str) -> bool,
+) -> bool {
+    let mut found = found.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(here) = found.get(host) {
+        return *here;
+    }
+    let here = find(host);
+    found.insert(host.to_owned(), here);
+    here
+}
+
+fn resolves_here(host: &str) -> bool {
     let (sender, receiver) = mpsc::channel();
     let name = host.to_owned();
     let started = std::thread::Builder::new()

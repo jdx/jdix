@@ -866,6 +866,12 @@ impl StorePlan {
                 self.env.insert(name, value);
             }
         }
+        // Like those of the host, these are not part of the recipe ID.
+        if let Some(builder) = &self.go {
+            for (name, value) in builder.variables(|name| std::env::var_os(name)) {
+                self.env.insert((*name).into(), (*value).into());
+            }
+        }
         match fs::create_dir(&self.directory) {
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
                 return Err(BuildError::Occupied(self.directory));

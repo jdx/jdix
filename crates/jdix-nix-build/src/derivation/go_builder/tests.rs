@@ -109,6 +109,28 @@ fn every_sign_of_go_counts() {
         ("a command in a nested attribute", |drv| {
             drv["structuredAttrs"] = json!({ "phases": [{ "text": "go install ./..." }] });
         }),
+        ("a command with its version", |drv| {
+            drv["env"]["installPhase"] = json!("go1.25 mod download");
+        }),
+        ("Go's programs in PATH", |drv| {
+            drv["env"]["installPhase"] = json!("export PATH=$PWD/go/bin:$PATH; make");
+        }),
+        ("an archive of Go", |drv| {
+            drv["env"]["installPhase"] = json!("tar xf ../go1.25.4.linux-amd64.tar.gz; make");
+        }),
+        ("a download of Go", |drv| {
+            drv["env"]["installPhase"] = json!("curl -L https://go.dev/dl/$archive | tar x; make");
+        }),
+        ("Bazel", |drv| {
+            drv["env"]["buildPhase"] = json!("bazel fetch //...");
+        }),
+        ("Bazel by its path", |drv| {
+            drv["args"] = json!(["-c", "$tools/bin/bazelisk fetch //..."]);
+        }),
+        ("Bazel among the derivations", |drv| {
+            drv["inputs"]["drvs"][format!("{HASH}-bazel-7.6.0.drv")] =
+                json!({ "outputs": ["out"], "dynamicOutputs": {} });
+        }),
         ("a variable of Go", |drv| {
             drv["env"]["GOFLAGS"] = json!("-mod=mod");
         }),
@@ -139,6 +161,9 @@ fn names_of_go() {
         "go-linux-amd64",
         "go-unstable-2026",
         "GoMod",
+        "bazel",
+        "bazel_7",
+        "bazelisk-1.25",
     ] {
         assert!(is_go(name), "{name}");
     }
@@ -152,6 +177,7 @@ fn names_of_go() {
         "cargo-1.9",
         "django-models",
         "go-ethereum-1.2",
+        "bazelbuild-rules",
     ] {
         assert!(!is_go(name), "{name}");
     }
@@ -168,18 +194,33 @@ fn a_toolchain_that_only_the_finished_inputs_show_counts() {
         path: tmp.path().join(path),
         references: Default::default(),
     };
-    for program in PROGRAMS {
+    let programs = [
+        "bin/go",
+        "bin/go1.25",
+        "bin/bazel",
+        "bin/bazel-7.6.0",
+        "go/bin/go",
+        "go-sdk/bin/go",
+        "lib/go/bin/go",
+        "opt/go/bin/go",
+        "share/go/bin/go",
+        "usr/local/go/bin/go",
+    ];
+    for program in programs {
         let program = tmp.path().join(program.replace('/', "-")).join(program);
         fs::create_dir_all(program.parent().unwrap()).unwrap();
         // Its target exists only in the sandbox.
         std::os::unix::fs::symlink("/nix/store/missing/go", program).unwrap();
     }
     fs::create_dir_all(tmp.path().join("node/bin")).unwrap();
+    for program in ["node", "gofmt-like", "google", "go-task"] {
+        fs::write(tmp.path().join("node/bin").join(program), "").unwrap();
+    }
     let plain = object("nodejs-24", "node");
     let unread = |name: &str| panic!("{name} was read");
     builder.check_inputs([&plain], unread).unwrap();
     let mut with_go = vec![object("go-1.25.4", "missing")];
-    with_go.extend(PROGRAMS.map(|program| object("tools", &program.replace('/', "-"))));
+    with_go.extend(programs.map(|program| object("tools", &program.replace('/', "-"))));
     for object in &with_go {
         let inputs = [&plain, object];
         builder.check_inputs(inputs, vars(&[])).unwrap();
@@ -311,4 +352,31 @@ fn the_file_of_go_env_counts_and_has_to_be_readable() {
         let error = error(&builder, &[("GOENV", unreadable)]);
         assert!(error.contains("your Go settings can't be read"), "{error}");
     }
+}
+
+/// For a Go that nothing gave away.
+#[test]
+fn an_unnoticed_go_downloads_nothing_if_names_are_private() {
+    let npm = builder("npm-deps", |_| {});
+    for set in [
+        PRIVATE,
+        &[("GONOSUMDB", "a")],
+        &[("GOPROXY", "https://go.corp.example")],
+        &[("GOPROXY", "off")],
+        // Nobody knows what these say.
+        &[("GOENV", "relative")],
+    ] {
+        npm.check_inputs([], vars(set)).unwrap();
+        assert_eq!(npm.variables(vars(set)), NO_DOWNLOADS, "{set:?}");
+    }
+    for set in [&[][..], &[("GOPRIVATE", "none")]] {
+        assert!(npm.variables(vars(set)).is_empty(), "{set:?}");
+    }
+    // This one is allowed to download, from the user's proxy.
+    let go = builder("app-go-modules", |drv| {
+        drv["env"]["impureEnvVars"] = json!("GOPROXY");
+    });
+    let set = [("GOPROXY", "https://go.corp.example")];
+    go.check(vars(&set)).unwrap();
+    assert!(go.variables(vars(&set)).is_empty());
 }

@@ -5,11 +5,15 @@
 //! and the like. So it does not start if these settings keep any name private.
 //! It is better to take one builder too many for one that has Go than to miss
 //! one: the first only fails with an error.
+//!
+//! None of that finds every Go, so any other builder gets [NO_DOWNLOADS] then. A
+//! script can still override those.
 use super::{Derivation, STORE};
 use crate::{BuildError, GoSettings, LocalObject};
 use serde_json::Value;
 use std::collections::BTreeSet;
 use std::ffi::OsString;
+use std::path::Path;
 
 /// Variables that only concern Go and where it gets modules from. `GOOS` and
 /// `GOARCH` are also used without Go.
@@ -50,8 +54,38 @@ const COMMANDS: [&str; 14] = [
     "work",
 ];
 
-/// Where a Go installation has its program, below a store object.
-const PROGRAMS: [&str; 4] = ["bin/go", "go/bin/go", "share/go/bin/go", "libexec/bin/go"];
+/// Where programs are below a store object, also those of an unpacked archive
+/// or package of Go.
+const PROGRAMS: [&str; 12] = [
+    "bin",
+    "go/bin",
+    "go-sdk/bin",
+    "lib/go/bin",
+    "libexec/bin",
+    "opt/go/bin",
+    "sdk/go/bin",
+    "share/go/bin",
+    "usr/bin",
+    "usr/lib/go/bin",
+    "usr/local/bin",
+    "usr/local/go/bin",
+];
+
+/// Where Go itself comes from.
+const DOWNLOADS: [&str; 6] = [
+    "dl.google.com/go",
+    "go.dev/dl",
+    "golang.org/dl",
+    "golang.org/toolchain",
+    "storage.googleapis.com/golang",
+    "go.dev/toolchain",
+];
+
+/// With these, Go downloads no module and no toolchain, and asks no checksum
+/// database. With only the first, it still asks that about a module that it has
+/// but that `go.sum` lacks, as runs of Go 1.25.14 and 1.27.5 show. They say
+/// nothing about what is private.
+const NO_DOWNLOADS: [(&str, &str); 2] = [("GOPROXY", "off"), ("GOSUMDB", "off")];
 
 /// What jdix knows about a builder with network access before it starts.
 #[derive(Debug)]
@@ -113,16 +147,27 @@ impl GoBuilder {
         let with_go = objects.into_iter().find(|object| {
             let base = object.store_path.strip_prefix(STORE);
             base.and_then(|base| base.get(33..)).is_some_and(is_go)
-                || PROGRAMS
-                    .iter()
-                    // A link may only resolve inside the sandbox.
-                    .any(|program| object.path.join(program).symlink_metadata().is_ok())
+                || PROGRAMS.iter().any(|dir| has_go(&object.path.join(dir)))
         });
         match with_go {
             Some(object) => {
                 self.check_settings(&format!("{} is among its inputs", object.store_path), var)
             }
             None => Ok(()),
+        }
+    }
+
+    /// Variables for a builder that passed [Self::check_inputs]. If any name is
+    /// private, a Go in it that nothing gave away is to fail rather than to send
+    /// one. They are no part of the recipe, as the output has to match its hash
+    /// whatever they say.
+    pub(super) fn variables(
+        &self,
+        var: impl Fn(&str) -> Option<OsString>,
+    ) -> &'static [(&'static str, &'static str)] {
+        match GoSettings::builder_refusals(var, self.gets_proxy) {
+            Ok(refusals) if refusals.is_empty() => &[],
+            _ => &NO_DOWNLOADS,
         }
     }
 
@@ -230,24 +275,67 @@ impl Words {
             let end = path.find(|char: char| !char.is_ascii() || !super::name_byte(char as u8));
             self.store_name(&path[..end.unwrap_or(path.len())]);
         }
+        if let Some(address) = DOWNLOADS.iter().find(|address| text.contains(*address)) {
+            self.found(|| format!("it mentions {address}"));
+        }
         let apart = |char: char| char.is_whitespace() || "\"'`$(){}[];&|<>=,\\".contains(char);
         let mut parts = text.split(apart).filter(|part| !part.is_empty()).peekable();
         while let Some(part) = parts.next() {
-            let command = part == "go" || part.ends_with("/go");
-            if part.ends_with("bin/go")
-                || command
-                    && parts
-                        .peek()
-                        .is_some_and(|next| next.starts_with('-') || COMMANDS.contains(next))
-            {
-                self.found(|| "it runs go".into());
+            let (dir, program) = part.rsplit_once('/').unwrap_or(("", part));
+            if !is_program(program) {
+                // An archive of Go, or its programs in PATH.
+                let archive = is_version(program.strip_prefix("go").unwrap_or_default())
+                    && [".linux-", ".darwin-"]
+                        .iter()
+                        .any(|os| program.contains(os));
+                let path = part.starts_with("go/bin") || part.contains("/go/bin");
+                if archive || path {
+                    self.found(|| format!("it mentions {part}"));
+                }
+                continue;
+            }
+            // `go` is also a word.
+            let used = dir.ends_with("bin")
+                || program.starts_with("bazel") && dir.is_empty()
+                || parts
+                    .peek()
+                    .is_some_and(|next| next.starts_with('-') || COMMANDS.contains(next));
+            if used {
+                self.found(|| format!("it runs {program}"));
             }
         }
     }
 }
 
+fn is_version(text: &str) -> bool {
+    text.starts_with(|char: char| char.is_ascii_digit())
+}
+
+/// Whether a program of this name is Go, such as `go1.25`, or gets one: Bazel
+/// downloads Go and modules for its Go rules.
+fn is_program(name: &str) -> bool {
+    let version = |rest: &str| {
+        rest.is_empty()
+            || rest
+                .trim_start_matches(['-', '_'])
+                .split('.')
+                .all(is_version)
+    };
+    let known = |program: &str| name.strip_prefix(program).is_some_and(version);
+    ["go", "bazel", "bazelisk"].into_iter().any(known)
+}
+
+/// Whether `dir` has such a program. A link to it may only resolve inside the
+/// sandbox.
+fn has_go(dir: &Path) -> bool {
+    let entries = std::fs::read_dir(dir).into_iter().flatten().flatten();
+    entries
+        .map(|entry| entry.file_name())
+        .any(|name| name.to_str().is_some_and(is_program))
+}
+
 /// Whether a package of this name has a Go toolchain or Go modules: `go-1.25.4`,
-/// `golang-1.25`, `gomod2nix`, `NAME-go-modules`. Not `cargo-modules`, or
+/// `golang-1.25`, `gomod2nix`, `NAME-go-modules`. Bazel counts too. Not `cargo-modules`, or
 /// `go-ethereum-1.2`, which may be the source of something else.
 fn is_go(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
@@ -255,6 +343,10 @@ fn is_go(name: &str) -> bool {
         let rest = name[at + 2..].trim_start_matches(['-', '_']);
         !name[..at].ends_with(|char: char| char.is_ascii_alphanumeric()) && rest.starts_with("mod")
     });
+    if let Some(rest) = name.strip_prefix("bazel") {
+        return !rest.starts_with(|char: char| char.is_ascii_alphabetic())
+            || rest.starts_with("isk");
+    }
     let Some(rest) = name.strip_prefix("go") else {
         return modules;
     };
@@ -275,7 +367,7 @@ fn is_go(name: &str) -> bool {
     ];
     modules
         || version.is_empty()
-        || version.starts_with(|char: char| char.is_ascii_digit())
+        || is_version(version)
         || kinds.contains(&version.split(['-', '_', '.']).next().unwrap_or_default())
 }
 

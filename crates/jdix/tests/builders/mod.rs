@@ -1,4 +1,4 @@
-//! What a builder with network access gets of the user's proxy settings.
+//! What a builder with network access gets of the user's settings.
 use crate::inputs::sri;
 use crate::support::*;
 use std::fs;
@@ -66,7 +66,10 @@ fn every_builder_uses_the_proxy_of_the_user() {
     ];
     let out = build(&fx, &vars);
     if stderr(&out).contains("jdix needs") {
-        eprintln!("skipped: {}", stderr(&out));
+        eprintln!(
+            "skipped, as no builder with network access can start here: {}",
+            stderr(&out)
+        );
         return;
     }
     assert_success(&out);
@@ -99,5 +102,40 @@ fn a_proxy_that_no_builder_can_use_stops_the_build() {
         // Before the plan is even shown.
         assert!(!err.contains("(with network access)"), "{err}");
         assert!(!err.contains("s3cret"), "{err}");
+    }
+}
+
+/// It has no sign of Go. A finished build is used again, so what it was built
+/// with is not recorded.
+#[test]
+fn go_can_download_nothing_if_names_are_private() {
+    // Their names in the script would be a sign of Go.
+    let script = |value: &str| {
+        format!(
+            r#"go=GO; eval "all=\$"$go"PROXY\$"$go"SUMDB\$"$go"PRIVATE"
+            [ "$all" = "{value}" ] && echo done > $out"#
+        )
+    };
+    for (vars, value) in [
+        (&[("GOPRIVATE", "git.corp.example")][..], "offoff"),
+        (&[], ""),
+        (&[("GOPRIVATE", "none")], ""),
+    ] {
+        let fx = Fixture::new();
+        if !write(&fx, &script(value), "") {
+            return;
+        }
+        let out = build(&fx, vars);
+        let err = stderr(&out);
+        if err.contains("jdix needs") {
+            eprintln!("skipped, as no builder with network access can start here: {err}");
+            return;
+        }
+        assert_success(&out);
+        for vars in [&[("GOPRIVATE", "*")][..], &[]] {
+            let again = build(&fx, vars);
+            assert_success(&again);
+            assert_eq!(stdout(&again), stdout(&out));
+        }
     }
 }

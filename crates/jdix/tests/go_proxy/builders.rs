@@ -108,7 +108,7 @@ fn an_output_that_is_there_needs_no_builder() {
         // Such as no pasta. Then no builder with network access can start.
         let err = stderr(&out);
         assert!(err.contains("jdix needs"), "{err}");
-        eprintln!("skipped: {err}");
+        eprintln!("skipped, as no builder with network access can start here: {err}");
         return;
     }
     for args in [&["build", ".#both"][..], &["build", "--offline", ".#both"]] {
