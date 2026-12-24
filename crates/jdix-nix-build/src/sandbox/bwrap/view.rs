@@ -561,7 +561,7 @@ mod tests {
             let stdout = stdout
                 .replace(&count(plan.closure.len() - 2), "\nDIRS\n")
                 .replace(&count(plan.closure.len() - 1), "\nMOUNTS\n");
-            (output.status.code(), stdout, stderr)
+            (output.status, stdout, stderr)
         };
         let (below, above) = std::thread::scope(|scope| {
             let below = scope.spawn(|| run(most));
