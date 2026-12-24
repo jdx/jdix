@@ -51,12 +51,14 @@ const SPARE_NAMESPACES: u64 = 1000;
 
 /// Whether the host has the programs that prepare a view.
 pub(super) fn check_programs() -> Result<(), String> {
-    match [NSENTER, MOUNT]
-        .iter()
-        .find(|program| !Path::new(program).exists())
-    {
-        None => Ok(()),
-        Some(program) => Err(format!("{program} is missing (install util-linux)")),
+    let mut missing = vec![NSENTER, MOUNT];
+    missing.retain(|program| !Path::new(program).exists());
+    match missing.join(" and ") {
+        missing if missing.is_empty() => Ok(()),
+        // Debian and Alpine have `mount` in a package of that name.
+        missing => Err(format!(
+            "this host has no {missing} (install the package util-linux, and mount if there is one)"
+        )),
     }
 }
 
@@ -259,7 +261,7 @@ impl View {
             // Without a shell, [Self::prepare] fails before this is started.
             .args(shell().unwrap_or(super::SHELLS[0]))
             .arg("-c")
-            .arg(devices::REOPEN.to_owned() + &become_program(&closed))
+            .arg(devices::reopen("/dev/null") + &become_program(&closed))
             .arg("sh")
             .args(program);
         command

@@ -7,12 +7,14 @@
 //! write the device. Bubblewrap has no option for it: its read-only mounts
 //! also refuse to open devices. It keeps the ones it finds, though, so this
 //! prepares them in a private copy of the host's mounts, and the sandbox starts
-//! in there. The host's own mounts never change.
+//! in there. The host's own mounts never change. Without the programs for that,
+//! [nodes] is the other way.
 
 use super::view::{Holder, View};
-use super::{ISOLATION, LAUNCHER, SandboxError, SandboxHint, diagnostic, shell, view};
-use command_fds::CommandFdExt;
+use super::{ISOLATION, LAUNCHER, SandboxError, SandboxHint, diagnostic, nodes, shell, view};
+use command_fds::{CommandFdExt, FdMapping};
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
@@ -20,7 +22,7 @@ use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 
 /// The host's devices in a sandbox. [check] refuses any other.
-const DEVICES: [&str; 6] = [
+pub(super) const DEVICES: [&str; 6] = [
     "/dev/null",
     "/dev/zero",
     "/dev/full",
@@ -29,13 +31,13 @@ const DEVICES: [&str; 6] = [
     "/dev/tty",
 ];
 
-/// Reopen standard streams that are the host's `/dev/null`: a descriptor
-/// leads to the mount it was opened on.
-pub(super) const REOPEN: &str = "
-[ /proc/self/fd/0 -ef /dev/null ] && exec 0<>/dev/null
-[ /proc/self/fd/1 -ef /dev/null ] && exec 1<>/dev/null
-[ /proc/self/fd/2 -ef /dev/null ] && exec 2<>/dev/null
-";
+/// Shell commands that open `null` again for each standard stream that is the
+/// host's `/dev/null`: a descriptor leads to the mount it was opened on.
+pub(super) fn reopen(null: &str) -> String {
+    [0, 1, 2]
+        .map(|fd| format!("[ /proc/self/fd/{fd} -ef /dev/null ] && exec {fd}<>{null}\n"))
+        .concat()
+}
 
 /// Whether this process has the user that owns one of the devices. If this
 /// can't tell, the answer is yes.
@@ -59,9 +61,44 @@ pub(super) fn wanted() -> bool {
     owned()
 }
 
+/// `sandbox`, started so that it can't change the devices. `mappings` gets the
+/// descriptors for that. A view for a closure or a network has the mounts
+/// already.
+pub(super) fn protect(
+    sandbox: Command,
+    mappings: &mut Vec<FdMapping>,
+) -> Result<Command, SandboxError> {
+    if View::is_in(mappings) {
+        return Ok(sandbox);
+    }
+    if nodes::needed() {
+        nodes::check()?;
+        return Ok(nodes::inside(&sandbox));
+    }
+    let Some(view) = view()? else {
+        return Ok(sandbox);
+    };
+    let program: Vec<&OsStr> = std::iter::once(sandbox.get_program())
+        .chain(sandbox.get_args())
+        .collect();
+    let mut inside = View::command(&program, false);
+    inside.env_clear();
+    agent_bridle_fdguard::deny_inherited_fds(&mut inside);
+    mappings.extend(view.mappings());
+    Ok(inside)
+}
+
+/// Whether [protect] works here.
+pub(super) fn check_host() -> Result<(), SandboxError> {
+    if nodes::needed() {
+        return nodes::check();
+    }
+    view().map(|_| ())
+}
+
 /// The namespaces to start a sandbox in that has no [View] of its own, or
 /// none if the devices belong to somebody else.
-pub(super) fn view() -> Result<Option<View>, SandboxError> {
+fn view() -> Result<Option<View>, SandboxError> {
     // Without Bubblewrap the sandbox can't start, and that error is clearer.
     if !wanted() || !Path::new(LAUNCHER).exists() {
         return Ok(None);
@@ -224,14 +261,14 @@ fn writable(text: &str) -> Option<String> {
 
 /// The hints are about hosts that refuse namespaces, so only a failure of
 /// Bubblewrap gets one, see [refused].
-fn fail(reason: &str) -> SandboxError {
+pub(super) fn fail(reason: &str) -> SandboxError {
     SandboxError::Setup {
         hint: SandboxHint::Unknown,
         message: message(reason),
     }
 }
 
-fn refused(reason: &str) -> SandboxError {
+pub(super) fn refused(reason: &str) -> SandboxError {
     let message = message(reason);
     SandboxError::Setup {
         hint: SandboxHint::for_failure(&message),
@@ -240,7 +277,7 @@ fn refused(reason: &str) -> SandboxError {
 }
 
 fn message(reason: &str) -> String {
-    format!("could not mount the devices read-only: {reason}")
+    format!("could not protect the device files: {reason}")
 }
 
 #[cfg(test)]
@@ -276,7 +313,7 @@ done 2>&1"#;
 
     #[test]
     fn devices_work_and_cannot_be_changed() {
-        if crate::check_sandbox().is_err() {
+        if crate::check_sandbox().is_err() || view::check_programs().is_err() {
             return;
         }
         let view = prepare().unwrap();
@@ -302,7 +339,7 @@ done 2>&1"#;
 
     #[test]
     fn builds_of_every_size_get_the_mounts() {
-        if crate::check_sandbox().is_err() {
+        if crate::check_sandbox().is_err() || view::check_programs().is_err() {
             return;
         }
         WANTED.set(None);

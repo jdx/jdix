@@ -9,6 +9,8 @@ mod filter;
 #[cfg(target_os = "linux")]
 pub(crate) mod network;
 #[cfg(target_os = "linux")]
+mod nodes;
+#[cfg(target_os = "linux")]
 mod settings;
 #[cfg(target_os = "linux")]
 mod snapshot;
@@ -198,7 +200,7 @@ pub(super) fn probe() -> Result<SandboxCheck, SandboxError> {
     #[cfg(target_os = "linux")]
     if matches!(check, Ok(SandboxCheck::Verified)) {
         settings::check()?;
-        devices::view()?;
+        devices::check_host()?;
     }
     check
 }
@@ -690,25 +692,13 @@ fn launch(
 #[cfg(target_os = "linux")]
 fn watched(
     launcher: &Launcher,
-    mut sandbox: Command,
+    sandbox: Command,
     mut mappings: Vec<command_fds::FdMapping>,
     more: usize,
     build: bool,
 ) -> Result<Command, BuildError> {
     settings::check()?;
-    // A view for a closure or a network has these mounts already.
-    if !view::View::is_in(&mappings)
-        && let Some(view) = devices::view()?
-    {
-        let program: Vec<&OsStr> = std::iter::once(sandbox.get_program())
-            .chain(sandbox.get_args())
-            .collect();
-        let mut inside = view::View::command(&program, false);
-        inside.env_clear();
-        agent_bridle_fdguard::deny_inherited_fds(&mut inside);
-        mappings.extend(view.mappings());
-        sandbox = inside;
-    }
+    let sandbox = devices::protect(sandbox, &mut mappings)?;
     Ok(watch::watched(launcher, sandbox, mappings, more, build)?)
 }
 
@@ -757,7 +747,7 @@ fn bind_view(sandbox: &mut Command) {
 fn guarded_sandbox(mut command: Command) -> Command {
     command.env_clear().args(ISOLATION);
     #[cfg(target_os = "linux")]
-    command.args(settings::options());
+    command.args(settings::options()).args(nodes::options());
     // Mark ambient descriptors before adding any explicit mount mappings.
     #[cfg(target_os = "linux")]
     agent_bridle_fdguard::deny_inherited_fds(&mut command);

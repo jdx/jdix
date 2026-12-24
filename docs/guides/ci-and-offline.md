@@ -67,6 +67,7 @@ On Linux, local builds run inside Bubblewrap (`/usr/bin/bwrap`) with unprivilege
 - **Standard Linux hosts:** Works out of the box once `bubblewrap` is installed (verify with `jdix doctor`).
 - **Ubuntu 24.04+ AppArmor:** If `kernel.apparmor_restrict_unprivileged_userns=1` blocks `bwrap`, install or enable Ubuntu's standard `bwrap` AppArmor profile.
 - **Docker / Podman containers:** Enable user namespaces and unmasked `/proc` (`--security-opt seccomp=unconfined --security-opt apparmor=unconfined --security-opt systempaths=unconfined`, or rootless Podman) when local builds are needed — note that relaxing these security options weakens isolation between the container and the host. If all dependencies come from signed binary caches, substitution (`--no-build`) works without user namespaces.
+- **Running as root:** As root, usual in containers, every local build also needs `/bin/sh`, `/usr/bin/nsenter`, `/bin/mount` and one more level of user namespaces, to protect the device files in `/dev`. Nearly every image has these programs, and those of BusyBox suffice. The packages are `util-linux` and, on Debian, Ubuntu and Alpine, `mount`. Without them, `jdix` makes its own device files if the container lets it, and otherwise refuses the build. `jdix doctor` reports whether it works.
 
 #### Packages that download with their own builder
 
