@@ -9,7 +9,6 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use std::time::{Duration, Instant};
 
 /// A flake whose package `local` runs `script` in the sandbox, with a source of
 /// its own. `other` is in the cache too, but `local` doesn't use it.
@@ -431,18 +430,22 @@ fn record(fx: &Fixture) -> PathBuf {
 /// Nothing removes or repairs an object while another process builds with it.
 #[test]
 fn a_running_build_keeps_its_objects() {
-    let script = r#"echo running > "$out"; i=0; while [ $i -lt 1000000 ]; do i=$((i + 1)); done
+    use std::io::{BufRead, BufReader, Read};
+    let script = r#"echo running; i=0; while [ $i -lt 1000000 ]; do i=$((i + 1)); done
 read data < "$tool/data" && echo done > "$out""#;
     let Some(fx) = fixture(script) else { return };
     let mut first = command(&fx, "local")
+        .arg("--print-build-logs")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while !running(&fx.root.join("local")) {
-        assert!(Instant::now() < deadline, "the builder did not start");
-        std::thread::sleep(Duration::from_millis(1));
+    // The builder itself says that it runs, so its inputs are all in place.
+    let mut log = BufReader::new(first.stderr.take().unwrap());
+    let mut line = String::new();
+    while !line.trim_end().ends_with("running") {
+        line.clear();
+        assert_ne!(log.read_line(&mut line).unwrap(), 0, "it did not start");
     }
     assert!(first.try_wait().unwrap().is_none(), "too short to test");
     // This one finds the damage, and has to wait for the first to finish.
@@ -450,7 +453,10 @@ read data < "$tool/data" && echo done > "$out""#;
     let second = collecting(&mut command(&fx, "sh")).output().unwrap();
     // It got its turn only once the first had finished.
     assert!(first.try_wait().unwrap().is_some());
+    let mut rest = String::new();
+    log.read_to_string(&mut rest).unwrap();
     let first = first.wait_with_output().unwrap();
+    assert!(first.status.success(), "{rest}");
     assert_success(&second);
     assert_eq!(text(&first), "done\n");
     assert!(
@@ -460,24 +466,4 @@ read data < "$tool/data" && echo done > "$out""#;
     );
     edit(&fx, "second");
     assert_success(&build(&fx));
-}
-
-/// Whether the builder of a build in `dir` has written its output. On macOS
-/// that is in `/tmp`, so there the directory made for it has to do.
-fn running(dir: &Path) -> bool {
-    if cfg!(target_os = "macos") {
-        let builds = fs::read_dir(dir).into_iter().flatten().flatten();
-        let mut started = builds.flat_map(|build| fs::read_dir(build.path().join("builds")));
-        return started.any(|mut entries| entries.next().is_some());
-    }
-    let entries = fs::read_dir(dir).into_iter().flatten().flatten();
-    for entry in entries {
-        let kind = entry.file_type().unwrap();
-        if kind.is_dir() && running(&entry.path())
-            || kind.is_file() && fs::read(entry.path()).is_ok_and(|text| text == b"running\n")
-        {
-            return true;
-        }
-    }
-    false
 }
