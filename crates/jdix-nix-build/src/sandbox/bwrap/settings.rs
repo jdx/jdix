@@ -54,8 +54,8 @@ fn owns_settings() -> bool {
     })
 }
 
-/// A mount for each directory of `/proc` that is not about a process, and for
-/// each file that somebody may write to.
+/// A mount for each entry of `/proc` that is not about a process, also for
+/// those that nobody may write to: the owner can change that.
 fn mounts() -> io::Result<Vec<OsString>> {
     let mut options = Vec::new();
     for entry in fs::read_dir("/proc")? {
@@ -63,8 +63,8 @@ fn mounts() -> io::Result<Vec<OsString>> {
         if is_process(&entry.file_name().to_string_lossy()) {
             continue;
         }
-        let meta = entry.path().symlink_metadata()?;
-        if meta.is_dir() || (meta.is_file() && meta.mode() & 0o222 != 0) {
+        // The links lead to entries of processes.
+        if !entry.file_type()?.is_symlink() {
             let path = entry.path().into_os_string();
             options.extend(["--ro-bind".into(), path.clone(), path]);
         }
@@ -72,18 +72,14 @@ fn mounts() -> io::Result<Vec<OsString>> {
     Ok(options)
 }
 
-/// The links among the entries of processes, such as `self`, need no name here.
 fn is_process(name: &str) -> bool {
     name.starts_with(|first: char| first.is_ascii_digit())
 }
 
 /// Ask a sandbox with `options` what it has mounted.
 fn check_with(options: &[OsString]) -> Result<(), SandboxError> {
-    // Some shells answer `-w` from the mode of a file only. The mounts tell
-    // whether that is enough.
     const SCRIPT: &str = r#"for entry in /proc/*; do
-  if [ -L "$entry" ]; then continue; fi
-  if [ -d "$entry" ] || [ -w "$entry" ]; then echo "$entry"; fi
+  [ -L "$entry" ] || echo "$entry"
 done
 echo
 while read -r line; do echo "$line"; done < /proc/self/mountinfo"#;
@@ -114,7 +110,7 @@ while read -r line; do echo "$line"; done < /proc/self/mountinfo"#;
     }
     match writable(&String::from_utf8_lossy(&output.stdout)) {
         None => Ok(()),
-        Some(entry) => Err(fail(&format!("{entry} is still writable"))),
+        Some(entry) => Err(fail(&format!("{entry} is not read-only"))),
     }
 }
 
@@ -175,22 +171,25 @@ mod tests {
             return;
         }
         let mounts = mounts().unwrap();
-        for path in ["/proc/sys", "/proc/sysrq-trigger"] {
+        for path in ["/proc/sys", "/proc/sysrq-trigger", "/proc/cpuinfo"] {
             let exists = Path::new(path).exists();
             assert_eq!(mounts.iter().any(|option| option == path), exists, "{path}");
         }
         check_with(&mounts).unwrap();
         // The check notices what is missing.
         let error = check_with(&[]).unwrap_err().to_string();
-        assert!(error.contains("is still writable"), "{error}");
-        let without_sys: Vec<OsString> = mounts
-            .chunks(3)
-            .filter(|mount| mount[1] != "/proc/sys")
-            .flatten()
-            .cloned()
-            .collect();
-        let error = check_with(&without_sys).unwrap_err().to_string();
-        assert!(error.contains("/proc/sys is still writable"), "{error}");
+        assert!(error.contains("is not read-only"), "{error}");
+        for missing in ["/proc/sys", "/proc/cpuinfo"] {
+            let rest: Vec<OsString> = mounts
+                .chunks(3)
+                .filter(|mount| mount[1] != missing)
+                .flatten()
+                .cloned()
+                .collect();
+            let error = check_with(&rest).unwrap_err().to_string();
+            let expected = format!("{missing} is not read-only");
+            assert!(error.contains(&expected), "{error}");
+        }
     }
 
     #[test]
