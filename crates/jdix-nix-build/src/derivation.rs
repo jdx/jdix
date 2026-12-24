@@ -251,7 +251,9 @@ impl Derivation {
         Ok(drv)
     }
 
-    /// The variables of the host that the builder of a fixed output gets: all
+    /// The variables of the host that the builder of a fixed output gets. Any
+    /// other builder gets none, and `impureEnvVars` is a variable like any other
+    /// there, as in Nix 2.36. For a fixed output these are all
     /// [PROXY_VARIABLES], and [GOPROXY] if the derivation lists it. One that the
     /// derivation sets itself, in upper or lower case, keeps its value unless
     /// it is listed.
@@ -460,8 +462,7 @@ impl Derivation {
                 | "disallowedRequisites"
                     if purpose != Purpose::Build => {}
                 // Checked against the output when it was parsed.
-                "outputHash" | "outputHashMode" | "outputHashAlgo" | "impureEnvVars"
-                    if self.pin.is_some() => {}
+                "outputHash" | "outputHashMode" | "outputHashAlgo" if self.pin.is_some() => {}
                 references::ATTRIBUTE
                 | "allowedReferences"
                 | "allowedRequisites"
@@ -471,8 +472,7 @@ impl Derivation {
                 | "unsafeDiscardReferences"
                 | "outputHash"
                 | "outputHashMode"
-                | "outputHashAlgo"
-                | "impureEnvVars" => return Err(Unsupported(key.clone())),
+                | "outputHashAlgo" => return Err(Unsupported(key.clone())),
                 "PATH"
                 | "HOME"
                 | "NIX_STORE"

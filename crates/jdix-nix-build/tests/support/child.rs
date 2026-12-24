@@ -2,6 +2,15 @@
 use std::ffi::OsString;
 use std::process::Command;
 
+/// Names the test that a process was started for.
+const MARKER: &str = "JDIX_TEST_CHILD";
+
+/// Whether this process is a [child] for the test `name`. Its other variables
+/// can't tell, as whoever runs the tests may have the same.
+pub(crate) fn is_child(name: &str) -> bool {
+    std::env::var_os(MARKER).is_some_and(|child| child == name)
+}
+
 /// The command that runs only the test `name` of this program again, without
 /// the proxies and the Go settings of whoever runs the tests.
 pub(crate) fn child(name: &str) -> Command {
@@ -11,7 +20,7 @@ pub(crate) fn child(name: &str) -> Command {
         command.env_remove(key);
     }
     // Not the file of `go env -w` either.
-    command.env("GOENV", "off");
+    command.env("GOENV", "off").env(MARKER, name);
     command
 }
 
