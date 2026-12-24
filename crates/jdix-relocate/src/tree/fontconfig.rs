@@ -8,15 +8,11 @@
 //! with the names of older versions to the cache next to them.
 //!
 //! It takes a cache only if the directory has the modification time that the
-//! cache records, which is 1 for all in a Nix store ([DirectoryTimes]). It reads
+//! cache records, which is 1 for all in a Nix store ([directory_time]). It reads
 //! the fonts again if there is no such cache.
 
 use super::{context::Renames, input_limit, read_file};
-use crate::{
-    binary,
-    paths::{Paths, is_hash_alias},
-    unsupported,
-};
+use crate::{binary, paths::Paths, unsupported};
 use md5::{Digest as _, Md5};
 use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
@@ -31,129 +27,18 @@ const STORE_MTIME: Duration = Duration::from_secs(1);
 
 const MD5_LEN: usize = 32;
 
-/// The modification times for the directories of a prefix with a cache.
+/// The modification time for the directories of a prefix with a cache.
 ///
 /// Fontconfig also keeps caches of its own, by the path it was given and with
-/// the time of the directory where that leads. A short name comes from a rank,
-/// so it can stand for another object in a later prefix at the same path. If
-/// directories that such a path leads to had the time 1 in both, Fontconfig
-/// would take its cache of the old fonts as valid.
-pub(crate) struct DirectoryTimes {
-    /// The names of the objects with the time that the caches record.
-    stored: BTreeSet<OsString>,
-    now: SystemTime,
-}
-
-impl DirectoryTimes {
-    /// For the complete copy in `output`.
-    pub(crate) fn new(output: &Path, paths: &Paths) -> io::Result<Self> {
-        Ok(Self {
-            stored: stored(output, paths)?,
-            now: SystemTime::now(),
-        })
+/// the time of the directory where that leads. A local name that is not from a
+/// digest can stand for another object in a later prefix at the same path. If
+/// both directories had the time 1, Fontconfig would take its cache of the old
+/// fonts as valid. So they only have it with names from digests.
+pub(crate) fn directory_time(paths: &Paths) -> SystemTime {
+    match paths.hashed() {
+        true => UNIX_EPOCH + STORE_MTIME,
+        false => SystemTime::now(),
     }
-
-    pub(crate) fn of(&self, name: &OsStr) -> SystemTime {
-        match self.stored.contains(name) {
-            true => UNIX_EPOCH + STORE_MTIME,
-            false => self.now,
-        }
-    }
-}
-
-/// The names of the objects that no path through a short name leads to. Walks
-/// only the others, each once.
-///
-/// A link out of the prefix is followed as it is now. If it leads into the
-/// prefix only later, that isn't noticed: what such a path leads to can change
-/// without a new prefix, as in a Nix store. One to a path of the system that
-/// NixOS links to is not followed and leads nowhere ([resolve]).
-fn stored(output: &Path, paths: &Paths) -> io::Result<BTreeSet<OsString>> {
-    let names = paths.by_source.values().filter_map(|path| path.file_name());
-    let (mut stored, short): (BTreeSet<_>, BTreeSet<_>) = names
-        .map(OsStr::to_owned)
-        .partition(|name| is_hash_alias(name.as_bytes()));
-    let mut reached = Vec::from_iter(short);
-    let staged = (paths.by_source.values()).any(|path| path.parent() != Some(output));
-    if staged && !reached.is_empty() {
-        // The links lead to where the copy will be.
-        return Ok(BTreeSet::new());
-    }
-    while let Some(name) = reached.pop() {
-        let mut entries = vec![output.join(name)];
-        while let Some(path) = entries.pop() {
-            let kind = path.symlink_metadata()?.file_type();
-            if kind.is_dir() {
-                for entry in path.read_dir()? {
-                    entries.push(entry?.path());
-                }
-            }
-            if !kind.is_symlink() {
-                continue;
-            }
-            let target = match resolve(&path) {
-                Ok(Some(target)) => target,
-                Ok(None) => continue,
-                // It leads to no directory, so there is no time either.
-                Err(error) if leads_nowhere(&error) => continue,
-                Err(_) => return Ok(BTreeSet::new()),
-            };
-            // The time is that of the directory with the link to a file.
-            if !target.is_dir() {
-                continue;
-            }
-            if output.starts_with(&target) {
-                return Ok(BTreeSet::new());
-            }
-            let object = target.strip_prefix(output).ok();
-            if let Some(name) = object.and_then(|path| path.iter().next()) {
-                reached.extend(stored.take(name));
-            }
-        }
-    }
-    Ok(stored)
-}
-
-/// Like [Path::canonicalize], but None if a link on the way is one that must
-/// never be followed ([jdix_core::is_system_link]).
-fn resolve(path: &Path) -> io::Result<Option<PathBuf>> {
-    /// As many links as Linux follows.
-    const MAX_LINKS: usize = 40;
-    let parts = |path: &Path| {
-        let parts = path.components().rev();
-        Vec::from_iter(parts.map(|part| part.as_os_str().to_owned()))
-    };
-    let mut real = PathBuf::new();
-    let mut rest = parts(path);
-    let mut links = 0;
-    while let Some(part) = rest.pop() {
-        if part == ".." {
-            real.pop();
-            continue;
-        }
-        // The root replaces what is there.
-        let next = real.join(part);
-        if !next.symlink_metadata()?.is_symlink() {
-            real = next;
-            continue;
-        }
-        links += 1;
-        if links > MAX_LINKS {
-            return Err(rustix::io::Errno::LOOP.into());
-        }
-        let target = fs::read_link(&next)?;
-        if jdix_core::is_system_link(target.as_os_str().as_bytes()) {
-            return Ok(None);
-        }
-        rest.extend(parts(&target));
-    }
-    Ok(Some(real))
-}
-
-fn leads_nowhere(error: &io::Error) -> bool {
-    use rustix::io::Errno;
-    let errno = Errno::from_io_error(error);
-    matches!(errno, Some(Errno::NOENT | Errno::NOTDIR | Errno::LOOP))
 }
 
 /// The entries of `names` in the directory `input` to rename.
@@ -287,49 +172,4 @@ fn is_cache_name(name: &OsStr) -> bool {
         && rest
             .rsplit_once(".cache-")
             .is_some_and(|(_, version)| digits(version))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::resolve;
-    use std::fs;
-    use std::os::unix::fs::symlink;
-    use std::path::Path;
-
-    #[test]
-    fn resolves_links_but_never_one_to_the_system() {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path().canonicalize().unwrap();
-        fs::create_dir_all(root.join("a/b")).unwrap();
-        fs::write(root.join("a/file"), "").unwrap();
-        for (name, target) in [
-            ("up", "../a/./b/.."),
-            ("abs", root.join("a/b/").to_str().unwrap()),
-            ("chain", "up/../abs"),
-            ("root", "/"),
-            ("loop", "loop"),
-            ("none", "missing/x"),
-            ("under", "file/x"),
-        ] {
-            symlink(target, root.join("a").join(name)).unwrap();
-            let link = root.join("a").join(name);
-            let kind = |error: std::io::Error| error.raw_os_error();
-            assert_eq!(
-                resolve(&link).map_err(kind),
-                link.canonicalize().map(Some).map_err(kind),
-                "{name}"
-            );
-        }
-        // `/dev/null` is there on every system.
-        for target in ["/dev/null", "/var/lib/cups", "/etc/zoneinfo/UTC"] {
-            let link = root.join("system");
-            symlink(target, &link).unwrap();
-            symlink("../system", root.join("a/through")).unwrap();
-            assert_eq!(resolve(&link).unwrap(), None);
-            assert_eq!(resolve(&root.join("a/through")).unwrap(), None);
-            fs::remove_file(link).unwrap();
-            fs::remove_file(root.join("a/through")).unwrap();
-        }
-        assert_eq!(resolve(Path::new("/")).unwrap(), Some("/".into()));
-    }
 }

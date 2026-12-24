@@ -396,3 +396,42 @@ fn invalid_slot_names_are_rejected() {
         );
     }
 }
+
+/// An upgrade that relocates differently fills the slots again.
+#[test]
+fn a_record_of_another_relocation_is_a_miss() {
+    let temp = tempfile::tempdir().unwrap();
+    let cache = make_cache(temp.path());
+    let key = key(b"lock-a", "/nix/store/aaa-shell-a.drv", b"trust-a");
+    let capture = |inputs: &Path| {
+        if inputs.join("old").exists() {
+            return Ok(CaptureAttempt::SlotMismatch);
+        }
+        fs::write(inputs.join("old"), "").unwrap();
+        Ok(CaptureAttempt::Captured(fake_env(inputs, "shell-a")))
+    };
+    drop(cache.capture_with("00", key, capture).unwrap());
+    assert!(cache.lookup(key).unwrap().is_some());
+    let mut records = Vec::new();
+    let mut directories = vec![temp.path().to_owned()];
+    while let Some(directory) = directories.pop() {
+        for entry in fs::read_dir(directory).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                directories.push(path);
+            } else if fs::read(&path).unwrap().starts_with(b"{\"format\"") {
+                records.push(path);
+            }
+        }
+    }
+    let [record] = &records[..] else {
+        panic!("{records:?}");
+    };
+    let mut saved: serde_json::Value = serde_json::from_slice(&fs::read(record).unwrap()).unwrap();
+    // As jdix 1.4 wrote it.
+    saved.as_object_mut().unwrap().remove("transform_version");
+    fs::write(record, saved.to_string()).unwrap();
+    assert!(cache.lookup(key).unwrap().is_none());
+    drop(cache.capture_with("00", key, capture).unwrap());
+    assert!(cache.lookup(key).unwrap().is_some());
+}

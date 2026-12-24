@@ -139,7 +139,7 @@ pub mod fuzzing {
 }
 
 /// Change when the naming scheme or transformation changes.
-pub const TRANSFORM_VERSION: u32 = 25;
+pub const TRANSFORM_VERSION: u32 = 26;
 
 /// Original identity from verified cache metadata, independent of this host.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -288,11 +288,17 @@ impl Report {
 /// Reserve a separate prefix for each complete closure. Every store path must
 /// leave room for a slash and at least one alias byte after the prefix,
 /// including dangling ones that are not in the closure. The shortest store
-/// path has 45 bytes, so a prefix of at most 43 bytes always fits. When
-/// fewer than 26 bytes remain for the alias, paths of that width are numbered
-/// in store path order using base32 (up to 32 objects for one byte). These
-/// names can change with closure membership. Use the full source identities
-/// in the report for comparisons.
+/// path has 45 bytes, so a prefix of at most 43 bytes always fits.
+///
+/// A local name ends with the name in the store path, from its dash on, because
+/// a linker lets a string share the bytes of a path that ends with it, as
+/// `16.2.0` in `gcc-16.2.0`. Before that are the first base32 digits of a digest
+/// or, with fewer than 8 bytes for them, a number in store path order. Numbers
+/// can change with closure membership. Use the full source identities in the
+/// report for comparisons. With a prefix of over 41 bytes, or 40 for more than
+/// 32 objects and 39 for more than 1024, there may be no room for the start of
+/// the names. An x86 or arm64 ELF program where another string shares that start
+/// is then refused.
 ///
 /// This version handles UTF-8 text (and NUL-free non-UTF-8 text whose store
 /// references sit between ASCII boundaries), lists of printable strings with a
@@ -352,12 +358,9 @@ impl Report {
 /// Fontconfig's caches of versions 7, 8, 9, 11 and 12 for 64-bit little-endian
 /// machines are rewritten and named after the relocated directories. In a
 /// closure with one, directories get the modification time 1, as in a Nix
-/// store, which the caches record. Not those of an object whose local name has
-/// fewer than 26 bytes, nor of any object that a link to a directory leads to
-/// from there, also through others: a later prefix can use such a name for
-/// something else. Fontconfig then reads the fonts there without the cache.
-/// With an `output` other than `prefix` one such name is enough for all,
-/// because the links lead nowhere yet.
+/// store, which the caches record. Not if the local names are numbers: a later
+/// prefix can use such a name for something else. Fontconfig then reads the
+/// fonts without the cache.
 /// Unrecognized binaries without store references are copied unchanged.
 /// In a ConTeXt cache that nixpkgs' TeX Live wrote into `share/texmf-var`, the
 /// configuration's directory and the file databases in it are named after the
@@ -815,9 +818,9 @@ fn copy_all(
             // for its times, and a clone has its final mode from the start.
             // The caches, which are no clones, don't until they are sealed.
             if font_caches {
-                let times = tree::DirectoryTimes::new(output, paths)?;
+                let time = tree::directory_time(paths);
                 for name in names() {
-                    tree::set_times(&output.join(name), times.of(name))?;
+                    tree::set_times(&output.join(name), time)?;
                 }
             }
             for name in names() {

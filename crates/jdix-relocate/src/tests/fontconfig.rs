@@ -167,15 +167,14 @@ fn links_with_older_versions_follow_a_font_cache() {
     }
 }
 
-/// An object of fonts, and others with links, by the length of the name in a
-/// prefix of [PREFIX] bytes: `short` has 13, the rest at least 26.
+/// An object of fonts, and others with links.
 struct Chain {
     parent: Temp,
+    /// The length of the prefix.
+    len: usize,
     /// Name, link and its target, where `{name}` is an object.
     links: Vec<(&'static str, &'static str, &'static str)>,
 }
-
-const PREFIX: usize = 34;
 
 impl Chain {
     fn object(name: &str) -> StoreObject {
@@ -229,10 +228,15 @@ impl Chain {
         (source, objects)
     }
 
-    /// The prefix, always at the same path, and empty.
+    /// Where the prefix is, always at the same path.
+    fn path(&self) -> PathBuf {
+        let parent = self.parent.path();
+        parent.join("p".repeat(self.len - parent.as_os_str().len() - 1))
+    }
+
+    /// The prefix, empty.
     fn prefix(&self) -> PathBuf {
-        let prefix = self.parent.path().join("prefix12");
-        assert_eq!(prefix.as_os_str().len(), PREFIX);
+        let prefix = self.path();
         crate::remove_tree(&prefix).unwrap();
         fs::create_dir(&prefix).unwrap();
         fs::set_permissions(&prefix, fs::Permissions::from_mode(0o700)).unwrap();
@@ -250,8 +254,6 @@ impl Chain {
             .map(|name| {
                 let object = Self::object(name);
                 let copy = report.objects.iter().find(|o| o.source == object).unwrap();
-                let short = copy.path.file_name().unwrap().len() < 26;
-                assert_eq!(short, *name == "short");
                 let times = ["", "share"].map(|dir| {
                     let meta = copy.path.join(dir).metadata().unwrap();
                     (meta.mtime(), meta.mtime_nsec()) == (1, 0)
@@ -266,156 +268,20 @@ impl Chain {
 fn chain(links: &[(&'static str, &'static str, &'static str)]) -> Chain {
     Chain {
         parent: private(),
+        len: 34,
         links: links.to_vec(),
     }
 }
 
 #[test]
-fn what_a_short_name_leads_to_keeps_the_current_time() {
-    let to_fonts = ("short", "share/fonts", "{fonts}/share/fonts");
-    // Nothing leads from the short name to the fonts.
-    for links in [
-        &[("short", "share/file", "{fonts}/share/fonts/a.ttf")][..],
-        &[("short", "share/none", "{fonts}/share/none")],
-        &[("short", "share/file", "{fonts}/share/fonts/a.ttf/")],
-        &[("short", "share/loop", "loop")],
-        &[("short", "share/other", "/etc/no-such-directory")],
-        &[("short", "share/cups", "/var/lib/cups")],
-        &[("short", "share/own", "../share")],
-        &[
-            ("short", "share/own", "."),
-            ("long", "share/fonts", "{fonts}/share/fonts"),
-        ],
-    ] {
-        let times = chain(links).relocate("fonts", &["fonts", "caches", "short"]);
-        assert_eq!(times, [true, true, false], "{links:?}");
+fn names_from_digests_have_the_time_of_the_store() {
+    let links = [("short", "share/fonts", "{fonts}/share/fonts")];
+    for (len, stored) in [(34, true), (35, false), (41, false)] {
+        let mut chain = chain(&links);
+        chain.len = len;
+        let times = chain.relocate("fonts", &["fonts", "caches", "short"]);
+        assert_eq!(times, [stored; 3], "{len}");
     }
-    for links in [
-        &[to_fonts][..],
-        &[("short", "share/fonts", "{fonts}")],
-        &[("short", "share/fonts", "{fonts}/share/fonts/sub")],
-        // In the middle of a path.
-        &[("long", "share/short", "{short}/share"), to_fonts],
-        // One link after the other, and through a directory of links.
-        &[
-            ("short", "share/fonts", "{long}/share/fonts"),
-            ("long", "share/fonts", "{more}/share/fonts"),
-            ("more", "share/fonts", "{fonts}/share/fonts"),
-        ],
-        &[
-            ("short", "all", "{long}/share"),
-            ("long", "share/more", "{more}/share"),
-            ("more", "share/fonts", "{fonts}/share/fonts"),
-        ],
-        // Relocation refuses a link that climbs after a name.
-        &[("short", "share/fonts", "../..{fonts}/share/fonts")],
-    ] {
-        let times = chain(links).relocate("fonts", &["fonts", "caches", "short"]);
-        assert_eq!(times, [false, true, false], "{links:?}");
-    }
-}
-
-#[test]
-fn a_link_that_could_lead_anywhere_keeps_the_current_time_everywhere() {
-    // Relocation refuses such links except below `/etc` and `/run`, so the
-    // copy is made by hand.
-    let parent = private();
-    let prefix = parent.path().join("prefix12");
-    let objects = ["short", "fonts"].map(Chain::object);
-    let paths = crate::paths::Paths::new(&prefix, &objects).unwrap();
-    let [short, fonts] = objects.map(|object| paths.by_source[&object.store_path].clone());
-    fs::create_dir_all(&short).unwrap();
-    fs::create_dir_all(&fonts).unwrap();
-    let locked = parent.path().join("locked");
-    fs::create_dir_all(locked.join("fonts")).unwrap();
-    let link = short.join("link");
-    let stored = || {
-        let times = crate::tree::DirectoryTimes::new(&prefix, &paths).unwrap();
-        let one = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1);
-        assert_ne!(times.of(short.file_name().unwrap()), one);
-        times.of(fonts.file_name().unwrap()) == one
-    };
-    symlink(locked.join("fonts"), &link).unwrap();
-    assert!(stored());
-    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
-    // Root can read it all the same.
-    let readable = locked.read_dir().is_ok();
-    let unreadable = stored();
-    fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
-    assert_eq!(unreadable, readable);
-    for target in [prefix.as_path(), parent.path(), Path::new("/")] {
-        fs::remove_file(&link).unwrap();
-        symlink(target, &link).unwrap();
-        assert!(!stored(), "{}", target.display());
-    }
-}
-
-/// The prefix for the test below, in its helper process.
-#[cfg(target_os = "linux")]
-const PREFIX_OF_HELPER: &str = "JDIX_TEST_FONT_PREFIX";
-
-#[cfg(target_os = "linux")]
-#[test]
-#[ignore = "a helper process of the test below"]
-fn finds_the_fonts_without_the_system_link() {
-    let Some(prefix) = std::env::var_os(PREFIX_OF_HELPER) else {
-        return;
-    };
-    let prefix = Path::new(&prefix);
-    let objects = ["short", "fonts"].map(Chain::object);
-    let paths = crate::paths::Paths::new(prefix, &objects).unwrap();
-    let [short, fonts] = objects.map(|object| paths.by_source[&object.store_path].clone());
-    let link = short.join("cups");
-    assert_eq!(link.canonicalize().unwrap(), fonts);
-    let one = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1);
-    let stored = || {
-        let times = crate::tree::DirectoryTimes::new(prefix, &paths).unwrap();
-        times.of(fonts.file_name().unwrap()) == one
-    };
-    assert!(stored(), "followed a link that must never be followed");
-    // Any other link to the same place is followed.
-    fs::remove_file(&link).unwrap();
-    symlink(&fonts, &link).unwrap();
-    assert!(!stored());
-}
-
-/// `/var/lib/cups` leads to the fonts here, which shows whether a link to it
-/// is followed. Only Bubblewrap can make such a path without root.
-#[cfg(target_os = "linux")]
-#[test]
-fn a_system_link_is_not_followed_to_the_fonts() {
-    use std::process::Command;
-    let parent = private();
-    let prefix = parent.path().canonicalize().unwrap().join("prefix12");
-    let objects = ["short", "fonts"].map(Chain::object);
-    let paths = crate::paths::Paths::new(&prefix, &objects).unwrap();
-    let [short, fonts] = objects.map(|object| paths.by_source[&object.store_path].clone());
-    fs::create_dir_all(&short).unwrap();
-    fs::create_dir_all(&fonts).unwrap();
-    symlink("/var/lib/cups", short.join("cups")).unwrap();
-    let sandbox = || {
-        let mut command = Command::new("/usr/bin/bwrap");
-        command
-            .args(["--unshare-user", "--dev-bind", "/", "/", "--tmpfs"])
-            .args(["/var/lib", "--symlink"])
-            .arg(&fonts)
-            .args(["/var/lib/cups", "--"]);
-        command
-    };
-    if !(sandbox().arg("/bin/true").output()).is_ok_and(|output| output.status.success()) {
-        eprintln!("skipped: no Bubblewrap here");
-        return;
-    }
-    let run = sandbox()
-        .arg(std::env::current_exe().unwrap())
-        .args(["--exact", "--ignored"])
-        .arg("tests::fontconfig::finds_the_fonts_without_the_system_link")
-        .env(PREFIX_OF_HELPER, &prefix)
-        .output()
-        .unwrap();
-    let stdout = String::from_utf8_lossy(&run.stdout);
-    assert!(run.status.success(), "{stdout}");
-    assert!(stdout.contains("1 passed"), "{stdout}");
 }
 
 #[test]
@@ -424,16 +290,16 @@ fn another_prefix_at_the_same_path_has_other_times() {
         ("short", "share/fonts", "{long}/share/fonts"),
         ("long", "share/fonts", "{fonts}/share/fonts"),
     ];
-    let chain = chain(&links);
-    let prefix = chain.parent.path().join("prefix12");
+    let mut chain = chain(&links);
+    chain.len = 35;
     let mut times = Vec::new();
-    for fonts in ["first", "second"] {
-        assert_eq!(chain.relocate(fonts, &[fonts, "caches"]), [false, true]);
-        let mut names = fs::read_dir(&prefix)
-            .unwrap()
-            .map(|e| e.unwrap().file_name());
-        let short = names.find(|name| name.len() < 26).unwrap();
-        let path = prefix.join(short).join("share/fonts");
+    for fonts in ["first", "fonts"] {
+        assert_eq!(chain.relocate(fonts, &[fonts, "caches"]), [false, false]);
+        let (_, objects) = chain.closure(fonts);
+        let prefix = chain.path();
+        let paths = crate::paths::Paths::new(&prefix, &objects).unwrap();
+        let short = &paths.by_source[&Chain::object("short").store_path];
+        let path = short.join("share/fonts");
         let meta = path.metadata().unwrap();
         times.push((path, meta.mtime(), meta.mtime_nsec()));
     }
@@ -443,7 +309,13 @@ fn another_prefix_at_the_same_path_has_other_times() {
 
 #[test]
 fn an_interrupted_relocation_is_not_reusable_with_the_wrong_times() {
-    let chain = chain(&[("short", "share/fonts", "{fonts}/share/fonts")]);
+    interrupted(34, true);
+    interrupted(35, false);
+}
+
+fn interrupted(len: usize, stored: bool) {
+    let mut chain = chain(&[("short", "share/fonts", "{fonts}/share/fonts")]);
+    chain.len = len;
     let (source, mut objects) = chain.closure("fonts");
     // The fonts last. On macOS they are a clone, with its mode and time.
     let fonts = objects.remove(1);
@@ -465,7 +337,7 @@ fn an_interrupted_relocation_is_not_reusable_with_the_wrong_times() {
             let fonts = &report.objects[2].path;
             for dir in ["", "share", "share/fonts", "share/fonts/sub"] {
                 let time = fonts.join(dir).metadata().unwrap().mtime();
-                assert!(time > 1, "{dir} after {steps} steps");
+                assert_eq!(time == 1, stored, "{dir} after {steps} steps");
             }
         }
         if finished.is_ok() {
