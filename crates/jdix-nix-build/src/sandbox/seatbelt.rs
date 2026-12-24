@@ -149,19 +149,11 @@ const CONFIGD: &str = r#"(allow mach-lookup (global-name "com.apple.SystemConfig
 ///
 /// `trustd.agent` checks certificates for programs that use the system's
 /// verifier, as nixpkgs' Yarn Berry fetcher does.
-///
-/// pnpm 12 keeps locks in a directory of `/tmp`, whatever `TMPDIR` says. The
-/// user's own pnpm shares it, so a builder may not leave links there.
 const NETWORK: &str = r#"(allow system-socket)
 (allow network-outbound (remote tcp "*:*") (remote udp "*:*"))
 (deny network-outbound (remote tcp "localhost:*") (remote udp "localhost:*"))
 (allow network-outbound (literal "/private/var/run/mDNSResponder"))
 (allow mach-lookup (global-name "com.apple.trustd.agent"))
-(allow file-read* file-write*
-  (require-all
-    (regex #"^/private/tmp/pnpm-store-operation-locks-[0-9]+(/|$)")
-    (require-any (vnode-type REGULAR-FILE) (vnode-type DIRECTORY))))
-(deny file-link)
 (allow file-read-metadata (literal "/private/tmp") (literal "/tmp"))
 (allow file-read*
   (literal "/private/etc/hosts")
@@ -175,6 +167,20 @@ const NETWORK: &str = r#"(allow system-socket)
   (literal "/private/var/run")
   (literal "/var"))
 "#;
+
+/// pnpm 12 keeps locks in a directory of `/tmp` that is named after the user,
+/// whatever `TMPDIR` says. The user's own pnpm shares it, so a builder may
+/// not leave links there.
+fn pnpm_locks(uid: u32) -> String {
+    let locks = format!("(subpath \"/private/tmp/pnpm-store-operation-locks-{uid}\")");
+    format!(
+        "(allow file-read* file-write*
+  (require-all {locks}
+    (require-any (vnode-type REGULAR-FILE) (vnode-type DIRECTORY))))
+(deny file-link {locks})
+"
+    )
+}
 
 fn profile(read: &[PathBuf], write: &[PathBuf]) -> Profile {
     let mut profile = Profile {
@@ -251,6 +257,8 @@ pub(crate) fn isolate_store_command(
     }
     if grants.network {
         profile.text.push_str(NETWORK);
+        let uid = rustix::process::getuid().as_raw();
+        profile.text.push_str(&pnpm_locks(uid));
     }
     launch(profile, cwd, builder)
 }
@@ -357,13 +365,20 @@ pub(crate) mod tests {
     #[test]
     fn network_builds_leave_no_links_in_the_locks_of_pnpm() {
         // Not the directory of a real user.
-        let locks = PathBuf::from("/private/tmp/pnpm-store-operation-locks-4294967294");
+        const NOBODY: u32 = u32::MAX - 1;
+        let name = |uid: u32| format!("/private/tmp/pnpm-store-operation-locks-{uid}");
+        let locks = PathBuf::from(name(NOBODY));
         let _ = fs::remove_dir_all(&locks);
+        let build = tempfile::tempdir().unwrap();
+        let build = build.path().canonicalize().unwrap();
+        let rules = pnpm_locks(NOBODY);
         let run = |script: &str| {
             Command::new(LAUNCHER)
                 .arg("-p")
                 .arg(format!(
-                    "(version 1)(allow default)(deny file-write*){NETWORK}"
+                    "(version 1)(allow default)(deny file-write*)\
+                     (allow file-write* (subpath \"{}\")){NETWORK}{rules}",
+                    build.display()
                 ))
                 .args(["/bin/sh", "-c", script])
                 .current_dir("/private/tmp")
@@ -376,10 +391,14 @@ pub(crate) mod tests {
         let written = run(&format!("mkdir {path} && echo x > {path}/lock"));
         let symlink = run(&format!("ln -s /etc/hosts {path}/link"));
         let hard_link = run(&format!("ln {path}/lock {path}/hard"));
-        let outside = run("mkdir /private/tmp/pnpm-store-operation-locks-x");
+        let build = build.display();
+        let moved = run(&format!("echo x > {build}/a && ln {build}/a {path}/moved"));
+        let within = run(&format!("ln {build}/a {build}/b"));
+        let other = run(&format!("mkdir {}", name(NOBODY - 1)));
         fs::remove_dir_all(&locks).unwrap();
         assert!(written);
-        assert!(!symlink && !hard_link && !outside);
+        assert!(!symlink && !hard_link && !moved && !other);
+        assert!(within, "a builder may link its own files");
     }
 
     /// The rule that keeps this host's services out of reach depends on how
