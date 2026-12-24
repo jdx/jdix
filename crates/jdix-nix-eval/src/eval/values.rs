@@ -79,6 +79,7 @@ impl<'a> Eval<'a> {
             Head::Float(_) => Err(Error::Unsupported("float in plain data")),
             Head::String(super::Plain { text: s, .. }) | Head::ContextString(s, _) => {
                 self.charge(s.len())?;
+                self.count_text(s.len())?;
                 Ok(Value::String(s.to_string()))
             }
             Head::ByteString(..) => Err(Error::Unsupported("non-UTF-8 string")),
@@ -93,6 +94,7 @@ impl<'a> Eval<'a> {
                 let mut result = Vec::new();
                 for &id in items.iter() {
                     self.charge(128)?;
+                    self.count_text(size_of::<Value>())?;
                     let value = self.force(id, depth)?;
                     result.push(self.materialize_as(value, ancestors, target)?);
                 }

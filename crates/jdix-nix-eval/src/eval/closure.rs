@@ -823,6 +823,175 @@ fn only_closure_planning_gets_the_larger_work_budget() {
     }
 }
 
+#[test]
+fn only_nixpkgs_selection_limits_copies_and_thunks() {
+    use crate::archive::ArchiveProfile;
+
+    let files = BTreeMap::from([(crate::bundle::ROOT.into(), "{}".into())]);
+    let bundle = Bundle::new(&files).unwrap();
+    let new = |profile: ArchiveProfile| {
+        let target = crate::CompatibilityTarget::Nix2_36;
+        let root = bundle.root().unwrap();
+        Eval::new_archive(root, &bundle, target, &profile.limits())
+            .unwrap()
+            .0
+    };
+    const COPIES: usize = 640 << 20;
+    // One long copy counts without the fixed part of a step's cost. The bytes
+    // of an append all count, so many short pieces are no way around it.
+    let mut eval = new(ArchiveProfile::NixpkgsSelection);
+    eval.charge(COPIES + 256).unwrap();
+    eval.charge(256).unwrap();
+    assert!(matches!(eval.charge(257), Err(Error::Limit)));
+    assert!(matches!(eval.charge_append(0, 1), Err(Error::Limit)));
+    let mut eval = new(ArchiveProfile::NixpkgsSelection);
+    eval.charge_append(0, 1 << 20).unwrap();
+    eval.charge_append(0, 1 << 20).unwrap();
+    // A longer output counts for two copies.
+    eval.charge_append(1 << 20, COPIES / 2 - (1 << 20) - 1)
+        .unwrap();
+    eval.charge_append(0, 1).unwrap();
+    eval.charge_append(0, 1).unwrap();
+    assert!(matches!(eval.charge_append(0, 1), Err(Error::Limit)));
+    // The whole work budget is available in small steps.
+    let mut eval = new(ArchiveProfile::NixpkgsSelection);
+    for _ in 0..480 * super::WORK_BUDGET / 256 {
+        eval.charge(256).unwrap();
+    }
+    assert!(matches!(eval.charge(1), Err(Error::Limit)));
+
+    let mut eval = new(ArchiveProfile::NixpkgsSelection);
+    eval.thunks = eval.heap.len();
+    eval.charge(1).unwrap();
+    eval.push(Thunk::Busy);
+    assert!(matches!(eval.charge(1), Err(Error::Limit)));
+    assert_eq!(new(ArchiveProfile::NixpkgsSelection).thunks, 5 << 20);
+    for profile in [ArchiveProfile::Standard, ArchiveProfile::Nixpkgs] {
+        let eval = new(profile);
+        assert_eq!((eval.bulk, eval.thunks), (usize::MAX, usize::MAX));
+    }
+}
+
+// The bytes that count as copies in an evaluation of this expression.
+#[cfg(test)]
+fn copied_bytes(text: &str) -> usize {
+    use jdix_store::source::{LargeSource, nar_from_files, nar_hash};
+
+    let archive = nar_from_files([("default.nix", b"1".as_slice(), false)]).unwrap();
+    let source = LargeSource::verify(&archive, &nar_hash(&archive)).unwrap();
+    let target = crate::CompatibilityTarget::Nix2_36;
+    let limits = crate::archive::ArchiveProfile::NixpkgsSelection.limits();
+    let (bundle, root) = Bundle::from_archive(text, &source, &limits).unwrap();
+    let (mut eval, globals) = Eval::new_archive(&root, &bundle, target, &limits).unwrap();
+    eval.evaluate(&root, &globals, 0).unwrap();
+    limits.bulk - eval.bulk
+}
+
+// Finishing one of these holds its buffer and the result at the same time.
+#[test]
+fn long_outputs_count_for_two_copies() {
+    let used = |body: &str, k: usize| {
+        copied_bytes(&format!(
+            r#"let
+              double = k: l: if k == 0 then l else double (k - 1) (l ++ l);
+              many = item: double {k} [ item ];
+              text = builtins.concatStringsSep "" (many "abcdefgh");
+            in builtins.seq ({body}) 0"#
+        ))
+    };
+    for (list, body, bytes) in [
+        (
+            "many \"abcdefgh\"",
+            "builtins.concatStringsSep \"\" (many \"abcdefgh\")",
+            8,
+        ),
+        (
+            "many \"\"",
+            "builtins.concatStringsSep \"abcdefgh\" (many \"\")",
+            8,
+        ),
+        ("many 1234567", "toString (many 1234567)", 8),
+        ("many 1.5", "toString (many 1.5)", 9),
+        ("many true", "toString (many true)", 2),
+        ("many /abcdefg", "toString (many /abcdefg)", 9),
+        ("many ./default.nix", "toString (many ./default.nix)", 12),
+        ("many [ 1 ]", "builtins.concatLists (many [ 1 ])", 8),
+        ("text", r#"builtins.replaceStrings [ "z" ] [ "" ] text"#, 8),
+        ("text", r#"builtins.replaceStrings [ "a" ] [ "b" ] text"#, 8),
+        (
+            "text",
+            r#"builtins.replaceStrings [ "abcdefgh" ] [ "bcdefghi" ] text"#,
+            8,
+        ),
+    ] {
+        // About 1 MiB of a long output can count for a single copy.
+        let count: usize = 1 << 20;
+        let counted = used(body, 20) - used(list, 20);
+        let expected = (2 * bytes * count).saturating_sub((1 << 20) + 16);
+        assert!(counted >= expected, "{body}: {counted} of {expected}");
+    }
+    // A short output counts for one.
+    let short = used("toString (many 1234567)", 10) - used("many 1234567", 10);
+    assert!(short < 12 << 10, "{short}");
+}
+
+// Each of these is below the fixed part of a step's cost, so many of them
+// would otherwise take memory that no limit sees.
+#[test]
+fn short_texts_count_as_copies() {
+    let used = |body: &str, rounds: usize| {
+        let long = "x".repeat(200);
+        copied_bytes(&format!(
+            r#"let
+              long = "{long}";
+              path = /{long};
+              named = {{ {long} = 0; }};
+              drv = i: derivation {{
+                name = "a${{toString i}}";
+                system = "x";
+                builder = "b";
+              }};
+              dep = i: builtins.substring 0 0 (drv i).outPath;
+              one = dep 0;
+              two = dep 1;
+              json = builtins.toJSON long;
+              split = "${{long}}-1";
+            in builtins.foldl' (n: i: builtins.seq ({body}) n) 0
+              (builtins.genList (i: i) {rounds})"#
+        ))
+    };
+    // Leave out the list of rounds and what is shared between them.
+    let each = |body: &str| (used(body, 60) - used(body, 10)) / 50;
+    let base = each("0");
+    for (body, bytes) in [
+        (r#""{long}""#, 200),
+        ("builtins.substring 0 200 long", 200),
+        ("builtins.head (builtins.attrNames named)", 200),
+        ("builtins.fromJSON json", 200),
+        (r#"builtins.fromJSON "{\"{long}\":0}""#, 200),
+        (r#"builtins.fromTOML "a='{long}'""#, 200),
+        (r#"builtins.match "(.*)" long"#, 200),
+        (r#"builtins.split "-" split"#, 200),
+        (r#"builtins.splitVersion split"#, 200),
+        (r#"builtins.parseDrvName split"#, 200),
+        ("builtins.baseNameOf long", 200),
+        (r#"builtins.hashString "sha512" "a""#, 128),
+        ("toString path", 201),
+        (r#"path + "b""#, 202),
+        ("toString 1234567890123456789", 19),
+        ("toString (0 - 1.0e200)", 209),
+        ("toString [ 1000000000 1000000000 ]", 21),
+        ("toString [ true true ]", 3),
+        (r#"builtins.replaceStrings [ "a" ] [ "b" ] long"#, 200),
+        // Two entries, one of them in a map.
+        ("one + two", 1000),
+    ] {
+        let body = body.replace("{long}", &"x".repeat(200));
+        let counted = each(&body) - base;
+        assert!(counted >= bytes, "{body}: {counted} of {bytes}");
+    }
+}
+
 #[cfg(test)]
 mod charges {
     use super::{Error, Evaluated, Result};

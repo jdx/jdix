@@ -16,6 +16,7 @@ const ZERO_HEX: &str = "00000000000000000000000000000000000000000000000000000000
 // Cache only the identities needed by dependents, never the full ATerm.
 struct Computed {
     drv_path: String,
+    system: Box<str>,
     outputs: Rc<BTreeMap<String, String>>,
     input_hash: [u8; 32],
 }
@@ -67,6 +68,37 @@ impl Identities {
         self.copied_subpaths
             .entry(path.to_owned())
             .or_insert((tree, relative));
+    }
+
+    /// The lowered derivations whose `.drv` path is a string in `value`.
+    #[cfg(feature = "verified-sources")]
+    pub(in crate::eval) fn named_in(
+        &self,
+        value: &crate::Value,
+    ) -> BTreeMap<String, crate::ArchiveDerivation> {
+        let mut named = BTreeSet::new();
+        let mut pending = vec![value];
+        while let Some(value) = pending.pop() {
+            match value {
+                crate::Value::String(text) => {
+                    named.insert(text.as_str());
+                }
+                crate::Value::List(items) => pending.extend(items),
+                crate::Value::Attrs(fields) => pending.extend(fields.values()),
+                _ => {}
+            }
+        }
+        self.recipes
+            .values()
+            .filter(|recipe| named.contains(recipe.drv_path.as_str()))
+            .map(|recipe| {
+                let derivation = crate::ArchiveDerivation {
+                    system: recipe.system.to_string(),
+                    outputs: recipe.outputs.as_ref().clone(),
+                };
+                (recipe.drv_path.clone(), derivation)
+            })
+            .collect()
     }
 
     pub(in crate::eval) fn take_records(&mut self) -> BTreeMap<String, Recorded> {
@@ -445,6 +477,7 @@ impl<'a> Eval<'a> {
             }
             Ok(Computed {
                 drv_path: fixed.drv_path,
+                system: recipe.system.into(),
                 outputs,
                 input_hash: fixed.output.input_hash,
             })
@@ -468,6 +501,7 @@ impl<'a> Eval<'a> {
             }
             Ok(Computed {
                 drv_path: ordinary.drv_path,
+                system: recipe.system.into(),
                 outputs,
                 input_hash: ordinary.input_hash,
             })

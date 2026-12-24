@@ -10,21 +10,23 @@
 //! `pasta` connects to what the builder asks for from the host, so the host's
 //! own addresses would lead to its services. It gives the namespace the
 //! addresses of the host's main interface, which are therefore local there, and
-//! [close_off] makes all others unreachable.
+//! [close_off] makes all others local too.
 
 use super::view::Holder;
-use super::{BuildError, SandboxError, SandboxHint, diagnostic};
+use super::{BuildError, SandboxError, SandboxHint, diagnostic, shell};
 use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
 
 const HOST_PASTA: &str = "/usr/bin/pasta";
 /// Where distributions have the `ip` of iproute2.
 const IP: [&str; 4] = ["/usr/sbin/ip", "/usr/bin/ip", "/sbin/ip", "/bin/ip"];
+
+const BASH: [&str; 2] = ["/bin/bash", "/usr/bin/bash"];
 
 /// The name of the interface that `pasta` makes, whatever the host's is.
 const INTERFACE: &str = "eth0";
@@ -166,7 +168,8 @@ impl NetworkHelper {
             let stderr = String::from_utf8_lossy(&output.stderr);
             return Err(failed(&diagnostic(&stderr, "pasta failed")));
         }
-        close_off(&holder, &local_addresses(Path::new("/proc/self/net"))?)?;
+        let host = Path::new("/proc/self/net");
+        close_off(&holder, &local_addresses(host)?, &broadcasts(host)?)?;
         Ok(Network { _holder: holder })
     }
 }
@@ -216,25 +219,52 @@ fn check_needs(builds: &[String], pasta: &Path, device: &Path, ip: bool) -> Resu
 /// A range of addresses, by its first one and the length of the prefix.
 type Range = (IpAddr, u8);
 
-/// Make the ranges of `host` that are not local in the namespace of `holder`
-/// unreachable there.
-fn close_off(holder: &Holder, host: &BTreeSet<Range>) -> Result<(), BuildError> {
+/// Keep packets for the ranges of `host`, for `broadcasts` and for multicast
+/// groups inside the namespace of `holder`.
+///
+/// This must hold for every socket. So the routes are local ones and name the
+/// interface, unlike an `unreachable` route, which has none. IPv4 multicast
+/// and broadcast need no route at all, so a policy covers these: it applies
+/// whatever the route is.
+fn close_off(
+    holder: &Holder,
+    host: &BTreeSet<Range>,
+    broadcasts: &BTreeSet<Range>,
+) -> Result<(), BuildError> {
     let own = local_addresses(&holder.proc("net"))?;
     let device = interface(&fs::read_to_string(holder.proc("net/dev"))?);
     let mut batch = String::new();
+    let mut local = |action: &str, range: &str, metric: &str| {
+        batch += &format!("route {action} local {range} dev {device} table local{metric}\n");
+    };
     for (address, prefix) in host.difference(&own) {
-        match address {
-            // A route for these counts only for one interface, and the lookup
-            // names it. As an address of that interface it is local instead.
-            IpAddr::V6(v6) if v6.is_unicast_link_local() => {
-                batch += &format!("address add {address}/128 dev {device} nodad\n");
-            }
-            _ => batch += &format!("route add unreachable {address}/{prefix}\n"),
-        }
+        local("add", &format!("{address}/{prefix}"), "");
     }
-    if batch.is_empty() {
-        return Ok(());
+    // These have such a route already, but only on the loopback interface.
+    if device != "lo" {
+        local("append", "127.0.0.0/8", "");
     }
+    // Without a route on the interface it has no IPv6.
+    let v6 = read_if_exists(&holder.proc("net/ipv6_route"))?;
+    if v6
+        .lines()
+        .any(|route| route.split_whitespace().last() == Some(device.as_str()))
+    {
+        local("append", "::1/128", "");
+        // IPv4 addresses in packets of IPv6.
+        local("add", "::ffff:0.0.0.0/96", "");
+        // Comes before the kernel's own route, which has metric 256.
+        local("add", "ff00::/8", " metric 1");
+    }
+    // The host can have the last one too, and `ip` refuses a second policy.
+    let groups = ["224.0.0.0/4".into(), "255.255.255.255/32".into()];
+    let broadcasts = broadcasts
+        .iter()
+        .map(|(address, prefix)| format!("{address}/{prefix}"));
+    for range in broadcasts.chain(groups).collect::<BTreeSet<String>>() {
+        batch += &format!("xfrm policy add dst {range} dir out action block\n");
+    }
+    enable_policies(holder, &device)?;
     let Some(program) = ip() else {
         return Err(BuildError::Unsupported(
             "a fixed-output builder needs ip to keep it from this machine's services \
@@ -257,9 +287,94 @@ fn close_off(holder: &Holder, host: &BTreeSet<Range>) -> Result<(), BuildError> 
     let output = child.wait_with_output().map_err(|error| failed(&error))?;
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(failed(&diagnostic(&stderr, "ip failed")));
+        return Err(ip_failed(program, &stderr));
     }
-    written.map_err(|error| failed(&error))
+    written.map_err(|error| failed(&error))?;
+    // Another setting could have the same effect as the one above.
+    if multicast_leaves(holder)? {
+        return Err(failed(&"the kernel does not apply its policies"));
+    }
+    Ok(())
+}
+
+/// Let the policies of [close_off] apply in the namespace of `holder`, which
+/// may have taken the opposite from the host.
+fn enable_policies(holder: &Holder, device: &str) -> Result<(), BuildError> {
+    // Only write what has to change: a container may not allow it. A shell that
+    // reads one byte at a time misses the end of the line, so `read` can fail.
+    const SCRIPT: &str = r#"for name in all default "$1"; do
+  file=/proc/sys/net/ipv4/conf/$name/disable_xfrm
+  value=
+  read -r value < "$file"
+  [ "$value" = 0 ] && continue
+  echo 0 > "$file" || exit 1
+  value=
+  read -r value < "$file"
+  [ "$value" = 0 ] || exit 1
+done"#;
+    let shell = shell().ok_or_else(|| failed(&"this host has no shell"))?;
+    let output = run_script(holder, shell, SCRIPT, &[device])?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let reason = diagnostic(&stderr, "it keeps its value");
+    Err(failed(&format!(
+        "net.ipv4.conf.*.disable_xfrm must be 0: {reason}"
+    )))
+}
+
+/// Whether a socket in the namespace of `holder` can choose a multicast group
+/// as its destination. Nothing is sent. Without a Bash that can open sockets,
+/// the answer is no.
+fn multicast_leaves(holder: &Holder) -> Result<bool, BuildError> {
+    const SCRIPT: &str = "(: > /dev/udp/127.0.0.1/9) || exit 0
+(: > /dev/udp/224.0.0.251/9) && exit 9
+exit 0";
+    let Some(bash) = BASH.iter().find(|bash| Path::new(bash).exists()) else {
+        return Ok(false);
+    };
+    let output = run_script(holder, &[bash], SCRIPT, &[])?;
+    match output.status.code() {
+        Some(0) => Ok(false),
+        Some(9) => Ok(true),
+        _ => Err(failed(&"could not check the kernel's policies")),
+    }
+}
+
+fn run_script(
+    holder: &Holder,
+    shell: &[&str],
+    script: &str,
+    args: &[&str],
+) -> Result<Output, BuildError> {
+    let (program, options) = shell.split_first().expect("a shell has a program");
+    holder
+        .enter_network(program)
+        .args(options)
+        .args(["-c", script, "sh"])
+        .args(args)
+        .output()
+        .map_err(|error| failed(&error))
+}
+
+/// Say what to install if that is why `program` failed.
+fn ip_failed(program: &str, stderr: &str) -> BuildError {
+    let needs = |what: &str| {
+        BuildError::Unsupported(format!(
+            "a fixed-output builder needs {what} to keep it from this machine's services"
+        ))
+    };
+    if stderr.contains("BusyBox") {
+        return needs(&format!(
+            "ip from iproute2 (install iproute2; {program} is BusyBox's)"
+        ));
+    }
+    // From the socket that takes the policies.
+    if stderr.contains("Protocol not supported") {
+        return needs("a kernel with CONFIG_XFRM_USER");
+    }
+    failed(&diagnostic(stderr, "ip failed"))
 }
 
 /// The host's `ip`, if it is the one of iproute2. BusyBox has another one,
@@ -286,25 +401,35 @@ fn interface(dev: &str) -> String {
         .to_owned()
 }
 
+fn read_if_exists(path: &Path) -> io::Result<String> {
+    match fs::read_to_string(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(String::new()),
+        text => text,
+    }
+}
+
 /// The addresses that lead to the host itself in the network that `net` in
 /// `/proc` describes, without the loopback ones, which every network has.
 fn local_addresses(net: &Path) -> io::Result<BTreeSet<Range>> {
     // Without support for a family there is no such file.
-    let read = |name: &str| match fs::read_to_string(net.join(name)) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(String::new()),
-        text => text,
-    };
-    let mut found = local_v4(&read("fib_trie")?);
-    found.extend(local_v6(&read("ipv6_route")?));
+    let mut found = ranges_v4(&read_if_exists(&net.join("fib_trie"))?, "LOCAL");
+    found.extend(local_v6(&read_if_exists(&net.join("ipv6_route"))?));
     // A transparent proxy may take every address as local, in a table that
     // applies to some packets only.
     found.retain(|(address, prefix)| !address.is_loopback() && *prefix != 0);
     Ok(found)
 }
 
-/// An address and what it is follow each other: `|-- 192.0.2.1` and then
-/// `/32 host LOCAL`.
-fn local_v4(trie: &str) -> BTreeSet<Range> {
+/// The IPv4 broadcast addresses of the network that `net` in `/proc` describes.
+fn broadcasts(net: &Path) -> io::Result<BTreeSet<Range>> {
+    let mut found = ranges_v4(&read_if_exists(&net.join("fib_trie"))?, "BROADCAST");
+    found.retain(|(address, _)| !address.is_loopback());
+    Ok(found)
+}
+
+/// The ranges of `wanted`, a type of route. An address and what it is follow
+/// each other: `|-- 192.0.2.1` and then `/32 host LOCAL`.
+fn ranges_v4(trie: &str, wanted: &str) -> BTreeSet<Range> {
     let mut found = BTreeSet::new();
     let mut address: Option<Ipv4Addr> = None;
     for line in trie.lines().map(str::trim) {
@@ -312,7 +437,7 @@ fn local_v4(trie: &str) -> BTreeSet<Range> {
             address = text.parse().ok();
         } else if let (Some(address), Some(rest)) = (address, line.strip_prefix('/'))
             && let Some((prefix, kind)) = rest.split_once(' ')
-            && kind.split_whitespace().any(|word| word == "LOCAL")
+            && kind.split_whitespace().any(|word| word == wanted)
             && let Ok(prefix) = prefix.parse()
         {
             found.insert((address.into(), prefix));
@@ -367,7 +492,7 @@ pub(crate) fn name_servers() -> io::Result<Vec<String>> {
 /// Link-local addresses that nothing else on a network answers for. `pasta`
 /// forwards name lookups sent to them to the host's own name server, which may
 /// be one on the host's loopback interface. None is an address of `host`, since
-/// [close_off] makes those unreachable.
+/// [close_off] keeps those inside.
 fn servers(config: &str, host: &BTreeSet<Range>) -> Vec<String> {
     let addresses: Vec<IpAddr> = config
         .lines()
@@ -415,6 +540,12 @@ fn contains((first, prefix): &Range, address: &IpAddr) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nix::net::if_::if_nametoindex;
+    use nix::sys::socket::{setsockopt, sockopt};
+    use std::io::{BufRead, BufReader};
+    use std::net::{SocketAddr, SocketAddrV6, UdpSocket};
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
 
     #[test]
     fn everything_that_is_missing_is_named_with_the_packages() {
@@ -474,7 +605,9 @@ Main:
 ";
         let v4 = |text: &str| IpAddr::V4(text.parse().unwrap());
         let expected = [(v4("172.17.0.1"), 32), (v4("198.51.100.0"), 24)];
-        assert_eq!(local_v4(trie), BTreeSet::from(expected));
+        assert_eq!(ranges_v4(trie, "LOCAL"), BTreeSet::from(expected));
+        let expected = [(v4("172.17.255.255"), 32)];
+        assert_eq!(ranges_v4(trie, "BROADCAST"), BTreeSet::from(expected));
 
         let zero = "00000000000000000000000000000000";
         let route = |address: &str, prefix: &str, flags: &str| {
@@ -496,24 +629,223 @@ Main:
         assert_eq!(local_v6(&routes), BTreeSet::from(expected));
     }
 
+    /// The test runs itself again in the namespace, where it is this.
+    const INSIDE: &str = "JDIX_TEST_INSIDE_NETWORK";
+    const PORT: u16 = 4000;
+    const NEIGHBOR: &str = "192.0.2.1";
+    const NEIGHBOR_V6: &str = "2001:db8::1";
+    /// Addresses of the machine and groups that it could listen to.
+    const CLOSED: [&str; 14] = [
+        "172.17.0.1",
+        "198.51.100.9",
+        "127.0.0.1",
+        "172.17.255.255",
+        "192.0.2.255",
+        "255.255.255.255",
+        "224.0.0.1",
+        "224.0.0.251",
+        "239.1.2.3",
+        "fd00:17::1",
+        "fe80::17",
+        "::1",
+        "ff02::fb",
+        "ff05::1234",
+    ];
+
+    fn range(text: &str, prefix: u8) -> Range {
+        (text.parse().unwrap(), prefix)
+    }
+
     #[test]
     fn other_addresses_of_the_host_are_closed_off() {
+        if std::env::var_os(INSIDE).is_some() {
+            return inside();
+        }
         if crate::check_sandbox().is_err() || ip().is_none() {
             return;
         }
         let holder = Holder::start(false, true).unwrap();
-        let range = |text: &str, prefix| (text.parse::<IpAddr>().unwrap(), prefix);
-        let link_local = range("fe80::1234", 128);
-        let host = BTreeSet::from([range("172.17.0.1", 32), link_local]);
-        close_off(&holder, &host).unwrap();
-        let trie = fs::read_to_string(holder.proc("net/fib_trie")).unwrap();
-        let (_, kind) = trie.split_once("|-- 172.17.0.1\n").unwrap();
-        assert!(
-            kind.lines().next().unwrap().contains("UNREACHABLE"),
-            "{trie}"
-        );
-        let own = fs::read_to_string(holder.proc("net/if_inet6")).unwrap();
-        assert!(own.contains("fe800000000000000000000000001234"), "{own}");
+        let test = std::env::current_exe().unwrap();
+        let mut child = holder
+            .enter_network(test.to_str().unwrap())
+            .args(["--exact", "--nocapture"])
+            .arg(std::thread::current().name().unwrap())
+            .env(INSIDE, "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut output = BufReader::new(child.stdout.take().unwrap()).lines();
+        assert!(output.any(|line| line.unwrap().ends_with("ready")));
+        let host = BTreeSet::from([
+            range("172.17.0.1", 32),
+            range("192.0.2.2", 32),
+            range("198.51.100.0", 24),
+            range("fd00:17::1", 128),
+            range("fe80::17", 128),
+        ]);
+        let broadcasts = BTreeSet::from([
+            range("172.17.255.255", 32),
+            range("192.0.2.255", 32),
+            // Some networks are set up with this one.
+            range("255.255.255.255", 32),
+        ]);
+        let bash = BASH.iter().any(|bash| Path::new(bash).exists());
+        assert_eq!(multicast_leaves(&holder).unwrap(), bash);
+        close_off(&holder, &host, &broadcasts).unwrap();
+        assert!(!multicast_leaves(&holder).unwrap());
+        child.stdin.take().unwrap().write_all(b"\n").unwrap();
+        let rest: Vec<String> = output.map(Result::unwrap).collect();
+        assert!(child.wait().unwrap().success(), "{rest:#?}");
+    }
+
+    fn run_ip(arguments: &str) {
+        let status = Command::new(ip().unwrap())
+            .args(arguments.split(' '))
+            .status()
+            .unwrap();
+        assert!(status.success(), "ip {arguments}");
+    }
+
+    /// Send to each address in every way that needs no privileges, and check
+    /// what arrives at the other end of the interface.
+    fn inside() {
+        let (path, outside) = mpsc::channel();
+        let (report, reports) = mpsc::channel();
+        let (configure, linked) = mpsc::channel::<()>();
+        // In a network of its own: a neighbor that also has the addresses.
+        std::thread::spawn(move || {
+            nix::sched::unshare(nix::sched::CloneFlags::CLONE_NEWNET).unwrap();
+            let thread = fs::read_link("/proc/thread-self").unwrap();
+            path.send(Path::new("/proc").join(thread).join("ns/net"))
+                .unwrap();
+            linked.recv().unwrap();
+            for address in [
+                "192.0.2.1/24 brd +",
+                "172.17.0.1/16 brd +",
+                "198.51.100.9/32",
+                "2001:db8::1/64 nodad",
+                "fd00:17::1/64 nodad",
+                "fe80::17/64 nodad",
+            ] {
+                run_ip(&format!("address add {address} dev neighbor"));
+            }
+            run_ip("link set neighbor up");
+            // This one also gets what is sent to IPv4 addresses.
+            let socket = UdpSocket::bind(("::", PORT)).unwrap();
+            for group in ["224.0.0.251", "239.1.2.3"] {
+                let own = NEIGHBOR.parse().unwrap();
+                let group = group.parse().unwrap();
+                socket.join_multicast_v4(&group, &own).unwrap();
+            }
+            let index = if_nametoindex("neighbor").unwrap();
+            for group in ["ff02::fb", "ff05::1234"] {
+                let group = group.parse().unwrap();
+                socket.join_multicast_v6(&group, index).unwrap();
+            }
+            report.send("listening".into()).unwrap();
+            let mut buffer = [0; 100];
+            while let Ok(length) = socket.recv(&mut buffer) {
+                let text = String::from_utf8_lossy(&buffer[..length]).into_owned();
+                if report.send(text).is_err() {
+                    break;
+                }
+            }
+        });
+        let outside = outside.recv().unwrap();
+        run_ip(&format!(
+            "link add {INTERFACE} type veth peer name neighbor netns {}",
+            outside.display()
+        ));
+        configure.send(()).unwrap();
+        for address in ["192.0.2.2/24 brd +", "2001:db8::2/64 nodad"] {
+            run_ip(&format!("address add {address} dev {INTERFACE}"));
+        }
+        run_ip(&format!("link set {INTERFACE} up"));
+        run_ip(&format!("route add default via {NEIGHBOR}"));
+        run_ip(&format!("route add default via {NEIGHBOR_V6}"));
+        assert_eq!(reports.recv().unwrap(), "listening");
+        // Until the link is up and its addresses are usable.
+        let limit = Instant::now() + Duration::from_secs(20);
+        for address in [NEIGHBOR, NEIGHBOR_V6] {
+            while !arrives(address, true, &reports) {
+                assert!(Instant::now() < limit, "{address}");
+            }
+        }
+        // As if the host had these settings.
+        for name in ["all", "default", INTERFACE] {
+            fs::write(format!("/proc/sys/net/ipv4/conf/{name}/disable_xfrm"), "1").unwrap();
+        }
+        println!("\nready");
+        io::stdin().read_line(&mut String::new()).unwrap();
+
+        let mut wrong = Vec::new();
+        for bound in [false, true] {
+            for address in CLOSED {
+                if arrives(address, bound, &reports) {
+                    wrong.push(format!("{address} is open, bound: {bound}"));
+                }
+            }
+            for address in [NEIGHBOR, NEIGHBOR_V6] {
+                if !arrives(address, bound, &reports) {
+                    wrong.push(format!("{address} is closed, bound: {bound}"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// Whether a packet to `address` gets to the neighbor, from a socket that
+    /// is `bound` to the interface or not.
+    fn arrives(address: &str, bound: bool, reports: &mpsc::Receiver<String>) -> bool {
+        let address: IpAddr = address.parse().unwrap();
+        let index = if_nametoindex(INTERFACE).unwrap();
+        let (any, target): (IpAddr, SocketAddr) = match address {
+            IpAddr::V4(v4) => (Ipv4Addr::UNSPECIFIED.into(), (v4, PORT).into()),
+            IpAddr::V6(v6) => {
+                let scoped = v6.is_unicast_link_local() || v6.is_multicast();
+                let scope = if scoped { index } else { 0 };
+                let target = SocketAddrV6::new(v6, PORT, 0, scope);
+                (Ipv6Addr::UNSPECIFIED.into(), target.into())
+            }
+        };
+        let socket = UdpSocket::bind((any, 0)).unwrap();
+        if address.is_ipv4() {
+            socket.set_broadcast(true).unwrap();
+        }
+        if bound {
+            setsockopt(&socket, sockopt::BindToDevice, &INTERFACE.into()).unwrap();
+        }
+        let text = format!("{address} {bound} {:?}", socket.local_addr().unwrap());
+        // A refusal is as good as a packet that stays inside.
+        let sent = socket.send_to(text.as_bytes(), target).is_ok();
+        let limit = Instant::now() + Duration::from_millis(if sent { 300 } else { 0 });
+        while let Some(rest) = limit.checked_duration_since(Instant::now()) {
+            match reports.recv_timeout(rest) {
+                Ok(report) if report == text => return true,
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+        false
+    }
+
+    #[test]
+    fn what_the_setup_lacks_is_named() {
+        for (stderr, expected) in [
+            (
+                "BusyBox v1.38.0 multi-call binary.",
+                "/sbin/ip is BusyBox's",
+            ),
+            (
+                "Cannot open netlink socket: Protocol not supported",
+                "CONFIG_XFRM_USER",
+            ),
+            ("RTNETLINK answers: No such device", "No such device"),
+        ] {
+            let error = ip_failed("/sbin/ip", stderr).to_string();
+            assert!(error.contains(expected), "{error}");
+        }
     }
 
     #[test]

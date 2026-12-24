@@ -119,6 +119,7 @@ impl<'a> Eval<'a> {
         let mut names = Vec::new();
         for (name, _) in fields.iter() {
             self.charge(128 + name.len())?;
+            self.count_text(name.len())?;
             names.push(self.push(Thunk::Done(name.to_head())));
         }
         Ok(self.list(names))

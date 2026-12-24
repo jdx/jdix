@@ -223,7 +223,7 @@
 #[cfg(feature = "verified-sources")]
 mod archive;
 #[cfg(feature = "verified-sources")]
-pub use archive::ArchiveProfile;
+pub use archive::{ArchiveDerivation, ArchiveEvaluation, ArchiveProfile};
 mod bundle;
 mod eval;
 #[cfg(feature = "verified-sources")]
