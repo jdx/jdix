@@ -525,37 +525,43 @@ mod tests {
             StorePlan::write_etc(etc).unwrap();
             let plan = plan(host.path(), count);
             FORCED.set(Some(false));
-            let command = plan.isolate(store, build, etc).unwrap();
+            let mut command = plan.isolate(store, build, etc).unwrap();
             let direct = starter(&command) == LAUNCHER;
-            assert_eq!(direct, count <= most);
-            let (stdout, stderr) = output(command);
+            assert_eq!(direct, count <= most, "{count} of at most {most} paths");
+            let output = command.stdin(Stdio::null()).output().unwrap();
+            let [stdout, stderr] = [output.stdout, output.stderr]
+                .map(|text| String::from_utf8_lossy(&text).into_owned());
+            // All that a failure needs to show its cause.
+            let seen = format!(
+                "{count} of at most {most} paths, {}\nstdout:\n{stdout}\nstderr:\n{stderr}",
+                output.status
+            );
             // Nothing is mounted on the host, and only the empty mount
             // points that Bubblewrap also leaves remain. The kernel shows
             // paths without symbolic links.
             let table = fs::read("/proc/self/mountinfo").unwrap();
             let left = mounts_within(&table, &fs::canonicalize(host.path()).unwrap());
-            assert!(left.is_empty(), "{left:?}");
-            assert_eq!(fs::read_dir(store).unwrap().count(), count);
-            assert!(fs::read_dir(store.join(name(0))).unwrap().next().is_none());
-            assert!(fs::read(store.join(FILE)).unwrap().is_empty());
+            assert!(left.is_empty(), "{left:?}\n{seen}");
+            assert_eq!(fs::read_dir(store).unwrap().count(), count, "{seen}");
+            let first = store.join(name(0));
+            assert_eq!(fs::read_dir(first).unwrap().count(), 0, "{seen}");
+            assert_eq!(fs::read(store.join(FILE)).unwrap(), b"", "{seen}");
             // The objects are untouched.
             let object = &plan.closure[&name(0)].path;
-            assert_eq!(fs::read_to_string(object.join("text")).unwrap(), name(0));
-            assert_eq!(fs::read_dir(object).unwrap().count(), 1);
+            let text = fs::read_to_string(object.join("text")).unwrap();
+            assert_eq!(text, name(0), "{seen}");
+            assert_eq!(fs::read_dir(object).unwrap().count(), 1, "{seen}");
             let count = |number: usize| format!("\n{number}\n");
-            assert!(stdout.contains(&count(plan.closure.len() - 2)), "{stdout}");
-            assert!(stdout.contains(&count(plan.closure.len() - 1)), "{stdout}");
-            assert!(!stdout.contains(SECRET), "{stdout}");
-            assert_eq!(
-                stderr.matches("Read-only file system").count(),
-                5,
-                "{stderr}"
-            );
-            assert_eq!(stderr.matches(SECRET).count(), 2, "{stderr}");
+            assert!(stdout.contains(&count(plan.closure.len() - 2)), "{seen}");
+            assert!(stdout.contains(&count(plan.closure.len() - 1)), "{seen}");
+            assert!(!stdout.contains(SECRET), "{seen}");
+            let refused = stderr.matches("Read-only file system").count();
+            assert_eq!(refused, 5, "{seen}");
+            assert_eq!(stderr.matches(SECRET).count(), 2, "{seen}");
             let stdout = stdout
                 .replace(&count(plan.closure.len() - 2), "\nDIRS\n")
                 .replace(&count(plan.closure.len() - 1), "\nMOUNTS\n");
-            (stdout, stderr)
+            (output.status, stdout, stderr)
         };
         let (below, above) = std::thread::scope(|scope| {
             let below = scope.spawn(|| run(most));
