@@ -13,7 +13,7 @@
 //! was about to start when jdix died can still run for some milliseconds in its
 //! sandbox, until this has ended it.
 
-use super::{LAUNCHER, Launcher, MAX_ARGUMENTS, count_arguments};
+use super::{LAUNCHER, Launcher, MAX_ARGUMENTS, count_arguments, shell};
 use command_fds::{CommandFdExt, FdMapping};
 use std::ffi::OsStr;
 use std::io;
@@ -25,7 +25,6 @@ use std::process::Command;
 /// digit in a redirection.
 const READ_FD: i32 = 6;
 const WRITE_FD: i32 = 7;
-const SHELL: &str = "/bin/sh";
 /// The options a watched Bubblewrap gets. The shell may export variables of
 /// its own, so Bubblewrap clears the environment.
 const OPTIONS: [&str; 3] = ["--clearenv", "--json-status-fd", "7"];
@@ -50,7 +49,7 @@ pub(super) fn become_program(closed: &str) -> String {
 /// can't start another process ends, and then its trap starts the program, or
 /// goes on without one. Bash first tries for 15 seconds, so without a watcher
 /// the program only starts if jdix is still the parent.
-fn start(umask: &str) -> String {
+fn start(umask: &str, shell: &str) -> String {
     let program = become_program("5<&- 6<&-");
     format!(
         r#"
@@ -68,7 +67,7 @@ trap 'run "$@"' EXIT
 exec 5</proc/self/stat
 trap '' HUP INT QUIT TERM
 s=/usr/bin/setsid; [ -x $s ] || s=
-$s /bin/sh -c "$watch" sh "$jdix" "$$" <&6 >/dev/null 2>&1 3<&- 4<&- 6<&- 7<&- 8<&- 9<&- &
+$s {shell} -c "$watch" sh "$jdix" "$$" <&6 >/dev/null 2>&1 3<&- 4<&- 6<&- 7<&- 8<&- 9<&- &
 run "$@"
 "#
     )
@@ -139,9 +138,9 @@ read -r child <&4 && kill -9 "$inner"
 /// `sandbox`, which starts Bubblewrap, with `mappings` attached and a watcher
 /// beside it if that is possible. The process it starts still becomes
 /// Bubblewrap. `more` is as for [count_arguments]. A `build` runs with the umask
-/// Nix gives its builders, whatever jdix's own is. Anything else inherits it,
-/// and so does a build on a host without [SHELL]: only a program between jdix
-/// and Bubblewrap can set it without changing it for all of jdix.
+/// Nix gives its builders, whatever jdix's own is. Anything else inherits it.
+/// On a host without a [shell] there is no watcher, and [super::umask] sets the
+/// umask of a build when it starts.
 pub(super) fn watched(
     launcher: &Launcher,
     sandbox: Command,
@@ -151,9 +150,12 @@ pub(super) fn watched(
 ) -> io::Result<Command> {
     let umask = if build { "umask 022" } else { "" };
     let mut command = sandbox;
-    if can_watch(launcher, &command, more) {
-        let mut watched = Command::new(SHELL);
-        watched.env_clear().args(["-c", &start(umask), "sh", WATCH]);
+    let shell = shell();
+    if let Some(shell) = shell.filter(|_| can_watch(launcher, &command, more)) {
+        let mut watched = Command::new(shell);
+        watched
+            .env_clear()
+            .args(["-c", &start(umask, shell), "sh", WATCH]);
         watched.arg(std::process::id().to_string());
         let mut found = false;
         for arg in std::iter::once(command.get_program()).chain(command.get_args()) {
@@ -178,8 +180,8 @@ pub(super) fn watched(
             });
         }
         command = watched;
-    } else if build && Path::new(SHELL).exists() {
-        let mut shell = Command::new(SHELL);
+    } else if let Some(shell) = shell.filter(|_| build) {
+        let mut shell = Command::new(shell);
         shell
             .env_clear()
             .args(["-c", &format!("{umask}\n{}", become_program("")), "sh"])
@@ -201,7 +203,6 @@ pub(super) fn watched(
 fn can_watch(launcher: &Launcher, command: &Command, more: usize) -> bool {
     launcher.has(OPTIONS[0]) == Some(true)
         && launcher.has(OPTIONS[1]) == Some(true)
-        && Path::new(SHELL).exists()
         && Path::new("/proc/self/stat").exists()
         && count_arguments(command, more) + OPTIONS.len() <= MAX_ARGUMENTS
 }
@@ -224,6 +225,7 @@ mod tests {
     use std::process::{Child, ChildStdout, Stdio};
     use std::time::{Duration, Instant};
 
+    const SHELL: &str = "/bin/sh";
     const TASK: &str = "JDIX_TEST_KILLED_SANDBOX";
     /// Precedes what [waits_for_jdix] prints, unlike the test harness.
     const MARK: &str = "JDIX_TEST_NUMBER=";
@@ -901,7 +903,7 @@ mod tests {
             for (jdix, expected) in [(std::process::id(), "[a b][c]"), (1, "")] {
                 let mut command = Command::new("/usr/bin/prlimit");
                 command.args(["--nproc=1", "--"]).arg(&shell);
-                command.args(["-c", &start(""), "sh", WATCH, &jdix.to_string()]);
+                command.args(["-c", &start("", SHELL), "sh", WATCH, &jdix.to_string()]);
                 command.args(["/usr/bin/printf", "[%s]", "a b", "c"]);
                 attach(&mut command);
                 let output = command.output().unwrap();

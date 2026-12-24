@@ -55,7 +55,7 @@ pub(super) fn display_name<'a>(mut outputs: impl Iterator<Item = &'a str>) -> &'
 #[cfg(not(target_os = "macos"))]
 mod linux {
     use super::LineBuffer;
-    use crate::{BuildError, SandboxError};
+    use crate::{BuildError, SandboxError, sandbox::start_build};
     use jdix_core::progress::{self, Task};
     use rustix::event::{PollFd, PollFlags, Timespec, poll};
     use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
@@ -192,15 +192,14 @@ mod linux {
         name: &str,
     ) -> Result<ExitStatus, BuildError> {
         let Some(mut capture) = Capture::attach(&mut command, name)? else {
-            return Ok(command
-                .stdout(io::stderr())
-                .status()
-                .map_err(SandboxError::Launch)?);
+            command.stdout(io::stderr());
+            let mut started = start_build(command).map_err(SandboxError::Launch)?;
+            return Ok(started.child.wait().map_err(SandboxError::Launch)?);
         };
-        let mut child = command.spawn().map_err(SandboxError::Launch)?;
-        // Our copies of the write end, so the pipe ends with the builder's.
-        drop(command);
-        let status = capture.wait_running(&mut child)?;
+        // This drops our copies of the write end, so the pipe ends with the
+        // builder's.
+        let mut started = start_build(command).map_err(SandboxError::Launch)?;
+        let status = capture.wait_running(&mut started.child)?;
         capture.drain_after_exit()?;
         if status.success() {
             capture.finish();
@@ -304,6 +303,33 @@ mod linux_tests {
             outcomes(&events),
             [("building hello-2.12".to_owned(), Outcome::Done)]
         );
+    }
+
+    #[test]
+    fn a_host_without_a_shell_still_sets_the_umask_of_nix() {
+        use nix::sched::{CloneFlags, unshare};
+        use rustix::{fs::Mode, process::umask};
+        let dir = tempfile::tempdir().unwrap();
+        // A thread of its own, so that this umask reaches no other test.
+        std::thread::scope(|scope| {
+            let test = scope.spawn(|| {
+                unshare(CloneFlags::CLONE_FS).unwrap();
+                umask(Mode::from_raw_mode(0o077));
+                crate::sandbox::hide_shells();
+                let build = || {
+                    let mut command = sh("umask >umask; umask");
+                    command.current_dir(dir.path());
+                    assert!(run(command, "x").unwrap().success());
+                    std::fs::read_to_string(dir.path().join("umask")).unwrap()
+                };
+                assert_eq!(build(), "0022\n");
+                let (written, events) = Recorder::record(build);
+                assert_eq!(written, "0022\n");
+                assert_eq!(logs(&events), ["0022"]);
+                assert_eq!(umask(Mode::empty()), Mode::from_raw_mode(0o077));
+            });
+            test.join().unwrap();
+        });
     }
 
     #[test]

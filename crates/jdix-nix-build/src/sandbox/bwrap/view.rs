@@ -15,7 +15,9 @@
 //! The host's own mounts never change, and the kernel drops the copy with the
 //! last process or descriptor using it.
 
-use super::{BuildError, LAUNCHER, SandboxError, SandboxHint, diagnostic, watch::become_program};
+use super::{
+    BuildError, LAUNCHER, SandboxError, SandboxHint, diagnostic, shell, watch::become_program,
+};
 use command_fds::FdMapping;
 use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
@@ -80,6 +82,10 @@ impl View {
                 message,
             })
         };
+        if shell().is_none() {
+            let paths = super::SHELLS.join(", ");
+            return Err(fail(&format!("this host has no shell ({paths})")));
+        }
         for program in [NSENTER, MOUNT] {
             if !Path::new(program).exists() {
                 return Err(fail(&format!("{program} is missing (install util-linux)")));
@@ -191,7 +197,9 @@ impl View {
         command
             .arg(format!("--user=/proc/self/fd/{USER_FD}"))
             .arg(format!("--mount=/proc/self/fd/{MOUNT_FD}"))
-            .args(["--preserve-credentials", "--", "/bin/sh", "-c"])
+            .args(["--preserve-credentials", "--"])
+            // Without a shell, [Self::new] fails before this is started.
+            .args([shell().unwrap_or("/bin/sh"), "-c"])
             .arg(become_program(&format!("{USER_FD}<&- {MOUNT_FD}<&-")))
             .arg("sh")
             .args(program);
@@ -222,7 +230,8 @@ impl Holder {
         if scratch {
             command.args(["--tmpfs", SCRATCH]);
         }
-        command.args(["--", "/bin/sh", "-c", "echo $$; read -r _"]);
+        let shell = shell().ok_or("this host has no shell")?;
+        command.args(["--", shell, "-c", "echo $$; read -r _"]);
         command
             .env_clear()
             .stdin(Stdio::piped())
@@ -275,7 +284,8 @@ impl Holder {
         let output = self
             .enter(LAUNCHER)
             .args(super::ISOLATION)
-            .args(["--ro-bind", "/", "/", "--", "/bin/sh", "-c", ":"])
+            .args(["--ro-bind", "/", "/", "--"])
+            .args([shell().unwrap_or("/bin/sh"), "-c", ":"])
             .output()?;
         Ok(if output.status.success() {
             Ok(())

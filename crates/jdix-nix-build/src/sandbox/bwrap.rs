@@ -5,6 +5,8 @@ use super::Workspace;
 #[cfg(target_os = "linux")]
 mod snapshot;
 #[cfg(target_os = "linux")]
+mod umask;
+#[cfg(target_os = "linux")]
 mod view;
 #[cfg(target_os = "linux")]
 mod watch;
@@ -18,9 +20,39 @@ use std::process::{Command, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) use umask::hide_shells;
+#[cfg(target_os = "linux")]
+pub(crate) use umask::start_build;
+
 pub(super) const LAUNCHER: &str = "/usr/bin/bwrap";
 pub(super) const NAME: &str = "Bubblewrap";
 pub(super) const LAUNCH_ADVICE: &str = " (install Bubblewrap to build locally)";
+
+/// Where a host may keep a shell. A minimal container can have only one of
+/// these. Each knows all that the scripts here use.
+#[cfg(target_os = "linux")]
+const SHELLS: [&str; 4] = ["/bin/sh", "/usr/bin/sh", "/bin/bash", "/usr/bin/bash"];
+
+/// The host's shell, for scripts that run between jdix and Bubblewrap. A host
+/// without one still builds.
+#[cfg(target_os = "linux")]
+fn shell() -> Option<&'static str> {
+    #[cfg(test)]
+    if let Some(forced) = tests::FORCED_SHELL.get() {
+        return forced;
+    }
+    first_shell(|path| {
+        use std::os::unix::fs::PermissionsExt;
+        fs::metadata(path)
+            .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn first_shell(runs: impl Fn(&str) -> bool) -> Option<&'static str> {
+    SHELLS.into_iter().find(|path| runs(path))
+}
 
 /// Bubblewrap refuses more arguments than this. The sandboxed command counts,
 /// and so does every argument read through `--args`.
@@ -169,6 +201,9 @@ const NEWER_OPTIONS: [(&str, &str); 7] = [
     ("--overlay-src", "0.11.0"),
     ("--tmp-overlay", "0.11.0"),
 ];
+
+/// Bubblewrap 0.5.0 added this too. Sandboxes start without it, see [chmod].
+const CHMOD: &str = "--chmod";
 
 /// The file [LAUNCHER] names: device, inode, size and modification time.
 type Identity = (u64, u64, u64, i64, i64);
@@ -350,13 +385,22 @@ fn require_options(
     command: &Command,
     hidden: &[&str],
 ) -> Result<(), SandboxError> {
-    static VERSION: Cached = Mutex::new(None);
     let Some((identity, help)) = &launcher.help else {
         return Ok(());
     };
-    let Some((option, since)) = missing_option(command, hidden, help) else {
-        return Ok(());
-    };
+    match missing_option(command, hidden, help) {
+        Some((option, since)) => outdated(identity, option, since).map_or(Ok(()), Err),
+        None => Ok(()),
+    }
+}
+
+/// The error for the Bubblewrap `identity` that lacks `option`.
+fn outdated(
+    identity: &Identity,
+    option: &'static str,
+    since: &'static str,
+) -> Option<SandboxError> {
+    static VERSION: Cached = Mutex::new(None);
     // Name only the version of the file whose help lacked the option. If
     // Bubblewrap was replaced since, the launch reports what happens.
     match launcher_output(
@@ -366,7 +410,7 @@ fn require_options(
         &VERSION,
         PROBE_LIMIT,
     ) {
-        Some((seen, Probe::Ran(version))) if seen == *identity => Err(SandboxError::Outdated {
+        Some((seen, Probe::Ran(version))) if seen == *identity => Some(SandboxError::Outdated {
             version: version
                 .map(|version| version.trim().to_owned())
                 .filter(|version| !version.is_empty())
@@ -374,6 +418,38 @@ fn require_options(
             option,
             since,
         }),
+        _ => None,
+    }
+}
+
+/// Whether `command` passes `--chmod` to Bubblewrap.
+#[cfg(target_os = "linux")]
+pub(crate) fn sets_modes(command: &Command) -> bool {
+    options(command).contains(&CHMOD)
+}
+
+/// Explain a sandbox that ended with `status`, if its command [sets_modes] and
+/// Bubblewrap has no `--chmod`. That is only passed to such a Bubblewrap if it
+/// gave no answer when asked for its options, and then nothing was started
+/// but its message "Unknown option --chmod" names no version.
+#[cfg(target_os = "linux")]
+pub(crate) fn check_modes(
+    sets_modes: bool,
+    status: std::process::ExitStatus,
+) -> Result<(), SandboxError> {
+    if sets_modes && status.code() == Some(1) {
+        explain_modes(&Launcher::ask())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn explain_modes(launcher: &Launcher) -> Result<(), SandboxError> {
+    match &launcher.help {
+        Some((identity, help)) if !lists(help, CHMOD) => {
+            outdated(identity, CHMOD, "0.5.0").map_or(Ok(()), Err)
+        }
         _ => Ok(()),
     }
 }
@@ -434,23 +510,18 @@ fn operands(option: &str) -> Option<usize> {
     })
 }
 
-/// The first of [NEWER_OPTIONS] among the Bubblewrap options of `command`,
-/// or in `hidden`, that `help` does not list. A command such as
+/// The Bubblewrap options of `command`. A command such as
 /// `prlimit … -- bwrap …` starts Bubblewrap through another program; its
 /// arguments start after [LAUNCHER]. Each option's operands are skipped, so
 /// `--setenv FLAG --size` passes no `--size`. Options end at `--` or the
 /// sandboxed command, or at an option Bubblewrap doesn't have, whose operands
 /// can't be told apart; Bubblewrap then reports that option itself.
-fn missing_option(
-    command: &Command,
-    hidden: &[&str],
-    help: &str,
-) -> Option<(&'static str, &'static str)> {
+fn options(command: &Command) -> Vec<&str> {
     let mut args = command.get_args();
     if command.get_program() != OsStr::new(LAUNCHER) {
-        args.by_ref().find(|arg| *arg == OsStr::new(LAUNCHER))?;
+        args.by_ref().find(|arg| *arg == OsStr::new(LAUNCHER));
     }
-    let mut options = hidden.to_vec();
+    let mut options = Vec::new();
     while let Some(option) = args.next().and_then(OsStr::to_str) {
         let Some(count) = operands(option) else {
             break;
@@ -459,7 +530,20 @@ fn missing_option(
         args.by_ref().take(count).for_each(drop);
     }
     options
-        .into_iter()
+}
+
+/// The first of [NEWER_OPTIONS] among the [options] of `command`, or in
+/// `hidden`, that `help` does not list.
+fn missing_option(
+    command: &Command,
+    hidden: &[&str],
+    help: &str,
+) -> Option<(&'static str, &'static str)> {
+    let passed = options(command);
+    hidden
+        .iter()
+        .copied()
+        .chain(passed)
         .filter_map(|arg| NEWER_OPTIONS.iter().find(|(option, _)| *option == arg))
         .find(|(option, _)| !lists(help, option))
         .copied()
@@ -613,8 +697,8 @@ fn guarded_sandbox(mut command: Command) -> Command {
 /// refuses to start, while leaving it out could change an output silently.
 /// `path` must not be a mount of a host directory.
 fn chmod(launcher: &Launcher, sandbox: &mut Command, mode: &str, path: &str) {
-    if launcher.has("--chmod") != Some(false) {
-        sandbox.args(["--chmod", mode, path]);
+    if launcher.has(CHMOD) != Some(false) {
+        sandbox.args([CHMOD, mode, path]);
     }
 }
 
@@ -1367,6 +1451,9 @@ mod tests {
         /// of its own choice.
         pub(super) static FORCED: std::cell::Cell<Option<bool>> =
             const { std::cell::Cell::new(None) };
+        /// What [shell] finds in this thread, in place of the host's.
+        pub(super) static FORCED_SHELL: std::cell::Cell<Option<Option<&'static str>>> =
+            const { std::cell::Cell::new(None) };
     }
 
     pub(super) fn store_plan(name: &str) -> StorePlan {
@@ -1791,6 +1878,54 @@ mod tests {
             Duration::from_secs(20),
         );
         assert_eq!(missing.has("--chmod"), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_late_answer_names_the_version_that_can_set_modes() {
+        // An old Bubblewrap that was too slow the first time.
+        let stand_in = StandIn::new(
+            "[ $1 = --help ] || exit 1
+            [ -e slow ] || { : >slow; exit 1; }
+            echo '    --cap-drop CAP    Drop CAP'",
+        );
+        let cell = Mutex::new(None);
+        let first = stand_in.ask(&cell, Duration::from_secs(20));
+        let mut command = sandbox_command();
+        chmod(&first, &mut command, "0750", "/");
+        assert!(sets_modes(&command));
+        assert!(explain_modes(&first).is_ok());
+        let second = stand_in.ask(&cell, Duration::from_secs(20));
+        // The version is the one of this host's file, as it is for any option.
+        let identity = launcher_identity(Path::new(LAUNCHER));
+        let help = second.help.map(|(_, help)| help);
+        if let (Some(identity), Some(help)) = (identity, help) {
+            let error = explain_modes(&Launcher {
+                help: Some((identity, help)),
+            });
+            let message = error.unwrap_err().to_string();
+            assert!(
+                message.contains("lacks --chmod (added in Bubblewrap 0.5.0)"),
+                "{message}"
+            );
+        }
+        // One that lists it failed for another reason.
+        let newer = StandIn::new(HELP_LINE).ask(&Mutex::new(None), Duration::from_secs(20));
+        assert!(explain_modes(&newer).is_ok());
+        // Only an option of Bubblewrap counts, not the program's own.
+        let mut other = sandbox_command();
+        other.args(["--setenv", "X", CHMOD, "--", "rsync", CHMOD]);
+        assert!(!sets_modes(&other));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_first_shell_that_runs_is_used() {
+        for (index, path) in SHELLS.into_iter().enumerate() {
+            let found = first_shell(|path| SHELLS[index..].contains(&path));
+            assert_eq!(found, Some(path));
+        }
+        assert_eq!(first_shell(|_| false), None);
     }
 
     #[test]

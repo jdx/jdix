@@ -4,7 +4,7 @@ use super::store::{Context, LocalObject, Placeholders, Pool, StorePlan, check_sa
 use super::{Derivation, STORE, references};
 use crate::{BuildError, Input};
 #[cfg(target_os = "linux")]
-use crate::{SandboxError, check_sandbox, sandbox::Workspace};
+use crate::{SandboxError, check_sandbox, sandbox, sandbox::Workspace};
 use BuildError::{Invalid, Unsupported};
 use jdix_nix_eval::verified::FlakeClosure;
 use jdix_store::source::{Entry, LargeSource};
@@ -802,6 +802,7 @@ impl DevShellPlan {
         // The script, its name and both directories.
         let mut command =
             plan.relocated_dev_command(etc.path(), inputs, &shell, &env, &files, 4)?;
+        let sets_modes = sandbox::sets_modes(&command);
         let output = command
             .arg(format!("{SETUP}{}", capture::CAPTURE))
             .arg("mise-develop")
@@ -809,6 +810,7 @@ impl DevShellPlan {
             .arg("/workspace")
             .output()
             .map_err(SandboxError::Launch)?;
+        sandbox::check_modes(sets_modes, output.status)?;
         DevShellEnv::parse(
             output,
             self.hook.as_deref(),
@@ -867,6 +869,7 @@ impl DevShellPlan {
         if let Some(group) = libraries {
             command.arg(&group.pkg_config).arg(&group.cmake);
         }
+        let sets_modes = sandbox::sets_modes(&command);
         let outcome = run(command.arg(cwd).arg("/workspace").args(argv));
         drop(command);
         if let Some(lower) = lower {
@@ -875,31 +878,33 @@ impl DevShellPlan {
                 return Err(crate::SnapshotCleanup {
                     directory: path,
                     started: true,
-                    outcome: outcome.map(CommandOutcome::status),
+                    outcome: outcome.map(|outcome| outcome.status()),
                     source,
                 }
                 .into());
             }
         }
-        outcome.map_err(|err| SandboxError::Command(err).into())
+        let outcome = outcome.map_err(SandboxError::Command)?;
+        sandbox::check_modes(sets_modes, outcome.status())?;
+        Ok(outcome)
     }
 }
 
 #[cfg(target_os = "linux")]
 trait CommandOutcome {
-    fn status(self) -> ExitStatus;
+    fn status(&self) -> ExitStatus;
 }
 
 #[cfg(target_os = "linux")]
 impl CommandOutcome for ExitStatus {
-    fn status(self) -> ExitStatus {
-        self
+    fn status(&self) -> ExitStatus {
+        *self
     }
 }
 
 #[cfg(target_os = "linux")]
 impl CommandOutcome for Output {
-    fn status(self) -> ExitStatus {
+    fn status(&self) -> ExitStatus {
         self.status
     }
 }

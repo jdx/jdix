@@ -892,11 +892,13 @@ impl StorePlan {
         }
         let mut command = self.isolate(&store, &build, &etc)?;
         command.stdin(std::process::Stdio::null());
+        let sets_modes = crate::sandbox::sets_modes(&command);
         let status = log::run(
             command,
             log::display_name(self.outputs.values().map(String::as_str)),
         )?;
         if !status.success() {
+            crate::sandbox::check_modes(sets_modes, status)?;
             return Err(BuildError::Failed(status));
         }
         // The sandbox is gone and nothing below reads these directories.
