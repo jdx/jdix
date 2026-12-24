@@ -260,7 +260,7 @@ fn a_program_that_ignores_proxies_is_refused_behind_one() {
     // Not measured, or no version that can be read.
     for other in [
         "yarn-berry-3-fetcher-1.0.0",
-        "yarn-berry-3-fetcher-1.3.3.drv",
+        "yarn-berry-3-fetcher-1.3.4.drv",
         "yarn-berry-4-fetcher-1.4.0.drv",
         "yarn-berry-4-fetcher-1.3.drv",
         "yarn-berry-4-fetcher-1.3.2-pre.drv",
@@ -275,6 +275,7 @@ fn a_program_that_ignores_proxies_is_refused_behind_one() {
         "yarn-berry-4-fetcher-1.3.0.drv",
         "yarn-berry-4-fetcher-1.3.3",
         "yarn-berry-3-fetcher-1.3.0.drv",
+        "yarn-berry-3-fetcher-1.3.3.drv",
     ] {
         for name in USED {
             check(&with(new), &[(name, PROXY), ("http_proxy", PROXY)]).unwrap();

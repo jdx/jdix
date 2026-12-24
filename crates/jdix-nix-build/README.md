@@ -204,7 +204,7 @@ A builder that may have Go fails with `BuildError::Unsupported` if the user's Go
 
 `NIX_SSL_CERT_FILE` is not passed to these builders. A pnpm fetch behind a proxy that inspects TLS with a company's own certificate fails.
 
-The program of `fetchYarnBerryDeps`, `yarn-berry-fetcher`, ignores proxies in version 1.2.3 (nixpkgs 25.05 and 25.11). From 1.3.0 on it uses `https_proxy` and `all_proxy`, but not `http_proxy`. So with a proxy set, in lower or upper case, such a builder fails with `BuildError::Unsupported` during planning if the program would connect past it. A version that jdix was not tested with counts as one that ignores proxies. `no_proxy=*` counts as no proxy; other values of `no_proxy` make no difference. A binary cache with the output helps, or to unset the variables for one run if a direct connection is fine.
+The program of `fetchYarnBerryDeps`, `yarn-berry-fetcher`, ignores proxies in version 1.2.3 (nixpkgs 25.05 and 25.11). From 1.3.0 on it uses `https_proxy` and `all_proxy`, but not `http_proxy`. So with a proxy set, in lower or upper case, such a builder fails with `BuildError::Unsupported` during planning if the program would connect past it. A version that jdix was not tested with counts as one that ignores proxies. jdix recognizes the program by the name of its package among the inputs, so it misses one that is renamed or wrapped in another package. `no_proxy=*` counts as no proxy; other values of `no_proxy` make no difference. A binary cache with the output helps, or to unset the variables for one run if a direct connection is fine.
 
 A lockfile that a native fetcher refuses only when it reads it, after planning, does not fall back to the builder.
 
