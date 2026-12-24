@@ -1892,7 +1892,7 @@ fn in_input(path: &[String], err: BuildError) -> BuildError {
 fn in_lock_of(path: &[String], err: BuildError) -> BuildError {
     let context = |message: String| match message.strip_prefix("flake.lock") {
         Some(rest) => format!("flake.lock of input '{}'{rest}", path.join("/")),
-        None => message,
+        None => format!("flake.lock of input '{}': {message}", path.join("/")),
     };
     match err {
         BuildError::Invalid(message) => BuildError::Invalid(context(message)),

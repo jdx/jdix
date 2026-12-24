@@ -7,7 +7,7 @@ use super::names_local_path;
 use super::reference::{self, Attrs};
 use crate::BuildError;
 use crate::sources::fetch::notice::printable_text;
-use crate::sources::fetch::{locked_error, locked_message};
+use crate::sources::fetch::{locked_error, node_and_reason};
 use jdix_nix_eval::locked_inputs::{Error, FetchPin, Location, fetch_pins};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -36,8 +36,11 @@ fn is_store_source(node: &Node) -> bool {
 /// Where evaluation fetches the source of a locked entry, or why it refuses that.
 pub(super) fn fetch_pin(label: &str, locked: &Attrs) -> Result<FetchPin, BuildError> {
     // The type of the original only matters for a file.
-    let mut pins = pins(locked, locked, true)
-        .map_err(|err| locked_error(locked_message(&err, |_| format!("input '{label}'")), err))?;
+    let mut pins = pins(locked, locked, true).map_err(|err| {
+        // That lock has only this input, so an error without a label is about it too.
+        let (_, reason) = node_and_reason(&err);
+        locked_error(format!("flake.lock: input '{label}': {reason}"), err)
+    })?;
     pins.remove("source")
         .ok_or_else(|| BuildError::Invalid(format!("input '{label}' has no source to fetch")))
 }

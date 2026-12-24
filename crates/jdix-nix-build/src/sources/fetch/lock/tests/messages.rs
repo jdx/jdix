@@ -104,6 +104,61 @@ fn a_source_that_cannot_be_fetched_is_named() {
     );
 }
 
+// jdix asks the evaluator about one entry in a lock of its own, with labels that the
+// user does not know.
+#[test]
+fn an_error_about_one_entry_names_the_input_once() {
+    let entry = |changes: Value| {
+        let mut locked = json!({
+            "type": "github", "owner": "o", "repo": "r", "rev": REV_A, "narHash": HASH
+        });
+        let locked = locked.as_object_mut().unwrap();
+        locked.extend(changes.as_object().unwrap().clone());
+        // `null` leaves an attribute out.
+        locked.retain(|_, value| !value.is_null());
+        downloaded::fetch_pin("dep/sub", locked).err().unwrap()
+    };
+    let long = "a".repeat(2 << 20);
+    for (changes, reason) in [
+        // Without a label in the evaluator's error.
+        (json!({ "rev": {} }), "invalid flake lock structure"),
+        (json!({ "owner": long }), "flake lock exceeds a limit: "),
+        // With one.
+        (json!({ "type": "hg" }), r#"unsupported input type "hg""#),
+        (json!({ "rev": "bad" }), "invalid locked source"),
+        (
+            json!({ "narHash": null }),
+            "missing narHash or other source pin",
+        ),
+        (json!({ "x": 1 }), "unsupported locked source"),
+        (
+            json!({ "type": "git", "owner": null, "repo": null, "verifyCommit": true }),
+            "unsupported locked source: git commit",
+        ),
+    ] {
+        let err = entry(changes).to_string();
+        assert!(
+            err.starts_with(&format!("flake.lock: input 'dep/sub': {reason}")),
+            "{err}"
+        );
+        assert_eq!(err.matches("dep/sub").count(), 1, "{err}");
+        assert!(!err.contains("source\""), "{err}");
+    }
+}
+
+#[test]
+fn an_error_about_the_whole_lock_names_no_input() {
+    for (lock, message) in [
+        ("{", "flake.lock: invalid flake lock structure"),
+        (
+            r#"{"version":8,"root":"root","nodes":{}}"#,
+            "flake.lock: unsupported flake lock version 8",
+        ),
+    ] {
+        assert_eq!(pin_error(lock).to_string(), message);
+    }
+}
+
 #[test]
 fn only_errors_about_a_flake_lose_the_derivation() {
     for (message, invalid, unsupported) in [

@@ -750,13 +750,19 @@ impl Accept {
 
 /// What is wrong with `lock`, and with which of its inputs.
 pub(super) fn lock_message(lock: &str, err: &locked_inputs::Error) -> String {
+    let (label, reason) = node_and_reason(err);
+    let Some(label) = label else {
+        return format!("flake.lock: {reason}");
+    };
     let lock = serde_json::from_str(lock).unwrap_or_default();
-    locked_message(err, |label| lock::downloaded::input_name(&lock, label))
+    let input = lock::downloaded::input_name(&lock, label);
+    format!("flake.lock: {input}: {reason}")
 }
 
-// An error of the evaluator has the label of the node, such as `nixpkgs_2`. `name`
-// makes it the input's name.
-fn locked_message(err: &locked_inputs::Error, name: impl Fn(&str) -> String) -> String {
+// An error of the evaluator has the label of the node, such as `nixpkgs_2`, for which a
+// message has a better name. An error without a label is about the whole lock, or its
+// reason has the labels.
+fn node_and_reason(err: &locked_inputs::Error) -> (Option<&str>, String) {
     use locked_inputs::Error;
     let (label, reason) = match err {
         Error::AtNode { node, error } => (node, error.to_string()),
@@ -766,9 +772,9 @@ fn locked_message(err: &locked_inputs::Error, name: impl Fn(&str) -> String) -> 
         }
         Error::InvalidSource(node) => (node, "invalid locked source".to_owned()),
         Error::Unlocked(node) => (node, "missing narHash or other source pin".to_owned()),
-        other => return format!("flake.lock: {other}"),
+        other => return (None, other.to_string()),
     };
-    format!("flake.lock: {}: {reason}", name(label))
+    (Some(label), reason)
 }
 
 fn lock_error(lock: &str, err: locked_inputs::Error) -> BuildError {
