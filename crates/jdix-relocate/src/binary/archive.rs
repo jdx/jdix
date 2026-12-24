@@ -151,6 +151,18 @@ fn object_name(name: &[u8]) -> Option<()> {
     .then_some(())
 }
 
+/// The entries of a relocation section. Section headers can share a table, so
+/// `unread` limits the bytes of all tables an object is read for.
+pub(super) fn rela<'d, H: FileHeader<Endian = LE>>(
+    section: &H::SectionHeader,
+    data: &'d [u8],
+    unread: &mut usize,
+) -> Option<&'d [H::Rela]> {
+    let size = usize::try_from(section.sh_size(LE).into()).ok()?;
+    *unread = unread.checked_sub(size)?;
+    Some(section.rela(LE, data).ok()??.0)
+}
+
 // Accept only regular members with names and alignment as their own style
 // writes them. Never follow thin members or a name outside the `//` member.
 fn members<S: Source + ?Sized>(archive: &S) -> Option<(Style, Vec<Member>)> {
@@ -158,6 +170,8 @@ fn members<S: Source + ?Sized>(archive: &S) -> Option<(Style, Vec<Member>)> {
     let mut at = 8;
     let mut style = None;
     let mut names: Option<Cow<'_, [u8]>> = None;
+    // Members can share a long name, which each of them reads to its end.
+    let mut unread = archive.size();
     let mut members: Vec<Member> = Vec::new();
     while at < archive.size() {
         (members.len() < S::MEMBERS).then_some(())?;
@@ -221,6 +235,7 @@ fn members<S: Source + ?Sized>(archive: &S) -> Option<(Style, Vec<Member>)> {
                         (offset == 0 || names.get(offset - 1) == Some(&b'\n')).then_some(())?;
                         let entry = names.get(offset..)?;
                         let line = &entry[..memchr::memchr(b'\n', entry)?];
+                        unread = unread.checked_sub(line.len())?;
                         line.strip_suffix(b"/")?
                     } else {
                         field.strip_suffix(b"/")?
@@ -741,6 +756,7 @@ fn ocaml_strings<H: FileHeader<Endian = LE>>(
     };
     let mut filled = Vec::new();
     let mut distances = Vec::new();
+    let mut unread = data.len();
     for section in sections.iter() {
         if section.sh_info(LE) as usize != index {
             continue;
@@ -748,7 +764,7 @@ fn ocaml_strings<H: FileHeader<Endian = LE>>(
         match section.sh_type(LE) {
             elf::SHT_REL | elf::SHT_CREL => return None,
             elf::SHT_RELA => {
-                for entry in section.rela(LE, data).ok()??.0 {
+                for entry in rela::<H>(section, data, &mut unread)? {
                     (filled.len() + distances.len() < most).then_some(())?;
                     let at = usize::try_from(entry.r_offset(LE).into()).ok()?;
                     match entry.r_type(LE, false) {

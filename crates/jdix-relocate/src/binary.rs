@@ -1052,6 +1052,16 @@ fn check_segments<Elf: FileHeader>(
     if !segments.iter().any(|p| p.p_type(endian) == elf::PT_LOAD) {
         return Err(unsupported("ELF has no loadable segments"));
     }
+    // Program headers can share a table or its strings, which each of them
+    // reads, and each dynamic table goes through all headers. One of each
+    // always fits.
+    let mut unread = file.size().saturating_mul(4);
+    let mut charge = |size: usize| {
+        unread = unread
+            .checked_sub(size)
+            .ok_or_else(|| unsupported("ELF program headers share too much data"))?;
+        Ok::<_, io::Error>(())
+    };
     for segment in segments {
         let (offset, size) = segment.file_range(endian);
         if size != 0 && range(offset, size).is_none() {
@@ -1063,6 +1073,7 @@ fn check_segments<Elf: FileHeader>(
             }
             _ => continue,
         };
+        charge(data.len())?;
         if segment.p_type(endian) == elf::PT_INTERP {
             if !data.contains(&0) {
                 return Err(invalid("invalid ELF interpreter"));
@@ -1086,6 +1097,7 @@ fn check_segments<Elf: FileHeader>(
                 .map(|d| d.val(endian))
                 .ok_or_else(|| invalid("missing ELF string table"))
         };
+        charge(table.len())?;
         let addr = get(elf::DT_STRTAB)?;
         let size = get(elf::DT_STRSZ)?;
         // `patchelf` can grow the table across the end of a segment into the
@@ -1093,7 +1105,7 @@ fn check_segments<Elf: FileHeader>(
         // there, in the file and in memory. `joined` is such a range so far:
         // its file offset, address and length, and whether it can go on.
         let mut joined = (0_u64, 0_u64, 0_u64, false);
-        let table = segments
+        let strings = segments
             .iter()
             .filter(|p| p.p_type(endian) == elf::PT_LOAD)
             .find_map(|p| {
@@ -1115,8 +1127,9 @@ fn check_segments<Elf: FileHeader>(
             })
             .and_then(|(offset, size)| read(offset, size))
             .ok_or_else(|| invalid("invalid ELF string table range"))?;
+        charge(strings.len())?;
         let last_nul =
-            memchr::memrchr(0, &table).ok_or_else(|| invalid("unterminated ELF string table"))?;
+            memchr::memrchr(0, &strings).ok_or_else(|| invalid("unterminated ELF string table"))?;
         for entry in dynamic.iter().filter(|d| d.is_string(endian)) {
             if entry.val(endian) > last_nul as u64 {
                 return Err(invalid("invalid ELF dynamic string"));
@@ -1215,9 +1228,7 @@ fn check_macho(bytes: &[u8]) -> io::Result<Vec<Slice<'_>>> {
     match magic(bytes) {
         Some(macho::FAT_MAGIC) => check_universal::<macho::FatArch32>(bytes),
         Some(macho::FAT_MAGIC_64) => check_universal::<macho::FatArch64>(bytes),
-        _ => Ok(vec![
-            check_slice(bytes).map_err(|e| invalid(e.to_string()))?,
-        ]),
+        _ => Ok(vec![check_slice(bytes)?]),
     }
 }
 
@@ -1245,7 +1256,7 @@ fn check_universal<A: FatArch>(bytes: &[u8]) -> io::Result<Vec<Slice<'_>>> {
             .checked_add(size)
             .ok_or_else(|| invalid("Mach-O slice range overflow"))?;
         let data = arch.data(bytes).map_err(|e| invalid(e.to_string()))?;
-        let slice = check_slice(data).map_err(|e| invalid(e.to_string()))?;
+        let slice = check_slice(data)?;
         if (slice.cpu, slice.subtype) != (arch.cputype(), arch.cpusubtype()) {
             return Err(invalid(
                 "Mach-O slice CPU does not match its directory entry",
@@ -1276,18 +1287,28 @@ fn check_universal<A: FatArch>(bytes: &[u8]) -> io::Result<Vec<Slice<'_>>> {
     Ok(slices)
 }
 
-fn check_slice(bytes: &[u8]) -> object::read::Result<Slice<'_>> {
+fn check_slice(bytes: &[u8]) -> io::Result<Slice<'_>> {
+    let malformed = |e: object::Error| invalid(e.to_string());
     let mut entitlements = Entitlements::default();
-    let header = macho::MachHeader64::<LittleEndian>::parse(bytes, 0)?;
-    for command in header.load_commands(LittleEndian, bytes, 0)? {
-        let command = command?;
-        let field = match command.variant()? {
+    let header = macho::MachHeader64::<LittleEndian>::parse(bytes, 0).map_err(malformed)?;
+    // Commands can share a signature, which each of them reads.
+    let mut unread = bytes.len();
+    for command in header
+        .load_commands(LittleEndian, bytes, 0)
+        .map_err(malformed)?
+    {
+        let command = command.map_err(malformed)?;
+        let field = match command.variant().map_err(malformed)? {
             LoadCommandVariant::Dylib(d) | LoadCommandVariant::IdDylib(d) => d.dylib.name,
             LoadCommandVariant::Rpath(r) => r.path,
             LoadCommandVariant::LoadDylinker(d) | LoadCommandVariant::IdDylinker(d) => d.name,
             LoadCommandVariant::LinkeditData(d) if command.cmd() == macho::LC_CODE_SIGNATURE => {
-                for blob in d.code_signature(LittleEndian, bytes)?.blobs() {
-                    let blob = blob?;
+                unread = unread
+                    .checked_sub(d.datasize.get(LittleEndian) as usize)
+                    .ok_or_else(|| invalid("invalid Mach-O code signature size"))?;
+                let signature = d.code_signature(LittleEndian, bytes).map_err(malformed)?;
+                for blob in signature.blobs() {
+                    let blob = blob.map_err(malformed)?;
                     match blob.slot() {
                         macho::CSSLOT_ENTITLEMENTS => entitlements.xml = Some(blob.data()),
                         macho::CSSLOT_DER_ENTITLEMENTS => entitlements.der = Some(blob.data()),
@@ -1298,7 +1319,7 @@ fn check_slice(bytes: &[u8]) -> object::read::Result<Slice<'_>> {
             }
             _ => continue,
         };
-        command.string(LittleEndian, field)?;
+        command.string(LittleEndian, field).map_err(malformed)?;
     }
     Ok(Slice {
         cpu: header.cputype(LittleEndian),
