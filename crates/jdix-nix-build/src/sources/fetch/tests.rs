@@ -1184,3 +1184,6 @@ fn no_error_shows_the_secret_in_the_url_of_an_input() {
         }
     }
 }
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod spool;
