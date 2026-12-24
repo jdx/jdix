@@ -328,6 +328,7 @@ pub fn nar(tree: &Node) -> Vec<u8> {
 pub enum Node {
     File(Vec<u8>, bool),
     Dir(Vec<(&'static str, Node)>),
+    Link(&'static str),
 }
 
 /// `bin/hello`: prints [HELLO] and its arguments.
@@ -390,6 +391,11 @@ fn encode(out: &mut Vec<u8>, node: &Node) {
                 encode(out, child);
                 string(out, b")");
             }
+        }
+        Node::Link(target) => {
+            string(out, b"symlink");
+            string(out, b"target");
+            string(out, target.as_bytes());
         }
     }
     string(out, b")");

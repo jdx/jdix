@@ -10,6 +10,8 @@ use jdix_nix_build::{AppProgram, Installable as Select};
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::io::{IsTerminal, Write};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -33,6 +35,39 @@ fn exec(mut command: Command, shown: &OsStr) -> Result<()> {
         shown.to_string_lossy(),
         strerror(&err)
     )))
+}
+
+/// Refuse the command `name` if the first of `bins` that has it leads out of
+/// jdix's store, as [run] does. A package may link to a few paths of the
+/// system, such as `/var/lib/cups`, and what is there isn't the package's.
+/// A command that no package has is looked up in the user's own `PATH`.
+fn check_command(name: &OsStr, bins: &[PathBuf], root: &Path) -> Result<()> {
+    if name.as_bytes().contains(&b'/') {
+        return Ok(());
+    }
+    let executable = |path: &PathBuf| {
+        path.metadata()
+            .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+    };
+    let Some(program) = bins.iter().map(|bin| bin.join(name)).find(executable) else {
+        return Ok(());
+    };
+    let refuse = |why: String| {
+        let name = name.to_string_lossy();
+        Err(Error::msg(format!("unable to execute '{name}': {why}")))
+    };
+    let (target, root) = match (program.canonicalize(), root.canonicalize()) {
+        (Ok(target), Ok(root)) => (target, root),
+        (Err(error), _) | (_, Err(error)) => return refuse(strerror(&error)),
+    };
+    if target.starts_with(root) || target.starts_with("/nix/store") {
+        return Ok(());
+    }
+    refuse(format!(
+        "{} leads to {}, which is not in jdix's store",
+        program.display(),
+        target.display()
+    ))
 }
 
 /// Set the drivers' variables for a program that inherits this environment.
@@ -133,6 +168,7 @@ pub fn shell(ctx: &Context, cmd: Shell, trailing: Option<Vec<OsString>>, gpu: bo
         Some(argv) if !argv.is_empty() => argv,
         _ => vec![std::env::var_os("SHELL").unwrap_or_else(|| "bash".into())],
     };
+    check_command(&argv[0], &bins, &session.root)?;
     let mut command = Command::new(&argv[0]);
     command.args(&argv[1..]).env("PATH", path);
     if gpu {

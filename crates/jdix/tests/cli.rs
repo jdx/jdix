@@ -16,7 +16,7 @@ mod untracked;
 use std::fs;
 use std::path::{Path, PathBuf};
 use support::{
-    Fixture, HELLO, UNTRUSTED, assert_failure, assert_success, fail_tree, hello_tree, stderr,
+    Fixture, HELLO, Node, UNTRUSTED, assert_failure, assert_success, fail_tree, hello_tree, stderr,
     stdout, system,
 };
 
@@ -2042,6 +2042,82 @@ fn native_run_and_x() {
         1,
         "error: --hook runs the dev shell's shellHook, so it takes no package references\nTry 'jdix --help' for more information.\n",
     );
+}
+
+// A package may link to `/var/lib/cups`. What the host has there isn't the
+// package's, so no command that names the package runs it.
+#[test]
+fn programs_behind_a_system_link_are_not_the_packages() {
+    let fx = Fixture::new();
+    let tree = Node::Dir(vec![("bin", Node::Link("/var/lib/cups"))]);
+    fx.publish("hello", &tree, &fx.trusted);
+    fx.publish("fail", &fail_tree(), &fx.trusted);
+    let out = fx
+        .jdix()
+        .args(["x", ".#hello", "--", "no-such-program"])
+        .output()
+        .unwrap();
+    assert_failure(
+        &out,
+        1,
+        "error: unable to execute 'no-such-program': No such file or directory\n",
+    );
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let host = fx.base.join("cups");
+        fs::create_dir(&host).unwrap();
+        for name in ["hello", "fail"] {
+            fs::write(host.join(name), "#!/bin/sh\necho the host\n").unwrap();
+            fs::set_permissions(host.join(name), fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        // Only Bubblewrap can put them at that path without root.
+        let bwrap = |program: &str| {
+            let mut command = fx.command("/usr/bin/bwrap");
+            // With a root of its own: that of the host has no known owner in
+            // there, so jdix refuses to keep a store below it.
+            command.args(["--unshare-user", "--proc", "/proc", "--dev", "/dev"]);
+            for dir in ["/usr", "/etc", "/bin", "/lib", "/lib64"] {
+                command.args(["--ro-bind-try", dir, dir]);
+            }
+            let binary = Path::new(env!("CARGO_BIN_EXE_jdix"));
+            command.arg("--ro-bind").args([binary, binary]);
+            command.arg("--bind").args([&fx.base, &fx.base]);
+            command.arg("--ro-bind").arg(&host);
+            command.args(["/var/lib/cups", "--", program]);
+            command
+        };
+        let started = bwrap("/var/lib/cups/hello").output();
+        if !started.is_ok_and(|out| stdout(&out) == "the host\n") {
+            eprintln!("skipped: no Bubblewrap here");
+            return;
+        }
+        for args in [
+            &["run", ".#hello"][..],
+            &["nix", "run", ".#hello"],
+            &["x", ".#hello", "--", "hello"],
+            &["x", ".#hello", ".#fail", "--", "fail"],
+            &["nix", "shell", ".#hello", "-c", "hello"],
+        ] {
+            let out = bwrap(env!("CARGO_BIN_EXE_jdix"))
+                .args(args)
+                .output()
+                .unwrap();
+            assert_eq!(out.status.code(), Some(1), "{args:?}: {}", stderr(&out));
+            assert_eq!(stdout(&out), "", "{args:?}");
+            if args.contains(&"--") {
+                let error = stderr(&out);
+                let end = "leads to /var/lib/cups/";
+                assert!(error.contains(end), "{error}");
+            }
+        }
+        // The package before it has the program.
+        let out = bwrap(env!("CARGO_BIN_EXE_jdix"))
+            .args(["x", ".#fail", ".#hello", "--", "fail"])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(3), "{}", stderr(&out));
+    }
 }
 
 #[test]
