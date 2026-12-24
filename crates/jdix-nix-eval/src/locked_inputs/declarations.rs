@@ -201,6 +201,36 @@ fn self_options(inputs: &Fields) -> Result<Option<SelfOptions>, Error> {
     Ok(Some(options))
 }
 
+type Arguments = BTreeMap<String, (Option<Expr>, Option<parse::Position>)>;
+
+fn output_arguments(root: &Fields) -> Option<&Arguments> {
+    match value(root.get("outputs")?) {
+        Ok(Expr::Lambda(lambda)) => match &lambda.param {
+            Param::Fields { names, .. } => Some(names),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Whether `outputs` needs an input that `inputs` does not have. Nix takes it
+/// from a registry. jdix reads such an entry of a lock, but does not make one.
+pub(super) fn names_input_only_in_arguments(expr: &Expr) -> bool {
+    let Ok(root) = literal_fields(expr) else {
+        return false;
+    };
+    let inputs = root.get("inputs").and_then(|inputs| value(inputs).ok());
+    let inputs = inputs.and_then(|inputs| nested_fields(inputs).ok());
+    output_arguments(root)
+        .into_iter()
+        .flatten()
+        .any(|(name, (default, _))| {
+            default.is_none()
+                && name != "self"
+                && !inputs.is_some_and(|inputs| inputs.contains_key(name))
+        })
+}
+
 /// The flake whose input declarations are checked.
 pub(super) struct Declaring<'a> {
     pub id: &'a str,
@@ -260,14 +290,8 @@ pub(super) fn check_inputs(
             // Only a required outputs argument can introduce a dependency.
             // A direct edge needs the same bare indirect ID as the argument.
             // For follows, the parent already checked the exact replacement.
-            let params = match root.get("outputs").map(value).transpose()? {
-                Some(Expr::Lambda(lambda)) => match &lambda.param {
-                    Param::Fields { names, .. } => Some(names),
-                    _ => None,
-                },
-                _ => None,
-            };
-            let argument = params.and_then(|names| names.get(name));
+            root.get("outputs").map(value).transpose()?;
+            let argument = output_arguments(root).and_then(|names| names.get(name));
             let implicit = match edge {
                 Input::Direct(id) => {
                     raw.nodes[id].flake && urls.get(id.as_str()).is_some_and(|url| url == name)
