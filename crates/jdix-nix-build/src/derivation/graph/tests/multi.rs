@@ -90,7 +90,7 @@ fn write(plan: StorePlan, contents: &[(&str, String)]) -> Result<Built, BuildErr
     let paths = plan.output_paths();
     for (name, text) in contents {
         fs::write(&paths[*name], text)?;
-        crate::output::canonicalize(&paths[*name], 0)?;
+        crate::output::canonicalize(&paths[*name])?;
     }
     plan.audit()
 }

@@ -41,7 +41,7 @@ fn install(group: &Fixture) -> BTreeMap<String, String> {
 #[test]
 fn a_signed_lib64_alias_keeps_the_real_lib_hint() {
     use std::os::unix::fs::symlink;
-    let source = tempfile::tempdir().unwrap();
+    let source = temp_dir();
     fs::create_dir(source.path().join("lib")).unwrap();
     fs::write(source.path().join("lib/archive.a"), b"library").unwrap();
     symlink("lib", source.path().join("lib64")).unwrap();

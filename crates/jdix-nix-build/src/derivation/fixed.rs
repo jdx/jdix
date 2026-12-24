@@ -1177,7 +1177,7 @@ impl Fixed {
                 }
                 _ => unreachable!("only dependency fetchers have sources"),
             }
-            crate::output::canonicalize(&path, 0)?;
+            crate::output::canonicalize(&path)?;
             self.verify(&path).map_err(|error| match (error, ignored) {
                 (BuildError::Fixed { drv, reason }, Some(ignored)) => BuildError::Fixed {
                     drv,
@@ -1379,7 +1379,7 @@ impl Fixed {
                     return Err(self.failed("download exceeds 1 GiB"));
                 }
                 set_mode(&path, if *executable { 0o555 } else { 0o444 })?;
-                crate::output::canonicalize(&path, 0)?;
+                crate::output::canonicalize(&path)?;
                 self.verify(&path)?;
             }
             Kind::Unpack(fetchzip) => {
@@ -1415,6 +1415,7 @@ impl Fixed {
                     .index()
                     .map_err(|err| self.failed(&err.to_string()))?;
                 materialize(&tree, &path)?;
+                crate::output::canonicalize(&path)?;
                 // Check what landed on disk, not only the archive.
                 self.verify(&path)
                     .map_err(|_| BuildError::Output(path.clone()))?;
@@ -1437,7 +1438,7 @@ impl Fixed {
                 file.sync_all()?;
                 drop(file);
                 set_mode(&path, 0o444)?;
-                crate::output::canonicalize(&path, 0)?;
+                crate::output::canonicalize(&path)?;
                 self.verify(&path)?;
             }
             Kind::Unsign => {
@@ -1453,7 +1454,7 @@ impl Fixed {
                 file.sync_all()?;
                 drop(file);
                 set_mode(&path, 0o444)?;
-                crate::output::canonicalize(&path, 0)?;
+                crate::output::canonicalize(&path)?;
                 self.verify(&path)?;
             }
             Kind::Git(_) => unreachable!("git fetch outputs are handled in fill"),
@@ -1542,6 +1543,7 @@ impl Fixed {
             .index()
             .map_err(|err| self.failed(&err.to_string()))?;
         materialize(&tree, &path)?;
+        crate::output::canonicalize(&path)?;
         // Check what landed on disk, not only the archive.
         self.verify(&path)
             .map_err(|_| BuildError::Output(path.clone()))?;
@@ -1560,7 +1562,7 @@ impl Fixed {
         file.sync_all()?;
         drop(file);
         set_mode(&path, 0o444)?;
-        crate::output::canonicalize(&path, 0)?;
+        crate::output::canonicalize(&path)?;
         self.verify(&path)?;
         Ok(LocalObject {
             store_path: self.store_path(),
@@ -1711,6 +1713,7 @@ fn set_mode(path: &Path, mode: u32) -> io::Result<()> {
 /// Write a verified tree below `root`. Names and link targets come from the
 /// archive and are used as raw bytes. Links are created, never followed.
 /// The index only holds canonical names, never `.`, `..` or an empty name.
+/// The caller canonicalizes the whole output once it is complete.
 fn materialize(tree: &LargeSource<'_>, root: &Path) -> Result<(), BuildError> {
     use jdix_store::source::Entry;
     #[cfg(unix)]
@@ -1751,7 +1754,6 @@ fn materialize(tree: &LargeSource<'_>, root: &Path) -> Result<(), BuildError> {
             }
         }
     }
-    crate::output::canonicalize(root, 0)?;
     Ok(())
 }
 

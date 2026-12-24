@@ -1,4 +1,5 @@
 use super::*;
+use crate::test_support::{TempDir, temp_dir};
 use crate::{LocalFlake, derivation::store::nix32};
 use base64::prelude::*;
 use ed25519_dalek::{Signer, SigningKey};
@@ -37,7 +38,8 @@ const FLAKE: &str = r#"{
 }"#;
 
 struct Fixture {
-    tmp: tempfile::TempDir,
+    // The store and every prefix a test relocated into hold read-only trees.
+    tmp: TempDir,
     closure: FlakeClosure,
     store: PathBuf,
     prefix: PathBuf,
@@ -47,11 +49,13 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
-        let tmp = tempfile::Builder::new()
-            .prefix("s")
-            .permissions(fs::Permissions::from_mode(0o700))
-            .tempdir_in("/tmp")
-            .unwrap();
+        let tmp = TempDir::from(
+            tempfile::Builder::new()
+                .prefix("s")
+                .permissions(fs::Permissions::from_mode(0o700))
+                .tempdir_in("/tmp")
+                .unwrap(),
+        );
         let dir = tmp.path().canonicalize().unwrap();
         fs::write(dir.join("flake.nix"), FLAKE).unwrap();
         let local = LocalFlake::snapshot(&dir, |_| true).unwrap();
@@ -121,17 +125,6 @@ impl Fixture {
             &self.prefix,
             |key| self.fetch(key),
         )
-    }
-}
-
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        // The store and every prefix a test relocated into hold read-only
-        // trees.
-        let removed = jdix_relocate::remove_tree(self.tmp.path());
-        if !std::thread::panicking() {
-            removed.unwrap();
-        }
     }
 }
 
