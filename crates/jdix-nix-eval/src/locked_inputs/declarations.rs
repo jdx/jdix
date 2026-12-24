@@ -89,9 +89,9 @@ use std::collections::{BTreeMap, BTreeSet};
 /// never resolves it.
 /// As in Nix, the child's literal follows overrides of that replaced input's
 /// own dependencies are inert, however deep `inputs` nests them.
-/// A checked parent override may supply a required child output parameter
-/// with no input declaration.
-/// A required `flake-parts`, `flake-utils`, `systems`, `hydra` or `nixpkgs` outputs
+/// A checked parent override may supply a child output parameter with no input
+/// declaration.
+/// A `flake-parts`, `flake-utils`, `systems`, `hydra` or `nixpkgs` outputs
 /// argument can omit its declaration when the original is exactly the matching
 /// indirect ID and the lock pins the root of GitHub's `hercules-ci/flake-parts`,
 /// `numtide/flake-utils`, `nix-systems/default`, `NixOS/hydra` or `NixOS/nixpkgs`
@@ -270,7 +270,8 @@ pub(super) fn check_inputs(
     }
     for (name, edge) in edges {
         let Some(binding) = inputs.get(name) else {
-            // Only a required outputs argument can introduce a dependency.
+            // Only an outputs argument can introduce a dependency. As in Nix, a
+            // default changes nothing: the argument gets the input.
             // A direct edge needs the same bare indirect ID as the argument.
             // The parent already checked the exact replacement for an override.
             root.get("outputs").map(value).transpose()?;
@@ -282,7 +283,7 @@ pub(super) fn check_inputs(
                 }
                 Input::Follows(path) => overridden.contains(name) && !path.is_empty(),
             };
-            if implicit && name != "self" && matches!(argument, Some((None, _))) {
+            if implicit && name != "self" && argument.is_some() {
                 continue;
             }
             // An argument would be locked, too.
