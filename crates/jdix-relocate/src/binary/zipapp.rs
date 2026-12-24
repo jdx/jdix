@@ -111,24 +111,41 @@ fn has_wide_reference(bytes: &[u8]) -> bool {
     memmem::find_iter(bytes, b"/\0n\0i\0x\0/\0s\0t\0o\0r\0e\0/").any(|at| {
         let wide = &bytes[at..bytes.len().min(at + 2 * REFERENCE)];
         let text: Vec<u8> = wide.iter().copied().step_by(2).collect();
-        wide.iter().skip(1).step_by(2).all(|&byte| byte == 0)
+        // In big-endian order, the byte after the last character is not its own.
+        let between = &wide[..wide.len().min(2 * REFERENCE - 1)];
+        between.iter().skip(1).step_by(2).all(|&byte| byte == 0)
             && paths::next_reference(&text, 0).is_some()
     })
 }
 
 /// Whether contents that start with `head` are an archive or compressed.
 fn is_packed(head: &[u8]) -> bool {
-    let magic: [&[u8]; 8] = [
+    let magic: [&[u8]; 20] = [
         b"\x1f\x8b",           // gzip
+        b"\x1f\x9d",           // compress
         b"\xfd7zXZ\0",         // xz
         b"\x28\xb5\x2f\xfd",   // zstd
         b"BZh",                // bzip2
         b"\x04\x22\x4d\x18",   // LZ4
+        b"\x02\x21\x4c\x18",   // LZ4, legacy
         b"7z\xbc\xaf\x27\x1c", // 7-Zip
         b"\x5d\0\0",           // LZMA
+        b"LZIP",               // lzip
+        b"\x89LZO\0",          // lzop
         b"PK\x05\x06",         // a ZIP without members
+        b"Rar!\x1a\x07",       // RAR
+        b"!<arch>\n",          // ar
+        b"!<thin>\n",          // ar, with its members elsewhere
+        b"070701",             // cpio
+        b"070702",             // cpio
+        b"070707",             // cpio
+        b"\xc7\x71",           // cpio
+        b"hsqs",               // SquashFS
     ];
-    is_zlib(head)
+    // A frame to skip, before one of zstd or LZ4.
+    let skipped = matches!(head, [0x50..=0x5f, 0x2a, 0x4d, 0x18, ..]);
+    skipped
+        || is_zlib(head)
         || magic.iter().any(|magic| head.starts_with(magic))
         || head.get(257..262) == Some(b"ustar")
 }

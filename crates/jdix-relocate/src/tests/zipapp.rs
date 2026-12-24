@@ -631,6 +631,8 @@ fn an_elf_image_around_a_zip_with_packed_members_is_refused() {
     let little: Vec<u8> = path.encode_utf16().flat_map(u16::to_le_bytes).collect();
     let big: Vec<u8> = path.encode_utf16().flat_map(u16::to_be_bytes).collect();
     let wide = |text: &[u8]| [text, &[0; 2]].concat();
+    // Up to the first character of the name, in bytes.
+    let shortest = 2 * (path.find('-').unwrap() + 2);
     let jar = Zip::new(String::new()).build();
     let mut cases = vec![
         ("ZIP", jar.clone()),
@@ -643,7 +645,35 @@ fn an_elf_image_around_a_zip_with_packed_members_is_refused() {
         ("bzip2", b"BZh91AY&SY".to_vec()),
         ("UTF-16LE", wide(&little)),
         ("UTF-16BE", wide(&big)),
+        ("UTF-16LE before bytes", [&*little, &[0xff; 2]].concat()),
+        ("UTF-16BE before bytes", [&*big, &[0xff; 2]].concat()),
+        (
+            "shortest UTF-16LE",
+            [&little[..shortest], &[0xff; 2]].concat(),
+        ),
+        ("shortest UTF-16BE", [&big[..shortest], &[0xff; 2]].concat()),
     ];
+    for magic in [
+        &b"\x1f\x9d"[..],
+        b"\x04\x22\x4d\x18",
+        b"\x02\x21\x4c\x18",
+        b"7z\xbc\xaf\x27\x1c",
+        b"LZIP\x01",
+        b"\x89LZO\0\r\n\x1a\n",
+        b"Rar!\x1a\x07\0",
+        b"!<arch>\n",
+        b"!<thin>\n",
+        b"070701",
+        b"070702",
+        b"070707",
+        b"\xc7\x71",
+        b"hsqs",
+        // Frames to skip.
+        b"\x50\x2a\x4d\x18\0\0\0\0",
+        b"\x5f\x2a\x4d\x18\0\0\0\0",
+    ] {
+        cases.push(("magic", [magic, b"rest"].concat()));
+    }
     // Contents are inflated in pieces of 64 KiB. Wherever one ends, the parts
     // of what lies across it are put together.
     for before in ((64 << 10) - 100..(64 << 10) + 4).step_by(3) {
