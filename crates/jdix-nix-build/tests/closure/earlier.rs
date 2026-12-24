@@ -5,6 +5,7 @@
 //! The fixtures are what the library of 1.4.0 left behind for these closures:
 //! its receipts for a package, a development shell and an evaluation source,
 //! and its store and build directories.
+use super::child::child;
 use super::*;
 use jdix_nix_build::{DevShellPlan, LocalBuildReceipt, LocalFlake};
 use std::os::unix::fs::symlink;
@@ -71,7 +72,13 @@ struct Earlier {
 
 impl Earlier {
     fn new(fixture: &str) -> Self {
-        let fixture: Value = serde_json::from_str(fixture).unwrap();
+        Self::with(fixture, |_| {})
+    }
+
+    /// With the fetch changed by `edit`.
+    fn with(fixture: &str, edit: impl FnOnce(&mut Value)) -> Self {
+        let mut fixture: Value = serde_json::from_str(fixture).unwrap();
+        edit(&mut fixture["derivation"]);
         let dirs = Dirs::new();
         let top = dirs.store.parent().unwrap();
         let mut sealed = Vec::new();
@@ -171,8 +178,13 @@ fn both_options() -> [PlanOptions<'static>; 2] {
 
 #[test]
 fn receipts_of_dependency_fetches_still_restore() {
+    restore_all(|_| {});
+}
+
+/// Restore every receipt of every fixture, with its fetch changed by `edit`.
+fn restore_all(edit: fn(&mut Value)) {
     for (name, fixture) in FIXTURES {
-        let earlier = Earlier::new(fixture);
+        let earlier = Earlier::with(fixture, edit);
         let client = FakeCache::new().client();
         for options in both_options() {
             let receipt = earlier.receipt("package");
@@ -213,6 +225,62 @@ fn receipts_of_dependency_fetches_still_restore() {
                 )
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
         }
+    }
+}
+
+/// Settings that keep a builder with [uses_go] from starting.
+const SETTINGS: [(&str, &str); 3] = [
+    ("GOPRIVATE", "private.example"),
+    ("https_proxy", "http://localhost:3128"),
+    ("all_proxy", "http://localhost:3128"),
+];
+
+/// Let the builder of a fetch, which could run here, run Go and use the user's
+/// proxies.
+fn uses_go(fetch: &mut Value) {
+    let system = format!("{}-{}", std::env::consts::ARCH, OS);
+    fetch["system"] = json!(system);
+    fetch["env"]["system"] = json!(system);
+    fetch["env"]["builder"] = fetch["builder"].clone();
+    fetch["env"]["impureEnvVars"] = json!("https_proxy all_proxy GOPROXY");
+    fetch["env"]["preBuild"] = json!("go mod download");
+}
+
+/// No builder starts, so what would keep one from starting does not matter.
+#[test]
+fn go_settings_and_proxies_do_not_matter_for_a_finished_fetch() {
+    const NAME: &str = "earlier::go_settings_and_proxies_do_not_matter_for_a_finished_fetch";
+    // The environment is that of a whole process.
+    if SETTINGS
+        .iter()
+        .any(|(key, value)| std::env::var(key).as_deref() != Ok(value))
+    {
+        let status = child(NAME).envs(SETTINGS).status().unwrap();
+        assert!(status.success());
+        return;
+    }
+    restore_all(uses_go);
+    // Without the receipt, the builder would have to run.
+    for (name, fixture) in FIXTURES {
+        let earlier = Earlier::with(fixture, uses_go);
+        let mut cache = FakeCache::new();
+        for path in earlier.fixture["sources"].as_array().unwrap() {
+            cache.add(path.as_str().unwrap(), Node::Dir(vec![]), &[]);
+        }
+        let dirs = Dirs::new();
+        let fresh = earlier.root.plan_recorded(
+            &earlier.package,
+            "out",
+            &cache.client(),
+            dirs.build_dirs(),
+            PlanOptions::new().with_fixed_builders(),
+            |key| cache.fetch(key),
+        );
+        let error = fresh.err().unwrap();
+        assert!(
+            matches!(&error, BuildError::Unsupported(reason) if reason.contains("may get Go modules")),
+            "{name}: {error}"
+        );
     }
 }
 
@@ -302,6 +370,18 @@ fn only_a_receipt_makes_such_a_fetch_known() {
     ignore = "requires Linux Bubblewrap and MISE_PKG_TEST_STATIC_SH pointing to a trusted static BusyBox"
 )]
 fn a_build_that_used_such_a_fetch_still_restores() {
+    const NAME: &str = "earlier::a_build_that_used_such_a_fetch_still_restores";
+    const CHILD: &str = "JDIX_TEST_EARLIER_CHILD";
+    // The environment is that of a whole process.
+    if std::env::var_os(CHILD).is_none() {
+        for settings in [&[][..], &SETTINGS] {
+            let mut command = child(NAME);
+            command.arg("--include-ignored").env(CHILD, "1");
+            command.envs(settings.iter().copied());
+            assert!(command.status().unwrap().success(), "{settings:?}");
+        }
+        return;
+    }
     // This output is a file, as the package expects of its source.
     let text = b"dependencies\n";
     let mut nar = Vec::new();
@@ -317,6 +397,7 @@ fn a_build_that_used_such_a_fetch_still_restores() {
         fetch["env"]["out"] = json!(out);
         fetch["outputs"]["out"]["hash"] = json!(hash.sri());
         let mut stand_in = fetch.clone();
+        uses_go(&mut fetch);
         stand_in["structuredAttrs"] = json!({
             "urls": [SRC_URL], "outputHashMode": "recursive",
         });
