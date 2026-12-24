@@ -37,6 +37,7 @@ impl<'a> Eval<'a> {
         }
 
         self.charge(text.len())?;
+        self.count_text(text.len())?;
         let mut rest = text.as_bytes();
         let mut output = Vec::new();
         'scan: loop {

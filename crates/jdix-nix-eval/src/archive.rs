@@ -14,13 +14,13 @@ pub enum ArchiveProfile {
     Nixpkgs,
     /// Select one package from a nixpkgs source that the caller pinned by
     /// hash. Allows 4,096 files, 6,144 lookup paths, 24 MiB of ordinary
-    /// source, 2,097,152 tokens, 8 MiB per JSON document and 320 times the
+    /// source, 2,097,152 tokens, 8 MiB per JSON document and 480 times the
     /// basic work budget. Two larger modules, such as the Hackage package
     /// set, can have up to 16 MiB each. Depth and stack are those of
     /// [Self::Nixpkgs]. It also limits copied text and lists to 640 MiB and
-    /// evaluation to 8,388,608 thunks. The worst hostile expression measured
-    /// on x86_64 Linux had a peak of 1.7 GiB. Don't use it for a source that a
-    /// project chooses.
+    /// evaluation to 5,242,880 thunks. The worst hostile expressions measured
+    /// on x86_64 Linux had a peak of 1.8 GiB or took 13 seconds. Don't use it
+    /// for a source that a project chooses.
     NixpkgsSelection,
 }
 
@@ -257,15 +257,16 @@ impl ArchiveProfile {
                 bulk: usize::MAX,
                 thunks: usize::MAX,
             },
-            // The highest use in 1,243 selections from nixpkgs dd3cfca
+            // The highest use in 1,243 requests to nixpkgs dd3cfca
             // (181 common tools on three systems and 700 random packages):
             // 2,001 files, 3,083 paths, 11,446,335 bytes, 981,727 tokens,
             // 4,245,396 thunks and a 7,590,571-byte JSON index of R packages.
             // Tools written in Haskell need the Hackage set. yt-dlp needs
-            // most among the common tools: 2.54 billion work units, of which
-            // 563,706,601 are bulk. Four of the random packages need more.
-            // The worst hostile expression found takes 1,758 MiB: list
-            // copies, then dense syntax, then JSON objects with short names.
+            // most among the common tools: 2.54 billion work units and
+            // 594,748,072 copied bytes, 89% of that limit. Three of the
+            // random packages need more. The worst hostile expression found
+            // takes 1,812 MiB: many small results and dense syntax, then one
+            // long string. The slowest one formats floats for 13 seconds.
             ArchiveProfile::NixpkgsSelection => Limits {
                 large_set: true,
                 json_bytes: MAX_MANIFEST,
@@ -275,9 +276,9 @@ impl ArchiveProfile {
                 module_bytes: 3 << 20,
                 tokens: 2 << 20,
                 // Not above usize::MAX on 32-bit targets.
-                work: eval::WORK_BUDGET.saturating_mul(320),
+                work: eval::WORK_BUDGET.saturating_mul(480),
                 bulk: 640 << 20,
-                thunks: 8 << 20,
+                thunks: 5 << 20,
                 ..ArchiveProfile::Nixpkgs.limits()
             },
         }

@@ -43,11 +43,12 @@ pub fn select_tool(
 pub enum ToolError {
     #[error("invalid nixpkgs system, attribute path or output name")]
     InvalidRequest,
-    /// nixpkgs itself throws, for example for a package that is unfree,
-    /// broken, removed or not available on the system. The message is the
+    /// An expression in nixpkgs throws. Usually nixpkgs refuses the package
+    /// because it is unfree, broken, removed or not available on the system,
+    /// but any other `throw` in nixpkgs has this error too. The message is the
     /// first line of the one in nixpkgs, since the others are about Nix
     /// settings that the selection does not read.
-    #[error("nixpkgs refuses this package: {}", first_line(.0))]
+    #[error("nixpkgs stops with an error: {}", first_line(.0))]
     Refused(jdix_nix_eval::Error),
     #[error("cannot evaluate nixpkgs: {0}")]
     Evaluation(jdix_nix_eval::Error),
@@ -83,7 +84,7 @@ fn first_line(error: &jdix_nix_eval::Error) -> String {
 }
 
 /// Like [select_tool], but the error says which condition failed, and tells a
-/// package that nixpkgs refuses from one that cannot be evaluated.
+/// `throw` in nixpkgs, as for an unfree package, from other failures.
 pub fn select_tool_explained(
     source: &LargeSource<'_>,
     system: &str,

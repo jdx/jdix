@@ -153,7 +153,7 @@ fn the_error_says_which_condition_failed() {
     assert!(matches!(error, ToolError::Refused(_)));
     assert_eq!(
         error.to_string(),
-        "nixpkgs refuses this package: \
+        "nixpkgs stops with an error: \
          Refusing to evaluate package 'a-1' because it has an unfree license"
     );
     for attr in ["text", "set", "loop", "missing"] {

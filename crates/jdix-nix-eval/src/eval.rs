@@ -213,7 +213,7 @@ struct Eval<'a> {
     positions: position::Positions<'a>,
     order: &'a IdentifierOrder,
     budget: usize,
-    // The part of the budget that large single charges can take.
+    // Limits the bytes that long steps, appends and new texts can copy.
     bulk: usize,
     // How many thunks the arena can hold.
     thunks: usize,
@@ -641,6 +641,17 @@ impl<'a> Eval<'a> {
             let bulk = self.bulk.checked_sub(cost - BULK_STEP);
             self.bulk = bulk.ok_or(Error::Limit)?;
         }
+        Ok(())
+    }
+
+    // Count a new text of this length as bulk work, after `charge` has taken
+    // its cost. That leaves out what is within the step.
+    fn count_text(&mut self, bytes: usize) -> Result<()> {
+        self.count_bulk(bytes.min(BULK_STEP))
+    }
+
+    fn count_bulk(&mut self, bytes: usize) -> Result<()> {
+        self.bulk = self.bulk.checked_sub(bytes).ok_or(Error::Limit)?;
         Ok(())
     }
 

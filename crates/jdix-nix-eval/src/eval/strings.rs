@@ -68,6 +68,7 @@ impl<'a> Eval<'a> {
             return Err(Error::InvalidSourcePath);
         }
         self.charge(128 + base.target_len() + suffix.len())?;
+        self.count_text(base.target_len() + suffix.len())?;
         Ok(Head::Path(Rc::new(base.join_lexical(&suffix)?)))
     }
 
@@ -155,7 +156,9 @@ impl<'a> Eval<'a> {
     pub(super) fn float_text(&mut self, n: f64) -> Result<String> {
         // Sign, at most 309 whole digits, decimal point and six places.
         self.charge(317)?;
-        Ok(format!("{n:.6}"))
+        let text = format!("{n:.6}");
+        self.count_text(text.len())?;
+        Ok(text)
     }
 
     pub(super) fn substring(
@@ -195,6 +198,7 @@ impl<'a> Eval<'a> {
             return Ok(contextual("".into(), text.context));
         }
         self.charge(count)?;
+        self.count_text(count)?;
         let part = &bytes[start..start + count];
         Ok(match std::str::from_utf8(part) {
             Ok(utf8) => contextual(utf8.into(), text.context),
@@ -223,8 +227,15 @@ impl<'a> Eval<'a> {
                 return Err(Error::Type("string or string-coercible set"));
             }
             Head::Null | Head::Bool(false) => {}
-            Head::Bool(true) => output.push('1'),
-            Head::Int(n) => output.push_str(&n.to_string()),
+            Head::Bool(true) => {
+                self.count_text(1)?;
+                output.push('1');
+            }
+            Head::Int(n) => {
+                let text = n.to_string();
+                self.count_text(text.len())?;
+                output.push_str(&text);
+            }
             Head::Float(n) => output.push_str(&self.float_text(n)?),
             v @ (Head::String(_) | Head::ContextString(..) | Head::ByteString(..)) => {
                 self.append_string(output, v)?
@@ -244,6 +255,7 @@ impl<'a> Eval<'a> {
                     let empty = matches!(&item, Head::List(xs) if xs.is_empty());
                     self.stringify(item, output, ancestors, depth + 1, mode)?;
                     if !empty && i + 1 < items.len() {
+                        self.count_text(1)?;
                         output.push(' ');
                     }
                 }
@@ -275,6 +287,7 @@ impl<'a> Eval<'a> {
                 if matches!(mode, Coercion::Explicit | Coercion::PathName) =>
             {
                 self.charge(path.len())?;
+                self.count_text(path.len())?;
                 output.push_str(&path);
             }
             #[cfg(feature = "verified-sources")]
@@ -301,7 +314,10 @@ impl<'a> Eval<'a> {
                 if matches!(mode, Coercion::PathName) && output.is_empty() {
                     output.origin = Some(literal.clone());
                 }
+                let root_len = root.len();
                 push_display_path(output, root, &path);
+                self.count_text(root_len)?;
+                self.count_text(1 + path.len())?;
             }
             #[cfg(feature = "verified-sources")]
             Head::Path(literal)
@@ -317,7 +333,10 @@ impl<'a> Eval<'a> {
                     .as_ref()
                     .and_then(|i| i.bundle.local_root(tree))
                     .ok_or(Error::Unsupported("path string coercion"))?;
+                let root_len = root.len();
                 push_display_path(output, root, &path);
+                self.count_text(root_len)?;
+                self.count_text(1 + path.len())?;
             }
             #[cfg(feature = "verified-sources")]
             Head::Path(literal) if self.archive_mode() => {
@@ -346,6 +365,7 @@ impl<'a> Eval<'a> {
                     .copy_view_directory(tree, &path, false, basename)
                     .map_err(source_error)?
                 {
+                    self.count_text(copied.len())?;
                     output.push_str(&copied);
                     let deps = output.context.dependencies(copied.into());
                     deps.path = true;
@@ -413,6 +433,7 @@ impl<'a> Eval<'a> {
                         self.identities.record_copy(&copied, tree, path, locked);
                     }
                 }
+                self.count_text(copied.len())?;
                 output.push_str(&copied);
                 let deps = output.context.dependencies(copied.into());
                 deps.path = true;
@@ -455,11 +476,15 @@ impl<'a> Eval<'a> {
         match self.force(value, depth)?.without_context() {
             Head::String(text) => {
                 self.charge(128 + text.len())?;
-                Ok(Head::String(digest(text.as_bytes()).into()))
+                let digest = digest(text.as_bytes());
+                self.count_text(digest.len())?;
+                Ok(Head::String(digest.into()))
             }
             Head::ByteString(bytes, _) => {
                 self.charge(128 + bytes.len())?;
-                Ok(Head::String(digest(&bytes).into()))
+                let digest = digest(&bytes);
+                self.count_text(digest.len())?;
+                Ok(Head::String(digest.into()))
             }
             _ => Err(Error::Type("string argument to hashString")),
         }
@@ -504,6 +529,7 @@ impl<'a> Eval<'a> {
         let encoded = hash
             .encode(&format)
             .map_err(|_| Error::Unsupported("convertHash format"))?;
+        self.count_text(encoded.len())?;
         Ok(Head::String(encoded.into()))
     }
 

@@ -14,6 +14,7 @@ impl<'a> Eval<'a> {
         let mut context = Context::new();
         let json = self.structured_value(value, &mut context, depth, 0)?;
         let text = encode_value(&json);
+        self.count_text(text.len())?;
         Ok(contextual(text.into(), context))
     }
 

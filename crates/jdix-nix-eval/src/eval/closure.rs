@@ -850,7 +850,7 @@ fn only_nixpkgs_selection_limits_copies_and_thunks() {
     assert!(matches!(eval.charge_append(1), Err(Error::Limit)));
     // The whole work budget is available in small steps.
     let mut eval = new(ArchiveProfile::NixpkgsSelection);
-    for _ in 0..320 * super::WORK_BUDGET / 256 {
+    for _ in 0..480 * super::WORK_BUDGET / 256 {
         eval.charge(256).unwrap();
     }
     assert!(matches!(eval.charge(1), Err(Error::Limit)));
@@ -860,10 +860,77 @@ fn only_nixpkgs_selection_limits_copies_and_thunks() {
     eval.charge(1).unwrap();
     eval.push(Thunk::Busy);
     assert!(matches!(eval.charge(1), Err(Error::Limit)));
-    assert_eq!(new(ArchiveProfile::NixpkgsSelection).thunks, 8 << 20);
+    assert_eq!(new(ArchiveProfile::NixpkgsSelection).thunks, 5 << 20);
     for profile in [ArchiveProfile::Standard, ArchiveProfile::Nixpkgs] {
         let eval = new(profile);
         assert_eq!((eval.bulk, eval.thunks), (usize::MAX, usize::MAX));
+    }
+}
+
+// Each of these is below the fixed part of a step's cost, so many of them
+// would otherwise take memory that no limit sees.
+#[test]
+fn short_texts_count_as_copies() {
+    use jdix_store::source::{LargeSource, nar_from_files, nar_hash};
+
+    let archive = nar_from_files([("default.nix", b"1".as_slice(), false)]).unwrap();
+    let source = LargeSource::verify(&archive, &nar_hash(&archive)).unwrap();
+    let used = |body: &str, rounds: usize| {
+        let long = "x".repeat(200);
+        let text = format!(
+            r#"let
+              long = "{long}";
+              path = /{long};
+              named = {{ {long} = 0; }};
+              drv = i: derivation {{
+                name = "a${{toString i}}";
+                system = "x";
+                builder = "b";
+              }};
+              dep = i: builtins.substring 0 0 (drv i).outPath;
+              one = dep 0;
+              two = dep 1;
+              json = builtins.toJSON long;
+              split = "${{long}}-1";
+            in builtins.foldl' (n: i: builtins.seq ({body}) n) 0
+              (builtins.genList (i: i) {rounds})"#
+        );
+        let target = crate::CompatibilityTarget::Nix2_36;
+        let limits = crate::archive::ArchiveProfile::NixpkgsSelection.limits();
+        let (bundle, root) = Bundle::from_archive(&text, &source, &limits).unwrap();
+        let (mut eval, globals) = Eval::new_archive(&root, &bundle, target, &limits).unwrap();
+        eval.evaluate(&root, &globals, 0).unwrap();
+        limits.bulk - eval.bulk
+    };
+    // Leave out the list of rounds and what is shared between them.
+    let each = |body: &str| (used(body, 60) - used(body, 10)) / 50;
+    let base = each("0");
+    for (body, bytes) in [
+        (r#""{long}""#, 200),
+        ("builtins.substring 0 200 long", 200),
+        ("builtins.head (builtins.attrNames named)", 200),
+        ("builtins.fromJSON json", 200),
+        (r#"builtins.fromJSON "{\"{long}\":0}""#, 200),
+        (r#"builtins.fromTOML "a='{long}'""#, 200),
+        (r#"builtins.match "(.*)" long"#, 200),
+        (r#"builtins.split "-" split"#, 200),
+        (r#"builtins.splitVersion split"#, 200),
+        (r#"builtins.parseDrvName split"#, 200),
+        ("builtins.baseNameOf long", 200),
+        (r#"builtins.hashString "sha512" "a""#, 128),
+        ("toString path", 201),
+        (r#"path + "b""#, 202),
+        ("toString 1234567890123456789", 19),
+        ("toString (0 - 1.0e200)", 209),
+        ("toString [ 1000000000 1000000000 ]", 21),
+        ("toString [ true true ]", 3),
+        (r#"builtins.replaceStrings [ "a" ] [ "b" ] long"#, 200),
+        // Two entries, one of them in a map.
+        ("one + two", 1000),
+    ] {
+        let body = body.replace("{long}", &"x".repeat(200));
+        let counted = each(&body) - base;
+        assert!(counted >= bytes, "{body}: {counted} of {bytes}");
     }
 }
 
