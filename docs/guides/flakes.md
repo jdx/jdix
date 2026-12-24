@@ -106,6 +106,8 @@ jdix x nixpkgs#ripgrep nixpkgs#fd -- rg TODO src/
 jdix x .#ci -- cargo clippy
 ```
 
+`jdix x` and `jdix run` refuse a program that a named package only links to outside jdix's store, such as in `/var/lib/cups`.
+
 Run a flake app (`apps.<system>.default`, falling back to the matching package's `mainProgram`) or a named app directly with `jdix run`:
 
 ```sh
