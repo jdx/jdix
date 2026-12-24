@@ -110,7 +110,10 @@ impl<'a> ClosureOptions<'a> {
     /// [super::ClosurePlan::without_sandbox] refuses such builders.
     ///
     /// A Go module that a [PublicGoProxy] has yet to allow is never left to a
-    /// builder.
+    /// builder. One that may have Go is refused if the user's Go settings, read
+    /// from the environment of this process as in [crate::GoSettings::from_env],
+    /// keep any module private. No approval changes that, as the modules it
+    /// asks for are unknown.
     #[must_use]
     pub const fn with_fixed_builders(mut self) -> Self {
         self.fixed_builders = FixedBuilders::Run;
@@ -257,7 +260,10 @@ impl<'a> PlanOptions<'a> {
     /// [super::ClosurePlan::without_sandbox] refuses such builders.
     ///
     /// A Go module that a [PublicGoProxy] has yet to allow is never left to a
-    /// builder.
+    /// builder. One that may have Go is refused if the user's Go settings, read
+    /// from the environment of this process as in [crate::GoSettings::from_env],
+    /// keep any module private. No approval changes that, as the modules it
+    /// asks for are unknown.
     #[must_use]
     pub const fn with_fixed_builders(mut self) -> Self {
         self.fixed_builders = FixedBuilders::Run;

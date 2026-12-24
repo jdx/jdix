@@ -4,7 +4,7 @@
 //! a receipt of every build that succeeded and report the results in graph
 //! order. They differ only in when a node may start.
 
-use super::{BUILDING, BuildCache, BuildGraph, Limits, MaxJobs, Node, Recipe, edge, host_value};
+use super::{BUILDING, BuildCache, BuildGraph, Limits, MaxJobs, Node, Recipe, edge};
 use crate::derivation::fixed::{Fetcher, Fixed, FixedSource};
 use crate::derivation::store::{Built, Context, Pool, StoreOutputs, StorePlan, nix32};
 use crate::derivation::{Derivation, STORE};
@@ -166,6 +166,38 @@ impl BuildGraph {
         self.nodes.iter().filter(build).count()
     }
 
+    /// The builds that a run in the sandbox takes from `cache`, by name, after
+    /// the same audit as there. No builder starts, and nothing is fetched. One
+    /// that depends on anything that `cache` lacks is left out.
+    pub(super) fn finished(&self, cache: &mut BuildCache) -> BTreeSet<&str> {
+        let mut finished = BTreeSet::new();
+        let mut walk = Walk::new(self);
+        for node in &self.nodes {
+            let here = |edge| self.leaves.contains_key(edge) || walk.built.contains_key(edge);
+            if !node.edges.iter().all(here) {
+                continue;
+            }
+            let outputs = match &node.recipe {
+                Recipe::Fixed(fixed) => walk
+                    .sources(node)
+                    .and_then(|inputs| self.fetch(node, fixed, &inputs, None, &mut cache.fixed))
+                    .map(|done| done.outputs),
+                // The number of cores is no part of a recipe.
+                Recipe::Build(drv) => walk.plan(node, drv, true, 1).and_then(|plan| {
+                    let receipt = cache.receipts.get(&plan.directory);
+                    let receipt = receipt.ok_or_else(|| Unsupported("no receipt".into()))?;
+                    reuse(&plan, &receipt.nar_hashes)
+                }),
+            };
+            if outputs.is_ok_and(|outputs| walk.finish(node, &outputs).is_ok())
+                && matches!(node.recipe, Recipe::Build(_))
+            {
+                finished.insert(node.name.as_str());
+            }
+        }
+        finished
+    }
+
     /// Realize every node in the sandbox, with as many builds at once as
     /// the limits allow.
     pub(super) fn execute(
@@ -174,7 +206,7 @@ impl BuildGraph {
         fetcher: Option<&mut Fetcher<'_>>,
         execute: impl Fn(StorePlan) -> Result<Built, BuildError> + Sync,
     ) -> Result<Vec<NodeOutputs>, BuildError> {
-        self.check_host_values(host_value)?;
+        self.check_environment(cache)?;
         let limits = Limits::new(self.max_jobs, self.cores, self.builds());
         if limits.jobs > 1 {
             self.run_concurrently(BUILDING, cache, fetcher, limits, execute)

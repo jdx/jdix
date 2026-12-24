@@ -1,4 +1,5 @@
 //! Fixed-output substitution, fetch selection and shared output identities.
+use super::child::{child, settings};
 use super::*;
 use jdix_nix_build::LocalFlake;
 
@@ -1494,6 +1495,20 @@ fn with_custom_fetcher(script: &str) -> FlakeClosure {
     })
 }
 
+/// Whether the calling test can plan builders with network access here. If not,
+/// it has run in a process without the proxies and Go settings of this one.
+fn without_settings() -> bool {
+    if settings().all(|key| key == "GOENV") {
+        return true;
+    }
+    let status = child(std::thread::current().name().unwrap())
+        .arg("--include-ignored")
+        .status()
+        .unwrap();
+    assert!(status.success());
+    false
+}
+
 fn plan_with_builders(
     dirs: &Dirs,
     closure: &FlakeClosure,
@@ -1511,6 +1526,9 @@ fn plan_with_builders(
 
 #[test]
 fn unknown_fetchers_run_their_builder_only_if_the_host_allows_it() {
+    if !without_settings() {
+        return;
+    }
     let mut cache = FakeCache::new();
     populate(&mut cache, b"", &[BUSYBOX, BUILDER, STDENV, TOOL]);
     add_passt(&mut cache);
@@ -1537,10 +1555,140 @@ fn unknown_fetchers_run_their_builder_only_if_the_host_allows_it() {
     assert!(!cache.requested(PASST));
 }
 
+/// jdix can't see which modules a builder asks for. Nothing is installed for it.
+#[test]
+fn a_builder_with_go_is_refused_if_modules_are_private() {
+    const CHILD: &str = "JDIX_TEST_GO_BUILDER_CHILD";
+    const NAME: &str = "fixed::a_builder_with_go_is_refused_if_modules_are_private";
+    // The environment is that of a whole process.
+    let Some(case) = std::env::var_os(CHILD) else {
+        let home = tempfile::tempdir().unwrap();
+        let file = home.path().join("env");
+        std::fs::write(&file, "GOPRIVATE=private.example\n").unwrap();
+        let file = file.to_str().unwrap();
+        for (case, goenv, goprivate) in [
+            ("refused", "off", "private.example"),
+            ("refused", file, ""),
+            ("refused", "relative", ""),
+            ("planned", "off", ""),
+            ("planned", file, "none"),
+        ] {
+            let status = child(NAME)
+                .env(CHILD, case)
+                .env("GOENV", goenv)
+                .env("GOPRIVATE", goprivate)
+                .status()
+                .unwrap();
+            assert!(status.success(), "{case} {goenv} {goprivate}");
+        }
+        return;
+    };
+    let plan = |closure: &FlakeClosure, cached: &[&str]| {
+        let mut cache = FakeCache::new();
+        populate(&mut cache, b"", &[BUSYBOX, BUILDER, STDENV, TOOL]);
+        populate(&mut cache, b"", cached);
+        add_passt(&mut cache);
+        let plan = plan_with_builders(&Dirs::new(), closure, &cache);
+        (plan, cache.requested(PASST))
+    };
+    let with_go = with_custom_fetcher("go mod download");
+    let (result, helper) = plan(&with_go, &[]);
+    if case == "refused" {
+        let error = result.err().unwrap();
+        assert!(
+            matches!(&error, BuildError::Unsupported(m) if m.starts_with(SRC_DRV)
+                && m.contains("may get Go modules (it runs go)")),
+            "{error}"
+        );
+        assert!(!helper);
+    } else {
+        assert_eq!(result.unwrap().network_builds(), [SRC_DRV]);
+    }
+    // Any other builder still runs, and a cached output needs none.
+    let (result, _) = plan(&with_custom_fetcher("npm ci"), &[]);
+    assert_eq!(result.unwrap().network_builds(), [SRC_DRV]);
+    let (result, _) = plan(&with_go, &[src()]);
+    assert!(result.unwrap().network_builds().is_empty());
+}
+
+/// Nothing is installed for a builder that would go around the user's proxy.
+#[test]
+fn a_program_that_ignores_proxies_stops_the_plan() {
+    const NAME: &str = "fixed::a_program_that_ignores_proxies_stops_the_plan";
+    const PROXY: &str = "http://proxy.example:3128";
+    // The environment is that of a whole process.
+    if std::env::var("https_proxy").as_deref() != Ok(PROXY) {
+        let status = child(NAME).env("https_proxy", PROXY).status().unwrap();
+        assert!(status.success());
+        return;
+    }
+    const FETCHER: &str = "/nix/store/wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww-yarn-berry-4-fetcher-1.2.3";
+    let with_fetcher = |script: &str| {
+        let mut closure = with_custom_fetcher(script);
+        let source = &mut closure.derivations.get_mut(SRC_DRV).unwrap().json;
+        let srcs = source["inputs"]["srcs"].as_array_mut().unwrap();
+        srcs.push(json!(base(FETCHER)));
+        closure
+    };
+    let plan = |closure: &FlakeClosure, cached: &[&str]| {
+        let mut cache = FakeCache::new();
+        populate(&mut cache, b"", &[BUSYBOX, BUILDER, STDENV, TOOL]);
+        cache.add(FETCHER, Node::Dir(vec![]), &[]);
+        populate(&mut cache, b"", cached);
+        add_passt(&mut cache);
+        let plan = plan_with_builders(&Dirs::new(), closure, &cache);
+        (plan, cache.requested(PASST))
+    };
+    let (result, helper) = plan(&with_fetcher("exit 1"), &[]);
+    let error = result.err().unwrap();
+    assert!(
+        matches!(&error, BuildError::Unsupported(m)
+            if m.contains("yarn-berry-4-fetcher-1.2.3, which ignores proxies or")),
+        "{error}"
+    );
+    assert!(!helper);
+    // Any other program is given the proxy, and a cached output needs none.
+    let (result, _) = plan(&with_custom_fetcher("exit 1"), &[]);
+    assert_eq!(result.unwrap().network_builds(), [SRC_DRV]);
+    let (result, _) = plan(&with_fetcher("exit 1"), &[src()]);
+    assert!(result.unwrap().network_builds().is_empty());
+}
+
+/// Nothing is installed for a builder that can't reach the user's proxy.
+#[test]
+fn a_proxy_on_this_machine_stops_the_plan() {
+    const NAME: &str = "fixed::a_proxy_on_this_machine_stops_the_plan";
+    const PROXY: &str = "http://localhost:3128";
+    // The environment is that of a whole process.
+    if std::env::var("all_proxy").as_deref() != Ok(PROXY) {
+        let status = child(NAME).env("all_proxy", PROXY).status().unwrap();
+        assert!(status.success());
+        return;
+    }
+    let mut cache = FakeCache::new();
+    populate(&mut cache, b"", &[BUSYBOX, BUILDER, STDENV, TOOL]);
+    add_passt(&mut cache);
+    let error = plan_with_builders(&Dirs::new(), &with_custom_fetcher("exit 1"), &cache)
+        .err()
+        .unwrap();
+    assert!(
+        matches!(&error, BuildError::Unsupported(m) if m.contains("the proxy in all_proxy")),
+        "{error}"
+    );
+    assert!(!cache.requested(PASST));
+    // No builder runs here, and jdix can use it for its own downloads.
+    let mut cache = FakeCache::new();
+    populate(&mut cache, b"", &[BUSYBOX, BUILDER, STDENV, TOOL]);
+    plan_with_builders(&Dirs::new(), &super::closure(), &cache).unwrap();
+}
+
 /// `pasta` runs on the host, so a trusted key for packages is not enough.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_cache_cannot_replace_the_network_helper() {
+    if !without_settings() {
+        return;
+    }
     let mut cache = FakeCache::new();
     populate(&mut cache, b"", &[BUSYBOX, BUILDER, STDENV, TOOL]);
     add_passt(&mut cache);
@@ -1571,6 +1719,9 @@ fn a_cache_cannot_replace_the_network_helper() {
 
 #[test]
 fn a_native_sibling_is_fetched_rather_than_built() {
+    if !without_settings() {
+        return;
+    }
     let mut closure = with_second_source();
     let first = &mut closure.derivations.get_mut(SRC_DRV).unwrap().json;
     first.as_object_mut().unwrap().remove("structuredAttrs");
@@ -1584,6 +1735,9 @@ fn a_native_sibling_is_fetched_rather_than_built() {
 /// The package does not need the second one, so it is no choice.
 #[test]
 fn a_sibling_that_the_package_does_not_need_is_left_out() {
+    if !without_settings() {
+        return;
+    }
     let mut closure = with_second_source();
     let first = &mut closure.derivations.get_mut(SRC_DRV).unwrap().json;
     first.as_object_mut().unwrap().remove("structuredAttrs");
@@ -1602,6 +1756,9 @@ fn a_sibling_that_the_package_does_not_need_is_left_out() {
 /// hash and so the same path.
 #[test]
 fn a_builder_that_copies_the_same_output_gives_way_to_its_input() {
+    if !without_settings() {
+        return;
+    }
     for native in [true, false] {
         let mut closure = with_second_source();
         let outer = &mut closure.derivations.get_mut(SRC_DRV).unwrap().json;
@@ -1657,6 +1814,18 @@ fn a_builder_never_runs_for_a_weak_hash() {
 #[test]
 #[ignore = "requires Linux Bubblewrap and MISE_PKG_TEST_STATIC_SH pointing to a trusted static BusyBox"]
 fn a_fixed_output_builder_is_held_to_its_hash() {
+    const NAME: &str = "fixed::a_fixed_output_builder_is_held_to_its_hash";
+    const CHILD: &str = "JDIX_TEST_FIXED_CHILD";
+    // The environment is that of a whole process.
+    if std::env::var_os(CHILD).is_none() {
+        for proxy in [None, Some("http://proxy.example:3128")] {
+            let mut command = child(NAME);
+            command.arg("--include-ignored").env(CHILD, "1");
+            command.envs(proxy.map(|proxy| ("ftp_proxy", proxy)));
+            assert!(command.status().unwrap().success(), "{proxy:?}");
+        }
+        return;
+    }
     let shell = fs::read(std::env::var_os("MISE_PKG_TEST_STATIC_SH").unwrap()).unwrap();
     let mut cache = FakeCache::new();
     populate(&mut cache, &shell, &[BUSYBOX, BUILDER, STDENV, TOOL]);
@@ -1664,11 +1833,6 @@ fn a_fixed_output_builder_is_held_to_its_hash() {
     // It has a name server, but no variable that jdix does not pass on.
     // One of the host replaces the derivation's.
     let proxy = std::env::var("ftp_proxy").unwrap_or("kept".into());
-    // No builder gets a password.
-    if proxy.contains('@') {
-        return;
-    }
-    let proxy = proxy.replace('\'', r"'\''");
     let script = |text: &str| {
         format!(
             "test -z \"${{MISE_PKG_TEST_STATIC_SH+x}}\" || exit 3\n\
@@ -1697,4 +1861,60 @@ fn a_fixed_output_builder_is_held_to_its_hash() {
             && reason.contains("hash mismatch") && reason.contains("but the builder produced")),
         "{error}"
     );
+}
+
+/// Go in a builder that nothing gave away fails rather than to send a private
+/// name. The settings themselves are not for the builder either.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires Linux Bubblewrap and MISE_PKG_TEST_STATIC_SH pointing to a trusted static BusyBox"]
+fn a_builder_without_a_sign_of_go_gets_go_switched_off() {
+    const NAME: &str = "fixed::a_builder_without_a_sign_of_go_gets_go_switched_off";
+    const CHILD: &str = "JDIX_TEST_GO_OFF_CHILD";
+    // The environment is that of a whole process.
+    if std::env::var_os(CHILD).is_none() {
+        let run = |goprivate: &str| {
+            let output = child(NAME)
+                .args(["--include-ignored", "--nocapture"])
+                .env(CHILD, "1")
+                .env("GOPRIVATE", goprivate)
+                .output()
+                .unwrap();
+            let log = String::from_utf8_lossy(&output.stderr).into_owned();
+            assert!(output.status.success(), "{log}");
+            let find = |start: &str| {
+                let line = log.lines().find_map(|line| line.strip_prefix(start));
+                line.unwrap_or_else(|| panic!("{log}")).to_owned()
+            };
+            (find("go is "), find("recipe "))
+        };
+        let (off, recipe) = run("private.example");
+        assert_eq!(off, "off none off .");
+        let (unset, same) = run("");
+        assert_eq!(unset, "   .");
+        // The recipe says nothing about the settings.
+        assert_eq!(recipe, same);
+        return;
+    }
+    let shell = fs::read(std::env::var_os("MISE_PKG_TEST_STATIC_SH").unwrap()).unwrap();
+    let mut cache = FakeCache::new();
+    populate(&mut cache, &shell, &[BUSYBOX, BUILDER, STDENV, TOOL]);
+    add_passt(&mut cache);
+    // Their names in the script would be a sign of Go.
+    let closure = with_custom_fetcher(
+        "go=GO; eval \"all=\\\"\\$\"$go\"PROXY \\$\"$go\"NOPROXY \\$\"$go\"SUMDB \\$\"$go\"PRIVATE.\\\"\"\n\
+         echo \"go is $all\" >&2\necho 'fetched source' > $out\n",
+    );
+    let dirs = Dirs::new();
+    let package = plan_with_builders(&dirs, &closure, &cache)
+        .unwrap()
+        .execute_trusted(
+            &mut BuildCache::default(),
+            no_upstream,
+            &dirs.prefix,
+            &dirs.prefix,
+        )
+        .unwrap();
+    let built = package.built.iter().find(|built| built.drv == SRC_DRV);
+    eprintln!("recipe {}", built.unwrap().recipe_id);
 }

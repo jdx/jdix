@@ -16,9 +16,11 @@ pub use develop::{
 };
 
 mod fixed;
+mod go_builder;
 mod graph;
 mod native;
 mod output_checks;
+mod proxy;
 mod references;
 mod relocated;
 pub(crate) mod store;
@@ -63,11 +65,11 @@ const PLAIN_ATTRS: [&str; 6] = [
 /// which it sets when cross-compiling. The names contain the target platform.
 const CRANE_PREFIX: &str = "__CRANE_EXPORT_";
 
-/// The host variables a fixed-output builder may read when its derivation
-/// lists them in `impureEnvVars`. Any derivation can list any name, and these
-/// builders have network access, so a token in the environment of whoever runs
-/// jdix must not reach one.
-const IMPURE_VARIABLES: [&str; 11] = [
+/// The host variables that every builder of a fixed output gets, whether its
+/// derivation lists them in `impureEnvVars` or not. Without them it would go
+/// around the user's proxy, or fail where that is the only way out. The output
+/// has to match its hash whatever they say.
+const PROXY_VARIABLES: [&str; 10] = [
     "http_proxy",
     "https_proxy",
     "ftp_proxy",
@@ -78,17 +80,22 @@ const IMPURE_VARIABLES: [&str; 11] = [
     "FTP_PROXY",
     "ALL_PROXY",
     "NO_PROXY",
-    "GOPROXY",
 ];
 
-/// The `value` of the host for a variable of [IMPURE_VARIABLES] that a builder
-/// is about to get. One that has or may have a secret is refused rather than
-/// left out: without its `GOPROXY`, Go would ask the public proxy for private
-/// modules.
+/// The other host variable such a builder may read, if its derivation lists it.
+/// Any derivation can list any name, and these builders have network access, so
+/// a token in the environment of whoever runs jdix must not reach one.
+const GOPROXY: &str = "GOPROXY";
+
+/// The `value` of the host for a variable that a fixed-output builder is about
+/// to get, see [Derivation::impure_variables]. One that has or may have a secret
+/// is refused rather than left out: without its `GOPROXY`, Go would ask the
+/// public proxy for private modules, and without the others a builder would go
+/// around the user's proxy.
 fn check_impure_value(name: &str, value: &str) -> Result<(), BuildError> {
     let refuse = |what: &str, instead: &str| {
         Err(Unsupported(format!(
-            "a fixed-output builder asks for {name}, which has {what} here. The builder has \
+            "a fixed-output builder gets {name}, which has {what} here. The builder has \
              network access and could send it anywhere. Unset {name}, or use a proxy {instead}"
         )))
     };
@@ -244,11 +251,13 @@ impl Derivation {
         Ok(drv)
     }
 
-    /// Host variables that a fixed-output derivation asks for and that
-    /// [IMPURE_VARIABLES] allows.
+    /// The variables of the host that the builder of a fixed output gets: all
+    /// [PROXY_VARIABLES], and [GOPROXY] if the derivation lists it. One that the
+    /// derivation sets itself, in upper or lower case, keeps its value unless
+    /// it is listed.
     fn impure_variables(&self) -> Vec<&str> {
-        let names: Vec<&str> = match (&self.pin, &self.structured_attrs) {
-            (None, _) => Vec::new(),
+        let listed: Vec<&str> = match (&self.pin, &self.structured_attrs) {
+            (None, _) => return Vec::new(),
             (_, Some(attrs)) => attrs
                 .get("impureEnvVars")
                 .and_then(|names| names.as_array())
@@ -260,21 +269,46 @@ impl Derivation {
                 .map(|names| names.split_whitespace().collect())
                 .unwrap_or_default(),
         };
+        let attrs = self.structured_attrs.as_ref();
+        let nested = attrs.and_then(|attrs| attrs.get("env")?.as_object());
+        let own = |name: &str| {
+            [name.to_ascii_lowercase(), name.to_ascii_uppercase()]
+                .iter()
+                .any(|name| {
+                    self.env.contains_key(name)
+                        || [attrs, nested]
+                            .iter()
+                            .flatten()
+                            .any(|attrs| attrs.contains_key(name))
+                })
+        };
+        let proxies = PROXY_VARIABLES.into_iter();
+        let mut names: Vec<_> = proxies
+            .filter(|name| listed.contains(name) || !own(name))
+            .collect();
+        names.extend(listed.contains(&GOPROXY).then_some(GOPROXY));
         names
-            .into_iter()
-            .filter(|name| IMPURE_VARIABLES.contains(name))
-            .collect()
     }
 
-    /// Fail if this builder would get a value of the host that it may not have,
-    /// see [check_impure_value]. `var` reads a variable of the host.
-    fn check_impure_values(&self, var: impl Fn(&str) -> Option<String>) -> Result<(), BuildError> {
-        self.impure_variables()
-            .into_iter()
-            .try_for_each(|name| match var(name) {
-                Some(value) => check_impure_value(name, &value),
-                None => Ok(()),
-            })
+    /// Fail if this builder would go around the proxy of the user, would get a
+    /// value of the host that it may not have, see [check_impure_value], or
+    /// would use a proxy on this machine, which it can't reach. `var` reads a
+    /// variable of the host.
+    fn check_impure_values(
+        &self,
+        var: impl Fn(&str) -> Option<String>,
+        lookup: proxy::Lookup,
+    ) -> Result<(), BuildError> {
+        // First, as another proxy would not help it.
+        if let Some(builder) = proxy::Downloader::new(self) {
+            builder.check(&var)?;
+        }
+        let names = self.impure_variables().into_iter();
+        let set: Vec<_> = names.filter_map(|name| Some((name, var(name)?))).collect();
+        for (name, value) in &set {
+            check_impure_value(name, value)?;
+        }
+        proxy::check(&self.name, &set, lookup)
     }
 
     fn validate(&self, name: &str) -> Result<(), BuildError> {
@@ -877,6 +911,24 @@ impl BuildPlan {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn validate_store_build_json(name: &str, text: &str) -> Result<(), BuildError> {
     Derivation::parse(name, text)?.validate_store_build(name)
+}
+
+/// Fail if the builder of this fixed output could not start with the
+/// environment of this process: it may ask for Go modules that the user's Go
+/// settings keep private, would get a secret, or would go around the user's
+/// proxy or can't reach it. `path` is that of the derivation. This looks up no host.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn check_fixed_builder(path: &str, name: &str, text: &str) -> Result<(), BuildError> {
+    let drv = Derivation::parse_fixed(name, text)?;
+    if let Some(builder) = go_builder::GoBuilder::new(path, &drv) {
+        builder.check(|name| std::env::var_os(name))?;
+    }
+    drv.check_impure_values(host_value, proxy::Lookup::No)
+}
+
+/// A variable of the host, for a builder.
+fn host_value(name: &str) -> Option<String> {
+    Some(std::env::var_os(name)?.to_string_lossy().into_owned())
 }
 
 /// Whether the builder of a fixed-output derivation can run, or why not.
