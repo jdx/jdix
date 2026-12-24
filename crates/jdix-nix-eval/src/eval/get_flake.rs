@@ -111,7 +111,11 @@ impl<'a> Eval<'a> {
     // Bind the flake and its locked inputs to verified trees. Nothing is
     // evaluated until the returned thunk is forced.
     fn pinned_flake(&mut self, reference: &Reference) -> Result<Id> {
-        let invalid = |err| Error::Inputs(Box::new(err));
+        // Name the flake: its lock is not the one of the flake that is evaluated.
+        let invalid = |err| {
+            let named = locked_inputs::at_node(&reference.source.to_string(), err);
+            Error::Inputs(Box::new(named))
+        };
         let dir = reference.dir.as_str();
         let (tree, info) = match &reference.source {
             Source::GitHub {

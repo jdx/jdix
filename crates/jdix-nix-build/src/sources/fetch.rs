@@ -63,6 +63,7 @@ pub use lock::{
 };
 pub use locked::{LockedFetchPolicy, LockedFetches};
 pub use notice::printable_text;
+pub(crate) use notice::{evaluation_text, inputs_text};
 pub use substitute::MissingPaths;
 
 /// Uncompressed NARs for every non-root node of a pinned v7 flake lock,

@@ -375,6 +375,56 @@ fn deep_locks_need_little_memory() {
     assert!(peak() - before < LIMIT);
 }
 
+// An error in a binding of a file whose name has a line break.
+fn at(error: jdix_nix_eval::Error) -> jdix_nix_eval::Error {
+    jdix_nix_eval::Error::At {
+        file: "f\nerror: x".into(),
+        line: 1,
+        column: 2,
+        error: Box::new(error),
+    }
+}
+
+#[test]
+fn a_throw_keeps_its_lines() {
+    use crate::{FetchedSources, Installable};
+    use jdix_nix_eval::Error;
+    let throw = || Error::Throw("Too old.\nerror: \u{1b}[2Jrun x\r\n\n  y\u{202e}\n".into());
+    let shown = "Too old.\n    error: \\u{1b}[2Jrun x\n    \n      y\\u{202e}";
+    let position = "\n  while evaluating the binding at f\\u{a}error: x:1:2";
+    let select = |err| FetchedSources::selection_error(Installable::Package("x"), err).to_string();
+    let start = "invalid build input: flake package: ";
+    assert_eq!(select(throw()), format!("{start}{shown}"));
+    assert_eq!(select(at(throw())), format!("{start}{shown}{position}"));
+    // While the declarations of an input are compared with the lock.
+    let checking = Error::Inputs(Box::new(locked_inputs::Error::AtNode {
+        node: "a\nb".into(),
+        error: Box::new(locked_inputs::Error::Flake(throw())),
+    }));
+    assert_eq!(
+        select(checking),
+        format!(
+            "flake.lock: checking flake inputs: flake node \"a\\nb\": checking flake \
+             declarations: {shown}"
+        )
+    );
+    // Other text from a flake has no line breaks.
+    let missing = Error::MissingAttribute(vec!["a\nb".into()]);
+    let text = crate::sources::fetch::evaluation_text(&missing);
+    assert_eq!(text, "does not provide attribute 'a\\u{a}b'");
+
+    let flake = r#"{ inputs = throw "Too old.\nerror: run x"; outputs = _: { }; }"#;
+    let locking = FlakeLocker::new(flake, None)
+        .resolve(|_| -> io::Result<io::Empty> { unreachable!() })
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(
+        locking.starts_with("flake.nix: error: Too old.\n    error: run x"),
+        "{locking}"
+    );
+}
+
 // The start of a message picks the prefix, and a flake chooses names and what it throws.
 #[test]
 fn a_flake_cannot_choose_the_prefix() {
@@ -394,6 +444,16 @@ fn a_flake_cannot_choose_the_prefix() {
         "{text}"
     );
     assert_clean(&text);
+    // Not in an expression: there it is about the lock that `builtins.getFlake` reads.
+    let other = locked_inputs::Error::AtNode {
+        node: "github:o/r/x".into(),
+        error: Box::new(locked_inputs::Error::InvalidLock),
+    };
+    assert_eq!(
+        error(at(Error::Inputs(Box::new(other)))),
+        "invalid build input: flake package: checking flake inputs: flake node \"github:o/r/x\": \
+         invalid flake lock structure\n  while evaluating the binding at f\\u{a}error: x:1:2"
+    );
     // A build log keeps its lines.
     assert_eq!(
         BuildError::Invalid("builder:\n\ta\u{1b}[0m".into()).to_string(),

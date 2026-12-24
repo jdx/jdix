@@ -1,5 +1,6 @@
 //! Names and reasons from a lock, a URL or a server, made safe to print.
 use super::lock::reference::redact_url;
+use jdix_nix_eval::{Error, locked_inputs};
 
 const MAX_LABEL: usize = 80;
 const MAX_REASON: usize = 200;
@@ -43,6 +44,53 @@ pub fn printable_text(text: &str) -> String {
         }
     }
     out
+}
+
+/// The text of an evaluation error for a [BuildError](crate::BuildError) whose message
+/// keeps its lines. A `throw` often explains in several lines what to do, so its line
+/// breaks stay. Its further lines are indented, so none looks like a message of its own.
+/// All other text from a flake, such as a name, loses its line breaks.
+pub(crate) fn evaluation_text(err: &Error) -> String {
+    let text = err.to_string();
+    match err {
+        Error::Throw(_) | Error::Abort(_) => {
+            let lines = text.trim_end().lines().map(printable_text);
+            lines.collect::<Vec<_>>().join("\n    ")
+        }
+        Error::At { error, .. } => match text.strip_prefix(&error.to_string()) {
+            // Only the line break before the position is jdix's own.
+            Some(position) => format!(
+                "{}\n  {}",
+                evaluation_text(error),
+                printable_text(position.trim_start())
+            ),
+            None => printable_text(&text),
+        },
+        Error::Inputs(error) => around(&text, &error.to_string(), &inputs_text(error)),
+        _ => printable_text(&text),
+    }
+}
+
+/// As [evaluation_text], for a lock that does not fit its flakes.
+pub(crate) fn inputs_text(err: &locked_inputs::Error) -> String {
+    let text = err.to_string();
+    match err {
+        locked_inputs::Error::AtNode { error, .. } => {
+            around(&text, &error.to_string(), &inputs_text(error))
+        }
+        locked_inputs::Error::Flake(error) => {
+            around(&text, &error.to_string(), &evaluation_text(error))
+        }
+        _ => printable_text(&text),
+    }
+}
+
+// `text`, which ends with the error inside it, with `shown` for that error.
+fn around(text: &str, inner: &str, shown: &str) -> String {
+    match text.strip_suffix(inner) {
+        Some(before) => printable_text(before) + shown,
+        None => printable_text(text),
+    }
 }
 
 fn is_unprintable(c: char) -> bool {

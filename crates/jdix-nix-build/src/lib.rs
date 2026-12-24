@@ -252,7 +252,30 @@ impl std::fmt::Display for Message<'_> {
         // jdix's own words that such a message starts with. Text from a flake only
         // comes after them, or it could choose the prefix.
         let starts = |words: &[&str]| words.iter().any(|word| self.text.starts_with(word));
-        let prefix = if starts(&["flake.lock", "the new flake.lock", "flake declarations: "]) {
+        // Their text has [evaluation_text](sources), which chose the line breaks.
+        let lines = || {
+            let text = text.to_string();
+            let lines = text.split('\n').map(printable_text);
+            lines.collect::<Vec<_>>().join("\n")
+        };
+        if starts(&[
+            "flake.lock: checking flake inputs: ",
+            "flake declarations: ",
+        ]) {
+            return f.write_str(&lines());
+        }
+        if starts(&["flake.nix: error: "]) {
+            return write!(f, "{}{}", self.input, lines());
+        }
+        if starts(&[
+            "flake package: ",
+            "flake dev shell: ",
+            "flake app: ",
+            "flake installable: ",
+        ]) {
+            return write!(f, "{}{}", self.derivation, lines());
+        }
+        let prefix = if starts(&["flake.lock", "the new flake.lock"]) {
             ""
         } else if starts(&[
             "input '",
