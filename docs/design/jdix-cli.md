@@ -1236,7 +1236,8 @@ the like) with a literal string, integer or boolean value. Those reach jdix's
 could change evaluation (`pure-eval`, `allow-import-from-derivation = true`,
 `allow-unsafe-native-code-during-evaluation` and any name not on the list) still fail
 it. This is about the flake that a command names. The `nixConfig` of its locked inputs is
-ignored whatever it has, without a question or a warning, as in Nix 2.36.0.
+ignored whatever it has, without a question or a warning, as in Nix 2.36.0. So is that of
+a flake that `builtins.getFlake` loads, but its values must be literals.
 
 ## direnv `use flake`
 
