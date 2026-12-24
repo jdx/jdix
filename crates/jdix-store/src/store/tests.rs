@@ -992,6 +992,31 @@ fn only_the_links_nixos_makes_may_leave_the_store() {
     }
 }
 
+/// Tells whether anything opens, reads, writes or changes a file, by whatever
+/// path it gets there.
+#[cfg(target_os = "linux")]
+struct Watch(std::os::fd::OwnedFd);
+
+#[cfg(target_os = "linux")]
+impl Watch {
+    fn new(path: &Path) -> Self {
+        use rustix::fs::inotify;
+        let watch = inotify::init(inotify::CreateFlags::NONBLOCK).unwrap();
+        inotify::add_watch(&watch, path, inotify::WatchFlags::ALL_EVENTS).unwrap();
+        Self(watch)
+    }
+
+    fn touched(&self) -> bool {
+        match rustix::io::read(&self.0, &mut [0; 4096][..]) {
+            Ok(_) => true,
+            Err(error) => {
+                assert_eq!(error, rustix::io::Errno::AGAIN);
+                false
+            }
+        }
+    }
+}
+
 /// systemd has `lib/environment.d/99-environment.conf`, which climbs from its
 /// place in the Nix store to `/`. In a private store the same text leads to
 /// some other file, which nothing may read or change.
@@ -1020,6 +1045,8 @@ fn a_link_climbing_to_etc_environment_is_only_text() {
     fs::write(&decoy, "decoy").unwrap();
     fs::set_permissions(&decoy, fs::Permissions::from_mode(0o600)).unwrap();
     let before = decoy.metadata().unwrap();
+    #[cfg(target_os = "linux")]
+    let watch = Watch::new(&decoy);
 
     let bytes = archive(TARGET);
     let cache = Cache::new(&bytes, &bytes);
@@ -1027,14 +1054,19 @@ fn a_link_climbing_to_etc_environment_is_only_text() {
     let root = &installed[0].path;
     let link = root.join("lib/environment.d/99-environment.conf");
     assert_eq!(fs::read_link(&link).unwrap().as_os_str(), TARGET);
-    assert_eq!(fs::read(&link).unwrap(), b"decoy");
     // Hashed again from the disk, as signed.
     assert_eq!(cache.install(&store).unwrap(), installed);
+    #[cfg(target_os = "linux")]
+    assert!(!watch.touched());
     let after = decoy.metadata().unwrap();
     assert_eq!(
         (after.mode(), after.mtime(), after.mtime_nsec()),
         (before.mode(), before.mtime(), before.mtime_nsec())
     );
+    // It does lead there, and the watch would have told.
+    assert_eq!(fs::read(&link).unwrap(), b"decoy");
+    #[cfg(target_os = "linux")]
+    assert!(watch.touched());
     // The absolute form isn't what the cache signed.
     let directory = link.parent().unwrap();
     fs::set_permissions(directory, fs::Permissions::from_mode(0o700)).unwrap();
