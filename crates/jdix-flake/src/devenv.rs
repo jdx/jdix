@@ -1155,10 +1155,15 @@ fn record(env: &DevEnvironment, cores: Option<u32>, prefix: String) -> Result<Ca
                 "value": items.iter().map(|i| logical(i)).collect::<Vec<_>>(),
             }),
             ShellVariable::Associative(items) => {
+                let mut taken: BTreeMap<String, usize> = BTreeMap::new();
+                for key in items.keys() {
+                    *taken.entry(recorded_dir(key)).or_default() += 1;
+                }
                 let key = |key: &String| {
                     let recorded = recorded_dir(key);
-                    // Never drop an element for one that has this key itself.
-                    if items.contains_key(&recorded) {
+                    // Never drop an element because another one gets or has
+                    // the same key.
+                    if taken[&recorded] > 1 {
                         key.clone()
                     } else {
                         recorded
@@ -2284,6 +2289,8 @@ eval \"${shellHook:-}\"
             ("/build/x".to_owned(), "project"),
             (format!("{build}/x"), "setup"),
             (format!("{build}/y"), "setup"),
+            (format!("{build}:/build"), "first"),
+            (format!("/build:{build}"), "second"),
         ];
         env.variables.insert(
             "keys".into(),
@@ -2294,13 +2301,15 @@ eval \"${shellHook:-}\"
         assert_eq!(value("mine"), "/build/out:/build");
         assert_eq!(value("minePath"), "/build/file");
         assert_eq!(value("other"), "/private/tmp/dAb3xYz/b/work2");
-        // Both elements stay when they would get one key.
+        // All elements stay when several would get one key.
         assert_eq!(
             value("keys"),
             json!({
                 "/build/x": "project",
                 "/private/tmp/dAb3xYz/b/work/x": "setup",
                 "/build/y": "setup",
+                "/private/tmp/dAb3xYz/b/work:/build": "first",
+                "/build:/private/tmp/dAb3xYz/b/work": "second",
             })
         );
     }
