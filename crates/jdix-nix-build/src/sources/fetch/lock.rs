@@ -1744,7 +1744,7 @@ where
         let Some(text) = flake_lock else {
             return Ok(None);
         };
-        let graph = Graph::parse(text).map_err(|err| in_input(path, err))?;
+        let graph = Graph::parse(text).map_err(|err| in_lock_of(path, err))?;
         self.olds.push(OldLock {
             graph,
             prefix: path.to_vec(),
@@ -1881,6 +1881,19 @@ fn override_option(input: &str) -> String {
 
 fn in_input(path: &[String], err: BuildError) -> BuildError {
     let context = |message: String| format!("input '{}': {message}", path.join("/"));
+    match err {
+        BuildError::Invalid(message) => BuildError::Invalid(context(message)),
+        BuildError::Unsupported(message) => BuildError::Unsupported(context(message)),
+        other => other,
+    }
+}
+
+// An error of [Graph::parse] starts with the name of the file.
+fn in_lock_of(path: &[String], err: BuildError) -> BuildError {
+    let context = |message: String| match message.strip_prefix("flake.lock") {
+        Some(rest) => format!("flake.lock of input '{}'{rest}", path.join("/")),
+        None => message,
+    };
     match err {
         BuildError::Invalid(message) => BuildError::Invalid(context(message)),
         BuildError::Unsupported(message) => BuildError::Unsupported(context(message)),

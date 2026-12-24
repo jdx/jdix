@@ -14,6 +14,7 @@ mod arguments;
 mod immutable_links;
 mod kept_overrides;
 mod local_inputs;
+mod messages;
 mod origins;
 mod relative_flakes;
 mod relative_parents;

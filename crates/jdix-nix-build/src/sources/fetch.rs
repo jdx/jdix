@@ -616,7 +616,8 @@ impl FetchedSources {
         let withheld = if self.unavailable.is_empty() {
             BTreeMap::new()
         } else {
-            locked_inputs::withheld(&self.lock, &self.unavailable).map_err(lock_error)?
+            locked_inputs::withheld(&self.lock, &self.unavailable)
+                .map_err(|err| lock_error(&self.lock, err))?
         };
         let labels = self.labels.iter();
         Ok(labels
@@ -687,13 +688,13 @@ fn authenticated_pins(
 ) -> Result<(Pins, BTreeMap<String, String>), BuildError> {
     super::check_lock_size(lock.len())?;
     if Sha256::digest(lock)[..] != lock_sha256 {
-        return Err(BuildError::Invalid("flake lock digest mismatch".into()));
+        return Err(BuildError::Invalid("flake.lock digest mismatch".into()));
     }
     if !set_aside {
-        let pins = locked_inputs::fetch_pins(lock).map_err(lock_error)?;
+        let pins = locked_inputs::fetch_pins(lock).map_err(|err| lock_error(lock, err))?;
         return Ok((pins, BTreeMap::new()));
     }
-    let found = locked_inputs::fetch_available_pins(lock).map_err(lock_error)?;
+    let found = locked_inputs::fetch_available_pins(lock).map_err(|err| lock_error(lock, err))?;
     let reasons = found.unavailable.into_iter();
     let reasons = reasons.map(|(label, err)| (label, err.to_string()));
     Ok((found.pins, reasons.collect()))
@@ -747,8 +748,35 @@ impl Accept {
     };
 }
 
-fn lock_error(err: locked_inputs::Error) -> BuildError {
-    let message = format!("flake lock: {err}");
+/// What is wrong with `lock`, and with which of its inputs.
+pub(super) fn lock_message(lock: &str, err: &locked_inputs::Error) -> String {
+    let lock = serde_json::from_str(lock).unwrap_or_default();
+    locked_message(err, |label| lock::downloaded::input_name(&lock, label))
+}
+
+// An error of the evaluator has the label of the node, such as `nixpkgs_2`. `name`
+// makes it the input's name.
+fn locked_message(err: &locked_inputs::Error, name: impl Fn(&str) -> String) -> String {
+    use locked_inputs::Error;
+    let (label, reason) = match err {
+        Error::AtNode { node, error } => (node, error.to_string()),
+        Error::UnsupportedSource(node) => (node, "unsupported locked source".to_owned()),
+        Error::UnsupportedFeature { node, feature } => {
+            (node, format!("unsupported locked source: {feature}"))
+        }
+        Error::InvalidSource(node) => (node, "invalid locked source".to_owned()),
+        Error::Unlocked(node) => (node, "missing narHash or other source pin".to_owned()),
+        other => return format!("flake.lock: {other}"),
+    };
+    format!("flake.lock: {}: {reason}", name(label))
+}
+
+fn lock_error(lock: &str, err: locked_inputs::Error) -> BuildError {
+    let message = lock_message(lock, &err);
+    locked_error(message, err)
+}
+
+fn locked_error(message: String, err: locked_inputs::Error) -> BuildError {
     match err {
         locked_inputs::Error::UnsupportedSource(_)
         | locked_inputs::Error::UnsupportedFeature { .. } => BuildError::Unsupported(message),

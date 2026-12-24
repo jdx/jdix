@@ -3,10 +3,11 @@
 //! path cannot.
 
 use super::graph::Node;
+use super::names_local_path;
 use super::reference::{self, Attrs};
-use super::{in_input, names_local_path};
 use crate::BuildError;
-use crate::sources::fetch::lock_error;
+use crate::sources::fetch::notice::printable_text;
+use crate::sources::fetch::{locked_error, locked_message};
 use jdix_nix_eval::locked_inputs::{Error, FetchPin, Location, fetch_pins};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -35,8 +36,8 @@ fn is_store_source(node: &Node) -> bool {
 /// Where evaluation fetches the source of a locked entry, or why it refuses that.
 pub(super) fn fetch_pin(label: &str, locked: &Attrs) -> Result<FetchPin, BuildError> {
     // The type of the original only matters for a file.
-    let mut pins =
-        pins(locked, locked, true).map_err(|err| in_input(&[label.to_owned()], lock_error(err)))?;
+    let mut pins = pins(locked, locked, true)
+        .map_err(|err| locked_error(locked_message(&err, |_| format!("input '{label}'")), err))?;
     pins.remove("source")
         .ok_or_else(|| BuildError::Invalid(format!("input '{label}' has no source to fetch")))
 }
@@ -87,6 +88,21 @@ pub(crate) fn check_lock(lock: &str) -> Result<(), BuildError> {
         }
     }
     Ok(())
+}
+
+/// How a message names the node `label` of a lock: by its input path, which the user
+/// can find in a flake.nix, and by the label if that is another name.
+pub(in crate::sources::fetch) fn input_name(lock: &Value, label: &str) -> String {
+    let shown = printable_text(label);
+    match input_paths(lock).remove(label) {
+        Some(path) if path.is_empty() => format!("root node '{shown}'"),
+        Some(path) if path == [label] => format!("input '{shown}'"),
+        Some(path) => format!(
+            "input '{}' (node '{shown}')",
+            printable_text(&path.join("/"))
+        ),
+        None => format!("node '{shown}'"),
+    }
 }
 
 // A shortest input path to each node of a lock.

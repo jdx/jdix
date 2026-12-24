@@ -221,6 +221,31 @@ impl BuildError {
     }
 }
 
+/// What comes before the message of [BuildError::Unsupported] and
+/// [BuildError::Invalid]. They also carry the errors about a flake's lock and
+/// inputs, where no derivation is involved, because a new variant would break
+/// callers that match all of them. Such a message starts with the file or the input.
+fn kind(message: &str, derivation: &'static str, input: &'static str) -> &'static str {
+    let starts = |prefixes: &[&str]| prefixes.iter().any(|prefix| message.starts_with(prefix));
+    if starts(&[
+        "source node ",
+        "cached source node ",
+        "missing source node ",
+        "substituted source node ",
+    ]) {
+        "flake.lock: "
+    } else if starts(&["flake.lock", "the new flake.lock", "flake declarations: "])
+        // An evaluation that stops because flake.nix and flake.lock disagree.
+        || (message.starts_with("flake ") && message.contains(": checking flake inputs: "))
+    {
+        ""
+    } else if starts(&["input '", "flake reference '", "flake.nix: "]) {
+        input
+    } else {
+        derivation
+    }
+}
+
 /// An error of this crate. Its texts can quote URLs from a flake, a lockfile or
 /// a server, so both `Display` and `Debug` leave out what may be a secret in one.
 #[derive(thiserror::Error)]
@@ -236,13 +261,13 @@ pub enum BuildError {
         #[source]
         source: serde_json::Error,
     },
-    #[error("unsupported derivation: {}", Redacted(.0))]
+    #[error("{}{}", kind(.0, "unsupported derivation: ", "not supported: "), Redacted(.0))]
     Unsupported(String),
     /// Evaluation failed. The evaluator's error is kept as it is, so a
     /// caller can match [jdix_nix_eval::Error::MissingAttribute].
     #[error(transparent)]
     Eval(jdix_nix_eval::Error),
-    #[error("invalid build input: {}", Redacted(.0))]
+    #[error("{}{}", kind(.0, "invalid build input: ", ""), Redacted(.0))]
     Invalid(String),
     #[error("private build directory already exists: {0}")]
     Occupied(PathBuf),

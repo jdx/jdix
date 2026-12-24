@@ -104,7 +104,7 @@ impl LocalFlake {
         let lock = if has_lock {
             let bytes = source
                 .file(&format!("{prefix}flake.lock"))
-                .map_err(|err| BuildError::Invalid(format!("local flake.lock: {err}")))?;
+                .map_err(|err| BuildError::Invalid(format!("flake.lock: {err}")))?;
             crate::sources::check_lock_size(bytes.len())?;
             std::str::from_utf8(bytes)
                 .map_err(|_| BuildError::Invalid("flake.lock is not UTF-8".into()))?
@@ -647,7 +647,7 @@ impl LocalFlake {
     fn bound_source(&self, inputs: &FetchedSources) -> Result<LargeSource<'_>, BuildError> {
         if self.lock != inputs.lock() {
             return Err(BuildError::Invalid(
-                "local flake lock does not match fetched inputs".into(),
+                "flake.lock does not match the fetched inputs".into(),
             ));
         }
         Ok(self.source()?)
