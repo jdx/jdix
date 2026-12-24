@@ -221,7 +221,7 @@ fn typed_url_matches(declaration: &Fields, original: &wire::Attrs) -> Result<boo
     if recorded("type") != Some(kind) {
         return Ok(false);
     }
-    if recorded("url").is_some_and(|url| download::same_download_url(url, declared)) {
+    if recorded("url").is_some_and(|url| download::same_typed_url(url, declared)) {
         return Ok(download::attributes_match(&attrs, original));
     }
     // An older jdix recorded a hash in the URL as an attribute here too.

@@ -17,6 +17,8 @@ pub(super) struct Declaration {
     pub reference: Option<Attrs>,
     /// The reference is a Git URL whose options the evaluator does not read.
     pub unread_options: bool,
+    /// The reference is a URL beside a `type`, which is locked as it is written.
+    pub typed: bool,
     /// The parameters in the URL of a download that the lock leaves out, as a
     /// message names them.
     pub ignored: Vec<String>,
@@ -347,6 +349,7 @@ fn declaration(name: &str, value: &Value, depth: usize) -> Result<Declaration, B
         let mut parsed = reference::parse_named(url, named_by)
             .map_err(|err| super::in_input(&[name.to_owned()], err))?;
         declaration.unread_options = !reference::plain_git_options(url);
+        declaration.typed = matches!(named_by, reference::NamedBy::TypedInput { .. });
         let kind = parsed.get("type").and_then(|kind| kind.as_str());
         if named_by == reference::NamedBy::Input && matches!(kind, Some("tarball" | "file")) {
             declaration.ignored = reference::ignored_parameters(url);

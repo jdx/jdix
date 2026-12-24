@@ -274,6 +274,12 @@ pub fn parse_installable(text: &str, home: Option<&Path>) -> Result<Installable>
     // and `shown` needs the whole of it.
     let in_user =
         flake.contains("://") && ["@", "%40", "%2540"].iter().any(|at| fragment.contains(at));
+    if in_user && !valid_port(flake) {
+        return Err(Error::msg(format!(
+            "'{}' is not a valid flake reference",
+            shown(text)
+        )));
+    }
     let flake = match parse_flake(flake, home) {
         Err(_) if in_user => {
             return Err(Error::msg(format!(
@@ -289,6 +295,21 @@ pub fn parse_installable(text: &str, home: Option<&Path>) -> Result<Installable>
         attr: percent_decode(attr),
         outputs,
     })
+}
+
+/// Whether a `scheme://` URL can be requested as far as its port goes. In
+/// `https://user:pass`, the port is the begin of a password.
+fn valid_port(url: &str) -> bool {
+    let Some((_, rest)) = url.split_once("://") else {
+        return true;
+    };
+    let authority = rest.split(['/', '?']).next().unwrap_or(rest);
+    let place = authority.rsplit('@').next().unwrap_or(authority);
+    // The colons of an IPv6 address are in brackets.
+    match place.rsplit(']').next().and_then(|end| end.split_once(':')) {
+        Some((_, port)) => port.bytes().all(|b| b.is_ascii_digit()),
+        None => true,
+    }
 }
 
 /// `text` with its percent-encoding decoded, as in a flake reference.
@@ -374,6 +395,55 @@ mod tests {
             parse_flake("gitlab:a/b", None).unwrap(),
             FlakeRef::Other(_)
         ));
+    }
+
+    #[test]
+    fn a_password_with_a_hash_is_no_attribute() {
+        for scheme in [
+            "https",
+            "git+https",
+            "tarball+https",
+            "HTTPS",
+            "GitHub",
+            "gitlab",
+        ] {
+            for at in ["@", "%40", "%2540"] {
+                for password in ["12#SECRET", "SECRET#x", "a/SECRET#b/SECRET", "a?b#SECRET"] {
+                    let text = format!("{scheme}://user:{password}{at}h.example/x.tar.gz");
+                    if password.starts_with("12") && scheme.to_lowercase().contains("http") {
+                        // `user:12` can be a host with a port.
+                        continue;
+                    }
+                    let shown = match parse_installable(&text, None) {
+                        Err(err) => format!("{err} {err:?}"),
+                        Ok(Installable::Flake { flake, attr, .. }) => {
+                            let err = flake.remote_url().unwrap_err();
+                            assert!(matches!(flake, FlakeRef::Other(_)), "{text} {attr}");
+                            format!("{err} {err:?}")
+                        }
+                        other => panic!("{other:?}"),
+                    };
+                    assert!(!shown.contains("SECRET"), "{text}: {shown}");
+                }
+            }
+        }
+        // An ordinary attribute can have an `@`.
+        for flake in [
+            "https://h.example/x.tar.gz",
+            "https://h.example:8443/x.tar.gz",
+            "https://[::1]:8443/x.tar.gz",
+            "https://h.example",
+            "git+https://u@h.example/x",
+            "git+file:///a:b/c",
+            "github:o/r",
+            "path:/a:b",
+        ] {
+            let text = format!("{flake}#\"pkg@1:2\"");
+            match parse_installable(&text, None).unwrap() {
+                Installable::Flake { attr, .. } => assert_eq!(attr, "\"pkg@1:2\"", "{flake}"),
+                other => panic!("{other:?}"),
+            }
+        }
     }
 
     // As Nix 2.36.0 reads them.

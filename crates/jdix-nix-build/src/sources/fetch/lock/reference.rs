@@ -52,8 +52,8 @@ fn shown(reference: &str) -> String {
 /// the last `@` is replaced. Text without `://` has no userinfo.
 pub(in crate::sources::fetch) fn redact_url(url: &str) -> String {
     // A forge URL can have the user info in its `host` parameter too.
-    let scheme = url.split(':').next().unwrap_or(url);
-    if forge_host(scheme).is_some() || scheme == "flake" {
+    let scheme = url.split(':').next().unwrap_or(url).to_ascii_lowercase();
+    if forge_host(&scheme).is_some() || scheme == "flake" {
         return jdix_core::redact::url(url);
     }
     let Some(start) = url.find("://").map(|i| i + 3) else {

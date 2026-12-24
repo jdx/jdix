@@ -47,7 +47,7 @@ pub fn url(url: &str) -> String {
     let (scheme, rest) = url.split_at(start + end);
     let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     let (authority, mut tail) = rest.split_at(end);
-    if FORGES.contains(&&scheme[start..scheme.len() - 3]) && has_at(tail) {
+    if is_forge(&scheme[start..scheme.len() - 3]) && has_at(tail) {
         // Such a URL has no user info, and rarely a host. So what looks like the
         // host can be a token with an unescaped `/`, `?` or `#`.
         return format!("{scheme}{HIDDEN}");
@@ -65,10 +65,13 @@ pub fn url(url: &str) -> String {
         // After user info, an `@` in the path can be the one that was meant to
         // end it, with an unescaped `@` and `/` in the password.
         let path = &tail[..tail.find(['?', '#']).unwrap_or(tail.len())];
-        if let Some(at) = path.rfind('@').filter(|_| authority.contains('@')) {
+        if let Some(at) = last_at(path).filter(|_| authority.contains('@')) {
             out.push('/');
             out.push_str(HIDDEN);
-            tail = &tail[at + 1..];
+            let end = ["@", "%40", "%2540"]
+                .iter()
+                .find(|end| tail[at..].starts_with(**end));
+            tail = &tail[at + end.map_or(0, |end| end.len())..];
         }
     } else if authority.is_empty() && is_file(&scheme[start..scheme.len() - 3]) {
         // Only a path follows.
@@ -189,11 +192,24 @@ fn without_scheme(text: &str) -> String {
     let mut out = String::new();
     let mut rest = text;
     if let Some((scheme, after)) = text.split_once(':')
-        && (is_file(scheme) || FORGES.contains(&scheme))
+        && (is_file(scheme) || is_forge(scheme))
     {
         // The `@` in `path:/home/a@b` or `github:o/r/pkg@1.2` ends no user info.
-        let path = !FORGES.contains(&scheme) && !after.starts_with("//");
-        if !path && last_at(after).is_some_and(|at| after[..at].contains(':')) {
+        let path = !is_forge(scheme) && !after.starts_with("//");
+        // No owner has an `@`, and no repository one with a branch after it. An owner
+        // without a repository can be cut off by a `?` or `#` in a token.
+        let user = |after: &str| {
+            let base = after.split(['?', '#']).next().unwrap_or(after);
+            let mut parts = base.split('/').filter(|part| !part.is_empty());
+            let (owner, repo) = (parts.next(), parts.next());
+            match repo {
+                None => has_at(after),
+                Some(repo) => owner.is_some_and(has_at) || (has_at(repo) && parts.next().is_some()),
+            }
+        };
+        if (!path && last_at(after).is_some_and(|at| after[..at].contains(':')))
+            || (is_forge(scheme) && user(after))
+        {
             return format!("{scheme}:{HIDDEN}");
         }
     } else if text.starts_with(['/', '.'])
@@ -232,8 +248,15 @@ fn push_tail(out: &mut String, tail: &str) {
 /// Flake references of the form `forge:owner/repo`, or with only a name.
 const FORGES: [&str; 4] = ["github", "gitlab", "sourcehut", "flake"];
 
+fn is_forge(scheme: &str) -> bool {
+    FORGES
+        .iter()
+        .any(|forge| scheme.eq_ignore_ascii_case(forge))
+}
+
 /// Whether `scheme` is one for local paths, which has no user info.
 fn is_file(scheme: &str) -> bool {
+    let scheme = scheme.to_ascii_lowercase();
     scheme == "path" || scheme == "file" || scheme.ends_with("+file")
 }
 
@@ -332,11 +355,18 @@ fn url_end(text: &str, start: usize, host: usize, next_at: &mut NextAt<'_>) -> u
     text[at..].find(ends).map_or(text.len(), |end| at + end)
 }
 
-/// The last `@`, or the last escaped one if there is none.
+/// Where the last `@` is, escaped or not. A package scope such as `/%40scope` is
+/// no end of a user part.
 fn last_at(text: &str) -> Option<usize> {
-    text.rfind('@')
-        .or_else(|| text.rfind("%40").filter(|at| !text[..*at].ends_with('/')))
-        .or_else(|| text.rfind("%2540"))
+    let mut escaped = text.rmatch_indices("%40").map(|(at, _)| at);
+    [
+        text.rfind('@'),
+        escaped.find(|at| !text[..*at].ends_with('/')),
+        text.rfind("%2540"),
+    ]
+    .into_iter()
+    .flatten()
+    .max()
 }
 
 /// Whether `text` can only be an empty host or `host[:port]`.
@@ -446,6 +476,78 @@ fn harmless(key: &str, value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every scheme, place and spelling. A URL that is valid with a secret as its
+    /// host is not here, such as `https://SECRET/x@h`: that host is the one asked.
+    #[test]
+    fn generated_references_show_no_secret() {
+        let forges = ["github", "gitlab", "sourcehut", "flake"];
+        let others = [
+            "https",
+            "http",
+            "ssh",
+            "git+https",
+            "git+ssh",
+            "tarball+https",
+            "file+https",
+        ];
+        let mut count = 0;
+        for (scheme, forge) in forges
+            .iter()
+            .map(|scheme| (*scheme, true))
+            .chain(others.iter().map(|scheme| (*scheme, false)))
+        {
+            for scheme in [scheme.to_owned(), scheme.to_ascii_uppercase()] {
+                for at in ["@", "%40", "%2540"] {
+                    for odd in [
+                        "", "/", "?", "#", "@", "%40", "%2540", "@x/", "%40x/@", "@/x%40",
+                    ] {
+                        let secret = format!("SEC{odd}RET");
+                        let mut texts = vec![
+                            format!("{scheme}://user:{secret}{at}h.example/o/r"),
+                            format!("{scheme}://h.example/o/r?host=user:{secret}{at}h"),
+                            format!("{scheme}://h.example/o/r?ref=user:{secret}{at}h"),
+                            format!("{scheme}://h.example/o/r?dir=user:{secret}{at}h"),
+                            format!("{scheme}://h.example/o/r?token={secret}{at}h"),
+                            format!("{scheme}://h.example/o/r#user:{secret}{at}h"),
+                            format!("{scheme}://h.example/o/https://user:{secret}{at}h/x"),
+                            format!("user:{secret}{at}h.example/o/r"),
+                            format!("//user:{secret}{at}h.example/o/r"),
+                        ];
+                        if forge {
+                            texts.extend([
+                                format!("{scheme}://{secret}{at}h.example/o/r"),
+                                format!("{scheme}:{secret}{at}h.example/o/r"),
+                                format!("{scheme}:user:{secret}{at}h.example/o/r"),
+                                format!("{scheme}:o/r/user:{secret}{at}h"),
+                                format!("{scheme}:o/r?host=user:{secret}{at}h"),
+                                format!("{scheme}:o/r?ref=user:{secret}{at}h"),
+                                format!("{scheme}:o/r?dir=user:{secret}{at}h"),
+                            ]);
+                        } else if odd.is_empty() {
+                            texts.push(format!("{scheme}://{secret}{at}h.example/o/r"));
+                        }
+                        for text in texts {
+                            count += 1;
+                            let shown = url(&text);
+                            let leaks = ["SEC", "RET"].iter().any(|part| shown.contains(part));
+                            assert!(!leaks, "{text}: {shown}");
+                        }
+                    }
+                }
+            }
+        }
+        assert!(count > 2000, "{count}");
+        for plain in [
+            "GitHub:o/r/pkg@1.2.3",
+            "github:o/r@v1",
+            "PATH:/home/a@b",
+            "FILE:///home/a@b",
+            "Git+File:///home/a@b",
+        ] {
+            assert_eq!(url(plain), plain);
+        }
+    }
 
     #[test]
     fn a_harmless_parameter_with_user_info_is_hidden() {

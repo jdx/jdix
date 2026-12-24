@@ -74,8 +74,8 @@ fn claimed_hashes(link: &str) -> impl Iterator<Item = String> {
     let query = link.split_once('?').map_or("", |(_, query)| query);
     query.split('&').filter_map(move |part| {
         let (name, value) = part.split_once('=')?;
-        let named = decode(link, name).is_ok_and(|name| name == "narHash");
-        let hash = decode(link, value).ok().filter(|_| named)?;
+        decode(link, name).ok().filter(|name| name == "narHash")?;
+        let hash = decode(link, value).ok()?;
         canonical_nar_hash(&hash).map(|_| hash)
     })
 }

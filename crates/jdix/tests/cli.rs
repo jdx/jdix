@@ -4902,6 +4902,10 @@ fn no_output_shows_the_secret_of_a_url() {
         "gitlab://SECRET#x@gitlab.com/o/r",
         "sourcehut://SECRET#x%40git.sr.ht/~o/r",
         "flake://SECRET#x@h/r",
+        "GitHub://SECRET/x@github.com/o/r",
+        "https://user:pa#SECRET@h.example/x.tar.gz",
+        "git+https://user:pa#SECRET@h.example/x",
+        "gitlab:SECRET/x%2540gitlab.com/o/r",
         "gitlab://SECRET/x%2540gitlab.com/o/r",
     ] {
         fs::write(

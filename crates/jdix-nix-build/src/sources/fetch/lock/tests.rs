@@ -1326,6 +1326,80 @@ fn a_nar_hash_pin_must_be_a_string() {
 }
 
 #[test]
+fn the_list_of_changes_shows_no_credential() {
+    let shown = |url: &str| {
+        let url = url.to_owned();
+        LockTarget::Locked {
+            url,
+            last_modified: None,
+        }
+        .to_string()
+    };
+    for at in ["@", "%40", "%2540"] {
+        let url = format!("github:o/r/{REV_A}?dir=user:SECRET{at}h");
+        assert_eq!(shown(&url), "'github:***'");
+    }
+    let url = format!("github:o/r/{REV_A}?dir=sub&narHash=sha256-a%2Bb%3D");
+    assert_eq!(shown(&url), format!("'{url}'"));
+}
+
+// Beside a type, the URL is requested as it is written, so a server can answer `&` and
+// `%26` differently. Without one, both are requested as `%26`.
+#[test]
+fn a_typed_url_with_another_path_is_locked_again() {
+    let base = "https://example.org";
+    let flake = |kind: &str, url: &str| {
+        format!(
+            r#"{{ inputs.n = {{ {kind}url = "{base}/{url}"; flake = false; }};
+                outputs = _: {{ }}; }}"#
+        )
+    };
+    let send = |_: &Request<'_>| Ok::<_, io::Error>(io::Cursor::new(b"data".to_vec()));
+    let relock = |kind: &str, old: &str, new: &str| {
+        let first = FlakeLocker::new(&flake(kind, old), None).resolve(send);
+        let first = first.unwrap().lock().to_owned();
+        let declared = flake(kind, new);
+        let second = FlakeLocker::new(&declared, Some(&first))
+            .resolve(send)
+            .unwrap();
+        let kept = second.lock() == first;
+        // Evaluation reads no recorded URL with one of these as it is.
+        if !json(&first)["nodes"]["n"]["locked"]["url"]
+            .as_str()
+            .unwrap()
+            .contains(['&', '+'])
+        {
+            let accepted = jdix_nix_eval::locked_inputs::reconcile(&declared, &first).is_ok();
+            assert_eq!(accepted, kept, "{kind}{old} {new}");
+        }
+        (
+            kept,
+            json(second.lock())["nodes"]["n"]["locked"]["url"].clone(),
+        )
+    };
+    let file = r#"type = "file"; "#;
+    for (old, new) in [("a%26b", "a&b"), ("a&b", "a%26b"), ("a&b?x=1", "a%26b?x=1")] {
+        assert_eq!(
+            relock(file, old, new),
+            (false, format!("{base}/{new}").into())
+        );
+        assert!(relock("", old, new).0, "{old} {new}");
+    }
+    // Nix and older releases keep these, so their locks still work.
+    for (old, new) in [("a~b", "a%7Eb"), ("a+b", "a%2Bb"), ("a&b?x=1", "a&b?x=1")] {
+        assert_eq!(
+            relock(file, old, new),
+            (true, format!("{base}/{old}").into())
+        );
+    }
+    // An older jdix recorded a URL without a type as it was written.
+    let written = FlakeLocker::new(&flake(file, "a&b"), None).resolve(send);
+    let written = written.unwrap().lock().to_owned();
+    let kept = FlakeLocker::new(&flake("", "a&b"), Some(&written)).resolve(send);
+    assert_eq!(kept.unwrap().lock(), written);
+}
+
+#[test]
 fn locks_the_null_device_without_opening_it() {
     // The hash Nix 2.36.0 locks for an empty file.
     let hash = "sha256-d6xi4mKdjkX2JFicDIv5niSzpyI0m/Hnm8GGAIU04kY=";

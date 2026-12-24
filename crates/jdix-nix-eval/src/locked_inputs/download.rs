@@ -162,6 +162,13 @@ pub fn same_download_url(a: &str, b: &str) -> bool {
     a == b || parts(a).is_some_and(|a| Some(a) == parts(b))
 }
 
+/// Like [same_download_url], for a URL declared beside a `type`. It is requested as it
+/// is written, and `&` in a path can mean something else than `%26` to a server.
+pub fn same_typed_url(a: &str, b: &str) -> bool {
+    let path = |url: &str| url.split('?').next().unwrap_or(url).contains('&');
+    a == b || !path(a) && !path(b) && same_download_url(a, b)
+}
+
 /// A declared URL without a `type`, as the lock has it: the URL that is sent and
 /// the attributes. None if no such URL can be locked. Parameters that cannot be
 /// attributes stay in the URL, where no supported source has them. An empty `dir`
