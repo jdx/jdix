@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- *(relocate)* relocate big-endian 64-bit ELF files ([#1012](https://github.com/jdx/jdix/pull/1012))
 - *(relocate)* relocate 32-bit ARM programs and libraries ([#1014](https://github.com/jdx/jdix/pull/1014))
 - *(relocate)* relocate ConTeXt's file databases in TeX Live ([#953](https://github.com/jdx/jdix/pull/953))
 - *(relocate)* relocate the OxCaml compiler's own package ([#921](https://github.com/jdx/jdix/pull/921))
@@ -30,10 +31,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - *(relocate)* rewrite the dumps of TeX and Metafont ([#954](https://github.com/jdx/jdix/pull/954))
 - *(relocate)* rewrite GNU Info files with images and indices ([#950](https://github.com/jdx/jdix/pull/950))
 - *(relocate)* keep the startup snapshot of Node.js 18 to 20 valid ([#934](https://github.com/jdx/jdix/pull/934))
-
-### Other
-
-- A source tree can hold test programs for another machine. PatchELF's repository has 64-bit PowerPC programs of both byte orders in `tests/endianness`, and their run paths name store paths. Its development shell includes the source tree, so `jdix env` and `jdix dev` failed: ([#1012](https://github.com/jdx/jdix/pull/1012))
 
 ## [1.3.0](https://github.com/jdx/jdix/compare/jdix-relocate-v1.2.0...jdix-relocate-v1.3.0) - 2026-12-23
 
