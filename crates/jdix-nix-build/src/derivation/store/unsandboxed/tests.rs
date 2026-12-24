@@ -440,7 +440,10 @@ fn links_nixos_makes_are_kept_and_other_outside_links_refused() {
             .build(
                 r#"mkdir "$out" && ln -s /dev/null "$out/getty.service"
 ln -s /proc/mounts "$out/mtab" && ln -s /etc/zoneinfo/UTC "$out/localtime"
-ln -s /etc/fonts/fonts.conf "$out/fonts.conf""#,
+ln -s /etc/fonts/fonts.conf "$out/fonts.conf" && ln -s /var/lib/cups "$out/cups"
+ln -s /run/systemd/resolve/stub-resolv.conf "$out/resolv.conf"
+ln -s /run/systemd/resolve/resolv.conf "$out/dnsmasq-resolv.conf"
+ln -s /run/opengl-driver/share/egl/egl_external_platform.d/ "$out/egl""#,
             )
             .unwrap();
         let output = &built.outputs["out"];
@@ -449,11 +452,16 @@ ln -s /etc/fonts/fonts.conf "$out/fonts.conf""#,
             ("mtab", "/proc/mounts"),
             ("localtime", "/etc/zoneinfo/UTC"),
             ("fonts.conf", "/etc/fonts/fonts.conf"),
+            ("cups", "/var/lib/cups"),
+            ("resolv.conf", "/run/systemd/resolve/stub-resolv.conf"),
+            ("dnsmasq-resolv.conf", "/run/systemd/resolve/resolv.conf"),
+            (
+                "egl",
+                "/run/opengl-driver/share/egl/egl_external_platform.d/",
+            ),
         ] {
-            assert_eq!(
-                fs::read_link(output.object.path.join(name)).unwrap(),
-                Path::new(target)
-            );
+            let kept = fs::read_link(output.object.path.join(name)).unwrap();
+            assert_eq!(kept.as_os_str(), target);
         }
         assert!(output.object.references.is_empty());
     }
@@ -462,6 +470,9 @@ ln -s /etc/fonts/fonts.conf "$out/fonts.conf""#,
         r#"mkdir "$out" && ln -s /etc/passwd "$out/getty.service""#,
         r#"ln -s /dev/null "$out""#,
         r#"ln -s /proc/mounts "$out""#,
+        r#"ln -s /var/lib/cups "$out""#,
+        r#"mkdir "$out" && ln -s /var/lib/cups/ "$out/cups""#,
+        r#"mkdir "$out" && ln -s /run/opengl-driver/share/egl/egl_external_platform.d "$out/egl""#,
     ] {
         let error = Fixture::new().build(script).err().unwrap();
         assert!(matches!(error, BuildError::Output(_)), "{script}: {error}");
