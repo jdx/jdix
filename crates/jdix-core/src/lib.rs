@@ -5,6 +5,7 @@ mod env_steering;
 mod file_lock;
 mod links;
 mod policy;
+pub mod printable;
 pub mod progress;
 pub mod redact;
 #[cfg(unix)]

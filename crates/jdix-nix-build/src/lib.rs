@@ -141,7 +141,6 @@ pub use sources::{ShallowGitCache, ShallowGitPolicy, ShallowGitResolution};
 
 use jdix_core::redact::{self, Redacted};
 use serde::Serialize;
-use sources::plain_evaluation_text;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::PathBuf;
@@ -314,9 +313,8 @@ pub enum BuildError {
     #[error("{}", Message::new(.0, "unsupported derivation: ", "not supported: "))]
     Unsupported(String),
     /// Evaluation failed. The evaluator's error is kept as it is, so a
-    /// caller can match [jdix_nix_eval::Error::MissingAttribute]. To print it, print
-    /// this error: the evaluator's own text shows names from a flake as they are.
-    #[error("{}", plain_evaluation_text(.0))]
+    /// caller can match [jdix_nix_eval::Error::MissingAttribute].
+    #[error(transparent)]
     Eval(jdix_nix_eval::Error),
     #[error("{}", Message::new(.0, "invalid build input: ", ""))]
     Invalid(String),

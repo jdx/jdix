@@ -13,7 +13,7 @@ mod own;
 pub(super) mod reference;
 
 use super::failure::Failure;
-use super::notice::printable_text;
+use super::printable_text;
 use super::{
     MAX_ENTRIES, MAX_NAR_BYTES, Request, descriptor_headroom, download_key, forge_archive, get,
     git, release,
@@ -394,7 +394,9 @@ impl FlakeLocker {
         let changes = if write {
             match before.flatten() {
                 Ok(before) => diff(&before, &flat),
-                // This update took nothing from the old lock, so only the list needs it.
+                // An entry that this update keeps, as for an input that only the arguments
+                // of `outputs` name, is in the new lock, which has the same limit. Only
+                // the list needs all of the old one.
                 Err(_) if self.update == Update::All => {
                     warnings.push(
                         "cannot list the changes, because the previous lock file is too large"

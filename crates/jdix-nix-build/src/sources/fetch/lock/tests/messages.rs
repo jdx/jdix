@@ -522,7 +522,38 @@ fn one_name_through_every_way_out() {
     ] {
         assert_eq!(show(ordinary()), ordinary().to_string());
     }
-    assert_eq!(show(Error::Throw("a\r\n\u{1b}[2J".into())), "a\n\\u{1b}[2J");
+    assert_eq!(
+        show(Error::Throw("a\r\n\u{1b}[2J".into())),
+        "a\r\n\\u{1b}[2J"
+    );
+}
+
+// A caller that prints the chain of causes gets each step escaped, too.
+#[test]
+fn every_cause_of_an_evaluation_error_is_escaped() {
+    use jdix_nix_eval::Error;
+    let missing = Error::MissingAttribute(vec![NAME.into()]);
+    let inner = Error::Inputs(Box::new(locked_inputs::Error::AtNode {
+        node: NAME.into(),
+        error: Box::new(locked_inputs::Error::Flake(at(missing))),
+    }));
+    let error = BuildError::Eval(at(inner));
+    let mut texts = vec![error.to_string()];
+    let mut cause = std::error::Error::source(&error);
+    while let Some(error) = cause {
+        texts.push(error.to_string());
+        cause = error.source();
+    }
+    // At, Inputs, AtNode, Flake, At and MissingAttribute.
+    assert_eq!(texts.len(), 6, "{texts:?}");
+    for text in &texts {
+        // Only jdix's own line break before a position is left.
+        assert_clean(&text.replace("\n  while evaluating", " while evaluating"));
+    }
+    assert_eq!(
+        texts.last().unwrap(),
+        &format!("does not provide attribute '{SHOWN}'")
+    );
 }
 
 // The start of a message picks the prefix, and a flake chooses names and what it throws.

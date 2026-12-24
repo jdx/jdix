@@ -54,6 +54,7 @@ pub(crate) use git::demand::GitDemands;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use git::demand::{ShallowGitCache, ShallowGitPolicy, ShallowGitResolution};
 pub(crate) use git::{Checkout, check_fetchgit_rev, fetch_fixed as fetch_git_fixed};
+pub use jdix_core::printable::printable_text;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) use lock::downloaded::check_lock as check_downloaded_lock;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -62,8 +63,7 @@ pub use lock::{
     locked_flake_url, prefetch_flake, reference::reference_parameters,
 };
 pub use locked::{LockedFetchPolicy, LockedFetches};
-pub use notice::printable_text;
-pub(crate) use notice::{evaluation_text, inputs_text, plain_evaluation_text};
+pub(crate) use notice::{evaluation_text, inputs_text};
 pub use substitute::MissingPaths;
 
 /// Uncompressed NARs for every non-root node of a pinned v7 flake lock,

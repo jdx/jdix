@@ -319,8 +319,9 @@ impl<'a> Eval<'a> {
 /// features, and verification/fetch failures still fail closed.
 fn inline_error(err: &Error) -> Option<String> {
     match err.root() {
-        Error::Throw(_)
-        | Error::AssertionFailed
+        // A part of the value that is printed, so the text stays as it is.
+        Error::Throw(message) => Some(message.clone()),
+        Error::AssertionFailed
         | Error::Missing(_)
         | Error::Undefined(_)
         | Error::Unexpected(_)
