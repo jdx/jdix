@@ -252,10 +252,18 @@ impl Captured {
         if let Some(vars) = self.env["variables"].as_object() {
             for (name, var) in vars {
                 if NOT_IN_SCRIPT.contains(&name.as_str())
+                    || READ_ONLY.contains(&name.as_str())
                     || !is_variable_name(name)
                     || (!hook && name == "shellHook")
                 {
                     continue;
+                }
+                // Bash before 4 has no associative arrays and evaluates the keys
+                // as numbers, so it leaves them out. `BASH_VERSINFO` is
+                // read-only in every Bash.
+                let associative = var["type"] == "associative";
+                if associative {
+                    out += "if [[ ${BASH_VERSINFO[0]} -ge 4 ]]; then\n";
                 }
                 // An integer turns the empty string into a number, whichever
                 // Bash this is and however the variable became one. Then it
@@ -292,12 +300,15 @@ impl Captured {
                         }
                         out += ")\n";
                     }
-                    _ if hook => {}
+                    _ if hook && !associative => {}
                     // Something has to follow the check above.
                     _ => out += ":\n",
                 }
                 if !hook {
                     out += "fi; fi\n";
+                }
+                if associative {
+                    out += "fi\n";
                 }
             }
         }
@@ -1452,13 +1463,10 @@ eval \"${shellHook:-}\"
             vars.insert(name.into(), json!({ "type": "exported", "value": value }));
         }
         for name in jdix_core::NUMERIC {
-            // These assignments fail in every Bash.
-            if !["EUID", "UID"].contains(name) {
-                vars.insert(
-                    (*name).into(),
-                    json!({ "type": "exported", "value": value }),
-                );
-            }
+            vars.insert(
+                (*name).into(),
+                json!({ "type": "exported", "value": value }),
+            );
         }
         vars.insert("KEPT".into(), json!({ "type": "var", "value": "new" }));
         for name in ["LINENO", "LIST", "SECONDS"] {
@@ -1507,6 +1515,60 @@ eval \"${shellHook:-}\"
         }
     }
 
+    // On macOS this is Bash 3.2, which has no associative arrays.
+    #[test]
+    fn a_key_is_never_evaluated_in_any_bash() {
+        let dir = tempfile::tempdir().unwrap();
+        let mark = dir.path().join("ran");
+        let key = format!("BASH_VERSINFO[$(/usr/bin/touch {})0]", mark.display());
+        let mut shell = captured();
+        shell.env["variables"] = json!({
+            "BASH_VERSINFO": { "type": "array", "value": ["9"] },
+            "MAP": { "type": "associative", "value": { &key: key, "b c": "x" } },
+            "ODD": { "type": "associative", "value": "x" },
+            "LIST": { "type": "array", "value": [format!("[{key}]=x")] },
+            "ZLAST": { "type": "exported", "value": "set" },
+            "shellHook": { "type": "exported", "value": "echo hook $ZLAST" },
+        });
+        for hook in [false, true] {
+            let script = shell.script_with(Path::new("/work"), hook);
+            // The text too, for a host without an old Bash.
+            assert!(!script.contains("BASH_VERSINFO=("), "{script}");
+            for name in ["MAP", "ODD"] {
+                let map = script.find(&format!("{name}=(")).into_iter();
+                for at in map.chain(script.find(&format!("printf -v {name} "))) {
+                    let guard = "\nif [[ ${BASH_VERSINFO[0]} -ge 4 ]]; then\n";
+                    let before = script[..at].rfind(guard).unwrap();
+                    assert!(!script[before..at].contains("\nfi\n"), "{script}");
+                }
+            }
+            // The caller's stays in an old Bash.
+            let check = format!(
+                "MAP=mine\n{script}\necho \"${{BASH_VERSINFO[0]}}\"\n\
+                 if [[ ${{BASH_VERSINFO[0]}} -ge 4 ]]; then echo \"${{MAP[b c]}}\"; else echo \"$MAP\"; fi\n\
+                 echo \"${{LIST[0]}} $ZLAST\"\n"
+            );
+            let output = std::process::Command::new("/bin/bash")
+                .args(["--noprofile", "--norc", "-c", &check])
+                .output()
+                .unwrap();
+            let errors = String::from_utf8_lossy(&output.stderr);
+            assert!(!mark.exists(), "{hook}: {errors}");
+            assert_eq!(errors, "", "{hook}");
+            let text = String::from_utf8_lossy(&output.stdout);
+            let mut lines = text.lines();
+            if hook {
+                assert_eq!(lines.next(), Some("hook set"));
+            }
+            let map = match lines.next().unwrap() {
+                "3" => "mine",
+                _ => "x",
+            };
+            assert_eq!(lines.next(), Some(map), "{hook}");
+            assert_eq!(lines.next(), Some(&*format!("[{key}]=x set")), "{hook}");
+        }
+    }
+
     #[test]
     fn data_only_knows_lowercase_hooks_and_ordinary_values() {
         let mut shell = captured();
@@ -1522,6 +1584,7 @@ eval \"${shellHook:-}\"
             "__atuin_prompt_command",
             "__bp_inside_precmd",
             "__fzf_awk",
+            "__vsc_original_prompt_command",
             "_omp_executable",
             "chpwd_functions",
             "precmd_functions",

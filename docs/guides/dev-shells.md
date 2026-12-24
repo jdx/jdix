@@ -49,7 +49,8 @@ A flake's `shellHook` and certain environment variables can trigger arbitrary co
    - **Shell/loader injection variables** (`BASH_ENV`, `PROMPT_COMMAND`, `LD_PRELOAD`, `DYLD_INSERT_LIBRARIES`, `BASH_FUNC_*`, `GIT_SSH_COMMAND`, `DIRENV_*`).
    - **Steering variables** (`CI`, `CLAUDECODE`, `JDIX_*`, `MISE_*`, `NIX_CONFIG`, `GOPROXY`, `HTTPS_PROXY` and [others](/architecture/security#steering-variables)): change what jdix, mise, Nix or Go trust or fetch. Only `jdix env` and `jdix x` leave these out so far. Without a project's own `GOPRIVATE`, Go may ask the public proxy for the names of private modules.
    - **Bash functions**, such as stdenv's `buildPhase`, and the shell's own `BASH`. To run a build phase, trust the project or use `jdix dev`.
-   - **Numbers of the shells**, such as `SECONDS`, `HISTSIZE` or `TMOUT`: Bash and zsh evaluate them, so without a yes they only come in with a plain number like `5000`.
+   - **Numbers of the shells**, such as `SECONDS`, `COLUMNS` or `TMOUT`: Bash and zsh evaluate them, so without a yes they only come in with a plain number like `80`.
+   - **Your shell history** (`HISTFILE`, `HISTFILESIZE`, `HISTSIZE`, `SAVEHIST`).
    - `jdix` names them in one line on stderr, with the `jdix trust` command that lets them through.
 
 ::: tip Never runs on `cd`

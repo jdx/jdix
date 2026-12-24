@@ -4922,20 +4922,32 @@ fn x_starts_only_the_program_it_is_given() {
     assert!(stdout(&out).contains(&format!("BASH='{theirs}'")));
 }
 
-/// Variables that prompt and shell tools run or evaluate, sorted.
+/// Variables that prompt and shell tools run or evaluate, and those of the
+/// user's shell history, sorted.
 #[cfg(target_os = "linux")]
-const PROMPT_TOOLS: [&str; 16] = [
+const PROMPT_TOOLS: [&str; 27] = [
     "FZF_DEFAULT_OPTS",
+    "HISTFILE",
+    "HISTFILESIZE",
+    "HISTSIZE",
+    "ITERM_ORIG_PS1",
+    "KITTY_CLONE_SOURCE_CODE",
+    "KITTY_IS_CLONE_LAUNCH",
     "POSH_CONFIG",
     "POWERLEVEL9K_CUSTOM_X",
     "PROMPT_EOL_MARK",
+    "SAVEHIST",
     "STARSHIP_START_TIME",
+    "VSCODE_PYTHON_BASH_ACTIVATE",
+    "VSCODE_PYTHON_FISH_ACTIVATE",
+    "VSCODE_PYTHON_ZSH_ACTIVATE",
     "_ZO_FZF_OPTS",
     "__atuin_prompt_command",
     "__bp_inside_precmd",
     "__fish_ls_command",
     "__fzf_awk",
     "__p9k_x",
+    "__vsc_original_prompt_command",
     "_omp_executable",
     "_p9k__x",
     "chpwd_functions",
@@ -4961,6 +4973,8 @@ fn env_and_x_leave_out_what_prompt_tools_run() {
                 "STARSHIP_START_TIME" | "__bp_inside_precmd" => {
                     format!("x[$({})]", program.display())
                 }
+                // Even a plain number.
+                "HISTFILESIZE" | "HISTSIZE" | "SAVEHIST" => "0".into(),
                 _ => program.display().to_string(),
             };
             variables[name] = serde_json::json!({ "type": kind, "value": value });
@@ -5014,7 +5028,7 @@ fn env_and_x_leave_out_what_prompt_tools_run() {
 
 /// Variables that Bash or zsh reads as a number.
 #[cfg(target_os = "linux")]
-const NUMERIC: [&str; 32] = [
+const NUMERIC: [&str; 30] = [
     "BAUD",
     "COLUMNS",
     "DIRSTACKSIZE",
@@ -5024,7 +5038,6 @@ const NUMERIC: [&str; 32] = [
     "FUNCNEST",
     "GID",
     "HISTCMD",
-    "HISTSIZE",
     "KEYTIMEOUT",
     "LINENO",
     "LINES",
@@ -5037,7 +5050,6 @@ const NUMERIC: [&str; 32] = [
     "RANDOM",
     "REPORTMEMORY",
     "REPORTTIME",
-    "SAVEHIST",
     "SECONDS",
     "SHLVL",
     "SRANDOM",

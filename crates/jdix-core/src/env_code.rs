@@ -75,6 +75,21 @@ pub const CODE_BEARING: &[&str] = &[
     "BASH_COMPLETION_COMPAT_DIR",
     "BASH_COMPLETION_USER_DIR",
     "BASH_COMPLETION_USER_FILE",
+    // Code that the prompt scripts of terminals and editors evaluate. VS Code's
+    // state has a prefix.
+    "ITERM_ORIG_PS1",
+    "KITTY_CLONE_SOURCE_CODE",
+    "KITTY_IS_CLONE_LAUNCH",
+    "VSCODE_PYTHON_BASH_ACTIVATE",
+    "VSCODE_PYTHON_FISH_ACTIVATE",
+    "VSCODE_PYTHON_ZSH_ACTIVATE",
+    // Where the user's shell history is and how much of it stays. No build
+    // needs these. Bash or zsh reads the sizes as numbers, but even a plain one
+    // can shorten the history.
+    "HISTFILE",
+    "HISTFILESIZE",
+    "HISTSIZE",
+    "SAVEHIST",
     // Directories fish loads a function or completion from when it is used.
     "FISH_COMPLETE_PATH",
     "FISH_FUNCTION_PATH",
@@ -216,7 +231,6 @@ pub const NUMERIC: &[&str] = &[
     "FUNCNEST",
     "GID",
     "HISTCMD",
-    "HISTSIZE",
     "KEYTIMEOUT",
     "LINENO",
     "LINES",
@@ -229,7 +243,6 @@ pub const NUMERIC: &[&str] = &[
     "RANDOM",
     "REPORTMEMORY",
     "REPORTTIME",
-    "SAVEHIST",
     "SECONDS",
     "SHLVL",
     "SRANDOM",
@@ -265,6 +278,9 @@ pub const CODE_BEARING_PREFIXES: &[&str] = &[
     // state as numbers, and reads commands from `STARSHIP_CONFIG`.
     "STARSHIP_",
     "__STARSHIP_",
+    // The state of VS Code's shell integration, some of which it evaluates at
+    // every prompt.
+    "__VSC_",
     // oh-my-posh's prompt runs the program its state names, and reads
     // commands from the theme that `POSH_CONFIG` names.
     "POSH_",
@@ -495,6 +511,18 @@ mod tests {
             "GIO_EXTRA_MODULES",
             "GBM_BACKENDS_PATH",
             "HGRCPATH",
+            "HISTFILE",
+            "HISTFILESIZE",
+            "HISTSIZE",
+            "SAVEHIST",
+            "ITERM_ORIG_PS1",
+            "KITTY_CLONE_SOURCE_CODE",
+            "KITTY_IS_CLONE_LAUNCH",
+            "VSCODE_PYTHON_BASH_ACTIVATE",
+            "VSCODE_PYTHON_FISH_ACTIVATE",
+            "VSCODE_PYTHON_ZSH_ACTIVATE",
+            "__VSC_X",
+            "__vsc_original_prompt_command",
             "RIPGREP_CONFIG_PATH",
             "VK_LAYER_PATH",
             "VK_ADD_LAYER_PATH",
@@ -603,8 +631,8 @@ mod tests {
     fn a_numeric_name_carries_code_unless_it_is_a_number() {
         // Written out again, so that a name cannot leave the list unnoticed.
         let names = "BAUD COLUMNS DIRSTACKSIZE EGID ERRNO EUID FUNCNEST GID HISTCMD \
-                     HISTSIZE KEYTIMEOUT LINENO LINES LISTMAX LOGCHECK MAILCHECK MENUSCROLL OPTIND \
-                     PERIOD RANDOM REPORTMEMORY REPORTTIME SAVEHIST SECONDS SHLVL \
+                     KEYTIMEOUT LINENO LINES LISTMAX LOGCHECK MAILCHECK MENUSCROLL OPTIND \
+                     PERIOD RANDOM REPORTMEMORY REPORTTIME SECONDS SHLVL \
                      SRANDOM TMOUT TRY_BLOCK_ERROR TRY_BLOCK_INTERRUPT UID ZFTP_TMOUT ZLE_RPROMPT_INDENT";
         assert_eq!(NUMERIC, names.split_whitespace().collect::<Vec<_>>());
         for name in NUMERIC {
@@ -619,7 +647,9 @@ mod tests {
                 assert!(!carries_code(&name.to_ascii_lowercase(), value), "{name}");
             }
         }
-        assert!(carries_code("PS1", "1"));
+        for name in ["PS1", "HISTFILESIZE", "HISTSIZE", "SAVEHIST"] {
+            assert!(carries_code(name, "1"), "{name}");
+        }
         assert!(!carries_code("PATH", "x"));
     }
 
@@ -646,6 +676,11 @@ mod tests {
             "STARSHIP",
             "_ZO_ECHO",
             "MAIL",
+            "VSCODE_PYTHON",
+            "_VSC_X",
+            "HISTORY",
+            "KITTY_WINDOW_ID",
+            "ITERM_SESSION_ID",
             "fish_user_paths",
         ] {
             assert!(!is_code_bearing(name), "{name}");

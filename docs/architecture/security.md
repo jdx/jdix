@@ -156,6 +156,7 @@ On data-only paths (`mise activate`, `mise shell`, `jdix env`, `jdix x` / `mise 
 
 - **Runtime search paths** (`PYTHONPATH`, `RUBYLIB`, `PERL5LIB`, `LD_LIBRARY_PATH`, `NODE_OPTIONS`), which development shells set routinely.
 - **Shell & loader injection vectors** (`BASH_ENV`, `PROMPT_COMMAND`, `LD_PRELOAD`, `DYLD_INSERT_LIBRARIES`, `BASH_FUNC_*`, `GIT_SSH_COMMAND`, `DIRENV_*`), and the variables that prompt and shell tools run or evaluate, such as `STARSHIP_*`, `POSH_*`, `POWERLEVEL9K_*`, `ATUIN_*` and `FZF_*`.
+- **Your shell history** (`HISTFILE`, `HISTFILESIZE`, `HISTSIZE`, `SAVEHIST`): these say where it is and how much of it stays.
 
 `PATH` is not one of them: the shell's programs come first there, so a command you type by its name, or one your prompt starts, can be the project's. That is what a development shell is for.
 
@@ -167,7 +168,7 @@ Without a yes, `jdix env` also leaves out the shell's Bash functions, such as st
 
 Without an approved `shellHook`, `jdix x` sets the variables itself and starts only the command you give it, not the shell's Bash.
 
-Bash and zsh evaluate the value of a variable that is a number to them. So the names they read as numbers themselves, such as `SECONDS`, `HISTSIZE` or `TMOUT`, are code-bearing unless the value is a plain number like `5000`. Variables that you made integers in the shell that evaluates `jdix env` keep your value. `--json` has the other values as plain text: a program that turns them into Bash or zsh code has to skip the variables that are integers in that shell.
+Bash and zsh evaluate the value of a variable that is a number to them. So the names they read as numbers themselves, such as `SECONDS`, `COLUMNS` or `TMOUT`, are code-bearing unless the value is a plain number like `80`. Variables that you made integers in the shell that evaluates `jdix env` keep your value. Associative arrays need Bash 4 or newer, and older ones leave them out. `--json` has the other values as plain text: a program that turns them into Bash or zsh code has to skip the variables that are integers in that shell.
 
 `jdix dev` and the Nix-compatible commands (`jdix nix develop`, `jdix nix print-dev-env`) apply or print the whole environment, functions included. `nix print-dev-env` is documented to print them, and scripts for Nix rely on it.
 

@@ -617,7 +617,8 @@ contract in phase 1.
      before the captured `PATH` replaces the caller's;
   4. every variable in byte order of its name: `NAME='value'`, single-quoted with `'`
      written as `'\''`, then `export NAME` for an exported one;
-     `declare -a NAME=('a' 'b' )` for an array, and `declare -A` for an associative array;
+     `declare -a NAME=('a' 'b' )` for an array, and `declare -A` for an associative array,
+     inside `if [[ ${BASH_VERSINFO[0]} -ge 4 ]]`, since older Bash has none;
   5. `PATH="$PATH${nix_saved_PATH:+:$nix_saved_PATH}"` and the same for `XDG_DATA_DIRS`;
   6. every function, inside one `{ ... }` group parsed with `extglob` on, whose first
      command restores the caller's `extglob` setting before any definition runs. A
