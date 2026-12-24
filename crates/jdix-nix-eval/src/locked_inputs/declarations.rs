@@ -123,9 +123,10 @@ use std::collections::{BTreeMap, BTreeSet};
 /// Flakes cannot enable imports from derivations, change the caller's cache
 /// configuration or grant trust to a signing key.
 /// The root may otherwise declare only `description`, `inputs` and `outputs`.
-/// [super::reconcile_all] ignores other attributes of a locked input, such
-/// as an old `edition`. They are never part of the input's value, but in a
-/// recursive set its outputs can still refer to them.
+/// [super::reconcile_all] ignores every setting in the `nixConfig` of a locked
+/// input, and other attributes such as an old `edition`. The latter are never
+/// part of the input's value, but in a recursive set its outputs can still
+/// refer to them.
 ///
 /// Uses the [graph limits](super::resolve) and the crate's source and parser
 /// limits. The outputs body uses the verified source grammar. Path literals
@@ -836,38 +837,50 @@ fn literal_scalar(expr: &Expr) -> bool {
     }
 }
 
-// Do not evaluate, store or relay any of these values. Only the static
-// names are safe to expose in diagnostics, even for a verified source.
+// The name of a setting that has a literal value and cannot change what a flake
+// evaluates to. Do not evaluate, store or relay any of these values. Only the
+// static names are safe to expose in diagnostics, even for a verified source.
+fn inert_setting(name: &str, value: &Expr) -> Option<&'static str> {
+    Some(match (name, value) {
+        ("extra-substituters", hint) if cache_hint(hint) => "extra-substituters",
+        ("extra-trusted-public-keys", hint) if cache_hint(hint) => "extra-trusted-public-keys",
+        // Neither changes evaluation. A caller may offer them to the user.
+        ("substituters", hint) if cache_hint(hint) => "substituters",
+        ("trusted-public-keys", hint) if cache_hint(hint) => "trusted-public-keys",
+        ("bash-prompt", Expr::String(_)) => "bash-prompt",
+        ("bash-prompt-prefix", Expr::String(_)) => "bash-prompt-prefix",
+        ("bash-prompt-suffix", Expr::String(_)) => "bash-prompt-suffix",
+        ("commit-lock-file-summary", Expr::String(_)) => "commit-lock-file-summary",
+        // Native evaluation never builds a derivation to import it.
+        ("allow-import-from-derivation", Expr::Var(flag, _)) if flag == "false" => {
+            "allow-import-from-derivation"
+        }
+        (name, hint) if literal_scalar(hint) => {
+            INERT_SETTINGS.iter().find(|inert| **inert == name)?
+        }
+        _ => return None,
+    })
+}
+
+// The root's settings could apply, so refuse one that jdix would have to obey.
 fn ignore_nix_config(config: &Expr, ignored: &mut BTreeSet<&'static str>) -> Result<(), Error> {
     if is_recursive(config) {
         return Err(unsupported("non-literal flake declaration"));
     }
     for (name, binding) in literal_fields(config)? {
-        let setting = match (name.as_str(), value(binding)?) {
-            ("extra-substituters", hint) if cache_hint(hint) => "extra-substituters",
-            ("extra-trusted-public-keys", hint) if cache_hint(hint) => "extra-trusted-public-keys",
-            // Neither changes evaluation. A caller may offer them to the user.
-            ("substituters", hint) if cache_hint(hint) => "substituters",
-            ("trusted-public-keys", hint) if cache_hint(hint) => "trusted-public-keys",
-            ("bash-prompt", Expr::String(_)) => "bash-prompt",
-            ("bash-prompt-prefix", Expr::String(_)) => "bash-prompt-prefix",
-            ("bash-prompt-suffix", Expr::String(_)) => "bash-prompt-suffix",
-            ("commit-lock-file-summary", Expr::String(_)) => "commit-lock-file-summary",
-            // Native evaluation never builds a derivation to import it.
-            ("allow-import-from-derivation", Expr::Var(flag, _)) if flag == "false" => {
-                "allow-import-from-derivation"
-            }
-            (name, hint) if literal_scalar(hint) => {
-                match INERT_SETTINGS.iter().find(|inert| **inert == name).copied() {
-                    Some(inert) => inert,
-                    None => return Err(unsupported("nixConfig setting")),
-                }
-            }
-            _ => return Err(unsupported("nixConfig setting")),
-        };
-        ignored.insert(setting);
+        let setting = inert_setting(name, value(binding)?);
+        ignored.insert(setting.ok_or_else(|| unsupported("nixConfig setting"))?);
     }
     Ok(())
+}
+
+// Nix 2.36 never applies the settings of an input or mentions them, and once the
+// input is locked it does not even look at their types. So nothing here can fail.
+// Only report the names that are also reported for the root.
+fn ignore_input_nix_config(config: &Expr, ignored: &mut BTreeSet<&'static str>) {
+    let settings = literal_fields(config).into_iter().flatten();
+    ignored
+        .extend(settings.filter_map(|(name, binding)| inert_setting(name, value(binding).ok()?)));
 }
 
 fn declared_inputs<'a>(
@@ -882,7 +895,12 @@ fn declared_inputs<'a>(
         // it. For an input with a lock entry it uses just the outputs, so
         // an old `edition` or `epoch` there matters only if the set is
         // recursive and the outputs refer to it.
-        if !is_root && !matches!(key.as_str(), "nixConfig" | "inputs" | "outputs") {
+        if !is_root && !matches!(key.as_str(), "inputs" | "outputs") {
+            if key == "nixConfig"
+                && let Ok(config) = value(binding)
+            {
+                ignore_input_nix_config(config, ignored);
+            }
             continue;
         }
         match (key.as_str(), value(binding)?) {
