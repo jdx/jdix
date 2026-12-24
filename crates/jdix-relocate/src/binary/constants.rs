@@ -32,7 +32,7 @@
 //! `llvm::sys::path::is_absolute`, the function copies it to the string it
 //! returns. The binaries were those of nixpkgs for 21.1.7, 21.1.8 and 22.1.8.
 //! In LLVM 19 the text is an argument from two callers, so it is not read.
-use super::archive::written;
+use super::archive::{rela, written};
 use crate::paths::{SHORTEST_REFERENCE, next_reference};
 use object::read::elf::{FileHeader, Rela, SectionHeader, SectionTable, Sym, SymbolTable};
 use object::{LittleEndian as LE, SectionIndex, SymbolIndex, elf};
@@ -199,8 +199,7 @@ fn is_in<H: FileHeader<Endian = LE>>(
     Some(found)
 }
 
-/// How many relocations write to `code` in a section. [uses] has limited the
-/// size of the tables.
+/// How many relocations write to `code` in a section.
 fn relocations<H: FileHeader<Endian = LE>>(
     header: &H,
     sections: &SectionTable<'_, H>,
@@ -209,11 +208,12 @@ fn relocations<H: FileHeader<Endian = LE>>(
     code: &Range<usize>,
 ) -> Option<usize> {
     let mut count = 0;
+    let mut unread = data.len();
     for table in sections.iter() {
         if table.sh_type(LE) != elf::SHT_RELA || table.sh_info(LE) as usize != section {
             continue;
         }
-        for entry in table.rela(LE, data).ok()??.0 {
+        for entry in rela::<H>(table, data, &mut unread)? {
             let start = usize::try_from(entry.r_offset(LE).into()).ok()?;
             let size = written(header.e_machine(LE), entry.r_type(LE, false));
             if start < code.end && start.checked_add(size)? > code.start {
@@ -234,7 +234,6 @@ fn uses<H: FileHeader<Endian = LE>>(
     range: &Range<usize>,
 ) -> Option<Vec<Use>> {
     let mut uses = Vec::new();
-    // Section headers can share a table, which each of them reads.
     let mut unread = data.len();
     for section in sections.iter() {
         match section.sh_type(LE) {
@@ -244,9 +243,7 @@ fn uses<H: FileHeader<Endian = LE>>(
         }
         let code = section.sh_info(LE) as usize;
         (code != index).then_some(())?;
-        let (entries, _) = section.rela(LE, data).ok()??;
-        unread = unread.checked_sub(size_of_val(entries))?;
-        for entry in entries {
+        for entry in rela::<H>(section, data, &mut unread)? {
             let symbol = SymbolIndex(entry.r_sym(LE, false) as usize);
             if symbol.0 == 0 {
                 continue;
