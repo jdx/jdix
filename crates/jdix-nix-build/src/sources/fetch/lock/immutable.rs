@@ -5,10 +5,11 @@
 //! attributes.
 
 use super::super::notice::printable_text;
-use super::reference::{Attrs, Parameter, decode, parameters, redact_url};
+use super::reference::{Attrs, Parameter, decode, parameters};
 use super::{link, optional, same_nar_hash};
 use crate::BuildError;
-use jdix_nix_eval::locked_inputs::reconcile;
+use jdix_core::redact;
+use jdix_nix_eval::locked_inputs::{canonical_download_url, reconcile};
 use jdix_store::source::canonical_nar_hash;
 use serde_json::{Value, json};
 
@@ -29,20 +30,18 @@ pub(super) fn apply(
     let Some(link) = links.and_then(|links| link::recorded(links)) else {
         return Ok(None);
     };
-    let mut linked = attributes(link);
-    // The entry keeps the hash of the archive, however the server spells its own.
-    if let Some(claimed) = linked.as_mut().and_then(|attrs| attrs.remove("narHash")) {
-        let claimed = claimed.as_str().unwrap_or_default();
-        let actual = optional(locked, "narHash").unwrap_or_default();
-        if !same_nar_hash(claimed, actual) {
-            return Err(BuildError::Invalid(format!(
-                "input '{label}': NAR hash mismatch: the server's immutable link has {}, \
-                 got {actual}",
-                printable_text(claimed)
-            )));
-        }
+    // Also if the rest of the link cannot be used.
+    let actual = optional(locked, "narHash").unwrap_or_default();
+    if let Some(claimed) = claimed_hashes(link).find(|claimed| !same_nar_hash(claimed, actual)) {
+        return Err(BuildError::Invalid(format!(
+            "input '{label}': NAR hash mismatch: the server's immutable link has {}, \
+             got {actual}",
+            printable_text(&claimed)
+        )));
     }
-    if let Some(linked) = linked {
+    if let Some(mut linked) = attributes(link) {
+        // The entry keeps the hash of the archive, however the server spells its own.
+        linked.remove("narHash");
         let mut entry = locked.clone();
         entry.extend(linked);
         if evaluates(original, &entry) {
@@ -50,11 +49,36 @@ pub(super) fn apply(
             return Ok(None);
         }
     }
+    let named = shown(link).map_or(String::new(), |link| {
+        format!(" '{}'", printable_text(&link))
+    });
     Ok(Some(format!(
         "input '{label}': the lock has the declared URL, because jdix cannot evaluate this \
-         input with the immutable link '{}' that the server sent",
-        printable_text(&redact_url(link))
+         input with the immutable link{named} that the server sent"
     )))
+}
+
+// A link for a message, without its query and fragment. `None` if it can have user
+// info, which can end anywhere in a malformed link.
+fn shown(link: &str) -> Option<String> {
+    if ["@", "%40", "%2540"].iter().any(|at| link.contains(at)) {
+        return None;
+    }
+    let base = link.split(['?', '#']).next().unwrap_or(link);
+    Some(redact::url(base))
+}
+
+// The valid hashes in the query of a link, whatever else it has.
+fn claimed_hashes(link: &str) -> impl Iterator<Item = String> {
+    let link = link.split('#').next().unwrap_or(link);
+    let query = link.split_once('?').map_or("", |(_, query)| query);
+    query.split('&').filter_map(|part| {
+        let (name, value) = part.split_once('=')?;
+        // No error is shown, so it need not quote the link.
+        decode("", name).ok().filter(|name| name == "narHash")?;
+        let hash = decode("", value).ok()?;
+        canonical_nar_hash(&hash).map(|_| hash)
+    })
 }
 
 // The attributes that a link sets. `None` if one of them is malformed. The
@@ -82,19 +106,13 @@ fn attributes(link: &str) -> Option<Attrs> {
             return None;
         }
     }
-    // Nix writes these characters as escapes. FlakeHub sends `+` as it is.
-    let base = base
-        .replace('+', "%2B")
-        .replace('=', "%3D")
-        .replace("%2b", "%2B")
-        .replace("%2f", "%2F")
-        .replace("%3d", "%3D");
     let url = if kept.is_empty() {
-        base
+        base.to_owned()
     } else {
         format!("{base}?{}", kept.join("&"))
     };
-    attrs.insert("url".into(), url.into());
+    // As for a declared URL. FlakeHub sends `+` as it is, for example.
+    attrs.insert("url".into(), canonical_download_url(&url)?.into());
     Some(attrs)
 }
 

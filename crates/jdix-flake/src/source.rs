@@ -537,9 +537,19 @@ fn open_local(
 /// local reference can have a password in it.
 pub fn shown_path(path: &Path) -> String {
     let text = path.display().to_string();
-    match text.rfind('@') {
-        Some(at) if text[..at].contains(':') => redact::url(&text),
-        _ => text,
+    let lower = text.to_ascii_lowercase();
+    let at = ["@", "%40", "%2540"]
+        .iter()
+        .filter_map(|at| lower.rfind(at));
+    let user = |at: usize| {
+        [":", "%3a", "%253a"]
+            .iter()
+            .any(|c| lower[..at].contains(c))
+    };
+    if at.max().is_some_and(user) {
+        redact::url(&text)
+    } else {
+        text
     }
 }
 

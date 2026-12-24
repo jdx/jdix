@@ -3,6 +3,7 @@
 //! the index: no Git configuration, filters, hooks or `git` executable.
 //! The tree is serialized by the same code as a fetched commit.
 
+use super::super::lock::reference::shown_name;
 use super::pack::{Kind, Objects, Oid, object_id};
 use super::tree::{self, Node};
 use super::{Failure, MAX_HISTORY_OBJECTS, failure, invalid, too_large};
@@ -82,7 +83,8 @@ pub(in crate::sources::fetch) fn read(
             }
             let id = found.ok_or_else(|| {
                 BuildError::Invalid(format!(
-                    "{label}: cannot find Git reference '{name}' in '{}'",
+                    "{label}: cannot find Git reference '{}' in '{}'",
+                    shown_name(name),
                     path.display()
                 ))
             })?;

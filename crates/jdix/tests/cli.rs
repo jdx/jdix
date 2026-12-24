@@ -4878,6 +4878,14 @@ fn no_output_shows_the_secret_of_a_url() {
     let fx = Fixture::new();
     let dir = fx.base.join("secret");
     fs::create_dir(&dir).unwrap();
+    let own = fx.base.join("own");
+    fs::create_dir(&own).unwrap();
+    fs::write(
+        own.join("flake.nix"),
+        "{ inputs.dep.url = \"github:o/r\"; outputs = _: { }; }\n",
+    )
+    .unwrap();
+    let own = own.to_str().unwrap();
     for url in [
         "https://user:SECRET@h.example/a.tar.gz",
         "https://h.example/a.tar.gz?token=SECRET",
@@ -4888,6 +4896,31 @@ fn no_output_shows_the_secret_of_a_url() {
         "https://user:12'SECRET@h.example/a.tar.gz",
         "git+https://user:12 SECRET@h.example/a",
         "git+https://user:12'SECRET@h.example/a?ref=x",
+        "github://SECRET@github.com/o/r",
+        "github://SECRET/x@github.com/o/r",
+        "github://SECRET#x@github.com/o/r",
+        "github://user:SECRET@github.com/o/r",
+        "github://user:SECRET/x@github.com/o/r",
+        "github://user:SECRET/x@[::1]/o/r",
+        "gitlab://SECRET/x@gitlab.com/o/r",
+        "gitlab://user:SECRET/x@gitlab.com/o/r",
+        "sourcehut://user:SECRET/x@git.sr.ht/~o/r",
+        "github:o/r?host=user:SECRET/x@github.com",
+        "github:o/r?ref=user%3ASECRET%40github.com",
+        "github:o/SECRET@github.com/a..b",
+        "github:o/SECRET%40github.com/a..b",
+        "github:o/r?ref=user%253ASECRET%2540github.com",
+        "github:o/r?rev=user%3ASECRET%40github.com",
+        "github:o/r?dir=user%3ASECRET%40github.com",
+        "git+https://h.example/a?ref=user%3ASECRET%40h",
+        "gitlab://SECRET#x@gitlab.com/o/r",
+        "sourcehut://SECRET#x%40git.sr.ht/~o/r",
+        "flake://SECRET#x@h/r",
+        "GitHub://SECRET/x@github.com/o/r",
+        "https://user:pa#SECRET@h.example/x.tar.gz",
+        "git+https://user:pa#SECRET@h.example/x",
+        "gitlab:SECRET/x%2540gitlab.com/o/r",
+        "gitlab://SECRET/x%2540gitlab.com/o/r",
     ] {
         fs::write(
             dir.join("flake.nix"),
@@ -4899,6 +4932,28 @@ fn no_output_shows_the_secret_of_a_url() {
             vec!["--offline", "-v", "prefetch", url],
             vec!["--offline", "-v", "metadata", url],
             vec!["--offline", "-v", "build", url],
+            vec!["--offline", "-v", "info", url],
+            vec!["trust", url],
+            vec!["trust", "--ignore", url],
+            vec!["--offline", "-v", "eval", url],
+            vec![
+                "--offline",
+                "-v",
+                "build",
+                own,
+                "--override-input",
+                "dep",
+                url,
+            ],
+            vec![
+                "--offline",
+                "-v",
+                "eval",
+                own,
+                "--override-input",
+                "dep",
+                url,
+            ],
         ] {
             let out = fx.jdix().current_dir(&dir).args(&args).output().unwrap();
             assert!(!out.status.success(), "{args:?}");
