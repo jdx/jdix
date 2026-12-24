@@ -1,4 +1,4 @@
-use super::declarations::{Declaring, check_inputs, direct_urls, names_input_only_in_arguments};
+use super::declarations::{Declaring, check_inputs, direct_urls};
 use super::{Error, Graph, Source, Unavailable, at_node, resolve_lock, wire};
 use crate::bundle::{Bundle, ROOT, ROOT_TREE, TreeId};
 use std::collections::{BTreeMap, BTreeSet};
@@ -356,35 +356,7 @@ fn check_declarations<'e>(
             &overridden_by_node,
             &mut ignored,
         )
-        .map_err(|mut err| {
-            if let Error::InputMismatch(mismatch) = &mut err
-                && mismatch.relock
-            {
-                // What a new lock takes from the flake.nix of each: the root,
-                // and an input with all that is below it. No other node leads
-                // to one of those, so this ends.
-                let mut anew = vec![&raw.root];
-                if !prefix.is_empty() {
-                    anew.push(id);
-                }
-                while let Some(id) = anew.pop() {
-                    if !raw.nodes[id].flake || unavailable.contains_key(id) {
-                        continue;
-                    }
-                    if load(id).is_ok_and(names_input_only_in_arguments) {
-                        mismatch.relock = false;
-                        break;
-                    }
-                    if id != &raw.root {
-                        anew.extend(raw.nodes[id].inputs.values().filter_map(|edge| match edge {
-                            wire::Input::Direct(child) => Some(child),
-                            wire::Input::Follows(_) => None,
-                        }));
-                    }
-                }
-            }
-            at_node(id, err)
-        })?;
+        .map_err(|err| at_node(id, err))?;
         if let RootTree::Git { submodules } = tree {
             let options = checked.root_options;
             if options.lfs == Some(true) {

@@ -214,24 +214,6 @@ fn output_arguments(root: &Fields) -> Option<&Arguments> {
     }
 }
 
-/// Whether `outputs` needs an input that `inputs` does not have. Nix takes it
-/// from a registry. jdix reads such an entry of a lock, but does not make one.
-pub(super) fn names_input_only_in_arguments(expr: &Expr) -> bool {
-    let Ok(root) = literal_fields(expr) else {
-        return false;
-    };
-    let inputs = root.get("inputs").and_then(|inputs| value(inputs).ok());
-    let inputs = inputs.and_then(|inputs| nested_fields(inputs).ok());
-    output_arguments(root)
-        .into_iter()
-        .flatten()
-        .any(|(name, (default, _))| {
-            default.is_none()
-                && name != "self"
-                && !inputs.is_some_and(|inputs| inputs.contains_key(name))
-        })
-}
-
 /// The flake whose input declarations are checked.
 pub(super) struct Declaring<'a> {
     pub id: &'a str,
@@ -290,10 +272,11 @@ pub(super) fn check_inputs(
         let Some(binding) = inputs.get(name) else {
             // Only a required outputs argument can introduce a dependency.
             // A direct edge needs the same bare indirect ID as the argument.
-            // For follows, the parent already checked the exact replacement.
+            // The parent already checked the exact replacement for an override.
             root.get("outputs").map(value).transpose()?;
             let argument = output_arguments(root).and_then(|names| names.get(name));
             let implicit = match edge {
+                Input::Direct(_) if overridden.contains(name) => true,
                 Input::Direct(id) => {
                     raw.nodes[id].flake && urls.get(id.as_str()).is_some_and(|url| url == name)
                 }
@@ -986,6 +969,17 @@ fn literal<'a>(fields: &'a Fields, key: &str) -> Result<&'a str, Error> {
         Some(Expr::String(s)) => Ok(s),
         _ => Err(unsupported("expected literal input URL or follows path")),
     }
+}
+
+/// The argument names of a literal `outputs` function.
+#[cfg(feature = "verified-sources")]
+pub(crate) fn output_argument_names(flake: &Expr) -> Vec<String> {
+    let arguments = literal_fields(flake).ok().and_then(output_arguments);
+    arguments
+        .into_iter()
+        .flat_map(BTreeMap::keys)
+        .cloned()
+        .collect()
 }
 
 fn check_params(param: &Param, edges: &BTreeMap<String, Input>) -> Result<(), Error> {
