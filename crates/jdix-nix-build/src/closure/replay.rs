@@ -656,6 +656,7 @@ impl RecordedPlan {
                 fixed_builders: options.fixed_builders,
                 recorded: options.recorded,
                 signed_store: options.signed_store,
+                earlier: options.earlier,
             },
             transport,
         )?;
@@ -673,6 +674,7 @@ impl RecordedPlan {
         if matches!(target, Target::Package(_))
             && plan.builds().is_empty()
             && plan.fetches().is_empty()
+            && plan.reused().is_empty()
             && go_vendors.is_empty()
         {
             return Err(Unsupported(
@@ -728,6 +730,7 @@ impl RecordedPlan {
         let fetched: Vec<_> = plan
             .fetches()
             .iter()
+            .chain(plan.reused())
             .map(|drv| FetchedOutput {
                 drv: drv.clone(),
                 store_path: closure.derivations[drv].outputs["out"].clone(),
@@ -1225,6 +1228,7 @@ impl LocalBuildReceipt {
             },
             recorded: &self.0.fetched,
             signed_store: options.signed_store,
+            earlier: None,
             #[cfg(target_os = "linux")]
             go_vendors: &[],
         };

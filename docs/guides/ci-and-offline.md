@@ -131,7 +131,7 @@ jdix run --offline .#app -- --version
 
 `jdix` re-verifies receipts, source digests, and cached store objects locally. If something is missing, the command stops at once. The error names a missing flake input. For a missing store object, it may show only the hash from its path, or the derivation that would have to be built instead. Run the command once without `--offline` to get what is missing.
 
-You can also change a project and build it again offline, if everything the new build needs is on this machine. For that, `jdix` keeps the signed metadata (narinfo) of each object that it installs from a binary cache. It uses this only with `--offline`, and checks the signature against your trusted keys every time. If such a file is damaged, `jdix` names it and stops. Run the same command once without `--offline` to get it again. A new download, such as npm packages after a change of the lock file, still needs the network.
+You can also change a project and build it again offline, if everything the new build needs is on this machine. For that, `jdix` keeps the signed metadata (narinfo) of each object that it installs from a binary cache. It uses this only with `--offline`, and checks the signature against your trusted keys every time. If such a file is damaged, `jdix` names it and stops. Run the same command once without `--offline` to get it again. Downloads that an earlier build of the same project finished are [used again](/architecture/security#finished-downloads). A new one, such as npm packages after a change of the lock file, still needs the network.
 
 ## Garbage collection & live roots
 

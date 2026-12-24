@@ -1034,6 +1034,8 @@ fn local_plan(
     let (store, builds) = (work.join("store"), work.join("builds"));
     crate::fs::private_dir(&store)?;
     crate::fs::private_dir(&builds)?;
+    crate::projects::record(&work, &evaluation.flake)?;
+    let earlier = crate::projects::earlier(&session.root, &evaluation.flake)?;
     let inputs = evaluation.inputs(session)?;
     let go_proxy = jdix_nix_build::PublicGoProxy::undecided();
     let mut options = jdix_nix_build::PlanOptions::new()
@@ -1041,7 +1043,8 @@ fn local_plan(
         .with_fixed_builders()
         .with_inputs(inputs)
         .with_fetches(fetches)
-        .with_signed_store(&runtime.store);
+        .with_signed_store(&runtime.store)
+        .with_earlier_builds(&earlier);
     if let Some(cores) = session.settings.cores {
         options = options.with_cores(cores);
     }
@@ -1064,6 +1067,7 @@ fn local_plan(
     substituter.flush_debug(&*session.report);
     let recorded = recorded?;
     session.warn_skipped(&evaluation.flake, inputs);
+    crate::realise::warn_damaged(&*session.report, recorded.plan());
     crate::realise::check_offline_for_plan(session.settings.offline, recorded.plan())?;
     session.check_network_trust(&evaluation.flake, recorded.plan())?;
     crate::realise::announce(&*session.report, recorded.plan());

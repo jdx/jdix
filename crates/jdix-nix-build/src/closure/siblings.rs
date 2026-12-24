@@ -7,7 +7,8 @@ use super::{
     local_file,
 };
 use crate::derivation::{
-    Download, MAX_MIRRORS, Refusal, read_list, validate_store_build_json, write_text_mirrors,
+    Download, MAX_MIRRORS, Recorded, Refusal, read_list, validate_store_build_json,
+    write_text_mirrors,
 };
 use crate::{BuildError, Input, PublicGoProxy, ShallowGitSources};
 use BuildError::{Invalid, Unsupported};
@@ -78,8 +79,8 @@ pub(super) struct Siblings<'a, 's> {
     fixed_nars: &'a FixedOutputNars<'a>,
     git: Option<&'s ShallowGitSources<'s>>,
     public_go_proxy: Option<&'a PublicGoProxy>,
-    /// The base names of the derivations that a receipt lists as fetched.
-    recorded: &'a BTreeSet<&'a str>,
+    /// The fixed outputs that are here already.
+    recorded: &'a Recorded<'a>,
     /// What [Self::reads] and [Self::source] found, and the mirrors lists.
     checked: BTreeMap<&'a str, Checked<'a>>,
     texts: BTreeMap<String, Result<(), String>>,
@@ -94,7 +95,7 @@ impl<'a, 's> Siblings<'a, 's> {
         fixed_nars: &'a FixedOutputNars<'a>,
         git: Option<&'s ShallowGitSources<'s>>,
         public_go_proxy: Option<&'a PublicGoProxy>,
-        recorded: &'a BTreeSet<&'a str>,
+        recorded: &'a Recorded<'a>,
     ) -> Self {
         Self {
             derivations,

@@ -1725,6 +1725,8 @@ impl Session {
         crate::fs::private_dir(&work)?;
         crate::fs::private_dir(&store)?;
         crate::fs::private_dir(&builds)?;
+        crate::projects::record(&work, flake)?;
+        let earlier = crate::projects::earlier(&self.root, flake)?;
         let missing = narinfo_key(logical).ok_or_else(|| Error::msg("invalid output path"))?;
         let task = Task::start(format!("planning the build of {}", short_name(logical)));
         let mut options = jdix_nix_build::PlanOptions::new()
@@ -1732,7 +1734,8 @@ impl Session {
             .with_fixed_builders()
             .with_inputs(inputs)
             .with_fetches(fetches)
-            .with_signed_store(&runtime.store);
+            .with_signed_store(&runtime.store)
+            .with_earlier_builds(&earlier);
         if let Some(cores) = self.settings.cores {
             options = options.with_cores(cores);
         }
@@ -1762,6 +1765,7 @@ impl Session {
         let recorded = recorded?;
         self.warn_skipped(flake, inputs);
         task.finish();
+        warn_damaged(&*self.report, recorded.plan());
         check_no_build_for_plan(self.no_build, recorded.plan().builds())?;
         check_offline_for_plan(self.settings.offline, recorded.plan())?;
         self.check_network_trust(flake, recorded.plan())?;
@@ -2089,6 +2093,16 @@ fn ask_each<T>(
         .unwrap_or_else(|| io::ErrorKind::NotFound.into()))
 }
 
+/// Name the finished downloads that no longer have their pinned contents.
+pub(crate) fn warn_damaged(report: &dyn Reporter, plan: &ClosurePlan) {
+    for path in plan.damaged_downloads() {
+        report.warn(&format!(
+            "not using the download in {}: its contents no longer have the pinned hash",
+            path.display()
+        ));
+    }
+}
+
 /// Say what will be downloaded and built, as upstream does before building.
 pub fn announce(report: &dyn Reporter, plan: &ClosurePlan) {
     let (fetches, builds) = (plan.fetches(), plan.builds());
@@ -2109,6 +2123,9 @@ pub fn announce(report: &dyn Reporter, plan: &ClosurePlan) {
             };
             report.progress(&format!("  {drv}{network}"));
         }
+    }
+    for drv in plan.reused() {
+        report.debug(&format!("taking {drv} from an earlier build"));
     }
     if !fetches.is_empty() {
         report.progress(&format!(

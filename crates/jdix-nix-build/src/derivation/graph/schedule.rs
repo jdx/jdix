@@ -418,8 +418,9 @@ impl BuildGraph {
         fetcher: Option<&mut Fetcher<'_>>,
         receipts: &mut BTreeMap<PathBuf, (LocalObject, FixedSource)>,
     ) -> Result<Done, BuildError> {
-        let (output, source) =
-            fixed.realize(&node.alternatives, &self.builds, inputs, fetcher, receipts)?;
+        let earlier = self.earlier.get(&fixed.out).map(PathBuf::as_path);
+        let from = (node.alternatives.as_slice(), earlier);
+        let (output, source) = fixed.realize(from, &self.builds, inputs, fetcher, receipts)?;
         Ok(Done {
             outputs: BTreeMap::from([("out".to_owned(), output)]),
             source: Some(source),

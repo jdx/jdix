@@ -1,4 +1,5 @@
 //! Directory and option types for planning and replaying closures.
+use super::EarlierBuilds;
 use crate::{
     BuildError, FetchedSources, FixedOutputNars, LocalFlake, LockedFetches, MaxJobs, PublicGoProxy,
     Request, ShallowGitSources,
@@ -211,6 +212,7 @@ pub struct PlanOptions<'a> {
     /// What the receipt to replay lists as fetched.
     pub(crate) recorded: &'a [crate::FetchedOutput],
     pub(crate) signed_store: Option<&'a Path>,
+    pub(crate) earlier: Option<&'a EarlierBuilds>,
     #[cfg(target_os = "linux")]
     pub(crate) go_vendors: &'a [crate::GoVendorInput<'a>],
 }
@@ -229,6 +231,7 @@ impl<'a> PlanOptions<'a> {
             fixed_builders: FixedBuilders::Refuse,
             recorded: &[],
             signed_store: None,
+            earlier: None,
             #[cfg(target_os = "linux")]
             go_vendors: &[],
         }
@@ -295,6 +298,24 @@ impl<'a> PlanOptions<'a> {
     #[must_use]
     pub const fn with_signed_store(mut self, store: &'a Path) -> Self {
         self.signed_store = Some(store);
+        self
+    }
+
+    /// Take a fixed output from an earlier build of the same project instead of
+    /// fetching it again, as an edited source changes the derivation but not the
+    /// pinned hash. Only outputs that the binary cache lacks, with a SHA-256 or
+    /// SHA-512 pin, are looked for, and only planning a new build does. The
+    /// contents must match the pin, both in planning and in the copy that the
+    /// new build gets for itself. Otherwise the output is fetched as usual.
+    ///
+    /// Such an output needs no builder and no download, so the plan lists it in
+    /// [super::ClosurePlan::reused] only. One that no native fetcher supports is
+    /// taken only [Self::with_fixed_builders], and one from the public Go proxy
+    /// still needs a [PublicGoProxy], which is not asked. The receipt lists it
+    /// among the fetched outputs. Restore it with the same options.
+    #[must_use]
+    pub const fn with_earlier_builds(mut self, builds: &'a EarlierBuilds) -> Self {
+        self.earlier = Some(builds);
         self
     }
 
