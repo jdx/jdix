@@ -215,7 +215,7 @@ impl<'a> Eval<'a> {
         // Every input was fetched and verified above, so none is unavailable.
         let none = BTreeMap::new();
         // Like Nix, never apply the flake's nixConfig. The check still
-        // rejects a setting that would be rejected in a locked input.
+        // rejects a setting that would be rejected in the root flake.
         let checked =
             locked_inputs::check_archives(lock, bundle, &trees, RootTree::Archive, &[], &none)
                 .map_err(|err| {
