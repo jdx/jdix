@@ -17,6 +17,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::{Arc, Mutex};
 
+mod mismatch;
+
 const LIB: &str = r#"{ outputs = { self }: { name = "lib"; }; }"#;
 
 fn lib_tree() -> Node {
@@ -539,6 +541,60 @@ fn a_locked_store_path_is_missing_only_if_the_cache_lacks_it() {
     assert_eq!(
         fs::read_to_string(fx.flake.join("flake.lock")).unwrap(),
         lock
+    );
+}
+
+/// As in Nix, only the settings of the flake itself are asked about or applied,
+/// also with `--accept-flake-config`.
+#[test]
+fn settings_of_an_input_are_neither_applied_nor_mentioned() {
+    let fx = Fixture::new();
+    let ca = fx.base.join("ca.pem");
+    let settings = r#"nixConfig = {
+        extra-substituters = [ "https://cache.example" ];
+        extra-trusted-public-keys = [ "cache.example-1:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=" ];
+        extra-trusted-substituters = [ "https://cache.example" ];
+        sandbox = false;
+    }; "#;
+    let with_settings = LIB.replacen("{ ", &format!("{{ {settings}"), 1);
+    let files = [("/plain.tar.gz", LIB), ("/settings.tar.gz", &with_settings)];
+    let files = files.map(|(name, text)| (name.to_owned(), tarball(text)));
+    let hosts = ["src.example", "cache.example"];
+    let (proxy, requests) = serve_as(&hosts, files.into(), &ca);
+    let jdix = |args: &[&str]| {
+        run(fx
+            .jdix()
+            .env("SSL_CERT_FILE", &ca)
+            .env("https_proxy", &proxy)
+            .args(args))
+    };
+    let mut seen = Vec::new();
+    for name in ["plain", "settings"] {
+        let url = format!("https://src.example/{name}.tar.gz");
+        write_flake(&fx, &format!(r#"url = "{url}";"#), "{}", "{}");
+        fs::remove_file(fx.flake.join("flake.lock")).unwrap();
+        assert_success(&jdix(&["lock"]));
+        // Only the commands named as Nix's have the option.
+        let accept = "--accept-flake-config";
+        let commands: [&[&str]; 4] = [
+            &["eval", "--raw", ".#needs"],
+            &["build", "--dry-run", ".#one"],
+            &["nix", "eval", accept, "--raw", ".#needs"],
+            &["nix", "build", accept, "--dry-run", ".#one"],
+        ];
+        seen.push(commands.map(|args| {
+            let out = jdix(args);
+            assert_success(&out);
+            (stdout(&out), stderr(&out))
+        }));
+    }
+    assert_eq!(seen[0][0], ("lib".into(), String::new()));
+    assert_eq!(seen[0], seen[1]);
+    let requests = requests.lock().unwrap();
+    assert!(requests.iter().any(|to| to.contains("src.example")));
+    assert!(
+        !requests.iter().any(|to| to.contains("cache.example")),
+        "{requests:?}"
     );
 }
 

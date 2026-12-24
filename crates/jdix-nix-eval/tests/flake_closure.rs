@@ -2277,7 +2277,7 @@ fn an_input_that_follows_its_own_flake_is_lazy_as_in_nix_2_36() {
     let error = run(child, true, json!(["dep"])).unwrap_err();
     assert_eq!(
         error.to_string(),
-        "checking flake inputs: flake node \"child\": input \"stub\" does not match its lock declaration"
+        "checking flake inputs: flake node \"child\": input \"dep/child/stub\" does not match its lock declaration: the flake.nix of \"dep/child\" has follows \"dep/child\", but flake.lock has follows \"dep\""
     );
 }
 

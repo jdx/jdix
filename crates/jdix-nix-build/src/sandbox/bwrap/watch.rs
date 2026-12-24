@@ -9,9 +9,11 @@
 //! namespace with it.
 //!
 //! The watcher only adds to `--die-with-parent`. Where it can't run, or if it
-//! is killed, a sandbox starts and ends as it does without one.
+//! is killed, a sandbox starts and ends as it does without one. A program that
+//! was about to start when jdix died can still run for some milliseconds in its
+//! sandbox, until this has ended it.
 
-use super::{HELP, LAUNCHER, MAX_ARGUMENTS, Probe, count_arguments, launcher_output};
+use super::{LAUNCHER, Launcher, MAX_ARGUMENTS, count_arguments};
 use command_fds::{CommandFdExt, FdMapping};
 use std::ffi::OsStr;
 use std::io;
@@ -48,10 +50,11 @@ pub(super) fn become_program(closed: &str) -> String {
 /// can't start another process ends, and then its trap starts the program, or
 /// goes on without one. Bash first tries for 15 seconds, so without a watcher
 /// the program only starts if jdix is still the parent.
-fn start() -> String {
+fn start(umask: &str) -> String {
     let program = become_program("5<&- 6<&-");
     format!(
         r#"
+{umask}
 run() {{
 if [ -z "$!" ] && read -r stat </proc/self/stat; then
   case $stat in "$$ "*") "?" $jdix "*) ;; "$$ "*) trap - EXIT; exit 1;; esac
@@ -135,16 +138,22 @@ read -r child <&4 && kill -9 "$inner"
 
 /// `sandbox`, which starts Bubblewrap, with `mappings` attached and a watcher
 /// beside it if that is possible. The process it starts still becomes
-/// Bubblewrap. `more` is as for [count_arguments].
+/// Bubblewrap. `more` is as for [count_arguments]. A `build` runs with the umask
+/// Nix gives its builders, whatever jdix's own is. Anything else inherits it,
+/// and so does a build on a host without [SHELL]: only a program between jdix
+/// and Bubblewrap can set it without changing it for all of jdix.
 pub(super) fn watched(
+    launcher: &Launcher,
     sandbox: Command,
     mut mappings: Vec<FdMapping>,
     more: usize,
+    build: bool,
 ) -> io::Result<Command> {
+    let umask = if build { "umask 022" } else { "" };
     let mut command = sandbox;
-    if can_watch(&command, more) {
+    if can_watch(launcher, &command, more) {
         let mut watched = Command::new(SHELL);
-        watched.env_clear().args(["-c", &start(), "sh", WATCH]);
+        watched.env_clear().args(["-c", &start(umask), "sh", WATCH]);
         watched.arg(std::process::id().to_string());
         let mut found = false;
         for arg in std::iter::once(command.get_program()).chain(command.get_args()) {
@@ -169,6 +178,15 @@ pub(super) fn watched(
             });
         }
         command = watched;
+    } else if build && Path::new(SHELL).exists() {
+        let mut shell = Command::new(SHELL);
+        shell
+            .env_clear()
+            .args(["-c", &format!("{umask}\n{}", become_program("")), "sh"])
+            .arg(command.get_program())
+            .args(command.get_args());
+        agent_bridle_fdguard::deny_inherited_fds(&mut shell);
+        command = shell;
     }
     if !mappings.is_empty() {
         command.fd_mappings(mappings).map_err(io::Error::other)?;
@@ -178,18 +196,11 @@ pub(super) fn watched(
 
 /// A sandbox that starts without a watcher must not fail with one: the host
 /// needs no other program or Bubblewrap version, and a command with no room
-/// for [OPTIONS] keeps its arguments.
-fn can_watch(command: &Command, more: usize) -> bool {
-    let help = match launcher_output("--help", &HELP) {
-        Some((_, Probe::Ran(Some(help)))) => help,
-        _ => return false,
-    };
-    let listed = |option: &str| {
-        help.lines()
-            .any(|line| line.split_whitespace().next() == Some(option))
-    };
-    listed(OPTIONS[0])
-        && listed(OPTIONS[1])
+/// for [OPTIONS] keeps its arguments. Nor is there one if Bubblewrap gave no
+/// answer: the watcher only adds to `--die-with-parent`.
+fn can_watch(launcher: &Launcher, command: &Command, more: usize) -> bool {
+    launcher.has(OPTIONS[0]) == Some(true)
+        && launcher.has(OPTIONS[1]) == Some(true)
         && Path::new(SHELL).exists()
         && Path::new("/proc/self/stat").exists()
         && count_arguments(command, more) + OPTIONS.len() <= MAX_ARGUMENTS
@@ -201,14 +212,21 @@ mod tests {
     use super::super::{Workspace, go_vendor_command, program_command};
     use super::*;
     use crate::{LocalObject, StorePlan};
-    use rustix::process::{Pid, Signal, kill_process, kill_process_group};
+    use rustix::process::{
+        Pid, PidfdFlags, Signal, WaitOptions, kill_process, kill_process_group, pidfd_open,
+        pidfd_send_signal,
+    };
     use std::fs;
+    use std::io::{BufRead, BufReader};
+    use std::os::fd::OwnedFd;
     use std::os::unix::process::{CommandExt, ExitStatusExt};
     use std::path::PathBuf;
-    use std::process::{Child, Stdio};
+    use std::process::{Child, ChildStdout, Stdio};
     use std::time::{Duration, Instant};
 
     const TASK: &str = "JDIX_TEST_KILLED_SANDBOX";
+    /// Precedes what [waits_for_jdix] prints, unlike the test harness.
+    const MARK: &str = "JDIX_TEST_NUMBER=";
     /// Closures below and above what Bubblewrap mounts one by one.
     const SMALL: usize = 1200;
     const LARGE: usize = 3100;
@@ -249,7 +267,49 @@ mod tests {
             .unwrap()
     }
 
-    /// Run by [Jdix::start] in its own process, in place of jdix. What the
+    /// Run by [Jdix::start] as the parent of the process in place of jdix,
+    /// like a user's shell. It prints that process's number, and its signal
+    /// once it is dead.
+    ///
+    /// It also becomes the parent of what that process leaves behind. If all of
+    /// a process group lost its parents in the session, the kernel would send
+    /// HUP and CONT to a stopped sandbox in there, with or without a watcher.
+    /// So this process stays in the session, but outside of their groups.
+    #[test]
+    #[ignore = "a helper process of the tests below"]
+    fn waits_for_jdix() {
+        use std::io::Write;
+        if std::env::var_os(TASK).is_none() {
+            return;
+        }
+        let print = |number: i32| {
+            let mut stdout = io::stdout();
+            writeln!(stdout, "{MARK}{number}").unwrap();
+            stdout.flush().unwrap();
+        };
+        let own = Pid::from_raw(std::process::id() as i32);
+        rustix::process::set_child_subreaper(own).unwrap();
+        let mut jdix = helper("runs_until_killed")
+            .stdout(Stdio::null())
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        print(jdix.id() as i32);
+        print(jdix.wait().unwrap().signal().unwrap_or(0));
+        // Wait for the others too, until none is left.
+        while rustix::process::wait(WaitOptions::empty()).is_ok() {}
+    }
+
+    fn helper(test: &str) -> Command {
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args(["--exact", "--ignored"])
+            .arg(format!("sandbox::bwrap::watch::tests::{test}"))
+            .stderr(Stdio::null());
+        command
+    }
+
+    /// Run by [waits_for_jdix] in its own process, in place of jdix. What the
     /// sandbox prints shows whether it got to its command: the script prints
     /// a word, and Bubblewrap names an executable that isn't there.
     #[test]
@@ -328,12 +388,6 @@ mod tests {
         String::from_utf8_lossy(&text).replace('\0', " ")
     }
 
-    fn parent(pid: u32) -> Option<u32> {
-        let stat = read(pid, "stat");
-        let (_, fields) = stat.rsplit_once(") ")?;
-        fields.split(' ').nth(1)?.parse().ok()
-    }
-
     fn all() -> Vec<u32> {
         fs::read_dir("/proc")
             .unwrap()
@@ -345,53 +399,169 @@ mod tests {
         let _ = kill_process(Pid::from_raw(pid as i32).unwrap(), signal);
     }
 
+    fn children(pid: u32) -> Vec<u32> {
+        read(pid, &format!("task/{pid}/children"))
+            .split_whitespace()
+            .filter_map(|pid| pid.parse().ok())
+            .collect()
+    }
+
+    /// A process that is killed when a test is done with it, or panics. The
+    /// descriptor belongs to this one process, even if its number is reused.
+    struct Guard {
+        pid: u32,
+        fd: OwnedFd,
+    }
+
+    impl Guard {
+        /// None if the process is gone.
+        fn new(pid: u32) -> Option<Self> {
+            let id = Pid::from_raw(pid as i32)?;
+            let fd = pidfd_open(id, PidfdFlags::empty()).ok()?;
+            Some(Self { pid, fd })
+        }
+
+        fn send(&self, signal: Signal) {
+            let _ = pidfd_send_signal(&self.fd, signal);
+        }
+    }
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            self.send(Signal::KILL);
+        }
+    }
+
+    /// The same for a child, which it also waits for.
+    struct ChildGuard(Child);
+
+    impl ChildGuard {
+        fn end(&mut self) {
+            let _ = self.0.kill();
+            self.0.wait().unwrap();
+        }
+    }
+
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    /// Whether `pid` has ended, also if nothing has waited for it yet.
+    fn ended(pid: u32) -> bool {
+        let stat = read(pid, "stat");
+        stat.is_empty() || stat.contains(") Z ")
+    }
+
+    /// Stop `pid`. It may have ended instead.
+    fn stop(pid: u32) {
+        send(pid, Signal::STOP);
+        wait_until("not stopped", || {
+            ended(pid) || read(pid, "stat").contains(") T ")
+        });
+    }
+
+    /// Stop the inner process of the Bubblewrap `outer` while it mounts
+    /// things, so that its program can't start however late a test gets to
+    /// its next step. None if that came too late, see [until_caught].
+    ///
+    /// Killed a moment earlier, before it names its inner process, the outer
+    /// one can leave that waiting forever, without a watcher or with one.
+    fn hold(outer: u32) -> Option<Guard> {
+        let mounts = |pid| read(pid, "mountinfo").contains("newroot");
+        let mut inner = None;
+        wait_until("no mounts", || {
+            inner = children(outer)
+                .into_iter()
+                .find(|pid| read(*pid, "comm") == "bwrap\n");
+            ended(outer) || inner.is_some_and(|pid| mounts(pid) || !children(pid).is_empty())
+        });
+        let inner = inner?;
+        stop(inner);
+        // The program would be its child.
+        if mounts(inner) && children(inner).is_empty() {
+            return Guard::new(inner);
+        }
+        send(inner, Signal::CONT);
+        None
+    }
+
+    /// Wait until the process from [hold] was killed. If nothing does that, it
+    /// goes on, and the program shows that it does.
+    fn release(inner: &Guard) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !ended(inner.pid) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_micros(200));
+        }
+        inner.send(Signal::CONT);
+    }
+
+    /// Repeat `round` until it caught the moment it tests.
+    fn until_caught<T>(what: &str, mut round: impl FnMut() -> Option<T>) -> T {
+        const ROUNDS: usize = 20;
+        (0..ROUNDS)
+            .find_map(|_| round())
+            .unwrap_or_else(|| panic!("{what}: came too late in all {ROUNDS} rounds"))
+    }
+
     /// The process that a test kills, and its files.
     struct Jdix {
         root: tempfile::TempDir,
-        child: Child,
+        process: Guard,
+        numbers: BufReader<ChildStdout>,
+        /// Dropped last, so that it takes over what is still there.
+        _parent: ChildGuard,
     }
 
     impl Jdix {
         fn start(kind: &str, count: usize) -> Self {
             let root = tempfile::tempdir().unwrap();
             let task = format!("{kind} {count} {}", root.path().display());
-            let child = Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", "--ignored"])
-                .arg("sandbox::bwrap::watch::tests::runs_until_killed")
+            let parent = helper("waits_for_jdix")
                 .env(TASK, task)
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .process_group(0)
+                .stdout(Stdio::piped())
                 .spawn()
                 .unwrap();
-            Self { root, child }
+            let mut parent = ChildGuard(parent);
+            let mut numbers = BufReader::new(parent.0.stdout.take().unwrap());
+            let process = Guard::new(Self::number(&mut numbers)).unwrap();
+            Self {
+                root,
+                process,
+                numbers,
+                _parent: parent,
+            }
+        }
+
+        /// The next number that [waits_for_jdix] prints.
+        fn number(numbers: &mut impl BufRead) -> u32 {
+            let mut line = String::new();
+            while !line.contains(MARK) {
+                line.clear();
+                let read = numbers.read_line(&mut line).unwrap();
+                assert!(read > 0, "the parent of jdix ended");
+            }
+            let (_, number) = line.trim_end().split_once(MARK).unwrap();
+            number.parse().unwrap()
         }
 
         /// The process jdix started that becomes Bubblewrap's outer one.
         fn sandbox(&self) -> Option<u32> {
-            let mut threads = fs::read_dir(format!("/proc/{}/task", self.child.id())).ok()?;
+            self.started(|pid| read(pid, "cmdline").contains("--json-status-fd"))
+        }
+
+        /// The process that jdix started and `is` describes.
+        fn started(&self, is: impl Fn(u32) -> bool) -> Option<u32> {
+            let mut threads = fs::read_dir(format!("/proc/{}/task", self.process.pid)).ok()?;
             threads.find_map(|thread| {
                 fs::read_to_string(thread.ok()?.path().join("children"))
                     .ok()?
                     .split_whitespace()
                     .filter_map(|pid| pid.parse().ok())
-                    .find(|pid| read(*pid, "cmdline").contains("--json-status-fd"))
+                    .find(|pid| is(*pid))
             })
-        }
-
-        /// Wait until the process `outer` is Bubblewrap and mounts things.
-        /// Killed a moment earlier, before it names its inner process, it can
-        /// leave that one waiting forever, without a watcher or with one.
-        fn mounts(&self, outer: u32) {
-            wait_until("no mounts", || {
-                all().into_iter().any(|pid| {
-                    parent(pid) == Some(outer)
-                        && read(pid, "comm") == "bwrap\n"
-                        && read(pid, "mountinfo").contains("newroot")
-                })
-            });
-            // The mounts take far longer than this.
-            std::thread::sleep(Duration::from_millis(5));
         }
 
         /// The processes of the sandbox and its preparation: they name the
@@ -409,16 +579,16 @@ mod tests {
                 .collect()
         }
 
-        /// Kill jdix and check that no process stays. Returns whether the
-        /// sandbox got to its command.
+        /// Kill jdix, do `then` once it is dead and check that no process
+        /// stays. Returns whether the sandbox got to its command.
         fn end(mut self, signal: Signal, group: bool, then: impl FnOnce()) -> bool {
-            let pid = Pid::from_child(&self.child);
+            let pid = Pid::from_raw(self.process.pid as i32).unwrap();
             if group {
                 kill_process_group(pid, signal).unwrap();
             } else {
                 kill_process(pid, signal).unwrap();
             }
-            assert!(self.child.wait().unwrap().signal().is_some());
+            assert_eq!(Self::number(&mut self.numbers), signal.as_raw() as u32);
             then();
             let mut left = Vec::new();
             let deadline = Instant::now() + Duration::from_secs(60);
@@ -465,15 +635,21 @@ mod tests {
         for kind in KINDS {
             for &count in sizes(kind) {
                 for (signal, group) in signals {
-                    let jdix = Jdix::start(kind, count);
-                    let mut sandbox = None;
-                    wait_until("no sandbox", || {
-                        sandbox = jdix.sandbox();
-                        sandbox.is_some()
+                    let round = format!("{kind} {count} {signal:?} {group}");
+                    let ran = until_caught(&round, || {
+                        let jdix = Jdix::start(kind, count);
+                        let mut sandbox = None;
+                        wait_until("no sandbox", || {
+                            sandbox = jdix.sandbox();
+                            sandbox.is_some()
+                        });
+                        let inner = hold(sandbox?);
+                        let ran = jdix.end(signal, group, || {
+                            inner.as_ref().inspect(|inner| release(inner));
+                        });
+                        inner.map(|_| ran)
                     });
-                    jdix.mounts(sandbox.unwrap());
-                    let ran = jdix.end(signal, group, || {});
-                    assert!(!ran, "{kind} {count} {signal:?} {group}");
+                    assert!(!ran, "{round}");
                 }
             }
         }
@@ -490,8 +666,7 @@ mod tests {
                 // then asks to die with jdix.
                 // That takes a millisecond, so try until it works.
                 let deadline = Instant::now() + Duration::from_secs(60);
-                let mut stopped = false;
-                while !stopped {
+                loop {
                     assert!(Instant::now() < deadline, "{kind} {count}: never caught");
                     let jdix = Jdix::start(kind, count);
                     let sandbox = loop {
@@ -500,18 +675,28 @@ mod tests {
                             break pid;
                         }
                     };
-                    send(sandbox, Signal::STOP);
-                    wait_until("not stopped", || {
-                        let stat = read(sandbox, "stat");
-                        stat.is_empty() || stat.contains(") T ")
-                    });
-                    stopped = read(sandbox, "comm") != "bwrap\n";
+                    let _guard = Guard::new(sandbox);
+                    stop(sandbox);
+                    let stopped = !ended(sandbox) && read(sandbox, "comm") != "bwrap\n";
+                    let mut inner = None;
                     if !stopped {
                         send(sandbox, Signal::CONT);
-                        jdix.mounts(sandbox);
+                        inner = hold(sandbox);
                     }
-                    let ran = jdix.end(Signal::KILL, false, || send(sandbox, Signal::CONT));
-                    assert!(!ran, "{kind} {count}");
+                    let ran = jdix.end(Signal::KILL, false, || {
+                        if stopped {
+                            send(sandbox, Signal::CONT);
+                            // The watcher may be faster than this.
+                            inner = hold(sandbox);
+                        }
+                        inner.as_ref().inspect(|inner| release(inner));
+                    });
+                    // If it wasn't held, its program may have been about to
+                    // start when the watcher ended it.
+                    assert!(!ran || inner.is_none(), "{kind} {count}");
+                    if stopped && !ran {
+                        break;
+                    }
                 }
             }
         }
@@ -528,14 +713,25 @@ mod tests {
             ("shell", LARGE),
             ("program", LARGE),
         ] {
-            let jdix = Jdix::start(kind, count);
-            let id = jdix.child.id();
-            wait_until("no mount", || {
-                all()
-                    .into_iter()
-                    .any(|pid| parent(pid) == Some(id) && read(pid, "comm") == "mount\n")
+            let ran = until_caught(kind, || {
+                let jdix = Jdix::start(kind, count);
+                let is_mount = |pid| read(pid, "comm") == "mount\n";
+                let mut mount = None;
+                wait_until("no mount", || {
+                    mount = jdix.started(is_mount);
+                    mount.is_some() || jdix.sandbox().is_some() || ended(jdix.process.pid)
+                });
+                // jdix waits for it before it starts the sandbox.
+                let mount = mount.and_then(Guard::new).filter(|mount| {
+                    stop(mount.pid);
+                    !ended(mount.pid)
+                });
+                let ran = jdix.end(Signal::KILL, false, || {
+                    mount.as_ref().inspect(|mount| mount.send(Signal::CONT));
+                });
+                mount.map(|_| ran)
             });
-            assert!(!jdix.end(Signal::KILL, false, || {}), "{kind}");
+            assert!(!ran, "{kind}");
         }
     }
 
@@ -603,6 +799,12 @@ mod tests {
     /// `command`, made by [watched], with a status pipe, for another shell.
     fn attach(command: &mut Command) {
         let (reader, writer) = io::pipe().unwrap();
+        // As in [watched].
+        let writer = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(format!("/proc/self/fd/{}", writer.as_raw_fd()))
+            .unwrap();
         let fds = [(reader.into(), READ_FD), (writer.into(), WRITE_FD)];
         let fds = fds.map(|(parent_fd, child_fd)| FdMapping {
             parent_fd,
@@ -635,8 +837,10 @@ mod tests {
         let first = build(root.path(), 10, script);
         assert_eq!(first.get_program(), SHELL);
         assert_eq!(starter(&first), LAUNCHER);
-        let mut plain = Command::new(LAUNCHER);
-        plain.env_clear().args(bubblewrap_arguments(&first));
+        let mut plain = Command::new(SHELL);
+        plain
+            .args(["-c", "umask 022; exec env -i \"$@\"", "sh", LAUNCHER])
+            .args(bubblewrap_arguments(&first));
         let run = |mut command: Command| {
             let input = root.path().join("input");
             fs::write(&input, "input").unwrap();
@@ -697,7 +901,7 @@ mod tests {
             for (jdix, expected) in [(std::process::id(), "[a b][c]"), (1, "")] {
                 let mut command = Command::new("/usr/bin/prlimit");
                 command.args(["--nproc=1", "--"]).arg(&shell);
-                command.args(["-c", &start(), "sh", WATCH, &jdix.to_string()]);
+                command.args(["-c", &start(""), "sh", WATCH, &jdix.to_string()]);
                 command.args(["/usr/bin/printf", "[%s]", "a b", "c"]);
                 attach(&mut command);
                 let output = command.output().unwrap();
@@ -722,12 +926,12 @@ mod tests {
     /// doesn't matter.
     fn late_watcher(shell: &Path, status: &str, state: Outer) {
         use std::io::Write;
-        let mut stand_in = Command::new("/usr/bin/sleep").arg("300").spawn().unwrap();
-        let outer = stand_in.id();
+        let stand_in = Command::new("/usr/bin/sleep").arg("300").spawn();
+        let mut stand_in = ChildGuard(stand_in.unwrap());
+        let outer = stand_in.0.id();
         let stat = fs::File::open(format!("/proc/{outer}/stat")).unwrap();
         if state == Outer::Gone {
-            stand_in.kill().unwrap();
-            stand_in.wait().unwrap();
+            stand_in.end();
         }
         let jdix = match state {
             Outer::Orphan => 1,
@@ -748,13 +952,11 @@ mod tests {
         // Only one that lost jdix is killed too.
         if state == Outer::Orphan {
             wait_until("the outer process stays", || {
-                stand_in.try_wait().unwrap().is_some()
+                stand_in.0.try_wait().unwrap().is_some()
             });
         }
-        let ended = stand_in.try_wait().unwrap().is_some();
+        let ended = stand_in.0.try_wait().unwrap().is_some();
         assert_eq!(ended, state != Outer::Ending, "{shell:?} {state:?}");
-        let _ = stand_in.kill();
-        stand_in.wait().unwrap();
     }
 
     #[test]
@@ -794,30 +996,31 @@ mod tests {
                     }])
                     .unwrap();
                 other.stdout(Stdio::null());
-                let child = other.spawn().unwrap();
+                let child = ChildGuard(other.spawn().unwrap());
                 let mut line = String::new();
                 wait_until("no status", || {
                     line = fs::read_to_string(root.path().join("status")).unwrap();
                     line.ends_with('\n')
                 });
-                wait_until("no mounts", || fs::read_dir(&store).unwrap().count() > 50);
                 (child, line.trim_end().to_owned())
             };
             let pid = |line: &str| -> u32 {
                 let line: serde_json::Value = serde_json::from_str(line).unwrap();
                 line["child-pid"].as_u64().unwrap() as u32
             };
-            let alive = |pid| {
-                let stat = read(pid, "stat");
-                !stat.is_empty() && !stat.contains(") Z ")
-            };
+            let alive = |pid| !ended(pid);
 
             // Its numbers were reused by a sandbox that is in use.
-            let (mut child, line) = start("used");
+            let mut round = 0;
+            let (mut child, line, inner) = until_caught("a held sandbox", || {
+                round += 1;
+                let (child, line) = start(&format!("used{round}"));
+                hold(child.0.id()).map(|inner| (child, line, inner))
+            });
+            assert_eq!(inner.pid, pid(&line));
             late_watcher(&shell, &line);
             assert!(alive(pid(&line)), "{shell:?}");
-            child.kill().unwrap();
-            child.wait().unwrap();
+            child.end();
             // It ended before, or its number names another namespace.
             late_watcher(&shell, &format!("{line}\n{{ \"exit-code\": 0 }}"));
             late_watcher(
@@ -847,12 +1050,14 @@ mod tests {
             .unwrap();
         let mut line = [0; 8];
         std::io::Read::read_exact(child.stdout.as_mut().unwrap(), &mut line).unwrap();
-        let watcher = watcher(child.id()).unwrap();
-        send(watcher, Signal::KILL);
-        wait_until("the watcher lives", || {
-            let stat = read(watcher, "stat");
-            stat.is_empty() || stat.contains(") Z ")
+        let mut found = None;
+        wait_until("no watcher", || {
+            found = watcher(child.id());
+            found.is_some()
         });
+        let watcher = found.unwrap();
+        send(watcher, Signal::KILL);
+        wait_until("the watcher lives", || ended(watcher));
         drop(child.stdin.take());
         assert_eq!(child.wait().unwrap().code(), Some(7));
     }
@@ -866,24 +1071,27 @@ mod tests {
         for shell in shells(tools.path()) {
             // Killing only the outer process while its parent lives is what
             // the watcher sees when jdix dies during the mounts.
-            let root = tempfile::tempdir().unwrap();
-            FORCED.set(Some(false));
-            let command = build(root.path(), SMALL, "echo started > /build/started");
-            let mut command = with_shell(&command, &shell);
-            attach(&mut command);
-            let mut child = command.spawn().unwrap();
-            drop(command);
-            let store = root.path().join("store");
-            wait_until("no mounts", || fs::read_dir(&store).unwrap().count() > 50);
-            child.kill().unwrap();
-            child.wait().unwrap();
-            let name = root.path().to_str().unwrap();
-            wait_until("the sandbox stays", || {
-                !all()
-                    .into_iter()
-                    .any(|pid| read(pid, "cmdline").contains(name))
+            until_caught(shell.to_str().unwrap(), || {
+                let root = tempfile::tempdir().unwrap();
+                FORCED.set(Some(false));
+                let command = build(root.path(), SMALL, "echo started > /build/started");
+                let mut command = with_shell(&command, &shell);
+                attach(&mut command);
+                let mut child = ChildGuard(command.spawn().unwrap());
+                drop(command);
+                let inner = hold(child.0.id());
+                child.end();
+                inner.as_ref().inspect(|inner| release(inner));
+                let name = root.path().to_str().unwrap();
+                wait_until("the sandbox stays", || {
+                    !all()
+                        .into_iter()
+                        .any(|pid| read(pid, "cmdline").contains(name))
+                });
+                let ran = root.path().join("build/started").exists();
+                assert!(!ran || inner.is_none(), "{shell:?}");
+                inner
             });
-            assert!(!root.path().join("build/started").exists(), "{shell:?}");
         }
     }
 }

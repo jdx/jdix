@@ -217,6 +217,7 @@ Every local build runs under `/usr/bin/bwrap` with:
 - `--die-with-parent --new-session --cap-drop ALL`
 - Cleared environment (`env_clear`) and closed ambient file descriptors (`fdguard`)
 - Only declared inputs mounted read-only at `/nix/store/<path>`, plus a private writable build directory and `/dev` + `/proc`
+- The same modes for `/`, `/nix`, `/nix/store`, `/build`, `/tmp`, `/etc` and `/dev/shm`, and the same umask (022), as in Nix's sandbox, since a build can copy them into its output (Bubblewrap before 0.5.0 can only set some of the modes)
 
 ### Fixed outputs with network access
 

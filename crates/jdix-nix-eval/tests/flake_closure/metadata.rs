@@ -36,6 +36,98 @@ fn required_indirect_input_matches_offline_nix_2_36_without_registries() {
     );
 }
 
+// Nix 2.36.0 does not compare the inputs of an input with that input's own flake.nix.
+// jdix does, but must know every way to declare the same input.
+#[test]
+fn inputs_of_an_input_must_match_its_own_declarations() {
+    let run = |inputs: &str, change: &dyn Fn(&mut super::Value)| {
+        let mid = archive(&[(
+            "flake.nix",
+            &format!("{{ {inputs} outputs = inputs: {{ inherit (inputs.flake-parts) label; }}; }}"),
+        )]);
+        let parts = archive(&[(
+            "flake.nix",
+            r#"{ inputs.lib.url = "github:example/other"; outputs = { self, lib }: { inherit (lib) label; }; }"#,
+        )]);
+        let lib = archive(&[(
+            "flake.nix",
+            r#"{ outputs = { self }: { label = "child"; }; }"#,
+        )]);
+        let mut nodes = json!({
+            "mid": super::github("mid", &mid.hash),
+            "lib": super::github("lib", &lib.hash),
+            "parts": {
+                "inputs": {"lib": ["mid", "lib"]},
+                "original": {"type":"indirect","id":"flake-parts"},
+                "locked": {"type":"github","owner":"hercules-ci","repo":"flake-parts",
+                           "rev":super::REV,"narHash":parts.hash,"lastModified":1700000000}
+            }
+        });
+        nodes["mid"]["inputs"] = json!({"lib":"lib","flake-parts":"parts"});
+        change(&mut nodes);
+        let root = r#"{
+          inputs.mid.url = "github:example/mid";
+          outputs = { self, mid }: {
+            packages.x86_64-linux.default = derivation {
+              name = mid.label;
+              system = "x86_64-linux";
+              builder = "/never";
+            };
+          };
+        }"#;
+        let mut sources = vec![("mid", &mid), ("lib", &lib), ("parts", &parts)];
+        if nodes.get("other").is_some() {
+            sources.push(("other", &lib));
+        }
+        closure(
+            root,
+            &lock(nodes, json!({"mid":"mid"})),
+            &sources,
+            "default",
+        )
+        .map(|closure| closure.drv_path)
+        .map_err(|error| error.to_string())
+    };
+    let inputs =
+        r#"inputs.lib.url = "github:example/lib"; inputs.flake-parts.inputs.lib.follows = "lib";"#;
+    assert_eq!(
+        run(inputs, &|_| {}).unwrap(),
+        "/nix/store/al23hhx6mszz2ggm03k4z74c8ia90kxj-child.drv"
+    );
+    let refused = |input: &str, says: &str| {
+        Err(format!(
+            "checking flake inputs: flake node \"mid\": input \"mid/{input}\" does not match its lock declaration: the flake.nix of \"mid\" has {says}"
+        ))
+    };
+    // A branch in flake.nix, but a commit in the lock, as after a removed override.
+    let branch = inputs.replace("example/lib", "example/lib/main");
+    let pinned = |nodes: &mut super::Value| {
+        nodes["lib"]["original"]["rev"] = json!(super::REV);
+    };
+    assert_eq!(
+        run(&branch, &pinned),
+        refused(
+            "lib",
+            &format!(
+                r#""github:example/lib/main", but flake.lock has "github:example/lib/{}""#,
+                super::REV
+            )
+        )
+    );
+    // The lock gives the input another dependency than flake.nix does.
+    let lost = |nodes: &mut super::Value| {
+        nodes["other"] = nodes["lib"].clone();
+        nodes["parts"]["inputs"]["lib"] = json!("other");
+    };
+    assert_eq!(
+        run(inputs, &lost),
+        refused(
+            "flake-parts/lib",
+            r#"follows "mid/lib", but flake.lock has "github:example/lib""#
+        )
+    );
+}
+
 #[test]
 fn darwin_sandbox_metadata_matches_nix_2_36() {
     let metadata = r#"
@@ -698,4 +790,69 @@ fn a_flakehub_release_can_be_locked_without_its_time() {
         locked.as_object_mut().unwrap().remove(key);
         assert!(eval(locked).is_err(), "{key}");
     }
+}
+
+// Nix 2.36.0 neither applies nor mentions the settings of an input. It checks their
+// types only while it locks the input, not in a flake that is locked already.
+#[test]
+fn settings_of_inputs_are_ignored_whatever_they_are() {
+    use jdix_nix_eval::verified::{Installable, ResolvedInstallable, resolve_installable};
+    let resolve = |settings: [&str; 3]| -> Result<ResolvedInstallable, Error> {
+        let [root, dep, deep] = settings.map(|text| format!("{{ {text}"));
+        let deep = archive(&[(
+            "flake.nix",
+            &format!("{deep} outputs = {{ self }}: {{ label = \"child\"; }}; }}"),
+        )]);
+        let dep = archive(&[(
+            "flake.nix",
+            &format!(
+                r#"{dep} inputs.deep.url = "github:example/deep";
+                outputs = {{ self, deep }}: {{ inherit (deep) label; }}; }}"#
+            ),
+        )]);
+        let root = format!(
+            r#"{root} inputs.dep.url = "github:example/dep";
+            outputs = {{ self, dep }}: {{ packages.x86_64-linux.default = derivation {{
+              name = dep.label; system = "x86_64-linux"; builder = "/never";
+            }}; }}; }}"#
+        );
+        let mut nodes = json!({
+            "dep": super::github("dep", &dep.hash),
+            "deep": super::github("deep", &deep.hash),
+        });
+        nodes["dep"]["inputs"] = json!({"deep":"deep"});
+        let lock = lock(nodes, json!({"dep":"dep"}));
+        let root = archive(&[("flake.nix", &root), ("flake.lock", &lock)]);
+        let [root, dep, deep] =
+            [&root, &dep, &deep].map(|data| LargeSource::verify(&data.nar, &data.hash).unwrap());
+        let inputs = BTreeMap::from([("dep".to_owned(), &dep), ("deep".to_owned(), &deep)]);
+        let package = Installable::Package("");
+        resolve_installable(&lock, &root, &inputs, super::SYSTEM, package)
+    };
+    let plain = resolve([""; 3]).unwrap();
+    assert!(plain.ignored_nix_config.is_empty());
+    for settings in [
+        r#"nixConfig.extra-trusted-substituters = [ "https://cache.example.invalid" ];"#,
+        "nixConfig = { sandbox = false; pure-eval = false; allow-import-from-derivation = true; };",
+        "nixConfig.unknown = { a = 1; };",
+        "nixConfig.unknown = x: x;",
+        r#"nixConfig.extra-substituters = [ "https://${throw "not read"}" ];"#,
+        r#"nixConfig.${throw "not read"} = 1;"#,
+        r#"nixConfig = rec { unknown = throw "not read"; };"#,
+        r#"nixConfig = throw "not read";"#,
+        "nixConfig = 1;",
+    ] {
+        for all in [["", settings, ""], ["", "", settings]] {
+            assert_eq!(resolve(all).unwrap(), plain, "{settings}");
+        }
+        // Those of the flake itself could apply.
+        let error = resolve([settings, "", ""]).unwrap_err();
+        assert!(error.to_string().contains("unsupported"), "{error}");
+    }
+    // Names that are reported for the root are also reported here.
+    let known =
+        r#"nixConfig = { extra-substituters = [ "https://a.invalid" ]; sandbox = false; };"#;
+    let known = resolve(["", known, ""]).unwrap();
+    assert_eq!(known.ignored_nix_config, ["extra-substituters"]);
+    assert_eq!(known.closure, plain.closure);
 }
