@@ -267,6 +267,7 @@ impl Eval<'_> {
         for (path, deps) in source.iter() {
             // Charge even repeated dependencies and output comparisons.
             self.charge_insert(path.as_ref(), dest.len())?;
+            let (len, single) = (dest.len(), dest.rest.is_empty());
             let entry = dest.dependencies(path.clone());
             entry.path |= deps.path;
             // An ordinary grant can copy anything a filtered one with the
@@ -284,6 +285,13 @@ impl Eval<'_> {
             for name in &deps.outputs {
                 self.charge_insert(name.as_ref(), entry.outputs.len())?;
                 entry.outputs.insert(name.clone());
+            }
+            // About the memory of a new entry, and of the map's first node.
+            if dest.len() > len {
+                self.count_bulk(160)?;
+            }
+            if single && !dest.rest.is_empty() {
+                self.count_bulk(896)?;
             }
         }
         Ok(())

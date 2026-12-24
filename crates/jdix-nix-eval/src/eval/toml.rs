@@ -100,6 +100,7 @@ impl<'a> Eval<'a> {
             DeValue::Boolean(b) => Head::Bool(b),
             DeValue::String(s) => {
                 self.charge(s.len())?;
+                self.count_text(s.len())?;
                 if s.contains('\0') {
                     return Err(Error::Unsupported("NUL in TOML string"));
                 }

@@ -122,6 +122,7 @@ impl<'a> Eval<'a> {
                     Head::Path(base)
                 } else {
                     self.charge(128 + base.target_len() + suffix.len())?;
+                    self.count_text(base.target_len() + suffix.len())?;
                     self.append_to_path(base, &suffix)?
                 }
             }
@@ -135,6 +136,7 @@ impl<'a> Eval<'a> {
                     Head::Path(base)
                 } else {
                     self.charge(128 + base.target_len() + suffix.len())?;
+                    self.count_text(base.target_len() + suffix.len())?;
                     self.append_to_path(base, &suffix)?
                 }
             }
@@ -158,6 +160,7 @@ impl<'a> Eval<'a> {
                     Err(Error::Limit) => return Err(Error::Limit),
                     _ => {
                         self.charge(128 + text.len())?;
+                        self.count_text(text.len())?;
                         self.lexical_path(&format!("/{}", text.text), ancestor)?
                     }
                 }
@@ -197,6 +200,7 @@ impl<'a> Eval<'a> {
                     _ => unreachable!("matched above"),
                 };
                 self.charge(128 + base.len() + suffix.len())?;
+                self.count_text(base.len() + suffix.len())?;
                 self.lexical_path(&format!("{base}{suffix}"), origin)?
             }
             (Arithmetic::Add, Head::Path(_), _) | (Arithmetic::Add, _, Head::Path(_)) => {

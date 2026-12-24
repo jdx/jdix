@@ -28,7 +28,9 @@
 
 mod tool;
 
-pub use tool::{Tool, ToolRecord, select_tool, select_tool_locked};
+pub use tool::{
+    Tool, ToolError, ToolRecord, select_tool, select_tool_explained, select_tool_locked,
+};
 
 use super::{Client, InstallError, Object, Report};
 use crate::group;
@@ -71,7 +73,8 @@ pub struct Output(Record);
 /// Evaluate one versioned package under an explicit system with empty config
 /// and overlays. The attribute is a dot-separated path, e.g. `python3Packages.pip`.
 /// Name the output explicitly, e.g. `bin` for jq. No version search or fallback.
-/// Uses [ArchiveProfile::Nixpkgs]. Bound concurrent calls and choose a system
+/// Uses [ArchiveProfile::NixpkgsSelection], so the source must be one that the
+/// caller pinned, never one that a project chooses. Bound concurrent calls and choose a system
 /// compatible with the eventual installation host.
 pub fn select(
     source: &LargeSource<'_>,
@@ -79,7 +82,7 @@ pub fn select(
     attr: &str,
     output: &str,
 ) -> Result<Output, SelectError> {
-    evaluate(source, system, attr, Some(output)).map(|(output, _)| output)
+    Ok(evaluate(source, system, attr, Some(output))?.0)
 }
 
 /// Select a library in discovery order from one evaluation. Require `out`
@@ -91,7 +94,7 @@ pub fn select_library(
     system: &str,
     attr: &str,
 ) -> Result<Vec<Output>, SelectError> {
-    evaluate_outputs(source, system, attr, Request::Library).map(|(outputs, _)| outputs)
+    Ok(evaluate_outputs(source, system, attr, Request::Library)?.0)
 }
 
 /// Re-evaluate the library independently of the lock. Require the exact
@@ -120,10 +123,12 @@ fn evaluate(
     system: &str,
     attr: &str,
     requested: Option<&str>,
-) -> Result<(Output, Option<String>), SelectError> {
+) -> Result<(Output, Option<String>), ToolError> {
     let request = requested.map_or(Request::Tool, Request::Named);
     let (outputs, program) = evaluate_outputs(source, system, attr, request)?;
-    let [output] = outputs.try_into().map_err(|_| SelectError::InvalidOutput)?;
+    let [output] = outputs
+        .try_into()
+        .map_err(|_| ToolError::Invalid("it has several outputs"))?;
     Ok((output, program))
 }
 
@@ -132,7 +137,7 @@ fn evaluate_outputs(
     system: &str,
     attr: &str,
     request: Request<'_>,
-) -> Result<(Vec<Output>, Option<String>), SelectError> {
+) -> Result<(Vec<Output>, Option<String>), ToolError> {
     // Interpolate only bounded literal components, always double quoted.
     // In particular, no escapes, quotes or Nix interpolation markers.
     let component = |s: &str| {
@@ -147,12 +152,12 @@ fn evaluate_outputs(
         || !attr.split('.').all(component)
         || matches!(request, Request::Named(output) if output.len() > 64 || !component(output))
     {
-        return Err(SelectError::InvalidRequest);
+        return Err(ToolError::InvalidRequest);
     }
-    // Reconstruct the derivation from its actual builder inputs. A package
-    // can override fields after calling derivation, including outPath.
-    // Search the intrinsic output list to avoid selecting unrelated fields
-    // (such as a passthrough argument named "bin") as if they were outputs.
+    // A package can override any field after calling derivation, including
+    // outPath and drvAttrs. nixpkgs' nodejs has the drvAttrs of another
+    // package. Read only what the package declares here, and compare it with
+    // the derivation that the evaluator computed.
     let attr_path = attr.replace('.', "\".\"");
     let (names, program) = match request {
         Request::Named(output) => (format!(r#"[ "{output}" ]"#), "null"),
@@ -167,69 +172,120 @@ fn evaluate_outputs(
                else null"#,
         ),
     };
+    // nixpkgs' ruby has a set with `__toString` for its version.
     let expr = format!(
         r#"let
           pkgs = import ./. {{ system = "{system}"; config = {{}}; overlays = []; }};
           pkg = pkgs."{attr_path}";
-          d = builtins.derivation pkg.drvAttrs;
-          has = name: builtins.any (o: o.outputName == name) d.all;
-          checked = output: let
-            declared = builtins.getAttr output pkg;
-            outputs = builtins.filter (o: o.outputName == output) d.all;
-            computed = builtins.head outputs;
-          in if builtins.length outputs == 1 && declared.drvPath == d.drvPath
-             && declared.outputName == output && declared.outPath == computed.outPath
-             && (pkg.outputName != output || pkg.outPath == computed.outPath)
-             then [ output computed.outPath ] else null;
-          paths = builtins.map checked ({names});
-        in if pkg.type == "derivation" && d.system == "{system}" && pkg.system == d.system
-           && pkg.drvPath == d.drvPath && builtins.all builtins.isList paths
-           then [ pkg.version d.drvPath paths ({program}) ] else null"#
+          declared = pkg.outputs or [ "out" ];
+          has = name: builtins.elem name declared;
+          names = {names};
+          output = name: let
+            value = if has name then pkg.${{name}} or null else null;
+            field = key: if builtins.isAttrs value then value.${{key}} or null else null;
+          in {{
+            inherit name;
+            drvPath = field "drvPath";
+            outputName = field "outputName";
+            outPath = field "outPath";
+          }};
+          outputs = builtins.map output names;
+          matches = pkg.system == "{system}"
+            && builtins.all (o: o.drvPath == pkg.drvPath && o.outputName == o.name) outputs;
+          version = if builtins.isAttrs pkg.version && pkg.version ? __toString
+            then builtins.toString pkg.version else pkg.version;
+        in if pkg.type != "derivation" then null else [
+          pkg.drvPath pkg.system pkg.outputName
+          (if builtins.elem pkg.outputName names then pkg.outPath else null)
+          (builtins.map (o: [ o.name o.drvPath o.outputName o.outPath ]) outputs)
+          (if matches then version else null)
+          (if matches then {program} else null)
+        ]"#
     );
-    let value = CompatibilityTarget::Nix2_36.evaluate_archive_with_profile(
+    let found = CompatibilityTarget::Nix2_36.evaluate_archive_with_derivations(
         &expr,
         source,
-        ArchiveProfile::Nixpkgs,
+        ArchiveProfile::NixpkgsSelection,
     )?;
-    let Value::List(fields) = value else {
-        return Err(SelectError::InvalidOutput);
+    let invalid = |reason| Err(ToolError::Invalid(reason));
+    let Value::List(fields) = &found.value else {
+        return invalid("it is not a derivation");
     };
     let [
-        Value::String(version),
-        Value::String(drv_path),
-        Value::List(paths),
+        drv_path,
+        pkg_system,
+        default_name,
+        default_path,
+        Value::List(declared),
+        version,
         program,
     ] = fields.as_slice()
     else {
-        return Err(SelectError::InvalidOutput);
+        return invalid("it is not a derivation");
     };
-    if version.is_empty() || version.chars().any(char::is_control) {
-        return Err(SelectError::InvalidOutput);
+    let Some((drv_path, derivation)) = (match drv_path {
+        Value::String(path) => found.derivations.get_key_value(path),
+        _ => None,
+    }) else {
+        return invalid("its drvPath does not come from a derivation");
+    };
+    if derivation.system != system || !is(pkg_system, system) {
+        return invalid("it is for another system");
     }
-    let program = match (request, program) {
-        (Request::Tool, Value::String(name)) => Some(name.clone()),
-        (Request::Library | Request::Named(_), Value::Null) => None,
-        _ => return Err(SelectError::InvalidOutput),
+    let expected = match request {
+        Request::Named(output) => vec![output],
+        Request::Tool if derivation.outputs.contains_key("bin") => vec!["bin"],
+        Request::Library if derivation.outputs.contains_key("dev") => vec!["dev", "out"],
+        Request::Tool | Request::Library => vec!["out"],
     };
-    let mut outputs = Vec::with_capacity(paths.len());
-    for path in paths {
-        let Value::List(pair) = path else {
-            return Err(SelectError::InvalidOutput);
+    if declared.len() != expected.len() {
+        return invalid("its outputs differ from those of its derivation");
+    }
+    let mut store_paths = Vec::with_capacity(declared.len());
+    for (name, declared) in expected.into_iter().zip(declared) {
+        let Some(store_path) = derivation.outputs.get(name) else {
+            return invalid("its derivation does not have the requested output");
         };
-        let [Value::String(output), Value::String(store_path)] = pair.as_slice() else {
-            return Err(SelectError::InvalidOutput);
-        };
-        outputs.push(Output(Record {
+        let matches = matches!(declared, Value::List(fields) if matches!(
+            fields.as_slice(),
+            [listed, drv, output, path]
+                if is(listed, name) && is(drv, drv_path) && is(output, name) && is(path, store_path)
+        ));
+        if !matches {
+            return invalid("its outputs differ from those of its derivation");
+        }
+        if is(default_name, name) && !is(default_path, store_path) {
+            return invalid("its outPath differs from that of its derivation");
+        }
+        store_paths.push((name, store_path));
+    }
+    let version = match version {
+        Value::String(version) if !version.is_empty() && !version.chars().any(char::is_control) => {
+            version
+        }
+        _ => return invalid("its version is not a printable string"),
+    };
+    let outputs = store_paths.into_iter().map(|(name, store_path)| {
+        Output(Record {
             source_nar_hash: source.nar_hash().into(),
             system: system.into(),
             attr: attr.into(),
-            output: output.clone(),
+            output: name.into(),
             version: version.clone(),
             drv_path: drv_path.clone(),
             store_path: store_path.clone(),
-        }));
-    }
-    Ok((outputs, program))
+        })
+    });
+    let program = match (request, program) {
+        (Request::Tool, Value::String(name)) => Some(name.clone()),
+        (Request::Library | Request::Named(_), Value::Null) => None,
+        _ => return invalid("its main program is not a string"),
+    };
+    Ok((outputs.collect(), program))
+}
+
+fn is(value: &Value, text: &str) -> bool {
+    matches!(value, Value::String(value) if value == text)
 }
 
 /// Re-evaluate the independently requested output. Even a change to the

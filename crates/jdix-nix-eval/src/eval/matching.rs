@@ -584,6 +584,7 @@ impl<'a> Eval<'a> {
             };
             let capture = bytes(text, range).ok_or(Error::Unsupported(invalid))?;
             self.charge(128 + capture.len())?;
+            self.count_text(capture.len())?;
             ids.push(self.push(Thunk::Done(Head::String(capture.into()))));
         }
         Ok(self.list(ids))
