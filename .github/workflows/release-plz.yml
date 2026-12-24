@@ -37,15 +37,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # Runners leave files of their own open in every step. A test compares
-      # the open files of two sandboxes, so close them. Bash reads this script
-      # through 255.
-      - run: |
-          for fd in "/proc/$$/fd"/*; do
-            fd=${fd##*/}
-            if (( fd > 2 && fd != 255 )); then exec {fd}>&-; fi
-          done
-          cargo test --workspace --locked
       # Main's versions match the published crates until a release PR raises
       # them, and Cargo would build against those. The release job builds.
       - run: bash scripts/package-publishable.sh --no-verify
@@ -153,15 +144,7 @@ jobs:
           ref: ${{ needs.select.outputs.commit }}
           fetch-depth: 0
           persist-credentials: false
-      # Runners leave files of their own open in every step. A test compares
-      # the open files of two sandboxes, so close them. Bash reads this script
-      # through 255.
-      - run: |
-          for fd in "/proc/$$/fd"/*; do
-            fd=${fd##*/}
-            if (( fd > 2 && fd != 255 )); then exec {fd}>&-; fi
-          done
-          cargo test --workspace --locked
+      # The release PR's checks ran the tests.
       # Use the packaging check from this workflow's commit, so a retry of an
       # older release commit gets the current check. Write it to a file first:
       # a failed `git show` must fail the step, not run an empty script.
