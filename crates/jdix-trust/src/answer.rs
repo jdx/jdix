@@ -389,10 +389,19 @@ impl TrustStore {
         if let Some(no) = refusal? {
             return Ok(Found::Refused(no));
         }
-        let project = self.show(&root);
+        let mut project = self.show(&root);
         step()?;
         if let Some(no) = self.read_refusal(&root)? {
             return Ok(Found::Refused(no));
+        }
+        if matches!(project, Ok(None)) {
+            // A no that removed the file and a yes that ended the no can both
+            // have come since the first look, and then something was recorded
+            // all the time.
+            project = self.show(&root);
+            if let Some(no) = self.read_refusal(&root)? {
+                return Ok(Found::Refused(no));
+            }
         }
         Ok(Found::Open(project?))
     }
