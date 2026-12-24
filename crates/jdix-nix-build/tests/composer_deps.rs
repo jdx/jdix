@@ -4,6 +4,8 @@
 
 #[path = "support/secrets.rs"]
 mod secrets;
+#[path = "support/temp.rs"]
+mod temp;
 
 use jdix_nix_build::{
     BuildCache, BuildError, BuildGraph, Fetcher, Input, LocalObject, StoreInputs, StoreOutput,
@@ -18,7 +20,7 @@ use std::fs;
 use std::io::{self, Cursor, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
-use tempfile::TempDir;
+use temp::TempDir;
 use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
 
 #[path = "composer_deps/vendor.rs"]
@@ -294,7 +296,7 @@ impl Dirs {
         Self {
             builds: dir("builds"),
             store: dir("store"),
-            _tmp: tmp,
+            _tmp: tmp.into(),
         }
     }
 

@@ -309,12 +309,13 @@ impl Report {
 /// recorded again (a signature that did not match before is kept, so PHP
 /// still refuses the archive; one with a reference anywhere else, GZIP files
 /// included, or with bytes the format does not explain is refused),
-/// little-endian ELF64, little-endian ELF32 for x86 and little-endian
+/// ELF64 of either byte order, little-endian ELF32 for x86 and little-endian
 /// Mach-O 64, either thin or universal with arm64 and x86_64 slices. Changed
 /// universal executables, dylibs and bundles must have identical entitlement
 /// blobs in both slices. Changed Mach-O images require ad hoc signing on macOS.
 /// The V8 startup snapshot of Node.js 18, 19 or 20 in an ELF or Mach-O program
-/// has its checksum recorded again if it matched before.
+/// has its checksum recorded again if it matched before. A big-endian program
+/// with one is refused.
 /// In static archives only references in object string literals can change:
 /// in GNU archives, uncompressed read-only merged string sections of x86-64
 /// and arm64 ELF relocatable objects, and the strings in the data of units

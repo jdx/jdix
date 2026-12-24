@@ -3,6 +3,8 @@
 
 #[path = "support/secrets.rs"]
 mod secrets;
+#[path = "support/temp.rs"]
+mod temp;
 
 use flate2::{Compression, write::GzEncoder};
 use jdix_nix_build::{
@@ -18,7 +20,7 @@ use std::fs;
 use std::io::{self, Cursor, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
-use tempfile::TempDir;
+use temp::TempDir;
 
 const STORE: &str = "/nix/store/";
 const BASH: &str = "/nix/store/11111111111111111111111111111111-bash-5.2/bin/bash";
@@ -226,7 +228,7 @@ impl Dirs {
         Self {
             builds: dir("builds"),
             store: dir("store"),
-            _tmp: tmp,
+            _tmp: tmp.into(),
         }
     }
 

@@ -2,6 +2,7 @@ mod archive;
 mod archive_arrays;
 mod archive_constants;
 mod beam;
+mod big_endian;
 mod clone;
 mod compact;
 mod context;

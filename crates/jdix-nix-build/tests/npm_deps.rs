@@ -3,6 +3,8 @@
 
 #[path = "support/secrets.rs"]
 mod secrets;
+#[path = "support/temp.rs"]
+mod temp;
 
 use base64::prelude::*;
 use flate2::{Compression, write::GzEncoder};
@@ -23,7 +25,7 @@ use std::fs;
 use std::io::{self, Cursor};
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::PathBuf;
-use tempfile::TempDir;
+use temp::TempDir;
 
 const STORE: &str = "/nix/store/";
 const BASH: &str = "/nix/store/11111111111111111111111111111111-bash-5.2/bin/bash";
@@ -276,7 +278,7 @@ impl Dirs {
             builds: dir("builds"),
             store: dir("store"),
             prefix: dir("pkgs"),
-            _tmp: tmp,
+            _tmp: tmp.into(),
         }
     }
 

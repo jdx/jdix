@@ -52,6 +52,10 @@ pub struct LocalObject {
     /// Canonical private path of the object root: a directory, or a regular
     /// file for a file object. jdix-store installs both at
     /// `<store>/<hash>-<name>`.
+    ///
+    /// As in Nix, its directories have mode 0555, so [std::fs::remove_dir_all]
+    /// can't remove it. Use [jdix_relocate::remove_tree]. Only outputs built
+    /// by jdix 1.3 or earlier can have other modes.
     pub path: PathBuf,
     /// Complete store paths this object references. A self-reference is allowed.
     pub references: BTreeSet<String>,
@@ -812,6 +816,11 @@ impl StorePlan {
     /// as Nix does. Any other store path is listed in
     /// [StoreOutput::dangling]. References that make outputs refer to each
     /// other in a cycle fail the build.
+    ///
+    /// Outputs get the modes that Nix gives them, whatever the builder left:
+    /// 0555 for directories and executable files, 0444 for other files. Remove
+    /// a build directory with [jdix_relocate::remove_tree]. `remove_dir_all`
+    /// and temporary directories of other crates need write permission.
     /// Returns each output by name.
     pub fn execute_trusted(self) -> Result<StoreOutputs, BuildError> {
         Ok(self.execute_built()?.outputs)
@@ -953,10 +962,10 @@ impl StorePlan {
                 return Err(BuildError::Output(path));
             }
             // The sandbox and everything in it are gone.
-            #[cfg(unix)]
-            crate::output::open_up(&built, 0)?;
+            #[cfg(target_os = "linux")]
+            crate::output::open_up(&built)?;
             fs::rename(&built, &path)?;
-            crate::output::canonicalize(&path, 0)?;
+            crate::output::canonicalize(&path)?;
         }
         fs::remove_dir(store)?;
         self.audit()

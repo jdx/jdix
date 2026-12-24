@@ -311,7 +311,7 @@ impl StorePlan {
             }
         }
         for name in self.outputs.values() {
-            crate::output::canonicalize(&self.directory.join(name), 0)?;
+            crate::output::canonicalize(&self.directory.join(name))?;
         }
         remove_tree(&build)?;
         // The directory now holds only the outputs. With no marker, it is
@@ -379,7 +379,7 @@ fn take_output(claim: &mut Claim, target: &Path) -> io::Result<()> {
     // its owner can't read. Canonicalization lists every directory and the
     // audit reads every file, so open them up; canonicalization resets the
     // file modes anyway.
-    crate::output::open_up(target, 0)
+    crate::output::open_up(target)
 }
 
 /// The system store's GC registry, if it has one.
