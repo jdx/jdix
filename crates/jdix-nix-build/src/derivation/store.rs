@@ -893,12 +893,22 @@ impl StorePlan {
             .iter()
             .map(|server| format!("nameserver {server}\n"))
             .collect();
-        fs::write(etc.join("resolv.conf"), servers)?;
-        fs::write(etc.join("nsswitch.conf"), "hosts: files dns\n")?;
-        fs::write(
-            etc.join("services"),
-            "ssh 22/tcp\ndomain 53/tcp\ndomain 53/udp\nhttp 80/tcp\nhttps 443/tcp\ngit 9418/tcp\n",
-        )
+        for (name, text) in [
+            ("resolv.conf", servers.as_str()),
+            ("nsswitch.conf", "hosts: files dns\n"),
+            (
+                "services",
+                "ssh 22/tcp\ndomain 53/tcp\ndomain 53/udp\nhttp 80/tcp\nhttps 443/tcp\n\
+                 git 9418/tcp\n",
+            ),
+        ] {
+            use std::os::unix::fs::PermissionsExt;
+            let path = etc.join(name);
+            fs::write(&path, text)?;
+            // Whatever the umask is.
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o644))?;
+        }
+        Ok(())
     }
 
     #[cfg(not(target_os = "macos"))]

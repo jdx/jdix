@@ -6,16 +6,25 @@
 //! `pasta` from the passt project connects it to the outside: a user-mode
 //! network stack that needs no privileges. It attaches from outside the
 //! sandbox and ends with the namespace.
+//!
+//! `pasta` connects to what the builder asks for from the host, so the host's
+//! own addresses would lead to its services. It gives the namespace the
+//! addresses of the host's main interface, which are therefore local there, and
+//! [close_off] makes all others unreachable.
 
 use super::view::Holder;
 use super::{BuildError, SandboxError, SandboxHint, diagnostic};
+use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fs;
-use std::net::IpAddr;
+use std::io::{self, Write};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 const HOST_PASTA: &str = "/usr/bin/pasta";
+/// Where distributions have the `ip` of iproute2.
+const IP: [&str; 4] = ["/usr/sbin/ip", "/usr/bin/ip", "/sbin/ip", "/bin/ip"];
 
 /// Link-local addresses that nothing else on a network answers for. `pasta`
 /// forwards name lookups sent to them to the host's own name server, which may
@@ -114,8 +123,122 @@ impl NetworkHelper {
             let stderr = String::from_utf8_lossy(&output.stderr);
             return Err(failed(&diagnostic(&stderr, "pasta failed")));
         }
+        close_off(&holder, &local_addresses(Path::new("/proc/self/net"))?)?;
         Ok(Network { _holder: holder })
     }
+}
+
+/// A range of addresses, by its first one and the length of the prefix.
+type Range = (IpAddr, u8);
+
+/// Make the ranges of `host` that are not local in the namespace of `holder`
+/// unreachable there.
+fn close_off(holder: &Holder, host: &BTreeSet<Range>) -> Result<(), BuildError> {
+    let own = local_addresses(&holder.proc("net"))?;
+    let device = interface(&fs::read_to_string(holder.proc("net/dev"))?);
+    let mut batch = String::new();
+    for (address, prefix) in host.difference(&own) {
+        match address {
+            // A route for these counts only for one interface, and the lookup
+            // names it. As an address of that interface it is local instead.
+            IpAddr::V6(v6) if v6.is_unicast_link_local() => {
+                batch += &format!("address add {address}/128 dev {device} nodad\n");
+            }
+            _ => batch += &format!("route add unreachable {address}/{prefix}\n"),
+        }
+    }
+    if batch.is_empty() {
+        return Ok(());
+    }
+    let Some(program) = IP.into_iter().find(|ip| Path::new(ip).exists()) else {
+        return Err(BuildError::Unsupported(
+            "a fixed-output builder needs ip to keep it from this machine's services \
+             (install iproute2)"
+                .into(),
+        ));
+    };
+    let mut command = holder.enter_network(program);
+    command
+        .args(["-batch", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    let mut child = command.spawn().map_err(|error| failed(&error))?;
+    // If it ends early, its message says why.
+    let written = match child.stdin.take() {
+        Some(mut stdin) => stdin.write_all(batch.as_bytes()),
+        None => Ok(()),
+    };
+    let output = child.wait_with_output().map_err(|error| failed(&error))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(failed(&diagnostic(&stderr, "ip failed")));
+    }
+    written.map_err(|error| failed(&error))
+}
+
+/// The name of the interface that `pasta` made: the only one besides the
+/// loopback interface, or that one if there is no other.
+fn interface(dev: &str) -> String {
+    dev.lines()
+        .filter_map(|line| line.split_once(':'))
+        .map(|(name, _)| name.trim())
+        .find(|name| *name != "lo")
+        .unwrap_or("lo")
+        .to_owned()
+}
+
+/// The addresses that lead to the host itself in the network that `net` in
+/// `/proc` describes, without the loopback ones, which every network has.
+fn local_addresses(net: &Path) -> io::Result<BTreeSet<Range>> {
+    // Without support for a family there is no such file.
+    let read = |name: &str| match fs::read_to_string(net.join(name)) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(String::new()),
+        text => text,
+    };
+    let mut found = local_v4(&read("fib_trie")?);
+    found.extend(local_v6(&read("ipv6_route")?));
+    // A transparent proxy may take every address as local, in a table that
+    // applies to some packets only.
+    found.retain(|(address, prefix)| !address.is_loopback() && *prefix != 0);
+    Ok(found)
+}
+
+/// An address and what it is follow each other: `|-- 192.0.2.1` and then
+/// `/32 host LOCAL`.
+fn local_v4(trie: &str) -> BTreeSet<Range> {
+    let mut found = BTreeSet::new();
+    let mut address: Option<Ipv4Addr> = None;
+    for line in trie.lines().map(str::trim) {
+        if let Some(text) = line.strip_prefix("|-- ") {
+            address = text.parse().ok();
+        } else if let (Some(address), Some(rest)) = (address, line.strip_prefix('/'))
+            && let Some((prefix, kind)) = rest.split_once(' ')
+            && kind.split_whitespace().any(|word| word == "LOCAL")
+            && let Ok(prefix) = prefix.parse()
+        {
+            found.insert((address.into(), prefix));
+        }
+    }
+    found
+}
+
+/// Each line is a route: the address, its prefix, six other fields, flags and
+/// the interface, with numbers in hexadecimal.
+fn local_v6(routes: &str) -> BTreeSet<Range> {
+    /// `RTF_LOCAL` and `RTF_ANYCAST` of the kernel. A router also answers to
+    /// the latter.
+    const LOCAL: u32 = 0x8000_0000 | 0x0010_0000;
+    routes
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            let address = u128::from_str_radix(fields.next()?, 16).ok()?;
+            let prefix = u8::from_str_radix(fields.next()?, 16).ok()?;
+            let flags = u32::from_str_radix(fields.nth(6)?, 16).ok()?;
+            (flags & LOCAL != 0).then(|| (Ipv6Addr::from_bits(address).into(), prefix))
+        })
+        .collect()
 }
 
 fn failed(error: &impl std::fmt::Display) -> BuildError {
@@ -161,6 +284,67 @@ fn servers(config: &str) -> Vec<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_addresses_come_from_the_tables_of_the_kernel() {
+        let trie = "\
+Main:
+  +-- 0.0.0.0/0 3 0 5
+     |-- 0.0.0.0
+        /0 universe UNICAST
+     +-- 172.17.0.0/16 2 0 2
+        |-- 172.17.0.0
+           /16 link UNICAST
+        |-- 172.17.0.1
+           /32 host LOCAL
+        |-- 172.17.255.255
+           /32 link BROADCAST
+     |-- 198.51.100.0
+        /24 host LOCAL
+";
+        let v4 = |text: &str| IpAddr::V4(text.parse().unwrap());
+        let expected = [(v4("172.17.0.1"), 32), (v4("198.51.100.0"), 24)];
+        assert_eq!(local_v4(trie), BTreeSet::from(expected));
+
+        let zero = "00000000000000000000000000000000";
+        let route = |address: &str, prefix: &str, flags: &str| {
+            format!("{address} {prefix} {zero} 00 {zero} 00000000 00000001 00000000 {flags} eth0\n")
+        };
+        let routes = [
+            route("20010db8000000000000000000000001", "80", "80200001"),
+            route("20010db8000000000000000000000000", "80", "00300001"),
+            route("20010db8000000000000000000000000", "40", "00000001"),
+            route("fe800000000000000000000000000001", "80", "80200001"),
+        ]
+        .concat();
+        let v6 = |text: &str| IpAddr::V6(text.parse().unwrap());
+        let expected = [
+            (v6("2001:db8::1"), 128),
+            (v6("2001:db8::"), 128),
+            (v6("fe80::1"), 128),
+        ];
+        assert_eq!(local_v6(&routes), BTreeSet::from(expected));
+    }
+
+    #[test]
+    fn other_addresses_of_the_host_are_closed_off() {
+        if crate::check_sandbox().is_err() || !IP.iter().any(|ip| Path::new(ip).exists()) {
+            return;
+        }
+        let holder = Holder::start(false, true).unwrap();
+        let range = |text: &str, prefix| (text.parse::<IpAddr>().unwrap(), prefix);
+        let link_local = range("fe80::1234", 128);
+        let host = BTreeSet::from([range("172.17.0.1", 32), link_local]);
+        close_off(&holder, &host).unwrap();
+        let trie = fs::read_to_string(holder.proc("net/fib_trie")).unwrap();
+        let (_, kind) = trie.split_once("|-- 172.17.0.1\n").unwrap();
+        assert!(
+            kind.lines().next().unwrap().contains("UNREACHABLE"),
+            "{trie}"
+        );
+        let own = fs::read_to_string(holder.proc("net/if_inet6")).unwrap();
+        assert!(own.contains("fe800000000000000000000000001234"), "{own}");
+    }
 
     #[test]
     fn name_servers_follow_the_families_of_the_host() {

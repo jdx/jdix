@@ -39,7 +39,7 @@ pub struct ClosureOptions<'a> {
     pub(crate) without_sandbox: bool,
     pub(crate) cores: Option<u32>,
     pub(crate) max_jobs: Option<MaxJobs>,
-    pub(crate) fixed_builders: bool,
+    pub(crate) fixed_builders: FixedBuilders,
 }
 
 impl<'a> ClosureOptions<'a> {
@@ -52,7 +52,7 @@ impl<'a> ClosureOptions<'a> {
             without_sandbox: false,
             cores: None,
             max_jobs: None,
-            fixed_builders: false,
+            fixed_builders: FixedBuilders::Refuse,
         }
     }
 
@@ -92,14 +92,16 @@ impl<'a> ClosureOptions<'a> {
     /// [super::ClosurePlan::network_builds] lists do this.
     ///
     /// On Linux the builder gets a network of its own, which reaches neither
-    /// the host's loopback services nor its abstract sockets. That needs
-    /// `pasta`, from the binary cache or else at `/usr/bin/pasta`.
+    /// the host's addresses nor its abstract sockets. That needs `pasta`, from
+    /// the binary cache or else at `/usr/bin/pasta`, and `ip` from iproute2 if
+    /// the host has more addresses than those of its main interface. A plan
+    /// [super::ClosurePlan::without_sandbox] refuses such builders.
     ///
     /// A Go module that a [PublicGoProxy] has yet to allow is never left to a
     /// builder.
     #[must_use]
     pub const fn with_fixed_builders(mut self) -> Self {
-        self.fixed_builders = true;
+        self.fixed_builders = FixedBuilders::Run;
         self
     }
 
@@ -130,6 +132,18 @@ impl<'a> ClosureOptions<'a> {
         self.public_go_proxy = Some(proxy);
         self
     }
+}
+
+/// What to do with a fixed output that no native fetcher supports.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum FixedBuilders {
+    #[default]
+    Refuse,
+    /// Run its builder.
+    Run,
+    /// Plan as for [Self::Run], for outputs that a receipt has already. Nothing
+    /// runs, so the host may lack what a builder needs.
+    Replay,
 }
 
 /// Type-erased source view over [LockedFetches] for [PlanOptions].
@@ -164,7 +178,7 @@ pub struct PlanOptions<'a> {
     pub(crate) shallow_git: Option<&'a ShallowGitSources<'a>>,
     pub(crate) cores: Option<u32>,
     pub(crate) max_jobs: Option<MaxJobs>,
-    pub(crate) fixed_builders: bool,
+    pub(crate) fixed_builders: FixedBuilders,
     #[cfg(target_os = "linux")]
     pub(crate) go_vendors: &'a [crate::GoVendorInput<'a>],
 }
@@ -180,7 +194,7 @@ impl<'a> PlanOptions<'a> {
             shallow_git: None,
             cores: None,
             max_jobs: None,
-            fixed_builders: false,
+            fixed_builders: FixedBuilders::Refuse,
             #[cfg(target_os = "linux")]
             go_vendors: &[],
         }
@@ -211,14 +225,16 @@ impl<'a> PlanOptions<'a> {
     /// [super::ClosurePlan::network_builds] lists do this.
     ///
     /// On Linux the builder gets a network of its own, which reaches neither
-    /// the host's loopback services nor its abstract sockets. That needs
-    /// `pasta`, from the binary cache or else at `/usr/bin/pasta`.
+    /// the host's addresses nor its abstract sockets. That needs `pasta`, from
+    /// the binary cache or else at `/usr/bin/pasta`, and `ip` from iproute2 if
+    /// the host has more addresses than those of its main interface. A plan
+    /// [super::ClosurePlan::without_sandbox] refuses such builders.
     ///
     /// A Go module that a [PublicGoProxy] has yet to allow is never left to a
     /// builder.
     #[must_use]
     pub const fn with_fixed_builders(mut self) -> Self {
-        self.fixed_builders = true;
+        self.fixed_builders = FixedBuilders::Run;
         self
     }
 

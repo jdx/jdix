@@ -1,4 +1,5 @@
 //! Offline reuse of an explicitly authorized local build.
+use super::options::FixedBuilders;
 use super::{
     Body, BuildDirs, CacheTransport, FixedOutputNars, Goal, LocalInputs, PlanOptions,
     SharedTransport, Transport, execute::Realization,
@@ -1200,7 +1201,10 @@ impl LocalBuildReceipt {
             shallow_git: options.shallow_git,
             cores: options.cores,
             max_jobs: options.max_jobs,
-            fixed_builders: options.fixed_builders,
+            fixed_builders: match options.fixed_builders {
+                FixedBuilders::Refuse => FixedBuilders::Refuse,
+                FixedBuilders::Run | FixedBuilders::Replay => FixedBuilders::Replay,
+            },
             #[cfg(target_os = "linux")]
             go_vendors: &[],
         };
