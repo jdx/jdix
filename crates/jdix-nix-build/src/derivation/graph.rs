@@ -1,7 +1,9 @@
 use super::fixed::{Fetcher, Fixed, FixedSource, InlineMirrors, declared_out, is_fixed};
+use super::go_builder::GoBuilder;
+use super::proxy::Lookup;
 use super::store::{Built, Pool, StoreInputs, StoreOutputs, StorePlan, check_references};
 use super::store::{LocalObject, check_sandbox_paths, private_dir};
-use super::{Derivation, STORE};
+use super::{Derivation, STORE, host_value};
 use crate::output::nar_size;
 use crate::{BuildError, Input};
 use BuildError::{Invalid, Unsupported};
@@ -157,7 +159,7 @@ impl BuildGraph {
             builds,
             inputs,
             preferred,
-            &BTreeSet::new(),
+            (&BTreeSet::new(), &BTreeSet::new()),
             &InlineMirrors::new(),
         )
     }
@@ -166,14 +168,15 @@ impl BuildGraph {
     /// development shell's inputs need. Every derivation must be reachable
     /// from one of them. [Self::order] ends with the last root unless
     /// another root depends on it. The builders of the fixed outputs in `run`,
-    /// which must be among those in `preferred`, run with network access.
+    /// which must be among those in `preferred`, run with network access. A
+    /// receipt lists those in `recorded` as fetched, see [Fixed::recorded].
     pub(crate) fn from_json_roots(
         json: &[u8],
         roots: &[&str],
         builds: &Path,
         inputs: &StoreInputs,
         preferred: &BTreeSet<String>,
-        run: &BTreeSet<String>,
+        (run, recorded): (&BTreeSet<String>, &BTreeSet<&str>),
         inline_mirrors: &InlineMirrors,
     ) -> Result<Self, BuildError> {
         if !cfg!(any(target_os = "linux", target_os = "macos")) {
@@ -226,7 +229,10 @@ impl BuildGraph {
             }
         }
         for (name, value) in raw_fixed {
-            let fixed = Fixed::parse(&name, value.get(), &input_outputs, inline_mirrors)?;
+            let mut fixed = Fixed::parse(&name, value.get(), &input_outputs, inline_mirrors)?;
+            if recorded.contains(name.as_str()) {
+                fixed = fixed.recorded(value.get(), &input_outputs)?;
+            }
             drvs.insert(name, Recipe::Fixed(fixed));
         }
         if roots.is_empty() {
@@ -699,12 +705,51 @@ impl BuildGraph {
         Ok(root(self.execute(cache, None, StorePlan::execute_built)?))
     }
 
-    /// Fail if any builder would get a value of the host that it may not have.
-    /// Each builder looks again when it starts, but by then others have run.
-    fn check_host_values(&self, var: impl Fn(&str) -> Option<String>) -> Result<(), BuildError> {
+    /// Fail if the environment of this process keeps any builder that has to
+    /// run from starting. Each looks again when it starts, but by then others
+    /// have run.
+    fn check_environment(&self, cache: &mut BuildCache) -> Result<(), BuildError> {
+        let check = |finished: &BTreeSet<&str>| {
+            self.check_host_values(finished, host_value)?;
+            self.check_go_settings(finished, |name| std::env::var_os(name))
+        };
+        match check(&BTreeSet::new()) {
+            // Reading every finished output takes time, so only if it matters.
+            Err(_) if !cache.receipts.is_empty() => check(&self.finished(cache)),
+            result => result,
+        }
+    }
+
+    /// Fail if any builder but those in `finished` would get a value of the host
+    /// that it may not have, or would go around the user's proxy or can't reach it.
+    fn check_host_values(
+        &self,
+        finished: &BTreeSet<&str>,
+        var: impl Fn(&str) -> Option<String>,
+    ) -> Result<(), BuildError> {
         self.nodes.iter().try_for_each(|node| match &node.recipe {
-            Recipe::Build(drv) => drv.check_impure_values(&var),
-            Recipe::Fixed(_) => Ok(()),
+            Recipe::Build(drv) if !finished.contains(node.name.as_str()) => {
+                drv.check_impure_values(&var, Lookup::Yes)
+            }
+            _ => Ok(()),
+        })
+    }
+
+    /// Fail if any builder with network access but those in `finished` may ask
+    /// for Go modules that the user's Go settings, read with `var`, keep
+    /// private. Planning has checked that, but a plan can wait. Each builder
+    /// looks again when it starts, and then knows all its inputs.
+    fn check_go_settings(
+        &self,
+        finished: &BTreeSet<&str>,
+        var: impl Fn(&str) -> Option<std::ffi::OsString>,
+    ) -> Result<(), BuildError> {
+        self.nodes.iter().try_for_each(|node| match &node.recipe {
+            Recipe::Build(drv) if !finished.contains(node.name.as_str()) => {
+                GoBuilder::new(&format!("{STORE}{}", node.name), drv)
+                    .map_or(Ok(()), |builder| builder.check(&var))
+            }
+            _ => Ok(()),
         })
     }
 
@@ -734,7 +779,7 @@ impl BuildGraph {
         mut fetcher: Option<&mut Fetcher<'_>>,
     ) -> Result<Vec<Realized<'_>>, BuildError> {
         // The question can already build something.
-        self.check_host_values(host_value)?;
+        self.check_environment(cache)?;
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         if let Some(fetcher) = fetcher.as_deref_mut() {
             self.ask_for_go_modules(cache, fetcher, true, StorePlan::execute_built)?;
@@ -902,11 +947,6 @@ impl BuildGraph {
         }
         Ok((outputs, effective))
     }
-}
-
-/// A variable of the host, for a builder.
-fn host_value(name: &str) -> Option<String> {
-    std::env::var(name).ok()
 }
 
 /// The outputs of the last node, the requested root.

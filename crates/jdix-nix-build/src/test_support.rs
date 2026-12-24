@@ -6,6 +6,12 @@ mod temp;
 #[cfg(unix)]
 pub(crate) use temp::TempDir;
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[path = "../tests/support/child.rs"]
+mod child;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) use child::{child, is_child};
+
 /// A temporary directory that a test can leave sealed outputs in.
 #[cfg(unix)]
 pub(crate) fn temp_dir() -> TempDir {

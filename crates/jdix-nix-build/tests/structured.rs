@@ -11,6 +11,9 @@ use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::Path;
 
+#[path = "support/child.rs"]
+mod child;
+
 const BUSYBOX: &str = "/nix/store/11111111111111111111111111111111-busybox";
 const DATA: &str = "/nix/store/33333333333333333333333333333333-data";
 const DRV: &str = "44444444444444444444444444444444-structured.drv";
@@ -316,4 +319,67 @@ fn exports_reference_graphs_like_nix() {
         r#""graph":[{{"ca":"text:sha256:1r3v22qkypccqifzbww5lrn6hf1chi23m6zzkyvb8bvg457nxslq","closureSize":120,"narHash":"{LEAF_HASH}","narSize":120,"path":"{LEAF}","references":[],"valid":true}},{{"ca":"text:sha256:11b6j3fjjyfjb0pa8gbdmicqvqfhwsjc7vrnbq7rjvsp9wwxwq72","closureSize":280,"narHash":"{TEXT_HASH}","narSize":160,"path":"{TEXT}","references":["{LEAF}"],"valid":true}}]"#
     );
     assert!(attrs.contains(&graph), "{attrs}");
+}
+
+/// Nix 2.36 passes a variable of the host only to the builder of a fixed output.
+#[test]
+#[ignore = "requires Linux Bubblewrap and MISE_PKG_TEST_STATIC_SH pointing to a trusted static BusyBox"]
+fn an_ordinary_builder_does_not_see_the_variables_it_lists() {
+    const NAME: &str = "an_ordinary_builder_does_not_see_the_variables_it_lists";
+    // The environment is that of a whole process.
+    if !child::is_child(NAME) {
+        let status = child::child(NAME)
+            .arg("--include-ignored")
+            .env("JDIX_TEST_TOKEN", "of-the-host")
+            .env("https_proxy", "http://of-the-host.example:3128")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    let tmp = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let shell = fs::read(std::env::var_os("MISE_PKG_TEST_STATIC_SH").unwrap()).unwrap();
+    let inputs = inputs(&root.join("objects"), &shell);
+    let builds = root.join("builds");
+    fs::create_dir(&builds).unwrap();
+    let run = |edit: &dyn Fn(&mut Value)| {
+        let mut document = document(json!({}));
+        edit(&mut document["derivations"][DRV]);
+        let json = serde_json::to_vec(&document).unwrap();
+        let outputs = BuildGraph::from_json(&json, DRV, &builds, &inputs)
+            .unwrap()
+            .execute_trusted(&mut BuildCache::default())
+            .unwrap();
+        outputs["out"].object.path.clone()
+    };
+
+    let listed = json!(["JDIX_TEST_TOKEN", "https_proxy"]);
+    let out = run(&|drv| drv["structuredAttrs"]["impureEnvVars"] = listed.clone());
+    let read = |name: &str| fs::read_to_string(out.join(name)).unwrap();
+    assert!(!read("env").contains("of-the-host"));
+    let attrs: Value = serde_json::from_str(&read("attrs.json")).unwrap();
+    assert_eq!(attrs["impureEnvVars"], listed);
+    let line = "declare -a impureEnvVars=('JDIX_TEST_TOKEN' 'https_proxy' )\n";
+    assert!(read("attrs.sh").contains(line));
+
+    let out = run(&|drv| {
+        let attrs = drv.as_object_mut().unwrap().remove("structuredAttrs");
+        let attrs = attrs.unwrap();
+        for name in ["builder", "name", "system"] {
+            drv["env"][name] = attrs[name].clone();
+        }
+        drv["env"]["impureEnvVars"] = json!("JDIX_TEST_TOKEN https_proxy");
+        // As Nix gives a value of the derivation's own.
+        drv["env"]["https_proxy"] = json!("own");
+        drv["args"] = json!(["-c", format!("{BUSYBOX}/bin/env > $out")]);
+    });
+    let env = fs::read_to_string(out).unwrap();
+    assert!(!env.contains("of-the-host"), "{env}");
+    let lines: Vec<_> = env.lines().collect();
+    assert!(lines.contains(&"impureEnvVars=JDIX_TEST_TOKEN https_proxy"));
+    assert!(lines.contains(&"https_proxy=own"));
 }

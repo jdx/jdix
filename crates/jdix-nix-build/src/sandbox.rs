@@ -16,13 +16,20 @@ use seatbelt as backend;
 
 use backend::{LAUNCH_ADVICE, LAUNCHER, NAME};
 #[cfg(target_os = "linux")]
-pub(crate) use bwrap::network::{NetworkHelper, name_servers};
+pub(crate) use bwrap::network::{NetworkHelper, is_local_address, name_servers};
 #[cfg(target_os = "linux")]
 pub(crate) use bwrap::{
     GoVendorMount, check_linux32, go_vendor_command, linux32, program_command, start_build,
 };
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) use bwrap::{SETARCH, hide_shells, own_umask};
+
+/// Whether `address` is one of this machine, besides the loopback addresses. A
+/// socket can only be bound to such an address.
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn is_local_address(address: std::net::IpAddr) -> bool {
+    !address.is_multicast() && std::net::UdpSocket::bind((address, 0)).is_ok()
+}
 
 #[cfg(target_os = "linux")]
 pub(crate) enum Workspace<'a> {
