@@ -1259,7 +1259,12 @@ fn still_allowed(store: &TrustStore, root: &Path, name: Option<&str>) -> Result<
         return Ok(());
     };
     let mut names = grants.env_names();
-    names.retain(|allowed| name.is_none_or(|name| allowed.eq_ignore_ascii_case(name)));
+    let wanted = name.map(Grant::env).transpose().map_err(fail)?;
+    names.retain(|allowed| {
+        wanted
+            .as_ref()
+            .is_none_or(|wanted| Grant::env(allowed).is_ok_and(|grant| wanted.same_pin(&grant)))
+    });
     if names.is_empty() {
         return Ok(());
     }

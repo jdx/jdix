@@ -52,13 +52,62 @@ pub const CODE_BEARING: &[&str] = &[
     "RPROMPT2",
     "RPS1",
     "RPS2",
-    "STARSHIP_CONFIG",
+    // zsh's spelling correction and its mark for an incomplete line, prompts
+    // too.
+    "SPROMPT",
+    "PROMPT_EOL_MARK",
+    // Commands that zsh, or bash-preexec and mise in Bash, run around every
+    // prompt and at other events.
+    "CHPWD_FUNCTIONS",
+    "PERIODIC_FUNCTIONS",
+    "PRECMD_FUNCTIONS",
+    "PREEXEC_FUNCTIONS",
+    "ZSHADDHISTORY_FUNCTIONS",
+    "ZSHEXIT_FUNCTIONS",
+    // The command behind fish's own `ls`.
+    "__FISH_LS_COMMAND",
+    // Options for the fzf that zoxide starts. They can name commands.
+    "_ZO_FZF_OPTS",
+    // Key bindings that Bash and other readline programs load at startup. A
+    // binding can type a command and run it.
+    "INPUTRC",
+    // Files that bash-completion sources.
+    "BASH_COMPLETION_COMPAT_DIR",
+    "BASH_COMPLETION_USER_DIR",
+    "BASH_COMPLETION_USER_FILE",
+    // Code that the prompt scripts of terminals and editors evaluate. VS Code's
+    // state has a prefix.
+    "ITERM_ORIG_PS1",
+    "KITTY_CLONE_SOURCE_CODE",
+    "KITTY_IS_CLONE_LAUNCH",
+    "VSCODE_PYTHON_BASH_ACTIVATE",
+    "VSCODE_PYTHON_FISH_ACTIVATE",
+    "VSCODE_PYTHON_ZSH_ACTIVATE",
+    // Where the user's shell history is and how much of it stays. No build
+    // needs these. Bash or zsh reads the sizes as numbers, but even a plain one
+    // can shorten the history.
+    "HISTFILE",
+    "HISTFILESIZE",
+    "HISTSIZE",
+    "SAVEHIST",
+    // Directories fish loads a function or completion from when it is used.
+    "FISH_COMPLETE_PATH",
+    "FISH_FUNCTION_PATH",
+    // Bash's own tables of aliases and of where commands are.
+    "BASH_ALIASES",
+    "BASH_CMDS",
+    // The message for each mailbox, which Bash and zsh expand like a prompt.
+    "MAILPATH",
     // Commands other programs run on the user's behalf.
     "EDITOR",
     "VISUAL",
+    "FCEDIT",
     "SUDO_EDITOR",
     "PAGER",
     "MANPAGER",
+    // What zsh runs for a redirection without a command.
+    "NULLCMD",
+    "READNULLCMD",
     "BROWSER",
     "LESSOPEN",
     "LESSCLOSE",
@@ -103,6 +152,8 @@ pub const CODE_BEARING: &[&str] = &[
     "PYTHONHOME",
     "PYTHONUSERBASE",
     "PYTHONSTARTUP",
+    // pyenv's `python` and other shims run the Bash files there.
+    "PYENV_HOOK_PATH",
     "PERL5LIB",
     "PERLLIB",
     "RUBYLIB",
@@ -167,6 +218,42 @@ pub const CODE_BEARING: &[&str] = &[
     "NIX_LD",
 ];
 
+/// Names that Bash or zsh reads as a number. The shell evaluates the value,
+/// when it is set or whenever the shell needs it, and that can run a command.
+/// They carry code too, except with a plain number: see [carries_code].
+pub const NUMERIC: &[&str] = &[
+    "BAUD",
+    "COLUMNS",
+    "DIRSTACKSIZE",
+    "EGID",
+    "ERRNO",
+    "EUID",
+    "FUNCNEST",
+    "GID",
+    "HISTCMD",
+    "KEYTIMEOUT",
+    "LINENO",
+    "LINES",
+    "LISTMAX",
+    "LOGCHECK",
+    "MAILCHECK",
+    "MENUSCROLL",
+    "OPTIND",
+    "PERIOD",
+    "RANDOM",
+    "REPORTMEMORY",
+    "REPORTTIME",
+    "SECONDS",
+    "SHLVL",
+    "SRANDOM",
+    "TMOUT",
+    "TRY_BLOCK_ERROR",
+    "TRY_BLOCK_INTERRUPT",
+    "UID",
+    "ZFTP_TMOUT",
+    "ZLE_RPROMPT_INDENT",
+];
+
 /// Name prefixes that carry code.
 pub const CODE_BEARING_PREFIXES: &[&str] = &[
     // The dynamic loaders: preloads, audit modules and library search
@@ -180,6 +267,31 @@ pub const CODE_BEARING_PREFIXES: &[&str] = &[
     // direnv's shell hook runs before every prompt. It sets the variables
     // that `DIRENV_DIFF` holds, and sources `direnvrc` from `DIRENV_CONFIG`.
     "DIRENV_",
+    // atuin's shell hook runs around every command. These move its config,
+    // which names the server that gets the shell history, or override it.
+    "ATUIN_",
+    "__ATUIN_",
+    // bash-preexec's state, which it reads as numbers and commands around
+    // every prompt.
+    "__BP_",
+    // starship's prompt runs `starship_precmd_user_func`, evaluates its
+    // state as numbers, and reads commands from `STARSHIP_CONFIG`.
+    "STARSHIP_",
+    "__STARSHIP_",
+    // The state of VS Code's shell integration, some of which it evaluates at
+    // every prompt.
+    "__VSC_",
+    // oh-my-posh's prompt runs the program its state names, and reads
+    // commands from the theme that `POSH_CONFIG` names.
+    "POSH_",
+    "_OMP_",
+    // Powerlevel10k expands its settings and its state in the prompt.
+    "POWERLEVEL9K_",
+    "_P9K_",
+    "__P9K_",
+    // fzf runs the commands and options its key bindings are given.
+    "FZF_",
+    "__FZF_",
     // `GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_<n>`, `GIT_CONFIG_PARAMETERS`,
     // `GIT_CONFIG_GLOBAL` and `GIT_CONFIG_SYSTEM` set any Git config,
     // including commands Git runs. `GIT_CONFIG_NOSYSTEM` drops the system
@@ -217,11 +329,20 @@ pub fn is_code_bearing(name: &str) -> bool {
         return false;
     }
     CODE_BEARING.contains(&name)
+        || NUMERIC.contains(&name)
         || CODE_BEARING_PREFIXES
             .iter()
             .any(|prefix| name.starts_with(prefix))
         // A Bash function exported under any name.
         || name.contains("%%")
+}
+
+/// Whether setting `name` to `value` carries code: [is_code_bearing], except
+/// for one of the [NUMERIC] names with a plain decimal number.
+pub fn carries_code(name: &str, value: &str) -> bool {
+    let digits = value.strip_prefix('-').unwrap_or(value);
+    let number = !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit());
+    is_code_bearing(name) && !(number && NUMERIC.iter().any(|n| n.eq_ignore_ascii_case(name)))
 }
 
 /// What a [is_code_bearing] variable brings in, so that a trust flow can
@@ -317,6 +438,7 @@ mod tests {
         for name in CODE_BEARING
             .iter()
             .chain(CODE_BEARING_PREFIXES)
+            .chain(NUMERIC)
             .chain(DATA_EXCEPTIONS)
             .chain(RUNTIME_PATHS)
             .chain(RUNTIME_PATH_PREFIXES)
@@ -389,6 +511,18 @@ mod tests {
             "GIO_EXTRA_MODULES",
             "GBM_BACKENDS_PATH",
             "HGRCPATH",
+            "HISTFILE",
+            "HISTFILESIZE",
+            "HISTSIZE",
+            "SAVEHIST",
+            "ITERM_ORIG_PS1",
+            "KITTY_CLONE_SOURCE_CODE",
+            "KITTY_IS_CLONE_LAUNCH",
+            "VSCODE_PYTHON_BASH_ACTIVATE",
+            "VSCODE_PYTHON_FISH_ACTIVATE",
+            "VSCODE_PYTHON_ZSH_ACTIVATE",
+            "__VSC_X",
+            "__vsc_original_prompt_command",
             "RIPGREP_CONFIG_PATH",
             "VK_LAYER_PATH",
             "VK_ADD_LAYER_PATH",
@@ -415,6 +549,44 @@ mod tests {
             "DIRENV_CONFIG",
             "DIRENV_DIFF",
             "direnv_dir",
+            "ATUIN_CONFIG_DIR",
+            "ATUIN_HOME",
+            "BASH_ALIASES",
+            "BASH_CMDS",
+            "BASH_COMPLETION_COMPAT_DIR",
+            "BASH_COMPLETION_USER_DIR",
+            "BASH_COMPLETION_USER_FILE",
+            "FCEDIT",
+            "INPUTRC",
+            "MAILPATH",
+            "NULLCMD",
+            "PYENV_HOOK_PATH",
+            "READNULLCMD",
+            "SPROMPT",
+            "fish_complete_path",
+            "fish_function_path",
+            "FZF_DEFAULT_OPTS",
+            "FZF_CTRL_T_COMMAND",
+            "POSH_CONFIG",
+            "POWERLEVEL9K_CUSTOM_X",
+            "PROMPT_EOL_MARK",
+            "STARSHIP_START_TIME",
+            "_ZO_FZF_OPTS",
+            "__atuin_prompt_command",
+            "__bp_inside_precmd",
+            "__fish_ls_command",
+            "__fzf_awk",
+            "__p9k_x",
+            "__starship_preserved_zle_keymap_select",
+            "_omp_executable",
+            "_p9k__x",
+            "chpwd_functions",
+            "periodic_functions",
+            "starship_precmd_user_func",
+            "zshaddhistory_functions",
+            "zshexit_functions",
+            "precmd_functions",
+            "preexec_functions",
             "PYTHONPATH",
             "PYTHONSTARTUP",
             "PERL5OPT",
@@ -456,6 +628,32 @@ mod tests {
     }
 
     #[test]
+    fn a_numeric_name_carries_code_unless_it_is_a_number() {
+        // Written out again, so that a name cannot leave the list unnoticed.
+        let names = "BAUD COLUMNS DIRSTACKSIZE EGID ERRNO EUID FUNCNEST GID HISTCMD \
+                     KEYTIMEOUT LINENO LINES LISTMAX LOGCHECK MAILCHECK MENUSCROLL OPTIND \
+                     PERIOD RANDOM REPORTMEMORY REPORTTIME SECONDS SHLVL \
+                     SRANDOM TMOUT TRY_BLOCK_ERROR TRY_BLOCK_INTERRUPT UID ZFTP_TMOUT ZLE_RPROMPT_INDENT";
+        assert_eq!(NUMERIC, names.split_whitespace().collect::<Vec<_>>());
+        for name in NUMERIC {
+            assert!(is_code_bearing(name), "{name}");
+            for value in [
+                "", "-", "x", "path[1]", "1+1", " 1", "1\n", "--1", "0x1", "1.5",
+            ] {
+                assert!(carries_code(name, value), "{name}={value}");
+            }
+            for value in ["0", "-1", "5000"] {
+                assert!(!carries_code(name, value), "{name}={value}");
+                assert!(!carries_code(&name.to_ascii_lowercase(), value), "{name}");
+            }
+        }
+        for name in ["PS1", "HISTFILESIZE", "HISTSIZE", "SAVEHIST"] {
+            assert!(carries_code(name, "1"), "{name}");
+        }
+        assert!(!carries_code("PATH", "x"));
+    }
+
+    #[test]
     fn search_paths_and_settings_are_data() {
         for name in [
             "PATH",
@@ -472,6 +670,18 @@ mod tests {
             "LD_DYLD_PATH",
             "DIRENV",
             "MODULEPATH",
+            "ATUIN",
+            "FZF",
+            "MY_FZF_OPTS",
+            "STARSHIP",
+            "_ZO_ECHO",
+            "MAIL",
+            "VSCODE_PYTHON",
+            "_VSC_X",
+            "HISTORY",
+            "KITTY_WINDOW_ID",
+            "ITERM_SESSION_ID",
+            "fish_user_paths",
         ] {
             assert!(!is_code_bearing(name), "{name}");
             assert!(EnvPolicy::Denylist.allows(name), "{name}");

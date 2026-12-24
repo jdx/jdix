@@ -140,10 +140,11 @@ impl Grant {
     }
 
     /// Whether `other` has the same kind and pin. `env` names compare ASCII
-    /// case-insensitively.
+    /// case-insensitively, except for a Bash function's `BASH_FUNC_<name>`:
+    /// functions differ by case.
     pub fn same_pin(&self, other: &Grant) -> bool {
         match (self, other) {
-            (Self::Env { name: a }, Self::Env { name: b }) => a.eq_ignore_ascii_case(b),
+            (Self::Env { name: a }, Self::Env { name: b }) => same_env_name(a, b),
             _ => self == other,
         }
     }
@@ -531,6 +532,15 @@ pub(super) fn check_attribute(attribute: &str) -> Result<()> {
         )));
     }
     Ok(())
+}
+
+pub(super) fn same_env_name(a: &str, b: &str) -> bool {
+    let function = |name: &str| name.starts_with("BASH_FUNC_");
+    if function(a) && function(b) {
+        a == b
+    } else {
+        a.eq_ignore_ascii_case(b)
+    }
 }
 
 pub(super) fn check_env_name(name: &str) -> Result<()> {
