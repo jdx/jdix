@@ -1,4 +1,5 @@
 //! Directory and option types for planning and replaying closures.
+use crate::sources::SourceNar;
 use crate::{
     BuildError, FetchedSources, FixedOutputNars, LocalFlake, LockedFetches, MaxJobs, PublicGoProxy,
     Request, ShallowGitSources,
@@ -129,6 +130,10 @@ impl<'a> ClosureOptions<'a> {
     pub const fn with_sources(mut self, sources: &'a BTreeMap<String, &'a [u8]>) -> Self {
         self.sources = Some(sources);
         self
+    }
+
+    pub(crate) fn source_nars(&self) -> BTreeMap<String, SourceNar<'a>> {
+        self.sources.map(SourceNar::all).unwrap_or_default()
     }
 
     /// Supply recursive fixed-output NARs to use after a definite cache miss.

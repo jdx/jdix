@@ -1,4 +1,5 @@
 use crate::closure::{Goal, LocalInputs};
+use crate::sources::SourceNar;
 use crate::{
     BuildDirs, BuildError, ClosureOptions, ClosurePlan, FixedOutputNars, LocalFlake, PlanOptions,
 };
@@ -33,9 +34,9 @@ impl LocalFlake {
             trees.verify_selection(self, closure, false)?;
         }
         let fetched = options.plan_sources(self, closure)?;
-        let mut sources = self.plan_sources(closure)?;
+        let mut sources = SourceNar::all(&self.plan_sources(closure)?);
         for (path, nar) in &fetched {
-            sources.entry(path.clone()).or_insert(nar.as_ref());
+            sources.entry(path.clone()).or_insert(nar.as_ref().into());
         }
         ClosurePlan::for_goal(
             closure,

@@ -1,6 +1,8 @@
 mod fetch;
 mod inputs;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+mod nar;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod plan;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod retry;
@@ -11,6 +13,8 @@ pub(crate) use fetch::GitDemands;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) use fetch::check_downloaded_lock;
 pub(crate) use fetch::{Checkout, check_fetchgit_rev, fetch_git_fixed};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) use nar::SourceNar;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[cfg(test)]
 pub(crate) use retry::MAX_IMPORTED_OUTPUTS;
