@@ -64,8 +64,8 @@ const MAX_ARCHIVE_ENTRIES: usize = 400_000;
 ///   `dep` or `dep/nixpkgs`. A name that matches no input is returned as a
 ///   warning.
 /// * [Self::override_input] is `--override-input`: the reference replaces
-///   the declaration and is written into the lock as the input's
-///   `original`.
+///   what is locked. The entry's `original` stays what the flake declares, so
+///   a later lock without the override keeps it.
 ///
 /// Supported references: `github:` (a branch, tag or `HEAD` is resolved
 /// with Git's protocol version 2 `ls-refs`, then the archive of that commit
@@ -137,6 +137,8 @@ impl Update {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LockOutcome {
     lock: String,
+    // For [LockOutcome::lock_to_evaluate], if it differs.
+    evaluated: Option<String>,
     changes: Vec<LockChange>,
     warnings: Vec<String>,
     created: bool,
@@ -258,6 +260,17 @@ impl FlakeLocker {
 
     /// Use `reference` for the input at `input` (a `/`-separated path), as
     /// `--override-input` does. Later overrides of the same path win.
+    ///
+    /// As in Nix 2.36, only `locked` is from `reference`, which is resolved again each
+    /// time. `original` stays what the flake that has the input declares for it, or what
+    /// the current lock has if that flake is not read. If that is a `follows`, `original`
+    /// is `reference`, and the next lock without the override restores the `follows`. A
+    /// relative path also comes back then. Everything else stays until an update of the
+    /// input, or of a flake above it, or another declaration. To evaluate with the
+    /// override and write no lock, use [LockOutcome::lock_to_evaluate].
+    ///
+    /// Earlier releases wrote `reference` into `original`, too. The next lock without
+    /// the override resolves such an input from its declaration, as Nix does.
     pub fn override_input(mut self, input: &str, reference: &str) -> Self {
         self.overrides
             .push((input.to_owned(), reference.to_owned()));
@@ -323,6 +336,7 @@ impl FlakeLocker {
             root,
             open: Vec::new(),
             warnings: Vec::new(),
+            replaced: Vec::new(),
             flake_nix: &self.flake_nix,
             parent_bytes: 0,
             fetched: HashMap::new(),
@@ -343,6 +357,7 @@ impl FlakeLocker {
             if let btree_map::Entry::Vacant(entry) = resolver.overrides.entry(path) {
                 entry.insert(Override {
                     reference: Some(reference::parse(reference)?),
+                    command_line: true,
                     ..Override::default()
                 });
             }
@@ -369,7 +384,8 @@ impl FlakeLocker {
         send: impl FnMut(&Request<'_>) -> io::Result<R>,
     ) -> Result<LockOutcome, BuildError> {
         let (resolver, old) = self.compute(source.as_ref(), send)?;
-        let (new, mut warnings) = (resolver.graph, resolver.warnings);
+        let replaced = resolver.replaced;
+        let (mut new, mut warnings) = (resolver.graph, resolver.warnings);
         new.check_follows()?;
 
         let flat = new.flatten()?;
@@ -409,8 +425,16 @@ impl FlakeLocker {
         } else {
             Vec::new()
         };
+        // Evaluation looks at `original`, and the user has just named this source.
+        let evaluated = (!replaced.is_empty()).then(|| {
+            for (id, reference) in replaced {
+                new.nodes[id].original = reference;
+            }
+            new.serialize()
+        });
         Ok(LockOutcome {
             lock,
+            evaluated,
             changes,
             // They quote names and URLs of flakes.
             warnings: warnings.iter().map(|text| printable_text(text)).collect(),
@@ -431,6 +455,13 @@ impl LockOutcome {
     /// The new lock text, byte for byte as Nix 2.36 writes it.
     pub fn lock(&self) -> &str {
         &self.lock
+    }
+
+    /// [Self::lock] for [LocalFlake::set_lock_override](crate::LocalFlake::set_lock_override),
+    /// and never for a file. An input of [FlakeLocker::override_input] has its reference
+    /// as `original` too, so evaluation accepts it whatever the flake declares.
+    pub fn lock_to_evaluate(&self) -> &str {
+        self.evaluated.as_deref().unwrap_or(&self.lock)
     }
 
     /// What changed, in input path order. Empty when nothing did, or when the old lock
@@ -581,6 +612,11 @@ struct Override {
     flake: Option<bool>,
     // Why this override cannot be locked, if an input needs it.
     problem: Option<String>,
+    // It is from [FlakeLocker::override_input], which replaces the source of an input
+    // and not what a flake declares.
+    command_line: bool,
+    // What it replaces is a `follows` that a flake above the input declares.
+    replaces_follows: bool,
 }
 
 impl Override {
@@ -597,7 +633,7 @@ impl Override {
                 .as_ref()
                 .map(|follows| [base, follows].concat()),
             flake: declaration.flake,
-            problem: None,
+            ..Self::default()
         }
     }
 
@@ -609,9 +645,15 @@ impl Override {
             Want::Input(input) => input.flake,
             Want::Follows(_) => true,
         };
-        if let Some(original) = &self.reference {
+        if let Some(reference) = &self.reference {
+            let original = match want {
+                Want::Input(input) if self.command_line => input.original,
+                // A `follows` is not a reference that `original` could have.
+                _ => reference.clone(),
+            };
             return Want::Input(WantedInput {
-                original: original.clone(),
+                original,
+                replaced_by: self.command_line.then(|| reference.clone()),
                 unread_options: self.unread_options,
                 typed: self.typed,
                 ignored: self.ignored.clone(),
@@ -628,6 +670,7 @@ impl Override {
 
     // The first override of a path wins, field by field.
     fn merge(&mut self, other: Override) {
+        self.replaces_follows |= self.command_line && other.follows.is_some();
         if self.reference.is_none() && self.follows.is_none() && self.problem.is_none() {
             self.reference = other.reference;
             self.unread_options = other.unread_options;
@@ -650,7 +693,11 @@ enum Want {
 
 #[derive(Debug, Clone, PartialEq)]
 struct WantedInput {
+    // What the entry records.
     original: Attrs,
+    // The reference to lock instead of `original`, from the command line. The fields
+    // below are about this one then.
+    replaced_by: Option<Attrs>,
     // See [Declaration::unread_options].
     unread_options: bool,
     // See [Declaration::typed].
@@ -737,6 +784,8 @@ struct Resolver<'a, S> {
     // length of their input paths.
     open: Vec<OpenFlake<'a>>,
     warnings: Vec<String>,
+    // The nodes that the command line replaces, each with its reference.
+    replaced: Vec<(usize, Attrs)>,
     // The root's `flake.nix`.
     flake_nix: &'a str,
     // The length of what [Resolver::reuse] put before the `parent` of nodes.
@@ -767,6 +816,7 @@ where
                 Some(follows) => Want::Follows([prefix, &follows].concat()),
                 None => Want::Input(WantedInput {
                     original: declaration.reference.unwrap_or_else(|| indirect(&name)),
+                    replaced_by: None,
                     unread_options: declaration.unread_options,
                     typed: declaration.typed,
                     ignored: declaration.ignored,
@@ -919,16 +969,24 @@ where
     ) -> Result<usize, BuildError> {
         let WantedInput {
             original,
+            replaced_by,
             typed,
             ignored,
             origin,
             flake,
             ..
         } = wanted;
-        if optional(&original, "type") == Some("git") {
-            check_git_directory(&original, &path.join("/"))?;
+        // Everything here that opens or judges a source goes by the reference that is
+        // locked, never by an `original` that it replaces.
+        let replaced = replaced_by.is_some();
+        let reference = replaced_by.unwrap_or_else(|| original.clone());
+        if optional(&reference, "type") == Some("git") {
+            check_git_directory(&reference, &path.join("/"))?;
         }
+        // As in Nix, an override is resolved each time. jdix cannot do that for a registry
+        // name, so an entry with the same one is as good.
         if let Some((lock, node)) = previous
+            && (!replaced || optional(&reference, "type") == Some("indirect"))
             && !self.update.contains(path)
         {
             let old = &self.olds[lock].graph.nodes[node];
@@ -939,52 +997,53 @@ where
                         .is_some_and(|locked| same_nar_hash(pin, locked))
                 })
             });
-            if same_declaration(&old.original, &original, typed)
+            if same_declaration(&old.original, &reference, typed)
                 && old.flake == flake
                 && pinned
+                && !loses_relative_path(old)
                 && self.same_place(lock, old, &origin)
                 // The user's own reference is resolved here, whatever a
                 // downloaded lock says about it.
                 && (origin.downloaded || self.refused_path(lock, old).is_none())
             {
                 if self.changes_live(path, old, &origin) {
-                    return self.relative(path, original, origin, flake, previous, true);
+                    return self.relative(path, reference, origin, flake, previous, true);
                 }
                 return self.reuse(path, lock, node, origin, parent_real);
             }
         }
-        if origin.downloaded && names_local_path(&original) {
+        if origin.downloaded && names_local_path(&reference) {
             let flake = origin.flake.as_deref().unwrap_or_default();
             // An update that takes the reference from the current lock.
             let recorded = previous.filter(|&(lock, node)| {
                 !parent_real
                     && same_declaration(
                         &self.olds[lock].graph.nodes[node].original,
-                        &original,
+                        &reference,
                         typed,
                     )
             });
             return Err(match recorded {
                 Some((lock, _)) if self.olds[lock].downloaded => {
-                    self.refuse_entry(path, &original, lock, flake)
+                    self.refuse_entry(path, &reference, lock, flake)
                 }
-                Some(_) => refuse_recorded(path, &original),
-                None => self.refuse_local(path, &original, flake),
+                Some(_) => refuse_recorded(path, &reference),
+                None => self.refuse_local(path, &reference, flake),
             });
         }
-        if own::is_relative(&original) {
-            return self.relative(path, original, origin, flake, previous, false);
+        if own::is_relative(&reference) {
+            return self.relative(path, reference, origin, flake, previous, false);
         }
-        if let Some(node) = self.kept_name(path, &original, flake) {
+        if let Some(node) = self.kept_name(path, &reference, flake) {
             self.warnings.push(format!(
                 "input '{}' keeps its locked revision, because jdix does not look up '{}' in a \
                  flake registry",
                 path.join("/"),
-                reference::to_url(&original)
+                reference::to_url(&reference)
             ));
             return self.reuse(path, 0, node, origin, parent_real);
         }
-        let fetched = self.fetch(path, &original, flake)?;
+        let fetched = self.fetch(path, &reference, flake)?;
         if !ignored.is_empty() {
             self.warnings.push(format!(
                 "input '{}': like Nix, jdix ignores {} in its URL",
@@ -992,7 +1051,7 @@ where
                 ignored.join(", ")
             ));
         }
-        let unread = reference::unread_parameters(&original);
+        let unread = reference::unread_parameters(&reference);
         if !unread.is_empty() {
             self.warnings.push(format!(
                 "input '{}': jdix sends '{}' in its URL to the server and does not use it otherwise; evaluation fails if it needs this input",
@@ -1017,7 +1076,10 @@ where
             flake,
             ..Node::default()
         };
-        let id = self.create(node, origin)?;
+        let id = self.create(node, &reference, origin)?;
+        if replaced {
+            self.replaced.push((id, reference));
+        }
         if flake {
             let flake_nix = fetched.flake_nix.as_deref().unwrap_or_default();
             let declarations = declare::inputs(flake_nix, &fetched_dir(&fetched))
@@ -1034,17 +1096,24 @@ where
     }
 
     // Add an entry. This alone decides whether the flake there is the user's own.
-    fn create(&mut self, node: Node, origin: Origin) -> Result<usize, BuildError> {
+    // `reference` is what `node` is locked from: its `original`, unless the command line
+    // replaces that.
+    fn create(
+        &mut self,
+        node: Node,
+        reference: &Attrs,
+        origin: Origin,
+    ) -> Result<usize, BuildError> {
         // A user's registry can resolve a name to a local path. In the store that
         // is a copy of some other flake.
-        let named = optional(&node.original, "type") == Some("indirect");
+        let named = optional(reference, "type") == Some("indirect");
         let copied = named
             && optional(&node.locked, "path").is_some_and(|path| path.starts_with("/nix/store/"));
         // Any other reference says itself what it is locked to.
         let local = if named {
             is_local(&node.locked)
         } else {
-            is_local(&node.original) && locked_as_named(&node)
+            is_local(reference) && locked_as_named(reference, &node.locked)
         };
         self.entries.push(Entry {
             downloaded: origin.downloaded || !local || copied,
@@ -1145,7 +1214,7 @@ where
             inputs: BTreeMap::new(),
             ..old.clone()
         };
-        let id = self.create(node_without_inputs, origin.clone())?;
+        let id = self.create(node_without_inputs, &old.original, origin.clone())?;
         if shared {
             self.copied.insert((lock, node), id);
         }
@@ -1171,6 +1240,7 @@ where
                     stale |= parent_real && outside && !declared && !updates_below;
                     Want::Input(WantedInput {
                         original: child.original.clone(),
+                        replaced_by: None,
                         unread_options: false,
                         typed: false,
                         ignored: Vec::new(),
@@ -1187,7 +1257,7 @@ where
                     let declared = self
                         .overrides
                         .get(&child_path)
-                        .is_some_and(|rule| rule.follows.is_some());
+                        .is_some_and(|rule| rule.follows.is_some() || rule.replaces_follows);
                     stale |= parent_real && !target.starts_with(path) && !declared;
                     Want::Follows(target)
                 }
@@ -1207,7 +1277,7 @@ where
                 }
                 // Only a registry name can stand for another place.
                 let named = optional(&old.original, "type") == Some("indirect");
-                if !named && !locked_as_named(&old) {
+                if !named && !locked_as_named(&old.original, &old.locked) {
                     let input = path.join("/");
                     return Err(BuildError::Invalid(format!(
                         "input '{input}': flake.lock has the local path '{}', which its reference \
@@ -1325,12 +1395,12 @@ where
         origin.downloaded |= self.entries[self.open[above].node].downloaded;
         let node = Node {
             locked: original.clone(),
-            original,
+            original: original.clone(),
             flake,
             extra: [("parent".to_owned(), parent)].into_iter().collect(),
             ..Node::default()
         };
-        let id = self.create(node, origin)?;
+        let id = self.create(node, &original, origin)?;
         if let Some(files) = files {
             let flake_nix = files.flake_nix.unwrap_or_default();
             let declarations =
@@ -1582,8 +1652,7 @@ where
         let (original, locked) = (node.original.clone(), node.locked.clone());
         // An entry that a downloaded flake names can be in the user's lock, but
         // nothing here opens it.
-        if self.entries[id].downloaded && (names_local_path(&original) || names_local_path(&locked))
-        {
+        if self.entries[id].downloaded && names_local_path(&locked) {
             return Ok(None);
         }
         let place = match self.own.place(path) {
@@ -1697,7 +1766,11 @@ where
         label: &str,
     ) -> Result<Source, BuildError> {
         let limits = self.limits();
-        if optional(original, "type") == Some("path") && names_local_path(original) {
+        // An override can have replaced the local path that `original` names.
+        if optional(original, "type") == Some("path")
+            && names_local_path(original)
+            && locked_as_named(original, locked)
+        {
             resolve_source(&mut self.send, original, limits, self.spool, label)
         } else {
             fetch_locked_source(&mut self.send, locked, limits, self.spool, label)
@@ -1731,6 +1804,7 @@ where
                     let input = [path, &names[..=depth]].concat();
                     if self.overrides.get(&input).is_some_and(|rule| {
                         rule.follows.is_some()
+                            || rule.command_line
                             || rule.reference.as_ref().is_some_and(|reference| {
                                 last || !same_declaration(&current.original, reference, rule.typed)
                             })
@@ -1978,11 +2052,16 @@ fn same_declaration(recorded: &Attrs, declared: &Attrs, typed: bool) -> bool {
     recorded == *declared
 }
 
+// Whether an override replaced the relative path of an entry. As in Nix, it lasts only
+// for the call that has it.
+fn loses_relative_path(node: &Node) -> bool {
+    own::is_relative(&node.original) && !own::is_relative(&node.locked)
+}
+
 // Whether an entry with a local reference is locked to the place that it names. Nix
 // 2.18 to 2.36 and jdix write the same path or URL in both records, but one of the URLs
 // can repeat the directory.
-fn locked_as_named(node: &Node) -> bool {
-    let (original, locked) = (&node.original, &node.locked);
+fn locked_as_named(original: &Attrs, locked: &Attrs) -> bool {
     let kind = optional(original, "type");
     if kind != optional(locked, "type") {
         return false;

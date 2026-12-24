@@ -938,9 +938,9 @@ jdix flake update [input...] [--flake <flake-ref>]
   the repository only, not from the user's Git configuration.
 - No change: nothing printed, file untouched.
 - `update <name>` for an unknown input: `warning: '<name>' does not match any input of this flake`, exit 0.
-- `--override-input` with `lock` writes the override into the file. The recording
-  only overrode an input with its own URL, which changed nothing, so the suite pins the
-  real case.
+- `--override-input` with `lock` writes the override into the file as Nix 2.36.1 does: only
+  `locked` is from the override, and `original` stays what `flake.nix` declares. A later
+  `lock` without the option keeps it, and `update` of that input drops it.
 - A dirty Git tree prints the dirty warning first.
 - The flake directory is locked (`flock`) from reading `flake.lock` to replacing it. The
   new file is written to a temporary file, synced and renamed over the old one, keeping its

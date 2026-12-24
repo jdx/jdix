@@ -392,7 +392,7 @@ impl Session {
                 for warning in outcome.warnings() {
                     report.warn(warning);
                 }
-                let lock = outcome.lock().to_owned();
+                let lock = outcome.lock_to_evaluate().to_owned();
                 if let Some((locks, key)) = locks {
                     locks.borrow_mut().insert(key, lock.clone());
                 }
