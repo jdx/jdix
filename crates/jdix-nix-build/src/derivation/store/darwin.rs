@@ -529,6 +529,25 @@ impl StorePlan {
             let _ = reader.join();
         }
         if !status.success() {
+            // The last line of the log, unless its reader is stuck.
+            if self.pin.is_some() && !stop.load(Ordering::Relaxed) {
+                match &task {
+                    Some(task) => task.logger().log(NETWORK_HINT),
+                    // As for the log, don't wait for long on a full stderr. The
+                    // log may lack a line break at its end.
+                    None => {
+                        let second = Timespec {
+                            tv_sec: 1,
+                            tv_nsec: 0,
+                        };
+                        let stderr = io::stderr();
+                        let mut fds = [PollFd::new(&stderr, PollFlags::OUT)];
+                        if poll(&mut fds, Some(&second)) == Ok(1) {
+                            let _ = writeln!(&stderr, "\n{NETWORK_HINT}");
+                        }
+                    }
+                }
+            }
             return Err(BuildError::Failed(status));
         }
         if let Some(task) = task {
@@ -1193,6 +1212,11 @@ fn forward(log: io::PipeReader, stop: &AtomicBool) {
         }
     }
 }
+
+/// Why the builder of a fixed output may have failed, see the network rules of
+/// the sandbox. A download it can't make rarely says so itself.
+const NETWORK_HINT: &str = "jdix: on macOS, this builder only gets IPv4 TCP connections to other \
+     machines: a download over IPv6 or UDP, or from this machine, fails";
 
 /// Report the builder's output as log lines until it ends or `stop` is set.
 fn report(log: io::PipeReader, stop: &AtomicBool, logger: &progress::Logger) {
