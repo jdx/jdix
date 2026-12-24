@@ -137,7 +137,9 @@ read -r child <&4 && kill -9 "$inner"
 /// `sandbox`, which starts Bubblewrap, with `mappings` attached and a watcher
 /// beside it if that is possible. The process it starts still becomes
 /// Bubblewrap. `more` is as for [count_arguments]. A `build` runs with the umask
-/// Nix gives its builders, whatever jdix's own is. Anything else inherits it.
+/// Nix gives its builders, whatever jdix's own is. Anything else inherits it,
+/// and so does a build on a host without [SHELL]: only a program between jdix
+/// and Bubblewrap can set it without changing it for all of jdix.
 pub(super) fn watched(
     launcher: &Launcher,
     sandbox: Command,

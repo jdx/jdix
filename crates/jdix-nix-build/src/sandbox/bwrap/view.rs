@@ -739,6 +739,42 @@ mod tests {
 /opt 755
 /opt/tool 755
 ";
+    /// The modes that Bubblewrap before 0.5.0 leaves instead: these in any
+    /// sandbox, and these too in a shell, whose directories it makes itself.
+    const KEPT_MODES: [&str; 4] = ["/ 755", "/tmp 755", "/etc 755", "/dev/shm 755"];
+    const KEPT_IN_SHELLS: [&str; 2] = ["/nix/store 755", "/build 755"];
+
+    /// Compare what [PRINT_MODES] and `rest` print with [MODES] or, if the
+    /// host's Bubblewrap can't change modes, with what it leaves.
+    fn check_modes(printed: &str, shell: bool, rest: &str, what: &str) {
+        // Without an answer the modes are asked for, so they must be there.
+        let changes = super::super::Launcher::ask().has("--chmod") != Some(false);
+        let kept: Vec<_> = match (changes, shell) {
+            (true, _) => Vec::new(),
+            (false, false) => KEPT_MODES.to_vec(),
+            (false, true) => [&KEPT_MODES[..], &KEPT_IN_SHELLS].concat(),
+        };
+        let path = |line: &str| line.split(' ').next().unwrap().to_owned();
+        let expected: String = MODES
+            .lines()
+            // No shell has a `/tmp`.
+            .filter(|line| !shell || path(line) != "/tmp")
+            .map(|line| {
+                kept.iter()
+                    .find(|kept| path(kept) == path(line))
+                    .unwrap_or(&line)
+                    .to_string()
+                    + "\n"
+            })
+            .collect();
+        // It makes this one for its first mount there, some builds with 700.
+        let printed = match changes {
+            true => printed.to_owned(),
+            false => printed.replace("/etc 700\n", "/etc 755\n"),
+        };
+        assert_eq!(printed, expected + rest, "{what}");
+    }
+
     const PRINT_MODES: &str = "stat -c '%n %a' / /nix /nix/store /build /tmp /etc \
         /etc/passwd /etc/group /etc/hosts /dev /dev/shm /opt /opt/tool";
 
@@ -766,9 +802,9 @@ mod tests {
             let (mut command, _) = plan.dev_command(&etc, None, None, None, 1).unwrap();
             command.arg(format!("{PRINT_MODES}; umask; touch /etc/x /x /nix/x"));
             let (stdout, stderr) = output(command);
-            // No shell has a `/tmp`, and it keeps the umask of its user.
-            let modes = MODES.replace("/tmp 1777\n", "");
-            assert_eq!(stdout, format!("{modes}{umask}\n"), "{count} {view}");
+            let what = format!("{count} {view}");
+            // A shell keeps the umask of its user.
+            check_modes(&stdout, true, &format!("{umask}\n"), &what);
             assert_eq!(stderr.matches("Read-only file system").count(), 3);
 
             plan.args.push(format!(
@@ -780,7 +816,7 @@ mod tests {
             plan.directory = directory.clone();
             plan.execute_trusted().unwrap();
             let text = fs::read_to_string(directory.join(OUT)).unwrap();
-            assert_eq!(text, format!("{MODES}0022\n755\n644\n"), "{count} {view}");
+            check_modes(&text, false, "0022\n755\n644\n", &what);
             // The private directories are gone.
             assert_eq!(fs::read_dir(directory).unwrap().count(), 1);
         }

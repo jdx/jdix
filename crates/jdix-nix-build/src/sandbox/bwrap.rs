@@ -194,10 +194,12 @@ enum Probe {
 /// Run Bubblewrap at `path` with `arg`, with the identity of the file it ran.
 /// None if there is no such file. The output is reused until the file is
 /// replaced, so upgrading Bubblewrap needs no restart. The launch closes
-/// inherited descriptors, as every sandbox launch does.
+/// inherited descriptors, as every sandbox launch does. An output that is not
+/// `complete` counts as none.
 fn launcher_output(
     path: &Path,
     arg: &str,
+    complete: fn(&str) -> bool,
     cell: &Cached,
     limit: Duration,
 ) -> Option<(Identity, Probe)> {
@@ -218,7 +220,7 @@ fn launcher_output(
         .stderr(Stdio::null());
     #[cfg(target_os = "linux")]
     agent_bridle_fdguard::deny_inherited_fds(&mut command);
-    let output = bounded_output(command, limit);
+    let output = bounded_output(command, limit).filter(|output| complete(output));
     let after = launcher_identity(path)?;
     if after != identity {
         return Some((after, Probe::Replaced));
@@ -283,7 +285,7 @@ fn bounded_output(mut command: Command, limit: Duration) -> Option<String> {
         }
     };
     let text = String::from_utf8(text.ok()?.ok()?).ok()?;
-    status.success().then(|| text.trim().to_owned())
+    status.success().then_some(text)
 }
 
 /// What the host's Bubblewrap can do. Each sandbox command asks once and
@@ -305,7 +307,7 @@ impl Launcher {
         // It may be replaced while it runs. If it keeps changing, there is no
         // answer.
         for _ in 0..3 {
-            match launcher_output(path, "--help", cell, limit) {
+            match launcher_output(path, "--help", is_complete, cell, limit) {
                 Some((_, Probe::Replaced)) => continue,
                 Some((identity, Probe::Ran(Some(help)))) => {
                     return Self {
@@ -322,6 +324,13 @@ impl Launcher {
     fn has(&self, option: &str) -> Option<bool> {
         self.help.as_ref().map(|(_, help)| lists(help, option))
     }
+}
+
+/// Whether `help` is all of what `bwrap --help` prints. Every sandbox passes
+/// `--cap-drop`, so each release that can be used lists it. It is near the
+/// end, after everything but `--perms`, `--size` and `--chmod`.
+fn is_complete(help: &str) -> bool {
+    help.ends_with('\n') && lists(help, "--cap-drop")
 }
 
 /// Whether `help`, the output of `bwrap --help`, lists `option`.
@@ -350,9 +359,18 @@ fn require_options(
     };
     // Name only the version of the file whose help lacked the option. If
     // Bubblewrap was replaced since, the launch reports what happens.
-    match launcher_output(Path::new(LAUNCHER), "--version", &VERSION, PROBE_LIMIT) {
+    match launcher_output(
+        Path::new(LAUNCHER),
+        "--version",
+        |_| true,
+        &VERSION,
+        PROBE_LIMIT,
+    ) {
         Some((seen, Probe::Ran(version))) if seen == *identity => Err(SandboxError::Outdated {
-            version: version.unwrap_or_else(|| "an unknown version".to_owned()),
+            version: version
+                .map(|version| version.trim().to_owned())
+                .filter(|version| !version.is_empty())
+                .unwrap_or_else(|| "an unknown version".to_owned()),
             option,
             since,
         }),
@@ -1707,11 +1725,19 @@ mod tests {
     }
 
     const MODES: [&str; 4] = ["1777 /tmp", "1777 /dev/shm", "0555 /etc", "0750 /"];
-    const HELP_LINE: &str = "echo '    --chmod OCTAL PATH    Change permissions'";
+    const HELP_LINE: &str = "echo '    --cap-drop CAP    Drop CAP'
+        echo '    --chmod OCTAL PATH    Change permissions'";
 
     #[test]
     fn a_failed_probe_is_asked_again_by_the_next_command() {
-        for failure in ["exit 1", "exec sleep 30"] {
+        for failure in [
+            "exit 1",
+            "exec sleep 30",
+            // It ends well, but with nothing or only a part.
+            "exit 0",
+            "echo '    --args FD    Parse args'; exit 0",
+            "printf '    --args FD    Parse args\n    --cap-drop C'; exit 0",
+        ] {
             let script = format!("[ -e slow ] || {{ : >slow; {failure}; }}\n{HELP_LINE}");
             let stand_in = StandIn::new(&script);
             let cell = Mutex::new(None);
@@ -1753,7 +1779,7 @@ mod tests {
 
     #[test]
     fn modes_are_left_out_only_if_the_help_lacks_the_option() {
-        let stand_in = StandIn::new("echo '    --tmpfs DEST    see --chmod'");
+        let stand_in = StandIn::new("echo '    --cap-drop CAP    see --chmod'");
         let launcher = stand_in.ask(&Mutex::new(None), Duration::from_secs(20));
         assert_eq!(launcher.has("--chmod"), Some(false));
         assert!(modes(&launcher).is_empty());
@@ -1773,7 +1799,7 @@ mod tests {
         echo.args(["-c", "echo ' 0.11.1 '"]);
         assert_eq!(
             bounded_output(echo, Duration::from_secs(5)).as_deref(),
-            Some("0.11.1")
+            Some(" 0.11.1 \n")
         );
         let mut hang = Command::new("/bin/sh");
         hang.args(["-c", "sleep 30"]);
