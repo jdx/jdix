@@ -94,7 +94,7 @@ Override the root directory with `JDIX_ROOT` (or `MISE_NIX_ROOT` when invoked th
 
 ## Uninstall
 
-If you opted into `/nix/store`, run `jdix store teardown` first to cleanly remove the store and (on macOS) the `mise-pkg-nix` APFS volume, fstab/synthetic entries, and unlock daemon. If you installed the `nix` symlink, run `jdix shim remove`. Then delete the directories of `jdix`, and remove the binary the way you installed it:
+If you opted into `/nix/store`, `jdix store teardown` removes the store and (on macOS) the `mise-pkg-nix` APFS volume, fstab/synthetic entries, and unlock daemon. That deletes every package in it, also those of `mise`, so skip it if `mise` still uses that store. If you installed the `nix` symlink, run `jdix shim remove`. Then delete the directories of `jdix`, and remove the binary the way you installed it:
 
 ```sh
 jdix store teardown   # only if you ran `jdix store setup`
@@ -103,4 +103,8 @@ chmod -R u+w ~/.jdix  # packages are read-only, so `rm` alone fails
 rm -rf ~/.jdix ~/.cache/jdix ~/.config/jdix ~/.local/state/jdix
 ```
 
-The last directory has the answers that you gave with `jdix trust`, which `mise` uses too. `JDIX_ROOT`, `JDIX_CACHE_DIR` and `JDIX_TRUST_DIR` name other directories to delete, if you set them. The one in `JDIX_ROOT` needs the `chmod` first, too. `mise` keeps its packages in a directory of its own, so this doesn't remove them. With an `XDG_*_HOME` variable, it is only the `jdix` directory in there.
+Before you do:
+
+- `~/.local/state/jdix` has the answers that you gave with `jdix trust`, which `mise` uses too. The other directories belong to `jdix` alone.
+- If you set `JDIX_ROOT`, `JDIX_CACHE_DIR` or `JDIX_TRUST_DIR`, or `root` or `cache-dir` in `~/.config/jdix/config.toml`, delete those directories instead of the default ones. The root needs the `chmod` as well.
+- With an `XDG_*_HOME` variable, it is the `jdix` directory in there.
