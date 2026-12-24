@@ -688,11 +688,11 @@ impl StorePlan {
         }
         for name in drv.impure_variables() {
             // Like the number of cores, not part of the recipe ID: whatever
-            // these say, the output has to match its hash.
-            match std::env::var(name) {
-                Ok(value) => env.insert(name.to_owned(), value),
-                Err(_) => env.remove(name),
-            };
+            // these say, the output has to match its hash. A value of the
+            // derivation's own stays if the host has none.
+            if let Ok(value) = std::env::var(name) {
+                env.insert(name.to_owned(), value);
+            }
         }
         env.insert("NIX_LOG_FD".into(), "2".into());
         env.insert("TERM".into(), "xterm-256color".into());

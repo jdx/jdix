@@ -1485,7 +1485,8 @@ fn with_custom_fetcher(script: &str) -> FlakeClosure {
         drv.as_object_mut().unwrap().remove("structuredAttrs");
         drv["args"] = json!(["-c", script]);
         drv["env"]["outputHashMode"] = json!("flat");
-        drv["env"]["impureEnvVars"] = json!("https_proxy MISE_PKG_TEST_STATIC_SH");
+        drv["env"]["ftp_proxy"] = json!("kept");
+        drv["env"]["impureEnvVars"] = json!("ftp_proxy MISE_PKG_TEST_STATIC_SH");
     })
 }
 
@@ -1544,6 +1545,40 @@ fn a_native_sibling_is_fetched_rather_than_built() {
     assert!(plan.network_builds().is_empty());
 }
 
+/// The fetcher of the source copies its own input, which has the same name and
+/// hash and so the same path.
+#[test]
+fn a_builder_that_copies_the_same_output_gives_way_to_its_input() {
+    for native in [true, false] {
+        let mut closure = with_second_source();
+        let outer = &mut closure.derivations.get_mut(SRC_DRV).unwrap().json;
+        outer.as_object_mut().unwrap().remove("structuredAttrs");
+        outer["args"] = json!(["-c", "cp $src $out"]);
+        outer["inputs"]["drvs"][base(SRC2_DRV)] = json!({"outputs": ["out"], "dynamicOutputs": {}});
+        // Only the fetcher needs it.
+        let root = &mut closure.derivations.get_mut(ROOT_DRV).unwrap().json;
+        root["inputs"]["drvs"]
+            .as_object_mut()
+            .unwrap()
+            .remove(base(SRC2_DRV));
+        if !native {
+            let inner = &mut closure.derivations.get_mut(SRC2_DRV).unwrap().json;
+            inner.as_object_mut().unwrap().remove("structuredAttrs");
+        }
+        let mut cache = FakeCache::new();
+        populate(&mut cache, b"", &[BUSYBOX, BUILDER, STDENV, TOOL]);
+        add_passt(&mut cache);
+        let plan = plan_with_builders(&Dirs::new(), &closure, &cache).unwrap();
+        let expected: &[&str] = &[SRC2_DRV];
+        let (chosen, other) = match native {
+            true => (plan.fetches(), plan.network_builds()),
+            false => (plan.network_builds(), plan.fetches()),
+        };
+        assert_eq!(chosen, expected);
+        assert!(other.is_empty());
+    }
+}
+
 #[test]
 fn a_builder_never_runs_for_a_weak_hash() {
     let mut closure = with_custom_fetcher("exit 1");
@@ -1577,6 +1612,7 @@ fn a_fixed_output_builder_is_held_to_its_hash() {
     let script = |text: &str| {
         format!(
             "test -z \"${{MISE_PKG_TEST_STATIC_SH+x}}\" || exit 3\n\
+             test \"$ftp_proxy\" = kept || exit 5\n\
              read -r key _ < /etc/resolv.conf\ntest \"$key\" = nameserver || exit 4\n\
              echo '{text}' > $out\n"
         )

@@ -538,8 +538,21 @@ impl ClosurePlan {
                         matches!(&fixed[drv], Ok(d) if d.sources().next().is_some()),
                     )
                 });
+                if fetchable.runs_builders() {
+                    // Any other derivation of the closure with this output
+                    // may have a native fetcher, which comes first. The
+                    // builder may even depend on it.
+                    let mut others = derivations.with_fixed_output(out_path);
+                    others.retain(|drv| !fixed.contains_key(drv));
+                    if !others.is_empty() {
+                        for drv in others {
+                            wanted.entry(drv).or_default().insert("out");
+                        }
+                        continue;
+                    }
+                }
                 let mut reason = None;
-                let mut chosen = None;
+                let mut chosen: Option<(&str, _)> = None;
                 let state = PlanState {
                     supplied: &supplied,
                     needed: &fixed,
@@ -548,6 +561,16 @@ impl ClosurePlan {
                 };
                 for drv in siblings {
                     match fetchable.check(drv, &state, &mut sources, &mut cache)? {
+                        Ok(reads) if reads.builder => {
+                            // A native fetcher may follow. Of two builders, the
+                            // one that the other needs has to run.
+                            if chosen
+                                .as_ref()
+                                .is_none_or(|&(other, _)| derivations.needs(other, drv))
+                            {
+                                chosen = Some((drv, reads));
+                            }
+                        }
                         Ok(reads) => {
                             chosen = Some((drv, reads));
                             break;
@@ -1315,6 +1338,34 @@ impl<'a> Derivations<'a> {
         json.get("outputs")
             .and_then(Value::as_object)
             .is_some_and(|o| o.values().any(|o| o.get("hash").is_some()))
+    }
+
+    /// The fixed-output derivations of the closure whose output is `path`.
+    fn with_fixed_output(&self, path: &str) -> Vec<&'a str> {
+        let mut found = Vec::new();
+        for (drv, node) in &self.closure.derivations {
+            if node.outputs.values().any(|output| output == path) && self.is_fixed(drv) {
+                found.push(drv.as_str());
+            }
+        }
+        found
+    }
+
+    /// Whether `drv` depends on `input`, directly or not.
+    fn needs(&self, drv: &str, input: &str) -> bool {
+        let mut seen = BTreeSet::new();
+        let mut pending = vec![drv];
+        while let Some(drv) = pending.pop() {
+            for next in self.edges[drv].drvs.keys() {
+                if next == input {
+                    return true;
+                }
+                if seen.insert(next.as_str()) {
+                    pending.push(next);
+                }
+            }
+        }
+        false
     }
 
     /// Whether the builder of the fixed output `drv` can run, or why not.
