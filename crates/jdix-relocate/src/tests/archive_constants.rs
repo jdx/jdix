@@ -19,6 +19,13 @@ struct Object {
     /// The function with the code, and how many bytes come after its end.
     function: &'static str,
     outside: usize,
+    /// How many bytes of the constants come after the end of their section.
+    beyond: usize,
+    /// More symbols for the function, and how long the end of its name is.
+    symbols: (usize, usize),
+    /// Headers for one more section: their type, flags and number, and what
+    /// it holds.
+    repeated: (u64, u64, usize, Vec<u8>),
 }
 
 impl Object {
@@ -62,6 +69,7 @@ impl Object {
         }
         let mut names = NAMES.to_vec();
         names.extend_from_slice(self.function.as_bytes());
+        names.resize(names.len() + self.symbols.1, b'x');
         names.push(0);
         let mut symbols = vec![0; 72];
         symbols[28] = 3; // STT_SECTION
@@ -70,6 +78,7 @@ impl Object {
         symbols[52] = 0x12; // STB_GLOBAL and STT_FUNC
         symbols[54] = 1; // of the code
         put(&mut symbols, 64, (self.code.len() - self.outside) as u64, 8);
+        symbols.extend(symbols[48..].repeat(self.symbols.0));
         let mut bytes = vec![0; 64];
         bytes[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
         let mut table = vec![0; 64];
@@ -91,12 +100,32 @@ impl Object {
             put(header, 4, kind, 4);
             put(header, 8, flags, 8);
             put(header, 24, bytes.len() as u64, 8);
-            put(header, 32, content.len() as u64, 8);
+            let beyond = if i == 1 { self.beyond } else { 0 };
+            put(header, 32, (content.len() - beyond) as u64, 8);
             put(header, 40, link, 4);
             put(header, 44, info, 4);
             put(header, 56, entry, 8);
             bytes.extend_from_slice(content);
         }
+        bytes.resize(bytes.len().next_multiple_of(16), 0);
+        let (kind, flags, count, content) = &self.repeated;
+        for _ in 0..*count {
+            let mut header = [0; 64];
+            for (at, value, width) in [
+                (0, 40, 4),
+                (4, *kind, 4),
+                (8, *flags, 8),
+                (24, bytes.len() as u64, 8),
+                (32, content.len() as u64, 8),
+                (40, 4, 4),
+                (44, 1, 4),
+                (56, 24, 8),
+            ] {
+                put(&mut header, at, value, width);
+            }
+            table.extend_from_slice(&header);
+        }
+        bytes.extend_from_slice(content);
         bytes.resize(bytes.len().next_multiple_of(16), 0);
         for (at, value, width) in [
             (16, 1, 2),  // ET_REL
@@ -105,7 +134,7 @@ impl Object {
             (40, bytes.len() as u64, 8),
             (52, 64, 2),
             (58, 64, 2),
-            (60, 7, 2),
+            (60, 7 + *count as u64, 2),
             (62, 6, 2),
         ] {
             put(&mut bytes, at, value, width);
@@ -260,5 +289,73 @@ fn any_other_form_of_the_copy_is_refused() {
         ROOT.to_owned(),
     ] {
         refused(&text, with(&text).library());
+    }
+}
+
+#[test]
+fn a_constant_outside_an_entry_of_its_section_is_refused() {
+    let object = with(&resource_dir(ROOT));
+    for (padding, beyond) in [(15, 15), (1, 1), (8, 0)] {
+        let mut object = object.clone();
+        let last = object.constants.len() - 16;
+        object.constants.splice(last..last, vec![0; padding]);
+        if beyond == 0 {
+            object.constants.resize(last + 32, 0);
+        }
+        object.uses.last_mut().unwrap().2 = last + padding;
+        object.beyond = beyond;
+        let case = format!("{padding} {beyond}");
+        refused(&case, object.library());
+    }
+}
+
+#[test]
+fn a_path_that_leaves_the_section_is_refused() {
+    for inside in 1..16 {
+        let mut object = with(&resource_dir(ROOT));
+        object
+            .constants
+            .resize(object.constants.len() + 16 - inside, 0);
+        object.constants.extend_from_slice(ROOT.as_bytes());
+        object.constants.push(0);
+        object.beyond = ROOT.len() + 1 - inside;
+        let case = format!("{inside} bytes");
+        refused(&case, object.library());
+    }
+}
+
+#[test]
+fn work_that_grows_faster_than_the_object_is_refused() {
+    let object = with(&resource_dir(ROOT));
+    // What takes no more than one pass is no reason to refuse.
+    for (symbols, repeated) in [
+        ((1, 100), (4, 0x40, 1, vec![0; 2400])),
+        ((0, 4096), (1, 2, 1, vec![0; 2400])),
+    ] {
+        let object = Object {
+            symbols,
+            repeated,
+            ..object.clone()
+        };
+        let mut bytes = object.library();
+        let prefix = private();
+        let paths = Paths::new(prefix.path(), &[source()]).unwrap();
+        binary::rewrite(&mut bytes, &paths, &mut Report::default()).unwrap();
+    }
+    for (case, symbols, repeated) in [
+        ("symbols that share a name", (20, 4096), (0, 0, 0, vec![])),
+        ("headers of one table", (0, 0), (4, 0x40, 40, vec![0; 2400])),
+        (
+            "headers of the same data",
+            (0, 0),
+            (1, 2, 40, vec![0; 2400]),
+        ),
+    ] {
+        let object = Object {
+            symbols,
+            repeated,
+            ..object.clone()
+        };
+        refused(case, object.library());
     }
 }

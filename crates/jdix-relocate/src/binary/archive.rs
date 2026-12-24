@@ -317,10 +317,12 @@ fn within(
 ) -> Option<()> {
     let mut found = Some(first);
     while let Some(reference) = found {
-        // [constants::text] checked this section.
-        if let Some((split, _)) = &strings.split
+        // One after the other, the constants of a text can look like a path.
+        if let Some((split, text)) = &strings.split
             && (base + split.start..base + split.end).contains(&reference.start)
         {
+            text.holds(reference.start - base..reference.end - base)
+                .then_some(())?;
             found = next_reference(bytes, reference.start + 1).filter(|next| next.start < end);
             continue;
         }

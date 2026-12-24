@@ -64,6 +64,24 @@ pub(super) struct Text {
     pub(super) bytes: Vec<u8>,
 }
 
+impl Text {
+    /// Whether nothing but constants of this text has bytes in `range`.
+    pub(super) fn holds(&self, range: Range<usize>) -> bool {
+        let mut at = range.start;
+        while at < range.end {
+            let part = self
+                .parts
+                .iter()
+                .find(|part| (part.0..part.0 + SIZE).contains(&at));
+            let Some(part) = part else {
+                return false;
+            };
+            at = part.0 + SIZE;
+        }
+        true
+    }
+}
+
 /// A relocation in the section `code`, at `field`, with the address of the
 /// constant at `at` in the object.
 struct Use {
@@ -144,14 +162,17 @@ fn is_resource_dir(text: &[u8]) -> bool {
     })
 }
 
-/// Whether the code at `field` of a section is in `function` and no other.
-fn is_in<H: FileHeader<Endian = LE>>(
+/// Whether each of `fields` in a section is in `function` and no other.
+fn are_in<H: FileHeader<Endian = LE>>(
     symbols: &SymbolTable<'_, H>,
+    data: &[u8],
     section: usize,
-    field: usize,
+    fields: &[usize],
     function: &[u8],
 ) -> Option<bool> {
-    let mut found = false;
+    let mut found = vec![false; fields.len()];
+    // Symbols can share a long name, which each of them reads to its end.
+    let mut unread = data.len();
     for (index, symbol) in symbols.enumerate() {
         if symbol.st_type() != elf::STT_FUNC
             || symbols.symbol_section(LE, symbol, index).ok()? != Some(SectionIndex(section))
@@ -160,18 +181,20 @@ fn is_in<H: FileHeader<Endian = LE>>(
         }
         let start = usize::try_from(symbol.st_value(LE).into()).ok()?;
         let size = usize::try_from(symbol.st_size(LE).into()).ok()?;
-        if (start..start.checked_add(size)?).contains(&field) {
-            if !symbol
-                .name(LE, symbols.strings())
-                .ok()?
-                .starts_with(function)
-            {
-                return Some(false);
-            }
-            found = true;
+        let code = start..start.checked_add(size)?;
+        if !fields.iter().any(|field| code.contains(field)) {
+            continue;
+        }
+        let name = symbol.name(LE, symbols.strings()).ok()?;
+        unread = unread.checked_sub(name.len())?;
+        if !name.starts_with(function) {
+            return Some(false);
+        }
+        for (field, found) in fields.iter().zip(&mut found) {
+            *found |= code.contains(field);
         }
     }
-    Some(found)
+    Some(found.into_iter().all(|found| found))
 }
 
 /// The uses of the constants in section `index`, which lies at `range`. Only
@@ -184,6 +207,8 @@ fn uses<H: FileHeader<Endian = LE>>(
     range: &Range<usize>,
 ) -> Option<Vec<Use>> {
     let mut uses = Vec::new();
+    // Section headers can share a table, which each of them reads.
+    let mut unread = data.len();
     for section in sections.iter() {
         match section.sh_type(LE) {
             elf::SHT_RELA => {}
@@ -193,6 +218,7 @@ fn uses<H: FileHeader<Endian = LE>>(
         let code = section.sh_info(LE) as usize;
         (code != index).then_some(())?;
         let (entries, _) = section.rela(LE, data).ok()??;
+        unread = unread.checked_sub(size_of_val(entries))?;
         for entry in entries {
             let symbol = SymbolIndex(entry.r_sym(LE, false) as usize);
             if symbol.0 == 0 {
@@ -245,21 +271,33 @@ pub(super) fn text<H: FileHeader<Endian = LE>>(
         let found = uses
             .iter()
             .find(|other| (other.code, other.field) == (start.code, field));
-        found.map(|found| found.at)
+        // A whole entry of the section, whose length is a multiple of theirs.
+        found
+            .map(|found| found.at)
+            .filter(|at| (at - range.start).is_multiple_of(SIZE))
     })?;
     is_resource_dir(&text.bytes).then_some(())?;
+    let mut fields = Vec::new();
     for &(at, _) in &text.parts {
         // Other instructions can use a part of a constant.
         let mut uses = uses.iter().filter(|other| other.at.abs_diff(at) < SIZE);
         let only = uses.next()?;
-        (uses.next().is_none() && is_in(&symbols, only.code, only.field, function)?)
-            .then_some(())?;
+        (uses.next().is_none() && only.code == start.code).then_some(())?;
+        fields.push(only.field);
     }
+    are_in(&symbols, data, start.code, &fields, function)?.then_some(())?;
+    // Section headers can share a name and their data as well.
+    let mut unread = data.len();
+    let names = sections.section(SectionIndex(header.shstrndx(LE, data).ok()? as usize));
+    let names = names.ok()?.data(LE, data).ok()?;
     let hash = &text.bytes[STORE.len()..SHORTEST_REFERENCE - 1];
     for (other, section) in sections.iter().enumerate().skip(1) {
-        let name = sections.section_name(LE, section).ok()?;
+        let name = names.get(section.sh_name(LE) as usize..)?;
         // Bytecode has the text as well, and a link can compile it in.
-        if name.starts_with(b".gnu.lto_") || matches!(name, b".llvm.lto" | b".llvmbc") {
+        if [&b".gnu.lto_"[..], b".llvm.lto\0", b".llvmbc\0"]
+            .iter()
+            .any(|bytecode| name.starts_with(bytecode))
+        {
             return None;
         }
         let flags = section.sh_flags(LE).0;
@@ -271,6 +309,7 @@ pub(super) fn text<H: FileHeader<Endian = LE>>(
             continue;
         }
         let bytes = section.data(LE, data).ok()?;
+        unread = unread.checked_sub(bytes.len())?;
         let refused = if other == index {
             let unused = |at: usize| text.parts.iter().all(|part| part.0 != range.start + at);
             let (chunks, _) = bytes.as_chunks::<SIZE>();
