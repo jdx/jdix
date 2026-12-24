@@ -30,8 +30,12 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
-const NSENTER: &str = "/usr/bin/nsenter";
+pub(super) const NSENTER: &str = "/usr/bin/nsenter";
 pub(super) const MOUNT: &str = "/bin/mount";
+
+/// How to get both.
+pub(super) const INSTALL: &str =
+    "install the package util-linux (on Debian, Ubuntu and Alpine also the package mount)";
 
 /// The directory of a [View] without one on the host. No sandbox mounts the
 /// host's `/sys`, so the copy can put an empty tmpfs there.
@@ -55,10 +59,7 @@ pub(super) fn check_programs() -> Result<(), String> {
     missing.retain(|program| !Path::new(program).exists());
     match missing.join(" and ") {
         missing if missing.is_empty() => Ok(()),
-        // Debian and Alpine have `mount` in a package of that name.
-        missing => Err(format!(
-            "this host has no {missing} (install the package util-linux, and mount if there is one)"
-        )),
+        missing => Err(format!("{INSTALL}, as this host has no {missing}")),
     }
 }
 
@@ -141,7 +142,10 @@ impl View {
             let paths = super::SHELLS.map(|shell| shell[0]).join(", ");
             return Err(fail(&format!("this host has no shell ({paths})")));
         }
-        check_programs().map_err(|error| fail(&error))?;
+        check_programs().map_err(|error| SandboxError::Setup {
+            hint: SandboxHint::Unknown,
+            message: format!("could not mount {count} store paths: {error}"),
+        })?;
         if let Some((mount, object)) = mount_below(objects)? {
             return Err(fail(&format!(
                 "{} is mounted below {}, which only a small closure can show",

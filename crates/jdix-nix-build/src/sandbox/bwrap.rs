@@ -193,6 +193,8 @@ fn setup_failure(code: Option<i32>, stderr: &str) -> Option<String> {
 }
 
 pub(super) fn probe() -> Result<SandboxCheck, SandboxError> {
+    #[cfg(target_os = "linux")]
+    nodes::check_files()?;
     let (check, _filter) = probe_by(run_probe);
     #[cfg(target_os = "linux")]
     filter::choose(_filter);

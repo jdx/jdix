@@ -7,10 +7,10 @@
 //! They belong to another user, so a program can use them and not change them,
 //! as with the host's own files where jdix doesn't run as root.
 
-use super::view::check_programs;
+use super::view::{INSTALL, MOUNT, NSENTER, check_programs};
 use super::watch::become_program;
-use super::{ISOLATION, LAUNCHER, SandboxError, devices, diagnostic, shell};
-use rustix::fs::{CWD, FileType, Mode, mknodat};
+use super::{ISOLATION, LAUNCHER, SandboxError, SandboxHint, devices, diagnostic, shell};
+use rustix::fs::{CWD, FileType, Mode, RenameFlags, mknodat, renameat_with};
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io;
@@ -19,81 +19,135 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 
-/// Only root can write to `/dev`, it always allows devices, and it goes away
-/// with the container. Every process of jdix there uses the same directory.
+/// Only root can write to `/dev`, and it always allows devices. Every process
+/// of jdix there uses the same directory. It stays, usually as long as the
+/// container: Bubblewrap needs the paths for each sandbox.
 const DIRECTORY: &str = "/dev/jdix-devices";
 
 /// The user `nobody`. No sandbox maps it.
 const OWNER: u32 = 65534;
 
 /// Whether sandboxes get these files, since the host's need protection and
-/// the programs for it are missing.
+/// the programs for it are missing. The first look for those counts for the
+/// whole process, so that all parts of a sandbox agree.
 pub(super) fn needed() -> bool {
-    devices::wanted() && Path::new(LAUNCHER).exists() && check_programs().is_err()
+    static MISSING: OnceLock<bool> = OnceLock::new();
+    devices::wanted() && *MISSING.get_or_init(|| check_programs().is_err())
 }
 
-/// The options for every sandbox, after those that mount `/dev`. Without them,
-/// [check] refuses the sandbox.
+/// The options for every sandbox, after those that mount `/dev`. If the files
+/// can't be made, Bubblewrap doesn't start with these, and [check] says why.
 pub(super) fn options() -> &'static [OsString] {
+    static OPTIONS: OnceLock<Vec<OsString>> = OnceLock::new();
     if !needed() {
         return &[];
     }
-    match prepared() {
-        Ok(options) => options,
-        Err(_) => &[],
-    }
+    let _ = prepared();
+    OPTIONS.get_or_init(|| mounts(Path::new(DIRECTORY)))
 }
 
-fn prepared() -> Result<&'static [OsString], &'static str> {
-    static PREPARED: OnceLock<Result<Vec<OsString>, String>> = OnceLock::new();
-    let prepared = PREPARED.get_or_init(|| {
-        let directory = Path::new(DIRECTORY);
-        prepare(directory).map_err(|error| error.to_string())?;
-        Ok(mounts(directory))
-    });
-    prepared.as_ref().map(Vec::as_slice).map_err(String::as_str)
+fn prepared() -> io::Result<()> {
+    static PREPARED: OnceLock<()> = OnceLock::new();
+    if PREPARED.get().is_none() {
+        prepare(Path::new(DIRECTORY))?;
+        let _ = PREPARED.set(());
+    }
+    Ok(())
+}
+
+/// Make sure that the files are there if sandboxes need them. A sandbox
+/// without them doesn't start, and its own error doesn't say why.
+pub(super) fn check_files() -> Result<(), SandboxError> {
+    // Without Bubblewrap the sandbox can't start, and that error is clearer.
+    if !needed() || !Path::new(LAUNCHER).exists() {
+        return Ok(());
+    }
+    prepared().map_err(|error| SandboxError::Setup {
+        hint: SandboxHint::Unknown,
+        message: format!(
+            "{INSTALL}. A user who owns the device files, such as root, needs {NSENTER} and \
+             {MOUNT} to protect them, and jdix can't use device files of its own: {error}"
+        ),
+    })
 }
 
 /// Before the first program starts in a sandbox with [options], make sure that
 /// they work here. A good result holds for the whole process.
 pub(super) fn check() -> Result<(), SandboxError> {
     static CHECKED: OnceLock<()> = OnceLock::new();
-    if CHECKED.get().is_some() {
+    if CHECKED.get().is_some() || !Path::new(LAUNCHER).exists() {
         return Ok(());
     }
-    let missing = check_programs().err().unwrap_or_default();
-    let options = prepared().map_err(|error| {
-        devices::fail(&format!(
-            "{missing}, and jdix can't make device files of its own: {error}"
-        ))
-    })?;
-    check_with(options, Path::new(DIRECTORY))?;
+    check_files()?;
+    check_with(options(), Path::new(DIRECTORY))?;
     let _ = CHECKED.set(());
     Ok(())
 }
 
-/// Make the files in `directory`, unless they are there.
+/// Make the files in `directory`, unless they are there. Others there are
+/// replaced: a container that gets all devices of its host gets copies of
+/// these too, in a directory with another mode.
 fn prepare(directory: &Path) -> io::Result<()> {
-    if directory.symlink_metadata().is_ok() {
-        return verify(directory);
+    let exists = directory.symlink_metadata().is_ok();
+    if exists && verify(directory).is_ok() {
+        return Ok(());
     }
     let parent = directory.parent().unwrap_or(directory);
     let new = tempfile::Builder::new()
         .prefix(".jdix-devices-")
         .permissions(fs::Permissions::from_mode(0o700))
-        .tempdir_in(parent)?;
+        .tempdir_in(parent)
+        .map_err(|error| cannot("make a directory in", parent, &error))?;
     for device in devices::DEVICES {
         let path = new.path().join(name(device));
         let kind = FileType::CharacterDevice;
-        mknodat(CWD, &path, kind, Mode::empty(), number(device)?)?;
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o666))?;
-        std::os::unix::fs::lchown(&path, Some(OWNER), Some(OWNER))?;
+        mknodat(CWD, &path, kind, Mode::empty(), number(device)?)
+            .map_err(|error| cannot("make the device", &path, &error))?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o666))
+            .map_err(|error| cannot("set the mode of", &path, &error))?;
+        std::os::unix::fs::lchown(&path, Some(OWNER), Some(OWNER))
+            .map_err(|error| cannot("change the owner of", &path, &error))?;
     }
-    // Another process may have been faster. Then its files count.
-    if fs::rename(new.path(), directory).is_ok() {
+    if exists {
+        replace(directory, new)?;
+    } else if fs::rename(new.path(), directory).is_ok() {
         let _ = new.keep();
     }
+    // If another process was faster, its files count.
     verify(directory)
+}
+
+/// Put `new` in the place of `old`, which so exists at every moment. Only
+/// files with the names of the devices are ever removed.
+fn replace(old: &Path, new: tempfile::TempDir) -> io::Result<()> {
+    let known = |name: &OsStr| {
+        devices::DEVICES
+            .iter()
+            .any(|device| name == self::name(device))
+    };
+    let foreign = || cannot("replace", old, &"it isn't from jdix, so remove it");
+    if !old.symlink_metadata()?.is_dir() {
+        return Err(foreign());
+    }
+    for entry in fs::read_dir(old).map_err(|error| cannot("read", old, &error))? {
+        let entry = entry?;
+        if !known(&entry.file_name()) || entry.file_type()?.is_dir() {
+            return Err(foreign());
+        }
+    }
+    renameat_with(CWD, new.path(), CWD, old, RenameFlags::EXCHANGE)
+        .map_err(|error| cannot("replace", old, &error))?;
+    // This now holds the old files. A mount among them can't be removed.
+    let rest = new.keep();
+    for device in devices::DEVICES {
+        let _ = fs::remove_file(rest.join(name(device)));
+    }
+    let _ = fs::remove_dir(rest);
+    Ok(())
+}
+
+fn cannot(what: &str, path: &Path, error: &dyn std::fmt::Display) -> io::Error {
+    io::Error::other(format!("can't {what} {}: {error}", path.display()))
 }
 
 fn name(device: &str) -> &str {
@@ -101,7 +155,8 @@ fn name(device: &str) -> &str {
 }
 
 fn number(device: &str) -> io::Result<u64> {
-    let meta = fs::metadata(device)?;
+    let path = Path::new(device);
+    let meta = fs::metadata(path).map_err(|error| cannot("read", path, &error))?;
     if meta.file_type().is_char_device() {
         return Ok(meta.rdev());
     }
@@ -111,10 +166,14 @@ fn number(device: &str) -> io::Result<u64> {
 /// Whether `directory` holds what [prepare] makes, and only its user can enter.
 fn verify(directory: &Path) -> io::Result<()> {
     let user = rustix::process::geteuid().as_raw();
-    let own = directory.symlink_metadata()?;
+    let read = |path: &Path| {
+        path.symlink_metadata()
+            .map_err(|error| cannot("read", path, &error))
+    };
+    let own = read(directory)?;
     let mut good = own.is_dir() && own.uid() == user && own.mode() & 0o777 == 0o700;
     for device in devices::DEVICES {
-        let meta = directory.join(name(device)).symlink_metadata()?;
+        let meta = read(&directory.join(name(device)))?;
         good &= meta.file_type().is_char_device()
             && meta.rdev() == number(device)?
             && meta.uid() == OWNER
@@ -124,10 +183,7 @@ fn verify(directory: &Path) -> io::Result<()> {
     if good {
         return Ok(());
     }
-    let path = directory.display();
-    Err(io::Error::other(format!(
-        "{path} is not as jdix makes it, so remove it"
-    )))
+    Err(cannot("use", directory, &"it is not as jdix makes it"))
 }
 
 fn mounts(directory: &Path) -> Vec<OsString> {
@@ -273,8 +329,42 @@ mod tests {
             cat /dev/null; cat; ls -l /dev/null | cut -c 1-10";
         assert_eq!(run(used), "full\n3\n3\n3\n3\ncrw-rw-rw-\n");
 
-        fs::set_permissions(directory.join("tty"), fs::Permissions::from_mode(0o600)).unwrap();
-        assert!(prepare(&directory).is_err());
+        // What isn't as it should be is replaced, also in the state that a
+        // container gets from its host.
+        let mode = |path: &Path, mode| {
+            fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+        };
+        let elsewhere = parent.path().join("elsewhere");
+        fs::write(&elsewhere, "kept").unwrap();
+        let tty = directory.join("tty");
+        let spoil: [&dyn Fn(); 4] = [
+            &|| mode(&directory, 0o755),
+            &|| mode(&tty, 0o600),
+            &|| fs::remove_file(&tty).unwrap(),
+            &|| {
+                fs::remove_file(&tty).unwrap();
+                std::os::unix::fs::symlink(&elsewhere, &tty).unwrap();
+            },
+        ];
+        for spoil in spoil {
+            spoil();
+            assert!(verify(&directory).is_err());
+            prepare(&directory).unwrap();
+            verify(&directory).unwrap();
+            assert_eq!(fs::read_dir(parent.path()).unwrap().count(), 2);
+        }
+        assert_eq!(fs::read_to_string(&elsewhere).unwrap(), "kept");
+
+        // But nothing that jdix can't have made.
+        fs::write(directory.join("other"), "kept").unwrap();
+        mode(&directory, 0o755);
+        let error = prepare(&directory).unwrap_err().to_string();
+        assert!(error.contains(directory.to_str().unwrap()), "{error}");
+        assert!(directory.join("other").exists());
+        let link = parent.path().join("link");
+        std::os::unix::fs::symlink(&directory, &link).unwrap();
+        assert!(prepare(&link).is_err());
+        assert!(link.is_symlink());
     }
 
     #[test]
