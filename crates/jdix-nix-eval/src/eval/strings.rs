@@ -83,24 +83,30 @@ impl<'a> Eval<'a> {
                 if output.is_empty() {
                     output.origin = text.origin;
                 }
-                self.charge_append(text.text.len())?;
+                self.charge_append(output.len(), text.text.len())?;
                 output.push_str(&text.text);
             }
             Head::ContextString(text, context) => {
                 self.merge_context(&mut output.context, &context)?;
-                self.charge_append(text.len())?;
+                self.charge_append(output.len(), text.len())?;
                 output.push_str(&text);
             }
             Head::ByteString(bytes, context) => {
                 if let Some(context) = context {
                     self.merge_context(&mut output.context, &context)?;
                 }
-                self.charge_append(bytes.len())?;
+                self.charge_append(output.len(), bytes.len())?;
                 output.push_bytes(&bytes);
             }
             _ => return Err(Error::Type("string")),
         }
         Ok(())
+    }
+
+    // Count a text that is appended after `charge` has taken its cost.
+    fn count_piece(&mut self, output: &StringBuffer, bytes: usize) -> Result<()> {
+        self.count_text(bytes)?;
+        self.count_second_copy(output.len(), bytes)
     }
 
     pub(super) fn join(&mut self, separator: Id, list: Id, depth: usize) -> Result<Head<'a>> {
@@ -131,11 +137,11 @@ impl<'a> Eval<'a> {
             if index > 0 {
                 match &sep {
                     Sep::Utf8(sep) => {
-                        self.charge_append(sep.len())?;
+                        self.charge_append(output.len(), sep.len())?;
                         output.push_str(sep);
                     }
                     Sep::Bytes(sep) => {
-                        self.charge_append(sep.len())?;
+                        self.charge_append(output.len(), sep.len())?;
                         output.push_bytes(sep);
                     }
                 }
@@ -228,15 +234,20 @@ impl<'a> Eval<'a> {
             }
             Head::Null | Head::Bool(false) => {}
             Head::Bool(true) => {
-                self.count_text(1)?;
+                self.count_piece(output, 1)?;
                 output.push('1');
             }
             Head::Int(n) => {
                 let text = n.to_string();
-                self.count_text(text.len())?;
+                self.count_piece(output, text.len())?;
                 output.push_str(&text);
             }
-            Head::Float(n) => output.push_str(&self.float_text(n)?),
+            Head::Float(n) => {
+                // `float_text` counts the first copy.
+                let text = self.float_text(n)?;
+                self.count_second_copy(output.len(), text.len())?;
+                output.push_str(&text);
+            }
             v @ (Head::String(_) | Head::ContextString(..) | Head::ByteString(..)) => {
                 self.append_string(output, v)?
             }
@@ -255,7 +266,7 @@ impl<'a> Eval<'a> {
                     let empty = matches!(&item, Head::List(xs) if xs.is_empty());
                     self.stringify(item, output, ancestors, depth + 1, mode)?;
                     if !empty && i + 1 < items.len() {
-                        self.count_text(1)?;
+                        self.count_piece(output, 1)?;
                         output.push(' ');
                     }
                 }
@@ -287,7 +298,7 @@ impl<'a> Eval<'a> {
                 if matches!(mode, Coercion::Explicit | Coercion::PathName) =>
             {
                 self.charge(path.len())?;
-                self.count_text(path.len())?;
+                self.count_piece(output, path.len())?;
                 output.push_str(&path);
             }
             #[cfg(feature = "verified-sources")]
@@ -316,8 +327,8 @@ impl<'a> Eval<'a> {
                 }
                 let root_len = root.len();
                 push_display_path(output, root, &path);
-                self.count_text(root_len)?;
-                self.count_text(1 + path.len())?;
+                self.count_piece(output, root_len)?;
+                self.count_piece(output, 1 + path.len())?;
             }
             #[cfg(feature = "verified-sources")]
             Head::Path(literal)
@@ -335,8 +346,8 @@ impl<'a> Eval<'a> {
                     .ok_or(Error::Unsupported("path string coercion"))?;
                 let root_len = root.len();
                 push_display_path(output, root, &path);
-                self.count_text(root_len)?;
-                self.count_text(1 + path.len())?;
+                self.count_piece(output, root_len)?;
+                self.count_piece(output, 1 + path.len())?;
             }
             #[cfg(feature = "verified-sources")]
             Head::Path(literal) if self.archive_mode() => {
@@ -365,7 +376,7 @@ impl<'a> Eval<'a> {
                     .copy_view_directory(tree, &path, false, basename)
                     .map_err(source_error)?
                 {
-                    self.count_text(copied.len())?;
+                    self.count_piece(output, copied.len())?;
                     output.push_str(&copied);
                     let deps = output.context.dependencies(copied.into());
                     deps.path = true;
@@ -433,7 +444,7 @@ impl<'a> Eval<'a> {
                         self.identities.record_copy(&copied, tree, path, locked);
                     }
                 }
-                self.count_text(copied.len())?;
+                self.count_piece(output, copied.len())?;
                 output.push_str(&copied);
                 let deps = output.context.dependencies(copied.into());
                 deps.path = true;

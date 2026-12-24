@@ -843,11 +843,16 @@ fn only_nixpkgs_selection_limits_copies_and_thunks() {
     eval.charge(COPIES + 256).unwrap();
     eval.charge(256).unwrap();
     assert!(matches!(eval.charge(257), Err(Error::Limit)));
-    assert!(matches!(eval.charge_append(1), Err(Error::Limit)));
+    assert!(matches!(eval.charge_append(0, 1), Err(Error::Limit)));
     let mut eval = new(ArchiveProfile::NixpkgsSelection);
-    eval.charge_append(COPIES - 1).unwrap();
-    eval.charge_append(1).unwrap();
-    assert!(matches!(eval.charge_append(1), Err(Error::Limit)));
+    eval.charge_append(0, 1 << 20).unwrap();
+    eval.charge_append(0, 1 << 20).unwrap();
+    // A longer output counts for two copies.
+    eval.charge_append(1 << 20, COPIES / 2 - (1 << 20) - 1)
+        .unwrap();
+    eval.charge_append(0, 1).unwrap();
+    eval.charge_append(0, 1).unwrap();
+    assert!(matches!(eval.charge_append(0, 1), Err(Error::Limit)));
     // The whole work budget is available in small steps.
     let mut eval = new(ArchiveProfile::NixpkgsSelection);
     for _ in 0..480 * super::WORK_BUDGET / 256 {
@@ -867,17 +872,76 @@ fn only_nixpkgs_selection_limits_copies_and_thunks() {
     }
 }
 
-// Each of these is below the fixed part of a step's cost, so many of them
-// would otherwise take memory that no limit sees.
-#[test]
-fn short_texts_count_as_copies() {
+// The bytes that count as copies in an evaluation of this expression.
+#[cfg(test)]
+fn copied_bytes(text: &str) -> usize {
     use jdix_store::source::{LargeSource, nar_from_files, nar_hash};
 
     let archive = nar_from_files([("default.nix", b"1".as_slice(), false)]).unwrap();
     let source = LargeSource::verify(&archive, &nar_hash(&archive)).unwrap();
+    let target = crate::CompatibilityTarget::Nix2_36;
+    let limits = crate::archive::ArchiveProfile::NixpkgsSelection.limits();
+    let (bundle, root) = Bundle::from_archive(text, &source, &limits).unwrap();
+    let (mut eval, globals) = Eval::new_archive(&root, &bundle, target, &limits).unwrap();
+    eval.evaluate(&root, &globals, 0).unwrap();
+    limits.bulk - eval.bulk
+}
+
+// Finishing one of these holds its buffer and the result at the same time.
+#[test]
+fn long_outputs_count_for_two_copies() {
+    let used = |body: &str, k: usize| {
+        copied_bytes(&format!(
+            r#"let
+              double = k: l: if k == 0 then l else double (k - 1) (l ++ l);
+              many = item: double {k} [ item ];
+              text = builtins.concatStringsSep "" (many "abcdefgh");
+            in builtins.seq ({body}) 0"#
+        ))
+    };
+    for (list, body, bytes) in [
+        (
+            "many \"abcdefgh\"",
+            "builtins.concatStringsSep \"\" (many \"abcdefgh\")",
+            8,
+        ),
+        (
+            "many \"\"",
+            "builtins.concatStringsSep \"abcdefgh\" (many \"\")",
+            8,
+        ),
+        ("many 1234567", "toString (many 1234567)", 8),
+        ("many 1.5", "toString (many 1.5)", 9),
+        ("many true", "toString (many true)", 2),
+        ("many /abcdefg", "toString (many /abcdefg)", 9),
+        ("many ./default.nix", "toString (many ./default.nix)", 12),
+        ("many [ 1 ]", "builtins.concatLists (many [ 1 ])", 8),
+        ("text", r#"builtins.replaceStrings [ "z" ] [ "" ] text"#, 8),
+        ("text", r#"builtins.replaceStrings [ "a" ] [ "b" ] text"#, 8),
+        (
+            "text",
+            r#"builtins.replaceStrings [ "abcdefgh" ] [ "bcdefghi" ] text"#,
+            8,
+        ),
+    ] {
+        // About 1 MiB of a long output can count for a single copy.
+        let count: usize = 1 << 20;
+        let counted = used(body, 20) - used(list, 20);
+        let expected = (2 * bytes * count).saturating_sub((1 << 20) + 16);
+        assert!(counted >= expected, "{body}: {counted} of {expected}");
+    }
+    // A short output counts for one.
+    let short = used("toString (many 1234567)", 10) - used("many 1234567", 10);
+    assert!(short < 12 << 10, "{short}");
+}
+
+// Each of these is below the fixed part of a step's cost, so many of them
+// would otherwise take memory that no limit sees.
+#[test]
+fn short_texts_count_as_copies() {
     let used = |body: &str, rounds: usize| {
         let long = "x".repeat(200);
-        let text = format!(
+        copied_bytes(&format!(
             r#"let
               long = "{long}";
               path = /{long};
@@ -894,13 +958,7 @@ fn short_texts_count_as_copies() {
               split = "${{long}}-1";
             in builtins.foldl' (n: i: builtins.seq ({body}) n) 0
               (builtins.genList (i: i) {rounds})"#
-        );
-        let target = crate::CompatibilityTarget::Nix2_36;
-        let limits = crate::archive::ArchiveProfile::NixpkgsSelection.limits();
-        let (bundle, root) = Bundle::from_archive(&text, &source, &limits).unwrap();
-        let (mut eval, globals) = Eval::new_archive(&root, &bundle, target, &limits).unwrap();
-        eval.evaluate(&root, &globals, 0).unwrap();
-        limits.bulk - eval.bulk
+        ))
     };
     // Leave out the list of rounds and what is shared between them.
     let each = |body: &str| (used(body, 60) - used(body, 10)) / 50;

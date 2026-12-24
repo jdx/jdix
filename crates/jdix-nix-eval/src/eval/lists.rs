@@ -19,7 +19,7 @@ impl<'a> Eval<'a> {
     // All concatenation operations preserve the identities of the element thunks.
     // Charge for every copy, including repeated references to the same list.
     fn append_list(&mut self, ids: &mut Vec<Id>, items: &[Id]) -> Result<()> {
-        self.charge_append(size_of_val(items))?;
+        self.charge_append(size_of_val(ids.as_slice()), size_of_val(items))?;
         ids.extend_from_slice(items);
         Ok(())
     }

@@ -66,6 +66,9 @@ const MAX_DATA_DEPTH: usize = 64;
 pub(crate) const DEFAULT_TOML_BYTES: usize = 64 * 1024;
 pub(crate) const WORK_BUDGET: usize = 8 * 1024 * 1024;
 const BULK_STEP: usize = 256;
+
+// An output above this many bytes counts for two copies.
+const LONG_OUTPUT: usize = 1 << 20;
 // The value of a field that Nix has only if a tarball's server named a
 // commit, which fetchers do not report. Even its presence is unknown. See
 // `sets::optional` for the rules that every operation on sets follows.
@@ -655,11 +658,20 @@ impl<'a> Eval<'a> {
         Ok(())
     }
 
-    // Append to a string or list that can grow by many small pieces. Every
-    // byte counts as bulk work, however short the piece is.
-    fn charge_append(&mut self, bytes: usize) -> Result<()> {
+    // Append to a string or list of `len` bytes. It can grow by many small
+    // pieces, so every byte counts as bulk work, however short the piece is.
+    fn charge_append(&mut self, len: usize, bytes: usize) -> Result<()> {
         self.budget = self.budget.checked_sub(bytes).ok_or(Error::Limit)?;
-        self.bulk = self.bulk.checked_sub(bytes).ok_or(Error::Limit)?;
+        self.count_bulk(bytes)?;
+        self.count_second_copy(len, bytes)
+    }
+
+    // Finishing a string or list copies its buffer, and both copies exist for
+    // a moment. Count what is appended to a long one twice.
+    fn count_second_copy(&mut self, len: usize, bytes: usize) -> Result<()> {
+        if len.saturating_add(bytes) > LONG_OUTPUT {
+            self.count_bulk(bytes)?;
+        }
         Ok(())
     }
 

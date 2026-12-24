@@ -38,6 +38,8 @@ impl<'a> Eval<'a> {
 
         self.charge(text.len())?;
         self.count_text(text.len())?;
+        // The part of a long input that is kept is copied twice.
+        self.count_second_copy(0, text.len())?;
         let mut rest = text.as_bytes();
         let mut output = Vec::new();
         'scan: loop {
@@ -46,7 +48,7 @@ impl<'a> Eval<'a> {
                 self.charge(1 + pattern.len().min(rest.len()))?;
                 if let Some(tail) = rest.strip_prefix(pattern.as_bytes()) {
                     let value = self.replace_string(*replacement, depth, Some(&mut context))?;
-                    self.charge_append(value.len())?;
+                    self.charge_append(output.len(), value.len())?;
                     output.extend_from_slice(value.as_bytes());
                     if pattern.is_empty() {
                         // An empty match also copies one input byte, and
