@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.4.0](https://github.com/jdx/jdix/compare/jdix-ui-v1.3.0...jdix-ui-v1.4.0) - 2026-12-24
+
+### Added
+
+- *(cli)* add jdix check and jdix build --all ([#965](https://github.com/jdx/jdix/pull/965))
+- *(cli)* run a trusted project without a question about its hook ([#981](https://github.com/jdx/jdix/pull/981))
+- *(nix-build)* build independent derivations concurrently ([#906](https://github.com/jdx/jdix/pull/906))
+
 ## [1.0.0](https://github.com/jdx/jdix/compare/jdix-ui-v0.0.4...jdix-ui-v1.0.0) - 2026-12-20
 
 ### Added

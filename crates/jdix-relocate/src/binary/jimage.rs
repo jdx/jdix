@@ -203,6 +203,9 @@ fn parse_resource_ranges(bytes: &[u8], header: &Header) -> io::Result<Vec<(usize
     let locations = &bytes[header.locations_start..header.strings_start];
     let payload_len = (bytes.len() - header.index_end) as u64;
     let mut ranges = Vec::with_capacity(header.table_length);
+    // Entries can share a location, or the end of one, which each of them
+    // reads. Those that `jlink` writes each have their own.
+    let mut unread = bytes.len();
 
     for chunk in offsets.as_chunks::<4>().0 {
         let loc_off = header.endian.read_u32(chunk);
@@ -214,6 +217,7 @@ fn parse_resource_ranges(bytes: &[u8], header: &Header) -> io::Result<Vec<(usize
         if pos >= locations.len() {
             return Err(invalid("OpenJDK jimage location offset out of bounds"));
         }
+        let location = pos;
 
         let mut offset = 0u64;
         let mut compressed = 0u64;
@@ -259,6 +263,9 @@ fn parse_resource_ranges(bytes: &[u8], header: &Header) -> io::Result<Vec<(usize
                 }
             }
         }
+        unread = unread
+            .checked_sub(pos - location)
+            .ok_or_else(|| unsupported("OpenJDK jimage entries share too much data"))?;
 
         if compressed != 0 {
             return Err(unsupported("compressed resource in OpenJDK jimage"));

@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.4.0](https://github.com/jdx/jdix/compare/jdix-nix-eval-v1.3.0...jdix-nix-eval-v1.4.0) - 2026-12-24
+
+### Added
+
+- say how to repair a lock that disagrees with flake.nix ([#1001](https://github.com/jdx/jdix/pull/1001))
+- *(nix-eval)* support counted groups in match and split ([#945](https://github.com/jdx/jdix/pull/945))
+- *(nix-build)* evaluate flakes whose unused inputs cannot be fetched ([#803](https://github.com/jdx/jdix/pull/803))
+
+### Fixed
+
+- *(nix-eval)* accept a locked input for an outputs argument with a default ([#1009](https://github.com/jdx/jdix/pull/1009))
+- *(lock)* keep the entries of inputs that only outputs names ([#1005](https://github.com/jdx/jdix/pull/1005))
+- *(nix-eval)* ignore the nixConfig of locked inputs ([#1004](https://github.com/jdx/jdix/pull/1004))
+- *(lock)* accept encoded URLs and extra slashes as Nix does ([#990](https://github.com/jdx/jdix/pull/990))
+- *(flake)* name the files and lock that Git does not track ([#967](https://github.com/jdx/jdix/pull/967))
+- *(lock)* read and record pinned tarball and file inputs as Nix does ([#978](https://github.com/jdx/jdix/pull/978))
+- *(flake)* check every parameter of a flake reference ([#959](https://github.com/jdx/jdix/pull/959))
+- hide credentials of URLs in messages ([#944](https://github.com/jdx/jdix/pull/944))
+
 ## [1.3.0](https://github.com/jdx/jdix/compare/jdix-nix-eval-v1.2.0...jdix-nix-eval-v1.3.0) - 2026-12-23
 
 ### Fixed

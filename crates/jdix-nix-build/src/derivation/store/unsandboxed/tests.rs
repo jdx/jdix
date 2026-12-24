@@ -1,4 +1,5 @@
 use super::*;
+use crate::test_support::{TempDir, temp_dir};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -10,8 +11,8 @@ const SIGNED: &str = "ffffffffffffffffffffffffffffffff-signed";
 /// A system store set up for this user under a temporary root, as
 /// `mise-pkg store system setup` lays it out, and a builds directory.
 struct Fixture {
-    _dir: Option<tempfile::TempDir>,
-    _builds: Option<tempfile::TempDir>,
+    _dir: Option<TempDir>,
+    _builds: Option<TempDir>,
     root: PathBuf,
     builds: PathBuf,
     store: PathBuf,
@@ -19,7 +20,7 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = temp_dir();
         let nix = dir.path().join("nix");
         fs::DirBuilder::new().mode(0o755).create(&nix).unwrap();
         let uid = rustix::process::geteuid().as_raw();
@@ -45,7 +46,7 @@ impl Fixture {
     /// store, if `/dev/shm` is one.
     fn across_devices() -> Option<Self> {
         let mut fixture = Self::new();
-        let builds = tempfile::tempdir_in("/dev/shm").ok()?;
+        let builds = TempDir::from(tempfile::tempdir_in("/dev/shm").ok()?);
         let device = |path: &Path| fs::metadata(path).unwrap().dev();
         if device(builds.path()) == device(&fixture.store) {
             return None;
@@ -417,11 +418,17 @@ chmod 555 "$out""#;
         fs::read_link(target.join("lib")).unwrap(),
         Path::new("bin/tool")
     );
-    let mode = fs::metadata(target.join("bin/tool"))
-        .unwrap()
-        .permissions()
-        .mode();
-    assert_eq!(mode & 0o111, 0o111);
+    for (path, expected) in [
+        (".", 0o555),
+        ("bin", 0o555),
+        ("hidden", 0o555),
+        ("bin/tool", 0o555),
+        ("bin/exec-only", 0o555),
+        ("hidden/data", 0o444),
+    ] {
+        let mode = fs::metadata(target.join(path)).unwrap().permissions();
+        assert_eq!(mode.mode() & 0o7777, expected, "{path}");
+    }
     // Copied out under the claim, which then removed it from the store.
     assert!(fixture.store.join(OUT).symlink_metadata().is_err());
     assert_eq!(fixture.claims(), 0);
@@ -685,7 +692,7 @@ fn an_input_used_in_place_survives_reclaim_while_the_build_runs() {
     assert_eq!(reclaim(1).unwrap().objects, 0);
     // The builder waits, before it writes anything, while GC runs long
     // past the grace period.
-    let signals = tempfile::tempdir().unwrap();
+    let signals = temp_dir();
     let mut plan = fixture.plan(
         r#"touch "$signals/started"; while [ ! -e "$signals/go" ]; do sleep 0.05; done
            mkdir -p "$out" && "$input/bin/tool" > "$out/ran""#,
@@ -737,7 +744,7 @@ fn an_input_used_in_place_survives_reclaim_while_the_build_runs() {
     )
     .unwrap();
     fs::write(replacement.path.join("data"), "replaced").unwrap();
-    crate::output::canonicalize(&replacement.path, 0).unwrap();
+    crate::output::canonicalize(&replacement.path).unwrap();
     let digest = crate::output::nar_digest::<sha2::Sha256>(&replacement.path).unwrap();
     replacement.nar_hash = crate::derivation::store::nix32(&digest.into());
     crate::closure::publish_in_system_store(vec![replacement], &fixture.open().unwrap()).unwrap();
@@ -826,7 +833,7 @@ fn a_signed_input_used_in_place_survives_reclaim_while_the_build_runs() {
     assert_eq!(reclaim(1).unwrap().objects, 0);
     // The builder waits, before it writes anything, while GC runs long
     // past the grace period.
-    let signals = tempfile::tempdir().unwrap();
+    let signals = temp_dir();
     let mut plan = fixture.plan(
         r#"touch "$signals/started"; while [ ! -e "$signals/go" ]; do sleep 0.05; done
            mkdir -p "$out" && cat "$input" > "$out/ran""#,
@@ -914,7 +921,7 @@ fn an_unrecorded_input_recorded_mid_build_survives_reclaim() {
     let client = jdix_store::Client::default();
     let reclaim = |now| registry.reclaim(&client, now, 10, 10, || Ok(vec![]));
 
-    let signals = tempfile::tempdir().unwrap();
+    let signals = temp_dir();
     let mut plan = fixture.plan(
         r#"touch "$signals/started"; while [ ! -e "$signals/go" ]; do sleep 0.05; done
            mkdir -p "$out" && "$input/bin/tool" > "$out/ran""#,
@@ -1055,7 +1062,7 @@ fn deep_inputs_copy_with_few_descriptors() {
     if !crate::test_support::with_descriptor_limit(64) {
         return;
     }
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = temp_dir();
     let mut dir = tmp.path().join("out");
     for _ in 0..200 {
         dir.push("d");
@@ -1100,7 +1107,7 @@ fn survivors_are_counted_by_the_locks_they_share() {
         eprintln!("skipping: no {}", flock.display());
         return;
     }
-    let dir = tempfile::tempdir().unwrap();
+    let dir = temp_dir();
     let (a, b) = (dir.path().join("a"), dir.path().join("b"));
     fs::write(&a, "").unwrap();
     fs::write(&b, "").unwrap();
@@ -1681,7 +1688,7 @@ fn a_thread_with_its_own_descriptors_is_found() {
         eprintln!("skipping: no {PYTHON}");
         return;
     }
-    let dir = tempfile::tempdir().unwrap();
+    let dir = temp_dir();
     let (log, ready) = (dir.path().join("log"), dir.path().join("ready"));
     let lock = fs::File::create(dir.path().join("lock")).unwrap();
     lock.lock().unwrap();

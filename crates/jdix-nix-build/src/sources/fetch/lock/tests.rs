@@ -10,6 +10,7 @@ use std::cell::RefCell;
 use std::io::Write;
 use std::path::PathBuf;
 
+mod arguments;
 mod immutable_links;
 mod kept_overrides;
 mod local_inputs;

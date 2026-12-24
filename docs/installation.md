@@ -85,18 +85,26 @@ By default, `jdix` keeps everything inside your user directories and never touch
 
 | Purpose | Default location |
 |---|---|
-| Private Nix store | `$XDG_DATA_HOME/jdix/store` (or `~/.mpkg` when `$HOME` is long) |
-| Relocated prefixes & live roots | `$XDG_DATA_HOME/jdix/prefixes` |
+| Private Nix store, relocated prefixes & live roots | `~/.jdix` |
 | Source & evaluation cache | `$XDG_CACHE_HOME/jdix` |
-| Configuration & shared trust store | `$XDG_CONFIG_HOME/jdix/config.toml` (plus `nix.conf`) |
+| Configuration | `$XDG_CONFIG_HOME/jdix/config.toml` (plus `nix.conf`) |
+| Shared trust store | `$XDG_STATE_HOME/jdix/trust` |
 
 Override the root directory with `JDIX_ROOT` (or `MISE_NIX_ROOT` when invoked through `mise`).
 
 ## Uninstall
 
-Remove the binary and delete your local data/cache directories. If you opted into `/nix/store`, run `jdix store teardown` first to cleanly remove the store and (on macOS) the `mise-pkg-nix` APFS volume, fstab/synthetic entries, and unlock daemon:
+If you opted into `/nix/store`, `jdix store teardown` removes the store and (on macOS) the `mise-pkg-nix` APFS volume, fstab/synthetic entries, and unlock daemon. That deletes every package in it, also those of `mise`, so skip it if `mise` still uses that store. If you installed the `nix` symlink, run `jdix shim remove`. Then delete the directories of `jdix`, and remove the binary the way you installed it:
 
 ```sh
 jdix store teardown   # only if you ran `jdix store setup`
-rm -rf ~/.local/share/jdix ~/.cache/jdix ~/.config/jdix
+jdix shim remove      # only if you ran `jdix shim install`
+chmod -R u+w ~/.jdix  # packages are read-only, so `rm` alone fails
+rm -rf ~/.jdix ~/.cache/jdix ~/.config/jdix ~/.local/state/jdix
 ```
+
+Before you do:
+
+- `~/.local/state/jdix` has the answers that you gave with `jdix trust`, which `mise` uses too. The other directories belong to `jdix` alone.
+- If you set `JDIX_ROOT`, `JDIX_CACHE_DIR` or `JDIX_TRUST_DIR`, or `root` or `cache-dir` in `~/.config/jdix/config.toml`, delete those directories instead of the default ones. The root needs the `chmod` as well.
+- With an `XDG_*_HOME` variable, it is the `jdix` directory in there.

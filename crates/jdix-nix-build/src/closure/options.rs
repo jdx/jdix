@@ -12,7 +12,9 @@ use std::path::Path;
 /// Private store and build directories used to plan, build, or replay a closure.
 #[derive(Clone, Copy, Debug)]
 pub struct BuildDirs<'a> {
-    /// Directory holding verified, verbatim store objects.
+    /// Directory holding verified, verbatim store objects. As in `builds`,
+    /// their directories have mode 0555. Remove either one with
+    /// [jdix_relocate::remove_tree].
     pub store: &'a Path,
     /// Private directory holding local build and download scratch trees.
     pub builds: &'a Path,

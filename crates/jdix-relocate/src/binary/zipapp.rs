@@ -1,50 +1,252 @@
-//! Scripts followed by a ZIP archive that the interpreter reads, such as
-//! Erlang's escripts and Python's zipapps, read as PKWARE's published
-//! APPNOTE describes ZIP files.
+//! Files that hold a ZIP archive beside something else, read as PKWARE's
+//! published APPNOTE describes ZIP files: scripts followed by one that the
+//! interpreter reads, such as Erlang's escripts and Python's zipapps, and
+//! programs and libraries with one in their data.
 //!
-//! No checksum in the archive covers the script before it, and a rewrite
-//! keeps the script's length, so every offset stays right whether it counts
+//! No checksum in the archive covers what is outside it, and a rewrite
+//! keeps the file's length, so every offset stays right whether it counts
 //! from the start of the file or of the archive.
 
 use crate::{paths, tree::input_limit};
 use flate2::{Crc, Decompress, FlushDecompress, Status};
 use memchr::memmem;
+use std::ops::Range;
 
 /// The length of the script that a ZIP archive follows, if a store reference
 /// occurs only there. `None` for any other file.
 ///
-/// The archive must be accounted for to its last byte: members back to back
-/// from the script's end to the central directory, the same fields in both
-/// headers of each, contents that match their size and CRC-32, and an end
-/// record that ends the file. ZIP64, encryption, data descriptors and
-/// methods other than stored and deflated are not read.
+/// The archive must be [Archive::is_sound] and end the file.
 pub(super) fn script(bytes: &[u8]) -> Option<usize> {
     if !bytes.starts_with(b"#!") {
         return None;
     }
-    let (members, central) = members(bytes)?;
-    let start = members.first()?.start;
+    let archive = Archive::find(bytes)?;
+    let start = archive.range.start;
     let script = &bytes[..start];
     // A reference can't run on past the line's end.
     if script.last() != Some(&b'\n') || script.contains(&0) || std::str::from_utf8(script).is_err()
     {
         return None;
     }
-    // Names, comments, extra fields and stored contents.
-    if paths::next_reference(&bytes[start..], 0).is_some() {
+    (archive.range.end == bytes.len() && archive.is_sound(bytes, Inside::References))
+        .then_some(start)
+}
+
+/// The only ZIP archive in an ELF image, if it is [Archive::is_sound] and
+/// holds nothing that could hide a store reference ([Inside::Everything]). It
+/// may be a resource in the image's data, or follow the image.
+pub(super) fn in_elf(bytes: &[u8]) -> Option<Range<usize>> {
+    if !bytes.starts_with(b"\x7fELF") {
         return None;
     }
-    // Members that add up to more would take unbounded time to read.
-    let mut left = input_limit();
-    let mut at = start;
-    for member in &members {
-        left = left.checked_sub(u64::from(member.size))?;
-        if member.start != at || !member.is_sound() {
-            return None;
-        }
-        at = member.end;
+    let archive = Archive::find(bytes)?;
+    // Nothing is before the first byte.
+    let nothing = |_, _: &mut [u8]| Err(std::io::ErrorKind::UnexpectedEof.into());
+    // Another archive, before this one or in its comment, has checksums too.
+    // Its headers alone show it, or its end record if they look like none.
+    let only = headers(bytes).all(|at| archive.headers.binary_search(&at).is_ok())
+        && super::end_records(bytes, 0, 0, nothing).all(|at| at.is_ok_and(|at| at == archive.end));
+    (only && archive.is_sound(bytes, Inside::Everything)).then_some(archive.range)
+}
+
+/// What a sound archive must not have inside.
+#[derive(Clone, Copy, PartialEq)]
+enum Inside {
+    /// Store references in plain text, also in inflated members.
+    References,
+    /// Also none in UTF-16, and no member that is an archive or compressed
+    /// itself, where a reference would go unseen.
+    Everything,
+}
+
+impl Inside {
+    fn is_in(self, bytes: &[u8]) -> bool {
+        paths::next_reference(bytes, 0).is_some()
+            || self == Self::Everything && has_wide_reference(bytes)
     }
-    (at == central).then_some(start)
+}
+
+/// Where a header of a ZIP member starts, in front of the member or in a
+/// central directory. A program that reads ZIP files has the signatures too,
+/// so the version and the name must also look like those of a member.
+fn headers(bytes: &[u8]) -> impl Iterator<Item = usize> + '_ {
+    memmem::find_iter(bytes, b"PK").filter(|&at| {
+        let rest = &bytes[at..];
+        let (fixed, version, len) = match rest.get(2..4) {
+            Some([3, 4]) => (LOCAL, 4, 26),
+            Some([1, 2]) => (CENTRAL, 6, 28),
+            _ => return false,
+        };
+        let Some((header, name)) = rest.split_at_checked(fixed) else {
+            return false;
+        };
+        let name = &name[..name.len().min(short(header, len)).min(NAME)];
+        // APPNOTE has versions up to 6.3.
+        header[version] <= 63 && !name.is_empty() && !name.contains(&0)
+    })
+}
+
+/// Whether a ZIP archive with members ends in `bytes`, which start `before`
+/// bytes into some contents. The central directory may be out of reach, so the
+/// numbers in the end record must make sense instead.
+fn has_end_record(bytes: &[u8], before: u64) -> bool {
+    memmem::find_iter(bytes, b"PK\x05\x06").any(|at| {
+        let Some(record) = bytes.get(at..at + END) else {
+            return false;
+        };
+        let (count, size) = (short(record, 8), u64::from(word(record, 12)));
+        // A ZIP64 locator, or this disk, the only one, with every member.
+        at >= 20 && bytes[at - 20..].starts_with(b"PK\x06\x07")
+            || record[4..8] == [0; 4]
+                && count != 0
+                && short(record, 10) == count
+                && size >= (CENTRAL * count) as u64
+                && size <= before + at as u64
+    })
+}
+
+/// Whether there is a store reference in UTF-16, of either byte order: from
+/// the first slash to the last character, every other byte is zero in both.
+fn has_wide_reference(bytes: &[u8]) -> bool {
+    memmem::find_iter(bytes, b"/\0n\0i\0x\0/\0s\0t\0o\0r\0e\0/").any(|at| {
+        let wide = &bytes[at..bytes.len().min(at + 2 * REFERENCE)];
+        let text: Vec<u8> = wide.iter().copied().step_by(2).collect();
+        // In big-endian order, the byte after the last character is not its own.
+        let between = &wide[..wide.len().min(2 * REFERENCE - 1)];
+        between.iter().skip(1).step_by(2).all(|&byte| byte == 0)
+            && paths::next_reference(&text, 0).is_some()
+    })
+}
+
+/// Whether contents that start with `head` are an archive or compressed.
+fn is_packed(head: &[u8]) -> bool {
+    let magic: [&[u8]; 19] = [
+        b"\x1f\x8b",           // gzip
+        b"\x1f\x9d",           // compress
+        b"\xfd7zXZ\0",         // xz
+        b"\x28\xb5\x2f\xfd",   // zstd
+        b"BZh",                // bzip2
+        b"\x04\x22\x4d\x18",   // LZ4
+        b"\x02\x21\x4c\x18",   // LZ4, legacy
+        b"7z\xbc\xaf\x27\x1c", // 7-Zip
+        b"LZIP",               // lzip
+        b"\x89LZO\0",          // lzop
+        b"PK\x05\x06",         // a ZIP without members
+        b"Rar!\x1a\x07",       // RAR
+        b"!<arch>\n",          // ar
+        b"!<thin>\n",          // ar, with its members elsewhere
+        b"070701",             // cpio
+        b"070702",             // cpio
+        b"070707",             // cpio
+        b"\xc7\x71",           // cpio
+        b"hsqs",               // SquashFS
+    ];
+    // A frame to skip, before one of zstd or LZ4.
+    let skipped = matches!(head, [0x50..=0x5f, 0x2a, 0x4d, 0x18, ..]);
+    skipped
+        || is_zlib(head)
+        || is_lzma(head)
+        || magic.iter().any(|magic| head.starts_with(magic))
+        || head.get(257..262) == Some(b"ustar")
+}
+
+/// Whether contents that start with `head` are an LZMA file. Its header has no
+/// magic number: a byte with the properties, the size of the dictionary and
+/// that of the contents, or all ones if it isn't known. The compressed data
+/// starts with a zero. Text has no zeros, and other data seldom fits.
+fn is_lzma(head: &[u8]) -> bool {
+    if head.starts_with(b"\x5d\0\0") {
+        return true;
+    }
+    let Some((header, [0, ..])) = head.split_at_checked(13) else {
+        return false;
+    };
+    // They are (pb * 5 + lp) * 9 + lc. liblzma has no lc + lp above 4, which
+    // tells ELF files apart.
+    let (literal, position) = (header[0] % 45 % 9, header[0] % 45 / 9);
+    let contents = u64::from_le_bytes(header[5..].try_into().unwrap());
+    header[0] < 9 * 5 * 5
+        && literal + position <= 4
+        // No sizes beyond 256 GiB.
+        && (contents == u64::MAX || (1..1 << 38).contains(&contents))
+}
+
+/// Whether contents that start with `head` are a zlib stream, as RFC 1950
+/// describes it. Its two header bytes can also start a text, such as `80` or
+/// `x `. So unless they are the usual ones, for a window of 32 KiB without a
+/// preset dictionary, the deflated data must not turn out to be damaged.
+fn is_zlib(head: &[u8]) -> bool {
+    /// How much is read and inflated at most.
+    const LIMIT: usize = 64 << 10;
+    const WINDOW: u16 = 32 << 10;
+    let &[method, flags, ref rest @ ..] = head else {
+        return false;
+    };
+    // Deflate, a window of at most 32 KiB and the header's check.
+    if method & 0x8f != 8 || u16::from_be_bytes([method, flags]) % 31 != 0 {
+        return false;
+    }
+    let preset = flags & 0x20 != 0;
+    if method == 0x78 && !preset {
+        return true;
+    }
+    // The checksum of a preset dictionary comes first.
+    let rest = rest.get(if preset { 4 } else { 0 }..).unwrap_or_default();
+    // At least two bytes and the checksum of the contents follow.
+    if rest.len() < 6 {
+        return false;
+    }
+    let rest = &rest[..rest.len().min(LIMIT)];
+    let mut stream = Decompress::new(false);
+    let mut output = vec![0; usize::from(WINDOW) + LIMIT];
+    let mut start = 0;
+    if preset {
+        // The data may refer to the dictionary, which is unknown. A stored
+        // block of the largest window's size stands for it.
+        let mut block = vec![0];
+        block.extend(WINDOW.to_le_bytes());
+        block.extend((!WINDOW).to_le_bytes());
+        block.resize(block.len() + usize::from(WINDOW), 0);
+        let read = stream.decompress(&block, &mut output, FlushDecompress::None);
+        start = stream.total_out() as usize;
+        if read.is_err() || start != usize::from(WINDOW) {
+            return true;
+        }
+    }
+    let before = stream.total_in();
+    match stream.decompress(rest, &mut output[start..], FlushDecompress::None) {
+        Err(_) => false,
+        // What came from the dictionary is wrong, so no checksum can tell.
+        Ok(Status::StreamEnd) if preset => true,
+        Ok(Status::StreamEnd) => {
+            let contents = &output[start..stream.total_out() as usize];
+            let checksum = rest[(stream.total_in() - before) as usize..].first_chunk();
+            checksum.is_none_or(|&sum| u32::from_be_bytes(sum) == adler32(contents))
+        }
+        // No damage as far as it was read.
+        Ok(_) => true,
+    }
+}
+
+fn adler32(bytes: &[u8]) -> u32 {
+    let (a, b) = bytes.iter().fold((1, 0), |(a, b), &byte| {
+        let a = (a + u32::from(byte)) % 65521;
+        (a, (b + a) % 65521)
+    });
+    b << 16 | a
+}
+
+struct Archive<'a> {
+    /// From the first member to the end of the comment.
+    range: Range<usize>,
+    /// Every member in the order of its place in the file.
+    members: Vec<Member<'a>>,
+    /// Where the central directory starts.
+    central: usize,
+    /// Where the end record starts.
+    end: usize,
+    /// Where each header of a member starts, sorted.
+    headers: Vec<usize>,
 }
 
 struct Member<'a> {
@@ -61,65 +263,109 @@ const END: usize = 22;
 const CENTRAL: usize = 46;
 const LOCAL: usize = 30;
 
-/// Every member in the order of its place in the file, and where the central
-/// directory starts.
-fn members(bytes: &[u8]) -> Option<(Vec<Member<'_>>, usize)> {
-    let tail = bytes.len().saturating_sub(END + usize::from(u16::MAX));
-    let end = tail + memmem::rfind(&bytes[tail..], b"PK\x05\x06")?;
-    let record = bytes.get(end..end + END)?;
-    // Numbers of this disk and of the directory's first.
-    if short(record, 4) != 0 || short(record, 6) != 0 {
-        return None;
+/// How much of a name [headers] looks at.
+const NAME: usize = 256;
+
+/// The directory, a hash, its dash and one more byte are enough to tell a
+/// reference.
+const REFERENCE: usize = "/nix/store/".len() + 34;
+
+impl<'a> Archive<'a> {
+    /// Whether the archive is accounted for to its last byte and has no store
+    /// reference, also not in inflated contents: members back to back from its
+    /// start to the central directory, the same fields in both headers of each,
+    /// and contents that match their size and CRC-32. ZIP64, encryption, data
+    /// descriptors and methods other than stored and deflated are not read.
+    fn is_sound(&self, bytes: &[u8], inside: Inside) -> bool {
+        // Names, comments, extra fields and stored contents.
+        if inside.is_in(&bytes[self.range.clone()]) {
+            return false;
+        }
+        // Members that add up to more would take unbounded time to read.
+        let mut left = input_limit();
+        let mut at = self.range.start;
+        for member in &self.members {
+            let Some(rest) = left.checked_sub(u64::from(member.size)) else {
+                return false;
+            };
+            left = rest;
+            if member.start != at || !member.is_sound(inside) {
+                return false;
+            }
+            at = member.end;
+        }
+        at == self.central
     }
-    let count = short(record, 8);
-    if count == 0 || short(record, 10) != count || bytes.len() - end - END != short(record, 20) {
-        return None;
-    }
-    let central = end.checked_sub(long(record, 12)?)?;
-    // Offsets count from here.
-    let base = central.checked_sub(long(record, 16)?)?;
-    let mut records = &bytes[central..end];
-    let mut members = Vec::with_capacity(count);
-    for _ in 0..count {
-        let fixed = records.get(..CENTRAL)?;
-        let len = CENTRAL + short(fixed, 28) + short(fixed, 30) + short(fixed, 32);
-        let name = records.get(CENTRAL..CENTRAL + short(fixed, 28))?;
-        // Any flag but the compression level and UTF-8 names changes how the
-        // member is read.
-        if !fixed.starts_with(b"PK\x01\x02")
-            || name.is_empty()
-            || short(fixed, 8) & !0x0806 != 0
-            || !matches!(short(fixed, 10), 0 | 8)
-            || short(fixed, 34) != 0
-        {
+
+    /// The archive of the last end record.
+    fn find(bytes: &'a [u8]) -> Option<Self> {
+        let tail = bytes.len().saturating_sub(END + usize::from(u16::MAX));
+        let end = tail + memmem::rfind(&bytes[tail..], b"PK\x05\x06")?;
+        let record = bytes.get(end..end + END)?;
+        // Numbers of this disk and of the directory's first.
+        if short(record, 4) != 0 || short(record, 6) != 0 {
             return None;
         }
-        let start = base.checked_add(long(fixed, 42)?)?;
-        let local = bytes.get(start..central)?;
-        let header = local.get(..LOCAL)?;
-        // Version, flags, method, time, CRC-32, sizes and the name's length.
-        if !header.starts_with(b"PK\x03\x04")
-            || header[4..28] != fixed[6..30]
-            || local.get(LOCAL..LOCAL + name.len())? != name
-        {
+        let count = short(record, 8);
+        let stop = end + END + short(record, 20);
+        if count == 0 || short(record, 10) != count || stop > bytes.len() {
             return None;
         }
-        let from = LOCAL + name.len() + short(header, 28);
-        let to = from.checked_add(long(fixed, 20)?)?;
-        members.push(Member {
-            start,
-            end: start + to,
-            data: local.get(from..to)?,
-            deflated: short(fixed, 10) == 8,
-            crc: word(fixed, 16),
-            size: word(fixed, 24),
-        });
-        records = records.get(len..)?;
+        let central = end.checked_sub(long(record, 12)?)?;
+        // Offsets count from here.
+        let base = central.checked_sub(long(record, 16)?)?;
+        let mut records = &bytes[central..end];
+        let mut members = Vec::with_capacity(count);
+        let mut headers = Vec::with_capacity(2 * count);
+        for _ in 0..count {
+            let fixed = records.get(..CENTRAL)?;
+            let len = CENTRAL + short(fixed, 28) + short(fixed, 30) + short(fixed, 32);
+            let name = records.get(CENTRAL..CENTRAL + short(fixed, 28))?;
+            // Any flag but the compression level and UTF-8 names changes how the
+            // member is read.
+            if !fixed.starts_with(b"PK\x01\x02")
+                || name.is_empty()
+                || short(fixed, 8) & !0x0806 != 0
+                || !matches!(short(fixed, 10), 0 | 8)
+                || short(fixed, 34) != 0
+            {
+                return None;
+            }
+            let start = base.checked_add(long(fixed, 42)?)?;
+            let local = bytes.get(start..central)?;
+            let header = local.get(..LOCAL)?;
+            // Version, flags, method, time, CRC-32, sizes and the name's length.
+            if !header.starts_with(b"PK\x03\x04")
+                || header[4..28] != fixed[6..30]
+                || local.get(LOCAL..LOCAL + name.len())? != name
+            {
+                return None;
+            }
+            let from = LOCAL + name.len() + short(header, 28);
+            let to = from.checked_add(long(fixed, 20)?)?;
+            headers.extend([start, end - records.len()]);
+            members.push(Member {
+                start,
+                end: start + to,
+                data: local.get(from..to)?,
+                deflated: short(fixed, 10) == 8,
+                crc: word(fixed, 16),
+                size: word(fixed, 24),
+            });
+            records = records.get(len..)?;
+        }
+        members.sort_unstable_by_key(|member| member.start);
+        headers.sort_unstable();
+        // Offsets count from the start of the file or of the archive.
+        let first = members.first()?.start;
+        (records.is_empty() && (base == 0 || base == first)).then_some(Self {
+            range: first..stop,
+            members,
+            central,
+            end,
+            headers,
+        })
     }
-    members.sort_unstable_by_key(|member| member.start);
-    // Offsets count from the start of the file or of the archive.
-    let first = members.first()?.start;
-    (records.is_empty() && (base == 0 || base == first)).then_some((members, central))
 }
 
 fn short(bytes: &[u8], at: usize) -> usize {
@@ -138,25 +384,31 @@ fn long(bytes: &[u8], at: usize) -> Option<usize> {
 
 impl Member<'_> {
     /// Whether the contents have the recorded size and CRC-32 and, once
-    /// inflated, no store reference.
-    fn is_sound(&self) -> bool {
+    /// inflated, nothing of `inside`.
+    fn is_sound(&self, inside: Inside) -> bool {
         let mut crc = Crc::new();
         if self.deflated {
-            if self.inflate(&mut crc).is_none() {
+            if self.inflate(&mut crc, inside).is_none() {
                 return false;
             }
         } else {
+            // The caller looked for references and headers.
+            if inside == Inside::Everything && is_packed(self.data) {
+                return false;
+            }
             crc.update(self.data);
         }
         crc.sum() == self.crc && crc.amount() == self.size
     }
 
     /// Read the deflated contents in pieces. `None` if they are damaged, have
-    /// a reference or are longer than recorded, or if data follows them.
-    fn inflate(&self, crc: &mut Crc) -> Option<()> {
-        // The directory, a hash, its dash and one more byte are enough to
-        // tell a reference, so one less is kept from the piece before.
-        const KEPT: usize = "/nix/store/".len() + 33;
+    /// something of `inside` or are longer than recorded, or if data follows
+    /// them.
+    fn inflate(&self, crc: &mut Crc, inside: Inside) -> Option<()> {
+        // Enough from the piece before for a header or a reference in UTF-16
+        // that ends in the next one.
+        const KEPT: usize = CENTRAL + NAME;
+        const _: () = assert!(KEPT >= 2 * REFERENCE);
         let mut stream = Decompress::new(false);
         let mut buffer = vec![0; KEPT + (64 << 10)];
         let mut kept = 0;
@@ -172,9 +424,12 @@ impl Member<'_> {
             let new = (stream.total_out() - written) as usize;
             let filled = kept + new;
             crc.update(&buffer[kept..filled]);
-            if paths::next_reference(&buffer[..filled], 0).is_some()
-                || stream.total_out() > u64::from(self.size)
-            {
+            let read_so_far = &buffer[..filled];
+            let hides = inside == Inside::Everything
+                && (written == 0 && is_packed(read_so_far)
+                    || headers(read_so_far).next().is_some()
+                    || has_end_record(read_so_far, stream.total_out() - filled as u64));
+            if hides || inside.is_in(read_so_far) || stream.total_out() > u64::from(self.size) {
                 return None;
             }
             if status == Status::StreamEnd {

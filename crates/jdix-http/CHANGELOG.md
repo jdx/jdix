@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.4.0](https://github.com/jdx/jdix/compare/jdix-http-v1.3.0...jdix-http-v1.4.0) - 2026-12-24
+
+### Added
+
+- *(nix-build)* lock tarballs to the server's immutable link ([#964](https://github.com/jdx/jdix/pull/964))
+- *(cli)* allow Go module fetches with go-proxy grants ([#958](https://github.com/jdx/jdix/pull/958))
+
+### Fixed
+
+- *(lock)* read and record pinned tarball and file inputs as Nix does ([#978](https://github.com/jdx/jdix/pull/978))
+- hide credentials of URLs in messages ([#944](https://github.com/jdx/jdix/pull/944))
+
 ## [1.2.0](https://github.com/jdx/jdix/compare/jdix-http-v1.1.0...jdix-http-v1.2.0) - 2026-12-23
 
 ### Fixed

@@ -1411,6 +1411,25 @@ fn a_reader_never_sees_a_yes_between_two_writes() {
     STEP.take();
 }
 
+/// A no and then a yes, both between two looks of a reader, who finds neither
+/// file then. It must not say that nothing was recorded.
+#[test]
+fn a_reader_looks_again_before_it_finds_nothing() {
+    for last in [Trusted, Declined] {
+        let f = fixture();
+        assert_eq!(f.answer(), None);
+        let (store, root) = (f.store.clone(), f.root.clone());
+        at_step(move || {
+            store.set_answer(&root, Declined, VIA).unwrap();
+            store.set_answer(&root, Trusted, VIA).unwrap();
+            if last == Declined {
+                store.set_answer(&root, Declined, VIA).unwrap();
+            }
+        });
+        assert_eq!(f.answer(), Some(last));
+    }
+}
+
 #[test]
 fn writers_take_turns() {
     let f = fixture();

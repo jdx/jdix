@@ -7,6 +7,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.4.0](https://github.com/jdx/jdix/compare/jdix-relocate-v1.3.0...jdix-relocate-v1.4.0) - 2026-12-24
+
+### Added
+
+- *(relocate)* relocate 32-bit ARM programs and libraries ([#1014](https://github.com/jdx/jdix/pull/1014))
+- *(relocate)* relocate ConTeXt's file databases in TeX Live ([#953](https://github.com/jdx/jdix/pull/953))
+- *(relocate)* relocate the OxCaml compiler's own package ([#921](https://github.com/jdx/jdix/pull/921))
+
+### Fixed
+
+- *(relocate)* limit the work for shared jimage locations ([#1016](https://github.com/jdx/jdix/pull/1016))
+- *(relocate)* limit the work for tables that several headers share ([#1015](https://github.com/jdx/jdix/pull/1015))
+- *(relocate)* relocate the resource directory in Clang's static libraries ([#1013](https://github.com/jdx/jdix/pull/1013))
+- *(relocate)* recognize every LZMA file inside an embedded ZIP ([#1007](https://github.com/jdx/jdix/pull/1007))
+- *(relocate)* accept an ELF image around a ZIP archive without store paths ([#1003](https://github.com/jdx/jdix/pull/1003))
+- *(cli)* refuse programs behind a package's system links in jdix x ([#999](https://github.com/jdx/jdix/pull/999))
+- *(nix-build)* accept the links of printing, resolved and NVIDIA in NixOS ([#996](https://github.com/jdx/jdix/pull/996))
+- *(relocate)* rewrite Fontconfig's caches ([#985](https://github.com/jdx/jdix/pull/985))
+- *(relocate)* refuse ConTeXt databases of a path in another case ([#977](https://github.com/jdx/jdix/pull/977))
+- *(nix-build)* accept the links of NixOS systems in build outputs ([#969](https://github.com/jdx/jdix/pull/969))
+- *(relocate)* rewrite the dumps of TeX and Metafont ([#954](https://github.com/jdx/jdix/pull/954))
+- *(relocate)* rewrite GNU Info files with images and indices ([#950](https://github.com/jdx/jdix/pull/950))
+- *(relocate)* keep the startup snapshot of Node.js 18 to 20 valid ([#934](https://github.com/jdx/jdix/pull/934))
+
+### Other
+
+- A source tree can hold test programs for another machine. PatchELF's repository has 64-bit PowerPC programs of both byte orders in `tests/endianness`, and their run paths name store paths. Its development shell includes the source tree, so `jdix env` and `jdix dev` failed: ([#1012](https://github.com/jdx/jdix/pull/1012))
+
 ## [1.3.0](https://github.com/jdx/jdix/compare/jdix-relocate-v1.2.0...jdix-relocate-v1.3.0) - 2026-12-23
 
 ### Added

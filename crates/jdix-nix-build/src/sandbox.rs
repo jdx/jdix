@@ -190,9 +190,10 @@ pub enum SandboxCheck {
 /// is an error. Executable builds run
 /// this check before reserving their directory and refuse only on an error.
 /// An error means no build can run here, so a caller can go straight to a
-/// binary cache. A success is a
-/// host-level diagnostic: see [SandboxCheck]. A verified result is
-/// remembered for the process.
+/// binary cache. A kernel that can't load the filter for system calls that
+/// Nix refuses to builders is no error: builds then run without that filter.
+/// A success is a host-level diagnostic: see [SandboxCheck]. A verified result
+/// is remembered for the process.
 pub fn check_sandbox() -> Result<SandboxCheck, SandboxError> {
     static VERIFIED: OnceLock<()> = OnceLock::new();
     if VERIFIED.get().is_some() {

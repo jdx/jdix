@@ -1,5 +1,17 @@
 //! Helpers shared by this crate's unit tests.
 
+#[cfg(unix)]
+#[path = "../tests/support/temp.rs"]
+mod temp;
+#[cfg(unix)]
+pub(crate) use temp::TempDir;
+
+/// A temporary directory that a test can leave sealed outputs in.
+#[cfg(unix)]
+pub(crate) fn temp_dir() -> TempDir {
+    tempfile::tempdir().unwrap().into()
+}
+
 /// Run the calling test again alone in a child process that may hold at most
 /// `limit` descriptors, a limit no concurrent test should share. Returns
 /// whether this is that child, which runs the test's body.

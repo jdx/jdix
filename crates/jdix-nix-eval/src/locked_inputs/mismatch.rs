@@ -25,6 +25,8 @@ pub struct InputMismatch {
     /// differently, if jdix cannot lock the declared one, or if a new lock
     /// would lack the input as well.
     pub relock: bool,
+    // The flake.nix declares the input. If `declared` is `None`, it lacks a part.
+    declares: bool,
 }
 
 /// Where an input comes from.
@@ -68,9 +70,9 @@ impl fmt::Display for InputMismatch {
                 )
             }
             (None, Some(locked)) => {
-                let lacks = match self.relock {
-                    true => "declare it",
-                    false => "fully say where it comes from",
+                let lacks = match self.declares {
+                    true => "fully say where it comes from",
+                    false => "declare it",
                 };
                 write!(f, ": {owner} does not {lacks}, but flake.lock has {locked}")
             }
@@ -88,6 +90,7 @@ impl InputMismatch {
             declared: None,
             locked: None,
             relock: false,
+            declares: false,
         }
     }
 
@@ -99,6 +102,7 @@ impl InputMismatch {
         raw: &Lock,
     ) -> Self {
         let name = self.input.last().map_or("", String::as_str);
+        self.declares = true;
         self.declared = declared(declaration, &self.flake, name);
         self.locked = edge.and_then(|edge| locked(edge, raw));
         self.relock = match (&self.declared, &self.locked) {

@@ -309,19 +309,22 @@ impl Report {
 /// recorded again (a signature that did not match before is kept, so PHP
 /// still refuses the archive; one with a reference anywhere else, GZIP files
 /// included, or with bytes the format does not explain is refused),
-/// little-endian ELF64, little-endian ELF32 for x86 and little-endian
+/// ELF64 of either byte order, little-endian ELF32 for x86 and ARM and little-endian
 /// Mach-O 64, either thin or universal with arm64 and x86_64 slices. Changed
 /// universal executables, dylibs and bundles must have identical entitlement
 /// blobs in both slices. Changed Mach-O images require ad hoc signing on macOS.
 /// The V8 startup snapshot of Node.js 18, 19 or 20 in an ELF or Mach-O program
-/// has its checksum recorded again if it matched before.
+/// has its checksum recorded again if it matched before. A big-endian program
+/// with one is refused.
 /// In static archives only references in object string literals can change:
 /// in GNU archives, uncompressed read-only merged string sections of x86-64
 /// and arm64 ELF relocatable objects, and the strings in the data of units
 /// compiled by `ocamlopt`, when the whole unit reads as OCaml blocks and no
 /// relocation touches the string, with the source file names in the frame
 /// table after such a unit, when the table points at them; in BSD archives,
-/// the C string section of unsigned arm64 Mach-O objects. These members are
+/// the C string section of unsigned arm64 Mach-O objects. One text is also
+/// changed that GCC copies from constants of 16 bytes: Clang's resource
+/// directory, in its function `GetResourcesPath`. These members are
 /// linker inputs and are never individually signed. Compressed sections, including GCC's LTO
 /// bytecode in fat objects, keep the original paths: a link that uses that
 /// bytecode compiles them in. An ELF relocatable object outside an archive
@@ -339,7 +342,10 @@ impl Report {
 /// A ZIP or tar archive whose bytes would change is refused, as its checksums
 /// cover them. A script before a ZIP, as in an Erlang escript or a Python
 /// zipapp, is rewritten if the store paths are only in the script, which no
-/// checksum covers: members are inflated to look for others.
+/// checksum covers: members are inflated to look for others, but an archive or
+/// compressed data in a member is not read. So is an ELF image that has one ZIP
+/// in its data or after it, if every store path is outside that archive. It is
+/// refused if a member is an archive or compressed itself.
 /// The names of files in the uncompressed dumps of TeX and Metafont in TeX Live
 /// are rewritten. The formats of its other engines are compressed and keep the
 /// original names.

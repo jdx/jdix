@@ -2,6 +2,8 @@
 
 #[path = "support/secrets.rs"]
 mod secrets;
+#[path = "support/temp.rs"]
+mod temp;
 
 use base64::prelude::*;
 use flate2::{Compression, write::GzEncoder};
@@ -21,7 +23,7 @@ use std::fs;
 use std::io::{self, Cursor};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
-use tempfile::TempDir;
+use temp::TempDir;
 
 const STORE: &str = "/nix/store/";
 const BASH: &str = "/nix/store/11111111111111111111111111111111-bash-5.2/bin/bash";
@@ -183,6 +185,7 @@ fn temp_dir() -> TempDir {
         .permissions(fs::Permissions::from_mode(0o700))
         .tempdir_in(parent)
         .unwrap()
+        .into()
 }
 
 fn private_dir(tmp: &TempDir, name: &str) -> std::path::PathBuf {

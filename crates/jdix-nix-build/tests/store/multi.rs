@@ -99,10 +99,12 @@ fn graph(script: &str, user: bool) -> Value {
 #[test]
 #[ignore = "requires Linux Bubblewrap and MISE_PKG_TEST_STATIC_SH pointing to a trusted static BusyBox"]
 fn builds_every_output_and_mounts_only_the_used_one() {
-    let tmp = tempfile::Builder::new()
-        .permissions(fs::Permissions::from_mode(0o700))
-        .tempdir()
-        .unwrap();
+    let tmp = TempDir::from(
+        tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap(),
+    );
     let root = tmp.path().canonicalize().unwrap();
     let shell = fs::read(std::env::var_os("MISE_PKG_TEST_STATIC_SH").unwrap()).unwrap();
     let mut inputs = inputs(&root.join("objects"), &shell);
