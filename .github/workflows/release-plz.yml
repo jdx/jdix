@@ -145,7 +145,17 @@ jobs:
           ref: ${{ needs.select.outputs.commit }}
           fetch-depth: 0
           persist-credentials: false
-      - run: cargo test --workspace --locked
+      # The runner leaves files open for its steps, and a test of 1.4.0 compares
+      # the open files of two sandboxes. Close all but the standard streams and
+      # the one that Bash reads this script from.
+      - run: |
+          for fd in "/proc/$$/fd"/*; do
+            fd=${fd##*/}
+            if [ "$fd" -gt 2 ] && [ "$fd" -ne 255 ]; then
+              eval "exec $fd>&-"
+            fi
+          done
+          cargo test --workspace --locked
       # Use the packaging check from this workflow's commit, so a retry of an
       # older release commit gets the current check. Write it to a file first:
       # a failed `git show` must fail the step, not run an empty script.
