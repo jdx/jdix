@@ -913,14 +913,8 @@ fn remove_created(
         rustix::fs::XattrFlags::empty(),
     )
     .map_err(io::Error::from)?;
-    renameat_with(
-        &parent,
-        name,
-        &parent,
-        moved.as_str(),
-        RenameFlags::NOREPLACE,
-    )
-    .map_err(io::Error::from)?;
+    // The builder may have taken away the write access to its directory.
+    jdix_core::sealed::rename_noreplace(&parent, Path::new(name), &parent, Path::new(&moved))?;
     let now =
         statat(&parent, moved.as_str(), AtFlags::SYMLINK_NOFOLLOW).map_err(io::Error::from)?;
     if !same(&now) {
