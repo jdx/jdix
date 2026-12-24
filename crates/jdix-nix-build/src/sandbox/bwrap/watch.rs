@@ -810,7 +810,17 @@ mod tests {
             parent_fd,
             child_fd,
         });
-        command.fd_mappings(fds.into()).unwrap();
+        let mut fds = Vec::from(fds);
+        fds.extend(filter(command));
+        command.fd_mappings(fds).unwrap();
+    }
+
+    /// The filter's program, if `command` names its descriptor.
+    fn filter(command: &Command) -> Option<FdMapping> {
+        command
+            .get_args()
+            .any(|arg| arg == "--seccomp")
+            .then(|| super::super::filter::mapping().unwrap())
     }
 
     #[test]
@@ -841,6 +851,8 @@ mod tests {
         plain
             .args(["-c", "umask 022; exec env -i \"$@\"", "sh", LAUNCHER])
             .args(bubblewrap_arguments(&first));
+        let program = filter(&plain);
+        plain.fd_mappings(program.into_iter().collect()).unwrap();
         let run = |mut command: Command| {
             let input = root.path().join("input");
             fs::write(&input, "input").unwrap();
