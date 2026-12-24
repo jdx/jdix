@@ -45,7 +45,7 @@ extra-trusted-public-keys = [
 ]
 ```
 
-To replace `cache.nixos.org` completely (for example in a restricted corporate network), set `substituters` and `trusted-public-keys` in global `config.toml` or via `JDIX_SUBSTITUTERS` / `JDIX_TRUSTED_PUBLIC_KEYS`. Setting `substituters = []` (or `JDIX_SUBSTITUTERS=""`) disables binary-cache substitution so every derivation builds locally.
+To replace `cache.nixos.org` completely (for example in a restricted corporate network), set `substituters` and `trusted-public-keys` in global `config.toml` or via `JDIX_SUBSTITUTERS` / `JDIX_TRUSTED_PUBLIC_KEYS`. Note that `extra-substituters` in the same file still apply alongside `substituters = []`, so remove them as well when disabling substitution in `config.toml`. Setting `JDIX_SUBSTITUTERS=""` clears caches from lower-precedence layers so every derivation builds locally.
 
 To inspect which caches, keys, and config files are active — and why — run:
 

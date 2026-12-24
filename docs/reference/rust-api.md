@@ -57,7 +57,7 @@ fn install_jq(cache: &Path, store: &Path, prefix: &Path) -> Result<(), InstallEr
 - **Disjoint canonical paths:** `store` and `prefix` must be disjoint, canonical absolute paths. The prefix filesystem must support exclusive rename, directory locks, and user extended attributes (`xattr`). Names starting with `@` or `.mise-pkg-install-` are reserved for staging.
 - **Keep `Report` local:** Never serialize relocated prefix paths from `Report` into portable lockfiles.
 
-For zero-relocation installs into an opted-in single-user `/nix/store`, call `jdix_lib::nix::install_in_system_store` instead. On Linux, call `jdix_lib::nix::gc::Registry::enable_links` on the store registry to hard-link unchanged read-only files where reflinks are unavailable.
+For zero-relocation installs into an opted-in single-user `/nix/store`, call `jdix_lib::nix::install_in_system_store` instead. On Linux, `jdix_lib::nix::gc::Registry::enable_links` opts a store into hard-linking unchanged read-only files where reflinks are unavailable — enable it **only** when your host manages every prefix that can link into the store, publishes prefixes read-only, and removes them whole with their links (making a hard-linked file writable would mutate the shared store inode).
 
 ### Deriving a cache metadata key
 
@@ -75,7 +75,7 @@ Use `jdix_lib::group` to solve, lock, and materialize a coherent group of native
 
 ```rust
 use jdix_lib::group::{self, Artifacts, Error, GroupLock, GroupPolicy, Installed, Sources};
-use jdix_lib::PackageRequest;
+use jdix_lib::{PackageRequest, Provider};
 use std::path::Path;
 
 fn lock_and_install(
@@ -85,16 +85,19 @@ fn lock_and_install(
     sources: &Sources<'_>,
     artifacts: &mut dyn Artifacts,
     install_root: &Path,
-) -> Result<(GroupLock, Installed), Error> {
+) -> Result<Result<(GroupLock, Installed), Vec<(Provider, String)>>, Error> {
     // Replays `existing` after verifying pins if compatible; otherwise solves
     // with each configured provider in policy order.
     let (_reason, selection) = group::lock(requests, policy, existing, sources)?;
-    let (_provider, group_lock) = selection.selected.expect("provider selected");
+    let Some((_provider, group_lock)) = selection.selected else {
+        // No eligible provider satisfied the group; surface why each was skipped.
+        return Ok(Err(selection.skipped));
+    };
 
     // `install_root` must be a fresh, empty, canonical 0700 directory.
     // `installed.environment` is a `PackageEnvironment` ready for `jdix-env`.
     let installed = group::install(&group_lock, sources, artifacts, install_root)?;
-    Ok((group_lock, installed))
+    Ok(Ok((group_lock, installed)))
 }
 ```
 
@@ -115,7 +118,7 @@ When embedding specific capabilities instead of the high-level package API:
 
 A build that vendors Go modules sends module names to `proxy.golang.org`, so the library crates never transmit names your embedding application did not approve:
 
-- **`jdix-flake`:** A build calls `TrustPolicy::go_proxy` with all discovered modules before requesting any, and only modules returned in `PublicGoProxy` may be fetched. To match the `jdix` CLI (fetching public modules while honoring `GOPRIVATE`/`GONOPROXY`/`GOPROXY`), return `GoSettings::from_env()?.approve(requests, granted)`. This skips unused private modules and fails closed if a private module is required or `GOPROXY` points elsewhere. Refuse ignored local projects and notify the user when names are sent.
+- **`jdix-flake`:** A build calls `TrustPolicy::go_proxy` with all discovered modules before requesting any, and only modules returned in `PublicGoProxy` may be fetched. To match the `jdix` CLI (fetching public modules while honoring `GOPRIVATE`/`GONOPROXY`/`GOPROXY`), return `GoSettings::from_env()?.approve(requests, granted)`. Here `granted` is a `(module_path, version)` predicate for modules explicitly approved by name — those granted modules bypass both private-module and `GOPROXY` checks and enter `PublicGoProxy`. For all non-granted modules, `approve` skips unused private modules and fails closed if a private module is required or `GOPROXY` points elsewhere. Refuse ignored local projects and notify the user when names are sent.
 - **Legacy hook (`TrustPolicy::go_modules`):** If you do not implement `go_proxy`, `TrustPolicy::go_modules` decides over all modules at once (defaulting to deny) after checking `TrustPolicy::go_settings` (default `GoSettings::from_env()`), where any private module in `go.sum` stops the build.
 - **`jdix-nix-build`:** Modules in `PublicGoProxy` (or returned by the `realize_trusted_choosing` callback) are approved as given; `jdix-nix-build` does not read Go environment settings on its own.
 

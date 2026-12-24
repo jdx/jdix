@@ -17,12 +17,12 @@ Nix binaries embed `/nix/store/<32-char-hash>-<name>` paths in ELF `RPATH`/inter
 - **Wide format coverage:** Rewrites UTF-8 scripts/text, ELF binaries and `.o` objects, Mach-O binaries (single-arch and universal), `ar` static archives, CPython 3.10–3.15 `.pyc` bytecode, zsh wordcode, PHP `.phar` archives, terminfo databases, compiled OCaml and Erlang/Elixir (`.beam`) modules, TeX/Metafont dumps, ConTeXt databases, and Fontconfig caches.
 - **In-place Mach-O ad-hoc signing (macOS):** Rewritten Mach-O images are re-signed in-process in Rust and verified with Apple's strict `codesign --verify --strict --all-architectures` before publication.
 - **Deduplication:** Unchanged files are cloned with reflinks (`FICLONE` / `clonefile`) or hard-linked from the private store, minimizing disk usage across projects.
-- **Fail-closed safety:** Checksummed archives (ZIP, JAR, tar) and unsupported binary layouts that contain store paths are detected and refused rather than silently corrupted.
+- **Fail-closed safety:** Checksummed archives (ZIP, JAR, tar) and unsupported binary layouts that contain visible store paths are detected and refused rather than silently corrupted. Compressed ELF object sections (such as GCC LTO bytecode) are not read or refused — their `/nix/store` paths remain unchanged and linking with them compiles those paths in, so use `/nix/store` mode for packages that depend on them.
 
 See [Binary relocation](/reference/relocation) for the full format-by-format rules, size limits, split-constant caveats, Fontconfig/ConTeXt/Erlang edge cases, and when a package requires `/nix/store` mode.
 
 ::: tip Short prefix hint
-Fixed-width rewriting requires your prefix path to be shorter than the shortest store path in the closure (~45 bytes; keeping your store root at 36 bytes or less also preserves full package names and Fontconfig caches). `jdix` uses `~/.jdix` by default. If your `$HOME` is long, set `JDIX_ROOT` / `MISE_NIX_ROOT` to any short private directory (such as `/tmp/jdix-$USER` or `/var/tmp/j`).
+Fixed-width rewriting uses an alias prefix of your store root plus 5 bytes, which must stay shorter than the shortest store path in the closure (~45 bytes). Keeping the alias prefix at **41 bytes or less** (40 above 32 packages, 39 above 1,024 — i.e. a store root of ~34–36 bytes) preserves full package names; keeping it at **34 bytes or less** (store root ≤ 29 bytes, with no name/digest-prefix collision) also preserves prebuilt Fontconfig caches. `jdix` uses `~/.jdix` by default. If your `$HOME` is long, set `JDIX_ROOT` / `MISE_NIX_ROOT` to a short private directory (such as `/tmp/jdix-$USER` or `/var/tmp/j`).
 :::
 
 ## Opt-in single-user `/nix/store`

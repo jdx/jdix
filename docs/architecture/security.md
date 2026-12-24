@@ -122,7 +122,7 @@ A build that vendors Go modules fetches them from `proxy.golang.org` (which may 
 jdix: getting 212 Go modules from proxy.golang.org, which learns their names. GOPRIVATE keeps names private.
 ```
 
-- `jdix` resolves all `go.sum` sources and checks every module before issuing any proxy request. Each module is verified against its `go.sum` hash and the flake's pinned output hash.
+- `jdix` resolves all `go.sum` sources for a build and checks every module before issuing any proxy request for that build (with `jdix build A B`, `A`'s public modules may be fetched before `B` is checked, while private module names remain protected). Each module is verified against its `go.sum` hash and the flake's pinned output hash.
 - Applies to untrusted projects and remote flakes alike; an [ignored](#one-answer-for-each-project) project fetches no Go modules and leaks no names.
 
 #### Private modules & Go settings

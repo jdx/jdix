@@ -43,24 +43,25 @@ Register `jdix mcp` as a stdio MCP server in your editor or coding agent (Claude
 `jdix schema` prints the JSON Schema describing `jdix.toml`, `jdix.local.toml`, and `~/.config/jdix/config.toml` (generated directly from the CLI's typed configuration registry):
 
 ```sh
+mkdir -p ~/.cache/jdix
 jdix schema > ~/.cache/jdix/config.schema.json
 ```
 
-Use it with [Even Better TOML / Taplo](https://taplo.tamasfe.dev/) in VS Code or Neovim by adding a schema directive at the top of `jdix.toml` or `~/.config/jdix/config.toml`:
+Use it with [Even Better TOML / Taplo](https://taplo.tamasfe.dev/) in VS Code or Neovim by adding a schema directive at the top of `jdix.toml` or `~/.config/jdix/config.toml` (use an absolute path — Taplo resolves relative paths against the TOML file and does not expand `~`):
 
 ```toml
-#:schema ~/.cache/jdix/config.schema.json
+#:schema /home/you/.cache/jdix/config.schema.json
 
 extra-substituters = ["https://my-team.cachix.org"]
 connect-timeout = 20
 ```
 
-Or bind it globally in `.taplo.toml`:
+Or bind it globally in `.taplo.toml` (replacing `/home/you` with your home directory):
 
 ```toml
 [[rule]]
 include = ["**/jdix.toml", "**/jdix.local.toml", "**/jdix/config.toml"]
-schema = { path = "~/.cache/jdix/config.schema.json" }
+schema = { path = "/home/you/.cache/jdix/config.schema.json" }
 ```
 
 ## Shell completions (`jdix completion`)
@@ -88,7 +89,9 @@ jdix completion fish > ~/.config/fish/completions/jdix.fish
 ```
 == Nushell
 ```nu
-jdix completion nushell | save -f ($nu.default-config-dir | path join "completions/jdix.nu")
+let dir = ($nu.data-dir | path join "vendor/autoload")
+mkdir $dir
+jdix completion nushell | save -f ($dir | path join "jdix.nu")
 ```
 == PowerShell
 ```powershell

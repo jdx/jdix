@@ -17,7 +17,7 @@ It reports your sandbox status (`bwrap` or Seatbelt), store mode and root path, 
 
 **Symptom:** An error reporting that the relocation prefix is too long or that an ELF binary references a truncated package name.
 
-**Why:** Rootless mode rewrites `/nix/store/<32>-<name>` paths in place into fixed-width aliases under `~/.jdix`. Keeping your store root short (~36 bytes or less; hard limit ~45 bytes) leaves room for full package names and Fontconfig caches.
+**Why:** Rootless mode rewrites `/nix/store/<32>-<name>` paths in place using an alias prefix of your store root plus 5 bytes (hard limit ~45 bytes). Keeping the alias prefix at **41 bytes or less** (40 above 32 packages, 39 above 1,024) preserves full package names, and keeping it at **34 bytes or less** (store root ≤ 29 bytes, with no name/digest-prefix collision) also preserves prebuilt Fontconfig caches.
 
 **Fix:**
 1. Set a shorter private store root via `JDIX_ROOT` (or `root` in `~/.config/jdix/config.toml`):
@@ -47,13 +47,15 @@ jdix store setup
 
 - **Missing `bwrap`:** Install `bubblewrap` from your distro package manager (`apt-get install -y bubblewrap`, `dnf install -y bubblewrap`, `pacman -S bubblewrap`).
 - **Ubuntu 24.04+ AppArmor:** When `kernel.apparmor_restrict_unprivileged_userns=1` blocks unprivileged user namespaces, install/enable Ubuntu's `bwrap` AppArmor profile.
-- **Docker / Podman:** Local builds require unprivileged user namespaces and unmasked `/proc`:
+- **Docker / Podman:** Prefer `--no-build` when all outputs are available from binary caches (no sandbox or container privilege changes needed), or rootless Podman / a targeted AppArmor profile where supported. If you must run local builds inside Docker, unprivileged user namespaces and unmasked `/proc` require relaxing the outer container's confinement:
   ```sh
   docker run --security-opt seccomp=unconfined \
     --security-opt apparmor=unconfined \
     --security-opt systempaths=unconfined ...
   ```
-  If all outputs are available from binary caches, pass `--no-build` to avoid needing a sandbox at all.
+  ::: warning Outer container vs. inner sandbox boundary
+  These flags disable Docker's default seccomp filter and AppArmor confinement and unmask system paths for **every process in the container**, not just `jdix` builders. Bubblewrap isolates only `jdix`'s build subprocesses and cannot restore outer container protections for other processes. Prefer cache-only (`--no-build`) runs or a narrower AppArmor profile where feasible, and recreate any temporarily relaxed container with its normal security options afterward.
+  :::
 
 ## Missing `/dev/net/tun` or `ip` in Linux containers
 

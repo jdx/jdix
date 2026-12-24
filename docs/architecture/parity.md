@@ -18,7 +18,7 @@ Every project is frozen at an exact commit SHA and evaluated side-by-side agains
 
 ### Latest committed snapshot
 
-These figures come from the committed scoreboards (Linux: `jdix` 1.4.0 vs. Nix 2.36.0; macOS: 20-project subset where Nix evaluates Darwin outputs on Linux). Inspect the live files linked below for per-project breakdowns.
+These figures come from the committed scoreboards (Linux: 33 projects on `jdix` 1.4.0 and 73 on its immediately preceding commit `f9bd521a9` — identical except for stricter crafted-file relocation checks — vs. Nix 2.36.0; macOS: 20-project subset where Nix evaluates Darwin outputs on Linux). Inspect the live files linked below for per-project breakdowns.
 
 | Metric | Linux (`x86_64-linux`, 106 projects) | macOS (`aarch64-darwin`, 20 projects) |
 |---|---|---|
