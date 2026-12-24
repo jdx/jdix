@@ -586,13 +586,14 @@ pub(in crate::sources::fetch) fn shown_name(name: &str) -> &str {
 }
 
 /// The part of a reference that names a repository, without its query, branch or
-/// tag. The name of an input stays as it is.
+/// tag. The name of an input stays as it is. Without the branch, nothing shows that
+/// an `@` in the repository can be the end of a user part, so that is hidden here.
 fn source(reference: &str, attrs: &Attrs) -> String {
     let text = |key| attrs.get(key).and_then(Value::as_str);
     let base = reference.split('?').next().unwrap_or(reference);
     match (base.split_once(':'), text("owner"), text("repo")) {
         (Some((forge, _)), Some(owner), Some(repo)) if text("type") == Some(forge) => {
-            format!("{forge}:{owner}/{repo}")
+            format!("{forge}:{}/{}", shown_name(owner), shown_name(repo))
         }
         _ => base.to_owned(),
     }

@@ -4907,6 +4907,8 @@ fn no_output_shows_the_secret_of_a_url() {
         "sourcehut://user:SECRET/x@git.sr.ht/~o/r",
         "github:o/r?host=user:SECRET/x@github.com",
         "github:o/r?ref=user%3ASECRET%40github.com",
+        "github:o/SECRET@github.com/a..b",
+        "github:o/SECRET%40github.com/a..b",
         "github:o/r?ref=user%253ASECRET%2540github.com",
         "github:o/r?rev=user%3ASECRET%40github.com",
         "github:o/r?dir=user%3ASECRET%40github.com",

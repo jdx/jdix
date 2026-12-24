@@ -70,6 +70,14 @@ fn address(url: &str) -> Option<(&str, Vec<Vec<u8>>)> {
     Some((host, path))
 }
 
+/// Whether a component of `path`, decoded in `parts`, is an encoded `.` or `..`.
+fn encodes_dots(path: &str, parts: &[Vec<u8>]) -> bool {
+    let dots = |part: &[u8]| matches!(part, b"." | b"..");
+    path.split('/')
+        .zip(parts)
+        .any(|(written, part)| dots(part) && !dots(written.as_bytes()))
+}
+
 /// A URL without its query, with its path in the encoding of Nix. An encoded `/`
 /// stays encoded. A URL that Nix refuses stays as it is. So does one with an encoded
 /// `.` or `..`, since decoding those could make a transport request another path.
@@ -77,13 +85,7 @@ fn canonical_address(url: &str) -> String {
     let Some((host, path)) = address(url) else {
         return url.into();
     };
-    let dots = |part: &[u8]| matches!(part, b"." | b"..");
-    let written = url[host.len() + 1..].split('/');
-    if path
-        .iter()
-        .zip(written)
-        .any(|(part, written)| dots(part) && !dots(written.as_bytes()))
-    {
+    if encodes_dots(&url[host.len() + 1..], &path) {
         return url.into();
     }
     let path = path
@@ -152,11 +154,15 @@ pub fn canonical_download_url(url: &str) -> Option<String> {
 /// Whether two URLs of a tarball or a file are the same one for Nix, which locks
 /// some characters and the parameters in its own way (see [canonical_download_url]).
 /// An encoded `/` separates no directories, so it is not the same as a plain one.
+/// Neither is an encoded `.` or `..`, which stays as it is written.
 pub fn same_download_url(a: &str, b: &str) -> bool {
     let parts = |url: &str| {
         let url = canonical_download_url(url)?;
         let (base, query) = url.split_once('?').unwrap_or((&url, ""));
         let (host, path) = address(base)?;
+        if encodes_dots(&base[host.len() + 1..], &path) {
+            return None;
+        }
         Some((host.to_owned(), path, query.to_owned()))
     };
     a == b || parts(a).is_some_and(|a| Some(a) == parts(b))
@@ -407,6 +413,9 @@ mod tests {
             ("a.org/x", "b.org/x"),
             ("a.org/X", "a.org/x"),
             ("a.org/x^", "a.org/x%5E"),
+            ("a.org/x/%2E%2E/b", "a.org/x/../b"),
+            ("a.org/x/%2e/b", "a.org/x/./b"),
+            ("a.org/x/%2E/b", "a.org/x/%2e/b"),
         ] {
             assert!(!same(a, b), "{a} {b}");
             assert!(!same(b, a), "{a} {b}");
