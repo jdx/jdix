@@ -1,12 +1,10 @@
 //! The complete NAR of a source that a plan may install.
 #[cfg(target_os = "linux")]
 use crate::BuildError;
-use jdix_store::{InstalledSource, install_source_verbatim};
+use jdix_store::source::{PinnedArchive, nar_hash};
+use jdix_store::{InstalledSource, install_pinned_source_verbatim, install_source_verbatim};
 #[cfg(target_os = "linux")]
-use jdix_store::{
-    identity,
-    source::{LargeSource, nar_hash},
-};
+use jdix_store::{identity, source::LargeSource};
 #[cfg(target_os = "linux")]
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -17,11 +15,23 @@ use std::path::Path;
 #[derive(Clone, Copy)]
 pub(crate) enum SourceNar<'a> {
     Bytes(&'a [u8]),
+    /// Bytes in a file. Only verification makes a [PinnedArchive], and it
+    /// checks each block again when it is read.
+    Archive(&'a PinnedArchive),
 }
 
 impl<'a> From<&'a [u8]> for SourceNar<'a> {
     fn from(nar: &'a [u8]) -> Self {
         Self::Bytes(nar)
+    }
+}
+
+impl<'a> From<&'a PinnedArchive> for SourceNar<'a> {
+    fn from(archive: &'a PinnedArchive) -> Self {
+        match archive.resident_nar() {
+            Some(nar) => Self::Bytes(nar),
+            None => Self::Archive(archive),
+        }
     }
 }
 
@@ -36,6 +46,7 @@ impl<'a> SourceNar<'a> {
     pub(crate) fn bytes(self) -> Option<&'a [u8]> {
         match self {
             Self::Bytes(nar) => Some(nar),
+            Self::Archive(_) => None,
         }
     }
 
@@ -43,6 +54,7 @@ impl<'a> SourceNar<'a> {
     pub(crate) fn install(self, store: &Path, path: &str) -> io::Result<InstalledSource> {
         match self {
             Self::Bytes(nar) => install_source_verbatim(store, path, nar),
+            Self::Archive(archive) => install_pinned_source_verbatim(store, path, archive),
         }
     }
 
@@ -50,6 +62,7 @@ impl<'a> SourceNar<'a> {
     pub(crate) fn is(self, other: &[u8]) -> bool {
         match self {
             Self::Bytes(nar) => nar == other,
+            Self::Archive(archive) => archive.nar_hash() == nar_hash(other),
         }
     }
 
@@ -58,6 +71,7 @@ impl<'a> SourceNar<'a> {
     pub(crate) fn store_path(self, name: &str) -> Result<String, BuildError> {
         match self {
             Self::Bytes(nar) => Ok(identity::nar(name, Sha256::digest(nar).into(), &[])?),
+            Self::Archive(archive) => Ok(archive.index()?.named_source_path(name)?),
         }
     }
 
@@ -66,6 +80,7 @@ impl<'a> SourceNar<'a> {
     pub(crate) fn index(self) -> io::Result<LargeSource<'a>> {
         match self {
             Self::Bytes(nar) => LargeSource::verify(nar, &nar_hash(nar)),
+            Self::Archive(archive) => archive.index(),
         }
     }
 }

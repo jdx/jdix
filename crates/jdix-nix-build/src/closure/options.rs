@@ -5,7 +5,6 @@ use crate::{
     Request, ShallowGitSources,
 };
 use jdix_nix_eval::verified::FlakeClosure;
-use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::io::{self, Read};
 use std::path::Path;
@@ -344,7 +343,7 @@ impl<'a> PlanOptions<'a> {
         &self,
         root: &LocalFlake,
         closure: &FlakeClosure,
-    ) -> Result<BTreeMap<String, Cow<'a, [u8]>>, BuildError> {
+    ) -> Result<BTreeMap<String, SourceNar<'a>>, BuildError> {
         let mut sources = match self.inputs {
             Some(inputs) => {
                 if root.lock() != inputs.lock() {
@@ -358,7 +357,7 @@ impl<'a> PlanOptions<'a> {
         };
         if let Some(fetches) = self.fetches {
             for (path, nar) in fetches.plan_sources(closure)? {
-                sources.entry(path).or_insert(Cow::Borrowed(nar));
+                sources.entry(path).or_insert(nar.into());
             }
         }
         Ok(sources)

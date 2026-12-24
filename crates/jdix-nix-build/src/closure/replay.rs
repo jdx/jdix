@@ -27,11 +27,8 @@ pub use imports::DerivationImports;
 // one closure. The planner verifies each store identity.
 type Fetched<'a> = BTreeMap<String, SourceNar<'a>>;
 
-fn borrow_fetched<'a>(fetched: &'a BTreeMap<String, Cow<'a, [u8]>>) -> Fetched<'a> {
-    fetched
-        .iter()
-        .map(|(path, nar)| (path.clone(), nar.as_ref().into()))
-        .collect()
+fn borrow_fetched<'a>(fetched: &Fetched<'a>) -> Fetched<'a> {
+    fetched.clone()
 }
 
 // The fetched trees whose cache metadata `narinfos` did not record. Planning
