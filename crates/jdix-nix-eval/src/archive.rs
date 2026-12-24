@@ -19,7 +19,7 @@ pub enum ArchiveProfile {
     /// set, can have up to 16 MiB each. Depth and stack are those of
     /// [Self::Nixpkgs]. It also limits copied text and lists to 640 MiB and
     /// evaluation to 5,242,880 thunks. The worst hostile expressions measured
-    /// on x86_64 Linux had a peak of 1.8 GiB or took 10 seconds. Don't use it
+    /// on x86_64 Linux had a peak of 1.9 GiB or took 10 seconds. Don't use it
     /// for a source that a project chooses.
     NixpkgsSelection,
 }
@@ -265,7 +265,7 @@ impl ArchiveProfile {
             // most among the common tools: 2.54 billion work units and
             // 594,748,072 copied bytes, 89% of that limit. Three of the
             // random packages need more. The worst hostile expression found
-            // takes 1,851 MiB: dense syntax and many small sets, then one
+            // takes 1,900 MiB: dense syntax and many small sets, then one
             // long string. The slowest one formats floats for 10 seconds.
             ArchiveProfile::NixpkgsSelection => Limits {
                 large_set: true,
