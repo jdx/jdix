@@ -829,5 +829,6 @@ fn bin_sh_builder_requires_sandbox_shell_or_unsandboxed() {
 }
 
 mod attributes;
+mod host_values;
 mod multi;
 mod schedule;

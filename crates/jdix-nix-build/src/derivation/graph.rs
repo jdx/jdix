@@ -690,6 +690,15 @@ impl BuildGraph {
         Ok(root(self.execute(cache, None, StorePlan::execute_built)?))
     }
 
+    /// Fail if any builder would get a value of the host that it may not have.
+    /// Each builder looks again when it starts, but by then others have run.
+    fn check_host_values(&self, var: impl Fn(&str) -> Option<String>) -> Result<(), BuildError> {
+        self.nodes.iter().try_for_each(|node| match &node.recipe {
+            Recipe::Build(drv) => drv.check_impure_values(&var),
+            Recipe::Fixed(_) => Ok(()),
+        })
+    }
+
     /// Like [Self::execute_trusted], realizing fixed-output nodes through
     /// `fetcher` first. Their builders never run and no sandbox gets network
     /// access. Each fixed output is installed from the binary cache if it has
@@ -715,6 +724,8 @@ impl BuildGraph {
         cache: &mut BuildCache,
         mut fetcher: Option<&mut Fetcher<'_>>,
     ) -> Result<Vec<Realized<'_>>, BuildError> {
+        // The question can already build something.
+        self.check_host_values(host_value)?;
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         if let Some(fetcher) = fetcher.as_deref_mut() {
             self.ask_for_go_modules(cache, fetcher, true, StorePlan::execute_built)?;
@@ -882,6 +893,11 @@ impl BuildGraph {
         }
         Ok((outputs, effective))
     }
+}
+
+/// A variable of the host, for a builder.
+fn host_value(name: &str) -> Option<String> {
+    std::env::var(name).ok()
 }
 
 /// The outputs of the last node, the requested root.

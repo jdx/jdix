@@ -12,15 +12,19 @@ mod origin;
 mod own;
 pub(super) mod reference;
 
+use super::failure::Failure;
 use super::notice::printable_text;
-use super::{MAX_ENTRIES, MAX_NAR_BYTES, Request, download_key, forge_archive, git};
+use super::{
+    MAX_ENTRIES, MAX_NAR_BYTES, Request, descriptor_headroom, download_key, forge_archive, get,
+    git, release,
+};
 use crate::BuildError;
 use declare::Declaration;
 use graph::{Edge, Flat, Graph, Node, ROOT};
 use jdix_nix_eval::locked_inputs::{Forge, flake_directory};
 use jdix_store::source::{
-    LargeSource, PinnedArchive, TarballLimits, canonical_nar_hash, nar_from_directory,
-    nar_from_tarball, nar_from_unpinned_tarball,
+    Download, LargeSource, PinnedArchive, Spool, SpoolError, TarballLimits, TarballWork,
+    canonical_nar_hash, nar_from_directory,
 };
 use origin::{Entry, Origin};
 use own::OwnFlakes;
@@ -113,6 +117,7 @@ pub struct FlakeLocker {
     update: Update,
     overrides: Vec<(String, String)>,
     downloaded_root: bool,
+    spool: Option<Spool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -206,7 +211,15 @@ impl FlakeLocker {
             update: Update::None,
             overrides: Vec::new(),
             downloaded_root: false,
+            spool: None,
         }
+    }
+
+    /// Keep a large download and what it unpacks to in temporary files there,
+    /// not in memory. See [crate::SourceCache::spool].
+    pub fn with_spool(mut self, spool: Spool) -> Self {
+        self.spool = Some(spool);
+        self
     }
 
     /// The flake itself was downloaded, so neither its inputs nor its lock can
@@ -300,6 +313,7 @@ impl FlakeLocker {
             olds: Vec::new(),
             overrides: BTreeMap::new(),
             update: &self.update,
+            spool: self.spool.as_ref(),
             copied: HashMap::new(),
             entries: vec![Entry {
                 downloaded: self.downloaded_root,
@@ -631,6 +645,9 @@ struct WantedInput {
     flake: bool,
 }
 
+// Descriptors to leave for requests and temporary files.
+const KEPT_HEADROOM: usize = 64;
+
 /// A resolved source and the files of it the resolver reads.
 struct Fetched<'a> {
     // Kept only for a flake that names relative paths.
@@ -641,10 +658,17 @@ struct Fetched<'a> {
 }
 
 impl<'a> Fetched<'a> {
-    fn set_place(&self, source: Source, flake: bool) {
+    fn set_place(&self, mut source: Source, flake: bool) -> Result<(), BuildError> {
         if flake {
+            // Any number of inputs can stay open.
+            if !source.archive.is_resident()
+                && descriptor_headroom().is_some_and(|free| free < KEPT_HEADROOM)
+            {
+                release(&mut source.archive)?;
+            }
             self.place.replace(own::Place::of_input(source));
         }
+        Ok(())
     }
 
     // Where the relative paths of the flake start, if it names any. Otherwise drop its
@@ -682,6 +706,7 @@ struct Resolver<'a, S> {
     olds: Vec<OldLock>,
     overrides: BTreeMap<Vec<String>, Override>,
     update: &'a Update,
+    spool: Option<&'a Spool>,
     // Old nodes already copied, so shared nodes stay shared.
     copied: HashMap<(usize, usize), usize>,
     // One for each node of `graph`. See [Resolver::create].
@@ -1655,9 +1680,9 @@ where
     ) -> Result<Source, BuildError> {
         let limits = self.limits();
         if optional(original, "type") == Some("path") && names_local_path(original) {
-            resolve_source(&mut self.send, original, limits, label)
+            resolve_source(&mut self.send, original, limits, self.spool, label)
         } else {
-            fetch_locked_source(&mut self.send, locked, limits, label)
+            fetch_locked_source(&mut self.send, locked, limits, self.spool, label)
         }
     }
 
@@ -1752,10 +1777,10 @@ where
         }
         let label = path.join("/");
         let limits = self.limits();
-        let source = resolve_source(&mut self.send, original, limits, &label)?;
+        let source = resolve_source(&mut self.send, original, limits, self.spool, &label)?;
         self.warnings.extend(source.warning.clone());
         let fetched = self.finish(&source, flake, &label)?;
-        fetched.set_place(source, flake);
+        fetched.set_place(source, flake)?;
         self.fetched.insert(key, fetched.clone());
         Ok(fetched)
     }
@@ -1768,9 +1793,9 @@ where
     ) -> Result<Rc<Fetched<'a>>, BuildError> {
         let label = path.join("/");
         let limits = self.limits();
-        let source = fetch_locked_source(&mut self.send, locked, limits, &label)?;
+        let source = fetch_locked_source(&mut self.send, locked, limits, self.spool, &label)?;
         let fetched = self.finish(&source, flake, &label)?;
-        fetched.set_place(source, flake);
+        fetched.set_place(source, flake)?;
         Ok(fetched)
     }
 
@@ -1950,7 +1975,7 @@ pub fn prefetch_flake<R: Read>(
         entries: MAX_ARCHIVE_ENTRIES,
     };
     let label = printable_text(&redact_url(reference));
-    let source = resolve_source(&mut send, &original, limits, &label)?;
+    let source = resolve_source(&mut send, &original, limits, None, &label)?;
     let store_path = source
         .archive
         .index()
@@ -1980,7 +2005,7 @@ pub fn fetch_flake<R: Read>(
         entries: MAX_ARCHIVE_ENTRIES,
     };
     let label = printable_text(&redact_url(reference));
-    let source = resolve_source(&mut send, &original, limits, &label)?;
+    let source = resolve_source(&mut send, &original, limits, None, &label)?;
     let store_path = source
         .archive
         .index()
@@ -2223,20 +2248,21 @@ fn resolve_source<R: Read>(
     send: &mut impl FnMut(&Request<'_>) -> io::Result<R>,
     original: &Attrs,
     limits: TarballLimits,
+    spool: Option<&Spool>,
     label: &str,
 ) -> Result<Source, BuildError> {
     let source = match optional(original, "type").unwrap_or_default() {
-        "github" => github(send, original, limits, label)?,
+        "github" => github(send, original, limits, spool, label)?,
         "git" => git_source(send, original, limits, label)?,
         "path" => path_source(original, limits, label)?,
         "tarball" => {
             only(original, &DOWNLOAD, label)?;
             let url = text(original, "url", label)?;
             let link = OnceLock::new();
-            let bytes = download(send, url, Some(&link), limits, false, label)?;
+            let archive = download(send, url, Some(&link), limits, spool, label)?;
             check_link(optional(original, "rev"), link.get(), label)?;
             let (archive, nar_hash, last_modified) =
-                unpack(&bytes, optional(original, "narHash"), limits, label)?;
+                unpack(archive, optional(original, "narHash"), limits, label)?;
             let mut locked = Attrs::new();
             if last_modified > 0 {
                 locked.insert("lastModified".into(), last_modified.into());
@@ -2260,7 +2286,7 @@ fn resolve_source<R: Read>(
             let bytes = if reference::is_null_device(url) {
                 Vec::new()
             } else {
-                download(send, url, None, limits, true, label)?
+                download_file(send, url, limits, label)?
             };
             let nar_hash = jdix_store::source::nar_hash(&file_nar(&bytes));
             check_pin(original, &nar_hash, label)?;
@@ -2301,6 +2327,7 @@ fn github<R: Read>(
     send: &mut impl FnMut(&Request<'_>) -> io::Result<R>,
     original: &Attrs,
     limits: TarballLimits,
+    spool: Option<&Spool>,
     label: &str,
 ) -> Result<Source, BuildError> {
     only(
@@ -2324,9 +2351,9 @@ fn github<R: Read>(
         }
     };
     let url = forge_archive(Forge::Github, host, owner, repo, &rev);
-    let bytes = download(send, &url, None, limits, false, label)?;
+    let archive = download(send, &url, None, limits, spool, label)?;
     let (archive, nar_hash, last_modified) =
-        unpack(&bytes, optional(original, "narHash"), limits, label)?;
+        unpack(archive, optional(original, "narHash"), limits, label)?;
     let mut locked = Attrs::new();
     copy(original, &mut locked, &["dir", "host", "owner", "repo"]);
     locked.insert("lastModified".into(), last_modified.into());
@@ -2541,6 +2568,7 @@ fn fetch_locked_source<R: Read>(
     send: &mut impl FnMut(&Request<'_>) -> io::Result<R>,
     locked: &Attrs,
     limits: TarballLimits,
+    spool: Option<&Spool>,
     label: &str,
 ) -> Result<Source, BuildError> {
     let nar_hash = text(locked, "narHash", label)?;
@@ -2557,8 +2585,8 @@ fn fetch_locked_source<R: Read>(
             let url = url.flatten().ok_or_else(|| {
                 BuildError::Invalid(format!("input '{label}': no archive to download"))
             })?;
-            let bytes = download(send, &url, None, limits, false, label)?;
-            unpack(&bytes, Some(nar_hash), limits, label)?.0
+            let archive = download(send, &url, None, limits, spool, label)?;
+            unpack(archive, Some(nar_hash), limits, label)?.0
         }
         "git" => {
             text(locked, "url", label)?;
@@ -2638,36 +2666,52 @@ fn download<R: Read>(
     url: &str,
     link: Option<&OnceLock<String>>,
     limits: TarballLimits,
-    file: bool,
+    spool: Option<&Spool>,
     label: &str,
-) -> Result<Vec<u8>, BuildError> {
+) -> Result<Download, BuildError> {
     // A compressed archive can exceed its NAR through headers, padding and
     // incompressible content.
-    let max = if file {
-        limits.nar_bytes.min(MAX_FILE)
-    } else {
-        limits.nar_bytes + limits.nar_bytes / 4 + (1 << 20)
-    };
+    let max = limits.nar_bytes + limits.nar_bytes / 4 + (1 << 20);
+    let archive = send(&Request { link, ..get(url) })
+        .and_then(|response| Download::read(response, max, spool))
+        .map_err(|source| {
+            if SpoolError::is_in(&source) {
+                return source.into();
+            }
+            BuildError::Fetch {
+                url: redact_url(url),
+                source,
+            }
+        })?;
+    if archive.len() > max {
+        return Err(too_large(label));
+    }
+    Ok(archive)
+}
+
+// A plain file input is small, so it stays in memory.
+fn download_file<R: Read>(
+    send: &mut impl FnMut(&Request<'_>) -> io::Result<R>,
+    url: &str,
+    limits: TarballLimits,
+    label: &str,
+) -> Result<Vec<u8>, BuildError> {
+    let max = limits.nar_bytes.min(MAX_FILE);
     let mut bytes = Vec::new();
-    send(&Request {
-        url,
-        headers: &[],
-        body: None,
-        final_url: None,
-        link,
-        hosts: None,
-    })
-    .and_then(|response| response.take(max as u64 + 1).read_to_end(&mut bytes))
-    .map_err(|source| BuildError::Fetch {
-        url: redact_url(url),
-        source,
-    })?;
+    send(&get(url))
+        .and_then(|response| response.take(max as u64 + 1).read_to_end(&mut bytes))
+        .map_err(|source| BuildError::Fetch {
+            url: redact_url(url),
+            source,
+        })?;
     if bytes.len() > max {
-        return Err(BuildError::Invalid(format!(
-            "input '{label}': download exceeds the size limit"
-        )));
+        return Err(too_large(label));
     }
     Ok(bytes)
+}
+
+fn too_large(label: &str) -> BuildError {
+    BuildError::Invalid(format!("input '{label}': download exceeds the size limit"))
 }
 
 // If the server names an immutable link of an archive, Nix takes the commit from
@@ -2713,30 +2757,20 @@ fn check_link(
 
 // Unpack an archive. With a pinned hash the NAR must match it.
 fn unpack(
-    bytes: &[u8],
+    archive: Download,
     pinned: Option<&str>,
     limits: TarballLimits,
     label: &str,
 ) -> Result<(PinnedArchive, String, u64), BuildError> {
-    let fail = |err: io::Error| {
-        let message = format!("input '{label}': {err}");
-        match err.kind() {
-            io::ErrorKind::Unsupported => BuildError::Unsupported(message),
-            _ => BuildError::Invalid(message),
-        }
-    };
-    match pinned {
-        Some(hash) => {
-            // Without a digest, the text matches no source.
-            let hash = canonical_nar_hash(hash).unwrap_or_else(|| hash.to_owned());
-            let tarball = nar_from_tarball(bytes, &hash, limits).map_err(fail)?;
-            Ok((tarball.archive, hash, tarball.last_modified))
-        }
-        None => {
-            let (tarball, hash) = nar_from_unpinned_tarball(bytes, limits).map_err(fail)?;
-            Ok((tarball.archive, hash, tarball.last_modified))
-        }
-    }
+    // Without a digest, the text matches no source.
+    let hash = pinned.map(|hash| canonical_nar_hash(hash).unwrap_or_else(|| hash.to_owned()));
+    let tarball = archive
+        .unpack(hash.as_deref(), limits, &mut TarballWork::default())
+        .map_err(|err| {
+            BuildError::from(Failure::archive(&err, format!("input '{label}': {err}")))
+        })?;
+    let hash = hash.unwrap_or_else(|| tarball.archive.nar_hash());
+    Ok((tarball.archive, hash, tarball.last_modified))
 }
 
 // The NAR of one non-executable regular file.

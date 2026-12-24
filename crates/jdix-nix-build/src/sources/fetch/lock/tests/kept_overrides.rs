@@ -228,7 +228,7 @@ fn an_override_that_cannot_be_locked_stops_the_update() {
             nar_bytes: MAX_NAR_BYTES,
             entries: MAX_ENTRIES,
         };
-        let source = resolve_source(&mut request, &attrs, limits, "mine").unwrap();
+        let source = resolve_source(&mut request, &attrs, limits, None, "mine").unwrap();
         old["nodes"]["mine"]["locked"] = Value::Object(source.locked);
         let locker = FlakeLocker::new(&root, Some(&old.to_string())).update_inputs(["mine/dep"]);
         let err = locker.resolve(offline).unwrap_err().to_string();
@@ -680,7 +680,7 @@ fn an_update_keeps_the_entry_of_an_override_with_a_registry_name() {
             nar_bytes: MAX_NAR_BYTES,
             entries: MAX_ENTRIES,
         };
-        let source = resolve_source(&mut request, &attrs, limits, name).unwrap();
+        let source = resolve_source(&mut request, &attrs, limits, None, name).unwrap();
         nodes[name] = json!({ "original": attrs, "locked": source.locked });
     }
     nodes["root"] = json!({ "inputs": { "mine": "mine" } });

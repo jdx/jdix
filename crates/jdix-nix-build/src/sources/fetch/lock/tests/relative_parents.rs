@@ -168,7 +168,9 @@ pub(super) fn nested_tarball(files: &[(&str, &str)]) -> (Vec<u8>, String) {
         nar_bytes: MAX_NAR_BYTES,
         entries: MAX_ENTRIES,
     };
-    let hash = nar_from_unpinned_tarball(&tarball, limits).unwrap().1;
+    let hash = jdix_store::source::nar_from_unpinned_tarball(&tarball, limits)
+        .unwrap()
+        .1;
     (tarball, hash)
 }
 

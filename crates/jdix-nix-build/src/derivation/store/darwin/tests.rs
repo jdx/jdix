@@ -1277,6 +1277,8 @@ fn stale_recovery_resumes_removing_directory_on_retry() {
 
     fs::DirBuilder::new().mode(0o700).create(top).unwrap();
     fs::write(top.join("leftover"), "x").unwrap();
+    // As a builder may leave it. macOS 15 refuses to rename it like this.
+    fs::set_permissions(top, fs::Permissions::from_mode(0o500)).unwrap();
     leave_store(Some(ours));
     record_created(top);
 

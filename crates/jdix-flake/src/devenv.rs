@@ -1050,6 +1050,7 @@ fn local_plan(
     let recorded = recorded?;
     session.warn_skipped(&evaluation.flake, inputs);
     crate::realise::check_offline_for_plan(session.settings.offline, recorded.plan())?;
+    session.check_network_trust(&evaluation.flake, recorded.plan())?;
     crate::realise::announce(&*session.report, recorded.plan());
     let mut send = session.sender();
     let (plan, _receipt) = session.asking_for_go_modules(&evaluation.flake, |ask| {
