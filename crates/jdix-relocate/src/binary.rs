@@ -1007,9 +1007,12 @@ fn check_segments<Elf: FileHeader>(
     let header =
         read(0, size_of::<Elf>() as u64).ok_or_else(|| invalid("invalid ELF header size"))?;
     let header = Elf::parse(&*header).map_err(malformed)?;
-    // 32-bit x86 programs and libraries, as in nixpkgs' pkgsi686Linux.
-    if !header.is_class_64() && header.e_machine(endian) != elf::EM_386 {
-        return Err(unsupported("32-bit ELF for a machine other than x86"));
+    // 32-bit programs and libraries for x86, as in nixpkgs' pkgsi686Linux, and
+    // for ARM, as in the C library of its cross compilers.
+    if !header.is_class_64() && !matches!(header.e_machine(endian), elf::EM_386 | elf::EM_ARM) {
+        return Err(unsupported(
+            "32-bit ELF for a machine other than x86 and ARM",
+        ));
     }
     // Only [archive::rewrite_object] checks these, and it needs all the bytes.
     if header.e_type(endian) == elf::ET_REL {
