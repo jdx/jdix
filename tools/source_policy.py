@@ -384,14 +384,43 @@ GITHUB = ({"-t", "--title", "-b", "--body", "-F", "--body-file", "-B", "--base",
           {"-d", "--draft"})
 
 
-def option_values(words, letter, *names):
-    """The values of an option with these names, whose short form can end a group of letters, as in -aF."""
-    for word, after in zip(words, [*words[1:], ""]):
+# Options whose value is a file to read, and those whose value is something else.
+FILES = {
+    "grep": ({"f", "--file"}, {*"emABC", "--regexp", "--include", "--exclude", "--exclude-dir", "--max-count"}),
+    "rg": ({"f", "--file"}, {*"egtTmrABC", "--regexp", "--glob", "--iglob", "--type", "--type-not", "--max-count", "--replace", "--sort"}),
+    "sed": ({"f", "--file"}, {"e", "--expression"}),
+    "git commit": ({"F", "t", "--file", "--template"}, {"m", "--message", "--author", "--date", "--trailer"}),
+    "gh": ({"F", "--body-file", "--notes-file"}, {*"tb", "--title", "--body", "--notes"}),
+}
+
+
+def split_arguments(words, files, texts, suffix=""):
+    """The arguments, the values of options that name a file, and the names of all options with a value.
+
+    An option with a value ends a group of letters, as in -aF. So does one with an optional suffix."""
+    others, paths, names, waiting = [], [], set(), None
+    for n, word in enumerate(words):
+        if waiting:
+            paths += [word] if waiting in files else []
+            waiting = None
+            continue
+        if word == "--":
+            others += words[n + 1:]
+            break
+        if not word.startswith("-") or word == "-":
+            others += [word]
+            continue
         name, equals, value = word.partition("=")
-        if name in names:
-            yield value if equals else after
-        elif short := re.fullmatch(rf"-[A-Za-z]*?{letter}(.*)", word, re.S):
-            yield short[1] or after
+        if not word.startswith("--"):
+            name = next((letter for letter in word[1:] if letter in files | texts or letter in suffix), "")
+            value = word[1:].partition(name)[2] if name else ""
+        if name in files | texts:
+            names.add(name)
+            if value or equals and word.startswith("--"):
+                paths += [value] if name in files else []
+            else:
+                waiting = name
+    return others, paths, names
 
 
 def read_paths(words):
@@ -410,27 +439,18 @@ def read_paths(words):
     elif name == "find":
         places += rest[:next((n for n, word in enumerate(rest) if word.startswith("-")), None)]
     elif name in ("grep", "egrep", "fgrep", "rg", "sed", "git grep"):
-        known = GIT["grep"] if name == "git grep" else READERS.get(name)
-        found = options(rest, *known) if known else None
-        if found is not None:
-            others, given = [value for option, value in found if option is None], any(option in ("-e", "-f") for option, _ in found)
-        else:
-            # Not all options are known here. A number is the value of one.
-            others = [word for word in rest if not word.startswith("-") and not word.isdigit()]
-            given = any(re.match(r"-[A-Za-z]*[ef]|--(?:regexp|expression|file)\b", word) for word in rest)
-        # Without an option for the pattern, it is the first of them.
-        places += others if given else others[1:]
-        places += option_values(rest, "f", "--file") if name != "sed" else ()
-    elif name == "git commit":
-        places += option_values(rest, "F", "--file", "--template")
-    elif name == "gh" and rest[:1] != ["api"]:
-        places += option_values(rest, "F", "--body-file", "--notes-file")
+        others, paths, names = split_arguments(rest, *FILES.get(name, FILES["grep"]), "i" if name == "sed" else "")
+        # A number is the value of an option that is not known here. Without an option for the pattern, it is the first argument.
+        others = [word for word in others if word and not word.isdigit()]
+        places += paths + (others if names & {"e", "f", "--regexp", "--expression", "--file"} else others[1:])
+    elif name == "git commit" or name == "gh" and rest[:1] != ["api"]:
+        places += split_arguments(rest, *FILES[name])[1]
     return places
 
 
 def clone_in(places):
     """The repository of an implementation if one of these paths has its name, or None."""
-    found = [UPSTREAM.search(place) for place in places]
+    found = [UPSTREAM.search(place) or UPSTREAM.search(os.path.normpath(place)) for place in places]
     return next((match[0] for match in found if match), None)
 
 
