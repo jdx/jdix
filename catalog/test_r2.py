@@ -485,6 +485,58 @@ class RowsTest(unittest.TestCase):
         self.assertEqual(kinds.count("tools"), 2)
         self.assertLessEqual(kinds.count("buckets"), 3)
 
+    def test_only_version_bumps_of_approved_tools_are_routine(self):
+        def pin(version, system="x86_64-linux", **changes):
+            flake = {"type": "github", "owner": "NixOS", "repo": "nixpkgs", "rev": version * 40}
+            return {"tool": "jq", "attr": "jq", "output": "bin", "system": system, "version": version,
+                    "store_path": f"/nix/store/{version}-{system}", "flake": flake, **changes}
+
+        def best(row):
+            return {"preferred": row}
+
+        mac = pin("1", "aarch64-darwin")
+        fork = {**pin("3")["flake"], "owner": "someone"}
+        old = [mac, pin("1"), best(pin("2"))]
+        kept = [mac, pin("1"), pin("2")]
+        cases = {
+            "one system": (kept + [best(pin("3"))], True),
+            "both systems": (kept + [best(pin("3")), best(pin("3", "aarch64-darwin"))], True),
+            "history dropped": ([mac, pin("2"), best(pin("3"))], False),
+            "history rewritten": ([mac, pin("1", store_path="/nix/store/x"), pin("2"), best(pin("3"))], False),
+            "duplicated pin": (kept + [pin("1"), best(pin("3"))], False),
+            "older pin preferred": ([mac, best(pin("1")), pin("2")], False),
+            "new pin not preferred": (old + [pin("3")], False),
+            "two new pins": (kept + [pin("3"), best(pin("4"))], False),
+            "rebuild of a version": (kept + [best(pin("2", store_path="/nix/store/x"))], False),
+            "other attribute": (kept + [best(pin("3", attr="jq_2"))], False),
+            "other output": (kept + [best(pin("3", output="out"))], False),
+            "other flake": (kept + [best(pin("3", flake=fork))], False),
+            "new system": (kept + [best(pin("3")), pin("3", "x86_64-darwin")], False),
+            "system dropped": ([pin("1"), pin("2"), best(pin("3"))], False),
+        }
+        tools = {**self.tools, "jq": compact(old)}
+        base = self.review("jq-base", tools)
+        self.served = dict(self.objects)
+
+        def routine(name, head):
+            bundle = self.review(name, head).parent
+            for key, data in self.objects.items():
+                (bundle / key).parent.mkdir(parents=True, exist_ok=True)
+                (bundle / key).write_bytes(data)
+            with patch.object(r2, "_public", side_effect=self.public), contextlib.redirect_stderr(io.StringIO()):
+                return rows.routine(base, bundle, self.dir / f"{name}-store")
+
+        bumped = {**tools, "jq": compact(kept + [best(pin("3"))])}
+        for name, (new, expected) in cases.items():
+            with self.subTest(name):
+                self.assertIs(routine(name, {**tools, "jq": compact(new)}), expected)
+        self.assertFalse(routine("unchanged", tools))
+        self.assertFalse(routine("added", {**bumped, "new": compact([pin("1", tool="new")])}))
+        self.assertFalse(routine("removed", {k: v for k, v in bumped.items() if k != "tool-1"}))
+        # Without the base rows every tool counts as added.
+        self.served = {}
+        self.assertFalse(routine("unreadable", bumped))
+
     def test_stage_uploads_only_changed_objects_and_the_root_last(self):
         bundle = self.bundle(self.changed())
         uploads = []
