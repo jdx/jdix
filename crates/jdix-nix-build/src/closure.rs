@@ -2,7 +2,8 @@
 
 use crate::derivation::store::{private_dir, relocate_objects, store_dir, store_name};
 use crate::derivation::{
-    Download, InlineMirrors, Refusal, fetch_input, supplied_nar_hash, validate_fixed_build_json,
+    Download, InlineMirrors, Refusal, check_go_builder, fetch_input, supplied_nar_hash,
+    validate_fixed_build_json,
 };
 #[cfg(target_os = "linux")]
 use crate::sandbox::NetworkHelper;
@@ -624,6 +625,11 @@ impl ClosurePlan {
                 chosen_outs.insert(out_path, drv);
             }
             for drv in started {
+                // Before anything is installed for it. A replay starts none.
+                if fixed_builders != FixedBuilders::Replay {
+                    let json = serde_json::to_string(&closure.derivations[drv].json)?;
+                    check_go_builder(drv, base(drv), &json)?;
+                }
                 // From here on this is a build like any other.
                 fixed.remove(drv);
                 run.insert(base(drv).to_owned());

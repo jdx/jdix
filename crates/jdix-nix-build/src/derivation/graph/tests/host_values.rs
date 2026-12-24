@@ -67,3 +67,36 @@ fn only_values_that_a_builder_asks_for_are_checked() {
     let without = BuildGraph::from_json(&doc, ROOT, &builds, &inputs).unwrap();
     assert!(check(&without, "GOPROXY").is_ok());
 }
+
+/// A plan can wait while the settings change.
+#[test]
+fn private_go_modules_stop_the_graph_before_any_build() {
+    // Setting a variable is only safe for another process.
+    if std::env::var("GOPRIVATE").as_deref() != Ok("private.example") {
+        let name = std::thread::current().name().unwrap().to_owned();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &name])
+            .env("GOPRIVATE", "private.example")
+            .env("GOENV", "off")
+            .env_remove("GOPROXY")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    let tmp = temp_dir();
+    let (builds, inputs) = fixture(&tmp.path().canonicalize().unwrap(), b"never executed");
+    // It asks for GOPROXY, so it may have Go.
+    let graph = graph(&builds, &inputs);
+    let error = graph
+        .execute(&mut BuildCache::default(), None, |plan| {
+            panic!("{} started", plan.recipe_id())
+        })
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(
+        error.contains(LEFT) && error.contains("GOPRIVATE says"),
+        "{error}"
+    );
+}

@@ -16,6 +16,7 @@ pub use develop::{
 };
 
 mod fixed;
+mod go_builder;
 mod graph;
 mod native;
 mod output_checks;
@@ -881,6 +882,15 @@ pub(crate) fn validate_store_build_json(name: &str, text: &str) -> Result<(), Bu
 
 /// Whether the builder of a fixed-output derivation can run, or why not.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+/// Fail if the builder of this fixed output may ask for Go modules that the
+/// user's Go settings keep private. `path` is that of the derivation.
+pub(crate) fn check_go_builder(path: &str, name: &str, text: &str) -> Result<(), BuildError> {
+    match go_builder::GoBuilder::new(path, &Derivation::parse_fixed(name, text)?) {
+        Some(builder) => builder.check(|name| std::env::var_os(name)),
+        None => Ok(()),
+    }
+}
+
 pub(crate) fn validate_fixed_build_json(name: &str, text: &str) -> Result<(), BuildError> {
     Derivation::parse_fixed(name, text)?.validate_store_build(name)
 }

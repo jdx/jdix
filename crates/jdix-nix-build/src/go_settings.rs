@@ -52,19 +52,59 @@ impl GoSettings {
 
     /// Like [Self::from_env], for the environment that `var` looks up.
     pub fn from_vars(var: impl Fn(&str) -> Option<OsString>) -> Result<Self, BuildError> {
-        let var = |name: &str| var(name).filter(|value| !value.is_empty());
-        let file = match env_file(std::env::consts::OS, &var) {
-            Some(path) => read(path)?,
-            None => Vec::new(),
+        let [goproxy, goprivate, gonoproxy] = values(NAMES, var)?;
+        Ok(Self::new(&goproxy, &goprivate, &gonoproxy))
+    }
+
+    /// Why these settings, read as in [Self::from_vars], keep a builder from
+    /// starting that may ask for any Go module, each with the variable to set if
+    /// the public servers may learn the names. Unlike jdix, such a builder also
+    /// asks Go's checksum database, and it sees none of these settings. Only
+    /// `GOPROXY` reaches it, from the environment and if `gets_proxy`.
+    pub(crate) fn builder_refusals(
+        var: impl Fn(&str) -> Option<OsString>,
+        gets_proxy: bool,
+    ) -> Result<Vec<(String, &'static str)>, BuildError> {
+        let gets_proxy = gets_proxy && var("GOPROXY").is_some_and(|value| !value.is_empty());
+        let names = ["GOPROXY", "GOPRIVATE", "GONOPROXY", "GONOSUMDB", "GOSUMDB"];
+        let [goproxy, goprivate, gonoproxy, gonosumdb, gosumdb] = values(names, var)?;
+        let settings = Self::new(&goproxy, &goprivate, &gonoproxy);
+        // Go's word for an empty list, as an empty value counts as unset. A
+        // pattern that Go can't read was meant to keep a name private too.
+        let private = |list: &str| {
+            list.split(',')
+                .map(|text| text.trim().trim_end_matches('/'))
+                .any(|text| !text.is_empty() && text != "none")
         };
-        let [goproxy, goprivate, gonoproxy] = NAMES.map(|name| {
-            let value = match var(name) {
-                Some(value) => value.into_string().ok(),
-                None => String::from_utf8(in_file(&file, name).to_owned()).ok(),
-            };
-            value.ok_or_else(|| BuildError::Invalid(format!("{name} is not valid UTF-8")))
-        });
-        Ok(Self::new(&goproxy?, &goprivate?, &gonoproxy?))
+        let mut refusals = Vec::new();
+        if private(&goprivate) && (gonoproxy.is_empty() || gonosumdb.is_empty()) {
+            let reason = "GOPRIVATE says that some modules are private";
+            refusals.push((reason.to_owned(), "GOPRIVATE=none"));
+        }
+        if private(&gonoproxy) {
+            let reason = "GONOPROXY keeps some modules from a proxy";
+            refusals.push((reason.to_owned(), "GONOPROXY=none"));
+        }
+        if private(&gonosumdb) {
+            let reason = "GONOSUMDB keeps some modules from the checksum database";
+            refusals.push((reason.to_owned(), "GONOSUMDB=none"));
+        }
+        if let Some(proxy) = settings.other_proxy() {
+            let public = "GOPROXY=https://proxy.golang.org";
+            if !gets_proxy || ["'off'", "no proxy"].contains(&proxy.to_ascii_lowercase().as_str()) {
+                let reason = match gets_proxy {
+                    true => format!("GOPROXY names {proxy}"),
+                    false => format!(
+                        "GOPROXY names {proxy} first, and it is not sure that this builder uses that"
+                    ),
+                };
+                refusals.push((reason, public));
+            } else if !["", "sum.golang.org"].contains(&gosumdb.trim()) {
+                let reason = "GOSUMDB is not sum.golang.org, which this builder would ask";
+                refusals.push((reason.to_owned(), "GOSUMDB=sum.golang.org"));
+            }
+        }
+        Ok(refusals)
     }
 
     /// Whether the public proxy may be asked for all of these modules, given as
@@ -364,6 +404,26 @@ impl std::error::Error for GoRefusal {}
 
 /// Where `go env -w` writes on `os`: see `go help env` and Go's
 /// `os.UserConfigDir`.
+fn values<const N: usize>(
+    names: [&str; N],
+    var: impl Fn(&str) -> Option<OsString>,
+) -> Result<[String; N], BuildError> {
+    let var = |name: &str| var(name).filter(|value| !value.is_empty());
+    let file = match env_file(std::env::consts::OS, &var) {
+        Some(path) => read(path)?,
+        None => Vec::new(),
+    };
+    let mut values = [const { String::new() }; N];
+    for (name, value) in names.into_iter().zip(&mut values) {
+        let set = match var(name) {
+            Some(set) => set.into_string().ok(),
+            None => String::from_utf8(in_file(&file, name).to_owned()).ok(),
+        };
+        *value = set.ok_or_else(|| BuildError::Invalid(format!("{name} is not valid UTF-8")))?;
+    }
+    Ok(values)
+}
+
 fn env_file(os: &str, var: &impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
     if let Some(file) = var("GOENV") {
         return (file != "off").then(|| file.into());

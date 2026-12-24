@@ -26,7 +26,7 @@ impl Go {
     }
 
     /// Refused without a question or a single request.
-    fn kept(&self, vars: &[(&str, &str)], args: &[&str]) -> String {
+    pub(super) fn kept(&self, vars: &[(&str, &str)], args: &[&str]) -> String {
         let out = self.with(vars, args);
         let err = stderr(&out);
         assert_eq!(out.status.code(), Some(1), "{vars:?}: {err}");
@@ -36,7 +36,7 @@ impl Go {
     }
 
     /// Where `go env -w` writes for the user of the tests.
-    fn env_file(&self) -> std::path::PathBuf {
+    pub(super) fn env_file(&self) -> std::path::PathBuf {
         let dir = match cfg!(target_os = "macos") {
             true => self.fx.base.join("home/Library/Application Support"),
             false => self.fx.config.clone(),
@@ -45,7 +45,7 @@ impl Go {
         dir.join("go/env")
     }
 
-    fn allow(&self, grants: &[&str]) {
+    pub(super) fn allow(&self, grants: &[&str]) {
         assert_success(&self.jdix(&["trust"]));
         for grant in grants {
             assert_success(&self.jdix(&["trust", "--allow", grant]));

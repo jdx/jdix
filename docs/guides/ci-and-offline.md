@@ -50,7 +50,7 @@ env:
 
 ### Go modules in CI
 
-Public Go modules need no grant: `jdix` gets them from `proxy.golang.org` and prints a line that says so. If the job sets `GOPRIVATE`, `GONOPROXY` or `GOPROXY`, the build stops before it sends a name if it needs a module that these keep from the public proxy ([details](../architecture/security.md#go-modules)). To let the proxy learn these names anyway, allow the module paths: `jdix trust --allow 'go-proxy:module=github.com/acme/*'`. A remote flake cannot get this grant: clone it and build the clone.
+Public Go modules need no grant: `jdix` gets them from `proxy.golang.org` and prints a line that says so. If the job sets `GOPRIVATE`, `GONOPROXY` or `GOPROXY`, the build stops before it sends a name if it needs a module that these keep from the public proxy ([details](../architecture/security.md#go-modules)). To let the proxy learn these names anyway, allow the module paths: `jdix trust --allow 'go-proxy:module=github.com/acme/*'`. A remote flake cannot get this grant: clone it and build the clone. A Go fetcher that `jdix` can't replace, such as a `goModules` with its own `installPhase`, is refused with such settings, and no grant changes that.
 
 With [`strict-trust`](../architecture/security.md#strict-trust), a yes covers only the current code, so a job needs a new one after each change to its dev shell. For CI, leave it off, unless that is what you want.
 

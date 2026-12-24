@@ -1,4 +1,5 @@
 use super::fixed::{Fetcher, Fixed, FixedSource, InlineMirrors, declared_out, is_fixed};
+use super::go_builder::GoBuilder;
 use super::store::{Built, Pool, StoreInputs, StoreOutputs, StorePlan, check_references};
 use super::store::{LocalObject, check_sandbox_paths, private_dir};
 use super::{Derivation, STORE};
@@ -708,6 +709,21 @@ impl BuildGraph {
         })
     }
 
+    /// Fail if any builder with network access may ask for Go modules that the
+    /// user's Go settings, read with `var`, keep private. Planning has checked
+    /// that, but a plan can wait. Each builder looks again when it starts, and
+    /// then knows all its inputs.
+    fn check_go_settings(
+        &self,
+        var: impl Fn(&str) -> Option<std::ffi::OsString>,
+    ) -> Result<(), BuildError> {
+        self.nodes.iter().try_for_each(|node| match &node.recipe {
+            Recipe::Build(drv) => GoBuilder::new(&format!("{STORE}{}", node.name), drv)
+                .map_or(Ok(()), |builder| builder.check(&var)),
+            Recipe::Fixed(_) => Ok(()),
+        })
+    }
+
     /// Like [Self::execute_trusted], realizing fixed-output nodes through
     /// `fetcher` first. Their builders never run and no sandbox gets network
     /// access. Each fixed output is installed from the binary cache if it has
@@ -735,6 +751,7 @@ impl BuildGraph {
     ) -> Result<Vec<Realized<'_>>, BuildError> {
         // The question can already build something.
         self.check_host_values(host_value)?;
+        self.check_go_settings(|name| std::env::var_os(name))?;
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         if let Some(fetcher) = fetcher.as_deref_mut() {
             self.ask_for_go_modules(cache, fetcher, true, StorePlan::execute_built)?;

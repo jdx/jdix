@@ -199,6 +199,8 @@ The sandbox is that of other builds, with network access:
 
 A Go module from `fetchgo` that needs a `PublicGoProxy` approval is not left to its builder. Other builders may contact any host, the Go proxy included.
 
+A builder that may have Go fails with `BuildError::Unsupported` if the user's Go settings (`GOPRIVATE`, `GONOPROXY`, `GONOSUMDB`, or `GOPROXY` with another proxy that the builder does not get) keep any name from the servers that Go would ask, or if they can't be read. They come from the environment of this process and the file of `go env -w`, as in `GoSettings::from_env`. The modules it asks for are unknown, so neither a `PublicGoProxy` nor other settings that the host chose for its own approval change that. A builder counts if its name is that of Go modules, it has a Go toolchain among its inputs, or its derivation mentions a Go command or a Go variable, all checked during planning, and also if a store object that it sees has a `bin/go`, checked right before it starts. Restoring a finished build and outputs from the binary cache need no check.
+
 A lockfile that a native fetcher refuses only when it reads it, after planning, does not fall back to the builder.
 
 ### Run the sandbox tests

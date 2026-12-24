@@ -1537,6 +1537,66 @@ fn unknown_fetchers_run_their_builder_only_if_the_host_allows_it() {
     assert!(!cache.requested(PASST));
 }
 
+/// jdix can't see which modules a builder asks for. Nothing is installed for it.
+#[test]
+fn a_builder_with_go_is_refused_if_modules_are_private() {
+    const CHILD: &str = "JDIX_TEST_GO_BUILDER_CHILD";
+    const NAME: &str = "fixed::a_builder_with_go_is_refused_if_modules_are_private";
+    // The environment is that of a whole process.
+    let Some(case) = std::env::var_os(CHILD) else {
+        let home = tempfile::tempdir().unwrap();
+        let file = home.path().join("env");
+        std::fs::write(&file, "GOPRIVATE=private.example\n").unwrap();
+        let file = file.to_str().unwrap();
+        for (case, goenv, goprivate) in [
+            ("refused", "off", "private.example"),
+            ("refused", file, ""),
+            ("refused", "relative", ""),
+            ("planned", "off", ""),
+            ("planned", file, "none"),
+        ] {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", NAME, "--test-threads=1"])
+                .env(CHILD, case)
+                .env("GOENV", goenv)
+                .env("GOPRIVATE", goprivate)
+                .env_remove("GOPROXY")
+                .env_remove("GONOPROXY")
+                .env_remove("GONOSUMDB")
+                .status()
+                .unwrap();
+            assert!(status.success(), "{case} {goenv} {goprivate}");
+        }
+        return;
+    };
+    let plan = |closure: &FlakeClosure, cached: &[&str]| {
+        let mut cache = FakeCache::new();
+        populate(&mut cache, b"", &[BUSYBOX, BUILDER, STDENV, TOOL]);
+        populate(&mut cache, b"", cached);
+        add_passt(&mut cache);
+        let plan = plan_with_builders(&Dirs::new(), closure, &cache);
+        (plan, cache.requested(PASST))
+    };
+    let with_go = with_custom_fetcher("go mod download");
+    let (result, helper) = plan(&with_go, &[]);
+    if case == "refused" {
+        let error = result.err().unwrap();
+        assert!(
+            matches!(&error, BuildError::Unsupported(m) if m.starts_with(SRC_DRV)
+                && m.contains("may get Go modules (it runs go)")),
+            "{error}"
+        );
+        assert!(!helper);
+    } else {
+        assert_eq!(result.unwrap().network_builds(), [SRC_DRV]);
+    }
+    // Any other builder still runs, and a cached output needs none.
+    let (result, _) = plan(&with_custom_fetcher("npm ci"), &[]);
+    assert_eq!(result.unwrap().network_builds(), [SRC_DRV]);
+    let (result, _) = plan(&with_go, &[src()]);
+    assert!(result.unwrap().network_builds().is_empty());
+}
+
 /// `pasta` runs on the host, so a trusted key for packages is not enough.
 #[cfg(target_os = "linux")]
 #[test]

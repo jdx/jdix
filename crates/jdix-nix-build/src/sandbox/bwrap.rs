@@ -1682,6 +1682,7 @@ mod tests {
             configd: false,
             pin: None,
             host_variables: Vec::new(),
+            go: None,
             #[cfg(target_os = "linux")]
             network: None,
         }

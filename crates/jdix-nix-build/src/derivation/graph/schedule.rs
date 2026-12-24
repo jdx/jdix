@@ -175,6 +175,7 @@ impl BuildGraph {
         execute: impl Fn(StorePlan) -> Result<Built, BuildError> + Sync,
     ) -> Result<Vec<NodeOutputs>, BuildError> {
         self.check_host_values(host_value)?;
+        self.check_go_settings(|name| std::env::var_os(name))?;
         let limits = Limits::new(self.max_jobs, self.cores, self.builds());
         if limits.jobs > 1 {
             self.run_concurrently(BUILDING, cache, fetcher, limits, execute)

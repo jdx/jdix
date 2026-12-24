@@ -134,6 +134,8 @@ pub struct StorePlan {
     pub(crate) pin: Option<crate::derivation::Pin>,
     /// The variables such a builder gets from the host.
     pub(crate) host_variables: Vec<String>,
+    /// Whether such a builder may get Go modules.
+    pub(crate) go: Option<super::go_builder::GoBuilder>,
     /// Gives such a builder its network.
     #[cfg(target_os = "linux")]
     pub(crate) network: Option<crate::sandbox::NetworkHelper>,
@@ -729,6 +731,7 @@ impl StorePlan {
                 .into_iter()
                 .map(str::to_owned)
                 .collect(),
+            go: super::go_builder::GoBuilder::new(&drv.name, drv),
             #[cfg(target_os = "linux")]
             network: None,
         })
@@ -850,6 +853,9 @@ impl StorePlan {
         #[cfg(target_os = "linux")]
         if self.linux32 {
             crate::sandbox::check_linux32()?;
+        }
+        if let Some(builder) = &self.go {
+            builder.check_inputs(self.closure.values(), |name| std::env::var_os(name))?;
         }
         for name in std::mem::take(&mut self.host_variables) {
             // Like the number of cores, not part of the recipe ID: whatever
