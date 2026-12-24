@@ -151,6 +151,9 @@ pub struct Context {
     /// The command of jdix itself that can trust a project when a person types
     /// it. None for the Nix-compatible commands and all others.
     pub typed: Option<&'static str>,
+    /// Whether the command prints an environment for a shell to load, as on
+    /// every `cd`.
+    pub loads: bool,
 }
 
 impl Context {
@@ -244,6 +247,7 @@ impl Context {
             cache_dir,
             go_said: std::cell::Cell::new(false),
             offline: self.globals.offline,
+            network: decide::Network::new(self),
         };
         Ok((settings, report, trust))
     }
@@ -468,6 +472,7 @@ fn run(program: Program, argv: &[OsString]) -> Result<()> {
         globals: split.globals,
         config,
         typed: None,
+        loads: matches!(cli.command, Command::PrintDevEnv(_)),
     };
     strict::tell(&ctx);
     let trailing = split.trailing;

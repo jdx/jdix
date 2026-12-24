@@ -410,9 +410,13 @@ impl<'a> Entry<'a> {
             Kind::Directory => Node::Directory(BTreeMap::new()),
             Kind::File { executable } => Node::Regular {
                 executable,
-                contents: tree
-                    .data
-                    .read_entry(&mut limited, self.size, tree.limits.nar_bytes)?,
+                contents: tree.data.read_entry(
+                    &mut limited,
+                    self.size,
+                    tree.limits.nar_bytes,
+                    #[cfg(any(target_os = "linux", target_os = "macos"))]
+                    tree.spool.as_ref(),
+                )?,
             },
             Kind::Symlink => {
                 let mut target = Vec::new();

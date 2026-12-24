@@ -82,18 +82,45 @@ const IMPURE_VARIABLES: [&str; 11] = [
 ];
 
 /// The `value` of the host for a variable of [IMPURE_VARIABLES] that a builder
-/// is about to get. One with a password is refused rather than left out:
-/// without its `GOPROXY`, Go would ask the public proxy for private modules.
+/// is about to get. One that has or may have a secret is refused rather than
+/// left out: without its `GOPROXY`, Go would ask the public proxy for private
+/// modules.
 fn check_impure_value(name: &str, value: &str) -> Result<(), BuildError> {
+    let refuse = |what: &str, instead: &str| {
+        Err(Unsupported(format!(
+            "a fixed-output builder asks for {name}, which has {what} here. The builder has \
+             network access and could send it anywhere. Unset {name}, or use a proxy {instead}"
+        )))
+    };
     // User and password come before an `@`, which these have no other use for.
     if value.contains('@') {
-        return Err(Unsupported(format!(
-            "a fixed-output builder asks for {name}, which has a user name or password here. \
-             The builder has network access and could send it anywhere. Unset {name}, or use a \
-             proxy that needs no password"
-        )));
+        return refuse("a user name or password", "that needs no password");
+    }
+    let more = match name {
+        // Hosts and networks, such as `10.0.0.0/8`, and no URL.
+        "no_proxy" | "NO_PROXY" => false,
+        "GOPROXY" => value.split([',', '|']).any(more_than_a_host),
+        _ => more_than_a_host(value),
+    };
+    if more {
+        return refuse(
+            "a URL with a path, a query or a fragment, which can be a token",
+            "whose URL is only a host and a port",
+        );
     }
     Ok(())
+}
+
+/// Whether anything but `/` follows the host and port of `url`, which may lack
+/// its scheme.
+fn more_than_a_host(url: &str) -> bool {
+    let url = url.trim();
+    let rest = match url.split_once("://") {
+        Some((scheme, rest)) if !scheme.contains(['/', '\\', '?', '#']) => rest,
+        _ => url,
+    };
+    rest.find(['/', '\\', '?', '#'])
+        .is_some_and(|at| &rest[at..] != "/")
 }
 
 /// Whether `key` starts with `__` but is known to be an ordinary attribute.
@@ -237,6 +264,17 @@ impl Derivation {
             .into_iter()
             .filter(|name| IMPURE_VARIABLES.contains(name))
             .collect()
+    }
+
+    /// Fail if this builder would get a value of the host that it may not have,
+    /// see [check_impure_value]. `var` reads a variable of the host.
+    fn check_impure_values(&self, var: impl Fn(&str) -> Option<String>) -> Result<(), BuildError> {
+        self.impure_variables()
+            .into_iter()
+            .try_for_each(|name| match var(name) {
+                Some(value) => check_impure_value(name, &value),
+                None => Ok(()),
+            })
     }
 
     fn validate(&self, name: &str) -> Result<(), BuildError> {
@@ -908,21 +946,51 @@ mod tests {
     use super::*;
 
     #[test]
-    fn no_builder_gets_a_password_of_the_host() {
+    fn a_builder_gets_only_plain_proxy_addresses() {
         for (name, value) in [
             ("https_proxy", "http://proxy.example:3128"),
-            ("no_proxy", "localhost,.example.org"),
+            ("https_proxy", "http://proxy.example:3128/"),
+            ("HTTP_PROXY", "proxy.example:3128"),
+            ("all_proxy", "socks5h://[::1]:1080"),
+            ("ftp_proxy", ""),
+            ("no_proxy", "localhost,.example.org,10.0.0.0/8"),
             ("GOPROXY", "https://proxy.golang.org,direct"),
+            (
+                "GOPROXY",
+                "https://go.example/|https://proxy.golang.org, off",
+            ),
         ] {
             check_impure_value(name, value).unwrap();
         }
         for (name, value) in [
             ("https_proxy", "http://user:pass/word@proxy.example:3128"),
+            ("https_proxy", "http://proxy.example:3128/secret"),
+            ("HTTP_PROXY", "proxy.example:3128/secret"),
+            ("ALL_PROXY", "socks5://proxy.example?secret"),
             ("all_proxy", "user@proxy.example"),
+            ("ftp_proxy", "http://proxy.example/#secret"),
             ("GOPROXY", "https://token@go.example,direct"),
+            ("GOPROXY", "https://go.example/secret"),
+            ("GOPROXY", "https://go.example/secret/,direct"),
+            (
+                "GOPROXY",
+                "https://proxy.golang.org,https://go.example/secret",
+            ),
+            (
+                "GOPROXY",
+                "https://proxy.golang.org|https://go.example/secret",
+            ),
+            ("GOPROXY", "https://go.example?key=secret"),
+            ("GOPROXY", "https://go.example/#secret"),
+            ("GOPROXY", "https://go.example//"),
+            ("GOPROXY", "go.example/secret://go.example"),
+            ("GOPROXY", "file:///home/user/secret"),
         ] {
             let error = check_impure_value(name, value).unwrap_err().to_string();
-            assert!(error.contains(name) && !error.contains(value), "{error}");
+            assert!(
+                error.contains(name) && !error.contains(value) && !error.contains("secret"),
+                "{error}"
+            );
         }
     }
 }

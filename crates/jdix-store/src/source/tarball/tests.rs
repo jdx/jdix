@@ -1207,17 +1207,17 @@ fn last_modified_is_the_newest_entry_and_unpinned_archives_report_their_hash() {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn file_data_spools_to_tempfile_past_threshold_and_preserves_nar_encoding() {
-    let mut data = FileData::new();
+    let mut data = Data::new();
     let first = b"hello";
     let second = vec![0xab; (70 << 10) + 3];
     let r1 = data
-        .read_entry_with_threshold(&mut first.as_slice(), first.len(), 1 << 20, 16)
+        .read_entry_with_threshold(&mut first.as_slice(), first.len(), 1 << 20, None, 16)
         .unwrap();
-    assert!(matches!(data, FileData::Memory(_)));
+    assert!(matches!(data, Data::Memory(_)));
     let r2 = data
-        .read_entry_with_threshold(&mut second.as_slice(), second.len(), 1 << 20, 16)
+        .read_entry_with_threshold(&mut second.as_slice(), second.len(), 1 << 20, None, 16)
         .unwrap();
-    assert!(matches!(data, FileData::File { .. }));
+    assert!(matches!(data, Data::File { .. }));
     assert_eq!(r1, 0..first.len());
     assert_eq!(r2, first.len()..first.len() + second.len());
 
@@ -1243,17 +1243,17 @@ fn file_data_spools_to_tempfile_past_threshold_and_preserves_nar_encoding() {
 
     // Truncated reads fail closed in file-backed mode too.
     let err = data
-        .read_entry_with_threshold(&mut b"short".as_slice(), 10, 1 << 20, 16)
+        .read_entry_with_threshold(&mut b"short".as_slice(), 10, 1 << 20, None, 16)
         .unwrap_err();
     assert_eq!(err.kind(), io::ErrorKind::InvalidData);
 
     // Overflowing the limit fails before spilling.
-    let mut mem = FileData::new();
+    let mut mem = Data::new();
     let err = mem
-        .read_entry_with_threshold(&mut [0u8; 32].as_slice(), 32, 20, 16)
+        .read_entry_with_threshold(&mut [0u8; 32].as_slice(), 32, 20, None, 16)
         .unwrap_err();
     assert!(LimitExceeded::is_in(&err), "{err}");
-    assert!(matches!(mem, FileData::Memory(_)));
+    assert!(matches!(mem, Data::Memory(_)));
 }
 
 #[test]

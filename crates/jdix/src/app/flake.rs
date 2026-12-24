@@ -521,6 +521,7 @@ fn relock(
     for (input, reference) in &ctx.globals.overrides {
         locker = locker.override_input(input, reference);
     }
+    let locker = locker.with_spool(session.spool());
     let mut send = session.sender();
     let outcome = locker.resolve_with_source(&flake.snapshot, |request| send(request))?;
     for warning in outcome.warnings() {

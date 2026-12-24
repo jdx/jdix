@@ -1301,6 +1301,11 @@ fn every_message_with_a_trust_command_is_tested() {
         ("strict.rs", "command", "every_way_to_name_a_flake"),
         ("decide.rs", "command", OFF),
         ("decide.rs", "record_typed", OFF),
+        (
+            "decide.rs",
+            "network_in",
+            "network_builds_in_an_envrc_need_a_yes",
+        ),
         ("trust.rs", "allow_command", HELPER),
         ("trust.rs", "allow_command_for", HELPER),
         ("trust.rs", "chain", HELPER),
@@ -1396,4 +1401,88 @@ fn every_message_with_a_trust_command_is_tested() {
         .map(|(file, function, _)| ((*file).to_owned(), (*function).to_owned()))
         .collect();
     assert_eq!(found, known);
+}
+
+/// A builder with network access starts by itself only for a trusted project.
+/// macOS always gets as far as that decision. Linux needs a pasta that jdix
+/// accepts, which only a real cache or the host has. The command that a refusal
+/// with strict trust names allows no code by itself.
+#[test]
+fn network_builds_in_an_envrc_need_a_yes() {
+    let fx = Fixture::new();
+    let path = fx.flake.join("flake.nix");
+    let text = fs::read_to_string(&path).unwrap();
+    let text = text
+        .replacen(
+            "      fail = mk",
+            &format!(
+                r#"      sh = mk "sh-${{hello.name}}" {{ }};
+      stdenv = mk "stdenv-${{hello.name}}" {{ shell = "${{sh}}/bin/sh"; }};
+      fetched = mk "fetched-${{hello.name}}" {{
+        inherit stdenv;
+        builder = "${{sh}}/bin/sh";
+        outputHashMode = "flat";
+        outputHashAlgo = "sha256";
+        outputHash = "{}";
+      }};
+      fail = mk"#,
+                "0".repeat(64)
+            ),
+            1,
+        )
+        .replacen("inherit hello fail;", "inherit hello sh stdenv fetched;", 1);
+    fs::write(&path, text).unwrap();
+    let sh = crate::support::Node::File(b"never a program".to_vec(), true);
+    let sh = crate::support::Node::Dir(vec![("bin", crate::support::Node::Dir(vec![("sh", sh)]))]);
+    fx.publish("sh", &sh, &fx.trusted);
+    fx.publish("stdenv", &crate::support::Node::Dir(vec![]), &fx.trusted);
+    let build = |in_envrc: bool, strict: bool| {
+        let mut command = fx.jdix();
+        if in_envrc {
+            command.env("DIRENV_IN_ENVRC", "1");
+        }
+        if strict {
+            command.env("JDIX_STRICT_TRUST", "1");
+        }
+        let out = command.args(["build", ".#fetched"]).output().unwrap();
+        assert_eq!(out.status.code(), Some(1));
+        stderr(&out)
+    };
+    let refusal = "not starting builders that need network access:";
+    let root = fx.flake.display();
+    let store = super::store(&fx);
+    for answer in [
+        None,
+        Some(jdix_trust::Answer::Declined),
+        Some(jdix_trust::Answer::Trusted),
+    ] {
+        if let Some(answer) = answer {
+            store.set_answer(&fx.flake, answer, "test").unwrap();
+        }
+        let err = build(true, false);
+        if cfg!(target_os = "linux") && err.contains("needs pasta")
+            || err.contains("the build sandbox is unavailable")
+        {
+            return;
+        }
+        let trusted = answer == Some(jdix_trust::Answer::Trusted);
+        assert_eq!(err.contains(refusal), !trusted, "{answer:?}: {err}");
+        assert_eq!(err.contains("(with network access)"), trusted, "{err}");
+        if !trusted {
+            assert!(err.contains(&format!("jdix trust {root}")), "{err}");
+        }
+        // A command that somebody asked for is no different from before.
+        let err = build(false, false);
+        assert!(err.contains("(with network access)"), "{answer:?}: {err}");
+    }
+    let err = build(true, true);
+    assert!(err.contains(refusal), "{err}");
+    let command = |program: &str| {
+        let mut command = fx.command(program);
+        command.env("JDIX_STRICT_TRUST", "1");
+        command
+    };
+    printed(&command, &err);
+    let err = build(true, true);
+    assert!(err.contains(refusal), "{err}");
 }

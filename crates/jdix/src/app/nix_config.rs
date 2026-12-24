@@ -115,6 +115,8 @@ pub struct Trust {
     /// have been sent.
     pub go_said: std::cell::Cell<bool>,
     pub offline: bool,
+    /// Which projects may start builders with network access.
+    pub network: super::decide::Network,
 }
 
 impl jdix_flake::TrustPolicy for Trust {
@@ -124,6 +126,12 @@ impl jdix_flake::TrustPolicy for Trust {
         settings: &BTreeMap<String, String>,
     ) -> jdix_flake::Result<Applied> {
         decide(self, flake, settings).map_err(|err| jdix_flake::Error::msg(err.to_string()))
+    }
+
+    fn network_builds(&self, flake: &Flake, derivations: &[String]) -> jdix_flake::Result<()> {
+        self.network
+            .check(flake, derivations)
+            .map_err(|err| jdix_flake::Error::msg(err.to_string()))
     }
 
     fn go_proxy(

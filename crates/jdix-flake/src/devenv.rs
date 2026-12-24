@@ -9,13 +9,12 @@ use crate::flakeref::{FlakeRef, Installable};
 use crate::realise::{Evaluation, MARKER, Marker, Missing, Prefix, Runtime, Session};
 use crate::source::Flake;
 use crate::{Error, Result, store};
-#[cfg(target_os = "linux")]
-use jdix_nix_build::ShellVariable;
-use jdix_nix_build::{DevShellPlan, DevShellReceipt, Installable as Select, check_sandbox};
+use jdix_nix_build::{
+    DevEnvironment, DevShellPlan, DevShellReceipt, Installable as Select, ShellVariable,
+    check_sandbox,
+};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
-#[cfg(target_os = "linux")]
-use serde_json::{Map, json};
+use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
@@ -38,7 +37,6 @@ const NOT_IN_SCRIPT: &[&str] = &[
 ];
 
 /// Variables setup's shell has only because it ran in mise-pkg's sandbox.
-#[cfg(target_os = "linux")]
 const SANDBOX_ONLY: &[&str] = &[
     "HOSTNAME",
     "NIX_ATTRS_JSON_FILE",
@@ -50,10 +48,13 @@ const SANDBOX_ONLY: &[&str] = &[
     "SSL_CERT_FILE",
 ];
 
+/// Setup's directory in a record, whichever one a platform's sandbox gave it.
+const BUILD_DIR: &str = "/build";
+
 /// Values the sandbox and Bash give code-bearing names in every capture.
 /// They name no code, so a data-only shell keeps them.
 const INERT: &[(&str, &str)] = &[
-    ("HOME", "/build"),
+    ("HOME", BUILD_DIR),
     ("HOME", "/homeless-shelter"),
     ("PS4", "+ "),
 ];
@@ -739,7 +740,6 @@ fn place(code: &str, from: &str, to: &str) -> String {
 }
 
 /// Upstream keeps a function's body between its braces.
-#[cfg(any(target_os = "linux", test))]
 fn function_body(declared: &str) -> String {
     let body = declared.strip_prefix('{').unwrap_or(declared);
     let body = body.strip_suffix('\n').unwrap_or(body);
@@ -892,7 +892,6 @@ fn kept(root: &Path, id: &str, drv_path: &str) -> bool {
 }
 
 /// Refuse a capture larger than [Runtime::read] accepts, before it is kept.
-#[cfg(any(target_os = "linux", test))]
 fn keepable(captured: &Captured) -> Result<()> {
     let size = serde_json::to_vec(captured)?.len();
     if size as u64 > crate::realise::MAX_RECEIPT {
@@ -1001,6 +1000,7 @@ fn local_plan(
     let recorded = recorded?;
     session.warn_skipped(&evaluation.flake, inputs);
     crate::realise::check_offline_for_plan(session.settings.offline, recorded.plan())?;
+    session.check_network_trust(&evaluation.flake, recorded.plan())?;
     crate::realise::announce(&*session.report, recorded.plan());
     let mut send = session.sender();
     let (plan, _receipt) = session.asking_for_go_modules(&evaluation.flake, |ask| {
@@ -1018,29 +1018,109 @@ fn build_cores(cores: Option<u32>) -> String {
     }
 }
 
-#[cfg(target_os = "linux")]
 fn capture_plan(
     session: &Session,
     plan: &DevShellPlan,
     drv_path: &str,
     runtime: &Runtime,
 ) -> Result<Captured> {
+    let (env, mut prefix) = capture_environment(session, plan)?;
+    let captured = record(&env, session.settings.cores, prefix.id())?;
+    keepable(&captured)?;
+    prefix.retain(drv_path, &prefix.path())?;
+    runtime.publish(&captured)?;
+    Ok(captured)
+}
+
+/// Run the shell's setup in this platform's sandbox. The variables and
+/// functions it left name the inputs in the returned prefix.
+#[cfg(target_os = "linux")]
+fn capture_environment(session: &Session, plan: &DevShellPlan) -> Result<(DevEnvironment, Prefix)> {
     let mut env = plan.environment_trusted()?;
-    let mut prefix = Prefix::new(&session.root)?;
+    let prefix = Prefix::new(&session.root)?;
     let report = plan.relocate_inputs(&prefix.path(), &prefix.path())?;
     env.relocate(&report)?;
+    Ok((env, prefix))
+}
 
+#[cfg(not(target_os = "linux"))]
+fn capture_environment(
+    _session: &Session,
+    _plan: &DevShellPlan,
+) -> Result<(DevEnvironment, Prefix)> {
+    Err(unsupported())
+}
+
+/// The directory setup ran in, which holds the shell's outputs: always
+/// [BUILD_DIR] on Linux, and a new scratch directory each time on macOS.
+fn build_dir(env: &DevEnvironment) -> Result<&str> {
+    let mut dirs = env
+        .outputs
+        .values()
+        .map(|output| output.path.rsplit_once('/').map_or("", |(dir, _)| dir));
+    match dirs.next() {
+        Some(dir) if dir.len() > 1 && dir.starts_with('/') && dirs.all(|other| other == dir) => {
+            Ok(dir)
+        }
+        _ => Err(Error::msg(
+            "the development environment has no single build directory",
+        )),
+    }
+}
+
+/// Replace the directory `from`, and it in paths below it, with `to`. A
+/// longer name (`<from>2`) or a path that only ends or goes on with it
+/// (`/other<from>`) is another path and stays. Options such as `-I<from>`
+/// and `file://<from>` do name it.
+fn replace_dir(text: &str, from: &str, to: &str) -> String {
+    let in_name = |c: char| c.is_alphanumeric() || !c.is_ascii() || "._-+@%~".contains(c);
+    let mut out = String::with_capacity(text.len());
+    let mut end = 0;
+    // Whether the path characters directly before a match have a slash and
+    // a name.
+    let (mut slash, mut name) = (false, false);
+    for (at, _) in text.match_indices(from) {
+        let between = &text[end..at];
+        for c in between.chars() {
+            match c {
+                '/' => slash = true,
+                c if in_name(c) => name = true,
+                _ => (slash, name) = (false, false),
+            }
+        }
+        out += between;
+        end = at + from.len();
+        let longer = (slash && name) || text[end..].chars().next().is_some_and(in_name);
+        out += if longer { from } else { to };
+        (slash, name) = (true, true);
+    }
+    out + &text[end..]
+}
+
+/// The record of a captured environment whose inputs are in kept prefix
+/// `prefix`. Setup's directory is gone by then, so the record has
+/// [BUILD_DIR] for it, and captures of one shell do not differ in it. A
+/// value that has `/build` from the project itself stays as it is.
+fn record(env: &DevEnvironment, cores: Option<u32>, prefix: String) -> Result<Captured> {
     let placeholders: Vec<(String, String)> = env
         .outputs
         .values()
         .map(|o| (o.path.clone(), o.store_path.clone()))
         .collect();
+    let build = build_dir(env)?;
+    let recorded_dir = |text: &str| {
+        if build == BUILD_DIR {
+            text.to_owned()
+        } else {
+            replace_dir(text, build, BUILD_DIR)
+        }
+    };
     let logical = |text: &str| {
         let mut text = text.to_owned();
         for (placeholder, store_path) in &placeholders {
             text = text.replace(placeholder.as_str(), store_path);
         }
-        text
+        recorded_dir(&text)
     };
     let mut variables = Map::new();
     for (name, var) in &env.variables {
@@ -1051,14 +1131,17 @@ fn capture_plan(
         let value = match var {
             ShellVariable::Exported(v) | ShellVariable::Var(v) => {
                 // passAsFile values name files in the sandbox's build directory.
-                if name.ends_with("Path") && v.starts_with("/build/") {
+                if name.ends_with("Path")
+                    && v.strip_prefix(build)
+                        .is_some_and(|rest| rest.starts_with('/'))
+                {
                     continue;
                 }
                 let v = match name.as_str() {
                     "name" => format!("{v}-env"),
                     "OLDPWD" => String::new(),
                     // As a builder sees it: `0` (or unset) means every CPU.
-                    "NIX_BUILD_CORES" => build_cores(session.settings.cores),
+                    "NIX_BUILD_CORES" => build_cores(cores),
                     _ => logical(v),
                 };
                 let kind = if matches!(var, ShellVariable::Exported(_)) {
@@ -1072,10 +1155,26 @@ fn capture_plan(
                 "type": "array",
                 "value": items.iter().map(|i| logical(i)).collect::<Vec<_>>(),
             }),
-            ShellVariable::Associative(items) => json!({
-                "type": "associative",
-                "value": items.iter().map(|(k, v)| (k.clone(), logical(v))).collect::<BTreeMap<_, _>>(),
-            }),
+            ShellVariable::Associative(items) => {
+                let mut taken: BTreeMap<String, usize> = BTreeMap::new();
+                for key in items.keys() {
+                    *taken.entry(recorded_dir(key)).or_default() += 1;
+                }
+                let key = |key: &String| {
+                    let recorded = recorded_dir(key);
+                    // Never drop an element because another one gets, has or
+                    // keeps the same key.
+                    if taken[&recorded] > 1 || items.contains_key(&recorded) {
+                        key.clone()
+                    } else {
+                        recorded
+                    }
+                };
+                json!({
+                    "type": "associative",
+                    "value": items.iter().map(|(k, v)| (key(k), logical(v))).collect::<BTreeMap<_, _>>(),
+                })
+            }
         };
         variables.insert(name.clone(), value);
     }
@@ -1094,30 +1193,16 @@ fn capture_plan(
         .iter()
         .map(|(name, body)| (name.clone(), Value::String(function_body(&logical(body)))))
         .collect();
-    let captured = Captured {
+    Ok(Captured {
         env: json!({ "bashFunctions": functions, "variables": variables }),
         outputs: env
             .outputs
             .iter()
             .map(|(name, o)| (name.clone(), o.store_path.clone()))
             .collect(),
-        prefix: prefix.id(),
+        prefix,
         origin: None,
-    };
-    keepable(&captured)?;
-    prefix.retain(drv_path, &prefix.path())?;
-    runtime.publish(&captured)?;
-    Ok(captured)
-}
-
-#[cfg(not(target_os = "linux"))]
-fn capture_plan(
-    _session: &Session,
-    _plan: &DevShellPlan,
-    _drv_path: &str,
-    _runtime: &Runtime,
-) -> Result<Captured> {
-    Err(unsupported())
+    })
 }
 
 /// Point `profile` at a new generation holding this environment, unless the
@@ -2088,5 +2173,198 @@ eval \"${shellHook:-}\"
         writer.join().unwrap();
         assert!(fs::read_link(&profile).is_ok());
         assert!(!dir.path().join("flake-profile.lock").exists());
+    }
+
+    /// What setup left in build directory `build`, as either platform
+    /// captures it.
+    fn environment(build: &str) -> DevEnvironment {
+        let exported = |v: &str| ShellVariable::Exported(v.replace("@", build));
+        let var = |v: &str| ShellVariable::Var(v.replace("@", build));
+        let mut env = DevEnvironment::default();
+        for (name, value) in [
+            ("HOME", exported("@")),
+            ("TMPDIR", exported("@")),
+            ("PWD", exported("@")),
+            ("OLDPWD", exported("@")),
+            ("SHLVL", exported("1")),
+            ("NIX_BUILD_CORES", exported("1")),
+            ("IN_NIX_SHELL", exported("pure")),
+            ("name", exported("demo")),
+            ("PATH", exported("/r/bbbb-tool/bin:@/bin")),
+            ("out", exported("@/out")),
+            ("flags", exported("-L@/out/lib -ffile-prefix-map=@=.")),
+            ("textPath", exported("@/.attr-0")),
+            ("toolPath", exported("/r/bbbb-tool")),
+            ("BASH", var("/r/aaaa-bash/bin/bash")),
+            ("text", var("it's \"two\"\nlines")),
+            (
+                "list",
+                ShellVariable::Array(vec![
+                    format!("{build}/a"),
+                    format!("{build}/out"),
+                    "".into(),
+                ]),
+            ),
+            (
+                "map",
+                ShellVariable::Associative(BTreeMap::from([
+                    ("b".into(), format!("{build}/b")),
+                    ("a".into(), format!("{build}/out/a")),
+                ])),
+            ),
+        ] {
+            env.variables.insert(name.into(), value);
+        }
+        env.functions.insert(
+            "greet".into(),
+            format!("{{ \n    cd \"{build}\";\n    ls {build}/out\n}}"),
+        );
+        env.outputs.insert(
+            "out".into(),
+            jdix_nix_build::DevShellOutput {
+                store_path: "/nix/store/cccc-demo".into(),
+                path: format!("{build}/out"),
+            },
+        );
+        env
+    }
+
+    /// The bytes that every 1.x release keeps for [environment] as
+    /// `devenv-v2`. Another form needs another identity, and these records
+    /// still have to be read.
+    const RECORD: &str = concat!(
+        r#"{"env":{"bashFunctions":{"greet":" \n    cd \"/build\";\n    ls /nix/store/cccc-demo\n"},"#,
+        r#""variables":{"#,
+        r#""BASH":{"type":"var","value":"/r/aaaa-bash/bin/bash"},"#,
+        r#""HOME":{"type":"exported","value":"/build"},"#,
+        r#""IN_NIX_SHELL":{"type":"exported","value":"impure"},"#,
+        r#""NIX_BUILD_CORES":{"type":"exported","value":"8"},"#,
+        r#""OLDPWD":{"type":"exported","value":""},"#,
+        r#""PATH":{"type":"exported","value":"/r/bbbb-tool/bin:/build/bin"},"#,
+        r#""TMPDIR":{"type":"exported","value":"/build"},"#,
+        r#""dontAddDisableDepTrack":{"type":"exported","value":"1"},"#,
+        r#""flags":{"type":"exported","value":"-L/nix/store/cccc-demo/lib -ffile-prefix-map=/build=."},"#,
+        r#""list":{"type":"array","value":["/build/a","/nix/store/cccc-demo",""]},"#,
+        r#""map":{"type":"associative","value":{"a":"/nix/store/cccc-demo/a","b":"/build/b"}},"#,
+        r#""name":{"type":"exported","value":"demo-env"},"#,
+        r#""out":{"type":"exported","value":"/nix/store/cccc-demo"},"#,
+        r#""text":{"type":"var","value":"it's \"two\"\nlines"},"#,
+        r#""toolPath":{"type":"exported","value":"/r/bbbb-tool"}}},"#,
+        r#""outputs":{"out":"/nix/store/cccc-demo"},"prefix":"ab"}"#,
+    );
+
+    fn recorded(env: &DevEnvironment) -> String {
+        let captured = record(env, Some(8), "ab".into()).unwrap();
+        serde_json::to_string(&captured).unwrap()
+    }
+
+    #[test]
+    fn the_kept_record_never_changes() {
+        assert_eq!(recorded(&environment("/build")), RECORD);
+    }
+
+    #[test]
+    fn a_scratch_directory_is_recorded_as_the_build_directory() {
+        for build in [
+            "/Users/me/.jdix/abcd/dAb3xYz/b/work",
+            "/private/tmp/dZZZZZZ/b/work",
+        ] {
+            assert_eq!(recorded(&environment(build)), RECORD);
+        }
+    }
+
+    #[test]
+    fn a_build_path_of_the_project_stays() {
+        let build = "/private/tmp/dAb3xYz/b/work";
+        let mut env = environment(build);
+        for (name, value) in [
+            ("mine", "/build/out:/build"),
+            // Only what is in setup's own directory is a passAsFile file.
+            ("minePath", "/build/file"),
+            ("other", "/private/tmp/dAb3xYz/b/work2"),
+        ] {
+            env.variables
+                .insert(name.into(), ShellVariable::Exported(value.into()));
+        }
+        let keys = [
+            ("/build/x".to_owned(), "project"),
+            (format!("{build}/x"), "setup"),
+            (format!("{build}/y"), "setup"),
+            (format!("{build}:/build"), "first"),
+            (format!("/build:{build}"), "second"),
+        ];
+        env.variables.insert(
+            "keys".into(),
+            ShellVariable::Associative(keys.map(|(k, v)| (k, v.to_owned())).into()),
+        );
+        let captured = record(&env, None, "ab".into()).unwrap();
+        let value = |name: &str| captured.env["variables"][name]["value"].clone();
+        assert_eq!(value("mine"), "/build/out:/build");
+        assert_eq!(value("minePath"), "/build/file");
+        assert_eq!(value("other"), "/private/tmp/dAb3xYz/b/work2");
+        // All elements stay when several would get one key.
+        assert_eq!(
+            value("keys"),
+            json!({
+                "/build/x": "project",
+                "/private/tmp/dAb3xYz/b/work/x": "setup",
+                "/build/y": "setup",
+                "/private/tmp/dAb3xYz/b/work:/build": "first",
+                "/build:/private/tmp/dAb3xYz/b/work": "second",
+            })
+        );
+    }
+
+    #[test]
+    fn only_the_directory_itself_is_replaced() {
+        for (text, expected) in [
+            ("/s/w", "/build"),
+            ("/s/w/", "/build/"),
+            ("/s/w/lib:/s/w", "/build/lib:/build"),
+            ("-I/s/w/include -L/s/w", "-I/build/include -L/build"),
+            ("a=/s/w,/s/w;'/s/w'", "a=/build,/build;'/build'"),
+            ("file:///s/w/x", "file:///build/x"),
+            ("/a /s/w", "/a /build"),
+            ("é=/s/w", "é=/build"),
+        ] {
+            assert_eq!(replace_dir(text, "/s/w", "/build"), expected);
+        }
+        for text in [
+            "",
+            "/s",
+            "/s/w2",
+            "/s/w-x/y",
+            "/s/w.d",
+            "/s/wé",
+            "/a/s/w",
+            "a//s/w",
+            "/a.b/s/w/x",
+        ] {
+            assert_eq!(replace_dir(text, "/s/w", "/build"), text);
+        }
+        // The second one is part of the path that the first one starts.
+        assert_eq!(replace_dir("/s/w/s/w", "/s/w", "/build"), "/build/s/w");
+    }
+
+    #[test]
+    fn an_environment_without_a_build_directory_is_refused() {
+        let mut env = environment("/build");
+        env.outputs.get_mut("out").unwrap().path = "out".into();
+        assert!(record(&env, None, "ab".into()).is_err());
+        env.outputs.clear();
+        assert!(record(&env, None, "ab".into()).is_err());
+    }
+
+    #[test]
+    fn a_record_of_an_earlier_release_is_still_read() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let runtime = Runtime::open(&root, "devenv-v2:/nix/store/dddd-demo.drv").unwrap();
+        let key = hex::encode(Sha256::digest("devenv-v2:/nix/store/dddd-demo.drv"));
+        fs::write(root.join(format!("runtime/{key}.json")), RECORD).unwrap();
+        let captured = runtime.read::<Captured>().unwrap().unwrap();
+        assert_eq!(serde_json::to_string(&captured).unwrap(), RECORD);
+        assert_eq!(captured.prefix, "ab");
+        assert!(captured.code_bearing().is_empty());
     }
 }
