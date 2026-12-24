@@ -40,10 +40,12 @@ pub(super) fn in_elf(bytes: &[u8]) -> Option<Range<usize>> {
         return None;
     }
     let archive = Archive::find(bytes)?;
+    // Nothing is before the first byte.
+    let nothing = |_, _: &mut [u8]| Err(std::io::ErrorKind::UnexpectedEof.into());
     // Another archive, before this one or in its comment, has checksums too.
     // Its headers alone show it, or its end record if they look like none.
     let only = headers(bytes).all(|at| archive.headers.binary_search(&at).is_ok())
-        && super::end_records(bytes).all(|at| at == archive.end);
+        && super::end_records(bytes, 0, 0, nothing).all(|at| at.is_ok_and(|at| at == archive.end));
     (only && archive.is_sound(bytes, Inside::Everything)).then_some(archive.range)
 }
 
