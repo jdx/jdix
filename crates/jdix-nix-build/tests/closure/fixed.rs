@@ -1545,6 +1545,23 @@ fn a_native_sibling_is_fetched_rather_than_built() {
     assert!(plan.network_builds().is_empty());
 }
 
+/// The package does not need the second one, so it is no choice.
+#[test]
+fn a_sibling_that_the_package_does_not_need_is_left_out() {
+    let mut closure = with_second_source();
+    let first = &mut closure.derivations.get_mut(SRC_DRV).unwrap().json;
+    first.as_object_mut().unwrap().remove("structuredAttrs");
+    let root = &mut closure.derivations.get_mut(ROOT_DRV).unwrap().json;
+    let inputs = root["inputs"]["drvs"].as_object_mut().unwrap();
+    inputs.remove(base(SRC2_DRV));
+    let mut cache = FakeCache::new();
+    populate(&mut cache, b"", &[BUSYBOX, BUILDER, STDENV, TOOL]);
+    add_passt(&mut cache);
+    let plan = plan_with_builders(&Dirs::new(), &closure, &cache).unwrap();
+    assert_eq!(plan.network_builds(), [SRC_DRV]);
+    assert!(plan.fetches().is_empty());
+}
+
 /// The fetcher of the source copies its own input, which has the same name and
 /// hash and so the same path.
 #[test]

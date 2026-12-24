@@ -539,8 +539,8 @@ impl ClosurePlan {
                     )
                 });
                 if fetchable.runs_builders() {
-                    // Any other derivation of the closure with this output
-                    // may have a native fetcher, which comes first. The
+                    // Any other derivation that the package needs with this
+                    // output may have a native fetcher, which comes first. The
                     // builder may even depend on it.
                     let mut others = derivations.with_fixed_output(out_path);
                     others.retain(|drv| !fixed.contains_key(drv));
@@ -1340,15 +1340,16 @@ impl<'a> Derivations<'a> {
             .is_some_and(|o| o.values().any(|o| o.get("hash").is_some()))
     }
 
-    /// The fixed-output derivations of the closure whose output is `path`.
+    /// The fixed-output derivations with the output `path` that the package
+    /// needs. Others of the closure are never planned.
     fn with_fixed_output(&self, path: &str) -> Vec<&'a str> {
-        let mut found = Vec::new();
-        for (drv, node) in &self.closure.derivations {
-            if node.outputs.values().any(|output| output == path) && self.is_fixed(drv) {
-                found.push(drv.as_str());
-            }
-        }
-        found
+        let order = self.order.iter().copied();
+        order
+            .filter(|&drv| {
+                let outputs = &self.closure.derivations[drv].outputs;
+                outputs.values().any(|output| output == path) && self.is_fixed(drv)
+            })
+            .collect()
     }
 
     /// Whether `drv` depends on `input`, directly or not.
