@@ -44,9 +44,10 @@ fn verbatim(target: &Path) -> io::Result<PathBuf> {
 
 /// Any other link below an object's root: one that stays inside the object, or
 /// one of the few NixOS makes to a file of the system, which is kept as signed
-/// and never followed.
+/// and never followed. From a private store, the relative one that systemd has
+/// leads to some other file until relocation writes the absolute target.
 fn check_link(target: &[u8], depth: usize) -> io::Result<()> {
-    if depth > 0 && jdix_core::is_system_link(target) {
+    if jdix_core::is_system_link_at(target, depth) {
         return Ok(());
     }
     nar::check_link(target, depth)
@@ -265,6 +266,11 @@ impl Links<'_> {
             self.check_dependency(path, true)?;
             return Ok(format!("{PREFIX}{path}").into());
         }
+        let raw = target.as_os_str().as_bytes();
+        // One of them climbs past the store, which no dependency link does.
+        if jdix_core::is_system_link_at(raw, depth) {
+            return Ok(target.to_owned());
+        }
         if let Some(path) = target
             .to_str()
             .and_then(|s| s.strip_prefix(&"../".repeat(depth)))
@@ -272,7 +278,6 @@ impl Links<'_> {
             self.check_dependency(path, false)?;
             return Ok(format!("{PREFIX}{path}").into());
         }
-        let raw = target.as_os_str().as_bytes();
         if let Some(signed) = raw.strip_prefix(SIBLING.as_bytes())
             && let Some(offset) = nar::sibling(signed, depth)
         {

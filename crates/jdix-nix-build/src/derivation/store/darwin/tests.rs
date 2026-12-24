@@ -1503,6 +1503,8 @@ fn links_nixos_makes_are_kept_and_relocated() {
         "$run" -ln /var/lib/cups "$dev/cups"
         "$run" -ln /run/opengl-driver/share/egl/egl_external_platform.d/ "$out/egl"
         "$run" -ln /run/opengl-driver/share/egl/egl_external_platform.d/ "$dev/egl"
+        "$run" -ln ../../../etc/environment "$out/environment"
+        "$run" -ln ../../../etc/environment "$dev/environment"
         "#;
         doc["derivations"][MULTI]["args"][2] = json!(script.replace("TARGET", target));
         let json = serde_json::to_vec(&doc).unwrap();
@@ -1544,6 +1546,14 @@ fn links_nixos_makes_are_kept_and_relocated() {
             let kept = fs::read_link(path.join(name)).unwrap();
             assert_eq!(kept.as_os_str(), target);
         }
+    }
+    for (path, target) in [
+        (&outputs["out"].object.path, "../../../etc/environment"),
+        (&outputs["dev"].object.path, "../../../etc/environment"),
+        (&report.objects[0].path, "/etc/environment"),
+    ] {
+        let kept = fs::read_link(path.join("environment")).unwrap();
+        assert_eq!(kept.as_os_str(), target);
     }
     assert!(outputs["out"].object.references.is_empty());
     let _ = jdix_relocate::remove_tree(prefix.path());

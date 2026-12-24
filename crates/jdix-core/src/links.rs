@@ -7,9 +7,9 @@ pub fn is_null_device_link(target: &[u8]) -> bool {
     target == b"/dev/null"
 }
 
-/// The targets that [is_system_link] accepts byte for byte. The last one has
-/// its slash in nixpkgs too.
-const SYSTEM_TARGETS: [&[u8]; 7] = [
+/// The targets that [is_system_link] accepts byte for byte. The one with a
+/// slash at its end has it in nixpkgs too.
+const SYSTEM_TARGETS: [&[u8]; 8] = [
     b"/dev/null",
     b"/proc/mounts",
     b"/etc/fonts/fonts.conf",
@@ -17,6 +17,7 @@ const SYSTEM_TARGETS: [&[u8]; 7] = [
     b"/run/systemd/resolve/stub-resolv.conf",
     b"/run/systemd/resolve/resolv.conf",
     b"/run/opengl-driver/share/egl/egl_external_platform.d/",
+    b"/etc/environment",
 ];
 
 /// Whether a symbolic link's target is a path of the running system that a
@@ -34,6 +35,9 @@ const SYSTEM_TARGETS: [&[u8]; 7] = [
 /// - exactly `/run/opengl-driver/share/egl/egl_external_platform.d/`, with the
 ///   slash, for the directory of that name that NVIDIA's driver needs in
 ///   `/etc/egl`
+/// - exactly `/etc/environment`, for the file in systemd's
+///   `lib/environment.d`, which links to it relatively: see
+///   [is_system_link_at]
 /// - a path below `/etc/zoneinfo/`, for `/etc/localtime`: at least one name,
 ///   no empty, `.` or `..` component, only UTF-8 without control characters
 ///
@@ -51,9 +55,100 @@ pub fn is_system_link(target: &[u8]) -> bool {
             })
 }
 
+/// Like [is_system_link], but for a link `depth` levels below the root of an
+/// object in `/nix/store`, so that a relative target has a meaning. Besides
+/// the absolute targets it accepts one relative target, as in systemd's
+/// `lib/environment.d/99-environment.conf`: exactly as many `../` as lead from
+/// the link to `/`, then `etc/environment`. No other spelling counts.
+///
+/// The root itself has depth 0, where nothing is accepted.
+///
+/// Only text that is kept for `/nix/store` may pass this check. Anywhere else
+/// a relative target leads to another file, maybe one that somebody else
+/// controls, so whoever moves the object must write `/etc/environment`.
+pub fn is_system_link_at(target: &[u8], depth: usize) -> bool {
+    if depth == 0 {
+        return false;
+    }
+    if is_system_link(target) {
+        return true;
+    }
+    // Out of the object's inner directories, the object, `store` and `nix`.
+    target
+        .strip_suffix(b"etc/environment")
+        .is_some_and(|climb| {
+            climb.chunks(3).all(|part| part == b"../") && climb.len() / 3 == depth + 2
+        })
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{is_null_device_link, is_system_link};
+    use super::{is_null_device_link, is_system_link, is_system_link_at};
+
+    #[test]
+    fn a_relative_link_must_lead_to_etc_environment_from_its_place() {
+        for depth in 1..=64 {
+            let exact = format!("{}etc/environment", "../".repeat(depth + 2));
+            for at in 0..=70 {
+                let accepted = is_system_link_at(exact.as_bytes(), at);
+                assert_eq!(accepted, at == depth, "{exact} at {at}");
+            }
+        }
+        assert!(is_system_link_at(b"../../../../../etc/environment", 3));
+        for other in [
+            "",
+            "etc/environment",
+            "../../../../etc/environment",
+            "../../../../../../etc/environment",
+            "./../../../../../etc/environment",
+            "../.././../../../etc/environment",
+            "../..//../../../etc/environment",
+            "../../../../..//etc/environment",
+            "../../../../.././etc/environment",
+            "/../../../../../etc/environment",
+            "../../../../../etc//environment",
+            "../../../../../etc/./environment",
+            "../../../../../etc/../etc/environment",
+            "../../../../../etc/environment/",
+            "../../../../../etc/environment/.",
+            "../../../../../etc/environment\n",
+            "../../../../../etc/environment\0",
+            "../../../../../etc/environment.d",
+            "../../../../../etc/environmen",
+            "../../../../../etc/passwd",
+            "../../../../../etc",
+            "../../../../../dev/null",
+            "../../../../../proc/mounts",
+            "../../../../../etc/zoneinfo/UTC",
+            "../../../../../ETC/environment",
+            "../../../../../nix/../etc/environment",
+            "../../../../nix/../../etc/environment",
+            "../x/../../../../../etc/environment",
+            "x/../../../../../../etc/environment",
+            "..x../../../../etc/environment",
+            "../../../etc/environment",
+            "../../../store/../../etc/environment",
+        ] {
+            assert!(!is_system_link_at(other.as_bytes(), 3), "{other:?}");
+        }
+    }
+
+    #[test]
+    fn absolute_system_links_count_at_any_depth_but_the_root() {
+        for target in [
+            "/dev/null",
+            "/proc/mounts",
+            "/etc/environment",
+            "/etc/zoneinfo/UTC",
+        ] {
+            assert!(!is_system_link_at(target.as_bytes(), 0), "{target}");
+            for depth in [1, 2, 3, 64] {
+                assert!(is_system_link_at(target.as_bytes(), depth), "{target}");
+            }
+        }
+        assert!(!is_system_link_at(b"/etc/passwd", 3));
+        assert!(!is_system_link_at(b"../../etc/environment", 0));
+    }
 
     #[test]
     fn only_the_exact_bytes_count() {
@@ -94,6 +189,7 @@ mod tests {
             "/run/systemd/resolve/stub-resolv.conf",
             "/run/systemd/resolve/resolv.conf",
             "/run/opengl-driver/share/egl/egl_external_platform.d/",
+            "/etc/environment",
             "/etc/zoneinfo/UTC",
             "/etc/zoneinfo/Europe/Berlin",
             "/etc/zoneinfo/America/Argentina/Buenos_Aires",
@@ -156,6 +252,18 @@ mod tests {
             "/run/opengl-driver/share/egl/",
             "/run/opengl-driver",
             "../../../../run/opengl-driver/share/egl/egl_external_platform.d/",
+            "/etc/environment/",
+            "/etc//environment",
+            "/etc/./environment",
+            "/etc/../etc/environment",
+            "//etc/environment",
+            "/etc/environment\n",
+            "/etc/environment.d",
+            "/etc/environment/x",
+            "/etc",
+            "etc/environment",
+            "../../../etc/environment",
+            "../../../../../etc/environment",
             "/etc/zoneinfo",
             "/etc/zoneinfo/",
             "/etc/zoneinfo//UTC",

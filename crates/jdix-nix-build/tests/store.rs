@@ -719,7 +719,7 @@ fn builds_and_stages_symlink_root_outputs_in_bubblewrap() {
 }
 
 /// The links to files of the system in a NixOS system, by name.
-const SYSTEM_LINKS: [(&str, &str); 8] = [
+const SYSTEM_LINKS: [(&str, &str); 10] = [
     ("getty.service", "/dev/null"),
     ("mtab", "/proc/mounts"),
     ("localtime", "/etc/zoneinfo/Europe/Berlin"),
@@ -731,7 +731,12 @@ const SYSTEM_LINKS: [(&str, &str); 8] = [
         "egl_external_platform.d",
         "/run/opengl-driver/share/egl/egl_external_platform.d/",
     ),
+    ("environment", "/etc/environment"),
+    ("99-environment.conf", CLIMBING),
 ];
+
+/// As systemd has it, but directly below the output.
+const CLIMBING: &str = "../../../etc/environment";
 
 /// jdix must never read or change a file of the system through a link in a
 /// package. Trace the test below, which builds, audits, relocates and
@@ -922,11 +927,16 @@ fn links_to_system_files_build_and_relocate_in_bubblewrap() {
         fs::set_permissions(&prefix, fs::Permissions::from_mode(0o700)).unwrap();
         let relocated = output.relocate(&prefix, &prefix).unwrap();
         relocated.verify_at(&prefix).unwrap();
-        for path in [&output.object.path, &relocated.objects[0].path] {
-            for (name, target) in SYSTEM_LINKS {
-                let kept = fs::read_link(path.join(name)).unwrap();
-                assert_eq!(kept.as_os_str(), target);
-            }
+        for (name, target) in SYSTEM_LINKS {
+            let kept = fs::read_link(output.object.path.join(name)).unwrap();
+            assert_eq!(kept.as_os_str(), target);
+            // From the prefix, the relative link would lead to another file.
+            let expected = match target {
+                CLIMBING => "/etc/environment",
+                _ => target,
+            };
+            let kept = fs::read_link(relocated.objects[0].path.join(name)).unwrap();
+            assert_eq!(kept.as_os_str(), expected);
         }
     }
     for (at, link) in [
@@ -942,6 +952,11 @@ fn links_to_system_files_build_and_relocate_in_bubblewrap() {
         ("x", "/run/opengl-driver/share/egl/egl_external_platform.d"),
         ("", "/var/lib/cups"),
         ("", "/run/systemd/resolve/resolv.conf"),
+        ("x", "../../etc/environment"),
+        ("x", "../../../../etc/environment"),
+        ("x", "../../../etc//environment"),
+        ("", "/etc/environment"),
+        ("", "../../etc/environment"),
     ]
     .iter()
     .enumerate()
