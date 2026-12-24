@@ -3,10 +3,11 @@ use super::*;
 
 const YARN_SRC: &str = "/nix/store/55555555555555555555555555555555-source";
 const YARN_BUILDER: &str = "/nix/store/22222222222222222222222222222222-default-builder.sh";
-const YARN_TOOL: &str = "/nix/store/33333333333333333333333333333333-prefetch-yarn-deps-26.11";
+pub(super) const YARN_TOOL: &str =
+    "/nix/store/33333333333333333333333333333333-prefetch-yarn-deps-26.11";
 const LOCK: &[u8] = b"# yarn lockfile v1\n\n\n";
 
-const BUILD_PHASE: &str = r"runHook preBuild
+pub(super) const BUILD_PHASE: &str = r"runHook preBuild
 
 yarnLock=${yarnLock:=$PWD/yarn.lock}
 mkdir -p $out

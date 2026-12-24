@@ -12,9 +12,9 @@
 //! each of them. Each has a hash in `go.sum`, and the caller checks the NAR hash
 //! of the output against the derivation's pinned `outputHash`.
 
-use super::composer_deps::Context;
+use super::deps::Attributes;
+use super::deps::Context;
 use super::go_proxy::PublicGoProxy;
-use super::npm_deps::Attributes;
 use super::{
     Json, Kind, Method, Recipe, STDENV_HOOKS, STORE, SourceInput, check_name, source_input,
     source_root, stdenv_script,

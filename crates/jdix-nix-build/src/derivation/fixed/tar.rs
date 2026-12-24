@@ -77,11 +77,6 @@ impl TarMember {
             None => field(&self.header[157..257]),
         }
     }
-
-    /// The mode field as written, which may include the file type.
-    pub(super) fn mode(&self) -> io::Result<u32> {
-        u32::try_from(octal(&self.header[100..108])?).map_err(|_| invalid("invalid tar mode"))
-    }
 }
 
 /// What package managers read differently.

@@ -1,7 +1,7 @@
 //! Unpacking a package from hex.pm the way Hex does, with the two files that it
 //! adds: the package's metadata and its own manifest.
 
-use super::super::npm_deps::write_file;
+use super::super::deps::write_file;
 use super::super::tar::{TarKind, TarMember, TarRules, decompress, invalid, walk_tar};
 use super::super::{file_digest, set_mode};
 use super::project::HexLock;

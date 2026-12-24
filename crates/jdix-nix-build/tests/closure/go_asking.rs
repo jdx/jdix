@@ -287,24 +287,16 @@ fn an_undecided_policy_approves_nothing() {
     assert!(refused.is_err());
 }
 
-/// An npm dependency with the output of [tree]. It refuses its source, which
+/// A Swift dependency with the output of [tree]. It refuses its source, which
 /// is no directory.
-fn npm_twin() -> Value {
+fn swift_twin() -> Value {
     let (path, go) = tree();
-    let mut npm = modules(FILE);
-    let env = npm["env"].as_object_mut().unwrap();
-    for key in ["configurePhase", "dontFixup", "installPhase", "modRoot"] {
-        env.remove(key);
-    }
-    env.insert("buildPhase".into(), json!(npm_deps::BUILD_PHASE));
-    env.insert("dontInstall".into(), json!("1"));
-    env.insert("nativeBuildInputs".into(), json!(npm_deps::NPM_TOOL));
-    env.insert("out".into(), json!(path));
-    env.insert("name".into(), go["name"].clone());
-    env.insert("outputHash".into(), go["outputs"]["out"]["hash"].clone());
-    npm["name"] = go["name"].clone();
-    npm["outputs"] = go["outputs"].clone();
-    npm
+    let hash = go["outputs"]["out"]["hash"].as_str().unwrap().to_owned();
+    let mut swift = swiftpm_deps::swiftpm_deps(FILE, (path, hash));
+    swift["env"]["name"] = go["name"].clone();
+    swift["name"] = go["name"].clone();
+    swift["outputs"] = go["outputs"].clone();
+    swift
 }
 
 /// The package with two sources of the output of [tree].
@@ -323,8 +315,8 @@ fn twins(first: Value, second: Value) -> FlakeClosure {
 /// A sibling that needs no proxy is chosen, so there is nothing to ask.
 #[test]
 fn another_way_to_the_same_output_is_chosen_before_asking() {
-    let (go, npm) = (tree().1, npm_twin());
-    for (first, second, chosen) in [(go.clone(), npm.clone(), SRC2_DRV), (npm, go, SRC_DRV)] {
+    let (go, swift) = (tree().1, swift_twin());
+    for (first, second, chosen) in [(go.clone(), swift.clone(), SRC2_DRV), (swift, go, SRC_DRV)] {
         let closure = twins(first, second);
         let dirs = Dirs::new();
         let mut cache = cache(LIB);
@@ -382,7 +374,7 @@ fn vendoring_is_not_asked_about_if_a_sibling_needs_no_proxy() {
 /// known only then.
 #[test]
 fn a_go_module_that_takes_over_is_asked_about() {
-    let closure = twins(npm_twin(), tree().1);
+    let closure = twins(swift_twin(), tree().1);
     let undecided = PublicGoProxy::undecided();
     let (result, asked, urls) = run(&closure, &undecided, &[false]);
     let error = result.unwrap_err();

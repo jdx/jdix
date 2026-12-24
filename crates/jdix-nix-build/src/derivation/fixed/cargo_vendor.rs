@@ -11,7 +11,7 @@
 //! caller then checks the entire staging directory's NAR hash against the
 //! derivation's pinned `outputHash`.
 
-use super::npm_deps::Attributes;
+use super::deps::Attributes;
 use super::tar::{TarKind, TarRules, decompress, invalid, walk_tar};
 use super::{
     Json, Kind, Method, Recipe, STDENV_HOOKS, STORE, SourceInput, check_name, downloadable,

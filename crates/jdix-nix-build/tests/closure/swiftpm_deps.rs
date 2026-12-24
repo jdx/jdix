@@ -99,7 +99,7 @@ fn output_of(tree: &Node) -> (String, String) {
     (path, hash.sri())
 }
 
-fn swiftpm_deps(src: &str, (out, sri): (String, String)) -> Value {
+pub(super) fn swiftpm_deps(src: &str, (out, sri): (String, String)) -> Value {
     let mut drv = derivation(
         NAME,
         None,
