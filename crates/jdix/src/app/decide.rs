@@ -756,12 +756,12 @@ mod tests {
                 files: None,
             };
             let why = network_in(&store, &source, who, strict).unwrap();
-            assert_eq!(why.is_none(), starts, "{i}: {why:?}");
+            assert_eq!(why.is_none(), starts, "{i}");
             assert_eq!(store.answer(&root).unwrap(), after.or(answer), "{i}");
             let Some(why) = why else { continue };
             let err = not_started(&DRVS.map(String::from), &why).to_string();
-            assert!(err.contains("jdix trust"), "{i}: {err}");
-            assert!(DRVS.iter().all(|drv| err.contains(drv)), "{i}: {err}");
+            assert!(err.contains("jdix trust"), "{i}");
+            assert!(DRVS.iter().all(|drv| err.contains(drv)), "{i}");
         }
     }
 }
