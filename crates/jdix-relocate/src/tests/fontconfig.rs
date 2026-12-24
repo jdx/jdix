@@ -350,6 +350,74 @@ fn a_link_that_could_lead_anywhere_keeps_the_current_time_everywhere() {
     }
 }
 
+/// The prefix for the test below, in its helper process.
+#[cfg(target_os = "linux")]
+const PREFIX_OF_HELPER: &str = "JDIX_TEST_FONT_PREFIX";
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "a helper process of the test below"]
+fn finds_the_fonts_without_the_system_link() {
+    let Some(prefix) = std::env::var_os(PREFIX_OF_HELPER) else {
+        return;
+    };
+    let prefix = Path::new(&prefix);
+    let objects = ["short", "fonts"].map(Chain::object);
+    let paths = crate::paths::Paths::new(prefix, &objects).unwrap();
+    let [short, fonts] = objects.map(|object| paths.by_source[&object.store_path].clone());
+    let link = short.join("cups");
+    assert_eq!(link.canonicalize().unwrap(), fonts);
+    let one = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1);
+    let stored = || {
+        let times = crate::tree::DirectoryTimes::new(prefix, &paths).unwrap();
+        times.of(fonts.file_name().unwrap()) == one
+    };
+    assert!(stored(), "followed a link that must never be followed");
+    // Any other link to the same place is followed.
+    fs::remove_file(&link).unwrap();
+    symlink(&fonts, &link).unwrap();
+    assert!(!stored());
+}
+
+/// `/var/lib/cups` leads to the fonts here, which shows whether a link to it
+/// is followed. Only Bubblewrap can make such a path without root.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_system_link_is_not_followed_to_the_fonts() {
+    use std::process::Command;
+    let parent = private();
+    let prefix = parent.path().canonicalize().unwrap().join("prefix12");
+    let objects = ["short", "fonts"].map(Chain::object);
+    let paths = crate::paths::Paths::new(&prefix, &objects).unwrap();
+    let [short, fonts] = objects.map(|object| paths.by_source[&object.store_path].clone());
+    fs::create_dir_all(&short).unwrap();
+    fs::create_dir_all(&fonts).unwrap();
+    symlink("/var/lib/cups", short.join("cups")).unwrap();
+    let sandbox = || {
+        let mut command = Command::new("/usr/bin/bwrap");
+        command
+            .args(["--unshare-user", "--dev-bind", "/", "/", "--tmpfs"])
+            .args(["/var/lib", "--symlink"])
+            .arg(&fonts)
+            .args(["/var/lib/cups", "--"]);
+        command
+    };
+    if !(sandbox().arg("/bin/true").output()).is_ok_and(|output| output.status.success()) {
+        eprintln!("skipped: no Bubblewrap here");
+        return;
+    }
+    let run = sandbox()
+        .arg(std::env::current_exe().unwrap())
+        .args(["--exact", "--ignored"])
+        .arg("tests::fontconfig::finds_the_fonts_without_the_system_link")
+        .env(PREFIX_OF_HELPER, &prefix)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    assert!(run.status.success(), "{stdout}");
+    assert!(stdout.contains("1 passed"), "{stdout}");
+}
+
 #[test]
 fn another_prefix_at_the_same_path_has_other_times() {
     let links = [

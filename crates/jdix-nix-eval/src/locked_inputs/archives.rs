@@ -165,16 +165,15 @@ fn directory(id: &str, attrs: &wire::Attrs) -> Result<Option<String>, Error> {
 /// A plain HTTPS archive URL on a host without rules of its own. Nix records
 /// such a path as it is declared, but re-encodes other characters.
 fn plain_archive(url: &str) -> bool {
-    // Nix writes these three escapes in upper case, as in a Base64 hash, and
-    // sends them unchanged. A server can read `%2F` as a separator, so check
-    // the path as if it were one. Any other escape stays and is refused. The
-    // host is taken from the URL as it is.
+    // Nix writes these escapes in upper case, as in a Base64 hash, and sends them
+    // unchanged. A server can read `%2F` as a separator, so check the path as if it
+    // were one. Any other escape stays and is refused. The host is taken from the URL
+    // as it is.
     let decoded = |url: &str| {
         let (host, path) = url.strip_prefix("https://")?.split_once('/')?;
-        let path = path
+        let path = download::without_punctuation(path)
             .replace("%2F", "/")
-            .replace("%2B", "-")
-            .replace("%3D", "-");
+            .replace(['~', ':', '@'], "x");
         Some(format!("https://{host}/{path}"))
     };
     !OWN_RULES.iter().any(|host| on_host(url, host))

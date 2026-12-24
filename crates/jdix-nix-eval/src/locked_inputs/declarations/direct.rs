@@ -2,7 +2,8 @@ use super::{
     Error, Expr, Fields, Forge, github_archive_ref, github_ref, gitlab_ref, literal, revision,
     take_dir, unsupported, value, wire,
 };
-use crate::locked_inputs::download;
+use crate::locked_inputs::download::{self, names_archive};
+use crate::locked_inputs::{forge_host, forge_path};
 use std::borrow::Cow;
 
 pub(super) fn direct_matches(
@@ -192,34 +193,17 @@ fn null_device_matches(
     ))
 }
 
-// Spell a forge URL's path as Nix locks it. Nix 2.36 ignores its empty
-// components, so `github:/OWNER/REPO` and `github:OWNER//REPO/` both name
-// `github:OWNER/REPO`. The query and any percent-escape stay as they are.
-//
-// After `//` comes a host, which Nix ignores: `github://OWNER/REPO/REF` is
-// repository REF of REPO. Accept only no host or the forge's own, since another
-// one would name a source that is never used. Such a URL stays as it is, and its
-// empty owner matches nothing.
+// Spell a forge URL's path as Nix locks it (see [forge_path]). The query stays as it
+// is. So does a URL with a host that is not accepted. Its empty owner matches nothing.
 pub(super) fn forge_url(url: &str) -> Cow<'_, str> {
     let (base, query) = url.split_at(url.find('?').unwrap_or(url.len()));
-    let Some((forge, path)) = base.split_once(':') else {
-        return url.into();
-    };
-    let own_host = match forge {
-        "github" => "github.com",
-        "gitlab" => "gitlab.com",
-        "sourcehut" => "git.sr.ht",
-        _ => return url.into(),
-    };
-    let path = match path.strip_prefix("//") {
-        None => path,
-        Some(rest) => match rest.split_once('/') {
-            Some((host, path)) if host.is_empty() || host == own_host => path,
-            _ => return url.into(),
+    match base.split_once(':') {
+        Some((forge, path)) if forge_host(forge).is_some() => match forge_path(forge, path) {
+            Ok(components) => format!("{forge}:{}{query}", components.join("/")).into(),
+            Err(_) => url.into(),
         },
-    };
-    let components: Vec<_> = path.split('/').filter(|part| !part.is_empty()).collect();
-    format!("{forge}:{}{query}", components.join("/")).into()
+        _ => url.into(),
+    }
 }
 
 // Nix records `type = "file"; url = URL;` as those two attributes, unlike a URL
@@ -237,7 +221,7 @@ fn typed_url_matches(declaration: &Fields, original: &wire::Attrs) -> Result<boo
     if recorded("type") != Some(kind) {
         return Ok(false);
     }
-    if recorded("url").is_some_and(|url| download::same_download_url(url, declared)) {
+    if recorded("url").is_some_and(|url| download::same_typed_url(url, declared)) {
         return Ok(download::attributes_match(&attrs, original));
     }
     // An older jdix recorded a hash in the URL as an attribute here too.
@@ -428,84 +412,4 @@ fn sourcehut_pin_query(declared: &str, canonical: &str) -> bool {
             .strip_prefix(base)
             .and_then(|tail| tail.strip_prefix('/'))
             == Some(pin)
-}
-
-// Nix reads a plain URL as a tarball if its path names an archive. The
-// declared flag decides for any other path: a tarball for a flake, else a file.
-// A query or fragment is not part of the path. These are all the extensions Nix
-// 2.36 knows, in lower case only. It also decodes escapes such as `.tar%2Egz`,
-// but no supported original has an escaped extension.
-pub(super) fn names_archive(url: &str) -> bool {
-    let url = url.split(['?', '#']).next().unwrap_or(url);
-    // A host such as `example.zip` is not part of the path either.
-    let path = match url.split_once("://") {
-        Some((_, rest)) => rest.split_once('/').map_or("", |(_, path)| path),
-        None => url,
-    };
-    [
-        ".zip", ".tar", ".tgz", ".tar.gz", ".tar.xz", ".tar.bz2", ".tar.zst",
-    ]
-    .iter()
-    .any(|extension| path.ends_with(extension))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::names_archive;
-
-    #[test]
-    fn only_the_url_path_names_an_archive() {
-        for name in [
-            "x.zip",
-            "x.tar",
-            "x.tgz",
-            "x.tar.gz",
-            "x.tar.xz",
-            "x.tar.bz2",
-            "x.tar.zst",
-        ] {
-            for suffix in ["", "?dir=sub", "?a=b.json", "#part"] {
-                let url = format!("https://example.org/{name}{suffix}");
-                assert!(names_archive(&url), "{url}");
-            }
-        }
-        for name in [
-            "",
-            "x",
-            "x.json",
-            "x.gz",
-            "x.txz",
-            "x.tbz2",
-            "x.tar.lz4",
-            "x.TAR.GZ",
-            "tar.gz",
-            "x.tar.gz/",
-            "x.tar.gz/file",
-        ] {
-            for suffix in ["", "?dir=a.zip", "?a=b.tar.gz", "#part.tar.gz"] {
-                let url = format!("https://example.org/{name}{suffix}");
-                assert!(!names_archive(&url), "{url}");
-            }
-        }
-        // Official Nix 2.36.1 locks these as `file` if they are not flakes.
-        for url in [
-            "http://example.zip",
-            "https://example.zip",
-            "http://example.zip?y=1",
-            "http://example.zip/",
-            "http://example.zip/x",
-            "http://example.org/x?y=.zip",
-            "http://example.org/x.TAR.GZ",
-        ] {
-            assert!(!names_archive(url), "{url}");
-        }
-        // And these as `tarball`. A `file` URL has an empty host.
-        for url in [
-            "http://example.org/x.tar.gz?y=1",
-            "http://example.zip/x.tar.gz",
-            "file:///x.zip",
-        ] {
-            assert!(names_archive(url), "{url}");
-        }
-    }
 }

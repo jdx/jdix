@@ -577,6 +577,9 @@ fn files_at_other_https_urls_are_pinned_by_their_hash_alone() {
         ("https://example.org/v1.2/data.json", "", true),
         // Nix 2.36.0 locks these characters unchanged.
         ("https://example.org/~user/a~b/c:d/e@f", "", true),
+        // And these escapes, in upper case only.
+        ("https://example.org/c%2B%2B/a%20b%2C%28c%29%2Fd", "", true),
+        ("https://example.org/data?a=x%2By%20%5Bz%5D", "", true),
         // The hash pins a file on a branch too, though the branch can move.
         (
             "https://raw.githubusercontent.com/demo/repo/refs/heads/main/hosts/list.txt",
@@ -627,9 +630,16 @@ fn files_at_other_https_urls_are_pinned_by_their_hash_alone() {
         "https://www.example.org/releases/../active",
         "https://www.example.org/releases//active",
         "https://www.example.org/%2e%2e/active",
-        // Nix locks the first as the second, which jdix does not read.
+        // Nix locks these in another spelling.
         "https://www.example.org/releases/a+b",
-        "https://www.example.org/releases/a%2Bb",
+        "https://www.example.org/releases/a%2bb",
+        "https://www.example.org/releases/a%7Eb",
+        // A server can read these in more than one way.
+        "https://www.example.org/releases/a%252Fb",
+        "https://www.example.org/releases/a%5Cb",
+        "https://www.example.org/releases/a%0Ab",
+        "https://www.example.org/releases/..%2Factive",
+        "https://www.example.org/releases/x%2F%2Factive",
         "https://www.example.org/releases/a b",
         "https://www.example.org/releases/a=b",
         "https://www.example.org/releases/./active",
@@ -641,7 +651,9 @@ fn files_at_other_https_urls_are_pinned_by_their_hash_alone() {
         "https://www.example.org/releases/active?a=1&a=2",
         "https://www.example.org/releases/active?a=1&",
         "https://www.example.org/releases/active?a=x+y",
-        "https://www.example.org/releases/active?a=x%2By",
+        "https://www.example.org/releases/active?a=x%2by",
+        "https://www.example.org/releases/active?a=x%25y",
+        "https://www.example.org/releases/active?a=x%26b%0A",
         // It reads these options itself.
         "https://www.example.org/releases/active?dir=x",
         "https://www.example.org/releases/active?lastModified=1",

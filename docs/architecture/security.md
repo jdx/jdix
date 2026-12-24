@@ -155,13 +155,22 @@ If the public proxy may learn a private name after all, or your settings name an
 On data-only paths (`mise activate`, `mise shell`, `jdix env`, `jdix x` / `mise x` without `--hook`), code-bearing variables of a project without a yes are left out and reported on stderr:
 
 - **Runtime search paths** (`PYTHONPATH`, `RUBYLIB`, `PERL5LIB`, `LD_LIBRARY_PATH`, `NODE_OPTIONS`), which development shells set routinely.
-- **Shell & loader injection vectors** (`BASH_ENV`, `PROMPT_COMMAND`, `LD_PRELOAD`, `DYLD_INSERT_LIBRARIES`, `BASH_FUNC_*`, `GIT_SSH_COMMAND`, `DIRENV_*`).
+- **Shell & loader injection vectors** (`BASH_ENV`, `PROMPT_COMMAND`, `LD_PRELOAD`, `DYLD_INSERT_LIBRARIES`, `BASH_FUNC_*`, `GIT_SSH_COMMAND`, `DIRENV_*`), and the variables that prompt and shell tools run or evaluate, such as `STARSHIP_*`, `POSH_*`, `POWERLEVEL9K_*`, `ATUIN_*` and `FZF_*`.
+- **Your shell history** (`HISTFILE`, `HISTFILESIZE`, `HISTSIZE`, `SAVEHIST`): these say where it is and how much of it stays.
 
-`jdix trust` lets all of them through. An `env:<VAR>` grant from before still lets one through. `jdix x` also doesn't use the Bash and the shell functions of a project without a yes.
+`PATH` is not one of them: the shell's programs come first there, so a command you type by its name, or one your prompt starts, can be the project's. That is what a development shell is for.
+
+`jdix trust` lets all of them through. An `env:<VAR>` grant from before still lets one through. Without a yes, `jdix x` starts only the command that you give it.
 
 `jdix env` does this in every format, `--json` included. The JSON keeps its shape and the text of `shellHook`, which is there to review; only the dropped variables are missing. `--hook` brings code-bearing variables in only by running a `shellHook`: in a shell without one it changes nothing. A flake that is not a local project has nowhere to record an answer, so `jdix env` always leaves its code-bearing variables out.
 
-`jdix dev` and the Nix-compatible commands (`jdix nix develop`, `jdix nix print-dev-env`) apply or print the whole environment.
+Without a yes, `jdix env` also leaves out the shell's Bash functions, such as stdenv's `buildPhase`, in every format. `--json` keeps the `bashFunctions` key, with an empty object. `jdix trust` brings them all in. Nearly every nixpkgs shell has functions, so `jdix` mentions them only when it warns about a variable anyway. `jdix x` never passes functions on to the command, and without a yes it runs a script without a `#!` line in `/bin/sh`.
+
+Without an approved `shellHook`, `jdix x` sets the variables itself and starts only the command you give it, not the shell's Bash.
+
+Bash and zsh evaluate the value of a variable that is a number to them. So the names they read as numbers themselves, such as `SECONDS`, `COLUMNS` or `TMOUT`, are code-bearing unless the value is a plain number like `80`. Variables that you made integers in the shell that evaluates `jdix env` keep your value. Associative arrays need Bash 4 or newer, and older ones leave them out. `--json` has the other values as plain text: a program that turns them into Bash or zsh code has to skip the variables that are integers in that shell.
+
+`jdix dev` and the Nix-compatible commands (`jdix nix develop`, `jdix nix print-dev-env`) apply or print the whole environment, functions included. `nix print-dev-env` is documented to print them, and scripts for Nix rely on it.
 
 ### Steering variables
 
@@ -186,7 +195,7 @@ On data-only paths (`mise activate`, `mise shell`, `jdix env`, `jdix x` / `mise 
 
 If a project sets `GOPRIVATE` or `GONOPROXY`, Go doesn't see its value here. `jdix x -- go build` may then ask the public proxy for the names of private modules. Set these variables yourself, for example with `go env -w`, or trust the project.
 
-`SHELL` and `XDG_DATA_DIRS` are left out without a warning, because nixpkgs sets them in most shells. Yours stay until you trust the project.
+`SHELL`, `BASH` and `XDG_DATA_DIRS` are left out without a warning, because nixpkgs sets them in most shells. Yours stay until you trust the project.
 
 Upper and lower case make no difference: `https_proxy` is left out too, and a grant for `env:https_proxy` also covers `HTTPS_PROXY`. A `GOFLAGS` with only ordinary build options, such as the `-mod=vendor -trimpath` that nixpkgs sets for Go packages, stays. `GOFLAGS`, `NODE` and `JOB_URL` are always left out when they contain the path of the dev shell's own output, because that path becomes one below the current directory. Search paths and toolchain settings stay too, such as `PATH`, `NIX_PATH`, `GOPATH`, `GOROOT` and `GOTOOLCHAIN`.
 

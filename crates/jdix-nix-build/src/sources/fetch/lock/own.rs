@@ -40,7 +40,7 @@ pub(super) fn names_input(
     let references = declare::references(flake_nix, dir)?;
     Ok(references
         .iter()
-        .any(|(input, named)| input == path && same_declaration(recorded, named)))
+        .any(|(input, named)| input == path && same_declaration(recorded, named, false)))
 }
 
 /// Where the files of a flake are.
@@ -216,7 +216,7 @@ impl<'a> OwnFlakes<'a> {
         self.references
             .get(path)?
             .iter()
-            .filter(|own| same_declaration(reference, &own.named))
+            .filter(|own| same_declaration(reference, &own.named, false))
             .map(|own| own.named_by.as_slice())
             .find(|flake| parent.is_none_or(|parent| self.is_parent(flake, parent)))
     }

@@ -12,14 +12,14 @@ const QUESTION: &str = "and run its code?";
 const CODE: &str = "/s/python";
 
 fn project() -> Fixture {
-    let fx = Fixture::cached_in_memory();
+    let fx = Fixture::cached();
     crate::keep_dev_shell(&fx, Some(HOOK));
     fx
 }
 
 /// [project] with a Bash of its own, which leaves a file when it starts.
 fn project_with_bash() -> Fixture {
-    let fx = Fixture::cached_in_memory();
+    let fx = Fixture::cached();
     let bash = fx.base.join("project-bash");
     let ran = fx.base.join("bash-ran");
     let script = format!("#!/bin/sh\n: > '{}'\nexec bash \"$@\"\n", ran.display());
@@ -198,13 +198,14 @@ fn expected(answer: Option<Answer>, place: Place, kind: Kind) -> (Did, Says, boo
     }
 }
 
-/// Whether the output defines the functions of the shell and names its Bash. A
-/// project that is or may be ignored gets neither into the shell that reads it.
-fn expected_functions(answer: Option<Answer>, args: &str) -> bool {
-    matches!(
-        args,
-        "env" | "env --json" | "nix print-dev-env" | "env --hook"
-    ) && (answer != Some(Answer::Declined) || args == "nix print-dev-env")
+/// Whether the output defines the functions of the shell and names its Bash. Only
+/// a yes gets them into the shell that reads it.
+fn expected_functions(did: Did, args: &str) -> bool {
+    did == Did::Whole
+        && matches!(
+            args,
+            "env" | "env --json" | "nix print-dev-env" | "env --hook"
+        )
 }
 
 /// The same for a record that may have been an ignore: nothing trusts the project
@@ -285,7 +286,7 @@ fn every_command_in_every_place_with_every_answer() {
                     Build => {}
                     _ => assert_eq!(text.contains(CODE), whole, "{case}: {text}"),
                 }
-                let functions = !refused && expected_functions(answer, args);
+                let functions = expected_functions(did, args);
                 for part in ["echo captured", "/project-bash"] {
                     assert_eq!(text.contains(part), functions, "{case}: {part}: {text}");
                 }
@@ -513,7 +514,7 @@ fn a_typed_command_in_a_part_needs_all_of_the_repository() {
 /// like a person.
 #[test]
 fn a_project_cannot_hide_an_agent() {
-    let fx = Fixture::cached_in_memory();
+    let fx = Fixture::cached();
     let exported = |value: &str| serde_json::json!({ "type": "exported", "value": value });
     let mut variables = serde_json::json!({
         "BASH": { "type": "var", "value": "/bin/bash" },
@@ -1009,10 +1010,16 @@ fn without_a_place_for_records_programs_still_run() {
     }
     run(false, "dev --no-hook -- /usr/bin/env");
     run(false, "nix develop -c /usr/bin/env");
-    let left_out = format!("PYTHONPATH from the dev shell: {}", fx.flake.display());
+    let left_out = format!(
+        "PYTHONPATH, its functions from the dev shell: {}",
+        fx.flake.display()
+    );
     for args in ["env", "env --json", "x -- /usr/bin/env"] {
         let (text, err) = run(false, args);
         assert!(!text.contains(CODE) && text.contains("/s/go"), "{text}");
+        for part in ["echo captured", "/project-bash"] {
+            assert!(!text.contains(part), "{args}: {part}: {text}");
+        }
         let why = format!("{left_out} is not trusted. To trust it, set HOME or JDIX_TRUST_DIR");
         assert!(err.contains(&why), "{args}: {err}");
         let (text, err) = run(true, args);
@@ -1080,7 +1087,7 @@ fn without_a_place_for_records_a_hook_never_runs() {
 /// that are named when they are left out, and also in an `.envrc`.
 #[test]
 fn ci_always_says_that_it_trusts() {
-    let fx = Fixture::cached_in_memory();
+    let fx = Fixture::cached();
     let exported = |value: &str| serde_json::json!({ "type": "exported", "value": value });
     crate::keep_dev_shell_of(
         &fx,
@@ -1128,7 +1135,7 @@ fn ci_always_says_that_it_trusts() {
 /// name. Without a record there is nothing to say then.
 #[test]
 fn a_damaged_record_is_named_without_any_variable() {
-    let fx = Fixture::cached_in_memory();
+    let fx = Fixture::cached();
     let exported = |value: &str| serde_json::json!({ "type": "exported", "value": value });
     crate::keep_dev_shell_with(
         &fx,

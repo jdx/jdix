@@ -223,7 +223,11 @@ fn valid_url(url: &str, hash: &str) -> bool {
         && locator
             .strip_prefix("https://")
             .and_then(|locator| locator.split_once('/'))
-            .is_some_and(|(host, path)| hostname(host) && valid_path(path))
+            .is_some_and(|(host, path)| {
+                // A server can read `%2F` as a separator.
+                let path = download::without_punctuation(path).replace("%2F", "/");
+                hostname(host) && valid_path(&path)
+            })
         && query.is_none_or(|query| ordered(query) && download::sent_query(query, hash))
 }
 
@@ -235,8 +239,8 @@ fn ordered(query: &str) -> bool {
         .is_sorted()
 }
 
-/// An option that Nix sends and locks as it is written. Values Nix would encode
-/// are left out. So are the options that it reads itself instead of sending them,
+/// An option in the spelling that Nix sends and locks. Values with other escapes than
+/// those of punctuation are left out. So are the options that it reads itself instead of sending them,
 /// and those that may hold a secret.
 pub(super) fn valid_option(name: &str, value: &str) -> bool {
     const NIX: [&str; 8] = [
@@ -265,13 +269,13 @@ pub(super) fn valid_option(name: &str, value: &str) -> bool {
         && name
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"-._".contains(&b))
-        && value
+        && download::without_punctuation(value)
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"-._~:@/".contains(&b))
 }
 
-// The characters Nix locks unchanged. It rewrites the others, such as `+` to
-// `%2B`, so they never appear in a lock. Dot and empty segments are left out:
+// The characters Nix locks unchanged. It rewrites the others, such as `+` to `%2B`, so
+// they never appear in a lock. The caller has replaced the escapes that are accepted. Dot and empty segments are left out:
 // a server or a transport may resolve them to another path.
 fn valid_path(path: &str) -> bool {
     path.len() <= 4096

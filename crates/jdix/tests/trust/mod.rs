@@ -334,7 +334,7 @@ fn a_no_works_for_a_directory_that_is_gone() {
 #[test]
 fn a_no_stops_hooks_and_variables_in_every_command() {
     use std::os::unix::fs::PermissionsExt;
-    let fx = Fixture::in_memory();
+    let fx = Fixture::new();
     crate::keep_dev_shell(&fx, Some("echo hook-ran"));
     let root = fx.flake.display().to_string();
     let store = store(&fx);
@@ -412,7 +412,10 @@ fn a_no_stops_hooks_and_variables_in_every_command() {
                 // A shell loads `jdix env` on every `cd`.
                 let silent = flag == "--ignore" && args[0] == "env";
                 assert_eq!(err.is_empty(), silent, "{args:?}: {err}");
-                assert!(silent || err.contains("PYTHONPATH from"), "{err}");
+                assert!(
+                    silent || err.contains("PYTHONPATH, its functions from"),
+                    "{err}"
+                );
             }
         }
         let shown = done(&fx, &["--show"]);
@@ -476,7 +479,7 @@ fn in_parallel(count: usize, case: impl Fn(usize) + Sync) {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_command_that_waits_sees_what_another_one_did() {
-    let fx = Fixture::in_memory();
+    let fx = Fixture::new();
     let starts: [&[&[&str]]; 5] = [
         &[&["--revoke", "env:B"]],
         &[&["--allow", "env:A"]],

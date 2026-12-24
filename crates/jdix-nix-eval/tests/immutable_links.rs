@@ -77,6 +77,8 @@ fn an_archive_path_can_escape_the_characters_of_a_hash() {
     for path in [
         "pkgs/snapshots/sha256-WL03%2Bz%2FTU%3D.tar.zst",
         "pkgs%2Fstable%2Fa.tar.zst",
+        "a%20b%2C%28c%29.tar.gz",
+        "a~b/c:d@e.tar.gz",
         "a%3D.tar.gz",
     ] {
         let url = format!("https://example.org/{path}");
@@ -543,7 +545,7 @@ fn declared_attributes_repeat_the_lock() {
         json!({"type":"tarball","url":url,"narHash":HASH}),
     )
     .unwrap();
-    for url in ["?x=1&x=1", "?x=1&", "?token=1", "?x=%20"] {
+    for url in ["?x=1&x=1", "?x=1&", "?token=1", "?x=%25"] {
         let url = format!("{BRANCH}{url}");
         let pin = json!({"type":"tarball","url":url,"narHash":HASH});
         assert!(check(&url, &url, pin).is_err(), "{url}");
