@@ -195,6 +195,18 @@ impl LocalFlake {
         self.lock_override = true;
     }
 
+    /// The inputs that the lock has from another source than their flake declares, as
+    /// after `--override-input`. Evaluation uses what is locked. See
+    /// [replaced_inputs](jdix_nix_eval::locked_inputs::replaced_inputs).
+    ///
+    /// Show the user [replaced_input_warnings](crate::replaced_input_warnings) of
+    /// these for each use of the flake, before evaluating it or looking up a saved
+    /// evaluation. This reads only the lock, so neither the outcome nor the code of the
+    /// flake changes the answer. Empty for a lock that evaluation cannot read either.
+    pub fn replaced_inputs(&self) -> Vec<crate::ReplacedInput> {
+        jdix_nix_eval::locked_inputs::replaced_inputs(&self.lock).unwrap_or_default()
+    }
+
     fn source_options(&self) -> SourceOptions<'_> {
         SourceOptions {
             git: self.git.as_ref(),

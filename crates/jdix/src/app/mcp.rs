@@ -359,6 +359,7 @@ mod tests {
             config: Config::default(),
             typed: None,
             loads: false,
+            said: Default::default(),
         }
     }
 

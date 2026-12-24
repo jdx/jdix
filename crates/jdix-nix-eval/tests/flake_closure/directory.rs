@@ -262,7 +262,7 @@ fn a_relative_flake_with_its_own_follows_is_normalized_like_nix_2_36() {
 }
 
 #[test]
-fn a_directory_must_be_spelled_the_same_everywhere_and_stay_inside() {
+fn a_directory_must_be_declared_as_in_the_lock_and_stay_inside() {
     let lib = plain();
     let run = |declared: &str, locked: &str, original: &str| {
         let mut node = at(locked, &lib, json!({}));
@@ -271,11 +271,12 @@ fn a_directory_must_be_spelled_the_same_everywhere_and_stay_inside() {
     };
     let (rooted, bare) = ("/flakes/pub", "flakes/pub");
     run(rooted, rooted, rooted).unwrap();
+    // Nix does not compare the locked one either. The caller names it to the user.
+    run(rooted, bare, rooted).unwrap();
     for (declared, locked, original) in [
         (bare, rooted, rooted),
         (rooted, bare, bare),
         (rooted, rooted, bare),
-        (rooted, bare, rooted),
         ("/flakes/pub/", rooted, rooted),
     ] {
         let err = run(declared, locked, original).unwrap_err();

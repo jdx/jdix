@@ -1,5 +1,7 @@
 //! Commands reuse the evaluation of an unchanged flake, and evaluate again
 //! after any change that the evaluation could see.
+mod replaced;
+
 use super::support::{Fixture, assert_success, hello_tree, stderr, stdout, system};
 use std::fs;
 use std::path::{Path, PathBuf};

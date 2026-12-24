@@ -2,6 +2,9 @@ mod direct;
 mod registry;
 mod structured;
 
+pub(super) use registry::replaced_name as registry_name;
+pub(super) use structured::downloadable;
+
 use super::mismatch::InputMismatch;
 use super::source::{component, revision, subdirectory};
 use super::wire::{Input, Lock};
@@ -128,6 +131,9 @@ use std::collections::{BTreeMap, BTreeSet};
 /// part of the input's value, but in a recursive set its outputs can still
 /// refer to them.
 ///
+/// An entry that is locked to another source than its `original` is refused here. Only
+/// [super::reconcile_all] accepts it.
+///
 /// Uses the [graph limits](super::resolve) and the crate's source and parser
 /// limits. The outputs body uses the verified source grammar. Path literals
 /// are syntax only, including absolute paths in unselected expressions.
@@ -139,7 +145,7 @@ use std::collections::{BTreeMap, BTreeSet};
 pub fn reconcile(source: &str, lock: &str) -> Result<Graph, Error> {
     let raw = wire::parse(lock)?;
     let graph = resolve_lock(&raw)?;
-    let urls = direct_urls(&raw, &graph, &Unavailable::new())?;
+    let urls = direct_urls(&raw, &graph, &Unavailable::new(), Replaced::Refuse)?;
     // Match the grammar used for a verified flake without raising the
     // standalone limits. This check never evaluates the outputs body.
     let state = ParseState::archive(parse::MAX_TOKENS, parse::MAX_SOURCE);
@@ -1017,16 +1023,50 @@ fn check_params(param: &Param, edges: &BTreeMap<String, Input>) -> Result<(), Er
 /// as the check of the whole lock does.
 #[cfg(feature = "verified-sources")]
 pub(super) fn supported(id: &str, node: &wire::Node) -> Result<(), Error> {
-    match Source::parse(id, node).and_then(|source| canonical_url(id, &source, node)) {
+    match declared_url(id, node) {
         Err(err) if err.is_unsupported() => Err(err),
         _ => Ok(()),
     }
+}
+
+/// The URL that an entry's `original` stands for, in the spelling to compare with a
+/// flake.nix.
+pub(super) struct DeclaredUrl {
+    pub url: String,
+    /// The entry is locked to another source.
+    pub replaced: bool,
+}
+
+pub(super) fn declared_url(id: &str, node: &wire::Node) -> Result<DeclaredUrl, Error> {
+    let source = Source::parse(id, node)?;
+    match canonical_url(id, &source, node) {
+        Ok(url) => Ok(DeclaredUrl {
+            url,
+            replaced: false,
+        }),
+        Err(err) => match super::replaced::declaration(id, &source, node) {
+            Some(url) => Ok(DeclaredUrl {
+                url,
+                replaced: true,
+            }),
+            None => Err(err),
+        },
+    }
+}
+
+/// Whether an entry can be locked to another source than its `original`. Where not,
+/// nothing could warn about it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Replaced {
+    Accept,
+    Refuse,
 }
 
 pub(super) fn direct_urls<'a>(
     raw: &'a Lock,
     graph: &Graph,
     unavailable: &Unavailable,
+    replaced: Replaced,
 ) -> Result<BTreeMap<&'a str, String>, Error> {
     let mut urls = BTreeMap::new();
     let mut direct = BTreeSet::new();
@@ -1051,6 +1091,9 @@ pub(super) fn direct_urls<'a>(
                 }
                 let node = &raw.nodes[id];
                 let url = match (&graph.nodes[id].source, super::unhashed(node)) {
+                    (Some(_), _) if replaced == Replaced::Accept => {
+                        declared_url(id, node).map(|declared| declared.url)
+                    }
                     (Some(source), _) => canonical_url(id, source, node),
                     // Compare the declaration even though nothing is fetched.
                     (None, Some(copy)) => {
@@ -1152,9 +1195,16 @@ fn named_ref<'a>(id: &str, source: &Source, original: &'a wire::Attrs) -> Result
         .ok_or_else(|| Error::UnsupportedSource(id.into()))
 }
 
+/// The URL of an absolute path without anything that a URL would encode.
+pub(super) fn absolute_path(path: &str) -> Option<String> {
+    let plain = |b: u8| b.is_ascii_alphanumeric() || b"/-._~+=,@".contains(&b);
+    (path.starts_with('/') && path.len() <= 4096 && path.bytes().all(plain))
+        .then(|| format!("path:{path}"))
+}
+
 // Construct the canonical spelling from validated components. Never
 // decode, normalize, follow a redirect or interpret arbitrary URL options.
-fn canonical_url(id: &str, source: &Source, node: &wire::Node) -> Result<String, Error> {
+pub(super) fn canonical_url(id: &str, source: &Source, node: &wire::Node) -> Result<String, Error> {
     let original = node.original.as_ref().ok_or(Error::InvalidLock)?;
     let forge = match source.forge {
         Forge::Github => "github",

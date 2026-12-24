@@ -165,6 +165,9 @@ jdix update nixpkgs
 jdix build --override-input nixpkgs github:NixOS/nixpkgs/nixos-unstable
 jdix eval .#packages.x86_64-linux.default.version --override-input nixpkgs github:NixOS/nixpkgs/nixos-unstable
 
+# Keep an override in flake.lock until you update that input
+jdix lock --override-input nixpkgs github:NixOS/nixpkgs/nixos-unstable
+
 # Prefetch a flake archive into the local store
 jdix prefetch github:NixOS/nixpkgs/nixos-25.05
 
@@ -172,6 +175,16 @@ jdix prefetch github:NixOS/nixpkgs/nixos-25.05
 jdix eval .#packages.x86_64-linux.default.version --raw
 jdix eval --expr '1 + 2' --json
 ```
+
+### Inputs locked to another source
+
+`jdix lock --override-input` and Nix write an override only to the `locked` part of an input in `flake.lock`. The input is then no longer what `flake.nix` declares, and every command that evaluates the flake says so:
+
+```text
+warning: input 'dep' is locked to 'github:other/dep/<rev>', but declared as 'github:owner/dep'
+```
+
+If you didn't expect that, look at who changed `flake.lock`. `jdix update dep` goes back to the declared source. You also see the warning for a flake from the internet, for the inputs of inputs, and in a project that you trust. `--quiet` hides it like all warnings.
 
 ## Git source selection & fidelity
 

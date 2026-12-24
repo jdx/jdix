@@ -181,6 +181,15 @@ pub(crate) enum Found<'a> {
     Evaluate(Option<Saving<'a>>),
 }
 
+/// Say which inputs are not what their flake declares. Everything that evaluates a
+/// flake, or reuses an evaluation of it, gets here first.
+fn warn_replaced(report: &dyn Reporter, flake: &Flake) {
+    let replaced = flake.snapshot.replaced_inputs();
+    for warning in jdix_nix_build::replaced_input_warnings(&replaced) {
+        report.warn(&warning);
+    }
+}
+
 /// The lock of `flake` with the inputs given on the command line. A downloaded
 /// flake cannot name local paths; the command line can.
 fn override_locker(
@@ -343,23 +352,27 @@ impl Session {
             Some(source.clone())
         });
         if let Some(source) = kept {
-            return self.admit(source);
+            return self.admit(report, source);
         }
         let source = source::open_with(report, self.settings.warn_dirty, flake, self.sender())?;
         if let Some(kept) = &self.kept {
             let source = (flake.clone(), source.clone());
             kept.sources.borrow_mut().push(source);
         }
-        self.admit(source)
+        self.admit(report, source)
     }
 
     /// Refuse a downloaded flake that names local inputs, before anything
     /// opens them. Every flake comes through here.
-    fn admit(&self, mut flake: Flake) -> Result<Flake> {
+    fn admit(&self, report: &dyn Reporter, mut flake: Flake) -> Result<Flake> {
         // With overrides, the locker makes this check for the inputs that they
         // do not replace.
         if flake.is_remote() && self.overrides.is_empty() {
             flake.snapshot.refuse_local_inputs()?;
+        }
+        // With overrides, [Self::override_inputs] does this for the lock that counts.
+        if self.overrides.is_empty() {
+            warn_replaced(report, &flake);
         }
         flake.snapshot = flake.snapshot.with_closure_profile(self.profile);
         Ok(flake)
@@ -402,6 +415,7 @@ impl Session {
         let overridden = self.overrides.iter().map(|(input, _)| input.clone());
         let overridden = overridden.collect();
         flake.snapshot.set_lock_override(lock, overridden);
+        warn_replaced(report, flake);
         Ok(())
     }
 
@@ -3064,7 +3078,7 @@ mod tests {
             } else {
                 Missing::Refuse
             };
-            let mut flake = session.admit(flake)?;
+            let mut flake = session.admit(&crate::Quiet, flake)?;
             Inputs::new(nix_config::Applied::default(), missing)
                 .fetch(&session, &crate::Quiet, &mut flake)
                 .map(|_| ())

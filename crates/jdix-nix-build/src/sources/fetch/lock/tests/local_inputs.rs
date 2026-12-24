@@ -902,6 +902,7 @@ fn local_entries(local: &Local) -> Vec<(Value, String)> {
             (&forge, &git, FORGE.to_owned()),
             (&forge, &odd, FORGE.to_owned()),
             (&git, &forge, format!("git+file://{repo}")),
+            (&path, &forge, format!("path:{dir}")),
         ] {
             let mut locked = locked.clone();
             locked["narHash"] = format!("sha256-{}=", "A".repeat(43)).into();

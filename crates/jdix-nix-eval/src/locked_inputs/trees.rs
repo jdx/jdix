@@ -1,4 +1,4 @@
-use super::declarations::{Declaring, check_inputs, direct_urls};
+use super::declarations::{Declaring, Replaced, check_inputs, direct_urls};
 use super::{Error, Graph, Source, Unavailable, at_node, resolve_lock, wire};
 use crate::bundle::{Bundle, ROOT, ROOT_TREE, TreeId};
 use std::collections::{BTreeMap, BTreeSet};
@@ -28,6 +28,9 @@ pub struct FlakeInput<'a> {
 /// The corresponding lock path starts at the graph root.
 /// A parent override may also replace a literal HTTPS archive URL with a
 /// recognized extension and an optional `?dir=SUBDIR`.
+///
+/// An entry can be locked to another source than its `original`, as after an
+/// override. Show the user what [super::replaced_inputs] says about the lock.
 ///
 /// Uses the [same declaration subset](super::reconcile) and the
 /// [bundle limits](crate::plan_locked_package_bundle) across all trees
@@ -80,7 +83,7 @@ impl<'a> Prepared<'a> {
         if inputs.len() != graph.nodes.len() - 1 || graph.has_relative_inputs() {
             return Err(Error::SourceSet);
         }
-        let urls = direct_urls(&raw, &graph, &Unavailable::new())?;
+        let urls = direct_urls(&raw, &graph, &Unavailable::new(), Replaced::Accept)?;
         let mut bundle = Bundle::new(root).map_err(Error::Flake)?;
         let mut trees = BTreeMap::from([(graph.root.clone(), ROOT_TREE)]);
         for (id, node) in &graph.nodes {
@@ -163,7 +166,12 @@ pub(crate) fn check_archives(
 ) -> Result<Checked, Error> {
     let raw = wire::parse(lock)?;
     let graph = super::resolve_available(&raw, unavailable)?;
-    let urls = direct_urls(&raw, &graph, unavailable)?;
+    let replaced = if tree.is_loaded() {
+        Replaced::Refuse
+    } else {
+        Replaced::Accept
+    };
+    let urls = direct_urls(&raw, &graph, unavailable, replaced)?;
     check_declarations(&raw, &urls, unavailable, tree, overridden_inputs, |id| {
         let (tree, path) = trees.get(id).ok_or(crate::Error::InvalidSourcePath)?;
         bundle.load(*tree, path).map(|(_, expr)| expr)
