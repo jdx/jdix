@@ -1,6 +1,6 @@
 ---
 title: Upstream Nix parity
-description: How jdix verifies exact .drv closure equality, end-to-end realization, offline cleanliness, and performance against official Nix 2.36.
+description: How jdix verifies exact .drv closure equality, end-to-end realization, offline cleanliness, and known gaps against official Nix 2.36.
 ---
 
 # Upstream Nix parity
@@ -16,17 +16,45 @@ Compatibility with upstream Nix is measured against **real, unchanged open-sourc
 
 Every project is frozen at an exact commit SHA and evaluated side-by-side against **official Nix 2.36** on Linux (`x86_64-linux`), alongside a 20-project subset on Apple Silicon (`aarch64-darwin`).
 
+### Latest committed snapshot
+
+These figures come from the committed scoreboards (Linux: 33 projects on `jdix` 1.4.0 and 73 on its immediately preceding commit `f9bd521a9` — identical except for stricter crafted-file relocation checks — vs. Nix 2.36.0; macOS: 20-project subset where Nix evaluates Darwin outputs on Linux). Inspect the live files linked below for per-project breakdowns.
+
+| Metric | Linux (`x86_64-linux`, 106 projects) | macOS (`aarch64-darwin`, 20 projects) |
+|---|---|---|
+| Selections evaluating natively / Nix | **432 / 434** (of 465) | **73 / 73** (of 81) |
+| Identical `.drv` closures & output paths | **429 (92%)** | **73 (90%)** |
+| Derivation mismatches | **0** | **0** |
+| Realized selections passing smoke test | **149 / 213** (Nix: 149 / 196 tried) | **23 / 40** (no host Nix on macOS) |
+| Warm offline runs audited (`strace`) | **163 / 163** (0 network, 0 host `nix`) | N/A (no `strace` on macOS) |
+| Checkouts unchanged at final check | **106 / 106** | **20 / 20** |
+
+::: tip About timeouts & harness timings
+On Linux, the harness caps each native build phase at 30 minutes (19 selections hit that limit; 12 of those previously built cleanly with a 90-minute cap). Harness cold/warm timings run up to 14 projects in parallel under `strace` with single-object substitution and single-core builds, so they are slower than interactive `jdix` usage (which fetches up to 16 store objects concurrently).
+:::
+
 ### What the scoreboard verifies
 
-1. **Exact `.drv` closure equality (evaluated subset):** For every selection that evaluates natively, both evaluators must pick the same root `.drv`, produce the exact same set of transitive `.drv` paths, and emit identical v4 derivation JSON for every node (plus identical app `program` strings). Any mismatch is logged as a regression case — **0 mismatches** across all natively evaluated selections.
-2. **End-to-end realization & smoke test (realized subset):** For the subset of selections marked for realization in `selections.tsv`, realizes packages, apps, and dev shells from `cache.nixos.org` + local sandboxed builds and executes each selection's smoke command inside a network-less sandbox.
-3. **Offline `strace` audit (Linux audited runs):** Verifies that audited warm offline runs execute **zero network `connect()` calls** and **zero host `nix` binaries**.
+1. **Exact `.drv` closure equality:** For every selection that evaluates natively, both evaluators must pick the same root `.drv`, produce the exact same set of transitive `.drv` paths, and emit identical v4 derivation JSON for every node (plus identical app `program` strings). Any mismatch is logged as a regression case — **0 mismatches** across all natively evaluated selections.
+2. **End-to-end realization & smoke test:** For selections marked for realization in `selections.tsv`, realizes packages, apps, and dev shells from `cache.nixos.org` + local sandboxed builds and executes each selection's smoke command inside a network-less sandbox.
+3. **Offline `strace` audit (Linux):** Confirms audited warm offline runs execute **zero network `connect()` calls** and **zero host `nix` binaries**.
 4. **Checkout cleanliness (all projects):** Confirms every Git repository stays at its exact commit with zero untracked, ignored, or modified files and zero installed Git hooks.
-5. **Cold & warm latency, peak RSS, and disk usage (Linux comparable subset):** Tracked on Linux over the selections realized with comparable timings on both sides against official Nix.
+5. **Cold & warm latency, peak RSS, and disk usage:** Tracked on Linux over comparable selections realized on both sides.
+
+## Known limitations & current gaps
+
+`jdix` fails closed rather than silently diverging when it hits an unsupported Nix feature. Current gaps to be aware of:
+
+- **Local checkout submodules:** Remote flake inputs with `?submodules=1` are supported, but a local checkout opened with `?submodules=1` or `inputs.self.submodules = true` is currently refused because local submodule collection is not yet implemented.
+- **Evaluator resource bounds:** Extremely deep or huge expressions (such as heavy parser combinators in `jgm/pandoc`'s `.#pandoc` app) can hit the evaluator's stack/step safety limits.
+- **Rootless relocation limits:** A few binary formats or layouts (such as certain compiled OCaml binaries, compressed Erlang 24–27 literals, compressed ELF sections, or checksummed ZIP/JAR archives embedding store paths) cannot be safely rewritten in rootless mode. Switching to the [opt-in single-user `/nix/store`](/guides/system-store) bypasses relocation entirely. See [Binary relocation](/reference/relocation) for the exact rules.
+- **macOS `__darwinAllowLocalNetworking`:** Derivations that require `__darwinAllowLocalNetworking` in Seatbelt are currently refused during planning on macOS.
+- **Go module fetchers & private modules:** `buildGoModule` derivations requiring a newer Go toolchain than the builder provides, or private modules blocked by your `GOPRIVATE`/`GOPROXY` settings, stop with an actionable diagnostic. See [Go modules](/architecture/security#go-modules).
+- **Nix CLI & OS administration scope:** `jdix` targets developer workflows and CI. Legacy `nix-*` commands (`nix-shell`, `nix-build`, `nix-env`, `nix-store`, etc.), remote stores/builders (`--store`, `--builders`), multi-user daemons, and NixOS system activation (`nixos-rebuild`) are out of scope. See [Nix compatibility & migration](/guides/nix-compatibility) for the exact list of supported and refused `nix` flags and subcommands.
 
 ## Differential & nixpkgs sweeps
 
-In addition to the 106-project flake cohort, the repository includes:
+In addition to the 106-project flake cohort, the repository maintains:
 
 - **nixpkgs evaluation sweep:** Differential `.drv` and `outPath` verification across thousands of top-level and nested nixpkgs attributes (including the 1,000 most popular developer CLI tools on Linux and Apple Silicon).
 - **CLI contract suite:** Black-box parity tests comparing `jdix` (and `nix` via `argv[0]`) stdout, stderr, `--json` shapes, and exit codes against official Nix 2.36.1 — including the exact `direnv` `use flake` sequence.
