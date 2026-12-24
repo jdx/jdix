@@ -1,0 +1,122 @@
+{
+  "derivation": {
+    "args": [
+      "-e",
+      "/nix/store/22222222222222222222222222222222-default-builder.sh"
+    ],
+    "builder": "/nix/store/11111111111111111111111111111111-busybox/bin/bash",
+    "env": {
+      "buildPhase": "runHook preBuild\n\nrunHook postBuild\n",
+      "builder": "/nix/store/11111111111111111111111111111111-busybox/bin/sh",
+      "composerLock": "/nix/store/88888888888888888888888888888888-composer.lock",
+      "composerNoDev": "1",
+      "configurePhase": "runHook preConfigure\n\nrunHook postConfigure\n",
+      "dontPatchShebangs": "1",
+      "installPhase": "runHook preInstall\n\nrunHook postInstall\n",
+      "name": "app-composer-repository-1.0",
+      "nativeBuildInputs": "/nix/store/33333333333333333333333333333333-composer-repository-hook.sh",
+      "out": "/nix/store/rsc7wj4vs4h4036r5rhka3hh23w1mp34-app-composer-repository-1.0",
+      "outputHash": "sha256-ZDi+/AL5S/g9QO7IzZB25/Zlhppgn5gERHDGFyXbUBo=",
+      "outputHashMode": "recursive",
+      "src": "/nix/store/55555555555555555555555555555555-source",
+      "system": "x86_64-linux"
+    },
+    "inputs": {
+      "drvs": {},
+      "srcs": [
+        "22222222222222222222222222222222-default-builder.sh",
+        "55555555555555555555555555555555-source",
+        "88888888888888888888888888888888-composer.lock"
+      ]
+    },
+    "name": "app-composer-repository-1.0",
+    "outputs": {
+      "out": {
+        "hash": "sha256-ZDi+/AL5S/g9QO7IzZB25/Zlhppgn5gERHDGFyXbUBo=",
+        "method": "nar"
+      }
+    },
+    "system": "x86_64-linux",
+    "version": 4
+  },
+  "output": "/nix/store/rsc7wj4vs4h4036r5rhka3hh23w1mp34-app-composer-repository-1.0",
+  "receipts": {
+    "package": "{\"version\":9,\"inputs\":{\"snapshot\":\"sha256-VO8KzRYOgpVx36ZrJgyhKBIqs/LCSt75RVaCYxQv9TY=\",\"git\":null,\"attribute\":\"packages.x86_64-linux.default\",\"drv\":\"/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-src.txt.drv\",\"target\":{\"Package\":\"out\"},\"store_path\":\"/nix/store/rsc7wj4vs4h4036r5rhka3hh23w1mp34-app-composer-repository-1.0\",\"go_vendors\":[],\"narinfos\":{\"55555555555555555555555555555555.narinfo\":\"StorePath: /nix/store/55555555555555555555555555555555-source\\nURL: nar/0sjjj9z1dhilhpc8pq4154czrb79z9cm044jvn75kxcjv6v5l2m5.nar\\nCompression: none\\nFileHash: sha256:0sjjj9z1dhilhpc8pq4154czrb79z9cm044jvn75kxcjv6v5l2m5\\nFileSize: 96\\nNarHash: sha256:0sjjj9z1dhilhpc8pq4154czrb79z9cm044jvn75kxcjv6v5l2m5\\nNarSize: 96\\nReferences: \\nSig: test:HiwCYD0qQS25KxH9AZRJbFXD6pL/F8+40iDmCDCbMlbGUjoEMljr2xclPq4aFwDSflhodViGtGtPogxrymCcAg==\\n\",\"88888888888888888888888888888888.narinfo\":\"StorePath: /nix/store/88888888888888888888888888888888-composer.lock\\nURL: nar/0ppaq5krnyi8xz83i2mwq7vc3p50dmgs918wk15s8h7r27n84ja4.nar\\nCompression: none\\nFileHash: sha256:0ppaq5krnyi8xz83i2mwq7vc3p50dmgs918wk15s8h7r27n84ja4\\nFileSize: 240\\nNarHash: sha256:0ppaq5krnyi8xz83i2mwq7vc3p50dmgs918wk15s8h7r27n84ja4\\nNarSize: 240\\nReferences: \\nSig: test:4vd9WUTpGRZHMXli5Z7nyYb3sUllVZ6hPWmctqLJfAwZBANJShd+7g8tGHx+WAmusTYYHJ6LkmQiVplzisnuAA==\\n\",\"rsc7wj4vs4h4036r5rhka3hh23w1mp34.narinfo\":null}},\"built\":[],\"fetched\":[{\"drv\":\"/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-src.txt.drv\",\"store_path\":\"/nix/store/rsc7wj4vs4h4036r5rhka3hh23w1mp34-app-composer-repository-1.0\",\"nar_hash\":\"sha256:06jhvcjigikh8h29i7v0ka36bxp7fs8cvj7f80yzhjzr0bybwf34\"}]}",
+    "shell": "{\"version\":9,\"inputs\":{\"snapshot\":\"sha256-VO8KzRYOgpVx36ZrJgyhKBIqs/LCSt75RVaCYxQv9TY=\",\"git\":null,\"attribute\":\"packages.x86_64-linux.default\",\"drv\":\"/nix/store/cccccccccccccccccccccccccccccccc-hello.drv\",\"target\":\"DevShell\",\"store_path\":\"\",\"go_vendors\":[],\"narinfos\":{\"11111111111111111111111111111111.narinfo\":\"StorePath: /nix/store/11111111111111111111111111111111-busybox\\nURL: nar/0pgg3yy26r2p84zr3n41s87bmwlj6vw2bidb6qavv1laiw9hv897.nar\\nCompression: none\\nFileHash: sha256:0pgg3yy26r2p84zr3n41s87bmwlj6vw2bidb6qavv1laiw9hv897\\nFileSize: 864\\nNarHash: sha256:0pgg3yy26r2p84zr3n41s87bmwlj6vw2bidb6qavv1laiw9hv897\\nNarSize: 864\\nReferences: \\nSig: test:zid04bkhVQszVa9z3VDpVUwkSK0wikVRUyLfq1tmObEyTZkrJ/Bm3zu3Ig5LlV+57llHfcky8isANR6jH4xzAA==\\n\",\"22222222222222222222222222222222.narinfo\":\"StorePath: /nix/store/22222222222222222222222222222222-builder.sh\\nURL: nar/0pzbb8v4dy7dyyh2i718dyr52zrv8c1vszrp8dh7cw2z4zgsxjdj.nar\\nCompression: none\\nFileHash: sha256:0pzbb8v4dy7dyyh2i718dyr52zrv8c1vszrp8dh7cw2z4zgsxjdj\\nFileSize: 784\\nNarHash: sha256:0pzbb8v4dy7dyyh2i718dyr52zrv8c1vszrp8dh7cw2z4zgsxjdj\\nNarSize: 784\\nReferences: \\nSig: test:xtN6vACeL2ndC5WnKTkJrxzzY6AGVBl/dJjBK+5Ef0CgUmWsDSpsQliPw8wMSuo+99EjvADQu5OdBOAg852ODw==\\n\",\"44444444444444444444444444444444.narinfo\":\"StorePath: /nix/store/44444444444444444444444444444444-stdenv\\nURL: nar/1vx8a7bw9avc3fj7qad6m90d5kxmmfzhfccdkklsi3wgvszd7d5z.nar\\nCompression: none\\nFileHash: sha256:1vx8a7bw9avc3fj7qad6m90d5kxmmfzhfccdkklsi3wgvszd7d5z\\nFileSize: 296\\nNarHash: sha256:1vx8a7bw9avc3fj7qad6m90d5kxmmfzhfccdkklsi3wgvszd7d5z\\nNarSize: 296\\nReferences: 11111111111111111111111111111111-busybox\\nSig: test:TdJW1p+CqhI0Y6W2ClIaUO1u6NH1+dck4DFBG0vI1JJHDm3qVbfAeZ4MWo28gMD2aH57asbhrQIVPQmV5x5xAg==\\n\",\"55555555555555555555555555555555.narinfo\":\"StorePath: /nix/store/55555555555555555555555555555555-source\\nURL: nar/0sjjj9z1dhilhpc8pq4154czrb79z9cm044jvn75kxcjv6v5l2m5.nar\\nCompression: none\\nFileHash: sha256:0sjjj9z1dhilhpc8pq4154czrb79z9cm044jvn75kxcjv6v5l2m5\\nFileSize: 96\\nNarHash: sha256:0sjjj9z1dhilhpc8pq4154czrb79z9cm044jvn75kxcjv6v5l2m5\\nNarSize: 96\\nReferences: \\nSig: test:HiwCYD0qQS25KxH9AZRJbFXD6pL/F8+40iDmCDCbMlbGUjoEMljr2xclPq4aFwDSflhodViGtGtPogxrymCcAg==\\n\",\"66666666666666666666666666666666.narinfo\":\"StorePath: /nix/store/66666666666666666666666666666666-tool\\nURL: nar/08v977y9vif17x0z1cwjhv4qsj1hzdh4p7gqsf26wqzc56q3dy05.nar\\nCompression: none\\nFileHash: sha256:08v977y9vif17x0z1cwjhv4qsj1hzdh4p7gqsf26wqzc56q3dy05\\nFileSize: 560\\nNarHash: sha256:08v977y9vif17x0z1cwjhv4qsj1hzdh4p7gqsf26wqzc56q3dy05\\nNarSize: 560\\nReferences: 11111111111111111111111111111111-busybox\\nSig: test:3HGVe8cL8/j/6GBWYc08bNG3XrELNI+BCvnXDRlepVUL2aaDBvU39R0S6Kt2M4m3d31ATZ9o68aCUgVkX0dmDw==\\n\",\"88888888888888888888888888888888.narinfo\":\"StorePath: /nix/store/88888888888888888888888888888888-composer.lock\\nURL: nar/0ppaq5krnyi8xz83i2mwq7vc3p50dmgs918wk15s8h7r27n84ja4.nar\\nCompression: none\\nFileHash: sha256:0ppaq5krnyi8xz83i2mwq7vc3p50dmgs918wk15s8h7r27n84ja4\\nFileSize: 240\\nNarHash: sha256:0ppaq5krnyi8xz83i2mwq7vc3p50dmgs918wk15s8h7r27n84ja4\\nNarSize: 240\\nReferences: \\nSig: test:4vd9WUTpGRZHMXli5Z7nyYb3sUllVZ6hPWmctqLJfAwZBANJShd+7g8tGHx+WAmusTYYHJ6LkmQiVplzisnuAA==\\n\",\"rsc7wj4vs4h4036r5rhka3hh23w1mp34.narinfo\":null}},\"built\":[],\"fetched\":[{\"drv\":\"/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-src.txt.drv\",\"store_path\":\"/nix/store/rsc7wj4vs4h4036r5rhka3hh23w1mp34-app-composer-repository-1.0\",\"nar_hash\":\"sha256:06jhvcjigikh8h29i7v0ka36bxp7fs8cvj7f80yzhjzr0bybwf34\"}]}",
+    "source": "{\"version\":9,\"inputs\":{\"snapshot\":\"sha256-VO8KzRYOgpVx36ZrJgyhKBIqs/LCSt75RVaCYxQv9TY=\",\"git\":null,\"attribute\":\"packages.x86_64-linux.default\",\"drv\":\"/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-src.txt.drv\",\"target\":{\"Source\":\"out\"},\"store_path\":\"/nix/store/rsc7wj4vs4h4036r5rhka3hh23w1mp34-app-composer-repository-1.0\",\"go_vendors\":[],\"narinfos\":{\"55555555555555555555555555555555.narinfo\":\"StorePath: /nix/store/55555555555555555555555555555555-source\\nURL: nar/0sjjj9z1dhilhpc8pq4154czrb79z9cm044jvn75kxcjv6v5l2m5.nar\\nCompression: none\\nFileHash: sha256:0sjjj9z1dhilhpc8pq4154czrb79z9cm044jvn75kxcjv6v5l2m5\\nFileSize: 96\\nNarHash: sha256:0sjjj9z1dhilhpc8pq4154czrb79z9cm044jvn75kxcjv6v5l2m5\\nNarSize: 96\\nReferences: \\nSig: test:HiwCYD0qQS25KxH9AZRJbFXD6pL/F8+40iDmCDCbMlbGUjoEMljr2xclPq4aFwDSflhodViGtGtPogxrymCcAg==\\n\",\"88888888888888888888888888888888.narinfo\":\"StorePath: /nix/store/88888888888888888888888888888888-composer.lock\\nURL: nar/0ppaq5krnyi8xz83i2mwq7vc3p50dmgs918wk15s8h7r27n84ja4.nar\\nCompression: none\\nFileHash: sha256:0ppaq5krnyi8xz83i2mwq7vc3p50dmgs918wk15s8h7r27n84ja4\\nFileSize: 240\\nNarHash: sha256:0ppaq5krnyi8xz83i2mwq7vc3p50dmgs918wk15s8h7r27n84ja4\\nNarSize: 240\\nReferences: \\nSig: test:4vd9WUTpGRZHMXli5Z7nyYb3sUllVZ6hPWmctqLJfAwZBANJShd+7g8tGHx+WAmusTYYHJ6LkmQiVplzisnuAA==\\n\",\"rsc7wj4vs4h4036r5rhka3hh23w1mp34.narinfo\":null}},\"built\":[],\"fetched\":[{\"drv\":\"/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-src.txt.drv\",\"store_path\":\"/nix/store/rsc7wj4vs4h4036r5rhka3hh23w1mp34-app-composer-repository-1.0\",\"nar_hash\":\"sha256:06jhvcjigikh8h29i7v0ka36bxp7fs8cvj7f80yzhjzr0bybwf34\"}]}"
+  },
+  "sources": [
+    "/nix/store/22222222222222222222222222222222-default-builder.sh",
+    "/nix/store/55555555555555555555555555555555-source",
+    "/nix/store/88888888888888888888888888888888-composer.lock"
+  ],
+  "trees": {
+    "builds/b0182a0ed42a927f12bc4d17d950113db54a60ff0e727775ba5f17a7f7e9779c": {
+      "mode": "700"
+    },
+    "builds/b0182a0ed42a927f12bc4d17d950113db54a60ff0e727775ba5f17a7f7e9779c/rsc7wj4vs4h4036r5rhka3hh23w1mp34-app-composer-repository-1.0": {
+      "mode": "555"
+    },
+    "builds/b0182a0ed42a927f12bc4d17d950113db54a60ff0e727775ba5f17a7f7e9779c/rsc7wj4vs4h4036r5rhka3hh23w1mp34-app-composer-repository-1.0/acme": {
+      "mode": "555"
+    },
+    "builds/b0182a0ed42a927f12bc4d17d950113db54a60ff0e727775ba5f17a7f7e9779c/rsc7wj4vs4h4036r5rhka3hh23w1mp34-app-composer-repository-1.0/acme/one": {
+      "mode": "555"
+    },
+    "builds/b0182a0ed42a927f12bc4d17d950113db54a60ff0e727775ba5f17a7f7e9779c/rsc7wj4vs4h4036r5rhka3hh23w1mp34-app-composer-repository-1.0/acme/one/1.0": {
+      "mode": "555"
+    },
+    "builds/b0182a0ed42a927f12bc4d17d950113db54a60ff0e727775ba5f17a7f7e9779c/rsc7wj4vs4h4036r5rhka3hh23w1mp34-app-composer-repository-1.0/acme/one/1.0/composer.json": {
+      "mode": "444",
+      "text": "{}"
+    },
+    "builds/b0182a0ed42a927f12bc4d17d950113db54a60ff0e727775ba5f17a7f7e9779c/rsc7wj4vs4h4036r5rhka3hh23w1mp34-app-composer-repository-1.0/composer.lock": {
+      "mode": "444",
+      "text": "{\"packages\":[{\"name\":\"acme/one\",\"version\":\"1.0\",\"dist\":\n{\"type\":\"zip\",\"url\":\"https://example.invalid/one.zip\",\"shasum\":\"\"}}]}"
+    },
+    "store/11111111111111111111111111111111-busybox": {
+      "mode": "555"
+    },
+    "store/11111111111111111111111111111111-busybox/bin": {
+      "mode": "555"
+    },
+    "store/11111111111111111111111111111111-busybox/bin/chmod": {
+      "link": "sh"
+    },
+    "store/11111111111111111111111111111111-busybox/bin/mkdir": {
+      "link": "sh"
+    },
+    "store/11111111111111111111111111111111-busybox/bin/sh": {
+      "mode": "555",
+      "text": ""
+    },
+    "store/22222222222222222222222222222222-builder.sh": {
+      "mode": "444",
+      "text": "set -eu\nbin=/nix/store/11111111111111111111111111111111-busybox/bin\n$bin/mkdir -p \"$out/bin\"\ncase \"$role\" in\ntool)\n  printf '#!%s/sh\\necho \"tool says $1\"\\n' \"$bin\" > \"$out/bin/tool\"\n  $bin/chmod +x \"$out/bin/tool\"\n  ;;\npackage)\n  $bin/mkdir -p \"$out/share\"\n  IFS= read -r line < \"$stdenv/setup\"\n  printf '%s\\n' \"$line\" > \"$out/share/setup\"\n  IFS= read -r line < \"$src\"\n  printf '%s\\n' \"$line\" > \"$out/share/src\"\n  if [ -n \"${keep_src:-}\" ]; then printf '%s\\n' \"$src\" > \"$out/share/src-path\"; fi\n  /bin/sh -c 'echo sandbox-sh' > \"$out/share/sh\"\n  printf '#!%s/sh\\nexec %s/bin/tool \"$@\"\\n' \"$bin\" \"$tool\" > \"$out/bin/hello\"\n  $bin/chmod +x \"$out/bin/hello\"\n  ;;\nesac\n"
+    },
+    "store/44444444444444444444444444444444-stdenv": {
+      "mode": "555"
+    },
+    "store/44444444444444444444444444444444-stdenv/setup": {
+      "mode": "444",
+      "text": "stdenv setup\n"
+    },
+    "store/55555555555555555555555555555555-source": {
+      "mode": "555"
+    },
+    "store/66666666666666666666666666666666-tool": {
+      "mode": "555"
+    },
+    "store/66666666666666666666666666666666-tool/bin": {
+      "mode": "555"
+    },
+    "store/66666666666666666666666666666666-tool/bin/tool": {
+      "mode": "555",
+      "text": "#!/nix/store/11111111111111111111111111111111-busybox/bin/sh\necho cached\n"
+    },
+    "store/88888888888888888888888888888888-composer.lock": {
+      "mode": "444",
+      "text": "{\"packages\":[{\"name\":\"acme/one\",\"version\":\"1.0\",\"dist\":\n{\"type\":\"zip\",\"url\":\"https://example.invalid/one.zip\",\"shasum\":\"\"}}]}"
+    }
+  }
+}

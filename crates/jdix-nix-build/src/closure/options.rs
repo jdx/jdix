@@ -208,6 +208,8 @@ pub struct PlanOptions<'a> {
     pub(crate) cores: Option<u32>,
     pub(crate) max_jobs: Option<MaxJobs>,
     pub(crate) fixed_builders: FixedBuilders,
+    /// What the receipt to replay lists as fetched.
+    pub(crate) recorded: &'a [crate::FetchedOutput],
     #[cfg(target_os = "linux")]
     pub(crate) go_vendors: &'a [crate::GoVendorInput<'a>],
 }
@@ -224,6 +226,7 @@ impl<'a> PlanOptions<'a> {
             cores: None,
             max_jobs: None,
             fixed_builders: FixedBuilders::Refuse,
+            recorded: &[],
             #[cfg(target_os = "linux")]
             go_vendors: &[],
         }

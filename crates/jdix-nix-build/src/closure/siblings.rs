@@ -78,6 +78,8 @@ pub(super) struct Siblings<'a, 's> {
     fixed_nars: &'a FixedOutputNars<'a>,
     git: Option<&'s ShallowGitSources<'s>>,
     public_go_proxy: Option<&'a PublicGoProxy>,
+    /// The base names of the derivations that a receipt lists as fetched.
+    recorded: &'a BTreeSet<&'a str>,
     /// What [Self::reads] and [Self::source] found, and the mirrors lists.
     checked: BTreeMap<&'a str, Checked<'a>>,
     texts: BTreeMap<String, Result<(), String>>,
@@ -92,12 +94,14 @@ impl<'a, 's> Siblings<'a, 's> {
         fixed_nars: &'a FixedOutputNars<'a>,
         git: Option<&'s ShallowGitSources<'s>>,
         public_go_proxy: Option<&'a PublicGoProxy>,
+        recorded: &'a BTreeSet<&'a str>,
     ) -> Self {
         Self {
             derivations,
             fixed_nars,
             git,
             public_go_proxy,
+            recorded,
             checked: BTreeMap::new(),
             texts: BTreeMap::new(),
             lists: BTreeMap::new(),
@@ -241,7 +245,7 @@ impl<'a, 's> Siblings<'a, 's> {
             None => {
                 parsed = self
                     .derivations
-                    .recipe(drv, self.public_go_proxy)
+                    .recipe(drv, self.public_go_proxy, self.recorded)
                     .unwrap_or_else(|e| {
                         Err(Refusal {
                             reason: match e {

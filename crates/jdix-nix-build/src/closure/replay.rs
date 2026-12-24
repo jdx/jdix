@@ -654,6 +654,7 @@ impl RecordedPlan {
                 cores: options.cores,
                 max_jobs: options.max_jobs,
                 fixed_builders: options.fixed_builders,
+                recorded: options.recorded,
             },
             transport,
         )?;
@@ -1221,6 +1222,7 @@ impl LocalBuildReceipt {
                 FixedBuilders::Refuse => FixedBuilders::Refuse,
                 _ => FixedBuilders::Replay,
             },
+            recorded: &self.0.fetched,
             #[cfg(target_os = "linux")]
             go_vendors: &[],
         };
