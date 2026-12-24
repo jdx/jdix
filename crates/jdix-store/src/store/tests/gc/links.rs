@@ -203,6 +203,7 @@ fn an_edit_through_a_linked_prefix_is_detected_and_repaired() -> io::Result<()> 
     fs::remove_file(&linked)?;
     let relinked = link(&store, &tmp.path().join("prefix"))?;
     assert_eq!(fs::read(&relinked)?, b"data");
+    assert_eq!(reclaim(&registry, &cache, 1)?, 0);
     // The quarantine is never read as a store object or root.
     assert_eq!(fs::read_dir(&quarantine)?.count(), 1);
     Ok(())
@@ -552,6 +553,7 @@ fn link_records_follow_the_signed_identity_the_store_already_has() -> io::Result
     assert_eq!(registry.record_links(&[&other, &object])?, [false, true]);
     install(&registry, &cache);
     assert!(registry.pin(&object).is_ok());
+    assert_eq!(reclaim(&registry, &cache, 1)?, 0);
 
     // Recorded first, the other identity is the commitment a proof must match.
     let store = tmp.path().join("other");
