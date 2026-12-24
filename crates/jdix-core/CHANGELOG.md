@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.4.0](https://github.com/jdx/jdix/compare/jdix-core-v1.3.0...jdix-core-v1.4.0) - 2026-12-24
+
+### Added
+
+- *(cli)* let CI allow caches, and never trust past a damaged record ([#984](https://github.com/jdx/jdix/pull/984))
+- *(cli)* supply Mesa to nixpkgs programs with --gpu ([#966](https://github.com/jdx/jdix/pull/966))
+- *(cli)* run a trusted project without a question about its hook ([#981](https://github.com/jdx/jdix/pull/981))
+
+### Fixed
+
+- *(cli)* leave out shell functions from jdix env ([#973](https://github.com/jdx/jdix/pull/973))
+- *(lock)* accept encoded URLs and extra slashes as Nix does ([#990](https://github.com/jdx/jdix/pull/990))
+- *(nix-build)* accept the links of printing, resolved and NVIDIA in NixOS ([#996](https://github.com/jdx/jdix/pull/996))
+- *(cli)* leave out the variables of CI services in data-only shells ([#974](https://github.com/jdx/jdix/pull/974))
+- *(nix-build)* accept the links of NixOS systems in build outputs ([#969](https://github.com/jdx/jdix/pull/969))
+- *(cli)* leave out variables that steer jdix, mise, Nix or Go ([#968](https://github.com/jdx/jdix/pull/968))
+- *(nix-build)* accept links to /dev/null in build outputs ([#960](https://github.com/jdx/jdix/pull/960))
+- hide credentials of URLs in messages ([#944](https://github.com/jdx/jdix/pull/944))
+
 ## [1.3.0](https://github.com/jdx/jdix/compare/jdix-core-v1.2.0...jdix-core-v1.3.0) - 2026-12-23
 
 ### Fixed

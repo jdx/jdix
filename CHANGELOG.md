@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.4.0](https://github.com/jdx/jdix/compare/v1.3.0...v1.4.0) - 2026-12-24
+
+### Added
+
+- *(jdix-trust)* record one shared answer per project ([#971](https://github.com/jdx/jdix/pull/971))
+- *(cli)* allow Go module fetches with go-proxy grants ([#958](https://github.com/jdx/jdix/pull/958))
+- *(relocate)* relocate ConTeXt's file databases in TeX Live ([#953](https://github.com/jdx/jdix/pull/953))
+- *(flake)* skip evaluation when a local flake is unchanged ([#915](https://github.com/jdx/jdix/pull/915))
+- *(nix-build)* evaluate flakes whose unused inputs cannot be fetched ([#803](https://github.com/jdx/jdix/pull/803))
+
+### Fixed
+
+- *(flake)* name the files and lock that Git does not track ([#967](https://github.com/jdx/jdix/pull/967))
+- hide credentials of URLs in messages ([#944](https://github.com/jdx/jdix/pull/944))
+
+### Other
+
+- *(jdix)* use mimalloc and optimize release binaries with LTO and PGO ([#925](https://github.com/jdx/jdix/pull/925))
+
 ## [1.3.0](https://github.com/jdx/jdix/compare/v1.2.0...v1.3.0) - 2026-12-23
 
 ### Other
