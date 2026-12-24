@@ -15,10 +15,15 @@ pub struct Watchdog {
 
 impl Watchdog {
     pub fn start() -> Self {
+        Self::start_with(LIMIT)
+    }
+
+    /// [Self::start] with `seconds` instead of [LIMIT].
+    pub fn start_with(seconds: u64) -> Self {
         let limit = std::env::var("JDIX_TEST_TIMEOUT")
             .ok()
             .and_then(|seconds| seconds.parse().ok())
-            .unwrap_or(LIMIT);
+            .unwrap_or(seconds);
         let name = std::thread::current().name().unwrap_or("a test").to_owned();
         let (done, wait) = mpsc::channel::<()>();
         std::thread::spawn(move || {

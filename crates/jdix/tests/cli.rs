@@ -305,8 +305,18 @@ fn eval_missing_attribute() {
 
 #[test]
 fn build_substitutes_and_reuses_the_realised_path() {
-    let fx = Fixture::cached();
-    let path = build_path(&fx, ".#hello");
+    substitutes_and_reuses(&Fixture::cached());
+}
+
+/// The other tests run in memory if they can, so this one covers a file system
+/// that people have their store on.
+#[test]
+fn build_works_on_the_disk() {
+    substitutes_and_reuses(&Fixture::on_disk().with_packages());
+}
+
+fn substitutes_and_reuses(fx: &Fixture) {
+    let path = build_path(fx, ".#hello");
     let root = fx.canonical_root();
     assert!(
         path.starts_with(&root),
@@ -318,10 +328,10 @@ fn build_substitutes_and_reuses_the_realised_path() {
     // The relocated path keeps the logical path's length.
     assert_eq!(path.as_os_str().len(), logical.len());
     assert_eq!(run_hello(&path, &["a", "b"]), format!("{HELLO} a b\n"));
-    assert_eq!(build_path(&fx, ".#hello"), path);
+    assert_eq!(build_path(fx, ".#hello"), path);
     assert_eq!(fx.prefixes().len(), 1);
     // The default package is the same output.
-    assert_eq!(build_path(&fx, "."), path);
+    assert_eq!(build_path(fx, "."), path);
 }
 
 #[test]
@@ -1486,10 +1496,21 @@ fn cache_grants_with_dir_hide_a_password() {
 /// Also not the read-only directories of its store.
 #[test]
 fn a_fixture_leaves_nothing_behind() {
-    for fx in [Fixture::cached(), Fixture::cached_in_memory()] {
-        assert_success(&fx.jdix().args(["run", ".#hello"]).output().unwrap());
+    use std::os::unix::fs::PermissionsExt;
+    let fx = Fixture::cached();
+    assert_success(&fx.jdix().args(["run", ".#hello"]).output().unwrap());
+    // On the disk a copy will do: jdix would wait for it.
+    let disk = Fixture::on_disk();
+    let mut copy = std::process::Command::new("cp");
+    copy.arg("-Rp").args([&fx.root, &disk.root]);
+    assert_success(&copy.output().unwrap());
+    for fx in [fx, disk] {
         let base = fx.base.clone();
-        assert!(base.join("root/runtime/store").is_dir());
+        let read_only = fs::read_dir(base.join("root/runtime/store"))
+            .unwrap()
+            .map(|entry| entry.unwrap().metadata().unwrap())
+            .any(|meta| meta.is_dir() && meta.permissions().mode() & 0o222 == 0);
+        assert!(read_only);
         drop(fx);
         assert!(!base.exists());
     }

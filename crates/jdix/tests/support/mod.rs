@@ -93,11 +93,11 @@ pub fn private(paths: &[&Path]) {
     }
 }
 
-/// Where a test that starts hundreds of commands can keep its files. Many of
-/// them wait until the file system has written everything, also what other
-/// programs write, so on a busy disk they take a minute instead of seconds.
-/// Without enough memory for that, or permission to run programs there, the
-/// usual directory.
+/// Where a test keeps its files. A command that puts a package in jdix's store
+/// waits until the file system has written everything, also what other programs
+/// write. On a disk that is still writing a build, one such wait can take most
+/// of a minute. Without enough memory for that, or permission to run programs
+/// there, the usual directory.
 fn memory() -> PathBuf {
     #[cfg(target_os = "linux")]
     {
@@ -132,18 +132,19 @@ impl Drop for Fixture {
 }
 
 impl Fixture {
-    /// A flake and an empty cache directory.
+    /// A flake and an empty cache directory, in [memory].
     pub fn new() -> Self {
-        Self::new_in(&std::env::temp_dir())
+        Self::new_in(&memory(), Watchdog::start())
     }
 
-    /// [Self::new] for a test that starts many commands. See [memory].
-    pub fn in_memory() -> Self {
-        Self::new_in(&memory())
+    /// [Self::new] in the usual temporary directory, for a test about that.
+    /// The test has more time, because it can wait for other programs' writes,
+    /// but less than nextest allows, so that the message names it.
+    pub fn on_disk() -> Self {
+        Self::new_in(&std::env::temp_dir(), Watchdog::start_with(150))
     }
 
-    fn new_in(parent: &Path) -> Self {
-        let watchdog = Watchdog::start();
+    fn new_in(parent: &Path, watchdog: Watchdog) -> Self {
         // Outside any Git worktree, so the flake is a `path:` flake. Private,
         // because relocation refuses a prefix below a group-writable directory.
         let dir = tempfile::Builder::new()
@@ -181,12 +182,8 @@ impl Fixture {
         Self::new().with_packages()
     }
 
-    /// [Self::cached] for a test that starts many commands. See [memory].
-    pub fn cached_in_memory() -> Self {
-        Self::in_memory().with_packages()
-    }
-
-    fn with_packages(self) -> Self {
+    /// Put the flake's packages in the cache.
+    pub fn with_packages(self) -> Self {
         self.publish("hello", &hello_tree(), &self.trusted);
         self.publish("fail", &fail_tree(), &self.trusted);
         self
