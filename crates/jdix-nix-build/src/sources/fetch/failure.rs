@@ -36,6 +36,11 @@ impl Failure {
 
     /// Classify a failure to decode a fetched archive.
     pub(super) fn archive(err: &io::Error, message: String) -> Self {
+        // A full disk is not a fault of the input.
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if jdix_store::source::SpoolError::is_in(err) {
+            return io::Error::new(err.kind(), message).into();
+        }
         let error = match err.kind() {
             io::ErrorKind::Unsupported => BuildError::Unsupported(message),
             _ => BuildError::Invalid(message),

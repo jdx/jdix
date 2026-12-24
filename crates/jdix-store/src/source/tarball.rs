@@ -5,14 +5,20 @@
 use super::{Limited, MAX_PATH, invalid, too_large};
 use crate::nar::{self, MAGIC, MAX_DEPTH, write_string};
 use bzip2::bufread::MultiBzDecoder;
-use flate2::read::MultiGzDecoder;
+use flate2::bufread::MultiGzDecoder;
 use lzma_rust2::XzReader;
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry as Slot;
-use std::io::{self, Read, Write};
+use std::io::{self, BufRead, Read, Write};
 use std::ops::Range;
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod spool;
 mod zip;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use spool::SpoolFile;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use spool::{Download, Spool, SpoolError};
 pub use zip::nar_from_zip;
 
 /// Per-archive budgets. Both are capped at the store's own limits:
@@ -188,17 +194,70 @@ fn read(archive: &[u8], limits: TarballLimits) -> io::Result<Tree> {
 }
 
 fn read_counted(archive: &[u8], limits: TarballLimits, work: &mut TarballWork) -> io::Result<Tree> {
+    count(Tree::new(limits), Packed::Slice(archive), work)
+}
+
+// Like [read_counted], with temporary files in `spool`.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn read_packed(
+    archive: Packed<'_>,
+    limits: TarballLimits,
+    spool: Option<Spool>,
+    work: &mut TarballWork,
+) -> io::Result<Tree> {
     let mut tree = Tree::new(limits);
+    tree.spool = spool;
+    count(tree, archive, work)
+}
+
+fn count(mut tree: Tree, archive: Packed<'_>, work: &mut TarballWork) -> io::Result<Tree> {
     let result = fill(&mut tree, archive, &mut work.bytes);
     work.entries = work.entries.saturating_add(tree.entries);
     result.map(|()| tree)
 }
 
-fn fill(tree: &mut Tree, archive: &[u8], bytes: &mut usize) -> io::Result<()> {
+// A compressed or plain archive, before it is unpacked.
+#[derive(Clone, Copy)]
+enum Packed<'a> {
+    Slice(&'a [u8]),
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    File(&'a SpoolFile),
+}
+
+impl<'a> Packed<'a> {
+    // Enough of the start to tell the format.
+    fn head(self) -> io::Result<Vec<u8>> {
+        let mut head = Vec::with_capacity(512);
+        match self {
+            Self::Slice(bytes) => head.extend_from_slice(&bytes[..bytes.len().min(512)]),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            Self::File(file) => {
+                spool::SpoolReader::new(file)
+                    .take(512)
+                    .read_to_end(&mut head)?;
+            }
+        }
+        Ok(head)
+    }
+
+    fn decompress(self, head: &[u8]) -> io::Result<Box<dyn Read + 'a>> {
+        match self {
+            Self::Slice(bytes) => decoder(head, bytes),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            Self::File(file) => decoder(
+                head,
+                io::BufReader::with_capacity(256 << 10, spool::SpoolReader::new(file)),
+            ),
+        }
+    }
+}
+
+fn fill(tree: &mut Tree, archive: Packed<'_>, bytes: &mut usize) -> io::Result<()> {
     let limits = tree.limits;
+    let head = archive.head()?;
     let decoded = Bounded {
         inner: Counted {
-            inner: decompress(archive)?,
+            inner: archive.decompress(&head)?,
             bytes,
         },
         // Content is charged against the NAR budget. Headers, extension
@@ -225,7 +284,7 @@ fn fill(tree: &mut Tree, archive: &[u8], bytes: &mut usize) -> io::Result<()> {
     // The parser stops at the end blocks, but bzip2 checks a block only after
     // its last byte. As in Nix, a damaged or cut stream fails. What is left is
     // padding, which the parser does not count for the other formats.
-    if is_bzip2(archive) {
+    if is_bzip2(&head) {
         rest.remaining = MAX_PADDING;
         io::copy(&mut rest, &mut io::sink())?;
     }
@@ -291,7 +350,7 @@ pub fn nar_from_files<'a>(
             return Err(invalid("duplicate or conflicting source file path"));
         }
     }
-    let data = FileData::Memory(data);
+    let data = Data::Memory(data);
     let mut out = Limited {
         bytes: Vec::new(),
         max: super::LargeSource::MAX_NAR,
@@ -301,12 +360,18 @@ pub fn nar_from_files<'a>(
     Ok(out.bytes)
 }
 
-fn decompress<'a>(archive: &'a [u8]) -> io::Result<Box<dyn Read + 'a>> {
-    Ok(match archive {
+#[cfg(test)]
+fn decompress(archive: &[u8]) -> io::Result<Box<dyn Read + '_>> {
+    Packed::Slice(archive).decompress(archive)
+}
+
+// `head` is the start of what `archive` reads.
+fn decoder<'a>(head: &[u8], archive: impl BufRead + 'a) -> io::Result<Box<dyn Read + 'a>> {
+    Ok(match head {
         [0x1f, 0x8b, ..] => Box::new(MultiGzDecoder::new(archive)),
         // The decoder needs at most a few MiB. Parallel compressors write
         // several streams one after another.
-        _ if is_bzip2(archive) => Box::new(MultiBzDecoder::new(archive)),
+        _ if is_bzip2(head) => Box::new(MultiBzDecoder::new(archive)),
         // A zstd stream can start with one or more skippable frames.
         // Let the same bounded decoder consume their lengths and payloads.
         [0x28, 0xb5, 0x2f, 0xfd, ..] | [0x50..=0x5f, 0x2a, 0x4d, 0x18, ..] => {
@@ -324,7 +389,7 @@ fn decompress<'a>(archive: &'a [u8]) -> io::Result<Box<dyn Read + 'a>> {
         [0xfd, b'7', b'z', b'X', b'Z', 0, ..] => {
             Box::new(XzReader::new_mem_limit(archive, true, crate::XZ_MEMORY_KIB))
         }
-        _ if plain_tar(archive) => Box::new(archive),
+        _ if plain_tar(head) => Box::new(archive),
         _ => {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
@@ -534,16 +599,17 @@ enum Node {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 const SPOOL_THRESHOLD: usize = 8 << 20;
 
-enum FileData {
+// Also holds a download.
+enum Data {
     Memory(Vec<u8>),
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     File {
-        file: std::fs::File,
+        file: SpoolFile,
         len: usize,
     },
 }
 
-impl FileData {
+impl Data {
     fn new() -> Self {
         Self::Memory(Vec::new())
     }
@@ -553,11 +619,14 @@ impl FileData {
         entry: &mut impl Read,
         size: usize,
         limit: usize,
+        #[cfg(any(target_os = "linux", target_os = "macos"))] spool: Option<&Spool>,
     ) -> io::Result<Range<usize>> {
         self.read_entry_with_threshold(
             entry,
             size,
             limit,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            spool,
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             SPOOL_THRESHOLD,
         )
@@ -568,6 +637,7 @@ impl FileData {
         entry: &mut impl Read,
         size: usize,
         limit: usize,
+        #[cfg(any(target_os = "linux", target_os = "macos"))] spool: Option<&Spool>,
         #[cfg(any(target_os = "linux", target_os = "macos"))] threshold: usize,
     ) -> io::Result<Range<usize>> {
         let start = match self {
@@ -583,7 +653,10 @@ impl FileData {
         if end > threshold
             && let Self::Memory(data) = self
         {
-            let mut file = tempfile::tempfile()?;
+            let mut file = match spool {
+                Some(spool) => spool.create(),
+                None => Spool::default().create(),
+            }?;
             file.write_all(data)?;
             *self = Self::File {
                 file,
@@ -610,29 +683,14 @@ impl FileData {
         }
     }
 
-    fn write_nar_string(&self, out: &mut Limited, range: Range<usize>) -> io::Result<()> {
+    fn write_nar_string(&self, out: &mut impl Write, range: Range<usize>) -> io::Result<()> {
         match self {
             Self::Memory(data) => write_string(out, &data[range]),
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             Self::File { file, .. } => {
-                use std::os::unix::fs::FileExt;
                 let len = range.len() as u64;
                 out.write_all(&len.to_le_bytes())?;
-                let mut buf = [0u8; 64 << 10];
-                let mut offset = range.start as u64;
-                let mut remaining = range.len();
-                while remaining > 0 {
-                    let want = remaining.min(buf.len());
-                    let n = match file.read_at(&mut buf[..want], offset) {
-                        Ok(0) => return Err(invalid("truncated source archive file")),
-                        Ok(n) => n,
-                        Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-                        Err(err) => return Err(err),
-                    };
-                    out.write_all(&buf[..n])?;
-                    offset += n as u64;
-                    remaining -= n;
-                }
+                spool::copy_range(file, out, range.start as u64, range.len())?;
                 out.write_all(nar::padding(len))
             }
         }
@@ -645,10 +703,14 @@ struct Tree {
     content: usize,
     // Keep regular-file bytes in one buffer (spilling to a temp file when
     // large) so dropping a tree releases its contents cleanly.
-    data: FileData,
+    data: Data,
     // The first top-level name's length until a second one charges it.
     top: Option<usize>,
     limits: TarballLimits,
+    // Where to keep large contents and the NAR. Without it, contents go to the
+    // system's directory for temporary files, and the NAR stays in memory.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    spool: Option<Spool>,
     // The newest entry, as libarchive reports it to Nix.
     last_modified: u64,
 }
@@ -660,12 +722,14 @@ impl Tree {
             root: BTreeMap::new(),
             entries: 0,
             content: 0,
-            data: FileData::new(),
+            data: Data::new(),
             top: None,
             limits: TarballLimits {
                 nar_bytes: limits.nar_bytes.min(super::LargeSource::MAX_NAR),
                 entries: limits.entries.min(nar::MAX_NODES),
             },
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            spool: None,
             last_modified: 0,
         }
     }
@@ -673,6 +737,16 @@ impl Tree {
     // Strip a lone top-level directory. Return the NAR, the number of
     // top-level entries and the newest modification time.
     fn finish(self) -> io::Result<(Vec<u8>, usize, u64)> {
+        let mut out = Limited {
+            bytes: Vec::new(),
+            max: self.limits.nar_bytes,
+        };
+        let (top_level, last_modified) = self.finish_to(&mut out)?;
+        Ok((out.bytes, top_level, last_modified))
+    }
+
+    // Write the NAR to `out`, which checks its size.
+    fn finish_to(self, out: &mut impl Write) -> io::Result<(usize, u64)> {
         let mut top = self.root;
         let top_level = top.len();
         let root = match top.pop_first() {
@@ -688,14 +762,9 @@ impl Tree {
                 top
             }
         };
-        let mut out = Limited {
-            bytes: Vec::new(),
-            max: self.limits.nar_bytes,
-        };
-        write_string(&mut out, MAGIC)?;
-        encode(&mut out, &Node::Directory(root), &self.data)?;
-        drop(self.data);
-        Ok((out.bytes, top_level, self.last_modified))
+        write_string(out, MAGIC)?;
+        encode(out, &Node::Directory(root), &self.data)?;
+        Ok((top_level, self.last_modified))
     }
 
     fn add<R: Read>(&mut self, mut entry: tar::Entry<'_, R>, ext: Extensions) -> io::Result<()> {
@@ -739,9 +808,13 @@ impl Tree {
                 let executable = entry.header().mode()? & 0o100 != 0;
                 let size = usize::try_from(entry.size()).map_err(|_| content_limit())?;
                 self.charge(size)?;
-                let contents = self
-                    .data
-                    .read_entry(&mut entry, size, self.limits.nar_bytes)?;
+                let contents = self.data.read_entry(
+                    &mut entry,
+                    size,
+                    self.limits.nar_bytes,
+                    #[cfg(any(target_os = "linux", target_os = "macos"))]
+                    self.spool.as_ref(),
+                )?;
                 Node::Regular {
                     executable,
                     contents,
@@ -888,7 +961,7 @@ fn components(path: &[u8]) -> io::Result<Vec<&[u8]>> {
     Ok(parts)
 }
 
-fn encode(out: &mut Limited, node: &Node, data: &FileData) -> io::Result<()> {
+fn encode(out: &mut impl Write, node: &Node, data: &Data) -> io::Result<()> {
     write_string(out, b"(")?;
     write_string(out, b"type")?;
     match node {

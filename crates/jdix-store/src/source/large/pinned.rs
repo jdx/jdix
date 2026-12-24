@@ -56,6 +56,16 @@ impl TarballLimits {
         self.checked_archive(nar, digest, RootPolicy::Directory)
     }
 
+    // Like [Self::verify_nar] with no pin to compare.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) fn hash_nar(self, nar: Vec<u8>) -> io::Result<PinnedArchive> {
+        if nar.len() > self.nar_bytes.min(LargeSource::MAX_NAR) {
+            return Err(nar::too_large("source NAR exceeds size limit"));
+        }
+        let digest = Sha256::digest(&nar).into();
+        self.checked_archive(nar, digest, RootPolicy::Directory)
+    }
+
     /// Encode raw bytes as one non-executable regular NAR root and verify
     /// the hash of the whole NAR, including the header and padding.
     pub fn pin_file(self, bytes: &[u8], nar_hash: &str) -> io::Result<PinnedArchive> {
@@ -201,6 +211,16 @@ impl PinnedArchive {
             Data::Memory(nar) => Some(nar),
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             Data::File(_) => None,
+        }
+    }
+
+    /// The file with the exact bytes of an archive that is not in memory. Use
+    /// positional reads. The archive reads it on demand, so never write to it.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub fn nar_file(&self) -> Option<&std::fs::File> {
+        match &self.data {
+            Data::Memory(_) => None,
+            Data::File(file) => Some(file.file()),
         }
     }
 

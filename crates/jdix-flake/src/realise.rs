@@ -265,6 +265,11 @@ impl Session {
         crate::flakeref::parse_installable(text, self.settings.home.as_deref())
     }
 
+    /// Where large downloads are kept while they are unpacked.
+    pub fn spool(&self) -> jdix_store::source::Spool {
+        self.cache.spool()
+    }
+
     /// A transport for locked inputs and the sources evaluation fetches.
     pub fn sender(&self) -> Send {
         let http = self.http.clone();
@@ -379,7 +384,8 @@ impl Session {
             Some(lock) => lock,
             None => {
                 let mut send = self.sender();
-                let locker = override_locker(flake, &self.overrides)?;
+                let locker =
+                    override_locker(flake, &self.overrides)?.with_spool(self.cache.spool());
                 let outcome =
                     locker.resolve_with_source(&flake.snapshot, |request| send(request))?;
                 for warning in outcome.warnings() {

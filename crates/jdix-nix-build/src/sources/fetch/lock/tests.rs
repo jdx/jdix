@@ -3243,7 +3243,7 @@ fn fetches_a_locked_git_url_without_the_repeated_directory() {
     };
     let mut fetch = |named: &str| {
         locked.insert("url".into(), format!("{url}?dir={named}").into());
-        fetch_locked_source(&mut offline, &locked, limits, "d").map(|source| source.nar_hash)
+        fetch_locked_source(&mut offline, &locked, limits, None, "d").map(|source| source.nar_hash)
     };
     assert_eq!(
         fetch("sub").unwrap(),

@@ -1,0 +1,202 @@
+use super::super::{nar_from_tarball, nar_from_unpinned_tarball};
+use super::*;
+use crate::source::{LimitExceeded, nar_hash};
+use flate2::{Compression, write::GzEncoder};
+
+// More than stays in memory after unpacking.
+const BIG: usize = 9 << 20;
+
+fn body(len: usize) -> Vec<u8> {
+    (0..len).map(|i| (i / 7 % 251) as u8).collect()
+}
+
+fn tar(size: usize) -> Vec<u8> {
+    let mut tar = tar::Builder::new(Vec::new());
+    for (path, len) in [("top/z", size), ("top/a/small", 3), ("top/a/empty", 0)] {
+        let mut header = tar::Header::new_gnu();
+        header.set_size(len as u64);
+        header.set_mode(if len == 3 { 0o755 } else { 0o644 });
+        header.set_mtime(1_700_000_000);
+        header.set_path(path).unwrap();
+        header.set_cksum();
+        tar.append(&header, &body(len)[..]).unwrap();
+    }
+    tar.into_inner().unwrap()
+}
+
+fn gzip(bytes: &[u8]) -> Vec<u8> {
+    let mut gz = GzEncoder::new(Vec::new(), Compression::fast());
+    gz.write_all(bytes).unwrap();
+    gz.finish().unwrap()
+}
+
+fn unpack(
+    archive: &[u8],
+    spool: &Spool,
+    memory: usize,
+    pin: Option<&str>,
+    limits: TarballLimits,
+) -> io::Result<TarballNar> {
+    let download = Download::read_with(archive, 1 << 30, Some(spool), memory).unwrap();
+    assert_eq!(download.len(), archive.len());
+    assert_eq!(
+        matches!(download.data, Data::File { .. }),
+        archive.len() >= memory
+    );
+    download.unpack(pin, limits, &mut TarballWork::default())
+}
+
+fn is_empty(dir: &tempfile::TempDir) -> bool {
+    std::fs::read_dir(dir.path()).unwrap().next().is_none()
+}
+
+#[test]
+fn temporary_files_give_the_same_archive_as_memory() {
+    let dir = tempfile::tempdir().unwrap();
+    let spool = Spool::new(dir.path());
+    let limits = TarballLimits::default();
+    for (size, spooled) in [(10, false), (BIG, true)] {
+        let plain = tar(size);
+        let mut bz = bzip2::write::BzEncoder::new(Vec::new(), bzip2::Compression::fast());
+        bz.write_all(&plain).unwrap();
+        let mut xz =
+            lzma_rust2::XzWriter::new(Vec::new(), lzma_rust2::XzOptions::with_preset(0)).unwrap();
+        xz.write_all(&plain).unwrap();
+        let archives = [
+            gzip(&plain),
+            bz.finish().unwrap(),
+            xz.finish().unwrap(),
+            zstd::encode_all(&plain[..], 1).unwrap(),
+            plain,
+        ];
+        let (expected, hash) = nar_from_unpinned_tarball(&archives[0], limits).unwrap();
+        for archive in &archives {
+            for memory in [16, 1 << 30] {
+                for pin in [None, Some(hash.as_str())] {
+                    let got = unpack(archive, &spool, memory, pin, limits).unwrap();
+                    assert_eq!(got.archive.nar_hash(), hash);
+                    assert_eq!(got.top_level, expected.top_level);
+                    assert_eq!(got.last_modified, expected.last_modified);
+                    assert_eq!(got.archive.entries(), expected.archive.entries());
+                    assert_eq!(got.archive.nar_file().is_some(), spooled);
+                    let nar = got.archive.nar().unwrap();
+                    assert!(nar == expected.archive.nar().unwrap());
+                    let index = got.archive.index().unwrap();
+                    assert!(index.file("z").unwrap() == body(size));
+                    assert!(is_empty(&dir), "a temporary file has a name");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_wrong_hash_or_an_archive_over_a_limit_gives_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let spool = Spool::new(dir.path());
+    let archive = gzip(&tar(BIG));
+    let limits = TarballLimits::default();
+    let wrong = nar_hash(b"other");
+    let err = unpack(&archive, &spool, 16, Some(&wrong), limits).unwrap_err();
+    let expected = nar_from_tarball(&archive, &wrong, limits).unwrap_err();
+    assert_eq!(err.to_string(), expected.to_string());
+    assert!(!SpoolError::is_in(&err));
+
+    let size = nar_from_unpinned_tarball(&archive, limits)
+        .unwrap()
+        .0
+        .archive
+        .nar_size();
+    let over = |nar_bytes, entries| {
+        let limits = TarballLimits { nar_bytes, entries };
+        unpack(&archive, &spool, 16, None, limits)
+    };
+    assert!(over(size, 5).is_ok());
+    // The contents fit into the first limit, but not the NAR.
+    for (nar_bytes, entries) in [(size - 1, 5), (BIG - 1, 5), (size, 4)] {
+        let err = over(nar_bytes, entries).unwrap_err();
+        assert!(LimitExceeded::is_in(&err), "{err}");
+    }
+    assert!(is_empty(&dir));
+}
+
+#[test]
+fn a_download_over_its_limit_stops_after_one_byte_more() {
+    let dir = tempfile::tempdir().unwrap();
+    let spool = Spool::new(dir.path());
+    for spool in [None, Some(&spool)] {
+        for memory in [16, 1 << 20] {
+            let mut endless = io::repeat(1).take(1 << 20);
+            let read = Download::read_with(&mut endless, 1000, spool, memory).unwrap();
+            assert_eq!(read.len(), 1001);
+            assert_eq!(endless.limit(), (1 << 20) - 1001);
+        }
+    }
+}
+
+struct Broken;
+
+impl Read for Broken {
+    fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+        Err(io::Error::other("connection lost"))
+    }
+}
+
+#[test]
+fn a_failure_of_the_disk_is_not_one_of_the_source() {
+    let dir = tempfile::tempdir().unwrap();
+    let spool = Spool::new(dir.path());
+    let err = Download::read_with([1; 64].chain(Broken), 1 << 20, Some(&spool), 16).unwrap_err();
+    assert!(!SpoolError::is_in(&err));
+
+    let gone = Spool::new(dir.path().join("gone"));
+    let err = Download::read_with([1; 64].as_slice(), 1 << 20, Some(&gone), 16).unwrap_err();
+    assert!(SpoolError::is_in(&err));
+    assert_eq!(err.kind(), io::ErrorKind::NotFound);
+    // The contents need a file too.
+    let err = unpack(
+        &gzip(&tar(BIG)),
+        &gone,
+        1 << 30,
+        None,
+        TarballLimits::default(),
+    );
+    assert!(SpoolError::is_in(&err.unwrap_err()));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_full_disk_has_a_clear_error() {
+    let mut full = SpoolFile {
+        file: File::options()
+            .read(true)
+            .write(true)
+            .open("/dev/full")
+            .unwrap(),
+        dir: "/data".into(),
+    };
+    let err = full.write_all(b"x").unwrap_err();
+    assert!(SpoolError::is_in(&err));
+    assert_eq!(err.kind(), io::ErrorKind::StorageFull);
+    assert_eq!(
+        err.to_string(),
+        "not enough free disk space in /data to unpack a source"
+    );
+}
+
+#[test]
+fn a_changed_temporary_file_is_noticed() {
+    let dir = tempfile::tempdir().unwrap();
+    let spool = Spool::new(dir.path());
+    let limits = TarballLimits::default();
+    let got = unpack(&gzip(&tar(BIG)), &spool, 16, None, limits).unwrap();
+    let file = got.archive.nar_file().unwrap();
+    assert_eq!(file.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+    file.write_all_at(b"!", BIG as u64 / 2).unwrap();
+    let index = got.archive.index().unwrap();
+    assert_eq!(
+        index.file("z").unwrap_err().kind(),
+        io::ErrorKind::InvalidData
+    );
+    assert!(got.archive.nar().is_err());
+}
