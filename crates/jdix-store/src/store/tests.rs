@@ -641,6 +641,23 @@ fn a_publication_that_died_opened_up_is_cleared_or_refused() {
 }
 
 #[test]
+fn a_tree_that_cannot_be_sealed_again_fails_with_that_error() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = temp.path().join("store");
+    let archive = tree("bin", "bin");
+    let cache = Cache::new(&archive, &archive);
+    FAIL_RESEAL.set(true);
+    let failed = cache.install(&store);
+    FAIL_RESEAL.set(false);
+    // Not that the tree is gone from its stage.
+    let error = failed.unwrap_err().to_string();
+    assert!(error.contains("could not seal it again"), "{error}");
+    let mode = store.join(NAME).metadata().unwrap().mode();
+    assert_eq!(mode & 0o7777, 0o755);
+    assert!(cache.install(&store).is_err());
+}
+
+#[test]
 fn stalled_cleanup_does_not_block_an_unrelated_install() {
     let temp = tempfile::tempdir().unwrap();
     let store = temp.path().join("store");
@@ -1192,6 +1209,8 @@ thread_local! {
     pub(super) static BATCH_SIZE: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     /// Each rename into the store and each sync that covers renames, in order.
     pub(super) static SYNC_LOG: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Leave a published tree writable, as if sealing it again had failed.
+    pub(super) static FAIL_RESEAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 // A batched installation may leave a rename to a later sync, so reusing a

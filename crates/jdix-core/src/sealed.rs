@@ -57,6 +57,10 @@ pub fn rename_path_noreplace(from: &Path, to: &Path) -> io::Result<()> {
 /// directory from being opened up. The lock is still held afterwards. If it is
 /// on anything but `from`, the directory is not opened up, so a refused rename
 /// stays refused.
+///
+/// A lock from [FileLock::shared] is not enough, and cannot be told apart
+/// here: others could hold one too, and take the opened-up directory for a
+/// damaged one.
 pub fn rename_path_noreplace_locked(lock: &FileLock, from: &Path, to: &Path) -> io::Result<()> {
     retrying_unsealed(CWD, from, Some(lock), || {
         renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE).map_err(io::Error::from)
@@ -129,7 +133,7 @@ fn unsealed(
             taken = lock_within_a_second(
                 File::from(opened),
                 FlockOperation::NonBlockingLockExclusive,
-                || false,
+                |_| false,
             )?;
             &taken
         }
@@ -162,26 +166,23 @@ pub fn wait_until_sealed(path: &Path) {
     if !writable(&opened) {
         return;
     }
-    let Ok(watched) = opened.try_clone() else {
-        return;
-    };
     // The publisher may keep its lock for a while after sealing it again.
-    lock_within_a_second(opened, FlockOperation::NonBlockingLockShared, || {
-        !writable(&watched)
+    lock_within_a_second(opened, FlockOperation::NonBlockingLockShared, |opened| {
+        !writable(opened)
     });
 }
 
 /// Take the lock `operation` asks for. None after a second, on an error, or
-/// once `settled` says that there is nothing left to wait for.
+/// once `settled` says of the file that there is nothing left to wait for.
 fn lock_within_a_second(
     file: File,
     operation: FlockOperation,
-    settled: impl Fn() -> bool,
+    settled: impl Fn(&File) -> bool,
 ) -> Option<FileLock> {
     for _ in 0..100 {
         match flock(&file, operation) {
             Ok(()) => return Some(FileLock::held(file)),
-            Err(rustix::io::Errno::WOULDBLOCK) if !settled() => {
+            Err(rustix::io::Errno::WOULDBLOCK) if !settled(&file) => {
                 std::thread::sleep(Duration::from_millis(10));
             }
             Err(_) => return None,
@@ -334,8 +335,9 @@ mod tests {
                 fs::set_permissions(&path, fs::Permissions::from_mode(0o555)).unwrap();
             });
             wait_until_sealed(&path);
+            // Before the thread is joined, which would seal it in any case.
+            assert_eq!(mode(&path), 0o555);
         });
-        assert_eq!(mode(&path), 0o555);
         assert!(start.elapsed() < Duration::from_millis(900));
         drop(lock);
     }

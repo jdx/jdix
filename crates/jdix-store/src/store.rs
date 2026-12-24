@@ -2142,16 +2142,27 @@ fn rename_staged(staged: &mut Staged, path: &Path, links: &nar::Links) -> io::Re
     let renamed = links.check_deferred(&staged.deferred).and_then(|()| {
         // The stage's lock is on the tree itself if that is a directory.
         let lock = &staged.stage.lock;
-        match jdix_core::sealed::rename_path_noreplace_locked(lock, &staged.tree, path) {
+        let renamed = jdix_core::sealed::rename_path_noreplace_locked(lock, &staged.tree, path);
+        #[cfg(test)]
+        let renamed = renamed.and_then(|()| match tests::FAIL_RESEAL.get() {
+            true => fs::set_permissions(path, fs::Permissions::from_mode(0o755))
+                .and(Err(io::Error::other("could not seal it again"))),
+            false => Ok(()),
+        });
+        match renamed {
             Ok(()) => Ok(true),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(false),
             Err(e) => Err(e),
         }
     });
     if !matches!(renamed, Ok(true)) {
-        restore_writable(&staged.directories.0)?;
+        let restored = restore_writable(&staged.directories.0);
+        // The rename's own error comes first. It can follow the move, if the
+        // tree could not be sealed again, and then nothing is left to restore.
+        let published = renamed?;
+        restored?;
         staged.directories.0.clear();
-        return renamed;
+        return Ok(published);
     }
     staged.directories.0.clear();
     if staged.tree == staged.stage.dir.path() {
