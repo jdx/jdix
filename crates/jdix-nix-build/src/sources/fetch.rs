@@ -63,7 +63,7 @@ pub use lock::{
 };
 pub use locked::{LockedFetchPolicy, LockedFetches};
 pub use notice::printable_text;
-pub(crate) use notice::{evaluation_text, inputs_text};
+pub(crate) use notice::{evaluation_text, inputs_text, plain_evaluation_text};
 pub use substitute::MissingPaths;
 
 /// Uncompressed NARs for every non-root node of a pinned v7 flake lock,
@@ -283,7 +283,8 @@ impl FetchedSources {
     }
 
     /// Why each input without an archive is unavailable, by node label.
-    /// Empty except after [Self::fetch_available].
+    /// Empty except after [Self::fetch_available]. A reason is safe to print, but a
+    /// label is as the lock has it.
     pub fn unavailable(&self) -> &BTreeMap<String, String> {
         &self.unavailable
     }
@@ -696,7 +697,7 @@ fn authenticated_pins(
     }
     let found = locked_inputs::fetch_available_pins(lock).map_err(|err| lock_error(lock, err))?;
     let reasons = found.unavailable.into_iter();
-    let reasons = reasons.map(|(label, err)| (label, err.to_string()));
+    let reasons = reasons.map(|(label, err)| (label, printable_text(&err.to_string())));
     Ok((found.pins, reasons.collect()))
 }
 

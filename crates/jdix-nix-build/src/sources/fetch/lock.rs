@@ -392,7 +392,18 @@ impl FlakeLocker {
             None => true,
         };
         let changes = if write {
-            diff(&before.flatten()?, &flat)
+            match before.flatten() {
+                Ok(before) => diff(&before, &flat),
+                // This update took nothing from the old lock, so only the list needs it.
+                Err(_) if self.update == Update::All => {
+                    warnings.push(
+                        "cannot list the changes, because the previous lock file is too large"
+                            .to_owned(),
+                    );
+                    Vec::new()
+                }
+                Err(err) => return Err(err),
+            }
         } else {
             Vec::new()
         };
@@ -420,7 +431,8 @@ impl LockOutcome {
         &self.lock
     }
 
-    /// What changed, in input path order. Empty when nothing did.
+    /// What changed, in input path order. Empty when nothing did, or when the old lock
+    /// is too large to list it, which [Self::warnings] then says.
     pub fn changes(&self) -> &[LockChange] {
         &self.changes
     }

@@ -1,4 +1,5 @@
 //! Why an input has no source, in more detail than the public [BuildError].
+use super::printable_text;
 use crate::BuildError;
 use jdix_store::source::LimitExceeded;
 use std::io;
@@ -65,16 +66,16 @@ impl Failure {
         self.cause.is_none() && matches!(self.error, BuildError::Unsupported(_))
     }
 
-    /// Why the input cannot be had. `None` if something is wrong instead,
+    /// Why the input cannot be had, safe to print. `None` if something is wrong instead,
     /// which must stop the whole flake.
     pub(super) fn reason(&self) -> Option<String> {
         match (&self.cause, &self.error) {
             (Some(Cause::Refused(reason)), _) => Some(reason.clone()),
-            (Some(Cause::Limit), BuildError::Invalid(reason))
-            | (_, BuildError::Unsupported(reason)) => Some(reason.clone()),
-            (Some(Cause::Limit), err) | (None, err @ BuildError::Fetch { .. }) => {
-                Some(err.to_string())
+            (Some(Cause::Limit), BuildError::Invalid(_)) | (_, BuildError::Unsupported(_)) => {
+                self.error.reason()
             }
+            (Some(Cause::Limit), err) => Some(printable_text(&err.to_string())),
+            (None, BuildError::Fetch { .. }) => Some(self.error.to_string()),
             (None, _) => None,
         }
     }

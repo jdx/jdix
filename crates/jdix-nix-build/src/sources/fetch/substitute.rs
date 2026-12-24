@@ -248,13 +248,14 @@ pub(super) fn substitute<R: Read>(
 // Why a path is only missing. `None` if something is wrong instead.
 fn missing_reason(err: &Failure, label: &str) -> Option<String> {
     let broke_off = |source: &io::Error| source.kind() != io::ErrorKind::InvalidData;
+    let reason = |cache: &jdix_store::Error| {
+        super::printable_text(&format!("source node {label:?}: {cache}"))
+    };
     match err.error() {
         BuildError::Fetch { source, .. } if !broke_off(source) => None,
         BuildError::Cache(cache) => match cache {
-            jdix_store::Error::Limit => Some(format!("source node {label:?}: {cache}")),
-            jdix_store::Error::Fetch { source, .. } if broke_off(source) => {
-                Some(format!("source node {label:?}: {cache}"))
-            }
+            jdix_store::Error::Limit => Some(reason(cache)),
+            jdix_store::Error::Fetch { source, .. } if broke_off(source) => Some(reason(cache)),
             _ => None,
         },
         _ => err.reason(),

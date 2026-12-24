@@ -141,6 +141,7 @@ pub use sources::{ShallowGitCache, ShallowGitPolicy, ShallowGitResolution};
 
 use jdix_core::redact::{self, Redacted};
 use serde::Serialize;
+use sources::plain_evaluation_text;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::PathBuf;
@@ -313,8 +314,9 @@ pub enum BuildError {
     #[error("{}", Message::new(.0, "unsupported derivation: ", "not supported: "))]
     Unsupported(String),
     /// Evaluation failed. The evaluator's error is kept as it is, so a
-    /// caller can match [jdix_nix_eval::Error::MissingAttribute].
-    #[error(transparent)]
+    /// caller can match [jdix_nix_eval::Error::MissingAttribute]. To print it, print
+    /// this error: the evaluator's own text shows names from a flake as they are.
+    #[error("{}", plain_evaluation_text(.0))]
     Eval(jdix_nix_eval::Error),
     #[error("{}", Message::new(.0, "invalid build input: ", ""))]
     Invalid(String),
@@ -355,6 +357,18 @@ pub enum BuildError {
 }
 
 impl BuildError {
+    /// The text inside of an `Unsupported` or `Invalid` error about a source, on one
+    /// line and safe to print. The text itself can have anything from a flake, a lock
+    /// or a server in it.
+    pub(crate) fn reason(&self) -> Option<String> {
+        match self {
+            Self::Unsupported(text) | Self::Invalid(text) => {
+                Some(printable_text(&Redacted(text).to_string()))
+            }
+            _ => None,
+        }
+    }
+
     /// A failed request for `url`, without what may be a secret in it.
     pub(crate) fn fetch(url: &str, source: std::io::Error) -> Self {
         Self::Fetch {

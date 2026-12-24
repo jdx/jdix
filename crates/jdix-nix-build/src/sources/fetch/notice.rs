@@ -51,35 +51,71 @@ pub fn printable_text(text: &str) -> String {
 /// breaks stay. Its further lines are indented, so none looks like a message of its own.
 /// All other text from a flake, such as a name, loses its line breaks.
 pub(crate) fn evaluation_text(err: &Error) -> String {
-    let text = err.to_string();
-    match err {
-        Error::Throw(_) | Error::Abort(_) => {
-            let lines = text.trim_end().lines().map(printable_text);
-            lines.collect::<Vec<_>>().join("\n    ")
-        }
-        Error::At { error, .. } => match text.strip_prefix(&error.to_string()) {
-            // Only the line break before the position is jdix's own.
-            Some(position) => format!(
-                "{}\n  {}",
-                evaluation_text(error),
-                printable_text(position.trim_start())
-            ),
-            None => printable_text(&text),
-        },
-        Error::Inputs(error) => around(&text, &error.to_string(), &inputs_text(error)),
-        _ => printable_text(&text),
-    }
+    evaluation(err, indented)
 }
 
 /// As [evaluation_text], for a lock that does not fit its flakes.
 pub(crate) fn inputs_text(err: &locked_inputs::Error) -> String {
+    inputs(err, indented)
+}
+
+/// The text of an evaluation error as the error itself shows it, but safe to print.
+/// Only what a terminal could act on, or show wrongly, becomes an escape.
+pub(crate) fn plain_evaluation_text(err: &Error) -> String {
+    evaluation(err, |thrown| {
+        let line = |line: &str| {
+            let parts = line.split('\t').map(printable_text);
+            parts.collect::<Vec<_>>().join("\t")
+        };
+        let thrown = thrown.replace("\r\n", "\n");
+        let lines = thrown.split('\n').map(line);
+        lines.collect::<Vec<_>>().join("\n")
+    })
+}
+
+fn indented(thrown: &str) -> String {
+    let lines = thrown.trim_end().lines().map(printable_text);
+    lines.collect::<Vec<_>>().join("\n    ")
+}
+
+// `thrown` shows the text of a `throw` or an `abort`.
+fn evaluation(err: &Error, thrown: fn(&str) -> String) -> String {
+    let text = err.to_string();
+    match err {
+        Error::Throw(_) | Error::Abort(_) => thrown(&text),
+        // The lines are jdix's own, with a command to copy.
+        Error::UntrackedSource {
+            path,
+            repository,
+            ignored,
+        } => Error::UntrackedSource {
+            path: printable_text(path),
+            repository: printable_text(&repository.to_string_lossy()).into(),
+            ignored: *ignored,
+        }
+        .to_string(),
+        Error::At { error, .. } => match text.strip_prefix(&error.to_string()) {
+            // Only the line break before the position is jdix's own.
+            Some(position) => format!(
+                "{}\n  {}",
+                evaluation(error, thrown),
+                printable_text(position.trim_start())
+            ),
+            None => printable_text(&text),
+        },
+        Error::Inputs(error) => around(&text, &error.to_string(), &inputs(error, thrown)),
+        _ => printable_text(&text),
+    }
+}
+
+fn inputs(err: &locked_inputs::Error, thrown: fn(&str) -> String) -> String {
     let text = err.to_string();
     match err {
         locked_inputs::Error::AtNode { error, .. } => {
-            around(&text, &error.to_string(), &inputs_text(error))
+            around(&text, &error.to_string(), &inputs(error, thrown))
         }
         locked_inputs::Error::Flake(error) => {
-            around(&text, &error.to_string(), &evaluation_text(error))
+            around(&text, &error.to_string(), &evaluation(error, thrown))
         }
         _ => printable_text(&text),
     }

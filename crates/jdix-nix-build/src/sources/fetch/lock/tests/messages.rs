@@ -375,6 +375,33 @@ fn deep_locks_need_little_memory() {
     assert!(peak() - before < LIMIT);
 }
 
+#[test]
+fn an_old_lock_that_is_too_large_only_costs_the_list_of_changes() {
+    let github = json!({ "type": "github", "owner": "o", "repo": "r" });
+    let old = chain(json!({ "locked": github, "original": github })).0;
+    let old = old.to_string();
+    let flake = "{ outputs = _: { }; }";
+    let resolve =
+        |locker: FlakeLocker| locker.resolve(|_| -> io::Result<io::Empty> { unreachable!() });
+    let outcome = resolve(FlakeLocker::new(flake, Some(&old)).update_all()).unwrap();
+    assert!(outcome.should_write() && !outcome.created());
+    let new = resolve(FlakeLocker::new(flake, None)).unwrap();
+    assert_eq!(outcome.lock(), new.lock());
+    assert!(outcome.changes().is_empty());
+    assert_eq!(
+        outcome.warnings(),
+        ["cannot list the changes, because the previous lock file is too large"]
+    );
+    // Any other update starts from the old lock.
+    for locker in [
+        FlakeLocker::new(flake, Some(&old)),
+        FlakeLocker::new(flake, Some(&old)).update_inputs(["x"]),
+    ] {
+        let error = resolve(locker).unwrap_err().to_string();
+        assert_eq!(error, "flake.lock: its inputs are nested too deeply");
+    }
+}
+
 // An error in a binding of a file whose name has a line break.
 fn at(error: jdix_nix_eval::Error) -> jdix_nix_eval::Error {
     jdix_nix_eval::Error::At {
@@ -423,6 +450,79 @@ fn a_throw_keeps_its_lines() {
         locking.starts_with("flake.nix: error: Too old.\n    error: run x"),
         "{locking}"
     );
+}
+
+// Every way out of this crate for a message with text from outside.
+#[test]
+fn one_name_through_every_way_out() {
+    use crate::sources::fetch::failure::Failure;
+    use jdix_nix_eval::Error;
+    let raw = |error: &BuildError| match error {
+        BuildError::Invalid(text) | BuildError::Unsupported(text) => text.clone(),
+        _ => unreachable!(),
+    };
+    for error in [
+        BuildError::Invalid(NAME.into()),
+        BuildError::Unsupported(NAME.into()),
+    ] {
+        // A caller can match the text itself, which stays as it is.
+        assert_eq!(raw(&error), NAME);
+        assert_eq!(error.reason().unwrap(), SHOWN);
+        assert_clean(&format!("{error:?}"));
+        let reason = match error {
+            BuildError::Invalid(_) => Failure::limit(error),
+            _ => error.into(),
+        };
+        assert_eq!(reason.reason().unwrap(), SHOWN);
+    }
+    let fetch = || BuildError::fetch("https://example.com/x", io::Error::other(NAME));
+    for failure in [fetch().into(), Failure::limit(fetch())] {
+        let reason = failure.reason().unwrap();
+        assert_eq!(reason, format!("fetching https://example.com/x: {SHOWN}"));
+        // As for an input that is needed after all.
+        let needed = BuildError::Unsupported(format!("source node \"x\": {reason}"));
+        assert_eq!(
+            needed.to_string(),
+            format!("not supported: {}", raw(&needed))
+        );
+        let needed = BuildError::Eval(Error::UnavailableInput {
+            input: "x".into(),
+            reason: reason.clone(),
+        });
+        assert!(needed.to_string().ends_with(&reason), "{needed}");
+    }
+
+    let show = |error| BuildError::Eval(error).to_string();
+    let missing = || Error::MissingAttribute(vec![NAME.into()]);
+    let text = format!("does not provide attribute '{SHOWN}'");
+    assert_eq!(show(missing()), text);
+    assert_eq!(
+        show(at(missing())),
+        format!("{text}\n  while evaluating the binding at f\\u{{a}}error: x:1:2")
+    );
+    assert_clean(&format!("{:?}", BuildError::Eval(missing())));
+    let untracked = |path: &str, repository: &str| Error::UntrackedSource {
+        path: path.into(),
+        repository: repository.into(),
+        ignored: true,
+    };
+    assert_eq!(
+        show(untracked(NAME, NAME)),
+        untracked(SHOWN, SHOWN).to_string()
+    );
+    // Ordinary texts stay the same, with the command to copy and the lines of a throw.
+    for ordinary in [
+        || Error::UntrackedSource {
+            path: "dir/é x.nix".into(),
+            repository: "/home/a b/r".into(),
+            ignored: false,
+        },
+        || Error::Throw("Too old.\n\n\trun 'x' “now”\n".into()),
+        || Error::Undefined("x".into()),
+    ] {
+        assert_eq!(show(ordinary()), ordinary().to_string());
+    }
+    assert_eq!(show(Error::Throw("a\r\n\u{1b}[2J".into())), "a\n\\u{1b}[2J");
 }
 
 // The start of a message picks the prefix, and a flake chooses names and what it throws.

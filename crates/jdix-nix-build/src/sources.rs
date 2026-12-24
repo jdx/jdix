@@ -10,6 +10,7 @@ mod shallow;
 pub(crate) use fetch::GitDemands;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) use fetch::check_downloaded_lock;
+pub(crate) use fetch::plain_evaluation_text;
 pub use fetch::printable_text;
 pub(crate) use fetch::{Checkout, check_fetchgit_rev, fetch_git_fixed};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
