@@ -298,6 +298,8 @@ fn override_uses_the_declaring_flakes_path_and_checks_the_replaced_url() {
     }
     let implicit = r#"{ outputs = { self, dep }: { inherit (dep) value; }; }"#;
     assert_eq!(check(&helpers, implicit).unwrap().args, ["ok"]);
+    let default = implicit.replace("self, dep", "self, dep ? null");
+    assert_eq!(check(&helpers, &default).unwrap().args, ["ok"]);
     let flagged = helpers.replace(
         "dep.follows",
         "dep.flake = false; inputs.consumer.inputs.dep.follows",
@@ -306,7 +308,6 @@ fn override_uses_the_declaring_flakes_path_and_checks_the_replaced_url() {
     assert!(check(&flagged.replace("= false", "= 0"), consumer).is_err());
     for child in [
         implicit.replace("self, dep", "self, ..."),
-        implicit.replace("self, dep", "self, dep ? null"),
         implicit.replace("{ self, dep }", "args"),
     ] {
         assert!(
@@ -323,6 +324,7 @@ fn override_uses_the_declaring_flakes_path_and_checks_the_replaced_url() {
     ] {
         assert!(matches!(check(&parent, consumer), Err(Error::Inputs(_))));
         assert!(matches!(check(&parent, implicit), Err(Error::Inputs(_))));
+        assert!(matches!(check(&parent, &default), Err(Error::Inputs(_))));
     }
     // Nix 2.36.0 never locks the replaced input, so it ignores the child's
     // own overrides of that input's dependencies. Real flakes such as

@@ -2328,6 +2328,28 @@ fn stale_sibling_follows_adds_no_child_input_as_in_nix_2_36() {
         "/nix/store/1shk7s64x1f8bn0hdihss3cmvj1i6j1l-plain-pkgs"
     );
 
+    // Nix 2.36.0 gives an argument the override, also instead of its default.
+    let lock_child = |child: &str| {
+        let pkgs = archive(&[(
+            "flake.nix",
+            r#"{ outputs = { self }: { label = "pkgs"; }; }"#,
+        )]);
+        let crane = archive(&[("flake.nix", child)]);
+        let mut crane_node = github("crane", &crane.hash);
+        crane_node["inputs"] = json!({"nixpkgs": ["nixpkgs"]});
+        let lock = lock(
+            json!({"mid": github("pkgs", &pkgs.hash), "child": crane_node}),
+            json!({"nixpkgs": "mid", "crane": "child"}),
+        );
+        closure(root, &lock, &[("mid", &pkgs), ("child", &crane)], "default")
+    };
+    for argument in ["nixpkgs", r#"nixpkgs ? { label = "default"; }"#] {
+        let child =
+            format!("{{ outputs = {{ self, {argument} }}: {{ label = nixpkgs.label; }}; }}");
+        let drv_path = lock_child(&child).unwrap().drv_path;
+        assert!(drv_path.ends_with("-pkgspkgs.drv"), "{drv_path}");
+    }
+
     // The child may have renamed or dropped the input the parent overrides.
     let renamed = root.replace("nixpkgs.follows", "pkgs.follows");
     assert_eq!(run(&renamed, child).unwrap().drv_path, result.drv_path);

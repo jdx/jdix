@@ -89,9 +89,9 @@ use std::collections::{BTreeMap, BTreeSet};
 /// never resolves it.
 /// As in Nix, the child's literal follows overrides of that replaced input's
 /// own dependencies are inert, however deep `inputs` nests them.
-/// A checked parent override may supply a required child output parameter
-/// with no input declaration.
-/// A required `flake-parts`, `flake-utils`, `systems`, `hydra` or `nixpkgs` outputs
+/// A checked parent override may supply a child output parameter with no input
+/// declaration.
+/// A `flake-parts`, `flake-utils`, `systems`, `hydra` or `nixpkgs` outputs
 /// argument can omit its declaration when the original is exactly the matching
 /// indirect ID and the lock pins the root of GitHub's `hercules-ci/flake-parts`,
 /// `numtide/flake-utils`, `nix-systems/default`, `NixOS/hydra` or `NixOS/nixpkgs`
@@ -151,6 +151,7 @@ pub fn reconcile(source: &str, lock: &str) -> Result<Graph, Error> {
         Declaring {
             id: &raw.root,
             prefix: &[],
+            loaded: false,
         },
         &BTreeMap::new(),
         &mut BTreeSet::new(),
@@ -219,6 +220,9 @@ pub(super) struct Declaring<'a> {
     pub id: &'a str,
     /// Input names leading here from the root.
     pub prefix: &'a [&'a str],
+    /// Whether `builtins.getFlake` loads the root, so that nothing applies its
+    /// settings.
+    pub loaded: bool,
 }
 
 pub(super) struct CheckedInputs {
@@ -234,7 +238,7 @@ pub(super) fn check_inputs(
     overridden_by_node: &BTreeMap<String, BTreeSet<String>>,
     ignored: &mut BTreeSet<&'static str>,
 ) -> Result<CheckedInputs, Error> {
-    let Declaring { id, prefix, .. } = flake;
+    let Declaring { id, prefix, loaded } = flake;
     let node = &raw.nodes[id];
     let empty_overridden = BTreeSet::new();
     let overridden = overridden_by_node.get(id).unwrap_or(&empty_overridden);
@@ -242,7 +246,8 @@ pub(super) fn check_inputs(
     let mut children = BTreeMap::new();
     let empty = Fields::default();
     let root = literal_fields(expr)?;
-    let inputs = declared_inputs(root, edges, prefix.is_empty(), ignored)?.unwrap_or(&empty);
+    let inputs =
+        declared_inputs(root, edges, prefix.is_empty(), loaded, ignored)?.unwrap_or(&empty);
     // The lock already says how to fetch any other flake, and a relative input
     // is part of its parent's tree. Nix ignores the options of both.
     let options = self_options(inputs)?;
@@ -270,7 +275,8 @@ pub(super) fn check_inputs(
     }
     for (name, edge) in edges {
         let Some(binding) = inputs.get(name) else {
-            // Only a required outputs argument can introduce a dependency.
+            // Only an outputs argument can introduce a dependency. As in Nix, a
+            // default changes nothing: the argument gets the input.
             // A direct edge needs the same bare indirect ID as the argument.
             // The parent already checked the exact replacement for an override.
             root.get("outputs").map(value).transpose()?;
@@ -282,7 +288,7 @@ pub(super) fn check_inputs(
                 }
                 Input::Follows(path) => overridden.contains(name) && !path.is_empty(),
             };
-            if implicit && name != "self" && matches!(argument, Some((None, _))) {
+            if implicit && name != "self" && argument.is_some() {
                 continue;
             }
             // An argument would be locked, too.
@@ -863,12 +869,22 @@ fn inert_setting(name: &str, value: &Expr) -> Option<&'static str> {
 }
 
 // The root's settings could apply, so refuse one that jdix would have to obey.
-fn ignore_nix_config(config: &Expr, ignored: &mut BTreeSet<&'static str>) -> Result<(), Error> {
+// Those of a `loaded` flake never do. As in Nix 2.36, they only need a type that
+// a setting can have.
+fn ignore_nix_config(
+    config: &Expr,
+    loaded: bool,
+    ignored: &mut BTreeSet<&'static str>,
+) -> Result<(), Error> {
     if is_recursive(config) {
         return Err(unsupported("non-literal flake declaration"));
     }
     for (name, binding) in literal_fields(config)? {
-        let setting = inert_setting(name, value(binding)?);
+        let setting = value(binding)?;
+        if loaded && (literal_scalar(setting) || cache_hint(setting)) {
+            continue;
+        }
+        let setting = inert_setting(name, setting);
         ignored.insert(setting.ok_or_else(|| unsupported("nixConfig setting"))?);
     }
     Ok(())
@@ -887,6 +903,7 @@ fn declared_inputs<'a>(
     root: &'a Fields,
     edges: &BTreeMap<String, Input>,
     is_root: bool,
+    loaded: bool,
     ignored: &mut BTreeSet<&'static str>,
 ) -> Result<Option<&'a Fields>, Error> {
     let mut inputs = None;
@@ -905,7 +922,7 @@ fn declared_inputs<'a>(
         }
         match (key.as_str(), value(binding)?) {
             ("description", Expr::String(_)) => {}
-            ("nixConfig", config) => ignore_nix_config(config, ignored)?,
+            ("nixConfig", config) => ignore_nix_config(config, loaded, ignored)?,
             ("inputs", expr) => inputs = Some(nested_fields(expr)?),
             ("outputs", Expr::Lambda(lambda)) => check_params(&lambda.param, edges)?,
             _ => return Err(unsupported("flake metadata or outputs")),

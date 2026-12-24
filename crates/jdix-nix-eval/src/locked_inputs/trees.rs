@@ -126,6 +126,22 @@ pub(crate) enum RootTree {
     /// An archive or a plain directory. Nix ignores the options there.
     #[cfg(feature = "verified-sources")]
     Archive,
+    /// The source of a flake that `builtins.getFlake` loads. Nix ignores the
+    /// options there, too, and never applies the settings of its `nixConfig`.
+    #[cfg(feature = "verified-sources")]
+    Loaded,
+}
+
+impl RootTree {
+    fn is_loaded(self) -> bool {
+        match self {
+            Self::Git { .. } => false,
+            #[cfg(feature = "verified-sources")]
+            Self::Archive => false,
+            #[cfg(feature = "verified-sources")]
+            Self::Loaded => true,
+        }
+    }
 }
 
 /// Check each flake's declarations against a lock whose nodes are bound to
@@ -352,6 +368,7 @@ fn check_declarations<'e>(
             Declaring {
                 id,
                 prefix: &prefix,
+                loaded: tree.is_loaded(),
             },
             &overridden_by_node,
             &mut ignored,
