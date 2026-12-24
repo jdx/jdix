@@ -1591,8 +1591,15 @@ impl Session {
                 let path = locate(&relocate(package)?)?;
                 dir.retain(logical, &path)?;
                 if keep {
-                    saved.prefix = Some(dir.id());
-                    runtime.publish(&saved)?;
+                    let reusable = self.reusable_prefix(&dir);
+                    if saved.prefix != reusable {
+                        saved.prefix = reusable;
+                        // The new copy is complete. Without the record, the
+                        // next build only relocates again.
+                        if let Err(err) = runtime.publish(&saved) {
+                            self.report.debug(&format!("recording {logical}: {err}"));
+                        }
+                    }
                 }
                 return Ok(path);
             }
@@ -1658,9 +1665,28 @@ impl Session {
         });
         runtime.publish(&Local {
             pin: hex::encode(pin),
-            prefix: (keep && path.is_ok()).then(|| dir.id()),
+            prefix: (keep && path.is_ok())
+                .then(|| self.reusable_prefix(&dir))
+                .flatten(),
         })?;
         path
+    }
+
+    /// The id of a prefix just written, unless this host makes every later
+    /// check of it fail, as it does where it labels new files (SELinux, or
+    /// provenance on macOS). Such a check would cost a full comparison and
+    /// then a relocation anyway.
+    fn reusable_prefix(&self, dir: &Prefix) -> Option<String> {
+        match jdix_relocate::check_reusable_tree(&dir.path()) {
+            Ok(()) => Some(dir.id()),
+            Err(err) => {
+                self.report.debug(&format!(
+                    "later builds cannot reuse {}: {err}",
+                    dir.path().display()
+                ));
+                None
+            }
+        }
     }
 
     /// The path of `logical` in the prefix that `saved` names, if that is

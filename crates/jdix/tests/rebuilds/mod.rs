@@ -130,6 +130,64 @@ fn a_build_recorded_without_its_prefix_is_relocated_once_more() {
     assert_eq!(fx.prefixes().len(), 2);
 }
 
+/// The new copy is complete, so the build succeeds as it did before there
+/// was anything to record.
+#[test]
+fn a_record_that_cannot_be_written_only_costs_another_relocation() {
+    if rustix::process::geteuid().is_root() {
+        return;
+    }
+    let Some(fx) = fixture() else { return };
+    let first = build(&fx);
+    edit_json(&record(&fx), |record| {
+        record.remove("prefix");
+    });
+    let runtime = fx.root.join("runtime");
+    let mode = |mode| fs::set_permissions(&runtime, fs::Permissions::from_mode(mode)).unwrap();
+    mode(0o500);
+    let out = command(&fx).output().unwrap();
+    mode(0o700);
+    let second = built(&out);
+    assert_ne!(second, first);
+    assert!(stderr(&out).contains("recording "), "{}", stderr(&out));
+    assert_eq!(recorded_prefix(&fx), None);
+    let third = build(&fx);
+    assert_ne!(third, second);
+    assert_eq!(build(&fx), third);
+}
+
+/// Where the host adds attributes to new files, no copy can pass the check.
+/// Then none is recorded, and no build compares one for nothing. A default
+/// access control list, which new directories inherit, stands in for SELinux.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_copy_that_can_never_pass_is_not_recorded() {
+    let Some(fx) = fixture() else { return };
+    let root = fx.canonical_root();
+    // Version 2: owner rwx, group and others r-x, as the mode says anyway.
+    let mut acl = 2u32.to_le_bytes().to_vec();
+    for (tag, access) in [(1u16, 7u16), (4, 5), (0x20, 5)] {
+        acl.extend(tag.to_le_bytes());
+        acl.extend(access.to_le_bytes());
+        acl.extend(u32::MAX.to_le_bytes());
+    }
+    let flags = rustix::fs::XattrFlags::empty();
+    match rustix::fs::setxattr(&root, "system.posix_acl_default", &acl, flags) {
+        Ok(()) => {}
+        Err(rustix::io::Errno::NOTSUP) => return,
+        Err(err) => panic!("{err}"),
+    }
+    for relocations in 1..=2 {
+        let out = command(&fx).output().unwrap();
+        built(&out);
+        let log = stderr(&out);
+        assert!(log.contains("later builds cannot reuse "), "{log}");
+        assert!(!log.contains("again, not using "), "{log}");
+        assert_eq!(recorded_prefix(&fx), None);
+        assert_eq!(fx.prefixes().len(), relocations);
+    }
+}
+
 /// Whatever changed in the kept copy, it is never used again and never
 /// repaired.
 #[test]
