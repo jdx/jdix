@@ -250,7 +250,7 @@ pub(super) fn check_inputs(
             // A declaration that evaluation does not read is no reason to fail otherwise.
             if let Ok(declaration) = value(binding).and_then(nested_fields) {
                 missing = missing.compare(declaration, None, raw);
-                missing.relock = missing.declared.is_some();
+                missing.relock = missing.lockable();
             }
             return Err(Error::InputMismatch(Box::new(missing)));
         }

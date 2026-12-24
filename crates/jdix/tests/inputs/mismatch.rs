@@ -263,6 +263,43 @@ fn other_mismatches_name_no_command() {
     project.write(&(mid.clone() + &input("mid/other", "b")), "mid");
     refused(r#"input "mid/other" does not match its lock declaration"#);
 
+    // `jdix lock` looks up no registry, and `follows` names no URL.
+    project.write(&input("leaf", "a"), "leaf");
+    project.lock();
+    let locked = format!(r#"but flake.lock has "{HOST}/a.tar.gz""#);
+    for (declared, shown) in [
+        (r#"inputs.leaf.url = "nixpkgs/main";"#, "nixpkgs/main"),
+        (r#"inputs.leaf.url = "flake:nixpkgs";"#, "flake:nixpkgs"),
+        (
+            r#"inputs.leaf = { type = "indirect"; id = "nixpkgs"; };"#,
+            "flake:nixpkgs",
+        ),
+    ] {
+        project.write(declared, "leaf");
+        refused(&format!(r#"flake.nix has "{shown}", {locked}"#));
+        let out = project.jdix(&project.fx.flake, &["lock"]);
+        assert!(stderr(&out).contains("flake registry lookups"), "{out:?}");
+    }
+    // Without a source, the name is one of a registry.
+    let sourceless = input("own", "b") + &follows("mid/leaf", "own");
+    project.write(&(mid.clone() + &sourceless), "mid");
+    project.lock();
+    project.write(&sourceless, "mid");
+    refused(r#"input "mid" does not match its lock declaration: flake.nix has "flake:mid", but"#);
+    let out = project.jdix(&project.fx.flake, &["lock"]);
+    assert!(stderr(&out).contains("flake registry lookups"), "{out:?}");
+    project.write(&input("leaf", "a"), "leaf");
+    project.lock();
+    project.write(
+        &(input("leaf", "a") + r#"inputs.more.url = "nixpkgs";"#),
+        "leaf",
+    );
+    refused(r#"flake.nix has "nixpkgs", but flake.lock does not have it"#);
+    project.write(r#"inputs.leaf.type = "indirect";"#, "leaf");
+    refused(&format!(
+        "flake.nix does not fully say where it comes from, {locked}"
+    ));
+
     // The lock is not the user's to change, or the command would need the same option.
     project.write(&(mid.clone() + &input("mid/leaf", "b")), "mid");
     project.lock();
@@ -295,4 +332,26 @@ fn a_mismatch_shows_no_credentials() {
         assert!(!error.contains("hunter2"), "{error}");
         assert!(error.contains("src.example/b"), "{error}");
     }
+
+    // `follows` where `url` was meant, and names from both files.
+    let url = "https://user:hunter2@src.example/b";
+    let refused = |inputs: &str, value: &str, says: &str| {
+        project.write(inputs, value);
+        let error = project.error();
+        assert!(!error.contains("hunter2"), "{error}");
+        assert!(error.contains(says), "{error}");
+        assert!(!error.contains("run: jdix"), "{error}");
+    };
+    let hidden = r#"flake.nix has follows "https://***@src.example/b", but flake.lock"#;
+    refused(&follows("leaf", url), "leaf", hidden);
+    let short = follows("leaf", "user:hunter2@src.example/b");
+    refused(&short, "leaf", "flake.nix has follows \"***");
+    let named = format!(r#"inputs."{url}".follows = "leaf"; "#);
+    let input_name = r#"input "https://***@src.example/b" does not match"#;
+    refused(&(input("leaf", "a") + &named), "leaf", input_name);
+
+    let mid = input("mid", "mid");
+    project.write(&mid, "mid");
+    project.lock();
+    refused(&(mid.clone() + &follows("mid/leaf", url)), "mid", hidden);
 }
