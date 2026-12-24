@@ -212,7 +212,9 @@ fn can_watch(launcher: &Launcher, command: &Command, more: usize) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::{FORCED, FORCED_SHELL, bubblewrap_arguments, starter, store_plan};
+    use super::super::tests::{
+        FORCED, FORCED_SHELL, OpenFiles, bubblewrap_arguments, starter, store_plan,
+    };
     use super::super::{SHELLS, Workspace, can_run, go_vendor_command, program_command};
     use super::*;
     use crate::{LocalObject, StorePlan};
@@ -220,6 +222,7 @@ mod tests {
         Pid, PidfdFlags, Signal, WaitOptions, kill_process, kill_process_group, pidfd_open,
         pidfd_send_signal,
     };
+    use std::any::Any;
     use std::fs;
     use std::io::{BufRead, BufReader};
     use std::os::fd::OwnedFd;
@@ -264,6 +267,11 @@ mod tests {
         }
         StorePlan::write_etc(&root.join("etc")).unwrap();
         plan
+    }
+
+    /// The object that a sandboxed app starts from here.
+    fn first_object(plan: &StorePlan) -> &LocalObject {
+        plan.closure.values().next().unwrap()
     }
 
     fn build(root: &Path, count: usize, script: &str) -> Command {
@@ -330,21 +338,36 @@ mod tests {
         let (kind, way) = kind.split_once('/').unwrap_or((kind, ""));
         FORCED.set(Some(way == "view"));
         let mut plan = plan(root, count, "echo started; exec sleep 300");
+        let (mut command, held) = sandbox(kind, root, &mut plan);
+        let log = fs::File::create(root.join("log")).unwrap();
+        command.stdout(log.try_clone().unwrap()).stderr(log);
+        // Vendoring waits for its release here, which never comes.
+        let _ = command.spawn().unwrap().wait();
+        drop(held);
+    }
+
+    /// The command that runs `plan` as a `kind` of sandbox, and what must stay
+    /// until it ended.
+    fn sandbox(kind: &str, root: &Path, plan: &mut StorePlan) -> (Command, Box<dyn Any>) {
         let objects: Vec<_> = plan.closure.values().cloned().collect();
-        let mut vendor = None;
-        let mut lower = None;
-        let mut command = match kind {
-            "build" => build(root, count, &plan.args[1]),
+        match kind {
+            "build" => {
+                let [store, build, etc] = ["store", "build", "etc"].map(|dir| root.join(dir));
+                (plan.isolate(&store, &build, &etc).unwrap(), Box::new(()))
+            }
             "shell" => {
                 let script = std::mem::replace(&mut plan.args, vec!["-c".into()]).remove(1);
                 let checkout = Workspace::ReadOnly(fs::File::open(root).unwrap().into());
                 let made = plan.dev_command(&root.join("etc"), Some(checkout), None, None, 1);
-                let (mut command, made) = made.unwrap();
-                lower = made;
+                let (mut command, lower) = made.unwrap();
                 command.arg(script);
-                command
+                (command, Box::new(lower))
             }
-            "program" => program_command(Path::new("/started"), &objects, &["x"]).unwrap(),
+            "program" => {
+                let executable = Path::new(&objects[0].store_path).join("started");
+                let command = program_command(&executable, &objects, &["x"]).unwrap();
+                (command, Box::new(()))
+            }
             "vendor" => {
                 let env = crate::closure::GoVendorEnv {
                     root: Path::new("/tool"),
@@ -360,16 +383,10 @@ mod tests {
                     crate::GoVendorLimits::default(),
                 )
                 .unwrap();
-                vendor = Some(mount);
-                command
+                (command, Box::new(mount))
             }
             _ => panic!("{kind}"),
-        };
-        let log = fs::File::create(root.join("log")).unwrap();
-        command.stdout(log.try_clone().unwrap()).stderr(log);
-        // Vendoring waits for its release here, which never comes.
-        let _ = command.spawn().unwrap().wait();
-        drop((vendor, lower));
+        }
     }
 
     fn unavailable() -> bool {
@@ -777,6 +794,7 @@ mod tests {
                 &format!("{} -c \"$watch\"", shell.display()),
             ));
         }
+        agent_bridle_fdguard::deny_inherited_fds(&mut other);
         other
     }
 
@@ -830,9 +848,17 @@ mod tests {
 
     #[test]
     fn a_sandbox_shows_no_trace_of_its_watcher() {
-        if unavailable() {
+        if unavailable() || !crate::test_support::alone() {
             return;
         }
+        // Whatever starts the tests can leave more files open, as happened with
+        // these two in a release job.
+        let null = fs::File::open("/dev/null").unwrap();
+        let _files = [142, 145].map(|number| {
+            let file = rustix::io::fcntl_dupfd_cloexec(&null, number).unwrap();
+            rustix::io::fcntl_setfd(&file, rustix::io::FdFlags::empty()).unwrap();
+            file
+        });
         let root = tempfile::tempdir().unwrap();
         // What the command and PID 1 show, without counters and addresses.
         // The shell lists the processes itself: a program that did would be in
@@ -856,6 +882,8 @@ mod tests {
         plain
             .args(["-c", "umask 022; exec env -i \"$@\"", "sh", LAUNCHER])
             .args(bubblewrap_arguments(&first));
+        // As jdix does.
+        agent_bridle_fdguard::deny_inherited_fds(&mut plain);
         let program = filter(&plain);
         plain.fd_mappings(program.into_iter().collect()).unwrap();
         let run = |mut command: Command| {
@@ -888,6 +916,111 @@ mod tests {
             check(command, shell.to_str().unwrap());
         }
         check(first, SHELL);
+    }
+
+    /// A program that uses jdix can have files open that its children inherit,
+    /// and so can another thread of it at any moment.
+    #[test]
+    fn no_sandbox_gets_a_file_that_jdix_has_open() {
+        if unavailable() || !crate::test_support::alone() {
+            return;
+        }
+        // Bubblewrap's PID 1 also keeps an eventfd of its own.
+        let script = "ls /proc/$$/fd; readlink /proc/1/fd/* | grep -v eventfd | sed 's/:.*//'; \
+                      echo done; exec sleep 300";
+        let expected = "0\n1\n2\n/dev/null\npipe\n/dev/null\ndone\n";
+        // Without the guard the same file does arrive.
+        let mut open = OpenFiles::new();
+        let mut child = Command::new("/bin/sleep").arg("300").spawn().unwrap();
+        assert!(!open.only_here(1));
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(open.only_here(60));
+
+        // An app has no shell, so it gets a program that needs no other file.
+        let tools = tempfile::tempdir().unwrap();
+        let source = tools.path().join("lists.c");
+        let lists = tools.path().join("lists");
+        let code = "#include <fcntl.h>\n#include <stdio.h>\n#include <unistd.h>\n\
+                    int main(void) { for (int fd = 0; fd < 1024; fd++) \
+                    if (fcntl(fd, F_GETFD) != -1) printf(\"%d\\n\", fd); \
+                    puts(\"done\"); fflush(stdout); pause(); }\n";
+        fs::write(&source, code).unwrap();
+        let mut compiler = Command::new("cc");
+        compiler.arg("-static").arg(&source).arg("-o").arg(&lists);
+        let compiled = compiler.status().is_ok_and(|status| status.success());
+
+        let views = if sizes("build").len() == 1 { 1 } else { 2 };
+        let kinds = [
+            "build",
+            "no shell",
+            "shell",
+            "program",
+            "vendor",
+            "unwatched",
+            "umask",
+        ];
+        for kind in kinds {
+            // A host without a shell has no views.
+            let views = if kind == "no shell" { 1 } else { views };
+            FORCED_SHELL.set((kind == "no shell").then_some(None));
+            for view in [false, true].into_iter().take(views) {
+                let case = format!("{kind} {view}");
+                let root = tempfile::tempdir().unwrap();
+                FORCED.set(Some(view));
+                let mut plan = plan(root.path(), 10, script);
+                if kind == "program" {
+                    if !compiled {
+                        eprintln!("skipped: {case}, as cc links no static program here");
+                        continue;
+                    }
+                    fs::copy(&lists, first_object(&plan).path.join("started")).unwrap();
+                }
+                let mut open = OpenFiles::new();
+                let (mut command, held) = if !["unwatched", "umask"].contains(&kind) {
+                    let kind = if kind == "no shell" { "build" } else { kind };
+                    sandbox(kind, root.path(), &mut plan)
+                } else {
+                    let mut command = super::super::sandbox_command();
+                    for dir in ["/usr", "/bin", "/lib", "/lib64"] {
+                        command.args(["--ro-bind-try", dir, dir]);
+                    }
+                    command.args(["--", "/bin/sh", "-c", script]);
+                    let silent = Launcher { help: None };
+                    let build = kind == "umask";
+                    let command = super::watched(&silent, command, Vec::new(), 0, build);
+                    (command.unwrap(), Box::new(()) as Box<dyn Any>)
+                };
+                if view && ["build", "shell", "program"].contains(&kind) {
+                    assert_eq!(starter(&command), "/usr/bin/nsenter", "{case}");
+                }
+                command
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null());
+                let mut started = super::super::start_build(command).unwrap();
+                let child = &mut started.child;
+                assert!(open.only_here(60), "{case}: a process has the file");
+                // Vendoring waits for its release here, which never comes.
+                if kind == "vendor" {
+                    assert!(child.try_wait().unwrap().is_none(), "{case}");
+                } else {
+                    let program = "0\n1\n2\ndone\n";
+                    let expected = if kind == "program" { program } else { expected };
+                    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+                    let mut text = String::new();
+                    while !text.ends_with("done\n") {
+                        text += &(lines.next().expect(&case).unwrap() + "\n");
+                    }
+                    assert_eq!(text, expected, "{case}");
+                }
+                let _ = child.kill();
+                child.wait().unwrap();
+                drop(held);
+            }
+        }
+        FORCED.set(None);
+        FORCED_SHELL.set(None);
     }
 
     #[test]

@@ -12,19 +12,29 @@ pub(crate) fn temp_dir() -> TempDir {
     tempfile::tempdir().unwrap().into()
 }
 
-/// Run the calling test again alone in a child process that may hold at most
-/// `limit` descriptors, a limit no concurrent test should share. Returns
-/// whether this is that child, which runs the test's body.
+/// [alone] in a child process that may hold at most `limit` descriptors, a
+/// limit no concurrent test should share.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn with_descriptor_limit(limit: u64) -> bool {
     use rustix::process::{Resource, Rlimit, setrlimit};
-    const CHILD: &str = "MISE_TEST_DESCRIPTOR_LIMIT";
+    if !alone() {
+        return false;
+    }
+    let limit = Rlimit {
+        current: Some(limit),
+        maximum: Some(limit),
+    };
+    setrlimit(Resource::Nofile, limit).unwrap();
+    true
+}
+
+/// Run the calling test again alone in a child process, for what a concurrent
+/// test in the same process would notice. Returns whether this is that child,
+/// which runs the test's body.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn alone() -> bool {
+    const CHILD: &str = "MISE_TEST_ALONE";
     if std::env::var_os(CHILD).is_some() {
-        let limit = Rlimit {
-            current: Some(limit),
-            maximum: Some(limit),
-        };
-        setrlimit(Resource::Nofile, limit).unwrap();
         return true;
     }
     let output = std::process::Command::new(std::env::current_exe().unwrap())

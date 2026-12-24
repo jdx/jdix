@@ -190,6 +190,8 @@ fn run_nix(
         ])
         .args(recursive.then_some("--recursive"))
         .arg(format!("path:.#.packages.{system}.{package}"));
+    // The sandbox gets only the descriptors it needs.
+    agent_bridle_fdguard::deny_inherited_fds(&mut command);
     let output = capture::run(
         command,
         std::time::Duration::from_secs(120),

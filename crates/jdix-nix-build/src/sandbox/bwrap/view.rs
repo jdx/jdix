@@ -401,7 +401,7 @@ fn unescape(field: &[u8]) -> PathBuf {
 mod tests {
     use super::super::{
         MAX_ARGUMENTS, VIEW_PATHS, Workspace, check_arguments, program_command,
-        tests::{FORCED, bubblewrap_arguments, starter, store_plan},
+        tests::{FORCED, OpenFiles, bubblewrap_arguments, starter, store_plan},
     };
     use super::*;
     use crate::{DevShellLibraries, LocalObject, StorePlan};
@@ -495,6 +495,25 @@ mod tests {
             eprintln!("skipped: no sandbox here");
         }
         unavailable
+    }
+
+    #[test]
+    fn what_prepares_a_view_gets_no_file_that_jdix_has_open() {
+        if unavailable() || !crate::test_support::alone() {
+            return;
+        }
+        let mut open = OpenFiles::new();
+        let holder = Holder::start(false).unwrap();
+        assert!(open.only_here(60), "the holder has the file");
+        let mut open = OpenFiles::new();
+        let mut child = holder.enter("/bin/sleep").arg("300").spawn().unwrap();
+        let alone = open.only_here(60);
+        // It didn't just end, which would also close the file.
+        let ended = child.try_wait().unwrap();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(ended.is_none(), "{ended:?}");
+        assert!(alone, "a program in the holder's namespaces has the file");
     }
 
     /// The mounts in `table` at or below `dir`. Other programs mount and
