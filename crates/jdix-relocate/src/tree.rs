@@ -624,6 +624,20 @@ impl CopyState {
         self.writes.created();
     }
 
+    /// Wait until every file written so far is synced. A failure to sync
+    /// one precedes `copied`'s own error, which the walk met later.
+    pub(crate) fn synced<T>(&mut self, copied: io::Result<T>) -> io::Result<T> {
+        #[cfg(target_os = "linux")]
+        self.writes.wait()?;
+        copied
+    }
+
+    /// Name the object at `input` in the errors of its files' syncs.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn object(&mut self, input: &Path) {
+        self.writes.object(input);
+    }
+
     /// Complete the copy into `output`, the directory holding every tree.
     /// `then` runs on the completed copy before the one device cache flush
     /// on macOS, or the one sync on Linux, so what it changes, such as

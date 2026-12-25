@@ -108,7 +108,11 @@ pub fn restore_store(
         name,
         path: source,
     };
-    restore_node(node, target, &rewriter, &mut state, 0)?;
+    let restored = restore_node(node, target, &rewriter, &mut state, 0);
+    // A file that could not be synced precedes an error met later.
+    #[cfg(target_os = "linux")]
+    state.writes.wait()?;
+    restored?;
     #[cfg(target_os = "macos")]
     for batch in state.signed.chunks(32) {
         binary::verify(batch, stage)?;
