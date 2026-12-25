@@ -563,6 +563,7 @@ fn send_once(
     max_redirects: u32,
     max_redirects_will_error: bool,
 ) -> io::Result<ureq::http::Response<ureq::Body>> {
+    check_thread(agent, url)?;
     match body {
         Some(body) => {
             let mut req = agent
@@ -590,6 +591,31 @@ fn send_once(
         }
     }
     .map_err(|err| download_error(url, err))
+}
+
+/// ureq looks up the name of a proxy on a new thread, and panics if the system
+/// refuses one. So find out before that.
+fn check_thread(agent: &Agent, url: &str) -> io::Result<()> {
+    let proxied = agent.config().proxy().is_some_and(|proxy| {
+        let uri = url.parse();
+        !uri.is_ok_and(|uri| proxy.is_no_proxy(&uri))
+    });
+    if !proxied {
+        return Ok(());
+    }
+    match std::thread::Builder::new().spawn(|| {}) {
+        Ok(thread) => {
+            let _ = thread.join();
+            Ok(())
+        }
+        Err(err) => Err(io::Error::new(
+            err.kind(),
+            format!(
+                "unable to download '{}': the system allows no further thread: {err}",
+                redact_url(url)
+            ),
+        )),
+    }
 }
 
 fn request_retrying(
