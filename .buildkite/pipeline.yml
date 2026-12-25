@@ -28,6 +28,9 @@ steps:
     key: linux-test
     agents:
       queue: linux
+    # The agent's own image is Ubuntu 22.04, which has no pasta. The tests need
+    # it to give a build a network. Linux tests on ARM also run on 26.04.
+    image: public.ecr.aws/docker/library/buildpack-deps:26.04@sha256:ccc22d6d902960f8ce4c118f62c63e85cd8ea58203f9726aadb312abef6699dc
     timeout_in_minutes: 20
     command: bash .buildkite/run.sh test
     retry: *retry

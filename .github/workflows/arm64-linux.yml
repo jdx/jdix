@@ -92,7 +92,7 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
       CARGO_TARGET_DIR: ${{ github.workspace }}/target
-      # A command-line test that lacks something here fails instead of stopping early.
+      # Tests fail if this host lacks something, instead of stopping early.
       JDIX_TEST_REQUIRE_SETUP: "1"
       # Two sandbox tests fail or hang if this is a tmpfs.
       TMPDIR: /var/tmp
@@ -101,7 +101,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Install what the tests use
-        run: sudo apt-get update -qq && sudo apt-get install -y bubblewrap busybox-static passt fish direnv
+        run: sudo apt-get update -qq && sudo apt-get install -y bubblewrap busybox-static passt fish direnv strace
       - uses: jdx/mise-action@ea69a564b0fc6275e517b0f8e00bb1c5cb3cbedd # v5.6.1
         with:
           min_version: 2026.12.15
