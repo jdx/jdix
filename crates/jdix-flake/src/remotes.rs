@@ -76,6 +76,16 @@ impl<'a> Remotes<'a> {
         publish(&self.dir, path, make, fill)
     }
 
+    // Another process that is storing something keeps this for the whole time, so don't wait.
+    fn lock(&self) -> io::Result<FileLock> {
+        crate::fs::private_dir(&self.dir).map_err(io::Error::other)?;
+        FileLock::try_exclusive(File::open(&self.dir)?)
+    }
+
+    fn write_record(&self, path: &Path, record: &str) -> io::Result<()> {
+        self.write(path, new_file, |file| file.write_all(record.as_bytes()))
+    }
+
     fn write_source(&self, nar_hash: &str, source: &PinnedArchive) -> io::Result<()> {
         let path = self.source_path(nar_hash);
         // A locked input can have the same contents. Its file is not checked yet.
@@ -179,17 +189,11 @@ impl ReferenceCache for Remotes<'_> {
         key: &str,
         record: &str,
         nar_hash: &str,
-        source: Option<&PinnedArchive>,
+        source: &PinnedArchive,
     ) -> io::Result<()> {
-        crate::fs::private_dir(&self.dir).map_err(io::Error::other)?;
-        // Another process that is storing something keeps it for the whole time, so
-        // don't wait.
-        let _lock = FileLock::try_exclusive(File::open(&self.dir)?)?;
+        let _lock = self.lock()?;
         let path = self.record_path(key);
-        let write_record = || self.write(&path, new_file, |file| file.write_all(record.as_bytes()));
-        let Some(source) = source else {
-            return write_record();
-        };
+        let write_record = || self.write_record(&path, record);
         // Such as an archive that is downloaded each time. This needs no space for the
         // source.
         if open(&self.source_path(nar_hash)).is_some_and(|kept| has_hash(&kept, source)) {
@@ -213,6 +217,26 @@ impl ReferenceCache for Remotes<'_> {
                 .and_then(|()| write_record())
         };
         stored.and(self.clean())
+    }
+
+    fn renew(&self, key: &str, old: &str, new: &str, nar_hash: &str) -> io::Result<()> {
+        let _lock = self.lock()?;
+        let path = self.record_path(key);
+        // The source was checked before the lock, and its file can have lost its name since.
+        let there = open(&self.source_path(nar_hash)).is_some();
+        match read(&path) {
+            Some(record) if record != old => return Ok(()),
+            Some(_) if there => {}
+            _ => {
+                self.clean()?;
+                return Err(io::Error::other("another process removed it"));
+            }
+        }
+        self.write_record(&path, new).and(self.clean())
+    }
+
+    fn dir(&self) -> Option<&Path> {
+        Some(&self.dir)
     }
 }
 
@@ -345,7 +369,7 @@ mod tests {
 
     fn store(remotes: &Remotes<'_>, key: &str, text: &str) -> io::Result<String> {
         let (archive, hash) = source(text);
-        remotes.store(key, &record(&hash), &hash, Some(&archive))?;
+        remotes.store(key, &record(&hash), &hash, &archive)?;
         Ok(hash)
     }
 
@@ -465,6 +489,58 @@ mod tests {
         std::fs::write(remotes.source_path(&hash), "damaged").unwrap();
         assert!(store(&remotes, "a", "a").is_err());
         assert_eq!(remotes.record("a"), None);
+    }
+
+    #[test]
+    fn a_used_source_does_not_undo_what_another_process_did() {
+        let fx = Fixture::new();
+        let (first, mut second) = (fx.remotes(), fx.remotes());
+        let old = store(&first, "a", "old").unwrap();
+        let read = first.record("a").unwrap();
+        let renewed = |hash: &str| record(hash).replace("digest", "later");
+        first.renew("a", &read, &renewed(&old), &old).unwrap();
+        assert_eq!(first.record("a").unwrap(), renewed(&old));
+
+        // The other one finds a new commit in the meantime. The old source can still be
+        // there for another reference.
+        store(&first, "b", "old").unwrap();
+        let read = first.record("a").unwrap();
+        let new = store(&second, "a", "new").unwrap();
+        first.renew("a", &read, &record(&old), &old).unwrap();
+        assert_eq!(first.record("a").unwrap(), record(&new));
+
+        // The other one needs the space.
+        let read = first.record("a").unwrap();
+        let mut opened = first.source(&new).unwrap();
+        unused(&first, "a", 1);
+        unused(&first, "b", 1);
+        second.limits.references = 1;
+        store(&second, "c", "c").unwrap();
+        assert!(first.renew("a", &read, &renewed(&new), &new).is_err());
+        assert_eq!(first.record("a"), None);
+        assert_eq!(fx.names(), 2);
+        let mut nar = Vec::new();
+        opened.read_to_end(&mut nar).unwrap();
+        assert_eq!(nar, *source("new").0.nar().unwrap());
+
+        // Only the source is gone.
+        let hash = store(&first, "d", "d").unwrap();
+        std::fs::remove_file(first.source_path(&hash)).unwrap();
+        assert!(
+            first
+                .renew("d", &record(&hash), &renewed(&hash), &hash)
+                .is_err()
+        );
+        assert_eq!(first.record("d"), None);
+
+        // The limits hold here too.
+        let hash = store(&first, "e", "e").unwrap();
+        assert_eq!(fx.names(), 4);
+        second
+            .renew("e", &record(&hash), &renewed(&hash), &hash)
+            .unwrap();
+        assert_eq!(fx.names(), 2);
+        assert!(second.record("e").is_some());
     }
 
     #[test]
