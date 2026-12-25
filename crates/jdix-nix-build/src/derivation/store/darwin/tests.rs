@@ -521,7 +521,10 @@ fn a_build_lists_only_its_own_store_directory() {
             }
         };
         let stores: Vec<_> = stores.values().map(|said| &said[0]).collect();
-        tell("other", &|index| format!("{}\n", stores[1 - index]));
+        // One alone means that the run has failed, which is reported below.
+        if stores.len() == 2 {
+            tell("other", &|index| format!("{}\n", stores[1 - index]));
+        }
         both("checked");
         if !run.is_finished() {
             tell("finish", &|_| String::new());
@@ -574,7 +577,8 @@ fn a_build_lists_only_its_own_store_directory() {
     };
     assert_eq!(
         logs,
-        [expected(&out("y", "left")), expected(&out("z", "right"))]
+        [expected(&out("y", "left")), expected(&out("z", "right"))],
+        "the builds: {built:?}"
     );
     built.unwrap();
 }
