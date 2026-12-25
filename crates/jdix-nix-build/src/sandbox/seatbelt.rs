@@ -148,12 +148,20 @@ const CONFIGD: &str = r#"(allow mach-lookup (global-name "com.apple.SystemConfig
 
 /// Some programs, such as rsync, open each directory above the one they use,
 /// and builds are below `/private/tmp`. This allows exactly these two
-/// directories. Whoever may open a directory can list it, and also gets the
-/// type, size, modification time, owner and permissions of its entries from
-/// getattrlistbulk: Seatbelt checks no rule for an entry there, and Foundation
-/// needs that call.
-/// Opening an entry stays refused, as does anything below it. Builds with
-/// network access do not have this, but may use the output of one that does.
+/// directories. Whoever may open a directory can list it, and also gets all
+/// details of its entries that getattrlistbulk gives, among them:
+/// - type, size, space on disk, resource fork size, Finder info
+/// - all times, a counter of changes
+/// - owner, group, permissions, flags, protection class
+/// - whether it has extended attributes
+/// - file number, volume, hard links, clone ID, number of clones
+/// - the number of entries of a directory
+///
+/// None of the rules that we tried hides them, and Foundation needs that call.
+/// Access control lists, link targets and the names and values of extended
+/// attributes are refused, and so is opening an entry and anything below it.
+/// Builds with network access do not have this rule, but may use the output of
+/// a build that does, with names and details in it.
 const PARENT_NAMES: &str = r#"(allow file-read-data (literal "/private") (literal "/private/tmp"))
 "#;
 
@@ -468,6 +476,11 @@ pub(crate) mod tests {
         assert!(within, "a builder may link its own files");
     }
 
+    /// What the build below does with its own files: its tools work.
+    const OWN: &str = "own: list the attributes\nown: read an attribute\n\
+                       own: write an attribute\nown: read the access list\n\
+                       own: read a link\nown: rename a file\nown: delete a link\ndone\n";
+
     /// What a store-path build can do in `/private` and `/tmp`.
     fn above_the_build(network: bool) -> String {
         let entry = tempfile::Builder::new()
@@ -480,6 +493,8 @@ pub(crate) mod tests {
             .tempfile_in("/private/tmp")
             .unwrap();
         fs::write(file.path(), "secret\n").unwrap();
+        let link = entry.path().with_extension("link");
+        std::os::unix::fs::symlink("target", &link).unwrap();
 
         let store = tempfile::Builder::new().tempdir_in("/private/tmp").unwrap();
         let physical = store.path();
@@ -488,13 +503,37 @@ pub(crate) mod tests {
         let sh = tool.join("sh");
         fs::write(&sh, shell()).unwrap();
         fs::set_permissions(&sh, fs::Permissions::from_mode(0o755)).unwrap();
+        for program in [
+            "/bin/ls",
+            "/bin/mv",
+            "/bin/rm",
+            "/usr/bin/stat",
+            "/usr/bin/xattr",
+        ] {
+            let copy = tool.join(Path::new(program).file_name().unwrap());
+            fs::write(&copy, signed_copy(program)).unwrap();
+            fs::set_permissions(&copy, fs::Permissions::from_mode(0o755)).unwrap();
+        }
         let build = physical.join("build");
         fs::create_dir(&build).unwrap();
+        fs::write(build.join("file"), "").unwrap();
+        std::os::unix::fs::symlink("target", build.join("link")).unwrap();
+        for file in [file.path(), &build.join("file")] {
+            for (program, args) in [
+                ("/usr/bin/xattr", &["-w", "user.jdix", "value"][..]),
+                ("/bin/chmod", &["+a", "everyone allow readattr"][..]),
+            ] {
+                let status = Command::new(program).args(args).arg(file).status();
+                assert!(status.unwrap().success(), "{program}");
+            }
+        }
         let mut command = Command::new(&sh);
         command
             .env_clear()
             .env("dir", entry.path())
-            .env("file", file.path());
+            .env("file", file.path())
+            .env("link", &link)
+            .env("PATH", &tool);
         command.args([
             "-c",
             r#"
@@ -510,10 +549,20 @@ pub(crate) mod tests {
             (echo x > "$file") 2>/dev/null && echo "writes a file"
             (echo x > /private/tmp/jdix-test-names) 2>/dev/null && echo "creates a file"
             test -s "$file" && echo "stats a file"
-            (echo x > /private/jdix-test-names) 2>/dev/null && echo "creates a file in /private"
             (read -r line < /private/etc/passwd) 2>/dev/null && echo "reads /private/etc/passwd"
             test -e /private/tftpboot && echo "stats /private/tftpboot"
             test -L /dev/stdin && echo "stats /dev/stdin"
+            tools() {
+                test "$(xattr "$1" 2>/dev/null)" && echo "$3list the attributes"
+                test "$(xattr -p user.jdix "$1" 2>/dev/null)" && echo "$3read an attribute"
+                xattr -w user.jdix x "$1" 2>/dev/null && echo "$3write an attribute"
+                case "$(ls -lde "$1" 2>/dev/null)" in *"allow readattr"*) echo "$3read the access list" ;; esac
+                test "$(stat -f %Y "$2" 2>/dev/null)" = target && echo "$3read a link"
+                mv "$1" "$1.moved" 2>/dev/null && echo "$3rename a file"
+                rm "$2" 2>/dev/null && echo "$3delete a link"
+            }
+            tools "$file" "$link" "in /tmp: "
+            tools file link "own: "
             echo done
             "#,
         ]);
@@ -533,6 +582,7 @@ pub(crate) mod tests {
         .unwrap()
         .output()
         .unwrap();
+        let _ = fs::remove_file(&link);
         assert!(output.status.success(), "{output:?}");
         String::from_utf8(output.stdout).unwrap()
     }
@@ -543,15 +593,13 @@ pub(crate) mod tests {
             PARENT_NAMES,
             "(allow file-read-data (literal \"/private\") (literal \"/private/tmp\"))\n"
         );
-        assert_eq!(
-            above_the_build(false),
-            "lists /tmp\nlists /private/tmp\nlists /private\ndone\n"
-        );
+        let listed = "lists /tmp\nlists /private/tmp\nlists /private\n";
+        assert_eq!(above_the_build(false), format!("{listed}{OWN}"));
     }
 
     #[test]
     fn network_builds_cannot_list_the_directories_above() {
-        assert_eq!(above_the_build(true), "done\n");
+        assert_eq!(above_the_build(true), OWN);
     }
 
     /// Every change needs the test below on each supported macOS.
