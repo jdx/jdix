@@ -6,14 +6,107 @@ use super::downloaded::input_name;
 use super::reference::Attrs;
 use crate::BuildError;
 use serde_json::{Map, Value};
+use std::borrow::Borrow;
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ops::Deref;
+use std::rc::Rc;
 
 pub(super) const ROOT: usize = 0;
 const MAX_NODES: usize = 10_000;
-// For all paths that [Graph::flatten] returns.
+// For all input paths that are kept at one time.
 const MAX_PATH_BYTES: usize = 64 << 20;
 // Follows edges taken while resolving one path. More means a cycle.
 const MAX_FOLLOWS_HOPS: usize = 256;
+
+/// For a [PathBudget] that the paths in a lock used up.
+pub(super) fn too_deep() -> BuildError {
+    invalid("its inputs are nested too deeply")
+}
+
+/// Makes every input path that is kept, and counts it first. Inputs below each
+/// other repeat the names above them, so the paths can be far longer than the files
+/// that name them. More than [MAX_PATH_BYTES] together is refused, which is more than
+/// any real flake or lock has.
+pub(super) struct PathBudget(Cell<usize>);
+
+impl PathBudget {
+    pub(super) fn new() -> Self {
+        Self(Cell::new(MAX_PATH_BYTES))
+    }
+
+    /// Count a text that quotes a path.
+    pub(super) fn count(&self, text: &str) -> Result<(), BuildError> {
+        self.take(text.len())
+    }
+
+    /// The error if this budget is used up, for a caller that goes on after others.
+    pub(super) fn check(&self) -> Result<(), BuildError> {
+        match self.0.get() {
+            0 => Err(super::declare::too_long()),
+            _ => Ok(()),
+        }
+    }
+
+    // Once this fails, it always does.
+    fn take(&self, bytes: usize) -> Result<(), BuildError> {
+        let left = self.0.get().checked_sub(bytes);
+        self.0.set(left.unwrap_or(0));
+        left.map(drop).ok_or_else(super::declare::too_long)
+    }
+
+    fn take_names(&self, above: &[String], below: &[String]) -> Result<(), BuildError> {
+        let names = above.iter().chain(below);
+        self.take(names.map(|name| name.len() + size_of::<String>()).sum())
+    }
+
+    /// The path of `below` from where `above` starts.
+    pub(super) fn join(
+        &self,
+        above: &[String],
+        below: &[String],
+    ) -> Result<Vec<String>, BuildError> {
+        self.take_names(above, below)?;
+        Ok([above, below].concat())
+    }
+
+    /// [Self::join] for a path that many can share.
+    pub(super) fn keep(&self, above: &[String], below: &[String]) -> Result<KeptPath, BuildError> {
+        self.take_names(above, below)?;
+        Ok(KeptPath(above.iter().chain(below).cloned().collect()))
+    }
+
+    /// The names in `path`, which has a slash between them.
+    pub(super) fn split(&self, path: &str) -> Result<Vec<String>, BuildError> {
+        let names = path.bytes().filter(|&byte| byte == b'/').count() + 1;
+        self.take(path.len() + names * size_of::<String>())?;
+        Ok(path.split('/').map(str::to_owned).collect())
+    }
+
+    /// A message about a path, which has it as text.
+    pub(super) fn message(&self, text: &str) -> Result<Rc<str>, BuildError> {
+        self.take(text.len())?;
+        Ok(text.into())
+    }
+}
+
+/// An input path from the root that only [PathBudget::keep] makes. Clones share it.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct KeptPath(Rc<[String]>);
+
+impl Deref for KeptPath {
+    type Target = [String];
+
+    fn deref(&self) -> &[String] {
+        &self.0
+    }
+}
+
+impl Borrow<[String]> for KeptPath {
+    fn borrow(&self) -> &[String] {
+        &self.0
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Edge {
@@ -252,11 +345,10 @@ impl Graph {
     }
 
     /// Every input path reachable from the root and its edge, visiting each
-    /// node's inputs once, through the first path that reaches it. Nodes below each
-    /// other repeat the names above them, so the paths can be far longer than the lock.
-    /// Refuse more than any real lock has.
+    /// node's inputs once, through the first path that reaches it. See
+    /// [PathBudget].
     pub(super) fn flatten(&self) -> Result<BTreeMap<Vec<String>, Flat<'_>>, BuildError> {
-        let mut left = MAX_PATH_BYTES;
+        let budget = PathBudget::new();
         let mut out = BTreeMap::new();
         let mut seen = HashSet::from([ROOT]);
         let mut prefix: Vec<String> = Vec::new();
@@ -267,13 +359,9 @@ impl Graph {
                 prefix.pop();
                 continue;
             };
-            let mut path = Vec::with_capacity(prefix.len() + 1);
-            for part in prefix.iter().chain([name]) {
-                left = left
-                    .checked_sub(part.len() + size_of::<String>())
-                    .ok_or_else(|| invalid("its inputs are nested too deeply"))?;
-                path.push(part.clone());
-            }
+            let path = budget
+                .join(&prefix, std::slice::from_ref(name))
+                .map_err(|_| too_deep())?;
             match edge {
                 Edge::Node(child) => {
                     out.insert(path, Flat::Locked(&self.nodes[*child].locked));
