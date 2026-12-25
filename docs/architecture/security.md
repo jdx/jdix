@@ -277,7 +277,8 @@ The rules are those for all other local builds: always in the sandbox above, and
 | --- | --- | --- |
 | Builds or runs what you name: `jdix build`, `run`, `x`, `dev`, `check`, and `jdix nix build`, `run`, `shell`, `develop` | start at once | start at once |
 | Prints an environment: `jdix env`, `jdix nix print-dev-env` | start at once | only for a trusted project. Typing the command is enough, see [below](#fixed-outputs-with-network-access) |
-| Only looks at a project: `jdix eval`, `ls`, `store info`, `trust --show hook`, and `jdix nix eval`, `flake show`, `path-info` | start at once | only for a trusted project. Typing the command does not trust it |
+| Only looks at a project: `jdix eval`, `ls`, `store info`, and `jdix nix eval`, `flake show`, `path-info` | start at once | only for a trusted project. Typing the command does not trust it |
+| Reviews a dev shell: `jdix trust --show hook`, `--allow hook` | start at once | the shell's own inputs: at once. What evaluation reads: only for a trusted project |
 | Any command in an `.envrc` | start at once | only for a trusted project |
 
 - **Without the trust:** the command stops before that builder or anything it needs starts, and prints the `jdix trust` command for the project. Builds without network access that the same evaluation needed earlier are done by then. After `jdix trust --ignore` the table is the same as before trust. In CI, your own project counts as trusted.

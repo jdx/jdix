@@ -439,6 +439,10 @@ pub enum Builders {
     Asked,
     /// It prints an environment for a shell to load, as on every `cd`.
     Loaded,
+    /// `jdix trust --show hook` and the like. It builds the inputs of the
+    /// development shell that the user asks about, as jdix 1.5 did, but what
+    /// evaluation reads is for it as for [Self::Looks].
+    Reviews,
     /// It only looks at a project, such as `jdix eval`. It builds nothing but what
     /// evaluation reads, which the user may not expect. A new command is one of
     /// these until somebody decides otherwise.
@@ -457,6 +461,8 @@ pub enum Network {
     Trusted {
         who: Who,
         looks: bool,
+        /// Only for what evaluation reads. The other builders may start.
+        evaluation: bool,
         /// With strict trust, only code that is built already has a yes.
         strict: bool,
     },
@@ -470,23 +476,34 @@ impl Network {
         let trusted = match ctx.builders {
             Builders::Asked => in_envrc,
             Builders::Loaded => in_envrc || !asked,
-            Builders::Looks => true,
+            Builders::Reviews | Builders::Looks => true,
         };
         match trusted {
             true => Self::Trusted {
                 who: Who::now(ctx),
-                looks: ctx.builders == Builders::Looks,
+                looks: matches!(ctx.builders, Builders::Reviews | Builders::Looks),
+                evaluation: ctx.builders == Builders::Reviews && !in_envrc,
                 strict: strict::undecided(ctx),
             },
             false => Self::Any,
         }
     }
 
-    /// Fail unless the builders of `derivations` may start for `flake`.
-    pub fn check(&self, flake: &Flake, derivations: &[String]) -> Result<()> {
-        let Self::Trusted { who, looks, strict } = *self else {
+    /// Fail unless the builders of `derivations` may start for `flake`. `read` tells
+    /// whether evaluation reads what they make.
+    pub fn check(&self, flake: &Flake, derivations: &[String], read: bool) -> Result<()> {
+        let Self::Trusted {
+            who,
+            looks,
+            evaluation,
+            strict,
+        } = *self
+        else {
             return Ok(());
         };
+        if evaluation && !read {
+            return Ok(());
+        }
         let why = match Source::new(flake) {
             Some(source) => match trust::store_if_any()? {
                 Some(store) => network_in(&store, &source, who, strict)?,
@@ -495,7 +512,7 @@ impl Network {
             // Its imports can be of any attribute, so no other command is sure to
             // have them.
             None if looks => Some(
-                "this flake is not a local project, so it can't be trusted. To use it anyway, get a local copy, such as a Git clone, and trust that with 'jdix trust'".into(),
+                "this flake is not a local project, so it can't be trusted. To use it anyway, get a local copy, such as a Git clone, and trust that".into(),
             ),
             None => Some(
                 "this flake is not a local project, so it can't be trusted. To use it anyway, run 'jdix dev' with it yourself first, or 'jdix build' for a package".into(),

@@ -130,7 +130,17 @@ impl jdix_flake::TrustPolicy for Trust {
 
     fn network_builds(&self, flake: &Flake, derivations: &[String]) -> jdix_flake::Result<()> {
         self.network
-            .check(flake, derivations)
+            .check(flake, derivations, false)
+            .map_err(|err| jdix_flake::Error::msg(err.to_string()))
+    }
+
+    fn network_builds_in_evaluation(
+        &self,
+        flake: &Flake,
+        derivations: &[String],
+    ) -> jdix_flake::Result<()> {
+        self.network
+            .check(flake, derivations, true)
             .map_err(|err| jdix_flake::Error::msg(err.to_string()))
     }
 

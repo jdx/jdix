@@ -210,6 +210,16 @@ pub trait TrustPolicy {
         )))
     }
 
+    /// Like [Self::network_builds], for `derivations` that evaluation reads. The
+    /// user may not expect a command to build these.
+    fn network_builds_in_evaluation(
+        &self,
+        flake: &source::Flake,
+        derivations: &[String],
+    ) -> Result<()> {
+        self.network_builds(flake, derivations)
+    }
+
     /// Which modules of `requests` a build of `flake` may ask the public Go proxy
     /// for. `None` or an error stops the build, and so does a list without one
     /// that the build requires. Nothing has been sent for them yet, and the name

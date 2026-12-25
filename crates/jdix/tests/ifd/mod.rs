@@ -439,6 +439,32 @@ fn a_build_uses_the_output_that_evaluation_read() {
     assert!(!stderr(&out).contains("will be built"), "{}", stderr(&out));
 }
 
+/// A development shell has the output that evaluation read, too.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_shell_uses_the_output_that_evaluation_read() {
+    let Some(fx) = fixture() else { return };
+    shell(&fx);
+    edit(
+        &fx,
+        "      dev = shellOf generated;",
+        r#"      random = make "random-1" "read -r id < /proc/sys/kernel/random/uuid; echo \"\\\"$id\\\"\" > $out";
+      dev = shellOf random;"#,
+    );
+    edit(
+        &fx,
+        "        stdenv = bashenv;",
+        "        stdenv = bashenv;\n        inherit random;",
+    );
+    let out = run(&fx, &["env", "--json", ".#dev"]);
+    assert_success(&out);
+    let err = stderr(&out);
+    assert_eq!(err.matches("-random-1.drv").count(), 1, "{err}");
+    let name = run(&fx, &["eval", "--raw", ".#dev.name"]);
+    assert_success(&name);
+    assert!(stdout(&out).contains(&stdout(&name)), "{}", stdout(&out));
+}
+
 /// Commands that only look at a project start builders without network access at
 /// once. One with network access, and what it needs, waits for the trust.
 #[cfg(target_os = "linux")]
@@ -542,6 +568,58 @@ fn commands_that_only_look_need_trust_for_network_access() {
         let fx = project("fetched");
         let err = stderr(&run(&fx, args));
         assert!(!err.contains(REFUSAL), "{args:?}: {err}");
+    }
+}
+
+/// `jdix trust --show hook` and `--allow hook` build the inputs of the shell without
+/// the trust, as jdix 1.5 did. What evaluation reads needs it.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_review_of_a_hook_needs_trust_only_for_what_evaluation_reads() {
+    const REFUSAL: &str = "not starting builders that need network access:";
+    if crate::sandbox_shell().is_none() {
+        return;
+    }
+    let project = |default: &str| {
+        let fx = fixture().unwrap();
+        shell(&fx);
+        let shells =
+            format!("      devShells.${{system}}.default = {default};\n      number = 42;");
+        edit(&fx, "      number = 42;", &shells);
+        // The same shell, but it has the output as an input only.
+        edit(
+            &fx,
+            "      netdev = ",
+            r#"      plain = derivation {
+        name = "dev-plain";
+        inherit system fetched;
+        stdenv = bashenv;
+        builder = "${bash}/bin/bash";
+      };
+      netdev = "#,
+        );
+        fx
+    };
+    let pinned = format!(
+        "hook:.#devShells.{}.default=sha256:{}",
+        system(),
+        "a".repeat(64)
+    );
+    // Without a terminal, a grant needs the hash. That it is wrong comes later.
+    for (kind, hook) in [("--show", "hook"), ("--allow", &pinned)] {
+        let review = |fx: &Fixture| stderr(&run(fx, &["trust", kind, hook]));
+        let err = review(&project("plain"));
+        assert!(!err.contains(REFUSAL), "{kind}: {err}");
+        if !err.contains("jdix needs") {
+            assert!(err.contains("(with network access)"), "{kind}: {err}");
+        }
+        let fx = project("netdev");
+        let err = review(&fx);
+        assert!(err.contains(REFUSAL), "{kind}: {err}");
+        assert!(!err.contains(BUILT), "{kind}: {err}");
+        assert_success(&run(&fx, &["trust"]));
+        let err = review(&fx);
+        assert!(!err.contains(REFUSAL), "{kind}: {err}");
     }
 }
 

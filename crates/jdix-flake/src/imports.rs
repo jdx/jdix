@@ -1,7 +1,7 @@
 //! Nix's import from derivation: get each output that evaluation reads, from a
 //! cache or by building it.
 //!
-//! Such a build is a local build like any other. [Session::allow_builds] decides about
+//! Such a build is a local build like any other. [Session::allow_evaluation_builds] decides about
 //! it, it runs in the same sandbox, and it leaves its directory in
 //! `<root>/local`. The evaluator gets the original bytes of that one output,
 //! and can follow links only within the output's own closure.
@@ -233,7 +233,7 @@ impl<'a> Imports<'a> {
         recorded.take_finished(&session.finished.borrow())?;
         task.finish();
         crate::realise::warn_damaged(&*session.report, recorded.plan());
-        session.allow_builds(self.flake, recorded.plan())?;
+        session.allow_evaluation_builds(self.flake, recorded.plan())?;
         let got = session.announce_reused(recorded.plan());
         let shared = Shared::new(build_name(work)?, recorded.plan());
         let mut send = session.sender();

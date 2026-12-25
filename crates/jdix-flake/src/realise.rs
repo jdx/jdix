@@ -1753,23 +1753,33 @@ impl Session {
         }
     }
 
-    /// Ask the [TrustPolicy] about the builders in `plan` that have network
-    /// access, before any of its builds starts.
-    pub(crate) fn check_network_trust(&self, flake: &Flake, plan: &ClosurePlan) -> Result<()> {
-        match plan.network_builds() {
-            [] => Ok(()),
-            derivations => self.trust.network_builds(flake, derivations),
-        }
+    /// Decide whether the builds in `plan` may start for `flake`, and announce
+    /// them. This and [Self::allow_evaluation_builds] are the one place with the
+    /// rules for every local build: of a package, of a development shell's inputs,
+    /// and during evaluation. Nothing of `plan` has started, and nothing may
+    /// without this.
+    pub(crate) fn allow_builds(&self, flake: &Flake, plan: &ClosurePlan) -> Result<()> {
+        self.allow(plan, |derivations| {
+            self.trust.network_builds(flake, derivations)
+        })
     }
 
-    /// Decide whether the builds in `plan` may start for `flake`, and announce
-    /// them. This is the one place with the rules for every local build:
-    /// of a package, of a development shell's inputs, and during evaluation.
-    /// Nothing of `plan` has started, and nothing may without this.
-    pub(crate) fn allow_builds(&self, flake: &Flake, plan: &ClosurePlan) -> Result<()> {
+    /// [Self::allow_builds] for what evaluation reads. Only the question about
+    /// builders with network access differs.
+    pub(crate) fn allow_evaluation_builds(&self, flake: &Flake, plan: &ClosurePlan) -> Result<()> {
+        self.allow(plan, |derivations| {
+            self.trust.network_builds_in_evaluation(flake, derivations)
+        })
+    }
+
+    /// `network` asks the [TrustPolicy] about the builders that have network
+    /// access.
+    fn allow(&self, plan: &ClosurePlan, network: impl Fn(&[String]) -> Result<()>) -> Result<()> {
         check_no_build_for_plan(self.no_build, plan.builds())?;
         check_offline_for_plan(self.settings.offline, plan)?;
-        self.check_network_trust(flake, plan)?;
+        if !plan.network_builds().is_empty() {
+            network(plan.network_builds())?;
+        }
         check_sandbox_for_plan(plan.builds(), require_sandbox)?;
         announce(&*self.report, plan);
         Ok(())

@@ -811,10 +811,13 @@ impl RecordedPlan {
     /// read has to be the same one in the build, and a builder doesn't always make
     /// the same bytes twice, so do this with the receipts of such outputs.
     ///
-    /// Only a build with the same [LocalBuild::recipe_id] is taken: the same recipe
-    /// with the same inputs, byte for byte. Its outputs are copied into this plan's
-    /// own build directory and checked there against the receipt. The new receipt
-    /// lists them like all other builds. What can't be taken is built as usual.
+    /// As in Nix, the same derivation is the same build. What ran may still differ
+    /// in the sandbox's `/bin/sh`, which each plan has from the package or shell
+    /// that it is for. A build is only taken if all local builds that it needs were
+    /// taken too. Its outputs are copied into this plan's own build directory and
+    /// checked there against the receipt. The new receipt lists them like all other
+    /// builds, with the [LocalBuild::recipe_id] of this plan. What can't be taken is
+    /// built as usual.
     /// No builder runs here. Call it once, before authorizing the plan.
     pub fn take_finished(&mut self, finished: &super::FinishedBuilds) -> Result<(), BuildError> {
         self.taken = Some(self.plan.take_finished(finished)?);

@@ -200,8 +200,8 @@ impl BuildGraph {
 
     /// Put the outputs of builds that `finished` has where this graph's own would
     /// be, and record them in `cache`, so that a run takes them from there.
-    /// Returns their names. The recipe ID covers the recipe and the contents of
-    /// every input, so it is the same build. Each copy is held to the NAR hash
+    /// Returns their names. The name of a derivation covers its recipe and those
+    /// of all its inputs, so it is the same build. Each copy is held to the NAR hash
     /// from the receipt and then audited like the result of a run. One that is
     /// missing, damaged or not what evaluation read is built as usual, and so is
     /// all that depends on something that isn't here yet. No builder starts and
@@ -248,7 +248,7 @@ impl BuildGraph {
         Ok(taken)
     }
 
-    /// The first of the `finished` builds with the recipe of `plan` whose
+    /// The first of the `finished` builds of `node` whose
     /// outputs are all there, copied to where `plan` has them.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn take(
@@ -258,7 +258,8 @@ impl BuildGraph {
         plan: &StorePlan,
         finished: &crate::FinishedBuilds,
     ) -> Option<(StoreOutputs, Receipt)> {
-        finished.get(plan.recipe_id()).iter().find_map(|build| {
+        let full = format!("{STORE}{}", node.name);
+        finished.get(&full).iter().find_map(|build| {
             let paths = plan.output_paths();
             if !build.outputs.keys().eq(paths.keys()) {
                 return None;
@@ -272,9 +273,9 @@ impl BuildGraph {
                 {
                     return None;
                 }
-                let drv = format!("{STORE}{}", node.name);
                 records.push(crate::LocalBuild {
-                    drv,
+                    // What a restore of this plan compares.
+                    recipe_id: plan.recipe_id().to_owned(),
                     ..output.clone()
                 });
             }

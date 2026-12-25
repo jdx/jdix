@@ -66,7 +66,7 @@ impl EarlierBuilds {
 /// [crate::RecordedPlan::take_finished].
 #[derive(Clone, Debug, Default)]
 pub struct FinishedBuilds {
-    /// By [LocalBuild::recipe_id], in the order they were added.
+    /// By [LocalBuild::drv], in the order they were added.
     builds: BTreeMap<String, Vec<Finished>>,
 }
 
@@ -89,17 +89,18 @@ impl FinishedBuilds {
     /// Add every build that `receipt` lists. `builds` was the
     /// [crate::BuildDirs::builds] of its plan. The receipt must come from
     /// [LocalBuildReceipt::open] with a pin that the caller kept, or from the run
-    /// itself. Nothing in `builds` is trusted.
+    /// itself, and its builds must have run in the sandbox. Nothing in `builds` is
+    /// trusted.
     pub fn add(&mut self, receipt: &LocalBuildReceipt, builds: &Path) {
         let places = EarlierBuilds::new([builds]);
         let mut found: BTreeMap<&str, BTreeMap<String, LocalBuild>> = BTreeMap::new();
         for build in receipt.built() {
-            let outputs = found.entry(&build.recipe_id).or_default();
+            let outputs = found.entry(&build.drv).or_default();
             outputs.insert(build.output.clone(), build.clone());
         }
-        for (recipe, outputs) in found {
+        for (drv, outputs) in found {
             let places = places.clone();
-            let builds = self.builds.entry(recipe.to_owned()).or_default();
+            let builds = self.builds.entry(drv.to_owned()).or_default();
             builds.push(Finished { outputs, places });
         }
     }
@@ -108,8 +109,8 @@ impl FinishedBuilds {
         self.builds.is_empty()
     }
 
-    pub(crate) fn get(&self, recipe_id: &str) -> &[Finished] {
-        self.builds.get(recipe_id).map_or(&[], Vec::as_slice)
+    pub(crate) fn get(&self, drv: &str) -> &[Finished] {
+        self.builds.get(drv).map_or(&[], Vec::as_slice)
     }
 }
 

@@ -759,6 +759,7 @@ pub fn run(argv: &[OsString]) -> Result<()> {
             }
             // With strict trust, a yes builds what it records.
             Verb::Trust(trust) if trust.is_yes() => decide::Builders::Asked,
+            Verb::Trust(_) => decide::Builders::Reviews,
             Verb::Env(_) => decide::Builders::Loaded,
             _ => decide::Builders::Looks,
         },
