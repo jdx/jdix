@@ -2,6 +2,8 @@ mod archive;
 mod archive_arrays;
 mod archive_constants;
 mod beam;
+#[cfg(target_os = "linux")]
+mod beside;
 mod big_endian;
 mod clone;
 mod compact;

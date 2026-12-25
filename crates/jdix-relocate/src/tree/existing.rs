@@ -1,6 +1,7 @@
 // Compare with the result of the regular relocation walk. Only the
 // authenticated source determines which paths we descend into or how
 // many names and bytes we will accept from an existing tree.
+use super::ordered::{self, Ordered};
 use crate::{invalid, paths::Paths, unsupported};
 use rustix::fs::{Mode, OFlags, open};
 use std::collections::BTreeSet;
@@ -9,7 +10,7 @@ use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, mpsc};
+use std::sync::{Arc, OnceLock};
 use std::thread;
 
 #[derive(Clone)]
@@ -192,127 +193,15 @@ pub(crate) fn check_host(prefix: &Path, paths: &[PathBuf]) -> io::Result<()> {
 /// numbered in walk order, and [Checks::finish] reports the failure that
 /// comes first in that order: the one a walk comparing each file in turn
 /// reports, whichever thread finishes first.
-pub(crate) struct Checks {
-    shared: Arc<Shared>,
-    jobs: Option<mpsc::Sender<Job>>,
-    workers: Vec<thread::JoinHandle<()>>,
-    next: usize,
-}
-
-struct Shared {
-    queued: Mutex<Queued>,
-    room: Condvar,
-    /// The first failure in walk order so far, by its number.
-    failed: Mutex<Option<(usize, io::Error)>>,
-    /// Tests hold this to keep received jobs from running.
-    #[cfg(test)]
-    gate: std::sync::RwLock<()>,
-}
-
-struct Job {
-    at: usize,
-    existing: Existing,
-    input: PathBuf,
-    path: PathBuf,
-    mode: u32,
-    expected: Vec<u8>,
-}
-
-/// Comparisons queued or running.
-#[derive(Default)]
-struct Queued {
-    jobs: usize,
-    /// Their expected bytes.
-    bytes: usize,
-}
-
-/// At most this many threads compare files.
-const CHECK_THREADS: usize = 8;
-/// At most this many expected bytes wait for comparison, unless one file
-/// alone is larger.
-const QUEUED_BYTES: usize = 256 << 20;
-/// At most this many comparisons wait or run, however small their files,
-/// so a tree of many empty files cannot queue a job and two paths for each.
-const QUEUED_JOBS: usize = 8 * CHECK_THREADS;
-
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-impl Shared {
-    fn failed_before(&self, at: usize) -> bool {
-        lock(&self.failed)
-            .as_ref()
-            .is_some_and(|(first, _)| *first < at)
-    }
-
-    fn fail(&self, at: usize, error: io::Error) {
-        let mut failed = lock(&self.failed);
-        if failed.as_ref().is_none_or(|(first, _)| at < *first) {
-            *failed = Some((at, error));
-        }
-    }
-}
-
-/// Returns a job's bytes to the queue's budget, even if comparing panicked.
-struct Release<'a>(&'a Shared, usize);
-
-impl Drop for Release<'_> {
-    fn drop(&mut self) {
-        let mut queued = lock(&self.0.queued);
-        queued.jobs -= 1;
-        queued.bytes -= self.1;
-        drop(queued);
-        self.0.room.notify_all();
-    }
-}
+pub(crate) struct Checks(Ordered);
 
 impl Checks {
     pub(crate) fn new() -> Self {
-        let threads = thread::available_parallelism()
-            .map_or(1, std::num::NonZero::get)
-            .min(CHECK_THREADS);
-        let shared = Arc::new(Shared {
-            queued: Mutex::new(Queued::default()),
-            room: Condvar::new(),
-            failed: Mutex::new(None),
-            #[cfg(test)]
-            gate: std::sync::RwLock::new(()),
-        });
-        let (jobs, receiver) = mpsc::channel::<Job>();
-        let receiver = Arc::new(Mutex::new(receiver));
-        let workers = (0..threads)
-            .map(|_| {
-                let shared = Arc::clone(&shared);
-                let receiver = Arc::clone(&receiver);
-                thread::spawn(move || {
-                    loop {
-                        // Hold the receiver only while waiting for a job.
-                        let job = lock(&receiver).recv();
-                        let Ok(job) = job else { break };
-                        let _release = Release(&shared, job.expected.len());
-                        #[cfg(test)]
-                        drop(shared.gate.read());
-                        // A later file cannot change which failure is first.
-                        if shared.failed_before(job.at) {
-                            continue;
-                        }
-                        let compared =
-                            job.existing
-                                .file(&job.input, &job.path, job.mode, &job.expected);
-                        if let Err(error) = compared {
-                            shared.fail(job.at, error);
-                        }
-                    }
-                })
-            })
-            .collect();
-        Self {
-            shared,
-            jobs: Some(jobs),
-            workers,
-            next: 0,
-        }
+        let cores = thread::available_parallelism().map_or(1, std::num::NonZero::get);
+        Self(Ordered::new(
+            cores.min(ordered::MOST_THREADS),
+            "comparing an existing file",
+        ))
     }
 
     /// Queue a comparison of the existing file at `path` with `expected`,
@@ -327,81 +216,30 @@ impl Checks {
         mode: u32,
         expected: Vec<u8>,
     ) -> io::Result<()> {
-        if lock(&self.shared.failed).is_some() {
-            return Err(io::Error::other("an existing file did not match"));
-        }
-        let len = expected.len();
-        let mut queued = lock(&self.shared.queued);
-        while queued.jobs >= QUEUED_JOBS || queued.bytes > 0 && queued.bytes + len > QUEUED_BYTES {
-            queued = self
-                .shared
-                .room
-                .wait(queued)
-                .unwrap_or_else(PoisonError::into_inner);
-        }
-        queued.jobs += 1;
-        queued.bytes += len;
-        drop(queued);
-        let job = Job {
-            at: self.next,
-            existing,
-            input: input.to_owned(),
-            path: path.to_owned(),
-            mode,
-            expected,
-        };
-        self.next += 1;
-        let sent = self.jobs.as_ref().map(|jobs| jobs.send(job));
-        if !matches!(sent, Some(Ok(()))) {
-            let mut queued = lock(&self.shared.queued);
-            queued.jobs -= 1;
-            queued.bytes -= len;
-            return Err(io::Error::other("file comparisons stopped"));
-        }
-        Ok(())
+        let (input, path) = (input.to_owned(), path.to_owned());
+        self.0.run(
+            expected.len(),
+            ordered::MOST_JOBS,
+            Box::new(move |_| existing.file(&input, &path, mode, &expected)),
+        )
     }
 
     /// Take the next number in walk order for a comparison made elsewhere,
     /// whose failure is passed to [Self::fail].
     pub(crate) fn reserve(&mut self) -> usize {
-        self.next += 1;
-        self.next - 1
+        self.0.reserve()
     }
 
     /// Record the failure of the comparison numbered `at` by [Self::reserve].
     /// [Self::finish] reports it if nothing earlier in walk order failed.
     pub(crate) fn fail(&self, at: usize, error: io::Error) -> io::Error {
-        self.shared.fail(at, error);
-        io::Error::other("an existing file did not match")
+        self.0.fail(at, error)
     }
 
     /// Wait for every queued comparison, and report the first failure in
     /// walk order.
     pub(crate) fn finish(mut self) -> io::Result<()> {
-        self.join()?;
-        match lock(&self.shared.failed).take() {
-            Some((_, error)) => Err(error),
-            None => Ok(()),
-        }
-    }
-
-    fn join(&mut self) -> io::Result<()> {
-        drop(self.jobs.take());
-        let mut panicked = false;
-        for worker in self.workers.drain(..) {
-            panicked |= worker.join().is_err();
-        }
-        match panicked {
-            true => Err(io::Error::other("a file comparison panicked")),
-            false => Ok(()),
-        }
-    }
-}
-
-impl Drop for Checks {
-    // A walk that stops early still waits for its threads.
-    fn drop(&mut self) {
-        let _ = self.join();
+        self.0.finish().map_or(Ok(()), |(_, error)| Err(error))
     }
 }
 
@@ -541,54 +379,6 @@ fn checks_report_the_first_failure_in_walk_order() {
     }
 }
 
-// Empty files cost no bytes, so only the job bound keeps a walk that
-// outruns the threads from queueing one for every file.
-#[cfg(test)]
-#[test]
-fn checks_bound_the_queued_jobs_as_well_as_bytes() {
-    use std::os::unix::fs::PermissionsExt;
-    use std::time::{Duration, Instant};
-    let dir = tempfile::tempdir().unwrap();
-    let files: Vec<_> = (0..1000)
-        .map(|i| {
-            let file = dir.path().join(format!("empty{i}"));
-            fs::write(&file, b"").unwrap();
-            fs::set_permissions(&file, fs::Permissions::from_mode(0o444)).unwrap();
-            file
-        })
-        .collect();
-    let labels = Arc::new(Labels::new());
-    let existing = Existing {
-        mount: checked_mount(dir.path(), &labels).unwrap(),
-        labels,
-    };
-    let mut checks = Checks::new();
-    let shared = Arc::clone(&checks.shared);
-    let jobs = || lock(&shared.queued).jobs;
-    // No received job runs while this is held.
-    let held = shared.gate.write().unwrap();
-    let walk = thread::spawn(move || {
-        for file in &files {
-            checks
-                .file(existing.clone(), file, file, 0o444, Vec::new())
-                .unwrap();
-        }
-        checks
-    });
-    let start = Instant::now();
-    while jobs() < QUEUED_JOBS && start.elapsed() < Duration::from_secs(10) {
-        thread::sleep(Duration::from_millis(1));
-    }
-    thread::sleep(Duration::from_millis(100));
-    let (queued, finished) = (jobs(), walk.is_finished());
-    // Release the threads before any assertion, so a failure cannot leave
-    // them waiting.
-    drop(held);
-    walk.join().unwrap().finish().unwrap();
-    assert_eq!(queued, QUEUED_JOBS);
-    assert!(!finished);
-    assert_eq!(jobs(), 0);
-}
 #[cfg(all(test, target_os = "linux"))]
 #[test]
 fn distinguishes_platform_limits_from_unexpected_metadata() {

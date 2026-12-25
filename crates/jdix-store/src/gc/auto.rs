@@ -576,6 +576,8 @@ pub(crate) fn auto_collect_garbage_with(
             let entry = entry?;
             let os_name = entry.file_name();
             if store::is_stage_name(&os_name) {
+                // What stays costs only its space.
+                let _ = store::clear_swapped(&entry);
                 continue;
             }
             let Some(name) = os_name.to_str() else {

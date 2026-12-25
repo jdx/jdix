@@ -320,8 +320,9 @@ enum Kind {
     SwiftPmDeps(SwiftPmDeps),
     /// `fetch-from-pypi.sh` download with optional PyPI JSON API fallback.
     Pypi(PypiFetch),
-    /// An output that an earlier release fetched, with what it was made from.
-    /// Only a replay has these, which reopens the output.
+    /// An output that is here already, with the inputs that a plan has for it.
+    /// Nothing fetches these: a replay reopens the output, and otherwise it is
+    /// copied from an earlier build.
     Earlier(Vec<SourceInput>),
 }
 
@@ -571,8 +572,8 @@ pub(super) fn declared_out(json: &str) -> Option<String> {
 /// `out` was declared as `declared`, can be realized natively, before anything runs. A derivation [BuildGraph] cannot
 /// parse fails here. Otherwise return its download, or why its fetcher is
 /// unsupported, naming the derivation. A cache hit, or a sibling with the
-/// same output path, can still realize that one. `recorded` says that a receipt
-/// lists it as fetched, see [Fixed::recorded].
+/// same output path, can still realize that one. `recorded` says that the
+/// output is here already, see [Fixed::recorded].
 ///
 /// [BuildGraph]: super::BuildGraph
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -582,11 +583,11 @@ pub(crate) fn fetch_input(
     declared: &str,
     input_outputs: &BTreeMap<Input, String>,
     public_go_proxy: Option<&PublicGoProxy>,
-    recorded: bool,
+    recorded: Option<Known>,
 ) -> Result<Result<Download, Refusal>, BuildError> {
     let mut fixed = planned_fixed(drv, json, declared, input_outputs)?;
-    if recorded {
-        fixed = fixed.recorded(json, input_outputs)?;
+    if let Some(known) = recorded {
+        fixed = fixed.recorded(json, input_outputs, known)?;
     }
     let undecided = public_go_proxy.is_some_and(PublicGoProxy::is_undecided);
     Ok(match fixed.recipe {
@@ -611,6 +612,56 @@ pub(crate) fn fetch_input(
             runnable: true,
         }),
     })
+}
+
+/// Which fixed outputs are here already, by the base names of their
+/// derivations: a receipt lists them as fetched, or an earlier build has them.
+#[derive(Default)]
+pub(crate) struct Recorded<'a> {
+    pub(crate) drvs: BTreeSet<&'a str>,
+    pub(crate) known: Known,
+}
+
+/// Which of the [Recorded] outputs without a native fetcher count.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum Known {
+    /// Those that an earlier release fetched itself.
+    #[default]
+    Earlier,
+    /// All, where their own builders may run too.
+    All,
+}
+
+impl Recorded<'_> {
+    pub(crate) fn get(&self, drv: &str) -> Option<Known> {
+        self.drvs.contains(drv).then_some(self.known)
+    }
+}
+
+/// Why an output found in an earlier build can't be used.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) enum Unverified {
+    /// The derivation has no pin that vouches for contents.
+    Unsupported,
+    /// It is not what the pin says, or can't be read.
+    Damaged,
+}
+
+/// Check the tree at `path` against the pin of the fixed-output derivation
+/// `drv` (a bare `.drv` name), whose `out` is `declared`.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn matches_pin(
+    drv: &str,
+    json: &str,
+    declared: &str,
+    path: &Path,
+) -> Result<(), Unverified> {
+    let fixed = planned_fixed(drv, json, declared, &BTreeMap::new())
+        .map_err(|_| Unverified::Unsupported)?;
+    if matches!(fixed.hash, Hash::Sha1(_) | Hash::Md5(_)) {
+        return Err(Unverified::Unsupported);
+    }
+    fixed.verify(path).map_err(|_| Unverified::Damaged)
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -758,7 +809,12 @@ impl Recipe {
     /// Whether [Self::urls] is nonempty with the mirrors list's contents `list`,
     /// or the recipe produces its output locally without downloading.
     fn has_url(&self, drv: &str, list: Option<&[u8]>) -> Result<bool, BuildError> {
-        if !self.kind.sources().is_empty() || matches!(self.kind, Kind::Inline(_) | Kind::Pypi(_)) {
+        if !self.kind.sources().is_empty()
+            || matches!(
+                self.kind,
+                Kind::Inline(_) | Kind::Pypi(_) | Kind::Earlier(_)
+            )
+        {
             return Ok(true);
         }
         let mirrors = match (&self.mirrors, list) {
@@ -944,14 +1000,17 @@ impl Fixed {
         })
     }
 
-    /// For a derivation that a receipt lists as fetched: also accept what only
-    /// an earlier release fetched itself. This plans the output, as that release
-    /// did, and says nothing about its contents. [Self::reopen_download] still
-    /// holds them to the pinned hash, and the replay to the receipt's.
+    /// For an output that is here already, see [Recorded]: also accept what only
+    /// an earlier release fetched itself, and [Known::All] others. This plans the
+    /// output, the former as that release did, so that it also reads the receipt.
+    /// It says nothing about the contents. [Self::reopen_download] and
+    /// [Self::copy_earlier] still hold them to the pinned hash, and a replay to
+    /// the receipt's.
     pub(super) fn recorded(
         mut self,
         text: &str,
         input_outputs: &BTreeMap<Input, String>,
+        known: Known,
     ) -> Result<Self, BuildError> {
         // No release fetched an output with a legacy hash.
         if self.recipe.is_ok() || matches!(self.hash, Hash::Sha1(_) | Hash::Md5(_)) {
@@ -959,7 +1018,9 @@ impl Fixed {
         }
         let json: Json = serde_json::from_str(text)?;
         let structured = json.structured_attrs.as_ref().map(|Attrs(attrs)| attrs);
-        let sources = earlier::sources(&json, structured, self.method, &self.inputs, input_outputs);
+        let sources = earlier::sources(&json, structured, self.method, &self.inputs, input_outputs)
+            // No builder runs, so it needs nothing.
+            .or_else(|| (known == Known::All).then(Vec::new));
         if let Some(sources) = sources {
             self.recipe = Ok(Recipe {
                 urls: Vec::new(),
@@ -1157,11 +1218,12 @@ impl Fixed {
     }
 
     /// Reuse a receipt, or reserve a directory under `builds` and fill it
-    /// from the binary cache or by a native download, with the first of this
-    /// recipe and `alternatives` that supports its input.
+    /// from `earlier`, which an earlier build left, from the binary cache or by
+    /// a native download, with the first of this recipe and `alternatives` that
+    /// supports its input.
     pub(super) fn realize(
         &self,
-        alternatives: &[Fixed],
+        (alternatives, earlier): (&[Fixed], Option<&Path>),
         builds: &Path,
         pool: &Pool,
         fetcher: Option<&mut Fetcher<'_>>,
@@ -1175,21 +1237,24 @@ impl Fixed {
             }
             (object.clone(), *source)
         } else {
-            let fetcher = fetcher.ok_or_else(|| {
-                Unsupported(format!(
+            if earlier.is_none() && fetcher.is_none() {
+                return Err(Unsupported(format!(
                     "fixed-output derivation {} needs a Fetcher",
                     self.drv
-                ))
-            })?;
+                )));
+            }
             reserve(&directory)?;
-            let filled = self
-                .fill(alternatives, &directory, pool, fetcher)
-                .inspect_err(|_| {
-                    // Only clean a reservation this invocation created, with the
-                    // private state a substitution into it records beside it.
-                    let _ = remove_tree(&directory);
-                    let _ = remove_state(&directory);
-                })?;
+            let filled = match (earlier, fetcher) {
+                (Some(earlier), _) => self.copy_earlier(earlier, &directory),
+                (None, Some(fetcher)) => self.fill(alternatives, &directory, pool, fetcher),
+                (None, None) => unreachable!("checked above"),
+            }
+            .inspect_err(|_| {
+                // Only clean a reservation this invocation created, with the
+                // private state a substitution into it records beside it.
+                let _ = remove_tree(&directory);
+                let _ = remove_state(&directory);
+            })?;
             receipts.insert(directory, filled.clone());
             filled
         };
@@ -1201,6 +1266,37 @@ impl Fixed {
             dangling: Default::default(),
         };
         Ok((output, source))
+    }
+
+    /// Copy the output from an earlier build and hold the copy, which nothing
+    /// else can change, to the pinned hash. What the earlier build does with its
+    /// own from then on doesn't matter.
+    fn copy_earlier(
+        &self,
+        earlier: &Path,
+        directory: &Path,
+    ) -> Result<(LocalObject, FixedSource), BuildError> {
+        let path = directory.join(&self.out);
+        crate::output::copy_tree(earlier, &path)?;
+        crate::output::canonicalize(&path)?;
+        self.verify(&path).map_err(|error| match error {
+            BuildError::Fixed { drv, reason } => BuildError::Fixed {
+                drv,
+                reason: format!("{reason}: {} changed", earlier.display()),
+            },
+            error => error,
+        })?;
+        let nar_hash = match (self.method, self.hash) {
+            (Method::Nar, Hash::Sha256(hash)) => nix32(&hash),
+            _ => nix32(&nar_digest::<Sha256>(&path)?.into()),
+        };
+        let object = LocalObject {
+            store_path: self.store_path(),
+            nar_hash,
+            path,
+            references: BTreeSet::new(),
+        };
+        Ok((object, FixedSource::Download))
     }
 
     fn fill(
@@ -1259,6 +1355,9 @@ impl Fixed {
         let recipe = self.recipe.as_ref().map_err(|reason| {
             Unsupported(format!("fixed-output derivation {}: {reason}", self.drv))
         })?;
+        if let Kind::Earlier(_) = &recipe.kind {
+            return Err(self.failed("only an earlier build has this fetch"));
+        }
         let go_proxy = fetcher.public_go_proxy;
         if !recipe.authorized(go_proxy) {
             return Err(unapproved(&self.drv));
@@ -1294,9 +1393,6 @@ impl Fixed {
                 }
                 Kind::SwiftPmDeps(deps) => {
                     ignored = swiftpm_deps::realize(&self.drv, deps, pool, &path, upstream)?;
-                }
-                Kind::Earlier(_) => {
-                    return Err(self.failed("only a receipt of an earlier release has this fetch"));
                 }
                 _ => unreachable!("only dependency fetchers have sources"),
             }

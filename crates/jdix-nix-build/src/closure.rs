@@ -2,8 +2,8 @@
 
 use crate::derivation::store::{private_dir, relocate_objects, store_dir, store_name};
 use crate::derivation::{
-    Download, InlineMirrors, Refusal, check_fixed_builder, fetch_input, supplied_nar_hash,
-    validate_fixed_build_json,
+    Download, InlineMirrors, Known, Recorded, Refusal, check_fixed_builder, fetch_input,
+    supplied_nar_hash, validate_fixed_build_json,
 };
 #[cfg(target_os = "linux")]
 use crate::sandbox::NetworkHelper;
@@ -17,11 +17,11 @@ use jdix_store::{
 };
 use serde::Serialize;
 use serde_json::Value;
-use siblings::{MirrorOrigin, PlanState, Siblings};
+use siblings::{MirrorOrigin, PlanState, Present, Siblings};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{self, Cursor, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 
 mod develop;
@@ -34,6 +34,8 @@ mod replay;
 mod siblings;
 mod system;
 pub use develop::{DevShellInputs, dev_shell_inputs};
+mod earlier_builds;
+pub use earlier_builds::EarlierBuilds;
 use options::FixedBuilders;
 pub use options::{BuildDirs, ClosureOptions, PlanOptions};
 #[cfg(target_os = "linux")]
@@ -78,6 +80,8 @@ pub struct ClosurePlan {
     local_sources: BTreeSet<String>,
     cached: Vec<CachedOutput>,
     fetches: Vec<String>,
+    reused: Vec<String>,
+    damaged: Vec<PathBuf>,
     builds: Vec<String>,
     network_builds: Vec<String>,
     graph: Option<BuildGraph>,
@@ -128,6 +132,8 @@ pub(crate) struct LocalInputs<'a> {
     pub(crate) recorded: &'a [FetchedOutput],
     /// See [PlanOptions::with_signed_store].
     pub(crate) signed_store: Option<&'a Path>,
+    /// See [PlanOptions::with_earlier_builds].
+    pub(crate) earlier: Option<&'a EarlierBuilds>,
 }
 
 impl<'a> FixedOutputNars<'a> {
@@ -310,6 +316,7 @@ impl ClosurePlan {
                 fixed_builders: options.fixed_builders,
                 recorded: &[],
                 signed_store: None,
+                earlier: None,
             },
             fetch,
         )
@@ -352,8 +359,8 @@ impl ClosurePlan {
             fixed_builders,
             recorded,
             signed_store,
+            earlier,
         } = inputs;
-        let recorded: BTreeSet<&str> = recorded.iter().map(|output| base(&output.drv)).collect();
         for path in sources.keys() {
             if !closure.sources.contains(path)
                 || closure.derivations.contains_key(path)
@@ -404,6 +411,13 @@ impl ClosurePlan {
                 return Err(Invalid(format!("undeclared fixed output NAR {path}")));
             }
         }
+        let recorded = Recorded {
+            drvs: recorded.iter().map(|output| base(&output.drv)).collect(),
+            known: match fixed_builders {
+                FixedBuilders::Refuse => Known::Earlier,
+                _ => Known::All,
+            },
+        };
         let mut cache = Cache {
             imported_outputs: closure.imported_outputs.clone(),
             client,
@@ -452,8 +466,13 @@ impl ClosurePlan {
         let mut preferred = BTreeSet::new();
         let mut chosen_outs: BTreeMap<&str, &str> = BTreeMap::new();
         let mut inline_mirrors = InlineMirrors::new();
-        let mut fetchable =
-            Siblings::new(&derivations, fixed_nars, git, public_go_proxy, &recorded);
+        let mut fetchable = Siblings::new(
+            &derivations,
+            fixed_nars,
+            git,
+            public_go_proxy,
+            Present::new(recorded, earlier),
+        );
         loop {
             let mut found_paths: Vec<&str> = Vec::new();
             for &drv in derivations.order.iter().rev() {
@@ -512,7 +531,7 @@ impl ClosurePlan {
                     }
                     // Only an unsupported fetcher can be left to a sibling with
                     // the same output path.
-                    fixed.insert(drv, derivations.recipe(drv, public_go_proxy, &recorded)?);
+                    fixed.insert(drv, fetchable.recipe(drv)?);
                     local.push(drv);
                     continue;
                 }
@@ -672,6 +691,9 @@ impl ClosurePlan {
             }
         }
 
+        // The outputs to take from earlier builds, by base name.
+        let (recorded, reuse, damaged) = fetchable.present.into_parts();
+
         let store_path = match output {
             Some(output) => derivations.output(root, output)?.to_owned(),
             None => String::new(),
@@ -803,6 +825,8 @@ impl ClosurePlan {
                 local_sources,
                 cached,
                 fetches: Vec::new(),
+                reused: Vec::new(),
+                damaged,
                 builds: Vec::new(),
                 network_builds: Vec::new(),
                 graph: None,
@@ -983,6 +1007,7 @@ impl ClosurePlan {
             &inline_mirrors,
         )?
         .with_pinned_outputs(closure.imported_outputs.clone())?
+        .with_earlier(reuse.clone())
         .with_input_addressed(input_addressed_outputs(closure));
         let graph = match max_jobs {
             Some(max_jobs) => graph.with_max_jobs(max_jobs),
@@ -995,10 +1020,14 @@ impl ClosurePlan {
             .filter(|name| run.contains(*name))
             .map(|name| format!("{STORE}{name}"))
             .collect();
-        let (fetches, builds) = graph
+        let (fetches, builds): (Vec<_>, Vec<_>) = graph
             .order()
             .map(|name| format!("{STORE}{name}"))
             .partition(|drv| fixed.contains_key(drv.as_str()));
+        let (reused, fetches) = fetches.into_iter().partition(|drv| {
+            let out = derivations.output(drv, "out");
+            out.is_ok_and(|out| reuse.contains_key(base(out)))
+        });
         Ok(Self {
             output: output.unwrap_or_default().to_owned(),
             store_path,
@@ -1006,6 +1035,8 @@ impl ClosurePlan {
             local_sources,
             cached,
             fetches,
+            reused,
+            damaged,
             builds,
             network_builds,
             graph: Some(graph),
@@ -1037,6 +1068,19 @@ impl ClosurePlan {
     /// execution order. Derivations sharing one output path are listed once.
     pub fn fetches(&self) -> &[String] {
         &self.fetches
+    }
+
+    /// The full `.drv` paths of uncached fixed outputs to take from earlier
+    /// builds, in execution order. See [PlanOptions::with_earlier_builds].
+    pub fn reused(&self) -> &[String] {
+        &self.reused
+    }
+
+    /// Outputs of earlier builds that this plan could have taken if they still
+    /// had the pinned contents. They are left as they are, for the caller to
+    /// report.
+    pub fn damaged_downloads(&self) -> &[PathBuf] {
+        &self.damaged
     }
 
     /// The full `.drv` paths to build in the sandbox, dependencies first and
@@ -1338,7 +1382,7 @@ impl<'a> Derivations<'a> {
         &self,
         drv: &str,
         public_go_proxy: Option<&PublicGoProxy>,
-        recorded: &BTreeSet<&str>,
+        recorded: &Recorded<'_>,
     ) -> Result<Result<Download, Refusal>, BuildError> {
         let json = serde_json::to_string(&self.closure.derivations[drv].json)?;
         let declared = self.output(drv, "out")?;
@@ -1357,7 +1401,7 @@ impl<'a> Derivations<'a> {
         }
         let proxy = public_go_proxy.filter(|policy| policy.permits_derivation(drv));
         let uncached = |reason| format!("{drv} is not in the binary cache: {reason}");
-        let recorded = recorded.contains(base(drv));
+        let recorded = recorded.get(base(drv));
         match fetch_input(base(drv), &json, declared, &input_outputs, proxy, recorded) {
             Ok(recipe) => Ok(recipe.map_err(|refusal| Refusal {
                 reason: uncached(refusal.reason),
