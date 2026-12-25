@@ -35,7 +35,7 @@ fn fixture() -> Option<Shared> {
     fs::write(&path, nix).unwrap();
     let (sh, bash) = (fx.out_path("sh"), fx.out_path("bash"));
     let script = format!(
-        "#!{sh}/bin/sh\nprintf 'mise-dev-env-v1\\0x\\0TOOL\\0%s\\0x\\0ONE\\0%s\\0x\\0EDIT\\0%s\\0end\\0' \"$tool/tool\" \"$one\" \"$edit\"\n"
+        "#!{sh}/bin/sh\nprintf 'mise-dev-env-v1\\0x\\0TOOL\\0%s\\0x\\0ONE\\0%s\\0x\\0EDIT\\0%s\\0x\\0NIX_STORE\\0/nix/store\\0end\\0' \"$tool/tool\" \"$one\" \"$edit\"\n"
     );
     let bin = Node::Dir(vec![("bash", Node::File(script.into_bytes(), true))]);
     let tree = Node::Dir(vec![("bin", bin)]);
@@ -171,6 +171,45 @@ fn a_profile_keeps_the_shared_inputs() {
     assert_eq!(fx.prefixes().len(), 1);
     assert_eq!(names(&fx), SIGNED);
     check_tool(&fx, &tool);
+}
+
+/// Libraries are found below jdix's root, which must not become the store of a
+/// Nix that the shell starts. Every way in agrees on that, and also for the
+/// kept capture of an earlier jdix, which has the logical directory.
+#[test]
+fn programs_of_a_shell_get_no_store_directory() {
+    let Some(fx) = fixture() else { return };
+    let root = fx.canonical_root().display().to_string();
+    for _ in 0..2 {
+        let out = env_command(&fx, "dev").output().unwrap();
+        assert_success(&out);
+        let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        let expected = serde_json::json!({ "type": "var", "value": root });
+        assert_eq!(json["variables"]["NIX_STORE"], expected);
+    }
+    let script = |args: &[&str]| {
+        let out = fx.jdix().args(args).output().unwrap();
+        assert_success(&out);
+        stdout(&out)
+    };
+    let bash = script(&["env", "--bash", ".#dev"]);
+    assert!(bash.contains(&format!("NIX_STORE='{root}'\nexport -n NIX_STORE\n")));
+    for (shell, line) in [
+        ("--zsh", "unset NIX_STORE"),
+        ("--fish", "set -gx NIX_STORE"),
+    ] {
+        let text = script(&["env", shell, ".#dev"]);
+        let lines: Vec<_> = text.lines().filter(|l| l.contains("NIX_STORE")).collect();
+        assert_eq!(lines, [line]);
+    }
+    let mut command = fx.shim();
+    command.args(["develop", ".#dev", "-c", "/bin/sh", "-c"]);
+    command
+        .arg("echo \"[$NIX_STORE]\"")
+        .env("NIX_STORE", "/nix/store");
+    let out = command.output().unwrap();
+    assert_success(&out);
+    assert_eq!(stdout(&out).trim_end(), "[]");
 }
 
 /// An open shell after an edit, a collection and a repair.
@@ -379,4 +418,41 @@ fn a_shell_in_a_long_root_has_its_own_copy() {
     assert_eq!(fs::read_dir(kept.join("r")).unwrap().count(), SIGNED.len());
     assert_eq!(env(&fx, "dev").tool, shell.tool);
     assert_eq!(only_prefix(&fx), kept);
+}
+
+/// A universal variable outlives the session. Neither the line nor leaving the
+/// shell again may change it.
+#[test]
+fn env_leaves_a_universal_variable_of_fish_alone() {
+    let Some(fx) = fixture() else { return };
+    let run = |script: &str, inherited: Option<&str>| {
+        let mut command = fx.command("fish");
+        command.args(["-c", script]).env_remove("NIX_STORE");
+        for name in ["CONFIG", "DATA", "CACHE"] {
+            command.env(format!("XDG_{name}_HOME"), fx.base.join("fish"));
+        }
+        command.envs(inherited.map(|value| ("NIX_STORE", value)));
+        command.output()
+    };
+    if run("true", None).is_err() {
+        eprintln!("skipped: no fish");
+        return;
+    }
+    let shown = |script: &str, inherited: Option<&str>| {
+        let out = run(script, inherited).unwrap();
+        assert_success(&out);
+        stdout(&out)
+    };
+    let jdix = env!("CARGO_BIN_EXE_jdix");
+    let load = format!("{jdix} env --fish .#dev 2>/dev/null | source");
+    let load = format!("{load}; or exit 1; env | grep '^NIX_STORE='");
+    for scope in ["-U", "-Ux"] {
+        shown(&format!("set {scope} NIX_STORE /mine"), None);
+        for inherited in [None, Some("/outer")] {
+            assert_eq!(shown(&load, inherited), "NIX_STORE=\n", "{scope}");
+            assert_eq!(shown("echo $NIX_STORE", None), "/mine\n", "{scope}");
+            let left = format!("{load} >/dev/null; set -e -g NIX_STORE; echo $NIX_STORE");
+            assert_eq!(shown(&left, inherited), "/mine\n", "{scope}");
+        }
+    }
 }

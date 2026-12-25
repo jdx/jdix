@@ -21,7 +21,7 @@ use jdix_nix_eval::verified::FlakeClosure;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::os::unix::fs::symlink;
@@ -75,6 +75,13 @@ const READ_ONLY: &[&str] = &[
     "SHELLOPTS",
     "UID",
 ];
+
+/// The store directory in a capture. Nothing of a shell on Linux is there.
+const LOGICAL_STORE: &str = "/nix/store";
+
+/// How long [Captured::place_store] can make a variable. Linux gives a program
+/// none of 128 KiB or more.
+const MAX_SEARCH_PATH: usize = 64 << 10;
 
 /// Whether a shell can have a variable of this name. No other name can end up
 /// in a capture, and none may end up in a script.
@@ -309,6 +316,9 @@ impl Captured {
                 }
                 (Some("var"), Value::String(v)) => {
                     out += &format!("{name}={}\n", quote(&local(v)));
+                    if name == "NIX_STORE" {
+                        out += "export -n NIX_STORE\n";
+                    }
                 }
                 (Some("array"), Value::Array(items)) => {
                     out += &format!("declare -a {name}=(");
@@ -467,6 +477,9 @@ impl Captured {
             env.insert(name.into(), temporary.into());
         }
         env.remove(OsStr::new("shellHook"));
+        if self.hides_store() {
+            env.remove(OsStr::new("NIX_STORE"));
+        }
         for (name, var) in self.env["variables"].as_object().into_iter().flatten() {
             if NOT_IN_SCRIPT.contains(&name.as_str())
                 || READ_ONLY.contains(&name.as_str())
@@ -501,6 +514,77 @@ impl Captured {
         env
     }
 
+    /// Say where the shell's libraries are, and only to the shell itself.
+    ///
+    /// nixpkgs' linker wrapper records a library's directory in a program only
+    /// if it is below `NIX_STORE`, or if there is no such variable. With the
+    /// logical directory it records none, and the program doesn't start. Setup's
+    /// functions, such as `patchShebangs`, need the directory that holds the
+    /// inputs. Exported, that one would become the store directory of any Nix
+    /// started from the shell, so programs get no `NIX_STORE`.
+    ///
+    /// Without it, the wrapper also records the directories that the user names,
+    /// such as `/usr/lib`, and in the order of the command. So name the shell's
+    /// own ones first, or a program could get another C library than the one its
+    /// loader belongs to.
+    ///
+    /// Done on opening, so that it also holds for a capture by an earlier
+    /// jdix, and the kept record stays as that one reads it. A shell with a
+    /// value of its own keeps it.
+    ///
+    /// `root` has no links in it. If the root was moved and a link left behind,
+    /// an earlier capture still names it by the link.
+    fn place_store(&mut self, root: &Path) {
+        let same = |dir: &&Path| dir.canonicalize().is_ok_and(|dir| dir == root);
+        let named = self.env["variables"]["stdenv"]["value"].as_str();
+        let named = named.and_then(|path| Path::new(path).ancestors().find(same));
+        let (named, root) = (named.unwrap_or(root).to_owned(), root);
+        let var = self.env.pointer_mut("/variables/NIX_STORE");
+        if let Some(var) = var
+            && var["type"] == "exported"
+            && var["value"] == LOGICAL_STORE
+        {
+            *var = json!({ "type": "var", "value": named.display().to_string() });
+        } else {
+            return;
+        }
+        let Some(vars) = self.env["variables"].as_object_mut() else {
+            return;
+        };
+        if vars.keys().any(|n| n.starts_with("NIX_DONT_SET_RPATH")) {
+            return;
+        }
+        for role in ["", "_FOR_BUILD", "_FOR_TARGET"] {
+            let text = |name: &str| vars.get(&format!("{name}{role}"))?["value"].as_str();
+            let Some(flags) = text("NIX_LDFLAGS") else {
+                continue;
+            };
+            // What the compiler and the linker wrapper add by themselves.
+            let mut all = flags.to_owned();
+            for (tool, file) in [("NIX_CC", "cc-ldflags"), ("NIX_BINTOOLS", "libc-ldflags")] {
+                let more = text(tool).and_then(|tool| wrapper_flags(root, tool, file));
+                all.extend([" ", &more.unwrap_or_default()]);
+            }
+            let mut flags = flags.to_owned();
+            let mut seen = BTreeSet::new();
+            for dir in all.split_whitespace().filter_map(|f| f.strip_prefix("-L")) {
+                if Path::new(dir).starts_with(&named)
+                    && seen.insert(dir)
+                    && flags.len() + dir.len() < MAX_SEARCH_PATH
+                {
+                    flags += &format!(" -rpath {dir}");
+                }
+            }
+            vars[&format!("NIX_LDFLAGS{role}")]["value"] = flags.into();
+        }
+    }
+
+    /// Whether programs must not get the caller's `NIX_STORE` either, for
+    /// example from a shell around this one.
+    pub fn hides_store(&self) -> bool {
+        self.env["variables"]["NIX_STORE"]["type"] == "var"
+    }
+
     /// The `shellHook` text, when the shell has one.
     pub fn shell_hook(&self) -> Option<&str> {
         self.env["variables"]["shellHook"]["value"]
@@ -515,6 +599,16 @@ impl Captured {
         let path = PathBuf::from(value);
         path.is_file().then_some(path)
     }
+}
+
+/// A file of flags in a wrapper of the shell. The flake chose the wrapper, so
+/// nothing outside `root` is read.
+fn wrapper_flags(root: &Path, tool: &str, file: &str) -> Option<String> {
+    let path = Path::new(tool).join("nix-support").join(file);
+    let path = path.canonicalize().ok()?;
+    let meta = fs::metadata(&path).ok()?;
+    (path.starts_with(root) && meta.is_file() && meta.len() < MAX_SEARCH_PATH as u64)
+        .then(|| fs::read_to_string(&path).ok())?
 }
 
 /// Bash single quoting.
@@ -880,6 +974,8 @@ fn capture_flake(
                 Value::String(build_cores(session.settings.cores)),
             );
         }
+        let root = session.root.canonicalize();
+        captured.place_store(root.as_ref().unwrap_or(&session.root));
         captured.origin = origin.clone();
         captured
     };
@@ -1848,6 +1944,148 @@ eval \"${shellHook:-}\"
             assert!(shell.env["variables"]["shell"].is_object());
             assert!(shell.bash().is_none());
         }
+    }
+
+    /// What a program started by the script gets as `NIX_STORE`, and what the
+    /// script itself has.
+    fn stores(shell: &Captured, hook: bool, caller: Option<&str>) -> String {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("script");
+        let end = "echo \"$NIX_STORE $(env | grep ^NIX_STORE=)\"\n";
+        let script = shell.script_with(dir.path(), hook) + end;
+        fs::write(&file, script).unwrap();
+        let mut command = std::process::Command::new("bash");
+        command.args(["--noprofile", "--norc"]).arg(&file);
+        command.env("TMPDIR", dir.path()).env_remove("NIX_STORE");
+        command.envs(caller.map(|value| ("NIX_STORE", value)));
+        let out = command.output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap().trim_end().to_owned()
+    }
+
+    #[test]
+    fn only_the_shell_itself_knows_where_its_store_is() {
+        let mut shell = captured();
+        shell.env["variables"]["NIX_STORE"] = json!({ "type": "exported", "value": "/nix/store" });
+        shell.place_store(Path::new("/my root"));
+        assert!(shell.hides_store());
+        for caller in [None, Some("/nix/store"), Some("/mine")] {
+            for hook in [true, false] {
+                assert_eq!(
+                    stores(&shell, hook, caller),
+                    "/my root",
+                    "{caller:?} {hook}"
+                );
+            }
+            let caller = caller.map(|value| ("NIX_STORE".into(), value.into()));
+            let env = shell.environment(Path::new("/work"), caller, Path::new("/t"));
+            assert!(!env.contains_key(OsStr::new("NIX_STORE")));
+        }
+        let exported = shell.exported(Path::new("/work"));
+        assert!(exported.iter().all(|(name, _)| name != "NIX_STORE"));
+        // The hook can still export one.
+        shell.env["variables"]["shellHook"] =
+            json!({ "type": "exported", "value": "export NIX_STORE=/hook" });
+        assert_eq!(stores(&shell, true, None), "/hook NIX_STORE=/hook");
+    }
+
+    #[test]
+    fn a_programs_search_path_starts_with_the_shells_libraries() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let at = |path: &str| root.join(path).display().to_string();
+        let support = root.join("cc/nix-support");
+        fs::create_dir_all(&support).unwrap();
+        fs::write(
+            support.join("cc-ldflags"),
+            format!("-L{} -L{}\n", at("gcc"), at("a")),
+        )
+        .unwrap();
+        // Outside of the root, and only a link to it is inside.
+        let outside = tempfile::NamedTempFile::new().unwrap();
+        fs::write(outside.path(), format!("-L{}", at("other"))).unwrap();
+        symlink(outside.path(), support.join("libc-ldflags")).unwrap();
+        let shell = |flags: &str, more: &[&str]| {
+            let mut shell = captured();
+            let vars = shell.env["variables"].as_object_mut().unwrap();
+            let cc = at("cc");
+            for (name, value) in [
+                ("NIX_STORE", LOGICAL_STORE),
+                ("NIX_LDFLAGS", flags),
+                ("NIX_LDFLAGS_FOR_BUILD", flags),
+                ("NIX_CC", &cc),
+                ("NIX_BINTOOLS", &cc),
+            ]
+            .into_iter()
+            .chain(more.iter().map(|name| (*name, "1")))
+            {
+                vars.insert(name.into(), json!({ "type": "exported", "value": value }));
+            }
+            shell.place_store(&root);
+            shell
+        };
+        let value = |shell: &Captured, name: &str| {
+            let value = shell.env["variables"][name]["value"].as_str();
+            value.unwrap().to_owned()
+        };
+        let (a, b) = (at("a"), at("b"));
+        let flags = format!("-rpath /work/lib -L{a} -L/usr/lib -L{b} -L{a} -lz");
+        let made = shell(&flags, &[]);
+        let own = format!("{flags} -rpath {a} -rpath {b}");
+        assert_eq!(
+            value(&made, "NIX_LDFLAGS"),
+            format!("{own} -rpath {}", at("gcc"))
+        );
+        assert_eq!(value(&made, "NIX_LDFLAGS_FOR_BUILD"), own);
+        assert!(made.env["variables"]["NIX_LDFLAGS_FOR_TARGET"].is_null());
+        // The project wants none, or its own store.
+        let made = shell(&flags, &["NIX_DONT_SET_RPATH_x86_64_unknown_linux_gnu"]);
+        assert_eq!(value(&made, "NIX_LDFLAGS"), flags);
+        let made = shell(&flags, &["NIX_STORE"]);
+        assert_eq!(value(&made, "NIX_LDFLAGS"), flags);
+        // A program could not start with a longer variable.
+        let many: String = (0..3000).map(|n| format!("-L{a}{n} ")).collect();
+        let long = value(&shell(&many, &[]), "NIX_LDFLAGS").len();
+        assert!(long <= many.len().max(MAX_SEARCH_PATH) + 16, "{long}");
+    }
+
+    #[test]
+    fn a_moved_root_keeps_its_name_in_an_earlier_capture() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let (moved, link) = (base.join("moved"), base.join("link"));
+        fs::create_dir_all(moved.join("ab/r/stdenv")).unwrap();
+        symlink(&moved, &link).unwrap();
+        let at = |path: &str| link.join(path).display().to_string();
+        let mut shell = captured();
+        let vars = shell.env["variables"].as_object_mut().unwrap();
+        let flags = format!("-L{} -L/usr/lib", at("ab/r/lib"));
+        for (name, value) in [
+            ("NIX_STORE", LOGICAL_STORE),
+            ("NIX_LDFLAGS", &flags),
+            ("stdenv", &at("ab/r/stdenv")),
+        ] {
+            vars.insert(name.into(), json!({ "type": "exported", "value": value }));
+        }
+        shell.place_store(&moved);
+        let vars = &shell.env["variables"];
+        assert_eq!(vars["NIX_STORE"]["value"], link.display().to_string());
+        let expected = format!("{flags} -rpath {}", at("ab/r/lib"));
+        assert_eq!(vars["NIX_LDFLAGS"]["value"], expected);
+    }
+
+    #[test]
+    fn a_store_the_project_chose_stays() {
+        let mut shell = captured();
+        shell.place_store(Path::new("/root"));
+        assert!(!shell.hides_store());
+        shell.env["variables"]["NIX_STORE"] = json!({ "type": "exported", "value": "/own" });
+        shell.place_store(Path::new("/root"));
+        assert!(!shell.hides_store());
+        assert_eq!(stores(&shell, false, Some("/mine")), "/own NIX_STORE=/own");
+        let caller = [("NIX_STORE".into(), "/mine".into())];
+        let env = shell.environment(Path::new("/work"), caller, Path::new("/t"));
+        assert_eq!(env[OsStr::new("NIX_STORE")], "/own");
     }
 
     #[test]

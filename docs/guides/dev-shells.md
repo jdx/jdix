@@ -25,6 +25,12 @@ jdix dev .#docs -- npm run build
 
 *(To run a command with ad-hoc packages or a dev shell without running `shellHook` by default, use `jdix x`.)*
 
+### Programs you build in a shell
+
+A program that you link in a dev shell on Linux finds the shell's libraries by itself, also when you start it outside the shell. As with Nix, it names their directories, so it stops working once `jdix store gc` removes that shell. Open the shell and link it again.
+
+`NIX_STORE` is not exported: `nix` would take it for its own store directory. In the shell's Bash it is an ordinary variable with the directory below which the shell's packages are, for functions such as `patchShebangs`. A project that sets `NIX_STORE` itself keeps its value.
+
 ## Exporting shell environments (`jdix env`)
 
 Emit shell exports for your current shell or scripts without spawning a subshell:
