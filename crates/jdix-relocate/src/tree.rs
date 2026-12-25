@@ -18,6 +18,7 @@ mod clone;
 mod context;
 mod existing;
 mod fontconfig;
+mod ordered;
 #[cfg(test)]
 pub(crate) use existing::LABELED;
 pub(crate) use existing::{Checks, Existing, check_host};

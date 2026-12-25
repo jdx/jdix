@@ -10,10 +10,9 @@
 // it. Only filesystems whose own superblock records those errors qualify:
 // a stacked one such as OverlayFS can lose an error on the filesystem
 // beneath it. Elsewhere, and on an older kernel, each file is synced once it
-// is written, on a few [threads], which reports its errors, and the final
+// is written, on a few threads, which reports its errors, and the final
 // syncfs still makes the directories, links and sealed modes durable.
-pub(crate) mod threads;
-
+use super::ordered::{MOST_THREADS, Ordered};
 use std::fs::File;
 use std::io;
 use std::path::Path;
@@ -27,7 +26,7 @@ pub(crate) struct Writes {
     batched: bool,
     wrote: bool,
     // Syncs the files where the final sync alone does not cover them.
-    threads: Option<threads::Threads>,
+    threads: Option<Ordered>,
 }
 
 impl Writes {
@@ -40,7 +39,7 @@ impl Writes {
         if let Some(forced) = FORCE_BATCHED.with(|b| b.get()) {
             self.batched = forced;
         }
-        self.threads = (!self.batched).then(threads::Threads::new);
+        self.threads = (!self.batched).then(threads);
         self.output = Some(dir);
         Ok(())
     }
@@ -64,7 +63,20 @@ impl Writes {
             return Ok(());
         }
         match &mut self.threads {
-            Some(threads) => threads.sync(file),
+            Some(threads) => {
+                #[cfg(test)]
+                let hook = HOOK.with_borrow(Clone::clone);
+                // Each waiting file is open, so only one for each thread.
+                let most = threads.threads();
+                let sync = move |_at| {
+                    #[cfg(test)]
+                    if let Some(hook) = hook {
+                        return hook(_at, &file);
+                    }
+                    file.sync_all()
+                };
+                threads.run(0, most, Box::new(sync))
+            }
             None => file.sync_all(),
         }
     }
@@ -74,7 +86,7 @@ impl Writes {
     /// error the copy met since. Must succeed before the copy is published.
     pub(crate) fn wait(&mut self) -> io::Result<()> {
         match self.threads.take() {
-            Some(mut threads) => threads.wait(),
+            Some(mut threads) => threads.finish().map_or(Ok(()), |(_, error)| Err(error)),
             None => Ok(()),
         }
     }
@@ -101,6 +113,33 @@ impl Writes {
         Ok(rustix::io::retry_on_intr(|| rustix::fs::syncfs(&dir))?)
     }
 }
+
+/// Threads that sync written files. Each file still gets its own fsync whose
+/// result counts, but the copy does not wait for one before it writes the
+/// next, and the filesystem can put several into one journal commit.
+fn threads() -> Ordered {
+    let cores = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+    let files = rustix::process::getrlimit(rustix::process::Resource::Nofile).current;
+    let limit = limit(cores, files);
+    #[cfg(test)]
+    let limit = LIMIT.get().unwrap_or(limit);
+    // One thread gains nothing over syncing each file in turn.
+    Ordered::new(if limit < 2 { 0 } else { limit }, "syncing a file")
+}
+
+/// How many files may be open for syncing at once: at most [MOST_THREADS],
+/// two for each core, since the threads mostly wait for the disk, and one for
+/// each 32 files the process may have open.
+fn limit(cores: usize, descriptors: Option<u64>) -> usize {
+    let descriptors = descriptors.map_or(usize::MAX, |n| usize::try_from(n).unwrap_or(usize::MAX));
+    MOST_THREADS
+        .min(cores.saturating_mul(2))
+        .min(descriptors / 32)
+}
+
+/// Runs in place of a file's fsync, with its number.
+#[cfg(test)]
+pub(crate) type Hook = std::sync::Arc<dyn Fn(usize, &File) -> io::Result<()> + Send + Sync>;
 
 /// Whether one syncfs through `dir` reports every writeback error of what
 /// is written below it.
@@ -136,6 +175,9 @@ fn records_own_errors(magic: u32) -> bool {
 
 #[cfg(test)]
 thread_local! {
+    /// For the copies of this thread.
+    pub(crate) static HOOK: std::cell::RefCell<Option<Hook>> = const { std::cell::RefCell::new(None) };
+    pub(crate) static LIMIT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     pub(crate) static SYNCS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(crate) static FORCE_BATCHED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
@@ -150,7 +192,27 @@ mod tests {
             output: Some(File::open(dir).unwrap()),
             batched,
             wrote: false,
-            threads: (!batched).then(threads::Threads::new),
+            threads: (!batched).then(threads),
+        }
+    }
+
+    #[test]
+    fn small_machines_and_descriptor_limits_get_fewer_threads() {
+        for (cores, descriptors, expected) in [
+            (32, Some(1024), 8),
+            (4, None, 8),
+            (2, Some(1024), 4),
+            (1, Some(1 << 20), 2),
+            (32, Some(256), 8),
+            (32, Some(128), 4),
+            (32, Some(63), 1),
+            (32, Some(0), 0),
+        ] {
+            assert_eq!(
+                limit(cores, descriptors),
+                expected,
+                "{cores} {descriptors:?}"
+            );
         }
     }
 

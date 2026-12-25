@@ -174,8 +174,7 @@ fn durable_relocation_of_directories_and_links_syncs() {
 mod threads {
     use super::*;
     use crate::tests::store::store_dir;
-    use crate::tree::sync::threads::{HOOK, Hook, LIMIT};
-    use crate::tree::sync::{FORCE_BATCHED, SYNCS};
+    use crate::tree::sync::{FORCE_BATCHED, HOOK, Hook, LIMIT, SYNCS};
     use std::io;
     use std::os::unix::fs::MetadataExt;
     use std::sync::Arc;
