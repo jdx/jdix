@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.5.0](https://github.com/jdx/jdix/compare/jdix-relocate-v1.4.0...jdix-relocate-v1.5.0) - 2026-12-25
+
+### Fixed
+
+- *(store)* install packages with systemd's link to /etc/environment ([#1046](https://github.com/jdx/jdix/pull/1046))
+- *(relocate)* keep the names of store paths, whose ends programs can share ([#1035](https://github.com/jdx/jdix/pull/1035))
+
+### Other
+
+- *(relocate)* shorten a changelog entry of 1.4.0 ([#1019](https://github.com/jdx/jdix/pull/1019))
+
 ## [1.4.0](https://github.com/jdx/jdix/compare/jdix-relocate-v1.3.0...jdix-relocate-v1.4.0) - 2026-12-24
 
 ### Added

@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.5.0](https://github.com/jdx/jdix/compare/jdix-flake-v1.4.0...jdix-flake-v1.5.0) - 2026-12-25
+
+### Added
+
+- *(build)* run the builder of fixed outputs that jdix cannot fetch ([#1002](https://github.com/jdx/jdix/pull/1002))
+
+### Fixed
+
+- *(relocate)* keep the names of store paths, whose ends programs can share ([#1035](https://github.com/jdx/jdix/pull/1035))
+- *(cli)* start builders with network access only for trusted projects in jdix env ([#1028](https://github.com/jdx/jdix/pull/1028))
+
+### Other
+
+- *(flake)* reuse saved evaluations that fetched pinned sources ([#1039](https://github.com/jdx/jdix/pull/1039))
+- *(jdix)* reuse the relocated copy of a local build ([#1038](https://github.com/jdx/jdix/pull/1038))
+- *(nix-build)* unpack large flake inputs in temporary files ([#1030](https://github.com/jdx/jdix/pull/1030))
+- *(flake)* share the dev shell record between Linux and macOS ([#1027](https://github.com/jdx/jdix/pull/1027))
+
 ## [1.4.0](https://github.com/jdx/jdix/compare/jdix-flake-v1.3.0...jdix-flake-v1.4.0) - 2026-12-24
 
 ### Added
