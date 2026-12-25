@@ -89,8 +89,17 @@ pub(crate) fn hold(dir: &Path) -> io::Result<()> {
     hold_opened(dir, File::open(dir)?)
 }
 
+/// [hold], or an error if `store gc` has the prefix now.
+pub(crate) fn try_hold(dir: &Path) -> io::Result<()> {
+    hold_with(dir, File::open(dir)?, FlockOperation::NonBlockingLockShared)
+}
+
 fn hold_opened(dir: &Path, file: File) -> io::Result<()> {
-    rustix::fs::flock(&file, FlockOperation::LockShared)?;
+    hold_with(dir, file, FlockOperation::LockShared)
+}
+
+fn hold_with(dir: &Path, file: File, operation: FlockOperation) -> io::Result<()> {
+    rustix::fs::flock(&file, operation)?;
     let (held, now) = (file.metadata()?, dir.symlink_metadata()?);
     if (held.dev(), held.ino()) != (now.dev(), now.ino()) {
         return Err(io::ErrorKind::NotFound.into());

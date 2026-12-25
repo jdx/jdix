@@ -541,6 +541,14 @@ fn builds_and_collections_of_builds_do_not_disturb_each_other() {
             }
         });
     }
+    // One that was finished while the other checkout built has left no note that it is
+    // used. The next command does.
+    for dir in &checkouts {
+        let mut command = fx.shim();
+        command.current_dir(dir).args(["build", ".#local", "-o"]);
+        let out = command.arg(dir.with_extension("link")).output().unwrap();
+        assert_success(&out);
+    }
     gc(&fx, &[]);
     assert_eq!(left_over(&fx), 0);
     assert!(works(&fx).len() <= 2, "{:?}", works(&fx));

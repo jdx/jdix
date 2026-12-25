@@ -18,9 +18,11 @@ use jdix_http::Retry;
 use jdix_nix_build::activation::{ActivationCache, Miss, Reuse};
 use jdix_nix_build::{
     AppProgram, BuildError, ClosurePlan, ClosureProfile, FetchedSources, GoProxyRequest,
-    Installable, LocalBuildReceipt, LockedFetchPolicy, LockedFetcher, LockedFetches, PublicGoProxy,
-    Request, ResolvedInstallable, SandboxCheck, SubstitutionReceipt, check_sandbox, printable_text,
+    Installable, LocalBuildReceipt, LockedFetchPolicy, LockedFetcher, LockedFetches, PlanOptions,
+    PublicGoProxy, Request, ResolvedInstallable, SandboxCheck, SubstitutionReceipt, check_sandbox,
+    printable_text,
 };
+use jdix_nix_eval::verified::FlakeClosure;
 use jdix_relocate::{Report, SharedObjects};
 use jdix_store::Client;
 use serde::{Deserialize, Serialize};
@@ -1233,6 +1235,15 @@ impl Runtime {
         })
     }
 
+    /// [Self::open], or None if another process has it now.
+    fn open_free(root: &Path, identity: &str) -> Result<Option<Self>> {
+        let dir = root.join("runtime");
+        match crate::waiting::try_exclusive(Self::directory(&dir)?)? {
+            Ok(guard) => Self::with_guard(&dir, identity, guard).map(Some),
+            Err(_) => Ok(None),
+        }
+    }
+
     /// The lock of [Self::open], or None if another process has it. Nothing is
     /// created: without the directory, nobody uses it.
     pub(crate) fn try_lock(root: &Path) -> Result<Option<FileLock>> {
@@ -1248,7 +1259,8 @@ impl Runtime {
         }
     }
 
-    /// Read a record in `root`. The caller has the lock.
+    /// Read a record in `root`. It is only ever replaced as a whole. But without the
+    /// lock, another process can replace it, and remove what it names, at any time.
     pub(crate) fn read_in<T: for<'de> Deserialize<'de>>(
         root: &Path,
         identity: &str,
@@ -1267,6 +1279,11 @@ impl Runtime {
         Self::remove_path(&Self::path_in(root, identity))
     }
 
+    /// [Self::modified] of a record in `root`.
+    pub(crate) fn modified_in(root: &Path, identity: &str) -> Option<u64> {
+        Self::modified_at(&Self::path_in(root, identity))
+    }
+
     fn record(&self, identity: &str) -> PathBuf {
         let key = hex::encode(Sha256::digest(identity));
         self.metadata.with_file_name(format!("{key}.json"))
@@ -1274,7 +1291,11 @@ impl Runtime {
 
     /// When the record was last published, in seconds since the epoch.
     pub fn modified(&self) -> Option<u64> {
-        let modified = self.metadata.metadata().ok()?.modified().ok()?;
+        Self::modified_at(&self.metadata)
+    }
+
+    fn modified_at(path: &Path) -> Option<u64> {
+        let modified = path.metadata().ok()?.modified().ok()?;
         Some(
             modified
                 .duration_since(std::time::UNIX_EPOCH)
@@ -1455,11 +1476,20 @@ impl Prefix {
 
     /// A kept prefix, now held by this process, if it is still there.
     pub fn existing(root: &Path, id: &str) -> Option<Self> {
+        Self::existing_by(root, id, crate::store::hold)
+    }
+
+    /// [Self::existing], or None if `store gc` has it locked.
+    pub(crate) fn try_existing(root: &Path, id: &str) -> Option<Self> {
+        Self::existing_by(root, id, crate::store::try_hold)
+    }
+
+    fn existing_by(root: &Path, id: &str, hold: fn(&Path) -> io::Result<()>) -> Option<Self> {
         if id.len() != ID_LEN || !id.bytes().all(|b| b.is_ascii_alphanumeric()) {
             return None;
         }
         let dir = root.join(id);
-        crate::store::hold(&dir).ok()?;
+        hold(&dir).ok()?;
         // Without a marker it is another command's, which removes it if it
         // fails.
         if dir.join("r").is_dir() && dir.join(MARKER).is_file() {
@@ -1536,6 +1566,21 @@ fn selected(report: &Report, logical: &str) -> Result<PathBuf> {
         .ok_or_else(|| Error::msg("unexpected Nix package output"))
 }
 
+/// Where `purpose` finds what it wants in the relocated prefix.
+fn located(
+    purpose: Purpose<'_>,
+    report: &Report,
+    shared: Option<&SharedObjects>,
+    logical: &str,
+    prefix: &Path,
+) -> Result<PathBuf> {
+    match (purpose, shared) {
+        (Purpose::Run(app), Some(shared)) => Ok(app.path_beside(report, shared, prefix)?),
+        (Purpose::Run(app), None) => Ok(app.path(report, prefix)?),
+        (Purpose::Build(_), _) => selected(report, logical),
+    }
+}
+
 /// What the realised path is for.
 #[derive(Clone, Copy)]
 pub enum Purpose<'a> {
@@ -1543,6 +1588,15 @@ pub enum Purpose<'a> {
     Build(&'a str),
     /// Locate an app's program.
     Run(&'a AppProgram<'a>),
+}
+
+impl<'a> Purpose<'a> {
+    fn output(self) -> &'a str {
+        match self {
+            Self::Build(name) => name,
+            Self::Run(app) => app.output(),
+        }
+    }
 }
 
 impl Session {
@@ -1686,27 +1740,39 @@ impl Session {
         fetches: &LockedFetches<'_, Send>,
     ) -> Result<Realised> {
         let closure = &resolved.closure;
-        let name = match purpose {
-            Purpose::Build(name) => name,
-            Purpose::Run(app) => app.output(),
-        };
+        let name = purpose.output();
         let logical = closure.outputs().get(name).cloned().ok_or_else(|| {
             Error::msg(format!(
                 "derivation '{}' does not have wanted outputs '{name}'",
                 closure.drv_path
             ))
         })?;
-        let runtime = self.runtime(&format!("output:{logical}"))?;
+        let identity = format!("output:{logical}");
+        let runtime = match self.free_runtime(&identity)? {
+            Some(runtime) => runtime,
+            None => {
+                // Another command builds. A finished result needs nothing of that.
+                match self.finished(flake, inputs, resolved, purpose, fetches) {
+                    Ok(Some(path)) => {
+                        self.maybe_auto_gc();
+                        return Ok(Realised { path });
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        let said = format!("not using {logical} beside another jdix: {err}");
+                        self.report.debug(&said);
+                    }
+                }
+                self.runtime(&identity)?
+            }
+        };
         let saved = runtime.read::<Signed>()?;
 
-        // A kept build prefix that still verifies is reused as it is.
-        if let (
-            Purpose::Build(_),
-            Some(Signed {
-                receipt,
-                prefix: Some(id),
-            }),
-        ) = (purpose, &saved)
+        // A kept prefix that still verifies is reused as it is.
+        if let Some(Signed {
+            receipt,
+            prefix: Some(id),
+        }) = &saved
             && let Some(dir) = Prefix::existing(&self.root, id)
         {
             let task = Task::start(format!("verifying {}", short_name(&logical)));
@@ -1720,7 +1786,7 @@ impl Session {
                 Ok(report) => {
                     task.finish();
                     self.keep_replayed(receipt.narinfos());
-                    let path = selected(&report, &logical)?;
+                    let path = located(purpose, &report, None, &logical, &dir.path())?;
                     drop(runtime);
                     self.maybe_auto_gc();
                     return Ok(Realised { path });
@@ -1736,7 +1802,7 @@ impl Session {
         let mut prefix = dir.path();
         let mut substituted = None;
         // A replay records this version's relocation in the receipt, which
-        // the publish below keeps for a build.
+        // the publish below keeps.
         if let Some(mut saved) = saved {
             let task = Task::start(format!("restoring {}", short_name(&logical)));
             match saved.receipt.replay(
@@ -1750,7 +1816,7 @@ impl Session {
                 Ok(report) => {
                     task.finish();
                     self.keep_replayed(saved.receipt.narinfos());
-                    substituted = Some((report, saved.receipt, false));
+                    substituted = Some((report, saved.receipt));
                 }
                 // A stale or unverifiable receipt vouches for nothing.
                 // Substitute afresh, or build, in a new prefix.
@@ -1783,23 +1849,17 @@ impl Session {
                 substituter.keep_narinfos(&*self.report);
             }
             substituter.flush_debug(&*self.report);
-            substituted = result?.map(|(report, receipt)| (report, receipt, true));
+            substituted = result?;
             // A miss is not a failure: the build below takes over.
             task.finish();
         }
-        if let Some((report, receipt, fresh)) = substituted {
-            let path = match purpose {
-                Purpose::Run(app) => app.path(&report, &prefix)?,
-                Purpose::Build(_) => selected(&report, &logical)?,
-            };
-            let keep = matches!(purpose, Purpose::Build(_));
+        if let Some((report, receipt)) = substituted {
+            let path = located(purpose, &report, None, &logical, &prefix)?;
             dir.retain(&logical, &path)?;
-            if fresh || keep {
-                runtime.publish(&Signed {
-                    receipt,
-                    prefix: keep.then(|| dir.id()),
-                })?;
-            }
+            runtime.publish(&Signed {
+                receipt,
+                prefix: Some(dir.id()),
+            })?;
             drop(runtime);
             self.maybe_auto_gc();
             return Ok(Realised { path });
@@ -1883,6 +1943,11 @@ impl Session {
         Runtime::open_saying(&self.root, identity, &*self.report, &self.said_waiting)
     }
 
+    /// [Self::runtime], or None if this would have to wait.
+    pub(crate) fn free_runtime(&self, identity: &str) -> Result<Option<Runtime>> {
+        Runtime::open_free(&self.root, identity)
+    }
+
     /// Whether a build can use `logical` without a cache or a builder:
     /// it is realised, or a recorded substitution can replay it. The
     /// record is not verified here.
@@ -1890,8 +1955,8 @@ impl Session {
         if crate::store::find_realised(&self.root, logical)?.is_some() {
             return Ok(true);
         }
-        let runtime = self.runtime(&format!("output:{logical}"))?;
-        Ok(runtime.read::<Signed>()?.is_some())
+        let identity = format!("output:{logical}");
+        Ok(Runtime::read_in::<Signed>(&self.root, &identity)?.is_some())
     }
 
     fn build_locally(
@@ -1904,30 +1969,14 @@ impl Session {
         mut dir: Prefix,
     ) -> Result<PathBuf> {
         let closure = &resolved.closure;
-        let name = match purpose {
-            Purpose::Build(name) => name,
-            Purpose::Run(app) => app.output(),
-        };
+        let name = purpose.output();
         let logical = &closure.outputs()[name];
         let prefix = dir.path();
         // Where a finished build is in its prefix.
         let locate = |(report, shared): &(Report, Option<SharedObjects>)| -> Result<PathBuf> {
-            match (purpose, shared) {
-                (Purpose::Run(app), Some(shared)) => Ok(app.path_beside(report, shared, &prefix)?),
-                (Purpose::Run(app), None) => Ok(app.path(report, &prefix)?),
-                (Purpose::Build(_), _) => selected(report, logical),
-            }
+            located(purpose, report, shared.as_ref(), logical, &prefix)
         };
-        let keep = matches!(purpose, Purpose::Build(_));
-        let key = hex::encode(Sha256::digest(serde_json::to_vec(&(
-            "jdix-local-v1",
-            self.root.as_os_str().as_encoded_bytes(),
-            flake.snapshot.nar_hash(),
-            &closure.attribute,
-            &closure.drv_path,
-            name,
-            logical,
-        ))?));
+        let key = self.local_key(flake, closure, name)?;
         let runtime = self.runtime(&format!("local:{key}"))?;
         let work = self.root.join("local").join(&key);
         let (store, builds) = (work.join("store"), work.join("builds"));
@@ -1959,7 +2008,7 @@ impl Session {
             let pin = (saved.pin()).ok_or_else(|| Error::msg("invalid jdix receipt"))?;
             let receipt = LocalBuildReceipt::open(&receipt_path, pin)?;
             // Restoring sends nothing, so it needs no decision about Go modules.
-            let mut options = jdix_nix_build::PlanOptions::new()
+            let mut options = PlanOptions::new()
                 .with_public_go_proxy(&go_proxy)
                 .with_fixed_builders()
                 .with_inputs(inputs)
@@ -1967,12 +2016,7 @@ impl Session {
             if saved.shared.is_some() {
                 options = options.with_signed_store(&runtime.store);
             }
-            if let Some(cores) = self.settings.cores {
-                options = options.with_cores(cores);
-            }
-            if let Some(max_jobs) = self.max_jobs {
-                options = options.with_max_jobs(max_jobs);
-            }
+            let options = self.limited(options);
             let package = receipt.restore_package(
                 &flake.snapshot,
                 closure,
@@ -2004,21 +2048,21 @@ impl Session {
             Ok(Some((package, mut saved))) => {
                 usage.note(&work, &*self.report);
                 self.warn_skipped(flake, inputs);
-                if keep && let Some(path) = self.kept_local(&runtime, &package, &saved, logical) {
-                    return Ok(path);
+                if let Some((dir, (report, shared))) =
+                    self.kept_local(Some(&runtime), &package, &saved, logical)
+                {
+                    return located(purpose, &report, shared.as_ref(), logical, &dir.path());
                 }
                 let relocated = relocate(package, true)?;
                 let path = locate(&relocated)?;
                 dir.retain_with(logical, &path, relocated.1.is_some())?;
-                if keep {
-                    let reusable = self.reusable_prefix(&dir);
-                    if saved.prefix != reusable {
-                        saved.prefix = reusable;
-                        // The new copy is complete. Without the record, the
-                        // next build only relocates again.
-                        if let Err(err) = runtime.publish(&saved) {
-                            self.report.debug(&format!("recording {logical}: {err}"));
-                        }
+                let reusable = self.reusable_prefix(&dir);
+                if saved.prefix != reusable {
+                    saved.prefix = reusable;
+                    // The new copy is complete. Without the record, the
+                    // next build only relocates again.
+                    if let Err(err) = runtime.publish(&saved) {
+                        self.report.debug(&format!("recording {logical}: {err}"));
                     }
                 }
                 return Ok(path);
@@ -2048,19 +2092,14 @@ impl Session {
         let earlier = crate::projects::earlier(&self.root, flake)?;
         let missing = narinfo_key(logical).ok_or_else(|| Error::msg("invalid output path"))?;
         let task = Task::start(format!("planning the build of {}", short_name(logical)));
-        let mut options = jdix_nix_build::PlanOptions::new()
+        let options = PlanOptions::new()
             .with_public_go_proxy(&go_proxy)
             .with_fixed_builders()
             .with_inputs(inputs)
             .with_fetches(fetches)
             .with_signed_store(&runtime.store)
             .with_earlier_builds(&earlier);
-        if let Some(cores) = self.settings.cores {
-            options = options.with_cores(cores);
-        }
-        if let Some(max_jobs) = self.max_jobs {
-            options = options.with_max_jobs(max_jobs);
-        }
+        let options = self.limited(options);
         let substituter = self.substituter();
         let recorded = self.repairing(&runtime.store, || {
             flake.snapshot.plan_recorded_concurrent(
@@ -2108,9 +2147,7 @@ impl Session {
         });
         runtime.publish(&Local {
             pin: hex::encode(pin),
-            prefix: (keep && path.is_ok())
-                .then(|| self.reusable_prefix(&dir))
-                .flatten(),
+            prefix: (path.is_ok()).then(|| self.reusable_prefix(&dir)).flatten(),
             shared: Some(shared),
         })?;
         path
@@ -2225,16 +2262,134 @@ impl Session {
         crate::share::try_relocate(runtime, &self.root, &*self.report, package, dir, every_byte)
     }
 
-    /// The path of `logical` in the prefix that `saved` names, if that is
-    /// still what this version would relocate `package` to, byte for byte.
+    /// The name of the directory in `<root>/local` for a build.
+    fn local_key(&self, flake: &Flake, closure: &FlakeClosure, name: &str) -> Result<String> {
+        Ok(hex::encode(Sha256::digest(serde_json::to_vec(&(
+            "jdix-local-v1",
+            self.root.as_os_str().as_encoded_bytes(),
+            flake.snapshot.nar_hash(),
+            &closure.attribute,
+            &closure.drv_path,
+            name,
+            &closure.outputs()[name],
+        ))?)))
+    }
+
+    fn limited<'a>(&self, mut options: PlanOptions<'a>) -> PlanOptions<'a> {
+        if let Some(cores) = self.settings.cores {
+            options = options.with_cores(cores);
+        }
+        if let Some(max_jobs) = self.max_jobs {
+            options = options.with_max_jobs(max_jobs);
+        }
+        options
+    }
+
+    /// What `purpose` wants, if it is finished and passes every check that it would
+    /// with the [Runtime], which another process has. None or an error means: wait for
+    /// that and do it the usual way.
+    ///
+    /// Nothing is written but the date of the prefix, which counts as its use. The prefix
+    /// is held for the rest of this process before the record is read that names it. From
+    /// there on no collection removes it, nor the shared objects in its list.
+    /// Everything else, the signed objects and the directory of the local build, is only
+    /// needed to check the prefix. If any of it is removed or replaced meanwhile, the check
+    /// fails, or it has read the right bytes before.
+    fn finished<'a>(
+        &self,
+        flake: &Flake,
+        inputs: &dyn Fn() -> Result<&'a FetchedSources>,
+        resolved: &ResolvedInstallable,
+        purpose: Purpose<'_>,
+        fetches: &LockedFetches<'_, Send>,
+    ) -> Result<Option<PathBuf>> {
+        let closure = &resolved.closure;
+        let name = purpose.output();
+        let logical = &closure.outputs()[name];
+        let store = self.root.join("runtime").join("store");
+        let identity = format!("output:{logical}");
+        let read = || Runtime::read_in::<Signed>(&self.root, &identity);
+        if let Some(saved) = read()? {
+            let held = |id: String| Prefix::try_existing(&self.root, &id);
+            let (Some(dir), Some(saved)) = (saved.prefix.and_then(held), read()?) else {
+                return Ok(None);
+            };
+            if saved.prefix != Some(dir.id()) {
+                return Ok(None);
+            }
+            let task = Task::start(format!("verifying {}", short_name(logical)));
+            let client = self.client.borrow();
+            let report =
+                (saved.receipt).verify_relocated(closure, name, &client, &store, &dir.path());
+            match report.is_ok() {
+                true => task.finish(),
+                false => task.fail(),
+            }
+            return located(purpose, &report?, None, logical, &dir.path()).map(Some);
+        }
+
+        if self.no_build && !is_fixed_output(closure, name) {
+            return Ok(None);
+        }
+        let key = self.local_key(flake, closure, name)?;
+        let identity = format!("local:{key}");
+        let read = || Runtime::read_in::<Local>(&self.root, &identity);
+        let Some(saved) = read()? else {
+            return Ok(None);
+        };
+        // Its signed objects are in its own store, where checking them would write.
+        if saved.shared.is_none() {
+            return Err(Error::msg("jdix 1.5 or earlier built it"));
+        }
+        let Some(pin) = saved.pin() else {
+            return Ok(None);
+        };
+        let work = self.root.join("local").join(&key);
+        let receipt = LocalBuildReceipt::open(&work.join(RECEIPT), pin)?;
+        let inputs = inputs()?;
+        let go_proxy = PublicGoProxy::undecided();
+        let options = PlanOptions::new()
+            .with_public_go_proxy(&go_proxy)
+            .with_fixed_builders()
+            .with_inputs(inputs)
+            .with_fetches(fetches)
+            .with_signed_store(&store)
+            .with_present_sources();
+        let package = receipt.restore_package(
+            &flake.snapshot,
+            closure,
+            name,
+            &self.client.borrow(),
+            jdix_nix_build::BuildDirs::new(&work.join("store"), &work.join("builds")),
+            self.limited(options),
+        )?;
+        let Some((dir, (report, shared))) = self.kept_local(None, &package, &saved, logical) else {
+            return Ok(None);
+        };
+        // The prefix is held now. Is it still the one of this build?
+        if read()?.is_none_or(|now| now.prefix != Some(dir.id()) || now.pin != saved.pin) {
+            return Ok(None);
+        }
+        let path = located(purpose, &report, shared.as_ref(), logical, &dir.path())?;
+        self.warn_skipped(flake, inputs);
+        Ok(Some(path))
+    }
+
+    /// The prefix that `saved` names, if that is still what this version would
+    /// relocate `package` to, byte for byte. Without the `runtime`, only look: change
+    /// nothing, and don't wait for a collection.
     fn kept_local(
         &self,
-        runtime: &Runtime,
+        runtime: Option<&Runtime>,
         package: &jdix_nix_build::LocalPackage,
         saved: &Local,
         logical: &str,
-    ) -> Option<PathBuf> {
-        let dir = Prefix::existing(&self.root, saved.prefix.as_deref()?)?;
+    ) -> Option<(Prefix, (Report, Option<SharedObjects>))> {
+        let id = saved.prefix.as_deref()?;
+        let dir = match runtime {
+            Some(_) => Prefix::existing(&self.root, id)?,
+            None => Prefix::try_existing(&self.root, id)?,
+        };
         let task = Task::start(format!("verifying {}", short_name(logical)));
         let shared = crate::share::uses(&dir.dir);
         let report = if !crate::store::is_current(&dir.dir) {
@@ -2242,16 +2397,21 @@ impl Session {
         } else if shared && self.self_contained {
             Err(Error::msg("it refers to shared files"))
         } else if shared {
-            crate::share::verify(runtime, &self.root, package, &dir.dir)
+            let verified = match runtime {
+                Some(runtime) => crate::share::verify(runtime, &self.root, package, &dir.dir),
+                None => crate::share::verify_only(&self.root, package, &dir.dir),
+            };
+            (verified.map(|(shared, report)| (report, Some(shared))))
                 .map_err(|err| Error::msg(err.to_string()))
         } else {
-            (package.verify_relocated(&dir.path())).map_err(Error::from)
+            let report = package.verify_relocated(&dir.path());
+            report.map(|report| (report, None)).map_err(Error::from)
         };
-        let verified = report.and_then(|report| selected(&report, logical));
+        let verified = report.and_then(|kept| selected(&kept.0, logical).map(|_| kept));
         match verified {
-            Ok(path) => {
+            Ok(kept) => {
                 task.finish();
-                Some(path)
+                Some((dir, kept))
             }
             Err(err) => {
                 task.fail();
@@ -2265,7 +2425,7 @@ impl Session {
     }
 }
 
-fn is_fixed_output(closure: &jdix_nix_eval::verified::FlakeClosure, name: &str) -> bool {
+fn is_fixed_output(closure: &FlakeClosure, name: &str) -> bool {
     closure
         .derivations
         .get(&closure.drv_path)

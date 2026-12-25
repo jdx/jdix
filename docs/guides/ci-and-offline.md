@@ -149,6 +149,8 @@ You can also change a project and build it again offline, if everything the new 
 
 Only one `jdix` at a time builds in `~/.jdix` or downloads packages into it from a binary cache. Another one that needs to do so waits. The sources of flakes and their inputs are in a separate cache directory, and getting them never waits for another `jdix`.
 
+If the result is already finished, as for an unchanged build or a development shell that you opened before, `jdix` checks it and uses it without waiting. Local builds that `jdix` 1.5 or earlier made still wait, until they are built again after a change.
+
 After a second of waiting, `jdix` says so on stderr, unless you use `--quiet`. On Linux it also says which of your commands it waits for, if it can tell:
 
 ```text
@@ -161,7 +163,7 @@ waiting for another jdix to finish: jdix build in /home/me/project (process 4242
 
 **Automatic garbage collection** is enabled by default across both standalone `jdix` and `mise`:
 
-- **Throttled & non-blocking:** Routine collection checks at most once every 24 hours (`gc-interval-hours`) and skips silently if another process is using the store. Low-space collection triggered when free space drops below `min-free` bypasses `gc-interval-hours`.
+- **Throttled & non-blocking:** Routine collection checks at most once every 24 hours (`gc-interval-hours`) and skips silently if another process is using the store. Only if the collection of old local builds is more than a day overdue, a build waits up to 10 seconds for its turn when it is done. Low-space collection triggered when free space drops below `min-free` bypasses `gc-interval-hours`.
 - **Grace period (LRU):** Keeps unrooted outputs for 7 days since last use (`gc-grace-days`) so recently reused `jdix run`, `jdix x`, and `jdix dev` closures stay warm.
 - **Disk-space thresholds:** Honors `min-free` and `max-free` (from `config.toml` or `nix.conf`), evicting oldest unrooted outputs when free space drops below `min-free`.
 - **Local builds:** Keeps the signed objects that a local build used as long as the build's directory in `local` exists, so that the next edit needs no download. An earlier jdix (1.5 or older) that uses the same directory doesn't know about them and may remove them. They are then downloaded again. Every build after an edit adds such a directory, with its own sources, downloads and outputs. See [old local builds](#old-local-builds) for when they go.
@@ -180,6 +182,8 @@ jdix store gc --dry-run
 # Inspect store paths, NAR hashes, references, and closure sizes
 jdix store info .#default
 ```
+
+If other commands are building, `jdix store gc` waits up to a minute for its turn before it looks for old local builds, and up to another minute before it deletes them. After that it leaves them alone. A dry run does not wait.
 
 `jdix store gc` leaves the signed objects as downloaded (`runtime/store`) alone. The automatic collection removes them once no output, development shell or local build needs them.
 

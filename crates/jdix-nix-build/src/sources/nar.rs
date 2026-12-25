@@ -2,7 +2,9 @@
 #[cfg(target_os = "linux")]
 use crate::BuildError;
 use jdix_store::source::{PinnedArchive, nar_hash};
-use jdix_store::{InstalledSource, install_pinned_source_verbatim, install_source_verbatim};
+use jdix_store::{
+    InstalledSource, Present, install_pinned_source_verbatim, install_source_verbatim,
+};
 #[cfg(target_os = "linux")]
 use jdix_store::{identity, source::LargeSource};
 #[cfg(target_os = "linux")]
@@ -51,9 +53,18 @@ impl<'a> SourceNar<'a> {
         }
     }
 
-    /// Materialize the source at `path` of a private store.
-    pub(crate) fn install(self, store: &Path, path: &str) -> io::Result<InstalledSource> {
+    /// Materialize the source at `path` of a private store, or only check it if it
+    /// has to be `present`.
+    pub(crate) fn install(
+        self,
+        store: &Path,
+        path: &str,
+        present: bool,
+    ) -> io::Result<InstalledSource> {
+        let there = Present::new(store);
         match self {
+            Self::Bytes(nar) if present => there.source_verbatim(path, nar),
+            Self::Archive(archive) if present => there.pinned_source_verbatim(path, archive),
             Self::Bytes(nar) => install_source_verbatim(store, path, nar),
             Self::Archive(archive) => install_pinned_source_verbatim(store, path, archive),
         }

@@ -125,7 +125,7 @@ pub struct InstalledSource {
 /// Links must stay within the object under [Client::install]'s rules.
 /// This grants no cache signature, build permission or reference bindings.
 pub fn install_source(store: &Path, store_path: &str, nar: &[u8]) -> io::Result<InstalledSource> {
-    install_recursive_nar(store, store_path, nar, None, false)
+    install_recursive_nar(store, store_path, nar, None, Keep::Checked)
 }
 
 /// Like [install_source], but keep interior symlinks verbatim for a verbatim
@@ -136,7 +136,7 @@ pub fn install_source_verbatim(
     store_path: &str,
     nar: &[u8],
 ) -> io::Result<InstalledSource> {
-    install_recursive_nar(store, store_path, nar, None, true)
+    install_recursive_nar(store, store_path, nar, None, Keep::Verbatim)
 }
 
 /// Like [install_source_verbatim], for an archive that was verified before.
@@ -153,8 +153,17 @@ pub fn install_pinned_source_verbatim(
     store_path: &str,
     archive: &crate::source::PinnedArchive,
 ) -> io::Result<InstalledSource> {
+    install_pinned(store, store_path, archive, Keep::Verbatim)
+}
+
+fn install_pinned(
+    store: &Path,
+    store_path: &str,
+    archive: &crate::source::PinnedArchive,
+    keep: Keep,
+) -> io::Result<InstalledSource> {
     if let Some(nar) = archive.resident_nar() {
-        return install_source_verbatim(store, store_path, nar);
+        return install_recursive_nar(store, store_path, nar, None, keep);
     }
     let bad_path = || invalid("invalid recursive source store path");
     crate::metadata::path_hash(store_path).ok_or_else(bad_path)?;
@@ -168,7 +177,7 @@ pub fn install_pinned_source_verbatim(
     if crate::identity::nar(name, digest, &[]).map_err(|_| bad_path())? != store_path {
         return Err(invalid("source NAR does not match its store path"));
     }
-    publish_verified_nar(store, basename, archive.reader(), (size, digest), true)
+    publish_verified_nar(store, basename, archive.reader(), (size, digest), keep)
 }
 
 /// Materialize an uncompressed, reference-free recursive fixed output.
@@ -182,7 +191,7 @@ pub fn install_fixed_nar(
     hash: FixedHash,
     nar: &[u8],
 ) -> io::Result<InstalledSource> {
-    install_recursive_nar(store, store_path, nar, Some(hash), false)
+    install_recursive_nar(store, store_path, nar, Some(hash), Keep::Checked)
 }
 
 /// Like [install_fixed_nar], but keep interior symlinks verbatim for a
@@ -193,7 +202,7 @@ pub fn install_fixed_nar_verbatim(
     hash: FixedHash,
     nar: &[u8],
 ) -> io::Result<InstalledSource> {
-    install_recursive_nar(store, store_path, nar, Some(hash), true)
+    install_recursive_nar(store, store_path, nar, Some(hash), Keep::Verbatim)
 }
 
 /// Maximum byte size of a single materialized store text object, such as a `.drv`.
@@ -211,6 +220,16 @@ pub fn install_text(
     store_path: &str,
     contents: &[u8],
     references: &[&str],
+) -> io::Result<InstalledSource> {
+    install_text_as(store, store_path, contents, references, Keep::Checked)
+}
+
+fn install_text_as(
+    store: &Path,
+    store_path: &str,
+    contents: &[u8],
+    references: &[&str],
+    keep: Keep,
 ) -> io::Result<InstalledSource> {
     let bad_path = || invalid("invalid text object store path");
     crate::metadata::path_hash(store_path).ok_or_else(bad_path)?;
@@ -240,7 +259,7 @@ pub fn install_text(
         crate::nar::write_string(&mut nar, token)?;
     }
     let digest: [u8; 32] = Sha256::digest(&nar).into();
-    publish_verified_nar(store, basename, &*nar, (nar.len(), digest), false)
+    publish_verified_nar(store, basename, &*nar, (nar.len(), digest), keep)
 }
 
 fn install_recursive_nar(
@@ -248,7 +267,7 @@ fn install_recursive_nar(
     store_path: &str,
     nar: &[u8],
     fixed: Option<FixedHash>,
-    verbatim: bool,
+    keep: Keep,
 ) -> io::Result<InstalledSource> {
     let bad_path = || invalid("invalid recursive source store path");
     crate::metadata::path_hash(store_path).ok_or_else(bad_path)?;
@@ -301,7 +320,7 @@ fn install_recursive_nar(
             return Err(invalid("source NAR does not match its store path"));
         }
     }
-    publish_verified_nar(store, basename, nar, (nar.len(), digest), verbatim)
+    publish_verified_nar(store, basename, nar, (nar.len(), digest), keep)
 }
 
 // `nar` has `size` bytes with the SHA-256 `digest`.
@@ -310,8 +329,17 @@ fn publish_verified_nar(
     basename: &str,
     nar: impl io::Read,
     (size, digest): (usize, [u8; 32]),
-    verbatim: bool,
+    keep: Keep,
 ) -> io::Result<InstalledSource> {
+    let verbatim = match keep {
+        Keep::Checked => false,
+        Keep::Verbatim => true,
+        Keep::Present { verbatim } => {
+            let nar_hash = nix_hash(&digest);
+            let path = check_present(store, basename, (size as u64, &nar_hash), verbatim)?;
+            return Ok(InstalledSource { path, nar_hash });
+        }
+    };
     // The system store always keeps links verbatim, as at their original paths.
     let system = crate::system::guard(store)?;
     let verbatim = verbatim || system;
@@ -342,6 +370,105 @@ fn publish_verified_nar(
         }
     }
     Ok(InstalledSource { path, nar_hash })
+}
+
+/// What becomes of an object that is given to a store.
+#[derive(Clone, Copy)]
+enum Keep {
+    /// Install it unless it is there, checking its links.
+    Checked,
+    /// Install it unless it is there, with its links as they are.
+    Verbatim,
+    /// Only check the one that is there.
+    Present { verbatim: bool },
+}
+
+/// The objects that are in a private store already. The functions here make the same
+/// checks as the ones that install, but write nothing in the store or beside it: a
+/// missing object is a `NotFound` error, and one that was hashed in full is not
+/// recorded as such. So they are safe while another process replaces or removes the
+/// store.
+#[derive(Debug, Clone, Copy)]
+pub struct Present<'a>(&'a Path);
+
+impl<'a> Present<'a> {
+    /// An existing store as for [install_source], but not the system store.
+    pub const fn new(store: &'a Path) -> Self {
+        Self(store)
+    }
+
+    /// Check what [install_source_verbatim] installed.
+    pub fn source_verbatim(self, store_path: &str, nar: &[u8]) -> io::Result<InstalledSource> {
+        install_recursive_nar(self.0, store_path, nar, None, Self::VERBATIM)
+    }
+
+    /// Check what [install_pinned_source_verbatim] installed.
+    pub fn pinned_source_verbatim(
+        self,
+        store_path: &str,
+        archive: &crate::source::PinnedArchive,
+    ) -> io::Result<InstalledSource> {
+        install_pinned(self.0, store_path, archive, Self::VERBATIM)
+    }
+
+    /// Check what [install_fixed_nar_verbatim] installed.
+    pub fn fixed_nar_verbatim(
+        self,
+        store_path: &str,
+        hash: FixedHash,
+        nar: &[u8],
+    ) -> io::Result<InstalledSource> {
+        install_recursive_nar(self.0, store_path, nar, Some(hash), Self::VERBATIM)
+    }
+
+    /// Check what [install_text] installed.
+    pub fn text(
+        self,
+        store_path: &str,
+        contents: &[u8],
+        references: &[&str],
+    ) -> io::Result<InstalledSource> {
+        let keep = Keep::Present { verbatim: false };
+        install_text_as(self.0, store_path, contents, references, keep)
+    }
+
+    const VERBATIM: Keep = Keep::Present { verbatim: true };
+}
+
+fn check_present(
+    store: &Path,
+    basename: &str,
+    (nar_size, nar_hash): (u64, &str),
+    verbatim: bool,
+) -> io::Result<PathBuf> {
+    if crate::system::guard(store)? {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "expected a private store",
+        ));
+    }
+    if store.canonicalize()?.as_os_str() != store.as_os_str() {
+        return Err(invalid("expected a canonical store directory"));
+    }
+    // Unlike [private_dir], this leaves abandoned stages alone.
+    let _activity = StoreLock::shared(open_private(store)?)?;
+    claim::refuse_claimed(store, basename)?;
+    let path = store.join(basename);
+    path.symlink_metadata()?;
+    let object = [(OsStr::new(basename), nar_size, nar_hash)];
+    if !(verbatim && fingerprint::matched(store, &object) == [true]) {
+        let links = nar::Links {
+            store,
+            dependencies: HashSet::new(),
+            verbatim,
+            check_root_reference: true,
+            fingerprinted: false,
+            deferred: None,
+        };
+        verify_existing(&path, &links, nar_size, nar_hash, false)?;
+    }
+    crate::gc::check_reuse(store, basename)?;
+    Ok(path)
 }
 
 /// Make the next reuse of every object in a verbatim `store` hash its

@@ -216,6 +216,7 @@ pub struct PlanOptions<'a> {
     /// What the receipt to replay lists as fetched.
     pub(crate) recorded: &'a [crate::FetchedOutput],
     pub(crate) signed_store: Option<&'a Path>,
+    pub(crate) present: bool,
     pub(crate) earlier: Option<&'a EarlierBuilds>,
     #[cfg(target_os = "linux")]
     pub(crate) go_vendors: &'a [crate::GoVendorInput<'a>],
@@ -235,6 +236,7 @@ impl<'a> PlanOptions<'a> {
             fixed_builders: FixedBuilders::Refuse,
             recorded: &[],
             signed_store: None,
+            present: false,
             earlier: None,
             #[cfg(target_os = "linux")]
             go_vendors: &[],
@@ -302,6 +304,17 @@ impl<'a> PlanOptions<'a> {
     #[must_use]
     pub const fn with_signed_store(mut self, store: &'a Path) -> Self {
         self.signed_store = Some(store);
+        self
+    }
+
+    /// Only check the sources and texts in [BuildDirs::store], and fail if one is
+    /// missing there instead of adding it. With [Self::with_signed_store],
+    /// restoring a receipt then writes nothing in [BuildDirs]. So it is safe while
+    /// another process builds there or removes them: either it fails, or everything
+    /// that it returns was there and correct.
+    #[must_use]
+    pub const fn with_present_sources(mut self) -> Self {
+        self.present = true;
         self
     }
 
