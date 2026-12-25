@@ -57,7 +57,7 @@ const FORMAT: u32 = 2;
 const MANIFEST_LIMIT: u64 = 1 << 30;
 /// Relocation allows 256 levels below each object's root, which is one
 /// level below the prefix this walk starts from.
-const MAX_DEPTH: usize = 257;
+pub(crate) const MAX_DEPTH: usize = 257;
 
 /// Check an existing `prefix` that holds `closure` with `full`, or by its
 /// fingerprint when `check` allows and nothing changed since it was taken.

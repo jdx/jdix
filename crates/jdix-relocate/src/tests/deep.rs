@@ -94,7 +94,7 @@ fn restores_deep_trees_with_few_descriptors() {
 
 #[test]
 fn refuses_a_parent_the_walk_did_not_come_from() {
-    use crate::tree::{identity, reopen_parent};
+    use jdix_core::tree::{identity, reopen_parent};
     let tmp = tempfile::tempdir().unwrap();
     for dir in ["a/b", "c"] {
         fs::create_dir_all(tmp.path().join(dir)).unwrap();
