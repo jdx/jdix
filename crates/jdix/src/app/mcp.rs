@@ -4,15 +4,35 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::io::{self, BufRead, Write};
 use std::process::{Command, Stdio};
+use std::sync::OnceLock;
 
 const PROTOCOL_VERSION: &str = "2024-11-05";
 
-/// Set for the jdix commands that run a tool. They get `-q` too, but report each input
-/// that is locked to another source than declared, on a line that starts with the value.
-/// It is new for each command, so the text of an error that a flake throws can't have it.
-pub(super) const MARK: &str = "__JDIX_MCP_MARK";
+/// The hidden first argument of the jdix commands that run a tool. They get `-q` too, but
+/// report each input that is locked to another source than declared, on a line that starts
+/// with the mark. It is new for each command and comes through stdin, because evaluation
+/// can read the environment, and a user or a project can set it. So the text of an error
+/// that a flake throws can't have it.
+pub const CHILD: &str = "__jdix-mcp-tool";
 
-fn mark() -> String {
+static MARK: OnceLock<String> = OnceLock::new();
+
+/// Take the mark from stdin, in a command with [CHILD].
+pub fn read_mark() {
+    let mut line = String::new();
+    if io::stdin().read_line(&mut line).is_ok() && line.ends_with('\n') {
+        line.pop();
+        // Nothing else sets it.
+        let _ = MARK.set(line);
+    }
+}
+
+/// How to begin a line about a replaced input, if this command runs a tool.
+pub(super) fn mark() -> Option<&'static str> {
+    MARK.get().map(String::as_str)
+}
+
+fn new_mark() -> String {
     use std::hash::{BuildHasher, RandomState};
     let random = || RandomState::new().hash_one(std::process::id());
     format!("jdix-replaced-input-{:016x}{:016x}: ", random(), random())
@@ -325,7 +345,7 @@ fn call_store_info(ctx: &Context, args: &Value) -> Answer {
 }
 
 fn run_self(ctx: &Context, args: &[String]) -> Answer {
-    let mark = mark();
+    let mark = new_mark();
     let output = match child(ctx, args, &mark) {
         Ok(output) => output,
         Err(err) => return Err(err).into(),
@@ -358,7 +378,7 @@ fn child(
 ) -> std::result::Result<std::process::Output, String> {
     let exe = std::env::current_exe().map_err(|err| format!("cannot locate jdix: {err}"))?;
     let mut cmd = Command::new(exe);
-    cmd.env(MARK, mark).arg("-q");
+    cmd.arg(CHILD).arg("-q");
     if ctx.globals.offline {
         cmd.arg("--offline");
     }
@@ -369,11 +389,17 @@ fn child(
         cmd.arg("--no-warn-dirty");
     }
     cmd.args(args)
-        .stdin(Stdio::null())
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    cmd.output()
-        .map_err(|err| format!("failed to run jdix: {err}"))
+    let mut run = || {
+        let mut child = cmd.spawn()?;
+        if let Some(mut stdin) = child.stdin.take() {
+            writeln!(stdin, "{mark}")?;
+        }
+        child.wait_with_output()
+    };
+    run().map_err(|err: io::Error| format!("failed to run jdix: {err}"))
 }
 
 fn json_ok(id: Value, result: Value) -> Value {

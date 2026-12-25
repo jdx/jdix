@@ -361,6 +361,14 @@ fn mcp_answers_name_replaced_inputs_beside_the_output() {
     let out = project.jdix(&["eval", "--json", &name]);
     assert_eq!(stdout(&out).trim(), before[0]);
 
+    // Evaluation cannot learn how the lines are marked, also if it sees the environment.
+    let answer = call(
+        "eval",
+        serde_json::json!({ "target": "--impure", "expr": "builtins.getEnv \"__JDIX_MCP_MARK\"" }),
+    );
+    let content = serde_json::json!([{ "type": "text", "text": "\"\"" }]);
+    assert_eq!(answer["content"], content);
+
     // An error, whose text cannot pretend to be such a warning.
     let flake = fs::read_to_string(project.dir.join("flake.nix")).unwrap();
     let throws =
@@ -388,4 +396,52 @@ fn only_the_user_can_hide_it() {
     let out = project.jdix(&["-q", "build", "--dry-run", "--json"]);
     assert_success(&out);
     assert!(!stderr(&out).contains("locked to"), "{}", stderr(&out));
+}
+
+/// No setting of a user or a project changes how the line starts.
+#[test]
+fn the_environment_does_not_change_the_warning() {
+    let (project, warning) = replaced();
+    let mut command = project.command(&["build", "--dry-run"]);
+    let out = command.env("__JDIX_MCP_MARK", "note: ").output().unwrap();
+    assert_success(&out);
+    says_once(&out, &warning);
+}
+
+/// A saved evaluation that fetched a source by itself doesn't skip the warning.
+#[test]
+fn a_saved_evaluation_with_fetches_still_says_that_an_input_is_replaced() {
+    let project = Fetching::new("");
+    let base = &project.fx.base;
+    for name in ["dep", "other"] {
+        let dir = base.join(name);
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("flake.nix"), "{ outputs = _: { }; }").unwrap();
+        git(base, &dir, &["init", "-q", "-b", "main"]);
+        git(base, &dir, &["add", "-A"]);
+        git(base, &dir, &["commit", "-qm", "init"]);
+    }
+    let url = |name: &str| format!("git+file://{}", base.join(name).display());
+    let file = project.fx.flake.join("flake.nix");
+    let text = fs::read_to_string(&file).unwrap();
+    let inputs = format!(
+        "inputs.dep.url = \"{}\";\n  outputs = {{ self, dep }}:",
+        url("dep")
+    );
+    fs::write(&file, text.replace("outputs = { self }:", &inputs)).unwrap();
+    let lock = ["lock", "--override-input", "dep", &url("other")];
+    assert_success(&project.fx.jdix().args(lock).output().unwrap());
+    let start = format!(
+        "warning: input 'dep' of 'path:{}' is locked to '{}?",
+        project.fx.flake.display(),
+        url("other")
+    );
+    for saved in [false, true, true] {
+        let out = project.run(&["--dry-run", "--json"]);
+        assert_eq!(built(&out), ("at-0".into(), saved));
+        let log = stderr(&out);
+        assert_eq!(log.matches(&start).count(), 1, "{log}");
+        assert_eq!(log.matches("is locked to '").count(), 1, "{log}");
+    }
+    assert_eq!(project.downloads(), 1);
 }

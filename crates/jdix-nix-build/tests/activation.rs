@@ -1791,3 +1791,48 @@ fn a_refused_replaced_input_can_stay_unused() {
     assert_eq!(flake.accept_replaced_inputs()[0].to_string(), line);
     assert!(evaluate(&flake, "needs").unwrap().ends_with("-other.drv"));
 }
+
+/// Nor does a saved evaluation that fetched sources, and nothing is asked for.
+#[test]
+fn a_fetching_evaluation_with_a_replaced_input_is_a_miss_until_accepted() {
+    let sources = Sources::with_names(&["other"]);
+    let hash = &sources.0[0].0;
+    let project = fetching(FETCHED);
+    let flake = fs::read_to_string(project.root.join("flake.nix")).unwrap();
+    let input = r#"{ inputs.dep = { url = "github:o/r"; flake = false; };"#;
+    let flake = flake
+        .replacen('{', input, 1)
+        .replacen("{ self }:", "{ self, dep }:", 1);
+    project.write("flake.nix", &flake);
+    project.write(
+        "flake.lock",
+        &format!(
+            r#"{{"version":7,"root":"root","nodes":{{"root":{{"inputs":{{"dep":"dep"}}}},
+  "dep":{{"flake":false,"original":{{"type":"github","owner":"o","repo":"r"}},
+    "locked":{{"type":"github","owner":"x","repo":"y","rev":"{REV}","narHash":"{hash}"}}}}}}}}"#
+        ),
+    );
+    let mut flake = project.snapshot();
+    assert_eq!(flake.accept_replaced_inputs().len(), 1);
+    let inputs = flake
+        .fetch_with(&sources, |request| no_network(request.url))
+        .unwrap();
+    let traced = flake
+        .resolve_installable_traced(&inputs, SYSTEM, DEFAULT, Some(&Source::new()))
+        .unwrap();
+    let key = project.key(DEFAULT, SYSTEM);
+    let cache = project.cache();
+    let found = cache
+        .resolve_missed_with_fetches(&key, &flake, Miss::Absent, || {
+            Ok::<_, std::convert::Infallible>(traced)
+        })
+        .unwrap();
+    assert!(matches!(found.reuse, Reuse::Stored(_)), "{:?}", found.reuse);
+
+    let source = Source::new();
+    assert_eq!(saved_with(&project, &source), Err(Miss::Key));
+    assert_eq!(source.requests(), 0);
+    let saved = cache.saved_with_fetches(&key, &flake, &source);
+    assert_eq!(saved, Ok(found.resolved));
+    assert_eq!(source.requests(), 1);
+}

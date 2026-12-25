@@ -335,7 +335,7 @@ impl jdix_flake::Reporter for Report {
         if self.replaced_known {
             return;
         }
-        if let Ok(mark) = std::env::var(mcp::MARK) {
+        if let Some(mark) = mcp::mark() {
             if self.said.borrow_mut().insert(message.to_owned()) {
                 jdix_ui::progress::eprintln(&format!("{mark}{message}"));
             }
@@ -364,6 +364,10 @@ pub fn main() -> ExitCode {
     }
     if argv.get(1).is_some_and(|arg| arg == hold::ARG) {
         return hold::main(&argv[2..]);
+    }
+    if argv.get(1).is_some_and(|arg| arg == mcp::CHILD) {
+        argv.remove(1);
+        mcp::read_mark();
     }
     jdix_ui::progress::init();
     let program = match Program::from_argv0(&argv[0]) {
