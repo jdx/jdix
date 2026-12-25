@@ -3,6 +3,7 @@ use crate::{
     paths::{self, Paths},
     unsupported,
 };
+use jdix_core::tree::{identity, reopen_parent};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
@@ -923,134 +924,6 @@ pub(crate) fn clear_acl(path: &Path) -> io::Result<()> {
     }
 }
 
-/// Remove a file, link or directory tree, restoring the owner's access to
-/// each directory first, as for sealed trees. Each directory is opened
-/// relative to its parent without following links, and a link is unlinked,
-/// never followed. A missing path is not an error. However deep the tree,
-/// the walk holds one directory open: it returns to a parent through the
-/// child's `..`, checked against the parent it left.
-pub(crate) fn remove(path: &Path) -> io::Result<()> {
-    use rustix::fs::{CWD, Mode, OFlags, openat};
-
-    let name = path
-        .file_name()
-        .ok_or_else(|| invalid("expected a named path to remove"))?;
-    let parent = match path.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => parent,
-        _ => Path::new("."),
-    };
-    // The parent may allow search and write but not read (mode 0300).
-    let flags = search_only() | OFlags::DIRECTORY | OFlags::CLOEXEC;
-    let removed = openat(CWD, parent, flags, Mode::empty())
-        .map_err(io::Error::from)
-        .and_then(|parent| remove_in(parent, name));
-    match removed {
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
-        result => result,
-    }
-}
-
-fn remove_in(parent: std::os::fd::OwnedFd, name: &OsStr) -> io::Result<()> {
-    use rustix::fs::{AtFlags, unlinkat};
-
-    // The directory `current` holds, with the entries still to remove from
-    // it and its own name in the directory below it on the stack.
-    struct Level {
-        id: Identity,
-        names: Vec<std::ffi::OsString>,
-        name: Option<std::ffi::OsString>,
-    }
-    let mut current = parent;
-    let mut levels = vec![Level {
-        id: identity(&rustix::fs::fstat(&current)?),
-        names: vec![name.to_owned()],
-        name: None,
-    }];
-    loop {
-        let level = levels.last_mut().unwrap();
-        if let Some(entry) = level.names.pop() {
-            if let Some((child, names)) = clear_or_open(&current, &entry)? {
-                levels.push(Level {
-                    id: identity(&rustix::fs::fstat(&child)?),
-                    names,
-                    name: Some(entry),
-                });
-                current = child;
-            }
-            continue;
-        }
-        // Everything in `current` is gone.
-        let Some(name) = levels.pop().unwrap().name else {
-            return Ok(());
-        };
-        // The names below the parent are listed already, so search is
-        // enough, as for the top, which need not be readable.
-        let id = levels.last().unwrap().id;
-        current = reopen_parent_with(&current, id, search_only())?;
-        unlinkat(&current, &name, AtFlags::REMOVEDIR)?;
-    }
-}
-
-/// Remove `name` in `parent` if it is not a directory or is empty. Otherwise
-/// open it with owner access restored, and list it.
-fn clear_or_open(
-    parent: &std::os::fd::OwnedFd,
-    name: &OsStr,
-) -> io::Result<Option<(std::os::fd::OwnedFd, Vec<std::ffi::OsString>)>> {
-    use rustix::fs::{
-        AtFlags, Dir, FileType, Mode, OFlags, chmodat, fchmod, fstat, openat, statat, unlinkat,
-    };
-    use rustix::io::Errno;
-
-    let stat = statat(parent, name, AtFlags::SYMLINK_NOFOLLOW)?;
-    if FileType::from_raw_mode(stat.st_mode) != FileType::Directory {
-        unlinkat(parent, name, AtFlags::empty())?;
-        return Ok(None);
-    }
-    // An empty directory needs no access of its own, even with mode 0.
-    match unlinkat(parent, name, AtFlags::REMOVEDIR) {
-        Err(Errno::NOTEMPTY | Errno::EXIST) => {}
-        result => return result.map(|()| None).map_err(Into::into),
-    }
-    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let fd = match openat(parent, name, flags, Mode::empty()) {
-        // A populated directory without owner read access, as an interrupted
-        // copy can leave. Restore access by name, then reopen and check that
-        // it is still the directory that was examined. macOS can refuse to
-        // follow a link here. Linux cannot, so a link swapped in by another
-        // writer, which exclusive access rules out, would gain owner access
-        // before the check below fails.
-        Err(Errno::ACCESS) => {
-            let nofollow = if cfg!(target_os = "macos") {
-                AtFlags::SYMLINK_NOFOLLOW
-            } else {
-                AtFlags::empty()
-            };
-            let mode = Mode::from_raw_mode(stat.st_mode) | Mode::RWXU;
-            chmodat(parent, name, mode, nofollow)?;
-            openat(parent, name, flags, Mode::empty())?
-        }
-        result => result?,
-    };
-    let opened = fstat(&fd)?;
-    if (opened.st_dev, opened.st_ino) != (stat.st_dev, stat.st_ino) {
-        return Err(invalid("directory replaced during removal"));
-    }
-    let mode = Mode::from_raw_mode(opened.st_mode);
-    if !mode.contains(Mode::RWXU) {
-        fchmod(&fd, mode | Mode::RWXU)?;
-    }
-    let mut names = Vec::new();
-    for entry in Dir::read_from(&fd)? {
-        let entry = entry?;
-        let entry = entry.file_name().to_bytes();
-        if entry != b"." && entry != b".." {
-            names.push(OsStr::from_bytes(entry).to_owned());
-        }
-    }
-    Ok(Some((fd, names)))
-}
-
 /// Run `f` with `slot` holding `child`, a directory just opened inside the
 /// directory `slot` holds, and no other descriptor for that directory, so a
 /// recursive walk holds one descriptor whatever its depth. Afterwards
@@ -1066,54 +939,6 @@ pub(crate) fn within<T>(
     let result = f(slot)?;
     *slot = reopen_parent(&*slot, id)?;
     Ok(result)
-}
-
-/// Access to a directory that needs only search permission, for a
-/// descriptor used as the base of `*at` calls but never listed: `O_PATH` on
-/// Linux and `O_SEARCH` on macOS (`O_EXEC` with `O_DIRECTORY`, which rustix
-/// does not name; libc defines `O_EXEC` as 0x40000000). Elsewhere a
-/// directory must also be readable.
-fn search_only() -> rustix::fs::OFlags {
-    use rustix::fs::OFlags;
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    return OFlags::PATH;
-    #[cfg(target_os = "macos")]
-    return OFlags::from_bits_retain(0x4000_0000);
-    #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
-    return OFlags::RDONLY;
-}
-
-/// A directory's device and inode.
-pub(crate) type Identity = (rustix::fs::Dev, u64);
-
-pub(crate) fn identity(stat: &rustix::fs::Stat) -> Identity {
-    (stat.st_dev, stat.st_ino)
-}
-
-/// The directory above `dir`, opened through its `..` entry, which is never
-/// a link. It must be the directory `id` names, the one the walk passed
-/// through on its way down, or the tree was moved meanwhile.
-pub(crate) fn reopen_parent(
-    dir: impl std::os::fd::AsFd,
-    id: Identity,
-) -> io::Result<std::os::fd::OwnedFd> {
-    reopen_parent_with(dir, id, rustix::fs::OFlags::RDONLY)
-}
-
-/// [reopen_parent], opening it with `access`, such as [search_only].
-fn reopen_parent_with(
-    dir: impl std::os::fd::AsFd,
-    id: Identity,
-    access: rustix::fs::OFlags,
-) -> io::Result<std::os::fd::OwnedFd> {
-    use rustix::fs::{Mode, OFlags, fstat, openat};
-
-    let flags = access | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let parent = openat(dir, "..", flags, Mode::empty())?;
-    if identity(&fstat(&parent)?) != id {
-        return Err(invalid("directory moved during the walk"));
-    }
-    Ok(parent)
 }
 
 pub fn copy(

@@ -13,10 +13,12 @@ mod inputs;
 mod offline;
 mod pinned;
 mod rebuilds;
+mod shared_files;
 mod sharing;
 mod support;
 mod trust;
 mod untracked;
+mod used;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -657,6 +659,23 @@ fn is_static_elf(bytes: &[u8]) -> bool {
     true
 }
 
+/// A program of the host that also runs from another place.
+#[cfg(target_os = "macos")]
+fn signed_copy(program: &str) -> Vec<u8> {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("program");
+    fs::copy(program, &path).unwrap();
+    let status = std::process::Command::new("/usr/bin/codesign")
+        .env_clear()
+        .args(["--force", "--sign", "-", "--timestamp=none"])
+        .arg(&path)
+        .stderr(std::process::Stdio::null())
+        .status()
+        .unwrap();
+    assert!(status.success(), "codesign failed");
+    fs::read(path).unwrap()
+}
+
 fn sandbox_shell() -> Option<Vec<u8>> {
     if !matches!(
         jdix_nix_build::check_sandbox(),
@@ -666,18 +685,7 @@ fn sandbox_shell() -> Option<Vec<u8>> {
     }
     #[cfg(target_os = "macos")]
     {
-        let tmp = tempfile::tempdir().unwrap();
-        let path = tmp.path().join("sh");
-        fs::copy("/bin/dash", &path).unwrap();
-        let status = std::process::Command::new("/usr/bin/codesign")
-            .env_clear()
-            .args(["--force", "--sign", "-", "--timestamp=none"])
-            .arg(&path)
-            .stderr(std::process::Stdio::null())
-            .status()
-            .unwrap();
-        assert!(status.success(), "codesign failed");
-        Some(fs::read(path).unwrap())
+        Some(signed_copy("/bin/dash"))
     }
     #[cfg(target_os = "linux")]
     {

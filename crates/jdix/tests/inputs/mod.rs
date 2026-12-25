@@ -682,3 +682,29 @@ fn a_local_path_in_a_downloaded_lock_stops_every_command() {
         }
     }
 }
+
+/// Looking up the proxy needs a thread. Without one, that is an error and no panic.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_download_without_a_free_thread_is_an_error() {
+    let fx = Fixture::new();
+    let ca = fx.base.join("ca.pem");
+    let proxy = serve(BTreeMap::from([("/a.tar.gz", tarball(LIB))]), &ca);
+    let mut command = fx.command("bash");
+    command
+        .env("SSL_CERT_FILE", &ca)
+        .env("https_proxy", &proxy)
+        // This user has more processes than one already.
+        .args(["-c", "ulimit -u 1 && exec \"$@\"", "bash"])
+        .arg(env!("CARGO_BIN_EXE_jdix"))
+        .args(["eval", "--raw", "https://src.example/a.tar.gz#name"]);
+    let out = run(&mut command);
+    // The limit is not for root.
+    if out.status.success() {
+        return;
+    }
+    let log = stderr(&out);
+    assert_eq!(out.status.code(), Some(1), "{log}");
+    assert!(log.contains("the system allows no further thread"), "{log}");
+    assert!(!log.contains("panicked"), "{log}");
+}

@@ -8,7 +8,7 @@ use crate::{SandboxError, check_sandbox, sandbox::Workspace};
 use BuildError::{Invalid, Unsupported};
 use jdix_nix_eval::verified::FlakeClosure;
 use jdix_store::source::{Entry, LargeSource};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 #[cfg(target_os = "linux")]
 use std::{
@@ -22,6 +22,7 @@ pub use host::{DevShellLaunch, DevShellProgram, HookExports};
 #[cfg(target_os = "macos")]
 mod darwin;
 mod reuse;
+mod share;
 pub use capture::{DataVariables, DevShellEnv};
 mod environment;
 #[cfg(target_os = "linux")]
@@ -129,6 +130,8 @@ exec -- "${mise_dev_argv[@]}"
 /// supports opting into a live checkout or running the shell hook.
 pub struct DevShellPlan {
     plan: StorePlan,
+    /// The store paths of the inputs that a binary cache signed.
+    signed: BTreeSet<String>,
     hook: Option<String>,
     /// The hook with resolved placeholders. On Linux the output is
     /// `/build/out` here, as in the rest of the environment.
@@ -288,6 +291,7 @@ impl DevShellPlan {
         Ok(Self {
             command_hook,
             plan,
+            signed: BTreeSet::new(),
             hook,
             #[cfg(target_os = "linux")]
             output_slots,

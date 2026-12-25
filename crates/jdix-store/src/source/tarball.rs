@@ -7,11 +7,13 @@ use crate::nar::{self, MAGIC, MAX_DEPTH, write_string};
 use bzip2::bufread::MultiBzDecoder;
 use flate2::bufread::MultiGzDecoder;
 use lzma_rust2::XzReader;
+use sparse::SparseFile;
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry as Slot;
 use std::io::{self, BufRead, Read, Write};
 use std::ops::Range;
 
+mod sparse;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod spool;
 mod zip;
@@ -71,8 +73,8 @@ pub struct TarballNar {
 /// are charged to the NAR budget as they are read.
 ///
 /// Absolute paths, `..`, duplicate non-directory entries, entries below a
-/// file or symlink, hard links to anything else and device, FIFO or sparse
-/// entries are rejected. Unknown compression formats fail with
+/// file or symlink, hard links to anything else and device or FIFO entries are
+/// rejected. So are sparse files, except in version 1.0 of the PAX format. Unknown compression formats fail with
 /// [io::ErrorKind::Unsupported]. Bound the compressed transfer separately.
 pub fn nar_from_tarball(
     archive: &[u8],
@@ -215,6 +217,7 @@ fn read_packed(
 fn count(mut tree: Tree, archive: Packed<'_>, work: &mut TarballWork) -> io::Result<Tree> {
     let result = fill(&mut tree, archive, &mut work.bytes);
     work.entries = work.entries.saturating_add(tree.entries);
+    work.bytes = work.bytes.saturating_add(tree.holes);
     result.map(|()| tree)
 }
 
@@ -482,14 +485,44 @@ impl Extensions {
     }
 
     fn pax(&self, key: &[u8]) -> io::Result<Option<&[u8]>> {
-        let Some(pax) = &self.pax else {
+        let mut found = None;
+        self.each_pax(|name, value| {
+            if name == key {
+                found = Some(value);
+            }
+        })?;
+        Ok(found)
+    }
+
+    // The size of a sparse file with its holes, or None for any other entry.
+    fn sparse_size(&self) -> io::Result<Option<u64>> {
+        let mut sparse = false;
+        self.each_pax(|name, _| sparse |= name.starts_with(b"GNU.sparse."))?;
+        if !sparse {
             return Ok(None);
+        }
+        // Older versions have the map in other records.
+        let version = (
+            self.pax(b"GNU.sparse.major")?,
+            self.pax(b"GNU.sparse.minor")?,
+        );
+        if version != (Some(b"1"), Some(b"0")) {
+            return Err(invalid("unsupported sparse file in the source archive"));
+        }
+        self.pax(b"GNU.sparse.realsize")?
+            .and_then(|size| std::str::from_utf8(size).ok()?.parse().ok())
+            .map(Some)
+            .ok_or_else(|| invalid("invalid size of a sparse file in the source archive"))
+    }
+
+    fn each_pax<'a>(&'a self, mut each: impl FnMut(&'a [u8], &'a [u8])) -> io::Result<()> {
+        let Some(pax) = &self.pax else {
+            return Ok(());
         };
         // Each record is "<length> <key>=<value>\n", where the decimal length
         // counts the whole record. Values may themselves contain newlines.
         let bad = || invalid("invalid source archive PAX record");
         let mut rest = pax.as_slice();
-        let mut found = None;
         while !rest.is_empty() {
             let space = rest
                 .iter()
@@ -504,12 +537,10 @@ impl Extensions {
                 .ok_or_else(bad)?;
             let record = rest[space + 1..len].strip_suffix(b"\n").ok_or_else(bad)?;
             let eq = record.iter().position(|b| *b == b'=').ok_or_else(bad)?;
-            if &record[..eq] == key {
-                found = Some(&record[eq + 1..]);
-            }
+            each(&record[..eq], &record[eq + 1..]);
             rest = &rest[len..];
         }
-        Ok(found)
+        Ok(())
     }
 
     // GNU names end with a NUL. PAX values take precedence over the header.
@@ -705,6 +736,8 @@ struct Tree {
     content: usize,
     // Names and link targets, which stay in memory.
     held: usize,
+    // Zeros that a sparse file has and the archive does not.
+    holes: usize,
     // Keep regular-file bytes in one buffer (spilling to a temp file when
     // large) so dropping a tree releases its contents cleanly.
     data: Data,
@@ -732,6 +765,7 @@ impl Tree {
             entries: 0,
             content: 0,
             held: 0,
+            holes: 0,
             data: Data::new(),
             top: None,
             limits: TarballLimits {
@@ -796,10 +830,16 @@ impl Tree {
             None => entry.header().mtime().unwrap_or(0),
         };
         self.last_modified = self.last_modified.max(mtime);
+        let sparse = ext.sparse_size()?;
         let header_path = entry.header().path_bytes();
-        let path = Extensions::name(&ext.path, ext.pax(b"path")?)
-            .unwrap_or(&header_path)
-            .to_vec();
+        let path = match sparse {
+            // Every other path is a placeholder for programs that don't know the format.
+            Some(_) => ext
+                .pax(b"GNU.sparse.name")?
+                .ok_or_else(|| invalid("a sparse file in the source archive has no name"))?,
+            None => Extensions::name(&ext.path, ext.pax(b"path")?).unwrap_or(&header_path),
+        }
+        .to_vec();
         let header_link = entry.header().link_name_bytes();
         let link = Extensions::name(&ext.link, ext.pax(b"linkpath")?)
             .or(header_link.as_deref())
@@ -811,15 +851,30 @@ impl Tree {
         if legacy_directory && entry.size() != 0 {
             return Err(invalid("source archive directory has contents"));
         }
+        let regular = matches!(kind, tar::EntryType::Regular | tar::EntryType::Continuous);
+        if sparse.is_some() && (legacy_directory || !regular) {
+            return Err(invalid("unsupported sparse file in the source archive"));
+        }
         let node = match kind {
             tar::EntryType::Directory => Node::Directory(BTreeMap::new()),
             _ if legacy_directory => Node::Directory(BTreeMap::new()),
             tar::EntryType::Regular | tar::EntryType::Continuous => {
                 let executable = entry.header().mode()? & 0o100 != 0;
-                let size = usize::try_from(entry.size()).map_err(|_| content_limit())?;
+                let stored = entry.size();
+                let size =
+                    usize::try_from(sparse.unwrap_or(stored)).map_err(|_| content_limit())?;
                 self.charge(size)?;
+                let mut sparse_file;
+                let mut file: &mut dyn Read = &mut entry;
+                if let Some(size) = sparse {
+                    self.holes = self
+                        .holes
+                        .saturating_add(size.saturating_sub(stored) as usize);
+                    sparse_file = SparseFile::new(file, stored, size)?;
+                    file = &mut sparse_file;
+                }
                 let contents = self.data.read_entry(
-                    &mut entry,
+                    &mut file,
                     size,
                     self.limits.nar_bytes,
                     #[cfg(any(target_os = "linux", target_os = "macos"))]

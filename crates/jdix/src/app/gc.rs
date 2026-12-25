@@ -1,6 +1,7 @@
 //! `jdix store gc`: collection is jdix-flake's, the output upstream's.
 use super::args::{StoreForgetReceipt, StoreGc};
 use super::{Context, Error, Result, dirs, store};
+use jdix_flake::share;
 use jdix_ui::progress::Status;
 
 pub fn forget_receipt(ctx: &Context, cmd: StoreForgetReceipt) -> Result<()> {
@@ -33,7 +34,15 @@ pub fn gc(ctx: &Context, cmd: StoreGc) -> Result<()> {
                 println!("{logical}");
             }
         }
-        println!("{} store paths would be deleted", dead.len());
+        let shared = share::garbage(&root, &dead).unwrap_or_else(|err| {
+            keep_shared(&err);
+            Vec::new()
+        });
+        for path in &shared {
+            println!("{}", path.display());
+        }
+        let count = dead.len() + shared.len();
+        println!("{count} store paths would be deleted");
         return Ok(());
     }
     let deleting = Status::counted("deleting garbage...", dead.len());
@@ -61,10 +70,26 @@ pub fn gc(ctx: &Context, cmd: StoreGc) -> Result<()> {
         count += 1;
     }
     deleting.done();
+    let max = max.map(|max| max.saturating_sub(freed));
+    if max != Some(0) {
+        let deleting = Status::start("deleting unused shared files...");
+        match share::collect(&root, max) {
+            Ok(shared) => {
+                freed += shared.freed_bytes;
+                count += shared.deleted;
+            }
+            Err(err) => keep_shared(&err),
+        }
+        deleting.done();
+    }
     let links = Status::start("deleting unused links...");
     store::forget_stale_roots(&root)?;
     links.done();
     jdix_ui::progress::stop();
     println!("{count} store paths deleted, {} freed", store::human(freed));
     Ok(())
+}
+
+fn keep_shared(err: &jdix_flake::Error) {
+    super::warn(&format!("not deleting shared files: {err}"));
 }

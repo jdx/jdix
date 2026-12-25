@@ -26,6 +26,16 @@ jdix dev -- cargo test
 
 Cache `~/.jdix` and `~/.cache/jdix` across runs for fast warm builds. On self-hosted runners where you control the host, running `jdix store setup` once unlocks zero-relocation `/nix/store` speed.
 
+### Copying a build into an image
+
+Local builds share the files of their signed dependencies in `~/.jdix/jdixs`. So copy all of `~/.jdix` to the same path, or build with `--self-contained`:
+
+```sh
+jdix build --self-contained .#app -o result
+```
+
+The directory that `result` leads into, `~/.jdix/<id>`, then has everything that the build uses, and works alone at the same path.
+
 ### Trust in CI
 
 With `CI` set, `jdix` trusts the project of a command for that run: its `shellHook` runs and its variables apply. It prints a line that says so and records nothing. This doesn't apply to
@@ -143,13 +153,14 @@ You can also change a project and build it again offline, if everything the new 
 - **Throttled & non-blocking:** Routine collection checks at most once every 24 hours (`gc-interval-hours`) and skips silently if another process is using the store. Low-space collection triggered when free space drops below `min-free` bypasses `gc-interval-hours`.
 - **Grace period (LRU):** Keeps unrooted outputs for 7 days since last use (`gc-grace-days`) so recently reused `jdix run`, `jdix x`, and `jdix dev` closures stay warm.
 - **Disk-space thresholds:** Honors `min-free` and `max-free` (from `config.toml` or `nix.conf`), evicting oldest unrooted outputs when free space drops below `min-free`.
-- **Local builds:** Keeps the signed objects that a local build used as long as the build's directory in `local` exists, so that the next edit needs no download. An earlier jdix (1.5 or older) that uses the same directory doesn't know about them and may remove them. They are then downloaded again.
+- **Local builds:** Keeps the signed objects that a local build used as long as the build's directory in `local` exists, so that the next edit needs no download. An earlier jdix (1.5 or older) that uses the same directory doesn't know about them and may remove them. They are then downloaded again. No collection removes the directories in `local` themselves: every build after an edit adds one, with its own sources, downloads and outputs.
+- **Shared files:** Deletes a signed dependency in `~/.jdix/jdixs` once no remaining build uses it. If the list of what a build uses (`shared.json`) can't be read, it deletes nothing there and `jdix store gc` says why.
 - **Opt-out:** Set `auto-gc = false` in `$XDG_CONFIG_HOME/jdix/config.toml` or export `JDIX_AUTO_GC=false`.
 
 You can also run collection manually at any time:
 
 ```sh
-# Reclaim unreferenced store objects immediately
+# Delete the outputs that no link or running program uses, without the grace period
 jdix store gc
 
 # Preview what would be removed without deleting anything
@@ -158,5 +169,7 @@ jdix store gc --dry-run
 # Inspect store paths, NAR hashes, references, and closure sizes
 jdix store info .#default
 ```
+
+`jdix store gc` leaves the build directories in `local` and the signed objects as downloaded (`runtime/store`) alone. The automatic collection removes such downloads once no output, development shell or local build needs them.
 
 When used through `mise`, automatic GC, `mise prune`, and `mise nix store gc` operate on the same shared store while preserving active tool installs, `[packages]` library groups, and live flake roots.

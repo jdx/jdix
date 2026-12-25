@@ -4,6 +4,7 @@ use super::*;
 use crate::FlakeSources;
 use crate::sources::fetch::authenticated_pins;
 use jdix_nix_eval::locked_inputs;
+use jdix_store::source::{nar_from_files, nar_hash};
 use serde_json::json;
 
 const HASH: &str = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
@@ -373,6 +374,131 @@ fn deep_locks_need_little_memory() {
         .to_string();
     assert_eq!(error, "flake.lock: its inputs are nested too deeply");
     assert!(peak() - before < LIMIT);
+}
+
+// `count` inputs, each `value`.
+fn many(count: usize, value: &str) -> String {
+    (0..count).map(|i| format!("a{i} = {value}; ")).collect()
+}
+
+const TOO_LONG: &str =
+    "flake.nix: the names of its inputs and of the overrides below them are too long";
+
+#[test]
+fn long_names_of_overrides_are_bounded() {
+    let flake = |name: usize, count: usize, value: &str| {
+        let (name, below) = ("n".repeat(name), many(count, value));
+        format!("{{ inputs.{name}.inputs = {{ {below}}}; outputs = _: {{ }}; }}")
+    };
+    let resolve = |flake: &str| {
+        let locker = FlakeLocker::new(flake, None);
+        let outcome = locker.resolve(|_| -> io::Result<io::Empty> { panic!("asked") });
+        outcome.unwrap_err().to_string()
+    };
+    let overrides = |flake: &str| declare::overrides(flake, "", &PathBudget::new());
+    let references = |flake: &str| declare::references(flake, "", &PathBudget::new());
+    let long = flake(100_000, 1_000, "{ }");
+    assert_eq!(resolve(&long), TOO_LONG);
+    assert_eq!(overrides(&long).unwrap_err().to_string(), TOO_LONG);
+    assert_eq!(references(&long).unwrap_err().to_string(), TOO_LONG);
+
+    let target = "t/".repeat(7_000);
+    let long = flake(1, 400, "{ follows = f; }").replacen(
+        "{ inputs",
+        &format!("let f = \"{target}t\"; in {{ inputs"),
+        1,
+    );
+    assert_eq!(resolve(&long), TOO_LONG);
+    assert_eq!(overrides(&long).unwrap_err().to_string(), TOO_LONG);
+    assert_eq!(references(&long).unwrap_err().to_string(), TOO_LONG);
+    let named = own::names_input(&long, "", &["x".into()], &reference::Attrs::new());
+    let error = named.unwrap_err();
+    assert_eq!(error.to_string(), TOO_LONG);
+    // The root is no input.
+    assert_eq!(in_input(&[], error).to_string(), TOO_LONG);
+
+    let small = "{ inputs.a.url = \"path:./sub\"; outputs = _: { }; }";
+    let source = |root: &str| {
+        let files = [("flake.nix", root), ("sub/flake.nix", long.as_str())];
+        nar_from_files(files.map(|(name, text)| (name, text.as_bytes(), false))).unwrap()
+    };
+    let nar = source(&long);
+    let files = LargeSource::verify(&nar, &nar_hash(&nar)).unwrap();
+    let root = own::Place::of_root(&files, "", &long).unwrap();
+    let error = own::OwnFlakes::of_root(&root, &long, &PathBudget::new()).err();
+    assert_eq!(error.unwrap().to_string(), TOO_LONG);
+
+    let nar = source(small);
+    let files = LargeSource::verify(&nar, &nar_hash(&nar)).unwrap();
+    let root = own::Place::of_root(&files, "", small).unwrap();
+    let paths = PathBudget::new();
+    let mut flakes = own::OwnFlakes::of_root(&root, small, &paths).unwrap();
+    let relative = json!({ "type": "path", "path": "./sub" });
+    let lock = json!({ "version": 7, "root": "root", "nodes": {
+        "root": { "inputs": { "a": "a" } },
+        "a": { "locked": relative, "original": relative, "parent": [] } } });
+    let lock = Graph::parse(&lock.to_string()).unwrap();
+    let node = lock.nodes.iter().find(|node| !node.original.is_empty());
+    let error = flakes.read_relative(&["a".into()], &[], node.unwrap(), &paths);
+    assert_eq!(error.unwrap_err().to_string(), TOO_LONG);
+
+    let large = flake(200, 5_000, "{ follows = \"\"; }");
+    let error = resolve(&large);
+    assert!(error.starts_with("not supported: input 'nnn"), "{error}");
+    assert_eq!(overrides(&large).unwrap().len(), 5_000);
+}
+
+// A flake with one input by a long name, whose flake is `below`.
+#[cfg(target_os = "linux")]
+fn long_input(below: &str, lock: Option<&Value>) -> (tempfile::TempDir, String) {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("flake.nix"), below).unwrap();
+    if let Some(lock) = lock {
+        std::fs::write(dir.path().join("flake.lock"), lock.to_string()).unwrap();
+    }
+    let (name, url) = ("n".repeat(100_000), dir.path().display());
+    let flake = format!("{{ inputs.{name}.url = \"path:{url}\"; outputs = _: {{ }}; }}");
+    (dir, flake)
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn inputs_below_a_long_name_need_little_memory() {
+    // Other tests can run in this process.
+    const LIMIT: usize = 1 << 30;
+    let resolve = |flake: &str| {
+        let locker = FlakeLocker::new(flake, None);
+        let outcome = locker.resolve(|_| -> io::Result<io::Empty> { panic!("asked") });
+        outcome.unwrap_err().to_string()
+    };
+    let before = peak();
+    let names: Vec<_> = (0..15_000).map(|i| format!("a{i}")).collect();
+    let below = format!("{{ outputs = {{ {}, ... }}: {{ }}; }}", names.join(", "));
+    let (_dir, flake) = long_input(&below, None);
+    let error = resolve(&flake);
+    assert!(peak() - before < LIMIT, "{}", peak() - before);
+    assert_eq!(error, TOO_LONG);
+
+    let below = many(15_000, "{ }");
+    let below = format!("{{ inputs = {{ {below}}}; outputs = _: {{ }}; }}");
+    let (_dir, flake) = long_input(&below, None);
+    let error = resolve(&flake);
+    assert!(peak() - before < LIMIT, "{}", peak() - before);
+    assert!(error.ends_with("such as 'github:NixOS/nixpkgs/nixos-unstable'"));
+
+    let follows = (0..15_000).map(|i| (format!("a{i}"), json!(["b"])));
+    let inputs: serde_json::Map<_, _> = follows.chain([("b".into(), json!("b"))]).collect();
+    let local = json!({ "type": "path", "path": "/x" });
+    let lock = json!({
+        "nodes": { "root": { "inputs": { "c": "c" } }, "c": { "inputs": inputs,
+            "locked": local, "original": local }, "b": { "locked": local, "original": local } },
+        "root": "root", "version": 7
+    });
+    let below = "{ inputs.c.url = \"path:/x\"; outputs = _: { }; }";
+    let (_dir, flake) = long_input(below, Some(&lock));
+    let error = resolve(&flake);
+    assert_eq!(error, "flake.lock: its inputs are nested too deeply");
+    assert!(peak() - before < LIMIT, "{}", peak() - before);
 }
 
 #[test]

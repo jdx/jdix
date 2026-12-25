@@ -57,7 +57,7 @@ const FORMAT: u32 = 2;
 const MANIFEST_LIMIT: u64 = 1 << 30;
 /// Relocation allows 256 levels below each object's root, which is one
 /// level below the prefix this walk starts from.
-const MAX_DEPTH: usize = 257;
+pub(crate) const MAX_DEPTH: usize = 257;
 
 /// Check an existing `prefix` that holds `closure` with `full`, or by its
 /// fingerprint when `check` allows and nothing changed since it was taken.
@@ -122,6 +122,98 @@ pub(crate) fn sealed(prefix: &Path, manifest: &Path, report: &Report) -> io::Res
     crate::tree::check_host(prefix, &walked.paths)?;
     settle(&private_parent(manifest)?, &walked)?;
     write(manifest, &binding(prefix, &closure), report, &walked.bytes)
+}
+
+/// An object of a directory that many prefixes share, with its own manifest.
+pub(crate) struct Alone<'a> {
+    pub(crate) object: &'a StoreObject,
+    pub(crate) path: PathBuf,
+    pub(crate) manifest: PathBuf,
+}
+
+impl Alone<'_> {
+    fn binding(&self) -> Vec<u8> {
+        binding(&self.path, std::slice::from_ref(self.object))
+    }
+
+    /// Whether nothing changed since the object was recorded.
+    pub(crate) fn unchanged(&self) -> bool {
+        read(&self.manifest, &self.binding())
+            .is_some_and(|(_, recorded)| unchanged(&self.path, &recorded))
+    }
+
+    /// Whether the entry of the object itself is as recorded, without a look at what
+    /// is in it. Without a manifest, whether there is one. The caller checked that
+    /// nobody else can write where the manifest is.
+    fn in_place(&self) -> bool {
+        let mut now = Vec::new();
+        if describe(&self.path, &[], &mut now).is_err() {
+            return false;
+        }
+        let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+        let mut file = match rustix::fs::open(&self.manifest, flags, Mode::empty()) {
+            Ok(file) => File::from(file),
+            Err(error) => return error == rustix::io::Errno::NOENT,
+        };
+        // The report has no objects, and the first entry is the object.
+        let mut expected = self.binding();
+        put_report(&mut expected, &Report::default());
+        let mut start = vec![0; expected.len() + size_of::<u64>() + now.len()];
+        file.read_exact(&mut start).is_ok() && start.starts_with(&expected) && start.ends_with(&now)
+    }
+}
+
+/// Whether each of `objects`, with their manifests in `dir`, is [Alone::in_place].
+pub(crate) fn in_place<'a>(dir: &Path, objects: impl IntoIterator<Item = Alone<'a>>) -> bool {
+    let probe = dir.join("manifest");
+    let mut objects = objects.into_iter();
+    private_parent(&probe).is_ok() && objects.all(|object| object.in_place())
+}
+
+/// Run `check`, which vouches for every byte of some of `objects` and returns whether
+/// it did for each, and record those that did not change meanwhile. All are
+/// on one file system, and `dir` holds the manifests. What can't be recorded has every
+/// byte read again next time. What the check refused is never [Alone::in_place] until
+/// a later check or repair vouches for it, even if this process ends before that.
+pub(crate) fn recording<T>(
+    dir: &Path,
+    objects: &[Alone<'_>],
+    check: impl FnOnce() -> io::Result<T>,
+    vouched: impl Fn(&T, &StoreObject) -> bool,
+) -> io::Result<T> {
+    let before: Vec<_> = (objects.iter())
+        .map(|object| walk(&object.path, false).ok())
+        .collect();
+    // Before anything is read, as in [reuse]. One wait is enough for all.
+    let newest = before.iter().flatten().max_by_key(|walk| walk.newest);
+    let settled = newest.is_some_and(|newest| {
+        let same = (before.iter().flatten()).all(|walk| walk.dev == newest.dev);
+        same && settle(dir, newest).is_ok()
+    });
+    let checked = check()?;
+    for (object, before) in objects.iter().zip(before) {
+        if !vouched(&checked, object.object) {
+            refuse(&object.manifest);
+            continue;
+        }
+        let recorded = settled
+            && before.is_some_and(|before| {
+                snapshot(&object.path).is_ok_and(|after| after == before.bytes)
+                    && write_with(
+                        &object.manifest,
+                        &object.binding(),
+                        &Report::default(),
+                        &before.bytes,
+                        // One that a crash damages matches nothing.
+                        false,
+                    )
+                    .is_ok()
+            });
+        if !recorded {
+            forget(&object.manifest);
+        }
+    }
+    Ok(checked)
 }
 
 /// What a manifest is bound to.
@@ -409,6 +501,16 @@ fn read(path: &Path, binding: &[u8]) -> Option<(Report, Vec<u8>)> {
 
 /// Replace the manifest at `path` atomically, readable by the owner alone.
 fn write(path: &Path, binding: &[u8], report: &Report, snapshot: &[u8]) -> io::Result<()> {
+    write_with(path, binding, report, snapshot, true)
+}
+
+fn write_with(
+    path: &Path,
+    binding: &[u8],
+    report: &Report,
+    snapshot: &[u8],
+    sync: bool,
+) -> io::Result<()> {
     let parent = private_parent(path)?;
     if !replaceable(path) {
         return Err(invalid("a file that is not a fingerprint is in the way"));
@@ -441,12 +543,29 @@ fn write(path: &Path, binding: &[u8], report: &Report, snapshot: &[u8]) -> io::R
     let written = rustix::fs::fchmod(&file, Mode::from_raw_mode(0o600))
         .map_err(io::Error::from)
         .and_then(|()| file.write_all(&bytes))
-        .and_then(|()| file.sync_all())
+        .and_then(|()| match sync {
+            true => file.sync_all(),
+            false => Ok(()),
+        })
         .and_then(|()| fs::rename(&temporary, path));
     if written.is_err() {
         let _ = fs::remove_file(&temporary);
     }
     written
+}
+
+/// Leave a manifest at `path` that matches nothing.
+fn refuse(path: &Path) {
+    let cut = || {
+        // On a full disk.
+        let file = File::options().write(true).open(path)?;
+        file.set_len(MAGIC.len() as u64)
+    };
+    if write_with(path, MAGIC, &Report::default(), &[], false).is_err()
+        && (private_parent(path).is_err() || !replaceable(path) || cut().is_err())
+    {
+        forget(path);
+    }
 }
 
 /// Remove the manifest at `path`, if it is one in a private directory.

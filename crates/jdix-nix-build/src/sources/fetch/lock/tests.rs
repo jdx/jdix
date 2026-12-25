@@ -2,7 +2,7 @@
 //! protocol version 2 ref listings written here, a local repository created
 //! with gix, and expected output recorded from Nix 2.36.1.
 
-use super::graph::Graph;
+use super::graph::{Graph, PathBudget};
 use super::*;
 use flate2::{Compression, write::GzEncoder};
 use sha2::{Digest, Sha256};
@@ -1721,7 +1721,7 @@ fn the_parameters_of_a_download_are_recorded_and_evaluated() {
                 fake.bodies.insert(url, bytes.clone());
             }
             // Also if the lock has an entry for it.
-            let original = declare::inputs(&flake, "").unwrap()["t"]
+            let original = declare::inputs(&flake, "", &PathBudget::new()).unwrap()["t"]
                 .reference
                 .clone()
                 .unwrap();
@@ -1879,7 +1879,7 @@ fn a_query_is_locked_and_compared_as_nix_writes_it() {
         ] {
             let twice = one(&format!("?{first}&{second}"), "");
             let once = one(&format!("?{first}"), "");
-            let original = declare::inputs(&once, "").unwrap()["t"]
+            let original = declare::inputs(&once, "", &PathBudget::new()).unwrap()["t"]
                 .reference
                 .clone()
                 .unwrap();

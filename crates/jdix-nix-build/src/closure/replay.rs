@@ -4,7 +4,7 @@ use super::{
     Body, BuildDirs, CacheTransport, FixedOutputNars, Goal, LocalInputs, PlanOptions,
     SharedTransport, Transport, execute::Realization,
 };
-use crate::derivation::store::relocation_trees;
+use crate::derivation::store::{relocation_trees, shared_objects};
 use crate::sources::SourceNar;
 use crate::{
     BuildCache, BuildError, ClosurePlan, ClosureReport, DevShellPlan, FetchedOutput, LocalBuild,
@@ -15,7 +15,7 @@ use jdix_nix_eval::verified::FlakeClosure;
 use jdix_store::{Client, source::SourceSnapshot};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Read};
 use std::path::Path;
 
@@ -166,6 +166,60 @@ impl LocalPackage {
     pub fn verify_relocated(&self, prefix: &Path) -> Result<jdix_relocate::Report, BuildError> {
         let trees = relocation_trees(&self.result.closure);
         Ok(jdix_relocate::verify_relocated_trees(&trees, prefix)?)
+    }
+
+    /// The objects of the package's closure that a binary cache signed and whose
+    /// whole closure is signed too, for a private directory `dir` where
+    /// other packages use them as well. Everything else, first of all the package
+    /// itself, belongs in the prefix. `Unsupported` as for
+    /// [jdix_relocate::SharedObjects::new], if nothing can be shared, or if the
+    /// package itself is a link: following it from the prefix must not lead out of
+    /// that, or nobody can tell which prefix a link to the package belongs to.
+    pub fn shared_objects(&self, dir: &Path) -> Result<jdix_relocate::SharedObjects, BuildError> {
+        let mut closure = self.result.closure.iter();
+        let package = closure.find(|object| object.store_path == self.plan.store_path);
+        if package.is_none_or(|package| package.path.is_symlink()) {
+            let link = "the package is a link";
+            return Err(io::Error::new(io::ErrorKind::Unsupported, link).into());
+        }
+        let signed: BTreeMap<_, _> = (self.plan.signed_objects())
+            .map(|object| (object.store_path.as_str(), object))
+            .collect();
+        let dependencies = (self.result.closure.iter())
+            .filter(|object| object.store_path != self.plan.store_path)
+            .filter(|object| signed.get(object.store_path.as_str()) == Some(object));
+        shared_objects(dir, dependencies)
+    }
+
+    /// Relocate the objects of the package that are not in `shared`, from
+    /// [Self::shared_objects], into the empty private `prefix`. The shared ones must
+    /// be in their directory before anything runs.
+    pub fn relocate_beside(
+        &self,
+        shared: &jdix_relocate::SharedObjects,
+        prefix: &Path,
+    ) -> Result<jdix_relocate::Report, BuildError> {
+        Ok(shared.relocate_trees(&self.own_trees(shared), prefix)?)
+    }
+
+    /// Check a prefix that [Self::relocate_beside] wrote, as
+    /// [Self::verify_relocated] does for one with the whole closure. Check
+    /// the shared objects with [jdix_relocate::SharedObjects::check].
+    pub fn verify_beside(
+        &self,
+        shared: &jdix_relocate::SharedObjects,
+        prefix: &Path,
+    ) -> Result<jdix_relocate::Report, BuildError> {
+        Ok(shared.verify_trees(&self.own_trees(shared), prefix)?)
+    }
+
+    fn own_trees(
+        &self,
+        shared: &jdix_relocate::SharedObjects,
+    ) -> Vec<(jdix_relocate::StoreObject, std::path::PathBuf)> {
+        let shared: BTreeSet<_> = shared.objects().map(|(o, _)| &o.store_path).collect();
+        let own = self.result.closure.iter();
+        relocation_trees(own.filter(|object| !shared.contains(&object.store_path)))
     }
 
     #[cfg(target_os = "linux")]
@@ -932,6 +986,7 @@ impl RecordedPlan {
         let mut cache = BuildCache::recording();
         let result = self.plan.realize_with_fetcher(&mut cache, upstream)?;
         let shell = DevShellPlan::new(closure, &result.closure)?;
+        let shell = shell.with_signed(self.plan.signed_objects());
         Ok((shell, Self::receipt(self.inputs, cache, result.fetched)))
     }
 
@@ -1108,8 +1163,10 @@ impl LocalBuildReceipt {
         dirs: BuildDirs<'_>,
         options: PlanOptions<'_>,
     ) -> Result<DevShellPlan, BuildError> {
-        let (_, result) = self.restore(root, closure, Target::DevShell, client, dirs, options)?;
-        DevShellPlan::new(closure, &result.closure)
+        let (plan, result) =
+            self.restore(root, closure, Target::DevShell, client, dirs, options)?;
+        let shell = DevShellPlan::new(closure, &result.closure)?;
+        Ok(shell.with_signed(plan.signed_objects()))
     }
 
     /// Recheck the exact producer output against the independently trusted
