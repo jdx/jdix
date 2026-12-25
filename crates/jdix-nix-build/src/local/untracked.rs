@@ -120,7 +120,8 @@ fn untracked(checkout: &Path, path: &str, missing: &str) -> Option<(String, bool
     } else {
         missing
     };
-    if wanted.chars().any(char::is_control) {
+    // No command that a shell reads back names such a file.
+    if wanted.ends_with('\n') {
         return None;
     }
     let mut host = checkout.to_owned();

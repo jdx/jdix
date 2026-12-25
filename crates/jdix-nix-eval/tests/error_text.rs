@@ -87,3 +87,55 @@ fn values_keep_the_text_of_an_error() {
         r#"{"success":false,"value":false}"#
     );
 }
+
+#[test]
+fn the_command_to_track_a_file_is_quoted_for_a_shell() {
+    let command = |path: &str, repository: &str, ignored| {
+        let error = Error::UntrackedSource {
+            path: path.into(),
+            repository: repository.into(),
+            ignored,
+        };
+        let text = error.to_string();
+        let (_, command) = text.split_once("run:\n\n").unwrap();
+        command.to_owned()
+    };
+    for (path, repository, expected) in [
+        // As Nix prints it.
+        (
+            "dir/é x.nix",
+            "/a b",
+            r#"git -C "/a b" add -N "dir/é x.nix""#,
+        ),
+        ("it's.nix", "/a", r#"git -C "/a" add -N "it's.nix""#),
+        (
+            "\"$(x)`y`'.nix",
+            "/$HOME",
+            r#"git -C '/$HOME' add -N '"$(x)`y`'\''.nix'"#,
+        ),
+        (
+            "a\u{1b}[2J",
+            "/a",
+            r#"git -C "/a" --literal-pathspecs add -N -- "$(printf 'a\033[2J')""#,
+        ),
+        (
+            "-f",
+            "/a",
+            r#"git -C "/a" --literal-pathspecs add -N -- "-f""#,
+        ),
+        (
+            ":x",
+            "/a",
+            r#"git -C "/a" --literal-pathspecs add -N -- ":x""#,
+        ),
+        (
+            "[a]*.nix",
+            "/a",
+            r#"git -C "/a" --literal-pathspecs add -N -- "[a]*.nix""#,
+        ),
+    ] {
+        assert_eq!(command(path, repository, false), expected);
+        let forced = expected.replacen("add -N", "add -f -N", 1);
+        assert_eq!(command(path, repository, true), forced);
+    }
+}

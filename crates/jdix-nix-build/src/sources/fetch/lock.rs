@@ -2098,9 +2098,9 @@ impl Prefetched {
     pub fn message(&self) -> String {
         format!(
             "Downloaded '{}' to '{}' (hash '{}').",
-            self.locked_url(),
-            self.store_path,
-            self.nar_hash
+            printable_text(&self.locked_url()),
+            printable_text(&self.store_path),
+            printable_text(&self.nar_hash)
         )
     }
 

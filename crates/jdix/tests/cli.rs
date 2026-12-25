@@ -1920,6 +1920,51 @@ fn flake_metadata_and_show() {
     assert!(text.contains("app: no description\n"), "{text}");
 }
 
+/// The text of a flake cannot change what the terminal shows, and JSON has it as it is.
+#[test]
+fn flake_texts_are_shown_with_control_characters_as_escapes() {
+    let fx = Fixture::new();
+    let dir = fx.base.join("escapes");
+    fs::create_dir(&dir).unwrap();
+    let text = "one\n\ttwo\u{1b}[2J\u{202e}";
+    let nix = format!(
+        "{{ description = \"{text}\"; outputs = _: {{ templates.\"a\u{1b}[2J\".description = \"{text}\"; }}; }}"
+    );
+    fs::write(dir.join("flake.nix"), nix).unwrap();
+    let run = |args: &[&str]| {
+        let out = fx.shim().current_dir(&dir).args(args).output().unwrap();
+        assert!(
+            !(stdout(&out) + &stderr(&out)).contains(['\u{1b}', '\u{202e}'])
+                || args.contains(&"--json"),
+            "{args:?}: {out:?}"
+        );
+        out
+    };
+    let url = format!("path:{}", dir.display());
+    let shown = "one\n\ttwo\\u{1b}[2J\\u{202e}\n";
+
+    let out = run(&["flake", "metadata", &url]);
+    assert_success(&out);
+    let expected = format!("\nDescription:   {shown}Path: ");
+    assert!(stdout(&out).contains(&expected), "{}", stdout(&out));
+    let out = run(&["flake", "metadata", "--json", &url]);
+    let json: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(json["description"], text);
+
+    let out = run(&["flake", "show", &url]);
+    assert_success(&out);
+    let expected = format!("└───a\\u{{1b}}[2J: template: {shown}");
+    assert!(stdout(&out).contains(&expected), "{}", stdout(&out));
+    let out = run(&["flake", "show", "--json", &url]);
+    let json: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(json["templates"]["a\u{1b}[2J"]["description"], text);
+
+    let out = run(&["eval", "--expr", &format!("throw \"{text}\"")]);
+    assert!(!out.status.success());
+    let expected = "one\n       \ttwo\\u{1b}[2J\\u{202e}";
+    assert!(stderr(&out).contains(expected), "{}", stderr(&out));
+}
+
 #[test]
 fn path_info_reports_verified_metadata() {
     let fx = Fixture::cached();

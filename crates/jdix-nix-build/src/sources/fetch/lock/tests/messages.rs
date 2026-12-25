@@ -506,10 +506,12 @@ fn one_name_through_every_way_out() {
         repository: repository.into(),
         ignored: true,
     };
-    assert_eq!(
-        show(untracked(NAME, NAME)),
-        untracked(SHOWN, SHOWN).to_string()
-    );
+    let text = show(untracked(NAME, NAME));
+    let start = format!("Path '{SHOWN}' in the repository \"{SHOWN}\" is not tracked");
+    assert!(text.starts_with(&start), "{text:?}");
+    let word = jdix_core::printable::shell_quoted(NAME);
+    let command = format!("\n\ngit -C {word} --literal-pathspecs add -f -N -- {word}");
+    assert!(text.ends_with(&command), "{text:?}");
     // Ordinary texts stay the same, with the command to copy and the lines of a throw.
     for ordinary in [
         || Error::UntrackedSource {
@@ -585,11 +587,14 @@ fn a_flake_cannot_choose_the_prefix() {
         "invalid build input: flake package: checking flake inputs: flake node \"github:o/r/x\": \
          invalid flake lock structure\n  while evaluating the binding at f\\u{a}error: x:1:2"
     );
-    // A build log keeps its lines.
-    assert_eq!(
-        BuildError::Invalid("builder:\n\ta\u{1b}[0m".into()).to_string(),
-        "invalid build input: builder:\n\ta\u{1b}[0m"
-    );
+    // Only the output of a shell's setup keeps its lines.
+    let setup = "development shell setup failed (exit status: 1): a";
+    for (text, shown) in [(setup, "\n\t\\u{1b}[0m"), ("a", r"\u{a}\u{9}\u{1b}[0m")] {
+        assert_eq!(
+            BuildError::Invalid(text.to_owned() + "\n\t\u{1b}[0m").to_string(),
+            format!("invalid build input: {text}{shown}")
+        );
+    }
     // The label of a repository is not the start of the message.
     let limits = TarballLimits {
         nar_bytes: 1,

@@ -229,8 +229,8 @@ impl BuildError {
 /// because a new variant would break callers that match all of them.
 ///
 /// Such a message quotes names, URLs and other text that a downloaded flake chooses, so
-/// this one place escapes its control characters. Other messages can have lines of a
-/// build log and stay as they are.
+/// this one place escapes its control characters. Only an evaluation error and the output
+/// of a development shell's setup keep their lines.
 struct Message<'a> {
     text: &'a str,
     /// What comes before a message about a derivation.
@@ -278,6 +278,11 @@ impl std::fmt::Display for Message<'_> {
         ]) {
             return write!(f, "{}{}", self.derivation, lines());
         }
+        // The end of what setup printed.
+        if starts(&["development shell setup failed ("]) {
+            let text = printable::printable_lines(&text.to_string());
+            return write!(f, "{}{text}", self.derivation);
+        }
         let prefix = if starts(&["flake.lock", "the new flake.lock"]) {
             ""
         } else if starts(&[
@@ -292,14 +297,20 @@ impl std::fmt::Display for Message<'_> {
         ]) {
             self.input
         } else {
-            return write!(f, "{}{text}", self.derivation);
+            self.derivation
         };
-        write!(
-            f,
-            "{prefix}{}",
-            printable::printable_text(&text.to_string())
-        )
+        write!(f, "{prefix}{}", shown(text))
     }
+}
+
+/// Text from a derivation or about it, on one line and without what may be a secret.
+fn shown(text: impl std::fmt::Display) -> String {
+    printable::printable_text(&Redacted(text).to_string())
+}
+
+/// A path on one line. Its URLs, if any, are part of its name.
+fn shown_path(path: &std::path::Path) -> String {
+    printable::printable_text(&path.to_string_lossy())
 }
 
 /// `text` with control characters and text direction marks as escapes, so that
@@ -315,9 +326,9 @@ pub enum BuildError {
     #[cfg(target_os = "macos")]
     #[error(transparent)]
     DevShellCleanup(Box<DevShellCleanup>),
-    #[error("invalid or unsupported derivation JSON: {}", Redacted(.0))]
+    #[error("invalid or unsupported derivation JSON: {}", shown(.0))]
     Json(#[from] serde_json::Error),
-    #[error("invalid or unsupported derivation JSON in {drv}: {}", Redacted(.source))]
+    #[error("invalid or unsupported derivation JSON in {}: {}", printable_text(.drv), shown(.source))]
     DerivationJson {
         drv: String,
         #[source]
@@ -331,21 +342,21 @@ pub enum BuildError {
     Eval(jdix_nix_eval::Error),
     #[error("{}", Message::new(.0, "invalid build input: ", ""))]
     Invalid(String),
-    #[error("private build directory already exists: {0}")]
+    #[error("private build directory already exists: {}", shown_path(.0))]
     Occupied(PathBuf),
     #[error("builder failed with {0}")]
     Failed(ExitStatus),
-    #[error("invalid private output: {0}")]
+    #[error("invalid private output: {}", shown_path(.0))]
     Output(PathBuf),
-    #[error("output {output} references {reference}, which relocation cannot map")]
+    #[error("output {} references {}, which relocation cannot map", shown_path(.output), printable_text(.reference))]
     Reference { output: PathBuf, reference: String },
     /// Like Nix, outputs of one derivation may refer to each other only
     /// without a cycle.
-    #[error("cycle detected in the references of output {output} from output {from}")]
+    #[error("cycle detected in the references of output {} from output {}", printable_text(.output), printable_text(.from))]
     OutputCycle { output: String, from: String },
-    #[error("output {output} is not allowed to refer to {}", .paths.join(", "))]
+    #[error("output {} is not allowed to refer to {}", printable_text(.output), printable_text(&.paths.join(", ")))]
     Disallowed { output: String, paths: Vec<String> },
-    #[error("output {output} is too large at {size} bytes; the limit is {limit} bytes")]
+    #[error("output {} is too large at {size} bytes; the limit is {limit} bytes", printable_text(.output))]
     TooLarge {
         output: String,
         size: u64,
@@ -353,13 +364,13 @@ pub enum BuildError {
     },
     #[error(transparent)]
     Sandbox(#[from] SandboxError),
-    #[error("private build I/O: {}", Redacted(.0))]
+    #[error("private build I/O: {}", shown(.0))]
     Io(#[from] std::io::Error),
-    #[error("fixed-output derivation {drv}: {}", Redacted(.reason))]
+    #[error("fixed-output derivation {}: {}", printable_text(.drv), shown(.reason))]
     Fixed { drv: String, reason: String },
-    #[error("binary cache: {}", Redacted(.0))]
+    #[error("binary cache: {}", shown(.0))]
     Cache(#[from] jdix_store::Error),
-    #[error("fetching {}: {}", printable::printable_text(&redact::url(.url)), printable::printable_text(&Redacted(.source).to_string()))]
+    #[error("fetching {}: {}", printable_text(&redact::url(.url)), shown(.source))]
     Fetch {
         url: String,
         #[source]
@@ -373,9 +384,7 @@ impl BuildError {
     /// or a server in it.
     pub(crate) fn reason(&self) -> Option<String> {
         match self {
-            Self::Unsupported(text) | Self::Invalid(text) => {
-                Some(printable::printable_text(&Redacted(text).to_string()))
-            }
+            Self::Unsupported(text) | Self::Invalid(text) => Some(shown(text)),
             _ => None,
         }
     }
@@ -644,6 +653,107 @@ mod secret_tests {
         let source = io::Error::new(io::ErrorKind::TimedOut, "late");
         let error = BuildError::fetch("https://h.example/x", source);
         assert_eq!(error.to_string(), "fetching https://h.example/x: late");
+    }
+}
+
+#[cfg(test)]
+mod printable_tests {
+    use super::BuildError;
+    use std::io;
+
+    const NAME: &str = "a\u{1b}[2J\nerror: \u{202e}b'";
+    const SHOWN: &str = r"a\u{1b}[2J\u{a}error: \u{202e}b'";
+
+    #[test]
+    fn no_text_of_a_derivation_controls_the_terminal() {
+        let name = || NAME.to_owned();
+        let io = || io::Error::other(NAME);
+        let json = || <serde_json::Error as serde::de::Error>::custom(NAME);
+        let cases = [
+            (BuildError::Json(json()), 1),
+            (
+                BuildError::DerivationJson {
+                    drv: name(),
+                    source: json(),
+                },
+                2,
+            ),
+            (BuildError::Unsupported(name()), 1),
+            (BuildError::Invalid(format!("bad store name {NAME}")), 1),
+            (BuildError::Occupied(NAME.into()), 1),
+            (BuildError::Output(NAME.into()), 1),
+            (
+                BuildError::Reference {
+                    output: NAME.into(),
+                    reference: name(),
+                },
+                2,
+            ),
+            (
+                BuildError::OutputCycle {
+                    output: name(),
+                    from: name(),
+                },
+                2,
+            ),
+            (
+                BuildError::Disallowed {
+                    output: name(),
+                    paths: vec![name(), name()],
+                },
+                3,
+            ),
+            (
+                BuildError::TooLarge {
+                    output: name(),
+                    size: 2,
+                    limit: 1,
+                },
+                1,
+            ),
+            (BuildError::Io(io()), 1),
+            (
+                BuildError::Fixed {
+                    drv: name(),
+                    reason: name(),
+                },
+                2,
+            ),
+            (
+                BuildError::Cache(jdix_store::Error::Fetch {
+                    key: name(),
+                    source: io(),
+                }),
+                2,
+            ),
+        ];
+        for (error, names) in cases {
+            let text = error.to_string();
+            assert_eq!(text.matches(SHOWN).count(), names, "{text:?}");
+            assert_eq!(super::printable_text(&text), text);
+        }
+    }
+
+    #[test]
+    fn what_a_setup_printed_keeps_its_lines() {
+        let start = "development shell setup failed (exit status: 1): ";
+        let error = BuildError::Invalid(format!("{start}one\n\ttwo\r\n\u{1b}[2J\u{202e}three"));
+        let shown = "one\n\ttwo\r\n\\u{1b}[2J\\u{202e}three";
+        let expected = format!("invalid build input: {start}{shown}");
+        assert_eq!(error.to_string(), expected);
+    }
+
+    #[test]
+    fn ordinary_names_stay_as_they_are() {
+        let error = BuildError::Disallowed {
+            output: "out".into(),
+            paths: vec!["/nix/store/a".into(), "é \"b\"".into()],
+        };
+        let text = r#"output out is not allowed to refer to /nix/store/a, é "b""#;
+        assert_eq!(error.to_string(), text);
+        let error = BuildError::Occupied("/s/é b".into());
+        let text = "private build directory already exists: /s/é b";
+        assert_eq!(error.to_string(), text);
     }
 }
 

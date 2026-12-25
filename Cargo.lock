@@ -1964,6 +1964,7 @@ dependencies = [
  "flate2",
  "gix",
  "hex",
+ "jdix-core",
  "jdix-flake",
  "jdix-nix-build",
  "jdix-nix-eval",

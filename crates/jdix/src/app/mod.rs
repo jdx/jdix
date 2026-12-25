@@ -40,6 +40,7 @@ mod update_check;
 mod watchdog;
 
 // The orchestration lives in jdix-flake; jdix formats its results.
+use jdix_core::printable::printable_lines;
 use jdix_flake::http::redact_text;
 use jdix_flake::{devenv, flakeref, realise, source, store};
 
@@ -300,7 +301,9 @@ pub fn sorted(mut value: serde_json::Value) -> serde_json::Value {
 }
 
 pub fn warn(message: &str) {
-    jdix_ui::progress::eprintln(&redact_text(&format!("warning: {message}")));
+    jdix_ui::progress::eprintln(&printable_lines(&redact_text(&format!(
+        "warning: {message}"
+    ))));
 }
 
 /// Warnings and progress on stderr, detail with `-v`.
@@ -412,9 +415,13 @@ fn shim_argv(argv: &[OsString]) -> Option<Vec<OsString>> {
 }
 
 /// Print `error: ...`, with continuation lines under the message as upstream
-/// does. Whatever the error quotes, its URLs lose their secrets here.
+/// does. Whatever the error quotes, its URLs lose their secrets here, and it
+/// cannot control the terminal.
 pub fn print_error(err: &Error) {
-    eprintln!("{}", error_text(&redact_text(&err.to_string())));
+    eprintln!(
+        "{}",
+        error_text(&printable_lines(&redact_text(&err.to_string())))
+    );
 }
 
 /// `error: <message>`, continuation lines indented under the message and

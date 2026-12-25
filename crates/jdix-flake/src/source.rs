@@ -729,13 +729,12 @@ fn open_git(
         .map_err(|_| Error::msg("flake directory is outside its Git repository"))?
         .to_owned();
     if !tracked.contains(&flake_dir.join("flake.nix")) {
-        return Err(Error::msg(format!(
-            "Path '{}' in the repository \"{}\" is not tracked by Git.\nTo make it visible to Nix, run:\n\ngit -C \"{}\" add -N \"{}\"",
-            flake_dir.join("flake.nix").display(),
-            root.display(),
-            root.display(),
-            flake_dir.join("flake.nix").display()
-        )));
+        let untracked = jdix_nix_eval::Error::UntrackedSource {
+            path: flake_dir.join("flake.nix").display().to_string(),
+            repository: root.to_owned(),
+            ignored: false,
+        };
+        return Err(untracked.into());
     }
     let flake_dir_text = flake_dir
         .to_str()
