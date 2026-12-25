@@ -939,7 +939,7 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
 name = "jdix-conda"
-version = "1.5.0"
+version = "1.6.0"
 dependencies = [
  "bzip2",
  "hex",
@@ -958,7 +958,7 @@ dependencies = [
 
 [[package]]
 name = "jdix-core"
-version = "1.5.0"
+version = "1.6.0"
 dependencies = [
  "http",
  "rustix",
@@ -981,7 +981,7 @@ dependencies = [
 
 [[package]]
 name = "jdix-index"
-version = "1.5.0"
+version = "1.6.0"
 dependencies = [
  "ed25519-dalek",
  "hex",
@@ -994,7 +994,7 @@ dependencies = [
 
 [[package]]
 name = "jdix-nix-eval"
-version = "1.5.0"
+version = "1.6.0"
 dependencies = [
  "hex",
  "jdix-core",
@@ -1009,7 +1009,7 @@ dependencies = [
 
 [[package]]
 name = "jdix-relocate"
-version = "1.5.0"
+version = "1.6.0"
 dependencies = [
  "crc32fast",
  "data-encoding",
@@ -1027,7 +1027,7 @@ dependencies = [
 
 [[package]]
 name = "jdix-store"
-version = "1.5.0"
+version = "1.6.0"
 dependencies = [
  "base64",
  "bzip2",
