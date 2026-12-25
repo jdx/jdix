@@ -84,9 +84,10 @@ pub struct KeptSource {
 ///
 /// The kept source must match the hash that was recorded when it was downloaded, and any
 /// `narHash` in the reference. A record or source that is damaged or does not belong to the
-/// reference counts as missing. But if its commit is downloaded again and has other
-/// contents than the record says, that is an error. References with a password or an
-/// unknown query parameter are not kept, and neither is a URL without HTTPS.
+/// reference counts as missing. But if the same commit of a `github:` or `git+https:`
+/// reference without a `narHash` is downloaded again and has other contents than the
+/// record says, that is an error. References with a password or an unknown query parameter
+/// are not kept, and neither is a URL without HTTPS.
 pub fn fetch_flake_with<R: Read>(
     reference: &str,
     cache: &dyn ReferenceCache,

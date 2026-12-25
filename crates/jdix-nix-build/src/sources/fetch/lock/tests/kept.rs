@@ -372,6 +372,30 @@ fn an_archive_is_only_used_again_offline() {
 }
 
 #[test]
+fn an_archive_of_the_same_commit_can_have_other_contents() {
+    // It is downloaded each time, and a server can build it again.
+    let url = "https://example.com/x.tar.gz";
+    let mut fake = Fake::default();
+    let link = format!("https://example.com/x-1.tar.gz?rev={REV_A}");
+    fake.links = Some(format!("<{link}>; rel=\"immutable\""));
+    let cache = Kept::new();
+    let mut hashes = Vec::new();
+    for contents in [INFO, FLAKE] {
+        let archive = github_tarball(REV_A, &[("flake.nix", contents)], TIME);
+        fake.bodies.insert(url.into(), archive);
+        let fresh = fetch_flake(url, |r| fake.send(r)).unwrap();
+        assert_eq!(fresh.locked["rev"], REV_A);
+        let found = fetch_flake_with(url, &cache, false, |r| fake.send(r)).unwrap();
+        assert_eq!(found.kept, None);
+        same(&found, &fresh);
+        let offline = fetch_flake_with(url, &cache, true, refused).unwrap();
+        same(&offline, &fresh);
+        hashes.push(fresh.nar_hash);
+    }
+    assert_ne!(hashes[0], hashes[1]);
+}
+
+#[test]
 fn references_with_a_secret_are_not_kept() {
     let mut fake = Fake::default();
     let files: &[(&str, &[u8])] = &[("flake.nix", FLAKE)];

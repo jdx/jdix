@@ -17,14 +17,18 @@ pub fn private_dir(path: &Path) -> Result<()> {
         Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
         Err(err) => return Err(Error::msg(format!("{}: {err}", path.display()))),
     }
-    let meta = path.symlink_metadata()?;
-    if !meta.is_dir() || meta.uid() != rustix_uid() || meta.mode() & 0o077 != 0 {
+    if !is_private(&path.symlink_metadata()?) {
         return Err(Error::msg(format!(
             "expected a private directory owned by the current user at {}",
             path.display()
         )));
     }
     Ok(())
+}
+
+/// Whether this is a directory of this user that others can't use.
+pub(crate) fn is_private(meta: &fs::Metadata) -> bool {
+    meta.is_dir() && meta.uid() == rustix_uid() && meta.mode() & 0o077 == 0
 }
 
 fn rustix_uid() -> u32 {

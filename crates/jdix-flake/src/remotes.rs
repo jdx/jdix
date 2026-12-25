@@ -6,6 +6,7 @@ use crate::cache::{Cache, MAX_RECORD, new_file, open_flags, share};
 use jdix_core::FileLock;
 use jdix_nix_build::{ReferenceCache, SourceCache};
 use jdix_store::source::PinnedArchive;
+use rustix::fs::{AtFlags, CWD, FileType};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::fs::File;
@@ -243,20 +244,48 @@ impl ReferenceCache for Remotes<'_> {
 /// After a locked input was stored in `inputs`, let the same source in this cache use
 /// that file.
 pub(crate) fn share_input(cache_dir: &Path, nar_hash: &str, input: &Path) {
-    let dir = cache_dir.join("remotes");
-    let path = source_path(&dir, nar_hash);
-    if open(&path).is_none() {
+    // Everything goes through this one, so nothing else can take its place.
+    let Some(dir) = open_dir(&cache_dir.join("remotes")) else {
         return;
-    }
-    let _ = File::open(&dir).and_then(|dir_file| {
-        let _lock = FileLock::try_exclusive(dir_file)?;
+    };
+    let name = source_name(nar_hash);
+    let _ = (|| -> io::Result<()> {
+        // Most inputs are not there.
+        rustix::fs::statat(&dir, &name, AtFlags::SYMLINK_NOFOLLOW)?;
+        let _lock = FileLock::try_exclusive(dir.try_clone()?)?;
+        // It can have been removed before the lock.
+        let kept = rustix::fs::statat(&dir, &name, AtFlags::SYMLINK_NOFOLLOW)?;
+        if FileType::from_raw_mode(kept.st_mode) != FileType::RegularFile {
+            return Ok(());
+        }
         let input = open(input).ok_or(io::ErrorKind::NotFound)?;
-        publish(&dir, &path, |path| shared(&input, path), |_| Ok(()))
-    });
+        // Only one process at a time has the lock, so one name is enough.
+        let temporary = format!("{TEMPORARY}input");
+        let _ = rustix::fs::unlinkat(&dir, &temporary, AtFlags::empty());
+        share(&input, &dir, Path::new(&temporary))?;
+        let renamed = rustix::fs::renameat(&dir, &temporary, &dir, &name);
+        // Renaming does nothing if both are the same file.
+        let _ = rustix::fs::unlinkat(&dir, &temporary, AtFlags::empty());
+        Ok(renamed?)
+    })();
+}
+
+// Open the directory if this user alone can have written to it.
+fn open_dir(path: &Path) -> Option<File> {
+    let dir = File::options()
+        .read(true)
+        .custom_flags(open_flags())
+        .open(path)
+        .ok()?;
+    crate::fs::is_private(&dir.metadata().ok()?).then_some(dir)
+}
+
+fn source_name(nar_hash: &str) -> String {
+    format!("{SOURCE}{}", hex::encode(Sha256::digest(nar_hash)))
 }
 
 fn source_path(dir: &Path, nar_hash: &str) -> PathBuf {
-    dir.join(format!("{SOURCE}{}", hex::encode(Sha256::digest(nar_hash))))
+    dir.join(source_name(nar_hash))
 }
 
 fn publish(
@@ -273,7 +302,7 @@ fn publish(
 }
 
 fn shared(input: &File, path: &Path) -> io::Result<File> {
-    share(input, path)?;
+    share(input, CWD, path)?;
     File::open(path)
 }
 
@@ -604,6 +633,46 @@ mod tests {
         store(&remotes, "a", "b").unwrap();
         assert!(remotes.source(&hash).is_none());
         assert!(fx.inputs.open_file(&hash).unwrap().is_some());
+    }
+
+    #[test]
+    fn a_locked_input_is_not_shared_with_a_foreign_directory() {
+        let fx = Fixture::new();
+        let remotes = fx.remotes();
+        let (archive, hash) = source("a");
+        let nar = archive.nar().unwrap();
+        let path = remotes.source_path(&hash);
+        // Whether an input that is stored now replaces what is there.
+        let replaces = || {
+            std::fs::write(&path, "other").unwrap();
+            fx.inputs.store(&hash, &nar).unwrap();
+            std::fs::read(&path).unwrap() == *nar
+        };
+        store(&remotes, "a", "a").unwrap();
+        assert!(replaces());
+        assert_eq!(fx.names(), 2);
+        std::fs::remove_file(&path).unwrap();
+        for mode in [0o770, 0o707] {
+            std::fs::set_permissions(&remotes.dir, PermissionsExt::from_mode(mode)).unwrap();
+            assert!(!replaces());
+            std::fs::remove_file(&path).unwrap();
+        }
+        std::fs::set_permissions(&remotes.dir, PermissionsExt::from_mode(0o700)).unwrap();
+        assert!(replaces());
+        std::fs::remove_file(&path).unwrap();
+        // Its target is private, but it is not ours.
+        let moved = fx.dir.path().join("moved");
+        std::fs::rename(&remotes.dir, &moved).unwrap();
+        symlink(&moved, &remotes.dir).unwrap();
+        assert!(!replaces());
+        assert_eq!(fx.names(), 2);
+        // Neither is another kind of entry replaced.
+        std::fs::remove_file(&remotes.dir).unwrap();
+        std::fs::rename(&moved, &remotes.dir).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        symlink("elsewhere", &path).unwrap();
+        fx.inputs.store(&hash, &nar).unwrap();
+        assert!(path.is_symlink());
     }
 
     #[test]
