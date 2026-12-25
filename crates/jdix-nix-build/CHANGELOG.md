@@ -7,6 +7,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.6.0](https://github.com/jdx/jdix/compare/jdix-nix-build-v1.5.0...jdix-nix-build-v1.6.0) - 2026-12-25
+
+### Added
+
+- use a remote flake offline, and download it only when it changed ([#1086](https://github.com/jdx/jdix/pull/1086))
+- *(nix-build)* let one downloaded flake input unpack to 3 GiB ([#1082](https://github.com/jdx/jdix/pull/1082))
+- take finished downloads from earlier builds of a project ([#1063](https://github.com/jdx/jdix/pull/1063))
+- build offline after an edit when every object is here ([#1058](https://github.com/jdx/jdix/pull/1058))
+- share signed cache objects between local builds ([#1052](https://github.com/jdx/jdix/pull/1052))
+
+### Fixed
+
+- *(nix-build)* show macOS builds only their own processes ([#1090](https://github.com/jdx/jdix/pull/1090))
+- *(nix-build)* let macOS builds without network list their own store directory ([#1085](https://github.com/jdx/jdix/pull/1085))
+- *(nix-build)* run the setup of a development shell in its own sandbox ([#1077](https://github.com/jdx/jdix/pull/1077))
+- *(nix-build)* don't wait for a macOS store directory that is gone ([#1072](https://github.com/jdx/jdix/pull/1072))
+- *(nix-build)* fetch an input again if its cached copy is damaged ([#1068](https://github.com/jdx/jdix/pull/1068))
+- limit the memory for the input names of a flake ([#1070](https://github.com/jdx/jdix/pull/1070))
+- *(nix-build)* let macOS builds without network list /private and /tmp ([#1066](https://github.com/jdx/jdix/pull/1066))
+- escape control characters in derivation errors and flake output ([#1062](https://github.com/jdx/jdix/pull/1062))
+- *(nix-build)* keep what flake.nix declares in the lock of an overridden input ([#1059](https://github.com/jdx/jdix/pull/1059))
+- *(nix-build)* mount device files read-only in the sandbox ([#1053](https://github.com/jdx/jdix/pull/1053))
+- keep flake.lock key order and name the lock file in errors ([#1047](https://github.com/jdx/jdix/pull/1047))
+
+### Other
+
+- *(flake)* make repeated runs of remote flakes faster ([#1096](https://github.com/jdx/jdix/pull/1096))
+- *(sources)* unpack an input archive while it downloads ([#1089](https://github.com/jdx/jdix/pull/1089))
+- *(nix-build)* keep two tests independent of what runs beside them ([#1081](https://github.com/jdx/jdix/pull/1081))
+- share the signed inputs of development shells instead of copying them ([#1079](https://github.com/jdx/jdix/pull/1079))
+- share the signed dependencies of local builds instead of copying them ([#1071](https://github.com/jdx/jdix/pull/1071))
+- *(nix-build)* plan flake inputs from their files ([#1051](https://github.com/jdx/jdix/pull/1051))
+
 ## [1.5.0](https://github.com/jdx/jdix/compare/jdix-nix-build-v1.4.0...jdix-nix-build-v1.5.0) - 2026-12-25
 
 ### Added

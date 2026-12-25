@@ -12,14 +12,14 @@ name = "mise-pkg"
 path = "src/main.rs"
 
 [dependencies]
-jdix-catalog = { version = "=1.5.0", path = "../jdix-catalog" }
-jdix-index = { version = "=1.5.0", path = "../jdix-index" }
-jdix-store = { version = "=1.5.0", path = "../jdix-store" }
+jdix-catalog = { version = "=1.6.0", path = "../jdix-catalog" }
+jdix-index = { version = "=1.6.0", path = "../jdix-index" }
+jdix-store = { version = "=1.6.0", path = "../jdix-store" }
 usage-rs = { version = "7", features = ["completions", "diagnostics"] }
 
 # Prompts are only for `store system`, which needs Linux or macOS.
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
-jdix-ui = { version = "=1.5.0", path = "../jdix-ui" }
+jdix-ui = { version = "=1.6.0", path = "../jdix-ui" }
 
 [dev-dependencies]
 ed25519-dalek = { version = "3", default-features = false }

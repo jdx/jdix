@@ -261,6 +261,40 @@ fn what_is_damaged_or_foreign_is_not_used() {
     }
 }
 
+/// The source stays in its file, and nothing is used that changed there.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_kept_source_that_changes_while_it_is_in_use_is_an_error() {
+    let fake = github();
+    let cache = Kept::new();
+    let first = fetch_flake_with("github:o/x", &cache, false, |r| fake.send(r)).unwrap();
+    let path = cache.path(&first.fetched.nar_hash);
+    let good = std::fs::read(&path).unwrap();
+    let open = || {
+        let found = fetch_flake_with("github:o/x", &cache, true, refused).unwrap();
+        found.fetched.flake
+    };
+    let loaded = open();
+    assert_eq!(loaded.read_nar().unwrap(), good);
+    assert_eq!(loaded.nar_digest().unwrap()[..], sha2_digest(&good));
+
+    let unread = open();
+    let mut flipped = good.clone();
+    *flipped.last_mut().unwrap() ^= 1;
+    std::fs::write(&path, flipped).unwrap();
+    let err = unread.read_nar().unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    assert!(unread.clone().read_nar().is_err());
+    // This one has it all in memory.
+    assert_eq!(loaded.clone().nar(), good);
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn sha2_digest(bytes: &[u8]) -> Vec<u8> {
+    use sha2::Digest;
+    sha2::Sha256::digest(bytes).to_vec()
+}
+
 #[test]
 fn a_commit_with_other_contents_than_before_is_an_error() {
     let fixed = format!("github:o/x/{REV_A}");

@@ -25,7 +25,7 @@ All `jdix-*` crates share one version, so upgrade them together.
 | `jdix-relocate` | [docs.rs](https://docs.rs/jdix-relocate) | Fixed-width store-path binary relocator and in-place Mach-O ad-hoc signer |
 | `jdix-index` | [docs.rs](https://docs.rs/jdix-index) | Signed bucketed catalog feed client with rollback floors and offline verification |
 | `jdix-env` | [docs.rs](https://docs.rs/jdix-env) | Composable dev-shell and native library (`pkg-config`, CMake) environment assembly |
-| `jdix-trust` | [docs.rs](https://docs.rs/jdix-trust) | Shared persistent trust and grant store used by `jdix` and `mise` |
+| `jdix-trust` | [docs.rs](https://docs.rs/jdix-trust) | Persistent trust and grant store |
 | `jdix-core` | [docs.rs](https://docs.rs/jdix-core) | Shared request, lock, group-selection, and code-bearing env-var types |
 
 ## Rootless verified installation (`jdix_lib::nix`)

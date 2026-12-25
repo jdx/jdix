@@ -115,7 +115,12 @@ pub fn fetch_flake_with<R: Read>(
     let fixed = is_commit(optional(&original, "rev")) && !is_archive(&original);
     let done = |source: Source, kept: Option<SystemTime>, not_kept| {
         Ok(RemoteFlake {
-            fetched: fetched(source, original.clone(), &label)?,
+            fetched: fetched(
+                source,
+                original.clone(),
+                &label,
+                crate::LocalFlake::from_verified,
+            )?,
             kept: kept.map(|checked| KeptSource { checked, fixed }),
             not_kept,
         })
@@ -129,8 +134,22 @@ pub fn fetch_flake_with<R: Read>(
     }
     // The reference with the commit that it has now.
     let mut now = original.clone();
+    let mut opened = None;
     if !offline && key.is_some() && !is_archive(&original) {
-        look_up(&mut send, &mut now, &label)?;
+        // Most often the commit is the same, so check its source in the meantime.
+        let entry = match &record {
+            Some(record) if !fixed => record.entry(cache, &original),
+            _ => None,
+        };
+        opened = std::thread::scope(|scope| {
+            let check = entry.and_then(|(file, nar_hash)| {
+                std::thread::Builder::new()
+                    .spawn_scoped(scope, move || verified(file, &nar_hash))
+                    .ok()
+            });
+            look_up(&mut send, &mut now, &label)?;
+            Ok::<_, BuildError>(check.and_then(|check| check.join().ok().flatten()))
+        })?;
     }
     // What the record says about the same commit.
     let same = record.as_ref().filter(|record| {
@@ -140,7 +159,10 @@ pub fn fetch_flake_with<R: Read>(
     });
     if !offline
         && let (Some(key), Some(old), Some(record)) = (&key, &text, same)
-        && let Some(mut source) = record.open(cache, &original)
+        && let Some(mut source) = match opened {
+            Some(archive) => Some(record.with(archive, &original)),
+            None => record.open(cache, &original),
+        }
     {
         // Another branch can be the default one now, or none.
         if optional(&now, "type") == Some("git") {
@@ -361,15 +383,30 @@ impl Record {
 
     // The source, if it is all there.
     fn open(&self, cache: &dyn ReferenceCache, original: &Attrs) -> Option<Source> {
+        let (file, nar_hash) = self.entry(cache, original)?;
+        Some(self.with(verified(file, &nar_hash)?, original))
+    }
+
+    // The file that should have the source, and the hash to check it against.
+    fn entry(&self, cache: &dyn ReferenceCache, original: &Attrs) -> Option<(File, String)> {
         let nar_hash = optional(&self.extra, "narHash")?.to_owned();
         check_pin(original, &nar_hash, "").ok()?;
-        let file = cache::Cached::File(cache.source(&nar_hash)?);
-        let (archive, _) = cache::verify(file, &nar_hash, limits(), "", false).ok()?;
-        Some(Source {
-            locked: self.locked(original),
-            archive,
-            nar_hash,
-            warning: None,
-        })
+        Some((cache.source(&nar_hash)?, nar_hash))
     }
+
+    // `archive` is [verified] with the hash in this record.
+    fn with(&self, archive: PinnedArchive, original: &Attrs) -> Source {
+        Source {
+            locked: self.locked(original),
+            nar_hash: archive.nar_hash(),
+            archive,
+            warning: None,
+        }
+    }
+}
+
+fn verified(file: File, nar_hash: &str) -> Option<PinnedArchive> {
+    let file = cache::Cached::File(file);
+    let (archive, _) = cache::verify(file, nar_hash, limits(), "", false).ok()?;
+    Some(archive)
 }
