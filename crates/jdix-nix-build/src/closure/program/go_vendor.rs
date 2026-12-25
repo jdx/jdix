@@ -4,6 +4,7 @@ use super::CachedProgram;
 use crate::derivation::store::{private_dir, store_dir, store_name};
 use crate::derivation::{host_system, supplied_nar_hash};
 use crate::relay::Relay;
+use crate::sources::SourceNar;
 use crate::{BuildError, GoProxyInput, LocalFlake, SandboxError, check_sandbox, sandbox};
 use jdix_nix_eval::verified::FlakeClosure;
 use jdix_store::source::nar_from_directory;
@@ -109,7 +110,7 @@ impl LocalFlake {
         proxy: &GoProxyInput,
         directories: (&Path, &Path),
         limits: GoVendorLimits,
-        extra_sources: &BTreeMap<String, &[u8]>,
+        extra_sources: &BTreeMap<String, SourceNar<'_>>,
     ) -> Result<GoVendorOutput, BuildError> {
         let toolchain = &toolchain.0;
         let max_scalar = i64::MAX as u64;
@@ -148,7 +149,7 @@ impl LocalFlake {
             environment,
         } = self.vendor_recipe_with_sources(closure, drv, &toolchain.executable, extra_sources)?;
         check_sandbox()?;
-        let source = install_source_verbatim(store, source, source_nar)?;
+        let source = source_nar.install(store, source)?;
         let proxy_path =
             identity::nar("offline-go-proxy", Sha256::digest(proxy.nar()).into(), &[])?;
         let proxy = install_source_verbatim(store, &proxy_path, proxy.nar())?;
@@ -181,7 +182,7 @@ impl LocalFlake {
         closure: &'a FlakeClosure,
         drv: &str,
         executable: &'a Path,
-        extra_sources: &'a BTreeMap<String, &'a [u8]>,
+        extra_sources: &BTreeMap<String, SourceNar<'a>>,
     ) -> Result<VendorRecipe<'a>, BuildError> {
         let node = closure
             .derivations
@@ -236,8 +237,8 @@ impl LocalFlake {
         let sources = self.plan_sources(closure)?;
         let source_nar = sources
             .get(source)
-            .or_else(|| extra_sources.get(source))
-            .copied()
+            .map(|nar| SourceNar::from(*nar))
+            .or_else(|| extra_sources.get(source).copied())
             .ok_or_else(unsupported)?;
 
         let root = executable
@@ -291,7 +292,7 @@ impl LocalFlake {
 
 pub(in crate::closure) struct VendorRecipe<'a> {
     pub(in crate::closure) source: &'a str,
-    pub(in crate::closure) source_nar: &'a [u8],
+    pub(in crate::closure) source_nar: SourceNar<'a>,
     pub(in crate::closure) output: &'a str,
     pin: jdix_store::derivation::FixedHash,
     environment: GoVendorEnv<'a>,

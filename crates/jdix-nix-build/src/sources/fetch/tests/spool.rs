@@ -148,3 +148,63 @@ fn a_lock_is_the_same_with_and_without_temporary_files() {
     let err = resolve(&gone).unwrap_err();
     assert!(matches!(err, BuildError::Io(_)), "{err}");
 }
+
+#[test]
+fn a_plan_reads_a_large_input_from_its_file() {
+    use crate::sources::SourceNar;
+    use jdix_store::source::nar_from_files;
+    use std::os::unix::fs::DirBuilderExt;
+
+    let flake = big_flake();
+    let tarball = github_tarball(&flake);
+    let root_flake = r#"{
+      inputs.lib = { url = "github:demo/lib/REV"; flake = false; };
+      outputs = inputs: {
+        packages.x86_64-linux.default = derivation {
+          name = "demo"; system = "x86_64-linux"; builder = "/never"; src = inputs.lib;
+        };
+      };
+    }"#
+    .replace("REV", REV);
+    let locked = crate::FlakeLocker::new(&root_flake, None)
+        .resolve(|_: &Request<'_>| Ok(io::Cursor::new(&tarball)))
+        .unwrap();
+    let lock = locked.lock();
+    let cache = Spooling::new();
+    let inputs = fetch(&cache, lock, &tarball).unwrap();
+    let root = nar_from_files([
+        ("flake.lock", lock.as_bytes(), false),
+        ("flake.nix", root_flake.as_bytes(), false),
+    ])
+    .unwrap();
+    let closure = inputs
+        .closure(&root, &sri(&root), "x86_64-linux", "default")
+        .unwrap();
+    let planned = inputs.plan_sources(&closure).unwrap();
+    let [(path, nar)] = &planned.into_iter().collect::<Vec<_>>()[..] else {
+        panic!("expected one source")
+    };
+    assert!(matches!(nar, SourceNar::Archive(_)));
+    assert!(nar.bytes().is_none());
+
+    let bytes = inputs.nar("lib").unwrap().unwrap();
+    let loaded = SourceNar::from(&*bytes);
+    assert!(nar.is(&bytes) && !nar.is(b"other"));
+    #[cfg(target_os = "linux")]
+    {
+        let name = path.split_once('-').unwrap().1;
+        assert_eq!(nar.store_path(name).unwrap(), *path);
+        assert_eq!(loaded.store_path(name).unwrap(), *path);
+        assert_eq!(nar.index().unwrap().file("bin/run").unwrap(), RUN);
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().canonicalize().unwrap();
+    let install = |name: &str, nar: SourceNar<'_>| {
+        let store = base.join(name);
+        fs::DirBuilder::new().mode(0o700).create(&store).unwrap();
+        nar.install(&store, path).unwrap()
+    };
+    let (streamed, expected) = (install("streamed", *nar), install("bytes", loaded));
+    assert_eq!(streamed.nar_hash, expected.nar_hash);
+    assert!(fs::read(streamed.path.join("flake.nix")).unwrap() == flake);
+}
