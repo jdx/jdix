@@ -1562,7 +1562,10 @@ fn resolve_archive(
     installable: Installable<'_>,
 ) -> (ResolvedInstallable, Reuse) {
     // No directory of this name exists.
-    let key = flake.activation_key(Path::new("remote-1"), SYSTEM, installable, b"salt");
+    let key = ActivationKey {
+        root: Path::new("remote-1"),
+        ..project.key(installable, SYSTEM)
+    };
     let evaluate = || Ok::<_, std::convert::Infallible>(traced(flake, SYSTEM, installable));
     let found = project.cache().resolve(&key, flake, evaluate).unwrap();
     assert_eq!(
@@ -1611,6 +1614,26 @@ fn an_archive_is_only_compared_with_what_the_evaluation_saw_of_it() {
         let seen = path.replace("/b.nix", "");
         assert_eq!(reuse, Reuse::Stored(changed(&seen)));
     }
+}
+
+/// A caller can change the file afterwards.
+#[test]
+fn an_archive_that_a_caller_gave_does_not_need_its_file() {
+    let project = Project::new();
+    let captured = project.snapshot();
+    let mut file = tempfile::tempfile().unwrap();
+    io::Write::write_all(&mut file, captured.nar()).unwrap();
+    let archive = TarballLimits::default()
+        .read_large_nar_file(file.try_clone().unwrap(), captured.nar_hash())
+        .unwrap();
+    let flake = LocalFlake::from_archive(archive, "").unwrap();
+    file.set_len(0).unwrap();
+    assert_eq!(flake.nar(), captured.nar());
+    let source = flake.source().unwrap();
+    let lock = source.file_contents("flake.lock").unwrap();
+    assert_eq!(lock.bytes().unwrap(), LOCK.as_bytes());
+    let evaluated = |flake| traced(flake, SYSTEM, DEFAULT).into_resolved();
+    assert_eq!(evaluated(&flake), evaluated(&captured));
 }
 
 /// Even if a caller names a directory with the same files.

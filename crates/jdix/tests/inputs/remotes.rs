@@ -156,6 +156,40 @@ fn a_remote_flake_is_evaluated_again_only_if_it_changed_what_that_saw() {
     assert_eq!(dry_run(&fixed, &proxy, &[]), ("at-one".into(), true));
 }
 
+/// Nothing that came with a password stays in the cache directory.
+#[test]
+fn an_evaluation_from_a_url_with_a_password_is_not_saved() {
+    let fx = Fixture::new();
+    let ca = fx.base.join("ca.pem");
+    let flake = format!(
+        r#"{{ outputs = {{ self }}: {{ packages.{0}.default = derivation {{
+            name = "x"; system = "{0}"; builder = "/never";
+        }}; }}; }}"#,
+        crate::support::system()
+    );
+    let archives = [(FIRST, archive(&[("flake.nix", &*flake)]))];
+    let (proxy, _) = serve_as(&["github.com"], forge(FIRST, &archives), &ca);
+    let saved = |url: &str| {
+        let mut command = fx.jdix();
+        command
+            .env("SSL_CERT_FILE", &ca)
+            .env("https_proxy", &proxy)
+            .args(["-v", "build", "--dry-run", "--json", url]);
+        let out = run(&mut command);
+        assert!(!stderr(&out).contains("hunter2"), "{}", stderr(&out));
+        crate::evaluations::built(&out).1
+    };
+    let path = format!("github.com/o/a/archive/{FIRST}.tar.gz");
+    for (url, again) in [
+        (format!("https://{path}"), true),
+        (format!("https://alice:hunter2@{path}"), false),
+        (format!("https://{path}?token=hunter2"), false),
+    ] {
+        assert!(!saved(&url), "{url}");
+        assert_eq!(saved(&url), again, "{url}");
+    }
+}
+
 /// `jdix lock` pins what the server says now, or nothing.
 #[test]
 fn a_kept_source_is_not_locked_offline() {

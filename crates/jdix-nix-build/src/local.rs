@@ -83,14 +83,12 @@ impl LocalFlake {
     /// fetched from a remote repository or tarball. `flake_dir` is a canonical
     /// slash-separated directory path within the archive, or empty.
     pub fn from_archive(archive: PinnedArchive, flake_dir: &str) -> Result<Self, BuildError> {
-        let flake = Self::from_verified(archive, flake_dir)?;
-        // [Self::nar] cannot fail after this.
-        flake.read_nar()?;
-        Ok(flake)
+        let snapshot = SourceSnapshot::from_pinned(archive)?;
+        Self::from_contents(Contents::Loaded(snapshot), flake_dir, false)
     }
 
-    /// Like [Self::from_archive], but leave a large archive in its file. Only
-    /// [Self::read_nar] loads all of it.
+    /// Like [Self::from_archive], but leave a large archive in its file, which has to
+    /// stay as it is. Only [Self::read_nar] loads all of it.
     pub(crate) fn from_verified(
         archive: PinnedArchive,
         flake_dir: &str,

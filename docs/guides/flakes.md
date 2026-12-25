@@ -307,7 +307,7 @@ A flake's code can also fetch a source itself, for example with `builtins.fetchT
 
 These are evaluated every time:
 
-- remote flakes whose URL may have a password
+- remote flakes whose URL has a password or an unknown query parameter
 - `--impure` and `--override-input`
 - flakes with a locked input that `jdix` could not get, even if nothing needs it
 - `jdix eval` and `jdix ls`

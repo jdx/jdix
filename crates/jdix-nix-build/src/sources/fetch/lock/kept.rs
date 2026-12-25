@@ -115,7 +115,12 @@ pub fn fetch_flake_with<R: Read>(
     let fixed = is_commit(optional(&original, "rev")) && !is_archive(&original);
     let done = |source: Source, kept: Option<SystemTime>, not_kept| {
         Ok(RemoteFlake {
-            fetched: fetched(source, original.clone(), &label)?,
+            fetched: fetched(
+                source,
+                original.clone(),
+                &label,
+                crate::LocalFlake::from_verified,
+            )?,
             kept: kept.map(|checked| KeptSource { checked, fixed }),
             not_kept,
         })

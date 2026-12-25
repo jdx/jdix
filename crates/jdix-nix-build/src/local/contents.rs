@@ -9,6 +9,8 @@ use std::sync::{Arc, OnceLock};
 #[derive(Clone)]
 pub(super) enum Contents {
     Captured(SourceSnapshot),
+    /// An archive that is all in memory, so nothing can happen to it.
+    Loaded(SourceSnapshot),
     Archive(Arc<Archive>),
 }
 
@@ -31,12 +33,12 @@ impl Contents {
     }
 
     pub(super) fn is_archive(&self) -> bool {
-        matches!(self, Self::Archive(_))
+        !matches!(self, Self::Captured(_))
     }
 
     pub(super) fn nar_hash(&self) -> &str {
         match self {
-            Self::Captured(snapshot) => snapshot.nar_hash(),
+            Self::Captured(snapshot) | Self::Loaded(snapshot) => snapshot.nar_hash(),
             Self::Archive(archive) => &archive.nar_hash,
         }
     }
@@ -50,7 +52,7 @@ impl Contents {
 
     pub(super) fn index(&self) -> io::Result<LargeSource<'_>> {
         match self {
-            Self::Captured(snapshot) => snapshot.index(),
+            Self::Captured(snapshot) | Self::Loaded(snapshot) => snapshot.index(),
             Self::Archive(archive) => archive.archive.index(),
         }
     }
@@ -58,7 +60,7 @@ impl Contents {
     /// The whole NAR, in memory from then on.
     pub(super) fn nar(&self) -> io::Result<&[u8]> {
         let archive = match self {
-            Self::Captured(snapshot) => return Ok(snapshot.nar()),
+            Self::Captured(snapshot) | Self::Loaded(snapshot) => return Ok(snapshot.nar()),
             Self::Archive(archive) => archive,
         };
         if let Some(nar) = archive

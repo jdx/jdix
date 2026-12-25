@@ -9,7 +9,7 @@ use crate::http::{self, Http};
 use crate::narinfos::Narinfos;
 use crate::nix_config;
 use crate::remotes::Remotes;
-use crate::source::{self, Flake};
+use crate::source::{self, Flake, RemoteInfo};
 use crate::{Error, Reporter, Result, Settings, TrustPolicy};
 use jdix_core::FileLock;
 use jdix_core::progress::Task;
@@ -832,7 +832,7 @@ impl Session {
 
     /// Why no evaluation of this flake is saved, whatever it reads.
     fn never_saved(&self, flake: &Flake) -> Option<&'static str> {
-        if flake.is_remote() && redact::url(&flake.url()) != flake.url() {
+        if flake.remote.as_ref().is_some_and(may_have_password) {
             Some("its URL may have a password")
         } else if self.environment.is_some() {
             Some("impure")
@@ -889,6 +889,13 @@ impl Session {
         ))
         .into()
     }
+}
+
+/// Whether the URL of a remote flake has a password or an unknown parameter, which
+/// can be one too. [Flake::url] already hides both.
+fn may_have_password(remote: &RemoteInfo) -> bool {
+    let url = remote.resolved["url"].as_str();
+    url.is_some_and(|url| redact::url(url) != url)
 }
 
 /// What tells the saved evaluations of this flake from those of others: its
@@ -2604,6 +2611,31 @@ fn matching_access_token<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_url_that_can_hold_a_password_is_never_saved() {
+        let hidden = |attrs: serde_json::Value| {
+            may_have_password(&RemoteInfo {
+                original: serde_json::Value::Null,
+                resolved: attrs,
+                locked: serde_json::Value::Null,
+            })
+        };
+        let github = serde_json::json!({"type": "github", "owner": "o", "repo": "a"});
+        assert!(!hidden(github));
+        for kind in ["git", "tarball"] {
+            for (url, expected) in [
+                ("https://example.org/a", false),
+                ("https://example.org/a?ref=main&dir=b", false),
+                ("https://alice:hunter2@example.org/a", true),
+                ("https://hunter2@example.org/a", true),
+                ("https://example.org/a?token=hunter2", true),
+            ] {
+                let attrs = serde_json::json!({"type": kind, "url": url});
+                assert_eq!(hidden(attrs), expected, "{kind} {url}");
+            }
+        }
+    }
 
     /// Ask caches `a` and `b`, which answer their nth request with
     /// `answer(name, n)`: a value, or a status and its `Retry-After`. Returns
