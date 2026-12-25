@@ -20,8 +20,7 @@ concurrency:
 
 jobs:
   build:
-    # Not for each pull request, should this ever run for them.
-    if: github.repository == 'jdx/jdix' && github.event_name != 'pull_request'
+    if: github.repository == 'jdx/jdix'
     name: build ${{ matrix.libc }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -87,7 +86,7 @@ jobs:
         run: bash ../../scripts/test-cli-with.sh ../../built/jdix ../../built/cargo.json
 
   test-arm64:
-    if: github.repository == 'jdx/jdix' && github.event_name != 'pull_request'
+    if: github.repository == 'jdx/jdix'
     runs-on: ubuntu-26.04-arm
     timeout-minutes: 45
     env:
