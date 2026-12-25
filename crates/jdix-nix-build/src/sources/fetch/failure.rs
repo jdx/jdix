@@ -82,12 +82,15 @@ impl Failure {
         }
     }
 
-    /// Treat a full disk as a limit, so that the flake can do without the input.
+    /// Treat a full disk as a limit, so that the flake can do without the input. The
+    /// same if a file of this size can't be stored at all.
     pub(super) fn full_disk_as_limit(mut self) -> Self {
         if let BuildError::Io(err) = &self.error
             && matches!(
                 err.kind(),
-                io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded
+                io::ErrorKind::StorageFull
+                    | io::ErrorKind::QuotaExceeded
+                    | io::ErrorKind::FileTooLarge
             )
         {
             self.cause = Some(Cause::Limit);
@@ -194,6 +197,7 @@ mod tests {
         for (kind, limit) in [
             (io::ErrorKind::StorageFull, true),
             (io::ErrorKind::QuotaExceeded, true),
+            (io::ErrorKind::FileTooLarge, true),
             (io::ErrorKind::PermissionDenied, false),
         ] {
             let failure = Failure::from(io::Error::new(kind, "no room in /cache"));

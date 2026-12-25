@@ -417,7 +417,11 @@ impl FetchedSources {
             let absent = claims_metadata(&pin.location) && !present;
             // Its share of what may be read for large inputs, so that no download
             // takes that away.
-            let held = budget.hold(size);
+            let held = if stays_in_file(&pin.location, cache) {
+                budget.hold(size)
+            } else {
+                0
+            };
             let order = (budget.is_large_size(size), !present);
             groups.push((key, pin, shared, absent, held, order));
         }
@@ -452,28 +456,13 @@ impl FetchedSources {
             let (ref url, nar_hash, file) = key;
             task.message(shared[0]);
             let copies = shared.len();
-            // Only a downloaded archive goes through files as a whole.
             let kind = match pin.location {
                 Location::Git { .. } => "a Git input",
                 Location::CachedPath => "a substituted input",
                 Location::File { .. } | Location::EmptyFile => FILE,
                 _ => "one input",
             };
-            let in_file = matches!(
-                pin.location,
-                Location::Forge { .. } | Location::Tarball { .. }
-            ) && spool(cache).is_some();
-            let (limits, most) = if in_file {
-                let limits = match held {
-                    0 => budget.file_limits(copies),
-                    _ => budget.cached_limits(copies),
-                };
-                (limits, LargeSource::MAX_FILE_NAR)
-            } else if file {
-                (budget.limits(copies), MAX_FILE)
-            } else {
-                (budget.limits(copies), LargeSource::MAX_NAR)
-            };
+            let in_file = stays_in_file(&pin.location, cache);
             // A group present at the start that has since gone is downloaded.
             // So is a damaged one, which must not be read twice, unless another
             // group has replaced the entry since.
@@ -491,6 +480,24 @@ impl FetchedSources {
                     }
                     Err(err) => return Err(err),
                 }
+            };
+            // The entry can have changed since the inputs were put in order. Only one
+            // that is large now has the room of a cached large input.
+            let size = match &cached {
+                Some(Ok(entry)) => entry.file_size(),
+                _ => 0,
+            };
+            let (limits, most) = if in_file {
+                let limits = if budget.is_large_size(size) {
+                    budget.cached_limits(copies)
+                } else {
+                    budget.file_limits(copies)
+                };
+                (limits, LargeSource::MAX_FILE_NAR)
+            } else if file {
+                (budget.limits(copies), MAX_FILE)
+            } else {
+                (budget.limits(copies), LargeSource::MAX_NAR)
             };
             // Without [SourceCache::open_file] an entry comes as a stream, which
             // is read into memory. One that is too large for that is a miss.
@@ -705,7 +712,26 @@ impl FetchedSources {
                 task.advance(1);
                 continue;
             }
-            budget.keep(&archive, count, copies);
+            if !budget.keep(&archive, count, copies) {
+                let err = too_much(&archive, shared[0], kind, most);
+                let reason = match err.reason() {
+                    Some(reason) if accept.unavailable => reason,
+                    _ => return Err(err.into()),
+                };
+                budget.waste(Work {
+                    bytes: archive.nar_size(),
+                    entries: count,
+                });
+                for label in shared {
+                    if answered.get() {
+                        unusable.insert(label.to_owned());
+                    }
+                    infos.remove(label);
+                    unavailable.insert(label.to_owned(), reason.clone());
+                }
+                task.advance(1);
+                continue;
+            }
             for label in shared {
                 labels.insert(label.to_owned(), nars.len());
             }
@@ -723,12 +749,7 @@ impl FetchedSources {
                 nars.push(archive);
                 continue;
             }
-            let err = Failure::limit(BuildError::Invalid(format!(
-                "source node {:?}: unpacks to {} MiB, too much beside the other inputs",
-                shared[0],
-                archive.nar_size() >> 20
-            )))
-            .naming_limits("one input", LargeSource::MAX_FILE_NAR);
+            let err = too_much(&archive, shared[0], "one input", LargeSource::MAX_FILE_NAR);
             let reason = match err.reason() {
                 Some(reason) if accept.unavailable => reason,
                 _ => return Err(err.into()),
@@ -1144,6 +1165,21 @@ fn reopen(
     _: bool,
 ) -> Option<(PinnedArchive, usize)> {
     None
+}
+
+// Whether an input is never in memory as a whole. Only a downloaded archive goes
+// through files, so only that can be a large one.
+fn stays_in_file(location: &Location, cache: &dyn SourceCache) -> bool {
+    matches!(location, Location::Forge { .. } | Location::Tarball { .. }) && spool(cache).is_some()
+}
+
+// Why an input that was read can't be used.
+fn too_much(archive: &PinnedArchive, label: &str, kind: &str, most: usize) -> Failure {
+    Failure::limit(BuildError::Invalid(format!(
+        "source node {label:?}: unpacks to {} MiB, too much beside the other inputs",
+        archive.nar_size() >> 20
+    )))
+    .naming_limits(kind, most)
 }
 
 // A plain file, and what it may have.

@@ -431,7 +431,11 @@ fn a_large_input_that_cannot_be_stored_is_left_out() {
     let hash = hash_of(&big);
     // The input is over the first size and under the second.
     let (small, all) = (1 << 20, LargeSource::MAX_NAR);
-    for kind in [io::ErrorKind::StorageFull, io::ErrorKind::QuotaExceeded] {
+    for kind in [
+        io::ErrorKind::StorageFull,
+        io::ErrorKind::QuotaExceeded,
+        io::ErrorKind::FileTooLarge,
+    ] {
         let inputs = fetch(&hash, kind, small, true).unwrap();
         assert!(inputs.source("lib").is_ok());
         let reason = &inputs.unavailable()["big"];
@@ -449,6 +453,50 @@ fn a_large_input_that_cannot_be_stored_is_left_out() {
     let wrong = hash_of(&lib);
     let err = fetch(&wrong, io::ErrorKind::StorageFull, small, true);
     assert!(err.err().unwrap().to_string().contains("mismatch"));
+}
+
+#[test]
+fn a_cache_without_store_file_never_reads_a_large_input_into_memory() {
+    let cache = FileCache(tempfile::tempdir().unwrap());
+    let file = tempfile::tempfile().unwrap();
+    file.set_len(LargeSource::MAX_NAR as u64 + 1).unwrap();
+    let err = cache.store_file("sha256-", &file).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::FileTooLarge);
+}
+
+/// Neither Git nor a binary cache can use what a large input in a file may read.
+#[test]
+fn only_an_input_that_stays_in_a_file_holds_a_share() {
+    let trees = [
+        ("a", sized_flake(9 << 18, b"")),
+        ("b", sized_flake(16 << 18, b"")),
+    ];
+    let mut lock: serde_json::Value = serde_json::from_str(&lock_of(&trees)).unwrap();
+    let hash = lock["nodes"]["a"]["locked"]["narHash"].clone();
+    let git = json!({"type": "git", "url": "https://example.org/a.git", "rev": REV});
+    lock["nodes"]["a"]["original"] = git.clone();
+    lock["nodes"]["a"]["locked"] = git;
+    lock["nodes"]["a"]["locked"]["narHash"] = hash.clone();
+    let lock = lock.to_string();
+    let cache = Replaced {
+        cache: Spooling::new(),
+        hash: hash.as_str().unwrap().to_owned(),
+        size: 30 << 18,
+        opened: Cell::new(false),
+        there: true,
+    };
+    let tree = &trees[0].1;
+    fetch(&cache.cache, &super::lock(&cache.hash), tree).unwrap();
+    let accept = Accept {
+        nar_bytes: 40 << 18,
+        ordinary: 10 << 18,
+        ..Accept::AVAILABLE
+    };
+    let inputs =
+        FetchedSources::fetch_inner(&lock, digest(&lock), &cache, accept, 64, serve(&trees))
+            .unwrap();
+    assert!(cache.opened.get());
+    assert!(inputs.source("b").is_ok(), "{:?}", inputs.unavailable());
 }
 
 /// The tar is over the size of an ordinary input, but its NAR is not.
@@ -532,31 +580,48 @@ fn a_large_input_in_the_cache_comes_before_a_large_download() {
     }
 }
 
-/// As above, with an ordinary input that takes the room that both would need.
-#[test]
-fn a_large_download_does_not_replace_a_cached_input_beside_an_ordinary_one() {
-    let flake = |size: usize, end: &[u8]| {
-        let mut flake = FLAKE.to_vec();
-        flake.extend(b"# line\n".repeat(size / 7));
-        flake.extend(end);
-        github_tarball(&flake)
-    };
-    let size = 16 << 18;
-    let trees = [flake(size, b""), flake(size, b"#\n"), flake(9 << 18, b"")];
-    let names = ["a", "b", "s"];
-    let nodes = names.map(|name| {
-        let at = names.iter().position(|other| *other == name).unwrap();
-        let mut node = github(&hash_of(&trees[at]), json!({}));
+// A tree of nearly `size` bytes that ends with `end`.
+fn sized_flake(size: usize, end: &[u8]) -> Vec<u8> {
+    let mut flake = FLAKE.to_vec();
+    flake.extend(b"# line\n".repeat(size / 7));
+    flake.extend(end);
+    github_tarball(&flake)
+}
+
+// A lock with these inputs, and a transport for them.
+fn lock_of(trees: &[(&str, Vec<u8>)]) -> String {
+    let mut nodes = json!({"root": {"inputs": {}}});
+    for (name, tree) in trees {
+        let mut node = github(&hash_of(tree), json!({}));
         for part in ["locked", "original"] {
             node[part]["repo"] = json!(name);
         }
-        node
-    });
-    let lock = json!({"version": 7, "root": "root", "nodes": {
-        "root": {"inputs": {"a": "a", "b": "b", "s": "s"}},
-        "a": nodes[0], "b": nodes[1], "s": nodes[2],
-    }})
-    .to_string();
+        nodes[*name] = node;
+        nodes["root"]["inputs"][*name] = json!(name);
+    }
+    json!({"version": 7, "root": "root", "nodes": nodes}).to_string()
+}
+
+fn serve<'a>(
+    trees: &'a [(&str, Vec<u8>)],
+) -> impl FnMut(&Request<'_>) -> io::Result<io::Cursor<&'a [u8]>> {
+    move |request| {
+        let mut trees = trees.iter();
+        let tree = trees.find(|(name, _)| request.url.contains(&format!("/{name}/")));
+        Ok(io::Cursor::new(tree.unwrap().1.as_slice()))
+    }
+}
+
+/// As above, with an ordinary input that takes the room that both would need.
+#[test]
+fn a_large_download_does_not_replace_a_cached_input_beside_an_ordinary_one() {
+    let size = 16 << 18;
+    let trees = [
+        ("a", sized_flake(size, b"")),
+        ("b", sized_flake(size, b"#\n")),
+        ("s", sized_flake(9 << 18, b"")),
+    ];
+    let lock = lock_of(&trees);
     let accept = Accept {
         nar_bytes: 40 << 18,
         ordinary: 10 << 18,
@@ -565,20 +630,95 @@ fn a_large_download_does_not_replace_a_cached_input_beside_an_ordinary_one() {
     // The first fetch stores both, so then the order in the lock decides.
     for (cached, kept) in [(0, ["a", "a"]), (1, ["b", "a"])] {
         let cache = Spooling::new();
-        let tree = &trees[cached];
+        let tree = &trees[cached].1;
         fetch(&cache, &super::lock(&hash_of(tree)), tree).unwrap();
         for kept in kept {
+            let send = serve(&trees);
             let inputs =
-                FetchedSources::fetch_inner(&lock, digest(&lock), &cache, accept, 64, |request| {
-                    let at = names
-                        .iter()
-                        .position(|name| request.url.contains(&format!("/{name}/")));
-                    Ok(io::Cursor::new(&trees[at.unwrap()]))
-                })
-                .unwrap();
+                FetchedSources::fetch_inner(&lock, digest(&lock), &cache, accept, 64, send)
+                    .unwrap();
             let found = inputs.labels().collect::<Vec<_>>();
             assert_eq!(found, [kept, "s"], "{:?}", inputs.unavailable());
         }
+    }
+}
+
+/// A cache in which one entry looks large until it is opened for the second time.
+struct Replaced {
+    cache: Spooling,
+    hash: String,
+    size: u64,
+    opened: Cell<bool>,
+    // What the second time finds: the right entry, or none.
+    there: bool,
+}
+
+impl SourceCache for Replaced {
+    fn open(&self, hash: &str) -> io::Result<Option<Box<dyn io::Read + '_>>> {
+        self.cache.open(hash)
+    }
+
+    fn store(&self, hash: &str, nar: &[u8]) -> io::Result<()> {
+        self.cache.store(hash, nar)
+    }
+
+    fn open_file(&self, hash: &str) -> io::Result<Option<File>> {
+        if hash != self.hash || (self.opened.get() && self.there) {
+            return self.cache.open_file(hash);
+        }
+        if self.opened.replace(true) {
+            return Ok(None);
+        }
+        let file = tempfile::tempfile()?;
+        file.set_len(self.size)?;
+        Ok(Some(file))
+    }
+
+    fn spool(&self) -> Option<Spool> {
+        self.cache.spool()
+    }
+
+    fn store_file(&self, hash: &str, nar: &File) -> io::Result<()> {
+        self.cache.store_file(hash, nar)
+    }
+}
+
+/// An ordinary input must not get the room that a large one has reserved.
+#[test]
+fn an_entry_that_is_replaced_after_the_order_is_set_has_its_own_limits() {
+    let trees = [
+        ("a", sized_flake(15 << 18, b"")),
+        ("s", sized_flake(9 << 18, b"")),
+        ("t", sized_flake(9 << 18, b"#\n")),
+    ];
+    let lock = lock_of(&trees);
+    let accept = Accept {
+        nar_bytes: 26 << 18,
+        ordinary: 10 << 18,
+        ..Accept::AVAILABLE
+    };
+    for there in [true, false] {
+        let cache = Replaced {
+            cache: Spooling::new(),
+            hash: hash_of(&trees[1].1),
+            size: (10 << 18) + 1,
+            opened: Cell::new(false),
+            there,
+        };
+        if there {
+            fetch(&cache.cache, &super::lock(&cache.hash), &trees[1].1).unwrap();
+        }
+        let send = serve(&trees);
+        let inputs =
+            FetchedSources::fetch_inner(&lock, digest(&lock), &cache, accept, 64, send).unwrap();
+        assert!(cache.opened.get());
+        assert!(inputs.source("t").is_ok());
+        let reason = &inputs.unavailable()["s"];
+        assert!(reason.contains("for all inputs"), "{reason}");
+        // Its limits refuse it, and not only the check at the end.
+        assert!(!reason.contains("too much beside"), "{reason}");
+        let used: usize = inputs.nars.iter().map(PinnedArchive::nar_size).sum();
+        assert!(used <= accept.nar_bytes);
     }
 }
 
