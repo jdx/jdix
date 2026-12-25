@@ -9,6 +9,8 @@ use std::sync::Barrier;
 
 mod compression;
 mod fingerprint;
+#[cfg(target_os = "linux")]
+mod syncs;
 
 const NAME: &str = "00000000000000000000000000000000-example";
 const ROOT: &str = "/nix/store/00000000000000000000000000000000-example";
@@ -696,7 +698,7 @@ fn file_and_directory_stages_match_the_final_path_length() {
                 },
                 len,
                 &mut vec![],
-                false,
+                &mut super::syncs::Syncs::new(false),
             )
             .unwrap();
             assert_eq!(
