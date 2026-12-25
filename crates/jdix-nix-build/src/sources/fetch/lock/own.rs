@@ -200,8 +200,9 @@ impl<'a> OwnFlakes<'a> {
         paths: &PathBudget,
     ) -> Result<Self, BuildError> {
         let mut own = Self::default();
-        if let Ok(references) = declare::references(flake_nix, &root.dir, paths) {
-            own.add(&[], references, Some(root.clone()), paths)?;
+        match declare::references(flake_nix, &root.dir, paths) {
+            Ok(references) => own.add(&[], references, Some(root.clone()), paths)?,
+            Err(_) => paths.check()?,
         }
         Ok(own)
     }
@@ -262,9 +263,11 @@ impl<'a> OwnFlakes<'a> {
             && let Some(place) = self.places.get(named_by)
             && let Some(place) = place.join(&relative)
             && let Some(flake_nix) = place.flake_nix()
-            && let Ok(references) = declare::references(&flake_nix, &place.dir, paths)
         {
-            self.add(path, references, Some(place), paths)?;
+            match declare::references(&flake_nix, &place.dir, paths) {
+                Ok(references) => self.add(path, references, Some(place), paths)?,
+                Err(_) => paths.check()?,
+            }
         }
         Ok(())
     }

@@ -937,6 +937,14 @@ where
         Ok(())
     }
 
+    // Warnings quote input paths, so they count as those do.
+    fn warn(&mut self, text: String) -> Result<(), BuildError> {
+        let text = printable_text(&text);
+        self.paths.count(&text)?;
+        self.warnings.push(text);
+        Ok(())
+    }
+
     // An input that only the arguments of `outputs` name. Nix looks the name up in a
     // registry, which jdix does not do, so only an entry of a lock can give its source.
     fn argument(
@@ -959,18 +967,18 @@ where
         if let Some(node) = self.current_entry(path)
             && same(&self.olds[0].graph.nodes[node])
         {
-            self.warnings.push(format!(
+            self.warn(format!(
                 "input '{label}' keeps its locked revision, because jdix does not look up \
                  '{name}' in a flake registry"
-            ));
+            ))?;
             return self
                 .reuse(path, 0, node, wanted.origin, parent_real)
                 .map(Some);
         }
-        self.warnings.push(format!(
+        self.warn(format!(
             "input '{label}' is not locked: only the arguments of 'outputs' name it, and jdix does \
              not look up '{name}' in a flake registry"
-        ));
+        ))?;
         Ok(None)
     }
 
@@ -1051,29 +1059,29 @@ where
             return self.relative(path, reference, origin, flake, previous, false);
         }
         if let Some(node) = self.kept_name(path, &reference, flake) {
-            self.warnings.push(format!(
+            self.warn(format!(
                 "input '{}' keeps its locked revision, because jdix does not look up '{}' in a \
                  flake registry",
                 path.join("/"),
                 reference::to_url(&reference)
-            ));
+            ))?;
             return self.reuse(path, 0, node, origin, parent_real);
         }
         let fetched = self.fetch(path, &reference, flake)?;
         if !ignored.is_empty() {
-            self.warnings.push(format!(
+            self.warn(format!(
                 "input '{}': like Nix, jdix ignores {} in its URL",
                 path.join("/"),
                 ignored.join(", ")
-            ));
+            ))?;
         }
         let unread = reference::unread_parameters(&reference);
         if !unread.is_empty() {
-            self.warnings.push(format!(
+            self.warn(format!(
                 "input '{}': jdix sends '{}' in its URL to the server and does not use it otherwise; evaluation fails if it needs this input",
                 path.join("/"),
                 unread.join("', '")
-            ));
+            ))?;
         }
         // Nix locks a Git input with the contents that its own flake asks for.
         if fetched.locked.get("type").and_then(Value::as_str) == Some("git")
@@ -1645,11 +1653,11 @@ where
                 )
             });
             let (flake, updated) = (flake.join("/"), updated.join("/"));
-            self.warnings.push(format!(
+            self.warn(format!(
                 "the flake of input '{flake}' cannot be read here, so inputs that it overrides \
                  below '{updated}' are locked without its overrides{}",
                 again.unwrap_or_default()
-            ));
+            ))?;
             return Ok(Vec::new());
         };
         let downloaded = self.entries[self.open[flake.len()].node].downloaded;
@@ -1943,7 +1951,9 @@ where
         let label = path.join("/");
         let limits = self.limits();
         let source = resolve_source(&mut self.send, original, limits, self.spool, &label)?;
-        self.warnings.extend(source.warning.clone());
+        if let Some(warning) = &source.warning {
+            self.warn(warning.clone())?;
+        }
         let fetched = self.finish(&source, flake, &label)?;
         fetched.set_place(source, flake)?;
         self.fetched.insert(key, fetched.clone());

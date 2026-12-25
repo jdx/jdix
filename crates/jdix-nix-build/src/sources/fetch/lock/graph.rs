@@ -35,8 +35,20 @@ impl PathBudget {
         Self(Cell::new(MAX_PATH_BYTES))
     }
 
-    // Once this fails, it always does. So an error that a caller keeps as text stops
-    // it all the same.
+    /// Count a text that quotes a path.
+    pub(super) fn count(&self, text: &str) -> Result<(), BuildError> {
+        self.take(text.len())
+    }
+
+    /// The error if this budget is used up, for a caller that goes on after others.
+    pub(super) fn check(&self) -> Result<(), BuildError> {
+        match self.0.get() {
+            0 => Err(super::declare::too_long()),
+            _ => Ok(()),
+        }
+    }
+
+    // Once this fails, it always does.
     fn take(&self, bytes: usize) -> Result<(), BuildError> {
         let left = self.0.get().checked_sub(bytes);
         self.0.set(left.unwrap_or(0));

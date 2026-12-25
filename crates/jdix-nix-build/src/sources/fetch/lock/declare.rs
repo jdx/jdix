@@ -268,7 +268,7 @@ fn collect_references(
         }
     }
     let Ok(declared) = declaration(&path.join("/"), &Value::Attrs(fields), 0, paths) else {
-        return Ok(());
+        return paths.check();
     };
     // An input without a reference has its name looked up in a registry.
     let named = || match path.as_slice() {
