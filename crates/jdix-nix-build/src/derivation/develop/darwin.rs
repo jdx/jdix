@@ -170,7 +170,7 @@ impl DevShellPlan {
 
     /// Like [Self::run_reused_trusted], recording the environment setup
     /// left instead of running a command, as `environment_trusted` does on
-    /// Linux. Setup's stderr is inherited. Values
+    /// Linux. What setup prints is copied to stderr. Values
     /// already name the relocated objects in `inputs`, ready for a host
     /// shell for as long as `inputs` stays in place and unchanged: do not
     /// apply [DevEnvironment::relocate]. The shell's output is a path in the
@@ -276,13 +276,23 @@ impl DevShellPlan {
         }
     }
 
+    /// Only the setup of a capture, for a Bash that is too old to record the
+    /// result.
+    #[cfg(test)]
+    pub(crate) fn capture_setup(&self, scratch: &Path) -> Result<Output, BuildError> {
+        let fragments = ("", "trap - EXIT\n");
+        let argv = &[] as &[&OsStr];
+        self.launch_relocated(fragments, true, scratch, argv, None, Inputs::Scratch)
+            .map(|(output, _)| output)
+    }
+
     /// Run the fixed `head` fragment, setup and then the fixed `tail`
-    /// fragment, which receives `argv`, over relocated inputs. Inherit
-    /// stderr if asked, as an environment capture does.
+    /// fragment, which receives `argv`, over relocated inputs. Copy
+    /// stderr to ours if asked, as an environment capture does.
     fn launch_relocated(
         &self,
         (head, tail): (&str, &str),
-        inherit_stderr: bool,
+        copy_stderr: bool,
         scratch: &Path,
         argv: &[impl AsRef<OsStr>],
         snapshot: Option<Snapshot<'_>>,
@@ -414,7 +424,7 @@ impl DevShellPlan {
         // A capture shows setup the hook, as `nix print-dev-env` does. Only
         // a capture rewrites it, so a hook that cannot be relocated never
         // stops a command.
-        if inherit_stderr && let Some(hook) = &self.command_hook {
+        if copy_stderr && let Some(hook) = &self.command_hook {
             command.env("shellHook", environment_value(hook, &names)?);
         }
         command.env("NIX_STORE", &prefix);
@@ -423,10 +433,12 @@ impl DevShellPlan {
         }
         let mut sandboxed = sandbox::isolate_command(&inputs, &build, &command)?;
         sandboxed.stdin(Stdio::null());
-        if inherit_stderr {
-            sandboxed.stderr(Stdio::inherit());
+        let mut relay = crate::relay::Relay::new()?;
+        if copy_stderr {
+            sandboxed.stderr(relay.to(std::io::stderr())?);
         }
         let output = sandboxed.output();
+        drop(relay);
         // Setup and the command can leave populated read-only directories.
         // Use the build cleaner even when collecting the output failed.
         Ok((temp.finish(output)?, relocated))

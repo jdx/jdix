@@ -219,6 +219,8 @@ On data-only paths (`mise activate`, `mise shell`, `jdix env`, `jdix x` / `mise 
 
 ## Build sandboxing
 
+On Linux and macOS, sandboxed builders and the recorded setup of a development shell write to pipes, and `jdix` copies what they print. They never get your terminal. Programs that you start in a shell do, and so does everything that a caller of the Rust API starts with inherited streams, such as `DevShellPlan::status_trusted` and `SandboxedProgram::status_trusted`: the caller hands over its own streams.
+
 ### Linux (Bubblewrap)
 
 Every local build runs under `/usr/bin/bwrap` with:
