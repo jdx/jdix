@@ -542,6 +542,9 @@ impl DevShellPlan {
     }
 
     /// Run with inherited stdin, stdout and stderr, in a fresh private /build.
+    /// The caller hands over its own streams, also a terminal: setup and the
+    /// command can use it as any program started there. So can they with every
+    /// other method here that returns only a status.
     /// See [Self::run_trusted] for the trust and exit status contract. Setup
     /// receives null stdin. This does not allocate a terminal or enable hooks.
     pub fn status_trusted(&self, argv: &[impl AsRef<OsStr>]) -> Result<ExitStatus, BuildError> {
@@ -589,8 +592,8 @@ impl DevShellPlan {
         self.invoke(argv, Some(checkout), None, Command::status)
     }
 
-    /// Run setup with null stdin and inherited stderr in a fresh private
-    /// /build, then record the variables and functions it defined, as
+    /// Run setup with null stdin in a fresh private /build, copy what it
+    /// prints to stderr, then record the variables and functions it defined, as
     /// `nix print-dev-env` does. Setup sees the prepared hook as the exported
     /// variable `shellHook`, and what setup leaves there is recorded. The
     /// hook itself never runs.
@@ -612,7 +615,10 @@ impl DevShellPlan {
             self.command_hook.as_deref().map(Hook::Setup),
             (environment::KEEP_STDOUT, environment::CAPTURE),
             &[] as &[&str],
-            |command| command.stderr(std::process::Stdio::inherit()).output(),
+            |command| {
+                let mut relay = crate::relay::Relay::new()?;
+                command.stderr(relay.to(std::io::stderr())?).output()
+            },
         )?;
         if !output.status.success() {
             return Err(BuildError::Failed(output.status));

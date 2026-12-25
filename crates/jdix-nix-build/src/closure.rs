@@ -125,6 +125,8 @@ pub(crate) struct LocalInputs<'a> {
     pub(crate) fixed_builders: FixedBuilders,
     /// What the receipt to replay lists as fetched. None is fetched again.
     pub(crate) recorded: &'a [FetchedOutput],
+    /// See [PlanOptions::with_signed_store].
+    pub(crate) signed_store: Option<&'a Path>,
 }
 
 impl<'a> FixedOutputNars<'a> {
@@ -307,6 +309,7 @@ impl ClosurePlan {
                 max_jobs: options.max_jobs,
                 fixed_builders: options.fixed_builders,
                 recorded: &[],
+                signed_store: None,
             },
             fetch,
         )
@@ -348,6 +351,7 @@ impl ClosurePlan {
             max_jobs,
             fixed_builders,
             recorded,
+            signed_store,
         } = inputs;
         let recorded: BTreeSet<&str> = recorded.iter().map(|output| base(&output.drv)).collect();
         for path in sources.keys() {
@@ -366,6 +370,11 @@ impl ClosurePlan {
             check_unsandboxed(system, matches!(goal, Goal::DevShell))?;
         }
         private_dir(builds)?;
+        if let Some(signed) = signed_store
+            && (system || store_dir(signed)?)
+        {
+            return Err(Invalid("the system store holds every object itself".into()));
+        }
         let output = match goal {
             Goal::Package(output) => {
                 let Some(output) = output.or(closure.output_name.as_deref()) else {
@@ -399,6 +408,7 @@ impl ClosurePlan {
             imported_outputs: closure.imported_outputs.clone(),
             client,
             store,
+            signed_store: signed_store.unwrap_or(store),
             transport,
             objects: BTreeMap::new(),
             verified: VerifiedObjects::default(),
@@ -1047,6 +1057,14 @@ impl ClosurePlan {
     /// closures, sources of local builds and the sandbox shell.
     pub fn objects(&self) -> impl Iterator<Item = &LocalObject> {
         self.objects.values()
+    }
+
+    /// Those of [Self::objects] that a binary cache signed, which are the ones
+    /// in the directory of [PlanOptions::with_signed_store].
+    pub fn signed_objects(&self) -> impl Iterator<Item = &LocalObject> {
+        self.objects
+            .values()
+            .filter(|object| !self.local_sources.contains(&object.store_path))
     }
 
     /// Whether the plan's store is the user's system store, where every
@@ -1873,7 +1891,10 @@ pub(crate) fn check_imports(
 struct Cache<'a, T> {
     imported_outputs: BTreeMap<String, String>,
     client: &'a Client,
+    /// Holds the sources and texts that no cache signed.
     store: &'a Path,
+    /// Holds the signed objects. Often the same directory.
+    signed_store: &'a Path,
     transport: T,
     objects: BTreeMap<String, LocalObject>,
     /// What this plan's installs verified. A later root reuses these
@@ -1994,7 +2015,7 @@ impl<T: CacheTransport> Cache<'_, T> {
                         references,
                     };
                     if let Some(existing) = self.objects.get(drv) {
-                        if existing != &object {
+                        if !existing.same_contents(&object) {
                             return Err(Invalid(format!("conflicting source derivation {drv}")));
                         }
                     } else {
@@ -2033,7 +2054,7 @@ impl<T: CacheTransport> Cache<'_, T> {
                         references: text.references.clone(),
                     };
                     if let Some(existing) = self.objects.get(path) {
-                        if existing != &object {
+                        if !existing.same_contents(&object) {
                             return Err(Invalid(format!("conflicting generated text {path}")));
                         }
                     } else {
@@ -2068,7 +2089,7 @@ impl<T: CacheTransport> Cache<'_, T> {
         };
         if let Some(cached) = self.objects.get(&path) {
             // A signed runtime dependency retains its cache provenance.
-            if cached != &object {
+            if !cached.same_contents(&object) {
                 return Err(Invalid(format!("conflicting local source {path}")));
             }
         } else {
@@ -2134,7 +2155,7 @@ impl<T: CacheTransport> Cache<'_, T> {
         let installed = self.transport.install_many(
             self.client,
             &pending,
-            self.store,
+            self.signed_store,
             &mut self.verified,
             &self.imported_outputs,
         )?;
@@ -2533,6 +2554,7 @@ mod tests {
         let mut cache = Cache {
             client: &client,
             store: store.path(),
+            signed_store: store.path(),
             transport: Transport::new(|key: &str| {
                 fetched.push(key.to_owned());
                 Err::<Cursor<Vec<u8>>, _>(io::Error::new(
@@ -2581,6 +2603,7 @@ mod tests {
         let mut cache = Cache {
             client: &client,
             store: store.path(),
+            signed_store: store.path(),
             transport: SharedTransport::new(|key: &str| {
                 fetched
                     .lock()

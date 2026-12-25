@@ -70,7 +70,7 @@ impl Repos {
                 format!("= {}", names.next().unwrap())
             }
         };
-        let flat = graph.flatten();
+        let flat = graph.flatten().unwrap();
         flat.iter()
             .map(|(path, target)| format!("{} {}", path.join("/"), show(target)))
             .collect()

@@ -573,6 +573,14 @@ fn open_unsealed(dir: &File, name: &CStr, stat: &rustix::fs::Stat) -> io::Result
     Ok(opened)
 }
 
+/// Remove `stage`, a path directly in `store`, where the caller keeps everyone
+/// else out of it. A damaged object can be deeper than any that an install
+/// accepts, and must still go, as a stage that stays fails every install.
+pub(super) fn remove_stage(store: &File, stage: &Path) -> io::Result<()> {
+    let name = stage.file_name().ok_or_else(|| invalid("invalid stage"))?;
+    remove_tree_at(store, &c_name(name.as_bytes())?)
+}
+
 /// Remove whatever is at `name` in `dir`, making directories writable
 /// first, as a build may have sealed them. Links are removed, never
 /// followed, and every step is relative to a held directory. A subtree at
@@ -597,7 +605,7 @@ fn remove_tree_at(dir: &File, name: &CStr) -> io::Result<()> {
         }
         if depth >= MAX_DEPTH {
             // Nothing else writes in the tree: its claim is being finished
-            // under the exclusive store lock. Moving a directory to another
+            // under the exclusive store lock, or its stage is locked. Moving a directory to another
             // parent rewrites its `..`, which needs write access to it.
             set_mode(dir, name, &stat, Mode::RWXU)?;
             loop {

@@ -887,9 +887,16 @@ fn live_runtime_store_roots(root: &Path, runtime_dir: &Path) -> io::Result<BTree
                 stale_devshell_receipts.push(path);
                 stale_devshell_receipts.push(capture_path);
             }
+        } else if let Some(shared) = obj.get("shared").filter(|_| obj.contains_key("pin")) {
+            // A local build that uses signed objects of the shared store.
+            let shared: realise::Shared = serde_json::from_value(shared.clone())?;
+            let live = shared.is_live(root);
+            if live.map_err(|err| io::Error::other(err.to_string()))? {
+                live_roots.extend(shared.objects);
+            }
         } else if obj.contains_key("env") && obj.contains_key("prefix") || obj.contains_key("pin") {
-            // Captured devenv metadata or local build receipt; does not own
-            // objects in runtime/store directly.
+            // Captured devenv metadata, or a local build with a store of its
+            // own; does not own objects in runtime/store directly.
         } else {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,

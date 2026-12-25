@@ -1,4 +1,5 @@
 use super::FlakeSources;
+use super::fetch::evaluation_text;
 use crate::{BuildError, LockedFlakeBundle};
 use BuildError::Invalid;
 use jdix_nix_eval::verified;
@@ -23,7 +24,7 @@ impl FlakeSources<'_> {
     ) -> Result<(), BuildError> {
         let archives = self.archives(root, root_sha256)?;
         verified::check_declarations(root, self.lock(), &archives)
-            .map_err(|err| Invalid(format!("flake declarations: {err}")))
+            .map_err(|err| Invalid(format!("flake declarations: {}", evaluation_text(&err))))
     }
 
     fn archives(

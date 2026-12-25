@@ -8,7 +8,7 @@ description = "The trust and grant store that mise and jdix share"
 
 [dependencies]
 serde.workspace = true
-serde_json = "1"
+serde_json = "1.0.129"
 sha2 = "0.11"
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]

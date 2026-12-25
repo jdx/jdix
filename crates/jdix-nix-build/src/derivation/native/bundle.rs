@@ -60,7 +60,7 @@ impl BuildPlan {
             ));
         }
         if flake.lock.len() > 16 * 1024 {
-            return Err(Invalid("flake lock exceeds 16 KiB".into()));
+            return Err(Invalid("flake.lock exceeds 16 KiB".into()));
         }
         if Sha256::digest(flake.lock)[..] != flake.lock_sha256
             || LockedFlakeBundle::digest(flake.sources)? != flake.sources_sha256

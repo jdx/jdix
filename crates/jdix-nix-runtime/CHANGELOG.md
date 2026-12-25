@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.5.0](https://github.com/jdx/jdix/compare/jdix-nix-runtime-v1.4.0...jdix-nix-runtime-v1.5.0) - 2026-12-25
+
+### Fixed
+
+- *(nix-runtime)* start Bubblewrap with only the descriptors it needs ([#1022](https://github.com/jdx/jdix/pull/1022))
+
 ## [1.0.0](https://github.com/jdx/jdix/compare/jdix-nix-runtime-v0.0.4...jdix-nix-runtime-v1.0.0) - 2026-12-20
 
 ### Fixed

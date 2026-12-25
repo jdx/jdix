@@ -55,8 +55,9 @@ pub enum Ask {
 
 /// The digest of what would run. The kind keeps one from standing for another.
 fn digest(kind: &str, contents: &Value) -> String {
-    // Objects are sorted by key.
-    let text = json!({ "format": 1, "kind": kind, "contents": contents }).to_string();
+    // Objects are sorted by key, or a yes would not be found again.
+    let contents = json!({ "format": 1, "kind": kind, "contents": contents });
+    let text = super::sorted(contents).to_string();
     sha256_hex(text.as_bytes())
 }
 
