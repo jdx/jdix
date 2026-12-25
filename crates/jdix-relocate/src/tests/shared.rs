@@ -302,6 +302,50 @@ fn a_quick_look_finds_what_is_not_in_its_place() {
     assert!(!look(TOOL, &tool));
 }
 
+/// Until somebody repairs it, and whatever its fingerprint said before.
+#[test]
+fn a_quick_look_refuses_what_a_check_found_different() {
+    let root = Root::new();
+    if !supports_reuse(&root.at("share")) {
+        return;
+    }
+    let lib = local(&root.shared(), LIB);
+    let state = root.at("state");
+    let manifest = state.join(lib.file_name().unwrap());
+    let wanted = object(LIB);
+    let look = || SharedObjects::are_in_place(&state, [(&wanted, lib.clone())]);
+    root.publish(&[LIB, TOOL]);
+    for lost in [false, true] {
+        fs::set_permissions(&lib, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(lib.join("extra"), "").unwrap();
+        fs::set_permissions(&lib, fs::Permissions::from_mode(0o555)).unwrap();
+        if lost {
+            fs::remove_file(&manifest).unwrap();
+        }
+        assert_eq!(root.different(false).len(), 1);
+        assert!(!look());
+        // It still is, and no check takes the word of its fingerprint.
+        assert_eq!(root.different(false).len(), 1);
+        assert!(!look());
+
+        fs::set_permissions(&lib, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::remove_file(lib.join("extra")).unwrap();
+        fs::set_permissions(&lib, fs::Permissions::from_mode(0o555)).unwrap();
+        assert!(!look());
+        // One that is good again but can't be recorded has no fingerprint.
+        let alone = || crate::fingerprint::Alone {
+            object: &wanted,
+            path: lib.clone(),
+            manifest: manifest.clone(),
+        };
+        let touch = || fs::set_permissions(&lib, fs::Permissions::from_mode(0o555));
+        crate::fingerprint::recording(&state, &[alone()], touch, |(), _| true).unwrap();
+        assert!(!manifest.exists() && look());
+        assert!(root.different(false).is_empty());
+        assert!(manifest.exists() && look());
+    }
+}
+
 #[test]
 fn a_long_shared_directory_is_unsupported() {
     let root = Root::new();

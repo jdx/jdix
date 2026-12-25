@@ -173,7 +173,8 @@ pub(crate) fn in_place<'a>(dir: &Path, objects: impl IntoIterator<Item = Alone<'
 /// Run `check`, which vouches for every byte of some of `objects` and returns whether
 /// it did for each, and record those that did not change meanwhile. All are
 /// on one file system, and `dir` holds the manifests. What can't be recorded has every
-/// byte read again next time.
+/// byte read again next time. What the check refused is never [Alone::in_place] until
+/// a later check or repair vouches for it, even if this process ends before that.
 pub(crate) fn recording<T>(
     dir: &Path,
     objects: &[Alone<'_>],
@@ -191,8 +192,11 @@ pub(crate) fn recording<T>(
     });
     let checked = check()?;
     for (object, before) in objects.iter().zip(before) {
+        if !vouched(&checked, object.object) {
+            refuse(&object.manifest);
+            continue;
+        }
         let recorded = settled
-            && vouched(&checked, object.object)
             && before.is_some_and(|before| {
                 snapshot(&object.path).is_ok_and(|after| after == before.bytes)
                     && write_with(
@@ -548,6 +552,20 @@ fn write_with(
         let _ = fs::remove_file(&temporary);
     }
     written
+}
+
+/// Leave a manifest at `path` that matches nothing.
+fn refuse(path: &Path) {
+    let cut = || {
+        // On a full disk.
+        let file = File::options().write(true).open(path)?;
+        file.set_len(MAGIC.len() as u64)
+    };
+    if write_with(path, MAGIC, &Report::default(), &[], false).is_err()
+        && (private_parent(path).is_err() || !replaceable(path) || cut().is_err())
+    {
+        forget(path);
+    }
 }
 
 /// Remove the manifest at `path`, if it is one in a private directory.

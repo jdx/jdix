@@ -308,6 +308,36 @@ fn a_killed_capture_leaves_nothing_wrong() {
     }
 }
 
+/// A build finds a shared object damaged and ends before it is repaired.
+#[cfg(debug_assertions)]
+#[test]
+fn a_killed_repair_leaves_no_damaged_input_to_a_kept_shell() {
+    for step in ["staged", "published one", "published", "recorded"] {
+        for lost in [false, true] {
+            let Some(fx) = fixture() else { return };
+            let tool = env(&fx, "dev").tool;
+            let lib = share(&fx)["lib-1"].clone();
+            fs::set_permissions(&lib, fs::Permissions::from_mode(0o755)).unwrap();
+            fs::write(lib.join("extra"), "").unwrap();
+            fs::set_permissions(&lib, fs::Permissions::from_mode(0o555)).unwrap();
+            if lost {
+                let state = fx.canonical_root().join("jdixs/.jdix");
+                fs::remove_file(state.join(lib.file_name().unwrap())).unwrap();
+            }
+            let mut killed = super::command(&fx, "one", &[]);
+            killed.env("JDIX_TEST_SHARE_KILL", step);
+            assert_eq!(killed.output().unwrap().status.code(), None, "{step}");
+            assert_eq!(env(&fx, "dev").tool, tool, "{step} {lost}");
+            check_tool(&fx, &tool);
+            assert!(!lib.join("extra").exists(), "{step} {lost}");
+            // Set up again no more than once.
+            let count = fx.prefixes().len();
+            env(&fx, "dev");
+            assert_eq!(fx.prefixes().len(), count, "{step} {lost}");
+        }
+    }
+}
+
 #[test]
 fn shells_and_builds_and_collections_at_the_same_time() {
     let Some(fx) = fixture() else { return };
@@ -339,7 +369,8 @@ fn shells_and_builds_and_collections_at_the_same_time() {
 fn a_shell_in_a_long_root_has_its_own_copy() {
     let Some(mut fx) = fixture() else { return };
     let parent = fx.root.parent().unwrap().canonicalize().unwrap();
-    let root = "r".repeat(29 - parent.as_os_str().len() - 1);
+    // A temporary directory can be that long already.
+    let root = "r".repeat(28usize.saturating_sub(parent.as_os_str().len()).max(1));
     fx.root = fx.root.with_file_name(root);
     let shell = env(&fx, "dev");
     let kept = only_prefix(&fx);
