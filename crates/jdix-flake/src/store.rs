@@ -613,7 +613,7 @@ fn prefix_last_used(dir: &Path) -> u64 {
         .unwrap_or(0)
 }
 
-fn available_bytes(root: &Path) -> Option<u64> {
+pub(crate) fn available_bytes(root: &Path) -> Option<u64> {
     let stat = rustix::fs::statvfs(root).ok()?;
     let block = if stat.f_frsize > 0 {
         stat.f_frsize

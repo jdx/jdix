@@ -267,6 +267,26 @@ The same holds below a flake that you replaced with a local one. After `jdix loc
 - **Saved evaluations:** An unchanged local flake is [not evaluated again](#when-a-flake-is-evaluated-again).
 - **Zero checkout edits:** Build outputs, receipts, evaluation caches, and relocated prefixes live outside the repository.
 - **Offline replay:** Once evaluated and realized, `jdix build --offline`, `jdix run --offline`, `jdix x --offline`, and `jdix dev --offline` verify cached NARs and receipts locally with zero network requests.
+- **Remote flakes:** `--offline` also works for a flake such as `github:owner/repo` or `nixpkgs#hello` that you used before. See [below](#remote-flakes-that-you-used-before).
+
+## Remote flakes that you used before
+
+`jdix` keeps the last source of a remote flake in the `remotes` folder of the [cache directory](../cli/configuration.md#cache-dir), which only you can read. A Git or archive URL needs HTTPS for that: a source from an `http://` URL is downloaded, but not kept.
+
+- **Online,** `jdix` still asks the server which commit a branch, a tag or the default branch of a `github:` or `git+https:` flake has. If the commit is the same as last time, or the reference names it itself, the source is not downloaded again. The archive of any other URL is downloaded each time.
+- **Offline,** `jdix` uses the last source that it has and sends no request. The flake can have changed since, so a warning says which commit is used and when it was last up to date:
+
+  ```text
+  warning: offline: using commit 0123456789ab of 'github:owner/repo', which was up to date 3 days ago
+  ```
+
+  For an archive without a commit, it names the hash instead. A reference with a full commit can't be outdated, so there is no warning.
+
+Each use checks the source against the hash from its first download. If the source or its record is damaged, `jdix` downloads it again, or fails offline. If the source of a `github:` or `git+https:` flake is damaged or missing and a new download of the same commit has other contents, `jdix` stops and names the folder to delete. If the reference has a `narHash`, the download is checked only against that hash, and then replaces the kept source. The archive of any other URL is downloaded each time, so what the server sends now replaces the kept source, also for the same commit.
+
+This is only for flakes that you name on the command line. `jdix lock`, `jdix update` and `--override-input` still need the network for a reference that they have to resolve.
+
+`jdix` keeps the sources of at most 16 references and 2 GiB in total, and removes the least recently used ones first. It does not keep one over 1 GiB, or one from a URL with a password or an unknown query parameter. It also keeps none that would leave less than 1 GiB of free disk space. If a source cannot be kept, the command goes on without that. The source of a private repository is kept like any other. After you lose access, it stays usable offline, and also online by a reference with the full commit, if you used that same reference while you had access. To force a new download, delete the folder while no `jdix` command is running.
 
 ## When a flake is evaluated again
 
