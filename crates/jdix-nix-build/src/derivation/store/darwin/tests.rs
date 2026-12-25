@@ -1108,10 +1108,11 @@ impl Drop for StopHolder {
     }
 }
 
+/// Longer than a builder waits in these tests, so that its error is shown.
 fn wait_until(mut done: impl FnMut() -> bool) {
     let started = std::time::Instant::now();
     while !done() {
-        assert!(started.elapsed().as_secs() < 30, "waited for too long");
+        assert!(started.elapsed().as_secs() < 90, "waited for too long");
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
 }
