@@ -311,6 +311,14 @@ fn built_store_path(session: &Session, path: &str) -> Result<Built> {
             "path '{path}' is not valid in jdix's store; build it from its flake first"
         ))
     })?;
+    let found = match session.self_contained {
+        false => found,
+        true => store::find_self_contained(&session.root, path)?.ok_or_else(|| {
+            Error::msg(format!(
+                "path '{path}' uses files that it shares with other builds; build it from its flake with --self-contained first"
+            ))
+        })?,
+    };
     warn_outdated(session, path, &found);
     Ok(Built {
         drv_path: String::new(),

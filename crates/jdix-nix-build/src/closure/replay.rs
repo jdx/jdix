@@ -15,7 +15,7 @@ use jdix_nix_eval::verified::FlakeClosure;
 use jdix_store::{Client, source::SourceSnapshot};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Read};
 use std::path::Path;
 
@@ -166,6 +166,86 @@ impl LocalPackage {
     pub fn verify_relocated(&self, prefix: &Path) -> Result<jdix_relocate::Report, BuildError> {
         let trees = relocation_trees(&self.result.closure);
         Ok(jdix_relocate::verify_relocated_trees(&trees, prefix)?)
+    }
+
+    /// The objects of the package's closure that a binary cache signed and whose
+    /// whole closure is signed too, for a private directory `dir` where
+    /// other packages use them as well. Everything else, first of all the package
+    /// itself, belongs in the prefix. `Unsupported` as for
+    /// [jdix_relocate::SharedObjects::new], if nothing can be shared, or if the
+    /// package itself is a link: following it from the prefix must not lead out of
+    /// that, or nobody can tell which prefix a link to the package belongs to.
+    pub fn shared_objects(&self, dir: &Path) -> Result<jdix_relocate::SharedObjects, BuildError> {
+        let mut closure = self.result.closure.iter();
+        let package = closure.find(|object| object.store_path == self.plan.store_path);
+        if package.is_none_or(|package| package.path.is_symlink()) {
+            let link = "the package is a link";
+            return Err(io::Error::new(io::ErrorKind::Unsupported, link).into());
+        }
+        let signed: BTreeMap<_, _> = (self.plan.signed_objects())
+            .map(|object| (object.store_path.as_str(), object))
+            .collect();
+        let mut wanted: BTreeMap<_, _> = (self.result.closure.iter())
+            .filter(|object| object.store_path != self.plan.store_path)
+            .filter(|object| signed.get(object.store_path.as_str()) == Some(object))
+            .map(|object| (object.store_path.as_str(), object))
+            .collect();
+        loop {
+            let count = wanted.len();
+            let known: BTreeSet<_> = wanted.keys().copied().collect();
+            wanted.retain(|_, object| {
+                (object.references.iter()).all(|path| known.contains(path.as_str()))
+            });
+            if wanted.len() == count {
+                break;
+            }
+        }
+        if wanted.is_empty() {
+            let none = "no dependency of the package is signed";
+            return Err(io::Error::new(io::ErrorKind::Unsupported, none).into());
+        }
+        let objects = (wanted.values())
+            .map(|object| {
+                let source = jdix_relocate::StoreObject {
+                    store_path: object.store_path.clone(),
+                    nar_hash: object.nar_hash.clone(),
+                };
+                let references = object.references.clone();
+                jdix_relocate::SharedObject::new(source, object.path.clone(), references)
+            })
+            .collect();
+        Ok(jdix_relocate::SharedObjects::new(dir, objects)?)
+    }
+
+    /// Relocate the objects of the package that are not in `shared`, from
+    /// [Self::shared_objects], into the empty private `prefix`. The shared ones must
+    /// be in their directory before anything runs.
+    pub fn relocate_beside(
+        &self,
+        shared: &jdix_relocate::SharedObjects,
+        prefix: &Path,
+    ) -> Result<jdix_relocate::Report, BuildError> {
+        Ok(shared.relocate_trees(&self.own_trees(shared), prefix)?)
+    }
+
+    /// Check a prefix that [Self::relocate_beside] wrote, as
+    /// [Self::verify_relocated] does for one with the whole closure. Check
+    /// the shared objects with [jdix_relocate::SharedObjects::check].
+    pub fn verify_beside(
+        &self,
+        shared: &jdix_relocate::SharedObjects,
+        prefix: &Path,
+    ) -> Result<jdix_relocate::Report, BuildError> {
+        Ok(shared.verify_trees(&self.own_trees(shared), prefix)?)
+    }
+
+    fn own_trees(
+        &self,
+        shared: &jdix_relocate::SharedObjects,
+    ) -> Vec<(jdix_relocate::StoreObject, std::path::PathBuf)> {
+        let shared: BTreeSet<_> = shared.objects().map(|(o, _)| &o.store_path).collect();
+        let own = self.result.closure.iter();
+        relocation_trees(own.filter(|object| !shared.contains(&object.store_path)))
     }
 
     #[cfg(target_os = "linux")]
