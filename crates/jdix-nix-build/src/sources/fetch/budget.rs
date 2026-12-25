@@ -127,11 +127,10 @@ impl Budget {
     /// been a large one, it costs the others at most what an ordinary one can.
     pub(super) fn waste_read(&mut self, limits: TarballLimits, mut work: Work) {
         if limits.nar_bytes > self.ordinary {
-            let ordinary = transfer_limit(self.ordinary);
-            if work.bytes > ordinary {
+            if work.bytes > self.ordinary {
                 self.large = self.large.saturating_sub(work.bytes);
             }
-            work.bytes = work.bytes.min(ordinary);
+            work.bytes = work.bytes.min(transfer_limit(self.ordinary));
         }
         self.charge(work);
     }
@@ -209,6 +208,28 @@ mod tests {
         });
         assert_eq!(budget.limits(1).entries, 0);
     }
+
+    #[test]
+    fn every_read_over_the_ordinary_size_counts_as_a_large_one() {
+        let (ordinary, large) = (4 << 20, 100 << 20);
+        for (bytes, cost, large_cost) in [
+            (ordinary, ordinary, 0),
+            (ordinary + 1, ordinary + 1, ordinary + 1),
+            (6 << 20, 6 << 20, 6 << 20),
+            (50 << 20, 6 << 20, 50 << 20),
+        ] {
+            let mut budget = Budget::with_ordinary(large, 10, ordinary);
+            let limits = budget.file_limits(1);
+            budget.waste_read(limits, Work { bytes, entries: 0 });
+            let left = (budget.nar_bytes, budget.large);
+            assert_eq!(left, (large - cost, large - large_cost), "{bytes}");
+            // An input that can't be large has nothing to do with this.
+            let mut budget = Budget::with_ordinary(large, 10, ordinary);
+            budget.waste_read(budget.limits(1), Work { bytes, entries: 0 });
+            assert_eq!((budget.nar_bytes, budget.large), (large - bytes, large));
+        }
+    }
+
     #[test]
     fn only_an_input_in_a_file_may_be_large() {
         let all = crate::sources::fetch::MAX_NAR_BYTES;
