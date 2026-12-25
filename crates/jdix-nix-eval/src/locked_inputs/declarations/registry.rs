@@ -3,7 +3,7 @@
 // looked up. Nix takes most misspelled names as relative paths and ignores
 // them once replaced. Refuse those, so that the mistake stays visible.
 // Queries, fragments, escapes and authorities are refused as well.
-pub(super) fn replaced_name(url: &str) -> bool {
+pub(in crate::locked_inputs) fn replaced_name(url: &str) -> bool {
     let path = match url.strip_prefix("flake:") {
         // Nix would skip the authority and take the ID from what follows it.
         Some(path) if path.starts_with("//") => return false,

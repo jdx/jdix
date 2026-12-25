@@ -344,26 +344,44 @@ impl Session {
             Some(source.clone())
         });
         if let Some(source) = kept {
-            return self.admit(source);
+            return self.admit(report, source);
         }
         let source = source::open_with(report, self.settings.warn_dirty, flake, self.sender())?;
         if let Some(kept) = &self.kept {
             let source = (flake.clone(), source.clone());
             kept.sources.borrow_mut().push(source);
         }
-        self.admit(source)
+        self.admit(report, source)
     }
 
     /// Refuse a downloaded flake that names local inputs, before anything
     /// opens them. Every flake comes through here.
-    fn admit(&self, mut flake: Flake) -> Result<Flake> {
+    fn admit(&self, report: &dyn Reporter, mut flake: Flake) -> Result<Flake> {
         // With overrides, the locker makes this check for the inputs that they
         // do not replace.
         if flake.is_remote() && self.overrides.is_empty() {
             flake.snapshot.refuse_local_inputs()?;
         }
+        // With overrides, [Self::override_inputs] does this for the lock that counts.
+        if self.overrides.is_empty() {
+            self.accept_replaced(report, &mut flake);
+        }
         flake.snapshot = flake.snapshot.with_closure_profile(self.profile);
         Ok(flake)
+    }
+
+    /// Accept inputs that are not what their flake declares and say which, if the user
+    /// gets to see that. Everything that evaluates a flake, or reuses an evaluation of
+    /// it, gets here first.
+    fn accept_replaced(&self, report: &dyn Reporter, flake: &mut Flake) {
+        // A recorder in `report` keeps the lines for the session's own.
+        if !self.report.shows_replaced_inputs() {
+            return;
+        }
+        let replaced = flake.snapshot.accept_replaced_inputs();
+        for line in jdix_nix_build::replaced_input_warnings(&flake.url(), &replaced) {
+            report.replaced_input(&line);
+        }
     }
 
     fn override_inputs(
@@ -393,7 +411,7 @@ impl Session {
                 for warning in outcome.warnings() {
                     report.warn(warning);
                 }
-                let lock = outcome.lock().to_owned();
+                let lock = outcome.lock_to_evaluate().to_owned();
                 if let Some((locks, key)) = locks {
                     locks.borrow_mut().insert(key, lock.clone());
                 }
@@ -403,6 +421,7 @@ impl Session {
         let overridden = self.overrides.iter().map(|(input, _)| input.clone());
         let overridden = overridden.collect();
         flake.snapshot.set_lock_override(lock, overridden);
+        self.accept_replaced(report, flake);
         Ok(())
     }
 
@@ -3336,7 +3355,7 @@ mod tests {
             } else {
                 Missing::Refuse
             };
-            let mut flake = session.admit(flake)?;
+            let mut flake = session.admit(&crate::Quiet, flake)?;
             Inputs::new(nix_config::Applied::default(), missing)
                 .fetch(&session, &crate::Quiet, &mut flake)
                 .map(|_| ())

@@ -702,12 +702,13 @@ fn a_downloaded_flake_between_local_flakes_does_not_pass_as_local() {
                 "{names}: {err}"
             );
         };
-        refused(update(&[input]).unwrap_err());
-        // Resolving the local flake again too can select its own declaration,
-        // but never the path that `dep` names.
-        match update(&["mine/dep/inner", input]) {
-            Ok(new) => assert!(!new.lock().contains(&y_url["git+".len()..]), "{names}"),
-            Err(err) => refused(err),
+        // An update can select what the flake of the input declares, but never the path
+        // that `dep` names.
+        for inputs in [&[input][..], &["mine/dep/inner", input]] {
+            match update(inputs) {
+                Ok(new) => assert!(!new.lock().contains(&y_url["git+".len()..]), "{names}"),
+                Err(err) => refused(err),
+            }
         }
         // An update of the path that follows it reads nothing.
         for follower in ["mine/dep/a", "mine/dep/inner/x"] {
@@ -763,12 +764,11 @@ fn an_override_can_name_a_local_path() {
             .resolve(offline)
             .unwrap();
         assert_eq!(kept.lock(), nested.lock());
-        // A new resolution needs the option again, since a lock does not say
-        // who named the path.
+        // A new resolution goes back to what the downloaded flake declares.
         let update = FlakeLocker::new(&user(""), Some(nested.lock())).update_inputs(["dep/x"]);
         let err = refusal(&fake, &update);
         assert!(
-            err.contains(&format!("cannot update the local path '{url}'")),
+            err.contains("cannot update the local path 'path:/work/missing'"),
             "{err}"
         );
         for step in [
@@ -902,6 +902,7 @@ fn local_entries(local: &Local) -> Vec<(Value, String)> {
             (&forge, &git, FORGE.to_owned()),
             (&forge, &odd, FORGE.to_owned()),
             (&git, &forge, format!("git+file://{repo}")),
+            (&path, &forge, format!("path:{dir}")),
         ] {
             let mut locked = locked.clone();
             locked["narHash"] = format!("sha256-{}=", "A".repeat(43)).into();
@@ -994,10 +995,8 @@ fn an_override_replaces_a_local_entry_of_a_downloaded_root() {
                     FlakeLocker::new(&declare(&format!("{{ url = \"{reference}\"; }}")), None)
                         .resolve(|request| fake.send(request))
                         .unwrap();
-                assert_eq!(
-                    json(new.lock())["nodes"]["x"],
-                    json(alone.lock())["nodes"]["x"]
-                );
+                let (new, alone) = (json(new.lock()), json(alone.lock()));
+                assert_eq!(new["nodes"]["x"]["locked"], alone["nodes"]["x"]["locked"]);
             }
         }
     }

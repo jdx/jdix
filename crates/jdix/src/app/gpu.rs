@@ -278,6 +278,11 @@ fn mesa(ctx: &Context, dir: &Path, source: &Source) -> Result<PathBuf> {
     let reference = match &source.nixpkgs {
         Nixpkgs::Local(reference) => reference.clone(),
         Nixpkgs::Locked(lock) => {
+            // The flake that the lock is from has been evaluated already.
+            session.report = Box::new(super::Report {
+                replaced_known: true,
+                ..ctx.report()
+            });
             let flake = mesa_flake(lock, &session.system())?;
             let lock = serde_json::to_string_pretty(lock)?;
             let dir = dir.join(key(&format!("{flake}{lock}")));

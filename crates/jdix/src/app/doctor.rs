@@ -242,6 +242,7 @@ mod tests {
             config: Config::default(),
             typed: None,
             loads: false,
+            said: Default::default(),
         };
         let report = collect(&ctx);
         // Linux has one more, for GPU drivers.

@@ -660,6 +660,7 @@ fn run_locked(
     let AvailableInputs {
         sources: inputs,
         unavailable,
+        accept_replaced,
     } = inputs;
     let graph = locked_inputs::resolve_without(lock, unavailable).map_err(invalid)?;
     let withheld = locked_inputs::withheld(lock, unavailable).map_err(invalid)?;
@@ -765,7 +766,10 @@ fn run_locked(
                     submodules: expanded.is_some(),
                 }
             },
-            options.overridden_inputs,
+            locked_inputs::Replaced {
+                all: accept_replaced,
+                overridden: options.overridden_inputs,
+            },
             unavailable,
         )
         .map_err(invalid)?;

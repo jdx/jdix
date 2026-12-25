@@ -165,6 +165,9 @@ jdix update nixpkgs
 jdix build --override-input nixpkgs github:NixOS/nixpkgs/nixos-unstable
 jdix eval .#packages.x86_64-linux.default.version --override-input nixpkgs github:NixOS/nixpkgs/nixos-unstable
 
+# Keep an override in flake.lock until you update that input
+jdix lock --override-input nixpkgs github:NixOS/nixpkgs/nixos-unstable
+
 # Prefetch a flake archive into the local store
 jdix prefetch github:NixOS/nixpkgs/nixos-25.05
 
@@ -172,6 +175,16 @@ jdix prefetch github:NixOS/nixpkgs/nixos-25.05
 jdix eval .#packages.x86_64-linux.default.version --raw
 jdix eval --expr '1 + 2' --json
 ```
+
+### Inputs locked to another source
+
+`jdix lock --override-input` and Nix write an override only to the `locked` part of an input in `flake.lock`. The input is then no longer what `flake.nix` declares, and every command that evaluates the flake says so:
+
+```text
+warning: input 'dep' of 'git+file:///work' is locked to 'github:other/dep/<rev>', but declared as 'github:owner/dep'
+```
+
+If you didn't expect that, look at who changed `flake.lock`. `jdix update dep` goes back to the declared source. You also see the warning for a flake from the internet, for the inputs of inputs, and in a project that you trust. Every such input gets a line. `--quiet` hides them like all warnings. `jdix mcp` puts them beside the output in the answer of a tool.
 
 ## Git source selection & fidelity
 
@@ -237,13 +250,15 @@ The error names the input and the flake that declares it. To supply a local path
 jdix build --override-input dep/lib git+file:///work/lib
 ```
 
-`jdix lock` and `jdix update` also accept `--override-input`, and write the path to `flake.lock`. Evaluation checks that lock against each `flake.nix`, so unless one of them names the same path for that input, the commands that use the flake (`jdix build`, `check`, `run`, `x`, `dev`, `env`, `eval` and `ls`) need the option too, and fail without it. Setting the path in your `flake.nix` works for every command.
+`jdix lock` and `jdix update` also accept `--override-input`, and write the path to `flake.lock`. The commands that use the flake then read a local Git repository from there, [with a warning](#inputs-locked-to-another-source). They cannot evaluate an absolute `path:` input yet.
 
 If the `flake.lock` of your own flake already has such an input, it is kept until you update that input or one above it: `jdix update dep` also resolves `dep/lib` again, and can refuse it. A lock does not record who named the path. If you wrote it with `jdix lock --override-input`, `jdix lock` keeps it, but `jdix update dep/lib` needs the option again:
 
 ```sh
 jdix update dep/lib --override-input dep/lib git+file:///work/lib
 ```
+
+The same holds below a flake that you replaced with a local one. After `jdix lock --override-input dep git+file:///work/dep`, updating `dep/lib` alone needs that option again if `dep` names a local or relative path for it. So does `jdix lock` after you remove a `follows` for an input of `dep` from your `flake.nix`. An input that `dep` gets from elsewhere is updated without the option, but jdix warns if it can't read what `dep` overrides below it. Repeat the option to keep those overrides.
 
 ## Offline & checkout guarantees
 

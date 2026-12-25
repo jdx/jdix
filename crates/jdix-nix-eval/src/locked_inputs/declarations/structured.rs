@@ -73,7 +73,7 @@ fn attribute(kind: &str, key: &str, text: &str) -> bool {
 /// An `https://` URL that Nix can take as a file or an archive. Nix takes the
 /// path as it is, but parses the query and refuses a fragment. The null device
 /// is the one local file, in the spellings that a lock can have.
-pub(super) fn downloadable(url: &str) -> bool {
+pub(in crate::locked_inputs) fn downloadable(url: &str) -> bool {
     if matches!(url, "file:///dev/null" | "file:/dev/null") {
         return true;
     }

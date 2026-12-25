@@ -893,12 +893,15 @@ fn an_override_needs_no_flake_above_the_input() {
         .override_input("mine/dep", &setup.lib_url())
         .resolve(offline)
         .unwrap();
-    assert!(!new.lock().contains("github"));
+    let dep = &json(new.lock())["nodes"]["dep"];
+    assert_eq!(dep["locked"]["rev"], *setup.next);
+    assert_eq!(dep["original"]["type"], "github");
     // Without one, `mine` has to say who named the path.
     update(&top, "mine/dep/lib").resolve(offline).unwrap_err();
+    // Also not if the override is the same flake again.
     update(&top, "mine/dep/lib")
         .override_input("mine/dep", &setup.dep)
-        .resolve(offline)
+        .resolve(|request| setup.fake.send(request))
         .unwrap_err();
 }
 
