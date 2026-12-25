@@ -521,10 +521,19 @@ fn interrupted_install_process() {
     let chain = Chain::new(6);
     let _ = registry.install_concurrent(chain.client(), &path(0), 8, |key| {
         // Later objects cannot be published before this one, whether or not
-        // the filesystem batches, so they stay staged.
+        // the filesystem batches, so they stay staged. A download can have a
+        // stage of its own for a moment, without a file of an object.
+        let unpacked = |stage: &fs::DirEntry| {
+            is_stage_name(&stage.file_name()) && stage.path().join("file").exists()
+        };
         if chain.archive(key) == Some(3) {
             for _ in 0..500 {
-                if stages(Path::new("store")) >= 3 {
+                let entries = fs::read_dir("store").unwrap();
+                if entries
+                    .filter(|entry| unpacked(entry.as_ref().unwrap()))
+                    .count()
+                    >= 3
+                {
                     std::process::exit(17);
                 }
                 std::thread::sleep(Duration::from_millis(10));
@@ -569,6 +578,66 @@ fn an_interrupted_install_is_recovered() {
     assert_eq!(reclaimed.objects, 0);
     assert!(!stale.exists());
     assert_eq!(registry.objects(chain.client()).unwrap().len(), 6);
+}
+
+#[test]
+fn collection_clears_what_a_killed_download_left() {
+    let chain = Chain::new(2);
+    let (_temp, store, registry) = setup();
+    drop(chain.install(&registry).unwrap());
+    let reclaim = || registry.reclaim(chain.client(), 1, 0, 0, || Ok(vec![]));
+    // An anonymous file where it needs a name for a moment, now and in 1.5.
+    let stage = crate::store::Stage::new(&store, 40).unwrap();
+    fs::write(stage.dir.path().join(".tmpAb12Cd"), "").unwrap();
+    let left = store.join(".tmpAb12Cd");
+    fs::write(&left, "").unwrap();
+    // A download holds the store, and its files stay.
+    let download = private_dir(&store).unwrap();
+    assert_eq!(reclaim().unwrap_err().kind(), io::ErrorKind::WouldBlock);
+    assert!(left.exists() && stages(&store) == 1);
+    drop(download);
+    let stage = {
+        let crate::store::Stage { dir, lock } = stage;
+        drop(lock);
+        dir.keep()
+    };
+    reclaim().unwrap();
+    assert!(!left.exists() && !stage.exists());
+    fs::write(&left, "").unwrap();
+    Registry::initialize(&store).unwrap();
+    assert!(!left.exists());
+
+    // Anything else is refused as before, and stays.
+    for (name, text) in [
+        (".tmpAb12Cd", "text"),
+        (".tmpAb12C", ""),
+        (".tmpAb12Cde", ""),
+        (".tmpAb12C-", ""),
+        ("tmpAb12Cd", ""),
+    ] {
+        let other = store.join(name);
+        fs::write(&other, text).unwrap();
+        assert!(reclaim().is_err(), "{name}");
+        fs::remove_file(other).unwrap();
+    }
+    fs::create_dir(&left).unwrap();
+    assert!(reclaim().is_err());
+    fs::remove_dir(&left).unwrap();
+    std::os::unix::fs::symlink("empty", &left).unwrap();
+    assert!(reclaim().is_err());
+    fs::remove_file(&left).unwrap();
+    reclaim().unwrap();
+}
+
+#[test]
+fn an_anonymous_file_leaves_no_name() {
+    let (_temp, store, _registry) = setup();
+    let count = || fs::read_dir(&store).unwrap().count();
+    let before = count();
+    let mut file = crate::store::anonymous_file(&store).unwrap();
+    file.write_all(b"text").unwrap();
+    assert_eq!(file.metadata().unwrap().nlink(), 0);
+    assert_eq!(count(), before);
 }
 
 #[test]

@@ -97,6 +97,7 @@ impl Registry {
     /// A retry finishes authenticated detached cleanup before requesting
     /// external roots or verifying the live inventory. Either can still fail,
     /// preventing new removals without stranding the committed cleanup.
+    /// Stages that an interrupted install left are removed after that cleanup.
     /// Before switching registry versions, quiesce all users and run
     /// a zero-limit retry to completion to retire reclamation metadata.
     ///
@@ -143,6 +144,7 @@ impl Registry {
         // even if another install has since left a missing proof. Only the
         // fully verified live snapshot below can authorize a new detach.
         Journal::recover_pending(store, &parent, &registry, client)?;
+        store::clear_stages(&self.store)?;
         inventory::clear_pending(&registry)?;
 
         let roots = external_roots()?;
