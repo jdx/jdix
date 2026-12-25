@@ -48,11 +48,7 @@ pub(super) fn options() -> &'static [OsString] {
 
 fn prepared() -> io::Result<()> {
     static PREPARED: OnceLock<()> = OnceLock::new();
-    if PREPARED.get().is_none() {
-        prepare(Path::new(DIRECTORY))?;
-        let _ = PREPARED.set(());
-    }
-    Ok(())
+    devices::keep(&PREPARED, || prepare(Path::new(DIRECTORY))).copied()
 }
 
 /// Make sure that the files are there if sandboxes need them. A sandbox
@@ -75,13 +71,14 @@ pub(super) fn check_files() -> Result<(), SandboxError> {
 /// they work here. A good result holds for the whole process.
 pub(super) fn check() -> Result<(), SandboxError> {
     static CHECKED: OnceLock<()> = OnceLock::new();
-    if CHECKED.get().is_some() || !Path::new(LAUNCHER).exists() {
+    if !Path::new(LAUNCHER).exists() {
         return Ok(());
     }
-    check_files()?;
-    check_with(options(), Path::new(DIRECTORY))?;
-    let _ = CHECKED.set(());
-    Ok(())
+    devices::keep(&CHECKED, || {
+        check_files()?;
+        check_with(options(), Path::new(DIRECTORY))
+    })
+    .copied()
 }
 
 /// Make the files in `directory`, unless they are there. Others there are

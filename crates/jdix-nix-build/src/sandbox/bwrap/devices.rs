@@ -16,6 +16,7 @@ use command_fds::{CommandFdExt, FdMapping};
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fs;
+use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -39,15 +40,34 @@ pub(super) fn reopen(null: &str) -> String {
         .concat()
 }
 
-/// Whether this process has the user that owns one of the devices. If this
-/// can't tell, the answer is yes.
+/// The value in `cell`, or what `make` returns, which is then kept there. If
+/// that fails while another thread succeeds, its value counts.
+pub(super) fn keep<T, E>(cell: &OnceLock<T>, make: impl FnOnce() -> Result<T, E>) -> Result<&T, E> {
+    if let Some(value) = cell.get() {
+        return Ok(value);
+    }
+    match make() {
+        Ok(value) => Ok(cell.get_or_init(|| value)),
+        Err(error) => cell.get().ok_or(error),
+    }
+}
+
+/// Whether `file` belongs to `user`. If this can't tell, the answer is yes, but
+/// a file that doesn't exist belongs to nobody. Bubblewrap needs all devices
+/// and says which one is missing.
+fn belongs(file: &str, user: u32) -> bool {
+    match fs::metadata(file) {
+        Ok(meta) => meta.uid() == user,
+        Err(error) => error.kind() != io::ErrorKind::NotFound,
+    }
+}
+
+/// Whether this process has the user that owns one of the devices.
 fn owned() -> bool {
     static OWNED: OnceLock<bool> = OnceLock::new();
     *OWNED.get_or_init(|| {
         let user = rustix::process::geteuid().as_raw();
-        DEVICES
-            .iter()
-            .any(|device| fs::metadata(device).map_or(true, |meta| meta.uid() == user))
+        DEVICES.iter().any(|device| belongs(device, user))
     })
 }
 
@@ -104,13 +124,13 @@ fn view() -> Result<Option<View>, SandboxError> {
         return Ok(None);
     }
     static PREPARED: OnceLock<View> = OnceLock::new();
-    if PREPARED.get().is_none() {
+    let view = keep(&PREPARED, || {
         let view = prepare()?;
         check(&view)?;
-        let _ = PREPARED.set(view);
-    }
-    let view = PREPARED.get().map(View::try_clone).transpose();
-    view.map_err(|error| fail(&error.to_string()))
+        Ok(view)
+    })?;
+    let view = view.try_clone();
+    view.map(Some).map_err(|error| fail(&error.to_string()))
 }
 
 fn prepare() -> Result<View, SandboxError> {
@@ -309,6 +329,33 @@ done 2>&1"#;
             .stdin(Stdio::null());
         let output = run(command, view).unwrap();
         String::from_utf8(output.stdout).unwrap()
+    }
+
+    #[test]
+    fn a_missing_device_belongs_to_nobody() {
+        let dir = tempfile::tempdir().unwrap();
+        let user = rustix::process::geteuid().as_raw();
+        let path = |name: &str| dir.path().join(name).to_str().unwrap().to_owned();
+        assert!(!belongs(&path("missing"), user));
+        fs::write(path("file"), "").unwrap();
+        assert!(belongs(&path("file"), user));
+        assert!(!belongs(&path("file"), user + 1));
+        // This can't be read, whoever asks.
+        std::os::unix::fs::symlink("loop", path("loop")).unwrap();
+        assert!(belongs(&path("loop"), user + 1));
+        assert!(belongs(&path("file/below"), user + 1));
+    }
+
+    #[test]
+    fn a_failure_does_not_hide_the_success_of_another_thread() {
+        let cell = OnceLock::new();
+        assert_eq!(keep(&cell, || Err::<i32, _>("no")), Err("no"));
+        let other = || {
+            cell.set(1).unwrap();
+            Err("no")
+        };
+        assert_eq!(keep(&cell, other), Ok(&1));
+        assert_eq!(keep(&cell, || Err("not called")), Ok(&1));
     }
 
     #[test]
