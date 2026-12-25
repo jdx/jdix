@@ -308,9 +308,9 @@ fn every_entry_has_the_origin_of_its_reference() {
                     None => assert_eq!(route, CommandLine, "{label}"),
                     // For the user's flake that nothing reads, the nearest download.
                     Some(flake) if route == Kept && declarer == User && kind != Relative => {
-                        assert_eq!(*flake, names("mine/far"), "{label}");
+                        assert_eq!(**flake, *names("mine/far"), "{label}");
                     }
-                    Some(flake) => assert_eq!(*flake, named_by, "{label}"),
+                    Some(flake) => assert_eq!(**flake, *named_by, "{label}"),
                 }
                 if kind == Relative {
                     let parent = &resolved.lock["nodes"]["s"]["parent"];

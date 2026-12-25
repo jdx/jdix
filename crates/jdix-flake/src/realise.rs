@@ -1418,21 +1418,7 @@ impl Drop for Prefix {
 
 /// Remove a tree whose directories may be read-only.
 pub fn remove_tree(path: &Path) -> io::Result<()> {
-    fn writable(path: &Path) -> io::Result<()> {
-        let meta = path.symlink_metadata()?;
-        if meta.is_dir() {
-            fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
-            for entry in fs::read_dir(path)? {
-                writable(&entry?.path())?;
-            }
-        }
-        Ok(())
-    }
-    match writable(path) {
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
-        other => other?,
-    }
-    fs::remove_dir_all(path)
+    jdix_core::tree::remove(path)
 }
 
 fn selected(report: &Report, logical: &str) -> Result<PathBuf> {
@@ -3100,6 +3086,32 @@ mod tests {
         assert!(failed.is_err());
         drop(prefix);
         assert!(!kept.exists());
+    }
+
+    #[test]
+    fn removing_a_tree_leaves_what_its_links_lead_to() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let (tree, other) = (dir.path().join("tree"), dir.path().join("other"));
+        let link = dir.path().join("link");
+        for dir in [tree.join("in"), other.clone()] {
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("file"), "text").unwrap();
+        }
+        std::os::unix::fs::symlink(&other, tree.join("in/link")).unwrap();
+        std::os::unix::fs::symlink(&other, &link).unwrap();
+        for dir in [&tree.join("in"), &tree, &other] {
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o555)).unwrap();
+        }
+        remove_tree(&tree).unwrap();
+        remove_tree(&tree).unwrap();
+        assert!(!tree.exists());
+        remove_tree(&link).unwrap();
+        assert!(link.symlink_metadata().is_err());
+        let mode = fs::metadata(&other).unwrap().permissions().mode();
+        assert_eq!(mode & 0o7777, 0o555);
+        assert_eq!(fs::read_to_string(other.join("file")).unwrap(), "text");
+        fs::set_permissions(&other, fs::Permissions::from_mode(0o755)).unwrap();
     }
 
     #[test]
