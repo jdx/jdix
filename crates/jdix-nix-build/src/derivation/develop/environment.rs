@@ -607,7 +607,8 @@ set -u
 "#,
         )
         .unwrap();
-        let script = format!("{KEEP_STDOUT}{}{CAPTURE}", super::super::SETUP);
+        use super::super::{ENTER, LEAVE, RUN_SETUP};
+        let script = [KEEP_STDOUT, ENTER, RUN_SETUP, LEAVE, CAPTURE].concat();
         let output = Command::new(bash)
             .env_clear()
             .env("stdenv", &home)
