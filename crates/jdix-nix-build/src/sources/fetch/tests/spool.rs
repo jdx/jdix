@@ -774,6 +774,14 @@ fn an_entry_too_large_for_memory_stays_a_file() {
     }
 }
 
+struct Broken;
+
+impl io::Read for Broken {
+    fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+        Err(io::Error::other("connection lost"))
+    }
+}
+
 #[test]
 fn a_transfer_that_breaks_off_leaves_nothing_and_is_the_error() {
     let tarball = github_tarball(&big_flake());
@@ -783,12 +791,6 @@ fn a_transfer_that_breaks_off_leaves_nothing_and_is_the_error() {
     invalid.truncate(tarball.len() / 2);
     invalid.extend([0xff; 4096]);
     for sent in [&tarball[..], &tarball[..tarball.len() / 2], &invalid, b""] {
-        struct Broken;
-        impl io::Read for Broken {
-            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
-                Err(io::Error::other("connection lost"))
-            }
-        }
         let cache = Spooling::new();
         let err = FetchedSources::fetch_cached(&lock, digest(&lock), &cache, |_| {
             Ok(io::Read::chain(io::Cursor::new(sent), Broken))
@@ -802,4 +804,78 @@ fn a_transfer_that_breaks_off_leaves_nothing_and_is_the_error() {
         assert_eq!(cache.entries(), 0);
         assert_eq!(fs::read_dir(cache.temporary.path()).unwrap().count(), 0);
     }
+}
+
+const UNIT: usize = 1 << 18;
+
+// A tree of about this many [UNIT]s. A transfer needs about half as many bytes for it.
+fn text_flake(name: &str, units: usize) -> Vec<u8> {
+    use sha2::Digest;
+    let mut flake = FLAKE.to_vec();
+    for line in 0..units * UNIT / 67 {
+        let digest = sha2::Sha256::digest(format!("{name}{line}"));
+        flake.extend(format!("# {}\n", hex::encode(digest)).as_bytes());
+    }
+    github_tarball(&flake)
+}
+
+// Fetch these trees. The connection breaks at the end of each but the last.
+fn fetch_broken(
+    cache: &Spooling,
+    trees: &[(&str, Vec<u8>)],
+    nar_bytes: usize,
+    ordinary: usize,
+) -> FetchedSources {
+    let lock = lock_of(trees);
+    let last = trees.last().unwrap().0;
+    let accept = Accept {
+        nar_bytes,
+        ordinary,
+        ..Accept::AVAILABLE
+    };
+    let mut serve = serve(trees);
+    let inputs = FetchedSources::fetch_inner(&lock, digest(&lock), cache, accept, 64, |request| {
+        let tree = serve(request)?;
+        let whole = tree.get_ref().len() as u64;
+        let most = whole + u64::from(!request.url.contains(&format!("/{last}/")));
+        Ok(io::Read::take(io::Read::chain(tree, Broken), most))
+    })
+    .unwrap();
+    for (name, _) in &trees[..trees.len() - 1] {
+        let reason = &inputs.unavailable()[*name];
+        assert!(reason.contains("connection lost"), "{reason}");
+    }
+    inputs
+}
+
+#[test]
+fn what_broken_transfers_unpacked_counts_for_all_inputs() {
+    let trees = ["a", "b", "c", "d"].map(|name| (name, text_flake(name, 10)));
+    assert!(trees.iter().all(|(_, tree)| tree.len() < 6 * UNIT));
+    // Three break off after about 10 units each, and the last one needs 10.
+    for (units, fits) in [(44, true), (35, false)] {
+        let cache = Spooling::new();
+        let inputs = fetch_broken(&cache, &trees, units * UNIT, units * UNIT);
+        assert_eq!(inputs.source("d").is_ok(), fits);
+        assert_eq!(cache.entries(), usize::from(fits));
+        if !fits {
+            let reason = &inputs.unavailable()["d"];
+            // Trying again can help.
+            for part in ["for all inputs", "\"c\" broke off", "trying again can help"] {
+                assert!(reason.contains(part), "{reason}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_broken_transfer_costs_at_most_what_an_ordinary_input_can() {
+    // Of these 32 units, a broken input of 30 leaves 10 if it is charged 22.
+    let trees = [("a", text_flake("a", 30)), ("s", text_flake("s", 9))];
+    let inputs = fetch_broken(&Spooling::new(), &trees, 32 * UNIT, 22 * UNIT);
+    assert!(inputs.source("s").is_ok(), "{:?}", inputs.unavailable());
+    // It is charged that much.
+    let trees = [("a", text_flake("a", 30)), ("s", text_flake("s", 11))];
+    let inputs = fetch_broken(&Spooling::new(), &trees, 32 * UNIT, 22 * UNIT);
+    assert!(inputs.source("s").is_err());
 }

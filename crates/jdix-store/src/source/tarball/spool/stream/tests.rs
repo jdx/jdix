@@ -65,7 +65,8 @@ fn meanwhile(
     waiting: usize,
 ) -> Outcome {
     let mut work = TarballWork::default();
-    let unpacked = unpacking(archive, MAX, spool, limits, waiting).unwrap();
+    let unpacked = unpacking(archive, MAX, spool, limits, waiting, &mut work).unwrap();
+    assert_eq!(work, TarballWork::default());
     assert_eq!(unpacked.is_spooled(), spool.is_some());
     let result = unpacked.finish(pin, &mut work);
     outcome(result, work)
@@ -165,7 +166,14 @@ fn without_a_second_thread_all_is_read_first() {
         nar_bytes: 5,
         entries: 5,
     };
-    let read = Download::read_unpacking(archive.as_slice(), MAX, Some(&spool), over).unwrap();
+    let read = Download::read_unpacking(
+        archive.as_slice(),
+        MAX,
+        Some(&spool),
+        over,
+        &mut TarballWork::default(),
+    )
+    .unwrap();
     assert_eq!((read.len(), read.is_spooled()), (archive.len(), true));
     let err = read.finish(None, &mut TarballWork::default()).unwrap_err();
     assert!(crate::source::LimitExceeded::is_in(&err), "{err}");
@@ -198,20 +206,31 @@ fn a_transfer_ends_as_if_nothing_was_unpacked() {
         let limits = TarballLimits::default();
         let valid = gzip(&tar(BIG));
         let long = [gzip(&tar(10)), body(2 * BIG)].concat();
-        for archive in [&valid, &long, &body(2 * BIG)] {
+        for archive in [&valid, &long, &body(2 * BIG), &tar(BIG)] {
             // An invalid archive is still read to its end.
             let mut rest = archive.as_slice();
-            let read = unpacking(&mut rest, MAX, Some(&spool), limits, 1).unwrap();
+            let mut work = TarballWork::default();
+            let read = unpacking(&mut rest, MAX, Some(&spool), limits, 1, &mut work).unwrap();
             assert_eq!((read.len(), rest.len()), (archive.len(), 0));
             // An error of the connection comes before one of the archive.
             let broken = archive.chain(Broken);
-            let err = unpacking(broken, MAX, Some(&spool), limits, 1).unwrap_err();
+            let err = unpacking(broken, MAX, Some(&spool), limits, 1, &mut work).unwrap_err();
             assert_eq!(err.to_string(), "connection lost");
+            // What was unpacked until then counts: the whole pieces, or nothing without
+            // a second thread.
+            let pieces = &archive[..archive.len() / COPY * COPY];
+            let expected = match NO_THREAD.get() {
+                true => TarballWork::default(),
+                false => after(pieces, Some(&spool), None, limits).1,
+            };
+            assert_eq!(work, expected);
             assert!(!SpoolError::is_in(&err));
         }
         // An endless one stops after one byte more.
         let mut endless = valid.as_slice().chain(io::repeat(1));
-        let read = unpacking(&mut endless, valid.len() + 9, Some(&spool), limits, 1).unwrap();
+        let mut work = TarballWork::default();
+        let max = valid.len() + 9;
+        let read = unpacking(&mut endless, max, Some(&spool), limits, 1, &mut work).unwrap();
         assert_eq!(read.len(), valid.len() + 10);
         assert!(is_empty(&dir));
     });
@@ -225,9 +244,9 @@ fn a_failure_of_the_disk_is_reported_after_the_transfer() {
         let limits = TarballLimits::default();
         let archive = gzip(&tar(BIG));
         let mut rest = archive.as_slice();
-        let read = unpacking(&mut rest, MAX, Some(&gone), limits, 1).unwrap();
-        assert!(rest.is_empty());
         let mut work = TarballWork::default();
+        let read = unpacking(&mut rest, MAX, Some(&gone), limits, 1, &mut work).unwrap();
+        assert!(rest.is_empty());
         let err = read.finish(None, &mut work).unwrap_err();
         assert!(SpoolError::is_in(&err));
         assert!(work.bytes > 0);
@@ -247,7 +266,9 @@ fn a_panic_of_the_reader_does_not_hang() {
         }
         let archive = gzip(&tar(10));
         let read = panic::AssertUnwindSafe(|| {
-            Download::read_unpacking(archive.chain(Panics), MAX, None, TarballLimits::default())
+            let mut work = TarballWork::default();
+            let limits = TarballLimits::default();
+            Download::read_unpacking(archive.chain(Panics), MAX, None, limits, &mut work)
         });
         assert!(panic::catch_unwind(read).is_err());
     });

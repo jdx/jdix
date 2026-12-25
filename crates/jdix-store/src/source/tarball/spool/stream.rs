@@ -37,13 +37,18 @@ impl Download {
     /// error of `reader` is returned here.
     /// [UnpackedDownload::finish] returns one of the archive, so check
     /// [UnpackedDownload::len] first. Nothing is left if either fails.
+    ///
+    /// If `reader` fails, what was unpacked until then is added to `work`, so that a
+    /// caller can charge it to a shared limit. Otherwise, [UnpackedDownload::finish]
+    /// adds it.
     pub fn read_unpacking(
         reader: impl Read,
         max: usize,
         spool: Option<&Spool>,
         limits: TarballLimits,
+        work: &mut TarballWork,
     ) -> io::Result<UnpackedDownload> {
-        unpacking(reader, max, spool, limits, WAITING)
+        unpacking(reader, max, spool, limits, WAITING, work)
     }
 }
 
@@ -65,10 +70,14 @@ impl UnpackedDownload {
     /// Return the archive as [Download::unpack_large] does: with a `nar_hash`
     /// only if it matches.
     pub fn finish(self, nar_hash: Option<&str>, work: &mut TarballWork) -> io::Result<TarballNar> {
-        work.bytes = work.bytes.saturating_add(self.work.bytes);
-        work.entries = work.entries.saturating_add(self.work.entries);
+        add(work, self.work);
         self.tree?.finish_pinned(nar_hash)
     }
+}
+
+fn add(work: &mut TarballWork, more: TarballWork) {
+    work.bytes = work.bytes.saturating_add(more.bytes);
+    work.entries = work.entries.saturating_add(more.entries);
 }
 
 pub(super) fn unpacking(
@@ -77,6 +86,7 @@ pub(super) fn unpacking(
     spool: Option<&Spool>,
     limits: TarballLimits,
     waiting: usize,
+    wasted: &mut TarballWork,
 ) -> io::Result<UnpackedDownload> {
     let unpack = |archive: Packed<'_>| {
         let most = match spool {
@@ -112,11 +122,17 @@ pub(super) fn unpacking(
         // The reader stays on this thread: it need not be Send.
         let len = pass_on(reader, max, send);
         // The end of the pieces also ends the other thread, after a failed
-        // transfer too. What it made of them is then dropped.
+        // transfer too. What it made of them is then dropped, but it counts.
         let unpacked = thread
             .join()
             .unwrap_or_else(|err| panic::resume_unwind(err));
-        Ok(done(len?, unpacked))
+        match len {
+            Ok(len) => Ok(done(len, unpacked)),
+            Err(err) => {
+                add(wasted, unpacked.1);
+                Err(err)
+            }
+        }
     })
 }
 

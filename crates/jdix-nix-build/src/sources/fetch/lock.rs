@@ -2943,7 +2943,10 @@ fn download<R: Read>(
 ) -> Result<UnpackedDownload, BuildError> {
     let max = transfer_limit(archive_limits(limits, spool).nar_bytes);
     let archive = send(&Request { link, ..get(url) })
-        .and_then(|response| Download::read_unpacking(response, max, spool, limits))
+        .and_then(|response| {
+            // As in [unpack], locking only charges the archives that it uses.
+            Download::read_unpacking(response, max, spool, limits, &mut TarballWork::default())
+        })
         .map_err(|source| {
             if SpoolError::is_in(&source) {
                 return source.into();
