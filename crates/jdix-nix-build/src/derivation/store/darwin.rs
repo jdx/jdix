@@ -22,7 +22,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// The build directory is this and a digest of the first output's name,
 /// the same in every build of a derivation, in the canonical temporary
@@ -43,6 +43,14 @@ const BUILD: &str = "mise-pkg-build-";
 /// Another user cannot guess them, so only someone filling `/tmp` with
 /// directories can take them all.
 const FALLBACKS: usize = 64;
+
+/// How often a build that waits for another one's store directory tries its
+/// lock again, see [wait_for].
+const RETRY: Duration = Duration::from_millis(100);
+
+/// How long such a build waits before it says so, and before it says so again
+/// about another directory.
+const NOTICE: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 10 });
 
 /// The characters of a fallback private store directory's five, see
 /// [StorePlan::reserve]. Only lowercase, as the file system usually ignores
@@ -181,10 +189,10 @@ impl StorePlan {
     /// tools that hash the paths they see, such as linkers computing Mach-O
     /// UUIDs, still produce the same bytes, even through `realpath`. A new
     /// directory is marked as this executor's and locked before it is moved
-    /// into place. Another build that finds it waits for the lock. A build
-    /// removes its directory before unlocking it, so one still there once
-    /// the lock is free was left by a build that did not finish, whose
-    /// processes may still be able to write to it. When it proves that none
+    /// into place. Another build that finds it waits until it is unlocked or
+    /// gone, see [wait_for]. A build removes its directory before unlocking
+    /// it, so one still there once the lock is free was left by a build that
+    /// did not finish, whose processes may still be able to write to it. When it proves that none
     /// of them can still run, see [stale], remove it and its build directory
     /// and start again. Otherwise fail the build without touching them.
     ///
@@ -209,6 +217,7 @@ impl StorePlan {
         let mut fallbacks = 0;
         // The plan created the build's directory, so it shows this user.
         let uid = fs::metadata(&self.directory)?.uid();
+        let mut last_said = None;
         loop {
             let fresh = tempfile::Builder::new()
                 .prefix("mise-pkg-store-")
@@ -251,7 +260,11 @@ impl StorePlan {
                     let _ = fresh.keep();
                     return Ok((store, lock, build));
                 }
-                Err(rustix::io::Errno::EXIST) => drop(lock),
+                Err(rustix::io::Errno::EXIST) => {
+                    drop(lock);
+                    // Not left behind if this process is stopped as it waits.
+                    drop(fresh);
+                }
                 Err(e) => return Err(io::Error::from(e).into()),
             }
             let found = match store.symlink_metadata() {
@@ -279,14 +292,11 @@ impl StorePlan {
                 build = fallback_build_name()?;
                 continue;
             }
-            let other = match fs::File::open(&store) {
-                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-                other => other?,
+            let Some(_other) = wait_for(&store, &found, &mut last_said)? else {
+                continue;
             };
-            other.lock()?;
-            let _other = FileLock::held(other);
             match store.symlink_metadata() {
-                Ok(now) if (now.dev(), now.ino()) == (found.dev(), found.ino()) => {
+                Ok(now) if same(&now, &found) => {
                     let left = Left::read(&store)?;
                     if left.build.is_some() && stale(&left, uid)? {
                         if let (Some(build), Some(id)) = (&left.build, left.identity) {
@@ -533,19 +543,8 @@ impl StorePlan {
             if self.pin.is_some() && !stop.load(Ordering::Relaxed) {
                 match &task {
                     Some(task) => task.logger().log(NETWORK_HINT),
-                    // As for the log, don't wait for long on a full stderr. The
-                    // log may lack a line break at its end.
-                    None => {
-                        let second = Timespec {
-                            tv_sec: 1,
-                            tv_nsec: 0,
-                        };
-                        let stderr = io::stderr();
-                        let mut fds = [PollFd::new(&stderr, PollFlags::OUT)];
-                        if poll(&mut fds, Some(&second)) == Ok(1) {
-                            let _ = writeln!(&stderr, "\n{NETWORK_HINT}");
-                        }
-                    }
+                    // The log may lack a line break at its end.
+                    None => tell(&format!("\n{NETWORK_HINT}")),
                 }
             }
             return Err(BuildError::Failed(status));
@@ -959,6 +958,90 @@ fn trusted_parent(parent: &Path) -> Result<rustix::fd::OwnedFd, BuildError> {
         )));
     }
     Ok(dir)
+}
+
+/// Whether both are the same file or directory.
+fn same(a: &fs::Metadata, b: &fs::Metadata) -> bool {
+    (a.dev(), a.ino()) == (b.dev(), b.ino())
+}
+
+/// Lock the private store directory `found` at `store`, which another build
+/// may hold. Returns `None` once something else or nothing is at `store`.
+/// The other build is done then, but a process it left running can hold the
+/// lock on the removed directory for as long as it likes. So never wait for
+/// the lock alone. `last_said` is when this build first waited or last said
+/// that it does.
+fn wait_for(
+    store: &Path,
+    found: &fs::Metadata,
+    last_said: &mut Option<Instant>,
+) -> io::Result<Option<FileLock>> {
+    let flags = rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::DIRECTORY;
+    let opened = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(flags.bits() as i32)
+        .open(store);
+    let current = || match store.symlink_metadata() {
+        Ok(now) => Ok(same(&now, found)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    };
+    let directory = match opened {
+        Ok(directory) => directory,
+        Err(_) if !current()? => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    // Open, so no other directory can get its inode while this waits.
+    if !same(&directory.metadata()?, found) {
+        return Ok(None);
+    }
+    // Shown until the wait is over, when progress is.
+    let mut task = None;
+    let mut told = false;
+    let lock = loop {
+        match directory.try_lock() {
+            Ok(()) => break Some(FileLock::held(directory)),
+            Err(fs::TryLockError::WouldBlock) => (),
+            Err(fs::TryLockError::Error(e)) if e.kind() == io::ErrorKind::Interrupted => (),
+            Err(fs::TryLockError::Error(e)) => return Err(e),
+        }
+        if !current()? {
+            break None;
+        }
+        let since = last_said.get_or_insert_with(Instant::now);
+        if !told && since.elapsed() >= NOTICE {
+            told = true;
+            *since = Instant::now();
+            let text = format!(
+                "waiting for another build, or a process it left running, to release {0} \
+                 (`lsof {0}` lists them and any other jdix that waits)",
+                store.display()
+            );
+            if progress::enabled() {
+                task = Some(Task::start(text));
+            } else if !progress::quiet() {
+                tell(&format!("jdix: {text}"));
+            }
+        }
+        thread::sleep(RETRY);
+    };
+    if let Some(task) = task {
+        task.finish();
+    }
+    Ok(lock)
+}
+
+/// Write a line to stderr, but don't wait for long on a full one.
+fn tell(line: &str) {
+    let second = Timespec {
+        tv_sec: 1,
+        tv_nsec: 0,
+    };
+    let stderr = io::stderr();
+    let mut fds = [PollFd::new(&stderr, PollFlags::OUT)];
+    if poll(&mut fds, Some(&second)) == Ok(1) {
+        let _ = writeln!(&stderr, "{line}");
+    }
 }
 
 /// Create [ALIVE] in the private store directory and lock it, to become
