@@ -1024,10 +1024,8 @@ fn capture_flake(
     };
     // Its inputs were built here, unless a cache had them all.
     let work = session.root.join("local").join(shell_build(closure));
-    if crate::old_builds::is_build(&work) {
-        // Without it, a later shell doesn't replace an earlier one.
-        let _ = std::fs::write(work.join(crate::realise::OPENED), "");
-        shell_usage(flake, closure).note(&work, &*session.report);
+    if let Some(opened) = crate::old_builds::build(&work) {
+        shell_usage(flake, closure).note_opened(&opened, &work, &*session.report);
     }
     drop(runtime);
     session.maybe_auto_gc();

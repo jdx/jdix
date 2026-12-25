@@ -485,10 +485,10 @@ fn has_sign(dir: &File) -> io::Result<bool> {
     }
 }
 
-/// Whether jdix made the directory `dir`, so that it may write there.
-pub(crate) fn is_build(dir: &Path) -> bool {
-    let opened = open(dir).ok().flatten();
-    opened.is_some_and(|dir| has_sign(&dir).unwrap_or(false))
+/// The opened directory `dir`, if jdix made it and so may write there.
+pub(crate) fn build(dir: &Path) -> Option<File> {
+    let opened = open(dir).ok().flatten()?;
+    has_sign(&opened).unwrap_or(false).then_some(opened)
 }
 
 /// Whether `path` still leads to the opened directory `dir`.
