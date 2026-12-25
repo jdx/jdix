@@ -381,8 +381,7 @@ pub fn remove_damaged(store: &Path, store_path: &str) -> io::Result<bool> {
             let _ = stage.keep();
             return Err(invalid("stopped while removing"));
         }
-        make_writable(&stage, 0)?;
-        fs::remove_dir_all(&stage)?;
+        claim::remove_stage(&File::open(&store)?, &stage)?;
     } else {
         fs::remove_file(&path)?;
     }
@@ -1177,28 +1176,13 @@ fn install_lock(store: &Path, system: bool) -> io::Result<StoreLock> {
 
 /// Remove abandoned stages from a locked store.
 fn clear_stages(path: &Path) -> io::Result<()> {
+    let store = File::open(path)?;
     for entry in fs::read_dir(path)? {
         let entry = entry?;
         if is_stage_name(&entry.file_name())
             && let Some(_lock) = try_lock_stage(&entry.path())?
         {
-            let stage = entry.path();
-            make_writable(&stage, 0)?;
-            fs::remove_dir_all(stage)?;
-        }
-    }
-    Ok(())
-}
-
-fn make_writable(path: &Path, depth: usize) -> io::Result<()> {
-    if depth > crate::nar::MAX_DEPTH {
-        return Err(invalid("abandoned stage exceeds depth limit"));
-    }
-    fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
-    for entry in fs::read_dir(path)? {
-        let entry = entry?;
-        if entry.file_type()?.is_dir() {
-            make_writable(&entry.path(), depth + 1)?;
+            claim::remove_stage(&store, &entry.path())?;
         }
     }
     Ok(())
