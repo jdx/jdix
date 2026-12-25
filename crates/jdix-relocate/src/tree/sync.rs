@@ -191,8 +191,9 @@ mod tests {
         let null = || File::open("/dev/null").unwrap();
         SYNCS.with(|n| n.set(0));
         let mut failing = writes(dir.path(), false);
-        let _ = failing.sync(null());
-        assert!(failing.finish().is_err());
+        // Without room for a thread the sync itself fails, otherwise the end.
+        let result = failing.sync(null()).and_then(|()| failing.finish());
+        assert!(result.is_err());
         assert_eq!(SYNCS.with(|n| n.get()), 0);
         writes(dir.path(), true).sync(null()).unwrap();
         SYNCS.with(|n| n.set(0));
