@@ -133,8 +133,8 @@ pub use jdix_nix_eval::verified::{
 };
 pub use sandbox::{SandboxCheck, SandboxError, SandboxHint, check_sandbox};
 pub use sources::{
-    BoundSource, FetchedSources, FlakeSources, GitSourceInfo, LockedFetchPolicy, LockedFetches,
-    MissingPaths, Request, SourceCache,
+    BoundSource, DamagedEntry, FetchedSources, FlakeSources, GitSourceInfo, LockedFetchPolicy,
+    LockedFetches, MissingPaths, Request, SourceCache,
 };
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use sources::{

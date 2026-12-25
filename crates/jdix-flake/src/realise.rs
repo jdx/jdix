@@ -437,6 +437,40 @@ impl Session {
         applied: &nix_config::Applied,
         missing: Missing,
     ) -> std::result::Result<FetchedSources, InputError> {
+        let mut result = self.fetch_inputs_once(report, flake, applied, missing);
+        if self.settings.offline {
+            if result.is_err() {
+                // The error says it, and nothing is fetched again.
+                self.cache.take_damaged();
+            }
+            return result;
+        }
+        // Only a substituter has the input of such an entry. Now it is a miss.
+        if result.is_err() && self.cache.hides_damaged() {
+            let again = self.fetch_inputs_once(report, flake, applied, missing);
+            // An input that cannot be had is no reason to go on with the entry there.
+            if again.is_err() || !self.cache.hides_damaged() {
+                result = again;
+            }
+        }
+        self.warn_damaged_inputs(report);
+        result
+    }
+
+    /// Say which entries of the source cache were damaged, once each.
+    fn warn_damaged_inputs(&self, report: &dyn Reporter) {
+        for message in self.cache.take_damaged() {
+            report.warn(&message);
+        }
+    }
+
+    fn fetch_inputs_once(
+        &self,
+        report: &dyn Reporter,
+        flake: &Flake,
+        applied: &nix_config::Applied,
+        missing: Missing,
+    ) -> std::result::Result<FetchedSources, InputError> {
         let snapshot = &flake.snapshot;
         let (substituters, client) = self.caches(applied)?;
         let substitute = |key: &str| self.substitute_reporting(report, &substituters, key);
@@ -633,6 +667,8 @@ impl Session {
     /// succeeded, and so did without them. [Self::resolve] does it itself.
     /// After a reused evaluation, the plan of a local build shows it instead.
     pub fn warn_skipped(&self, flake: &Flake, inputs: &FetchedSources) {
+        // Of sources that the evaluation itself fetched.
+        self.warn_damaged_inputs(&*self.report);
         for (input, warning) in inputs.warnings() {
             let key = (flake.url(), input.to_owned());
             if self.skipped.borrow_mut().insert(key) {
@@ -698,6 +734,7 @@ impl Session {
                 evaluated
             }
         };
+        self.warn_damaged_inputs(&*self.report);
         self.report_reuse(&flake, reuse.as_ref());
         Ok(Evaluation {
             flake,
