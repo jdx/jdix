@@ -770,12 +770,12 @@ impl DevShellPlan {
         }
         let (state, entries) = state::parse(&output.stdout)?;
         let files = left
-            .expect("a started sandbox")
+            .ok_or_else(state::incomplete)?
             .and_then(|files| files.check());
         let files = files
             .inspect_err(|reason| {
-                // Those that the derivation declares, and stdenv's `env-vars`.
-                if entries > self.plan.build_files.len() + 1 {
+                // Those that the derivation declares are there again.
+                if entries > self.plan.build_files.len() {
                     let _paused = jdix_core::progress::pause();
                     eprintln!(
                         "warning: the hook and the command run without the files that setup \

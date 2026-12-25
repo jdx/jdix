@@ -311,7 +311,7 @@ fn too_many_files_of_setup_are_all_left_out_with_a_warning() {
             "more than 256 entries",
         ),
         (
-            "ls > /build/a; for i in {1..70}; do cat $nativeBuildInputs/bin/busybox; done > /build/large",
+            "for i in {1..70}; do cat $nativeBuildInputs/bin/busybox; done > /build/large",
             "64 MiB",
         ),
     ] {
@@ -321,4 +321,30 @@ fn too_many_files_of_setup_are_all_left_out_with_a_warning() {
         assert_eq!(shown.matches("warning: ").count(), 1, "{shown}");
         assert!(shown.contains(reason), "{shown}");
     }
+    // Nothing is missing that the command could look for.
+    let setup = "for i in {1..70}; do cat $nativeBuildInputs/bin/busybox; done > /build/env-vars";
+    let (code, shown) = after(setup, script);
+    assert_eq!(code, Some(0), "{shown}");
+    assert!(!shown.contains("warning"), "{shown}");
+}
+
+#[test]
+#[ignore = "requires Linux Bubblewrap and MISE_PKG_TEST_STATIC_SH pointing to a trusted static BusyBox"]
+fn a_shell_that_never_got_ready_is_an_error() {
+    let temp = tempfile::tempdir().unwrap();
+    let (closure, objects) = fixture(temp.path());
+    stage_bash(&objects[1]);
+    let sh = objects[1].path.join("bin/sh");
+    let text = format!(
+        "#!{}/bin/ash\nprintf 'unset -v mise_dev_state\\n# 0\\nmise_dev_state=done\\n'\n",
+        objects[1].store_path
+    );
+    fs::set_permissions(&sh, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(&sh, text).unwrap();
+    let plan = DevShellPlan::new(&closure, &objects).unwrap();
+    let error = plan
+        .status_trusted(&["/bin/sh", "-c", "exit 37"])
+        .unwrap_err();
+    assert!(matches!(error, BuildError::Invalid(_)), "{error}");
+    assert!(!error.may_have_launched());
 }
