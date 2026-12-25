@@ -473,7 +473,7 @@ fn an_input_that_does_not_verify_early_is_not_tried_again() {
         .unwrap();
     assert_eq!(errors.len(), 1, "{errors:?}");
     assert_eq!(errors[0].0, 1);
-    assert!(errors[0].1.contains("mismatch"), "{errors:?}");
+    assert!(errors[0].1.contains("is damaged"), "{errors:?}");
     assert_eq!(setup.log.take(), ["decide asks", "warn two' is dirty"]);
 }
 
@@ -545,7 +545,7 @@ fn an_input_that_does_not_verify_after_a_saved_evaluation_is_not_tried_again() {
     let [None, Some(err)] = seen.as_slice() else {
         panic!("{seen:?}");
     };
-    assert!(err.contains("mismatch"), "{err}");
+    assert!(err.contains("is damaged"), "{err}");
     let twice = ["warn two' is dirty", "warn two' is dirty"];
     assert_eq!(setup.log.take(), twice);
 }

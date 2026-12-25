@@ -442,6 +442,67 @@ impl Session {
         applied: &nix_config::Applied,
         missing: Missing,
     ) -> std::result::Result<FetchedSources, InputError> {
+        // Another flake may have left some. This fetch finds out by itself.
+        self.cache.show_damaged();
+        // Only a substituter has the input of some damaged entries. The fetch stops at
+        // the first one, which is a miss from then on. Each round finds another one.
+        let mut found = BTreeMap::new();
+        let result = loop {
+            let result = self.fetch_inputs_once(report, flake, applied, missing);
+            if self.settings.offline {
+                if result.is_err() {
+                    // The error says it, and nothing is fetched again.
+                    self.cache.take_damaged();
+                }
+                return result;
+            }
+            let mut hidden = self.cache.hidden_damaged();
+            if let Err(err) = &result {
+                hidden.retain(|hash, _| !found.contains_key(hash));
+                if let Some(hash) = hidden.into_keys().next() {
+                    found.insert(hash, err.error.to_string());
+                    continue;
+                }
+            }
+            break result;
+        };
+        // An input that cannot be had is no reason to go on with the entry there.
+        let hidden = self.cache.hidden_damaged();
+        let result = if hidden.is_empty() {
+            result
+        } else {
+            let mut reasons = Vec::new();
+            for (hash, label) in &hidden {
+                reasons.extend(found.remove(hash));
+                if let Ok(inputs) = &result
+                    && let Some(reason) = inputs.unavailable().get(label)
+                {
+                    reasons.push(format!("fetching it again: {reason}"));
+                }
+            }
+            if let Err(err) = &result {
+                reasons.push(format!("fetching it again: {}", err.error));
+            }
+            Err(Error::msg(reasons.join("; ")).into())
+        };
+        self.warn_damaged_inputs(report);
+        result
+    }
+
+    /// Say which entries of the source cache were damaged, once each.
+    fn warn_damaged_inputs(&self, report: &dyn Reporter) {
+        for message in self.cache.take_damaged() {
+            report.warn(&message);
+        }
+    }
+
+    fn fetch_inputs_once(
+        &self,
+        report: &dyn Reporter,
+        flake: &Flake,
+        applied: &nix_config::Applied,
+        missing: Missing,
+    ) -> std::result::Result<FetchedSources, InputError> {
         let snapshot = &flake.snapshot;
         let (substituters, client) = self.caches(applied)?;
         let substitute = |key: &str| self.substitute_reporting(report, &substituters, key);
@@ -549,6 +610,12 @@ impl Session {
     /// Say a missing attribute as upstream does, naming the flake, and for a
     /// lock that disagrees with a flake.nix, how to lock the input again.
     pub fn flake_error(&self, flake: &Flake, err: jdix_nix_build::BuildError) -> Error {
+        if self.settings.offline {
+            // Nothing was fetched again.
+            self.cache.take_damaged();
+        } else {
+            self.warn_damaged_inputs(&*self.report);
+        }
         if let jdix_nix_build::BuildError::Eval(inner) = &err {
             if matches!(inner, jdix_nix_eval::Error::MissingAttribute(_)) {
                 return Error::msg(format!(
@@ -638,6 +705,8 @@ impl Session {
     /// succeeded, and so did without them. [Self::resolve] does it itself.
     /// After a reused evaluation, the plan of a local build shows it instead.
     pub fn warn_skipped(&self, flake: &Flake, inputs: &FetchedSources) {
+        // Of sources that the evaluation itself fetched.
+        self.warn_damaged_inputs(&*self.report);
         for (input, warning) in inputs.warnings() {
             let key = (flake.url(), input.to_owned());
             if self.skipped.borrow_mut().insert(key) {
@@ -703,6 +772,7 @@ impl Session {
                 evaluated
             }
         };
+        self.warn_damaged_inputs(&*self.report);
         self.report_reuse(&flake, reuse.as_ref());
         Ok(Evaluation {
             flake,
@@ -2623,6 +2693,11 @@ mod tests {
 
     // A session without network or caches, below `base`.
     fn offline_session(base: &Path) -> Session {
+        session_with(base, Vec::new(), Vec::new())
+    }
+
+    // It is offline only without substituters.
+    fn session_with(base: &Path, substituters: Vec<String>, keys: Vec<String>) -> Session {
         let root = base.join("root");
         fs::create_dir(&root).unwrap();
         fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
@@ -2630,9 +2705,9 @@ mod tests {
             Settings {
                 root,
                 cache_dir: base.join("cache"),
-                substituters: Vec::new(),
-                trusted_public_keys: Vec::new(),
-                offline: true,
+                offline: substituters.is_empty(),
+                substituters,
+                trusted_public_keys: keys,
                 connect_timeout: 0,
                 system: None,
                 warn_dirty: false,
@@ -2782,6 +2857,107 @@ mod tests {
         assert!(session.open(&reference).is_err());
         let (_, inputs) = session.open_available(&reference).unwrap();
         assert!(inputs.unavailable().contains_key("dep"));
+    }
+
+    // Store paths come only from a binary cache. The fetch finds damaged entries in
+    // the order of their hashes and stops at each.
+    #[test]
+    fn one_of_two_damaged_store_paths_cannot_be_had() {
+        use base64::prelude::{BASE64_STANDARD, Engine as _};
+        use ed25519_dalek::{Signer, SigningKey};
+        use jdix_nix_build::SourceCache as _;
+        let key = SigningKey::from_bytes(&[7; 32]);
+        let public = BASE64_STANDARD.encode(key.verifying_key().as_bytes());
+        let mut trees = ["{ outputs = _: { }; }", "{ outputs = _: { v = 2; }; }"].map(|text| {
+            let nar = jdix_store::source::nar_from_files([("flake.nix", text.as_bytes(), false)])
+                .unwrap();
+            (jdix_store::source::nar_hash(&nar), nar)
+        });
+        trees.sort();
+        let paths = trees.each_ref().map(|(hash, nar)| {
+            let source = jdix_store::source::LargeSource::verify(nar, hash).unwrap();
+            source.source_path().unwrap()
+        });
+        for (missing, available) in [(Missing::Refuse, 0), (Missing::Refuse, 1)]
+            .into_iter()
+            .chain([(Missing::Record, 0), (Missing::Record, 1)])
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let base = dir.path().canonicalize().unwrap();
+            let flake = base.join("flake");
+            let served = base.join("served");
+            fs::create_dir_all(served.join("nar")).unwrap();
+            fs::create_dir(&flake).unwrap();
+            fs::write(
+                flake.join("flake.nix"),
+                r#"{ inputs.a.url = "nixpkgs"; inputs.b.url = "nixpkgs"; outputs = _: { }; }"#,
+            )
+            .unwrap();
+            let node = |n: usize| {
+                serde_json::json!({
+                    "locked": {"type": "path", "path": paths[n], "narHash": trees[n].0, "lastModified": 0},
+                    "original": {"type": "indirect", "id": "nixpkgs"},
+                })
+            };
+            let lock = serde_json::json!({"version": 7, "root": "root", "nodes": {
+                "root": {"inputs": {"a": "a", "b": "b"}}, "a": node(0), "b": node(1),
+            }});
+            fs::write(flake.join("flake.lock"), lock.to_string()).unwrap();
+            let publish = |n: usize| {
+                let (hash, nar) = &trees[n];
+                let digest = BASE64_STANDARD.decode(&hash["sha256-".len()..]).unwrap();
+                let hash = jdix_store::derivation::FixedHash::Flat(digest.try_into().unwrap());
+                let file = format!("nar/{}.nar", hash.encode("nix32").unwrap());
+                let hash = format!("sha256:{}", hash.encode("nix32").unwrap());
+                let fingerprint = format!("1;{};{hash};{};", paths[n], nar.len());
+                let signature = BASE64_STANDARD.encode(key.sign(fingerprint.as_bytes()).to_bytes());
+                fs::write(served.join(&file), nar).unwrap();
+                let info = format!(
+                    "StorePath: {1}\nURL: {file}\nCompression: none\nFileHash: {hash}\nFileSize: {0}\nNarHash: {hash}\nNarSize: {0}\nReferences: \nSig: t:{signature}\n",
+                    nar.len(),
+                    paths[n]
+                );
+                let name = &paths[n]["/nix/store/".len()..][..32];
+                fs::write(served.join(format!("{name}.narinfo")), info).unwrap();
+            };
+            publish(available);
+            let session = session_with(
+                &base,
+                vec![format!("file://{}", served.display())],
+                vec![format!("t:{public}")],
+            );
+            let entry = |n: usize| session.cache.entry_path(&trees[n].0).unwrap();
+            let spoil = |n: usize| fs::write(entry(n), b"damaged").unwrap();
+            let reference = crate::flakeref::parse_flake(flake.to_str().unwrap(), None).unwrap();
+            spoil(0);
+            spoil(1);
+            let gone = 1 - available;
+            // A second try in the same session learns nothing from the first.
+            for _ in 0..2 {
+                let err = session.open_with(&reference, missing).err().unwrap();
+                let err = err.to_string();
+                let named = |n: usize| err.contains(&entry(n).display().to_string());
+                assert!(named(gone) && !named(available), "{err}");
+                assert!(err.contains("fetching it again: "), "{err}");
+                assert!(err.contains("not in the binary cache"), "{err}");
+                assert_eq!(fs::read(entry(gone)).unwrap(), b"damaged");
+                // Without the first input, `Refuse` does not get to the second.
+                let repaired = matches!(missing, Missing::Record) || available == 0;
+                let expected = if repaired {
+                    &trees[available].1[..]
+                } else {
+                    b"damaged"
+                };
+                assert_eq!(fs::read(entry(available)).unwrap(), expected);
+            }
+            // With both, one command repairs both.
+            publish(gone);
+            spoil(available);
+            session.open_with(&reference, missing).unwrap();
+            for n in [0, 1] {
+                assert_eq!(fs::read(entry(n)).unwrap(), trees[n].1);
+            }
+        }
     }
 
     #[test]

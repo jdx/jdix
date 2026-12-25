@@ -1,7 +1,10 @@
 use super::failure::Failure;
-use jdix_store::source::{PinnedArchive, ReadNarError, TarballLimits};
+use crate::BuildError;
+use jdix_core::printable::printable_text;
+use jdix_store::source::{LimitExceeded, PinnedArchive, ReadNarError, TarballLimits};
 use std::fs::File;
 use std::io::{self, Read};
+use std::path::PathBuf;
 
 /// Optional storage for immutable, uncompressed flake input NARs. Keys are
 /// SHA-256 SRI strings. Encode or hash them before use as file names (SRI
@@ -9,9 +12,14 @@ use std::io::{self, Read};
 pub trait SourceCache {
     /// Return None only for a miss. The caller bounds reads and independently
     /// authenticates the entire archive against the lock before use.
+    ///
+    /// An error of the kind [io::ErrorKind::InvalidData] says that the entry itself is
+    /// damaged, for example that it is a symbolic link. Any other error is a failure of
+    /// the cache and stops the fetch.
     fn open(&self, nar_hash: &str) -> io::Result<Option<Box<dyn Read + '_>>>;
 
-    /// Publish a verified input atomically, tolerating concurrent writers.
+    /// Publish a verified input atomically, tolerating concurrent writers. Replace an
+    /// entry that is there in one step: it can be a damaged one ([Self::damaged]).
     fn store(&self, nar_hash: &str, nar: &[u8]) -> io::Result<()>;
 
     /// Optionally open an entry as a file that supports positional reads,
@@ -50,6 +58,19 @@ pub trait SourceCache {
         self.store(nar_hash, &bytes)
     }
 
+    /// Where the entry is, for messages. The default, None, leaves that out.
+    fn entry_path(&self, nar_hash: &str) -> Option<PathBuf> {
+        let _ = nar_hash;
+        None
+    }
+
+    /// Called for an entry that does not have the pinned contents, before anything is
+    /// fetched to replace it. It is never used. Leave it in place: [Self::store] replaces
+    /// it once a new download has been verified. The default does nothing.
+    fn damaged(&self, entry: &DamagedEntry<'_>) {
+        let _ = entry;
+    }
+
     /// The small JSON record [super::LockedFetches] stored under `key`: the
     /// NAR hash and time of a fetched tree. Hash the key before using it as
     /// a file name. Without records, every such fetch downloads again.
@@ -64,6 +85,65 @@ pub trait SourceCache {
     fn store_record(&self, _key: &str, _record: &str) -> io::Result<()> {
         Ok(())
     }
+}
+
+/// An entry of a [SourceCache] that does not have the pinned contents.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct DamagedEntry<'a> {
+    /// The hash that names the entry.
+    pub nar_hash: &'a str,
+    /// The node label of an input with this entry, or what evaluation fetched.
+    pub label: &'a str,
+    /// One line for the user, safe to print. It names the input, and the file if
+    /// [SourceCache::entry_path] does.
+    pub message: String,
+    /// The input is a store path, which only
+    /// [substitute_paths](crate::FetchedSources::substitute_paths) and
+    /// [substitute_available](crate::FetchedSources::substitute_available) can fetch.
+    /// This fetch fails. To repair the entry, have the cache report a miss for it and
+    /// call one of them.
+    pub substituted: bool,
+}
+
+/// Tell the cache about a damaged entry for the input `label`.
+pub(super) fn report(
+    cache: &dyn SourceCache,
+    nar_hash: &str,
+    label: &str,
+    place: &str,
+    substituted: bool,
+) {
+    cache.damaged(&DamagedEntry {
+        nar_hash,
+        label,
+        message: format!(
+            "{place} of '{}' is damaged and gets fetched again",
+            printable_text(label)
+        ),
+        substituted,
+    });
+}
+
+/// Names the cached copy with the hash `nar_hash` in a message.
+pub(super) fn place(cache: &dyn SourceCache, nar_hash: &str) -> String {
+    match cache.entry_path(nar_hash) {
+        Some(path) => format!(
+            "the cached copy {}",
+            printable_text(&path.display().to_string())
+        ),
+        None => "the cached copy".to_owned(),
+    }
+}
+
+/// Whether reading an entry failed because of the entry itself.
+pub(super) fn is_damage(err: &io::Error) -> bool {
+    // A disk reports a block that it cannot read as an I/O error.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if err.raw_os_error() == Some(rustix::io::Errno::IO.raw_os_error()) {
+        return true;
+    }
+    err.kind() == io::ErrorKind::InvalidData
 }
 
 pub(super) struct Disabled;
@@ -147,9 +227,18 @@ pub(super) fn verify(
 
 pub(super) fn source_error(label: &str, err: ReadNarError) -> Failure {
     match err {
+        ReadNarError::Read(err) if is_damage(&err) => damage(label, &err),
         ReadNarError::Read(err) => err.into(),
-        ReadNarError::Invalid(err) => {
+        ReadNarError::Invalid(err) if LimitExceeded::is_in(&err) => {
             Failure::archive(&err, format!("cached source node {label:?}: {err}"))
         }
+        ReadNarError::Invalid(err) => damage(label, &err),
     }
+}
+
+/// The failure of an entry that is damaged.
+pub(super) fn damage(label: &str, err: &io::Error) -> Failure {
+    Failure::damaged(BuildError::Invalid(format!(
+        "cached source node {label:?}: {err}"
+    )))
 }

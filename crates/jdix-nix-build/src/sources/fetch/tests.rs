@@ -487,7 +487,7 @@ fn verified_nars_replay_offline_across_projects_by_hash() {
     let second = first.replace("demo", "mirror");
     let offline = || {
         FetchedSources::fetch_cached::<&[u8]>(&second, digest(&second), &cache, |_| {
-            panic!("unexpected network")
+            Err(io::Error::other("offline"))
         })
     };
     let cached = offline().unwrap();
@@ -513,11 +513,12 @@ fn verified_nars_replay_offline_across_projects_by_hash() {
     }
 
     cache.0.borrow_mut().get_mut(&hash).unwrap()[0] ^= 1;
-    assert!(matches!(offline(), Err(BuildError::Invalid(msg)) if msg.contains("cached source")));
+    let err = offline().err().unwrap().to_string();
+    assert!(err.contains("the cached copy is damaged"), "{err}");
 }
 
 #[test]
-fn large_cache_hits_recheck_late_file_bytes_without_download_fallback() {
+fn large_cache_hits_recheck_late_file_bytes() {
     let cache = MemoryCache::default();
     let payload = vec![0x55; 2 << 20];
     let nar = jdix_store::source::nar_from_files([
@@ -530,7 +531,7 @@ fn large_cache_hits_recheck_late_file_bytes_without_download_fallback() {
     cache.0.borrow_mut().insert(hash.clone(), nar);
     let offline = || {
         FetchedSources::fetch_cached::<&[u8]>(&lock, digest(&lock), &cache, |_| {
-            panic!("unexpected network")
+            Err(io::Error::other("offline"))
         })
     };
     let inputs = offline().unwrap();
@@ -541,10 +542,8 @@ fn large_cache_hits_recheck_late_file_bytes_without_download_fallback() {
     );
     // Change only file data, leaving a structurally valid NAR under the old key.
     cache.0.borrow_mut().get_mut(&hash).unwrap()[2 << 20] ^= 1;
-    assert!(matches!(
-        offline(),
-        Err(BuildError::Invalid(msg)) if msg.contains("cached source") && msg.contains("SHA-256 mismatch")
-    ));
+    let err = offline().err().unwrap().to_string();
+    assert!(err.contains("the cached copy is damaged"), "{err}");
 }
 
 #[test]
@@ -1185,5 +1184,7 @@ fn no_error_shows_the_secret_in_the_url_of_an_input() {
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod damaged;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod spool;
