@@ -473,7 +473,7 @@ pub fn relocate_linked(
 /// could be a link someone else controls. The caller holds exclusive
 /// access, as for relocation.
 pub fn remove_tree(path: &Path) -> io::Result<()> {
-    tree::remove(path)
+    jdix_core::tree::remove(path)
 }
 
 /// On Linux and macOS, verify an existing private prefix against an
