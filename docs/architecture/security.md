@@ -269,7 +269,7 @@ Every local build runs under `/usr/bin/bwrap` with:
 Every local build runs under `/usr/bin/sandbox-exec` with:
 
 - Default-deny profile blocking network access (except for the fixed outputs above), IPC, Mach services (except narrowly scoped derivations requesting `configd`), host files, and process-table sysctls (`kern.proc`)
-- Builds without network access may list `/tmp`, because some programs open every directory above the one they use: they see the names of its entries, and can ask for their type, size, times, owner, and mode. They cannot open, change, or create any entry, nor list a directory in it. Builds with network access cannot list it.
+- Builds without network access may list `/private` and `/tmp`, because some programs open every directory above the one they use, and builds are below `/private/tmp`. They see the names of the entries directly in these two directories, and can ask for their type, size, modification time, owner, and permissions. They cannot read, change, or create any entry, nor list a directory in them, such as `/private/etc`. Builds with network access can list neither.
 - Signals restricted to processes in the same sandbox (a build can still probe whether a PID exists)
 - All filesystem paths passed strictly as `-D` parameters rather than interpolated into profile text
 - `/usr/bin/env` trampoline to pass derivation variables safely across SIP

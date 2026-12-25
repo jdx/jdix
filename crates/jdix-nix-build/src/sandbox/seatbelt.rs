@@ -14,8 +14,8 @@
 //! derivation maps `/bin/sh` among its sandbox paths, as Darwin stdenv does,
 //! and the system configuration service for a store-path build whose
 //! derivation asks for exactly that, as nixpkgs' Python packages do. A
-//! store-path build without network access may also list `/tmp`, but not open
-//! what is in it.
+//! store-path build without network access may also list `/private` and `/tmp`,
+//! but not open what is in them.
 //!
 //! A build may signal the processes in its own sandbox and no others.
 
@@ -147,13 +147,14 @@ const CONFIGD: &str = r#"(allow mach-lookup (global-name "com.apple.SystemConfig
 "#;
 
 /// Some programs, such as rsync, open each directory above the one they use,
-/// and builds are below `/private/tmp`. This allows that one directory, but not
-/// `/private`. Whoever may open a directory can list it, and also gets the
-/// type, size, times, owner and mode of its entries from getattrlistbulk:
-/// Seatbelt checks no rule for an entry there, and Foundation needs that call.
+/// and builds are below `/private/tmp`. This allows exactly these two
+/// directories. Whoever may open a directory can list it, and also gets the
+/// type, size, modification time, owner and permissions of its entries from
+/// getattrlistbulk: Seatbelt checks no rule for an entry there, and Foundation
+/// needs that call.
 /// Opening an entry stays refused, as does anything below it. Builds with
 /// network access do not have this, but may use the output of one that does.
-const TMP_NAMES: &str = r#"(allow file-read-data (literal "/private/tmp"))
+const PARENT_NAMES: &str = r#"(allow file-read-data (literal "/private") (literal "/private/tmp"))
 "#;
 
 /// All that the builder of a fixed output may do on the network: TCP over
@@ -280,7 +281,7 @@ pub(crate) fn isolate_command(
 /// ancestors may be links, such as `/tmp` for `/private/tmp`. Resolving one
 /// needs its metadata. With `host_shell`, the host's `/bin/sh` works too,
 /// and with `configd`, the system configuration service. Without `network`,
-/// it may list `/tmp`, see [TMP_NAMES].
+/// it may list `/private` and `/tmp`, see [PARENT_NAMES].
 pub(crate) fn isolate_store_command(
     read: &[PathBuf],
     write: &[PathBuf],
@@ -308,7 +309,7 @@ pub(crate) fn isolate_store_command(
             profile.text.push_str(&rules);
         }
     } else {
-        profile.text.push_str(TMP_NAMES);
+        profile.text.push_str(PARENT_NAMES);
     }
     launch(profile, cwd, builder)
 }
@@ -467,8 +468,8 @@ pub(crate) mod tests {
         assert!(within, "a builder may link its own files");
     }
 
-    /// What a store-path build can do in `/tmp` and next to it.
-    fn in_tmp(network: bool) -> String {
+    /// What a store-path build can do in `/private` and `/tmp`.
+    fn above_the_build(network: bool) -> String {
         let entry = tempfile::Builder::new()
             .prefix("jdix-test-names-")
             .tempdir_in("/private/tmp")
@@ -503,11 +504,16 @@ pub(crate) mod tests {
             has "$dir" inner "lists a directory in it"
             has /private tmp "lists /private"
             has /private/var tmp "lists /private/var"
+            has /private/etc hosts "lists /private/etc"
             (read -r line < "$file") 2>/dev/null && echo "reads a file"
             (read -r line < "$dir/inner") 2>/dev/null && echo "reads a file in a directory"
             (echo x > "$file") 2>/dev/null && echo "writes a file"
             (echo x > /private/tmp/jdix-test-names) 2>/dev/null && echo "creates a file"
             test -s "$file" && echo "stats a file"
+            (echo x > /private/jdix-test-names) 2>/dev/null && echo "creates a file in /private"
+            (read -r line < /private/etc/passwd) 2>/dev/null && echo "reads /private/etc/passwd"
+            test -e /private/tftpboot && echo "stats /private/tftpboot"
+            test -L /dev/stdin && echo "stats /dev/stdin"
             echo done
             "#,
         ]);
@@ -532,13 +538,20 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn builds_without_network_only_list_tmp() {
-        assert_eq!(in_tmp(false), "lists /tmp\nlists /private/tmp\ndone\n");
+    fn builds_without_network_only_list_the_directories_above() {
+        assert_eq!(
+            PARENT_NAMES,
+            "(allow file-read-data (literal \"/private\") (literal \"/private/tmp\"))\n"
+        );
+        assert_eq!(
+            above_the_build(false),
+            "lists /tmp\nlists /private/tmp\nlists /private\ndone\n"
+        );
     }
 
     #[test]
-    fn network_builds_cannot_list_tmp() {
-        assert_eq!(in_tmp(true), "done\n");
+    fn network_builds_cannot_list_the_directories_above() {
+        assert_eq!(above_the_build(true), "done\n");
     }
 
     /// Every change needs the test below on each supported macOS.
