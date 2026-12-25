@@ -104,8 +104,12 @@ impl Failure {
             0 => format!("{} MiB", bytes >> 20),
             gib => format!("{gib} GiB"),
         };
+        let entries = match kind {
+            super::FILE => "",
+            _ => " and 400,000 entries",
+        };
         let limits = format!(
-            "(limits: {} and 400,000 entries for {kind}, {} and 2,000,000 for all inputs)",
+            "(limits: {}{entries} for {kind}, {} and 2,000,000 entries for all inputs)",
             gib(nar_bytes),
             gib(super::MAX_NAR_BYTES),
         );

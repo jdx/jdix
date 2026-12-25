@@ -437,7 +437,7 @@ fn an_unusable_response_for_an_unused_input_is_a_warning() {
         (
             "/large.tar.gz",
             "source archive content exceeds size limit (limits: 3 GiB and 400,000 entries for \
-             one input, 4 GiB and 2,000,000 for all inputs)",
+             one input, 4 GiB and 2,000,000 entries for all inputs)",
         ),
     ] {
         let lock = dep(path);

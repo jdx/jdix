@@ -10,6 +10,8 @@ struct Spooling {
     temporary: tempfile::TempDir,
     // The hashes that came as a file.
     files: RefCell<Vec<String>>,
+    // Why no file can be stored.
+    fails: Option<io::ErrorKind>,
 }
 
 impl Spooling {
@@ -18,6 +20,7 @@ impl Spooling {
             cache: FileCache(tempfile::tempdir().unwrap()),
             temporary: tempfile::tempdir().unwrap(),
             files: RefCell::default(),
+            fails: None,
         }
     }
 
@@ -45,6 +48,9 @@ impl SourceCache for Spooling {
     }
 
     fn store_file(&self, hash: &str, nar: &File) -> io::Result<()> {
+        if let Some(kind) = self.fails {
+            return Err(io::Error::new(kind, "no room in /cache"));
+        }
         self.files.borrow_mut().push(hash.to_owned());
         // What a cache gets that only has `store`.
         struct Plain<'a>(&'a Spooling);
@@ -391,6 +397,50 @@ fn a_large_input_does_not_take_the_room_of_the_others() {
             assert_eq!(strict.is_ok(), fits, "{round}");
         }
     }
+}
+
+/// As when the disk is full while it is unpacked.
+#[test]
+fn a_large_input_that_cannot_be_stored_is_left_out() {
+    let (big, lib) = (github_tarball(&big_flake()), github_tarball(FLAKE));
+    let fetch = |hash: &str, kind, ordinary, unavailable| {
+        let mut cache = Spooling::new();
+        cache.fails = Some(kind);
+        let lock = two_inputs(hash, &hash_of(&lib));
+        let accept = Accept {
+            ordinary,
+            unavailable,
+            ..Accept::AVAILABLE
+        };
+        let inputs =
+            FetchedSources::fetch_inner(&lock, digest(&lock), &cache, accept, 64, |request| {
+                let big_one = request.url.contains("/big/");
+                Ok(io::Cursor::new(if big_one { &big } else { &lib }))
+            });
+        assert_eq!(fs::read_dir(cache.temporary.path()).unwrap().count(), 0);
+        inputs
+    };
+    let hash = hash_of(&big);
+    // The input is over the first size and under the second.
+    let (small, all) = (1 << 20, LargeSource::MAX_NAR);
+    for kind in [io::ErrorKind::StorageFull, io::ErrorKind::QuotaExceeded] {
+        let inputs = fetch(&hash, kind, small, true).unwrap();
+        assert!(inputs.source("lib").is_ok());
+        let reason = &inputs.unavailable()["big"];
+        assert!(reason.contains("no room in /cache"), "{reason}");
+        assert!(inputs.warnings().contains_key("big"));
+        // An ordinary input stops the fetch, and so does one that must be there.
+        for (ordinary, unavailable) in [(all, true), (small, false)] {
+            let err = fetch(&hash, kind, ordinary, unavailable).err().unwrap();
+            assert!(matches!(&err, BuildError::Io(err) if err.kind() == kind));
+        }
+    }
+    let err = fetch(&hash, io::ErrorKind::PermissionDenied, small, true);
+    assert!(matches!(err, Err(BuildError::Io(_))));
+    // Wrong contents are never just left out.
+    let wrong = hash_of(&lib);
+    let err = fetch(&wrong, io::ErrorKind::StorageFull, small, true);
+    assert!(err.err().unwrap().to_string().contains("mismatch"));
 }
 
 #[test]
