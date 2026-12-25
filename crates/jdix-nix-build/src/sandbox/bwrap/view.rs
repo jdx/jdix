@@ -1051,7 +1051,7 @@ mod tests {
             command.arg(&script);
             output(command)
         };
-        let (stdout, stderr) = shell(&plan, Some("echo hook"));
+        let (stdout, stderr) = shell(&plan, Some(b"echo hook".as_slice()));
         let files = "text0text1text2text3text4text5text6text7";
         assert!(
             stdout.contains(&format!("checkout{files}")),
@@ -1068,7 +1068,7 @@ mod tests {
             let last = name(plan.closure.len() - 3);
             plan.closure.remove(&last);
         }
-        let small = shell(&plan, Some("echo hook"));
+        let small = shell(&plan, Some(b"echo hook".as_slice()));
         let lines = |text: &str| -> Vec<String> {
             text.lines()
                 .filter(|line| !line.bytes().all(|byte| byte.is_ascii_digit()))

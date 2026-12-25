@@ -413,7 +413,7 @@ impl DevShellPlan {
         command
             .env_clear()
             .args(&plan.args)
-            .arg(format!("{head}{SETUP}{tail}"))
+            .arg(format!("{head}{ENTER}{RUN_SETUP}{LEAVE}{tail}"))
             .arg("mise-develop")
             .arg(cwd)
             .arg(workspace)

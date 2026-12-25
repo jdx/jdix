@@ -1279,7 +1279,7 @@ impl StorePlan {
         &self,
         etc: &Path,
         checkout: Option<Workspace<'_>>,
-        hook: Option<&str>,
+        hook: Option<&[u8]>,
         libraries: Option<&crate::DevShellLibraries>,
         more: usize,
     ) -> Result<(Command, Option<snapshot::Lower>), BuildError> {
@@ -1337,7 +1337,7 @@ impl StorePlan {
         launcher: &Launcher,
         checkout: Option<&Workspace<'_>>,
         overlay: Option<&Command>,
-        hook: Option<&str>,
+        hook: Option<&[u8]>,
         libraries: Option<&crate::DevShellLibraries>,
         closure: Closure,
     ) -> Result<Launch, BuildError> {
@@ -1356,10 +1356,10 @@ impl StorePlan {
         let mut fd = FREE_FD;
         self.mount_sandbox_paths(&mut sandbox);
         let (mut more, mut hidden): (usize, &[&str]) = (0, &[]);
-        if let Some(code) = hook {
-            // Hook and library mounts are mutually exclusive.
-            mappings.push(dev_file(4, code.as_bytes(), true)?);
-            sandbox.args(["--ro-bind-data", "4", "/mise-shell-hook"]);
+        if let Some(data) = hook {
+            mappings.push(dev_file(fd, data, true)?);
+            sandbox.args(["--ro-bind-data", &fd.to_string(), "/mise-shell-hook"]);
+            fd += 1;
         }
         // Copy into the sandbox's fresh tmpfs before setup. Only the
         // hashed names and descriptor numbers appear in launcher argv.
@@ -1709,7 +1709,7 @@ mod tests {
     #[test]
     fn only_explicit_hook_calls_mount_code_and_keep_it_off_argv() {
         let plan = store_plan("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-tool");
-        for hook in [None, Some("echo private-hook-marker")] {
+        for hook in [None, Some(b"echo private-hook-marker".as_slice())] {
             let (command, _lower) = plan
                 .dev_command(Path::new("/etc"), None, hook, None, 0)
                 .unwrap();
