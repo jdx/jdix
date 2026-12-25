@@ -3,9 +3,11 @@
 //! each has no name, or loses it right after it was made. The NAR is hashed
 //! from the file that it was written to, and that same open file is then read
 //! on demand, with every block checked against that pass.
-use super::{Data, Packed, TarballLimits, TarballNar, TarballWork, Tree, read_packed};
+use super::{
+    Data, Packed, SPOOL_THRESHOLD, TarballLimits, TarballNar, TarballWork, Tree, read_packed,
+};
 use crate::nar;
-use crate::source::{ReadNarError, holds, too_large};
+use crate::source::{LargeSource, ReadNarError, holds, too_large};
 use std::fs::File;
 use std::io::{self, BufWriter, Read, Write};
 use std::os::unix::fs::{FileExt, PermissionsExt};
@@ -236,6 +238,11 @@ impl Download {
         }
     }
 
+    /// Whether there is a [Spool] for large contents.
+    pub fn is_spooled(&self) -> bool {
+        self.spool.is_some()
+    }
+
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
@@ -255,7 +262,34 @@ impl Download {
         limits: TarballLimits,
         work: &mut TarballWork,
     ) -> io::Result<TarballNar> {
-        let tree = read_packed(self.data.packed(), limits, self.spool, work)?;
+        self.unpack_up_to(LargeSource::MAX_NAR, nar_hash, limits, work)
+    }
+
+    /// Like [Self::unpack], for a NAR of up to [LargeSource::MAX_FILE_NAR].
+    ///
+    /// Only an archive whose contents and NAR are in a [Spool] can be larger
+    /// than [LargeSource::MAX_NAR]. Without a spool, that is the limit.
+    pub fn unpack_large(
+        self,
+        nar_hash: Option<&str>,
+        limits: TarballLimits,
+        work: &mut TarballWork,
+    ) -> io::Result<TarballNar> {
+        let most = match self.spool {
+            Some(_) => LargeSource::MAX_FILE_NAR,
+            None => LargeSource::MAX_NAR,
+        };
+        self.unpack_up_to(most, nar_hash, limits, work)
+    }
+
+    fn unpack_up_to(
+        self,
+        most: usize,
+        nar_hash: Option<&str>,
+        limits: TarballLimits,
+        work: &mut TarballWork,
+    ) -> io::Result<TarballNar> {
+        let tree = read_packed(self.data.packed(), limits, most, self.spool, work)?;
         // Free the download before the NAR takes more space.
         drop(self.data);
         tree.finish_pinned(nar_hash)
@@ -264,14 +298,13 @@ impl Download {
 
 impl Tree {
     // Like [Self::finish], and check the NAR. Write it to a temporary file if
-    // the contents are in one.
-    fn finish_pinned(self, nar_hash: Option<&str>) -> io::Result<TarballNar> {
-        let limits = self.limits;
-        let spool = match &self.data {
-            Data::File { .. } => self.spool.clone(),
-            Data::Memory(_) => None,
-        };
-        let Some(spool) = spool else {
+    // the contents are in one, or if hard links repeat them until they would be.
+    fn finish_pinned(mut self, nar_hash: Option<&str>) -> io::Result<TarballNar> {
+        let large = matches!(self.data, Data::File { .. }) || self.content > SPOOL_THRESHOLD;
+        let Some(spool) = self.spool.clone().filter(|_| large) else {
+            // This NAR stays in memory.
+            self.limits.nar_bytes = self.limits.nar_bytes.min(LargeSource::MAX_NAR);
+            let limits = self.limits;
             let (nar, top_level, last_modified) = self.finish()?;
             let archive = match nar_hash {
                 Some(hash) => limits.verify_nar(nar, hash)?,
@@ -283,6 +316,7 @@ impl Tree {
                 last_modified,
             });
         };
+        let limits = self.limits;
         let mut out = Capped {
             inner: BufWriter::with_capacity(COPY, spool.create()?),
             left: limits.nar_bytes,

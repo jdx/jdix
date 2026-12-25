@@ -222,10 +222,20 @@ fn only_an_unusable_response_has_a_warning() {
         let inputs = FetchedSources::fetch_available(&lock, digest(&lock), &cache, serve(gone));
         (inputs, cache.0.borrow().len())
     };
+    let over_limit = format!(
+        "source archive content exceeds size limit (limits: {} and 400,000 entries for one input, \
+         {} GiB and 2,000,000 entries for all inputs)",
+        if LargeSource::MAX_NAR == 1 << 30 {
+            "1 GiB"
+        } else {
+            "512 MiB"
+        },
+        MAX_NAR_BYTES >> 30,
+    );
     for (gone, reason) in [
         (page, "unsupported source archive format"),
         (empty, "unsupported source archive format"),
-        (large, "source archive content exceeds size limit"),
+        (large, over_limit.as_str()),
     ] {
         let (inputs, stored) = fetch(gone);
         let inputs = inputs.unwrap();

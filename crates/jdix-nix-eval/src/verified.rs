@@ -175,7 +175,8 @@ pub fn requests_submodules(
         format!("{root_dir}/flake.nix")
     };
     // Require the manifest itself, never a flake.nix/default.nix fallback.
-    root.file(&path).map_err(|_| Error::InvalidSourcePath)?;
+    root.file_contents(&path)
+        .map_err(|_| Error::InvalidSourcePath)?;
     let limits = profile.limits();
     on_worker(&limits, || {
         let (bundle, _) = Bundle::from_archives("null", &[root], &limits)?;
@@ -277,7 +278,9 @@ pub struct FlakeClosure {
     pub sources: BTreeSet<String>,
     /// Canonical NARs from filtered sources, root flake subpaths and copies
     /// of locked inputs or imported outputs, keyed by their referenced store
-    /// paths. A copy of a whole input has the input's archive. A copy's
+    /// paths. A copy of a whole input has the input's archive, except that one
+    /// over [LargeSource::MAX_NAR] is only in [Self::sources], under whatever
+    /// name: take it from the input itself, which has the same NAR hash. A copy's
     /// links can leave its root, so stage it with
     /// [jdix_store::install_source_verbatim]. An imported
     /// symlink cannot be used as a standalone source. Use `builtins.path`
@@ -679,8 +682,8 @@ fn run_locked(
         return Err(invalid(locked_inputs::Error::SourceSet));
     }
     if options.overridden_inputs.is_empty() {
-        match root.file(&format!("{prefix}flake.lock")) {
-            Ok(text) if text == lock.as_bytes() => {}
+        match root.file_contents(&format!("{prefix}flake.lock")) {
+            Ok(text) if text == Contents::from(lock.as_bytes()) => {}
             Err(err)
                 if err.kind() == std::io::ErrorKind::NotFound
                     && !has_lock

@@ -41,6 +41,25 @@ impl<'a> LargeSource<'a> {
     /// Maximum uncompressed NAR size. Bound the transfer before buffering it.
     #[cfg(not(target_pointer_width = "64"))]
     pub const MAX_NAR: usize = 512 << 20;
+    /// Maximum uncompressed size of a NAR that stays in a file and is never in
+    /// memory as a whole. Only the functions that name it accept more than
+    /// [Self::MAX_NAR]: [`Download::unpack_large`] and
+    /// [`TarballLimits::read_large_nar_file`].
+    ///
+    /// [`Download::unpack_large`]: super::Download::unpack_large
+    /// [`TarballLimits::read_large_nar_file`]: super::TarballLimits::read_large_nar_file
+    #[cfg(all(
+        target_pointer_width = "64",
+        any(target_os = "linux", target_os = "macos")
+    ))]
+    pub const MAX_FILE_NAR: usize = 3 << 30;
+    /// Maximum uncompressed size of a NAR that stays in a file. The same as
+    /// [Self::MAX_NAR] here.
+    #[cfg(not(all(
+        target_pointer_width = "64",
+        any(target_os = "linux", target_os = "macos")
+    )))]
+    pub const MAX_FILE_NAR: usize = Self::MAX_NAR;
 
     /// Require a caller-trusted SHA-256 SRI of the entire canonical archive.
     /// The node, depth, name and indexed path limits of [`VerifiedSource::verify`]
@@ -389,8 +408,14 @@ impl<'a> LargeSource<'a> {
     /// Read a single regular file, following confined relative links. Callers
     /// should budget the bytes they parse or copy across multiple lookups.
     pub fn file(&self, path: &str) -> io::Result<&'a [u8]> {
+        self.file_contents(path)?.bytes()
+    }
+
+    /// Like [Self::file], without reading the file. Check [super::Contents::len] first if
+    /// there is a limit: an archive can hold a file of several GiB.
+    pub fn file_contents(&self, path: &str) -> io::Result<super::Contents<'a>> {
         match self.resolve(path)?.1 {
-            Entry::Regular { contents, .. } => contents.bytes(),
+            Entry::Regular { contents, .. } => Ok(contents),
             _ => Err(invalid("expected a regular source file")),
         }
     }

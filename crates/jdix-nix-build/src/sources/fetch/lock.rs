@@ -15,7 +15,7 @@ pub(super) mod reference;
 use super::failure::Failure;
 use super::{
     MAX_ENTRIES, MAX_NAR_BYTES, Request, descriptor_headroom, download_key, forge_archive, get,
-    git, release,
+    git, release, transfer_limit,
 };
 use crate::BuildError;
 use declare::Declaration;
@@ -107,7 +107,9 @@ const MAX_ARCHIVE_ENTRIES: usize = 400_000;
 /// any lock, since nothing opens that path.
 ///
 /// Each archive is limited to `LargeSource::MAX_NAR` (1 GiB on 64-bit, 512 MiB
-/// on 32-bit) of NAR and 400,000 entries, and a
+/// on 32-bit) of NAR and 400,000 entries. A downloaded archive, but no Git or
+/// local input, may have `LargeSource::MAX_FILE_NAR` (3 GiB on 64-bit) with
+/// [Self::with_spool]. A
 /// resolution to 4 GiB and 2,000,000 entries in total. Any transport,
 /// unpacking or hash failure stops the resolution; nothing is written.
 #[derive(Debug, Clone)]
@@ -1928,7 +1930,7 @@ where
 
     fn limits(&self) -> TarballLimits {
         TarballLimits {
-            nar_bytes: self.remaining.nar_bytes.min(LargeSource::MAX_NAR),
+            nar_bytes: self.remaining.nar_bytes.min(LargeSource::MAX_FILE_NAR),
             entries: self.remaining.entries.min(MAX_ARCHIVE_ENTRIES),
         }
     }
@@ -2245,7 +2247,9 @@ pub fn fetch_flake<R: Read>(
     };
     let missing = |err: &io::Error| err.kind() == io::ErrorKind::NotFound;
     if let Ok(tree) = source.archive.index()
-        && tree.file(&flake_nix).is_err_and(|err| missing(&err))
+        && tree
+            .file_contents(&flake_nix)
+            .is_err_and(|err| missing(&err))
     {
         return Err(BuildError::Invalid(format!(
             "'{}' does not contain a '{}'",
@@ -2355,10 +2359,14 @@ fn read_flake_in(tree: &LargeSource<'_>, dir: &str, label: &str) -> Result<Flake
     };
     let read = |name: &str, max: usize| -> Result<Option<String>, BuildError> {
         let file = path(name);
-        match tree.file(&file) {
-            Ok(bytes) if bytes.len() > max => Err(BuildError::Invalid(format!(
+        let found = tree.file_contents(&file);
+        // Before the file is read.
+        if found.as_ref().is_ok_and(|contents| contents.len() > max) {
+            return Err(BuildError::Invalid(format!(
                 "input '{label}': '{file}' is too large"
-            ))),
+            )));
+        }
+        match found.and_then(|contents| contents.bytes()) {
             Ok(bytes) => String::from_utf8(bytes.to_vec()).map(Some).map_err(|_| {
                 BuildError::Invalid(format!("input '{label}': '{file}' is not UTF-8"))
             }),
@@ -2472,6 +2480,27 @@ fn check_lock_limits(lock: &str) -> Result<(), BuildError> {
     }))
 }
 
+// The limits of a source that is in memory as a whole.
+fn in_memory(limits: TarballLimits) -> TarballLimits {
+    TarballLimits {
+        nar_bytes: limits.nar_bytes.min(LargeSource::MAX_NAR),
+        ..limits
+    }
+}
+
+// The limits of an archive that goes through `spool`, if there is one.
+fn archive_limits(limits: TarballLimits, spool: Option<&Spool>) -> TarballLimits {
+    match spool {
+        Some(_) => limits,
+        None => in_memory(limits),
+    }
+}
+
+fn git_failure(err: Failure) -> BuildError {
+    err.naming_limits("a Git input", LargeSource::MAX_NAR)
+        .into()
+}
+
 // Resolve an unlocked reference to a locked source.
 fn resolve_source<R: Read>(
     send: &mut impl FnMut(&Request<'_>) -> io::Result<R>,
@@ -2482,8 +2511,8 @@ fn resolve_source<R: Read>(
 ) -> Result<Source, BuildError> {
     let source = match optional(original, "type").unwrap_or_default() {
         "github" => github(send, original, limits, spool, label)?,
-        "git" => git_source(send, original, limits, label)?,
-        "path" => path_source(original, limits, label)?,
+        "git" => git_source(send, original, in_memory(limits), label)?,
+        "path" => path_source(original, in_memory(limits), label)?,
         "tarball" => {
             only(original, &DOWNLOAD, label)?;
             let url = text(original, "url", label)?;
@@ -2678,7 +2707,8 @@ fn git_source<R: Read>(
             (None, Some(name)) => git::local::Selector::Reference(name),
             (None, None) => git::local::Selector::Head,
         };
-        let commit = git::local::read(Path::new(path), selector, !shallow, limits, label)?;
+        let commit = git::local::read(Path::new(path), selector, !shallow, limits, label)
+            .map_err(git_failure)?;
         if named.is_none()
             && let Some(reference) = commit.reference
         {
@@ -2703,7 +2733,8 @@ fn git_source<R: Read>(
                 rev
             }
         };
-        let resolved = git::resolve(send, url, &rev, shallow, limits, label)?;
+        let resolved =
+            git::resolve(send, url, &rev, shallow, limits, label).map_err(git_failure)?;
         locked.insert("lastModified".into(), resolved.last_modified.into());
         locked.insert("rev".into(), rev.into());
         if let Some(count) = resolved.rev_count {
@@ -2840,9 +2871,10 @@ fn fetch_locked_source<R: Read>(
                     Path::new(path),
                     git::local::Selector::Rev(rev),
                     false,
-                    limits,
+                    in_memory(limits),
                     label,
-                )?;
+                )
+                .map_err(git_failure)?;
                 check_pin(locked, &commit.nar_hash, label)?;
                 commit.archive
             } else {
@@ -2856,9 +2888,10 @@ fn fetch_locked_source<R: Read>(
                         rev_count: locked.get("revCount").and_then(Value::as_u64),
                     },
                     nar_hash,
-                    limits,
+                    in_memory(limits),
                     label,
-                )?
+                )
+                .map_err(git_failure)?
                 .0
             }
         }
@@ -2870,7 +2903,7 @@ fn fetch_locked_source<R: Read>(
                 ]
                 .into_iter()
                 .collect(),
-                limits,
+                in_memory(limits),
                 label,
             )?;
             check_pin(locked, &source.nar_hash, label)?;
@@ -2898,9 +2931,7 @@ fn download<R: Read>(
     spool: Option<&Spool>,
     label: &str,
 ) -> Result<Download, BuildError> {
-    // A compressed archive can exceed its NAR through headers, padding and
-    // incompressible content.
-    let max = limits.nar_bytes + limits.nar_bytes / 4 + (1 << 20);
+    let max = transfer_limit(archive_limits(limits, spool).nar_bytes);
     let archive = send(&Request { link, ..get(url) })
         .and_then(|response| Download::read(response, max, spool))
         .map_err(|source| {
@@ -2991,12 +3022,18 @@ fn unpack(
     limits: TarballLimits,
     label: &str,
 ) -> Result<(PinnedArchive, String, u64), BuildError> {
+    let spooled = archive.is_spooled();
     // Without a digest, the text matches no source.
     let hash = pinned.map(|hash| canonical_nar_hash(hash).unwrap_or_else(|| hash.to_owned()));
     let tarball = archive
-        .unpack(hash.as_deref(), limits, &mut TarballWork::default())
+        .unpack_large(hash.as_deref(), limits, &mut TarballWork::default())
         .map_err(|err| {
-            BuildError::from(Failure::archive(&err, format!("input '{label}': {err}")))
+            let most = match spooled {
+                true => LargeSource::MAX_FILE_NAR,
+                false => LargeSource::MAX_NAR,
+            };
+            let err = Failure::archive(&err, format!("input '{label}': {err}"));
+            BuildError::from(err.naming_limits("one input", most))
         })?;
     let hash = hash.unwrap_or_else(|| tarball.archive.nar_hash());
     Ok((tarball.archive, hash, tarball.last_modified))
