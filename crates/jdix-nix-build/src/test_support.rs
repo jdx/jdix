@@ -13,6 +13,10 @@ mod child;
 #[cfg(target_os = "linux")]
 pub(crate) use child::{child, is_child};
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[path = "../tests/support/terminal.rs"]
+pub(crate) mod terminal;
+
 /// A temporary directory that a test can leave sealed outputs in.
 #[cfg(unix)]
 pub(crate) fn temp_dir() -> TempDir {

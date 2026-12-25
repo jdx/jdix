@@ -571,6 +571,30 @@ fn the_configd_profile_grants_only_that_service() {
 }
 
 #[test]
+fn a_builder_in_seatbelt_gets_no_terminal() {
+    use crate::test_support::terminal;
+    let _serial = serial();
+    let Some(shown) = terminal::rerun() else {
+        let _placed = Placed::claim();
+        let tmp = temp_dir();
+        let (builds, inputs) = fixture(&tmp.path().canonicalize().unwrap());
+        let mut doc = document("");
+        doc["derivations"].as_object_mut().unwrap().remove(ATTRS);
+        doc["derivations"][MULTI]["args"][2] = json!(format!(
+            "{}\necho > \"$out\"; echo > \"$dev\"",
+            terminal::PROBE
+        ));
+        let json = serde_json::to_vec(&doc).unwrap();
+        BuildGraph::from_json(&json, MULTI, &builds, &inputs)
+            .unwrap()
+            .execute_trusted(&mut BuildCache::default())
+            .unwrap();
+        return;
+    };
+    terminal::check(&shown, 1);
+}
+
+#[test]
 fn failed_builders_report_their_status() {
     let _serial = serial();
     let _placed = Placed::claim();

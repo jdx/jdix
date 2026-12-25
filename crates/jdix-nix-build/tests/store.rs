@@ -18,6 +18,8 @@ mod modes;
 mod multi;
 #[path = "support/temp.rs"]
 mod temp;
+#[path = "support/terminal.rs"]
+mod terminal;
 
 const BUSYBOX: &str = "/nix/store/11111111111111111111111111111111-busybox";
 const BUILDER: &str = "/nix/store/22222222222222222222222222222222-builder.sh";
@@ -808,6 +810,49 @@ fn no_link_to_a_system_file_is_followed() {
     // The audit, the copy and the check read each link of both outputs, if
     // the traced test found a compiler for its builder.
     assert!(read == 0 || read >= 2 * SYSTEM_LINKS.len(), "{read}");
+}
+
+#[test]
+fn a_builder_in_bubblewrap_gets_no_terminal() {
+    if jdix_nix_build::check_sandbox().is_err() {
+        return;
+    }
+    let tmp = TempDir::from(tempfile::tempdir().unwrap());
+    let root = tmp.path().canonicalize().unwrap();
+    let tool = root.join("objects").join(&BUSYBOX[11..]);
+    fs::create_dir_all(tool.join("bin")).unwrap();
+    if !terminal::compile_probe(&tool.join("bin/probe")) {
+        return;
+    }
+    let Some(shown) = terminal::rerun() else {
+        let mut inputs = StoreInputs {
+            objects: vec![object(BUSYBOX, tool, &[])],
+            bindings: BTreeMap::new(),
+            sandbox_paths: BTreeMap::new(),
+            cores: None,
+        };
+        let input = Input::Output {
+            drv: BUSYBOX_DRV.into(),
+            output: "out".into(),
+        };
+        inputs.bindings.insert(input, BUSYBOX.into());
+        let mut job = document(None);
+        let drv = &mut job["derivations"][DRV];
+        drv["builder"] = json!(format!("{BUSYBOX}/bin/probe"));
+        drv["env"]["builder"] = drv["builder"].clone();
+        drv["env"].as_object_mut().unwrap().remove("data");
+        drv["inputs"]["srcs"] = json!([]);
+        drv["args"] = json!([OUT]);
+        let builds = root.join("builds");
+        fs::create_dir(&builds).unwrap();
+        let job = serde_json::to_vec(&job).unwrap();
+        BuildGraph::from_json(&job, DRV, &builds, &inputs)
+            .unwrap()
+            .execute_trusted(&mut BuildCache::default())
+            .unwrap();
+        return;
+    };
+    terminal::check(&shown, 1);
 }
 
 /// Two outputs with the links of a NixOS system each, in the sandbox and then

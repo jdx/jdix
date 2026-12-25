@@ -76,6 +76,8 @@ mod go_settings;
 mod local;
 mod output;
 mod paths;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod relay;
 mod runtime;
 mod sandbox;
 mod sources;
@@ -412,7 +414,8 @@ impl BuildPlan {
         self.directory.join("out")
     }
 
-    /// Run synchronously, inheriting stdout and stderr. The caller must trust
+    /// Run synchronously and copy what the builder prints to stdout and
+    /// stderr. It never gets these streams themselves. The caller must trust
     /// the entire plan, isolate the process as required and prevent concurrent
     /// modification of the store. Builders must wait for their children.
     ///
@@ -456,14 +459,29 @@ impl BuildPlan {
         for name in ["PWD", "NIX_BUILD_TOP", "TMP", "TEMP", "TMPDIR", "TEMPDIR"] {
             command.env(name, &work);
         }
-        let status = if self.isolated {
+        let mut command = if self.isolated {
             self.isolate(&command)?
-                .stdin(Stdio::null())
-                .status()
-                .map_err(SandboxError::Launch)?
         } else {
-            command.stdin(Stdio::null()).status()?
+            command
         };
+        command.stdin(Stdio::null());
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let status = {
+            let mut relay = relay::Relay::new()?;
+            command
+                .stdout(relay.to(std::io::stdout())?)
+                .stderr(relay.to(std::io::stderr())?);
+            command.status()
+        };
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let status = command.status();
+        let status = status.map_err(|error| {
+            if self.isolated {
+                BuildError::from(SandboxError::Launch(error))
+            } else {
+                error.into()
+            }
+        })?;
         if !status.success() {
             return Err(BuildError::Failed(status));
         }
