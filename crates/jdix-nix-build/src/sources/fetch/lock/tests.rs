@@ -14,6 +14,7 @@ mod arguments;
 mod immutable_links;
 mod kept_overrides;
 mod local_inputs;
+mod messages;
 mod origins;
 mod relative_flakes;
 mod relative_parents;
@@ -730,6 +731,11 @@ fn fetches_a_github_flake_with_self_metadata() {
     assert_eq!(fetched.flake.nar_hash(), hash);
     assert_eq!(fetched.locked["narHash"], hash);
     assert_eq!(fetched.locked["rev"], REV_A);
+    for value in [&fetched.locked, &fetched.original] {
+        let mut sorted = value.clone();
+        sorted.sort_all_objects();
+        assert_eq!(value.to_string(), sorted.to_string());
+    }
 
     let inputs = fetched
         .flake

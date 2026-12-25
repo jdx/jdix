@@ -18,7 +18,7 @@ jdix-relocate = { version = "=1.5.0", path = "../jdix-relocate" }
 jdix-store = { version = "=1.5.0", path = "../jdix-store" }
 rustix = { version = "1", features = ["fs", "process"] }
 serde.workspace = true
-serde_json = "1"
+serde_json = "1.0.129"
 sha2 = "0.11"
 tempfile = "3"
 

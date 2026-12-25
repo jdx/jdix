@@ -385,12 +385,12 @@ fn to_json(val: &Value) -> serde_json::Value {
             .map_or(serde_json::Value::Null, serde_json::Value::Number),
         Value::String(s) => serde_json::Value::String(s.clone()),
         Value::List(items) => serde_json::Value::Array(items.iter().map(to_json).collect()),
-        Value::Map(entries) => serde_json::Value::Object(
+        Value::Map(entries) => super::sorted(serde_json::Value::Object(
             entries
                 .iter()
                 .map(|(k, v)| (k.clone(), to_json(v)))
                 .collect(),
-        ),
+        )),
     }
 }
 
