@@ -13,7 +13,9 @@
 //! Bash or Dash it starts), which store-path builds allow only when the
 //! derivation maps `/bin/sh` among its sandbox paths, as Darwin stdenv does,
 //! and the system configuration service for a store-path build whose
-//! derivation asks for exactly that, as nixpkgs' Python packages do.
+//! derivation asks for exactly that, as nixpkgs' Python packages do. A
+//! store-path build without network access may also list `/tmp`, but not open
+//! what is in it.
 //!
 //! A build may signal the processes in its own sandbox and no others.
 
@@ -144,6 +146,16 @@ const HOST_SHELL: &str = r#"(allow process-exec file-read*
 const CONFIGD: &str = r#"(allow mach-lookup (global-name "com.apple.SystemConfiguration.configd"))
 "#;
 
+/// Some programs, such as rsync, open each directory above the one they use,
+/// and builds are below `/private/tmp`. This allows that one directory, but not
+/// `/private`. Whoever may open a directory can list it, and also gets the
+/// type, size, times, owner and mode of its entries from getattrlistbulk:
+/// Seatbelt checks no rule for an entry there, and Foundation needs that call.
+/// Opening an entry stays refused, as does anything below it. Builds with
+/// network access do not have this, but may use the output of one that does.
+const TMP_NAMES: &str = r#"(allow file-read-data (literal "/private/tmp"))
+"#;
+
 /// All that the builder of a fixed output may do on the network: TCP over
 /// IPv4 to other hosts, and names from the system's resolver through its
 /// socket. `localhost` stands for every address that this host has at that
@@ -267,7 +279,8 @@ pub(crate) fn isolate_command(
 /// starting in `cwd`. Builders name these through `store`, a path whose
 /// ancestors may be links, such as `/tmp` for `/private/tmp`. Resolving one
 /// needs its metadata. With `host_shell`, the host's `/bin/sh` works too,
-/// and with `configd`, the system configuration service.
+/// and with `configd`, the system configuration service. Without `network`,
+/// it may list `/tmp`, see [TMP_NAMES].
 pub(crate) fn isolate_store_command(
     read: &[PathBuf],
     write: &[PathBuf],
@@ -294,6 +307,8 @@ pub(crate) fn isolate_store_command(
         {
             profile.text.push_str(&rules);
         }
+    } else {
+        profile.text.push_str(TMP_NAMES);
     }
     launch(profile, cwd, builder)
 }
@@ -450,6 +465,80 @@ pub(crate) mod tests {
         assert!(!symlink && !hard_link && !moved && !other);
         assert!(!directory && !removed && !replaced && !gone);
         assert!(within, "a builder may link its own files");
+    }
+
+    /// What a store-path build can do in `/tmp` and next to it.
+    fn in_tmp(network: bool) -> String {
+        let entry = tempfile::Builder::new()
+            .prefix("jdix-test-names-")
+            .tempdir_in("/private/tmp")
+            .unwrap();
+        fs::write(entry.path().join("inner"), "secret\n").unwrap();
+        let file = tempfile::Builder::new()
+            .prefix("jdix-test-names-")
+            .tempfile_in("/private/tmp")
+            .unwrap();
+        fs::write(file.path(), "secret\n").unwrap();
+
+        let store = tempfile::Builder::new().tempdir_in("/private/tmp").unwrap();
+        let physical = store.path();
+        let tool = physical.join("tool");
+        fs::create_dir(&tool).unwrap();
+        let sh = tool.join("sh");
+        fs::write(&sh, shell()).unwrap();
+        fs::set_permissions(&sh, fs::Permissions::from_mode(0o755)).unwrap();
+        let build = physical.join("build");
+        fs::create_dir(&build).unwrap();
+        let mut command = Command::new(&sh);
+        command
+            .env_clear()
+            .env("dir", entry.path())
+            .env("file", file.path());
+        command.args([
+            "-c",
+            r#"
+            has() { for name in "$1"/*; do case "$name" in *"${2##*/}") echo "$3" ;; esac; done; }
+            has /tmp "$dir" "lists /tmp"
+            has /private/tmp "$file" "lists /private/tmp"
+            has "$dir" inner "lists a directory in it"
+            has /private tmp "lists /private"
+            has /private/var tmp "lists /private/var"
+            (read -r line < "$file") 2>/dev/null && echo "reads a file"
+            (read -r line < "$dir/inner") 2>/dev/null && echo "reads a file in a directory"
+            (echo x > "$file") 2>/dev/null && echo "writes a file"
+            (echo x > /private/tmp/jdix-test-names) 2>/dev/null && echo "creates a file"
+            test -s "$file" && echo "stats a file"
+            echo done
+            "#,
+        ]);
+        let grants = StoreGrants {
+            network,
+            ..StoreGrants::default()
+        };
+        let store = Path::new("/tmp").join(physical.file_name().unwrap());
+        let output = isolate_store_command(
+            &[tool],
+            std::slice::from_ref(&build),
+            &store,
+            &build,
+            grants,
+            &command,
+        )
+        .unwrap()
+        .output()
+        .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    }
+
+    #[test]
+    fn builds_without_network_only_list_tmp() {
+        assert_eq!(in_tmp(false), "lists /tmp\nlists /private/tmp\ndone\n");
+    }
+
+    #[test]
+    fn network_builds_cannot_list_tmp() {
+        assert_eq!(in_tmp(true), "done\n");
     }
 
     /// Every change needs the test below on each supported macOS.
