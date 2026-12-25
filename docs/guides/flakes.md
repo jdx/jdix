@@ -258,7 +258,7 @@ If the `flake.lock` of your own flake already has such an input, it is kept unti
 jdix update dep/lib --override-input dep/lib git+file:///work/lib
 ```
 
-The same holds for the inputs below a flake that you replaced with a local one. After `jdix lock --override-input dep git+file:///work/dep`, updating `dep/lib` alone needs that option again. So does `jdix lock` after you remove a `follows` for an input of `dep` from your `flake.nix`.
+The same holds below a flake that you replaced with a local one. After `jdix lock --override-input dep git+file:///work/dep`, updating `dep/lib` alone needs that option again if `dep` names a local or relative path for it. So does `jdix lock` after you remove a `follows` for an input of `dep` from your `flake.nix`. An input that `dep` gets from elsewhere is updated without the option, but jdix warns if it can't read what `dep` overrides below it. Repeat the option to keep those overrides.
 
 ## Offline & checkout guarantees
 
