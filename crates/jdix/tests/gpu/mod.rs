@@ -135,6 +135,7 @@ fn assert_mesa(fx: &Fixture, values: &[Option<String>; 4]) {
 #[test]
 fn programs_get_the_mesa_of_their_nixpkgs_on_request() {
     if has_drivers() {
+        crate::support::skipped("this system has its own drivers");
         return;
     }
     let fx = with_mesa();
@@ -166,6 +167,7 @@ fn programs_get_the_mesa_of_their_nixpkgs_on_request() {
 #[test]
 fn values_the_user_set_are_kept() {
     if has_drivers() {
+        crate::support::skipped("this system has its own drivers");
         return;
     }
     let fx = with_mesa();
@@ -201,6 +203,7 @@ fn a_project_cannot_ask_for_mesa() {
 #[test]
 fn a_program_does_not_start_without_the_mesa_it_asked_for() {
     if has_drivers() {
+        crate::support::skipped("this system has its own drivers");
         return;
     }
     let refused = |out: Output, message: &str| {
@@ -246,6 +249,7 @@ fn a_program_does_not_start_without_the_mesa_it_asked_for() {
 #[test]
 fn a_dev_shell_keeps_its_own_values_before_mesa() {
     if has_drivers() {
+        crate::support::skipped("this system has its own drivers");
         return;
     }
     let fx = with_mesa();
@@ -297,6 +301,7 @@ fn a_dev_shell_keeps_its_own_values_before_mesa() {
 #[test]
 fn strict_trust_covers_the_mesa_of_a_project() {
     if has_drivers() {
+        crate::support::skipped("this system has its own drivers");
         return;
     }
     let fx = with_mesa();
@@ -354,6 +359,7 @@ fn strict_trust_covers_the_mesa_of_a_project() {
 #[test]
 fn a_replaced_nixpkgs_is_named_once() {
     if has_drivers() {
+        crate::support::skipped("this system has its own drivers");
         return;
     }
     let fx = with_mesa();

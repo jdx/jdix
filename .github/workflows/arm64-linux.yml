@@ -58,6 +58,8 @@ jobs:
       CARGO_INCREMENTAL: "0"
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
+      # As the file has none. See the script.
+      CARGO_PROFILE_DEV_DEBUG_ASSERTIONS: "false"
       CARGO_TARGET_DIR: ${{ github.workspace }}/target
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -67,9 +69,8 @@ jobs:
         with:
           name: arm64-${{ matrix.libc }}
           path: built
-      # The tests run jdix's sandbox.
-      - name: Install Bubblewrap
-        run: command -v bwrap || { sudo apt-get update -qq && sudo apt-get install -y bubblewrap; }
+      - name: Install what the tests use
+        run: sudo apt-get update -qq && sudo apt-get install -y bubblewrap busybox-static passt fish direnv
       - run: rustup toolchain install stable --profile minimal --no-self-update
       - name: Start the file
         run: |
@@ -91,14 +92,16 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
       CARGO_TARGET_DIR: ${{ github.workspace }}/target
+      # A command-line test that lacks something here fails instead of stopping early.
+      JDIX_TEST_REQUIRE_SETUP: "1"
       # Two sandbox tests fail or hang if this is a tmpfs.
       TMPDIR: /var/tmp
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Install Bubblewrap
-        run: command -v bwrap || { sudo apt-get update -qq && sudo apt-get install -y bubblewrap; }
+      - name: Install what the tests use
+        run: sudo apt-get update -qq && sudo apt-get install -y bubblewrap busybox-static passt fish direnv
       - uses: jdx/mise-action@ea69a564b0fc6275e517b0f8e00bb1c5cb3cbedd # v5.6.1
         with:
           min_version: 2026.12.15

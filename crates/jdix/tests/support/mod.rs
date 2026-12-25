@@ -28,6 +28,17 @@ pub const HELLO: &str = "hello from jdix";
 // temporary directories macOS uses.
 const PAD: &str = "jdix-fixture-padded-so-relocated-paths-fit-under-long-temporary-directories";
 
+/// Say that a test stops early because this host lacks something. That is an
+/// error with `JDIX_TEST_REQUIRE_SETUP` set, for a host that has everything.
+#[track_caller]
+pub fn skipped(reason: &str) {
+    assert!(
+        std::env::var_os("JDIX_TEST_REQUIRE_SETUP").is_none(),
+        "cannot run here: {reason}"
+    );
+    eprintln!("skipped: {reason}");
+}
+
 /// The Nix system string of this host, as jdix computes it.
 pub fn system() -> String {
     let os = match std::env::consts::OS {
