@@ -101,13 +101,15 @@ impl LocalFlake {
             format!("{flake_dir}/")
         };
         source
-            .file(&format!("{prefix}flake.nix"))
+            .file_contents(&format!("{prefix}flake.nix"))
             .map_err(|err| BuildError::Invalid(format!("flake.nix: {err}")))?;
         let lock = if has_lock {
-            let bytes = source
-                .file(&format!("{prefix}flake.lock"))
-                .map_err(|err| BuildError::Invalid(format!("flake.lock: {err}")))?;
-            crate::sources::check_lock_size(bytes.len())?;
+            let failed = |err| BuildError::Invalid(format!("flake.lock: {err}"));
+            let contents = source
+                .file_contents(&format!("{prefix}flake.lock"))
+                .map_err(failed)?;
+            crate::sources::check_lock_size(contents.len())?;
+            let bytes = contents.bytes().map_err(failed)?;
             std::str::from_utf8(bytes)
                 .map_err(|_| BuildError::Invalid("flake.lock is not UTF-8".into()))?
         } else {

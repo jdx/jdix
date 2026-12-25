@@ -10,8 +10,8 @@ struct Spooling {
     temporary: tempfile::TempDir,
     // The hashes that came as a file.
     files: RefCell<Vec<String>>,
-    // Why no file can be stored.
-    fails: Option<io::ErrorKind>,
+    // Why nothing over this size can be stored.
+    fails: Option<(io::ErrorKind, u64)>,
 }
 
 impl Spooling {
@@ -21,6 +21,13 @@ impl Spooling {
             temporary: tempfile::tempdir().unwrap(),
             files: RefCell::default(),
             fails: None,
+        }
+    }
+
+    fn check_room(&self, size: u64) -> io::Result<()> {
+        match self.fails {
+            Some((kind, most)) if size > most => Err(io::Error::new(kind, "no room in /cache")),
+            _ => Ok(()),
         }
     }
 
@@ -36,6 +43,7 @@ impl SourceCache for Spooling {
 
     fn store(&self, hash: &str, nar: &[u8]) -> io::Result<()> {
         assert_eq!(sri(nar), hash);
+        self.check_room(nar.len() as u64)?;
         self.cache.store(hash, nar)
     }
 
@@ -48,9 +56,7 @@ impl SourceCache for Spooling {
     }
 
     fn store_file(&self, hash: &str, nar: &File) -> io::Result<()> {
-        if let Some(kind) = self.fails {
-            return Err(io::Error::new(kind, "no room in /cache"));
-        }
+        self.check_room(nar.metadata()?.len())?;
         self.files.borrow_mut().push(hash.to_owned());
         // What a cache gets that only has `store`.
         struct Plain<'a>(&'a Spooling);
@@ -382,10 +388,12 @@ fn a_large_input_does_not_take_the_room_of_the_others() {
             assert_eq!(inputs.source("big").is_ok(), fits, "{round}: {found:?}");
             if !fits {
                 let reason = &found["big"];
-                assert!(
-                    reason.contains("too much beside the other inputs"),
-                    "{reason}"
-                );
+                // The size of a cached one is known before it is read.
+                let text = match round {
+                    "downloaded" => "too much beside the other inputs",
+                    _ => "exceeds the remaining byte budget",
+                };
+                assert!(reason.contains(text), "{reason}");
                 assert!(reason.contains("for all inputs"), "{reason}");
                 let warned = inputs.warnings().contains_key("big");
                 assert_eq!(warned, round == "downloaded");
@@ -405,7 +413,7 @@ fn a_large_input_that_cannot_be_stored_is_left_out() {
     let (big, lib) = (github_tarball(&big_flake()), github_tarball(FLAKE));
     let fetch = |hash: &str, kind, ordinary, unavailable| {
         let mut cache = Spooling::new();
-        cache.fails = Some(kind);
+        cache.fails = Some((kind, 1 << 20));
         let lock = two_inputs(hash, &hash_of(&lib));
         let accept = Accept {
             ordinary,
@@ -441,6 +449,101 @@ fn a_large_input_that_cannot_be_stored_is_left_out() {
     let wrong = hash_of(&lib);
     let err = fetch(&wrong, io::ErrorKind::StorageFull, small, true);
     assert!(err.err().unwrap().to_string().contains("mismatch"));
+}
+
+/// The tar is over the size of an ordinary input, but its NAR is not.
+#[test]
+fn an_ordinary_input_that_cannot_be_stored_stops_the_fetch() {
+    let tarball = github_tarball(FLAKE);
+    let hash = hash_of(&tarball);
+    let lock = lock(&hash);
+    let ordinary = nar_size(&tarball);
+    let mut cache = Spooling::new();
+    cache.fails = Some((io::ErrorKind::StorageFull, 0));
+    let accept = Accept {
+        ordinary,
+        ..Accept::AVAILABLE
+    };
+    let err = FetchedSources::fetch_inner(&lock, digest(&lock), &cache, accept, 64, |_| {
+        Ok(io::Cursor::new(&tarball))
+    });
+    assert!(matches!(err, Err(BuildError::Io(_))));
+}
+
+fn nar_size(tarball: &[u8]) -> usize {
+    let limits = TarballLimits::default();
+    let (nar, _) = jdix_store::source::nar_from_unpinned_tarball(tarball, limits).unwrap();
+    nar.archive.nar_size()
+}
+
+/// Fetch the inputs "big" and "lib", with only `cached` in the cache.
+fn fetch_with_cached(
+    big: &[u8],
+    lib: &[u8],
+    cached: &[u8],
+    accept: Accept<'_>,
+) -> (FetchedSources, usize) {
+    let cache = Spooling::new();
+    fetch(&cache, &lock(&hash_of(cached)), cached).unwrap();
+    let lock = two_inputs(&hash_of(big), &hash_of(lib));
+    let inputs = FetchedSources::fetch_inner(&lock, digest(&lock), &cache, accept, 64, |request| {
+        let big_one = request.url.contains("/big/");
+        Ok(io::Cursor::new(if big_one { big } else { lib }))
+    })
+    .unwrap();
+    let downloads = inputs.downloads();
+    (inputs, downloads)
+}
+
+#[test]
+fn a_large_input_in_the_cache_does_not_take_the_room_of_the_others() {
+    let (big, lib) = (github_tarball(&big_flake()), github_tarball(FLAKE));
+    let size = nar_size(&lib);
+    let accept = Accept {
+        // Too little for both once a large input has cost its share.
+        nar_bytes: 2 * size + size / 2,
+        ordinary: 2 * size,
+        ..Accept::AVAILABLE
+    };
+    let (inputs, downloads) = fetch_with_cached(&big, &lib, &big, accept);
+    assert!(inputs.source("lib").is_ok(), "{:?}", inputs.unavailable());
+    assert!(inputs.unavailable().contains_key("big"));
+    assert_eq!(downloads, 1);
+}
+
+/// Otherwise one fetch would leave out what the last one used, and the other way round.
+#[test]
+fn a_large_input_in_the_cache_comes_before_a_large_download() {
+    let big = github_tarball(&big_flake());
+    let mut other = big_flake();
+    other.extend(b"# other\n");
+    let other = github_tarball(&other);
+    let accept = Accept {
+        nar_bytes: nar_size(&big) * 3 / 2,
+        ordinary: 1 << 20,
+        ..Accept::AVAILABLE
+    };
+    for (first, second) in [(&big, &other), (&other, &big)] {
+        for (cached, kept, left_out) in [(first, "big", "lib"), (second, "lib", "big")] {
+            let (inputs, _) = fetch_with_cached(first, second, cached, accept);
+            assert!(inputs.source(kept).is_ok(), "{:?}", inputs.unavailable());
+            assert!(inputs.unavailable().contains_key(left_out));
+        }
+    }
+}
+
+#[test]
+fn an_archive_too_large_for_memory_is_not_released() {
+    use crate::sources::fetch::release_up_to;
+    let tarball = github_tarball(&big_flake());
+    let cache = Spooling::new();
+    let mut inputs = fetch(&cache, &lock(&hash_of(&tarball)), &tarball).unwrap();
+    let archive = &mut inputs.nars[0];
+    let size = archive.nar_size();
+    for (most, released) in [(size - 1, false), (size, true)] {
+        release_up_to(archive, most).unwrap();
+        assert_eq!(archive.is_resident(), released);
+    }
 }
 
 #[test]

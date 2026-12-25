@@ -90,11 +90,11 @@ impl<'a> Place<'a> {
     pub(super) fn flake_nix(&self) -> Option<String> {
         self.tree.with(|source| {
             check_directory(source, &self.dir).ok()?;
-            let bytes = source.file(&join(&self.dir, "flake.nix")?).ok()?;
-            if bytes.len() > MAX_FLAKE_NIX {
+            let contents = source.file_contents(&join(&self.dir, "flake.nix")?).ok()?;
+            if contents.len() > MAX_FLAKE_NIX {
                 return None;
             }
-            String::from_utf8(bytes.to_vec()).ok()
+            String::from_utf8(contents.bytes().ok()?.to_vec()).ok()
         })?
     }
 
