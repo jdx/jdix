@@ -166,14 +166,19 @@ impl Budget {
         self.charge(work);
     }
 
-    /// Like [Self::waste], for an input that was read under `limits`. If it could have
-    /// been a large one, it costs the others at most what an ordinary one can.
-    pub(super) fn waste_read(&mut self, limits: TarballLimits, mut work: Work) {
+    /// Like [Self::waste], for an input that was read under `limits` from `received`
+    /// bytes. If it could have been a large one, it costs the others at most what an
+    /// ordinary one can: no more than if it had been refused at that size.
+    pub(super) fn waste_read(&mut self, limits: TarballLimits, mut work: Work, received: usize) {
+        let read = work.bytes.max(received);
         if limits.nar_bytes > self.ordinary {
-            if work.bytes > self.ordinary {
-                self.large = self.large.saturating_sub(work.bytes);
+            if read > self.ordinary {
+                self.large = self.large.saturating_sub(read);
             }
+            work.bytes = work.bytes.min(self.ordinary).max(received);
             work.bytes = work.bytes.min(transfer_limit(self.ordinary));
+        } else {
+            work.bytes = read;
         }
         self.charge(work);
     }
@@ -255,21 +260,27 @@ mod tests {
     #[test]
     fn every_read_over_the_ordinary_size_counts_as_a_large_one() {
         let (ordinary, large) = (4 << 20, 100 << 20);
-        for (bytes, cost, large_cost) in [
-            (ordinary, ordinary, 0),
-            (ordinary + 1, ordinary + 1, ordinary + 1),
-            (6 << 20, 6 << 20, 6 << 20),
-            (50 << 20, 6 << 20, 50 << 20),
+        let mib = |mib: usize| mib << 20;
+        for (bytes, received, cost, large_cost) in [
+            (ordinary, 0, ordinary, 0),
+            (ordinary + 1, 0, ordinary, ordinary + 1),
+            (mib(50), mib(1), ordinary, mib(50)),
+            // Bytes received count up to what an ordinary download may have.
+            (0, ordinary + 1, ordinary + 1, ordinary + 1),
+            (mib(50), mib(5), mib(5), mib(50)),
+            (mib(7), mib(50), mib(6), mib(50)),
         ] {
+            let work = Work { bytes, entries: 0 };
             let mut budget = Budget::with_ordinary(large, 10, ordinary);
-            let limits = budget.file_limits(1);
-            budget.waste_read(limits, Work { bytes, entries: 0 });
+            budget.waste_read(budget.file_limits(1), work, received);
             let left = (budget.nar_bytes, budget.large);
-            assert_eq!(left, (large - cost, large - large_cost), "{bytes}");
+            let expected = (large - cost, large - large_cost);
+            assert_eq!(left, expected, "{bytes} {received}");
             // An input that can't be large has nothing to do with this.
             let mut budget = Budget::with_ordinary(large, 10, ordinary);
-            budget.waste_read(budget.limits(1), Work { bytes, entries: 0 });
-            assert_eq!((budget.nar_bytes, budget.large), (large - bytes, large));
+            budget.waste_read(budget.limits(1), work, received);
+            let left = (budget.nar_bytes, budget.large);
+            assert_eq!(left, (large - bytes.max(received), large));
         }
     }
 
