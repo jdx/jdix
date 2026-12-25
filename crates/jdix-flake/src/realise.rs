@@ -1701,6 +1701,7 @@ impl Session {
         let work = self.root.join("local").join(&key);
         let (store, builds) = (work.join("store"), work.join("builds"));
         let receipt_path = work.join(RECEIPT);
+        let usage = crate::projects::Usage::new(flake, &closure.attribute, Some(name));
         let relocate = |package: jdix_nix_build::LocalPackage| -> Result<Report> {
             let task = Task::start(format!("relocating {}", short_name(logical)));
             let report = package.relocate(&prefix, &prefix)?;
@@ -1771,6 +1772,7 @@ impl Session {
         };
         match restored {
             Ok(Some((package, mut saved))) => {
+                usage.note(&work, &*self.report);
                 self.warn_skipped(flake, inputs);
                 if keep && let Some(path) = self.kept_local(&package, &saved, logical) {
                     return Ok(path);
@@ -1809,6 +1811,7 @@ impl Session {
         crate::fs::private_dir(&store)?;
         crate::fs::private_dir(&builds)?;
         crate::projects::record(&work, flake)?;
+        usage.note(&work, &*self.report);
         let earlier = crate::projects::earlier(&self.root, flake)?;
         let missing = narinfo_key(logical).ok_or_else(|| Error::msg("invalid output path"))?;
         let task = Task::start(format!("planning the build of {}", short_name(logical)));

@@ -1,8 +1,8 @@
 // Compare with the result of the regular relocation walk. Only the
 // authenticated source determines which paths we descend into or how
 // many names and bytes we will accept from an existing tree.
-use super::ordered::{self, Ordered};
 use crate::{invalid, paths::Paths, unsupported};
+use jdix_core::ordered::{self, Ordered};
 use rustix::fs::{Mode, OFlags, open};
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
