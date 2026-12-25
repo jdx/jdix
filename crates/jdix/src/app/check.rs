@@ -5,6 +5,7 @@ use super::native::Check;
 use super::realise::{Purpose, Session, select_outputs};
 use super::trust::one_line;
 use super::{Context, Error, Result, error_text, redact_text};
+use jdix_core::printable::printable_lines;
 use jdix_flake::batch::{Evaluated, Package};
 use jdix_flake::outputs::{Category, Output};
 use serde_json::{Value, json};
@@ -217,7 +218,7 @@ fn entry(name: &str, outcome: &Outcome) -> Value {
         entry["drvPath"] = drv_path.as_str().into();
     }
     if let Some(err) = &outcome.error {
-        entry["error"] = redact_text(&err.to_string()).into();
+        entry["error"] = printable_lines(&redact_text(&err.to_string())).into();
     }
     entry
 }
@@ -240,6 +241,18 @@ fn summary(total: usize, failed: &[String], dry_run: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn json_has_the_error_as_it_is_printed() {
+        let outcome = Outcome {
+            status: Status::Failed,
+            drv_path: None,
+            error: Some(Error::msg("a\u{1b}[2J\n\tb")),
+        };
+        let entry = entry("x\u{1b}", &outcome);
+        assert_eq!(entry["error"], "a\\u{1b}[2J\n\tb");
+        assert_eq!(entry["name"], "x\u{1b}");
+    }
 
     #[test]
     fn summaries() {

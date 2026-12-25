@@ -153,7 +153,7 @@ use std::process::{Command, ExitStatus, Stdio};
 /// captured result before retrying a command that may have completed.
 #[cfg(target_os = "macos")]
 #[derive(thiserror::Error)]
-#[error("could not remove development shell directory {directory}: {source}")]
+#[error("could not remove development shell directory {}: {}", shown_path(.directory), printable_text(&.source.to_string()))]
 pub struct DevShellCleanup {
     pub directory: PathBuf,
     pub outcome: std::io::Result<std::process::Output>,
@@ -727,6 +727,43 @@ mod printable_tests {
             assert_eq!(text.matches(SHOWN).count(), names, "{text:?}");
             assert_eq!(super::printable_text(&text), text);
         }
+    }
+
+    #[test]
+    fn what_a_sandbox_tool_printed_keeps_its_lines() {
+        use super::{SandboxError, SandboxHint};
+        let (raw, shown) = ("one\n\u{1b}[2J\u{202e}two", "one\n\\u{1b}[2J\\u{202e}two");
+        let setup = |message: &str| SandboxError::Setup {
+            message: message.into(),
+            hint: SandboxHint::Unknown,
+        };
+        for (error, same) in [
+            (setup(raw), setup(shown)),
+            (
+                SandboxError::Launch(io::Error::other(raw)),
+                SandboxError::Launch(io::Error::other(shown)),
+            ),
+            (
+                SandboxError::Command(io::Error::other(raw)),
+                SandboxError::Command(io::Error::other(shown)),
+            ),
+        ] {
+            let text = BuildError::from(error).to_string();
+            assert!(text.contains(shown), "{text:?}");
+            assert_eq!(text, same.to_string());
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_failed_cleanup_shows_its_directory_on_one_line() {
+        let error = BuildError::DevShellCleanup(Box::new(super::DevShellCleanup {
+            directory: NAME.into(),
+            outcome: Err(io::Error::other("x")),
+            source: io::Error::other(NAME),
+        }));
+        let text = format!("could not remove development shell directory {SHOWN}: {SHOWN}");
+        assert_eq!(error.to_string(), text);
     }
 
     #[test]

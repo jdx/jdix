@@ -120,10 +120,6 @@ fn untracked(checkout: &Path, path: &str, missing: &str) -> Option<(String, bool
     } else {
         missing
     };
-    // No command that a shell reads back names such a file.
-    if wanted.ends_with('\n') {
-        return None;
-    }
     let mut host = checkout.to_owned();
     let mut found = String::new();
     for name in wanted.split('/') {
@@ -149,6 +145,10 @@ fn untracked(checkout: &Path, path: &str, missing: &str) -> Option<(String, bool
         if host.join(".git").symlink_metadata().is_ok() {
             return None;
         }
+    }
+    // No command that a shell reads back names such a file.
+    if found.ends_with('\n') {
+        return None;
     }
     let repo = gix::open_opts(checkout, gix::open::Options::isolated()).ok()?;
     let index = repo.index_or_empty().ok()?;

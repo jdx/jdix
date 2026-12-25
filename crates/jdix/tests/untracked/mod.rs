@@ -274,6 +274,24 @@ fn the_suggested_command_adds_a_file_with_any_name() {
     assert!(!project.fx.base.join("pwned").exists());
 }
 
+/// The shell would drop the line break, and Git would look behind the link.
+#[test]
+fn a_link_whose_name_ends_in_a_line_break_is_not_suggested() {
+    let project = Project::locked(
+        r#"below = builtins.readDir (./. + "/link\n/sub"); link = builtins.readDir (./. + "/link\n");"#,
+    );
+    project.write("real/sub/file", "1\n");
+    symlink("real", project.dir.join("link\n")).unwrap();
+    for attribute in [".#below", ".#link"] {
+        let text = stderr(&project.eval(attribute));
+        assert!(
+            text.starts_with("error: missing source file \"link"),
+            "{text}"
+        );
+        assert!(!text.contains("git -C"), "{text}");
+    }
+}
+
 #[test]
 fn a_lock_file_above_the_current_directory_is_tracked() {
     let project = Project::new("v = dep.v;");
