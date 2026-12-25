@@ -4,6 +4,7 @@
 //! realised path. A root record in `<root>/roots` names a link the user owns,
 //! such as `result` or a `--profile` generation. Collection keeps every prefix a
 //! live link points into and removes the rest.
+use crate::old_builds::Uses;
 use crate::realise::{self, KeptMarker, MARKER, Marker, Realised};
 use crate::{Error, Result};
 use jdix_core::FileLock;
@@ -16,7 +17,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const AUTO_GC_STAMP: &str = "gc.last";
@@ -344,6 +345,11 @@ struct Roots {
     stale: Vec<PathBuf>,
 }
 
+/// The prefixes that live roots point into. The caller holds the store lock.
+pub(crate) fn rooted(root: &Path) -> Result<Vec<PathBuf>> {
+    Ok(roots(root)?.live)
+}
+
 /// A link that is missing, or no longer a symlink, is no longer a root.
 /// One that cannot be read may still be: say so rather than guess.
 fn roots(root: &Path) -> Result<Roots> {
@@ -453,7 +459,18 @@ pub struct Garbage {
     /// The logical store path it held, if its marker is readable.
     pub logical: Option<String>,
     root: PathBuf,
+    /// For all that were found together, read only if one is deleted.
+    uses: Arc<Mutex<Option<Uses>>>,
     _lock: FileLock,
+}
+
+impl Garbage {
+    /// Why [delete] had to keep any of those that were found together, besides a new
+    /// root. Each reason only once.
+    pub fn errors(&self) -> Vec<Error> {
+        let mut uses = self.uses.lock().unwrap_or_else(PoisonError::into_inner);
+        uses.as_mut().map(Uses::errors).unwrap_or_default()
+    }
 }
 
 #[cfg(test)]
@@ -470,6 +487,7 @@ pub fn garbage(root: &Path) -> Result<Vec<Garbage>> {
     let _store = store_lock(root, FlockOperation::LockExclusive)?;
     let live = roots(root)?.live;
     let mut garbage = Vec::new();
+    let uses = Arc::default();
     for (dir, marker) in prefixes(root)? {
         if live.contains(&dir) {
             continue;
@@ -491,6 +509,7 @@ pub fn garbage(root: &Path) -> Result<Vec<Garbage>> {
             dir,
             logical: marker.map(|m| m.logical),
             root: root.to_owned(),
+            uses: Arc::clone(&uses),
             _lock: FileLock::held(lock),
         });
     }
@@ -503,7 +522,7 @@ pub fn garbage(root: &Path) -> Result<Vec<Garbage>> {
 /// a failed rename leaves `dir` intact; once renamed, no concurrent reader or
 /// `link_root` can observe or reuse the prefix, so recursive deletion can
 /// proceed after releasing the store lock.
-fn detach_prefix(root: &Path, dir: &Path) -> io::Result<Option<PathBuf>> {
+pub(crate) fn detach_prefix(root: &Path, dir: &Path) -> io::Result<Option<PathBuf>> {
     let name = dir
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -546,18 +565,30 @@ fn sweep_detached(root: &Path) {
         };
         if rustix::fs::flock(&lock, FlockOperation::NonBlockingLockExclusive).is_ok() {
             let _lock = FileLock::held(lock);
-            let _ = realise::remove_tree(&path);
+            if crate::old_builds::finish(root, &name.to_string_lossy()) {
+                let _ = realise::remove_tree(&path);
+            }
         }
     }
 }
 
 /// Delete one prefix and return the bytes it held, or `None` if a root
-/// registered since [garbage] now points into it. Already gone is 0.
+/// registered since [garbage] now points into it. Already gone is 0. It also stays if
+/// its last use can't be noted with the local build that it is from: then
+/// [Garbage::errors] says so.
 pub fn delete(garbage: &Garbage) -> Result<Option<u64>> {
     // No root is registered while this one looks again and detaches.
     let detached = {
+        let mut uses = garbage.uses.lock().unwrap_or_else(PoisonError::into_inner);
+        let uses = match &mut *uses {
+            Some(uses) => uses,
+            none => none.insert(Uses::of(&garbage.root)),
+        };
         let _store = store_lock(&garbage.root, FlockOperation::LockExclusive)?;
         if roots(&garbage.root)?.live.contains(&garbage.dir) {
+            return Ok(None);
+        }
+        if !uses.note(&garbage.dir) {
             return Ok(None);
         }
         detach_prefix(&garbage.root, &garbage.dir)?
@@ -637,7 +668,17 @@ fn low_space_goal(
     available_override
         .or_else(|| available_bytes(root))
         .filter(|&avail| avail < policy.min_free)
-        .map(|_| policy.max_free.max(policy.min_free))
+        .map(|_| space_goal(policy))
+}
+
+/// How much free space a collection makes once there is little.
+pub(crate) fn space_goal(policy: &AutoGcPolicy) -> u64 {
+    policy.max_free.max(policy.min_free)
+}
+
+/// How many bytes to free if there is little free space, as [low_space_goal].
+pub(crate) fn missing_space(policy: &AutoGcPolicy, available: u64) -> Option<u64> {
+    (available < policy.min_free).then(|| space_goal(policy) - available)
 }
 
 /// Opportunistically reclaim unrooted, unlocked prefixes according to `policy`.
@@ -648,6 +689,16 @@ fn low_space_goal(
 /// deleted.
 pub fn auto_gc(root: &Path, policy: &AutoGcPolicy) -> Result<AutoGcReport> {
     auto_gc_at(root, policy, unix_now(), None)
+}
+
+/// As [auto_gc]. Tells `warn` which prefixes have to stay because of a local build, but
+/// not each time while there is little free space.
+pub(crate) fn auto_gc_warning(
+    root: &Path,
+    policy: &AutoGcPolicy,
+    warn: &dyn Fn(&Error),
+) -> Result<AutoGcReport> {
+    auto_gc_and(root, policy, unix_now(), || None, warn)
 }
 
 fn auto_gc_at(
@@ -663,16 +714,24 @@ fn auto_gc_with(
     root: &Path,
     policy: &AutoGcPolicy,
     now: u64,
+    available_override: impl FnMut() -> Option<u64>,
+) -> Result<AutoGcReport> {
+    auto_gc_and(root, policy, now, available_override, &|_| ())
+}
+
+fn auto_gc_and(
+    root: &Path,
+    policy: &AutoGcPolicy,
+    now: u64,
     mut available_override: impl FnMut() -> Option<u64>,
+    warn: &dyn Fn(&Error),
 ) -> Result<AutoGcReport> {
     if !policy.enabled {
         return Ok(AutoGcReport::default());
     }
     let initial_low_space = low_space_goal(root, policy, available_override());
-    if initial_low_space.is_none()
-        && let Some(last) = last_gc(root)
-        && now.saturating_sub(last) < policy.interval_secs
-    {
+    let due = last_gc(root).is_none_or(|last| now.saturating_sub(last) >= policy.interval_secs);
+    if initial_low_space.is_none() && !due {
         return Ok(AutoGcReport::default());
     }
 
@@ -726,6 +785,7 @@ fn auto_gc_with(
         triggered_by_low_space: low_space_target.is_some(),
     };
     let mut preempted = false;
+    let mut uses = None;
     for (last_used, dir) in candidates {
         if let Some(target_free) = low_space_target {
             if report.deleted > 0
@@ -743,6 +803,11 @@ fn auto_gc_with(
                 break;
             }
         }
+
+        let uses = match &mut uses {
+            Some(uses) => uses,
+            none => none.insert(Uses::of(root)),
+        };
 
         // Reacquire the store lock briefly only to recheck roots, lock this
         // single prefix, detach it, and unlink its marker. Recursive sizing
@@ -777,6 +842,11 @@ fn auto_gc_with(
             if low_space_target.is_none()
                 && now.saturating_sub(prefix_last_used(&dir)) < policy.grace_secs
             {
+                continue;
+            }
+            // Then it stays, and the others can still go.
+            if !uses.note(&dir) {
+                uses.errors().iter().filter(|_| due).for_each(warn);
                 continue;
             }
             match detach_prefix(root, &dir)? {

@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.6.0](https://github.com/jdx/jdix/compare/jdix-core-v1.5.0...jdix-core-v1.6.0) - 2026-12-25
+
+### Fixed
+
+- *(nix-build)* don't wait for a macOS store directory that is gone ([#1072](https://github.com/jdx/jdix/pull/1072))
+- escape control characters in derivation errors and flake output ([#1062](https://github.com/jdx/jdix/pull/1062))
+- *(store)* keep a damaged object until its replacement is in place ([#1064](https://github.com/jdx/jdix/pull/1064))
+- keep flake.lock key order and name the lock file in errors ([#1047](https://github.com/jdx/jdix/pull/1047))
+
+### Other
+
+- remove store objects through directory handles ([#1076](https://github.com/jdx/jdix/pull/1076))
+- *(store)* sync the files of a store object on a few threads where one sync is not enough ([#1067](https://github.com/jdx/jdix/pull/1067))
+
 ## [1.5.0](https://github.com/jdx/jdix/compare/jdix-core-v1.4.0...jdix-core-v1.5.0) - 2026-12-25
 
 ### Fixed

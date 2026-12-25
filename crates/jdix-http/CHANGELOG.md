@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.6.0](https://github.com/jdx/jdix/compare/jdix-http-v1.5.0...jdix-http-v1.6.0) - 2026-12-25
+
+### Fixed
+
+- *(http)* report a refused thread instead of a panic ([#1075](https://github.com/jdx/jdix/pull/1075))
+
 ## [1.4.0](https://github.com/jdx/jdix/compare/jdix-http-v1.3.0...jdix-http-v1.4.0) - 2026-12-24
 
 ### Added

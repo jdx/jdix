@@ -3,13 +3,13 @@ members = ["crates/*"]
 resolver = "3"
 
 [workspace.package]
-version = "1.5.0"
+version = "1.6.0"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/jdx/jdix"
 
 [workspace.dependencies]
-jdix-core = { version = "=1.5.0", path = "crates/jdix-core" }
+jdix-core = { version = "=1.6.0", path = "crates/jdix-core" }
 serde = { version = "1", features = ["derive"] }
 # Property tests only. std keeps the default fork and timeout support out.
 proptest = { version = "1", default-features = false, features = ["std"] }
@@ -74,7 +74,7 @@ nix-eval = ["dep:jdix-nix-eval"]
 
 [dependencies]
 jdix-core.workspace = true
-jdix-index = { version = "=1.5.0", path = "crates/jdix-index" }
+jdix-index = { version = "=1.6.0", path = "crates/jdix-index" }
 thiserror = "2"
 
 [dev-dependencies]
@@ -87,12 +87,12 @@ tar = { version = "0.4", default-features = false }
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 getrandom = "0.4"
-jdix-brew = { version = "=1.5.0", path = "crates/jdix-brew" }
-jdix-conda = { version = "=1.5.0", path = "crates/jdix-conda" }
-jdix-env = { version = "=1.5.0", path = "crates/jdix-env" }
-jdix-nix-eval = { version = "=1.5.0", path = "crates/jdix-nix-eval", optional = true, features = ["verified-sources"] }
-jdix-store = { version = "=1.5.0", path = "crates/jdix-store" }
-jdix-relocate = { version = "=1.5.0", path = "crates/jdix-relocate" }
+jdix-brew = { version = "=1.6.0", path = "crates/jdix-brew" }
+jdix-conda = { version = "=1.6.0", path = "crates/jdix-conda" }
+jdix-env = { version = "=1.6.0", path = "crates/jdix-env" }
+jdix-nix-eval = { version = "=1.6.0", path = "crates/jdix-nix-eval", optional = true, features = ["verified-sources"] }
+jdix-store = { version = "=1.6.0", path = "crates/jdix-store" }
+jdix-relocate = { version = "=1.6.0", path = "crates/jdix-relocate" }
 rattler_conda_types = "0.58"
 rustix = { version = "1", features = ["fs", "process"] }
 serde.workspace = true

@@ -8,7 +8,6 @@ use std::process::Output;
 /// other attributes. Its result is `done`. False without a sandbox.
 fn write(fx: &Fixture, script: &str, attrs: &str) -> bool {
     let Some(shell) = crate::sandbox_shell() else {
-        eprintln!("skipped: no sandbox or static shell");
         return false;
     };
     let path = fx.flake.join("flake.nix");
@@ -66,10 +65,10 @@ fn every_builder_uses_the_proxy_of_the_user() {
     ];
     let out = build(&fx, &vars);
     if stderr(&out).contains("jdix needs") {
-        eprintln!(
-            "skipped, as no builder with network access can start here: {}",
+        skipped(&format!(
+            "no builder with network access can start: {}",
             stderr(&out)
-        );
+        ));
         return;
     }
     assert_success(&out);
@@ -128,7 +127,7 @@ fn go_can_download_nothing_if_names_are_private() {
         let out = build(&fx, vars);
         let err = stderr(&out);
         if err.contains("jdix needs") {
-            eprintln!("skipped, as no builder with network access can start here: {err}");
+            skipped(&format!("no builder with network access can start: {err}"));
             return;
         }
         assert_success(&out);

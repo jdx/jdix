@@ -712,7 +712,7 @@ fn a_store_that_cannot_be_used_is_no_yes() {
     mode(&state, 0o500);
     let run = |place, args| run_in(&fx, place, args, None);
     if is_root() {
-        eprintln!("skipped: root can write everywhere");
+        crate::support::skipped("root can write everywhere");
     } else if let Some(out) = run(Typed, "run .#hello") {
         assert!(out.text.contains(HELLO), "{}", out.text);
         assert!(out.err.contains("could not trust"), "{}", out.err);
@@ -903,7 +903,7 @@ fn an_ignore_during_the_question_counts() {
 #[test]
 fn an_unreadable_record_hides_no_ignore() {
     if is_root() {
-        eprintln!("skipped: root can read everything");
+        crate::support::skipped("root can read everything");
         return;
     }
     let (fx, source, reference) = with_source();
@@ -1181,7 +1181,7 @@ fn printed(text: &str) -> &str {
 #[test]
 fn a_damaged_record_is_never_a_yes() {
     if is_root() {
-        eprintln!("skipped: root can read everything");
+        crate::support::skipped("root can read everything");
         return;
     }
     let (fx, source, reference) = with_source();
@@ -1256,7 +1256,7 @@ fn a_damaged_record_is_never_a_yes() {
 #[test]
 fn every_printed_command_replaces_a_damaged_record() {
     if is_root() {
-        eprintln!("skipped: root can read everything");
+        crate::support::skipped("root can read everything");
         return;
     }
     let text = |file: &std::path::Path, from: &str, to: &str| {
@@ -1493,7 +1493,7 @@ fn a_flake_from_the_internet_runs_once() {
 fn an_envrc_never_asks_or_trusts() {
     let fx = project();
     if fx.command("direnv").arg("version").output().is_err() {
-        eprintln!("skipped: no direnv");
+        crate::support::skipped("no direnv");
         return;
     }
     let jdix = env!("CARGO_BIN_EXE_jdix");
@@ -1593,6 +1593,7 @@ fn a_no_does_not_depend_on_valid_caches() {
 #[test]
 fn a_no_that_fails_names_the_yes_of_the_repository() {
     if is_root() {
+        crate::support::skipped("root can write everywhere");
         return;
     }
     let (fx, source, reference) = with_source();

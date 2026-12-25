@@ -82,7 +82,7 @@ impl Session {
     /// `finish` can build: it is called once the running evaluations have
     /// ended, and no other starts until it returns.
     ///
-    /// For each package of a local flake, a saved evaluation is returned as by
+    /// For each package, a saved evaluation is returned as by
     /// [Session::evaluate_available].
     ///
     /// Flakes and their inputs may all be read before the first call to

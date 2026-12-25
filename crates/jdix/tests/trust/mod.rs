@@ -618,7 +618,7 @@ fn untrust_works_where_nothing_can_be_recorded() {
     };
     mode(&home, 0o500);
     if fs::create_dir(home.join("x")).is_ok() {
-        // Root can write everywhere.
+        crate::support::skipped("root can write everywhere");
         return;
     }
     let out = run(&["--untrust"]);
