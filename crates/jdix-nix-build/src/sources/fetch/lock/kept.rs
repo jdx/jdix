@@ -83,6 +83,14 @@ pub fn fetch_flake_with<R: Read>(
     let original = reference::parse(reference)?;
     let label = printable_text(&redact::url(reference));
     let key = key(&original);
+    if key.is_some() {
+        // Before the first request, and also if the source is there.
+        match optional(&original, "type") {
+            Some("github") => only(&original, &GITHUB, &label)?,
+            Some("git") => check_git(&original, &label)?,
+            _ => {}
+        }
+    }
     let record = key
         .as_deref()
         .and_then(|key| Record::parse(&cache.record(key)?, key));
@@ -157,15 +165,11 @@ fn look_up<R: Read>(
     now: &mut Attrs,
     label: &str,
 ) -> Result<(), BuildError> {
-    let github = optional(now, "type") == Some("github");
-    match github {
-        true => only(now, &GITHUB, label)?,
-        false => check_git(now, label)?,
-    }
     if now.contains_key("rev") {
         return Ok(());
     }
     let name = optional(now, "ref");
+    let github = optional(now, "type") == Some("github");
     let base = match github {
         true => github_repository(
             optional(now, "host"),

@@ -186,9 +186,20 @@ impl ReferenceCache for Remotes<'_> {
         // don't wait.
         let _lock = FileLock::try_exclusive(File::open(&self.dir)?)?;
         let path = self.record_path(key);
+        let write_record = || self.write(&path, new_file, |file| file.write_all(record.as_bytes()));
         let Some(source) = source else {
-            return self.write(&path, new_file, |file| file.write_all(record.as_bytes()));
+            return write_record();
         };
+        // Such as an archive that is downloaded each time. This needs no space for the
+        // source.
+        if open(&self.source_path(nar_hash)).is_some_and(|kept| has_hash(&kept, source)) {
+            let stored = write_record();
+            if stored.is_err() {
+                // It can name an older source.
+                let _ = std::fs::remove_file(&path);
+            }
+            return stored.and(self.clean());
+        }
         match std::fs::remove_file(&path) {
             Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(err),
             _ => {}
@@ -198,9 +209,8 @@ impl ReferenceCache for Remotes<'_> {
         let stored = if source.nar_size() as u64 > self.limits.source {
             Err(io::Error::other("the source is too large to keep"))
         } else {
-            self.write_source(nar_hash, source).and_then(|()| {
-                self.write(&path, new_file, |file| file.write_all(record.as_bytes()))
-            })
+            self.write_source(nar_hash, source)
+                .and_then(|()| write_record())
         };
         stored.and(self.clean())
     }
@@ -436,6 +446,25 @@ mod tests {
         let (archive, hash) = source("new");
         fx.inputs.store(&hash, &archive.nar().unwrap()).unwrap();
         store(&remotes, "a", "new").unwrap();
+    }
+
+    #[test]
+    fn a_nearly_full_disk_leaves_an_unchanged_source() {
+        let fx = Fixture::new();
+        let mut remotes = fx.remotes();
+        let hash = store(&remotes, "a", "a").unwrap();
+        let before = remotes.source(&hash).unwrap().metadata().unwrap().ino();
+        remotes.limits.free = u64::MAX;
+        for key in ["a", "b"] {
+            store(&remotes, key, "a").unwrap();
+            assert_eq!(remotes.record(key).unwrap(), record(&hash));
+        }
+        let kept = remotes.source(&hash).unwrap();
+        assert_eq!(kept.metadata().unwrap().ino(), before);
+        // A damaged one is no reason to keep it.
+        std::fs::write(remotes.source_path(&hash), "damaged").unwrap();
+        assert!(store(&remotes, "a", "a").is_err());
+        assert_eq!(remotes.record("a"), None);
     }
 
     #[test]

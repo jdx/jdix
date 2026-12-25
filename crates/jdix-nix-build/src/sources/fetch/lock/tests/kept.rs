@@ -367,6 +367,16 @@ fn an_unchanged_git_commit_is_not_downloaded_again() {
         same(&again, &fresh);
         let offline = fetch_flake_with(&reference, &cache, true, refused).unwrap();
         same(&offline, &fresh);
+        // A bad directory has the same error as without the source.
+        let and = if reference.contains('?') { '&' } else { '?' };
+        let outside = format!("{reference}{and}dir=../a");
+        let error = |result: Result<_, BuildError>| result.err().unwrap().to_string();
+        let expected = error(fetch_flake(&outside, refused).map(drop));
+        assert!(expected.contains("invalid 'dir'"), "{expected}");
+        for no_network in [false, true] {
+            let found = fetch_flake_with(&outside, &cache, no_network, refused).map(drop);
+            assert_eq!(error(found), expected);
+        }
         // The lock names the default branch.
         for refs in &others {
             let fresh = fetch_flake(&reference, |r| send(refs, r)).unwrap();

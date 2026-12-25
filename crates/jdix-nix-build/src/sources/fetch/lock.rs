@@ -2048,8 +2048,6 @@ fn in_lock_of(path: &[String], err: BuildError) -> BuildError {
     }
 }
 
-// The evaluator reads no other directory of a Git input, so do not record or
-// keep one.
 // What is refused before the first request for a Git input.
 fn check_git(original: &Attrs, label: &str) -> Result<(), BuildError> {
     only(original, &GIT, label)?;
@@ -2061,6 +2059,8 @@ fn check_git(original: &Attrs, label: &str) -> Result<(), BuildError> {
     check_git_directory(original, label)
 }
 
+// The evaluator reads no other directory of a Git input, so do not record or
+// keep one.
 fn check_git_directory(original: &Attrs, label: &str) -> Result<(), BuildError> {
     match original.get("dir") {
         Some(dir)
@@ -2394,7 +2394,7 @@ fn check_pin(original: &Attrs, nar_hash: &str, label: &str) -> Result<(), BuildE
     }
 }
 
-// The attributes of a tarball or file input, and those that the lock repeats.
+// The attributes of a GitHub and of a Git input.
 const GITHUB: [&str; 8] = [
     "type", "owner", "repo", "ref", "rev", "dir", "host", "narHash",
 ];
@@ -2408,6 +2408,8 @@ const GIT: [&str; 8] = [
     "submodules",
     "narHash",
 ];
+
+// The attributes of a tarball or file input, and those that the lock repeats.
 const DOWNLOAD: [&str; 7] = [
     "type",
     "url",
