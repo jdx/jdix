@@ -1,6 +1,8 @@
 //! Commands reuse the evaluation of an unchanged flake, and evaluate again
 //! after any change that the evaluation could see.
-use super::support::{Fixture, assert_success, hello_tree, stderr, stdout, system};
+use super::inputs::{Requests, archive, serve_as, sri};
+use super::support::{Fixture, Node, assert_success, hello_tree, nar, stderr, stdout, system};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -626,4 +628,236 @@ fn an_update_from_below_the_flake_evaluates_again() {
     assert!(!deep.join("flake.lock").exists());
     assert_eq!(build(), ("new-one".into(), false));
     assert_eq!(project.dry_run(&[]), ("new-one".into(), true));
+}
+
+/// A flake whose code fetches a tarball that it pins itself, and names its
+/// packages after the time of that tree, which the pin does not cover.
+struct Fetching {
+    fx: Fixture,
+    ca: PathBuf,
+    proxy: String,
+    requests: Requests,
+}
+
+const TREE: &str = "https://src.example/tree.tar.gz";
+
+impl Fetching {
+    fn new(config: &str) -> Self {
+        let fx = Fixture::new();
+        let tree = Node::Dir(vec![("data", Node::File(b"fetched".to_vec(), false))]);
+        let hash = sri(&nar(&tree));
+        let flake = format!(
+            r#"{{
+  {config}
+  outputs = {{ self }}: let
+    tree = builtins.fetchTree {{ type = "tarball"; url = "{TREE}"; narHash = "{hash}"; }};
+    system = "{system}";
+    time = toString tree.lastModified;
+    published = name: derivation {{ inherit name system; builder = "/never"; }};
+        # Long, so that a prefix below any temporary directory fits.
+    sh = published "sh-{pad}";
+    stdenv = derivation {{ name = "stdenv-{pad}"; inherit system; shell = "${{sh}}/bin/sh"; builder = "/never"; }};
+  in {{
+    packages.{system} = {{
+      inherit sh stdenv;
+      default = published "at-${{time}}";
+      other = published "other-${{builtins.readFile "${{tree}}/data"}}";
+      local = derivation {{
+        name = "local-{pad}"; inherit system stdenv;
+        builder = "${{sh}}/bin/sh";
+        args = [ "-c" "read -r line < ${{tree}}/data; printf %s \"$line\" > \"$out\"" ];
+      }};
+    }};
+  }};
+}}"#,
+            system = system(),
+            pad = "x".repeat(100),
+        );
+        fs::write(fx.flake.join("flake.nix"), flake).unwrap();
+        let ca = fx.base.join("ca.pem");
+        let mut fetching = Self {
+            fx,
+            ca,
+            proxy: String::new(),
+            requests: Requests::default(),
+        };
+        fetching.serve(archive(&[("data", "fetched")]));
+        fetching
+    }
+
+    fn serve(&mut self, tree: Vec<u8>) {
+        let files = BTreeMap::from([("/tree.tar.gz".to_owned(), tree)]);
+        (self.proxy, self.requests) = serve_as(&["src.example"], files, &self.ca);
+    }
+
+    fn downloads(&self) -> usize {
+        let requests = self.requests.lock().unwrap();
+        requests.iter().filter(|r| *r == "/tree.tar.gz").count()
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        self.fx
+            .shim()
+            .env("SSL_CERT_FILE", &self.ca)
+            .env("https_proxy", &self.proxy)
+            .args(["-v", "build"])
+            .args(args)
+            .output()
+            .unwrap()
+    }
+
+    fn dry_run(&self, args: &[&str]) -> (String, bool) {
+        built(&self.run(&[&["--dry-run", "--json"], args].concat()))
+    }
+
+    fn cache(&self, name: &str) -> PathBuf {
+        self.fx.base.join("xdg-cache/jdix").join(name)
+    }
+
+    /// What was recorded about the fetch, which has its time.
+    fn record(&self) -> PathBuf {
+        let entries = fs::read_dir(self.cache("inputs")).unwrap();
+        let mut records = entries.map(|entry| entry.unwrap().path()).filter(|path| {
+            fs::read_to_string(path).is_ok_and(|text| text.contains("\"lastModified\""))
+        });
+        let record = records.next().unwrap();
+        assert_eq!(records.next(), None);
+        record
+    }
+
+    /// This fails, and exactly as it does without a saved evaluation.
+    fn assert_fails_as_if_never_saved(&self, args: &[&str]) {
+        let saved = self.run(args);
+        fs::remove_dir_all(self.cache("evaluations")).unwrap();
+        let fresh = self.run(args);
+        assert_eq!(saved.status.code(), Some(1), "{}", stderr(&saved));
+        assert_eq!(fresh.status.code(), Some(1), "{}", stderr(&fresh));
+        assert_eq!(stderr(&saved), stderr(&fresh));
+        assert_eq!(stdout(&saved), stdout(&fresh));
+    }
+}
+
+#[test]
+fn an_evaluation_that_fetched_is_reused_with_the_same_source() {
+    let project = Fetching::new("");
+    assert_eq!(project.dry_run(&[]), ("at-0".into(), false));
+    assert_eq!(project.dry_run(&[]), ("at-0".into(), true));
+    assert_eq!(project.dry_run(&["--offline"]), ("at-0".into(), true));
+    assert_eq!(project.downloads(), 1);
+
+    // Several at once take the same steps in their own order.
+    let several = ["--dry-run", "--json", ".#default", ".#other"];
+    for hits in [0, 2] {
+        let out = project.run(&several);
+        assert_success(&out);
+        let log = stderr(&out);
+        assert_eq!(log.matches("reusing the saved ").count(), hits, "{log}");
+        assert!(stdout(&out).contains("-other-fetched.drv"));
+    }
+    assert_eq!(project.downloads(), 1);
+
+    let path = project.fx.flake.join("flake.nix");
+    let flake = fs::read_to_string(&path).unwrap();
+    fs::write(&path, flake.replace("at-", "then-")).unwrap();
+    assert_eq!(project.dry_run(&[]), ("then-0".into(), false));
+}
+
+/// The pin does not cover the time, so it is compared too.
+#[test]
+fn another_time_of_a_fetched_source_evaluates_again() {
+    let project = Fetching::new("");
+    project.dry_run(&[]);
+    let record = project.record();
+    let text = fs::read_to_string(&record).unwrap();
+    let mut json: serde_json::Value = serde_json::from_str(&text).unwrap();
+    json["lastModified"] = 5.into();
+    fs::write(&record, json.to_string()).unwrap();
+    assert_eq!(project.dry_run(&[]), ("at-5".into(), false));
+    assert_eq!(project.dry_run(&[]), ("at-5".into(), true));
+}
+
+/// Offline the entry is of no use without the tree. Online the tree is
+/// downloaded and checked again, as it would be without the entry.
+#[test]
+fn a_saved_evaluation_is_not_used_without_what_it_fetched() {
+    let mut project = Fetching::new("");
+    let offline = ["--dry-run", "--json", "--offline"];
+    project.dry_run(&[]);
+    let record = project.record();
+    fs::remove_file(&record).unwrap();
+    project.assert_fails_as_if_never_saved(&offline);
+
+    // Only the tree itself is gone, or damaged.
+    project.dry_run(&[]);
+    for entry in fs::read_dir(project.cache("inputs")).unwrap() {
+        let path = entry.unwrap().path();
+        if path != record && path.is_file() {
+            fs::remove_file(path).unwrap();
+        }
+    }
+    project.assert_fails_as_if_never_saved(&offline);
+    project.dry_run(&[]);
+    for entry in fs::read_dir(project.cache("inputs")).unwrap() {
+        let path = entry.unwrap().path();
+        if path != record && path.is_file() {
+            let bytes = fs::read(&path).unwrap();
+            let bytes = String::from_utf8_lossy(&bytes).replace("fetched", "changed");
+            fs::write(&path, bytes).unwrap();
+        }
+    }
+    project.assert_fails_as_if_never_saved(&offline);
+
+    fs::remove_dir_all(project.cache("inputs")).unwrap();
+    project.dry_run(&[]);
+    fs::remove_dir_all(project.cache("inputs")).unwrap();
+    let before = project.downloads();
+    assert_eq!(project.dry_run(&[]), ("at-0".into(), true));
+    assert_eq!(project.downloads(), before + 1);
+
+    // The server has something else now.
+    fs::remove_dir_all(project.cache("inputs")).unwrap();
+    project.serve(archive(&[("data", "changed")]));
+    project.assert_fails_as_if_never_saved(&["--dry-run", "--json"]);
+}
+
+#[test]
+fn a_reused_evaluation_that_fetched_still_asks_for_trust() {
+    let config = "nixConfig.extra-substituters = [ \"https://flake.example.invalid\" ];";
+    let project = Fetching::new(config);
+    project.dry_run(&[]);
+    let run = |accept: bool| {
+        let mut args = vec!["--dry-run", "--json", "--offline"];
+        if accept {
+            args.push("--accept-flake-config");
+        }
+        let out = project.run(&args);
+        let ignored = stderr(&out)
+            .contains("ignoring untrusted flake configuration setting 'extra-substituters'");
+        assert_eq!(ignored, !accept, "{}", stderr(&out));
+        built(&out).1
+    };
+    assert_eq!(
+        [false, true, true, false].map(run),
+        [true, false, true, true]
+    );
+}
+
+/// The build needs the fetched tree, which only the check of the saved
+/// evaluation has read.
+#[test]
+fn a_build_from_a_saved_evaluation_has_the_fetched_tree() {
+    let Some(shell) = crate::sandbox_shell() else {
+        return;
+    };
+    let project = Fetching::new("");
+    let bin = Node::Dir(vec![("sh", Node::File(shell, true))]);
+    let sh = Node::Dir(vec![("bin", bin)]);
+    project.fx.publish("sh", &sh, &project.fx.trusted);
+    let stdenv = Node::Dir(vec![]);
+    project.fx.publish("stdenv", &stdenv, &project.fx.trusted);
+    assert_success(&project.run(&[".#local", "--dry-run"]));
+    let out = project.run(&[".#local", "--no-link", "--print-out-paths"]);
+    assert_success(&out);
+    assert!(reused(&out));
+    assert_eq!(fs::read(stdout(&out).trim()).unwrap(), b"fetched");
 }
