@@ -981,7 +981,7 @@ fn capture_flake(
     };
 
     let identity = format!("devenv-v2:{}", closure.drv_path);
-    let runtime = Runtime::open(&session.root, &identity)?;
+    let runtime = session.runtime(&identity)?;
     let saved = runtime
         .read::<Kept<Captured>>()?
         .filter(|saved| kept(&session.root, &saved.captured.prefix, &closure.drv_path));

@@ -145,6 +145,14 @@ jdix run --offline .#app -- --version
 
 You can also change a project and build it again offline, if everything the new build needs is on this machine. For that, `jdix` keeps the signed metadata (narinfo) of each object that it installs from a binary cache. It uses this only with `--offline`, and checks the signature against your trusted keys every time. If such a file is damaged, `jdix` names it and stops. Run the same command once without `--offline` to get it again. Downloads that an earlier build of the same project finished are [used again](/architecture/security#finished-downloads). A new one, such as npm packages after a change of the lock file, still needs the network.
 
+## Several commands at once
+
+Only one `jdix` at a time downloads or builds in `~/.jdix`. Another one that needs to do so waits. After a second it says so on stderr, and on Linux also what it waits for:
+
+```text
+waiting for another jdix to finish: jdix build in /home/me/project (process 4242)
+```
+
 ## Garbage collection & live roots
 
 `jdix` tracks every active prefix, build result, and running shell/app with **shared leases and live roots**, so garbage collection never deletes objects in use by another terminal or background build.
