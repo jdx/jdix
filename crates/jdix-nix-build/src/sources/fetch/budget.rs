@@ -107,7 +107,7 @@ impl Budget {
             return 0;
         }
         let held = nar_size.min(self.large);
-        self.large -= held;
+        self.large = self.large.saturating_sub(held);
         held
     }
 
@@ -143,21 +143,22 @@ impl Budget {
     /// Charge a large input that `copies` labels use in full, if it fits into what
     /// is left after [Self::settle]. Return whether it did.
     pub(super) fn admit(&mut self, archive: &PinnedArchive, copies: usize) -> bool {
-        let left = (
-            self.nar_bytes.checked_sub(archive.nar_size() * copies),
-            self.entries.checked_sub(archive.entries() * copies),
-        );
-        let (Some(nar_bytes), Some(entries)) = left else {
+        self.keep(archive, archive.entries(), copies)
+    }
+
+    /// Charge an archive that `copies` labels use. One that kept to its limits always
+    /// fits. Return false and charge nothing if it does not.
+    #[must_use]
+    pub(super) fn keep(&mut self, archive: &PinnedArchive, entries: usize, copies: usize) -> bool {
+        let left = |have: usize, one: usize| have.checked_sub(one.checked_mul(copies)?);
+        let (Some(nar_bytes), Some(entries)) = (
+            left(self.nar_bytes, archive.nar_size()),
+            left(self.entries, entries),
+        ) else {
             return false;
         };
         (self.nar_bytes, self.entries) = (nar_bytes, entries);
         true
-    }
-
-    /// Charge an archive that `copies` labels use. It kept to [Self::limits].
-    pub(super) fn keep(&mut self, archive: &PinnedArchive, entries: usize, copies: usize) {
-        self.nar_bytes -= archive.nar_size() * copies;
-        self.entries -= entries * copies;
     }
 
     /// Charge an input that gave no archive.
@@ -269,6 +270,24 @@ mod tests {
             let mut budget = Budget::with_ordinary(large, 10, ordinary);
             budget.waste_read(budget.limits(1), Work { bytes, entries: 0 });
             assert_eq!((budget.nar_bytes, budget.large), (large - bytes, large));
+        }
+    }
+
+    #[test]
+    fn an_archive_that_does_not_fit_is_refused_and_costs_nothing() {
+        let nar = jdix_store::source::nar_from_files([]).unwrap();
+        let hash = jdix_store::source::nar_hash(&nar);
+        let archive = TarballLimits::default().verify_nar(nar, &hash).unwrap();
+        for (nar_bytes, entries, copies, fits) in [
+            (2 * MIN_NAR, 2, 2, true),
+            (2 * MIN_NAR - 1, 2, 2, false),
+            (2 * MIN_NAR, 1, 2, false),
+            (2 * MIN_NAR, 2, usize::MAX / 2, false),
+        ] {
+            let mut budget = Budget::new(nar_bytes, entries);
+            assert_eq!(budget.keep(&archive, 1, copies), fits);
+            let left = if fits { (0, 0) } else { (nar_bytes, entries) };
+            assert_eq!((budget.nar_bytes, budget.entries), left);
         }
     }
 

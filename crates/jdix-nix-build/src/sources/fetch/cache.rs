@@ -39,7 +39,7 @@ pub trait SourceCache {
     /// With a directory, a large input is never held in memory as a whole while
     /// it is downloaded, unpacked and stored. Use a private directory on the
     /// disk of the cache. The default, None, keeps downloads and their NARs in
-    /// memory.
+    /// memory. A cache with a directory has to override [Self::store_file] too.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn spool(&self) -> Option<jdix_store::source::Spool> {
         None
@@ -48,11 +48,21 @@ pub trait SourceCache {
     /// Like [Self::store], from a file in [Self::spool] that holds the verified
     /// input. The file has no name. A cache can give it one, or copy it. The
     /// input stays in use, so never write to the file. Read it with positional
-    /// reads. The default reads it into memory for [Self::store].
+    /// reads. The default reads it into memory for [Self::store], so it refuses a
+    /// file over [LargeSource::MAX_NAR](jdix_store::source::LargeSource::MAX_NAR)
+    /// with [io::ErrorKind::FileTooLarge]. Such an input is then left out if nothing
+    /// needs it, as with a full disk.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn store_file(&self, nar_hash: &str, nar: &File) -> io::Result<()> {
         use std::os::unix::fs::FileExt;
-        let size = usize::try_from(nar.metadata()?.len()).map_err(io::Error::other)?;
+        let size = nar.metadata()?.len();
+        if size > jdix_store::source::LargeSource::MAX_NAR as u64 {
+            return Err(io::Error::new(
+                io::ErrorKind::FileTooLarge,
+                "this cache cannot store an input that is too large for memory",
+            ));
+        }
+        let size = usize::try_from(size).map_err(io::Error::other)?;
         let mut bytes = vec![0; size];
         nar.read_exact_at(&mut bytes, 0)?;
         self.store(nar_hash, &bytes)
