@@ -14,8 +14,9 @@ Because `jdix` is a single user-space binary with a self-contained store under `
 ```yaml
 - uses: jdx/mise-action@v3
 - run: |
-    mise trust --allow project
-    mise nix dev -- cargo test
+    mise settings experimental=true
+    mise trust .
+    mise exec --flake -- cargo test
 ```
 
 Or with standalone `jdix`:
@@ -124,7 +125,7 @@ jdix dev --deny-write -- make check
 jdix run --deny-all .#tool -- --version
 ```
 
-In `mise`, the exact same `--deny-net`, `--deny-write`, and `--deny-all` flags apply across `mise nix dev`, `mise x --flake .`, and `mise run --flake .`.
+`mise exec --flake` and `mise run --flake` have flags of the same names.
 
 ## Busy servers
 
@@ -153,9 +154,9 @@ You can also change a project and build it again offline, if everything the new 
 - **Throttled & non-blocking:** Routine collection checks at most once every 24 hours (`gc-interval-hours`) and skips silently if another process is using the store. Low-space collection triggered when free space drops below `min-free` bypasses `gc-interval-hours`.
 - **Grace period (LRU):** Keeps unrooted outputs for 7 days since last use (`gc-grace-days`) so recently reused `jdix run`, `jdix x`, and `jdix dev` closures stay warm.
 - **Disk-space thresholds:** Honors `min-free` and `max-free` (from `config.toml` or `nix.conf`), evicting oldest unrooted outputs when free space drops below `min-free`.
-- **Local builds:** Keeps the signed objects that a local build used as long as the build's directory in `local` exists, so that the next edit needs no download. An earlier jdix (1.5 or older) that uses the same directory doesn't know about them and may remove them. They are then downloaded again. No collection removes the directories in `local` themselves: every build after an edit adds one, with its own sources, downloads and outputs.
+- **Local builds:** Keeps the signed objects that a local build used as long as the build's directory in `local` exists, so that the next edit needs no download. An earlier jdix (1.5 or older) that uses the same directory doesn't know about them and may remove them. They are then downloaded again. Every build after an edit adds such a directory, with its own sources, downloads and outputs. See [old local builds](#old-local-builds) for when they go.
 - **Shared files:** Deletes a signed dependency in `~/.jdix/jdixs` once no remaining build uses it. If the list of what a build uses (`shared.json`) can't be read, it deletes nothing there and `jdix store gc` says why.
-- **Opt-out:** Set `auto-gc = false` in `$XDG_CONFIG_HOME/jdix/config.toml` or export `JDIX_AUTO_GC=false`.
+- **Opt-out:** For all of this, set `auto-gc = false` in `$XDG_CONFIG_HOME/jdix/config.toml` or export `JDIX_AUTO_GC=false`.
 
 You can also run collection manually at any time:
 
@@ -170,6 +171,29 @@ jdix store gc --dry-run
 jdix store info .#default
 ```
 
-`jdix store gc` leaves the build directories in `local` and the signed objects as downloaded (`runtime/store`) alone. The automatic collection removes such downloads once no output, development shell or local build needs them.
+`jdix store gc` leaves the signed objects as downloaded (`runtime/store`) alone. The automatic collection removes them once no output, development shell or local build needs them.
 
-When used through `mise`, automatic GC, `mise prune`, and `mise nix store gc` operate on the same shared store while preserving active tool installs, `[packages]` library groups, and live flake roots.
+### Old local builds
+
+`jdix` keeps the directory of each local build in `local`, so that it can open the build again without building it, and take its finished downloads for the next one. Programs don't need it. After it is deleted, going back to that build means building it again, and perhaps downloading.
+
+| | `jdix store gc` | Automatic collection |
+| --- | --- | --- |
+| A build whose output a `result` link, a profile or a running program uses | stays | stays |
+| The last build of each output of a project | stays | goes after 7 unused days (`gc-grace-days`) |
+| Older builds | go at once | go after 7 unused days |
+| Builds of remote flakes | go after 7 unused days | go after 7 unused days |
+| Builds of `jdix` 1.5 or older that no newer version has used | stay | go after 7 unused days, counted from when a newer version first saw them |
+| Builds for a development shell | stay | stay |
+
+- The last build is the one used last, not the one made last. After you go back to an older commit and build it, `jdix store gc` keeps that build and deletes the one made later.
+- In two rare cases `jdix store gc` can take the wrong build for the last one: the clock was behind when the newest one was made or used, or `jdix` 1.5 or older was the last to use it. At worst, that build has to be built again.
+- When free space drops below `min-free`, the automatic collection doesn't wait: it deletes the oldest builds first, and the last one of each output only after all others. Builds of `jdix` 1.5 or older count as last ones.
+- Builds of `jdix` 1.5 or older don't say which project they are for, so `jdix store gc` can't tell which one is the last. It keeps them and says how many there are and how much space they take. With `auto-gc = false` nothing deletes them: remove their directories in `local` yourself while no `jdix` runs, if you need the space.
+- To keep a build, keep a link to it: `jdix build -o my-build`.
+- `jdix store gc --dry-run` says how many builds would go and how much space that frees. Add `-v` to list them.
+- `jdix` deletes a directory in `local` only if it has the private state directory that every version of `jdix` makes in it. It never changes any other directory there, or one that it can't read. `jdix store gc` says how many there are and how much space they take.
+- Nothing is deleted while another `jdix` builds, or if a record that says what is needed can't be read. `jdix store gc` tells you so. For a record that can't be read, the automatic collection does, too, and names the file.
+- The first automatic collection, and one after a break of a week or more, only looks. The next one deletes.
+
+When used through `mise`, automatic GC, `mise prune`, and `mise nix store gc` work on mise's own store and preserve active tool installs, `[packages]` library groups, and live flake roots.

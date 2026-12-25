@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.6.0](https://github.com/jdx/jdix/compare/jdix-store-v1.5.0...jdix-store-v1.6.0) - 2026-12-25
+
+### Added
+
+- *(nix-build)* let one downloaded flake input unpack to 3 GiB ([#1082](https://github.com/jdx/jdix/pull/1082))
+- build offline after an edit when every object is here ([#1058](https://github.com/jdx/jdix/pull/1058))
+- share signed cache objects between local builds ([#1052](https://github.com/jdx/jdix/pull/1052))
+
+### Fixed
+
+- *(store)* collect a store after an interrupted download on macOS ([#1080](https://github.com/jdx/jdix/pull/1080))
+- *(sources)* unpack sparse files in PAX archives with their holes ([#1074](https://github.com/jdx/jdix/pull/1074))
+- *(store)* keep a damaged object until its replacement is in place ([#1064](https://github.com/jdx/jdix/pull/1064))
+- *(store)* remove damaged objects on macOS 15 ([#1061](https://github.com/jdx/jdix/pull/1061))
+
+### Other
+
+- *(sources)* unpack an input archive while it downloads ([#1089](https://github.com/jdx/jdix/pull/1089))
+- *(store)* expect removed files in the test of failed syncs ([#1078](https://github.com/jdx/jdix/pull/1078))
+- remove store objects through directory handles ([#1076](https://github.com/jdx/jdix/pull/1076))
+- *(store)* sync the files of a store object on a few threads where one sync is not enough ([#1067](https://github.com/jdx/jdix/pull/1067))
+- *(nix-build)* plan flake inputs from their files ([#1051](https://github.com/jdx/jdix/pull/1051))
+
 ## [1.5.0](https://github.com/jdx/jdix/compare/jdix-store-v1.4.0...jdix-store-v1.5.0) - 2026-12-25
 
 ### Fixed

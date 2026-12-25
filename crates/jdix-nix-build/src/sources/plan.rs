@@ -5,7 +5,6 @@ use crate::{
 };
 use jdix_nix_eval::verified::FlakeClosure;
 use jdix_store::{Client, identity};
-use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::io::{self, Read};
@@ -110,11 +109,11 @@ impl LocalFlake {
         // names it "source", builtins.path may name it anything, and a copy
         // of a copy takes the previous store base name. A store path fixes
         // both the name and the NAR digest, so check each by its own name.
-        let digest = Sha256::digest(self.nar()).into();
+        let digest = self.nar_digest()?;
         for path in missing {
             let name = &crate::derivation::store::store_name(path)?[33..];
             if identity::nar(name, digest, &[])? == *path {
-                sources.insert(path.clone(), self.nar());
+                sources.insert(path.clone(), self.read_nar()?);
             }
         }
         Ok(sources)

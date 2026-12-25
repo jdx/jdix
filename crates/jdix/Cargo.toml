@@ -19,13 +19,13 @@ hex = "0.4"
 jiff = "0.2"
 mimalloc = "0.1.52"
 jdix-core.workspace = true
-jdix-ui = { version = "=1.5.0", path = "../jdix-ui" }
-jdix-flake = { version = "=1.5.0", path = "../jdix-flake" }
-jdix-nix-build = { version = "=1.5.0", path = "../jdix-nix-build" }
-jdix-nix-eval = { version = "=1.5.0", path = "../jdix-nix-eval", features = ["verified-sources"] }
-jdix-relocate = { version = "=1.5.0", path = "../jdix-relocate" }
-jdix-store = { version = "=1.5.0", path = "../jdix-store" }
-jdix-trust = { version = "=1.5.0", path = "../jdix-trust" }
+jdix-ui = { version = "=1.6.0", path = "../jdix-ui" }
+jdix-flake = { version = "=1.6.0", path = "../jdix-flake" }
+jdix-nix-build = { version = "=1.6.0", path = "../jdix-nix-build" }
+jdix-nix-eval = { version = "=1.6.0", path = "../jdix-nix-eval", features = ["verified-sources"] }
+jdix-relocate = { version = "=1.6.0", path = "../jdix-relocate" }
+jdix-store = { version = "=1.6.0", path = "../jdix-store" }
+jdix-trust = { version = "=1.6.0", path = "../jdix-trust" }
 rustix = { version = "1", features = ["fs", "process", "termios"] }
 serde.workspace = true
 serde_json = "1.0.129"

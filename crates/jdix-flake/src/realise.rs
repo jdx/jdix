@@ -9,10 +9,11 @@ use crate::http::{self, Http};
 use crate::narinfos::Narinfos;
 use crate::nix_config;
 use crate::remotes::Remotes;
-use crate::source::{self, Flake};
+use crate::source::{self, Flake, RemoteInfo};
 use crate::{Error, Reporter, Result, Settings, TrustPolicy};
 use jdix_core::FileLock;
 use jdix_core::progress::Task;
+use jdix_core::redact;
 use jdix_http::Retry;
 use jdix_nix_build::activation::{ActivationCache, Miss, Reuse};
 use jdix_nix_build::{
@@ -24,6 +25,7 @@ use jdix_relocate::{Report, SharedObjects};
 use jdix_store::Client;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 use std::cell::{OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
@@ -80,6 +82,8 @@ pub struct Session {
     evaluations: OnceCell<Option<ActivationCache>>,
     // With [Session::keep_sources], what this session has read so far.
     kept: Option<Kept>,
+    // See [Session::collect_old_builds].
+    collects_old_builds: bool,
 }
 
 /// What a session reads only once.
@@ -249,6 +253,7 @@ impl Session {
             seen: RefCell::default(),
             evaluations: OnceCell::new(),
             kept: None,
+            collects_old_builds: false,
             settings,
             report,
             trust,
@@ -262,6 +267,14 @@ impl Session {
     /// pinned once, too. The lock pins all other inputs.
     pub fn keep_sources(&mut self) {
         self.kept.get_or_insert_default();
+    }
+
+    /// From now on, let the automatic collection delete old local builds, too: those
+    /// that nothing used for the time in [Settings::auto_gc], or the oldest ones while
+    /// there is little free space. What a link or a running program uses stays. Going
+    /// back to a deleted build builds it again. Without this, a session deletes none.
+    pub fn collect_old_builds(&mut self) {
+        self.collects_old_builds = true;
     }
 
     pub fn system(&self) -> String {
@@ -742,8 +755,9 @@ impl Session {
     /// The flake is still snapshotted, its Git state read and its
     /// `nixConfig` decided on first, so a saved evaluation never skips a
     /// warning or a trust question. Evaluations with [Self::environment] or
-    /// [Self::overrides], and those of remote flakes, are never saved.
-    /// So are those of a flake with an input that cannot be had.
+    /// [Self::overrides], and those of a remote flake whose URL may have a
+    /// password, are never saved. So are those of a flake with an input that
+    /// cannot be had.
     pub fn evaluate(
         &self,
         flake: &FlakeRef,
@@ -817,9 +831,10 @@ impl Session {
             return Found::Evaluate(None);
         };
         let (system, salt) = (self.system(), self.evaluation_salt(applied));
+        let root = saved_root(flake);
         let key = flake
             .snapshot
-            .activation_key(&flake.root, &system, installable, &salt);
+            .activation_key(&root, &system, installable, &salt);
         match cache.saved_with_fetches(&key, &flake.snapshot, fetches) {
             Ok(resolved) => Found::Saved(Box::new(resolved)),
             Err(miss) => Found::Evaluate(Some(Saving { cache, salt, miss })),
@@ -828,8 +843,8 @@ impl Session {
 
     /// Why no evaluation of this flake is saved, whatever it reads.
     fn never_saved(&self, flake: &Flake) -> Option<&'static str> {
-        if flake.is_remote() {
-            Some("a remote flake")
+        if flake.remote.as_ref().is_some_and(may_have_password) {
+            Some("its URL may have a password")
         } else if self.environment.is_some() {
             Some("impure")
         } else if !self.overrides.is_empty() {
@@ -885,6 +900,25 @@ impl Session {
         ))
         .into()
     }
+}
+
+/// Whether the URL of a remote flake has a password or an unknown parameter, which
+/// can be one too. [Flake::url] already hides both.
+fn may_have_password(remote: &RemoteInfo) -> bool {
+    let url = remote.resolved["url"].as_str();
+    url.is_some_and(|url| redact::url(url) != url)
+}
+
+/// What tells the saved evaluations of this flake from those of others: its
+/// directory, or its reference if it is remote. An evaluation is compared with the
+/// source, so it can still hold after a branch moved.
+fn saved_root(flake: &Flake) -> Cow<'_, Path> {
+    if !flake.is_remote() {
+        return Cow::Borrowed(&flake.root);
+    }
+    // Relative, so it is no directory of a local flake.
+    let name = hex::encode(Sha256::digest(flake.url()));
+    Cow::Owned(PathBuf::from(format!("remote-{name}")))
 }
 
 /// Why the locked inputs of a flake did not open.
@@ -950,7 +984,8 @@ pub(crate) fn evaluate(
         )?;
         return Ok((resolved, None));
     };
-    let key = snapshot.activation_key(&flake.root, system, installable, &salt);
+    let root = saved_root(flake);
+    let key = snapshot.activation_key(&root, system, installable, &salt);
     let found = cache.resolve_missed_with_fetches(&key, snapshot, miss, || {
         snapshot.resolve_installable_traced(inputs, system, installable, Some(fetcher))
     })?;
@@ -1059,7 +1094,7 @@ pub(crate) struct Local {
     /// The kept prefix that has the build relocated, if a build kept one.
     /// jdix 1.4 and earlier never recorded it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    prefix: Option<String>,
+    pub(crate) prefix: Option<String>,
     /// What the build uses from [Runtime::store]. Without this, as for every
     /// build of jdix 1.5 and earlier, its own store has all its objects.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1067,6 +1102,13 @@ pub(crate) struct Local {
 }
 
 impl Local {
+    /// That of its receipt, if it is one.
+    pub(crate) fn pin(&self) -> Option<[u8; 32]> {
+        let mut pin = [0; 32];
+        hex::decode_to_slice(&self.pin, &mut pin).ok()?;
+        Some(pin)
+    }
+
     /// The record that keeps what a development shell's inputs were built from.
     pub(crate) fn shell(shared: Shared) -> Self {
         Self {
@@ -1167,6 +1209,40 @@ impl Runtime {
             store,
             metadata: dir.join(format!("{key}.json")),
         })
+    }
+
+    /// The lock of [Self::open], or None if another process has it. Nothing is
+    /// created: without the directory, nobody uses it.
+    pub(crate) fn try_lock(root: &Path) -> Result<Option<FileLock>> {
+        let flags = rustix::fs::OFlags::DIRECTORY | rustix::fs::OFlags::NOFOLLOW;
+        let dir = File::options()
+            .read(true)
+            .custom_flags(flags.bits() as i32)
+            .open(root.join("runtime"))?;
+        match rustix::fs::flock(&dir, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
+            Ok(()) => Ok(Some(FileLock::held(dir))),
+            Err(rustix::io::Errno::WOULDBLOCK) => Ok(None),
+            Err(err) => Err(io::Error::from(err).into()),
+        }
+    }
+
+    /// Read a record in `root`. The caller has the lock.
+    pub(crate) fn read_in<T: for<'de> Deserialize<'de>>(
+        root: &Path,
+        identity: &str,
+    ) -> Result<Option<T>> {
+        Self::read_path(&Self::path_in(root, identity))
+    }
+
+    /// Where a record in `root` is.
+    pub(crate) fn path_in(root: &Path, identity: &str) -> PathBuf {
+        let key = hex::encode(Sha256::digest(identity));
+        root.join("runtime").join(format!("{key}.json"))
+    }
+
+    /// Remove a record in `root`, returning whether one existed. The caller has the lock.
+    pub(crate) fn remove_in(root: &Path, identity: &str) -> Result<bool> {
+        Self::remove_path(&Self::path_in(root, identity))
     }
 
     fn record(&self, identity: &str) -> PathBuf {
@@ -1443,10 +1519,12 @@ impl Session {
     /// `self.settings.auto_gc`. Errors are reported via debug logging and never
     /// fail the caller's command.
     pub fn maybe_auto_gc(&self) {
-        let mut evicted_prefixes = false;
-        match crate::store::auto_gc(&self.root, &self.settings.auto_gc) {
+        // Whether objects in the runtime store can have become unused.
+        let mut evicted = false;
+        let warn = |err: &Error| self.report.warn(&err.to_string());
+        match crate::store::auto_gc_warning(&self.root, &self.settings.auto_gc, &warn) {
             Ok(report) if report.deleted > 0 => {
-                evicted_prefixes = true;
+                evicted = true;
                 let reason = if report.triggered_by_low_space {
                     " (low free space)"
                 } else {
@@ -1463,13 +1541,39 @@ impl Session {
                 self.report.debug(&format!("auto-gc skipped: {err}"));
             }
         }
+        if self.collects_old_builds {
+            let (policy, now) = (&self.settings.auto_gc, std::time::SystemTime::now());
+            let available = |_| crate::store::available_bytes(&self.root);
+            match crate::old_builds::auto_collect(&self.root, policy, now, &available) {
+                Ok(collected) => {
+                    if collected.deleted > 0 {
+                        evicted = true;
+                        let reason = match collected.triggered_by_low_space {
+                            true => " (low free space)",
+                            false => "",
+                        };
+                        self.report.debug(&format!(
+                            "auto-gc: deleted {}, {} freed{reason}",
+                            crate::old_builds::count(collected.deleted),
+                            crate::store::human(collected.freed_bytes),
+                        ));
+                    }
+                    for err in collected.errors {
+                        self.report.debug(&format!("auto-gc: {err}"));
+                    }
+                }
+                Err(err) => {
+                    (self.report).warn(&format!("not deleting old local builds: {err}"));
+                }
+            }
+        }
         let left = |err: &Error| {
             self.report.warn(&format!(
                 "could not remove the signed metadata of deleted store objects: {err}"
             ));
         };
         let policy = &self.settings.auto_gc;
-        match crate::store::auto_gc_store_with(&self.root, policy, evicted_prefixes, left) {
+        match crate::store::auto_gc_store_with(&self.root, policy, evicted, left) {
             Ok(report) if report.deleted > 0 => {
                 let reason = if report.triggered_by_low_space {
                     " (low free space)"
@@ -1816,9 +1920,7 @@ impl Session {
             let Some(saved) = runtime.read::<Local>()? else {
                 return Ok(None);
             };
-            let mut pin = [0u8; 32];
-            hex::decode_to_slice(&saved.pin, &mut pin)
-                .map_err(|_| Error::msg("invalid jdix receipt"))?;
+            let pin = (saved.pin()).ok_or_else(|| Error::msg("invalid jdix receipt"))?;
             let receipt = LocalBuildReceipt::open(&receipt_path, pin)?;
             // Restoring sends nothing, so it needs no decision about Go modules.
             let mut options = jdix_nix_build::PlanOptions::new()
@@ -1901,6 +2003,8 @@ impl Session {
         // Fresh state: an earlier failed attempt leaves nothing to trust.
         remove_tree(&work)?;
         crate::fs::private_dir(&work)?;
+        // Shows that jdix made it, before anything else is there.
+        crate::fs::private_dir(&jdix_store::state_directory(&store)?)?;
         crate::fs::private_dir(&store)?;
         crate::fs::private_dir(&builds)?;
         crate::projects::record(&work, flake)?;
@@ -2321,7 +2425,7 @@ fn ask_each<T>(
 }
 
 /// The receipt of a finished package build, in its directory.
-const RECEIPT: &str = "receipt.json";
+pub(crate) const RECEIPT: &str = "receipt.json";
 /// An empty file in the directory of a finished development shell, which has no
 /// receipt there.
 pub(crate) const FINISHED: &str = "finished";
@@ -2587,6 +2691,31 @@ fn matching_access_token<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_url_that_can_hold_a_password_is_never_saved() {
+        let hidden = |attrs: serde_json::Value| {
+            may_have_password(&RemoteInfo {
+                original: serde_json::Value::Null,
+                resolved: attrs,
+                locked: serde_json::Value::Null,
+            })
+        };
+        let github = serde_json::json!({"type": "github", "owner": "o", "repo": "a"});
+        assert!(!hidden(github));
+        for kind in ["git", "tarball"] {
+            for (url, expected) in [
+                ("https://example.org/a", false),
+                ("https://example.org/a?ref=main&dir=b", false),
+                ("https://alice:hunter2@example.org/a", true),
+                ("https://hunter2@example.org/a", true),
+                ("https://example.org/a?token=hunter2", true),
+            ] {
+                let attrs = serde_json::json!({"type": kind, "url": url});
+                assert_eq!(hidden(attrs), expected, "{kind} {url}");
+            }
+        }
+    }
 
     /// Ask caches `a` and `b`, which answer their nth request with
     /// `answer(name, n)`: a value, or a status and its `Retry-After`. Returns

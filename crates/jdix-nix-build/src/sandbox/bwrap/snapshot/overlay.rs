@@ -26,18 +26,9 @@ pub(in crate::sandbox::bwrap) fn overlay(
     // users for /dev/shm. Require a dedicated private runtime tmpfs.
     let uid = rustix::process::geteuid().as_raw();
     let base = PathBuf::from(format!("/run/user/{uid}"));
-    let parent = fs::symlink_metadata(&base)?;
-    if !parent.is_dir()
-        || parent.uid() != uid
-        || parent.mode() & 0o077 != 0
-        || parent.dev() == fs::metadata("/run/user")?.dev()
-    {
-        return Err(BuildError::Unsupported(
-            "expected a private per-user runtime mount".into(),
-        ));
-    }
+    let device = runtime_mount(&base, uid)?;
     let area = base.join(".mise-pkg-snapshots");
-    let staging = lock_area(&area, parent.dev(), uid)?;
+    let staging = lock_area(&area, device, uid)?;
     let stat = fstatfs(&staging).map_err(io::Error::from)?;
     const TMPFS_MAGIC: u64 = 0x0102_1994;
     if stat.f_type as u64 != TMPFS_MAGIC {
@@ -79,6 +70,30 @@ pub(in crate::sandbox::bwrap) fn overlay(
         .arg(lower.temp.path())
         .args(["--tmp-overlay", "/workspace"]);
     Ok(lower)
+}
+
+/// The device of the user's private runtime directory, which is a mount of its
+/// own. Containers often have none.
+fn runtime_mount(base: &Path, uid: u32) -> Result<u64, BuildError> {
+    let problem = match fs::symlink_metadata(base) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => "does not exist",
+        Err(error) => return Err(error.into()),
+        Ok(found)
+            if found.is_dir()
+                && found.uid() == uid
+                && found.mode() & 0o077 == 0
+                && found.dev() != fs::metadata(base.join(".."))?.dev() =>
+        {
+            return Ok(found.dev());
+        }
+        Ok(_) => "is not a private mount of this user",
+    };
+    let base = base.display();
+    Err(BuildError::Unsupported(format!(
+        "a writable copy of more than 512 files and directories is kept in {base}, which {problem}. \
+         A login session has this directory; in a container, mount a tmpfs there, \
+         such as with `--tmpfs {base}:uid={uid},mode=0700`"
+    )))
 }
 
 fn fits(needed: u64, free: u64, total: u64) -> bool {
@@ -220,6 +235,26 @@ mod tests {
     use super::*;
     use std::fs::TryLockError;
     use std::os::unix::fs::symlink;
+
+    #[test]
+    fn a_missing_runtime_directory_is_named_with_a_way_out() {
+        let tmp = tempfile::tempdir().unwrap();
+        let uid = tmp.path().metadata().unwrap().uid();
+        let base = tmp.path().join("1000");
+        let message = |base: &Path| runtime_mount(base, uid).unwrap_err().to_string();
+        let missing = message(&base);
+        assert!(missing.starts_with("a writable copy"), "{missing}");
+        assert!(
+            missing.contains(&format!("{}, which does not exist", base.display())),
+            "{missing}"
+        );
+        let option = format!("--tmpfs {}:uid={uid},mode=0700", base.display());
+        assert!(missing.contains(&option), "{missing}");
+        // A plain directory shares the device of its parent.
+        fs::DirBuilder::new().mode(0o700).create(&base).unwrap();
+        let plain = message(&base);
+        assert!(plain.contains("is not a private mount"), "{plain}");
+    }
 
     #[test]
     fn overlapping_copies_cannot_spend_the_same_free_space() {

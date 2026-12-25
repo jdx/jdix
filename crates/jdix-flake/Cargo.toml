@@ -11,11 +11,11 @@ base64 = "0.23"
 gix = { version = "0.91", default-features = false, features = ["sha1", "index", "excludes", "revision"] }
 hex = "0.4"
 jdix-core.workspace = true
-jdix-http = { version = "=1.5.0", path = "../jdix-http" }
-jdix-nix-build = { version = "=1.5.0", path = "../jdix-nix-build" }
-jdix-nix-eval = { version = "=1.5.0", path = "../jdix-nix-eval", features = ["verified-sources"] }
-jdix-relocate = { version = "=1.5.0", path = "../jdix-relocate" }
-jdix-store = { version = "=1.5.0", path = "../jdix-store" }
+jdix-http = { version = "=1.6.0", path = "../jdix-http" }
+jdix-nix-build = { version = "=1.6.0", path = "../jdix-nix-build" }
+jdix-nix-eval = { version = "=1.6.0", path = "../jdix-nix-eval", features = ["verified-sources"] }
+jdix-relocate = { version = "=1.6.0", path = "../jdix-relocate" }
+jdix-store = { version = "=1.6.0", path = "../jdix-store" }
 rustix = { version = "1", features = ["fs", "param", "process"] }
 serde.workspace = true
 serde_json = "1.0.129"

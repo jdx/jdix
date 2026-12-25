@@ -681,6 +681,7 @@ fn sandbox_shell() -> Option<Vec<u8>> {
         jdix_nix_build::check_sandbox(),
         Ok(jdix_nix_build::SandboxCheck::Verified)
     ) {
+        support::skipped("no build sandbox");
         return None;
     }
     #[cfg(target_os = "macos")]
@@ -701,6 +702,7 @@ fn sandbox_shell() -> Option<Vec<u8>> {
                 return Some(bytes);
             }
         }
+        support::skipped("no static BusyBox");
         None
     }
 }
@@ -1250,6 +1252,7 @@ fn empty_key_and_substituter_lists() {
 #[test]
 fn a_failing_substituter_passes_to_the_next() {
     if rustix::process::geteuid().is_root() {
+        support::skipped("root can read everything");
         return;
     }
     let fx = Fixture::cached();
@@ -2246,7 +2249,7 @@ fn programs_behind_a_system_link_are_not_the_packages() {
         };
         let started = bwrap("/var/lib/cups/hello").output();
         if !started.is_ok_and(|out| stdout(&out) == "the host\n") {
-            eprintln!("skipped: no Bubblewrap here");
+            support::skipped("no Bubblewrap");
             return;
         }
         for args in [
@@ -3114,7 +3117,7 @@ fn a_terminal_under_ci_is_not_a_person() {
         .iter()
         .any(|path| Path::new(path).exists())
     {
-        eprintln!("skipped: no script(1)");
+        support::skipped("no script(1)");
         return;
     }
     let out = with_open_stdin(&mut command);

@@ -12,9 +12,11 @@
 use crate::source::Flake;
 use crate::{Error, Reporter, Result};
 use jdix_nix_build::EarlierBuilds;
+use rustix::fs::{CWD, Mode, OFlags, openat};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
+use std::os::fd::AsFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -22,6 +24,8 @@ use std::time::SystemTime;
 const RECORD: &str = "project";
 /// The start of the name of a note about the use of a build.
 const USED: &str = "used";
+/// The name of a collection's own note. See [see].
+const SEEN: &str = "seen";
 /// The newest builds of a project to look into. An older one costs a download.
 const MAX_BUILDS: usize = 64;
 
@@ -95,22 +99,69 @@ impl Usage {
     }
 
     fn try_note(&self, work: &Path) -> io::Result<()> {
-        // Neither follow a link nor wait for the reader of a pipe.
-        let flags = rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK;
-        let file = File::options()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .custom_flags(flags.bits() as i32)
-            .open(work.join(&self.note))?;
-        let meta = file.metadata()?;
-        // The time of a file with another link is not only this note's.
-        if !meta.is_file() || meta.nlink() != 1 {
-            return Err(io::Error::other("the note is not a file of its own"));
-        }
-        file.set_modified(SystemTime::now())
+        date(CWD, &work.join(&self.note), SystemTime::now())
     }
+}
+
+/// Note in the opened directory `work` that a collection found it in use at `now`, or found it then for the
+/// first time without a note of its use, as jdix 1.5 and earlier leave it.
+pub(crate) fn see(work: &File, now: SystemTime) -> io::Result<()> {
+    date(work, Path::new(SEEN), now)
+}
+
+/// Give the empty file `note` in `dir` the time `time`.
+fn date(dir: impl AsFd, note: &Path, time: SystemTime) -> io::Result<()> {
+    // Neither follow a link nor wait for the reader of a pipe.
+    let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::CLOEXEC;
+    let flags = flags | OFlags::NOFOLLOW | OFlags::NONBLOCK;
+    let file = File::from(openat(dir, note, flags, Mode::RUSR | Mode::WUSR)?);
+    let meta = file.metadata()?;
+    // The time of a file with another link is not only this note's.
+    if !meta.is_file() || meta.nlink() != 1 {
+        return Err(io::Error::other("the note is not a file of its own"));
+    }
+    file.set_modified(time)
+}
+
+/// The notes in the directory of a build.
+#[derive(Default)]
+pub(crate) struct Notes {
+    /// When each use was, by the name of its note. That of a remote flake, which says
+    /// nothing but the time, has no name here.
+    pub(crate) used: Vec<(Option<String>, SystemTime)>,
+    /// See [see].
+    pub(crate) seen: Option<SystemTime>,
+}
+
+pub(crate) fn notes(work: &Path) -> io::Result<Notes> {
+    let mut notes = Notes::default();
+    for entry in fs::read_dir(work)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let digest = name.strip_prefix(USED);
+        let output = digest.and_then(|digest| digest.strip_prefix('-'));
+        let output = output.filter(|digest| is_digest(digest));
+        if output.is_none() && digest != Some("") && name != SEEN {
+            continue;
+        }
+        let meta = entry.metadata()?;
+        // As in [date].
+        if !meta.is_file() || meta.nlink() != 1 {
+            continue;
+        }
+        let time = meta.modified()?;
+        match digest {
+            Some(_) => notes.used.push((output.map(str::to_owned), time)),
+            None => notes.seen = Some(time),
+        }
+    }
+    Ok(notes)
+}
+
+pub(crate) fn is_digest(text: &str) -> bool {
+    let digit = |b| matches!(b, b'0'..=b'9' | b'a'..=b'f');
+    text.len() == 64 && text.bytes().all(digit)
 }
 
 /// What the builds in `<root>/local` for the project of `flake` left, the
