@@ -326,6 +326,45 @@ fn each_of_many_objects_reports_its_first_difference() {
     }
 }
 
+// What is read whole is the original, whatever is left of the installed file.
+#[test]
+fn the_originals_decide_how_much_memory_a_comparison_may_take() {
+    let root = Root::new();
+    let shared = root.shared();
+    let needed = |path: &str| crate::shared::needed(&shared, path);
+    let small = needed(LIB);
+    assert_eq!(small, 3 * text(root.tree(LIB).join("lib")).len());
+    let large = root.tree(LIB).join("sub");
+    fs::create_dir(&large).unwrap();
+    let large = fs::File::create(large.join("large")).unwrap();
+    large.set_len(200 << 20).unwrap();
+    // The installed object is missing here, and would say nothing.
+    assert!(!local(&shared, LIB).exists());
+    assert_eq!(needed(LIB), 600 << 20);
+    // Nobody knows: no other comparison beside it.
+    crate::remove_tree(&root.tree(LIB)).unwrap();
+    assert!(needed(LIB) > 1 << 40);
+}
+
+#[test]
+fn a_check_reports_a_task_only_when_it_compares() {
+    use jdix_core::progress::{Outcome, Recorder, outcomes};
+    let root = Root::new();
+    if !supports_reuse(&root.at("share")) {
+        return;
+    }
+    let tasks = |every_byte: bool| {
+        let (different, events) = Recorder::record(|| root.different(every_byte));
+        (different.len(), outcomes(&events))
+    };
+    // Both are missing, so there is nothing to compare.
+    assert_eq!(tasks(true), (2, vec![]));
+    root.publish(&[LIB, TOOL]);
+    assert_eq!(tasks(false), (0, vec![]));
+    let compared = ("verifying store paths".to_owned(), Outcome::Done);
+    assert_eq!(tasks(true), (0, vec![compared]));
+}
+
 #[test]
 fn every_dependency_of_a_shared_object_is_shared() {
     let root = Root::new();

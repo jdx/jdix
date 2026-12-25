@@ -188,7 +188,7 @@ impl SharedObjects {
         let compared = fingerprint::recording(
             manifests,
             &unread,
-            |largest| self.compare(&existing, &unread, largest),
+            || self.compare(&existing, &unread),
             |different, object| !different.contains_key(&object.store_path),
         )?;
         existing.finish()?;
@@ -197,21 +197,27 @@ impl SharedObjects {
     }
 
     /// Compare every byte of `unread`, several objects at once, and return why some
-    /// differ. `largest` has the size of the largest file of each.
+    /// differ.
     fn compare(
         &self,
         existing: &tree::Existing,
         unread: &[Alone<'_>],
-        largest: &[u64],
     ) -> io::Result<BTreeMap<String, io::Error>> {
+        if unread.is_empty() {
+            return Ok(BTreeMap::new());
+        }
         let cores = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
         let threads = cores.min(ordered::MOST_THREADS);
+        let trees: Vec<_> = (unread.iter())
+            .map(|alone| &*self.objects[&alone.object.store_path].tree)
+            .collect();
+        let needed = memory(&trees, threads);
         let mut jobs = Ordered::new(threads, "comparing a shared object");
         let task = Arc::new(Task::counted("verifying store paths", unread.len() as u64));
         let different = Arc::new(Mutex::new(BTreeMap::new()));
         #[cfg(test)]
         let labeled = tree::LABELED.get();
-        for (Alone { object, .. }, largest) in unread.iter().zip(largest) {
+        for (Alone { object, .. }, needed) in unread.iter().zip(needed) {
             let shared = self.clone();
             let existing = existing.clone();
             let object = (*object).clone();
@@ -235,11 +241,7 @@ impl SharedObjects {
                     }
                 }
             };
-            // A file, its relocated bytes and those of another being compared can be in
-            // memory together.
-            let bytes = usize::try_from(*largest).unwrap_or(usize::MAX);
-            let bytes = bytes.saturating_mul(3).min(usize::MAX / 2);
-            if jobs.run(bytes, 2 * threads, Box::new(work)).is_err() {
+            if jobs.run(needed, 2 * threads, Box::new(work)).is_err() {
                 break;
             }
         }
@@ -260,7 +262,7 @@ impl SharedObjects {
         let objects: Vec<_> = (self.sources(wanted)?.into_iter())
             .map(|(object, _)| self.alone(object, manifests))
             .collect();
-        fingerprint::recording(manifests, &objects, |_| Ok(()), |(), _| true)
+        fingerprint::recording(manifests, &objects, || Ok(()), |(), _| true)
     }
 
     fn alone<'a>(&self, object: &'a StoreObject, manifests: &Path) -> Alone<'a> {
@@ -348,4 +350,57 @@ impl SharedObjects {
             .into();
         copy_some(&sources, &paths, prefix, state, None)
     }
+}
+
+/// How much memory the comparison of each of `trees` with what is installed can take.
+/// The originals decide: what is installed can be cut short, and is read in small
+/// pieces. One that can't be told takes all there is.
+fn memory(trees: &[&Path], threads: usize) -> Vec<usize> {
+    let one = |tree: &&Path| match largest(tree, 0) {
+        // A file, its relocated bytes and those of another being compared can be in
+        // memory together.
+        Ok(size) => {
+            usize::try_from(size).map_or(UNKNOWN, |size| size.saturating_mul(3).min(UNKNOWN))
+        }
+        Err(_) => UNKNOWN,
+    };
+    let chunk = trees.len().div_ceil(threads).max(1);
+    std::thread::scope(|scope| {
+        let parts: Vec<_> = (trees.chunks(chunk))
+            .map(|trees| {
+                let work = move || trees.iter().map(one).collect::<Vec<_>>();
+                let thread = std::thread::Builder::new().spawn_scoped(scope, work);
+                (trees.len(), thread)
+            })
+            .collect();
+        let part = |(count, thread): (usize, io::Result<std::thread::ScopedJoinHandle<'_, _>>)| {
+            let sizes = thread.ok().and_then(|thread| thread.join().ok());
+            sizes.unwrap_or_else(|| vec![UNKNOWN; count])
+        };
+        parts.into_iter().flat_map(part).collect()
+    })
+}
+
+/// More than the budget, so nothing else runs beside it. Small enough to add to.
+const UNKNOWN: usize = usize::MAX / 2;
+
+/// The size of the largest file in `tree`.
+fn largest(tree: &Path, depth: usize) -> io::Result<u64> {
+    let meta = tree.symlink_metadata()?;
+    if !meta.is_dir() {
+        return Ok(meta.len());
+    }
+    if depth > fingerprint::MAX_DEPTH {
+        return Err(unsupported("tree is too deep"));
+    }
+    let mut most = 0;
+    for entry in tree.read_dir()? {
+        most = most.max(largest(&entry?.path(), depth + 1)?);
+    }
+    Ok(most)
+}
+
+#[cfg(test)]
+pub(crate) fn needed(shared: &SharedObjects, store_path: &str) -> usize {
+    memory(&[&shared.objects[store_path].tree], 1)[0]
 }
