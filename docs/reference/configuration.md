@@ -99,7 +99,7 @@ extra-trusted-public-keys = my-team.cachix.org-1:BASE64_KEY=
 | `JDIX_ROOT` | Override the root directory for the private store and prefixes (useful when `$HOME` is long) |
 | `JDIX_CACHE_DIR` | Override the directory for downloaded sources and lock resolutions |
 | `JDIX_AUTO_GC` | Set to `false` or `0` to disable automatic garbage collection |
-| `JDIX_GC_GRACE_DAYS` | Days to keep unrooted store prefixes since last use before routine auto-GC (default `7`) |
+| `JDIX_GC_GRACE_DAYS` | Days to keep unrooted store prefixes and local builds since last use before routine auto-GC (default `7`) |
 | `JDIX_GC_INTERVAL_HOURS` | Minimum hours between routine auto-GC checks (default `24`) |
 | `JDIX_MIN_FREE` | Minimum free bytes on the store filesystem before auto-GC evicts oldest unrooted prefixes (`0` disables) |
 | `JDIX_MAX_FREE` | Target free bytes when `min-free` triggers auto-GC (`0` frees up to `min-free`) |

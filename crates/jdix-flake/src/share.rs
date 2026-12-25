@@ -385,7 +385,7 @@ fn replace(new: &Path, old: &Path) -> Result<()> {
 }
 
 /// Where tests stop this process.
-fn step(_name: &str) {
+pub(crate) fn step(_name: &str) {
     #[cfg(debug_assertions)]
     if std::env::var_os("JDIX_TEST_SHARE_KILL").is_some_and(|name| name == _name) {
         let _ =
