@@ -1,10 +1,10 @@
 //! Fill the source cache with locked nixpkgs store paths from a binary cache.
-use super::{Budget, Failure, Work, check_room};
+use super::{Budget, Failure, Work, check_room, too_much};
 use super::{FetchedSources, MAX_ENTRIES, MAX_NAR_BYTES, Received, SourceCache};
 use super::{authenticated_pins, cache};
 use crate::BuildError;
 use jdix_nix_eval::locked_inputs::Location;
-use jdix_store::source::{LimitExceeded, ReadNarError};
+use jdix_store::source::{LargeSource, LimitExceeded, ReadNarError};
 use jdix_store::{Client, derivation::FixedHash};
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -213,6 +213,14 @@ pub(super) fn substitute<R: Read>(
             )))),
             Err(err) => Err(err),
         };
+        let found = found.and_then(|archive| {
+            if budget.keep(&archive, archive.entries(), labels.len()) {
+                Ok(archive)
+            } else {
+                let most = LargeSource::MAX_NAR;
+                Err(too_much(&archive, label, "a substituted input", most))
+            }
+        });
         let archive = match found {
             Ok(archive) => archive,
             Err(err) => {
@@ -242,7 +250,6 @@ pub(super) fn substitute<R: Read>(
                 continue;
             }
         };
-        budget.keep(&archive, archive.entries(), labels.len());
         cache.store(nar_hash, &archive.nar()?)?;
         stored += 1;
     }

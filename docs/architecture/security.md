@@ -310,6 +310,11 @@ Every local build runs under `/usr/bin/sandbox-exec` with:
   - *Visible:* the names of the entries directly in these two directories, and all details that macOS gives when listing them, such as type, size, times, owner, permissions, Finder info, whether there are extended attributes, and how many entries a subdirectory has. None of the rules we tried hides them.
   - *Closed:* file contents, link targets, the names in subdirectories such as `/private/etc`, access control lists, and the names and values of extended attributes. A build cannot change or create an entry in the two directories, apart from its own files.
   - A build can save these names and details in its output, and a build with network access can use that output.
+- The same builds, and nothing else, may also list their own private store directory, because programs such as rsync open it to write to an output. It is a directory in `/tmp` that `jdix` makes for one build and removes afterwards.
+  - *Visible:* the names of the entries directly in it, and all details that macOS gives when listing them. These are the build's inputs, which it can read anyway, its outputs, and the files `.alive` and `.builder` of `jdix`. After the builder exits, there is also the `.done` directory described below.
+  - *Closed:* the contents, access control lists and extended attributes of `.alive` and `.builder`, everything inside `.done`, and the directory of a build at another path. A build cannot create, change, rename or delete anything there except its outputs.
+  - The rule is for the path, so a process that keeps running after its build could also list the directory of a later build at the same path.
+  - A build that lists this directory and writes the names into its output refers to those inputs, as on Linux. Such a build can fail if it limits its references or if the `jdix` folder has a long path.
 - Signals restricted to processes in the same sandbox (a build can still probe whether a PID exists)
 - All filesystem paths passed strictly as `-D` parameters rather than interpolated into profile text
 - `/usr/bin/env` trampoline to pass derivation variables safely across SIP

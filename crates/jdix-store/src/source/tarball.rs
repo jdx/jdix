@@ -25,7 +25,8 @@ pub use zip::nar_from_zip;
 
 /// Per-archive budgets. Both are capped at the store's own limits:
 /// [super::LargeSource::MAX_NAR] (1 GiB on 64-bit, 512 MiB on 32-bit) of NAR
-/// bytes and 400,000 entries.
+/// bytes and 400,000 entries. Functions for archives that stay in a file allow
+/// [super::LargeSource::MAX_FILE_NAR] instead, and say so.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TarballLimits {
     /// Maximum size of the resulting uncompressed NAR.
@@ -204,10 +205,11 @@ fn read_counted(archive: &[u8], limits: TarballLimits, work: &mut TarballWork) -
 fn read_packed(
     archive: Packed<'_>,
     limits: TarballLimits,
+    most: usize,
     spool: Option<Spool>,
     work: &mut TarballWork,
 ) -> io::Result<Tree> {
-    let mut tree = Tree::new(limits);
+    let mut tree = Tree::up_to(most, limits);
     tree.spool = spool;
     count(tree, archive, work)
 }
@@ -732,6 +734,8 @@ struct Tree {
     root: BTreeMap<Vec<u8>, Node>,
     entries: usize,
     content: usize,
+    // Names and link targets, which stay in memory.
+    held: usize,
     // Zeros that a sparse file has and the archive does not.
     holes: usize,
     // Keep regular-file bytes in one buffer (spilling to a temp file when
@@ -750,16 +754,22 @@ struct Tree {
 
 impl Tree {
     fn new(limits: TarballLimits) -> Self {
+        Self::up_to(super::LargeSource::MAX_NAR, limits)
+    }
+
+    // `most` bounds the NAR besides `limits`.
+    fn up_to(most: usize, limits: TarballLimits) -> Self {
         Self {
             // Counted separately if it becomes the result's root.
             root: BTreeMap::new(),
             entries: 0,
             content: 0,
+            held: 0,
             holes: 0,
             data: Data::new(),
             top: None,
             limits: TarballLimits {
-                nar_bytes: limits.nar_bytes.min(super::LargeSource::MAX_NAR),
+                nar_bytes: limits.nar_bytes.min(most),
                 entries: limits.entries.min(nar::MAX_NODES),
             },
             #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -881,6 +891,7 @@ impl Tree {
                     return Err(invalid("invalid source archive link target"));
                 }
                 self.charge(target.len())?;
+                hold(&mut self.held, target.len())?;
                 Node::Symlink(target)
             }
             tar::EntryType::Link => {
@@ -942,6 +953,7 @@ impl Tree {
         let limits = self.limits;
         let entries = &mut self.entries;
         let content = &mut self.content;
+        let held = &mut self.held;
         let top = &mut self.top;
         // Each new node retains its name. Charge it with the contents. A lone
         // top-level directory is stripped with its name, so a top-level name
@@ -962,6 +974,7 @@ impl Tree {
                 }
                 _ => name.len(),
             };
+            hold(held, name.len())?;
             *content = content
                 .checked_add(charge)
                 .filter(|total| *total <= limits.nar_bytes)
@@ -994,6 +1007,15 @@ impl Tree {
             },
         }
     }
+}
+
+// Count bytes that stay in memory even if the contents and the NAR do not.
+fn hold(held: &mut usize, len: usize) -> io::Result<()> {
+    *held = held
+        .checked_add(len)
+        .filter(|total| *total <= super::LargeSource::MAX_NAR)
+        .ok_or_else(content_limit)?;
+    Ok(())
 }
 
 // Split a raw archive path. Leading "./" and repeated or trailing slashes are

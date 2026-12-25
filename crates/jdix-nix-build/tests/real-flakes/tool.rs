@@ -56,6 +56,24 @@ impl SourceCache for DirCache {
         write_atomic(&self.path(nar_hash), nar)
     }
 
+    // As the CLI does, keep a large input in files, which allows more than 1 GiB.
+    fn spool(&self) -> Option<jdix_store::source::Spool> {
+        Some(jdix_store::source::Spool::new(&self.0))
+    }
+
+    fn store_file(&self, nar_hash: &str, nar: &fs::File) -> io::Result<()> {
+        let path = self.path(nar_hash);
+        let tmp = write_temp(&path, b"")?;
+        let mut from = nar;
+        let copied = io::Seek::rewind(&mut from)
+            .and_then(|()| io::copy(&mut from, &mut fs::File::create(&tmp)?))
+            .and_then(|_| fs::rename(&tmp, &path));
+        if copied.is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+        copied
+    }
+
     // Entries are replaced only by rename, never written in place.
     fn open_file(&self, nar_hash: &str) -> io::Result<Option<fs::File>> {
         match fs::File::open(self.path(nar_hash)) {

@@ -39,7 +39,7 @@ pub trait SourceCache {
     /// With a directory, a large input is never held in memory as a whole while
     /// it is downloaded, unpacked and stored. Use a private directory on the
     /// disk of the cache. The default, None, keeps downloads and their NARs in
-    /// memory.
+    /// memory. A cache with a directory has to override [Self::store_file] too.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn spool(&self) -> Option<jdix_store::source::Spool> {
         None
@@ -48,11 +48,21 @@ pub trait SourceCache {
     /// Like [Self::store], from a file in [Self::spool] that holds the verified
     /// input. The file has no name. A cache can give it one, or copy it. The
     /// input stays in use, so never write to the file. Read it with positional
-    /// reads. The default reads it into memory for [Self::store].
+    /// reads. The default reads it into memory for [Self::store], so it refuses a
+    /// file over [LargeSource::MAX_NAR](jdix_store::source::LargeSource::MAX_NAR)
+    /// with [io::ErrorKind::FileTooLarge]. Such an input is then left out if nothing
+    /// needs it, as with a full disk.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn store_file(&self, nar_hash: &str, nar: &File) -> io::Result<()> {
         use std::os::unix::fs::FileExt;
-        let size = usize::try_from(nar.metadata()?.len()).map_err(io::Error::other)?;
+        let size = nar.metadata()?.len();
+        if size > jdix_store::source::LargeSource::MAX_NAR as u64 {
+            return Err(io::Error::new(
+                io::ErrorKind::FileTooLarge,
+                "this cache cannot store an input that is too large for memory",
+            ));
+        }
+        let size = usize::try_from(size).map_err(io::Error::other)?;
         let mut bytes = vec![0; size];
         nar.read_exact_at(&mut bytes, 0)?;
         self.store(nar_hash, &bytes)
@@ -165,7 +175,21 @@ pub(super) enum Cached<'a> {
     Reader(Box<dyn Read + 'a>),
 }
 
-/// Prefer a file for a directory input while `keep` allows retaining one.
+impl Cached<'_> {
+    /// The size of an entry that is a file, or 0.
+    pub(super) fn file_size(&self) -> usize {
+        match self {
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            Self::File(entry) => entry.metadata().map_or(0, |entry| {
+                usize::try_from(entry.len()).unwrap_or(usize::MAX)
+            }),
+            Self::Reader(_) => 0,
+        }
+    }
+}
+
+/// Prefer a file for a directory input while `keep` allows retaining one, and
+/// always for one that is too large for memory. Few of those fit into a lock.
 /// A regular-file input is small and always read into memory, as is a
 /// directory input once no more files may stay open: its file is then read
 /// like a stream and closed. A failed [SourceCache::open_file] falls back
@@ -179,7 +203,8 @@ pub(super) fn open<'a>(
 ) -> io::Result<Option<Cached<'a>>> {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     if !file && let Ok(Some(mut entry)) = cache.open_file(hash) {
-        if keep {
+        let size = entry.metadata().map_or(0, |entry| entry.len());
+        if keep || size > jdix_store::source::LargeSource::MAX_NAR as u64 {
             return Ok(Some(Cached::File(entry)));
         }
         // Positional reads ignore the cursor; a stream starts from it.
@@ -216,7 +241,7 @@ pub(super) fn verify(
 ) -> Result<(PinnedArchive, usize), Failure> {
     let archive = match cached {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        Cached::File(entry) => limits.read_nar_file(entry, hash),
+        Cached::File(entry) => limits.read_large_nar_file(entry, hash),
         Cached::Reader(reader) if file => limits.read_file_nar(reader, hash),
         Cached::Reader(reader) => limits.read_nar(reader, hash),
     }

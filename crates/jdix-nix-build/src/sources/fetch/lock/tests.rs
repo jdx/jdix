@@ -3322,3 +3322,45 @@ fn updating_without_a_link_writes_a_lock_that_evaluates() {
     locked.remove("narHash");
     evaluate(&lock.to_string()).unwrap_err();
 }
+
+// An archive in a file with one wrong byte in each file that is over `max`, so that
+// reading one of those fails.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn unreadable_over(max: usize, files: &[(&str, usize)]) -> PinnedArchive {
+    use std::os::unix::fs::FileExt;
+    let bodies: Vec<_> = files.iter().map(|(_, len)| vec![b'#'; *len]).collect();
+    let entries = files.iter().zip(&bodies);
+    let nar = jdix_store::source::nar_from_files(
+        entries.map(|((path, _), body)| (*path, body.as_slice(), false)),
+    )
+    .unwrap();
+    let mut file = tempfile::tempfile().unwrap();
+    file.write_all(&nar).unwrap();
+    let archive = TarballLimits::default()
+        .read_large_nar_file(
+            file.try_clone().unwrap(),
+            &jdix_store::source::nar_hash(&nar),
+        )
+        .unwrap();
+    for body in bodies.iter().filter(|body| body.len() > max) {
+        let at = nar.windows(body.len()).position(|part| part == body);
+        file.write_all_at(b"!", at.unwrap() as u64).unwrap();
+    }
+    archive
+}
+
+#[test]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn a_flake_file_over_its_limit_is_not_read() {
+    for (nix, lock, large) in [
+        (MAX_FLAKE_NIX + 1, 1, "flake.nix"),
+        (1, MAX_FLAKE_LOCK + 1, "flake.lock"),
+    ] {
+        let archive = unreadable_over(MAX_FLAKE_NIX, &[("flake.lock", lock), ("flake.nix", nix)]);
+        let tree = archive.index().unwrap();
+        let read = tree.file(large).unwrap_err();
+        assert!(read.to_string().contains("changed"), "{read}");
+        let err = read_flake_in(&tree, "", "dep").err().unwrap().to_string();
+        assert_eq!(err, format!("input 'dep': '{large}' is too large"));
+    }
+}
