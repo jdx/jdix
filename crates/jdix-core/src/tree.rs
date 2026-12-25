@@ -21,6 +21,8 @@ fn invalid(message: &str) -> io::Error {
 /// the walk holds one directory open: it returns to a parent through the
 /// child's `..`, checked against the parent it left. The ancestors of `path`
 /// are resolved as usual.
+///
+/// Several can remove the same tree at once. Each returns once it is gone.
 pub fn remove(path: &Path) -> io::Result<()> {
     let name = path
         .file_name()
@@ -31,15 +33,25 @@ pub fn remove(path: &Path) -> io::Result<()> {
     };
     // The parent may allow search and write but not read (mode 0300).
     let flags = search_only() | OFlags::DIRECTORY | OFlags::CLOEXEC;
-    let removed = openat(CWD, parent, flags, Mode::empty())
-        .map_err(io::Error::from)
-        .and_then(|parent| remove_in(parent, name));
-    match removed {
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
-        result => result,
+    let parent = match openat(CWD, parent, flags, Mode::empty()) {
+        Err(Errno::NOENT) => return Ok(()),
+        parent => parent?,
+    };
+    for _ in 0..MAX_STARTS {
+        match remove_in(parent.try_clone()?, name) {
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            result => return result,
+        }
     }
+    Err(invalid("directories keep vanishing during removal"))
 }
 
+/// Each new start needs a directory that someone else removed, so this is far more
+/// than a tree that others only remove from can cause in practice.
+const MAX_STARTS: usize = 100_000;
+
+/// Remove `name` in `parent`. NotFound only if someone else removed the directory
+/// that the walk was in, from where nothing leads back to the tree.
 fn remove_in(parent: OwnedFd, name: &OsStr) -> io::Result<()> {
     // The directory `current` holds, with the entries still to remove from
     // it and its own name in the directory below it on the stack.
@@ -80,7 +92,11 @@ fn remove_in(parent: OwnedFd, name: &OsStr) -> io::Result<()> {
         // enough, as for the top, which need not be readable.
         let id = levels.last().unwrap().id;
         current = reopen_parent_with(&current, id, search_only())?;
-        unlinkat(&current, &name, AtFlags::REMOVEDIR)?;
+        match unlinkat(&current, &name, AtFlags::REMOVEDIR) {
+            // Someone else removed it.
+            Err(Errno::NOENT) => {}
+            result => result?,
+        }
     }
 }
 
@@ -141,6 +157,10 @@ fn open_up(parent: &OwnedFd, name: &OsStr, stat: &Stat) -> io::Result<()> {
         let dir = openat(parent, name, flags, Mode::empty())?;
         if identity(&fstat(&dir)?) != identity(stat) {
             return Err(invalid("directory replaced during removal"));
+        }
+        // This needs search permission.
+        if rustix::fs::chmodat(&dir, ".", mode, AtFlags::empty()).is_ok() {
+            return Ok(());
         }
         let link = format!("/proc/self/fd/{}", dir.as_raw_fd());
         rustix::fs::chmod(link.as_str(), mode).map_err(|error| match error {
@@ -271,7 +291,7 @@ mod tests {
     #[test]
     fn a_directory_replaced_by_a_link_is_an_error() {
         // Also one that has to be opened up first.
-        for sealed in [0o555, 0o000] {
+        for sealed in [0o555, 0o300, 0o000] {
             let dir = tempfile::tempdir().unwrap();
             let (tree, outside) = fixture(dir.path());
             set_mode(&tree.join("a/b"), sealed);
@@ -350,6 +370,30 @@ mod tests {
         remove(&tree).unwrap();
         BEFORE_OPEN.set(None);
         assert!(!tree.exists());
+    }
+
+    #[test]
+    fn a_tree_is_gone_after_each_of_several_removals() {
+        let dir = tempfile::tempdir().unwrap();
+        let tree = dir.path().join("tree");
+        for _ in 0..50 {
+            for path in ["a/b/c/d", "a/b/e", "a/f", "g/h", "i"] {
+                let path = tree.join(path);
+                fs::create_dir_all(&path).unwrap();
+                fs::write(path.join("file"), "").unwrap();
+                set_mode(&path, 0o555);
+            }
+            let start = std::sync::Barrier::new(4);
+            std::thread::scope(|scope| {
+                for _ in 0..4 {
+                    scope.spawn(|| {
+                        start.wait();
+                        remove(&tree).unwrap();
+                        assert!(tree.symlink_metadata().is_err());
+                    });
+                }
+            });
+        }
     }
 
     /// Deeper than any path may be long.
