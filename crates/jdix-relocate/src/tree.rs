@@ -728,7 +728,7 @@ pub(crate) enum Copied {
 /// An existing image to compare once a private copy of the expected bytes
 /// is signed.
 #[cfg(target_os = "macos")]
-struct Reused {
+pub(crate) struct Reused {
     staged: binary::Staged,
     input: std::path::PathBuf,
     output: std::path::PathBuf,
