@@ -54,12 +54,13 @@ pub(crate) struct Limits {
 // too: pub2nix builds each Flutter app's dependency list as a chain of
 // `previous ++ [ name ]` thunks, two units per package.
 const NIXPKGS_DEPTH: usize = 20_480;
-// Measured on Linux and macOS over 52 kinds of endless recursion: one unit takes
-// up to 38 KiB of stack in a debug build, 2.1 KiB in a release build and
-// 4.9 KiB in one with opt-level "z", which a caller of this library may
-// choose. The whole depth so needs 770, 42 and 98 MiB. Keep a margin of 1.5
-// above each. A test checks the margin of the profile that it is built with.
-// Only the part that an evaluation uses takes memory.
+// Measured on x86_64 Linux over 281 kinds of deep nesting: one unit takes up to
+// 28 KiB of stack in a debug build, 2.2 KiB in a release build and 4.2 KiB in
+// one with opt-level "z", which a caller of this library may choose. The whole
+// depth so needs 560, 44 and 84 MiB. Keep a margin of 1.5 above each. A test
+// checks the margin of the profile that it is built with. A build without
+// optimization and without debug assertions is not covered. Only the part that
+// an evaluation uses takes memory.
 const NIXPKGS_STACK: usize = if cfg!(debug_assertions) {
     1280 << 20
 } else if cfg!(target_pointer_width = "32") {
@@ -550,6 +551,60 @@ mod tests {
         ),
     ];
 
+    // Members that each need the one before them, without a call for each: an
+    // operation on `v`, and what the first `v` is. Replaced operators are here
+    // because they take more stack than others for the same depth.
+    const CHAINS: &[(&str, &str)] = &[
+        ("1 + v", "0"),
+        ("{ a = v.a; }", "{ a = 1; }"),
+        ("builtins.head (builtins.split \"a\" v)", "\"x\""),
+        ("builtins.head (builtins.match \"(.*)\" v)", "\"x\""),
+        ("builtins.replaceStrings [ \"a\" ] [ \"b\" ] v", "\"x\""),
+        ("builtins.toFile \"a\" v", "\"x\""),
+        ("builtins.toJSON v", "1"),
+        (
+            "builtins.head (builtins.attrNames (builtins.groupBy (_: v) [ 1 ]))",
+            "\"x\"",
+        ),
+        ("toString [ [ [ [ [ [ v ] ] ] ] ] ]", "\"x\""),
+        ("toString { outPath.outPath.outPath.outPath = v; }", "\"x\""),
+        ("{ __functor = _: _: v; } 1", "1"),
+        (
+            "(derivation { name = \"x\"; system = \"x\"; builder = \"x\"; y = v; }).drvPath",
+            "\"x\"",
+        ),
+        ("let __sub = a: b: a + b; in v - 1", "1"),
+        ("let __sub = builtins.seq; in v - 1", "1"),
+        ("let __sub = builtins.deepSeq; in v - 1", "1"),
+        ("let __sub = builtins.trace; in \"a\" - v", "1"),
+        ("let __sub = builtins.elem; in 1 - v", "[ 1 ]"),
+        (
+            "let __sub = builtins.getAttr; in { a = \"a\" - v; }",
+            "{ a = 1; }",
+        ),
+        (
+            "let __sub = builtins.split; in builtins.head (\"a\" - v)",
+            "\"x\"",
+        ),
+        (
+            "let __sub = builtins.replaceStrings [ \"a\" ]; in [ \"b\" ] - v",
+            "\"x\"",
+        ),
+        (
+            "let __sub = builtins.hashString; in \"sha256\" - v",
+            "\"x\"",
+        ),
+        ("let __lessThan = builtins.seq; in v < 1", "1"),
+        ("let __nixPath = v; __findFile = builtins.seq; in <a>", "1"),
+    ];
+
+    fn chain((operation, first): (&str, &str)) -> String {
+        format!(
+            "(builtins.foldl' ({{ v }}: _: {{ v = {operation}; }}) {{ v = {first}; }}
+              (builtins.genList (x: x) 30000)).v"
+        )
+    }
+
     #[test]
     fn endless_recursion_stops_with_stack_to_spare() {
         // The same share of the depth and of two thirds of the stack. That
@@ -558,9 +613,10 @@ mod tests {
         let mut limits = ClosureProfile::Nixpkgs.limits();
         limits.depth /= 8;
         limits.stack_bytes = limits.stack_bytes / 8 * 2 / 3;
-        for (kind, source) in ENDLESS {
-            let result = Nix2_36.print_within(&Expression::new(source), &limits);
-            assert_eq!(result.unwrap_err().root(), &Error::Limit, "{kind}");
+        let endless = ENDLESS.iter().map(|(_, source)| source.to_string());
+        for source in endless.chain(CHAINS.iter().map(|&kind| chain(kind))) {
+            let result = Nix2_36.print_within(&Expression::new(&source), &limits);
+            assert_eq!(result.unwrap_err().root(), &Error::Limit, "{source}");
         }
     }
 
@@ -575,8 +631,14 @@ mod tests {
         std::thread::scope(|scope| {
             let small = std::thread::Builder::new().stack_size(128 * 1024);
             let caller = small.spawn_scoped(scope, || {
-                let nested = "let f = n: if n == 0 then 0 else 1 + f (n - 1); in f 9999";
-                assert_eq!(eval(nested), Ok(()));
+                for operators in [
+                    "",
+                    "__sub = a: b: builtins.sub a b;",
+                    "__sub = builtins.sub;",
+                ] {
+                    let nested = "f = n: if n == 0 then 0 else 1 + f (n - 1); in f 9999";
+                    assert_eq!(eval(&format!("let {operators} {nested}")), Ok(()));
+                }
                 let endless = eval("let f = x: 1 + f (x + 1); in f 0");
                 assert_eq!(endless.unwrap_err().root(), &Error::Limit);
             });

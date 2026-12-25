@@ -217,7 +217,9 @@ impl<'a> Eval<'a> {
                 let scope = self.bind_argument(&lambda.param, arg, &env, depth)?;
                 self.evaluate(&lambda.body, &scope, depth + 1)
             }
-            Head::Primitive(op) => self.apply_primitive(op, arg, depth),
+            // A builtin takes about as much stack as the operation that calls it,
+            // so it counts for itself.
+            Head::Primitive(op) => self.apply_primitive(op, arg, depth + 1),
             Head::Set(fields) => {
                 let id = self
                     .lookup(&fields, "__functor")?
