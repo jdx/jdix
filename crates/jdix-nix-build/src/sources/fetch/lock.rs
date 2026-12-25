@@ -19,7 +19,7 @@ use super::{
 };
 use crate::BuildError;
 use declare::Declaration;
-use graph::{Edge, Flat, Graph, Node, ROOT};
+use graph::{Edge, Flat, Graph, Node, PathBudget, ROOT};
 use jdix_core::printable::printable_text;
 use jdix_nix_eval::locked_inputs::{Forge, flake_directory};
 use jdix_store::source::{
@@ -325,6 +325,7 @@ impl FlakeLocker {
             graph: Graph::empty(),
             olds: Vec::new(),
             overrides: BTreeMap::new(),
+            paths: PathBudget::new(),
             update: &self.update,
             spool: self.spool.as_ref(),
             copied: HashMap::new(),
@@ -373,7 +374,7 @@ impl FlakeLocker {
         let keeps = old.is_some() && self.update != Update::All;
         let root_old = keeps.then_some((0, ROOT));
         let declarations = declare::inputs(&self.flake_nix, &root_dir.unwrap_or_default())?;
-        let wants = resolver.declared(ROOT, &[], declarations);
+        let wants = resolver.declared(ROOT, &[], declarations)?;
         resolver.compute(ROOT, wants, &[], root_old.as_slice(), true, None)?;
         Ok((resolver, old))
     }
@@ -770,6 +771,8 @@ struct Resolver<'a, S> {
     graph: Graph,
     olds: Vec<OldLock>,
     overrides: BTreeMap<Vec<String>, Override>,
+    // For the paths in `overrides`, and those that inputs follow.
+    paths: PathBudget,
     update: &'a Update,
     spool: Option<&'a Spool>,
     // Old nodes already copied, so shared nodes stay shared.
@@ -806,14 +809,17 @@ where
         id: usize,
         prefix: &[String],
         declarations: BTreeMap<String, Declaration>,
-    ) -> BTreeMap<String, Want> {
+    ) -> Result<BTreeMap<String, Want>, BuildError> {
         let mut wants = BTreeMap::new();
         let origin = Origin::declared(prefix, self.entries[id].downloaded);
         for (name, declaration) in declarations {
             let path = [prefix, std::slice::from_ref(&name)].concat();
-            self.collect_overrides(&path, &declaration.inputs, prefix, origin.downloaded);
+            self.collect_overrides(&path, &declaration.inputs, prefix, origin.downloaded)?;
             let want = match declaration.follows {
-                Some(follows) => Want::Follows([prefix, &follows].concat()),
+                Some(follows) => {
+                    self.pay(prefix, &follows)?;
+                    Want::Follows([prefix, &follows].concat())
+                }
                 None => Want::Input(WantedInput {
                     original: declaration.reference.unwrap_or_else(|| indirect(&name)),
                     replaced_by: None,
@@ -827,7 +833,14 @@ where
             };
             wants.insert(name, want);
         }
-        wants
+        Ok(wants)
+    }
+
+    // Before keeping the path of `below` below `above`.
+    fn pay(&mut self, above: &[String], below: &[String]) -> Result<(), BuildError> {
+        self.paths
+            .take(above.iter().chain(below))
+            .ok_or_else(declare::too_long)
     }
 
     fn collect_overrides(
@@ -836,16 +849,21 @@ where
         nested: &BTreeMap<String, Declaration>,
         base: &[String],
         downloaded: bool,
-    ) {
+    ) -> Result<(), BuildError> {
         for (name, declaration) in nested {
+            self.pay(path, std::slice::from_ref(name))?;
+            if let Some(follows) = &declaration.follows {
+                self.pay(base, follows)?;
+            }
             let path = [path, std::slice::from_ref(name)].concat();
             let incoming = Override::declared(declaration, base, downloaded);
             self.overrides
                 .entry(path.clone())
                 .or_default()
                 .merge(incoming);
-            self.collect_overrides(&path, &declaration.inputs, base, downloaded);
+            self.collect_overrides(&path, &declaration.inputs, base, downloaded)?;
         }
+        Ok(())
     }
 
     /// Fill the inputs of node `id` at `prefix`. `old` lists the matching
@@ -1091,7 +1109,9 @@ where
                 self.keep_overrides(path)?;
             }
             let place = fetched.place_for(&declarations);
-            let wants = self.declared(id, path, declarations);
+            let wants = self
+                .declared(id, path, declarations)
+                .map_err(|err| in_input(path, err))?;
             self.compute(id, wants, path, old.as_slice(), true, place)?;
         }
         Ok(id)
@@ -1297,7 +1317,9 @@ where
             let mut olds = vec![(lock, node)];
             olds.extend(self.own_lock(id, path, fetched.flake_lock.as_deref())?);
             let place = fetched.place_for(&declarations);
-            let wants = self.declared(id, path, declarations);
+            let wants = self
+                .declared(id, path, declarations)
+                .map_err(|err| in_input(path, err))?;
             self.compute(id, wants, path, &olds, true, place)?;
         } else {
             self.compute(id, wants, path, &[(lock, node)], false, None)?;
@@ -1406,7 +1428,9 @@ where
             if !declarations.is_empty() {
                 self.keep_overrides(path)?;
             }
-            let wants = self.declared(id, path, declarations);
+            let wants = self
+                .declared(id, path, declarations)
+                .map_err(|err| in_input(path, err))?;
             self.compute(id, wants, path, &olds, true, Some(place))?;
         }
         Ok(id)
@@ -1620,6 +1644,17 @@ where
         };
         let downloaded = self.entries[self.open[flake.len()].node].downloaded;
         let rules = declare::overrides(&flake_nix, &dir).map_err(|err| in_input(flake, err))?;
+        for (input, declaration) in &rules {
+            self.pay(flake, input).map_err(|err| in_input(flake, err))?;
+            if let Ok(Declaration {
+                follows: Some(follows),
+                ..
+            }) = declaration
+            {
+                self.pay(flake, follows)
+                    .map_err(|err| in_input(flake, err))?;
+            }
+        }
         Ok(rules
             .into_iter()
             .map(|(input, declaration)| {

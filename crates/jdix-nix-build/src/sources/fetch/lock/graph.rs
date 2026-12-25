@@ -10,10 +10,29 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 pub(super) const ROOT: usize = 0;
 const MAX_NODES: usize = 10_000;
-// For all paths that [Graph::flatten] returns.
+// For all input paths that are kept at one time.
 const MAX_PATH_BYTES: usize = 64 << 20;
 // Follows edges taken while resolving one path. More means a cycle.
 const MAX_FOLLOWS_HOPS: usize = 256;
+
+/// What is left for input paths. Inputs below each other repeat the names above
+/// them, so the paths can be far longer than the file that names them. More than
+/// this is refused, which is more than any real flake or lock has.
+pub(super) struct PathBudget(usize);
+
+impl PathBudget {
+    pub(super) fn new() -> Self {
+        Self(MAX_PATH_BYTES)
+    }
+
+    /// Pay for a path with these names. `None` if too little is left.
+    pub(super) fn take<'a>(&mut self, names: impl IntoIterator<Item = &'a String>) -> Option<()> {
+        for name in names {
+            self.0 = self.0.checked_sub(name.len() + size_of::<String>())?;
+        }
+        Some(())
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Edge {
@@ -252,11 +271,10 @@ impl Graph {
     }
 
     /// Every input path reachable from the root and its edge, visiting each
-    /// node's inputs once, through the first path that reaches it. Nodes below each
-    /// other repeat the names above them, so the paths can be far longer than the lock.
-    /// Refuse more than any real lock has.
+    /// node's inputs once, through the first path that reaches it. See
+    /// [PathBudget].
     pub(super) fn flatten(&self) -> Result<BTreeMap<Vec<String>, Flat<'_>>, BuildError> {
-        let mut left = MAX_PATH_BYTES;
+        let mut budget = PathBudget::new();
         let mut out = BTreeMap::new();
         let mut seen = HashSet::from([ROOT]);
         let mut prefix: Vec<String> = Vec::new();
@@ -267,13 +285,10 @@ impl Graph {
                 prefix.pop();
                 continue;
             };
-            let mut path = Vec::with_capacity(prefix.len() + 1);
-            for part in prefix.iter().chain([name]) {
-                left = left
-                    .checked_sub(part.len() + size_of::<String>())
-                    .ok_or_else(|| invalid("its inputs are nested too deeply"))?;
-                path.push(part.clone());
-            }
+            budget
+                .take(prefix.iter().chain([name]))
+                .ok_or_else(|| invalid("its inputs are nested too deeply"))?;
+            let path = [prefix.as_slice(), std::slice::from_ref(name)].concat();
             match edge {
                 Edge::Node(child) => {
                     out.insert(path, Flat::Locked(&self.nodes[*child].locked));

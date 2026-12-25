@@ -375,6 +375,44 @@ fn deep_locks_need_little_memory() {
     assert!(peak() - before < LIMIT);
 }
 
+// Every override below an input repeats that input's name.
+#[test]
+fn long_names_of_overrides_are_bounded() {
+    let flake = |name: usize, count: usize, value: &str| {
+        let name = "n".repeat(name);
+        let below: String = (0..count).map(|i| format!("a{i} = {value}; ")).collect();
+        format!("{{ inputs.{name}.inputs = {{ {below}}}; outputs = _: {{ }}; }}")
+    };
+    let resolve = |flake: &str| {
+        let locker = FlakeLocker::new(flake, None);
+        let outcome = locker.resolve(|_| -> io::Result<io::Empty> { panic!("asked") });
+        outcome.unwrap_err().to_string()
+    };
+    let refused = "flake.nix: the names of its inputs and of the overrides below them are too long";
+    let long = flake(100_000, 1_000, "{ }");
+    assert_eq!(resolve(&long), refused);
+    let error = declare::overrides(&long, "").unwrap_err().to_string();
+    assert_eq!(error, refused);
+    let error = declare::references(&long, "").unwrap_err().to_string();
+    assert_eq!(error, refused);
+
+    // An input that follows another one keeps that path, too.
+    let target = "t/".repeat(7_000);
+    let long = flake(1, 400, "{ follows = f; }").replacen(
+        "{ inputs",
+        &format!("let f = \"{target}t\"; in {{ inputs"),
+        1,
+    );
+    assert_eq!(resolve(&long), refused);
+
+    // Far more than any real flake has.
+    let large = flake(200, 5_000, "{ follows = \"\"; }");
+    // It gets as far as the input itself, which has no reference.
+    let error = resolve(&large);
+    assert!(error.starts_with("not supported: input 'nnn"), "{error}");
+    assert_eq!(declare::overrides(&large, "").unwrap().len(), 5_000);
+}
+
 #[test]
 fn an_old_lock_that_is_too_large_only_costs_the_list_of_changes() {
     let github = json!({ "type": "github", "owner": "o", "repo": "r" });

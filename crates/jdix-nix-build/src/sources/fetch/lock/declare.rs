@@ -2,6 +2,7 @@
 //! `inputs` attribute with the in-memory evaluator. The outputs function is
 //! never called.
 
+use super::graph::PathBudget;
 use super::reference::{self, Attrs};
 use super::{indirect, own};
 use crate::BuildError;
@@ -31,6 +32,11 @@ pub(super) struct Declaration {
     pub argument: bool,
     /// `inputs.NAME.inputs.CHILD…` overrides.
     pub inputs: BTreeMap<String, Declaration>,
+}
+
+/// For a [PathBudget] that is used up.
+pub(super) fn too_long() -> BuildError {
+    invalid("the names of its inputs and of the overrides below them are too long")
 }
 
 fn invalid(reason: impl std::fmt::Display) -> BuildError {
@@ -78,9 +84,10 @@ pub(super) fn references(
     dir: &str,
 ) -> Result<Vec<(Vec<String>, Attrs)>, BuildError> {
     let mut out = Vec::new();
+    let mut budget = PathBudget::new();
     for (name, value) in evaluate(flake_nix, dir)? {
         if name != "self" {
-            collect_references(vec![name], value, &mut out);
+            collect_references(vec![name], value, &mut budget, &mut out)?;
         }
     }
     Ok(out)
@@ -93,39 +100,48 @@ type NamedOverride = (Vec<String>, Result<Declaration, String>);
 /// comes with the reason, which matters only to a caller that needs it.
 pub(super) fn overrides(flake_nix: &str, dir: &str) -> Result<Vec<NamedOverride>, BuildError> {
     let mut out = Vec::new();
+    let mut budget = PathBudget::new();
     for (name, value) in evaluate(flake_nix, dir)? {
         if name != "self" {
-            collect_overrides(vec![name], value, &mut out);
+            collect_overrides(vec![name], value, &mut budget, &mut out)?;
         }
     }
     Ok(out)
 }
 
-fn collect_overrides(path: Vec<String>, value: Value, out: &mut Vec<NamedOverride>) {
+fn collect_overrides(
+    path: Vec<String>,
+    value: Value,
+    budget: &mut PathBudget,
+    out: &mut Vec<NamedOverride>,
+) -> Result<(), BuildError> {
     // The first name is an input of the flake itself.
     let is_override = path.len() > 1;
     let Value::Attrs(mut fields) = value else {
         if is_override {
             out.push((path, Err("it is not an attribute set".to_owned())));
         }
-        return;
+        return Ok(());
     };
     if path.len() - 1 > MAX_DEPTH {
         out.push((
             path,
             Err("input overrides are nested too deeply".to_owned()),
         ));
-        return;
+        return Ok(());
     }
     match fields.remove("inputs") {
         Some(Value::Attrs(children)) => {
             for (name, value) in children {
-                collect_overrides([path.as_slice(), &[name]].concat(), value, out);
+                budget
+                    .take(path.iter().chain([&name]))
+                    .ok_or_else(too_long)?;
+                collect_overrides([path.as_slice(), &[name]].concat(), value, budget, out)?;
             }
         }
         Some(_) if is_override => {
             out.push((path, Err("its 'inputs' is not an attribute set".to_owned())));
-            return;
+            return Ok(());
         }
         _ => {}
     }
@@ -134,6 +150,7 @@ fn collect_overrides(path: Vec<String>, value: Value, out: &mut Vec<NamedOverrid
             declaration(&path.join("/"), &Value::Attrs(fields), 0).map_err(|err| err.to_string());
         out.push((path, declaration));
     }
+    Ok(())
 }
 
 // Evaluate `inputs`. A path literal as a URL stops that. Put the relative path in its
@@ -230,20 +247,28 @@ fn evaluate_in(flake_nix: &str, dir: &str, expression: &str) -> Option<Value> {
         .ok()
 }
 
-fn collect_references(path: Vec<String>, value: Value, out: &mut Vec<(Vec<String>, Attrs)>) {
+fn collect_references(
+    path: Vec<String>,
+    value: Value,
+    budget: &mut PathBudget,
+    out: &mut Vec<(Vec<String>, Attrs)>,
+) -> Result<(), BuildError> {
     let Value::Attrs(mut fields) = value else {
-        return;
+        return Ok(());
     };
     if path.len() - 1 > MAX_DEPTH {
-        return;
+        return Ok(());
     }
     if let Some(Value::Attrs(children)) = fields.remove("inputs") {
         for (name, value) in children {
-            collect_references([path.as_slice(), &[name]].concat(), value, out);
+            budget
+                .take(path.iter().chain([&name]))
+                .ok_or_else(too_long)?;
+            collect_references([path.as_slice(), &[name]].concat(), value, budget, out)?;
         }
     }
     let Ok(declared) = declaration(&path.join("/"), &Value::Attrs(fields), 0) else {
-        return;
+        return Ok(());
     };
     // An input without a reference has its name looked up in a registry.
     let named = || match path.as_slice() {
@@ -253,6 +278,7 @@ fn collect_references(path: Vec<String>, value: Value, out: &mut Vec<(Vec<String
     if let Some(reference) = declared.reference.clone().or_else(named) {
         out.push((path, reference));
     }
+    Ok(())
 }
 
 // A relative path as a URL, as Nix locks it. Any other first component without a
