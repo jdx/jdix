@@ -5,6 +5,8 @@ use crate::sharing::{COPY, build, collecting, command, fixture, names, record, s
 use crate::support::{Fixture, assert_success, stderr, stdout};
 use sha2::{Digest, Sha256};
 use std::fs;
+#[cfg(target_os = "linux")]
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -93,6 +95,12 @@ fn a_question_about_a_package_does_not_fail() {
 /// A development shell `dev` whose inputs are all in the cache.
 #[cfg(target_os = "linux")]
 fn develop(fx: &Fixture) -> Command {
+    develop_with(fx, "")
+}
+
+/// [develop], with more `inputs`.
+#[cfg(target_os = "linux")]
+fn develop_with(fx: &Fixture, inputs: &str) -> Command {
     let flake = fx.flake.join("flake.nix");
     let nix = fs::read_to_string(&flake).unwrap();
     if !nix.contains("local dev;") {
@@ -102,7 +110,8 @@ fn develop(fx: &Fixture) -> Command {
         builder = "${sh}/bin/sh";
       };
       fail = mk"#;
-        let nix = nix.replacen("      fail = mk", dev, 1).replacen(
+        let dev = dev.replace("system stdenv;", &format!("system stdenv {inputs};"));
+        let nix = nix.replacen("      fail = mk", &dev, 1).replacen(
             "other stdenv local;",
             "other stdenv local dev;",
             1,
@@ -264,6 +273,47 @@ fn newer_records_of_a_development_shell_stay() {
         let mut dev = fx.jdix();
         dev.args(["dev", ".#dev", "--", "/usr/bin/env"]);
         stays(&fx, &capture, &text, &mut [develop(&fx), dev]);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_newer_record_of_a_shells_own_builds_stays() {
+    let Some(fx) = fixture(COPY) else { return };
+    // The fixture's shell is no Bash, so what comes after the inputs fails, and the next
+    // command makes them again.
+    let run = || develop_with(&fx, "local").output().unwrap();
+    let first = stderr(&run());
+    let drv = fx.eval_raw(".#dev.drvPath");
+    let record = path_of(&fx, &format!("shell-objects:{drv}"));
+    let whole = fs::read(&record).unwrap_or_else(|err| panic!("{err}: {first}"));
+    let builds = || {
+        let mut found = Vec::new();
+        let mut pending = vec![fx.root.join("local")];
+        while let Some(path) = pending.pop() {
+            let meta = path.symlink_metadata().unwrap();
+            if meta.is_dir() {
+                pending.extend(fs::read_dir(&path).unwrap().map(|e| e.unwrap().path()));
+            }
+            found.push((path, meta.ino(), meta.modified().unwrap()));
+        }
+        found.sort();
+        found
+    };
+    for field in ["/pin", "/shared", "/shared/objects"] {
+        let before = builds();
+        let text = newer(&whole, &[field]);
+        fs::write(&record, &text).unwrap();
+        let out = run();
+        let said = format!("cannot use {}: ", record.display());
+        assert!(stderr(&out).contains(&said), "{}", stderr(&out));
+        assert_eq!(fs::read_to_string(&record).unwrap(), text);
+        assert_eq!(builds(), before);
+    }
+    for damaged in damages(&whole) {
+        fs::write(&record, damaged).unwrap();
+        assert!(tells(&run(), &record));
+        assert_eq!(fs::read(&record).unwrap(), whole);
     }
 }
 

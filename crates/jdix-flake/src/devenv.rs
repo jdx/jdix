@@ -1189,6 +1189,9 @@ fn local_plan(
             )));
         }
     }
+    // Nothing here needs the old record, but one of a newer jdix has to stay, with its build.
+    let identity = format!("shell-objects:{}", closure.drv_path);
+    runtime.usable_for::<Local>(&identity, &*session.report)?;
     let build = shell_build(closure);
     let work = session.root.join("local").join(&build);
     crate::realise::remove_tree(&work)?;
@@ -1248,10 +1251,7 @@ fn local_plan(
     // Only a warning about a damaged download depends on it.
     let _ = std::fs::write(work.join(crate::realise::FINISHED), "");
     // The next change of the project most likely needs the same objects.
-    runtime.publish_for(
-        &format!("shell-objects:{}", closure.drv_path),
-        &Local::shell(shared),
-    )?;
+    runtime.publish_for(&identity, &Local::shell(shared))?;
     Ok(plan)
 }
 
