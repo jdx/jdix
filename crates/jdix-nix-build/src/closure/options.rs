@@ -313,10 +313,12 @@ impl<'a> PlanOptions<'a> {
     /// new build gets for itself. Otherwise the output is fetched as usual.
     ///
     /// Such an output needs no builder and no download, so the plan lists it in
-    /// [super::ClosurePlan::reused] only. One that no native fetcher supports is
-    /// taken only [Self::with_fixed_builders], and one from the public Go proxy
-    /// still needs a [PublicGoProxy], which is not asked. The receipt lists it
-    /// among the fetched outputs. Restore it with the same options.
+    /// [super::ClosurePlan::reused] only. If it has a native fetcher, the plan
+    /// still needs what that would read, such as a mirrors list. One that no
+    /// native fetcher supports is taken only [Self::with_fixed_builders], and
+    /// one from the public Go proxy still needs a [PublicGoProxy], which is not
+    /// asked. The receipt lists it among the fetched outputs. Restore it with the
+    /// same options.
     #[must_use]
     pub const fn with_earlier_builds(mut self, builds: &'a EarlierBuilds) -> Self {
         self.earlier = Some(builds);

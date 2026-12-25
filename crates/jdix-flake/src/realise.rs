@@ -1628,8 +1628,9 @@ impl Session {
 
     /// Say which finished downloads `plan` takes from earlier builds, as the
     /// flake may have wanted new contents under the old hash. One that this
-    /// session got itself, for another package, is not worth a word.
-    pub(crate) fn announce_reused(&self, plan: &ClosurePlan) {
+    /// session got itself, for another package, is not worth a word: pass the
+    /// result to [Self::remember_got] once `plan` is realized.
+    pub(crate) fn announce_reused(&self, plan: &ClosurePlan) -> Vec<String> {
         let mut seen = self.seen.borrow_mut();
         let mut new = Vec::new();
         for drv in plan.reused() {
@@ -1637,10 +1638,19 @@ impl Session {
                 new.push(short_name(drv));
             }
         }
-        seen.extend(plan.fetches().iter().chain(plan.builds()).cloned());
         if let Some(text) = reused_text(&new) {
             self.report.progress(&text);
         }
+        plan.fetches()
+            .iter()
+            .chain(plan.builds())
+            .cloned()
+            .collect()
+    }
+
+    /// Don't announce these derivations, whose outputs this session got.
+    pub(crate) fn remember_got(&self, drvs: Vec<String>) {
+        self.seen.borrow_mut().extend(drvs);
     }
 
     /// Whether a build can use `logical` without a cache or a builder:
@@ -1844,12 +1854,13 @@ impl Session {
         self.check_network_trust(flake, recorded.plan())?;
         check_sandbox_for_plan(recorded.plan().builds(), require_sandbox)?;
         announce(&*self.report, recorded.plan());
-        self.announce_reused(recorded.plan());
+        let got = self.announce_reused(recorded.plan());
         let shared = Shared::new(key, recorded.plan());
         let mut send = self.sender();
         let (package, receipt) = self.asking_for_go_modules(flake, |ask| {
             recorded.realize_trusted_choosing(|request| send(request), ask)
         })?;
+        self.remember_got(got);
         let report = relocate(package)?;
         let pin = receipt.publish(&receipt_path)?;
         // The record names the prefix only once that is sure to be kept. The
@@ -2194,6 +2205,9 @@ fn ask_each<T>(
 
 /// The receipt of a finished package build, in its directory.
 const RECEIPT: &str = "receipt.json";
+/// An empty file in the directory of a finished development shell, which has no
+/// receipt there.
+pub(crate) const FINISHED: &str = "finished";
 
 /// Name the downloads of earlier builds without their pinned contents. A build
 /// that never finished can have half of one, which is no reason to warn.
@@ -2212,12 +2226,11 @@ pub(crate) fn warn_damaged(report: &dyn Reporter, plan: &ClosurePlan) {
 }
 
 /// Whether the build that left `path`, which is
-/// `<root>/local/<build>/builds/<derivation>/<output>`, may have finished. That
-/// of a development shell has no receipt either way.
+/// `<root>/local/<build>/builds/<derivation>/<output>`, may have finished.
 fn may_have_finished(path: &Path) -> bool {
     path.ancestors().nth(3).is_none_or(|work| {
-        let name = work.file_name().unwrap_or_default().as_encoded_bytes();
-        name.starts_with(b"shell-") || work.join(RECEIPT).symlink_metadata().is_ok()
+        let has = |name| work.join(name).symlink_metadata().is_ok();
+        has(RECEIPT) || has(FINISHED)
     })
 }
 
@@ -2563,11 +2576,12 @@ mod tests {
     fn only_a_build_that_may_have_finished_warns() {
         let temp = tempfile::tempdir().unwrap();
         let download = |build: &str| temp.path().join(build).join("builds/drv/out");
-        fs::create_dir(temp.path().join("done")).unwrap();
-        fs::write(temp.path().join("done").join(RECEIPT), "").unwrap();
-        assert!(may_have_finished(&download("done")));
-        assert!(may_have_finished(&download("shell-1")));
-        assert!(!may_have_finished(&download("stopped")));
+        for (build, file) in [("done", RECEIPT), ("shell-1", FINISHED)] {
+            fs::create_dir(temp.path().join(build)).unwrap();
+            assert!(!may_have_finished(&download(build)));
+            fs::write(temp.path().join(build).join(file), "").unwrap();
+            assert!(may_have_finished(&download(build)));
+        }
     }
 
     #[test]

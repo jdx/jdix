@@ -1072,12 +1072,15 @@ fn local_plan(
     crate::realise::check_offline_for_plan(session.settings.offline, recorded.plan())?;
     session.check_network_trust(&evaluation.flake, recorded.plan())?;
     crate::realise::announce(&*session.report, recorded.plan());
-    session.announce_reused(recorded.plan());
+    let got = session.announce_reused(recorded.plan());
     let shared = Shared::new(build, recorded.plan());
     let mut send = session.sender();
     let (plan, _receipt) = session.asking_for_go_modules(&evaluation.flake, |ask| {
         recorded.realize_dev_shell_trusted_choosing(closure, |request| send(request), ask)
     })?;
+    session.remember_got(got);
+    // Only a warning about a damaged download depends on it.
+    let _ = std::fs::write(work.join(crate::realise::FINISHED), "");
     // The next change of the project most likely needs the same objects.
     runtime.publish_for(
         &format!("shell-objects:{}", closure.drv_path),

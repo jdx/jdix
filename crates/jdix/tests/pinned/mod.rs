@@ -75,10 +75,13 @@ fn build(fx: &Fixture) -> Output {
 
 /// With the server, which has the download.
 fn download(fx: &Fixture) -> Output {
+    serving(fx, command(fx))
+}
+
+fn serving(fx: &Fixture, mut command: Command) -> Output {
     let ca = fx.base.join("ca.pem");
     let served = BTreeMap::from([("/src", b"done\n".to_vec())]);
     let proxy = crate::inputs::serve(served, &ca);
-    let mut command = command(fx);
     command.env("SSL_CERT_FILE", &ca).env("https_proxy", proxy);
     command.output().unwrap()
 }
@@ -191,6 +194,33 @@ fn an_unfinished_build_is_no_reason_to_warn() {
     let out = download(&fx);
     assert_eq!(text(&out), "done first\n");
     assert!(stderr(&out).contains("incomplete or damaged"));
+}
+
+/// The same for the inputs of a development shell, which has no receipt.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_shell_says_that_it_finished() {
+    let Some(fx) = fixture() else { return };
+    let shell = |fx: &Fixture| {
+        let mut command = fx.shim();
+        command.args(["develop", ".#local", "-c", "true"]);
+        command
+    };
+    // The fixture's shell is no Bash, so what comes after the inputs fails.
+    refused(&serving(&fx, shell(&fx)));
+    let path = files(&fx, None).remove(0);
+    remove(&path);
+    fs::write(&path, "evil\n").unwrap();
+    for finished in [true, false] {
+        let name = if finished { "finished" } else { "project" };
+        edit(&fx, name);
+        if !finished {
+            fs::remove_file(files(&fx, Some("finished")).remove(0)).unwrap();
+        }
+        let err = refused(&shell(&fx).arg("--offline").output().unwrap());
+        let warned = err.contains("it is incomplete or damaged");
+        assert_eq!(warned, finished, "{err}");
+    }
 }
 
 #[test]

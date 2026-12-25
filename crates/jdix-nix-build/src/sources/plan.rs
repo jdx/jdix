@@ -54,7 +54,7 @@ impl LocalFlake {
                 fixed_builders: options.fixed_builders,
                 recorded: &[],
                 signed_store: options.signed_store,
-                earlier: None,
+                earlier: options.earlier,
             },
             fetch,
         )

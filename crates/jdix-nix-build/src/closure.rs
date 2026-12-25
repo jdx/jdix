@@ -17,7 +17,7 @@ use jdix_store::{
 };
 use serde::Serialize;
 use serde_json::Value;
-use siblings::{MirrorOrigin, PlanState, Siblings};
+use siblings::{MirrorOrigin, PlanState, Present, Siblings};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{self, Cursor, Read};
@@ -411,34 +411,13 @@ impl ClosurePlan {
                 return Err(Invalid(format!("undeclared fixed output NAR {path}")));
             }
         }
-        let mut recorded = Recorded {
+        let recorded = Recorded {
             drvs: recorded.iter().map(|output| base(&output.drv)).collect(),
             known: match fixed_builders {
                 FixedBuilders::Refuse => Known::Earlier,
                 _ => Known::All,
             },
         };
-        // The outputs to take from earlier builds, by base name.
-        let mut reuse = BTreeMap::new();
-        let mut damaged = Vec::new();
-        if let Some(earlier) = earlier {
-            for &drv in derivations
-                .order
-                .iter()
-                .filter(|drv| derivations.is_fixed(drv))
-            {
-                let declared = derivations.output(drv, "out")?;
-                let name = base(declared);
-                if !reuse.contains_key(name) {
-                    let json = serde_json::to_string(&closure.derivations[drv].json)?;
-                    let Some(path) = earlier.find(drv, &json, declared, &mut damaged) else {
-                        continue;
-                    };
-                    reuse.insert(name.to_owned(), path.to_owned());
-                }
-                recorded.drvs.insert(base(drv));
-            }
-        }
         let mut cache = Cache {
             imported_outputs: closure.imported_outputs.clone(),
             client,
@@ -487,8 +466,13 @@ impl ClosurePlan {
         let mut preferred = BTreeSet::new();
         let mut chosen_outs: BTreeMap<&str, &str> = BTreeMap::new();
         let mut inline_mirrors = InlineMirrors::new();
-        let mut fetchable =
-            Siblings::new(&derivations, fixed_nars, git, public_go_proxy, &recorded);
+        let mut fetchable = Siblings::new(
+            &derivations,
+            fixed_nars,
+            git,
+            public_go_proxy,
+            Present::new(recorded, earlier),
+        );
         loop {
             let mut found_paths: Vec<&str> = Vec::new();
             for &drv in derivations.order.iter().rev() {
@@ -547,7 +531,7 @@ impl ClosurePlan {
                     }
                     // Only an unsupported fetcher can be left to a sibling with
                     // the same output path.
-                    fixed.insert(drv, derivations.recipe(drv, public_go_proxy, &recorded)?);
+                    fixed.insert(drv, fetchable.recipe(drv)?);
                     local.push(drv);
                     continue;
                 }
@@ -706,6 +690,9 @@ impl ClosurePlan {
                 }
             }
         }
+
+        // The outputs to take from earlier builds, by base name.
+        let (recorded, reuse, damaged) = fetchable.present.into_parts();
 
         let store_path = match output {
             Some(output) => derivations.output(root, output)?.to_owned(),
