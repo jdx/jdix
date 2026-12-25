@@ -15,7 +15,7 @@ use jdix_nix_build::EarlierBuilds;
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -48,8 +48,10 @@ pub(crate) fn record(work: &Path, flake: &Flake) -> Result<()> {
 /// Who uses a local build, and for what. Two checkouts with the same files
 /// share a build, so each leaves a note of its own in its directory: an empty
 /// file whose name has only a digest, and whose modification time is that of
-/// the last use. Making and dating it are single steps, so it needs no lock
-/// and is never half written. jdix 1.5 and earlier ignore it.
+/// the last use. Making and dating it are single steps, so the note itself needs
+/// no lock and is never half written. But whoever deletes the directory must hold
+/// the runtime lock, as every build does while it makes a note. jdix 1.5 and
+/// earlier ignore notes.
 pub(crate) struct Usage {
     note: String,
 }
@@ -102,8 +104,10 @@ impl Usage {
             .mode(0o600)
             .custom_flags(flags.bits() as i32)
             .open(work.join(&self.note))?;
-        if !file.metadata()?.is_file() {
-            return Err(io::Error::other("the note is not a file"));
+        let meta = file.metadata()?;
+        // The time of a file with another link is not only this note's.
+        if !meta.is_file() || meta.nlink() != 1 {
+            return Err(io::Error::other("the note is not a file of its own"));
         }
         file.set_modified(SystemTime::now())
     }
@@ -214,11 +218,17 @@ mod tests {
         let old = SystemTime::UNIX_EPOCH;
         let file = File::options().write(true).open(&other).unwrap();
         file.set_modified(old).unwrap();
-        symlink(&other, &note).unwrap();
-        assert!(usage.try_note(&work).is_err());
-        assert_eq!(fs::metadata(&other).unwrap().modified().unwrap(), old);
-        assert_eq!(fs::read_to_string(&other).unwrap(), "text");
-        fs::remove_file(&note).unwrap();
+        for hard in [false, true] {
+            if hard {
+                fs::hard_link(&other, &note).unwrap();
+            } else {
+                symlink(&other, &note).unwrap();
+            }
+            assert!(usage.try_note(&work).is_err());
+            assert_eq!(fs::metadata(&other).unwrap().modified().unwrap(), old);
+            assert_eq!(fs::read_to_string(&other).unwrap(), "text");
+            fs::remove_file(&note).unwrap();
+        }
 
         // Many at once.
         std::thread::scope(|scope| {
