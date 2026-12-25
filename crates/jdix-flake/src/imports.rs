@@ -8,6 +8,8 @@
 //!
 //! What was built is kept with its receipt, and a later evaluation of the same
 //! files verifies and reads that instead. The evaluation itself is not saved.
+//! A package or shell that has the same derivation as an input takes a copy too,
+//! see [Session::finished].
 use crate::projects::Usage;
 use crate::realise::{FINISHED, Local, Runtime, Send, Session, Shared};
 use crate::source::Flake;
@@ -185,7 +187,14 @@ impl<'a> Imports<'a> {
             BuildDirs::new(&work.join("store"), &work.join("builds")),
             self.options(runtime, &go_proxy),
         )?;
+        self.finished(&receipt, &work);
         Ok(Some((work, (receipt.store_path().to_owned(), snapshot))))
+    }
+
+    /// Let later builds of this session take what `receipt` has.
+    fn finished(&self, receipt: &LocalBuildReceipt, work: &Path) {
+        let mut finished = self.session.finished.borrow_mut();
+        finished.add(receipt, &work.join("builds"));
     }
 
     fn build(
@@ -220,7 +229,8 @@ impl<'a> Imports<'a> {
             substituter.keep_narinfos(&*session.report);
         }
         substituter.flush_debug(&*session.report);
-        let recorded = recorded?;
+        let mut recorded = recorded?;
+        recorded.take_finished(&session.finished.borrow())?;
         task.finish();
         crate::realise::warn_damaged(&*session.report, recorded.plan());
         session.allow_builds(self.flake, recorded.plan())?;
@@ -232,6 +242,7 @@ impl<'a> Imports<'a> {
         })?;
         session.remember_got(got);
         let path = built.store_path().to_owned();
+        self.finished(&built, work);
         let pin = built.publish(&receipt(work, key))?;
         // Only a warning about a damaged download depends on it.
         let _ = std::fs::write(work.join(FINISHED), "");

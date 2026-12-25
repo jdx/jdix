@@ -84,6 +84,10 @@ pub struct Session {
     // Why an output that evaluation read could not be had, by the key of
     // [crate::imports], so that no builder fails twice in one session.
     pub(crate) failed_imports: RefCell<BTreeMap<String, String>>,
+    // The local builds behind the outputs that evaluation read. A package or
+    // shell that needs one too takes it from here, as a second run of the
+    // builder can make other bytes.
+    pub(crate) finished: RefCell<jdix_nix_build::FinishedBuilds>,
     // Saved evaluations of local flakes, opened on first use. None when the
     // directory cannot be used, which only costs evaluations.
     evaluations: OnceCell<Option<ActivationCache>>,
@@ -258,6 +262,7 @@ impl Session {
             skipped: RefCell::default(),
             seen: RefCell::default(),
             failed_imports: RefCell::default(),
+            finished: RefCell::default(),
             evaluations: OnceCell::new(),
             kept: None,
             settings,
@@ -1992,7 +1997,8 @@ impl Session {
             substituter.keep_narinfos(&*self.report);
         }
         substituter.flush_debug(&*self.report);
-        let recorded = recorded?;
+        let mut recorded = recorded?;
+        recorded.take_finished(&self.finished.borrow())?;
         self.warn_skipped(flake, inputs);
         task.finish();
         warn_damaged(&*self.report, recorded.plan());

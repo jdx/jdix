@@ -48,6 +48,12 @@ impl BuildCache {
             ..Self::default()
         }
     }
+
+    /// Add the builds of `other`, whose directories are in the same place.
+    pub(crate) fn absorb(&mut self, other: Self) {
+        self.receipts.extend(other.receipts);
+        self.fixed.extend(other.fixed);
+    }
 }
 
 #[derive(Deserialize)]

@@ -198,6 +198,123 @@ impl BuildGraph {
         finished
     }
 
+    /// Put the outputs of builds that `finished` has where this graph's own would
+    /// be, and record them in `cache`, so that a run takes them from there.
+    /// Returns their names. The recipe ID covers the recipe and the contents of
+    /// every input, so it is the same build. Each copy is held to the NAR hash
+    /// from the receipt and then audited like the result of a run. One that is
+    /// missing, damaged or not what evaluation read is built as usual, and so is
+    /// all that depends on something that isn't here yet. No builder starts and
+    /// nothing is fetched.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) fn take_finished(
+        &self,
+        finished: &crate::FinishedBuilds,
+        cache: &mut BuildCache,
+    ) -> Result<BTreeSet<String>, BuildError> {
+        let mut taken = BTreeSet::new();
+        if finished.is_empty() {
+            return Ok(taken);
+        }
+        let mut walk = Walk::new(self);
+        for node in &self.nodes {
+            let here = |edge| self.leaves.contains_key(edge) || walk.built.contains_key(edge);
+            if !node.edges.iter().all(here) {
+                continue;
+            }
+            match &node.recipe {
+                Recipe::Fixed(fixed) => {
+                    if !self.is_earlier(node) {
+                        continue;
+                    }
+                    let inputs = walk.sources(node)?;
+                    // A run says what is wrong with it.
+                    if let Ok(done) = self.fetch(node, fixed, &inputs, None, &mut cache.fixed) {
+                        walk.finish(node, &done.outputs)?;
+                    }
+                }
+                Recipe::Build(drv) => {
+                    // The number of cores is no part of a recipe.
+                    let plan = walk.plan(node, drv, true, 1)?;
+                    let Some((outputs, receipt)) = self.take(node, drv, &plan, finished) else {
+                        continue;
+                    };
+                    walk.finish(node, &outputs)?;
+                    cache.receipts.insert(plan.directory.clone(), receipt);
+                    taken.insert(node.name.clone());
+                }
+            }
+        }
+        Ok(taken)
+    }
+
+    /// The first of the `finished` builds with the recipe of `plan` whose
+    /// outputs are all there, copied to where `plan` has them.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn take(
+        &self,
+        node: &Node,
+        drv: &Derivation,
+        plan: &StorePlan,
+        finished: &crate::FinishedBuilds,
+    ) -> Option<(StoreOutputs, Receipt)> {
+        finished.get(plan.recipe_id()).iter().find_map(|build| {
+            let paths = plan.output_paths();
+            if !build.outputs.keys().eq(paths.keys()) {
+                return None;
+            }
+            let mut records = Vec::new();
+            for (name, output) in &build.outputs {
+                let store_path = format!("{STORE}{}", drv.outputs[name].path);
+                let read = self.pinned_outputs.get(&store_path);
+                if output.store_path != store_path
+                    || read.is_some_and(|read| *read != output.nar_hash)
+                {
+                    return None;
+                }
+                let drv = format!("{STORE}{}", node.name);
+                records.push(crate::LocalBuild {
+                    drv,
+                    ..output.clone()
+                });
+            }
+            let nar_hashes: BTreeMap<_, _> = records
+                .iter()
+                .map(|output| (output.output.clone(), output.nar_hash.clone()))
+                .collect();
+            // Another run's, which would refuse to share it.
+            std::fs::create_dir(&plan.directory).ok()?;
+            let copied = paths.iter().all(|(name, path)| {
+                let places = build.places(&drv.outputs[name].path);
+                places.iter().any(|place| {
+                    let copied = crate::output::copy_tree(place, path)
+                        .map_err(BuildError::from)
+                        .and_then(|()| crate::output::canonicalize(path));
+                    let same = copied.is_ok()
+                        && nar_digest::<Sha256>(path)
+                            .is_ok_and(|digest| nix32(&digest.into()) == nar_hashes[name]);
+                    if !same {
+                        let _ = super::super::store::remove_tree(path);
+                    }
+                    same
+                })
+            });
+            let outputs = copied.then(|| reuse(plan, &nar_hashes).ok()).flatten();
+            let Some(outputs) = outputs else {
+                let _ = super::super::store::remove_tree(&plan.directory);
+                return None;
+            };
+            let records = Some(records);
+            Some((
+                outputs,
+                Receipt {
+                    nar_hashes,
+                    records,
+                },
+            ))
+        })
+    }
+
     /// Realize every node in the sandbox, with as many builds at once as
     /// the limits allow.
     pub(super) fn execute(

@@ -397,3 +397,44 @@ fn before_trust_only_builders_without_network_start() {
     let err = failure(&env(".#netdev"));
     assert!(err.contains(REFUSAL), "{err}");
 }
+
+/// The build uses the very output that evaluation read, also in another process:
+/// a second run of this builder makes other bytes.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_build_uses_the_output_that_evaluation_read() {
+    let Some(fx) = fixture() else { return };
+    edit(
+        &fx,
+        "      one = mk",
+        r#"      random = make "random-1" "read -r id < /proc/sys/kernel/random/uuid; echo \"\\\"$id\\\"\" > $out";
+      uses = name: derivation {
+        name = "uses-${name}-${import random}";
+        inherit system stdenv random;
+        builder = "${sh}/bin/sh";
+        args = [ "-c" "read -r id < $random; echo $id > $out" ];
+      };
+      a = uses "a";
+      b = uses "b";
+      one = mk"#,
+    );
+    edit(&fx, "sh stdenv one", "sh stdenv a b one");
+    let mut read = Vec::new();
+    // Built for evaluation in the same process, and then in an earlier one.
+    for name in ["a", "b"] {
+        let out = run(&fx, &["build", &format!(".#{name}")]);
+        assert_success(&out);
+        let err = stderr(&out);
+        let made = if name == "a" { 1 } else { 0 };
+        assert_eq!(err.matches("-random-1.drv").count(), made, "{err}");
+        let path = stdout(&out).trim().to_owned();
+        let id = fs::read_to_string(&path).unwrap();
+        assert!(path.ends_with(&id.trim().replace('"', "")), "{path}: {id}");
+        read.push(id);
+    }
+    assert_eq!(read[0], read[1]);
+    // Its receipt restores without the directory of the evaluation.
+    let out = run(&fx, &["build", ".#b"]);
+    assert_success(&out);
+    assert!(!stderr(&out).contains("will be built"), "{}", stderr(&out));
+}

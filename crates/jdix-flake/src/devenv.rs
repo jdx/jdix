@@ -1182,7 +1182,8 @@ fn local_plan(
         substituter.keep_narinfos(&*session.report);
     }
     substituter.flush_debug(&*session.report);
-    let recorded = recorded?;
+    let mut recorded = recorded?;
+    recorded.take_finished(&session.finished.borrow())?;
     session.warn_skipped(&evaluation.flake, inputs);
     crate::realise::warn_damaged(&*session.report, recorded.plan());
     session.allow_builds(&evaluation.flake, recorded.plan())?;
