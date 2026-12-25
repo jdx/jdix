@@ -407,3 +407,33 @@ fn an_entry_too_large_for_memory_stays_a_file() {
         assert_eq!(matches!(entry, Cached::File(_)), stays);
     }
 }
+
+#[test]
+fn a_transfer_that_breaks_off_leaves_nothing_and_is_the_error() {
+    let tarball = github_tarball(&big_flake());
+    let lock = lock(&hash_of(&tarball));
+    // The unpacker has seen something invalid before the connection breaks.
+    let mut invalid = tarball.clone();
+    invalid.truncate(tarball.len() / 2);
+    invalid.extend([0xff; 4096]);
+    for sent in [&tarball[..], &tarball[..tarball.len() / 2], &invalid, b""] {
+        struct Broken;
+        impl io::Read for Broken {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::other("connection lost"))
+            }
+        }
+        let cache = Spooling::new();
+        let err = FetchedSources::fetch_cached(&lock, digest(&lock), &cache, |_| {
+            Ok(io::Read::chain(io::Cursor::new(sent), Broken))
+        })
+        .err()
+        .unwrap();
+        assert!(
+            matches!(&err, BuildError::Fetch { source, .. } if source.to_string() == "connection lost"),
+            "{err}"
+        );
+        assert_eq!(cache.entries(), 0);
+        assert_eq!(fs::read_dir(cache.temporary.path()).unwrap().count(), 0);
+    }
+}

@@ -1115,7 +1115,7 @@ fn download<R: Read>(
     let max_transfer = transfer_limit(limits.nar_bytes);
     let spool = spool(cache);
     let archive = send(&get(url))
-        .and_then(|r| Download::read(r, max_transfer, spool.as_ref()))
+        .and_then(|r| Download::read_unpacking(r, max_transfer, spool.as_ref(), limits))
         .map_err(|source| transfer_error(url, source))?;
     if archive.len() > max_transfer {
         return Err(Failure::limit(BuildError::Invalid(format!(
@@ -1124,7 +1124,7 @@ fn download<R: Read>(
     }
     // An xz file can use something unsupported after any amount of data.
     let mut unpacked = TarballWork::default();
-    let result = archive.unpack_large(Some(nar_hash), limits, &mut unpacked);
+    let result = archive.finish(Some(nar_hash), &mut unpacked);
     *work = Work {
         bytes: unpacked.bytes.min(limits.nar_bytes),
         entries: unpacked.entries.min(limits.entries),
@@ -1195,29 +1195,37 @@ fn spool(_: &dyn SourceCache) -> Option<Spool> {
     None
 }
 
-// Elsewhere every download stays in memory.
+// Elsewhere every download stays in memory, and is unpacked once it is there.
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-struct Download(Vec<u8>);
+struct Download {
+    bytes: Vec<u8>,
+    limits: TarballLimits,
+}
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 impl Download {
-    fn read(reader: impl Read, max: usize, _: Option<&Spool>) -> io::Result<Self> {
+    fn read_unpacking(
+        reader: impl Read,
+        max: usize,
+        _: Option<&Spool>,
+        limits: TarballLimits,
+    ) -> io::Result<Self> {
         let mut bytes = Vec::new();
         reader.take(max as u64 + 1).read_to_end(&mut bytes)?;
-        Ok(Self(bytes))
+        Ok(Self { bytes, limits })
     }
 
     fn len(&self) -> usize {
-        self.0.len()
+        self.bytes.len()
     }
 
-    fn unpack_large(
+    fn finish(
         self,
         nar_hash: Option<&str>,
-        limits: TarballLimits,
         work: &mut TarballWork,
     ) -> io::Result<jdix_store::source::TarballNar> {
-        limits.unpack_tarball(&self.0, nar_hash.unwrap_or_default(), work)
+        self.limits
+            .unpack_tarball(&self.bytes, nar_hash.unwrap_or_default(), work)
     }
 }
 
