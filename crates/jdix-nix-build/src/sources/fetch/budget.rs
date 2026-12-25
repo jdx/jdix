@@ -78,7 +78,26 @@ impl Budget {
     }
 
     pub(super) fn is_large(&self, archive: &PinnedArchive) -> bool {
-        archive.nar_size() > self.ordinary
+        self.is_large_size(archive.nar_size())
+    }
+
+    pub(super) fn is_large_size(&self, nar_size: usize) -> bool {
+        nar_size > self.ordinary
+    }
+
+    /// Hold what a large input of this size may read, until [Self::give_back]. Return
+    /// how much that is. One that can't be accepted gets nothing.
+    pub(super) fn hold(&mut self, nar_size: usize) -> usize {
+        if !self.is_large_size(nar_size) || nar_size > LargeSource::MAX_FILE_NAR {
+            return 0;
+        }
+        let held = nar_size.min(self.large);
+        self.large -= held;
+        held
+    }
+
+    pub(super) fn give_back(&mut self, held: usize) {
+        self.large += held;
     }
 
     /// Whether an input that took this much `work`, or `received` bytes, is over what an
@@ -228,6 +247,22 @@ mod tests {
             budget.waste_read(budget.limits(1), Work { bytes, entries: 0 });
             assert_eq!((budget.nar_bytes, budget.large), (large - bytes, large));
         }
+    }
+
+    #[test]
+    fn a_held_share_is_only_for_the_input_that_has_it() {
+        let mut budget = Budget::with_ordinary(100, 10, 10);
+        assert_eq!(budget.hold(10), 0);
+        assert_eq!(budget.hold(LargeSource::MAX_FILE_NAR + 1), 0);
+        let held = [budget.hold(70), budget.hold(70)];
+        assert_eq!(held, [70, 30]);
+        // Others are ordinary ones now, with all of their room.
+        assert_eq!(budget.file_limits(1).nar_bytes, 10);
+        assert_eq!(budget.nar_bytes, 100);
+        budget.give_back(held[0]);
+        assert_eq!(budget.file_limits(1).nar_bytes, 70);
+        budget.give_back(held[1]);
+        assert_eq!(budget.large, 100);
     }
 
     #[test]

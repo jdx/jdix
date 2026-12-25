@@ -50,6 +50,34 @@ fn is_empty(dir: &tempfile::TempDir) -> bool {
     std::fs::read_dir(dir.path()).unwrap().next().is_none()
 }
 
+/// The contents fit into memory, but not what the NAR makes of them.
+#[test]
+fn hard_links_that_make_a_large_archive_use_a_file() {
+    let mut tar = tar::Builder::new(Vec::new());
+    let mut header = tar::Header::new_gnu();
+    header.set_size(BIG as u64 / 2);
+    header.set_mode(0o644);
+    header.set_path("top/a").unwrap();
+    header.set_cksum();
+    tar.append(&header, &body(BIG / 2)[..]).unwrap();
+    for name in ["top/b", "top/c"] {
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(tar::EntryType::Link);
+        header.set_size(0);
+        header.set_mode(0o644);
+        tar.append_link(&mut header, name, "top/a").unwrap();
+    }
+    let tar = tar.into_inner().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let limits = TarballLimits::default();
+    let (plain, hash) = nar_from_unpinned_tarball(&tar, limits).unwrap();
+    assert!(plain.archive.is_resident());
+    let found = unpack(&tar, &Spool::new(dir.path()), 1 << 30, Some(&hash), limits).unwrap();
+    assert!(found.archive.nar_file().is_some());
+    assert!(found.archive.nar().unwrap() == plain.archive.nar().unwrap());
+    assert!(is_empty(&dir));
+}
+
 #[test]
 fn temporary_files_give_the_same_archive_as_memory() {
     let dir = tempfile::tempdir().unwrap();

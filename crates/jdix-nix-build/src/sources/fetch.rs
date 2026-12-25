@@ -409,22 +409,27 @@ impl FetchedSources {
         // opened again when its group is processed, one at a time.
         let mut groups = Vec::with_capacity(unique.len());
         for (key, (pin, shared)) in unique {
-            let present = match cache::open(cache, key.1, key.2, false) {
-                Ok(entry) => entry.is_some(),
-                Err(err) if cache::is_damage(&err) => true,
+            let (present, size) = match cache::open(cache, key.1, key.2, true) {
+                Ok(entry) => (entry.is_some(), entry.map_or(0, |entry| entry.file_size())),
+                Err(err) if cache::is_damage(&err) => (true, 0),
                 Err(err) => return Err(err.into()),
             };
             let absent = claims_metadata(&pin.location) && !present;
-            groups.push((key, pin, shared, absent, present));
+            // Its share of what may be read for large inputs, so that no download
+            // takes that away.
+            let held = budget.hold(size);
+            let order = (budget.is_large_size(size), !present);
+            groups.push((key, pin, shared, absent, held, order));
         }
         // Cached inputs come first, so no download that fails can use up the
-        // limits they need. The order is otherwise unchanged.
-        groups.sort_by_key(|(.., present)| !present);
+        // limits they need. A large one comes last: the others must not have less
+        // room because it is in the cache. The order is otherwise unchanged.
+        groups.sort_by_key(|(.., order)| *order);
         // A damaged entry is a miss, so its input is fetched after all others.
         // The last field is the text that names such an entry.
         let mut groups: VecDeque<_> = groups
             .into_iter()
-            .map(|(key, pin, shared, absent, _)| (key, pin, shared, absent, None))
+            .map(|(key, pin, shared, absent, held, _)| (key, pin, shared, absent, held, None))
             .collect();
         // Hashes that this call replaced. Their entries passed all checks here.
         let mut replaced = BTreeSet::new();
@@ -442,7 +447,8 @@ impl FetchedSources {
             })
         };
         let task = Task::counted("fetching flake inputs", groups.len() as u64);
-        while let Some((key, pin, shared, absent, damaged)) = groups.pop_front() {
+        while let Some((key, pin, shared, absent, held, damaged)) = groups.pop_front() {
+            budget.give_back(held);
             let (ref url, nar_hash, file) = key;
             task.message(shared[0]);
             let copies = shared.len();
@@ -503,6 +509,8 @@ impl FetchedSources {
             let mut work = Work::default();
             // Whether a download is stored, and in a file.
             let mut spooled = None;
+            // The size of a large input that the cache has no room for.
+            let mut unstored = None;
             let found = if let Some(found) = cached {
                 found
             } else if let Err(err) = check_room(limits, shared[0]) {
@@ -580,8 +588,9 @@ impl FetchedSources {
                 }
                 .map_err(|err| err.naming_limits(kind, most))
             };
+            let stores = !hit && found.is_ok();
             let found = match found {
-                Ok(input) if !hit => {
+                Ok(input) if stores => {
                     let stored =
                         with_room(&mut nars, &mut files, |_| store(cache, nar_hash, &input.0));
                     match stored {
@@ -597,7 +606,13 @@ impl FetchedSources {
                                     return Err(err.with_note(&note).into());
                                 }
                                 // As if it had not fitted while it was unpacked.
-                                None if budget.is_large(&input.0) => err.full_disk_as_limit(),
+                                None if budget.is_large(&input.0) => {
+                                    unstored = Some(Work {
+                                        bytes: input.0.nar_size(),
+                                        entries: input.1,
+                                    });
+                                    err.full_disk_as_limit()
+                                }
                                 None => err,
                             })
                         }
@@ -615,7 +630,7 @@ impl FetchedSources {
                         let note = format!("{place} is damaged. {REPAIR}");
                         return Err(err.with_note(&note).into());
                     }
-                    groups.push_back((key, pin, shared, absent, Some(place)));
+                    groups.push_back((key, pin, shared, absent, 0, Some(place)));
                     continue;
                 }
                 // Something is wrong here, so this is not just an input that cannot
@@ -628,14 +643,16 @@ impl FetchedSources {
                 Err(mut err) => {
                     // The disk had room for every ordinary input. Go on without
                     // this one, as if large inputs were not accepted.
-                    if in_file && budget.is_large_work(work, received.get()) {
+                    if in_file && !stores && budget.is_large_work(work, received.get()) {
                         err = err.full_disk_as_limit();
                     }
                     let reason = match err.reason() {
                         Some(reason) if accept.unavailable => reason,
                         _ => return Err(err.into()),
                     };
-                    if err.is_limit() {
+                    if let Some(size) = unstored {
+                        budget.waste_read(limits, size);
+                    } else if err.is_limit() {
                         budget.waste_limits(allowance(limits, file), received.get());
                     } else {
                         work.bytes = work.bytes.max(received.get());
@@ -663,7 +680,7 @@ impl FetchedSources {
                 if spooled {
                     // The archive reads the file that the cache now has too.
                     let (mut archive, count) = input;
-                    if files == 0 && fits_in_memory(&archive) {
+                    if files == 0 {
                         release(&mut archive)?;
                     }
                     (archive, count)
@@ -987,8 +1004,16 @@ fn fits_in_memory(archive: &PinnedArchive) -> bool {
     archive.nar_size() <= LargeSource::MAX_NAR
 }
 
-// Read an archive into memory and close its file.
+// Read an archive into memory and close its file. One that is too large for that
+// stays a file. Few of those fit into a lock.
 fn release(archive: &mut PinnedArchive) -> Result<(), BuildError> {
+    release_up_to(archive, LargeSource::MAX_NAR)
+}
+
+fn release_up_to(archive: &mut PinnedArchive, most: usize) -> Result<(), BuildError> {
+    if archive.nar_size() > most {
+        return Ok(());
+    }
     // The same verified bytes, checked again against the pin.
     let limits = TarballLimits {
         nar_bytes: archive.nar_size(),

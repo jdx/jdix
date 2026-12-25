@@ -175,7 +175,8 @@ pub fn requests_submodules(
         format!("{root_dir}/flake.nix")
     };
     // Require the manifest itself, never a flake.nix/default.nix fallback.
-    root.file(&path).map_err(|_| Error::InvalidSourcePath)?;
+    root.file_contents(&path)
+        .map_err(|_| Error::InvalidSourcePath)?;
     let limits = profile.limits();
     on_worker(&limits, || {
         let (bundle, _) = Bundle::from_archives("null", &[root], &limits)?;
@@ -681,8 +682,8 @@ fn run_locked(
         return Err(invalid(locked_inputs::Error::SourceSet));
     }
     if options.overridden_inputs.is_empty() {
-        match root.file(&format!("{prefix}flake.lock")) {
-            Ok(text) if text == lock.as_bytes() => {}
+        match root.file_contents(&format!("{prefix}flake.lock")) {
+            Ok(text) if text == Contents::from(lock.as_bytes()) => {}
             Err(err)
                 if err.kind() == std::io::ErrorKind::NotFound
                     && !has_lock

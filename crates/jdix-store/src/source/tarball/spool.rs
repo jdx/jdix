@@ -3,7 +3,9 @@
 //! each has no name, or loses it right after it was made. The NAR is hashed
 //! from the file that it was written to, and that same open file is then read
 //! on demand, with every block checked against that pass.
-use super::{Data, Packed, TarballLimits, TarballNar, TarballWork, Tree, read_packed};
+use super::{
+    Data, Packed, SPOOL_THRESHOLD, TarballLimits, TarballNar, TarballWork, Tree, read_packed,
+};
 use crate::nar;
 use crate::source::{LargeSource, ReadNarError, holds, too_large};
 use std::fs::File;
@@ -296,13 +298,10 @@ impl Download {
 
 impl Tree {
     // Like [Self::finish], and check the NAR. Write it to a temporary file if
-    // the contents are in one.
+    // the contents are in one, or if hard links repeat them until they would be.
     fn finish_pinned(mut self, nar_hash: Option<&str>) -> io::Result<TarballNar> {
-        let spool = match &self.data {
-            Data::File { .. } => self.spool.clone(),
-            Data::Memory(_) => None,
-        };
-        let Some(spool) = spool else {
+        let large = matches!(self.data, Data::File { .. }) || self.content > SPOOL_THRESHOLD;
+        let Some(spool) = self.spool.clone().filter(|_| large) else {
             // This NAR stays in memory.
             self.limits.nar_bytes = self.limits.nar_bytes.min(LargeSource::MAX_NAR);
             let limits = self.limits;

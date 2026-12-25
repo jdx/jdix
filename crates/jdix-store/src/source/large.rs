@@ -408,8 +408,14 @@ impl<'a> LargeSource<'a> {
     /// Read a single regular file, following confined relative links. Callers
     /// should budget the bytes they parse or copy across multiple lookups.
     pub fn file(&self, path: &str) -> io::Result<&'a [u8]> {
+        self.file_contents(path)?.bytes()
+    }
+
+    /// Like [Self::file], without reading the file. Check [super::Contents::len] first if
+    /// there is a limit: an archive can hold a file of several GiB.
+    pub fn file_contents(&self, path: &str) -> io::Result<super::Contents<'a>> {
         match self.resolve(path)?.1 {
-            Entry::Regular { contents, .. } => contents.bytes(),
+            Entry::Regular { contents, .. } => Ok(contents),
             _ => Err(invalid("expected a regular source file")),
         }
     }
