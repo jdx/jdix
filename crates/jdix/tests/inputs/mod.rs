@@ -19,6 +19,7 @@ use std::sync::{Arc, Mutex};
 
 mod damaged;
 mod mismatch;
+mod remotes;
 
 const LIB: &str = r#"{ outputs = { self }: { name = "lib"; }; }"#;
 
@@ -163,6 +164,16 @@ fn answer(
     log: &Requests,
 ) -> std::io::Result<()> {
     let head = read_head(&mut stream)?;
+    // Closing a connection with unread data can lose the answer.
+    let length = head.lines().find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        let given = name.eq_ignore_ascii_case("content-length");
+        given.then(|| value.trim().parse().ok()).flatten()
+    });
+    std::io::copy(
+        &mut Read::by_ref(&mut stream).take(length.unwrap_or(0)),
+        &mut std::io::sink(),
+    )?;
     let path = head.split([' ', '?']).nth(1).unwrap_or_default();
     log.lock().unwrap().push(path.to_owned());
     let (status, body) = match files.get(path) {

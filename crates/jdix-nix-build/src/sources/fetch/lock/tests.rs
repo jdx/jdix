@@ -12,6 +12,7 @@ use std::path::PathBuf;
 
 mod arguments;
 mod immutable_links;
+mod kept;
 mod kept_overrides;
 mod local_inputs;
 mod messages;

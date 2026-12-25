@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-const MAX_RECORD: u64 = 64 * 1024;
+pub(crate) const MAX_RECORD: u64 = 64 * 1024;
 // The start of a temporary name in the cache.
 const TEMPORARY: &str = ".new-";
 // No release takes this long to write an entry.
@@ -164,6 +164,12 @@ impl Cache {
         .map_err(|err| self.explain(err))
     }
 
+    fn share_with_remotes(&self, nar_hash: &str) {
+        if let Some(cache_dir) = self.dir.parent() {
+            crate::remotes::share_input(cache_dir, nar_hash, &self.path("", nar_hash));
+        }
+    }
+
     // Name the directory when the disk is full.
     fn explain(&self, err: io::Error) -> io::Error {
         match err.kind() {
@@ -179,7 +185,7 @@ impl Cache {
     }
 }
 
-fn new_file(path: &Path) -> io::Result<File> {
+pub(crate) fn new_file(path: &Path) -> io::Result<File> {
     File::options()
         .write(true)
         .create_new(true)
@@ -189,7 +195,7 @@ fn new_file(path: &Path) -> io::Result<File> {
 
 // Name the same file, which takes no more space.
 #[cfg(target_os = "linux")]
-fn share(file: &File, path: &Path) -> io::Result<()> {
+pub(crate) fn share(file: &File, path: &Path) -> io::Result<()> {
     use rustix::fs::{AtFlags, CWD, linkat};
     use std::os::fd::AsRawFd;
     let open = format!("/proc/self/fd/{}", file.as_raw_fd());
@@ -199,7 +205,7 @@ fn share(file: &File, path: &Path) -> io::Result<()> {
 
 // APFS shares the blocks of the two files.
 #[cfg(target_os = "macos")]
-fn share(file: &File, path: &Path) -> io::Result<()> {
+pub(crate) fn share(file: &File, path: &Path) -> io::Result<()> {
     use rustix::fs::{CWD, CloneFlags, fclonefileat};
     fclonefileat(file, CWD, path, CloneFlags::empty())?;
     Ok(())
@@ -223,7 +229,7 @@ fn copy(from: &File, to: &mut File) -> io::Result<()> {
 }
 
 // Opening a FIFO without the second flag waits for a writer.
-fn open_flags() -> i32 {
+pub(crate) fn open_flags() -> i32 {
     use rustix::fs::OFlags;
     (OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32
 }
@@ -237,6 +243,7 @@ impl SourceCache for Cache {
 
     fn store(&self, nar_hash: &str, nar: &[u8]) -> io::Result<()> {
         self.write(self.path("", nar_hash), nar, true)?;
+        self.share_with_remotes(nar_hash);
         self.damage().hidden.remove(nar_hash);
         Ok(())
     }
@@ -268,6 +275,7 @@ impl SourceCache for Cache {
             self.publish(&path, true, new_file, |file| copy(nar, file))
                 .map_err(|err| self.explain(err))?;
         }
+        self.share_with_remotes(nar_hash);
         self.damage().hidden.remove(nar_hash);
         Ok(())
     }

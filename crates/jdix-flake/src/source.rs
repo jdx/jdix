@@ -235,6 +235,57 @@ pub fn open_with<R: std::io::Read>(
         return open(report, warn_dirty, flake);
     };
     let fetched = jdix_nix_build::fetch_flake(&remote_url, send)?;
+    Ok(remote(flake, fetched))
+}
+
+/// Like [open_with], but use the source of a remote flake that `remotes` has from an
+/// earlier run, and keep a new one there.
+pub(crate) fn open_kept<R: std::io::Read>(
+    report: &dyn Reporter,
+    warn_dirty: bool,
+    offline: bool,
+    flake: &FlakeRef,
+    remotes: &dyn jdix_nix_build::ReferenceCache,
+    send: impl FnMut(&jdix_nix_build::Request<'_>) -> std::io::Result<R>,
+) -> Result<Flake> {
+    let Some(remote_url) = flake.remote_url()? else {
+        return open(report, warn_dirty, flake);
+    };
+    let found = jdix_nix_build::fetch_flake_with(&remote_url, remotes, offline, send)?;
+    let name = jdix_nix_build::printable_text(&jdix_core::redact::url(&remote_url));
+    if let Some(kept) = &found.kept {
+        let which = match found.fetched.locked["rev"].as_str() {
+            Some(rev) => format!("commit {}", rev.get(..12).unwrap_or(rev)),
+            None => format!("the archive with hash {}", found.fetched.nar_hash),
+        };
+        if offline && !kept.fixed {
+            let age = age(kept.checked.elapsed().unwrap_or_default());
+            report.warn(&format!(
+                "offline: using {which} of '{name}', which was up to date {age}"
+            ));
+        } else {
+            report.debug(&format!("using {which} of '{name}' from the cache"));
+        }
+    }
+    if let Some(err) = &found.not_kept {
+        report.debug(&format!("not keeping the source of '{name}': {err}"));
+    }
+    Ok(remote(flake, found.fetched))
+}
+
+fn age(age: std::time::Duration) -> String {
+    let minutes = age.as_secs() / 60;
+    let (count, unit) = match minutes {
+        0 => return "less than a minute ago".into(),
+        1..60 => (minutes, "minute"),
+        60..1440 => (minutes / 60, "hour"),
+        _ => (minutes / 1440, "day"),
+    };
+    let plural = if count == 1 { "" } else { "s" };
+    format!("{count} {unit}{plural} ago")
+}
+
+fn remote(flake: &FlakeRef, fetched: jdix_nix_build::FetchedFlake) -> Flake {
     let original = flake
         .indirect_original_json()
         .unwrap_or_else(|| fetched.original.clone());
@@ -267,7 +318,7 @@ pub fn open_with<R: std::io::Read>(
                 .and_then(serde_json::Value::as_str)
                 .map(str::to_owned),
         });
-    Ok(Flake {
+    Flake {
         snapshot: fetched.flake,
         root: PathBuf::new(),
         flake_dir,
@@ -278,7 +329,7 @@ pub fn open_with<R: std::io::Read>(
             resolved: fetched.original,
             locked: fetched.locked,
         }),
-    })
+    }
 }
 
 /// The flake that the `dir` parameter of a local reference selects.

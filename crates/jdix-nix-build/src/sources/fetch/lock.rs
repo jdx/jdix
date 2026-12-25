@@ -7,6 +7,7 @@ mod declare;
 pub(crate) mod downloaded;
 mod graph;
 mod immutable;
+pub(in crate::sources) mod kept;
 mod link;
 mod origin;
 mod own;
@@ -2177,6 +2178,11 @@ pub fn fetch_flake<R: Read>(
     };
     let label = printable_text(&redact_url(reference));
     let source = resolve_source(&mut send, &original, limits, None, &label)?;
+    fetched(source, original, &label)
+}
+
+// The snapshot of a verified source.
+fn fetched(source: Source, original: Attrs, label: &str) -> Result<FetchedFlake, BuildError> {
     let store_path = source
         .archive
         .index()
@@ -2538,10 +2544,7 @@ fn github<R: Read>(
     let rev = match optional(original, "rev") {
         Some(rev) => rev.to_owned(),
         None => {
-            let base = format!(
-                "https://{}/{owner}/{repo}.git",
-                host.unwrap_or("github.com")
-            );
+            let base = github_repository(host, owner, repo);
             resolve_ref(send, &base, optional(original, "ref"), label)?.0
         }
     };
@@ -2561,6 +2564,13 @@ fn github<R: Read>(
         nar_hash,
         warning: None,
     })
+}
+
+fn github_repository(host: Option<&str>, owner: &str, repo: &str) -> String {
+    format!(
+        "https://{}/{owner}/{repo}.git",
+        host.unwrap_or("github.com")
+    )
 }
 
 /// Resolve a branch, tag, full reference name or `HEAD` (when `name` is
