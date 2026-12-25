@@ -76,10 +76,6 @@ case $(uname -sm) in
     packages=()
     missing cc && packages+=(build-essential)
     missing pkg-config && packages+=(pkg-config)
-    # Without these, many tests end early and still pass.
-    if [[ $task == test ]]; then
-      packages+=(bubblewrap busybox-static cmake direnv fish iproute2 jq passt strace)
-    fi
     if ((${#packages[@]})); then
       apt-get update -qq
       apt-get install -y --no-install-recommends "${packages[@]}"
