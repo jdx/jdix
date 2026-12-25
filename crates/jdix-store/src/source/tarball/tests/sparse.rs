@@ -170,3 +170,89 @@ fn rejects_other_sparse_formats() {
         reason,
     );
 }
+
+#[test]
+fn rejects_a_sparse_file_without_its_name() {
+    let records = pax(&[
+        ("GNU.sparse.major", "1"),
+        ("GNU.sparse.minor", "0"),
+        ("GNU.sparse.realsize", "9"),
+        ("path", "top/GNUSparseFile.1/s"),
+    ]);
+    let data = stored(&[], &[]);
+    rejects(|t| sparse(t, 0o644, &records, &data), "has no name");
+}
+
+/// Every read is a write to the temporary file.
+#[test]
+fn tiny_parts_are_read_together() {
+    // Gives one byte at a time, with an interruption before each.
+    struct Slow<'a>(&'a [u8], bool);
+    impl Read for Slow<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.1 = !self.1;
+            if self.1 {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            let most = buf.len().min(1);
+            self.0.read(&mut buf[..most])
+        }
+    }
+    let file: Vec<u8> = (0..20_000).map(|at| (at % 2) as u8 * b'x').collect();
+    let parts: Vec<_> = (0..10_000).map(|part| (2 * part + 1, 1)).collect();
+    let data = stored(&file, &parts);
+    let open = |data| {
+        let len = stored(&file, &parts).len() as u64;
+        SparseFile::new(Slow(data, false), len, file.len() as u64).unwrap()
+    };
+    let mut reader = open(&data);
+    let mut buf = vec![1; 8 * KIB];
+    let mut found = Vec::new();
+    let mut reads = Vec::new();
+    loop {
+        let read = reader.read(&mut buf).unwrap();
+        if read == 0 {
+            break;
+        }
+        reads.push(read);
+        found.extend_from_slice(&buf[..read]);
+    }
+    assert_eq!(reads, [8 * KIB, 8 * KIB, 20_000 - 16 * KIB]);
+    assert!(found == file);
+    // What is cut off is missing, and stays so.
+    let mut reader = open(&data[..data.len() - 1]);
+    let mut found = Vec::new();
+    reader.read_to_end(&mut found).unwrap();
+    assert_eq!(found.len(), file.len() - 1);
+    assert_eq!(reader.read(&mut buf).unwrap(), 0);
+}
+
+#[test]
+fn a_failed_read_in_a_sparse_file_is_the_error() {
+    struct Fails;
+    impl Read for Fails {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            Err(io::Error::other("the disk is gone"))
+        }
+    }
+    let data = stored(&[b'x'; 9], &[(4, 5)]);
+    // The hole before it is read together with it.
+    let entry = data[..512].chain(Fails);
+    let mut reader = SparseFile::new(entry, data.len() as u64, 9).unwrap();
+    let err = reader.read(&mut [0; 9]).unwrap_err();
+    assert_eq!(err.to_string(), "the disk is gone");
+}
+
+/// Whatever the other records say: they are for programs that don't know the format.
+#[test]
+fn a_sparse_file_has_the_name_from_its_map_records() {
+    let data = stored(&[], &[]);
+    let placeholder = b"top/GNUSparseFile.1/s\0";
+    let archive = gzip(|t| {
+        let kind = EntryType::GNULongName;
+        raw(t, "././@LongLink", kind, 0o644, placeholder);
+        sparse(t, 0o644, &records("9"), &data);
+    });
+    let plain = gzip(|t| raw(t, "top/s", EntryType::Regular, 0o644, &[0; 9]));
+    assert_eq!(unpacked(&archive).0, unpacked(&plain).0);
+}

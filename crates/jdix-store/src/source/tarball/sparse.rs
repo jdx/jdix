@@ -74,22 +74,37 @@ impl<R: Read> SparseFile<R> {
 }
 
 impl<R: Read> Read for SparseFile<R> {
+    // Fill `buf` over as many parts as it takes. The caller writes once for each
+    // read, and parts can be tiny.
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        while self.parts.front().is_some_and(|(_, left)| *left == 0) {
-            self.parts.pop_front();
+        let mut filled = 0;
+        while filled < buf.len() {
+            let Some((hole, left)) = self.parts.front_mut() else {
+                break;
+            };
+            if *left == 0 {
+                self.parts.pop_front();
+                continue;
+            }
+            let rest = &mut buf[filled..];
+            let most = rest.len().min(usize::try_from(*left).unwrap_or(usize::MAX));
+            let rest = &mut rest[..most];
+            let read = if *hole {
+                rest.fill(0);
+                most
+            } else {
+                match self.entry.read(rest) {
+                    // The caller takes this for the end, before the whole size.
+                    Ok(0) => break,
+                    Ok(read) => read,
+                    // The caller would try again without what is in `buf` already.
+                    Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(err) => return Err(err),
+                }
+            };
+            *left -= read as u64;
+            filled += read;
         }
-        let Some((hole, left)) = self.parts.front_mut() else {
-            return Ok(0);
-        };
-        let most = buf.len().min(usize::try_from(*left).unwrap_or(usize::MAX));
-        let buf = &mut buf[..most];
-        let read = if *hole {
-            buf.fill(0);
-            most
-        } else {
-            self.entry.read(buf)?
-        };
-        *left -= read as u64;
-        Ok(read)
+        Ok(filled)
     }
 }

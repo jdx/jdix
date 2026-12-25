@@ -821,15 +821,15 @@ impl Tree {
         };
         self.last_modified = self.last_modified.max(mtime);
         let sparse = ext.sparse_size()?;
-        // The path of a sparse file is one for programs that don't know them.
-        let pax_path = match ext.pax(b"GNU.sparse.name")? {
-            Some(name) => Some(name),
-            None => ext.pax(b"path")?,
-        };
         let header_path = entry.header().path_bytes();
-        let path = Extensions::name(&ext.path, pax_path)
-            .unwrap_or(&header_path)
-            .to_vec();
+        let path = match sparse {
+            // Every other path is a placeholder for programs that don't know the format.
+            Some(_) => ext
+                .pax(b"GNU.sparse.name")?
+                .ok_or_else(|| invalid("a sparse file in the source archive has no name"))?,
+            None => Extensions::name(&ext.path, ext.pax(b"path")?).unwrap_or(&header_path),
+        }
+        .to_vec();
         let header_link = entry.header().link_name_bytes();
         let link = Extensions::name(&ext.link, ext.pax(b"linkpath")?)
             .or(header_link.as_deref())
