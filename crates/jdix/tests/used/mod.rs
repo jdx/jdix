@@ -214,7 +214,8 @@ fn a_dry_run_counts_old_local_builds() {
     assert_eq!(busy, out);
     let start = "not looking for old local builds while another jdix uses them\n";
     assert!(err.starts_with(start), "{err}");
-    drop(runtime);
+    // Closing is not enough: a command that another test starts now can still share it.
+    runtime.unlock().unwrap();
 
     let records = list(&fx.root.join("runtime"));
     for record in records.iter().filter(|path| path.is_file()) {
@@ -335,6 +336,24 @@ fn a_failed_build_does_not_replace_a_good_one() {
     let out = build(&fx);
     assert_eq!(text(&out), "first\n");
     assert!(!stderr(&out).contains("will be built"), "{}", stderr(&out));
+}
+
+/// So a later collection knows that jdix made it.
+#[test]
+fn a_build_that_fails_before_its_first_object_can_go() {
+    let Some(fx) = fixture(COPY) else { return };
+    fs::remove_dir_all(fx.cache.join("nar")).unwrap();
+    let failed = ["first", "second"].map(|text| {
+        edit(&fx, text);
+        let failed = added(&fx, || assert!(!build(&fx).status.success()));
+        assert!(list(&failed.join("store")).is_empty());
+        let mode = fs::metadata(failed.join(STATE)).unwrap().mode();
+        assert_eq!(mode & 0o777, 0o700);
+        failed
+    });
+    let (_, err) = gc(&fx, &[]);
+    assert!(err.starts_with("1 old local build deleted, "), "{err}");
+    assert_eq!(works(&fx), [&*failed[1]]);
 }
 
 #[test]
