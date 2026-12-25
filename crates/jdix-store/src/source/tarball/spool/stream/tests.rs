@@ -139,7 +139,8 @@ fn a_sparse_file_has_the_same_outcome() {
         assert_eq!(same(&gzip(&archive)).0, whole);
         whole.unwrap();
         assert!(work.bytes > 300 << 10, "{work:?}");
-        // Cut in the map, at its end, in the data, after it and in the next entry.
+        // Cut in the map, at its end, in the data, after it and in the zeros at the end of
+        // the archive.
         let end = 512 + (16 << 10);
         for at in [0, 1, 5, 30, 511, 512, 513, 9000, end - 1, end, 18000] {
             let (cut, _) = same(&archive[..map + at]);
