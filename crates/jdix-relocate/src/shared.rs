@@ -7,10 +7,12 @@ use crate::fingerprint::{self, Alone};
 use crate::paths::{self, Paths};
 use crate::{Closure, Report, StoreObject, canonical_object, check_overlap, copy_some, invalid};
 use crate::{tree, unsupported};
+use jdix_core::ordered::{self, Ordered};
+use jdix_core::progress::Task;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 /// An object that prefixes can share.
 #[derive(Clone, Debug)]
@@ -41,10 +43,11 @@ impl SharedObject {
 /// [crate::relocate_trees], and keeps what is in the directory immutable while a
 /// prefix uses it. This only reads the directory: publish what
 /// [Self::relocate] wrote elsewhere by renaming it to its name there.
+#[derive(Clone)]
 pub struct SharedObjects {
-    dir: PathBuf,
-    objects: BTreeMap<String, SharedObject>,
-    paths: Paths,
+    dir: Arc<Path>,
+    objects: Arc<BTreeMap<String, SharedObject>>,
+    paths: Arc<Paths>,
 }
 
 impl SharedObjects {
@@ -77,9 +80,9 @@ impl SharedObjects {
             return Err(invalid(format!("missing closure object {path}")));
         }
         Ok(Self {
-            dir: dir.to_owned(),
-            objects: found,
-            paths,
+            dir: dir.into(),
+            objects: found.into(),
+            paths: paths.into(),
         })
     }
 
@@ -185,30 +188,68 @@ impl SharedObjects {
         let compared = fingerprint::recording(
             manifests,
             &unread,
-            || {
-                let mut different = BTreeMap::new();
-                for Alone { object, .. } in &unread {
-                    let mut state = tree::CopyState::default();
-                    state.existing = Some(existing.clone());
-                    let source = [(*object, self.objects[&object.store_path].tree.clone())];
-                    let compared = copy_some(&source, &self.paths, &self.dir, state, Some(self));
-                    match compared {
-                        Ok(_) => {}
-                        Err(error) if error.kind() == io::ErrorKind::Unsupported => {
-                            return Err(error);
-                        }
-                        Err(error) => {
-                            different.insert(object.store_path.clone(), error);
-                        }
-                    }
-                }
-                Ok(different)
-            },
+            |largest| self.compare(&existing, &unread, largest),
             |different, object| !different.contains_key(&object.store_path),
         )?;
         existing.finish()?;
         different.extend(compared);
         Ok(different)
+    }
+
+    /// Compare every byte of `unread`, several objects at once, and return why some
+    /// differ. `largest` has the size of the largest file of each.
+    fn compare(
+        &self,
+        existing: &tree::Existing,
+        unread: &[Alone<'_>],
+        largest: &[u64],
+    ) -> io::Result<BTreeMap<String, io::Error>> {
+        let cores = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+        let threads = cores.min(ordered::MOST_THREADS);
+        let mut jobs = Ordered::new(threads, "comparing a shared object");
+        let task = Arc::new(Task::counted("verifying store paths", unread.len() as u64));
+        let different = Arc::new(Mutex::new(BTreeMap::new()));
+        #[cfg(test)]
+        let labeled = tree::LABELED.get();
+        for (Alone { object, .. }, largest) in unread.iter().zip(largest) {
+            let shared = self.clone();
+            let existing = existing.clone();
+            let object = (*object).clone();
+            let (done, different) = (Arc::clone(&task), Arc::clone(&different));
+            task.message(object.store_path.clone());
+            let work = move |_| {
+                #[cfg(test)]
+                tree::LABELED.set(labeled);
+                let mut state = tree::CopyState::default();
+                state.existing = Some(existing);
+                let source = [(&object, shared.objects[&object.store_path].tree.clone())];
+                let compared = copy_some(&source, &shared.paths, &shared.dir, state, Some(&shared));
+                done.advance(1);
+                match compared {
+                    Ok(_) => Ok(()),
+                    // Of the host, so the other objects need no check.
+                    Err(error) if error.kind() == io::ErrorKind::Unsupported => Err(error),
+                    Err(error) => {
+                        ordered::lock(&different).insert(object.store_path, error);
+                        Ok(())
+                    }
+                }
+            };
+            // A file, its relocated bytes and those of another being compared can be in
+            // memory together.
+            let bytes = usize::try_from(*largest).unwrap_or(usize::MAX);
+            let bytes = bytes.saturating_mul(3).min(usize::MAX / 2);
+            if jobs.run(bytes, 2 * threads, Box::new(work)).is_err() {
+                break;
+            }
+        }
+        if let Some((_, error)) = jobs.finish() {
+            return Err(error);
+        }
+        if let Some(task) = Arc::into_inner(task) {
+            task.finish();
+        }
+        Ok(std::mem::take(&mut ordered::lock(&different)))
     }
 
     /// Record the fingerprints of the `wanted` objects, by store path, right after
@@ -219,7 +260,7 @@ impl SharedObjects {
         let objects: Vec<_> = (self.sources(wanted)?.into_iter())
             .map(|(object, _)| self.alone(object, manifests))
             .collect();
-        fingerprint::recording(manifests, &objects, || Ok(()), |(), _| true)
+        fingerprint::recording(manifests, &objects, |_| Ok(()), |(), _| true)
     }
 
     fn alone<'a>(&self, object: &'a StoreObject, manifests: &Path) -> Alone<'a> {

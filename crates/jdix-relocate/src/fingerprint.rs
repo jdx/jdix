@@ -144,13 +144,14 @@ impl Alone<'_> {
 }
 
 /// Run `check`, which vouches for every byte of some of `objects` and returns whether
-/// it did for each, and record those that did not change meanwhile. All are
+/// it did for each, and record those that did not change meanwhile. It is given the size
+/// of the largest file of each, 0 if that is unknown. All are
 /// on one file system, and `dir` holds the manifests. What can't be recorded has every
 /// byte read again next time.
 pub(crate) fn recording<T>(
     dir: &Path,
     objects: &[Alone<'_>],
-    check: impl FnOnce() -> io::Result<T>,
+    check: impl FnOnce(&[u64]) -> io::Result<T>,
     vouched: impl Fn(&T, &StoreObject) -> bool,
 ) -> io::Result<T> {
     let before: Vec<_> = (objects.iter())
@@ -162,7 +163,8 @@ pub(crate) fn recording<T>(
         let same = (before.iter().flatten()).all(|walk| walk.dev == newest.dev);
         same && settle(dir, newest).is_ok()
     });
-    let checked = check()?;
+    let largest = |walk: &Option<Walk>| walk.as_ref().map_or(0, |walk| walk.largest);
+    let checked = check(&before.iter().map(largest).collect::<Vec<_>>())?;
     for (object, before) in objects.iter().zip(before) {
         let recorded = settled
             && vouched(&checked, object.object)
@@ -223,6 +225,8 @@ struct Walk {
     dev: u64,
     /// The newest change time of any entry, in seconds and nanoseconds.
     newest: (i64, i64),
+    /// The size of the largest entry.
+    largest: u64,
     with_paths: bool,
 }
 
@@ -232,6 +236,7 @@ fn walk(prefix: &Path, with_paths: bool) -> io::Result<Walk> {
         paths: Vec::new(),
         dev: prefix.symlink_metadata()?.dev(),
         newest: (i64::MIN, 0),
+        largest: 0,
         with_paths,
     };
     entry(prefix, &mut Vec::new(), 0, &mut walk)?;
@@ -244,6 +249,7 @@ fn entry(path: &Path, relative: &mut Vec<u8>, depth: usize, walk: &mut Walk) -> 
     }
     let meta = describe(path, relative, &mut walk.bytes)?;
     walk.newest = walk.newest.max((meta.ctime(), meta.ctime_nsec()));
+    walk.largest = walk.largest.max(meta.size());
     if walk.with_paths {
         walk.paths.push(path.to_owned());
     }

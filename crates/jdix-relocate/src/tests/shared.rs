@@ -269,6 +269,63 @@ fn a_long_shared_directory_is_unsupported() {
     }
 }
 
+// They are compared at the same time, but what is reported doesn't show it.
+#[test]
+fn each_of_many_objects_reports_its_first_difference() {
+    let root = Root::new();
+    if !supports_reuse(&root.at("share")) {
+        return;
+    }
+    let path = |at: usize| format!("/nix/store/{:0>32}-many", at + 100);
+    let objects = (0..40).map(|at| {
+        let tree = root.tree(&path(at));
+        fs::create_dir(&tree).unwrap();
+        for file in 0..20 {
+            let text = format!("{} in {}\n", path(at), file).repeat(500);
+            fs::write(tree.join(format!("{file:02}")), text).unwrap();
+        }
+        SharedObject::new(object(&path(at)), tree, BTreeSet::new())
+    });
+    let shared = SharedObjects::new(&root.at("share"), objects.collect()).unwrap();
+    let state = root.at("state");
+    let stage = root.private("stage");
+    let missing = shared.check(&state, true).unwrap();
+    assert_eq!(missing.len(), 40);
+    shared
+        .relocate(&missing.into_keys().collect(), &stage)
+        .unwrap();
+    for (_, to) in shared.objects() {
+        jdix_core::sealed::rename(&stage.join(to.file_name().unwrap()), to).unwrap();
+    }
+    assert!(shared.check(&state, true).unwrap().is_empty());
+
+    // The last byte of the first one, so that later files fail earlier.
+    for (at, file) in [(7, "03"), (7, "04"), (7, "19"), (21, "00"), (39, "19")] {
+        let file = local(&shared, &path(at)).join(file);
+        let mut bytes = fs::read(&file).unwrap();
+        *bytes.last_mut().unwrap() = b'x';
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+        fs::write(&file, bytes).unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o444)).unwrap();
+    }
+    crate::remove_tree(&local(&shared, &path(30))).unwrap();
+    for _ in 0..5 {
+        for every_byte in [true, false] {
+            let different = shared.check(&state, every_byte).unwrap();
+            let expected = [7, 21, 30, 39].map(path);
+            assert_eq!(different.keys().cloned().collect::<Vec<_>>(), expected);
+            for (at, file) in [(7, "03"), (21, "00"), (39, "19")] {
+                let error = different[&path(at)].to_string();
+                let file = local(&shared, &path(at)).join(file);
+                let tree = root.tree(&path(at));
+                assert!(error.starts_with(tree.to_str().unwrap()), "{error}");
+                assert!(error.ends_with(file.to_str().unwrap()), "{error}");
+            }
+            assert_eq!(different[&path(30)].kind(), ErrorKind::NotFound);
+        }
+    }
+}
+
 #[test]
 fn every_dependency_of_a_shared_object_is_shared() {
     let root = Root::new();
