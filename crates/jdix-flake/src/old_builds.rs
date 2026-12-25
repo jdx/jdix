@@ -687,7 +687,7 @@ struct Output {
     dir: PathBuf,
     id: Option<String>,
     output: Option<String>,
-    /// Whether nobody can tell, though jdix made it. Then it can be that of any prefix.
+    /// Whether nobody can tell. Then it can be that of any prefix.
     unclear: bool,
 }
 
@@ -695,12 +695,13 @@ impl Uses {
     pub(crate) fn of(root: &Path) -> Self {
         // If `local` can't be read, no build goes either.
         let entries = entries(root).unwrap_or_default().into_iter();
-        let outputs = entries.map(|Entry { name, dir, made }| {
+        let entries = entries.filter(|entry| entry.made);
+        let outputs = entries.map(|Entry { name, dir, .. }| {
             let found = recorded(root, &name, &dir).ok();
-            let unclear = made && found.as_ref().is_none_or(|found| found.newer);
+            let unclear = found.as_ref().is_none_or(|found| found.newer);
             let (id, output) = match found {
                 Some(found) => (found.id, found.output),
-                // The record is there even if the directory is closed.
+                // The record can name it even if the receipt can't be read.
                 None => {
                     let record = Runtime::read_in::<Local>(root, &format!("local:{name}"));
                     (record.ok().flatten().and_then(|record| record.prefix), None)
@@ -1111,7 +1112,8 @@ mod tests {
         let (used, prefix) = used_by_prefix(&root);
         let other = root.prefix("def", "/nix/store/y", 10);
         let mode = |mode| fs::set_permissions(&used, fs::Permissions::from_mode(mode)).unwrap();
-        mode(0);
+        // It can be entered, but not opened.
+        mode(0o300);
         if File::open(&used).is_ok() {
             // Nothing is closed to root.
             return mode(0o700);
@@ -1202,12 +1204,17 @@ mod tests {
             })
         };
         let before = state();
+        // Not even if a record names one of them.
+        let named = root.prefix("def", "/nix/store/y", 10);
+        root.record("plain", "{\"pin\":\"\",\"prefix\":\"def\"}");
         // One that can be of any build.
         let unclear = root.prefix("abc", "/nix/store/x", 10);
         fs::write(unclear.join(MARKER), "{").unwrap();
         for dead in store::garbage(&root.path).unwrap() {
             store::delete(&dead).unwrap();
         }
+        assert!(!named.exists());
+        assert_eq!(state(), before);
         let last = root.build("last", 1, &[("a", 1)]);
         assert_eq!(root.collect().deleted, 0);
         for days in [0, 1, 9, 10, 17, 18] {
