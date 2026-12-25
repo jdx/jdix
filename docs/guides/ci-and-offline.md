@@ -185,6 +185,8 @@ jdix store info .#default
 | Builds of `jdix` 1.5 or older that no newer version has used | stay | go after 7 unused days, counted from when a newer version first saw them |
 | Builds for a development shell | stay | stay |
 
+- The last build is the one used last, not the one made last. After you go back to an older commit and build it, `jdix store gc` keeps that build and deletes the one made later.
+- In two rare cases `jdix store gc` can take the wrong build for the last one: the clock was behind when the newest one was made or used, or `jdix` 1.5 or older was the last to use it. At worst, that build has to be built again.
 - When free space drops below `min-free`, the automatic collection doesn't wait: it deletes the oldest builds first, and the last one of each output only after all others. Builds of `jdix` 1.5 or older count as last ones.
 - Builds of `jdix` 1.5 or older don't say which project they are for, so `jdix store gc` can't tell which one is the last. It keeps them and says how many there are and how much space they take. With `auto-gc = false` nothing deletes them: remove their directories in `local` yourself while no `jdix` runs, if you need the space.
 - To keep a build, keep a link to it: `jdix build -o my-build`.
