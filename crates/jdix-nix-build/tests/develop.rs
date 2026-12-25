@@ -180,6 +180,8 @@ mod hooks;
 mod libraries;
 #[path = "develop/snapshot.rs"]
 mod snapshot;
+#[path = "support/terminal.rs"]
+mod terminal;
 
 #[test]
 fn structured_shells_cannot_bypass_hook_and_startup_checks() {
@@ -979,6 +981,28 @@ fn stage_bash_with_cc(dir: &Path, boot: &LocalObject) -> bool {
     }
     fs::set_permissions(boot.path.join("bin/sh"), fs::Permissions::from_mode(0o555)).unwrap();
     true
+}
+
+#[test]
+fn the_setup_of_a_shell_gets_no_terminal() {
+    let temp = tempfile::tempdir().unwrap();
+    let (closure, objects) = fixture(temp.path());
+    if !stage_bash_with_cc(temp.path(), &objects[1])
+        || !terminal::compile_probe(&objects[2].path.join("bin/probe"))
+    {
+        return;
+    }
+    let Some(shown) = terminal::rerun() else {
+        let setup = r#""$nativeBuildInputs/bin/probe" /build/probed && kept=1"#;
+        fs::write(objects[0].path.join("setup"), setup).unwrap();
+        let plan = DevShellPlan::new(&closure, &objects).unwrap();
+        let environment = plan.environment_trusted().unwrap();
+        assert!(environment.variables.contains_key("kept"));
+        plan.capture_env().unwrap();
+        return;
+    };
+    // The other way to record an environment shows nothing of a setup.
+    terminal::check(&shown, 1);
 }
 
 #[test]

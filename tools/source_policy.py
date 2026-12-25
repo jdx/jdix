@@ -8,6 +8,10 @@ diff         Check the lines that the commits of a branch add, their messages
              and given texts, such as that of a pull request.
 fingerprint  Hash the lines of local source trees, so that scan can recognize
              them later without keeping the text.
+
+The hook stops ordinary calls and accidents. It does not know every spelling
+of a command, such as a path after < or a command behind the options of sudo.
+For those, scan checks the results: three known lines in one are a finding.
 """
 
 import argparse
@@ -20,7 +24,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
-from urllib.parse import unquote
+from urllib.parse import parse_qsl, unquote, urlencode, urlsplit
 
 FINGERPRINTS = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share") / "jdix/source-fingerprints.json"
 
@@ -142,11 +146,405 @@ def without_release(command, parts):
     return command if archive else RELEASE.sub("", command)
 
 
-def in_scope(search):
-    """Whether a code search only covers repositories of jdx."""
+def scopes_in(search):
     # Several scopes in one query add up.
-    scopes = [scope for value in SCOPES.findall(search) for scope in value.split(",")]
-    return {scope.strip(" \"'").split("/")[0].lower() for scope in scopes} == {"jdx"}
+    return {scope.strip(" \"'").lower() for value in SCOPES.findall(search) for scope in value.split(",")}
+
+
+def in_scope(search):
+    """Whether a code search only covers repositories of jdx, for scripts that are not plain."""
+    # A quote inside of quotes makes a scope a text to search for, and so do quotes around an option.
+    if re.search(r"""[$`]|-(?:repo|user|org):|\b(?:OR|NOT)\b|\\"|%22|'[^']*"[^']*'|[^\s=]"(?:repo|user|org):""", search):
+        return False
+    if any(re.search(r"\s(?:--(?:repo|owner)|-R)", " " + "".join(found)) for found in QUOTED.findall(search)):
+        return False
+    return {scope.split("/")[0] for scope in scopes_in(search)} == {"jdx"}
+
+
+# What a code search may not cover, even if it is named: owners of an
+# implementation or a known fork, unless they name another repository of
+# theirs, and repositories with such a name.
+OWNERS = set("""nixos determinatesystems lix-project cachix nix-community tvlfyi snix-project nixlayeredstore haskell-nix
+                edolstra tweag hercules-ci obsidiansystems roberth ericson2314 thufschmitt puffnfresh flokli tazjin
+                guix-mirror""".split())
+SOURCES = re.compile(r"""nix(?:-src|-fork|-cpp|cpp)? | (?:.*[-_.])?(?:lix|tvix|snix|hnix|devenv|nix-direnv|nix-compat|nix-src)(?:[-_.].*)?
+                         | depot | guix | nixd | nil | rnix(?:-parser)? | harmonia""", re.X)
+
+
+def limited(scopes):
+    """Whether these are scopes for a code search, and none covers the source of an implementation."""
+    for scope in scopes or ():
+        scope = scope.lower()
+        owner, _, name = scope.partition("/")
+        if not re.fullmatch(r"[a-z0-9][a-z0-9-]*(?:/[a-z0-9_.-]+)?", scope) or not name and owner in OWNERS:
+            return False
+        # This one is a crate for Unix.
+        if scope != "nix-rust/nix" and (SOURCES.fullmatch(re.sub(r"\.git$", "", name)) or UPSTREAM.search(scope)):
+            return False
+    return bool(scopes)
+
+
+def scopes_of(query):
+    """The repositories and owners that a GitHub query names, or None if they may not limit all of it."""
+    # Nobody knows here whether GitHub reads a backslash as an escape, or a scope that touches a quoted text.
+    if "\\" in query or any(re.findall(r'"[^"]*"(?=(\S?))', query)):
+        return None
+    bare = re.sub(r'"[^"]*"', ' "" ', query)
+    if bare.count('"') % 2 or re.search(r"(?<!\w)(?:OR|AND|NOT)(?!\w)|[()|]", bare, re.I):
+        return None
+    scopes = []
+    for word in re.split(r"[ \t\r\n]+", bare):
+        qualifier = re.fullmatch(r"(-?)(repo|user|org):(.*)", word, re.I | re.S)
+        if not qualifier:
+            # Something in a regular expression or inside of a word is no scope. A saved search can hold anything.
+            if word.startswith("/") or re.search(r"(?:repo|user|org|enterprise|saved|fork):", word, re.I):
+                return None
+        elif not qualifier[1]:
+            if (qualifier[2].lower() == "repo") != ("/" in qualifier[3]):
+                return None
+            scopes.append(qualifier[3])
+    return scopes
+
+
+def scopes_of_url(url):
+    """The same for the address of a code search on GitHub."""
+    try:
+        parts = urlsplit(url)
+        fields = parse_qsl(parts.query, keep_blank_values=True, strict_parsing=True)
+    except ValueError:
+        return None
+    given, place = dict(fields), (parts.netloc.lower(), parts.path)
+    if (parts.scheme not in ("http", "https") or len(given) != len(fields) or re.search(r"[\s{}\[\]\\#;]", url)
+            or place != ("api.github.com", "/search/code") and (place != ("github.com", "/search") or given.get("type") != "code")
+            or not given.keys() <= {"q", "type", "p", "page", "per_page", "sort", "order"}):
+        return None
+    return scopes_of(given.get("q", ""))
+
+
+def options(words, valued, plain):
+    """(option, value) for these words, with None as the option of an argument, or None if an option is unknown.
+
+    A valued option that ends in = has its value in the same word."""
+    found, words = [], list(words)
+    while words:
+        word = words.pop(0)
+        if word == "--":
+            return found + [(None, rest) for rest in words]
+        name = word.partition("=")[0] if word.startswith("--") else word[:2]
+        if not word.startswith("-") or word == "-":
+            found.append((None, word))
+        elif name in valued:
+            value = word[len(name):].removeprefix("=")
+            if word == name:
+                if not words:
+                    return None
+                value = words.pop(0)
+            found.append((name, value))
+        elif f"{name}=" in valued and "=" in word:
+            found.append((name, word.partition("=")[2]))
+        elif word not in plain and (word.startswith("--") or not all(f"-{letter}" in plain for letter in word[1:])):
+            return None
+    return found
+
+
+def limited_search(words):
+    """Whether this command is one code search on GitHub that only covers named repositories without such source."""
+    if words[0] in ("GH_PAGER=cat", "PAGER=cat"):
+        words = words[1:]
+    if words[:3] == ["gh", "search", "code"]:
+        return limited(scopes_of_gh(words[3:]))
+    if words[:2] == ["gh", "api"]:
+        found = options(words[2:], {"-X", "--method", "-H", "--header", "-f", "--raw-field", "-F", "--field", "-q", "--jq", "-t", "--template"},
+                        {"--paginate", "-i", "--include", "--slurp"})
+        fields = [value.partition("=") for option, value in found or () if option in ("-f", "--raw-field", "-F", "--field")]
+        other = any(value.upper() != "GET" for option, value in found or () if option in ("-X", "--method"))
+    elif words[:1] == ["curl"]:
+        found = options(words[1:], {"--data-urlencode", "-m", "--max-time"},
+                        {"-s", "-S", "-f", "-g", "-G", "-L", "--silent", "--show-error", "--fail", "--get", "--globoff", "--location"})
+        fields = [value.partition("=") for option, value in found or () if option == "--data-urlencode"]
+        # Without -G, the fields are no part of the address.
+        other = fields and not any(re.fullmatch(r"--get|-[sSfgL]*G[sSfgLG]*", word) for word in words)
+    else:
+        return False
+    places = [value for option, value in found or () if option is None]
+    # With @, a field comes from a file.
+    if other or len(places) != 1 or not all(re.fullmatch(r"\w+", name) and equals and not value.startswith("@")
+                                            for name, equals, value in fields):
+        return False
+    place, _, query = places[0].partition("?")
+    if words[0] == "gh" and place in ("search/code", "/search/code"):
+        place = "https://api.github.com/search/code"
+    query = "&".join(filter(None, [query, urlencode([(name, value) for name, _, value in fields])]))
+    return limited(scopes_of_url(f"{place}?{query}"))
+
+
+def scopes_of_gh(words):
+    """The same for the arguments of gh search code."""
+    unscoped = {"--jq", "-q", "--json", "--template", "-t"}
+    found = options(words, unscoped | {"--extension", "--filename", "--language", "--limit", "-L", "--match", "--owner", "--repo", "-R", "--size"}, set())
+    scopes = []
+    for option, value in found or ():
+        named = []
+        if option in ("--repo", "-R", "--owner"):
+            named = [entry.strip(" ") for entry in value.split(",")]
+            if any((option == "--owner") == ("/" in entry) for entry in named):
+                return None
+        elif option in unscoped:
+            pass
+        elif option:
+            # gh writes these into the query.
+            named = None if re.search(r"[\s:\"]", value) else []
+        elif not re.search(r"\s", value):
+            named = scopes_of(value if ":" in value else re.sub(r"[()|]", " ", value))
+        elif re.search(r"(?:repo|user|org|enterprise|saved|fork):", value, re.I):
+            # gh puts quotes around a word with spaces, but only after its first colon.
+            named = scopes_of(value) if re.fullmatch(r'[^:"]* (?:repo|user|org):[^\s:"]+', value, re.I) else None
+        elif re.search(r"(?<!\w)(?:OR|AND|NOT)(?!\w)|\"", value, re.I):
+            named = None
+        if named is None:
+            return None
+        scopes += named
+    return scopes
+
+
+# A plain script has only simple commands whose words are the same in every
+# shell: no variables, substitutions, patterns, assignments or redirects. Nobody
+# has to know here what a shell does with anything else.
+WORD = re.compile(r"""(?:[A-Za-z0-9_./:=,@+-]|'[^'$`\\!\x00-\x08\x0b-\x1f\x7f]*'|"[^"$`\\!\x00-\x08\x0b-\x1f\x7f]*")+""")
+QUIET = re.compile(r"2>(?:/dev/null|&1)(?=[ ;\n]|$)")
+
+
+def plain_commands(script):
+    """The pipelines of a plain script, as lists of words, or None if it is not one."""
+    pipelines, words, at = [[]], [], 0
+    if re.search(r"&&\s*(?:\n|$)", script):
+        return None
+
+    def end():
+        if words:
+            pipelines[-1].append(words)
+        return bool(words)
+
+    while at < len(script):
+        # A word, or one of two redirects, ends before a space or the end of its command.
+        if found := QUIET.match(script, at):
+            if not words:
+                return None
+        elif found := WORD.match(script, at):
+            word = re.sub(r"""'([^']*)'|"([^"]*)\"""", lambda quoted: quoted[1] or quoted[2] or "", found[0])
+            # In zsh, =name is the path of a program.
+            if word.startswith("=") or script[found.end():][:1] not in ("", " ", ";", "\n", "|", "&"):
+                return None
+            words.append(word)
+        if found:
+            at = found.end()
+        elif script[at] == " ":
+            at += 1
+        elif script[at] == "|" and script[at:at + 2] != "||" and end():
+            words, at = [], at + 1
+        elif script[at] == "\n" or script[at] == ";" and words or script[at:at + 2] == "&&" and words:
+            # Only the first command of a line can be missing.
+            if not end() and pipelines[-1]:
+                return None
+            pipelines.append([])
+            words, at = [], at + (2 if script[at] == "&" else 1)
+        else:
+            return None
+    if not end() and pipelines[-1]:
+        return None
+    return [pipeline for pipeline in pipelines if pipeline]
+
+
+def letters(text):
+    return {f"-{letter}" for letter in text}
+
+
+# Commands that only read local files or print their words, with all options
+# that they may have: those with a value and those without. None of them runs a
+# program, writes a file or reads options from one.
+SEARCHES = ({"-e", "-f", "-m", "-A", "-B", "-C", "--include", "--exclude", "--exclude-dir", "--max-count"},
+            letters("nirRlLcHhvwxoqsEFPaI") | {"--color=never", "--color=always", "--line-number", "--count", "--files-with-matches"})
+READERS = {
+    "cat": (set(), {"-n"}),
+    "head": ({"-n", "-c"}, letters("0123456789")),
+    "tail": ({"-n", "-c"}, letters("0123456789")),
+    "wc": (set(), letters("lcwm")),
+    "ls": (set(), letters("lahtr1AdR")),
+    "grep": SEARCHES,
+    "rg": ({"-e", "-f", "-g", "-t", "-T", "-m", "-A", "-B", "-C", "--glob", "--type", "--max-count"},
+           letters("nilcvwxoqsSFPuNHI") | {"--color=never", "--hidden", "--no-ignore", "--files-with-matches", "--count"}),
+}
+# What a pipe may go to.
+FILTERS = {"head", "tail", "wc", "grep"}
+GIT = {
+    "grep": ({"-e", "-A", "-B", "-C", "-m"}, letters("nilLcvwhHEFPqI")),
+    "log": ({"-n", "-S", "-G", "--grep", "--author", "--since", "--until", "--format="},
+            letters("0123456789i") | {"--oneline", "--all", "--stat", "--name-only"}),
+    "commit": ({"-m", "-F", "--message", "--file"}, letters("aqs") | {"--amend", "--no-edit", "--allow-empty"}),
+    "add": (set(), {"-A"}),
+    "status": (set(), {"-s", "--short"}),
+}
+GITHUB = ({"-t", "--title", "-b", "--body", "-F", "--body-file", "-B", "--base", "-H", "--head", "-l", "--label", "--add-label"},
+          {"-d", "--draft"})
+
+
+# Options whose value is a file to read, and those whose value is something else.
+FILES = {
+    "grep": ({"f", "--file"}, {*"emABC", "--regexp", "--include", "--exclude", "--exclude-dir", "--max-count"}),
+    "rg": ({"f", "--file"}, {*"egtTmrABC", "--regexp", "--glob", "--iglob", "--type", "--type-not", "--max-count", "--replace", "--sort"}),
+    "sed": ({"f", "--file"}, {"e", "--expression"}),
+    "git commit": ({"F", "t", "--file", "--template"}, {"m", "--message", "--author", "--date", "--trailer"}),
+    "gh": ({"F", "--body-file", "--notes-file"}, {*"tb", "--title", "--body", "--notes"}),
+}
+
+
+def split_arguments(words, files, texts, suffix=""):
+    """The arguments, the values of options that name a file, and the names of all options with a value.
+
+    An option with a value ends a group of letters, as in -aF. So does one with an optional suffix."""
+    others, paths, names, waiting = [], [], set(), None
+    for n, word in enumerate(words):
+        if waiting:
+            paths += [word] if waiting in files else []
+            waiting = None
+            continue
+        if word == "--":
+            others += words[n + 1:]
+            break
+        if not word.startswith("-") or word == "-":
+            others += [word]
+            continue
+        name, equals, value = word.partition("=")
+        if not word.startswith("--"):
+            name = next((letter for letter in word[1:] if letter in files | texts or letter in suffix), "")
+            value = word[1:].partition(name)[2] if name else ""
+        if name in files | texts:
+            names.add(name)
+            if value or equals and word.startswith("--"):
+                paths += [value] if name in files else []
+            else:
+                waiting = name
+    return others, paths, names
+
+
+def read_paths(words):
+    """The paths that a command reads or goes to, as far as its words say. A pattern to search for is none."""
+    name, rest, places = words[0], words[1:], []
+    if name == "git":
+        while rest and rest[0].startswith("-"):
+            option, equals, value = rest[0].partition("=")
+            valued = not equals and option in ("-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env", "--attr-source")
+            if option in ("-C", "--git-dir", "--work-tree"):
+                places += [value] if equals else rest[1:2]
+            rest = rest[2 if valued else 1:]
+        name, rest = f"git {rest[0]}" if rest else name, rest[1:]
+    if name in ("cd", "pushd", "cat", "head", "tail", "less", "wc", "ls"):
+        places += [word.replace("--files0-from=", "") for word in rest if not word.startswith("-") or word.startswith("--files0-from=")]
+    elif name == "find":
+        while rest and re.fullmatch(r"-(?:[LHP]|O.*|D)", rest[0]):
+            rest = rest[2 if rest[0] == "-D" else 1:]
+        places += rest[:next((n for n, word in enumerate(rest) if word.startswith("-")), None)]
+    elif name in ("grep", "egrep", "fgrep", "rg", "sed", "git grep"):
+        others, paths, names = split_arguments(rest, *FILES.get(name, FILES["grep"]), "i" if name == "sed" else "")
+        # Without an option for the pattern, it is the first argument, also if that is empty or a number.
+        places += paths + (others if "--files" in rest or names & {"e", "f", "--regexp", "--expression", "--file"} else others[1:])
+    elif name == "git commit" or name == "gh" and rest[:1] != ["api"]:
+        places += split_arguments(rest, *FILES[name])[1]
+    return places
+
+
+def clone_in(places):
+    """The repository of an implementation if one of these paths has its name, or None."""
+    found = [UPSTREAM.search(place) or UPSTREAM.search(os.path.normpath(place)) for place in places]
+    return next((match[0] for match in found if match), None)
+
+
+def only_mentions(words):
+    """Whether a command only reads local files or prints its words, so that nothing in it is fetched or run."""
+    name, rest = words[0], words[1:]
+    if name == "echo":
+        return True
+    places = []
+    if name == "gh":
+        # These send text to GitHub, and the answer is an address.
+        known = GITHUB if rest[:1] in (["pr"], ["issue"]) and rest[1:2] in (["create"], ["comment"], ["edit"]) else None
+        rest = rest[2:]
+    elif name == "git":
+        if rest[:1] == ["-C"]:
+            places, rest = rest[1:2], rest[2:]
+        known = GIT.get(rest[0]) if rest else None
+        rest = rest[1:]
+    elif name == "cd":
+        known = (set(), set()) if len(rest) == 1 else None
+    else:
+        known = READERS.get(name)
+    found = options(rest, *known) if known else None
+    if found is None:
+        return False
+    # A clone of an implementation is no place for this, and a pull request there is no text. Others can be a pattern.
+    paths = name in ("cd", "gh", "cat", "head", "tail", "ls")
+    places += [value for option, value in found if option is None and (paths or re.match(r"[/.]", value))]
+    return not clone_in(places + read_paths(words))
+
+
+def harmless(script):
+    """Whether a script is plain, and each of its commands fetches nothing or is a code search that is limited."""
+    pipelines = plain_commands(script)
+    # One other command is enough for the usual check of all: it could use what these ones print, write or send.
+    return bool(pipelines) and all(
+        (only_mentions(first) or limited_search(first)) and all(words[0] in FILTERS and only_mentions(words) for words in others)
+        for first, *others in pipelines)
+
+
+# Reading in a directory with the name of such a repository.
+CLONE = re.compile(r"""(?:^|[\s;|&(])(?:cd|pushd|-C|(?:cat|head|tail|less|grep|rg|sed|find|ls)\s(?:[^;|&\n]*\s)?)\s*["']?((?:[~./]|\$\w)[^\s"';|&()]*)
+                         | --(?:git-dir|work-tree)[= ]["']?([^\s"';|&()]*)""", re.X)
+# The same for a relative path, which can also be a pattern or a text. So this takes the words of the command.
+READING = re.compile(r"""(?:^|[\n;|&({`]|\s-c[ ]+["'])[ \t]*(?:(?:do|then|else|if|while|until|time|command|exec|env|sudo|nice|nohup|timeout[ ]+\S+|\w+=\S*)[ \t]+)*
+                           ((?:cd|pushd|cat|head|tail|less|wc|ls|find|grep|egrep|fgrep|rg|sed|git|gh)
+                            (?:[ \t]+(?:'[^']*'|"(?:\\.|[^"\\])*"|\\.|[^\s;|&()<>'"\\`])+)+)""", re.X | re.S)
+ARGUMENT = re.compile(r"""(?:'[^']*'|"(?:\\.|[^"\\])*"|\\.|[^\s'"\\])+""", re.S)
+
+
+def clone_read(script):
+    """The repository of an implementation if a command of this script reads in a directory with its name, or None."""
+    places = [found[1] or found[2] or "" for found in CLONE.finditer(script)]
+    for command in READING.finditer(script):
+        places += read_paths([re.sub("""["']""", "", word) for word in ARGUMENT.findall(command[1])])
+    # An address is no path. The usual check looks at those.
+    return clone_in(place for place in places if "://" not in place)
+
+
+# Sites with documentation. Results come from their subdomains too, and posts of
+# the forum can quote source. The scan finds known lines in results.
+SITES = {"nix.dev", "nixos.org", "wiki.nixos.org", "discourse.nixos.org"}
+CONTAINER = re.compile(r"(?<![\w-])(?:docker|podman|nerdctl|buildah|skopeo|crane)\s")
+# How to write a call so that it passes, for the usual reasons of a refusal.
+HINTS = {
+    "search": " A code search passes if --repo or --owner names what it covers and the whole command is plain: no variables, loops, "
+              "here-documents or redirects, and only head, tail, wc or grep after a pipe.",
+    "web": " A web search passes if allowed_domains only has nix.dev, nixos.org, wiki.nixos.org or discourse.nixos.org.",
+    "text": " If this is only a text in the command, write the text into a file with the tool for files and name that file here.",
+}
+HARNESS = " To compare with the released Nix, use the harness in crates/jdix-nix-runtime/tests/differential."
+
+
+def limited_tool(tool, fields):
+    """Whether this call of a GitHub tool is a code search that only covers named repositories without such source."""
+    query = [fields[key] for key in ("query", "q") if key in fields]
+    known = {"query", "q", "sort", "order", "page", "perPage", "per_page", "minimal_output"}
+    return ("github" in tool.lower() and fields.keys() <= known and len(query) == 1 and isinstance(query[0], str)
+            and limited(scopes_of(query[0])))
+
+
+def answers(tool, tool_input):
+    """The texts with which the hook refuses a call, now and in earlier versions."""
+    reason = short = refusal(tool, tool_input)
+    if not reason:
+        return set()
+    for hint in (HARNESS, *HINTS.values()):
+        short = short.replace(hint, "")
+    return {f"{text} {ADVICE}" for text in (reason, short)}
 
 
 def refusal(tool, tool_input):
@@ -157,8 +555,10 @@ def refusal(tool, tool_input):
         tool_input = {key: value for key, value in fields.items() if key != "description"}
     # The prompt of a WebFetch may name a repository.
     texts = list(strings(fields.get("url") if tool == "WebFetch" else tool_input))
-    if CODE_SEARCH_TOOL.search(tool) and TOPIC.search("\n".join(texts)) and not in_scope("\n".join(texts)):
-        return "Code searches about Nix can show source."
+    if CODE_SEARCH_TOOL.search(tool) and not limited_tool(tool, fields):
+        searched = "\n".join(texts)
+        if TOPIC.search(searched) or any(scope and not limited([scope]) for scope in scopes_in(searched)):
+            return "Code searches about Nix can show source." + HINTS["search"]
     if tool.startswith("mcp__"):
         # Addresses only. A message or a prompt may name a repository.
         texts = [text for text in texts if not re.search(r"\s", text)]
@@ -166,25 +566,35 @@ def refusal(tool, tool_input):
     text = unquote("\n".join(texts))
     if tool == "WebSearch":
         # Results quote pages that nobody has chosen to open.
-        return "Web searches about Nix can quote source." if TOPIC.search(text) else None
+        sites = fields.get("allowed_domains")
+        limits = isinstance(sites, list) and sites and all(isinstance(site, str) and site in SITES for site in sites) and not fields.get("blocked_domains")
+        return "Web searches about Nix can quote source." + HINTS["web"] if TOPIC.search(text) and not limits else None
     shell = tool == "Bash"
     if shell:
+        if len(texts) == 1 and harmless(texts[0]):
+            return None
+        if clone := clone_read(text):
+            return f"{clone} serves the source of a Nix implementation." + HINTS["text"]
         # The shell joins such lines before it reads the command.
         text = re.sub(r"(?<!\\)((?:\\\\)*)\\\n", r"\1", text)
     if not shell and tool != "WebFetch" and not tool.startswith("mcp__"):
         return None
-    parts = list(all_commands(text)) if shell else [text]
-    if TOPIC.search(text):
-        for part in parts:
-            # Several searches can remain in one part. Each needs a scope.
-            starts = [match.start() for match in CODE_SEARCH.finditer(part)]
-            if not all(in_scope(part[start:end]) for start, end in zip(starts, [*starts[1:], None])):
-                return "Code searches about Nix can show source."
+    # An address of a limited search has no source, but a text beside it could.
+    parts = list(all_commands(text)) if shell else [unquote(part) for part in texts if not limited(scopes_of_url(part))]
+    topic = TOPIC.search(text)
+    for part in parts:
+        # Several searches can remain in one part. Each needs a scope.
+        starts = [match.start() for match in CODE_SEARCH.finditer(part)]
+        for start, end in zip(starts, [*starts[1:], None]):
+            search = part[start:end]
+            if topic and not in_scope(search) or any(re.match(r"[\w-]+(?:/|$)", scope) and not limited([scope]) for scope in scopes_in(search)):
+                return "Code searches about Nix can show source." + HINTS["search"]
     if shell:
         text = ";".join(without_release(part, parts) for part in parts)
     found = UPSTREAM.search(text)
     if found and (not shell or FETCH.search(UPSTREAM.sub("", text))):
-        return f"{found[0]} serves the source of a Nix implementation."
+        return f"{found[0]} serves the source of a Nix implementation." + (
+            "" if not shell else HARNESS if CONTAINER.search(text) else HINTS["text"])
     return None
 
 
@@ -440,14 +850,81 @@ ENOUGH = 3
 ENOUGH_CHANGES = 2
 
 
-def check(path, prints, own):
-    """Findings in one transcript."""
+PERSISTED = re.compile(r"([\w.-]+)/tool-results/([\w.-]+)")
+
+
+def blocks(record):
+    message = record.get("message") if isinstance(record, dict) else None
+    content = message.get("content") if isinstance(message, dict) else None
+    return [block for block in content if isinstance(block, dict)] if isinstance(content, list) else []
+
+
+def web_searches(record):
+    """How many web searches about Nix a transcript record has."""
+    found = calls(record) if isinstance(record, dict) else ()
+    return sum(tool == "WebSearch" and bool(TOPIC.search("\n".join(strings(given)))) for tool, given in found)
+
+
+# The tools whose results are in files beside transcripts, as {(session, file):
+# names}, and the sessions that have a web search about Nix.
+Stored = namedtuple("Stored", "tools searched")
+
+
+def stored_by(paths):
+    """Link the files with large results beside these transcripts to their calls.
+
+    A session also has those of its subagents, and only the record of the call names the file."""
+    tools, searched = defaultdict(set), set()
+    for path in paths:
+        names = {}
+        with path.open(errors="replace") as lines:
+            for line in lines:
+                if '"tool_use"' not in line and "/tool-results/" not in line:
+                    continue
+                try:
+                    record = json.loads(line)
+                except ValueError:
+                    continue
+                if web_searches(record):
+                    searched.update([path.stem, *path.parts])
+                for block in blocks(record):
+                    if block.get("type") == "tool_use":
+                        names[block.get("id")] = block.get("name")
+                    elif block.get("type") == "tool_result":
+                        text = next(strings(block.get("content")), "")
+                        # Only the note that stands for a stored result, not another text with such a path.
+                        if text.startswith("<persisted-output>") and (found := PERSISTED.search(text)):
+                            tools[found[1], found[2]].add(names.get(block.get("tool_use_id")))
+    return Stored(dict(tools), searched)
+
+
+def few_lines(path, place, record, searches, stored):
+    """The parts of a transcript record in which one known line is enough.
+
+    Nobody chose the pages that a web search quotes, and it quotes little of each."""
+    if isinstance(place, int):
+        results = [block for block in blocks(record) if block.get("type") == "tool_result"]
+        web = [block for block in results if block.get("tool_use_id") in searches]
+        # Details beside the results are of this one if there are no others.
+        return [record] if web and len(web) == len(results) else web
+    tools = stored.tools.get((path.stem, place), {None})
+    # Without a link, a stored result can be from any call of the session.
+    return [record] if "WebSearch" in tools or None in tools and path.stem in stored.searched else []
+
+
+def check(path, prints, own, stored=None):
+    """Findings in one transcript. Without the links of stored_by(), only its own web searches count for stored results."""
     names, known = prints
-    seen, total = set(), defaultdict(set)
+    seen, total, searches = set(), defaultdict(set), set()
+    # The stored results come after all records.
+    stored, alone = stored or Stored({}, set()), not stored
     for place, record in records(path):
         for tool, given in calls(record) if isinstance(record, dict) else ():
             if reason := refusal(tool, given):
                 yield Finding(place, "call", reason, {digest(json.dumps([tool, given], sort_keys=True))})
+        if alone and web_searches(record):
+            stored.searched.add(path.stem)
+        searches |= {block.get("id") for block in blocks(record) if block.get("name") == "WebSearch"}
         found, quoted = defaultdict(set), set()
         for text in strings(record):
             quoted.update(quotes(text))
@@ -461,9 +938,12 @@ def check(path, prints, own):
         if not quoted <= seen:
             seen |= quoted
             yield Finding(place, "trace", f"{len(quoted)} lines quoted from a built-in file", quoted)
-        if len(keys) >= ENOUGH and not keys <= seen:
+        if len(keys) < ENOUGH:
+            keys &= {digest(candidate) for part in few_lines(path, place, record, searches, stored) if keys
+                     for text in strings(part) for candidate in candidates(text)}
+        if keys and not keys <= seen:
             seen |= keys
-            most = sorted(found, key=lambda name: -len(found[name]))[:3]
+            most = sorted((name for name in found if found[name] & keys), key=lambda name: -len(found[name]))[:3]
             yield Finding(place, "content", f"{len(keys)} lines known from {', '.join(most)}", keys)
     # Source can also arrive a line or two at a time.
     for name, keys in total.items():
@@ -491,14 +971,18 @@ def scan(paths):
         return 1
     # Lines that main already has say nothing about a session.
     own = lines_of("origin/main") if prints[1] else set()
-    bad = 0
+    bad, stored = 0, stored_by(paths)
     for path in paths:
         # Content comes first, so that the limit below can't hide it.
-        findings = sorted(check(path, prints, own), key=lambda finding: finding.kind == "call")
+        findings = sorted(check(path, prints, own, stored), key=lambda finding: finding.kind == "call")
         bad += bool(findings)
         content = sum(finding.kind != "call" for finding in findings)
         # Name clean transcripts too, to show which sessions were checked.
         print(f"{path}: {content} content, {len(findings) - content} call")
+        # Those are only allowed because known lines in their results are found.
+        if not prints[1] and (count := sum(web_searches(record) for _, record in records(path))):
+            print(f"{path}: {count} web searches about Nix without the check of their results, which needs {FINGERPRINTS}")
+            bad += not findings
         for finding in findings[:20]:
             print(f"{path}:{finding.place}: {finding.kind}: {finding.text}")
         if len(findings) > 20:

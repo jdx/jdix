@@ -217,7 +217,27 @@ On data-only paths (`mise activate`, `mise shell`, `jdix env`, `jdix x` / `mise 
 - Multiple users do not share a writable store.
 - When opting into `/nix/store`, `jdix` verifies ownership, permissions, and the `/nix/.mise-pkg-store` user marker, and refuses any store managed by Nix or owned by another user.
 
+### Objects shared between builds
+
+Objects that a binary cache signed are in one store, `runtime/store` in jdix's directory, for packages, development shells and local builds. So a build after an edit downloads and unpacks only what is new. A project's sources, `.drv` files, downloads by hash and build outputs can hold secrets, so a local build keeps them in its own directory, and no other project's build uses them. The one exception is a development shell whose inputs are all in the cache: its sources are in `runtime/store` too, where no builder of another project can see them.
+
+| When | What jdix checks |
+|---|---|
+| An object comes in | The signature, and the SHA-256 of its whole contents |
+| Each use | The signature again, and for every file of the object that its type, inode, size, mode, owner, link count, modification and change time, and link target are the same as when its contents were last hashed. If anything differs, jdix hashes the whole contents again |
+
+A normal user can't set a file's change time, so an edit shows even if it restores everything else. These checks do **not** notice:
+
+- corruption on the disk itself (bit rot), where no file is written
+- a change by root, or by writing to the disk directly, that keeps or restores the change time
+
+A builder can't reach the store or the record of these checks. On Linux it sees only its own inputs, mounted read-only. On macOS it gets copies of them, and its profile allows no access to the store.
+
+If the contents of an object are wrong, jdix says so, removes it and downloads it again before it builds anything. With `--offline`, only a cache on this machine (`file://`) can replace it. Without one, jdix stops with an error.
+
 ## Build sandboxing
+
+On Linux and macOS, sandboxed builders and the recorded setup of a development shell write to pipes, and `jdix` copies what they print. They never get your terminal. Programs that you start in a shell do, and so does everything that a caller of the Rust API starts with inherited streams, such as `DevShellPlan::status_trusted` and `SandboxedProgram::status_trusted`: the caller hands over its own streams.
 
 ### Linux (Bubblewrap)
 
@@ -228,6 +248,7 @@ Every local build runs under `/usr/bin/bwrap` with:
 - Cleared environment (`env_clear`) and closed ambient file descriptors (`fdguard`)
 - Only declared inputs mounted read-only at `/nix/store/<path>`, plus a private writable build directory and `/dev` + `/proc`
 - Kernel settings in `/proc` mounted read-only where the user could modify them (such as root); the build aborts if that fails
+- The device files in `/dev` are the host's. Where the user of `jdix` owns them, as root does, each has a read-only mount: programs can read and write the device, but not change its mode, owner, times or attributes. On a host without the programs for such mounts, a sandbox gets device files that `jdix` made, which belong to another user. The build aborts if that fails
 - Matching permissions for `/`, `/nix`, `/nix/store`, `/build`, `/tmp`, `/etc`, and `/dev/shm` and umask `022` to match Nix's sandbox (Bubblewrap < 0.5.0 can only set a subset of modes)
 - Matching Nix's syscall-filter errors for `chmod` setuid/setgid bits and extended attributes where the kernel supports seccomp filtering (for output parity; no output retains setuid/setgid bits regardless)
 

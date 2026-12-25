@@ -11,6 +11,7 @@ mod go_proxy;
 mod gpu;
 mod inputs;
 mod rebuilds;
+mod sharing;
 mod support;
 mod trust;
 mod untracked;

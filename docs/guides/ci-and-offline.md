@@ -67,6 +67,7 @@ On Linux, local builds run inside Bubblewrap (`/usr/bin/bwrap`) with unprivilege
 - **Standard Linux hosts:** Works out of the box once `bubblewrap` is installed (verify with `jdix doctor`).
 - **Ubuntu 24.04+ AppArmor:** If `kernel.apparmor_restrict_unprivileged_userns=1` blocks `bwrap`, install or enable Ubuntu's standard `bwrap` AppArmor profile.
 - **Docker / Podman containers:** Enable user namespaces and unmasked `/proc` (`--security-opt seccomp=unconfined --security-opt apparmor=unconfined --security-opt systempaths=unconfined`, or rootless Podman) when local builds are needed — note that relaxing these security options weakens isolation between the container and the host. If all dependencies come from signed binary caches, substitution (`--no-build`) works without user namespaces.
+- **Running as root:** As root, usual in containers, every local build also needs `/bin/sh`, `/usr/bin/nsenter`, `/bin/mount` and one more level of user namespaces, to protect the device files in `/dev`. Nearly every image has these programs, and those of BusyBox suffice. The packages are `util-linux` and, on Debian, Ubuntu and Alpine, `mount`. Without them, `jdix` makes its own device files in `/dev/jdix-devices`. That needs the capabilities `MKNOD` and `CHOWN`. Docker gives root both by default, but rootful Podman leaves out `MKNOD`, and there `jdix` refuses the build until you install the packages. The directory stays until the container ends, or on the host if the container uses the host's `/dev`. You can remove it while no `jdix` runs. `jdix doctor` reports whether local builds work.
 
 #### Packages that download with their own builder
 
@@ -140,6 +141,7 @@ jdix run --offline .#app -- --version
 - **Throttled & non-blocking:** Routine collection checks at most once every 24 hours (`gc-interval-hours`) and skips silently if another process is using the store. Low-space collection triggered when free space drops below `min-free` bypasses `gc-interval-hours`.
 - **Grace period (LRU):** Keeps unrooted outputs for 7 days since last use (`gc-grace-days`) so recently reused `jdix run`, `jdix x`, and `jdix dev` closures stay warm.
 - **Disk-space thresholds:** Honors `min-free` and `max-free` (from `config.toml` or `nix.conf`), evicting oldest unrooted outputs when free space drops below `min-free`.
+- **Local builds:** Keeps the signed objects that a local build used as long as the build's directory in `local` exists, so that the next edit needs no download. An earlier jdix (1.5 or older) that uses the same directory doesn't know about them and may remove them. They are then downloaded again.
 - **Opt-out:** Set `auto-gc = false` in `$XDG_CONFIG_HOME/jdix/config.toml` or export `JDIX_AUTO_GC=false`.
 
 You can also run collection manually at any time:

@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.5.0](https://github.com/jdx/jdix/compare/v1.4.0...v1.5.0) - 2026-12-25
+
+### Added
+
+- *(build)* run the builder of fixed outputs that jdix cannot fetch ([#1002](https://github.com/jdx/jdix/pull/1002))
+
+### Fixed
+
+- *(nix-build)* keep network builders on Linux away from this machine ([#1036](https://github.com/jdx/jdix/pull/1036))
+- *(nixpkgs)* select common tools such as nodejs, ruby and neovim ([#1037](https://github.com/jdx/jdix/pull/1037))
+- *(nix-runtime)* start Bubblewrap with only the descriptors it needs ([#1022](https://github.com/jdx/jdix/pull/1022))
+- *(nix-build)* set a build's umask on hosts without /bin/sh ([#1018](https://github.com/jdx/jdix/pull/1018))
+
+### Other
+
+- *(deps)* update cargo-jdx dependencies ([#1041](https://github.com/jdx/jdix/pull/1041))
+
 ## [1.4.0](https://github.com/jdx/jdix/compare/v1.3.0...v1.4.0) - 2026-12-24
 
 ### Added
