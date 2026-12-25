@@ -501,7 +501,9 @@ mod tests {
         format!("{index:032}-dir")
     }
 
-    /// Everything of the sandbox a builder can see that could differ.
+    /// Everything of the sandbox a builder can see that could differ. The
+    /// shell lists the processes itself, as a list from a program can have the
+    /// others of its pipeline or not.
     fn probe() -> String {
         format!(
             r#"cd /nix/store || exit 9
@@ -514,7 +516,8 @@ mod tests {
             grep -c ' /nix/store/[^ ]* ro,nosuid,nodev' /proc/self/mountinfo
             grep ' /nix/store/' /proc/self/mountinfo | grep -vc ' ro,'
             ls /; id -u; id -g; cat /proc/self/uid_map /proc/self/gid_map
-            grep Cap /proc/self/status; ls /proc/self/fd; ls /proc | grep '^[0-9]'
+            grep Cap /proc/self/status; ls /proc/self/fd
+            for process in /proc/[0-9]*; do echo $process; done
             env | sort; head -c 0 /sys/kernel/mm"#,
             first = name(0),
         )
