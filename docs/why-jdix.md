@@ -38,11 +38,11 @@ Every layer of `jdix` — lexer, parser, lazy evaluator, NAR/narinfo codec, bina
 
 Developers rarely live in a 100% Nix world. Teams adopt Nix flakes alongside `mise.toml` tasks, Node/Python/Rust version pins, and project-scoped C/C++ libraries.
 
-Because `jdix` shares its core libraries, store, and automatic garbage collector with `mise`, you get three seamless workflows (while keeping active `mise` tool installs, `[packages]` libraries, and live flake roots protected automatically):
+Because `mise` embeds the `jdix` engine with its automatic garbage collector, you get three workflows (while keeping active `mise` tool installs, `[packages]` libraries, and live flake roots protected automatically):
 
 1. **Flake-only projects** — zero `mise.toml`, zero checkout edits, zero lockfile drift.
 2. **`mise` projects** — `nix:` tools and `[packages]` libraries locked reproducibly in `mise.lock` alongside Conda and Homebrew.
-3. **Mixed projects** — compose a flake's dev shell as a layer underneath `mise.toml` tools, tasks, and environment variables with predictable precedence.
+3. **Mixed projects** — add a flake's dev shell to `mise.toml` tools, tasks, and environment variables with `--flake`.
 
 ### 5. Fast warm paths & fail-closed security
 

@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.6.0](https://github.com/jdx/jdix/compare/jdix-nix-eval-v1.5.0...jdix-nix-eval-v1.6.0) - 2026-12-25
+
+### Added
+
+- *(nix-build)* let one downloaded flake input unpack to 3 GiB ([#1082](https://github.com/jdx/jdix/pull/1082))
+
+### Fixed
+
+- escape control characters in derivation errors and flake output ([#1062](https://github.com/jdx/jdix/pull/1062))
+- *(nix-build)* keep what flake.nix declares in the lock of an overridden input ([#1059](https://github.com/jdx/jdix/pull/1059))
+- keep flake.lock key order and name the lock file in errors ([#1047](https://github.com/jdx/jdix/pull/1047))
+
 ## [1.5.0](https://github.com/jdx/jdix/compare/jdix-nix-eval-v1.4.0...jdix-nix-eval-v1.5.0) - 2026-12-25
 
 ### Fixed

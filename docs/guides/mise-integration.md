@@ -1,42 +1,46 @@
 ---
 title: Using jdix with mise
-description: Use the unified mise nix namespace alongside [tools], [packages], [flake], and --flake with predictable precedence and a shared store and trust model.
+description: Use flakes in mise with mise nix and --flake, and see how mise's flake support differs from jdix.
 ---
 
 # Using `jdix` with `mise`
 
-[mise](https://mise.jdx.dev) embeds the `jdix` engine (`jdix-lib` and `jdix-flake`) directly — you do not need to install `jdix` separately. If you install both, `mise` and `jdix` share the exact same store, opt-in `/nix/store` state, and trust grants so objects and approvals are never duplicated.
+[mise](https://mise.jdx.dev) embeds the `jdix` engine, so you can use flakes in `mise` without installing `jdix`. This page describes mise 2026.12.18. The [Nix page of mise](https://mise.jdx.dev/dev-tools/backends/nix.html) has all details.
 
-## One unified namespace: `mise nix`
-
-Standalone Nix operations inside `mise` live under `mise nix <cmd>`, mirroring the native `jdix <cmd>` CLI 1:1:
+Nix support in `mise` is experimental. Turn it on first:
 
 ```sh
-mise nix dev                  # interactive dev shell (alias: develop)
-mise nix build .#server       # build package outputs
-mise nix run .#formatter -- --check
-mise nix eval .#packages.x86_64-linux.default.version --raw
-mise nix info                 # flake metadata
-mise nix ls                   # flake outputs
-mise nix lock                 # create/update missing lock entries
-mise nix update nixpkgs       # refresh inputs in flake.lock
-mise nix store setup          # opt into single-user /nix/store
-mise nix store status         # check store health
-mise nix store teardown       # remove opt-in /nix/store
-mise nix store gc             # reclaim unreferenced objects
-mise nix doctor               # check sandbox, store, prefix & caches
+mise settings experimental=true
 ```
 
-## Three first-class workflows
+## `mise nix`
+
+`mise nix` has part of the commands of `jdix`:
+
+```sh
+mise nix dev -- cargo test    # run a command in a sandboxed dev shell (alias: develop)
+mise nix build .#server       # build a package
+mise nix run .#formatter -- --check
+mise nix eval .#server        # print the store path of a package, app or dev shell
+mise nix lock                 # create or complete flake.lock
+mise nix update nixpkgs       # refresh inputs in flake.lock
+mise nix store setup          # opt into single-user /nix/store
+mise nix store status         # show whether /nix/store is set up and used
+mise nix store teardown       # remove opt-in /nix/store
+mise nix store gc             # reclaim unreferenced objects
+```
+
+`mise nix dev` needs a command, and that command runs without network access. For everyday work in your checkout use `mise exec --flake`. `mise nix` has no `info`, `ls`, `check` or `doctor`: use `jdix` for those.
+
+## Three workflows
 
 ### 1. Flake-only projects
 
-Clone any repository with `flake.nix` and `flake.lock` and use it directly through `mise` — no `mise.toml`, no generated `mise.lock`, and no checkout edits:
+A repository with `flake.nix` and `flake.lock` needs no `mise.toml`. Trust the directory once:
 
 ```sh
-mise nix dev
-mise nix dev -- cargo test
-mise x --flake . -- cargo test
+mise trust .
+mise exec --flake -- cargo test
 mise nix build .#server
 ```
 
@@ -73,44 +77,32 @@ mise run test
 
 ### 3. Mixed projects (`flake.nix` + `mise.toml`)
 
-Extend an existing Nix flake with `mise` tools, tasks, `[packages]`, and `[env]` settings using `[flake]` in `mise.toml` (or `MISE_FLAKE`):
-
-```toml
-# mise.toml alongside an existing flake.nix + flake.lock
-[flake]
-ref = "."          # or ".#ci"
-
-[tools]
-just = "latest"
-hk = "latest"
-
-[env]
-RUST_LOG = "debug"
-
-[tasks.check]
-run = "cargo clippy --all-targets && cargo test"
-```
-
-Every standard `mise` command composes the flake layer automatically — and you can override or attach any flake ad hoc with `--flake[=ref]` on `mise x`, `mise run`, `mise shell`, `mise env`, and `mise activate`:
+Pass `--flake` to `mise exec` (`mise x`), `mise run` or `mise env` to add a flake's dev shell to the tools, tasks and variables of `mise.toml`:
 
 ```sh
-mise x -- cargo test
-mise run check
-mise x --flake .#nightly -- cargo test
-mise run --flake .#ci check
+mise exec --flake -- cargo test
+mise run --flake check
+mise env --flake
 ```
 
-## Predictable precedence
+Write another shell or directory after `=`. With a space, `mise` stops with an error:
 
-Precedence follows `mise`'s universal rule (**explicit CLI flag > project `mise.toml` > base layers**):
+```sh
+mise exec --flake=.#nightly -- cargo test
+mise run --flake=.#ci check
+```
 
-- **Persistent `[flake]` in `mise.toml`** sits **below** `[tools]` and `[env]`, so your `mise.toml` cleanly extends or overrides the flake's environment.
-- **Explicit `--flake` on the command line** (`mise x --flake .#nightly`, `mise run --flake .#ci`) sits **above** `mise.toml` `[tools]` and `[env]` (just like `mise x node@24` overrides `[tools] node = "20"`).
-- **`mise nix dev`** puts the flake shell on top as the primary interactive environment (add `--with-packages` to opt in `[packages]` libraries).
-- **Independent lock authority:** `flake.lock` stays authoritative for flake inputs; `mise.lock` stays authoritative for `mise.toml` `[tools]` and `[packages]`. Neither edits the other.
-- **Zero cross-task leakage:** Task-scoped `packages`, `tools`, and `env` never bleed into sibling tasks or interactive shells.
+- Where the flake and `mise.toml` both have a variable or a program, the flake wins.
+- The `shellHook` runs only with `mise exec --flake --hook`.
+- `flake.lock` stays authoritative for flake inputs, `mise.lock` for `[tools]` and `[packages]`. Neither edits the other.
 
-## Shared trust & sandboxing
+::: warning Not in `mise` yet
+`mise` 2026.12.18 has no `[flake]` section in `mise.toml` and warns about an unknown field. It ignores `MISE_FLAKE`, and `mise shell` and `mise activate` have no `--flake`. `mise activate` never loads a flake. To load a dev shell when you enter a directory, use [direnv with `jdix`](/guides/dev-shells#direnv-use-flake-devenv).
+:::
 
-- **Unified trust:** `mise trust` and `jdix trust` share one store with the grants of each project. `jdix` also keeps [one answer for each project](/architecture/security#one-answer-for-each-project) there: trusted, not trusted or ignored. Releases of `mise` that don't know this answer yet use only the grants, and none are left after `jdix trust --untrust` or `--ignore`. When a data-only path (`mise activate`, `mise env`, `mise x` without `--hook`) drops a code-bearing variable like `PYTHONPATH`, `mise` prints the exact `mise trust --allow env:PYTHONPATH` command on stderr.
-- **Sandboxing:** Use `mise`'s existing `--deny-net`, `--deny-write`, and `--deny-all` flags whenever you want hermetic execution.
+## Trust and stores
+
+- **Each tool asks for its own trust.** `mise trust` doesn't count for `jdix`, and `jdix trust` doesn't count for `mise`. The same goes for a no: a project that you ignore with `jdix trust --ignore` still works in `mise` if you trusted it there. To ignore it in both, also run `mise trust --ignore .`.
+- **Before you trust a flake, `mise` refuses it.** `jdix env` instead [leaves out some variables](/guides/dev-shells#how-shellhook-and-code-bearing-env-vars-work).
+- **Private stores are separate.** `mise` keeps its files in `~/.local/share/mise/nix` or `~/.mpkg`, `jdix` in `~/.jdix`.
+- **Sandboxing:** `mise exec` and `mise run` accept `--deny-net`, `--deny-write` and `--deny-all`. `mise nix dev` doesn't, because it always runs in a sandbox.

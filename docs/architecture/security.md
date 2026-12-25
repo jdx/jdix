@@ -16,7 +16,7 @@ description: How jdix isolates builds, authenticates binary caches and the signe
 
 ## Unified persistent trust & grant model
 
-Rather than scattering separate CLI approval flags across commands, `jdix trust` and `mise trust` share **one scoped, persistent per-project trust store**.
+Rather than scattering separate CLI approval flags across commands, `jdix` keeps **one persistent answer for each project**. `mise trust` is [separate](/guides/mise-integration#trust-and-stores): neither tool follows the other's answer, also not to ignore a project.
 
 ### One answer for each project
 
@@ -170,7 +170,7 @@ When you intentionally allow the public proxy to see a private module name (or o
 
 ### Code-bearing environment variables
 
-On data-only paths (`mise activate`, `mise shell`, `jdix env`, `jdix x` / `mise x` without `--hook`), code-bearing variables of an untrusted project are dropped and reported on stderr:
+On data-only paths (`jdix env`, and `jdix x` without `--hook`), code-bearing variables of an untrusted project are dropped and reported on stderr. (`mise` [refuses an untrusted flake](/guides/mise-integration#trust-and-stores) instead, also with `mise exec --flake`, and `mise activate` and `mise shell` load none.) They are:
 
 - **Runtime search paths:** `PYTHONPATH`, `RUBYLIB`, `PERL5LIB`, `LD_LIBRARY_PATH`, `NODE_OPTIONS`.
 - **Shell & loader injection vectors:** `BASH_ENV`, `PROMPT_COMMAND`, `LD_PRELOAD`, `DYLD_INSERT_LIBRARIES`, `BASH_FUNC_*`, `GIT_SSH_COMMAND`, `DIRENV_*`, plus prompt/shell tool variables (`STARSHIP_*`, `POSH_*`, `POWERLEVEL9K_*`, `ATUIN_*`, `FZF_*`).

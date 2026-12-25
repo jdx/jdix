@@ -1156,6 +1156,8 @@ fn local_plan(
     let work = session.root.join("local").join(&build);
     crate::realise::remove_tree(&work)?;
     let (store, builds) = (work.join("store"), work.join("builds"));
+    // As for a package.
+    crate::fs::private_dir(&jdix_store::state_directory(&store)?)?;
     crate::fs::private_dir(&store)?;
     crate::fs::private_dir(&builds)?;
     crate::projects::record(&work, &evaluation.flake)?;

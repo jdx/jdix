@@ -135,6 +135,7 @@ fn a_build_recorded_without_its_prefix_is_relocated_once_more() {
 #[test]
 fn a_record_that_cannot_be_written_only_costs_another_relocation() {
     if rustix::process::geteuid().is_root() {
+        crate::support::skipped("root can write everywhere");
         return;
     }
     let Some(fx) = fixture() else { return };

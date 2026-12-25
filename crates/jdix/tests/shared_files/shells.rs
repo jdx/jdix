@@ -405,7 +405,7 @@ fn env_leaves_a_universal_variable_of_fish_alone() {
         command.output()
     };
     if run("true", None).is_err() {
-        eprintln!("skipped: no fish");
+        crate::support::skipped("no fish");
         return;
     }
     let shown = |script: &str, inherited: Option<&str>| {

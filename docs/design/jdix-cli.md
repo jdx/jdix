@@ -1053,6 +1053,11 @@ jdix store gc [--dry-run] [--max <bytes>]
 - stderr: `finding garbage collector roots...`, then `deleting garbage...` and one
   `deleting '<path>'` per object, then `deleting unused links...`. `--max <n>` stops once
   at least `n` bytes are freed, after printing `deleted more than <n> bytes; stopping`.
+- Old local builds in `<root>/local` are not store paths, so stdout doesn't count them.
+  stderr says `<n> old local builds deleted, <size> freed`, or with `--dry-run`
+  `<n> old local builds would be deleted too, <size> freed`. With `-v`, `--dry-run`
+  lists them. They go after the store paths, and `--max` counts both. Builds of jdix 1.5
+  or earlier stay, and one line says how many there are, their size and what deletes them.
 - Upstream rejects extra arguments (`error: unexpected argument '<arg>'`) and `--json`.
   jdix does the same.
 - Paths printed are the logical paths of the objects removed.

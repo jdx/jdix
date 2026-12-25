@@ -527,7 +527,8 @@ fn directory_replay_reopens_named_sibling_in_a_fresh_process() {
         .map(|d| d.unwrap().path().join(base(APP_DOC)))
         .find(|p| p.is_dir())
         .unwrap();
-    fs::rename(&path, dir.join("moved")).unwrap();
+    // A finished output is read-only.
+    jdix_core::sealed::rename(&path, &dir.join("moved")).unwrap();
     assert!(
         receipt
             .replay_source(

@@ -118,7 +118,7 @@ impl Project {
     }
 }
 
-fn built(out: &Output) -> (String, bool) {
+pub fn built(out: &Output) -> (String, bool) {
     assert_success(out);
     let json: serde_json::Value = serde_json::from_str(&stdout(out)).unwrap();
     let drv = json[0]["drvPath"].as_str().unwrap();

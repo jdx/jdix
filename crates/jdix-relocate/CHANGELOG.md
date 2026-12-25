@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.6.0](https://github.com/jdx/jdix/compare/jdix-relocate-v1.5.0...jdix-relocate-v1.6.0) - 2026-12-25
+
+### Fixed
+
+- *(relocate)* accept universal Mach-O files with one slice ([#1054](https://github.com/jdx/jdix/pull/1054))
+
+### Other
+
+- share the signed inputs of development shells instead of copying them ([#1079](https://github.com/jdx/jdix/pull/1079))
+- remove store objects through directory handles ([#1076](https://github.com/jdx/jdix/pull/1076))
+- *(relocate)* compare several shared objects at once ([#1073](https://github.com/jdx/jdix/pull/1073))
+- share the signed dependencies of local builds instead of copying them ([#1071](https://github.com/jdx/jdix/pull/1071))
+- *(store)* sync the files of a store object on a few threads where one sync is not enough ([#1067](https://github.com/jdx/jdix/pull/1067))
+- *(relocate)* copy files on a few threads ([#1065](https://github.com/jdx/jdix/pull/1065))
+- *(relocate)* sync files on a few threads where one sync is not enough ([#1057](https://github.com/jdx/jdix/pull/1057))
+
 ## [1.5.0](https://github.com/jdx/jdix/compare/jdix-relocate-v1.4.0...jdix-relocate-v1.5.0) - 2026-12-25
 
 ### Fixed
