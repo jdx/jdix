@@ -531,13 +531,20 @@ impl Captured {
     /// Done on opening, so that it also holds for a capture by an earlier
     /// jdix, and the kept record stays as that one reads it. A shell with a
     /// value of its own keeps it.
+    ///
+    /// `root` has no links in it. If the root was moved and a link left behind,
+    /// an earlier capture still names it by the link.
     fn place_store(&mut self, root: &Path) {
+        let same = |dir: &&Path| dir.canonicalize().is_ok_and(|dir| dir == root);
+        let named = self.env["variables"]["stdenv"]["value"].as_str();
+        let named = named.and_then(|path| Path::new(path).ancestors().find(same));
+        let (named, root) = (named.unwrap_or(root).to_owned(), root);
         let var = self.env.pointer_mut("/variables/NIX_STORE");
         if let Some(var) = var
             && var["type"] == "exported"
             && var["value"] == LOGICAL_STORE
         {
-            *var = json!({ "type": "var", "value": root.display().to_string() });
+            *var = json!({ "type": "var", "value": named.display().to_string() });
         } else {
             return;
         }
@@ -561,7 +568,7 @@ impl Captured {
             let mut flags = flags.to_owned();
             let mut seen = BTreeSet::new();
             for dir in all.split_whitespace().filter_map(|f| f.strip_prefix("-L")) {
-                if Path::new(dir).starts_with(root)
+                if Path::new(dir).starts_with(&named)
                     && seen.insert(dir)
                     && flags.len() + dir.len() < MAX_SEARCH_PATH
                 {
@@ -967,7 +974,6 @@ fn capture_flake(
                 Value::String(build_cores(session.settings.cores)),
             );
         }
-        // The paths in a capture have no links either.
         let root = session.root.canonicalize();
         captured.place_store(root.as_ref().unwrap_or(&session.root));
         captured.origin = origin.clone();
@@ -2041,6 +2047,31 @@ eval \"${shellHook:-}\"
         let many: String = (0..3000).map(|n| format!("-L{a}{n} ")).collect();
         let long = value(&shell(&many, &[]), "NIX_LDFLAGS").len();
         assert!(long <= many.len().max(MAX_SEARCH_PATH) + 16, "{long}");
+    }
+
+    #[test]
+    fn a_moved_root_keeps_its_name_in_an_earlier_capture() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let (moved, link) = (base.join("moved"), base.join("link"));
+        fs::create_dir_all(moved.join("ab/r/stdenv")).unwrap();
+        symlink(&moved, &link).unwrap();
+        let at = |path: &str| link.join(path).display().to_string();
+        let mut shell = captured();
+        let vars = shell.env["variables"].as_object_mut().unwrap();
+        let flags = format!("-L{} -L/usr/lib", at("ab/r/lib"));
+        for (name, value) in [
+            ("NIX_STORE", LOGICAL_STORE),
+            ("NIX_LDFLAGS", &flags),
+            ("stdenv", &at("ab/r/stdenv")),
+        ] {
+            vars.insert(name.into(), json!({ "type": "exported", "value": value }));
+        }
+        shell.place_store(&moved);
+        let vars = &shell.env["variables"];
+        assert_eq!(vars["NIX_STORE"]["value"], link.display().to_string());
+        let expected = format!("{flags} -rpath {}", at("ab/r/lib"));
+        assert_eq!(vars["NIX_LDFLAGS"]["value"], expected);
     }
 
     #[test]

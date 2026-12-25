@@ -591,7 +591,10 @@ pub fn env(ctx: &Context, cmd: super::native::Env) -> Result<()> {
     } else if cmd.zsh || cmd.fish {
         if captured.hides_store() {
             let line = match cmd.fish {
-                true => "set -e NIX_STORE",
+                // Erasing it could delete a universal one of the user for good,
+                // and fish exports that one past a global one that isn't
+                // exported. An empty one counts as none.
+                true => "set -gx NIX_STORE",
                 false => "unset NIX_STORE",
             };
             writeln!(out, "{line}")?;

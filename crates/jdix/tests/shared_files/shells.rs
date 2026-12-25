@@ -194,7 +194,10 @@ fn programs_of_a_shell_get_no_store_directory() {
     };
     let bash = script(&["env", "--bash", ".#dev"]);
     assert!(bash.contains(&format!("NIX_STORE='{root}'\nexport -n NIX_STORE\n")));
-    for (shell, line) in [("--zsh", "unset NIX_STORE"), ("--fish", "set -e NIX_STORE")] {
+    for (shell, line) in [
+        ("--zsh", "unset NIX_STORE"),
+        ("--fish", "set -gx NIX_STORE"),
+    ] {
         let text = script(&["env", shell, ".#dev"]);
         let lines: Vec<_> = text.lines().filter(|l| l.contains("NIX_STORE")).collect();
         assert_eq!(lines, [line]);
@@ -415,4 +418,41 @@ fn a_shell_in_a_long_root_has_its_own_copy() {
     assert_eq!(fs::read_dir(kept.join("r")).unwrap().count(), SIGNED.len());
     assert_eq!(env(&fx, "dev").tool, shell.tool);
     assert_eq!(only_prefix(&fx), kept);
+}
+
+/// A universal variable outlives the session. Neither the line nor leaving the
+/// shell again may change it.
+#[test]
+fn env_leaves_a_universal_variable_of_fish_alone() {
+    let Some(fx) = fixture() else { return };
+    let run = |script: &str, inherited: Option<&str>| {
+        let mut command = fx.command("fish");
+        command.args(["-c", script]).env_remove("NIX_STORE");
+        for name in ["CONFIG", "DATA", "CACHE"] {
+            command.env(format!("XDG_{name}_HOME"), fx.base.join("fish"));
+        }
+        command.envs(inherited.map(|value| ("NIX_STORE", value)));
+        command.output()
+    };
+    if run("true", None).is_err() {
+        eprintln!("skipped: no fish");
+        return;
+    }
+    let shown = |script: &str, inherited: Option<&str>| {
+        let out = run(script, inherited).unwrap();
+        assert_success(&out);
+        stdout(&out)
+    };
+    let jdix = env!("CARGO_BIN_EXE_jdix");
+    let load = format!("{jdix} env --fish .#dev 2>/dev/null | source");
+    let load = format!("{load}; or exit 1; env | grep '^NIX_STORE='");
+    for scope in ["-U", "-Ux"] {
+        shown(&format!("set {scope} NIX_STORE /mine"), None);
+        for inherited in [None, Some("/outer")] {
+            assert_eq!(shown(&load, inherited), "NIX_STORE=\n", "{scope}");
+            assert_eq!(shown("echo $NIX_STORE", None), "/mine\n", "{scope}");
+            let left = format!("{load} >/dev/null; set -e -g NIX_STORE; echo $NIX_STORE");
+            assert_eq!(shown(&left, inherited), "/mine\n", "{scope}");
+        }
+    }
 }
