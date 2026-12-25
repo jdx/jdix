@@ -1291,10 +1291,12 @@ def darwin_smoke_profile(prefix, home, program):
     host files."""
     rules = [
         "(version 1)", "(deny default)", "(allow process-fork)",
-        "(allow process-info* (target self))",
+        "(deny process-info*)", "(allow process-info* (target same-sandbox))",
         # The program may stop the processes it started, and no others.
         "(allow signal (target same-sandbox))",
         "(allow sysctl-read)", '(deny sysctl-read (sysctl-name-prefix "kern.proc"))',
+        r'(deny sysctl-read (sysctl-name-regex #"^net\..*pcb"))',
+        '(deny iokit-get-properties (iokit-property "IOUserClientCreator"))',
         '(allow file-read* (literal "/") (literal "/usr/lib/dyld") (subpath "/System/Library/dyld")'
         ' (subpath "/System/Volumes/Preboot/Cryptexes/OS/System/Library/dyld")'
         ' (literal "/dev/random") (literal "/dev/urandom"))',

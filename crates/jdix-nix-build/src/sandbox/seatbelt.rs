@@ -39,9 +39,11 @@ pub(super) const LAUNCH_ADVICE: &str = "";
 const ENV: &str = "/usr/bin/env";
 
 /// Rules shared by every build and by [probe]. Later rules take precedence,
-/// so the process table stays hidden even though other sysctls are readable.
-/// Some of those give the macOS version too, but Foundation reads it only from
-/// `SystemVersion.plist`. Without that file it reports version -1.0.0.
+/// so the process table and the lists of open sockets stay hidden even though
+/// other sysctls are readable. Some of those give the macOS version too, but
+/// Foundation reads it only from `SystemVersion.plist`. Without that file it
+/// reports version -1.0.0. Builds may ask only about their own processes, so the
+/// property of the I/O registry that names the users of a device is hidden, too.
 ///
 /// Builds stop their own jobs, including orphans and processes in other
 /// groups or sessions, which `(target children)` and `(target pgrp)` miss.
@@ -51,10 +53,13 @@ const ENV: &str = "/usr/bin/env";
 const BASE: &str = r#"(version 1)
 (deny default)
 (allow process-fork)
-(allow process-info* (target self))
+(deny process-info*)
+(allow process-info* (target same-sandbox))
 (allow signal (target same-sandbox))
 (allow sysctl-read)
 (deny sysctl-read (sysctl-name-prefix "kern.proc"))
+(deny sysctl-read (sysctl-name-regex #"^net\..*pcb"))
+(deny iokit-get-properties (iokit-property "IOUserClientCreator"))
 (allow file-read*
   (literal "/")
   (literal "/usr/lib/dyld")
@@ -364,7 +369,7 @@ pub(crate) mod tests {
     use rustix::net::sockopt::set_socket_broadcast;
     use rustix::net::{AddressFamily, Protocol, SendFlags, SocketType, sendto, socket};
     use std::ffi::OsStr;
-    use std::io::Write;
+    use std::io::{Read, Write};
     use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV6, TcpListener, TcpStream, UdpSocket};
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::{UnixListener, UnixStream};
@@ -396,6 +401,14 @@ pub(crate) mod tests {
         );
         fs::read(path).unwrap()
     }
+
+    /// The rules of [BASE] about other processes.
+    const OTHERS: [&str; 4] = [
+        "(deny process-info*)\n(allow process-info* (target same-sandbox))\n",
+        "(deny sysctl-read (sysctl-name-prefix \"kern.proc\"))\n",
+        "(deny sysctl-read (sysctl-name-regex #\"^net\\..*pcb\"))\n",
+        "(deny iokit-get-properties (iokit-property \"IOUserClientCreator\"))\n",
+    ];
 
     fn plan(store: &Path, script: &str) -> BuildPlan {
         let tool = store.join("tool");
@@ -1099,6 +1112,308 @@ pub(crate) mod tests {
         outside.kill().unwrap();
         assert_eq!(outside.wait().unwrap().signal(), Some(9));
         built.unwrap();
+    }
+
+    /// `look NAME=PID...` prints what these processes show to this one, and what
+    /// its own child and grandchild do. The other forms are what it looks at.
+    const LOOK: &str = r#"
+#include <CoreFoundation/CoreFoundation.h>
+#include <IOKit/IOKitLib.h>
+#include <fcntl.h>
+#include <libproc.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/kern_event.h>
+#include <sys/socket.h>
+#include <sys/sys_domain.h>
+#include <sys/sysctl.h>
+#include <sys/un.h>
+#include <unistd.h>
+
+static char text[1 << 20];
+
+static int listed(pid_t pid, int count) {
+  for (int i = 0; i < count; i++)
+    if (((pid_t *)text)[i] == pid) return 1;
+  return 0;
+}
+
+static void look(const char *who, pid_t pid, pid_t parent) {
+  size_t size = sizeof text;
+  int name[] = {CTL_KERN, KERN_PROCARGS2, pid};
+  if (!sysctl(name, 3, text, &size, NULL, 0)) {
+    if (memmem(text, size, "jdix-test-word", 14)) printf("%s: arguments\n", who);
+    if (memmem(text, size, "jdix-test-variable", 18)) printf("%s: environment\n", who);
+  }
+  if (proc_pidpath(pid, text, PROC_PIDPATHINFO_MAXSIZE) > 0) printf("%s: path\n", who);
+  if (proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, text, sizeof(struct proc_bsdinfo)) > 0)
+    printf("%s: details\n", who);
+  if (listed(pid, proc_listallpids(text, sizeof text))) printf("%s: in the list\n", who);
+  if (parent && listed(pid, proc_listchildpids(parent, text, sizeof text)))
+    printf("%s: in the list of its parent\n", who);
+}
+
+static void sockets(const char *who, pid_t pid) {
+  size_t size = sizeof text;
+  if (!sysctlbyname("net.local.stream.pcblist", text, &size, NULL, 0) &&
+      memmem(text, size, "jdix-test-socket", 16))
+    printf("%s: in the list of sockets\n", who);
+  size = sizeof text;
+  if (!sysctlbyname("net.systm.kevt.pcblist", text, &size, NULL, 0) &&
+      memmem(text, size, &pid, sizeof pid))
+    printf("%s: in the list of event sockets\n", who);
+  for (int i = 0; i < 2; i++) {
+    size = sizeof text;
+    if (!sysctlbyname(i ? "net.inet.udp.pcblist_n" : "net.inet.tcp.pcblist_n", text, &size, NULL, 0))
+      printf("%s: %s sockets\n", who, i ? "UDP" : "TCP");
+  }
+}
+
+static void devices(const char *who, pid_t pid) {
+  char number[40];
+  io_iterator_t all;
+  io_object_t entry;
+  snprintf(number, sizeof number, "pid %d,", pid);
+  if (IORegistryCreateIterator(0, kIOServicePlane, kIORegistryIterateRecursively, &all)) return;
+  while ((entry = IOIteratorNext(all))) {
+    CFTypeRef user = IORegistryEntryCreateCFProperty(entry, CFSTR("IOUserClientCreator"), NULL, 0);
+    IOObjectRelease(entry);
+    if (!user) continue;
+    if (CFGetTypeID(user) == CFStringGetTypeID() &&
+        CFStringGetCString(user, text, sizeof text, kCFStringEncodingUTF8) && strstr(text, number))
+      printf("%s: in the list of devices\n", who);
+    CFRelease(user);
+  }
+}
+
+/* Runs this program again as `mode`, and returns its number. */
+static pid_t start(char *self, char *mode, int out) {
+  pid_t pid = fork();
+  if (pid) return pid;
+  dup2(out, 1);
+  if (!strcmp(mode, "left")) {
+    setsid();
+    dup2(out, 2);
+    mode = "wait";
+  }
+  char *arguments[] = {self, mode, "jdix-test-word", NULL};
+  execv(self, arguments);
+  _exit(9);
+}
+
+static int wait_here(void) {
+  puts("ready");
+  fflush(stdout);
+  return sleep(60);
+}
+
+int main(int argc, char **argv) {
+  char *mode = argc > 1 ? argv[1] : "";
+  if (!strcmp(mode, "wait")) return wait_here();
+  if (!strcmp(mode, "outside")) {
+    struct sockaddr_un name = {.sun_family = AF_UNIX, .sun_path = "jdix-test-socket"};
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (bind(fd, (struct sockaddr *)&name, sizeof name) || listen(fd, 1)) return 1;
+    if (socket(PF_SYSTEM, SOCK_RAW, SYSPROTO_EVENT) < 0) return 3;
+    io_connect_t device;
+    io_service_t power = IOServiceGetMatchingService(0, IOServiceMatching("IOPMrootDomain"));
+    if (IOServiceOpen(power, mach_task_self(), 0, &device)) return 2;
+    return wait_here();
+  }
+  /* A process that goes on after this one has ended. */
+  if (!strcmp(mode, "leave")) {
+    printf("%d\n", start(argv[0], "left", open("/dev/null", O_WRONLY)));
+    return 0;
+  }
+  /* A child that has a child, and says its number. */
+  if (!strcmp(mode, "parent")) {
+    printf("%d\n", start(argv[0], "wait", open("/dev/null", O_WRONLY)));
+    return wait_here();
+  }
+  int ends[2];
+  char line[100];
+  pipe(ends);
+  pid_t child = start(argv[0], "parent", ends[1]);
+  close(ends[1]);
+  FILE *said = fdopen(ends[0], "r");
+  pid_t grandchild = fgets(line, sizeof line, said) ? atoi(line) : 0;
+  if (!fgets(line, sizeof line, said) || grandchild <= 0) return 4;
+  usleep(200000);
+  look("own", getpid(), 0);
+  look("child", child, getpid());
+  look("grandchild", grandchild, child);
+  for (int i = 1; i < argc; i++) {
+    char *number = strchr(argv[i], '=');
+    *number++ = 0;
+    look(argv[i], atoi(number), strcmp(argv[i], "outside") ? 0 : getppid());
+  }
+  char *number = argv[1] + strlen(argv[1]) + 1;
+  sockets("outside", atoi(number));
+  devices("outside", atoi(number));
+  kill(grandchild, SIGKILL);
+  kill(child, SIGKILL);
+  puts("done");
+  return 0;
+}
+"#;
+
+    /// Processes that the test below ends, whatever happens.
+    #[derive(Default)]
+    struct Running(Vec<u32>);
+
+    impl Drop for Running {
+        fn drop(&mut self) {
+            for pid in &self.0 {
+                let _ = Command::new("/bin/kill")
+                    .args(["-9", &pid.to_string()])
+                    .status();
+            }
+        }
+    }
+
+    /// Every way to start a build uses one of these profiles. Each start is a
+    /// sandbox of its own, also with the same profile.
+    #[test]
+    fn builds_see_only_their_own_processes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().canonicalize().unwrap();
+        let build = dir.join("build");
+        fs::create_dir_all(build.join("work")).unwrap();
+        let (source, look) = (dir.join("look.c"), build.join("look"));
+        fs::write(&source, LOOK).unwrap();
+        let compiled = Command::new("/usr/bin/cc")
+            .args(["-framework", "IOKit", "-framework", "CoreFoundation"])
+            .arg(&source)
+            .arg("-o")
+            .arg(&look)
+            .status();
+        assert!(compiled.unwrap().success());
+
+        // The builder `look` with these arguments, in each profile.
+        let profiles = |args: &[String]| {
+            let mut builder = Command::new(&look);
+            builder
+                .env_clear()
+                .env("NAME", "jdix-test-variable")
+                .args(args);
+            let store = |network, configd| {
+                let grants = StoreGrants {
+                    host_shell: true,
+                    configd,
+                    network,
+                };
+                let write = std::slice::from_ref(&build);
+                isolate_store_command(&[], write, &build, &dir, &build, grants, &builder).unwrap()
+            };
+            [
+                // `BuildPlan`, `RelocatedBuildGraph` and the setup of a shell.
+                ("private", isolate_command(&[], &build, &builder).unwrap()),
+                ("store", store(false, false)),
+                ("store, configd", store(false, true)),
+                ("store, network", store(true, true)),
+            ]
+        };
+        let mut running = Running::default();
+        let mut others = Vec::new();
+        let mut started = Vec::new();
+        let mut wait = |name: String, command: &mut Command, running: &mut Running| {
+            let mut child = command.stdout(Stdio::piped()).spawn().unwrap();
+            running.0.push(child.id());
+            others.push(format!("{name}={}", child.id()));
+            let mut ready = [0; 6];
+            child
+                .stdout
+                .as_mut()
+                .unwrap()
+                .read_exact(&mut ready)
+                .unwrap();
+            started.push(child);
+        };
+        let words = |mode: &str| [mode, "jdix-test-word"].map(String::from);
+        let mut outside = Command::new(&look);
+        outside
+            .env_clear()
+            .env("NAME", "jdix-test-variable")
+            .args(words("outside"))
+            .current_dir(&dir);
+        wait("outside".into(), &mut outside, &mut running);
+        for (name, mut command) in profiles(&words("wait")) {
+            wait(
+                format!("at the same time, {name}"),
+                &mut command,
+                &mut running,
+            );
+        }
+        for (name, mut command) in profiles(&words("leave")) {
+            let output = command.output().unwrap();
+            let pid = String::from_utf8(output.stdout).unwrap();
+            let pid: u32 = pid.trim().parse().unwrap();
+            running.0.push(pid);
+            others.push(format!("earlier, {name}={pid}"));
+        }
+        let run = |command: &Command, change: &dyn Fn(&str) -> String| {
+            let mut changed = Command::new(command.get_program());
+            changed
+                .env_clear()
+                .current_dir(command.get_current_dir().unwrap());
+            for arg in command.get_args() {
+                match arg.to_str() {
+                    Some(text) if text.starts_with("(version 1)") => changed.arg(change(text)),
+                    _ => changed.arg(arg),
+                };
+            }
+            let output = changed.output().unwrap();
+            assert!(output.status.success(), "{output:?}");
+            String::from_utf8(output.stdout).unwrap()
+        };
+        let results = profiles(&others).map(|(name, command)| {
+            // First, so that a process that has ended fails the other run.
+            let seen = run(&command, &str::to_owned);
+            let open = run(&command, &|text| {
+                OTHERS.iter().fold(text.to_owned(), |text, rule| {
+                    assert_eq!(text.matches(rule).count(), 1, "{rule}");
+                    text.replace(rule, "")
+                })
+            });
+            (name, seen, open)
+        });
+        drop(running);
+        for mut child in started {
+            child.wait().unwrap();
+        }
+        let facts = ["arguments", "environment", "path", "details"];
+        for (name, seen, open) in results {
+            // The calls work: the rules are what refuses them.
+            for other in &others {
+                let (other, _) = other.split_once('=').unwrap();
+                for what in facts.iter().chain(&["in the list"]) {
+                    let line = format!("{other}: {what}\n");
+                    assert!(open.contains(&line), "{name}: {line}{open}");
+                }
+                assert!(!seen.contains(&format!("{other}: ")), "{name}: {seen}");
+            }
+            for what in [
+                "in the list of its parent",
+                "in the list of sockets",
+                "in the list of event sockets",
+                "in the list of devices",
+                "TCP sockets",
+                "UDP sockets",
+            ] {
+                let line = format!("outside: {what}\n");
+                assert!(open.contains(&line), "{name}: {line}{open}");
+            }
+            for who in ["child", "grandchild"] {
+                for what in facts {
+                    let line = format!("{who}: {what}\n");
+                    assert!(seen.contains(&line), "{name}: {line}{seen}");
+                }
+            }
+            assert!(seen.contains("own: path\n"), "{name}: {seen}");
+            assert!(seen.ends_with("done\n"), "{name}: {seen}");
+        }
     }
 
     #[test]
