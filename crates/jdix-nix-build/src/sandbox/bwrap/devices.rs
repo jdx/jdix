@@ -52,23 +52,51 @@ pub(super) fn keep<T, E>(cell: &OnceLock<T>, make: impl FnOnce() -> Result<T, E>
     }
 }
 
-/// Whether `file` belongs to `user`. If this can't tell, the answer is yes, but
-/// a file that doesn't exist belongs to nobody. Bubblewrap needs all devices
-/// and says which one is missing.
-fn belongs(file: &str, user: u32) -> bool {
-    match fs::metadata(file) {
-        Ok(meta) => meta.uid() == user,
-        Err(error) => error.kind() != io::ErrorKind::NotFound,
+fn is_missing(file: &str) -> bool {
+    fs::metadata(file).is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+}
+
+/// Whether one of `files` belongs to `user`. If this can't tell, the answer is
+/// yes. `known` keeps it, but not while a file is missing: whose that will be
+/// is open.
+fn owns_one(files: &[&str], user: u32, known: &OnceLock<bool>) -> bool {
+    if let Some(&known) = known.get() {
+        return known;
     }
+    let mut missing = false;
+    for file in files {
+        match fs::metadata(file) {
+            Ok(meta) if meta.uid() != user => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => missing = true,
+            _ => return *known.get_or_init(|| true),
+        }
+    }
+    missing || *known.get_or_init(|| false)
 }
 
 /// Whether this process has the user that owns one of the devices.
 fn owned() -> bool {
     static OWNED: OnceLock<bool> = OnceLock::new();
-    *OWNED.get_or_init(|| {
-        let user = rustix::process::geteuid().as_raw();
-        DEVICES.iter().any(|device| belongs(device, user))
-    })
+    owns_one(&DEVICES, rustix::process::geteuid().as_raw(), &OWNED)
+}
+
+/// Refuse a host without one of the devices. Bubblewrap needs them all.
+pub(super) fn check_present() -> Result<(), SandboxError> {
+    // Without Bubblewrap the sandbox can't start, and that error is clearer.
+    if !Path::new(LAUNCHER).exists() {
+        return Ok(());
+    }
+    present(&DEVICES)
+}
+
+fn present(files: &[&str]) -> Result<(), SandboxError> {
+    match files.iter().find(|file| is_missing(file)) {
+        None => Ok(()),
+        Some(file) => Err(SandboxError::Setup {
+            hint: SandboxHint::Unknown,
+            message: format!("the build sandbox needs {file}, which does not exist"),
+        }),
+    }
 }
 
 /// Whether sandboxes need the mounts. Unit tests choose, so that they compare
@@ -88,6 +116,7 @@ pub(super) fn protect(
     sandbox: Command,
     mappings: &mut Vec<FdMapping>,
 ) -> Result<Command, SandboxError> {
+    check_present()?;
     if View::is_in(mappings) {
         return Ok(sandbox);
     }
@@ -146,6 +175,7 @@ fn prepare() -> Result<View, SandboxError> {
 
 /// Mount the devices read-only in the namespace of `holder`.
 pub(super) fn mount(holder: &Holder) -> Result<(), SandboxError> {
+    check_present()?;
     let run = |options: &str, paths: &[&str]| {
         let output = holder
             .enter(view::MOUNT)
@@ -332,18 +362,52 @@ done 2>&1"#;
     }
 
     #[test]
-    fn a_missing_device_belongs_to_nobody() {
+    fn the_owner_stays_open_while_a_device_is_missing() {
         let dir = tempfile::tempdir().unwrap();
         let user = rustix::process::geteuid().as_raw();
+        let other = user + 1;
+        let paths = ["a", "b"].map(|name| dir.path().join(name).to_str().unwrap().to_owned());
+        let own = paths.each_ref().map(String::as_str);
+        let create = |path: &str| fs::write(path, "").unwrap();
+
+        // All are missing at first. Then they belong to this user, or don't.
+        let [ours, not_ours] = [(); 2].map(|()| OnceLock::new());
+        assert!(owns_one(&own, user, &ours) && owns_one(&own, other, &not_ours));
+        assert_eq!((ours.get(), not_ours.get()), (None, None));
+        let error = present(&own).unwrap_err().to_string();
+        assert!(error.contains(own[0]), "{error}");
+        create(own[0]);
+        assert!(owns_one(&own, other, &not_ours));
+        assert_eq!(not_ours.get(), None);
+        let error = present(&own).unwrap_err().to_string();
+        assert!(error.contains(own[1]), "{error}");
+        create(own[1]);
+        present(&own).unwrap();
+        assert!(owns_one(&own, user, &ours) && !owns_one(&own, other, &not_ours));
+        assert_eq!((ours.get(), not_ours.get()), (Some(&true), Some(&false)));
+
+        // Only the one that will be ours is missing. If root runs this, the
+        // first one is, too.
+        fs::remove_file(own[0]).unwrap();
+        let (files, late) = ([DEVICES[0], own[0]], OnceLock::new());
+        assert!(owns_one(&files, user, &late));
+        assert!(user == 0 || late.get().is_none());
+        create(own[0]);
+        assert!(owns_one(&files, user, &late));
+        assert_eq!(late.get(), Some(&true));
+    }
+
+    #[test]
+    fn a_device_that_cannot_be_read_counts_as_owned() {
+        let dir = tempfile::tempdir().unwrap();
+        let other = rustix::process::geteuid().as_raw() + 1;
         let path = |name: &str| dir.path().join(name).to_str().unwrap().to_owned();
-        assert!(!belongs(&path("missing"), user));
         fs::write(path("file"), "").unwrap();
-        assert!(belongs(&path("file"), user));
-        assert!(!belongs(&path("file"), user + 1));
-        // This can't be read, whoever asks.
         std::os::unix::fs::symlink("loop", path("loop")).unwrap();
-        assert!(belongs(&path("loop"), user + 1));
-        assert!(belongs(&path("file/below"), user + 1));
+        for file in [path("loop"), path("file/below")] {
+            assert!(owns_one(&[&file], other, &OnceLock::new()), "{file}");
+            present(&[&file]).unwrap();
+        }
     }
 
     #[test]
