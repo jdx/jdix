@@ -192,7 +192,7 @@ fn name_byte(c: u8) -> bool {
     c.is_ascii_alphanumeric() || b"+-._?=".contains(&c)
 }
 
-fn check_name(name: &str) -> Result<(), BuildError> {
+pub(crate) fn check_name(name: &str) -> Result<(), BuildError> {
     let bytes = name.as_bytes();
     if bytes.len() < 34
         || !bytes[..32]
