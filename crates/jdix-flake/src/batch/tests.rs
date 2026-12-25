@@ -731,3 +731,58 @@ fn one_source_is_fetched_by_one_evaluation_at_a_time() {
         }
     });
 }
+
+/// A [Log] whose user gets to see them.
+struct Shown(Log);
+
+impl Reporter for Shown {
+    fn shows_replaced_inputs(&self) -> bool {
+        true
+    }
+    fn replaced_input(&self, message: &str) {
+        let (_, sources) = message.split_once(" is locked to ").unwrap();
+        self.0.add(format!("replaced {sources}"));
+    }
+}
+
+/// A reporter has to say that the user sees such an input. Else the flake is refused.
+#[test]
+fn a_replaced_input_needs_a_reporter_that_shows_it() {
+    use jdix_nix_build::SourceCache;
+    let mut setup = Setup::new();
+    let (packages, nar, hash) = with_input(&setup);
+    setup.session.cache.store(&hash, &nar).unwrap();
+    let file = setup.base.join("two/flake.lock");
+    let rev = "1".repeat(40);
+    let text = std::fs::read_to_string(&file).unwrap();
+    let mut lock: serde_json::Value = serde_json::from_str(&text).unwrap();
+    lock["nodes"]["dep"]["locked"]["owner"] = "other".into();
+    lock["nodes"]["dep"]["locked"]["rev"] = rev.as_str().into();
+    std::fs::write(&file, lock.to_string()).unwrap();
+    let line = format!("'github:other/r/{rev}', but declared as 'github:o/r'");
+    let run = |setup: &Setup| {
+        let mut errors = Vec::new();
+        let result = setup.session.evaluate_packages(&packages, |i, evaluated| {
+            setup.log.add(i.to_string());
+            if let Err(err) = evaluated.unwrap() {
+                errors.push((i, err.to_string()));
+            }
+            Ok::<(), Error>(())
+        });
+        result.unwrap();
+        (setup.log.take(), errors)
+    };
+    let (log, errors) = run(&setup);
+    assert_eq!(log, ["0", "warn two' is dirty", "1", "2"]);
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(
+        errors[0].0 == 1 && errors[0].1.contains(&line),
+        "{errors:?}"
+    );
+
+    setup.session.report = Box::new(Shown(setup.log.clone()));
+    let (log, errors) = run(&setup);
+    assert!(errors.is_empty(), "{errors:?}");
+    // On its turn, although the flake was opened earlier.
+    assert_eq!(log, ["0", &format!("replaced {line}"), "1", "2"]);
+}

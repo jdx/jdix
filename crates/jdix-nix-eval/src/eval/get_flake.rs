@@ -219,16 +219,22 @@ impl<'a> Eval<'a> {
         // Every input was fetched and verified above, so none is unavailable.
         let none = BTreeMap::new();
         // Like Nix, never apply or mention the flake's nixConfig.
-        let checked =
-            locked_inputs::check_archives(lock, bundle, &trees, RootTree::Loaded, &[], &none)
-                .map_err(|err| {
-                    // Declared, or only named by the arguments of `outputs`.
-                    if text.is_none() && err.is_undeclared() {
-                        UNLOCKED_INPUTS
-                    } else {
-                        invalid(err)
-                    }
-                })?;
+        let checked = locked_inputs::check_archives(
+            lock,
+            bundle,
+            &trees,
+            RootTree::Loaded,
+            Default::default(),
+            &none,
+        )
+        .map_err(|err| {
+            // Declared, or only named by the arguments of `outputs`.
+            if text.is_none() && err.is_undeclared() {
+                UNLOCKED_INPUTS
+            } else {
+                invalid(err)
+            }
+        })?;
         let mut nodes = BTreeMap::new();
         for (label, (dir, info)) in bound {
             let node = &graph.nodes[label];

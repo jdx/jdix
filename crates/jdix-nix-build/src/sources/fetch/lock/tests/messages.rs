@@ -32,7 +32,7 @@ fn parse_error(text: &str) -> BuildError {
 
 fn pin_error(lock: &str) -> BuildError {
     let digest = Sha256::digest(lock).into();
-    authenticated_pins(lock, digest, false).err().unwrap()
+    authenticated_pins(lock, digest, None).err().unwrap()
 }
 
 #[test]

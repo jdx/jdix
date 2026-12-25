@@ -825,7 +825,8 @@ fn a_declaration_check_reports_an_exhausted_entry_budget_as_a_limit() {
     let cache = MemoryCache::default();
     cache.0.borrow_mut().insert(nar_hash(&lib), lib);
     cache.0.borrow_mut().insert(hash.clone(), nar);
-    let err = FetchedSources::inspect_declarations(&tree_lock(&hash, 6), b"{ }", &cache, &[])
-        .unwrap_err();
+    let err =
+        FetchedSources::inspect_declarations(&tree_lock(&hash, 6), b"{ }", &cache, &[], false)
+            .unwrap_err();
     over_limit(Some(err));
 }

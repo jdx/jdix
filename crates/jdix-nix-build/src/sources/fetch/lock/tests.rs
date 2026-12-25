@@ -16,6 +16,7 @@ mod kept_overrides;
 mod local_inputs;
 mod messages;
 mod origins;
+mod overridden;
 mod relative_flakes;
 mod relative_parents;
 mod relative_paths;
@@ -621,28 +622,6 @@ fn updates_only_named_inputs_and_warns_about_unknown_ones() {
     assert_eq!(lock["nodes"]["x"]["locked"]["rev"], REV_B);
     assert_eq!(lock["nodes"]["y"]["locked"]["rev"], REV_A);
     assert_eq!(updated.changes().len(), 1);
-}
-
-#[test]
-fn writes_an_override_into_the_lock() {
-    let mut fake = Fake::default();
-    dependency(&mut fake);
-    fake.github("o", "nixpkgs", REV_D, &[("flake.nix", LEAF)]);
-    let flake =
-        format!(r#"{{ inputs.nixpkgs.url = "github:o/nixpkgs/{REV_B}"; outputs = _: {{ }}; }}"#);
-    let outcome = FlakeLocker::new(&flake, None)
-        .override_input("nixpkgs", &format!("github:o/nixpkgs/{REV_D}"))
-        .resolve(|request| fake.send(request))
-        .unwrap();
-    let lock: Value = serde_json::from_str(outcome.lock()).unwrap();
-    assert_eq!(lock["nodes"]["nixpkgs"]["original"]["rev"], REV_D);
-    assert_eq!(lock["nodes"]["nixpkgs"]["locked"]["rev"], REV_D);
-    // Without the override, the declaration applies again.
-    let back = FlakeLocker::new(&flake, Some(outcome.lock()))
-        .resolve(|request| fake.send(request))
-        .unwrap();
-    let lock: Value = serde_json::from_str(back.lock()).unwrap();
-    assert_eq!(lock["nodes"]["nixpkgs"]["locked"]["rev"], REV_B);
 }
 
 #[test]
@@ -3228,7 +3207,7 @@ fn locks_only_git_options_that_the_evaluator_reads() {
         .resolve(offline)
         .unwrap();
     let lock: Value = serde_json::from_str(overridden.lock()).unwrap();
-    assert_eq!(lock["nodes"]["d"]["original"]["dir"], "sub");
+    assert_eq!(lock["nodes"]["d"]["locked"]["dir"], "sub");
 }
 
 #[test]

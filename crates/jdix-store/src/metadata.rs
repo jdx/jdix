@@ -112,6 +112,37 @@ impl Client {
         })
     }
 
+    /// Check a narinfo that a caller kept, as an install does with one from a
+    /// cache, and return the store path it is for. `key` is the one it was
+    /// fetched with, `<hash>.narinfo`.
+    ///
+    /// Returns None if other keys than this client's signed it. Everything else
+    /// that an install would refuse is an error, such as a wrong signature under
+    /// the name of a trusted key.
+    pub fn check_narinfo(&self, key: &str, text: &str) -> Result<Option<String>, Error> {
+        let path = text
+            .lines()
+            .find_map(|line| line.strip_prefix("StorePath: "))
+            .filter(|path| {
+                path_hash(path).is_some_and(|hash| key.strip_suffix(".narinfo") == Some(hash))
+            })
+            .ok_or(Error::InvalidPath)?;
+        let mut signers = text
+            .lines()
+            .filter_map(|line| line.strip_prefix("Sig: ")?.split_once(':'))
+            .map(|(name, _)| name)
+            .peekable();
+        let foreign = signers.peek().is_some()
+            && signers.all(|name| self.keys.iter().all(|(trusted, _)| trusted != name));
+        match self.parse_with(path, text, !foreign) {
+            Ok(_) => Ok((!foreign).then(|| path.to_owned())),
+            Err(reason) => Err(Error::Metadata {
+                path: path.to_owned(),
+                reason,
+            }),
+        }
+    }
+
     pub(crate) fn parse(&self, path: &str, text: &str) -> Result<Object, &'static str> {
         self.parse_with(path, text, true)
     }
@@ -244,6 +275,54 @@ mod tests {
                 .unwrap()
                 .verifies("fingerprint", &sig)
         );
+    }
+
+    #[test]
+    fn a_kept_narinfo_is_checked_against_the_current_keys() {
+        use ed25519_dalek::{Signer, SigningKey};
+        let (hash, nar) = ("0".repeat(32), "0".repeat(52));
+        let (path, key) = (format!("{PREFIX}{hash}-a"), format!("{hash}.narinfo"));
+        let sign = |name: &str, secret: u8| {
+            let signer = SigningKey::from_bytes(&[secret; 32]);
+            let signature = signer.sign(format!("1;{path};sha256:{nar};1;").as_bytes());
+            format!(
+                "Sig: {name}:{}\n",
+                BASE64_STANDARD.encode(signature.to_bytes())
+            )
+        };
+        let public = SigningKey::from_bytes(&[7; 32]).verifying_key();
+        let public = BASE64_STANDARD.encode(public.as_bytes());
+        let client = Client::new(&format!("ours:{public}")).unwrap();
+        let unsigned = format!(
+            "StorePath: {path}\nURL: nar/{nar}.nar\nCompression: none\n\
+             FileHash: sha256:{nar}\nFileSize: 1\nNarHash: sha256:{nar}\nNarSize: 1\n"
+        );
+        let check = |text: &str| client.check_narinfo(&key, text);
+        let (ours, theirs) = (sign("ours", 7), sign("theirs", 8));
+        for sigs in [ours.clone(), format!("{theirs}{ours}")] {
+            let found = check(&format!("{unsigned}{sigs}")).unwrap();
+            assert_eq!(found.as_deref(), Some(&*path));
+        }
+        assert_eq!(check(&format!("{unsigned}{theirs}")).unwrap(), None);
+        // No signature, one by another key under our key's name, other contents,
+        // and nonsense that another key would have signed.
+        let bigger = unsigned.replace("NarSize: 1", "NarSize: 2");
+        for bad in [
+            unsigned.clone(),
+            format!("{unsigned}{}", sign("ours", 8)),
+            format!("{unsigned}{}{theirs}", sign("ours", 8)),
+            format!("{bigger}{ours}"),
+            format!("{unsigned}{theirs}cut"),
+        ] {
+            assert!(matches!(check(&bad), Err(Error::Metadata { .. })), "{bad}");
+        }
+        let other = format!("{}.narinfo", "1".repeat(32));
+        let good = format!("{unsigned}{ours}");
+        assert!(matches!(
+            client.check_narinfo(&other, &good),
+            Err(Error::InvalidPath)
+        ));
+        assert!(matches!(check(""), Err(Error::InvalidPath)));
     }
 
     #[test]

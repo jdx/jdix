@@ -12,7 +12,7 @@ use std::process::{Command, Output, Stdio};
 
 /// A flake whose package `local` runs `script` in the sandbox, with a source of
 /// its own. `other` is in the cache too, but `local` doesn't use it.
-fn fixture(script: &str) -> Option<Fixture> {
+pub(crate) fn fixture(script: &str) -> Option<Fixture> {
     let shell = crate::sandbox_shell()?;
     let fx = Fixture::new();
     let flake = fx.flake.join("flake.nix");
@@ -59,10 +59,10 @@ fn fixture(script: &str) -> Option<Fixture> {
 }
 
 /// Writes the source if the data of the shell's package is right.
-const COPY: &str =
+pub(crate) const COPY: &str =
     r#"read line < "$src"; read data < "$tool/data"; [ $data = data ] && echo "$line" > "$out""#;
 
-fn command(fx: &Fixture, attr: &str) -> Command {
+pub(crate) fn command(fx: &Fixture, attr: &str) -> Command {
     let mut command = fx.shim();
     command
         .args(["build", "-v", "--no-link", "--print-out-paths"])
@@ -70,49 +70,49 @@ fn command(fx: &Fixture, attr: &str) -> Command {
     command
 }
 
-fn build(fx: &Fixture) -> Output {
+pub(crate) fn build(fx: &Fixture) -> Output {
     command(fx, "local").output().unwrap()
 }
 
 /// The text of a finished build.
-fn text(out: &Output) -> String {
+pub(crate) fn text(out: &Output) -> String {
     assert_success(out);
     fs::read_to_string(stdout(out).trim()).unwrap()
 }
 
-fn edit(fx: &Fixture, secret: &str) {
+pub(crate) fn edit(fx: &Fixture, secret: &str) {
     fs::write(fx.flake.join("secret"), format!("{secret}\n")).unwrap();
 }
 
-fn shared(fx: &Fixture) -> PathBuf {
+pub(crate) fn shared(fx: &Fixture) -> PathBuf {
     fx.root.join("runtime/store")
 }
 
-fn names(store: &Path) -> BTreeSet<String> {
+pub(crate) fn names(store: &Path) -> BTreeSet<String> {
     let entries = fs::read_dir(store).unwrap();
     entries
         .map(|entry| entry.unwrap().file_name().into_string().unwrap())
         .collect()
 }
 
-fn name_of(fx: &Fixture, attr: &str) -> String {
+pub(crate) fn name_of(fx: &Fixture, attr: &str) -> String {
     fx.out_path(attr)["/nix/store/".len()..].to_owned()
 }
 
 /// A file of the shell's package in the shared store.
-fn data(fx: &Fixture) -> PathBuf {
+pub(crate) fn data(fx: &Fixture) -> PathBuf {
     shared(fx).join(name_of(fx, "sh")).join("data")
 }
 
 /// Take the archives out of the cache, or put them back.
-fn archives(fx: &Fixture, there: bool) {
+pub(crate) fn archives(fx: &Fixture, there: bool) {
     let (nar, away) = (fx.cache.join("nar"), fx.cache.join("away"));
     let (from, to) = if there { (away, nar) } else { (nar, away) };
     fs::rename(from, to).unwrap();
 }
 
 /// Change one byte of [data], and nothing else that shows.
-fn damage(fx: &Fixture) {
+pub(crate) fn damage(fx: &Fixture) {
     let path = data(fx);
     let mode = fs::metadata(&path).unwrap().permissions();
     let time = fs::metadata(&path).unwrap().modified().unwrap();
@@ -277,28 +277,68 @@ fn damage_is_named_offline() {
     let Some(fx) = fixture(COPY) else { return };
     assert_eq!(text(&build(&fx)), "first\n");
     damage(&fx);
-    let mut command = fx.jdix();
-    let config = command
-        .get_envs()
-        .find(|(name, _)| *name == "NIX_CONFIG")
-        .and_then(|(_, value)| value?.to_str())
-        .unwrap()
-        .replace("file://", "https://localhost:1");
-    // Offline, a cache on the network answers nothing, so this can only ask for
-    // what the finished build has. That one is damaged.
-    let out = command
-        .env("NIX_CONFIG", config)
-        .args(["--offline", "nix", "build", "--no-link", ".#local"])
-        .output()
-        .unwrap();
-    assert_ne!(out.status.code(), Some(0), "{}", stderr(&out));
-    // It is still there for when there is a network again.
-    assert!(data(&fx).exists());
+    // With the metadata of the objects, and without, as after an update from a
+    // release that didn't keep it.
+    // The second try with each finds the finished build still there.
+    for kept in [true, true, false, false] {
+        if !kept && fx.root.join("runtime/narinfos").exists() {
+            remove(&fx.root.join("runtime/narinfos"));
+        }
+        let out = crate::offline::offline_command(&fx, "local", None).output();
+        let out = out.unwrap();
+        let err = stderr(&out);
+        assert_ne!(out.status.code(), Some(0), "{err}");
+        let error = &err[err.find("error: ").unwrap()..];
+        assert!(error.contains(&name_of(&fx, "sh")), "{err}");
+        assert!(
+            error.contains("The next build without --offline repairs it"),
+            "{err}"
+        );
+        assert_eq!(error.matches("is damaged").count(), 1, "{err}");
+        // It is still there for when there is a network again.
+        assert!(data(&fx).exists());
+    }
     assert_eq!(text(&build(&fx)), "first\n");
+    let out = crate::offline::offline_command(&fx, "local", None).output();
+    assert_eq!(text(&out.unwrap()), "first\n");
+}
+
+/// Both are trusted, and signed other contents for one path. Each project gets
+/// those of its own cache, though the shared store has room for only one.
+#[test]
+fn two_caches_can_differ_about_a_path() {
+    let Some(fx) = fixture(r#"read data < "$tool/data"; echo "$data" > "$out""#) else {
+        return;
+    };
+    let other = fx.base.join("other-cache");
+    fs::create_dir(&other).unwrap();
+    let shell = crate::sandbox_shell().unwrap();
+    let bin = Node::Dir(vec![("sh", Node::File(shell, true))]);
+    let file = Node::File(b"other\n".to_vec(), false);
+    let tree = Node::Dir(vec![("bin", bin), ("data", file)]);
+    let key = crate::support::KEY_NAME;
+    fx.publish_to(&other, "sh", &tree, &fx.trusted, key);
+    fx.publish_to(&other, "stdenv", &Node::Dir(vec![]), &fx.trusted, key);
+    for round in 0..4 {
+        edit(&fx, &format!("{round}"));
+        let mut command = command(&fx, "local");
+        if round % 2 == 1 {
+            let config = command
+                .get_envs()
+                .find(|(name, _)| *name == "NIX_CONFIG")
+                .and_then(|(_, value)| value?.to_str())
+                .unwrap()
+                .replace(fx.cache.to_str().unwrap(), other.to_str().unwrap());
+            command.env("NIX_CONFIG", config);
+        }
+        let out = command.output().unwrap();
+        let expected = if round % 2 == 1 { "other\n" } else { "data\n" };
+        assert_eq!(text(&out), expected);
+    }
 }
 
 /// Let the automatic collection run after every command.
-fn collecting(command: &mut Command) -> &mut Command {
+pub(crate) fn collecting(command: &mut Command) -> &mut Command {
     command
         .env("JDIX_AUTO_GC", "true")
         .env("JDIX_GC_INTERVAL_HOURS", "0")
@@ -330,7 +370,7 @@ fn collection_keeps_what_a_build_uses() {
     assert_eq!(text(&build(&fx)), "second\n");
 }
 
-fn remove(path: &Path) {
+pub(crate) fn remove(path: &Path) {
     if path.symlink_metadata().unwrap().is_dir() {
         fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
         for entry in fs::read_dir(path).unwrap() {

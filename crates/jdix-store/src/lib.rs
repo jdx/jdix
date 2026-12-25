@@ -101,6 +101,7 @@ pub enum Compression {
 
 /// One or more named Ed25519 trust anchors. Defaults to cache.nixos.org-1.
 /// A narinfo is accepted when any one of the keys signed it.
+#[derive(Clone)]
 pub struct Client {
     keys: Vec<(String, VerifyingKey)>,
 }

@@ -123,7 +123,10 @@ pub use derivation::{
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use derivation::{GoProxyInput, GoProxyLimits, GoProxyRequest};
 pub use go_settings::{GoRefusal, GoSettings};
-pub use jdix_nix_eval::locked_inputs::{FetchPin, Location as FetchLocation, nixos_release_path};
+pub use jdix_nix_eval::locked_inputs::{
+    FetchPin, Location as FetchLocation, ReplacedInput, nixos_release_path,
+    replaced_input_warnings, replaced_inputs,
+};
 pub use jdix_nix_eval::verified::{
     ClosureProfile, EvaluationStep, FetchTree, FetchedArchive, FlakeClosure, ImportedOutput,
     Installable, LocalGitRevision, LockedFetch, LockedFetcher, ResolvedInstallable,
