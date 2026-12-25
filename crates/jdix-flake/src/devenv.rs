@@ -6,6 +6,7 @@
 //! Later calls reuse that record, so shell activation (direnv) never runs
 //! package code.
 use crate::flakeref::{FlakeRef, Installable};
+use crate::projects::Usage;
 use crate::realise::{
     Evaluation, Local, MARKER, Marker, Missing, Prefix, Runtime, Session, Shared,
 };
@@ -16,6 +17,7 @@ use jdix_nix_build::{
     DevEnvironment, DevShellPlan, DevShellReceipt, Installable as Select, ShellVariable,
     check_sandbox,
 };
+use jdix_nix_eval::verified::FlakeClosure;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
@@ -924,6 +926,11 @@ fn capture_flake(
             }
         }
     };
+    // Its inputs were built here, unless a cache had them all.
+    shell_usage(flake, closure).note(
+        &session.root.join("local").join(shell_build(closure)),
+        &*session.report,
+    );
     drop(runtime);
     session.maybe_auto_gc();
     let captured = with_origin(captured);
@@ -1005,6 +1012,17 @@ fn dev_shell_plan(
     }
 }
 
+/// The name of the directory in `<root>/local` where the inputs of a
+/// development shell are built.
+fn shell_build(closure: &FlakeClosure) -> String {
+    let key = hex::encode(Sha256::digest(closure.drv_path.as_bytes()));
+    format!("shell-{key}")
+}
+
+fn shell_usage(flake: &Flake, closure: &FlakeClosure) -> Usage {
+    Usage::new(flake, &closure.attribute, None)
+}
+
 fn local_plan(
     session: &Session,
     evaluation: &Evaluation,
@@ -1028,14 +1046,14 @@ fn local_plan(
             )));
         }
     }
-    let key = hex::encode(Sha256::digest(closure.drv_path.as_bytes()));
-    let build = format!("shell-{key}");
+    let build = shell_build(closure);
     let work = session.root.join("local").join(&build);
     crate::realise::remove_tree(&work)?;
     let (store, builds) = (work.join("store"), work.join("builds"));
     crate::fs::private_dir(&store)?;
     crate::fs::private_dir(&builds)?;
     crate::projects::record(&work, &evaluation.flake)?;
+    shell_usage(&evaluation.flake, closure).note(&work, &*session.report);
     let earlier = crate::projects::earlier(&session.root, &evaluation.flake)?;
     let inputs = evaluation.inputs(session)?;
     let go_proxy = jdix_nix_build::PublicGoProxy::undecided();

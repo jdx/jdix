@@ -8,6 +8,7 @@ mod binary;
 mod fingerprint;
 mod paths;
 mod restore;
+mod shared;
 mod shell;
 mod source;
 mod terminfo;
@@ -23,6 +24,7 @@ use std::path::{Path, PathBuf};
 
 pub use fingerprint::Check;
 pub use restore::{Restored, restore_store};
+pub use shared::{SharedObject, SharedObjects};
 
 /// Maximum byte length of a relocation prefix guaranteed to fit every valid
 /// store path, including any dangling reference (`/nix/store/<32>-x`).
@@ -250,6 +252,15 @@ impl Report {
     /// access throughout. The caller authenticates the report and the
     /// original selection.
     pub fn verify_at(&self, prefix: &Path) -> io::Result<()> {
+        let sources = self
+            .objects
+            .iter()
+            .map(|object| object.source.clone())
+            .collect::<Vec<_>>();
+        self.verify_with(prefix, &paths::Paths::new(prefix, &sources)?)
+    }
+
+    fn verify_with(&self, prefix: &Path, paths: &paths::Paths) -> io::Result<()> {
         if self.transform_version != TRANSFORM_VERSION {
             return Err(invalid("unexpected relocation version"));
         }
@@ -263,12 +274,6 @@ impl Report {
                 )));
             }
         }
-        let sources = self
-            .objects
-            .iter()
-            .map(|object| object.source.clone())
-            .collect::<Vec<_>>();
-        let paths = paths::Paths::new(prefix, &sources)?;
         for object in &self.objects {
             let path = &paths.by_source[&object.source.store_path];
             if object.path.as_os_str() != path.as_os_str()
@@ -468,7 +473,7 @@ pub fn relocate_linked(
 /// could be a link someone else controls. The caller holds exclusive
 /// access, as for relocation.
 pub fn remove_tree(path: &Path) -> io::Result<()> {
-    tree::remove(path)
+    jdix_core::tree::remove(path)
 }
 
 /// On Linux and macOS, verify an existing private prefix against an
@@ -788,12 +793,31 @@ fn copy_all(
     output: &Path,
     mut state: tree::CopyState,
 ) -> io::Result<Report> {
-    state.report.transform_version = TRANSFORM_VERSION;
-    state.roots = sources
-        .iter()
+    state.roots = (sources.iter())
         .map(|(source, input)| (source.store_path.clone(), input.clone()))
         .collect::<std::collections::BTreeMap<_, _>>()
         .into();
+    copy_some(sources, paths, output, state, None)
+}
+
+/// What a copy of one object can refer to.
+struct Closure {
+    paths: paths::Paths,
+    /// The unrelocated tree of each object, by store path.
+    roots: std::sync::Arc<std::collections::BTreeMap<String, PathBuf>>,
+}
+
+/// [copy_all] for `sources` that need not be a whole closure. Those of `shared` are
+/// copied each with its own closure, others with `paths` and the roots in `state`.
+fn copy_some(
+    sources: &[(&StoreObject, PathBuf)],
+    paths: &paths::Paths,
+    output: &Path,
+    mut state: tree::CopyState,
+    shared: Option<&SharedObjects>,
+) -> io::Result<Report> {
+    state.report.transform_version = TRANSFORM_VERSION;
+    let alone = shared.is_some() || state.roots.len() != sources.len();
     // The caller checked that the output is private.
     #[cfg(target_os = "macos")]
     {
@@ -812,14 +836,13 @@ fn copy_all(
     if sealing {
         tree::clear_acl(output)?;
     }
-    let task = Task::counted(
-        if sealing {
-            "relocating store paths"
-        } else {
-            "verifying store paths"
-        },
-        sources.len() as u64,
-    );
+    let count = sources.len() as u64;
+    let task = match (sealing, shared) {
+        (true, _) => Task::counted("relocating store paths", count),
+        (false, None) => Task::counted("verifying store paths", count),
+        // One of several at once, which the caller reports.
+        (false, Some(_)) => Task::none(),
+    };
     let mut nodes = Vec::with_capacity(sources.len());
     for (source, input) in sources {
         task.message(source.store_path.clone());
@@ -841,9 +864,17 @@ fn copy_all(
         // mismatch in walk order is the one reported, as when comparing each
         // in turn, before any error the walk met later.
         if state.existing.is_some() {
-            state.checks = Some(tree::Checks::new());
+            state.checks = Some(match shared {
+                None => tree::Checks::new(),
+                Some(_) => tree::Checks::of_several(),
+            });
         }
-        let copied = tree::copy(input, &target, paths, &source.store_path, &mut state);
+        let own = shared.map(|shared| shared.closure(source)).transpose()?;
+        if let Some(own) = &own {
+            state.roots = own.roots.clone();
+        }
+        let names = own.as_ref().map_or(paths, |own| &own.paths);
+        let copied = tree::copy(input, &target, names, &source.store_path, &mut state);
         let checked = state.checks.take().map_or(Ok(()), tree::Checks::finish);
         let copied = checked
             .and(copied)
@@ -864,11 +895,16 @@ fn copy_all(
     for (object, node) in state.report.objects.iter_mut().zip(nodes) {
         object.tree_sha256 = node.digest()?;
     }
-    state.font_caches.check()?;
+    match alone {
+        true => state.font_caches.check_alone()?,
+        false => state.font_caches.check()?,
+    }
     state.report.dangling = paths.dangling();
     // Seal before the device cache flush, which then covers the sealed
     // modes and cleared ACLs too.
-    let font_caches = state.font_caches.has_caches();
+    // An object that is copied for later prefixes too can't know whether one of
+    // them has a cache.
+    let font_caches = shared.is_some() || state.font_caches.has_caches();
     let report = state.finish(output, |report| {
         if sealing {
             let names = || (report.objects.iter()).map(|object| object.path.file_name().unwrap());

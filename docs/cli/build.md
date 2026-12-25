@@ -11,6 +11,7 @@ Build outputs and print their paths
 
 ## Flags
 - **`-o --out-link <OUT_LINK>`** — Link the output here
+- **`--self-contained`** — Keep everything a local build uses in its own directory, so that it can be copied without the rest of ~/.jdix
 - **`--json`** — Print JSON
 - **`--dry-run`** — Show what would be built
 - **`-k --keep-going`** — Continue after a failed build

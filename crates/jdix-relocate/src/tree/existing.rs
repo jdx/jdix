@@ -26,6 +26,18 @@ type Labels = OnceLock<&'static str>;
 
 impl Existing {
     pub(crate) fn open(prefix: &Path, paths: &Paths) -> io::Result<Self> {
+        let target = Self::within(prefix)?;
+        names(
+            prefix,
+            (paths.by_source.values())
+                .filter(|path| paths.in_prefix(path))
+                .map(|p| p.file_name().unwrap()),
+        )?;
+        Ok(target)
+    }
+
+    /// For some of the objects in `prefix`, which can hold others.
+    pub(crate) fn within(prefix: &Path) -> io::Result<Self> {
         super::check_prefix(prefix)?;
         let labels = Arc::new(Labels::new());
         let target = Self {
@@ -33,10 +45,6 @@ impl Existing {
             labels,
         };
         target.directory_mode(prefix, 0o700)?;
-        names(
-            prefix,
-            paths.by_source.values().map(|p| p.file_name().unwrap()),
-        )?;
         Ok(target)
     }
 
@@ -193,15 +201,31 @@ pub(crate) fn check_host(prefix: &Path, paths: &[PathBuf]) -> io::Result<()> {
 /// numbered in walk order, and [Checks::finish] reports the failure that
 /// comes first in that order: the one a walk comparing each file in turn
 /// reports, whichever thread finishes first.
-pub(crate) struct Checks(Ordered);
+pub(crate) struct Checks {
+    jobs: Ordered,
+    /// How many walks share what one may hold in memory.
+    walks: usize,
+}
+
+/// With the walks themselves, 32 threads at most.
+const THREADS_OF_A_SHARED_OBJECT: usize = 32 / ordered::MOST_THREADS - 1;
 
 impl Checks {
     pub(crate) fn new() -> Self {
+        Self::with(ordered::MOST_THREADS, 1)
+    }
+
+    /// For one of up to [ordered::MOST_THREADS] walks at once.
+    pub(crate) fn of_several() -> Self {
+        Self::with(THREADS_OF_A_SHARED_OBJECT, ordered::MOST_THREADS)
+    }
+
+    fn with(threads: usize, walks: usize) -> Self {
         let cores = thread::available_parallelism().map_or(1, std::num::NonZero::get);
-        Self(Ordered::new(
-            cores.min(ordered::MOST_THREADS),
-            "comparing an existing file",
-        ))
+        Self {
+            jobs: Ordered::new(cores.min(threads), "comparing an existing file"),
+            walks,
+        }
     }
 
     /// Queue a comparison of the existing file at `path` with `expected`,
@@ -217,8 +241,8 @@ impl Checks {
         expected: Vec<u8>,
     ) -> io::Result<()> {
         let (input, path) = (input.to_owned(), path.to_owned());
-        self.0.run(
-            expected.len(),
+        self.jobs.run(
+            expected.len().saturating_mul(self.walks),
             ordered::MOST_JOBS,
             Box::new(move |_| existing.file(&input, &path, mode, &expected)),
         )
@@ -227,19 +251,19 @@ impl Checks {
     /// Take the next number in walk order for a comparison made elsewhere,
     /// whose failure is passed to [Self::fail].
     pub(crate) fn reserve(&mut self) -> usize {
-        self.0.reserve()
+        self.jobs.reserve()
     }
 
     /// Record the failure of the comparison numbered `at` by [Self::reserve].
     /// [Self::finish] reports it if nothing earlier in walk order failed.
     pub(crate) fn fail(&self, at: usize, error: io::Error) -> io::Error {
-        self.0.fail(at, error)
+        self.jobs.fail(at, error)
     }
 
     /// Wait for every queued comparison, and report the first failure in
     /// walk order.
     pub(crate) fn finish(mut self) -> io::Result<()> {
-        self.0.finish().map_or(Ok(()), |(_, error)| Err(error))
+        self.jobs.finish().map_or(Ok(()), |(_, error)| Err(error))
     }
 }
 

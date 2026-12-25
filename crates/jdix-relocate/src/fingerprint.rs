@@ -57,7 +57,7 @@ const FORMAT: u32 = 2;
 const MANIFEST_LIMIT: u64 = 1 << 30;
 /// Relocation allows 256 levels below each object's root, which is one
 /// level below the prefix this walk starts from.
-const MAX_DEPTH: usize = 257;
+pub(crate) const MAX_DEPTH: usize = 257;
 
 /// Check an existing `prefix` that holds `closure` with `full`, or by its
 /// fingerprint when `check` allows and nothing changed since it was taken.
@@ -122,6 +122,67 @@ pub(crate) fn sealed(prefix: &Path, manifest: &Path, report: &Report) -> io::Res
     crate::tree::check_host(prefix, &walked.paths)?;
     settle(&private_parent(manifest)?, &walked)?;
     write(manifest, &binding(prefix, &closure), report, &walked.bytes)
+}
+
+/// An object of a directory that many prefixes share, with its own manifest.
+pub(crate) struct Alone<'a> {
+    pub(crate) object: &'a StoreObject,
+    pub(crate) path: PathBuf,
+    pub(crate) manifest: PathBuf,
+}
+
+impl Alone<'_> {
+    fn binding(&self) -> Vec<u8> {
+        binding(&self.path, std::slice::from_ref(self.object))
+    }
+
+    /// Whether nothing changed since the object was recorded.
+    pub(crate) fn unchanged(&self) -> bool {
+        read(&self.manifest, &self.binding())
+            .is_some_and(|(_, recorded)| unchanged(&self.path, &recorded))
+    }
+}
+
+/// Run `check`, which vouches for every byte of some of `objects` and returns whether
+/// it did for each, and record those that did not change meanwhile. All are
+/// on one file system, and `dir` holds the manifests. What can't be recorded has every
+/// byte read again next time.
+pub(crate) fn recording<T>(
+    dir: &Path,
+    objects: &[Alone<'_>],
+    check: impl FnOnce() -> io::Result<T>,
+    vouched: impl Fn(&T, &StoreObject) -> bool,
+) -> io::Result<T> {
+    let before: Vec<_> = (objects.iter())
+        .map(|object| walk(&object.path, false).ok())
+        .collect();
+    // Before anything is read, as in [reuse]. One wait is enough for all.
+    let newest = before.iter().flatten().max_by_key(|walk| walk.newest);
+    let settled = newest.is_some_and(|newest| {
+        let same = (before.iter().flatten()).all(|walk| walk.dev == newest.dev);
+        same && settle(dir, newest).is_ok()
+    });
+    let checked = check()?;
+    for (object, before) in objects.iter().zip(before) {
+        let recorded = settled
+            && vouched(&checked, object.object)
+            && before.is_some_and(|before| {
+                snapshot(&object.path).is_ok_and(|after| after == before.bytes)
+                    && write_with(
+                        &object.manifest,
+                        &object.binding(),
+                        &Report::default(),
+                        &before.bytes,
+                        // One that a crash damages matches nothing.
+                        false,
+                    )
+                    .is_ok()
+            });
+        if !recorded {
+            forget(&object.manifest);
+        }
+    }
+    Ok(checked)
 }
 
 /// What a manifest is bound to.
@@ -409,6 +470,16 @@ fn read(path: &Path, binding: &[u8]) -> Option<(Report, Vec<u8>)> {
 
 /// Replace the manifest at `path` atomically, readable by the owner alone.
 fn write(path: &Path, binding: &[u8], report: &Report, snapshot: &[u8]) -> io::Result<()> {
+    write_with(path, binding, report, snapshot, true)
+}
+
+fn write_with(
+    path: &Path,
+    binding: &[u8],
+    report: &Report,
+    snapshot: &[u8],
+    sync: bool,
+) -> io::Result<()> {
     let parent = private_parent(path)?;
     if !replaceable(path) {
         return Err(invalid("a file that is not a fingerprint is in the way"));
@@ -441,7 +512,10 @@ fn write(path: &Path, binding: &[u8], report: &Report, snapshot: &[u8]) -> io::R
     let written = rustix::fs::fchmod(&file, Mode::from_raw_mode(0o600))
         .map_err(io::Error::from)
         .and_then(|()| file.write_all(&bytes))
-        .and_then(|()| file.sync_all())
+        .and_then(|()| match sync {
+            true => file.sync_all(),
+            false => Ok(()),
+        })
         .and_then(|()| fs::rename(&temporary, path));
     if written.is_err() {
         let _ = fs::remove_file(&temporary);

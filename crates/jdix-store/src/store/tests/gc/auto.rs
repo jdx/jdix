@@ -210,6 +210,9 @@ fn plain_store_auto_collect_garbage_throttles_skips_busy_and_preserves_roots() -
     let kept = make_store_object(&store, kept_name, b"keep-me");
     let stale = make_store_object(&store, stale_name, b"delete-me-1234");
     let extra = make_store_object(&store, extra_name, b"extra-payload");
+    fs::set_permissions(&stale, fs::Permissions::from_mode(0o755))?;
+    std::os::unix::fs::symlink(kept.join("bin"), stale.join("link"))?;
+    fs::set_permissions(&stale, fs::Permissions::from_mode(0o555))?;
 
     let mut roots = BTreeSet::new();
     roots.insert(format!("/nix/store/{kept_name}"));
@@ -275,6 +278,9 @@ fn plain_store_auto_collect_garbage_throttles_skips_busy_and_preserves_roots() -
     assert!(kept.exists());
     assert!(!stale.exists());
     assert!(extra.exists());
+    let mode = fs::metadata(kept.join("bin"))?.permissions().mode();
+    assert_eq!(mode & 0o7777, 0o555);
+    assert_eq!(fs::read(kept.join("bin/tool"))?, b"keep-me");
 
     // After grace_secs + interval_secs, the remaining unreferenced object is collected.
     let routine = auto_collect_garbage_with(

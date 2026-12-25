@@ -6,17 +6,22 @@
 //! only looks into those of its own project: the canonical directory that trust
 //! goes by, too. jdix writes a digest of it beside a new build before anything
 //! runs. A build without one, as of jdix 1.5 and earlier, belongs to none.
+//!
+//! The empty files `used-<digest>` beside it say when which output of which
+//! project last used the build: see [Usage].
 use crate::source::Flake;
-use crate::{Error, Result};
+use crate::{Error, Reporter, Result};
 use jdix_nix_build::EarlierBuilds;
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 const RECORD: &str = "project";
+/// The start of the name of a note about the use of a build.
+const USED: &str = "used";
 /// The newest builds of a project to look into. An older one costs a download.
 const MAX_BUILDS: usize = 64;
 
@@ -38,6 +43,74 @@ pub(crate) fn record(work: &Path, flake: &Flake) -> Result<()> {
         file.write_all(id.as_bytes())?;
     }
     Ok(())
+}
+
+/// Who uses a local build, and for what. Two checkouts with the same files
+/// share a build, so each leaves a note of its own in its directory: an empty
+/// file whose name has only a digest, and whose modification time is that of
+/// the last use. Making and dating it are single steps, so the note itself needs
+/// no lock and is never half written. But whoever deletes the directory must hold
+/// the runtime lock, as every build does while it makes a note. jdix 1.5 and
+/// earlier ignore notes.
+pub(crate) struct Usage {
+    note: String,
+}
+
+impl Usage {
+    /// `output` is the output's name, or None for a development shell.
+    pub(crate) fn new(flake: &Flake, attribute: &str, output: Option<&str>) -> Self {
+        // A remote flake is no project. Its note only has the time.
+        if flake.is_remote() {
+            return Self { note: USED.into() };
+        }
+        let mut digest = Sha256::new();
+        digest.update("jdix-use-v1");
+        let root = flake.root.as_os_str().as_encoded_bytes();
+        let kind = if output.is_some() { "output" } else { "shell" };
+        let name = output.unwrap_or_default();
+        for part in [
+            root,
+            flake.flake_dir.as_bytes(),
+            attribute.as_bytes(),
+            kind.as_bytes(),
+            name.as_bytes(),
+        ] {
+            digest.update((part.len() as u64).to_le_bytes());
+            digest.update(part);
+        }
+        Self {
+            note: format!("{USED}-{}", hex::encode(digest.finalize())),
+        }
+    }
+
+    /// Note that the build in `work` is used now, if it is there. A failure,
+    /// such as on a full disk, costs only the note.
+    pub(crate) fn note(&self, work: &Path, report: &dyn Reporter) {
+        match self.try_note(work) {
+            Err(err) if err.kind() != io::ErrorKind::NotFound => {
+                report.debug(&format!("noting the use of {}: {err}", work.display()));
+            }
+            _ => {}
+        }
+    }
+
+    fn try_note(&self, work: &Path) -> io::Result<()> {
+        // Neither follow a link nor wait for the reader of a pipe.
+        let flags = rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK;
+        let file = File::options()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(flags.bits() as i32)
+            .open(work.join(&self.note))?;
+        let meta = file.metadata()?;
+        // The time of a file with another link is not only this note's.
+        if !meta.is_file() || meta.nlink() != 1 {
+            return Err(io::Error::other("the note is not a file of its own"));
+        }
+        file.set_modified(SystemTime::now())
+    }
 }
 
 /// What the builds in `<root>/local` for the project of `flake` left, the
@@ -75,4 +148,97 @@ fn recorded(work: &Path, id: &str) -> io::Result<Option<SystemTime>> {
     let mut text = Vec::new();
     file.take(meta.len()).read_to_end(&mut text)?;
     Ok((text == id.as_bytes()).then_some(meta.modified()?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    fn flake(dir: &Path) -> Flake {
+        fs::write(dir.join("flake.nix"), "{ outputs = _: { }; }").unwrap();
+        Flake {
+            snapshot: jdix_nix_build::LocalFlake::snapshot(dir, |_| true).unwrap(),
+            root: dir.to_owned(),
+            flake_dir: String::new(),
+            git: None,
+            last_modified: 0,
+            remote: None,
+        }
+    }
+
+    #[test]
+    fn every_project_and_output_has_its_own_note() {
+        let (one, two) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let mut flake_one = flake(one.path());
+        let note = |flake: &Flake, attribute, output| Usage::new(flake, attribute, output).note;
+        let mut notes = vec![
+            note(&flake_one, "packages.x.a", Some("out")),
+            note(&flake_one, "packages.x.a", Some("dev")),
+            note(&flake_one, "packages.x.a", Some("")),
+            note(&flake_one, "packages.x.a", None),
+            note(&flake_one, "packages.x.b", Some("out")),
+            note(&flake(two.path()), "packages.x.a", Some("out")),
+        ];
+        assert_eq!(notes[0], note(&flake_one, "packages.x.a", Some("out")));
+        flake_one.flake_dir = "sub".into();
+        notes.push(note(&flake_one, "packages.x.a", Some("out")));
+        for note in &notes {
+            let digest = note.strip_prefix("used-").unwrap();
+            assert!(digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit()));
+        }
+        let count = notes.len();
+        notes.sort();
+        notes.dedup();
+        assert_eq!(notes.len(), count);
+
+        flake_one.remote = Some(crate::source::RemoteInfo {
+            original: serde_json::json!({}),
+            resolved: serde_json::json!({}),
+            locked: serde_json::json!({}),
+        });
+        assert_eq!(note(&flake_one, "packages.x.a", Some("out")), "used");
+    }
+
+    #[test]
+    fn a_note_touches_nothing_but_itself() {
+        let dir = tempfile::tempdir().unwrap();
+        let usage = Usage {
+            note: "used-x".into(),
+        };
+        // No build there, and none is made.
+        let work = dir.path().join("work");
+        assert!(usage.try_note(&work).is_err());
+        assert!(!work.exists());
+        fs::create_dir(&work).unwrap();
+        let note = work.join("used-x");
+
+        let other = dir.path().join("other");
+        fs::write(&other, "text").unwrap();
+        let old = SystemTime::UNIX_EPOCH;
+        let file = File::options().write(true).open(&other).unwrap();
+        file.set_modified(old).unwrap();
+        for hard in [false, true] {
+            if hard {
+                fs::hard_link(&other, &note).unwrap();
+            } else {
+                symlink(&other, &note).unwrap();
+            }
+            assert!(usage.try_note(&work).is_err());
+            assert_eq!(fs::metadata(&other).unwrap().modified().unwrap(), old);
+            assert_eq!(fs::read_to_string(&other).unwrap(), "text");
+            fs::remove_file(&note).unwrap();
+        }
+
+        // Many at once.
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| (0..50).for_each(|_| usage.try_note(&work).unwrap()));
+            }
+        });
+        let meta = fs::metadata(&note).unwrap();
+        assert_eq!(meta.len(), 0);
+        assert!(meta.modified().unwrap() > old);
+        assert_eq!(fs::read_dir(&work).unwrap().count(), 1);
+    }
 }

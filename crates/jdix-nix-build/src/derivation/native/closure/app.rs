@@ -95,12 +95,33 @@ impl<'a> AppProgram<'a> {
     /// Recheck all reported trees and confine every symlink hop to those
     /// objects. Preserve the declared filename for programs that use `argv[0]`.
     pub fn path(&self, report: &Report, prefix: &Path) -> Result<PathBuf, BuildError> {
+        self.locate(report, &[], || report.verify_at(prefix))
+    }
+
+    /// [Self::path] for a program that [crate::LocalPackage::relocate_beside]
+    /// relocated. The caller has just checked or written the shared objects.
+    pub fn path_beside(
+        &self,
+        report: &Report,
+        shared: &jdix_relocate::SharedObjects,
+        prefix: &Path,
+    ) -> Result<PathBuf, BuildError> {
+        let roots: Vec<_> = shared.objects().map(|(_, path)| path.to_owned()).collect();
+        self.locate(report, &roots, || shared.verify_at(report, prefix))
+    }
+
+    fn locate(
+        &self,
+        report: &Report,
+        shared: &[PathBuf],
+        verify: impl FnOnce() -> std::io::Result<()>,
+    ) -> Result<PathBuf, BuildError> {
         let root = report
             .objects
             .first()
             .filter(|root| root.source.store_path == self.store_path)
             .ok_or_else(|| Invalid("relocation does not match selected app output".into()))?;
-        report.verify_at(prefix)?;
+        verify()?;
         let mut path = root.path.clone();
         if let Some(relative) = self.relative {
             path.push(relative);
@@ -109,6 +130,7 @@ impl<'a> AppProgram<'a> {
             .objects
             .iter()
             .map(|o| o.path.clone())
+            .chain(shared.iter().cloned())
             .collect::<Vec<_>>();
         let target = paths::resolve(&path, &roots)?;
         let meta = target.symlink_metadata()?;

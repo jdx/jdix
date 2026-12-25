@@ -1,3 +1,4 @@
+use super::super::super::tests::sparse;
 use super::super::tests::{BIG, Broken, archives, body, gzip, is_empty, tar};
 use super::*;
 use crate::source::{SpoolError, nar_hash};
@@ -113,6 +114,43 @@ fn a_cut_or_changed_archive_has_the_same_outcome() {
                 }
             }
         }
+    });
+}
+
+#[test]
+fn a_sparse_file_has_the_same_outcome() {
+    let (archive, map) = sparse::archive();
+    // The map is "3", then an offset and a length for each part.
+    assert!(archive[map..].starts_with(b"3\n0\n8192\n"));
+    both(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let spool = Spool::new(dir.path());
+        let limits = TarballLimits::default();
+        let same = |archive: &[u8]| {
+            let expected = after(archive, Some(&spool), None, limits);
+            for (most, waiting) in [(usize::MAX, WAITING), (7, 1)] {
+                let slow = Slow(archive, most);
+                let got = meanwhile(slow, Some(&spool), None, limits, waiting);
+                assert_eq!(got, expected);
+            }
+            expected
+        };
+        let (whole, work) = same(&archive);
+        assert_eq!(same(&gzip(&archive)).0, whole);
+        whole.unwrap();
+        assert!(work.bytes > 300 << 10, "{work:?}");
+        // Cut in the map, at its end, in the data, after it and in the next entry.
+        let end = 512 + (16 << 10);
+        for at in [0, 1, 5, 30, 511, 512, 513, 9000, end - 1, end, 18000] {
+            let (cut, _) = same(&archive[..map + at]);
+            // As with any other file, nothing has to follow.
+            assert_eq!(cut.is_ok(), at == end, "{at}");
+            assert_eq!(same(&gzip(&archive[..map + at])).0, cut, "{at}");
+        }
+        for archive in sparse::refused() {
+            same(&archive).0.unwrap_err();
+        }
+        assert!(is_empty(&dir));
     });
 }
 
