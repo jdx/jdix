@@ -12,9 +12,11 @@
 use crate::source::Flake;
 use crate::{Error, Reporter, Result};
 use jdix_nix_build::EarlierBuilds;
+use rustix::fs::{CWD, Mode, OFlags, openat};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
+use std::os::fd::AsFd;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -97,27 +99,22 @@ impl Usage {
     }
 
     fn try_note(&self, work: &Path) -> io::Result<()> {
-        date(&work.join(&self.note), SystemTime::now())
+        date(CWD, &work.join(&self.note), SystemTime::now())
     }
 }
 
-/// Note in `work` that a collection found it in use at `now`, or found it then for the
+/// Note in the opened directory `work` that a collection found it in use at `now`, or found it then for the
 /// first time without a note of its use, as jdix 1.5 and earlier leave it.
-pub(crate) fn see(work: &Path, now: SystemTime) -> io::Result<()> {
-    date(&work.join(SEEN), now)
+pub(crate) fn see(work: &File, now: SystemTime) -> io::Result<()> {
+    date(work, Path::new(SEEN), now)
 }
 
-/// Give the empty file `note` the time `time`.
-fn date(note: &Path, time: SystemTime) -> io::Result<()> {
+/// Give the empty file `note` in `dir` the time `time`.
+fn date(dir: impl AsFd, note: &Path, time: SystemTime) -> io::Result<()> {
     // Neither follow a link nor wait for the reader of a pipe.
-    let flags = rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK;
-    let file = File::options()
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .custom_flags(flags.bits() as i32)
-        .open(note)?;
+    let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::CLOEXEC;
+    let flags = flags | OFlags::NOFOLLOW | OFlags::NONBLOCK;
+    let file = File::from(openat(dir, note, flags, Mode::RUSR | Mode::WUSR)?);
     let meta = file.metadata()?;
     // The time of a file with another link is not only this note's.
     if !meta.is_file() || meta.nlink() != 1 {

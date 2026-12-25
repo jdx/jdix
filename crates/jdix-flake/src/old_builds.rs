@@ -18,7 +18,8 @@ use crate::store::{self, AutoGcPolicy, Garbage, prefixes, store_lock};
 use crate::{Error, Result, imports, projects};
 use jdix_core::FileLock;
 use jdix_nix_build::{BuildError, LocalBuildReceipt};
-use rustix::fs::FlockOperation;
+use rustix::fs::{AtFlags, FileType, FlockOperation, Mode, OFlags};
+use rustix::io::Errno;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File};
@@ -440,9 +441,17 @@ fn delete_group(
 /// Move the build `name` in `dir` out of the way, so that no other command finds it, and
 /// forget it. The lock is held until it is deleted.
 fn detach(root: &Path, name: &str, dir: &Path) -> Result<Option<(PathBuf, FileLock)>> {
-    let lock = File::open(dir)?;
-    rustix::fs::flock(&lock, FlockOperation::NonBlockingLockExclusive).map_err(io::Error::from)?;
-    let lock = FileLock::held(lock);
+    let Some(opened) = open(dir)? else {
+        return Ok(None);
+    };
+    rustix::fs::flock(&opened, FlockOperation::NonBlockingLockExclusive)
+        .map_err(io::Error::from)?;
+    let lock = FileLock::held(opened);
+    // Another program can have put its own directory there since the builds were listed.
+    // It still can until the rename, but this leaves it only a moment.
+    if !has_sign(lock.file())? || !is_at(lock.file(), dir)? {
+        return Ok(None);
+    }
     let Some(detached) = store::detach_prefix(root, dir)? else {
         return Ok(None);
     };
@@ -456,6 +465,37 @@ fn detach(root: &Path, name: &str, dir: &Path) -> Result<Option<(PathBuf, FileLo
     Ok(Some((detached, lock)))
 }
 
+/// Open a directory once, so that what is checked is also what is changed. None if there is
+/// no directory, also if there is a link to one.
+fn open(dir: &Path) -> io::Result<Option<File>> {
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    match rustix::fs::open(dir, flags, Mode::empty()) {
+        Ok(dir) => Ok(Some(dir.into())),
+        Err(Errno::NOENT | Errno::NOTDIR | Errno::LOOP) => Ok(None),
+        Err(err) => Err(err.into()),
+    }
+}
+
+/// Whether jdix made the opened directory `dir`, see [entries].
+fn has_sign(dir: &File) -> io::Result<bool> {
+    let state = jdix_store::state_directory(Path::new("store"))?;
+    match rustix::fs::statat(dir, &state, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(stat) => Ok(FileType::from_raw_mode(stat.st_mode).is_dir()),
+        Err(Errno::NOENT) => Ok(false),
+        Err(err) => Err(err.into()),
+    }
+}
+
+/// Whether `path` still leads to the opened directory `dir`.
+fn is_at(dir: &File, path: &Path) -> io::Result<bool> {
+    let opened = dir.metadata()?;
+    match path.symlink_metadata() {
+        Ok(there) => Ok((there.dev(), there.ino()) == (opened.dev(), opened.ino())),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
 /// Remove the record of the build `name`. The caller holds the runtime lock.
 fn forget(root: &Path, name: &str) -> Result<bool> {
     Runtime::remove_in(root, &format!("local:{name}"))
@@ -463,6 +503,7 @@ fn forget(root: &Path, name: &str) -> Result<bool> {
 
 /// Do what a collection that was killed had left to do for the renamed directory
 /// `file_name`, before that is deleted. False if this has to wait for another command.
+/// [detach] checked it before it got that name, which only jdix uses.
 pub(crate) fn finish(root: &Path, file_name: &str) -> bool {
     let Some(renamed) = file_name.strip_prefix(store::DETACHED_PREFIX) else {
         return true;
@@ -504,14 +545,22 @@ fn keep(build: &Build, now: SystemTime) -> io::Result<()> {
         return Ok(());
     }
     let first = build.unknown() && build.seen.is_none();
-    if build.in_use || first {
-        projects::see(&build.dir, now)?;
+    let note = build.in_use || first;
+    if !note && build.used <= build.modified {
+        return Ok(());
+    }
+    // As in [detach], it can be another one by now.
+    let Some(dir) = open(&build.dir)? else {
+        return Ok(());
+    };
+    if !has_sign(&dir)? {
+        return Ok(());
+    }
+    if note {
+        projects::see(&dir, now)?;
     }
     // A new note changes this time.
-    if build.in_use || first || build.used > build.modified {
-        File::open(&build.dir)?.set_modified(build.used)?;
-    }
-    Ok(())
+    dir.set_modified(build.used)
 }
 
 /// A prefix, and what its marker says.
@@ -828,13 +877,18 @@ impl Uses {
             if !(known || build.unclear || logical.is_none() && build.output.is_some()) {
                 continue;
             }
-            let note = || match File::open(&build.dir) {
-                Ok(dir) if dir.metadata()?.modified()? < used => dir.set_modified(used),
-                Err(err) if err.kind() != io::ErrorKind::NotFound => Err(err),
+            // As in [detach], it can be another one by now.
+            let note = || match open(&build.dir)? {
+                Some(dir) if has_sign(&dir)? && dir.metadata()?.modified()? < used => {
+                    dir.set_modified(used)
+                }
                 _ => Ok(()),
             };
+            let state = jdix_store::state_directory(&build.dir.join("store"));
+            let has_sign = || state.is_ok_and(|state| is_dir(&state).unwrap_or(false));
             if let Err(err) = note()
                 && known
+                && has_sign()
             {
                 noted = false;
                 if self.failed.insert(build.dir.clone()) {
@@ -1260,6 +1314,76 @@ mod tests {
         root.looked();
         assert_eq!([1, 7, 8].map(|days| root.auto(days, None)), [0, 0, 1]);
         assert!(!killed.exists());
+    }
+
+    /// Another program puts its own directory where a build was.
+    fn replace(dir: &Path) -> impl Fn() -> (SystemTime, usize) {
+        fs::remove_dir_all(dir).unwrap();
+        fs::create_dir_all(dir.join("store")).unwrap();
+        fs::write(dir.join("file"), "text").unwrap();
+        let state = {
+            let dir = dir.to_owned();
+            move || {
+                let time = modified(&dir).unwrap().unwrap();
+                (time, fs::read_dir(&dir).unwrap().count())
+            }
+        };
+        let long_ago = SystemTime::UNIX_EPOCH;
+        File::open(dir).unwrap().set_modified(long_ago).unwrap();
+        state
+    }
+
+    #[test]
+    fn a_directory_that_took_the_place_of_a_build_is_not_deleted() {
+        let root = Root::new();
+        let old = root.build("old", 50, &[("a", 50)]);
+        let state = replace(&old);
+        let before = state();
+        assert!(detach(&root.path, &digest("old"), &old).unwrap().is_none());
+        assert_eq!(state(), before);
+        assert_eq!(root.left_over(), 0);
+
+        // A link to a build is none either.
+        let build = root.build("build", 50, &[("a", 50)]);
+        let link = root.path.join("local").join(digest("link"));
+        symlink(&build, &link).unwrap();
+        assert!(open(&link).unwrap().is_none());
+        assert!(
+            detach(&root.path, &digest("link"), &link)
+                .unwrap()
+                .is_none()
+        );
+        assert!(link.is_symlink() && build.exists());
+
+        // One that was opened, and then replaced.
+        let opened = open(&build).unwrap().unwrap();
+        assert!(has_sign(&opened).unwrap() && is_at(&opened, &build).unwrap());
+        fs::rename(&build, root.path.join("moved")).unwrap();
+        assert!(!is_at(&opened, &build).unwrap());
+        root.build("build", 50, &[]);
+        assert!(!is_at(&opened, &build).unwrap());
+    }
+
+    #[test]
+    fn a_directory_that_took_the_place_of_a_build_gets_no_note() {
+        let root = Root::new();
+        let (used, prefix) = used_by_prefix(&root);
+        let builds = list(&root.path, root.now, |_| (true, true)).unwrap();
+        let mut uses = Uses::of(&root.path);
+        let state = replace(&used);
+        let before = state();
+        assert!(uses.note(&prefix));
+        assert_eq!(state(), before);
+        let build = builds.iter().find(|build| build.dir == used).unwrap();
+        assert!(build.in_use);
+        keep(build, root.now).unwrap();
+        assert_eq!(state(), before);
+        // Nor does it keep the prefix if it is closed.
+        let mode = |mode| fs::set_permissions(&used, fs::Permissions::from_mode(mode)).unwrap();
+        mode(0o300);
+        assert!(uses.note(&prefix) && uses.errors().is_empty());
+        mode(0o700);
+        assert_eq!(state(), before);
     }
 
     /// Also if its files have the names of those that jdix writes.
@@ -1828,6 +1952,48 @@ mod tests {
         // Not even a note is left there.
         assert!(!other.join("seen").exists());
         assert!(root.has_import_record("other"));
+    }
+
+    /// Another program can also do that after the collection looked.
+    #[test]
+    fn a_directory_that_took_the_place_of_an_evaluation_stays_as_it_is() {
+        let root = Root::new();
+        let old = root.import("old", 50);
+        let mut closed = BTreeMap::new();
+        let mut builds = evaluated(&root.path, root.now, &mut closed).unwrap();
+        let mut build = builds.pop().unwrap();
+        assert!(build.dir == old && builds.is_empty() && closed.is_empty());
+        let state = replace(&old);
+        let before = state();
+        let file = old.join("file");
+
+        // Neither a time nor a note.
+        for in_use in [false, true] {
+            build.in_use = in_use;
+            build.used = root.now;
+            keep(&build, root.now).unwrap();
+            assert_eq!(state(), before);
+        }
+
+        // Neither renamed nor deleted, and the record stays.
+        let Some(locks) = lock(&root.path, FlockOperation::NonBlockingLockExclusive).unwrap()
+        else {
+            panic!("the root is in use");
+        };
+        let group = [(build.name.clone(), old.clone())];
+        let mut collected = Collected::default();
+        delete_group(&root.path, locks, &group, None, &mut collected);
+        assert_eq!((collected.deleted, collected.errors.len()), (0, 0));
+        assert_eq!(state(), before);
+        assert_eq!(fs::read_to_string(file).unwrap(), "text");
+        assert_eq!(root.left_over(), 0);
+        assert!(root.has_import_record("old"));
+
+        // The same steps do delete the one that jdix made.
+        let made = root.import("made", 50);
+        let name = made.file_name().unwrap().to_str().unwrap().to_owned();
+        assert!(detach(&root.path, &name, &made).unwrap().is_some());
+        assert!(!made.exists() && !root.has_import_record("made"));
     }
 
     #[test]
