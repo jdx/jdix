@@ -1,5 +1,5 @@
 //! Cache-only declaration check. This never constructs an evaluable source.
-use super::{MAX_ENTRIES, MAX_NAR_BYTES, SourceCache};
+use super::{MAX_ENTRIES, MAX_NAR_BYTES, SourceCache, inputs_text};
 use crate::{BuildError, FetchedSources};
 use jdix_nix_eval::locked_inputs::{self, FlakeInput};
 use jdix_store::source::TarballLimits;
@@ -114,7 +114,7 @@ impl FetchedSources {
             }
         }
         locked_inputs::reconcile_all_with_overrides(&root, lock, &inputs, overridden_inputs)
-            .map_err(invalid)?;
+            .map_err(|err| invalid(inputs_text(&err)))?;
         Ok(())
     }
 }

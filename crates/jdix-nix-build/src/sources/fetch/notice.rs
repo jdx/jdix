@@ -1,5 +1,7 @@
 //! Names and reasons from a lock, a URL or a server, made safe to print.
 use super::lock::reference::redact_url;
+use jdix_core::printable::{is_unprintable, printable_text};
+use jdix_nix_eval::{Error, locked_inputs};
 
 const MAX_LABEL: usize = 80;
 const MAX_REASON: usize = 200;
@@ -31,25 +33,45 @@ fn printable(text: &str, max: usize) -> String {
     }
 }
 
-/// `text` with control characters and text direction marks as escapes, so that
-/// they cannot change what a terminal shows.
-pub fn printable_text(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for c in text.chars() {
-        if is_unprintable(c) {
-            out.extend(c.escape_unicode());
-        } else {
-            out.push(c);
+/// The text of an evaluation error for a [BuildError](crate::BuildError) whose message
+/// keeps its lines. The error's own text is safe to print. Here the further lines of a
+/// `throw` are also indented, so none looks like a message of its own.
+pub(crate) fn evaluation_text(err: &Error) -> String {
+    let text = err.to_string();
+    match err {
+        Error::Throw(_) | Error::Abort(_) => {
+            let lines = text.trim_end().lines().map(printable_text);
+            lines.collect::<Vec<_>>().join("\n    ")
         }
+        Error::At { error, .. } => match text.strip_prefix(&error.to_string()) {
+            Some(position) => evaluation_text(error) + position,
+            None => text,
+        },
+        Error::Inputs(error) => around(&text, &error.to_string(), &inputs_text(error)),
+        _ => text,
     }
-    out
 }
 
-fn is_unprintable(c: char) -> bool {
-    c.is_control()
-        || matches!(c, '\u{ad}' | '\u{61c}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
-            | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}'
-            | '\u{fff9}'..='\u{fffb}' | '\u{e0000}'..='\u{e007f}')
+/// As [evaluation_text], for a lock that does not fit its flakes.
+pub(crate) fn inputs_text(err: &locked_inputs::Error) -> String {
+    let text = err.to_string();
+    match err {
+        locked_inputs::Error::AtNode { error, .. } => {
+            around(&text, &error.to_string(), &inputs_text(error))
+        }
+        locked_inputs::Error::Flake(error) => {
+            around(&text, &error.to_string(), &evaluation_text(error))
+        }
+        _ => text,
+    }
+}
+
+// `text`, which ends with the error inside it, with `shown` for that error.
+fn around(text: &str, inner: &str, shown: &str) -> String {
+    match text.strip_suffix(inner) {
+        Some(before) => before.to_owned() + shown,
+        None => text.to_owned(),
+    }
 }
 
 // Hide the user info of every URL in a word, and all of its query and fragment.

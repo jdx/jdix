@@ -243,7 +243,7 @@ pub(super) fn resolve<R: Read>(
 ) -> Result<Resolved, Failure> {
     let fail = |e| remote_failure(label, url, e);
     let rev = tree::hex_id(rev.as_bytes())
-        .ok_or_else(|| BuildError::Invalid(format!("{label}: invalid git rev")))?;
+        .ok_or_else(|| BuildError::Invalid(format!("source node {label:?}: invalid git rev")))?;
     let remote = Remote::connect(send, url, label)?;
     let tree_fetch = Fetch::snapshot(
         remote.caps.shallow,
@@ -875,7 +875,7 @@ pub(super) fn snapshot<R: Read>(
     label: &str,
 ) -> Result<(PinnedArchive, String, u64), Failure> {
     let rev = tree::hex_id(rev.as_bytes())
-        .ok_or_else(|| BuildError::Invalid(format!("{label}: invalid git rev")))?;
+        .ok_or_else(|| BuildError::Invalid(format!("source node {label:?}: invalid git rev")))?;
     let remote = Remote::connect(send, url, label)?;
     if !remote.caps.shallow {
         return Err(

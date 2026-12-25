@@ -268,8 +268,9 @@ impl SandboxedProgram {
     /// working directory is private, and network and host environment
     /// access are disabled. Arguments exclude the executable.
     ///
-    /// Only run trusted code. The caller owns the safety of its streams
-    /// and sets CPU, memory and runtime limits as needed. The returned status
+    /// Only run trusted code. The caller hands over its own streams, also a
+    /// terminal, which the program can use as any other started there. The
+    /// caller sets CPU, memory and runtime limits as needed. The returned status
     /// describes the Bubblewrap invocation, including sandbox setup errors.
     /// Launch requires the Linux close_range syscall with CLOSE_RANGE_CLOEXEC
     /// support, available since Linux 5.11.

@@ -2395,3 +2395,20 @@ fn contents_that_were_asked_about_end_no_decline() {
     assert!(matches!(done, Outcome::Done(_)), "{done:?}");
     assert!(trusted(B));
 }
+
+#[test]
+fn files_have_sorted_keys() {
+    // Also with serde_json's `preserve_order`: `test:json-order` in mise.toml.
+    let sorted = |path: PathBuf| {
+        let text = fs::read_to_string(path).unwrap();
+        let mut value: Value = serde_json::from_str(&text).unwrap();
+        value.sort_all_objects();
+        assert_eq!(text, format!("{value:#}\n"));
+    };
+    let f = fixture();
+    f.set(Trusted);
+    f.allow(Grant::hook(".", ATTR, A).unwrap());
+    sorted(f.file());
+    f.set(Declined);
+    sorted(f.refusal_file());
+}

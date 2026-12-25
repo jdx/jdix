@@ -1,5 +1,5 @@
 //! Evaluate using a single verified index for each distinct input.
-use super::FetchedSources;
+use super::{FetchedSources, evaluation_text};
 use crate::{BuildError, Installable, ResolvedInstallable};
 use jdix_nix_eval::verified::{self, AvailableInputs, FlakeClosure, SourceOptions};
 use jdix_store::source::LargeSource;
@@ -164,6 +164,13 @@ impl FetchedSources {
         {
             return BuildError::Eval(err);
         }
-        BuildError::Invalid(format!("flake {kind}: {err}"))
+        let text = evaluation_text(&err);
+        // flake.lock does not fit the flakes, whatever was to be built. The type says so:
+        // the text of another error can come from the flake. In an expression, the error
+        // is about the lock of a flake that `builtins.getFlake` loads, and names it.
+        if matches!(err, jdix_nix_eval::Error::Inputs(_)) {
+            return BuildError::Invalid(format!("flake.lock: {text}"));
+        }
+        BuildError::Invalid(format!("flake {kind}: {text}"))
     }
 }

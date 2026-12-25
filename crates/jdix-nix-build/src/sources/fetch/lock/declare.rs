@@ -5,6 +5,7 @@
 use super::reference::{self, Attrs};
 use super::{indirect, own};
 use crate::BuildError;
+use crate::sources::fetch::evaluation_text;
 use jdix_nix_eval::{CompatibilityTarget, Value};
 use jdix_store::source::{LargeSource, nar_from_files, nar_hash};
 use std::collections::BTreeMap;
@@ -139,7 +140,7 @@ fn collect_overrides(path: Vec<String>, value: Value, out: &mut Vec<NamedOverrid
 // place that Nix locks for it: in normal form, from the directory of the flake.
 fn evaluate(flake_nix: &str, dir: &str) -> Result<BTreeMap<String, Value>, BuildError> {
     let value = jdix_nix_eval::evaluate_flake_inputs(flake_nix)
-        .map_err(invalid)
+        .map_err(|err| invalid(format!("error: {}", evaluation_text(&err))))
         .or_else(|err| {
             let question = format!("let {MARK_LITERALS} in mark (flake.inputs or {{ }})");
             let mut inputs = evaluate_in(flake_nix, dir, &question).ok_or(err)?;
@@ -342,7 +343,7 @@ fn declaration(name: &str, value: &Value, depth: usize) -> Result<Declaration, B
         }
     }
     if let Some(relative) = url.and_then(relative_url) {
-        if let Some(key) = attrs.keys().next() {
+        if let Some(key) = attrs.keys().min() {
             return Err(invalid(format!(
                 "input '{name}': '{key}' beside a relative path"
             )));

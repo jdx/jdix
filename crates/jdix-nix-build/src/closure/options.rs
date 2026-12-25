@@ -210,6 +210,7 @@ pub struct PlanOptions<'a> {
     pub(crate) fixed_builders: FixedBuilders,
     /// What the receipt to replay lists as fetched.
     pub(crate) recorded: &'a [crate::FetchedOutput],
+    pub(crate) signed_store: Option<&'a Path>,
     #[cfg(target_os = "linux")]
     pub(crate) go_vendors: &'a [crate::GoVendorInput<'a>],
 }
@@ -227,6 +228,7 @@ impl<'a> PlanOptions<'a> {
             max_jobs: None,
             fixed_builders: FixedBuilders::Refuse,
             recorded: &[],
+            signed_store: None,
             #[cfg(target_os = "linux")]
             go_vendors: &[],
         }
@@ -270,6 +272,29 @@ impl<'a> PlanOptions<'a> {
     #[must_use]
     pub const fn with_fixed_builders(mut self) -> Self {
         self.fixed_builders = FixedBuilders::Run;
+        self
+    }
+
+    /// Keep the objects that a binary cache signed in `store`, which plans can
+    /// share, instead of [BuildDirs::store]. One that is there already is not
+    /// downloaded again. Everything else stays in [BuildDirs]: sources,
+    /// derivations and other texts, downloads and outputs, which can be private.
+    ///
+    /// Each plan checks the signature of every object it uses, and that no file
+    /// of it changed since its contents were last hashed: type, inode, size,
+    /// mode, owner, links, modification and change time. Otherwise it is hashed
+    /// again in full, as in [jdix_store::Client::install_verbatim]. So a plan
+    /// does not notice corruption on the disk, nor a change by root that
+    /// restores the change time.
+    ///
+    /// `store` needs the same as [BuildDirs::store], and can't be the system
+    /// store. It must stay unchanged until the result of the plan is no longer
+    /// used, so other processes may only add to it. Restore a receipt with
+    /// the store that it was recorded with. [super::ClosurePlan::signed_objects]
+    /// lists what the receipt needs from there.
+    #[must_use]
+    pub const fn with_signed_store(mut self, store: &'a Path) -> Self {
+        self.signed_store = Some(store);
         self
     }
 
@@ -344,7 +369,7 @@ impl<'a> PlanOptions<'a> {
             Some(inputs) => {
                 if root.lock() != inputs.lock() {
                     return Err(BuildError::Invalid(
-                        "local flake lock does not match fetched inputs".into(),
+                        "flake.lock does not match the fetched inputs".into(),
                     ));
                 }
                 inputs.plan_sources(closure)?

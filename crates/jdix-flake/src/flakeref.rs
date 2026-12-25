@@ -238,7 +238,7 @@ impl FlakeRef {
             m.insert(if is_rev { "rev" } else { "ref" }.into(), r.into());
         }
         m.insert("type".into(), "indirect".into());
-        Some(serde_json::Value::Object(m))
+        Some(crate::source::sorted(m))
     }
 }
 
