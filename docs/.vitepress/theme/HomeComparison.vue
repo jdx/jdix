@@ -52,7 +52,7 @@
           <tr>
             <td>Native <code>mise</code> integration</td>
             <td class="good">Built-in (flakes, tools, <code>[packages]</code>)</td>
-            <td class="good">Built-in (shared store)</td>
+            <td class="good">Built-in</td>
             <td>External tool</td>
           </tr>
           <tr>

@@ -87,7 +87,7 @@ When a derivation output is absent from your configured binary caches, `jdix` bu
 | `jdix-store` | Rootless & opt-in `/nix/store`, claims, leases, deduplication, safe GC |
 | `jdix-relocate` | Fixed-width binary/script/bytecode relocator and in-place Mach-O signer |
 | `jdix-env` | Composable dev-shell and native library (`pkg-config`, CMake) environment layers |
-| `jdix-trust` | Shared persistent trust and grant store used by `jdix` and `mise` |
+| `jdix-trust` | Persistent trust and grant store |
 | `jdix-ui` | Terminal prompts and progress output shared by the `jdix` and `mise-pkg` CLIs |
 | `jdix-index` | Signed bucketed client feed, rollback floors, and offline verification |
 | `jdix-catalog` | Catalog staging, verification, and promotion protocol |

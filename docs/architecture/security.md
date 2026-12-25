@@ -16,7 +16,7 @@ description: How jdix isolates builds, authenticates binary caches and the signe
 
 ## Unified persistent trust & grant model
 
-Rather than scattering separate CLI approval flags across commands, `jdix trust` and `mise trust` share **one scoped, persistent per-project trust store**.
+Rather than scattering separate CLI approval flags across commands, `jdix` keeps **one persistent answer for each project**. `mise trust` is [separate](/guides/mise-integration#trust-and-stores): neither tool follows the other's answer, also not to ignore a project.
 
 ### One answer for each project
 

@@ -88,7 +88,7 @@ By default, `jdix` keeps everything inside your user directories and never touch
 | Private Nix store, relocated prefixes & live roots | `~/.jdix` |
 | Source & evaluation cache | `$XDG_CACHE_HOME/jdix` |
 | Configuration | `$XDG_CONFIG_HOME/jdix/config.toml` (plus `nix.conf`) |
-| Shared trust store | `$XDG_STATE_HOME/jdix/trust` |
+| Trust store | `$XDG_STATE_HOME/jdix/trust` |
 
 Override the root directory with `JDIX_ROOT` (or `MISE_NIX_ROOT` when invoked through `mise`).
 

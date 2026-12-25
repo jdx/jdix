@@ -35,7 +35,7 @@ features:
     link: /cli/
     linkText: CLI reference
   - title: Built into mise
-    details: Powers mise's native Nix engine under one unified mise nix namespace — sharing one store and trust model while composing [flake] with mise.toml tools, tasks, and [packages].
+    details: Powers mise's native Nix engine with mise nix and --flake, which adds a flake's dev shell to mise.toml tools, tasks, and [packages].
     link: /guides/mise-integration
     linkText: mise integration
   - title: Sandboxed builds & fail-closed trust
