@@ -485,7 +485,9 @@ pub(crate) mod tests {
     /// What the build below does with its own files: its tools work.
     const OWN: &str = "own: list the attributes\nown: read an attribute\n\
                        own: write an attribute\nown: read the access list\n\
-                       own: read a link\nown: rename a file\nown: delete a link\ndone\n";
+                       own: read a link\nown: rename a file\nown: delete a link\n\
+                       own: list .done\nown: stat .done\nown: list what is in .done\n\
+                       own: open a file in .done\ndone\n";
 
     /// What a store-path build can do in `/private` and `/tmp`.
     fn above_the_build(network: bool) -> String {
@@ -528,6 +530,12 @@ pub(crate) mod tests {
         let build = physical.join("build");
         fs::create_dir(&build).unwrap();
         fs::write(build.join("file"), "").unwrap();
+        // Where the executor collects the outputs once the builder exited. A
+        // process that the builder left keeps its rules.
+        for parent in [physical, &build] {
+            fs::create_dir(parent.join(".done")).unwrap();
+            fs::write(parent.join(".done/output"), "").unwrap();
+        }
         std::os::unix::fs::symlink("target", build.join("link")).unwrap();
         for file in [file.path(), &build.join("file")] {
             for (program, args) in [
@@ -576,6 +584,14 @@ pub(crate) mod tests {
             }
             tools "$file" "$link" "in /tmp: "
             tools file link "own: "
+            collected() {
+                for name in "$1"/.[!.]*; do test "${name##*/}" = .done && echo "$2list .done"; done
+                test -e "$1/.done" && echo "$2stat .done"
+                for name in "$1/.done"/*; do test "${name##*/}" = output && echo "$2list what is in .done"; done
+                (: < "$1/.done/output") 2>/dev/null && echo "$2open a file in .done"
+            }
+            collected . "own: "
+            collected "$store" "in the store directory: "
             echo done
             "#,
         ]);
@@ -608,7 +624,9 @@ pub(crate) mod tests {
         );
         let listed = "lists /tmp\nlists /private/tmp\n\
                       lists its own store directory\nlists /private\n";
-        assert_eq!(above_the_build(false), format!("{listed}{OWN}"));
+        let own = OWN.strip_suffix("done\n").unwrap();
+        let expected = format!("{listed}{own}in the store directory: list .done\ndone\n");
+        assert_eq!(above_the_build(false), expected);
     }
 
     #[test]
