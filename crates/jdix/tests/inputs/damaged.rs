@@ -280,7 +280,7 @@ fn an_entry_that_is_no_readable_file_is_named() {
     stops("not a regular file");
     if !rustix::process::geteuid().is_root() {
         setup.put(&setup.nar);
-        fs::set_permissions(&setup.entry, fs::Permissions::from_mode(0)).unwrap();
+        fs::set_permissions(&setup.entry, fs::Permissions::from_mode(0o0)).unwrap();
         stops("Permission denied");
     }
     assert!(setup.requests.lock().unwrap().is_empty());
