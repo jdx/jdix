@@ -1,8 +1,9 @@
 name: arm64-linux
-# No other check runs on ARM Linux. Once a day, this runs the tests there and
-# starts both kinds of ARM file. They come from the same build steps as in
-# release.yml, but they aren't the published files, which are built from the
-# release's tag. Nothing waits for this: read the result before a release.
+# No other check runs on ARM Linux. Once a day, this runs our Rust tests there,
+# and the command-line tests also against both kinds of ARM file. The files come
+# from the same build steps as in release.yml, but they aren't the published
+# ones, which are built from the release's tag. Nothing waits for this: read the
+# result before a release.
 on:
   schedule:
     - cron: "0 22 * * *"
@@ -53,38 +54,33 @@ jobs:
       fail-fast: false
       matrix:
         libc: [gnu, musl]
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
     steps:
-      - name: Install Bubblewrap
-        run: command -v bwrap || { sudo apt-get update -qq && sudo apt-get install -y bubblewrap; }
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: arm64-${{ matrix.libc }}
-      # In an empty home, without this job's environment. What the packages
-      # contain runs without network access and can write only to that home.
-      # jdix once changed the version that gcc prints, and only on ARM.
-      - name: Install and run packages
+          path: built
+      # The tests run jdix's sandbox.
+      - name: Install Bubblewrap
+        run: command -v bwrap || { sudo apt-get update -qq && sudo apt-get install -y bubblewrap; }
+      - run: rustup toolchain install stable --profile minimal --no-self-update
+      - name: Start the file
         run: |
-          set -euo pipefail
-          tar -xzf jdix-*.tar.gz
-          jdix=$PWD/jdix
-          home=$(mktemp -d /var/tmp/home.XXXXXX)
-          isolated=(env -i "HOME=$home" "TMPDIR=$home" PATH=/usr/bin:/bin)
-          cd "$home"
-          "${isolated[@]}" "$jdix" --version
-          "${isolated[@]}" "$jdix" doctor
-          "${isolated[@]}" "$jdix" build -o hello nixpkgs#hello
-          "${isolated[@]}" "$jdix" build -o gcc nixpkgs#gcc
-          sandboxed=("${isolated[@]}" bwrap --unshare-all --die-with-parent
-            --ro-bind / / --dev /dev --proc /proc --bind "$home" "$home" --)
-          "${sandboxed[@]}" ./hello/bin/hello | tee hello.txt
-          grep -q 'Hello, world!' hello.txt
-          "${sandboxed[@]}" ./gcc/bin/gcc --version | tee gcc.txt
-          grep -Eq '^gcc \(GCC\) [0-9]+\.[0-9]+\.[0-9]+' gcc.txt
-          echo 'int main(void) { return 42; }' > main.c
-          "${sandboxed[@]}" ./gcc/bin/gcc main.c -o main
-          status=0
-          "${sandboxed[@]}" ./main || status=$?
-          [ "$status" = 42 ]
+          tar -xzf built/jdix-*.tar.gz -C built
+          built/jdix --version
+          built/jdix doctor
+      - name: Compile the command-line tests
+        run: cargo +stable test -p jdix --test cli --locked --no-run --message-format=json-render-diagnostics >built/cargo.json
+      - name: Run them against the file
+        working-directory: crates/jdix
+        run: bash ../../scripts/test-cli-with.sh ../../built/jdix ../../built/cargo.json
 
   test:
     if: github.repository == 'jdx/jdix'
@@ -112,4 +108,8 @@ jobs:
         env:
           MISE_LOCKED: "1"
       - run: rustup toolchain install stable --profile minimal --no-self-update
-      - run: cargo nextest run --workspace --all-features --locked --no-fail-fast
+      - run: mise run test:cargo
+        env:
+          # Only the two tools above are needed.
+          MISE_TASK_RUN_AUTO_INSTALL: "0"
+          MISE_EXEC_AUTO_INSTALL: "0"
