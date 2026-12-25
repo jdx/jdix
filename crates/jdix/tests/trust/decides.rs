@@ -690,7 +690,7 @@ fn what_runs_nothing_or_fails_trusts_nothing() {
         "info",
         "ls",
         "run .#missing",
-        "dev --no-hook -- /bin/true",
+        "dev --no-hook -- /usr/bin/true",
         "nix build --no-link .#hello",
         "trust --show",
     ] {
@@ -716,7 +716,7 @@ fn a_store_that_cannot_be_used_is_no_yes() {
     } else if let Some(out) = run(Typed, "run .#hello") {
         assert!(out.text.contains(HELLO), "{}", out.text);
         assert!(out.err.contains("could not trust"), "{}", out.err);
-        assert_eq!(run(Typed, "dev -- /bin/true").unwrap().code, "1");
+        assert_eq!(run(Typed, "dev -- /usr/bin/true").unwrap().code, "1");
         let out = run(Typed, "env").unwrap();
         assert!(!out.text.contains(CODE), "{}", out.text);
     }
@@ -727,7 +727,7 @@ fn a_store_that_cannot_be_used_is_no_yes() {
     let id = jdix_trust::project_id(&fx.flake).unwrap();
     fs::write(store(&fx).dir().join(format!("v1/projects/{id}.json")), "{").unwrap();
     for place in [Piped, Ci, Typed] {
-        let Some(out) = run(place, "dev -- /bin/true") else {
+        let Some(out) = run(place, "dev -- /usr/bin/true") else {
             break;
         };
         assert_eq!(out.code, "1", "{place:?}: {}", out.err);
@@ -751,7 +751,7 @@ fn an_ignore_in_a_store_of_others_counts() {
     assert!(store(&fx).answer(&fx.flake).is_err());
     for args in [
         "run .#hello",
-        "dev --no-hook -- /bin/true",
+        "dev --no-hook -- /usr/bin/true",
         "nix run .#hello",
     ] {
         let out = run_in(&fx, Piped, args, None).unwrap();
@@ -946,7 +946,7 @@ fn an_unreadable_record_hides_no_ignore() {
                 .count(),
             1
         );
-        let args = format!("dev {reference} -- /bin/true");
+        let args = format!("dev {reference} -- /usr/bin/true");
         assert_eq!(run_in(&fx, Piped, &args, None).unwrap().code, "1");
     }
 }
@@ -1401,7 +1401,9 @@ fn every_printed_command_replaces_a_damaged_record() {
 
 fn is_root() -> bool {
     use std::os::unix::fs::MetadataExt;
-    fs::metadata("/proc/self").unwrap().uid() == 0
+    // Whoever runs this owns a new file.
+    let file = tempfile::NamedTempFile::new().unwrap();
+    file.as_file().metadata().unwrap().uid() == 0
 }
 
 /// A `path:` source in a worktree has the worktree's answer. Its own counts as

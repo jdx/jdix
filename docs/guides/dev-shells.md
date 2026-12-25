@@ -60,7 +60,7 @@ jdix env --json
 
 A flake's `shellHook` and certain environment variables can trigger arbitrary code execution. `jdix` separates **environment assembly** from **code execution** using its unified per-project trust store (`jdix trust`, shared with `mise trust`):
 
-1. **Sandboxed capture:** `stdenv` setup runs once inside a sandbox with no network, no credentials, and no access to your home directory. The resulting environment is recorded as plain, verifiable data.
+1. **Sandboxed capture:** `stdenv` setup runs once inside a sandbox with no network, no credentials, and no access to your home directory. The resulting environment is recorded as plain, verifiable data. This works on Linux and macOS and needs no trust yet. On macOS a setup can [leave a process running](/architecture/security#macos-seatbelt) in that sandbox.
 2. **One answer for the project:** when you type `jdix dev` in a project of your own, `jdix` trusts it, says so, and runs its `shellHook`. After that nothing asks again, also when the hook changes. In CI it runs without recording anything. If `make` or most scripts run it on your terminal, it asks ([what counts as typed](/architecture/security#what-counts-as-typed)). Without a terminal, `jdix dev` fails with the command to run until the project is trusted. Pass `--no-hook` to skip the hook. The [security page](/architecture/security#one-answer-for-each-project) has the whole table.
 3. **Code-bearing variable filtering:** without a yes to the project, data-only paths (`jdix env`, `jdix x`, `mise activate`, `mise shell`) leave these variables out, so entering a directory never runs untrusted code. Two exceptions: a variable that you allowed earlier with a single `env:<VAR>` grant still comes through, and in CI `jdix env` and `jdix x` apply them all, for that run:
    - **Runtime search paths** (`PYTHONPATH`, `RUBYLIB`, `PERL5LIB`, `LD_LIBRARY_PATH`, `NODE_OPTIONS`).
@@ -70,6 +70,8 @@ A flake's `shellHook` and certain environment variables can trigger arbitrary co
    - **Numbers of the shells**, such as `SECONDS`, `COLUMNS` or `TMOUT`: Bash and zsh evaluate them, so without a yes they only come in with a plain number like `80`.
    - **Your shell history** (`HISTFILE`, `HISTFILESIZE`, `HISTSIZE`, `SAVEHIST`).
    - `jdix` names them in one line on stderr, with the `jdix trust` command that lets them through.
+
+On macOS, `DEVELOPER_DIR`, `SDKROOT`, `TOOLCHAINS`, `COMPILER_PATH`, `CCC_OVERRIDE_OPTIONS` and `CFFIXED_USER_HOME` are not passed on before trust either.
 
 ::: tip Never runs on `cd`
 Merely discovering or entering a directory with a `flake.nix` never runs its `shellHook`, never asks whether to run it, and never trusts the project. The project's code-bearing variables and shell functions apply only if you trust the project, by `jdix trust` or by typing a command such as `jdix dev` there, or one by one with an earlier `env:<VAR>` grant. In CI they apply for that run. After `jdix trust --ignore`, `jdix` starts nothing of the project outside of the sandbox by itself, so `jdix dev` and `jdix run` fail. `jdix build` in the sandbox and `jdix x -- CMD`, which runs the command that you name, still work.

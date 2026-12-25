@@ -2,46 +2,16 @@
 use super::{
     Shared, build, check, check_clean, gc, inode, names, prefix, share, text, write_sealed,
 };
-use crate::support::{Fixture, KEY_NAME, Node, assert_success, publish_with, stderr, stdout};
+use crate::support::{Fixture, assert_success, stderr, stdout};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
-/// `dev` has only signed inputs, and `own` has `one` too. The fixture has no Bash.
-/// What stands in for it prints the records of a capture.
+/// `dev` has only signed inputs, and `own` has `one` too.
 fn fixture() -> Option<Shared> {
-    let fx = super::fixture()?;
-    let path = fx.flake.join("flake.nix");
-    let packages = r#"      bash = mk "bash-1" { inherit sh; };
-      bashenv = mk "bashenv-1" { shell = "${bash}/bin/bash"; };
-      shellOf = name: extra: derivation ({
-        inherit name system tool;
-        stdenv = bashenv;
-        builder = "${bash}/bin/bash";
-        edit = "first";
-      } // extra);
-      dev = shellOf "dev-1" { };
-      own = shellOf "own-1" { inherit one; };
-      one = local"#;
-    let nix = text(&path)
-        .replacen("      one = local", packages, 1)
-        .replacen(
-            "inherit hello fail ",
-            "inherit hello fail bash bashenv dev own ",
-            1,
-        );
-    fs::write(&path, nix).unwrap();
-    let (sh, bash) = (fx.out_path("sh"), fx.out_path("bash"));
-    let script = format!(
-        "#!{sh}/bin/sh\nprintf 'mise-dev-env-v1\\0x\\0TOOL\\0%s\\0x\\0ONE\\0%s\\0x\\0EDIT\\0%s\\0x\\0NIX_STORE\\0/nix/store\\0end\\0' \"$tool/tool\" \"$one\" \"$edit\"\n"
-    );
-    let bin = Node::Dir(vec![("bash", Node::File(script.into_bytes(), true))]);
-    let tree = Node::Dir(vec![("bin", bin)]);
-    publish_with(&fx.cache, &bash, &[&sh], &tree, &fx.trusted, KEY_NAME);
-    fx.publish("bashenv", &Node::Dir(vec![]), &fx.trusted);
-    Some(fx)
+    crate::shells::fixture("")
 }
 
 const SIGNED: [&str; 5] = ["bash-1", "bashenv-1", "lib-1", "sh-1", "tool-1"];

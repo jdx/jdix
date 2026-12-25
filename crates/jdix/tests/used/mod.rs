@@ -154,7 +154,6 @@ fn a_note_that_fails_fails_no_build() {
 
 /// Whether its inputs are built or, as here the second time, only its
 /// environment is opened again.
-#[cfg(target_os = "linux")]
 #[test]
 fn a_development_shell_notes_each_use() {
     let Some(fx) = fixture(COPY) else { return };

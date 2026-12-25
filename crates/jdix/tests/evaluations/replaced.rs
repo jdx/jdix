@@ -118,10 +118,7 @@ fn a_saved_or_failed_evaluation_still_says_that_an_input_is_replaced() {
             &["run"],
             &["x", "--", "true"],
         ] {
-            // macOS has no development environments and refuses them first.
-            if cfg!(target_os = "linux") || !matches!(args[0], "env" | "x") {
-                says_once(&project.jdix(args), &warning);
-            }
+            says_once(&project.jdix(args), &warning);
         }
     }
     // An input that cannot be fetched.

@@ -22,6 +22,10 @@ fn invalid(message: &str) -> io::Error {
 /// child's `..`, checked against the parent it left. The ancestors of `path`
 /// are resolved as usual.
 ///
+/// On macOS, a file flag or access control list that stops the removal is taken
+/// off, as a sandboxed program can set both on its own files. That never
+/// changes `path`'s parent, nor what a link leads to.
+///
 /// Several can remove the same tree at once. Each returns once it is gone.
 pub fn remove(path: &Path) -> io::Result<()> {
     let name = path
@@ -67,9 +71,14 @@ fn remove_in(parent: OwnedFd, name: &OsStr) -> io::Result<()> {
         name: None,
     }];
     loop {
+        let inside = levels.len() > 1;
         let level = levels.last_mut().unwrap();
         if let Some(entry) = level.names.pop() {
-            let opened = match clear_or_open(&current, &entry) {
+            let siblings = &level.names;
+            let opened = clear_or_open(&current, &entry);
+            let opened = match retry(opened, &current, inside, &entry, siblings, || {
+                clear_or_open(&current, &entry)
+            }) {
                 // Someone else removed it.
                 Err(error) if error.kind() == ErrorKind::NotFound => None,
                 opened => opened?,
@@ -92,12 +101,86 @@ fn remove_in(parent: OwnedFd, name: &OsStr) -> io::Result<()> {
         // enough, as for the top, which need not be readable.
         let id = levels.last().unwrap().id;
         current = reopen_parent_with(&current, id, search_only())?;
-        match unlinkat(&current, &name, AtFlags::REMOVEDIR) {
+        let unlink = || unlinkat(&current, &name, AtFlags::REMOVEDIR).map_err(io::Error::from);
+        match retry(unlink(), &current, levels.len() > 1, &name, &[], unlink) {
             // Someone else removed it.
-            Err(Errno::NOENT) => {}
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
             result => result?,
         }
     }
+}
+
+/// `result`, or what `again` returns after [unlock] if access was denied.
+fn retry<T>(
+    result: io::Result<T>,
+    parent: &OwnedFd,
+    inside: bool,
+    name: &OsStr,
+    siblings: &[OsString],
+    again: impl FnOnce() -> io::Result<T>,
+) -> io::Result<T> {
+    match result {
+        Err(error) if error.kind() == ErrorKind::PermissionDenied => {
+            if unlock(parent, inside, name, siblings) {
+                again()
+            } else {
+                Err(error)
+            }
+        }
+        result => result,
+    }
+}
+
+/// Take file flags and access control lists off `name` in `parent`, off some of
+/// the `siblings` that are removed next, and off `parent` too if it is `inside`
+/// the tree. False if that could not be tried.
+///
+/// No safe call does this relative to an open directory, and a path could lead
+/// elsewhere by now, since who made the tree may still run. So a child process gets
+/// `parent` as its input and names only entries in it. `chflags` and `chmod` would
+/// not do: a list can deny what they read first, and a directory can deny that
+/// anyone enters it. Setting both needs neither, and changes a link itself.
+#[cfg(target_os = "macos")]
+fn unlock(parent: &OwnedFd, inside: bool, name: &OsStr, siblings: &[OsString]) -> bool {
+    use std::process::{Command, Stdio};
+    // `fsetattrlist` (229) for the directory and `setattrlistat` (524) with
+    // FSOPT_NOFOLLOW (1) for each name. They set ATTR_CMN_FLAGS (0x40000) to 0, and
+    // ATTR_CMN_EXTENDED_SECURITY (0x400000) to a `kauth_filesec` without a list.
+    const SCRIPT: &str = r"
+        my $inside = shift;
+        my $none = pack('lLLx32LL', 8, 44, 0x12cc16d, 0xffffffff, 0);
+        my @set = ([0x40000, pack('L', 0)], [0x400000, $none]);
+        $$_[0] = pack('SSL5', 5, 0, $$_[0], 0, 0, 0, 0) for @set;
+        if ($inside) { syscall(229, 0, $$_[0], $$_[1], length $$_[1], 0) for @set }
+        for my $name (@ARGV) {
+            syscall(524, 0, $name, $$_[0], $$_[1], length $$_[1], 1) for @set;
+        }";
+    // Far below the limit for arguments, with names of 255 bytes.
+    const MOST: usize = 500;
+    let Ok(dir) = parent.try_clone() else {
+        return false;
+    };
+    let mut command = Command::new("/usr/bin/perl");
+    command.args(["-e", SCRIPT, "--"]).env_clear();
+    command.arg(if inside { "1" } else { "" });
+    let next = siblings.iter().rev().take(MOST).map(OsString::as_os_str);
+    for name in std::iter::once(name).chain(next) {
+        // Never a number to Perl.
+        command.arg(Path::new(".").join(name));
+    }
+    // An entry can be gone, so what failed says little.
+    command
+        .stdin(Stdio::from(dir))
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok()
+}
+
+/// Elsewhere only root can set such flags, and a list cannot deny the owner.
+#[cfg(not(target_os = "macos"))]
+fn unlock(_: &OwnedFd, _: bool, _: &OsStr, _: &[OsString]) -> bool {
+    false
 }
 
 /// Remove `name` in `parent` if it is not a directory or is empty. Otherwise
@@ -416,22 +499,153 @@ mod tests {
         assert!(!tree.exists());
     }
 
-    /// As another user's: nobody but root may change a file with this flag.
+    #[cfg(target_os = "macos")]
+    fn tool(program: &str, args: &[&str], path: &Path) {
+        let mut command = std::process::Command::new(program);
+        assert!(command.args(args).arg(path).status().unwrap().success());
+    }
+
+    /// What a program can set on its own files goes with them, and nothing outside
+    /// of the tree changes, nor its parent.
     #[cfg(target_os = "macos")]
     #[test]
-    fn a_directory_that_may_not_be_changed_is_an_error() {
+    fn removes_locked_files_and_changes_nothing_else() {
+        const DENY: &str = "everyone deny delete,delete_child,list,search,add_file,\
+             writeattr,writeextattr,writesecurity,chown";
         let dir = tempfile::tempdir().unwrap();
         let (tree, outside) = fixture(dir.path());
-        let flags = |flag: &str| {
-            let mut command = std::process::Command::new("/usr/bin/chflags");
-            let status = command.arg(flag).arg(tree.join("a/b")).status();
-            assert!(status.unwrap().success());
+        // Mode, owner, group, flags and list. The parent has one entry less in the end.
+        let listed = |path: &Path| {
+            let mut command = std::process::Command::new("/bin/ls");
+            let out = command.args(["-lde", "-O"]).arg(path).output().unwrap();
+            let out = String::from_utf8(out.stdout).unwrap();
+            let (file, list) = out.split_once('\n').unwrap();
+            let fields: Vec<_> = file.split_whitespace().collect();
+            let kept = [fields[0], fields[2], fields[3], fields[4]];
+            (kept.map(str::to_owned), list.to_owned())
         };
-        flags("uchg");
+        set_mode(&tree.join("a"), 0o755);
+        for name in ["-n", "x y", "new\nline"] {
+            fs::write(tree.join("a").join(name), "").unwrap();
+        }
+        let theirs = outside.join("b/file");
+        for path in [&theirs, &outside] {
+            tool("/bin/chmod", &["+a", "everyone deny delete"], path);
+            tool("/usr/bin/chflags", &["uchg"], path);
+        }
+        tool("/bin/chmod", &["+a", "everyone deny chown"], dir.path());
+        let same = [&theirs, &outside, &dir.path().to_owned()].map(|path| listed(path));
+        let all = [
+            "a/b/file",
+            "a/b",
+            "a/-n",
+            "a/x y",
+            "a/new\nline",
+            "a/link",
+            "a",
+            "",
+        ];
+        for path in all.map(|path| tree.join(path)) {
+            // The tree itself, without the slash that `join` adds.
+            let path = path.components().collect::<PathBuf>();
+            tool("/bin/chmod", &["-h", "+a", DENY], &path);
+            tool("/usr/bin/chflags", &["-h", "uchg,uappnd"], &path);
+        }
+        remove(&tree).unwrap();
+        assert!(tree.symlink_metadata().is_err());
+        assert_eq!(
+            [&theirs, &outside, &dir.path().to_owned()].map(|path| listed(path)),
+            same
+        );
+        for path in [&outside, &theirs] {
+            tool("/usr/bin/chflags", &["nouchg"], path);
+            tool("/bin/chmod", &["-N"], path);
+        }
+        check_outside(&outside);
+        set_mode(&outside, 0o755);
+    }
+
+    /// Set the flag `uchg` and a list that denies everyone `rights` in one call. After
+    /// either alone, `chmod` or `chflags` may not be able to set the other.
+    #[cfg(target_os = "macos")]
+    fn lock_at_once(rights: &str, path: &Path) {
+        const SCRIPT: &str = r"
+            my ($rights, $path) = (oct shift, shift);
+            my $everyone = 'abcdefabcdefabcdefabcdef0000000c';
+            my $list = pack('Lx32LLH32LL', 0x12cc16d, 1, 0, $everyone, 2, $rights);
+            my $value = pack('LlL', 2, 8, length $list) . $list;
+            my $what = pack('SSL5', 5, 0, 0x440000, 0, 0, 0, 0);
+            exit(syscall(524, -2, $path, $what, $value, length $value, 1) ? 1 : 0);";
+        tool("/usr/bin/perl", &["-e", SCRIPT, "--", rights], path);
+    }
+
+    /// Whichever rights a list denies, with a flag and without.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn removes_what_denies_that_anyone_looks_at_it() {
+        // KAUTH_VNODE_*: all rights that a list can deny, and those that chflags, chmod
+        // and a walk need first.
+        let rights = [
+            ("read", "0x2"),
+            ("execute", "0x8"),
+            ("readattr", "0x80"),
+            ("readsecurity", "0x800"),
+            ("read,readattr,readextattr,readsecurity", "0xa82"),
+            (
+                "read,write,execute,append,delete,readattr,writeattr,readextattr,\
+                 writeextattr,readsecurity,writesecurity,chown",
+                "0x3fbe",
+            ),
+        ];
+        let kept = tempfile::tempdir().unwrap();
+        let target = kept.path().join("file");
+        fs::write(&target, "text").unwrap();
+        tool("/bin/chmod", &["+a", "everyone deny delete"], &target);
+        tool("/usr/bin/chflags", &["uchg"], &target);
+        for (names, mask) in rights {
+            for flag in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                let tree = dir.path().join("tree");
+                fs::create_dir_all(tree.join("a/b")).unwrap();
+                fs::write(tree.join("a/b/file"), "").unwrap();
+                fs::write(tree.join("a/file"), "").unwrap();
+                symlink(&target, tree.join("a/link")).unwrap();
+                for path in ["a/b/file", "a/b", "a/file", "a/link", "a"] {
+                    let path = tree.join(path);
+                    match flag {
+                        true => lock_at_once(mask, &path),
+                        false => {
+                            let deny = format!("everyone deny {names}");
+                            tool("/bin/chmod", &["-h", "+a", &deny], &path);
+                        }
+                    }
+                }
+                if flag {
+                    fs::remove_dir_all(tree.join("a")).unwrap_err();
+                }
+                remove(&tree).unwrap_or_else(|error| panic!("{names}, {flag}: {error}"));
+                assert!(tree.symlink_metadata().is_err(), "{names}, {flag}");
+            }
+        }
+        // Only the link went, and what it led to is still locked.
+        assert_eq!(fs::read(&target).unwrap(), b"text");
+        fs::remove_file(&target).unwrap_err();
+        tool("/usr/bin/chflags", &["nouchg"], &target);
+        fs::remove_file(&target).unwrap_err();
+        tool("/bin/chmod", &["-N"], &target);
+    }
+
+    /// The tree's parent is not part of it.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_locked_parent_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tree, outside) = fixture(dir.path());
+        tool("/usr/bin/chflags", &["uchg"], dir.path());
         let error = remove(&tree).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::PermissionDenied);
-        assert!(tree.join("a/b/file").exists());
-        flags("nouchg");
+        assert!(tree.exists());
+        tool("/usr/bin/chflags", &["nouchg"], dir.path());
         remove(&tree).unwrap();
         check_outside(&outside);
         set_mode(&outside, 0o755);

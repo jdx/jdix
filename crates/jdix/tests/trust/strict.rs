@@ -80,7 +80,6 @@ fn leads_back(command: &dyn Fn(&str) -> std::process::Command, args: &[&str], re
 /// The shell command `line` on a terminal, run by `script`, which is script(1)
 /// with its environment: all it prints, after typing `answer` to `question`.
 /// None without a script(1) here.
-#[cfg(target_os = "linux")]
 pub(crate) fn on_terminal(
     mut script: std::process::Command,
     line: &str,
@@ -95,7 +94,11 @@ pub(crate) fn on_terminal(
         return None;
     }
     let mut child = script
-        .args(["-q", "-e", "-c", line, "/dev/null"])
+        .args(if cfg!(target_os = "macos") {
+            ["-q", "/dev/null", "/bin/sh", "-c", line]
+        } else {
+            ["-q", "-e", "-c", line, "/dev/null"]
+        })
         .env("TERM", "xterm")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -122,7 +125,6 @@ pub(crate) fn on_terminal(
     Some(all)
 }
 
-#[cfg(target_os = "linux")]
 mod shells {
     use super::super::store;
     use super::*;
@@ -461,7 +463,7 @@ mod shells {
         assert_eq!(code, Some(1), "{text}");
         let text = done(&fx, &["--allow", &pin("ci", "echo hook-ran")]);
         assert!(text.contains(&pin(&full, "echo hook-ran")), "{text}");
-        let out = run(&fx, &["dev", ".#ci", "--", "/bin/true"]);
+        let out = run(&fx, &["dev", ".#ci", "--", "/usr/bin/true"]);
         assert_success(&out);
         assert_eq!(stdout(&out), "hook-ran\n");
     }
@@ -639,7 +641,7 @@ mod shells {
         let jdix = format!("DIRENV_IN_ENVRC=1 '{}'", env!("CARGO_BIN_EXE_jdix"));
         let text = typed(&fx, "--version", &format!("; {jdix} env"), None).unwrap();
         assert!(text.contains("left out"), "{text}");
-        for args in ["dev -- /bin/true", "env --hook"] {
+        for args in ["dev -- /usr/bin/true", "env --hook"] {
             let text = typed(&fx, "--version", &format!("; {jdix} {args}"), None).unwrap();
             assert!(text.contains("strict trust is on"), "{args}: {text}");
         }
@@ -942,13 +944,11 @@ mod the_printed_command_means_the_refused_flake {
     }
 
     #[test]
-    #[cfg(target_os = "linux")]
     fn of_a_dev_shell() {
         every_way_to_name_a_flake(false, Shell);
     }
 
     #[test]
-    #[cfg(target_os = "linux")]
     fn of_a_package_as_dev_shell() {
         every_way_to_name_a_flake(false, PackageShell);
     }
@@ -964,13 +964,11 @@ mod the_printed_command_means_the_refused_flake {
     }
 
     #[test]
-    #[cfg(target_os = "linux")]
     fn of_a_dev_shell_in_git() {
         every_way_to_name_a_flake(true, Shell);
     }
 
     #[test]
-    #[cfg(target_os = "linux")]
     fn of_a_package_as_dev_shell_in_git() {
         every_way_to_name_a_flake(true, PackageShell);
     }
@@ -981,9 +979,7 @@ mod the_printed_command_means_the_refused_flake {
 enum Refused {
     App,
     Package,
-    #[cfg(target_os = "linux")]
     Shell,
-    #[cfg(target_os = "linux")]
     PackageShell,
 }
 
@@ -1050,26 +1046,23 @@ fn every_way_to_name_a_flake(git: bool, refused: Refused) {
             assert_success(&fx.command("git").args(args).output().unwrap());
         }
     }
-    if cfg!(target_os = "linux") {
-        #[cfg(target_os = "linux")]
-        for dir in [".", "./sub"] {
-            for attribute in ["devShells", "packages", "apps"] {
-                let names: &[&str] = match attribute {
-                    "devShells" => &["s", "hello", "packages.SYS.hello", "devShells.SYS.s"],
-                    "packages" => &["hello"],
-                    _ => &[],
-                };
-                for name in names {
-                    let name = name.replace("SYS", &system);
-                    let drv = fx.eval_raw(&format!("{dir}#.{attribute}.{system}.{name}.drvPath"));
-                    crate::keep_capture(
-                        &fx,
-                        &drv,
-                        serde_json::json!({
-                            "shellHook": { "type": "exported", "value": "echo hook" },
-                        }),
-                    );
-                }
+    for dir in [".", "./sub"] {
+        for attribute in ["devShells", "packages", "apps"] {
+            let names: &[&str] = match attribute {
+                "devShells" => &["s", "hello", "packages.SYS.hello", "devShells.SYS.s"],
+                "packages" => &["hello"],
+                _ => &[],
+            };
+            for name in names {
+                let name = name.replace("SYS", &system);
+                let drv = fx.eval_raw(&format!("{dir}#.{attribute}.{system}.{name}.drvPath"));
+                crate::keep_capture(
+                    &fx,
+                    &drv,
+                    serde_json::json!({
+                        "shellHook": { "type": "exported", "value": "echo hook" },
+                    }),
+                );
             }
         }
     }
@@ -1112,15 +1105,13 @@ fn every_way_to_name_a_flake(git: bool, refused: Refused) {
         ),
         ("package", vec!["x"], "hello".to_owned(), package.clone()),
     ];
-    if cfg!(target_os = "linux") {
-        kinds.push((
-            "dev shell",
-            vec!["dev"],
-            "s".to_owned(),
-            format!("devShells.{system}.s"),
-        ));
-        kinds.push(("dev shell", vec!["dev"], format!(".{package}"), package));
-    }
+    kinds.push((
+        "dev shell",
+        vec!["dev"],
+        "s".to_owned(),
+        format!("devShells.{system}.s"),
+    ));
+    kinds.push(("dev shell", vec!["dev"], format!(".{package}"), package));
     let args = |kind: &(&str, Vec<&str>, String, String), form: &str| {
         let mut args: Vec<String> = kind.1.iter().map(|&word| word.into()).collect();
         args.push(format!("{form}#{}", kind.2));

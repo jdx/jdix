@@ -15,6 +15,7 @@ mod pinned;
 mod rebuilds;
 mod shared_files;
 mod sharing;
+mod shells;
 mod support;
 mod trust;
 mod untracked;
@@ -1117,7 +1118,7 @@ fn every_command_evaluates_deep_recursion() {
         assert_success(&fx.shim().args(args).output().unwrap());
     }
     // A shell needs a build, which not every machine can run. This one stops
-    // right after the recursion. macOS refuses before evaluating it.
+    // right after the recursion.
     let out = fx
         .shim()
         .args(["print-dev-env", "--offline"])
@@ -1125,12 +1126,7 @@ fn every_command_evaluates_deep_recursion() {
         .unwrap();
     assert_eq!(out.status.code(), Some(1));
     let err = stderr(&out);
-    let expected = if cfg!(target_os = "macos") {
-        "development environments on macOS"
-    } else {
-        "past the deep value"
-    };
-    assert!(err.contains(expected), "{err}");
+    assert!(err.contains("past the deep value"), "{err}");
 
     // Recursion without an end still stops.
     let out = fx.shim().args(["eval", ".#endless"]).output().unwrap();
@@ -2446,15 +2442,14 @@ fn update_reads_a_local_path_that_a_relative_flake_names() {
 
 /// A `#` in a project's path is part of the path, not an attribute: the hook
 /// shown is the project's own default shell.
-#[cfg(target_os = "linux")]
 #[test]
 fn a_hash_in_a_project_path_names_no_attribute() {
     let fx = Fixture::new();
     let shells = |name: &str, message: &str| {
-        let systems = ["x86_64-linux", "aarch64-linux"]
-            .map(|s| format!("{s}.{name} = throw \"{message}\";"))
-            .join(" ");
-        format!("{{ outputs = {{ self }}: {{ devShells = {{ {systems} }}; }}; }}\n")
+        let system = support::system();
+        format!(
+            "{{ outputs = {{ self }}: {{ devShells.{system}.{name} = throw \"{message}\"; }}; }}\n"
+        )
     };
     let project = fx.base.join("p#q");
     fs::create_dir_all(&project).unwrap();
@@ -2710,10 +2705,6 @@ fn commands_use_the_flake_that_dir_selects() {
             &["env"],
             &["prefetch"],
         ] {
-            // It stops before it reads anything where it has no support.
-            if args == ["env"] && !cfg!(target_os = "linux") {
-                continue;
-            }
             let out = fx
                 .jdix()
                 .current_dir(&top)
@@ -3893,12 +3884,10 @@ fn a_locked_nixpkgs_store_path_is_substituted() {
 /// Keep a capture for the fixture's default dev shell, so that commands use
 /// it without a sandbox. Its environment has code-bearing variables of each
 /// kind Bash records, and `hook` as its `shellHook`.
-#[cfg(target_os = "linux")]
 fn keep_dev_shell(fx: &Fixture, hook: Option<&str>) {
     keep_dev_shell_of(fx, dev_shell_variables(hook));
 }
 
-#[cfg(target_os = "linux")]
 fn dev_shell_variables(hook: Option<&str>) -> serde_json::Value {
     let exported = |value: &str| serde_json::json!({ "type": "exported", "value": value });
     let mut variables = serde_json::json!({
@@ -3921,14 +3910,12 @@ fn dev_shell_variables(hook: Option<&str>) -> serde_json::Value {
 }
 
 /// [keep_dev_shell] with exactly these variables. Returns its derivation.
-#[cfg(target_os = "linux")]
 fn keep_dev_shell_of(fx: &Fixture, variables: serde_json::Value) -> String {
     let functions = serde_json::json!({ "greet": " \n    echo captured\n" });
     keep_dev_shell_with(fx, variables, functions)
 }
 
 /// [keep_dev_shell_of] with exactly these functions.
-#[cfg(target_os = "linux")]
 fn keep_dev_shell_with(
     fx: &Fixture,
     variables: serde_json::Value,
@@ -3948,14 +3935,12 @@ fn keep_dev_shell_with(
 }
 
 /// Keep a capture of `variables` for the dev shell whose derivation is `drv`.
-#[cfg(target_os = "linux")]
 fn keep_capture(fx: &Fixture, drv: &str, variables: serde_json::Value) {
     let functions = serde_json::json!({ "greet": " \n    echo captured\n" });
     keep_capture_with(fx, drv, variables, functions);
 }
 
 /// [keep_capture] with exactly these functions.
-#[cfg(target_os = "linux")]
 fn keep_capture_with(
     fx: &Fixture,
     drv: &str,
@@ -3981,7 +3966,6 @@ fn keep_capture_with(
 
 /// A shell that jdix 1.4 or earlier kept is captured again. If that cannot be
 /// done, as here without its builder, it still opens.
-#[cfg(target_os = "linux")]
 #[test]
 fn a_shell_of_an_earlier_version_opens_when_it_cannot_be_captured_again() {
     use jdix_flake::realise::Runtime;
@@ -4024,7 +4008,6 @@ fn a_shell_of_an_earlier_version_opens_when_it_cannot_be_captured_again() {
 
 /// A kept shell is found by its derivation, which the inputs decide, so an
 /// overridden input never gets the shell of another one.
-#[cfg(target_os = "linux")]
 #[test]
 fn dev_and_env_keep_the_shells_of_overridden_inputs_apart() {
     let fx = Fixture::new();
@@ -4098,7 +4081,6 @@ fn dev_and_env_keep_the_shells_of_overridden_inputs_apart() {
 }
 
 /// The code-bearing variables of [keep_dev_shell], in the order reported.
-#[cfg(target_os = "linux")]
 const CODE_BEARING: [&str; 5] = [
     "GIT_SSH_COMMAND",
     "LD_PRELOAD",
@@ -4108,7 +4090,6 @@ const CODE_BEARING: [&str; 5] = [
 ];
 
 /// The warning for `names`, with what makes them apply.
-#[cfg(target_os = "linux")]
 fn left_out(fx: &Fixture, names: &[&str]) -> String {
     let root = fx.flake.display();
     if names.is_empty() {
@@ -4121,7 +4102,6 @@ fn left_out(fx: &Fixture, names: &[&str]) -> String {
     )
 }
 
-#[cfg(target_os = "linux")]
 const ENV_FORMATS: [&[&str]; 5] = [
     &["env"],
     &["env", "--bash"],
@@ -4130,7 +4110,6 @@ const ENV_FORMATS: [&[&str]; 5] = [
     &["env", "--json"],
 ];
 
-#[cfg(target_os = "linux")]
 #[test]
 fn env_and_x_leave_out_variables_that_carry_code() {
     let fx = Fixture::new();
@@ -4161,8 +4140,44 @@ fn env_and_x_leave_out_variables_that_carry_code() {
     }
 }
 
+/// Only on macOS. Other systems pass them on.
+#[test]
+fn env_does_not_pass_on_apples_variables_before_trust() {
+    let names = [
+        "DEVELOPER_DIR",
+        "SDKROOT",
+        "TOOLCHAINS",
+        "COMPILER_PATH",
+        "CCC_OVERRIDE_OPTIONS",
+        "CFFIXED_USER_HOME",
+    ];
+    let mut variables = serde_json::json!({ "PATH": { "type": "exported", "value": "/s/bin" } });
+    for name in names {
+        variables[name] = serde_json::json!({ "type": "exported", "value": "/s/apple" });
+    }
+    let fx = Fixture::new();
+    keep_dev_shell_of(&fx, variables);
+    let check = |whole: bool| {
+        for args in ENV_FORMATS
+            .into_iter()
+            .chain([&["x", "--", "/usr/bin/env"][..]])
+        {
+            let out = fx.jdix().args(args).output().unwrap();
+            assert_success(&out);
+            for name in names {
+                let (text, err) = (stdout(&out), stderr(&out));
+                assert_eq!(text.contains(name), whole, "{args:?}: {name} in {text}");
+                assert_eq!(err.contains(name), !whole, "{args:?}: {err}");
+            }
+        }
+    };
+    check(!cfg!(target_os = "macos"));
+    let trust = fx.jdix().arg("trust").output().unwrap();
+    assert_success(&trust);
+    check(true);
+}
+
 /// Variables that steer jdix, mise, Nix or Go, in the order reported.
-#[cfg(target_os = "linux")]
 const STEERING: [&str; 113] = [
     "AC_APPCIRCLE",
     "AGOLA_REPOSITORY_URL",
@@ -4281,11 +4296,9 @@ const STEERING: [&str; 113] = [
 
 /// A value with which every name counts: some do only with a value that names
 /// a CI service.
-#[cfg(target_os = "linux")]
 const STEERING_VALUE: &str = "/s/heroku/builds.sr.ht";
 
 /// Names that only look like one of [STEERING], or are ordinary settings.
-#[cfg(target_os = "linux")]
 const NOT_STEERING: [&str; 9] = [
     "BUILD_IDS",
     "CI_PROJECT_DIR",
@@ -4300,7 +4313,6 @@ const NOT_STEERING: [&str; 9] = [
 
 /// Without a grant, no format and no command gets a variable that steers the
 /// user's own tools. A grant brings back exactly the one it names.
-#[cfg(target_os = "linux")]
 #[test]
 fn env_and_x_leave_out_variables_that_steer_the_users_tools() {
     let fx = Fixture::new();
@@ -4383,7 +4395,6 @@ fn env_and_x_leave_out_variables_that_steer_the_users_tools() {
 
 /// A path of the shell's own output becomes one below the current directory,
 /// so an ordinary value with one can mean something else in the end.
-#[cfg(target_os = "linux")]
 #[test]
 fn a_directorys_name_cannot_change_what_a_kept_variable_means() {
     use jdix_flake::realise::Runtime;
@@ -4437,7 +4448,6 @@ fn a_directorys_name_cannot_change_what_a_kept_variable_means() {
 }
 
 /// The caller's own values stay, also where the shell only assigns a name.
-#[cfg(target_os = "linux")]
 #[test]
 fn a_data_only_shell_keeps_the_callers_steering_variables() {
     let fx = Fixture::new();
@@ -4483,7 +4493,6 @@ fn a_data_only_shell_keeps_the_callers_steering_variables() {
 
 /// What direnv's prompt hook reads: values to set, and a file to source. The
 /// hook here is a small stand-in, since direnv may not be installed.
-#[cfg(target_os = "linux")]
 #[test]
 fn a_data_only_shell_gives_nothing_to_a_direnv_hook() {
     let fx = Fixture::new();
@@ -4537,7 +4546,6 @@ fn a_data_only_shell_gives_nothing_to_a_direnv_hook() {
 
 /// stdenv sets `SHELL` and `XDG_DATA_DIRS` in most shells, so the caller's stay
 /// and nothing is said about it.
-#[cfg(target_os = "linux")]
 #[test]
 fn a_data_only_shell_keeps_the_callers_shell_silently() {
     let fx = Fixture::new();
@@ -4596,7 +4604,6 @@ fn a_data_only_shell_keeps_the_callers_shell_silently() {
 }
 
 /// The next jdix started from the shell reads the user's trust store.
-#[cfg(target_os = "linux")]
 #[test]
 fn a_jdix_inside_a_data_only_shell_keeps_the_users_trust_store() {
     let fx = Fixture::new();
@@ -4627,7 +4634,6 @@ fn a_jdix_inside_a_data_only_shell_keeps_the_users_trust_store() {
 
 /// Only values are missing from the JSON: its shape, the hook text a user
 /// reviews and the names every capture has stay.
-#[cfg(target_os = "linux")]
 #[test]
 fn env_json_keeps_its_shape_without_code() {
     let fx = Fixture::new();
@@ -4657,7 +4663,6 @@ fn env_json_keeps_its_shape_without_code() {
     assert_eq!(env["variables"]["HOME"]["value"], "/build");
 }
 
-#[cfg(target_os = "linux")]
 #[test]
 fn an_env_grant_lets_one_variable_through() {
     let fx = Fixture::new();
@@ -4700,7 +4705,6 @@ fn an_env_grant_lets_one_variable_through() {
 }
 
 /// The command for a `path:` flake below a Git root is for that source.
-#[cfg(target_os = "linux")]
 #[test]
 fn the_printed_env_grant_works_for_a_path_flake_in_a_worktree() {
     let fx = Fixture::new();
@@ -4726,7 +4730,6 @@ fn the_printed_env_grant_works_for_a_path_flake_in_a_worktree() {
 }
 
 /// Run a command line that jdix printed, unchanged, in a shell.
-#[cfg(target_os = "linux")]
 fn run_in_shell(fx: &Fixture, line: &str) {
     let out = fx
         .command("bash")
@@ -4739,7 +4742,6 @@ fn run_in_shell(fx: &Fixture, line: &str) {
 
 /// The commands that jdix prints allow something for the source that asked
 /// for it, and for no project around it or in it.
-#[cfg(target_os = "linux")]
 #[test]
 fn printed_trust_commands_are_for_the_source_that_asks() {
     for (source, around) in [("", "."), ("N", "."), ("a b/N", "a b")] {
@@ -4803,7 +4805,6 @@ fn printed_trust_commands_are_for_the_source_that_asks() {
 }
 
 /// The same for the hook of a `path:` source inside a Git worktree.
-#[cfg(target_os = "linux")]
 #[test]
 fn a_printed_hook_command_works_for_a_source_in_a_worktree() {
     let fx = Fixture::new();
@@ -4832,7 +4833,6 @@ fn a_printed_hook_command_works_for_a_source_in_a_worktree() {
 
 /// A `path:` source at a Git root has files that Git does not track, so its
 /// hook is not always the one that the plain path has.
-#[cfg(target_os = "linux")]
 #[test]
 fn a_printed_hook_command_validates_the_same_files() {
     for name in ["r", "a?b=c", "u:p@h"] {
@@ -4872,7 +4872,6 @@ fn a_printed_hook_command_validates_the_same_files() {
 /// In a Git worktree, variables are allowed for the whole repository. A grant
 /// for a source in it would have no effect, so it is refused with the command
 /// that works, and nothing is stored.
-#[cfg(target_os = "linux")]
 #[test]
 fn a_variable_is_not_allowed_for_a_part_of_a_repository() {
     let fx = Fixture::new();
@@ -4975,7 +4974,6 @@ fn a_variable_is_not_allowed_for_a_part_of_a_repository() {
     assert!(store.show(&source).unwrap().is_none());
 }
 
-#[cfg(target_os = "linux")]
 #[test]
 fn an_approved_hook_brings_in_variables_that_carry_code() {
     use sha2::{Digest, Sha256};
@@ -5028,7 +5026,6 @@ fn an_approved_hook_brings_in_variables_that_carry_code() {
 
 /// `--hook` approves nothing by itself: a shell without a hook stays data.
 /// `jdix dev` and the Nix-compatible commands apply the whole shell.
-#[cfg(target_os = "linux")]
 #[test]
 fn a_shell_without_a_hook_is_whole_only_in_dev_and_the_shim() {
     let fx = Fixture::new();
@@ -5064,7 +5061,6 @@ fn a_shell_without_a_hook_is_whole_only_in_dev_and_the_shim() {
 
 /// What a data-only shell must not do to the shell that applies it: replace
 /// a code-bearing variable it already exports, or a function it exports.
-#[cfg(target_os = "linux")]
 #[test]
 fn applying_a_data_only_shell_keeps_the_callers_code() {
     let fx = Fixture::new();
@@ -5108,7 +5104,6 @@ fn applying_a_data_only_shell_keeps_the_callers_code() {
 
 /// Functions with the name of a command or of the caller's prompt function
 /// come in only when the user allows them.
-#[cfg(target_os = "linux")]
 #[test]
 fn env_leaves_out_shell_functions_until_they_are_allowed() {
     use sha2::{Digest, Sha256};
@@ -5191,7 +5186,6 @@ fn env_leaves_out_shell_functions_until_they_are_allowed() {
 }
 
 /// An executable shell script at `path`.
-#[cfg(target_os = "linux")]
 fn shell_script(path: &Path, text: &str) {
     use std::os::unix::fs::PermissionsExt;
     fs::write(path, format!("#!/bin/sh\n{text}\n")).unwrap();
@@ -5200,7 +5194,6 @@ fn shell_script(path: &Path, text: &str) {
 
 /// `jdix x` starts the program the user names and no other: not the Bash that
 /// the shell names, and none from the caller's `PATH` either.
-#[cfg(target_os = "linux")]
 #[test]
 fn x_starts_only_the_program_it_is_given() {
     let fx = Fixture::new();
@@ -5296,7 +5289,6 @@ fn x_starts_only_the_program_it_is_given() {
 
 /// Variables that prompt and shell tools run or evaluate, and those of the
 /// user's shell history, sorted.
-#[cfg(target_os = "linux")]
 const PROMPT_TOOLS: [&str; 27] = [
     "FZF_DEFAULT_OPTS",
     "HISTFILE",
@@ -5328,7 +5320,6 @@ const PROMPT_TOOLS: [&str; 27] = [
 ];
 
 /// No format sets what the caller's prompt tools run, exported or not.
-#[cfg(target_os = "linux")]
 #[test]
 fn env_and_x_leave_out_what_prompt_tools_run() {
     let fx = Fixture::new();
@@ -5383,7 +5374,7 @@ fn env_and_x_leave_out_what_prompt_tools_run() {
             ("fish", "-c", fish),
         ] {
             // Not every host has zsh and fish.
-            if shell != "bash" && !Path::new("/usr/bin").join(shell).exists() {
+            if !on_host(shell) {
                 continue;
             }
             let out = fx
@@ -5399,7 +5390,6 @@ fn env_and_x_leave_out_what_prompt_tools_run() {
 }
 
 /// Variables that Bash or zsh reads as a number.
-#[cfg(target_os = "linux")]
 const NUMERIC: [&str; 30] = [
     "BAUD",
     "COLUMNS",
@@ -5433,9 +5423,19 @@ const NUMERIC: [&str; 30] = [
     "ZLE_RPROMPT_INDENT",
 ];
 
+/// Whether the host has a program where [Fixture::command] looks for it.
+fn on_host(program: &str) -> bool {
+    ["/usr/bin", "/bin"].map(|dir| Path::new(dir).join(program).exists()) != [false; 2]
+}
+
+/// Runs a command in a session of its own.
+#[cfg(target_os = "linux")]
+const SETSID: [&str; 2] = ["setsid", "-w"];
+#[cfg(target_os = "macos")]
+const SETSID: [&str; 4] = ["perl", "-MPOSIX", "-e", "setsid; exec @ARGV"];
+
 /// Every value stays text in each shell that evaluates it, whatever it holds
 /// and whatever the caller's variables are.
-#[cfg(target_os = "linux")]
 #[test]
 fn values_stay_text_in_the_shell_that_evaluates_env() {
     let fx = Fixture::new();
@@ -5529,7 +5529,7 @@ fn values_stay_text_in_the_shell_that_evaluates_env() {
         ("zsh", "-fc", format!("unset PATH XDG_DATA_DIRS; {zsh}")),
         ("fish", "-c", fish.to_owned()),
     ];
-    let has = |program: &str| Path::new("/usr/bin").join(program).exists();
+    let has = on_host;
     let evaluate = |what: &str| {
         for (program, flags, script) in &scripts {
             // One of Bash and zsh is enough for the types that aren't exported.
@@ -5538,15 +5538,16 @@ fn values_stay_text_in_the_shell_that_evaluates_env() {
                 continue;
             }
             // Not every host has zsh and fish.
-            if *program != "bash" && !has(program) {
+            if !has(program) {
                 continue;
             }
             // An interactive shell stops when it has a terminal but isn't in the
             // foreground, as under a test runner. A session of its own has none.
             let out = fx
-                .command("setsid")
+                .command(SETSID[0])
                 .env("JDIX", env!("CARGO_BIN_EXE_jdix"))
-                .args(["-w", program, flags, script])
+                .args(&SETSID[1..])
+                .args([program, flags, script.as_str()])
                 .output()
                 .unwrap();
             assert!(!mark.exists(), "{what} {program} {flags}: {}", stderr(&out));

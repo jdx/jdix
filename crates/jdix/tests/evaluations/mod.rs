@@ -362,7 +362,6 @@ fn build_run_and_shell_work_from_a_saved_evaluation() {
 
 // Entering a shell needs a sandbox and stdenv. Here each run stops when it
 // would have to build one, which is after evaluation on every Linux host.
-#[cfg(target_os = "linux")]
 #[test]
 fn a_dev_shell_reuses_its_evaluation() {
     let project = Project::new();
