@@ -1,7 +1,7 @@
 //! `jdix store gc`: collection is jdix-flake's, the output upstream's.
 use super::args::{StoreForgetReceipt, StoreGc};
 use super::{Context, Error, Result, dirs, store};
-use jdix_flake::share;
+use jdix_flake::{Reporter, old_builds, share};
 use jdix_ui::progress::Status;
 
 pub fn forget_receipt(ctx: &Context, cmd: StoreForgetReceipt) -> Result<()> {
@@ -43,6 +43,28 @@ pub fn gc(ctx: &Context, cmd: StoreGc) -> Result<()> {
         }
         let count = dead.len() + shared.len();
         println!("{count} store paths would be deleted");
+        let report = ctx.report();
+        let old = old_builds::garbage(&root, &dead).unwrap_or_else(|err| {
+            report.warn(&format!("not looking for old local builds: {err}"));
+            Some(Vec::new())
+        });
+        let old = old.unwrap_or_else(|| {
+            report.progress("not looking for old local builds while another jdix uses them");
+            Vec::new()
+        });
+        let mut freed = old_builds::Freed::default();
+        for path in dead.iter().map(|dead| &dead.dir).chain(&shared).chain(&old) {
+            freed.add(path);
+        }
+        for path in &old {
+            report.debug(&format!("old local build: {}", path.display()));
+        }
+        match old.len() {
+            0 => {}
+            1 => report.progress("1 old local build would be deleted too"),
+            count => report.progress(&format!("{count} old local builds would be deleted too")),
+        }
+        report.progress(&format!("{} would be freed", store::human(freed.bytes())));
         return Ok(());
     }
     let deleting = Status::counted("deleting garbage...", dead.len());

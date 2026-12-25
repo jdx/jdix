@@ -971,7 +971,7 @@ pub(crate) struct Local {
     /// The kept prefix that has the build relocated, if a build kept one.
     /// jdix 1.4 and earlier never recorded it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    prefix: Option<String>,
+    pub(crate) prefix: Option<String>,
     /// What the build uses from [Runtime::store]. Without this, as for every
     /// build of jdix 1.5 and earlier, its own store has all its objects.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1079,6 +1079,30 @@ impl Runtime {
             store,
             metadata: dir.join(format!("{key}.json")),
         })
+    }
+
+    /// The lock of [Self::open], or None if another process has it. Nothing is
+    /// created: without the directory, nobody uses it.
+    pub(crate) fn try_lock(root: &Path) -> Result<Option<FileLock>> {
+        let flags = rustix::fs::OFlags::DIRECTORY | rustix::fs::OFlags::NOFOLLOW;
+        let dir = File::options()
+            .read(true)
+            .custom_flags(flags.bits() as i32)
+            .open(root.join("runtime"))?;
+        match rustix::fs::flock(&dir, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
+            Ok(()) => Ok(Some(FileLock::held(dir))),
+            Err(rustix::io::Errno::WOULDBLOCK) => Ok(None),
+            Err(err) => Err(io::Error::from(err).into()),
+        }
+    }
+
+    /// Read a record in `root`. The caller has the lock.
+    pub(crate) fn read_in<T: for<'de> Deserialize<'de>>(
+        root: &Path,
+        identity: &str,
+    ) -> Result<Option<T>> {
+        let key = hex::encode(Sha256::digest(identity));
+        Self::read_path(&root.join("runtime").join(format!("{key}.json")))
     }
 
     fn record(&self, identity: &str) -> PathBuf {
@@ -2257,7 +2281,7 @@ fn ask_each<T>(
 }
 
 /// The receipt of a finished package build, in its directory.
-const RECEIPT: &str = "receipt.json";
+pub(crate) const RECEIPT: &str = "receipt.json";
 /// An empty file in the directory of a finished development shell, which has no
 /// receipt there.
 pub(crate) const FINISHED: &str = "finished";

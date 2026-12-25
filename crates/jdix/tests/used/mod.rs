@@ -2,7 +2,7 @@
 //! last, and when. Nothing depends on these notes, so without them, or if one
 //! can't be written, everything works as before.
 use crate::sharing::{COPY, build, command, edit, fixture, text};
-use crate::support::{Fixture, assert_success, stderr};
+use crate::support::{Fixture, assert_success, stderr, stdout};
 use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
@@ -150,6 +150,77 @@ fn a_note_that_fails_fails_no_build() {
     let out = quiet.output().unwrap();
     assert_success(&out);
     assert_eq!(stderr(&out), "");
+}
+
+/// Everything below `dir`, and when it was changed.
+fn state(dir: &Path) -> Vec<(PathBuf, SystemTime)> {
+    let mut found = Vec::new();
+    for path in list(dir) {
+        let meta = fs::symlink_metadata(&path).unwrap();
+        if meta.is_dir() {
+            found.extend(state(&path));
+        }
+        found.push((path, meta.modified().unwrap()));
+    }
+    found
+}
+
+#[test]
+fn a_dry_run_counts_old_local_builds() {
+    let Some(fx) = fixture(COPY) else { return };
+    let dry_run = |options: &[&str]| {
+        let mut command = fx.jdix();
+        command.args(["store", "gc", "--dry-run"]).args(options);
+        let out = command.output().unwrap();
+        assert_success(&out);
+        let err = stderr(&out);
+        let scan = "finding garbage collector roots...\n";
+        (stdout(&out), err.replacen(scan, "", 1))
+    };
+    let link = fx.base.join("kept");
+    let mut first = fx.shim();
+    first.args(["build", ".#local", "-o"]).arg(&link);
+    assert_success(&first.output().unwrap());
+    let first = works(&fx).remove(0);
+    for text in ["second", "third"] {
+        edit(&fx, text);
+        assert_success(&build(&fx));
+    }
+    let before = state(&fx.root);
+    let (out, err) = dry_run(&["-v"]);
+    assert_eq!(state(&fx.root), before);
+    // The third is the last one, and the first has a link.
+    assert!(out.ends_with("\n2 store paths would be deleted\n"), "{out}");
+    let (second, err) = err.split_once('\n').unwrap();
+    let second = Path::new(second.strip_prefix("old local build: ").unwrap());
+    assert!(works(&fx).contains(&second.to_owned()) && second != first);
+    let freed = err.strip_prefix("1 old local build would be deleted too\n");
+    assert!(freed.unwrap().ends_with("iB would be freed\n"), "{err}");
+
+    fs::remove_file(&link).unwrap();
+    let (out, err) = dry_run(&[]);
+    assert!(out.ends_with("\n3 store paths would be deleted\n"), "{out}");
+    let start = "2 old local builds would be deleted too\n";
+    assert!(err.starts_with(start), "{err}");
+    assert_eq!(dry_run(&["--quiet"]), (out.clone(), String::new()));
+
+    // A build in another process holds this.
+    let runtime = fs::File::open(fx.root.join("runtime")).unwrap();
+    runtime.lock().unwrap();
+    let (busy, err) = dry_run(&[]);
+    assert_eq!(busy, out);
+    let start = "not looking for old local builds while another jdix uses them\n";
+    assert!(err.starts_with(start), "{err}");
+    drop(runtime);
+
+    let records = list(&fx.root.join("runtime"));
+    for record in records.iter().filter(|path| path.is_file()) {
+        fs::write(record, "{").unwrap();
+    }
+    let (unread, err) = dry_run(&[]);
+    assert_eq!(unread, out);
+    let start = "warning: not looking for old local builds: cannot read the record of ";
+    assert!(err.starts_with(start), "{err}");
 }
 
 /// Whether its inputs are built or, as here the second time, only its

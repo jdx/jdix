@@ -113,6 +113,31 @@ impl Usage {
     }
 }
 
+/// The notes in `work`, by name, and when each use was. The one of a remote flake,
+/// which says nothing but the time, has no name here.
+pub(crate) fn notes(work: &Path) -> io::Result<Vec<(Option<String>, SystemTime)>> {
+    let mut notes = Vec::new();
+    for entry in fs::read_dir(work)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(digest) = name.to_str().and_then(|name| name.strip_prefix(USED)) else {
+            continue;
+        };
+        let name = digest.strip_prefix('-').filter(|digest| is_digest(digest));
+        let meta = entry.metadata()?;
+        // As in [Usage::try_note].
+        if (name.is_some() || digest.is_empty()) && meta.is_file() && meta.nlink() == 1 {
+            notes.push((name.map(str::to_owned), meta.modified()?));
+        }
+    }
+    Ok(notes)
+}
+
+pub(crate) fn is_digest(text: &str) -> bool {
+    let digit = |b| matches!(b, b'0'..=b'9' | b'a'..=b'f');
+    text.len() == 64 && text.bytes().all(digit)
+}
+
 /// What the builds in `<root>/local` for the project of `flake` left, the
 /// newest first. The caller holds the runtime lock, as every build does.
 pub(crate) fn earlier(root: &Path, flake: &Flake) -> Result<EarlierBuilds> {
