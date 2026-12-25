@@ -89,14 +89,17 @@ fn import(store: &SystemStore, object: &LocalObject) -> Result<std::path::PathBu
         .map_err(io::IntoInnerError::into_error)?;
     spool.rewind()?;
     let references: Vec<_> = object.references.iter().cloned().collect();
-    let path = store.import_nar(
+    let imported = store.import_nar(
         &object.store_path,
         size,
         &object.nar_hash,
         &references,
         io::BufReader::new(spool),
-    )?;
-    Ok(path)
+    );
+    imported.map_err(|error| {
+        let context = format!("cannot add {} to the store: {error}", object.store_path);
+        io::Error::new(error.kind(), context).into()
+    })
 }
 
 /// A caller root for each of `objects`, as an install receipt would be.

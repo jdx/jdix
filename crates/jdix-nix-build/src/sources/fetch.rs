@@ -12,7 +12,7 @@ use std::sync::OnceLock;
 // Room for several nixpkgs-sized inputs next to ordinary ones (matching
 // LockedFetchPolicy::default). Each archive is further limited by
 // LargeSource: 1 GiB on 64-bit (512 MiB on 32-bit), or 3 GiB if it stays in a
-// file, and 400,000 entries.
+// file, and 1,000,000 entries.
 #[cfg(target_pointer_width = "64")]
 const MAX_NAR_BYTES: usize = 4 << 30;
 #[cfg(not(target_pointer_width = "64"))]
@@ -176,7 +176,7 @@ impl FetchedSources {
     /// transport, unpacking or hash failure stops the whole set.
     ///
     /// Each archive is limited to `LargeSource::MAX_NAR` (1 GiB on 64-bit,
-    /// 512 MiB on 32-bit) of NAR bytes and 400,000 entries,
+    /// 512 MiB on 32-bit) of NAR bytes and 1,000,000 entries,
     /// which fits nixpkgs. With [SourceCache::spool] and
     /// [SourceCache::open_file], a downloaded archive, but no Git or
     /// substituted input, may have `LargeSource::MAX_FILE_NAR` (3 GiB on
@@ -187,7 +187,7 @@ impl FetchedSources {
     /// Each transfer is limited to its NAR limit plus a quarter and 1 MiB for
     /// archive overhead. Across all labels the limits are 4 GiB of NAR bytes
     /// (1 GiB on 32-bit targets) and 2,000,000 entries. An input over
-    /// `LargeSource::MAX_NAR` is counted after all others.
+    /// `LargeSource::MAX_NAR` or 400,000 entries is counted after all others.
     /// [super::FlakeSources::verify] accepts only 64 MiB in total. Gzip, xz and uncompressed tar archives
     /// are accepted. Linux and macOS also support zstd.
     pub fn fetch<R: Read>(
@@ -724,7 +724,7 @@ impl FetchedSources {
             }
             if budget.is_large(&archive) {
                 budget.reserve(&archive, copies);
-                large.push((archive, shared, hit, answered.get()));
+                large.push((archive, shared, hit, answered.get(), (kind, most)));
                 task.advance(1);
                 continue;
             }
@@ -756,8 +756,8 @@ impl FetchedSources {
         }
         budget.settle();
         // A download must not replace what an earlier fetch used.
-        large.sort_by_key(|(_, _, hit, _)| !hit);
-        for (archive, shared, _, answered) in large {
+        large.sort_by_key(|(_, _, hit, ..)| !hit);
+        for (archive, shared, _, answered, (kind, most)) in large {
             if budget.admit(&archive, shared.len()) {
                 for label in shared {
                     labels.insert(label.to_owned(), nars.len());
@@ -765,7 +765,7 @@ impl FetchedSources {
                 nars.push(archive);
                 continue;
             }
-            let err = too_much(&archive, shared[0], "one input", LargeSource::MAX_FILE_NAR);
+            let err = too_much(&archive, shared[0], kind, most);
             let reason = match err.reason() {
                 Some(reason) if accept.unavailable => reason,
                 _ => return Err(err.into()),
@@ -774,6 +774,7 @@ impl FetchedSources {
                 if answered {
                     unusable.insert(label.to_owned());
                 }
+                infos.remove(label);
                 unavailable.insert(label.to_owned(), reason.clone());
             }
         }
@@ -1192,8 +1193,9 @@ fn stays_in_file(location: &Location, cache: &dyn SourceCache) -> bool {
 // Why an input that was read can't be used.
 fn too_much(archive: &PinnedArchive, label: &str, kind: &str, most: usize) -> Failure {
     Failure::limit(BuildError::Invalid(format!(
-        "source node {label:?}: unpacks to {} MiB, too much beside the other inputs",
-        archive.nar_size() >> 20
+        "source node {label:?}: unpacks to {} MiB and {} entries, too much beside the other inputs",
+        archive.nar_size() >> 20,
+        archive.entries()
     )))
     .naming_limits(kind, most)
 }

@@ -212,7 +212,7 @@ where
         budget.fetches -= 1;
         let limits = TarballLimits {
             nar_bytes: budget.nar_bytes.min(LargeSource::MAX_NAR),
-            entries: budget.entries,
+            entries: budget.entries.min(TarballLimits::default().entries),
         };
         // Names the cached copy, if it is damaged.
         let mut damaged = None;

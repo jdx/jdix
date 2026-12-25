@@ -687,7 +687,7 @@ fn snapshot_within(
     out: &mut Vec<u8>,
     admit: &mut dyn FnMut(u64) -> io::Result<()>,
 ) -> io::Result<()> {
-    let mut remaining = crate::nar::MAX_NODES;
+    let mut remaining = crate::nar::MAX_SOURCE_NODES;
     entry(root, &mut Vec::new(), out, 0, &mut remaining, admit)
 }
 
@@ -880,7 +880,7 @@ fn entries(mut rest: &[u8]) -> Option<Vec<Recorded<'_>>> {
             relative,
             bytes: &start[..start.len() - rest.len()],
         });
-        if entries.len() > crate::nar::MAX_NODES {
+        if entries.len() > crate::nar::MAX_SOURCE_NODES {
             return None;
         }
     }

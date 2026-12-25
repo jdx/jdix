@@ -223,7 +223,7 @@ fn only_an_unusable_response_has_a_warning() {
         (inputs, cache.0.borrow().len())
     };
     let over_limit = format!(
-        "source archive content exceeds size limit (limits: {} and 400,000 entries for one input, \
+        "source archive content exceeds size limit (limits: {} and 1,000,000 entries for one input, \
          {} GiB and 2,000,000 entries for all inputs)",
         if LargeSource::MAX_NAR == 1 << 30 {
             "1 GiB"
@@ -775,32 +775,48 @@ fn fetch_tree(
     found
 }
 
+// One archive holds at most this many entries. All labels together have twice as many.
+const MOST: usize = 1_000_000;
+
+fn unavailable_tree(nar: &[u8], copies: usize, reason: &str) {
+    let hash = nar_hash(nar);
+    for found in fetch_tree(&tree_lock(&hash, copies), &hash, nar) {
+        let found = found.unwrap();
+        assert_eq!(found.len(), copies, "{found:?}");
+        assert!(found["tree0"].contains(reason), "{found:?}");
+    }
+}
+
 #[test]
 fn a_cached_tree_over_an_entry_limit_is_unavailable() {
-    // One archive holds at most 400,000 entries. All labels together have
-    // 2,000,000, so six labels leave fewer for a source that they share.
-    let limit = 400_000;
-    for (nar, copies) in [(wide(limit), 1), (wide(limit - 1), 6)] {
-        let hash = nar_hash(&nar);
-        let lock = tree_lock(&hash, copies);
-        for found in fetch_tree(&lock, &hash, &nar) {
-            let found = found.unwrap();
-            assert_eq!(found.len(), copies, "{found:?}");
-            assert!(found["tree0"].contains("entry limit"), "{found:?}");
-        }
-    }
-    let full = wide(limit - 1);
+    unavailable_tree(&wide(MOST), 1, "entry limit");
+}
+
+#[test]
+fn labels_that_share_a_tree_divide_the_entries() {
+    unavailable_tree(&wide(399_999), 6, "entry limit");
+}
+
+#[test]
+fn a_cached_tree_with_the_most_entries_does_not_take_the_room_of_the_others() {
+    let full = wide(MOST - 1);
     let hash = nar_hash(&full);
     for found in fetch_tree(&tree_lock(&hash, 1), &hash, &full) {
         assert!(found.unwrap().is_empty());
     }
+    // Two would leave nothing for the third input.
+    unavailable_tree(
+        &full,
+        2,
+        "1000000 entries, too much beside the other inputs",
+    );
 }
 
 #[test]
 fn a_cached_tree_that_is_wrong_is_not_over_a_limit() {
     // Too many entries do not excuse other bytes than the pinned ones.
     let wrong = sri(b"other bytes");
-    let mut cases = vec![(wide(400_000), wrong)];
+    let mut cases = vec![(wide(MOST), wrong)];
     // The depth limit and malformed data past many entries stay errors.
     let deep = nested(65);
     let mut trailing = wide(3);

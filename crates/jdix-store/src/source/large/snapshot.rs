@@ -122,8 +122,14 @@ impl SourceSnapshot {
     /// already enforced the large archive byte limit and hashed these bytes.
     /// The index holds offsets of link targets, not copies of them.
     pub fn index(&self) -> io::Result<LargeSource<'_>> {
-        VerifiedSource::index(&self.nar, self.digest, self.nar.len(), RootPolicy::Output)
-            .map(LargeSource::untraced)
+        VerifiedSource::index(
+            &self.nar,
+            self.digest,
+            self.nar.len(),
+            RootPolicy::Output,
+            crate::nar::MAX_NODES,
+        )
+        .map(LargeSource::untraced)
     }
 }
 

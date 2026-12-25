@@ -323,6 +323,10 @@ fn publish_verified_nar(
     let nar_hash = nix_hash(&digest);
     let links = nar::Links {
         store,
+        max_nodes: match system {
+            true => crate::nar::MAX_NODES,
+            false => crate::nar::MAX_SOURCE_NODES,
+        },
         dependencies: HashSet::new(),
         verbatim,
         check_root_reference: true,
@@ -515,6 +519,7 @@ fn replace_object<R: Read>(
     let path = store.join(name);
     let links = nar::Links {
         store,
+        max_nodes: crate::nar::MAX_NODES,
         dependencies: HashSet::new(),
         verbatim: true,
         check_root_reference: true,
@@ -711,6 +716,9 @@ pub(crate) fn import_verbatim<R: Read>(
     let path = store.join(basename);
     let links = nar::Links {
         store,
+        // Even for a source in the closure. Collecting garbage in jdix 1.4 and
+        // 1.5 fails for the whole store if one object has more.
+        max_nodes: crate::nar::MAX_NODES,
         dependencies: HashSet::new(),
         verbatim: true,
         check_root_reference: false,
@@ -1185,6 +1193,7 @@ impl Client {
                 let path = store.join(name);
                 let links = nar::Links {
                     store: &store,
+                    max_nodes: crate::nar::MAX_NODES,
                     dependencies: object
                         .references
                         .iter()
@@ -1250,6 +1259,7 @@ impl Client {
                 let path = store.join(name);
                 let links = nar::Links {
                     store: &store,
+                    max_nodes: crate::nar::MAX_NODES,
                     dependencies: object
                         .references
                         .iter()
@@ -2792,6 +2802,7 @@ pub(crate) fn verify_inventory_object(store: &Path, object: &Object) -> io::Resu
 pub(crate) fn verify_inventory_tree(store: &Path, object: &Object, shared: bool) -> io::Result<()> {
     let links = nar::Links {
         store,
+        max_nodes: crate::nar::MAX_NODES,
         dependencies: object
             .references
             .iter()

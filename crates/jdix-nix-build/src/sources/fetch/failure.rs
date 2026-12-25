@@ -109,7 +109,7 @@ impl Failure {
         };
         let entries = match kind {
             super::FILE => "",
-            _ => " and 400,000 entries",
+            _ => " and 1,000,000 entries",
         };
         let limits = format!(
             "(limits: {}{entries} for {kind}, {} and 2,000,000 entries for all inputs)",

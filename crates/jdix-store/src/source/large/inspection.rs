@@ -127,19 +127,23 @@ impl TarballLimits {
             failed: false,
             cut_off: false,
         };
-        let decoded = nar::decode(BufReader::with_capacity(64 << 10, &mut stream), |root| {
-            if !matches!(root, Root::Directory) {
-                return Err(invalid("expected a source directory"));
-            }
-            Ok(Scan {
-                nodes: Vec::new(),
-                select,
-                file: None,
-                entries: self.entries,
-                paths: MAX_PATH_BYTES,
-                links: MAX_LINK_BYTES,
-            })
-        });
+        let decoded = nar::decode(
+            BufReader::with_capacity(64 << 10, &mut stream),
+            self.max_nodes(),
+            |root| {
+                if !matches!(root, Root::Directory) {
+                    return Err(invalid("expected a source directory"));
+                }
+                Ok(Scan {
+                    nodes: Vec::new(),
+                    select,
+                    file: None,
+                    entries: self.entries,
+                    paths: MAX_PATH_BYTES,
+                    links: MAX_LINK_BYTES,
+                })
+            },
+        );
         // Report too many entries only for the pinned archive.
         let decoded = match decoded {
             Err(limit) if LimitExceeded::is_in(&limit) && !stream.failed => {

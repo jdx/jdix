@@ -329,14 +329,14 @@ impl<'a> VerifiedSource<'a> {
     /// 32 MiB total indexed path bytes. Bound incoming transfers independently.
     pub fn verify(nar: &'a [u8], nar_hash: &str) -> io::Result<Self> {
         // Preserve the original bound. Targets are already part of the NAR.
-        Self::verify_bounded(nar, nar_hash, MAX_NAR, nar.len())
+        Self::verify_bounded(nar, nar_hash, MAX_NAR, nar.len(), nar::MAX_NODES)
     }
 
     /// Verify a NAR containing exactly one non-executable regular file.
     /// Read its contents with `file("")`.
     pub fn verify_file(nar: &'a [u8], nar_hash: &str) -> io::Result<Self> {
         let digest = Self::check_digest(nar, nar_hash, MAX_NAR)?;
-        Self::index(nar, digest, 0, RootPolicy::File)
+        Self::index(nar, digest, 0, RootPolicy::File, nar::MAX_NODES)
     }
 
     fn verify_bounded(
@@ -344,9 +344,10 @@ impl<'a> VerifiedSource<'a> {
         nar_hash: &str,
         max_nar: usize,
         link_bytes: usize,
+        max_nodes: usize,
     ) -> io::Result<Self> {
         let digest = Self::check_digest(nar, nar_hash, max_nar)?;
-        Self::index(nar, digest, link_bytes, RootPolicy::Directory)
+        Self::index(nar, digest, link_bytes, RootPolicy::Directory, max_nodes)
     }
 
     fn check_digest(nar: &[u8], nar_hash: &str, max_nar: usize) -> io::Result<[u8; 32]> {
@@ -373,8 +374,10 @@ impl<'a> VerifiedSource<'a> {
         digest: [u8; 32],
         link_bytes: usize,
         policy: RootPolicy,
+        max_nodes: usize,
     ) -> io::Result<Self> {
-        let scan = Scan::decode(&mut io::Cursor::new(nar), link_bytes, policy, false)?;
+        let input = &mut io::Cursor::new(nar);
+        let scan = Scan::decode(input, link_bytes, policy, false, max_nodes)?;
         Ok(Self::from_parts(
             digest,
             nar.len(),
@@ -516,7 +519,7 @@ pub fn check_local_links(nar: &[u8]) -> io::Result<()> {
         }
     }
 
-    nar::decode(nar, |_| Ok(LocalLinks)).map(drop)
+    nar::decode(nar, nar::MAX_SOURCE_NODES, |_| Ok(LocalLinks)).map(drop)
 }
 
 // Input that knows the archive offset of its next byte. Each indexed
@@ -589,8 +592,9 @@ impl Scan {
         link_bytes: usize,
         policy: RootPolicy,
         copy_links: bool,
+        max_nodes: usize,
     ) -> io::Result<Self> {
-        let mut scan = nar::decode(&mut *input, |root| match root {
+        let mut scan = nar::decode(&mut *input, max_nodes, |root| match root {
             Root::Directory | Root::Symlink if policy == RootPolicy::File => {
                 Err(invalid("expected a regular file NAR"))
             }
