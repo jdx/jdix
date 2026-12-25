@@ -971,10 +971,12 @@ fn dev_shell_plan(
     }
     let identity = format!("devshell:{}", closure.drv_path);
     if let Some(saved) = runtime.read_for::<Saved>(&identity)? {
-        return saved
+        let plan = saved
             .receipt
             .replay(snapshot, closure, &session.client.borrow(), &runtime.store)
-            .map_err(|err| crate::realise::receipt_replay_error(&closure.drv_path, err));
+            .map_err(|err| crate::realise::receipt_replay_error(&closure.drv_path, err))?;
+        session.keep_replayed(saved.receipt.narinfos());
+        return Ok(plan);
     }
     let substituter = session.substituter();
     let result = session.repairing(&runtime.store, || {

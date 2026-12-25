@@ -1416,6 +1416,14 @@ impl Session {
         )
     }
 
+    /// Keep the narinfos of a receipt that was just replayed, as jdix 1.5 and
+    /// earlier have only the receipt. The caller holds the [Runtime].
+    pub(crate) fn keep_replayed<'a>(&self, narinfos: impl Iterator<Item = (&'a str, &'a str)>) {
+        let narinfos = narinfos.map(|(key, text)| (key, text.as_bytes()));
+        let kept = Narinfos::new(&self.root).keep(&self.client.borrow(), narinfos);
+        report_kept(kept, &*self.report);
+    }
+
     fn realise_with<'a>(
         &self,
         flake: &Flake,
@@ -1458,6 +1466,7 @@ impl Session {
             ) {
                 Ok(report) => {
                     task.finish();
+                    self.keep_replayed(receipt.narinfos());
                     let path = selected(&report, &logical)?;
                     drop(runtime);
                     self.maybe_auto_gc();
@@ -1487,6 +1496,7 @@ impl Session {
             ) {
                 Ok(report) => {
                     task.finish();
+                    self.keep_replayed(saved.receipt.narinfos());
                     substituted = Some((report, saved.receipt, false));
                 }
                 // A stale or unverifiable receipt vouches for nothing.
@@ -1996,9 +2006,8 @@ impl Substituter {
     /// The caller holds the [Runtime]. A failure costs only that.
     pub(crate) fn keep_narinfos(&self, report: &dyn Reporter) {
         let seen = std::mem::take(&mut *self.seen.lock().unwrap_or_else(PoisonError::into_inner));
-        if let Err(err) = self.narinfos.keep(&self.client, &seen) {
-            report.debug(&format!("keeping signed metadata for offline use: {err}"));
-        }
+        let seen = seen.iter().map(|(key, bytes)| (&**key, &**bytes));
+        report_kept(self.narinfos.keep(&self.client, seen), report);
     }
 
     pub(crate) fn flush_debug(self, report: &dyn Reporter) {
@@ -2009,6 +2018,12 @@ impl Substituter {
         {
             report.debug(&msg);
         }
+    }
+}
+
+fn report_kept(kept: Result<()>, report: &dyn Reporter) {
+    if let Err(err) = kept {
+        report.debug(&format!("keeping signed metadata for offline use: {err}"));
     }
 }
 

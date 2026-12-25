@@ -72,6 +72,13 @@ impl LocalFlake {
 }
 
 impl DevShellReceipt {
+    /// The narinfos that this holds, by key (`<hash>.narinfo`), as the caches
+    /// sent them. Only a successful replay has checked them.
+    pub fn narinfos(&self) -> impl Iterator<Item = (&str, &str)> {
+        let narinfos = self.narinfos.iter();
+        narinfos.map(|(key, text)| (key.as_str(), text.as_str()))
+    }
+
     /// Reconstruct the plan offline from the same authenticated snapshot and
     /// closure. Reverify signed metadata, installed trees and source identities.
     /// The snapshot and evaluator supply local sources. Missing cache objects
