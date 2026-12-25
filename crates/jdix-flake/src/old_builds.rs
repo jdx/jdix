@@ -19,6 +19,7 @@ use crate::{Error, Result, imports, projects};
 use jdix_core::FileLock;
 use jdix_nix_build::{BuildError, LocalBuildReceipt};
 use rustix::fs::FlockOperation;
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File};
 use std::io;
@@ -205,6 +206,7 @@ pub(crate) fn auto_collect(
     }
     collected.triggered_by_low_space = missing.is_some();
     let grace = Duration::from_secs(policy.grace_secs);
+    let closed = RefCell::new(BTreeMap::new());
     let find = || {
         // Another process can have noted a use while this one waited for its turn.
         let now = now + start.elapsed();
@@ -213,7 +215,7 @@ pub(crate) fn auto_collect(
         let mut builds = list(root, now, |dir| {
             (true, rooted.iter().any(|rooted| rooted == dir))
         })?;
-        builds.extend(evaluated(root, now)?);
+        builds.extend(evaluated(root, now, &mut closed.borrow_mut())?);
         let last = Last::of(&builds);
         let mut old: Vec<_> = (builds.iter().filter(|build| !build.live))
             .filter(|build| {
@@ -243,6 +245,7 @@ pub(crate) fn auto_collect(
         })
     };
     let deleted = delete(root, locks, &left, most, &mut collected, &find);
+    collected.errors.extend(closed.take().into_values());
     if due != Due::NotYet {
         // Without it, the next command looks again.
         let _ = stamp(root, now, due);
@@ -558,37 +561,57 @@ fn list(root: &Path, now: SystemTime, state: impl Fn(&Path) -> (bool, bool)) -> 
 }
 
 /// What evaluations built in `root`. The last use is all that counts for it.
-fn evaluated(root: &Path, now: SystemTime) -> Result<Vec<Build>> {
+///
+/// One that can't be read stays, and says nothing about the others. It is added to
+/// `closed` with the reason.
+fn evaluated(
+    root: &Path,
+    now: SystemTime,
+    closed: &mut BTreeMap<PathBuf, Error>,
+) -> Result<Vec<Build>> {
     let mut found = Vec::new();
     let entries = entries(root, imports::is_import)?.into_iter();
     for Entry { name, dir, .. } in entries.filter(|entry| entry.made) {
-        let modified = modified(&dir)?;
-        let notes = projects::notes(&dir).map_err(|err| unreadable(&dir, err))?;
-        let mut times: Vec<_> = notes.used.iter().map(|(_, time)| *time).collect();
-        // One that was killed before it had a note.
-        let unrecorded = times.is_empty();
-        times.extend(modified);
-        let ahead = times.iter().any(|time| *time > now);
-        times.retain(|time| *time <= now);
-        // A command that has read it can still build with it.
-        let lock = File::open(&dir).map_err(|err| unreadable(&dir, err))?;
-        let read = rustix::fs::flock(&lock, FlockOperation::NonBlockingLockExclusive).is_err();
-        found.push(Build {
-            name,
-            dir,
-            finished: false,
-            live: read,
-            in_use: read,
-            unrecorded,
-            doubtful: ahead,
-            ahead,
-            notes: BTreeMap::new(),
-            used: times.into_iter().max().unwrap_or(SystemTime::UNIX_EPOCH),
-            modified: modified.unwrap_or(SystemTime::UNIX_EPOCH),
-            seen: notes.seen.filter(|seen| *seen <= now),
-        });
+        match evaluation(name, &dir, now) {
+            Ok(build) => found.push(build),
+            Err(err) => {
+                closed.insert(dir, err);
+            }
+        }
     }
     Ok(found)
+}
+
+fn evaluation(name: String, dir: &Path, now: SystemTime) -> Result<Build> {
+    let modified = modified(dir)?;
+    let notes = projects::notes(dir).map_err(|err| unreadable(dir, err))?;
+    let mut times: Vec<_> = notes.used.iter().map(|(_, time)| *time).collect();
+    // One that was killed before it had a note.
+    let unrecorded = times.is_empty();
+    times.extend(modified);
+    let ahead = times.iter().any(|time| *time > now);
+    times.retain(|time| *time <= now);
+    // A command that has read it can still build with it.
+    let lock = File::open(dir).map_err(|err| unreadable(dir, err))?;
+    let read = rustix::fs::flock(&lock, FlockOperation::NonBlockingLockExclusive).is_err();
+    if !read {
+        // Given up explicitly, whichever program another thread starts now.
+        drop(FileLock::held(lock));
+    }
+    Ok(Build {
+        name,
+        dir: dir.to_owned(),
+        finished: false,
+        live: read,
+        in_use: read,
+        unrecorded,
+        doubtful: ahead,
+        ahead,
+        notes: BTreeMap::new(),
+        used: times.into_iter().max().unwrap_or(SystemTime::UNIX_EPOCH),
+        modified: modified.unwrap_or(SystemTime::UNIX_EPOCH),
+        seen: notes.seen.filter(|seen| *seen <= now),
+    })
 }
 
 /// A directory in `local` that looks like that of a build.
@@ -1727,6 +1750,7 @@ mod tests {
         // As a session has it that evaluated and builds next.
         let session = File::open(&read).unwrap();
         rustix::fs::flock(&session, FlockOperation::NonBlockingLockShared).unwrap();
+        let session = FileLock::held(session);
         assert_eq!(root.auto(0, Some(0)), 1);
         assert!(read.exists() && !old.exists() && last.exists());
         // An evaluation holds the runtime lock while it reads.
@@ -1783,6 +1807,28 @@ mod tests {
         // Not even a note is left there.
         assert!(!other.join("seen").exists());
         assert!(root.has_import_record("other"));
+    }
+
+    #[test]
+    fn an_evaluation_that_can_not_be_read_is_named_and_keeps_no_other() {
+        let root = Root::new();
+        let closed = root.import("closed", 50);
+        let old = root.import("old", 50);
+        let build = root.build("build", 50, &[("a", 50)]);
+        fs::set_permissions(&closed, fs::Permissions::from_mode(0o300)).unwrap();
+        // Nothing is closed to root.
+        if fs::read_dir(&closed).is_ok() {
+            return;
+        }
+        root.looked();
+        let policy = AutoGcPolicy::default();
+        let now = root.now + Duration::from_secs(60);
+        let collected = auto_collect(&root.path, &policy, now, &|_| None).unwrap();
+        assert_eq!((collected.deleted, collected.errors.len()), (2, 1));
+        let said = format!("cannot read {}: ", closed.display());
+        assert!(collected.errors[0].to_string().starts_with(&said));
+        assert!(closed.exists() && !old.exists() && !build.exists());
+        fs::set_permissions(&closed, fs::Permissions::from_mode(0o700)).unwrap();
     }
 
     #[test]

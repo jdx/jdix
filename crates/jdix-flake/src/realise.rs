@@ -90,7 +90,7 @@ pub struct Session {
     pub(crate) finished: RefCell<crate::imports::Finished>,
     // The directories of those, each with a shared lock, so that no collection
     // takes one away before a build has its copy.
-    pub(crate) reading: RefCell<BTreeMap<PathBuf, std::fs::File>>,
+    pub(crate) reading: RefCell<BTreeMap<PathBuf, jdix_core::FileLock>>,
     // Saved evaluations of local flakes, opened on first use. None when the
     // directory cannot be used, which only costs evaluations.
     evaluations: OnceCell<Option<ActivationCache>>,

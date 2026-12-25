@@ -14,6 +14,7 @@ use crate::projects::Usage;
 use crate::realise::{FINISHED, Local, Runtime, Send, Session, Shared};
 use crate::source::Flake;
 use crate::{Error, Result, nix_config};
+use jdix_core::FileLock;
 use jdix_core::progress::Task;
 use jdix_nix_build::{
     BuildCache, BuildDirs, BuildError, FetchedSources, FinishedBuilds, FlakeClosure,
@@ -204,10 +205,9 @@ impl<'a> Imports<'a> {
         if let Ok(dir) = std::fs::File::open(work)
             && rustix::fs::flock(&dir, FlockOperation::NonBlockingLockShared).is_ok()
         {
-            self.session
-                .reading
-                .borrow_mut()
-                .insert(work.to_owned(), dir);
+            let lock = FileLock::held(dir);
+            let mut reading = self.session.reading.borrow_mut();
+            reading.insert(work.to_owned(), lock);
         }
         let mut finished = self.session.finished.borrow_mut();
         finished.add(self.flake, receipt, &work.join("builds"));
