@@ -402,11 +402,12 @@ pub fn remove_damaged(store: &Path, store_path: &str) -> io::Result<bool> {
     owner::ownership(&path, true)?.require_own()?;
     fingerprint::forget_one(&store, name)?;
     if meta.is_dir() {
-        // Under a stage's name, a later install clears what is left.
+        // Under a stage's name, a later install clears what is left. The object
+        // is sealed, and macOS 15 refuses a plain rename of it.
         let stage = tempfile::Builder::new()
             .prefix(STAGE_PREFIX)
             .rand_bytes(40 - STAGE_PREFIX.len())
-            .make_in(&store, |stage| fs::rename(&path, stage))?;
+            .make_in(&store, |stage| jdix_core::sealed::rename(&path, stage))?;
         let (_, stage) = stage.into_parts();
         #[cfg(test)]
         if CRASH_REMOVING.take() {
