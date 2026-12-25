@@ -716,8 +716,8 @@ pub(crate) fn import_verbatim<R: Read>(
     let path = store.join(basename);
     let links = nar::Links {
         store,
-        // Even for a source in the closure. Collecting garbage in jdix 1.4 and
-        // 1.5 fails for the whole store if one object has more.
+        // Even for a source in the closure. Collecting garbage, in released versions
+        // too, fails for the whole store if one object has more.
         max_nodes: crate::nar::MAX_NODES,
         dependencies: HashSet::new(),
         verbatim: true,
