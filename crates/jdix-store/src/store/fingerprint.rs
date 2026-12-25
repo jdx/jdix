@@ -456,6 +456,16 @@ pub(crate) fn forget_all(store: &Path) -> io::Result<()> {
     result
 }
 
+/// Remove the fingerprint of the object `name` in `store`, if there is one.
+/// The caller holds the store exclusively.
+pub(super) fn forget_one(store: &Path, name: &str) -> io::Result<()> {
+    let directory = directory(store)?;
+    match forget(&directory, &directory.join(name)) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
+}
+
 /// Remove what installs record in the fingerprint `directory`: manifests,
 /// and the temporary files and settle probes an interrupted install leaves.
 /// Anything else there is not ours and stays, and so does the directory.

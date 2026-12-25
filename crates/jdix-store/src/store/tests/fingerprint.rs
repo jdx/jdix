@@ -65,6 +65,19 @@ impl Fixture {
     }
 }
 
+/// Make every directory in the tree writable, for edits and for cleaning up.
+fn make_writable(path: &Path, depth: usize) -> io::Result<()> {
+    assert!(depth <= 4 * crate::nar::MAX_DEPTH);
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    for entry in fs::read_dir(path)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            make_writable(&entry.path(), depth + 1)?;
+        }
+    }
+    Ok(())
+}
+
 impl Drop for Fixture {
     fn drop(&mut self) {
         let _ = make_writable(&self.store, 0);
@@ -1171,4 +1184,94 @@ fn a_symlink_root_is_recorded_on_publish_and_reused_without_hashing() {
     assert!(manifests::directory(&store).unwrap().join(NAME).exists());
     assert_eq!(reuse(), 0);
     make_writable(&store.join(&DEP[PREFIX.len()..]), 0).unwrap();
+}
+
+/// An object that no longer has its signed contents fails every install, until
+/// it is removed. The next install downloads it.
+#[test]
+fn a_damaged_object_is_removed_with_its_fingerprint() {
+    let fixture = Fixture::new();
+    Fixture::settle();
+    fixture.edit(b"DATA");
+    assert!(fixture.install().is_err());
+    let root = format!("{PREFIX}{NAME}");
+    assert!(remove_damaged(&fixture.store, &root).unwrap());
+    assert!(!fixture.object().exists());
+    assert!(!fixture.manifest().exists());
+    assert!(!remove_damaged(&fixture.store, &root).unwrap());
+    assert_eq!(fixture.reuse().unwrap(), 0);
+    assert_eq!(fs::read(fixture.object().join("bin")).unwrap(), b"data");
+    // A directory without permissions hides nothing.
+    fs::set_permissions(fixture.object(), fs::Permissions::from_mode(0o000)).unwrap();
+    assert!(fixture.install().is_err());
+    assert!(remove_damaged(&fixture.store, &root).unwrap());
+    assert_eq!(fixture.reuse().unwrap(), 0);
+
+    for bad in ["/nix/store/../store", NAME, "/nix/store/x"] {
+        assert!(remove_damaged(&fixture.store, bad).is_err(), "{bad}");
+    }
+    fs::create_dir(fixture.store.join(".mise-pkg-roots-v1")).unwrap();
+    assert!(remove_damaged(&fixture.store, &root).is_err());
+    assert!(fixture.object().exists());
+}
+
+/// If the process dies while it removes an object, the object is already gone
+/// from its path, and the next install clears the rest.
+#[test]
+fn an_interrupted_removal_leaves_no_object() {
+    let fixture = Fixture::new();
+    CRASH_REMOVING.set(true);
+    assert!(remove_damaged(&fixture.store, &format!("{PREFIX}{NAME}")).is_err());
+    assert!(!fixture.object().exists());
+    assert!(!fixture.manifest().exists());
+    assert_eq!(fs::read_dir(&fixture.store).unwrap().count(), 1);
+    assert_eq!(fixture.reuse().unwrap(), 0);
+    let names: Vec<_> = fs::read_dir(&fixture.store)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(names, [NAME]);
+}
+
+/// An edit can make an object deeper than any that an install accepts. It goes
+/// all the same, at once or after an interruption, and nothing that a link in
+/// it points to does.
+#[test]
+fn a_damaged_object_of_any_depth_is_removed() {
+    let fixture = Fixture::new();
+    let root = format!("{PREFIX}{NAME}");
+    let outside = tempfile::tempdir().unwrap();
+    fs::write(outside.path().join("file"), "mine").unwrap();
+    for interrupted in [false, true] {
+        fs::set_permissions(fixture.object(), fs::Permissions::from_mode(0o755)).unwrap();
+        let mut path = fixture.object();
+        for _ in 0..3 * crate::nar::MAX_DEPTH {
+            path.push("d");
+            fs::create_dir(&path).unwrap();
+        }
+        std::os::unix::fs::symlink(outside.path(), path.join("link")).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o555)).unwrap();
+        // Still too deep for anything that reads it as an object.
+        assert!(fixture.install().is_err());
+        CRASH_REMOVING.set(interrupted);
+        let removed = remove_damaged(&fixture.store, &root);
+        assert_eq!(removed.is_err(), interrupted, "{removed:?}");
+        assert_eq!(fixture.reuse().unwrap(), 0);
+        assert_eq!(fs::read_dir(&fixture.store).unwrap().count(), 1);
+    }
+    assert!(outside.path().join("file").exists());
+}
+
+/// Removal waits for an install that holds the store, as in another process.
+#[test]
+fn removal_waits_for_running_installs() {
+    let fixture = Fixture::new();
+    let install = private_dir(&fixture.store).unwrap();
+    let (store, root) = (fixture.store.clone(), format!("{PREFIX}{NAME}"));
+    let removal = std::thread::spawn(move || remove_damaged(&store, &root));
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(fixture.object().exists());
+    drop(install);
+    assert!(removal.join().unwrap().unwrap());
+    assert!(!fixture.object().exists());
 }

@@ -918,12 +918,65 @@ struct Signed {
 }
 
 #[derive(Serialize, Deserialize)]
-struct Local {
+pub(crate) struct Local {
+    /// Of the receipt. Empty for a development shell, which keeps none.
     pin: String,
     /// The kept prefix that has the build relocated, if a build kept one.
     /// jdix 1.4 and earlier never recorded it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     prefix: Option<String>,
+    /// What the build uses from [Runtime::store]. Without this, as for every
+    /// build of jdix 1.5 and earlier, its own store has all its objects.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    shared: Option<Shared>,
+}
+
+impl Local {
+    /// The record that keeps what a development shell's inputs were built from.
+    pub(crate) fn shell(shared: Shared) -> Self {
+        Self {
+            pin: String::new(),
+            prefix: None,
+            shared: Some(shared),
+        }
+    }
+}
+
+/// Signed objects in [Runtime::store] that a local build uses. The automatic
+/// collection keeps them while the build's directory exists.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Shared {
+    /// The name of the build's directory in `<root>/local`.
+    pub(crate) build: String,
+    /// Their full store paths.
+    pub(crate) objects: BTreeSet<String>,
+}
+
+impl Shared {
+    pub(crate) fn new(build: String, plan: &ClosurePlan) -> Self {
+        let objects = plan.signed_objects().map(|o| o.store_path.clone());
+        Self {
+            build,
+            objects: objects.collect(),
+        }
+    }
+
+    /// Whether the build is still there, in `root`.
+    pub(crate) fn is_live(&self, root: &Path) -> Result<bool> {
+        if self.build.is_empty()
+            || !self
+                .build
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            return Err(Error::msg("invalid build name in a jdix receipt"));
+        }
+        match root.join("local").join(&self.build).symlink_metadata() {
+            Ok(meta) => Ok(meta.is_dir()),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(err) => Err(err.into()),
+        }
+    }
 }
 
 /// Receipts for one identity, under an exclusive lock on the runtime
@@ -1412,15 +1465,17 @@ impl Session {
         if substituted.is_none() && !fixed {
             let task = Task::start(format!("substituting {}", short_name(&logical)));
             let substituter = self.substituter();
-            let result = ClosurePlan::substitute_recorded_concurrent(
-                closure,
-                name,
-                &self.client.borrow(),
-                &runtime.store,
-                &prefix,
-                &prefix,
-                |key| substituter.get(key),
-            );
+            let result = self.repairing(&runtime.store, || {
+                ClosurePlan::substitute_recorded_concurrent(
+                    closure,
+                    name,
+                    &self.client.borrow(),
+                    &runtime.store,
+                    &prefix,
+                    &prefix,
+                    |key| substituter.get(key),
+                )
+            });
             substituter.flush_debug(&*self.report);
             substituted = result?.map(|(report, receipt)| (report, receipt, true));
             // A miss is not a failure: the build below takes over.
@@ -1568,6 +1623,9 @@ impl Session {
                 .with_fixed_builders()
                 .with_inputs(inputs)
                 .with_fetches(fetches);
+            if saved.shared.is_some() {
+                options = options.with_signed_store(&runtime.store);
+            }
             if let Some(cores) = self.settings.cores {
                 options = options.with_cores(cores);
             }
@@ -1622,7 +1680,8 @@ impl Session {
             .with_public_go_proxy(&go_proxy)
             .with_fixed_builders()
             .with_inputs(inputs)
-            .with_fetches(fetches);
+            .with_fetches(fetches)
+            .with_signed_store(&runtime.store);
         if let Some(cores) = self.settings.cores {
             options = options.with_cores(cores);
         }
@@ -1630,19 +1689,21 @@ impl Session {
             options = options.with_max_jobs(max_jobs);
         }
         let substituter = self.substituter();
-        let recorded = flake.snapshot.plan_recorded_concurrent(
-            closure,
-            name,
-            &self.client.borrow(),
-            jdix_nix_build::BuildDirs::new(&store, &builds),
-            options,
-            |key: &str| {
-                if key == missing {
-                    return Err(io::ErrorKind::NotFound.into());
-                }
-                substituter.get(key)
-            },
-        );
+        let recorded = self.repairing(&runtime.store, || {
+            flake.snapshot.plan_recorded_concurrent(
+                closure,
+                name,
+                &self.client.borrow(),
+                jdix_nix_build::BuildDirs::new(&store, &builds),
+                options,
+                |key: &str| {
+                    if key == missing {
+                        return Err(io::ErrorKind::NotFound.into());
+                    }
+                    substituter.get(key)
+                },
+            )
+        });
         substituter.flush_debug(&*self.report);
         let recorded = recorded?;
         self.warn_skipped(flake, inputs);
@@ -1652,6 +1713,7 @@ impl Session {
         self.check_network_trust(flake, recorded.plan())?;
         check_sandbox_for_plan(recorded.plan().builds(), require_sandbox)?;
         announce(&*self.report, recorded.plan());
+        let shared = Shared::new(key, recorded.plan());
         let mut send = self.sender();
         let (package, receipt) = self.asking_for_go_modules(flake, |ask| {
             recorded.realize_trusted_choosing(|request| send(request), ask)
@@ -1670,8 +1732,61 @@ impl Session {
             prefix: (keep && path.is_ok())
                 .then(|| self.reusable_prefix(&dir))
                 .flatten(),
+            shared: Some(shared),
         })?;
         path
+    }
+
+    /// Run `install`, which installs signed objects into the shared `store`. If
+    /// it refuses one there because it is damaged, remove that one and run it
+    /// again, which downloads it. The caller holds the [Runtime], which keeps
+    /// out every build that could be using the object.
+    pub(crate) fn repairing<T>(
+        &self,
+        store: &Path,
+        mut install: impl FnMut() -> std::result::Result<T, jdix_nix_build::BuildError>,
+    ) -> Result<T> {
+        use jdix_nix_build::BuildError::Cache;
+        let mut repaired = BTreeSet::new();
+        loop {
+            let (path, source) = match install() {
+                Err(Cache(jdix_store::Error::Store { path, source })) => (path, source),
+                result => return result.map_err(Error::from),
+            };
+            let there = path
+                .strip_prefix("/nix/store/")
+                .map(|name| store.join(name))
+                .filter(|there| there.symlink_metadata().is_ok());
+            let damaged = matches!(
+                source.kind(),
+                io::ErrorKind::InvalidData | io::ErrorKind::PermissionDenied
+            );
+            let Some(there) = there.filter(|_| damaged && !repaired.contains(&path)) else {
+                return Err(jdix_nix_build::BuildError::from(jdix_store::Error::Store {
+                    path,
+                    source,
+                })
+                .into());
+            };
+            // A cache on this machine can still have it.
+            let local = |base: &String| base.starts_with("file://");
+            if self.settings.offline && !self.substituters.borrow().iter().any(local) {
+                return Err(Error::msg(format!(
+                    "{path} is damaged ({source}) in {}, and jdix can't download it again offline",
+                    there.display()
+                )));
+            }
+            jdix_store::remove_damaged(store, &path).map_err(|err| {
+                Error::msg(format!(
+                    "{path} is damaged ({source}), and {} could not be removed: {err}",
+                    there.display()
+                ))
+            })?;
+            self.report.warn(&format!(
+                "{path} was damaged ({source}); downloading it again"
+            ));
+            repaired.insert(path);
+        }
     }
 
     /// The id of a prefix just written, unless this host makes every later
