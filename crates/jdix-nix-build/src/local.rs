@@ -22,6 +22,8 @@ pub struct LocalFlake {
     lock: String,
     overridden_inputs: Vec<String>,
     lock_override: bool,
+    // See [Self::accept_replaced_inputs].
+    accept_replaced: bool,
     flake_dir: String,
     git: Option<LocalGitRevision>,
     last_modified: Option<u64>,
@@ -117,6 +119,7 @@ impl LocalFlake {
             lock,
             overridden_inputs: Vec::new(),
             lock_override: false,
+            accept_replaced: false,
             flake_dir: flake_dir.to_owned(),
             git: None,
             last_modified: None,
@@ -193,18 +196,42 @@ impl LocalFlake {
         self.lock = lock;
         self.overridden_inputs = overridden_inputs;
         self.lock_override = true;
+        self.accept_replaced = false;
     }
 
-    /// The inputs that the lock has from another source than their flake declares, as
-    /// after `--override-input`. Evaluation uses what is locked. See
-    /// [replaced_inputs](jdix_nix_eval::locked_inputs::replaced_inputs).
+    /// Let evaluation use inputs that the lock has from another source than their flake
+    /// declares, as Nix does. An override in an earlier `jdix lock` or `nix flake lock`
+    /// leaves such inputs, and a changed `flake.lock` can have them without a sign of it
+    /// in `flake.nix`. Without this call, they are an error that names both sources.
     ///
-    /// Show the user [replaced_input_warnings](crate::replaced_input_warnings) of
-    /// these for each use of the flake, before evaluating it or looking up a saved
-    /// evaluation. This reads only the lock, so neither the outcome nor the code of the
-    /// flake changes the answer. Empty for a lock that evaluation cannot read either.
-    pub fn replaced_inputs(&self) -> Vec<crate::ReplacedInput> {
-        jdix_nix_eval::locked_inputs::replaced_inputs(&self.lock).unwrap_or_default()
+    /// **Nothing else tells the user.** The caller must show what this returns, for
+    /// example as [replaced_input_warnings](crate::replaced_input_warnings), on each use
+    /// of the flake: before evaluating it or looking up a saved evaluation. This reads
+    /// only the lock, so neither the code of the flake nor a later error changes the
+    /// answer. It is empty for most locks. Inputs that
+    /// [Self::set_lock_override] names are left out, because the user has just chosen
+    /// their source. That method also takes this permission back.
+    #[must_use = "nothing else tells the user about these inputs"]
+    pub fn accept_replaced_inputs(&mut self) -> Vec<crate::ReplacedInput> {
+        self.accept_replaced = true;
+        self.replaced_inputs()
+    }
+
+    fn replaced_inputs(&self) -> Vec<crate::ReplacedInput> {
+        let replaced = crate::replaced_inputs(&self.lock).unwrap_or_default();
+        let chosen = |input: &crate::ReplacedInput| {
+            let path = input.input.join("/");
+            self.overridden_inputs.contains(&path)
+        };
+        replaced
+            .into_iter()
+            .filter(|input| !chosen(input))
+            .collect()
+    }
+
+    // Whether evaluation refuses this flake for such an input.
+    pub(crate) fn refuses_replaced_inputs(&self) -> bool {
+        !self.accept_replaced && !self.replaced_inputs().is_empty()
     }
 
     fn source_options(&self) -> SourceOptions<'_> {
@@ -398,7 +425,12 @@ impl LocalFlake {
         cache: &dyn crate::SourceCache,
         send: impl FnMut(&crate::Request<'_>) -> io::Result<R>,
     ) -> Result<FetchedSources, BuildError> {
-        FetchedSources::fetch_available(&self.lock, Sha256::digest(&self.lock).into(), cache, send)
+        FetchedSources::fetch_available_with(
+            &self.lock,
+            cache,
+            (&self.overridden_inputs, self.accept_replaced),
+            send,
+        )
     }
 
     /// Check this snapshot's input declarations against its lock using only
@@ -438,6 +470,7 @@ impl LocalFlake {
             root.file(&path)?,
             cache,
             &self.overridden_inputs,
+            self.accept_replaced,
         )
     }
 
@@ -476,11 +509,11 @@ impl LocalFlake {
         let trace = SourceTrace::new();
         let root = self.explained_source(inputs, &trace)?;
         inputs.resolve_installable_at(
-            &root,
-            &self.flake_dir,
+            (&root, &self.flake_dir),
             system,
             installable,
             self.source_options(),
+            self.accept_replaced,
             |err| self.explain(&trace, err),
         )
     }
@@ -512,8 +545,7 @@ impl LocalFlake {
         let trace = SourceTrace::new();
         let root = self.explained_source(inputs, &trace)?;
         inputs.resolve_installable_at(
-            &root,
-            &self.flake_dir,
+            (&root, &self.flake_dir),
             system,
             installable,
             SourceOptions {
@@ -521,6 +553,7 @@ impl LocalFlake {
                 environment,
                 ..self.source_options()
             },
+            self.accept_replaced,
             |err| self.explain(&trace, err),
         )
     }
@@ -547,6 +580,7 @@ impl LocalFlake {
                     fetcher,
                     ..self.source_options()
                 },
+                self.accept_replaced,
             )
             .map_err(|err| match err {
                 BuildError::Eval(err) => BuildError::Eval(self.explain(&trace, err)),
@@ -572,14 +606,14 @@ impl LocalFlake {
             fetcher,
             |root, trace, fetcher| {
                 inputs.resolve_installable_at(
-                    root,
-                    &self.flake_dir,
+                    (root, &self.flake_dir),
                     system,
                     installable,
                     SourceOptions {
                         fetcher,
                         ..self.source_options()
                     },
+                    self.accept_replaced,
                     |err| self.explain(trace, err),
                 )
             },

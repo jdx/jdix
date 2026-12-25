@@ -131,8 +131,8 @@ use std::collections::{BTreeMap, BTreeSet};
 /// part of the input's value, but in a recursive set its outputs can still
 /// refer to them.
 ///
-/// An entry that is locked to another source than its `original` is refused here. Only
-/// [super::reconcile_all] accepts it.
+/// An entry that is locked to another source than its `original` is refused with
+/// [Error::ReplacedInput].
 ///
 /// Uses the [graph limits](super::resolve) and the crate's source and parser
 /// limits. The outputs body uses the verified source grammar. Path literals
@@ -145,7 +145,7 @@ use std::collections::{BTreeMap, BTreeSet};
 pub fn reconcile(source: &str, lock: &str) -> Result<Graph, Error> {
     let raw = wire::parse(lock)?;
     let graph = resolve_lock(&raw)?;
-    let urls = direct_urls(&raw, &graph, &Unavailable::new(), Replaced::Refuse)?;
+    let urls = direct_urls(&raw, &graph, &Unavailable::new(), Replaced::default())?;
     // Match the grammar used for a verified flake without raising the
     // standalone limits. This check never evaluates the outputs body.
     let state = ParseState::archive(parse::MAX_TOKENS, parse::MAX_SOURCE);
@@ -1022,8 +1022,13 @@ fn check_params(param: &Param, edges: &BTreeMap<String, Input>) -> Result<(), Er
 /// Whether evaluation supports the node's source. Report no other problem,
 /// as the check of the whole lock does.
 #[cfg(feature = "verified-sources")]
-pub(super) fn supported(id: &str, node: &wire::Node) -> Result<(), Error> {
-    match declared_url(id, node) {
+pub(super) fn supported(id: &str, node: &wire::Node, replaced: bool) -> Result<(), Error> {
+    let usable = if replaced {
+        declared_url(id, node).map(drop)
+    } else {
+        Source::parse(id, node).and_then(|source| canonical_url(id, &source, node).map(drop))
+    };
+    match usable {
         Err(err) if err.is_unsupported() => Err(err),
         _ => Ok(()),
     }
@@ -1054,19 +1059,40 @@ pub(super) fn declared_url(id: &str, node: &wire::Node) -> Result<DeclaredUrl, E
     }
 }
 
-/// Whether an entry can be locked to another source than its `original`. Where not,
-/// nothing could warn about it.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Replaced {
-    Accept,
-    Refuse,
+/// Which entries can be locked to another source than their `original`.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Replaced<'a> {
+    /// All of them, because the caller tells the user.
+    pub all: bool,
+    /// The input paths that the user has just given another source.
+    pub overridden: &'a [String],
+}
+
+impl Replaced<'_> {
+    pub(super) fn accepts(self, raw: &Lock, id: &str) -> bool {
+        self.all
+            || self
+                .overridden
+                .iter()
+                .any(|path| locked_at(raw, path) == Some(id))
+    }
+}
+
+// The node of the input at `path`, if the lock has it there and not as a `follows`.
+pub(super) fn locked_at<'a>(raw: &'a Lock, path: &str) -> Option<&'a str> {
+    path.split('/').try_fold(raw.root.as_str(), |id, name| {
+        match raw.nodes.get(id)?.inputs.get(name)? {
+            Input::Direct(child) => Some(child.as_str()),
+            Input::Follows(_) => None,
+        }
+    })
 }
 
 pub(super) fn direct_urls<'a>(
     raw: &'a Lock,
     graph: &Graph,
     unavailable: &Unavailable,
-    replaced: Replaced,
+    replaced: Replaced<'_>,
 ) -> Result<BTreeMap<&'a str, String>, Error> {
     let mut urls = BTreeMap::new();
     let mut direct = BTreeSet::new();
@@ -1091,10 +1117,19 @@ pub(super) fn direct_urls<'a>(
                 }
                 let node = &raw.nodes[id];
                 let url = match (&graph.nodes[id].source, super::unhashed(node)) {
-                    (Some(_), _) if replaced == Replaced::Accept => {
-                        declared_url(id, node).map(|declared| declared.url)
-                    }
-                    (Some(source), _) => canonical_url(id, source, node),
+                    (Some(source), _) => match canonical_url(id, source, node) {
+                        Err(err) if unavailable.contains_key(id) && err.is_unsupported() => {
+                            Err(err)
+                        }
+                        Err(err) => match declared_url(id, node) {
+                            Ok(declared) if replaced.accepts(raw, id) => Ok(declared.url),
+                            Ok(_) => {
+                                Err(super::replaced::refusals(raw).remove(&**id).unwrap_or(err))
+                            }
+                            Err(_) => Err(err),
+                        },
+                        url => url,
+                    },
                     // Compare the declaration even though nothing is fetched.
                     (None, Some(copy)) => {
                         Source::parse(id, &copy).and_then(|source| canonical_url(id, &source, node))

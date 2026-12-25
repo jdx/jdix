@@ -7,6 +7,7 @@ use jdix_nix_build::{
     ClosureProfile, FetchedArchive, Installable, LocalFlake, LocalGitRevision, LockedFetch,
     LockedFetcher, ResolvedInstallable, SourceCache, TracedResolution,
 };
+use jdix_nix_eval::verified::{Attribute, AttributeRequest};
 use jdix_store::source::{nar_from_files, nar_hash};
 use std::collections::BTreeSet;
 use std::fs;
@@ -391,25 +392,31 @@ fn the_time_of_a_tree_without_git_matters_as_far_as_the_evaluation_can_see_it() 
     assert_eq!(project.hit(time), git);
 }
 
+/// Sources by NAR hash.
+struct Sources(Vec<(String, Vec<u8>)>);
+
+impl Sources {
+    fn with_names(names: &[&str]) -> Self {
+        let nars = names
+            .iter()
+            .map(|text| nar_from_files([("name", text.as_bytes(), false)]).unwrap());
+        Self(nars.map(|nar| (nar_hash(&nar), nar)).collect())
+    }
+}
+
+impl SourceCache for Sources {
+    fn open(&self, nar_hash: &str) -> io::Result<Option<Box<dyn io::Read + '_>>> {
+        let nar = self.0.iter().find(|(hash, _)| hash == nar_hash);
+        Ok(nar.map(|(_, nar)| Box::new(nar.as_slice()) as Box<dyn io::Read>))
+    }
+    fn store(&self, _: &str, _: &[u8]) -> io::Result<()> {
+        panic!("every source is cached")
+    }
+}
+
 #[test]
 fn evaluations_with_overridden_inputs_are_not_cached() {
-    // Holds the sources of both locks, by NAR hash.
-    struct Sources(Vec<(String, Vec<u8>)>);
-    impl SourceCache for Sources {
-        fn open(&self, nar_hash: &str) -> io::Result<Option<Box<dyn io::Read + '_>>> {
-            let nar = self.0.iter().find(|(hash, _)| hash == nar_hash);
-            Ok(nar.map(|(_, nar)| Box::new(nar.as_slice()) as Box<dyn io::Read>))
-        }
-        fn store(&self, _: &str, _: &[u8]) -> io::Result<()> {
-            panic!("every source is cached")
-        }
-    }
-    let sources = Sources(
-        ["locked", "overridden"]
-            .map(|text| nar_from_files([("name", text.as_bytes(), false)]).unwrap())
-            .map(|nar| (nar_hash(&nar), nar))
-            .into(),
-    );
+    let sources = Sources::with_names(&["locked", "overridden"]);
     let lock = |index: usize| {
         let hash = &sources.0[index].0;
         format!(
@@ -1481,4 +1488,142 @@ in {
     assert_eq!(fresh.reuse, Reuse::Stored(Miss::Absent));
     let again = run("plain").unwrap();
     assert_eq!((again.resolved, again.reuse), (fresh.resolved, Reuse::Hit));
+}
+
+/// Nothing else tells the user that an input is from another source than declared, so a
+/// caller has to accept that, and gets the list.
+#[test]
+fn a_replaced_input_is_refused_until_the_caller_accepts_it() {
+    let sources = Sources::with_names(&["other"]);
+    let hash = &sources.0[0].0;
+    let lock = format!(
+        r#"{{"version":7,"root":"root","nodes":{{"root":{{"inputs":{{"dep":"dep"}}}},
+  "dep":{{"flake":false,"original":{{"type":"github","owner":"o","repo":"r"}},
+    "locked":{{"type":"github","owner":"x","repo":"y","rev":"{REV}","narHash":"{hash}"}}}}}}}}"#
+    );
+    let project = Project::new();
+    project.write("flake.lock", &lock);
+    project.write(
+        "flake.nix",
+        r#"{
+  inputs.dep = { url = "github:o/r"; flake = false; };
+  outputs = { self, dep }: {
+    packages.x86_64-linux.default = builtins.derivation {
+      name = builtins.readFile "${dep}/name";
+      system = "x86_64-linux";
+      builder = "/bin/sh";
+    };
+  };
+}
+"#,
+    );
+    let send = |request: &jdix_nix_build::Request<'_>| no_network(request.url);
+    let line = format!("input 'dep' is locked to 'github:x/y/{REV}', but declared as 'github:o/r'");
+    let outputs = AttributeRequest::new(Attribute::Outputs);
+    let refused = |flake: &LocalFlake| {
+        let inputs = flake.fetch_with(&sources, send).unwrap();
+        let available = flake.fetch_available(&sources, send).unwrap();
+        for inputs in [&inputs, &available] {
+            let errors = [
+                flake.resolve_installable(inputs, SYSTEM, DEFAULT).map(drop),
+                flake
+                    .resolve_installable_traced(inputs, SYSTEM, DEFAULT, None)
+                    .map(drop),
+                flake
+                    .evaluate_attribute(inputs, SYSTEM, outputs, None)
+                    .map(drop),
+            ];
+            for error in errors {
+                let text = error.unwrap_err().to_string();
+                assert!(text.contains(&line), "{text}");
+            }
+        }
+        let error = flake.check_cached_declarations(&sources).unwrap_err();
+        assert!(error.to_string().contains(&line), "{error}");
+    };
+    let evaluate = |flake: &LocalFlake| {
+        let inputs = flake.fetch_with(&sources, send).unwrap();
+        let traced = flake
+            .resolve_installable_traced(&inputs, SYSTEM, DEFAULT, None)
+            .unwrap();
+        let drv = &traced.resolved().closure.drv_path;
+        assert!(drv.ends_with("-other.drv"), "{drv}");
+        flake.fetch_available(&sources, send).unwrap();
+        traced
+    };
+    let mut flake = project.snapshot();
+    refused(&flake);
+    let accepted = flake.accept_replaced_inputs();
+    assert_eq!(accepted.len(), 1);
+    assert_eq!(accepted[0].to_string(), line);
+    let traced = evaluate(&flake);
+    flake.check_cached_declarations(&sources).unwrap();
+
+    // A saved evaluation doesn't let another caller past it.
+    let cache = project.cache();
+    let key = project.key(DEFAULT, SYSTEM);
+    cache
+        .store(&key, &flake, &traced, b"payload")
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        cache.lookup_snapshot(&key, &flake),
+        Lookup::Hit(_)
+    ));
+    assert!(matches!(
+        cache.lookup_snapshot(&key, &project.snapshot()),
+        Lookup::Miss(Miss::Key)
+    ));
+
+    // A new lock needs a new answer. The user has named the source of an override.
+    flake.set_lock_override(lock.clone(), Vec::new());
+    refused(&flake);
+    flake.set_lock_override(lock, vec!["dep".into()]);
+    evaluate(&flake);
+    assert!(flake.accept_replaced_inputs().is_empty());
+}
+
+/// As for every input that evaluation cannot use, only a package that needs it fails.
+#[test]
+fn a_refused_replaced_input_can_stay_unused() {
+    let sources = Sources::with_names(&["other"]);
+    let hash = &sources.0[0].0;
+    let project = Project::new();
+    project.write(
+        "flake.lock",
+        &format!(
+            r#"{{"version":7,"root":"root","nodes":{{"root":{{"inputs":{{"dep":"dep"}}}},
+  "dep":{{"flake":false,"original":{{"type":"tarball","url":"https://a.example/r.tar.gz"}},
+    "locked":{{"type":"github","owner":"x","repo":"y","rev":"{REV}","narHash":"{hash}"}}}}}}}}"#
+        ),
+    );
+    project.write(
+        "flake.nix",
+        r#"{
+  inputs.dep = { url = "https://a.example/r.tar.gz"; flake = false; };
+  outputs = { self, dep }: {
+    packages.x86_64-linux = let
+      mk = name: builtins.derivation { inherit name; system = "x86_64-linux"; builder = "/x"; };
+    in { default = mk "plain"; needs = mk (builtins.readFile "${dep}/name"); };
+  };
+}
+"#,
+    );
+    let send = |request: &jdix_nix_build::Request<'_>| no_network(request.url);
+    let evaluate = |flake: &LocalFlake, name| {
+        let inputs = flake.fetch_available(&sources, send).unwrap();
+        let resolved = flake.resolve_installable(&inputs, SYSTEM, Installable::Package(name));
+        resolved
+            .map(|resolved| resolved.closure.drv_path)
+            .map_err(|err| err.to_string())
+    };
+    let mut flake = project.snapshot();
+    assert!(evaluate(&flake, "").unwrap().ends_with("-plain.drv"));
+    let error = evaluate(&flake, "needs").unwrap_err();
+    let line = format!(
+        "input 'dep' is locked to 'github:x/y/{REV}', but declared as 'https://a.example/r.tar.gz'"
+    );
+    assert!(error.contains(&line), "{error}");
+    assert_eq!(flake.accept_replaced_inputs()[0].to_string(), line);
+    assert!(evaluate(&flake, "needs").unwrap().ends_with("-other.drv"));
 }

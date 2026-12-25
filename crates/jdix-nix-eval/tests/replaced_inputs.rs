@@ -2,7 +2,8 @@
 //! them for `--override-input` and evaluates them later.
 
 use jdix_nix_eval::locked_inputs::{
-    Error, FlakeInput, reconcile, reconcile_all, replaced_input_warnings, replaced_inputs, resolve,
+    Error, FlakeInput, reconcile, reconcile_all, reconcile_all_with, reconcile_all_with_overrides,
+    replaced_input_warnings, replaced_inputs, resolve,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -38,6 +39,7 @@ fn files(text: &str) -> BTreeMap<String, String> {
     BTreeMap::from([("flake.nix".to_owned(), text.to_owned())])
 }
 
+// Check a flake with these inputs against its lock, for a caller that shows them.
 fn check(inputs: &str, lock: &str) -> Result<(), Error> {
     let graph = resolve(lock)?;
     let supplied = graph.nodes.iter().filter_map(|(label, node)| {
@@ -45,12 +47,35 @@ fn check(inputs: &str, lock: &str) -> Result<(), Error> {
         let files = files(LEAF);
         Some((label.clone(), FlakeInput { source, files }))
     });
+    let supplied = supplied.collect();
     let root = files(&format!("{{ {inputs} outputs = _: {{ }}; }}"));
-    reconcile_all(&root, lock, &supplied.collect()).map(drop)
+    let accepted = reconcile_all_with(&root, lock, &supplied, &[], true).map(drop);
+    // Anyone else gets an error that says what is wrong.
+    let refused = reconcile_all(&root, lock, &supplied).map(drop);
+    let replaced = replaced_inputs(lock)?;
+    match refused {
+        Err(Error::ReplacedInput(input)) => {
+            assert_eq!(replaced.first(), Some(&*input));
+            let text = Error::ReplacedInput(input).to_string();
+            assert!(text.starts_with(&replaced[0].to_string()), "{text}");
+        }
+        refused => {
+            assert_eq!(refused, accepted);
+            assert!(replaced.is_empty() || refused.is_err());
+        }
+    }
+    accepted
 }
 
 fn warnings(lock: &str) -> Vec<String> {
-    replaced_input_warnings(&replaced_inputs(lock).unwrap())
+    let replaced = replaced_inputs(lock).unwrap();
+    let lines = replaced_input_warnings("path:/work", &replaced);
+    let of = " of 'path:/work'";
+    assert_eq!(
+        lines.iter().filter(|line| line.contains(of)).count(),
+        lines.len()
+    );
+    lines.iter().map(|line| line.replace(of, "")).collect()
 }
 
 // Each way to declare an input, with its `original` and how a message has it.
@@ -169,8 +194,8 @@ fn a_replaced_source_is_accepted_and_named() {
                 matches!(check(other, &lock), Err(Error::AtNode { .. })),
                 "{declaration}"
             );
-            // This check gives no warning, so it accepts none.
-            assert!(reconcile(&format!("{{ {inputs} outputs = _: {{ }}; }}"), &lock).is_err());
+            let alone = reconcile(&format!("{{ {inputs} outputs = _: {{ }}; }}"), &lock);
+            assert!(matches!(alone, Err(Error::ReplacedInput(_))));
         }
     }
 }
@@ -336,10 +361,18 @@ fn a_lock_cannot_hide_a_replaced_input() {
     let text = json!({ "version": 7, "root": "root", "nodes": nodes }).to_string();
     let lines = warnings(&text);
     assert_eq!(replaced_inputs(&text).unwrap().len(), 200);
-    assert_eq!(lines.len(), 21);
+    assert_eq!(lines.len(), 201);
+    for n in (0..300).filter(|n| n % 3 != 0) {
+        let start = format!("input 'a{n:03}' is locked to 'github:tools/other/");
+        assert_eq!(
+            lines.iter().filter(|line| line.starts_with(&start)).count(),
+            1
+        );
+    }
+    let total = lines.last().unwrap();
     assert_eq!(
-        lines[20],
-        "180 more inputs are locked to other sources than declared"
+        total,
+        "200 inputs are locked to other sources than declared"
     );
 
     // Text that changes how the line looks, and too much of it. A lock with a control
@@ -380,5 +413,40 @@ fn no_message_has_a_credential() {
     let replaced = replaced_inputs(&lock).unwrap();
     for text in [format!("{replaced:?}"), warnings(&lock).concat()] {
         assert!(!text.contains("hunter2"), "{text}");
+    }
+}
+
+// The user has just named that source. Only that input is accepted for it.
+#[test]
+fn an_override_accepts_its_own_input() {
+    let original = json!({ "type": "github", "owner": "tools", "repo": "helpers" });
+    let node = json!({ "original": original, "locked": github("other", B) });
+    let lock = |inputs: Value| {
+        let nodes = json!({ "root": { "inputs": inputs }, "a": node, "b": node });
+        json!({ "version": 7, "root": "root", "nodes": nodes }).to_string()
+    };
+    let lock = lock(json!({ "a": "a", "b": "b" }));
+    let graph = resolve(&lock).unwrap();
+    let input = |label: &str| FlakeInput {
+        source: graph.nodes[label].source.as_ref().unwrap(),
+        files: files(LEAF),
+    };
+    let supplied = ["a", "b"]
+        .map(|label| (label.to_owned(), input(label)))
+        .into();
+    let url = r#".url = "github:tools/helpers";"#;
+    let root = files(&format!(
+        "{{ inputs.a{url} inputs.b{url} outputs = _: {{ }}; }}"
+    ));
+    let check = |overridden: &[&str]| {
+        let overridden: Vec<_> = overridden.iter().map(ToString::to_string).collect();
+        reconcile_all_with_overrides(&root, &lock, &supplied, &overridden).map(drop)
+    };
+    check(&["a", "b"]).unwrap();
+    for (overridden, refused) in [(&["a"], "b"), (&["b"], "a"), (&["a/b"], "a")] {
+        match check(overridden) {
+            Err(Error::ReplacedInput(input)) => assert_eq!(input.input, [refused]),
+            other => panic!("{other:?}"),
+        }
     }
 }

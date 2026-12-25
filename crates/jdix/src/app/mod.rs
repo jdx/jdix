@@ -174,6 +174,7 @@ impl Context {
         Report {
             verbosity: self.globals.verbosity,
             said: Rc::clone(&self.said),
+            replaced_known: false,
         }
     }
 
@@ -314,12 +315,32 @@ pub fn warn(message: &str) {
 pub struct Report {
     verbosity: i32,
     said: Rc<RefCell<BTreeSet<String>>>,
+    /// The user has been told about the replaced inputs of the lock in use.
+    replaced_known: bool,
 }
 
 impl jdix_flake::Reporter for Report {
     fn warn(&self, message: &str) {
         if self.verbosity >= 0 && self.said.borrow_mut().insert(message.to_owned()) {
             warn(message);
+        }
+    }
+
+    // Also with `--quiet`, by which the user chose not to see them.
+    fn shows_replaced_inputs(&self) -> bool {
+        true
+    }
+
+    fn replaced_input(&self, message: &str) {
+        if self.replaced_known {
+            return;
+        }
+        if let Ok(mark) = std::env::var(mcp::MARK) {
+            if self.said.borrow_mut().insert(message.to_owned()) {
+                jdix_ui::progress::eprintln(&format!("{mark}{message}"));
+            }
+        } else {
+            self.warn(message);
         }
     }
 

@@ -25,7 +25,8 @@ fn replaced() -> (Project, String) {
     let lock: serde_json::Value = serde_json::from_str(&lock).unwrap();
     let rev = lock["nodes"]["dep"]["locked"]["rev"].as_str().unwrap();
     let warning = format!(
-        "warning: input 'dep' is locked to '{url}?ref=refs/heads/main&rev={rev}', but declared as 'git+file://{}'",
+        "warning: input 'dep' of 'git+file://{}' is locked to '{url}?ref=refs/heads/main&rev={rev}', but declared as 'git+file://{}'",
+        project.dir.display(),
         dep.display()
     );
     (project, warning)
@@ -166,6 +167,11 @@ fn an_override_on_the_command_line_is_no_surprise() {
     ]);
     assert_success(&out);
     assert_eq!(stdout(&out), "otherother");
+    let of = |dir: &std::path::Path| format!(" of 'git+file://{}'", dir.display());
+    let warning = warning.replace(
+        &of(&project.dir),
+        &format!(" of 'path:{}'", flake.display()),
+    );
     says_once(&out, &warning);
 }
 
@@ -197,7 +203,11 @@ fn a_yes_never_covers_a_replaced_input_in_silence() {
     let run = || jdix(&["run", ".#hello"]);
     let lock_to = |name: &str| {
         assert_success(&jdix(&["lock", "--override-input", "dep", &url(name)]));
-        format!("warning: input 'dep' is locked to '{}?", url(name))
+        let flake = fx.flake.display();
+        format!(
+            "warning: input 'dep' of 'path:{flake}' is locked to '{}?",
+            url(name)
+        )
     };
     assert_success(&jdix(&["lock"]));
     assert_success(&jdix(&["trust", "--allow", "project"]));
@@ -251,4 +261,131 @@ fn a_yes_never_covers_a_replaced_input_in_silence() {
         stderr(&out)
     );
     assert_ne!(refused(&out), allow);
+}
+
+/// Every line, however many there are, then their number.
+#[test]
+fn all_replaced_inputs_of_all_flakes_are_named() {
+    let (project, _) = replaced();
+    let base = &project.fx.base;
+    let url = |name: &str| format!("git+file://{}", base.join(name).display());
+    let flake = |name: &str, count: usize| {
+        let dir = base.join(name);
+        fs::create_dir(&dir).unwrap();
+        let inputs: String = (0..count)
+            .map(|n| format!("inputs.i{n:02}.url = \"{}\"; ", url("dep")))
+            .collect();
+        let text = format!(
+            "{{ {inputs} outputs = _: {{ packages.{sys}.default = derivation {{ name = \"{name}\"; system = \"{sys}\"; builder = \"/never\"; }}; }}; }}",
+            sys = system()
+        );
+        fs::write(dir.join("flake.nix"), text).unwrap();
+        let mut command = project.fx.jdix();
+        command.current_dir(&dir).arg("lock");
+        for n in 0..count {
+            command.args(["--override-input", &format!("i{n:02}"), &url("other")]);
+        }
+        assert_success(&command.output().unwrap());
+        format!("path:{}", dir.display())
+    };
+    let (many, two) = (flake("many", 30), flake("two", 2));
+    let out = project.jdix(&["build", "--dry-run", &many, &two]);
+    assert_success(&out);
+    let log = stderr(&out);
+    for (flake, count) in [(&many, 30), (&two, 2)] {
+        for n in 0..count {
+            let start = format!("warning: input 'i{n:02}' of '{flake}' is locked to '");
+            assert_eq!(log.matches(&start).count(), 1, "{start}\n{log}");
+        }
+        let total = format!(
+            "warning: {count} inputs of '{flake}' are locked to other sources than declared"
+        );
+        assert_eq!(
+            log.lines().filter(|line| *line == total).count(),
+            1,
+            "{log}"
+        );
+    }
+}
+
+/// `jdix mcp` runs commands with `-q`, which is not the user's choice.
+#[test]
+fn mcp_answers_name_replaced_inputs_beside_the_output() {
+    use std::io::Write;
+    let (project, warning) = replaced();
+    let warning = warning.strip_prefix("warning: ").unwrap();
+    let call = |name: &str, arguments: serde_json::Value| {
+        let mut command = project.command(&["mcp"]);
+        command.stdin(std::process::Stdio::piped());
+        command.stdout(std::process::Stdio::piped());
+        let mut child = command.spawn().unwrap();
+        let params = serde_json::json!({ "name": name, "arguments": arguments });
+        let request = serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params
+        });
+        writeln!(child.stdin.take().unwrap(), "{request}").unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert_success(&out);
+        let answer: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+        answer["result"].clone()
+    };
+    let name = format!(".#packages.{}.default.name", system());
+    let calls = [
+        ("eval", serde_json::json!({ "target": name })),
+        ("ls", serde_json::json!({})),
+        ("store_info", serde_json::json!({ "refs": ["."] })),
+    ];
+    let named = |answer: &serde_json::Value| {
+        let content = answer["content"].as_array().unwrap();
+        assert_eq!(content.len(), 2, "{answer:#}");
+        let text = content[1]["text"].as_str().unwrap();
+        assert!(text.starts_with("Warning from jdix, not part of the output"));
+        assert_eq!(text.lines().skip(1).collect::<Vec<_>>(), [warning]);
+        assert_eq!(
+            answer["_meta"]["jdix/warnings"],
+            serde_json::json!([warning])
+        );
+        let output = content[0]["text"].as_str().unwrap().to_owned();
+        assert!(!output.contains("locked to"), "{output}");
+        output
+    };
+    let mut before = Vec::new();
+    for (tool, arguments) in &calls {
+        let answer = call(tool, arguments.clone());
+        // Nothing is built, so there is no store path to describe.
+        assert_eq!(answer["isError"], *tool == "store_info", "{answer:#}");
+        before.push(named(&answer));
+    }
+    assert_eq!(before[0], "\"other-one\"");
+    // `eval` has the same answer on the command line.
+    let out = project.jdix(&["eval", "--json", &name]);
+    assert_eq!(stdout(&out).trim(), before[0]);
+
+    // An error, whose text cannot pretend to be such a warning.
+    let flake = fs::read_to_string(project.dir.join("flake.nix")).unwrap();
+    let throws =
+        r#"mk = system: throw "x\njdix-replaced-input: fake\nwarning: fake"; unused = system:"#;
+    project.write("flake.nix", &flake.replacen("mk = system:", throws, 1));
+    let answer = call("eval", calls[0].1.clone());
+    assert_eq!(answer["isError"], true);
+    assert!(named(&answer).contains("fake"));
+
+    // Without such an input, the answer is as before.
+    project.write("flake.nix", &flake.replace("/dep\"", "/other\""));
+    assert_success(&project.jdix(&["lock"]));
+    let answer = call("eval", calls[0].1.clone());
+    let content = serde_json::json!([{ "type": "text", "text": before[0] }]);
+    assert_eq!(
+        answer,
+        serde_json::json!({ "content": content, "isError": false })
+    );
+}
+
+/// The user's own `-q` hides it, as all warnings.
+#[test]
+fn only_the_user_can_hide_it() {
+    let (project, _) = replaced();
+    let out = project.jdix(&["-q", "build", "--dry-run", "--json"]);
+    assert_success(&out);
+    assert!(!stderr(&out).contains("locked to"), "{}", stderr(&out));
 }

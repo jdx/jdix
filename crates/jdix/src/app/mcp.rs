@@ -7,6 +7,34 @@ use std::process::{Command, Stdio};
 
 const PROTOCOL_VERSION: &str = "2024-11-05";
 
+/// Set for the jdix commands that run a tool. They get `-q` too, but report each input
+/// that is locked to another source than declared, on a line that starts with the value.
+/// It is new for each command, so the text of an error that a flake throws can't have it.
+pub(super) const MARK: &str = "__JDIX_MCP_MARK";
+
+fn mark() -> String {
+    use std::hash::{BuildHasher, RandomState};
+    let random = || RandomState::new().hash_one(std::process::id());
+    format!("jdix-replaced-input-{:016x}{:016x}: ", random(), random())
+}
+
+/// What a tool answers.
+struct Answer {
+    /// The output of the command, or its error.
+    text: std::result::Result<String, String>,
+    /// Warnings that the caller must see beside it.
+    warnings: Vec<String>,
+}
+
+impl From<std::result::Result<String, String>> for Answer {
+    fn from(text: std::result::Result<String, String>) -> Self {
+        Self {
+            text,
+            warnings: Vec::new(),
+        }
+    }
+}
+
 #[derive(Deserialize)]
 struct Request {
     id: Option<Value>,
@@ -188,7 +216,7 @@ fn handle_tool_call(ctx: &Context, id: Value, params: &Value) -> Value {
         .unwrap_or_else(|| json!({}));
 
     let result = match name {
-        "doctor" => call_doctor(ctx),
+        "doctor" => call_doctor(ctx).into(),
         "info" => call_info(ctx, &args),
         "ls" => call_ls(ctx, &args),
         "eval" => call_eval(ctx, &args),
@@ -198,22 +226,25 @@ fn handle_tool_call(ctx: &Context, id: Value, params: &Value) -> Value {
         }
     };
 
-    match result {
-        Ok(text) => json_ok(
-            id,
-            json!({
-                "content": [{ "type": "text", "text": text }],
-                "isError": false
-            }),
-        ),
-        Err(err) => json_ok(
-            id,
-            json!({
-                "content": [{ "type": "text", "text": err }],
-                "isError": true
-            }),
-        ),
+    let failed = result.text.is_err();
+    let (Ok(text) | Err(text)) = result.text;
+    let mut answer = json!({
+        "content": [{ "type": "text", "text": text }],
+        "isError": failed
+    });
+    if !result.warnings.is_empty() {
+        // Not in the text of the output, which a flake can choose.
+        let warning = format!(
+            "Warning from jdix, not part of the output above. flake.lock has inputs from \
+             other sources than the flake declares:\n{}",
+            result.warnings.join("\n")
+        );
+        if let Some(content) = answer["content"].as_array_mut() {
+            content.push(json!({ "type": "text", "text": warning }));
+        }
+        answer["_meta"] = json!({ "jdix/warnings": result.warnings });
     }
+    json_ok(id, answer)
 }
 
 fn call_doctor(ctx: &Context) -> std::result::Result<String, String> {
@@ -221,7 +252,7 @@ fn call_doctor(ctx: &Context) -> std::result::Result<String, String> {
     serde_json::to_string_pretty(&report).map_err(|err| err.to_string())
 }
 
-fn call_info(ctx: &Context, args: &Value) -> std::result::Result<String, String> {
+fn call_info(ctx: &Context, args: &Value) -> Answer {
     let mut cli_args = vec!["info".to_owned(), "--json".to_owned()];
     if let Some(flake) = args.get("flake").and_then(Value::as_str) {
         cli_args.push(flake.to_owned());
@@ -229,7 +260,7 @@ fn call_info(ctx: &Context, args: &Value) -> std::result::Result<String, String>
     run_self(ctx, &cli_args)
 }
 
-fn call_ls(ctx: &Context, args: &Value) -> std::result::Result<String, String> {
+fn call_ls(ctx: &Context, args: &Value) -> Answer {
     let mut cli_args = vec!["ls".to_owned(), "--json".to_owned()];
     if args
         .get("all_systems")
@@ -244,7 +275,7 @@ fn call_ls(ctx: &Context, args: &Value) -> std::result::Result<String, String> {
     run_self(ctx, &cli_args)
 }
 
-fn call_eval(ctx: &Context, args: &Value) -> std::result::Result<String, String> {
+fn call_eval(ctx: &Context, args: &Value) -> Answer {
     let mut cli_args = vec!["eval".to_owned()];
     let raw = args.get("raw").and_then(Value::as_bool).unwrap_or(false);
     if raw {
@@ -266,7 +297,7 @@ fn call_eval(ctx: &Context, args: &Value) -> std::result::Result<String, String>
     run_self(ctx, &cli_args)
 }
 
-fn call_store_info(ctx: &Context, args: &Value) -> std::result::Result<String, String> {
+fn call_store_info(ctx: &Context, args: &Value) -> Answer {
     let refs: Vec<String> = args
         .get("refs")
         .and_then(Value::as_array)
@@ -293,10 +324,41 @@ fn call_store_info(ctx: &Context, args: &Value) -> std::result::Result<String, S
     run_self(ctx, &cli_args)
 }
 
-fn run_self(ctx: &Context, args: &[String]) -> std::result::Result<String, String> {
+fn run_self(ctx: &Context, args: &[String]) -> Answer {
+    let mark = mark();
+    let output = match child(ctx, args, &mark) {
+        Ok(output) => output,
+        Err(err) => return Err(err).into(),
+    };
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let (warnings, errors): (Vec<_>, Vec<_>) =
+        stderr.lines().partition(|line| line.starts_with(&mark));
+    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    let errors = errors.join("\n").trim().to_owned();
+    let text = if output.status.success() {
+        Ok(stdout)
+    } else if !errors.is_empty() {
+        Err(errors)
+    } else if !stdout.is_empty() {
+        Err(stdout)
+    } else {
+        Err(format!("jdix exited with {}", output.status))
+    };
+    let warnings = warnings.iter().filter_map(|line| line.strip_prefix(&mark));
+    Answer {
+        text,
+        warnings: warnings.map(str::to_owned).collect(),
+    }
+}
+
+fn child(
+    ctx: &Context,
+    args: &[String],
+    mark: &str,
+) -> std::result::Result<std::process::Output, String> {
     let exe = std::env::current_exe().map_err(|err| format!("cannot locate jdix: {err}"))?;
     let mut cmd = Command::new(exe);
-    cmd.arg("-q");
+    cmd.env(MARK, mark).arg("-q");
     if ctx.globals.offline {
         cmd.arg("--offline");
     }
@@ -310,22 +372,8 @@ fn run_self(ctx: &Context, args: &[String]) -> std::result::Result<String, Strin
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let output = cmd
-        .output()
-        .map_err(|err| format!("failed to run jdix: {err}"))?;
-    if output.status.success() {
-        Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
-    } else {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-        if !stderr.is_empty() {
-            Err(stderr)
-        } else if !stdout.is_empty() {
-            Err(stdout)
-        } else {
-            Err(format!("jdix exited with {}", output.status))
-        }
-    }
+    cmd.output()
+        .map_err(|err| format!("failed to run jdix: {err}"))
 }
 
 fn json_ok(id: Value, result: Value) -> Value {

@@ -942,9 +942,12 @@ jdix flake update [input...] [--flake <flake-ref>]
   `locked` is from the override, and `original` stays what `flake.nix` declares. A later
   `lock` without the option keeps it, and `update` of that input drops it.
 - Commands that evaluate a flake use such a lock and print one warning for each replaced
-  input, at most 20 and then a count. Nix prints none. Trust of a project covers whatever it
-  contains, so it covers another locked source too, but the warning still appears. With
-  `strict-trust`, a yes is to the exact code, so code from another source asks again.
+  input, then their number if there are several. Nix prints none. Hosts are never
+  shortened. `jdix mcp` adds the warnings to a tool's answer as a second text and in
+  `_meta`. The library refuses such an input until its caller accepts it. Trust of a
+  project covers whatever it contains, so it covers another locked source too, but the
+  warning still appears. With `strict-trust`, a yes is to the exact code, so code from
+  another source asks again.
 - A dirty Git tree prints the dirty warning first.
 - The flake directory is locked (`flock`) from reading `flake.lock` to replacing it. The
   new file is written to a temporary file, synced and renamed over the old one, keeping its

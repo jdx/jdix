@@ -181,10 +181,10 @@ jdix eval --expr '1 + 2' --json
 `jdix lock --override-input` and Nix write an override only to the `locked` part of an input in `flake.lock`. The input is then no longer what `flake.nix` declares, and every command that evaluates the flake says so:
 
 ```text
-warning: input 'dep' is locked to 'github:other/dep/<rev>', but declared as 'github:owner/dep'
+warning: input 'dep' of 'git+file:///work' is locked to 'github:other/dep/<rev>', but declared as 'github:owner/dep'
 ```
 
-If you didn't expect that, look at who changed `flake.lock`. `jdix update dep` goes back to the declared source. You also see the warning for a flake from the internet, for the inputs of inputs, and in a project that you trust. `--quiet` hides it like all warnings.
+If you didn't expect that, look at who changed `flake.lock`. `jdix update dep` goes back to the declared source. You also see the warning for a flake from the internet, for the inputs of inputs, and in a project that you trust. Every such input gets a line. `--quiet` hides them like all warnings. `jdix mcp` puts them beside the output in the answer of a tool.
 
 ## Git source selection & fidelity
 

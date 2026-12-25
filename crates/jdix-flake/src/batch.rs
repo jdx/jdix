@@ -472,6 +472,7 @@ struct Opened {
 
 enum Message {
     Warn(String),
+    ReplacedInput(String),
     Progress(String),
     Debug(String),
 }
@@ -508,6 +509,10 @@ impl Reporter for Recorder<'_> {
         self.add(Message::Warn(message.to_owned()));
     }
 
+    fn replaced_input(&self, message: &str) {
+        self.add(Message::ReplacedInput(message.to_owned()));
+    }
+
     fn progress(&self, message: &str) {
         self.add(Message::Progress(message.to_owned()));
     }
@@ -521,6 +526,7 @@ fn replay(messages: &[Message], report: &dyn Reporter) {
     for message in messages {
         match message {
             Message::Warn(text) => report.warn(text),
+            Message::ReplacedInput(text) => report.replaced_input(text),
             Message::Progress(text) => report.progress(text),
             Message::Debug(text) => report.debug(text),
         }

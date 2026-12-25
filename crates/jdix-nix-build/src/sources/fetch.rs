@@ -281,6 +281,22 @@ impl FetchedSources {
         )
     }
 
+    /// [Self::fetch_available], for an evaluation that gets `replaced` as
+    /// `overridden_inputs` and `accept_replaced`.
+    pub(crate) fn fetch_available_with<R: Read>(
+        lock: &str,
+        cache: &dyn SourceCache,
+        replaced: (&[String], bool),
+        send: impl FnMut(&Request<'_>) -> io::Result<R>,
+    ) -> Result<Self, BuildError> {
+        let accept = Accept {
+            replaced,
+            ..Accept::AVAILABLE
+        };
+        let digest = Sha256::digest(lock).into();
+        Self::fetch_inner(lock, digest, cache, accept, max_files(), send)
+    }
+
     /// Why each input without an archive is unavailable, by node label.
     /// Empty except after [Self::fetch_available]. A reason is safe to print, but a
     /// label is as the lock has it.
@@ -317,11 +333,15 @@ impl FetchedSources {
         lock: &str,
         lock_sha256: [u8; 32],
         cache: &dyn SourceCache,
-        accept: Accept,
+        accept: Accept<'_>,
         mut files: usize,
         mut send: impl FnMut(&Request<'_>) -> io::Result<R>,
     ) -> Result<Self, BuildError> {
-        let (pins, mut unavailable) = authenticated_pins(lock, lock_sha256, accept.unavailable)?;
+        let (pins, mut unavailable) = authenticated_pins(
+            lock,
+            lock_sha256,
+            accept.unavailable.then_some(accept.replaced),
+        )?;
         // Group labels by the exact download and expected hash.
         // Cache-only keys sort ahead of downloads. A miss or invalid
         // cache entry must fail before any transport call can populate it.
@@ -684,17 +704,18 @@ type Pins = BTreeMap<String, FetchPin>;
 fn authenticated_pins(
     lock: &str,
     lock_sha256: [u8; 32],
-    set_aside: bool,
+    set_aside: Option<(&[String], bool)>,
 ) -> Result<(Pins, BTreeMap<String, String>), BuildError> {
     super::check_lock_size(lock.len())?;
     if Sha256::digest(lock)[..] != lock_sha256 {
         return Err(BuildError::Invalid("flake.lock digest mismatch".into()));
     }
-    if !set_aside {
+    let Some((overridden, accept_replaced)) = set_aside else {
         let pins = locked_inputs::fetch_pins(lock).map_err(|err| lock_error(lock, err))?;
         return Ok((pins, BTreeMap::new()));
-    }
-    let found = locked_inputs::fetch_available_pins(lock).map_err(|err| lock_error(lock, err))?;
+    };
+    let found = locked_inputs::fetch_available_pins_with(lock, overridden, accept_replaced)
+        .map_err(|err| lock_error(lock, err))?;
     let reasons = found.unavailable.into_iter();
     let reasons = reasons.map(|(label, err)| (label, printable::printable_text(&err.to_string())));
     Ok((found.pins, reasons.collect()))
@@ -716,33 +737,39 @@ impl<R: Read> Read for Received<'_, R> {
 
 // What a fetch accepts besides archives it can download and verify.
 #[derive(Clone, Copy)]
-struct Accept {
+struct Accept<'a> {
     /// `git` nodes, which need a transport that can POST.
     git: bool,
     /// Record an input that cannot be had instead of failing the set.
     unavailable: bool,
+    /// What evaluation will get as `overridden_inputs` and `accept_replaced`. An input
+    /// that it cannot use then is unavailable.
+    replaced: (&'a [String], bool),
     /// The NAR bytes of all inputs together.
     nar_bytes: usize,
     /// The entries of all inputs together.
     entries: usize,
 }
 
-impl Accept {
+impl Accept<'_> {
     const ARCHIVES: Self = Self {
         git: false,
         unavailable: false,
+        replaced: (&[], false),
         nar_bytes: MAX_NAR_BYTES,
         entries: MAX_ENTRIES,
     };
     const GIT: Self = Self {
         git: true,
         unavailable: false,
+        replaced: (&[], false),
         nar_bytes: MAX_NAR_BYTES,
         entries: MAX_ENTRIES,
     };
     const AVAILABLE: Self = Self {
         git: true,
         unavailable: true,
+        replaced: (&[], false),
         nar_bytes: MAX_NAR_BYTES,
         entries: MAX_ENTRIES,
     };

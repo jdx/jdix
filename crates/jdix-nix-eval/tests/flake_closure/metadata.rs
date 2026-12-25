@@ -493,9 +493,7 @@ fn a_locked_git_directory_selects_the_flake_and_keeps_the_whole_tree() {
             assert_eq!(name, "sub-shared-yes", "{original} {locked}");
         }
     }
-    // Another repository in the locked record is a replaced input, which the caller
-    // names to the user. The flake has to declare the other record in any case, and one
-    // record cannot name two directories.
+    // Another repository or directory in either record is not the same input.
     for other in [
         "https://example.org/team/other/".to_owned(),
         "https://example.org/team/other/?dir=sub".to_owned(),
@@ -503,14 +501,10 @@ fn a_locked_git_directory_selects_the_flake_and_keeps_the_whole_tree() {
     ] {
         for (original, locked) in [(url, other.as_str()), (other.as_str(), url)] {
             let lock = recorded(original, locked);
-            let replaced = original == url && !locked.contains("dir=other");
-            assert_eq!(
-                closure(&root, &lock, &[("dep", &dep)], "default").is_ok(),
-                replaced,
+            assert!(
+                closure(&root, &lock, &[("dep", &dep)], "default").is_err(),
                 "{original} {locked}"
             );
-            let named = jdix_nix_eval::locked_inputs::replaced_inputs(&lock).unwrap();
-            assert!(!replaced || named.len() == 1, "{named:?}");
         }
     }
 }

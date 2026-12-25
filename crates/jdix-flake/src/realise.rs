@@ -181,15 +181,6 @@ pub(crate) enum Found<'a> {
     Evaluate(Option<Saving<'a>>),
 }
 
-/// Say which inputs are not what their flake declares. Everything that evaluates a
-/// flake, or reuses an evaluation of it, gets here first.
-fn warn_replaced(report: &dyn Reporter, flake: &Flake) {
-    let replaced = flake.snapshot.replaced_inputs();
-    for warning in jdix_nix_build::replaced_input_warnings(&replaced) {
-        report.warn(&warning);
-    }
-}
-
 /// The lock of `flake` with the inputs given on the command line. A downloaded
 /// flake cannot name local paths; the command line can.
 fn override_locker(
@@ -372,10 +363,24 @@ impl Session {
         }
         // With overrides, [Self::override_inputs] does this for the lock that counts.
         if self.overrides.is_empty() {
-            warn_replaced(report, &flake);
+            self.accept_replaced(report, &mut flake);
         }
         flake.snapshot = flake.snapshot.with_closure_profile(self.profile);
         Ok(flake)
+    }
+
+    /// Accept inputs that are not what their flake declares and say which, if the user
+    /// gets to see that. Everything that evaluates a flake, or reuses an evaluation of
+    /// it, gets here first.
+    fn accept_replaced(&self, report: &dyn Reporter, flake: &mut Flake) {
+        // A recorder in `report` keeps the lines for the session's own.
+        if !self.report.shows_replaced_inputs() {
+            return;
+        }
+        let replaced = flake.snapshot.accept_replaced_inputs();
+        for line in jdix_nix_build::replaced_input_warnings(&flake.url(), &replaced) {
+            report.replaced_input(&line);
+        }
     }
 
     fn override_inputs(
@@ -415,7 +420,7 @@ impl Session {
         let overridden = self.overrides.iter().map(|(input, _)| input.clone());
         let overridden = overridden.collect();
         flake.snapshot.set_lock_override(lock, overridden);
-        warn_replaced(report, flake);
+        self.accept_replaced(report, flake);
         Ok(())
     }
 

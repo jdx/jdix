@@ -29,8 +29,8 @@ pub struct FlakeInput<'a> {
 /// A parent override may also replace a literal HTTPS archive URL with a
 /// recognized extension and an optional `?dir=SUBDIR`.
 ///
-/// An entry can be locked to another source than its `original`, as after an
-/// override. Show the user what [super::replaced_inputs] says about the lock.
+/// An entry that is locked to another source than its `original`, as after an override,
+/// is refused with [Error::ReplacedInput]. See [reconcile_all_with].
 ///
 /// Uses the [same declaration subset](super::reconcile) and the
 /// [bundle limits](crate::plan_locked_package_bundle) across all trees
@@ -52,7 +52,24 @@ pub fn reconcile_all_with_overrides(
     inputs: &BTreeMap<String, FlakeInput<'_>>,
     overridden_inputs: &[String],
 ) -> Result<Graph, Error> {
-    Ok(Prepared::new_with_overrides(root, lock, inputs, overridden_inputs)?.graph)
+    reconcile_all_with(root, lock, inputs, overridden_inputs, false)
+}
+
+/// Like [reconcile_all_with_overrides]. With `accept_replaced`, also accept entries that
+/// are locked to another source than their flake declares. Nothing else says so: the
+/// caller must show the user what [super::replaced_inputs] returns for this lock.
+pub fn reconcile_all_with(
+    root: &BTreeMap<String, String>,
+    lock: &str,
+    inputs: &BTreeMap<String, FlakeInput<'_>>,
+    overridden_inputs: &[String],
+    accept_replaced: bool,
+) -> Result<Graph, Error> {
+    let replaced = Replaced {
+        all: accept_replaced,
+        overridden: overridden_inputs,
+    };
+    Ok(Prepared::new_with_overrides(root, lock, inputs, replaced)?.graph)
 }
 
 pub(crate) struct Prepared<'a> {
@@ -69,21 +86,21 @@ impl<'a> Prepared<'a> {
         lock: &str,
         inputs: &'a BTreeMap<String, FlakeInput<'_>>,
     ) -> Result<Self, Error> {
-        Self::new_with_overrides(root, lock, inputs, &[])
+        Self::new_with_overrides(root, lock, inputs, Replaced::default())
     }
 
     pub(crate) fn new_with_overrides(
         root: &'a BTreeMap<String, String>,
         lock: &str,
         inputs: &'a BTreeMap<String, FlakeInput<'_>>,
-        overridden_inputs: &[String],
+        replaced: Replaced<'_>,
     ) -> Result<Self, Error> {
         let raw = wire::parse(lock)?;
         let graph = resolve_lock(&raw)?;
         if inputs.len() != graph.nodes.len() - 1 || graph.has_relative_inputs() {
             return Err(Error::SourceSet);
         }
-        let urls = direct_urls(&raw, &graph, &Unavailable::new(), Replaced::Accept)?;
+        let urls = direct_urls(&raw, &graph, &Unavailable::new(), replaced)?;
         let mut bundle = Bundle::new(root).map_err(Error::Flake)?;
         let mut trees = BTreeMap::from([(graph.root.clone(), ROOT_TREE)]);
         for (id, node) in &graph.nodes {
@@ -108,7 +125,7 @@ impl<'a> Prepared<'a> {
             &urls,
             &Unavailable::new(),
             RootTree::Git { submodules: false },
-            overridden_inputs,
+            replaced.overridden,
             |id| {
                 prepared
                     .bundle
@@ -161,18 +178,13 @@ pub(crate) fn check_archives(
     bundle: &Bundle<'_>,
     trees: &BTreeMap<String, (TreeId, String)>,
     tree: RootTree,
-    overridden_inputs: &[String],
+    replaced: Replaced<'_>,
     unavailable: &Unavailable,
 ) -> Result<Checked, Error> {
     let raw = wire::parse(lock)?;
     let graph = super::resolve_available(&raw, unavailable)?;
-    let replaced = if tree.is_loaded() {
-        Replaced::Refuse
-    } else {
-        Replaced::Accept
-    };
     let urls = direct_urls(&raw, &graph, unavailable, replaced)?;
-    check_declarations(&raw, &urls, unavailable, tree, overridden_inputs, |id| {
+    check_declarations(&raw, &urls, unavailable, tree, replaced.overridden, |id| {
         let (tree, path) = trees.get(id).ok_or(crate::Error::InvalidSourcePath)?;
         bundle.load(*tree, path).map(|(_, expr)| expr)
     })

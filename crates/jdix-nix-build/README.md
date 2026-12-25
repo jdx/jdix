@@ -603,13 +603,22 @@ cargo test --locked -p jdix-nix-build --test fetch -- --ignored
 
 ### Inputs locked to another source
 
-A `flake.lock` that Nix or `FlakeLocker` wrote with an override can have an input whose `original` is what `flake.nix` declares, while `locked` names another repository, host, directory, revision or kind of source. As in Nix 2.36.1, evaluation uses what is locked. The declaration must still match `original`, and the locked entry needs a full revision and a `narHash` as always. A `narHash` in the declaration must match the locked one.
+A `flake.lock` that Nix or `FlakeLocker` wrote with an override can have an input whose `original` is what `flake.nix` declares, while `locked` names another repository, host, directory, revision or kind of source. Nix 2.36.1 evaluates what is locked and says nothing. Here, evaluation refuses such an input with an error that names both sources, until you accept it:
 
-Only `locked` shows where such an input comes from, so show the user a warning. Call `flake.replaced_inputs()`, or `replaced_inputs(lock)` without a `LocalFlake`, for each use of a flake: before you evaluate it, and also when you use a saved evaluation. Both read only the lock, so the code of the flake cannot change the result, and an evaluation that fails later does not hide it. `replaced_input_warnings` gives one line for each input, without credentials or control characters, and a count instead of the lines after the 20th:
+```rust
+let replaced = flake.accept_replaced_inputs();
+for line in jdix_nix_build::replaced_input_warnings(&reference, &replaced) {
+    eprintln!("warning: {line}");
+}
+```
+
+Nothing else tells the user where such an input comes from, so **show the list on each use of the flake**: before you evaluate it, and also when you use a saved evaluation. The list comes from the lock alone, so the code of the flake cannot change it, and an evaluation that fails later does not hide it. `replaced_inputs(lock)` gives the same list without a `LocalFlake` and accepts nothing. `replaced_input_warnings` gives one line for each input, and their number in a last line if there are several. The lines have no credentials or control characters. Long paths are shortened, but never a host:
 
 ```text
-input 'dep/lib' is locked to 'github:other/lib/<rev>', but declared as 'github:owner/lib'
+input 'dep/lib' of 'path:/work' is locked to 'github:other/lib/<rev>', but declared as 'github:owner/lib'
 ```
+
+The declaration must still match `original`, and the locked entry needs a full revision and a `narHash` as always. A `narHash` in the declaration must match the locked one. An input that you name in `set_lock_override` needs no such call and is not in the list, because the user has just chosen its source.
 
 The lock does not show every replacement. Not listed are another branch or commit of the same repository if the declaration has no revision, and an `https://` archive replaced by another one, because a server can also redirect the declared URL. These are refused, although Nix accepts some of them: a locked `file` with another original, a store path with an original other than `nixpkgs`, a replaced input with a relative path, and any such entry in the lock of a flake that `builtins.getFlake` loads, where no warning could be shown.
 

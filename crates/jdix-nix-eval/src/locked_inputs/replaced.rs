@@ -7,14 +7,14 @@ use super::declarations::{
 };
 use super::source::subdirectory;
 use super::{Error, Source, download, mismatch, wire};
-use jdix_core::{printable::printable_text, redact};
-use std::collections::{BTreeSet, VecDeque};
+use jdix_core::redact;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 
-/// The most inputs that [warnings] names.
-const MAX_NAMED: usize = 20;
-/// The most characters of a name or URL in a message.
+/// The most characters of a URL in a message that is not shortened.
 const MAX_SHOWN: usize = 240;
+/// The most characters of a name, a path or a query in a message.
+const MAX_PART: usize = 120;
 const HASH: &str = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
 
 /// An input that a lock has from another source than its flake declares. The fields
@@ -34,12 +34,17 @@ pub struct ReplacedInput {
 
 impl fmt::Display for ReplacedInput {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "input '{}' is locked to '{}', but declared as '{}'",
-            shown(&self.input.join("/")),
-            shown(&self.locked),
-            shown(&self.declared)
+        f.write_str(&self.line(""))
+    }
+}
+
+impl ReplacedInput {
+    fn line(&self, of: &str) -> String {
+        format!(
+            "input '{}'{of} is locked to '{}', but declared as '{}'",
+            shown_name(&self.input.join("/")),
+            shown_url(&self.locked),
+            shown_url(&self.declared)
         )
     }
 }
@@ -53,9 +58,18 @@ impl fmt::Display for ReplacedInput {
 ///
 /// This reads only the lock. So call it for each use of a flake, also if a saved
 /// evaluation is used or the evaluation then fails, and show the user what it returns.
-/// The flake can influence neither. An entry that evaluation refuses is left out.
+/// The flake can influence neither. An entry that evaluation always refuses is left out.
+/// Listing does not accept them.
 pub fn replaced_inputs(lock: &str) -> Result<Vec<ReplacedInput>, Error> {
     let raw = wire::parse(lock)?;
+    Ok(list(&raw)
+        .into_iter()
+        .map(|(_, replaced)| replaced)
+        .collect())
+}
+
+// Each with the label of its node.
+fn list(raw: &wire::Lock) -> Vec<(&str, ReplacedInput)> {
     let mut replaced = Vec::new();
     let mut seen = BTreeSet::from([&raw.root]);
     let mut pending = VecDeque::from([(&raw.root, Vec::<&str>::new())]);
@@ -68,11 +82,13 @@ pub fn replaced_inputs(lock: &str) -> Result<Vec<ReplacedInput>, Error> {
             && declared_url(id, node).is_ok_and(|declared| declared.replaced)
         {
             let (declared, locked) = urls(original, locked);
-            replaced.push(ReplacedInput {
-                input: path.iter().map(|name| redact::named(name)).collect(),
+            let input = path.iter().map(|name| redact::named(name)).collect();
+            let entry = ReplacedInput {
+                input,
                 declared,
                 locked,
-            });
+            };
+            replaced.push((id.as_str(), entry));
         }
         for (name, edge) in &node.inputs {
             if let wire::Input::Direct(child) = edge
@@ -84,22 +100,30 @@ pub fn replaced_inputs(lock: &str) -> Result<Vec<ReplacedInput>, Error> {
             }
         }
     }
-    Ok(replaced)
+    replaced
 }
 
-/// One line for each of these inputs, without a `warning: ` prefix. If they are many,
-/// the last line says how many it leaves out.
-pub fn replaced_input_warnings(replaced: &[ReplacedInput]) -> Vec<String> {
-    let named = replaced.iter().take(MAX_NAMED);
-    let mut lines: Vec<_> = named.map(ToString::to_string).collect();
-    match replaced.len().saturating_sub(MAX_NAMED) {
-        0 => {}
-        1 => lines.push("1 more input is locked to another source than declared".into()),
-        more => lines.push(format!(
-            "{more} more inputs are locked to other sources than declared"
-        )),
+/// One line for each of these inputs of `flake`, a reference for the reader, without a
+/// `warning: ` prefix. If there is more than one, a last line has their number.
+pub fn replaced_input_warnings(flake: &str, replaced: &[ReplacedInput]) -> Vec<String> {
+    let flake = shown_url(&redact::url(flake));
+    let mut lines: Vec<_> = replaced
+        .iter()
+        .map(|replaced| replaced.line(&format!(" of '{flake}'")))
+        .collect();
+    if lines.len() > 1 {
+        lines.push(format!(
+            "{} inputs of '{flake}' are locked to other sources than declared",
+            lines.len()
+        ));
     }
     lines
+}
+
+/// The error for each entry of [replaced_inputs], by label.
+pub(super) fn refusals(raw: &wire::Lock) -> BTreeMap<&str, Error> {
+    let error = |(label, replaced)| (label, Error::ReplacedInput(Box::new(replaced)));
+    list(raw).into_iter().map(error).collect()
 }
 
 /// The URL that `original` alone stands for, to compare with a flake.nix, if `node` has
@@ -213,18 +237,163 @@ fn urls(original: &wire::Attrs, locked: &wire::Attrs) -> (String, String) {
     }
 }
 
-// Both ends of a long text, as either can show whose it is.
-fn shown(text: &str) -> String {
-    let count = text.chars().count();
-    if count <= MAX_SHOWN {
-        return printable_text(text);
+// A name or a path of names for a message.
+fn shown_name(name: &str) -> String {
+    shortened(name)
+}
+
+// A URL for a message. Its scheme, user info, host and port stay whole, however long
+// they are, so that no cut can make one host look like another. So does the `host` of a
+// forge. The rest is shortened if the URL is long.
+fn shown_url(url: &str) -> String {
+    if url.chars().count() <= MAX_SHOWN {
+        return escaped(url);
     }
-    let start: String = text.chars().take(MAX_SHOWN / 2).collect();
-    let end: String = text.chars().skip(count - MAX_SHOWN / 2).collect();
-    let left = count - MAX_SHOWN / 2 * 2;
+    // Without `//`, a host can still be before the first slash, as in `git@host:path`.
+    let authority = match url.find("://") {
+        Some(scheme) => scheme + 3,
+        None => match url.split_once(':') {
+            Some(("github" | "gitlab" | "sourcehut" | "flake" | "path", _)) | None => 0,
+            Some((scheme, _)) => scheme.len() + 1,
+        },
+    };
+    let rest = &url[authority..];
+    let end = if authority == 0 {
+        0
+    } else {
+        authority + rest.find(['/', '?', '#']).unwrap_or(rest.len())
+    };
+    let (start, tail) = url.split_at(end);
+    let (path, query) = tail.split_once('?').unwrap_or((tail, ""));
+    let (hosts, others): (Vec<_>, Vec<_>) = query
+        .split('&')
+        .filter(|pair| !pair.is_empty())
+        .partition(|pair| pair.starts_with("host="));
+    let mut out = escaped(start) + &shortened(path);
+    let hosts = hosts.into_iter().map(escaped);
+    let parts = hosts.chain([shortened(&others.join("&"))]);
+    for (at, part) in parts.filter(|part| !part.is_empty()).enumerate() {
+        out.push(if at == 0 { '?' } else { '&' });
+        out.push_str(&part);
+    }
+    out
+}
+
+// Both ends of a long text, and how much is left out. It is [escaped].
+fn shortened(text: &str) -> String {
+    let count = text.chars().count();
+    if count <= MAX_PART {
+        return escaped(text);
+    }
+    let start: String = text.chars().take(MAX_PART / 2).collect();
+    let end: String = text.chars().skip(count - MAX_PART / 2).collect();
+    let left = count - MAX_PART / 2 * 2;
     format!(
         "{}[{left} more characters]{}",
-        printable_text(&start),
-        printable_text(&end)
+        escaped(&start),
+        escaped(&end)
     )
+}
+
+// Only plain ASCII stays. Other letters can look like those of a well-known host, and a
+// quote or a space could end the URL for the reader.
+fn escaped(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if c.is_ascii_graphic() && !matches!(c, '\'' | '\\') {
+            out.push(c);
+        } else {
+            out.extend(c.escape_unicode());
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn line(locked: &str) -> String {
+        let replaced = ReplacedInput {
+            input: vec!["dep".into()],
+            declared: "github:o/r".into(),
+            locked: redact::url(locked),
+        };
+        let line = replaced.to_string();
+        let end = "', but declared as 'github:o/r'";
+        let url = line.strip_prefix("input 'dep' is locked to '").unwrap();
+        url.strip_suffix(end).unwrap().to_owned()
+    }
+
+    #[test]
+    fn a_host_is_never_cut() {
+        let long = "a".repeat(400);
+        let host = format!("github.com.{}.evil.example", "b".repeat(300));
+        for (start, end) in [
+            (format!("https://{host}/"), ""),
+            (format!("https://{host}:8443/"), ""),
+            (format!("tarball+https://{host}/"), ".tar.gz"),
+            (format!("git+https://{host}/"), "?ref=main&rev=0123"),
+            (format!("git+ssh://git@{host}/"), ".git"),
+            (format!("git+ssh://git@{host}:22/"), ".git"),
+            (format!("git+git@{host}:o/"), ".git"),
+            (format!("git@{host}:o/"), ".git"),
+        ] {
+            let shown = line(&format!("{start}{long}{end}"));
+            // User info is hidden, and nothing else before the path.
+            let start = start.replace("git+git@", "").replace("git@", "");
+            let shown = shown.replace("***@", "").replace("git@", "");
+            assert!(shown.starts_with(&start), "{start} {shown}");
+            assert!(shown.ends_with(end), "{shown}");
+            assert!(shown.contains("more characters]"), "{shown}");
+            assert!(shown.len() < start.len() + 300, "{shown}");
+            let whole = line(&start);
+            assert!(whole.contains(&host), "{whole}");
+        }
+        // The host of a forge is a parameter.
+        let shown = line(&format!("gitlab:o/{long}/{long}?dir={long}&host={host}"));
+        assert!(shown.contains(&format!("?host={host}&dir=aaa")), "{shown}");
+    }
+
+    #[test]
+    fn nothing_looks_like_another_host() {
+        for (url, shown) in [
+            // The host is after the last `@` before the path.
+            (
+                "https://github.com@evil.example/a",
+                "https://evil.example/a",
+            ),
+            (
+                "https://github.com:x@evil.example/a",
+                "https://evil.example/a",
+            ),
+            (
+                "git+ssh://github.com@evil.example/a",
+                "git+ssh://evil.example/a",
+            ),
+            // Not all programs agree on the host of these, so none is shown.
+            ("https://evil.example\\@github.com/a", "https://***"),
+            ("https://github.com\\.evil.example/a", "https://***/a"),
+            // Such a host is never asked.
+            ("https://github.com%2eevil.example/a", "https://***/a"),
+            ("https://xn--gthub-mza.com/a", "https://xn--gthub-mza.com/a"),
+            ("https://github.com:444/a", "https://github.com:444/a"),
+            ("https://[::1]:444/a", "https://[::1]:444/a"),
+        ] {
+            assert_eq!(line(url).replace("***@", ""), shown, "{url}");
+        }
+        for url in [
+            "https://g\u{456}thub.com/a",
+            "https://github.com\u{2215}a.evil.example/b",
+            "https://github.com\u{ff0f}.evil.example/b",
+            "https://github.com', but declared as 'x/b",
+            "https://a.example/', but declared as 'x",
+            "git+git@g\u{456}thub.com:a/b",
+            "github:N\u{456}xOS/nixpkgs",
+        ] {
+            let shown = line(url);
+            assert!(shown.is_ascii() && !shown.contains(['\'', ' ']), "{shown}");
+        }
+        assert!(line("https://a.example/g\u{456}t").contains(r"g\u{456}t"));
+    }
 }
