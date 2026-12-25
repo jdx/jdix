@@ -4,6 +4,7 @@
 //! realised path. A root record in `<root>/roots` names a link the user owns,
 //! such as `result` or a `--profile` generation. Collection keeps every prefix a
 //! live link points into and removes the rest.
+use crate::old_builds::Uses;
 use crate::realise::{self, KeptMarker, MARKER, Marker, Realised};
 use crate::{Error, Result};
 use jdix_core::FileLock;
@@ -16,7 +17,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const AUTO_GC_STAMP: &str = "gc.last";
@@ -458,6 +459,8 @@ pub struct Garbage {
     /// The logical store path it held, if its marker is readable.
     pub logical: Option<String>,
     root: PathBuf,
+    /// For all that were found together, read only if one is deleted.
+    uses: Arc<Mutex<Option<Uses>>>,
     _lock: FileLock,
 }
 
@@ -475,6 +478,7 @@ pub fn garbage(root: &Path) -> Result<Vec<Garbage>> {
     let _store = store_lock(root, FlockOperation::LockExclusive)?;
     let live = roots(root)?.live;
     let mut garbage = Vec::new();
+    let uses = Arc::default();
     for (dir, marker) in prefixes(root)? {
         if live.contains(&dir) {
             continue;
@@ -496,6 +500,7 @@ pub fn garbage(root: &Path) -> Result<Vec<Garbage>> {
             dir,
             logical: marker.map(|m| m.logical),
             root: root.to_owned(),
+            uses: Arc::clone(&uses),
             _lock: FileLock::held(lock),
         });
     }
@@ -559,14 +564,21 @@ fn sweep_detached(root: &Path) {
 }
 
 /// Delete one prefix and return the bytes it held, or `None` if a root
-/// registered since [garbage] now points into it. Already gone is 0.
+/// registered since [garbage] now points into it. Already gone is 0. It stays, with an
+/// error, if its last use can't be noted with the local build that it is from.
 pub fn delete(garbage: &Garbage) -> Result<Option<u64>> {
     // No root is registered while this one looks again and detaches.
     let detached = {
+        let mut uses = garbage.uses.lock().unwrap_or_else(PoisonError::into_inner);
+        let uses = match &mut *uses {
+            Some(uses) => uses,
+            none => none.insert(Uses::of(&garbage.root)?),
+        };
         let _store = store_lock(&garbage.root, FlockOperation::LockExclusive)?;
         if roots(&garbage.root)?.live.contains(&garbage.dir) {
             return Ok(None);
         }
+        uses.note(&garbage.dir)?;
         detach_prefix(&garbage.root, &garbage.dir)?
     };
     let Some(detached) = detached else {
@@ -744,6 +756,7 @@ fn auto_gc_with(
         triggered_by_low_space: low_space_target.is_some(),
     };
     let mut preempted = false;
+    let mut uses = None;
     for (last_used, dir) in candidates {
         if let Some(target_free) = low_space_target {
             if report.deleted > 0
@@ -761,6 +774,11 @@ fn auto_gc_with(
                 break;
             }
         }
+
+        let uses = match &mut uses {
+            Some(uses) => uses,
+            none => none.insert(Uses::of(root)?),
+        };
 
         // Reacquire the store lock briefly only to recheck roots, lock this
         // single prefix, detach it, and unlink its marker. Recursive sizing
@@ -795,6 +813,10 @@ fn auto_gc_with(
             if low_space_target.is_none()
                 && now.saturating_sub(prefix_last_used(&dir)) < policy.grace_secs
             {
+                continue;
+            }
+            // Then it stays, and the others can still go.
+            if uses.note(&dir).is_err() {
                 continue;
             }
             match detach_prefix(root, &dir)? {

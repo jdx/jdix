@@ -315,6 +315,25 @@ fn collection_deletes_what_the_dry_run_says() {
     assert!(stderr(&out).contains("will be built"), "{}", stderr(&out));
 }
 
+#[test]
+fn a_failed_build_does_not_replace_a_good_one() {
+    let Some(fx) = fixture(COPY) else { return };
+    let good = added(&fx, || assert_success(&build(&fx)));
+    let script = fx.flake.join("script");
+    let failing = |n: usize| {
+        fs::write(&script, format!("{COPY}; exit {n}")).unwrap();
+        added(&fx, || assert!(!build(&fx).status.success()))
+    };
+    let failed = [failing(1), failing(2)];
+    gc(&fx, &[]);
+    // The last failed one can have downloads.
+    assert!(good.exists() && !failed[0].exists() && failed[1].exists());
+    fs::write(&script, COPY).unwrap();
+    let out = build(&fx);
+    assert_eq!(text(&out), "first\n");
+    assert!(!stderr(&out).contains("will be built"), "{}", stderr(&out));
+}
+
 /// jdix 1.4 and earlier don't record the prefix of a build, and leave no note.
 #[test]
 fn a_linked_build_of_an_earlier_version_stays() {

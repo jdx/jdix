@@ -85,9 +85,6 @@ pub fn count(builds: usize) -> String {
 #[derive(Debug, Default)]
 pub struct Plan {
     old: BTreeSet<PathBuf>,
-    /// When each build was used, by its name. The markers of prefixes say so, too,
-    /// and they go first.
-    used: BTreeMap<String, SystemTime>,
     unrecorded: BTreeSet<PathBuf>,
 }
 
@@ -128,7 +125,7 @@ pub fn garbage(root: &Path, dead: &[Garbage]) -> Result<Option<Plan>> {
     };
     let now = SystemTime::now();
     let dead = |dir: &Path| dead.iter().any(|garbage| garbage.dir == dir);
-    let builds = list(root, &BTreeMap::new(), now, |dir| {
+    let builds = list(root, now, |dir| {
         let stays = !dead(dir);
         (stays, stays)
     })?;
@@ -137,7 +134,6 @@ pub fn garbage(root: &Path, dead: &[Garbage]) -> Result<Option<Plan>> {
     Ok(Some(Plan {
         old: old.collect(),
         unrecorded: unrecorded.map(|b| b.dir.clone()).collect(),
-        used: builds.iter().map(|b| (b.name.clone(), b.used)).collect(),
     }))
 }
 
@@ -158,7 +154,7 @@ pub fn collect(root: &Path, plan: &Plan, max: Option<u64>) -> Result<Option<Coll
     let mut collected = Collected::default();
     let find = || {
         let now = SystemTime::now();
-        let builds = list(root, &plan.used, now, |_| (true, true))?;
+        let builds = list(root, now, |_| (true, true))?;
         let mut old = names(&old(&builds, now));
         old.retain(|(_, dir)| plan.old.contains(dir));
         Ok((builds, old, now))
@@ -200,7 +196,7 @@ pub(crate) fn auto_collect(
         let now = now + start.elapsed();
         let rooted = store::rooted(root)?;
         // The prefixes went first. The build of any that is still there stays.
-        let builds = list(root, &BTreeMap::new(), now, |dir| {
+        let builds = list(root, now, |dir| {
             (true, rooted.iter().any(|rooted| rooted == dir))
         })?;
         let last = Last::of(&builds);
@@ -380,33 +376,37 @@ fn delete_group(
     let mut freed = Freed::default();
     let mut detached = Vec::new();
     for (name, dir) in group {
-        // Counting can take long, and builds wait for the lock. So this counts now
-        // only if it has to.
-        if let Some(max) = max {
-            if freed.bytes() >= max {
-                break;
-            }
-            freed.add(dir);
+        if max.is_some_and(|max| freed.bytes() >= max) {
+            break;
         }
         match detach(root, name, dir) {
-            Ok(there) => detached.extend(there),
+            Ok(there) => {
+                // Counting can take long, and builds wait for the lock. So this counts now
+                // only if it has to.
+                if let (Some((dir, _)), Some(_)) = (&there, max) {
+                    freed.add(dir);
+                }
+                detached.extend(there);
+            }
             Err(err) => collected.errors.push(failed(dir, &err)),
         }
     }
     drop(locks);
+    let mut left = Freed::default();
     for (dir, _lock) in &detached {
         if max.is_none() {
             freed.add(dir);
         }
         match remove_tree(dir) {
             Err(err) if err.kind() != io::ErrorKind::NotFound => {
+                left.add(dir);
                 collected.errors.push(failed(dir, &err));
             }
             _ => collected.deleted += 1,
         }
         crate::share::step("deleted a build");
     }
-    collected.freed_bytes += freed.bytes();
+    collected.freed_bytes += freed.bytes().saturating_sub(left.bytes());
 }
 
 /// Move the build `name` in `dir` out of the way, so that no other command finds it, and
@@ -484,13 +484,8 @@ fn unreadable(path: &Path, err: impl std::fmt::Display) -> Error {
 }
 
 /// The local builds in `root`. `state` says of the directory of each prefix whether it
-/// stays and whether it is in use. `used` has times of use that are known already.
-fn list(
-    root: &Path,
-    used: &BTreeMap<String, SystemTime>,
-    now: SystemTime,
-    state: impl Fn(&Path) -> (bool, bool),
-) -> Result<Vec<Build>> {
+/// stays and whether it is in use.
+fn list(root: &Path, now: SystemTime, state: impl Fn(&Path) -> (bool, bool)) -> Result<Vec<Build>> {
     let mut kept = Vec::new();
     for (dir, _) in prefixes(root)? {
         let path = dir.join(MARKER);
@@ -520,8 +515,7 @@ fn list(
         if let Some(name) = name.to_str()
             && is_build(name, &entry.path())?
         {
-            let used = used.get(name).copied();
-            builds.push(read(root, name, entry.path(), &kept, used, now)?);
+            builds.push(read(root, name, entry.path(), &kept, now)?);
         }
     }
     Ok(builds)
@@ -541,46 +535,25 @@ fn is_dir(path: &Path) -> Result<bool> {
     }
 }
 
-fn read(
-    root: &Path,
-    name: &str,
-    dir: PathBuf,
-    kept: &[Kept],
-    known: Option<SystemTime>,
-    now: SystemTime,
-) -> Result<Build> {
-    let mut times = Vec::from_iter(known);
+fn read(root: &Path, name: &str, dir: PathBuf, kept: &[Kept], now: SystemTime) -> Result<Build> {
     let modified_at = modified(&dir)?;
-    times.extend(modified_at);
-    let receipt = dir.join(RECEIPT);
-    let receipt_at = modified(&receipt)?;
+    let mut times = Vec::from_iter(modified_at);
+    let Recorded {
+        id,
+        receipt_at,
+        finished,
+        output,
+        newer,
+    } = recorded(root, name, &dir)?;
     times.extend(receipt_at);
-    let record = Runtime::read_in::<Local>(root, &format!("local:{name}"))
-        .map_err(|err| unreadable(&Runtime::path_in(root, &format!("local:{name}")), err))?;
-    let finished = record.is_some() && receipt_at.is_some();
-    let (mut output, mut newer) = (None, false);
-    if let Some(record) = &record
-        && finished
-        && let Some(pin) = record.pin()
-    {
-        match LocalBuildReceipt::open(&receipt, pin) {
-            Ok(receipt) => output = Some(receipt.store_path().to_owned()),
-            Err(BuildError::Io(err)) => return Err(unreadable(&receipt, err)),
-            // Of a later version.
-            Err(BuildError::Unsupported(_)) => newer = true,
-            // No version can reopen this build.
-            Err(_) => {}
-        }
-    }
     // Neither a link to a prefix nor a program in it leaves a note here, and jdix 1.4
     // and earlier don't record which one a build has. A later prefix can have the
     // same id: then this build only stays longer.
-    let id = record.as_ref().and_then(|record| record.prefix.as_ref());
     let (mut live, mut in_use) = (false, false);
     for prefix in kept {
         let marker = prefix.marker.as_ref();
         let same = marker.is_some_and(|(logical, _)| Some(logical) == output.as_ref());
-        if same || Some(&prefix.id) == id {
+        if same || Some(&prefix.id) == id.as_ref() {
             live |= prefix.stays;
             in_use |= prefix.in_use;
             times.extend(marker.map(|(_, used)| *used));
@@ -607,6 +580,123 @@ fn read(
             .filter_map(|(note, time)| Some((note?, time)))
             .collect(),
     })
+}
+
+/// What the record and the receipt of a build say.
+struct Recorded {
+    /// The prefix with its output.
+    id: Option<String>,
+    receipt_at: Option<SystemTime>,
+    finished: bool,
+    output: Option<String>,
+    /// Whether the receipt is of a later version.
+    newer: bool,
+}
+
+fn recorded(root: &Path, name: &str, dir: &Path) -> Result<Recorded> {
+    let receipt = dir.join(RECEIPT);
+    let receipt_at = modified(&receipt)?;
+    let record = Runtime::read_in::<Local>(root, &format!("local:{name}"))
+        .map_err(|err| unreadable(&Runtime::path_in(root, &format!("local:{name}")), err))?;
+    let finished = record.is_some() && receipt_at.is_some();
+    let (mut output, mut newer) = (None, false);
+    if let Some(record) = &record
+        && finished
+        && let Some(pin) = record.pin()
+    {
+        match LocalBuildReceipt::open(&receipt, pin) {
+            Ok(receipt) => output = Some(receipt.store_path().to_owned()),
+            Err(BuildError::Io(err)) => return Err(unreadable(&receipt, err)),
+            // Of a later version.
+            Err(BuildError::Unsupported(_)) => newer = true,
+            // No version can reopen this build.
+            Err(_) => {}
+        }
+    }
+    Ok(Recorded {
+        id: record.and_then(|record| record.prefix),
+        receipt_at,
+        finished,
+        output,
+        newer,
+    })
+}
+
+/// Which builds have their output in which prefix. The marker of a prefix can be the
+/// only one to say when a build was used last, so whoever deletes the prefix notes that
+/// with the build first.
+#[derive(Debug)]
+pub(crate) struct Uses(Vec<Output>);
+
+#[derive(Debug)]
+struct Output {
+    dir: PathBuf,
+    id: Option<String>,
+    output: Option<String>,
+    /// Whether nobody can tell. Then it can be that of any prefix.
+    unclear: bool,
+}
+
+impl Uses {
+    pub(crate) fn of(root: &Path) -> Result<Self> {
+        let mut outputs = Vec::new();
+        if !is_there(root)? {
+            return Ok(Self(outputs));
+        }
+        for entry in fs::read_dir(root.join("local"))? {
+            let entry = entry?;
+            let (name, dir) = (entry.file_name(), entry.path());
+            if let Some(name) = name.to_str()
+                && is_build(name, &dir)?
+            {
+                let found = recorded(root, name, &dir).ok();
+                let unclear = found.as_ref().is_none_or(|found| found.newer);
+                let (id, output) = found.map_or((None, None), |found| (found.id, found.output));
+                outputs.push(Output {
+                    dir,
+                    id,
+                    output,
+                    unclear,
+                });
+            }
+        }
+        Ok(Self(outputs))
+    }
+
+    /// Note with its builds when `prefix` was used last. The caller holds the lock of
+    /// the prefix, so nothing uses it any more. This needs no other lock: a build that
+    /// is made again meanwhile has notes of its own. An error if a use can't be noted.
+    pub(crate) fn note(&self, prefix: &Path) -> Result<()> {
+        let path = prefix.join(MARKER);
+        // Without one, no command has used it yet.
+        let Some(used) = modified(&path)? else {
+            return Ok(());
+        };
+        let marker = fs::read(&path).ok();
+        let marker = marker.and_then(|text| serde_json::from_slice::<Marker>(&text).ok());
+        let id = prefix.file_name().and_then(|id| id.to_str());
+        for build in &self.0 {
+            let same = match &marker {
+                Some(marker) => build.output.as_ref() == Some(&marker.logical),
+                None => true,
+            };
+            if !(same || build.unclear || build.id.is_some() && build.id.as_deref() == id) {
+                continue;
+            }
+            let note = || match File::open(&build.dir) {
+                Ok(dir) if dir.metadata()?.modified()? < used => dir.set_modified(used),
+                Err(err) if err.kind() != io::ErrorKind::NotFound => Err(err),
+                _ => Ok(()),
+            };
+            note().map_err(|err| {
+                let (prefix, build) = (prefix.display(), build.dir.display());
+                Error::msg(format!(
+                    "not deleting {prefix}: cannot note its last use in {build}: {err}"
+                ))
+            })?;
+        }
+        Ok(())
+    }
 }
 
 fn modified(path: &Path) -> Result<Option<SystemTime>> {
@@ -890,6 +980,104 @@ mod tests {
         ]);
     }
 
+    /// One build was used last, but only its prefix says so.
+    fn used_by_prefix(root: &Root) -> (PathBuf, PathBuf) {
+        let used = root.build("used", 50, &[("a", 50)]);
+        root.build("new", 40, &[("a", 40)]);
+        root.record("used", "{\"pin\":\"\",\"prefix\":\"abc\"}");
+        (used, root.prefix("abc", "/nix/store/x", 10))
+    }
+
+    #[test]
+    fn the_use_of_a_prefix_outlives_it() {
+        let root = Root::new();
+        let (used, prefix) = used_by_prefix(&root);
+        // Then `store gc` can stop, because of its limit, another command or a signal.
+        for dead in store::garbage(&root.path).unwrap() {
+            store::delete(&dead).unwrap();
+        }
+        assert!(!prefix.exists());
+        root.check(&[]);
+        assert_eq!(root.collect().deleted, 0);
+        assert!(used.exists());
+
+        let root = Root::new();
+        let (used, prefix) = used_by_prefix(&root);
+        let policy = AutoGcPolicy {
+            grace_secs: 5 * DAY,
+            ..AutoGcPolicy::default()
+        };
+        assert_eq!(store::auto_gc(&root.path, &policy).unwrap().deleted, 1);
+        assert!(!prefix.exists());
+        root.check(&[]);
+        // It isn't unused for as long as its note says.
+        root.looked();
+        assert_eq!(
+            root.auto_with(
+                &AutoGcPolicy {
+                    grace_secs: 15 * DAY,
+                    ..policy
+                },
+                1,
+                None
+            ),
+            1
+        );
+        assert!(used.exists());
+    }
+
+    #[test]
+    fn a_prefix_stays_if_its_use_cannot_be_noted() {
+        let root = Root::new();
+        let (used, prefix) = used_by_prefix(&root);
+        let mode = |mode| fs::set_permissions(&used, fs::Permissions::from_mode(mode)).unwrap();
+        mode(0);
+        if File::open(&used).is_ok() {
+            // Nothing is closed to root.
+            return mode(0o700);
+        }
+        let dead = store::garbage(&root.path).unwrap();
+        let deleted = store::delete(&dead[0]);
+        drop(dead);
+        let auto = store::auto_gc(&root.path, &AutoGcPolicy::default());
+        mode(0o700);
+        assert!(deleted.is_err() && prefix.exists());
+        assert!(auto.map_or(true, |report| report.deleted == 0));
+    }
+
+    #[test]
+    fn a_prefix_goes_beside_a_record_that_cannot_be_read() {
+        let root = Root::new();
+        let (used, prefix) = used_by_prefix(&root);
+        root.record("used", "{");
+        store::delete(&store::garbage(&root.path).unwrap()[0]).unwrap();
+        assert!(!prefix.exists());
+        // It can be the one of this prefix.
+        let ten = root.now - Duration::from_secs(10 * DAY);
+        assert_eq!(modified(&used).unwrap().unwrap(), ten);
+    }
+
+    #[test]
+    fn a_build_that_stays_frees_nothing() {
+        let root = Root::new();
+        let builds = [60, 50].map(|days| {
+            let build = root.build(&days.to_string(), days, &[("a", days)]);
+            fs::write(build.join("store/file"), [1; 10_000]).unwrap();
+            root.date(&build, days);
+            build
+        });
+        root.build("new", 40, &[("a", 40)]);
+        let plan = garbage(&root.path, &[]).unwrap().unwrap();
+        let held = File::open(&builds[0]).unwrap();
+        rustix::fs::flock(&held, FlockOperation::LockShared).unwrap();
+        let collected = collect(&root.path, &plan, Some(1)).unwrap().unwrap();
+        assert_eq!((collected.deleted, collected.errors.len()), (1, 1));
+        assert!(builds[0].exists() && !builds[1].exists());
+        let mut size = Freed::default();
+        size.add(&builds[0]);
+        assert_eq!(collected.freed_bytes, size.bytes());
+    }
+
     #[test]
     fn the_last_unfinished_build_stays_beside_the_last_finished_one() {
         let root = Root::new();
@@ -1088,7 +1276,7 @@ mod tests {
         let mut collected = Collected::default();
         let find = || {
             let now = SystemTime::now();
-            let builds = list(&root.path, &BTreeMap::new(), now, |_| (true, true))?;
+            let builds = list(&root.path, now, |_| (true, true))?;
             let old = names(&old(&builds, now));
             // It waits, and gets the lock as soon as this group is out of the way.
             let runtime = File::open(root.path.join("runtime")).unwrap();
