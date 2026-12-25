@@ -346,6 +346,10 @@ fn peak() -> usize {
 #[cfg(target_os = "linux")]
 #[test]
 fn deep_locks_need_little_memory() {
+    // Other tests in this process would add theirs.
+    if !crate::test_support::alone() {
+        return;
+    }
     const LIMIT: usize = 512 << 20;
     let local = json!({ "type": "path", "path": "/x" });
     let (lock, path) = chain(json!({ "locked": local, "original": local }));

@@ -109,6 +109,12 @@ fn fixture(dir: &Path) -> (PathBuf, StoreInputs) {
                  return !getcwd(cwd, sizeof cwd) || puts(cwd) < 0;\n\
                }}\n\
                if (argc == 4 && !strcmp(argv[1], \"-ln\")) return symlink(argv[2], argv[3]) != 0;\n\
+               if (argc == 4 && !strcmp(argv[1], \"-wait\")) {{\n\
+                 for (int i = atoi(argv[3]) * 50; i && access(argv[2], F_OK); i--) usleep(20000);\n\
+                 return access(argv[2], F_OK) != 0;\n\
+               }}\n\
+               if (argc == 4 && !strcmp(argv[1], \"-rename\")) return rename(argv[2], argv[3]) != 0;\n\
+               if (argc == 3 && !strcmp(argv[1], \"-remove\")) return remove(argv[2]) != 0;\n\
                if (argc == 3 && !strcmp(argv[1], \"-mkdir\")) return mkdir(argv[2], 0755) != 0;\n\
                if (argc == 4 && !strcmp(argv[1], \"-chmod\"))\n\
                  return chmod(argv[3], strtol(argv[2], NULL, 8)) != 0;\n\
@@ -381,6 +387,200 @@ fn independent_builds_overlap_and_keep_their_logs_apart() {
     // Each builder's lines belong to its own task.
     assert_eq!(lines[line("left begins")].0, lines[line("left ends")].0);
     assert_ne!(lines[line("left begins")].0, lines[line("right begins")].0);
+}
+
+/// What a build does to its own private store directory and to the one of a
+/// build that runs at the same time. The test tells it that one's path in the
+/// file `other`, and in `finish` that both have tried everything.
+const LOOK: &str = r#"
+echo "store $NIX_STORE"
+echo "top $NIX_BUILD_TOP"
+"$probe/bin/probe" -wait other 60 || exit 1
+read -r other < other
+# A pattern stays as it is in a directory that can't be listed.
+names() {
+  for path in "$1"/* "$1"/.[!.]*; do
+    case "${path##*/}" in '*' | '.[!.]*') ;; *) echo "$2 ${path##*/}" ;; esac
+  done
+}
+names "$NIX_STORE" own
+for path in /tmp/*; do test "$path" = "$other" && echo "the other build runs"; done
+names "$other" other
+# Try everything on the directory $2 and its input $3. Opening is tried alone,
+# as .alive is empty: reading it fails even where the sandbox allows it.
+try() {
+  for file in .alive .builder; do
+    test -e "$2/$file" && echo "$1: finds $file"
+    (: < "$2/$file") 2>/dev/null && echo "$1: opens $file"
+    (: >> "$2/$file") 2>/dev/null && echo "$1: writes $file"
+    "$probe/bin/probe" -rename "$2/$file" "$2/moved" && echo "$1: renames $file" &&
+      "$probe/bin/probe" -rename "$2/moved" "$2/$file"
+    "$probe/bin/probe" -remove "$2/$file" && echo "$1: removes $file"
+  done
+  (: > "$2/file") 2>/dev/null && echo "$1: creates a file"
+  "$probe/bin/probe" -mkdir "$2/directory" && echo "$1: creates a directory"
+  (: < "$3/data") 2>/dev/null && echo "$1: opens an input"
+  # An input is read-only, which alone would keep its files from going.
+  "$probe/bin/probe" -chmod 755 "$3" && echo "$1: changes the mode of an input"
+  "$probe/bin/probe" -remove "$3/data" && echo "$1: removes a file of an input"
+  "$probe/bin/probe" -rename "$3" "$2/input" && echo "$1: renames an input" &&
+    "$probe/bin/probe" -rename "$2/input" "$3"
+  "$probe/bin/probe" -rename "$2" "$2.moved" && echo "$1: renames the directory" &&
+    "$probe/bin/probe" -rename "$2.moved" "$2"
+}
+# A directory of the build, where it may do all of this.
+"$probe/bin/probe" -mkdir control
+"$probe/bin/probe" -mkdir control/tool
+: > control/.alive
+: > control/.builder
+: > control/tool/data
+try control control control/tool
+try own "$NIX_STORE" "$tool"
+try other "$other" "$other/${tool##*/}"
+echo checked
+"$probe/bin/probe" -wait finish 60 || exit 1
+echo > "$out"
+names "$NIX_STORE" then
+"#;
+
+/// A build lists its own private store directory, with its inputs, its
+/// outputs and the executor's files. It can't list the one of a build at
+/// another path, and can't open, change or create anything else in either.
+#[test]
+fn a_build_lists_only_its_own_store_directory() {
+    use jdix_core::progress::{Event, Recorder, scoped};
+
+    let _serial = serial();
+    let tmp = temp_dir();
+    let (builds, inputs) = fixture(&tmp.path().canonicalize().unwrap());
+    let sh = format!("{TOOL}/bin/sh");
+    let dep = json!({ "outputs": ["out"], "dynamicOutputs": {} });
+    let out = |c: &str, name: &str| format!("{STORE}{}-{name}", c.repeat(32));
+    let node = |name: &str, out: &str, script: &str, needs: &[&str]| {
+        let mut drvs = serde_json::Map::new();
+        for need in [TOOL_DRV, PROBE_DRV].iter().chain(needs) {
+            drvs.insert((*need).to_owned(), dep.clone());
+        }
+        json!({
+            "version": 4,
+            "name": name,
+            "system": host_system(),
+            "builder": sh,
+            "args": ["-c", script],
+            "env": {
+                "builder": sh, "name": name, "system": host_system(), "out": out,
+                "tool": TOOL, "probe": PROBE,
+            },
+            "inputs": { "srcs": [], "drvs": drvs },
+            "outputs": { "out": { "path": &out[STORE.len()..] } },
+        })
+    };
+    let drv = |c: &str, name: &str| format!("{}-{name}.drv", c.repeat(32));
+    let (left, right, root) = (drv("3", "left"), drv("4", "right"), drv("5", "root"));
+    let doc = json!({
+        "version": 4,
+        "derivations": {
+            &left: node("left", &out("y", "left"), LOOK, &[]),
+            &right: node("right", &out("z", "right"), LOOK, &[]),
+            &root: node("root", &out("x", "root"), "echo > $out", &[&left, &right]),
+        },
+    });
+    let json = serde_json::to_vec(&doc).unwrap();
+    let recorder = std::sync::Arc::new(Recorder::default());
+    // What each builder has said after `key`, by its task.
+    let said = |key: &str| {
+        let mut said = BTreeMap::<_, Vec<String>>::new();
+        for event in recorder.events() {
+            if let Event::Log { id, line } = event
+                && let Some(rest) = line.strip_prefix(key)
+            {
+                said.entry(id).or_default().push(rest.to_owned());
+            }
+        }
+        said
+    };
+    let built = std::thread::scope(|scope| {
+        let run = scope.spawn(|| {
+            let jobs = std::num::NonZeroU32::new(2).unwrap();
+            let graph = BuildGraph::from_json(&json, &root, &builds, &inputs)
+                .unwrap()
+                .with_max_jobs(crate::MaxJobs::Limit(jobs));
+            scoped(recorder.clone(), || {
+                graph.execute_trusted(&mut BuildCache::default()).map(drop)
+            })
+        });
+        // Neither builder goes on, or ends, before both got there.
+        let both = |key: &str| wait_until(|| run.is_finished() || said(key).len() == 2);
+        both("top ");
+        let (stores, tops) = (said("store "), said("top "));
+        let tell = |name: &str, text: &dyn Fn(usize) -> String| {
+            for (index, top) in tops.values().enumerate() {
+                let new = Path::new(&top[0]).join("new");
+                fs::write(&new, text(index)).unwrap();
+                fs::rename(&new, Path::new(&top[0]).join(name)).unwrap();
+            }
+        };
+        let stores: Vec<_> = stores.values().map(|said| &said[0]).collect();
+        // One alone means that the run has failed, which is reported below.
+        if stores.len() == 2 {
+            tell("other", &|index| format!("{}\n", stores[1 - index]));
+        }
+        both("checked");
+        if !run.is_finished() {
+            tell("finish", &|_| String::new());
+        }
+        run.join().unwrap()
+    });
+    let mut logs = said("");
+    for lines in logs.values_mut() {
+        lines.retain(|line| {
+            !line.starts_with("store ") && !line.starts_with("top ") && line != "checked"
+        });
+    }
+    let mut logs: Vec<_> = logs.into_values().collect();
+    logs.sort_by_key(|lines| lines.iter().any(|line| line.ends_with("-right")));
+    let expected = |own: &str| {
+        let names = |when: &str, own: &[&str]| -> Vec<String> {
+            let inputs = [&TOOL[STORE.len()..], &PROBE[STORE.len()..]];
+            let mut names: Vec<&str> = inputs.iter().chain(own).copied().collect();
+            names.sort_unstable();
+            names.extend([".alive", ".builder"]);
+            names.iter().map(|name| format!("{when} {name}")).collect()
+        };
+        let tried = [
+            "the other build runs",
+            "control: finds .alive",
+            "control: opens .alive",
+            "control: writes .alive",
+            "control: renames .alive",
+            "control: removes .alive",
+            "control: finds .builder",
+            "control: opens .builder",
+            "control: writes .builder",
+            "control: renames .builder",
+            "control: removes .builder",
+            "control: creates a file",
+            "control: creates a directory",
+            "control: opens an input",
+            "control: changes the mode of an input",
+            "control: removes a file of an input",
+            "control: renames an input",
+            "control: renames the directory",
+            "own: opens an input",
+        ];
+        [
+            names("own", &[]),
+            tried.map(str::to_owned).to_vec(),
+            names("then", &[&own[STORE.len()..]]),
+        ]
+        .concat()
+    };
+    assert_eq!(
+        logs,
+        [expected(&out("y", "left")), expected(&out("z", "right"))],
+        "the builds: {built:?}"
+    );
+    built.unwrap();
 }
 
 /// The builder sees the private paths, and the graph it saves names the store
