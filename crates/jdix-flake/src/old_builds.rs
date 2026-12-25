@@ -1050,7 +1050,11 @@ mod tests {
         assert_eq!(root.auto(0, Some(1000)), 0);
         for next in [&old, &last, &new] {
             assert!(next.exists());
-            // One is enough for the single byte that is missing.
+            // One is enough for the single byte that is missing. An empty one takes no
+            // space on APFS.
+            let time = modified(next).unwrap().unwrap();
+            fs::write(next.join("store/file"), [1; 5000]).unwrap();
+            File::open(next).unwrap().set_modified(time).unwrap();
             assert_eq!(root.auto(0, Some(999)), 1);
             assert!(!next.exists());
         }
