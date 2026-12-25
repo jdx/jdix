@@ -122,7 +122,7 @@ fn an_edit_takes_the_finished_download() {
     edit(&fx, "second");
     let out = build(&fx);
     assert_eq!(text(&out), "done second\n");
-    assert!(stderr(&out).contains("from an earlier build"));
+    assert!(stderr(&out).contains("from earlier builds"));
     assert!(!stderr(&out).contains("with network access"));
     assert!(!stderr(&out).contains("fetched by pinned hash"));
     // Offline too, where no such builder may start, and from the build before,
@@ -142,6 +142,55 @@ fn an_edit_takes_the_finished_download() {
     );
     fs::write(&flake, changed).unwrap();
     refused(&build(&fx));
+}
+
+/// One line on stderr that says so, unless `--quiet`.
+#[test]
+fn reuse_is_announced() {
+    let Some(fx) = fixture() else { return };
+    assert_eq!(text(&download(&fx)), "done first\n");
+    fetch(&fx, BAD);
+    let build = |script: &str, args: &[&str]| {
+        edit(&fx, script);
+        let mut command = fx.shim();
+        command.args(["build", "--no-link"]).args(args);
+        let out = command.output().unwrap();
+        assert_success(&out);
+        out
+    };
+    let lines = |out: &Output| -> Vec<String> {
+        let err = stderr(out);
+        let lines = err.lines().filter(|line| line.contains("reusing"));
+        lines.map(str::to_owned).collect()
+    };
+    // The second package takes the same download, which is said once.
+    let out = build("second", &["--json", ".#local", ".#deps"]);
+    let said = lines(&out);
+    assert_eq!(said.len(), 1, "{said:?}");
+    let start = "reusing the finished download deps-";
+    assert!(said[0].starts_with(start), "{said:?}");
+    assert!(said[0].ends_with("update the hash in the flake"));
+    serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap();
+    assert!(lines(&build("third", &["--quiet", ".#local"])).is_empty());
+}
+
+/// A build that was stopped can leave half a download, which is not damage.
+#[test]
+fn an_unfinished_build_is_no_reason_to_warn() {
+    let Some(fx) = fixture() else { return };
+    fs::write(fx.flake.join("script"), "exit 1").unwrap();
+    refused(&download(&fx));
+    let path = files(&fx, None).remove(0);
+    remove(&path);
+    fs::write(&path, "do").unwrap();
+    fs::write(fx.flake.join("script"), USE).unwrap();
+    let mut command = fx.shim();
+    command.args(["build", "--no-link", "--offline", ".#local"]);
+    let err = refused(&command.output().unwrap());
+    assert!(!err.contains("incomplete or damaged"), "{err}");
+    let out = download(&fx);
+    assert_eq!(text(&out), "done first\n");
+    assert!(stderr(&out).contains("incomplete or damaged"));
 }
 
 #[test]
@@ -170,7 +219,7 @@ fn another_project_does_not_get_it() {
     }
     let out = command(&fx).current_dir(&other).output().unwrap();
     let err = refused(&out);
-    assert!(!err.contains("from an earlier build"), "{err}");
+    assert!(!err.contains("from earlier builds"), "{err}");
     // The first project still does, by any way to its directory.
     let link = fx.base.join("link");
     symlink(&fx.flake, &link).unwrap();
@@ -223,7 +272,7 @@ fn a_damaged_download_is_fetched_again() {
     edit(&fx, "second");
     let out = command(&fx).arg("--offline").output().unwrap();
     let err = refused(&out);
-    assert!(err.contains("no longer have the pinned hash"), "{err}");
+    assert!(err.contains("it is incomplete or damaged"), "{err}");
     let out = download(&fx);
     assert_eq!(text(&out), "done second\n");
     assert!(stderr(&out).contains("fetched by pinned hash"));
@@ -265,7 +314,7 @@ fn another_name_mode_or_hash_is_another_download() {
         assert_eq!(good.matches(from).count(), 1, "{from}");
         fs::write(&flake, good.replace(from, to)).unwrap();
         let err = refused(&build(&fx));
-        assert!(!err.contains("from an earlier build"), "{from}: {err}");
+        assert!(!err.contains("from earlier builds"), "{from}: {err}");
     }
     // The server still has the old contents, so a new hash asks it and fails.
     fetch(&fx, GOOD);
@@ -286,7 +335,7 @@ fn a_rebuild_is_never_answered_from_an_earlier_build() {
     for flag in ["--rebuild", "--check"] {
         let err = refused(&command(&fx).arg(flag).output().unwrap());
         assert!(err.contains("cannot compare a fresh build"), "{err}");
-        assert!(!err.contains("from an earlier build"), "{err}");
+        assert!(!err.contains("from earlier builds"), "{err}");
     }
 }
 

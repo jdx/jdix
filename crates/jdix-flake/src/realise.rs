@@ -68,6 +68,8 @@ pub struct Session {
     pub profile: ClosureProfile,
     // Flake URL and input of each skipped input already reported.
     skipped: RefCell<BTreeSet<(String, String)>>,
+    // Derivations that this session fetched, built or took from earlier builds.
+    seen: RefCell<BTreeSet<String>>,
     // Saved evaluations of local flakes, opened on first use. None when the
     // directory cannot be used, which only costs evaluations.
     evaluations: OnceCell<Option<ActivationCache>>,
@@ -237,6 +239,7 @@ impl Session {
             overrides: Vec::new(),
             profile: ClosureProfile::default(),
             skipped: RefCell::default(),
+            seen: RefCell::default(),
             evaluations: OnceCell::new(),
             kept: None,
             settings,
@@ -1584,6 +1587,23 @@ impl Session {
         }
     }
 
+    /// Say which finished downloads `plan` takes from earlier builds, as the
+    /// flake may have wanted new contents under the old hash. One that this
+    /// session got itself, for another package, is not worth a word.
+    pub(crate) fn announce_reused(&self, plan: &ClosurePlan) {
+        let mut seen = self.seen.borrow_mut();
+        let mut new = Vec::new();
+        for drv in plan.reused() {
+            if seen.insert(drv.clone()) {
+                new.push(short_name(drv));
+            }
+        }
+        seen.extend(plan.fetches().iter().chain(plan.builds()).cloned());
+        if let Some(text) = reused_text(&new) {
+            self.report.progress(&text);
+        }
+    }
+
     /// Whether a build can use `logical` without a cache or a builder:
     /// it is realised, or a recorded substitution can replay it. The
     /// record is not verified here.
@@ -1631,7 +1651,7 @@ impl Session {
         let runtime = Runtime::open(&self.root, &format!("local:{key}"))?;
         let work = self.root.join("local").join(&key);
         let (store, builds) = (work.join("store"), work.join("builds"));
-        let receipt_path = work.join("receipt.json");
+        let receipt_path = work.join(RECEIPT);
         let relocate = |package: jdix_nix_build::LocalPackage| -> Result<Report> {
             let task = Task::start(format!("relocating {}", short_name(logical)));
             let report = package.relocate(&prefix, &prefix)?;
@@ -1771,6 +1791,7 @@ impl Session {
         self.check_network_trust(flake, recorded.plan())?;
         check_sandbox_for_plan(recorded.plan().builds(), require_sandbox)?;
         announce(&*self.report, recorded.plan());
+        self.announce_reused(recorded.plan());
         let shared = Shared::new(key, recorded.plan());
         let mut send = self.sender();
         let (package, receipt) = self.asking_for_go_modules(flake, |ask| {
@@ -2093,14 +2114,54 @@ fn ask_each<T>(
         .unwrap_or_else(|| io::ErrorKind::NotFound.into()))
 }
 
-/// Name the finished downloads that no longer have their pinned contents.
+/// The receipt of a finished package build, in its directory.
+const RECEIPT: &str = "receipt.json";
+
+/// Name the downloads of earlier builds without their pinned contents. A build
+/// that never finished can have half of one, which is no reason to warn.
 pub(crate) fn warn_damaged(report: &dyn Reporter, plan: &ClosurePlan) {
     for path in plan.damaged_downloads() {
-        report.warn(&format!(
-            "not using the download in {}: its contents no longer have the pinned hash",
+        let text = format!(
+            "not using the download in {}: it is incomplete or damaged",
             path.display()
-        ));
+        );
+        if may_have_finished(path) {
+            report.warn(&text);
+        } else {
+            report.debug(&text);
+        }
     }
+}
+
+/// Whether the build that left `path`, which is
+/// `<root>/local/<build>/builds/<derivation>/<output>`, may have finished. That
+/// of a development shell has no receipt either way.
+fn may_have_finished(path: &Path) -> bool {
+    path.ancestors().nth(3).is_none_or(|work| {
+        let name = work.file_name().unwrap_or_default().as_encoded_bytes();
+        name.starts_with(b"shell-") || work.join(RECEIPT).symlink_metadata().is_ok()
+    })
+}
+
+/// One line about the downloads `names` from earlier builds, if there are any.
+fn reused_text(names: &[&str]) -> Option<String> {
+    const NAMED: usize = 3;
+    let names: Vec<_> = names
+        .iter()
+        .map(|name| name.strip_suffix(".drv").unwrap_or(name))
+        .map(jdix_nix_build::printable_text)
+        .collect();
+    let what = match &names[..] {
+        [] => return None,
+        [name] => format!("the finished download {name}"),
+        names if names.len() <= NAMED => {
+            format!("{} finished downloads ({})", names.len(), names.join(", "))
+        }
+        names => format!("{} finished downloads", names.len()),
+    };
+    Some(format!(
+        "reusing {what} from earlier builds; after a lock file change, update the hash in the flake"
+    ))
 }
 
 /// Say what will be downloaded and built, as upstream does before building.
@@ -2399,6 +2460,36 @@ mod tests {
         });
         assert_eq!(result, Err("HTTP status 401".to_owned()));
         assert_eq!(log, "a b 1 a");
+    }
+
+    #[test]
+    fn reused_downloads_are_one_line() {
+        let start = |names: &[&str]| {
+            let text = reused_text(names)?;
+            assert!(!text.contains('\n'));
+            Some(text.split(" from earlier").next().unwrap().to_owned())
+        };
+        assert_eq!(start(&[]), None);
+        assert_eq!(
+            start(&["a-1.drv"]).unwrap(),
+            "reusing the finished download a-1"
+        );
+        assert_eq!(
+            start(&["a.drv", "b\u{1b}[2J\n.drv"]).unwrap(),
+            r"reusing 2 finished downloads (a, b\u{1b}[2J\u{a})"
+        );
+        assert_eq!(start(&["a"; 4]).unwrap(), "reusing 4 finished downloads");
+    }
+
+    #[test]
+    fn only_a_build_that_may_have_finished_warns() {
+        let temp = tempfile::tempdir().unwrap();
+        let download = |build: &str| temp.path().join(build).join("builds/drv/out");
+        fs::create_dir(temp.path().join("done")).unwrap();
+        fs::write(temp.path().join("done").join(RECEIPT), "").unwrap();
+        assert!(may_have_finished(&download("done")));
+        assert!(may_have_finished(&download("shell-1")));
+        assert!(!may_have_finished(&download("stopped")));
     }
 
     #[test]
