@@ -282,7 +282,7 @@ The same holds below a flake that you replaced with a local one. After `jdix loc
 
   For an archive without a commit, it names the hash instead. A reference with a full commit can't be outdated, so there is no warning.
 
-Each use checks the source against the hash from its first download. If the source or its record is damaged, `jdix` downloads it again, or fails offline. If only the source is damaged or missing and the new download of the same commit has other contents, `jdix` stops and names the folder to delete.
+Each use checks the source against the hash from its first download. If the source or its record is damaged, `jdix` downloads it again, or fails offline. If the source of a `github:` or `git+https:` flake is damaged or missing and a new download of the same commit has other contents, `jdix` stops and names the folder to delete. If the reference has a `narHash`, the download is checked only against that hash, and then replaces the kept source. The archive of any other URL is downloaded each time, so what the server sends now replaces the kept source, also for the same commit.
 
 This is only for flakes that you name on the command line. `jdix lock`, `jdix update` and `--override-input` still need the network for a reference that they have to resolve.
 

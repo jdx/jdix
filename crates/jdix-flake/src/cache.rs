@@ -4,10 +4,12 @@ use jdix_core::FileLock;
 use jdix_core::printable::printable_text;
 use jdix_nix_build::{DamagedEntry, SourceCache};
 use jdix_store::source::Spool;
+use rustix::fs::CWD;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{self, Read, Write};
+use std::os::fd::AsFd;
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -195,19 +197,19 @@ pub(crate) fn new_file(path: &Path) -> io::Result<File> {
 
 // Name the same file, which takes no more space.
 #[cfg(target_os = "linux")]
-pub(crate) fn share(file: &File, path: &Path) -> io::Result<()> {
-    use rustix::fs::{AtFlags, CWD, linkat};
+pub(crate) fn share(file: &File, dir: impl AsFd, path: &Path) -> io::Result<()> {
+    use rustix::fs::{AtFlags, linkat};
     use std::os::fd::AsRawFd;
     let open = format!("/proc/self/fd/{}", file.as_raw_fd());
-    linkat(CWD, open, CWD, path, AtFlags::SYMLINK_FOLLOW)?;
+    linkat(CWD, open, dir, path, AtFlags::SYMLINK_FOLLOW)?;
     Ok(())
 }
 
 // APFS shares the blocks of the two files.
 #[cfg(target_os = "macos")]
-pub(crate) fn share(file: &File, path: &Path) -> io::Result<()> {
-    use rustix::fs::{CWD, CloneFlags, fclonefileat};
-    fclonefileat(file, CWD, path, CloneFlags::empty())?;
+pub(crate) fn share(file: &File, dir: impl AsFd, path: &Path) -> io::Result<()> {
+    use rustix::fs::{CloneFlags, fclonefileat};
+    fclonefileat(file, dir, path, CloneFlags::empty())?;
     Ok(())
 }
 
@@ -269,7 +271,7 @@ impl SourceCache for Cache {
         let path = self.path("", nar_hash);
         let shared = nar
             .sync_all()
-            .and_then(|()| self.publish(&path, true, |path| share(nar, path), |()| Ok(())));
+            .and_then(|()| self.publish(&path, true, |path| share(nar, CWD, path), |()| Ok(())));
         if shared.is_err() {
             // Some file systems can do neither.
             self.publish(&path, true, new_file, |file| copy(nar, file))
