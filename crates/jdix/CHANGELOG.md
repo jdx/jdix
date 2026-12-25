@@ -7,6 +7,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.6.0](https://github.com/jdx/jdix/compare/jdix-v1.5.0...jdix-v1.6.0) - 2026-12-25
+
+### Added
+
+- use a remote flake offline, and download it only when it changed ([#1086](https://github.com/jdx/jdix/pull/1086))
+- *(nix-build)* let one downloaded flake input unpack to 3 GiB ([#1082](https://github.com/jdx/jdix/pull/1082))
+- note when a local build was last used ([#1069](https://github.com/jdx/jdix/pull/1069))
+- take finished downloads from earlier builds of a project ([#1063](https://github.com/jdx/jdix/pull/1063))
+- build offline after an edit when every object is here ([#1058](https://github.com/jdx/jdix/pull/1058))
+- share signed cache objects between local builds ([#1052](https://github.com/jdx/jdix/pull/1052))
+
+### Fixed
+
+- *(jdix)* keep the musl or glibc build in self-update ([#1092](https://github.com/jdx/jdix/pull/1092))
+- *(nix-build)* let macOS builds without network list their own store directory ([#1085](https://github.com/jdx/jdix/pull/1085))
+- *(flake)* let programs linked in a development shell find its libraries ([#1083](https://github.com/jdx/jdix/pull/1083))
+- *(nix-build)* fetch an input again if its cached copy is damaged ([#1068](https://github.com/jdx/jdix/pull/1068))
+- *(http)* report a refused thread instead of a panic ([#1075](https://github.com/jdx/jdix/pull/1075))
+- escape control characters in derivation errors and flake output ([#1062](https://github.com/jdx/jdix/pull/1062))
+- *(store)* keep a damaged object until its replacement is in place ([#1064](https://github.com/jdx/jdix/pull/1064))
+- *(nix-build)* keep what flake.nix declares in the lock of an overridden input ([#1059](https://github.com/jdx/jdix/pull/1059))
+- keep flake.lock key order and name the lock file in errors ([#1047](https://github.com/jdx/jdix/pull/1047))
+
+### Other
+
+- *(flake)* make repeated runs of remote flakes faster ([#1096](https://github.com/jdx/jdix/pull/1096))
+- share the signed inputs of development shells instead of copying them ([#1079](https://github.com/jdx/jdix/pull/1079))
+- share the signed dependencies of local builds instead of copying them ([#1071](https://github.com/jdx/jdix/pull/1071))
+
 ## [1.5.0](https://github.com/jdx/jdix/compare/jdix-v1.4.0...jdix-v1.5.0) - 2026-12-25
 
 ### Fixed
