@@ -1,10 +1,9 @@
 //! Evaluation that reads what a derivation builds, as Nix does by default. Every
 //! such build follows the rules of the other local builds.
-use crate::inputs::sri;
 use crate::support::*;
 use std::fs;
 use std::path::PathBuf;
-use std::process::{Command, Output};
+use std::process::Output;
 
 const DISABLED: &str =
     "during evaluation because the option 'allow-import-from-derivation' is disabled";
@@ -315,7 +314,7 @@ fn shell(fx: &Fixture) {
       };
       fail = mk"#,
     );
-    edit(fx, "@HASH@", &sri(b"\"net\"\n"));
+    edit(fx, "@HASH@", &crate::inputs::sri(b"\"net\"\n"));
     edit(
         fx,
         "inherit hello fail ",
@@ -339,7 +338,7 @@ fn before_trust_only_builders_without_network_start() {
     const REFUSAL: &str = "not starting builders that need network access:";
     let Some(fx) = fixture() else { return };
     shell(&fx);
-    let env = |attr: &str, envrc: bool| -> Command {
+    let env = |attr: &str, envrc: bool| -> std::process::Command {
         let mut command = fx.jdix();
         if envrc {
             command.env("DIRENV_IN_ENVRC", "1");
