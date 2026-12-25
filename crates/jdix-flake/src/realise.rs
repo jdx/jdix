@@ -578,6 +578,12 @@ impl Session {
     /// Say a missing attribute as upstream does, naming the flake, and for a
     /// lock that disagrees with a flake.nix, how to lock the input again.
     pub fn flake_error(&self, flake: &Flake, err: jdix_nix_build::BuildError) -> Error {
+        if self.settings.offline {
+            // Nothing was fetched again.
+            self.cache.take_damaged();
+        } else {
+            self.warn_damaged_inputs(&*self.report);
+        }
         if let jdix_nix_build::BuildError::Eval(inner) = &err {
             if matches!(inner, jdix_nix_eval::Error::MissingAttribute(_)) {
                 return Error::msg(format!(

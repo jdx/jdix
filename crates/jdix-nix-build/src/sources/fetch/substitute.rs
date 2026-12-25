@@ -118,8 +118,11 @@ pub(super) fn substitute<R: Read>(
     for (nar_hash, labels) in paths {
         // The fetch verifies an existing entry, refuses a damaged one and tells the
         // cache, which then reports a miss here.
-        if cache::open(cache, nar_hash, false, false)?.is_some() {
-            continue;
+        match cache::open(cache, nar_hash, false, false) {
+            Ok(None) => {}
+            Ok(Some(_)) => continue,
+            Err(err) if cache::is_damage(&err) => continue,
+            Err(err) => return Err(err.into()),
         }
         let label = labels[0];
         if let Some((git, _)) = pins

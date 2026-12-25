@@ -1,6 +1,7 @@
 //! Verified flake inputs, keyed by NAR hash, shared across commands.
 //! mise-pkg authenticates every entry against the lock before use.
 use jdix_core::FileLock;
+use jdix_core::printable::printable_text;
 use jdix_nix_build::{DamagedEntry, SourceCache};
 use jdix_store::source::Spool;
 use sha2::{Digest, Sha256};
@@ -126,17 +127,25 @@ impl Cache {
     }
 
     fn open_path(&self, path: PathBuf) -> io::Result<Option<File>> {
+        let named = |kind, what: &str| {
+            let path = printable_text(&path.display().to_string());
+            io::Error::new(kind, format!("{path}: {what}"))
+        };
         match File::options()
             .read(true)
-            .custom_flags(libc_nofollow())
-            .open(path)
+            .custom_flags(open_flags())
+            .open(&path)
         {
-            Ok(file) => Ok(Some(file)),
+            Ok(file) if file.metadata()?.is_file() => Ok(Some(file)),
+            Ok(_) => Err(named(io::ErrorKind::Other, "not a regular file")),
             Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
             // jdix writes no links here, so this is not its entry.
             Err(err) if err.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error()) => Err(
                 io::Error::new(io::ErrorKind::InvalidData, "the entry is a symbolic link"),
             ),
+            Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+                Err(named(err.kind(), &err.to_string()))
+            }
             Err(err) => Err(err),
         }
     }
@@ -207,8 +216,10 @@ fn copy(from: &File, to: &mut File) -> io::Result<()> {
     }
 }
 
-fn libc_nofollow() -> i32 {
-    rustix::fs::OFlags::NOFOLLOW.bits() as i32
+// Opening a FIFO without the second flag waits for a writer.
+fn open_flags() -> i32 {
+    use rustix::fs::OFlags;
+    (OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32
 }
 
 impl SourceCache for Cache {

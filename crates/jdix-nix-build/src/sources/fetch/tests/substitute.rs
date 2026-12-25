@@ -601,3 +601,46 @@ fn a_reason_never_makes_an_input_unavailable() {
     assert!(sources.unavailable().is_empty());
     assert!(sources.warnings().is_empty());
 }
+
+// The fetch reports it. The cache then hides it, and it is substituted.
+#[test]
+fn an_entry_that_cannot_be_opened_is_there() {
+    struct Broken(fn() -> io::Error, std::cell::RefCell<Vec<bool>>);
+    impl crate::SourceCache for Broken {
+        fn open(&self, _: &str) -> io::Result<Option<Box<dyn io::Read + '_>>> {
+            Err(self.0())
+        }
+        fn store(&self, _: &str, _: &[u8]) -> io::Result<()> {
+            panic!("unexpected store")
+        }
+        fn damaged(&self, entry: &crate::DamagedEntry<'_>) {
+            self.1.borrow_mut().push(entry.substituted);
+        }
+    }
+    let lock = lock(&tree()).to_string();
+    let substitute = |cache: &Broken| {
+        FetchedSources::substitute_paths(&lock, digest(&lock), cache, &client(), |key| {
+            panic!("unexpected request for {key}") as io::Result<io::Empty>
+        })
+    };
+    let damaged: [fn() -> io::Error; 2] = [
+        || rustix::io::Errno::IO.into(),
+        || io::Error::new(io::ErrorKind::InvalidData, "a link"),
+    ];
+    for error in damaged {
+        let cache = Broken(error, Default::default());
+        assert_eq!(substitute(&cache).unwrap(), 0);
+        let fetched = FetchedSources::fetch_available(&lock, digest(&lock), &cache, |_| {
+            panic!("unexpected request") as io::Result<io::Empty>
+        });
+        let err = fetched.err().unwrap().to_string();
+        assert!(err.contains("is damaged"), "{err}");
+        assert_eq!(cache.1.take(), [true]);
+    }
+    // Any other error stops at once.
+    let cache = Broken(
+        || io::ErrorKind::PermissionDenied.into(),
+        Default::default(),
+    );
+    assert!(matches!(substitute(&cache), Err(BuildError::Io(_))));
+}

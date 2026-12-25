@@ -236,8 +236,19 @@ fn a_damaged_store_path_is_substituted_again() {
     stops(&[]);
 
     publish_path(&fx.cache, &path, &lib_tree(), &fx.trusted, KEY_NAME);
-    for _ in 0..2 {
-        fs::write(&entry, b"damaged").unwrap();
+    let target = fx.base.join("target");
+    fs::write(&target, &nar).unwrap();
+    for link in [false, true] {
+        fs::remove_file(&entry).unwrap();
+        if link {
+            symlink(&target, &entry).unwrap();
+            let out = eval(&["--offline", ".#needs"]);
+            assert_eq!(out.status.code(), Some(1));
+            let expected = format!("the cached copy {} is damaged. Run", entry.display());
+            assert!(stderr(&out).contains(&expected), "{}", stderr(&out));
+        } else {
+            fs::write(&entry, b"damaged").unwrap();
+        }
         let out = eval(&[".#needs"]);
         assert_success(&out);
         let warning = format!(
@@ -246,7 +257,63 @@ fn a_damaged_store_path_is_substituted_again() {
         );
         assert_eq!((stdout(&out), stderr(&out)), ("lib".into(), warning));
         assert_eq!(fs::read(&entry).unwrap(), nar);
+        assert!(!entry.is_symlink());
     }
+}
+
+#[test]
+fn an_entry_that_is_no_readable_file_is_named() {
+    let setup = Setup::new();
+    let stops = |reason: &str| {
+        let out = setup.eval(&[".#needs"]);
+        let err = stderr(&out);
+        assert_eq!((out.status.code(), stdout(&out)), (Some(1), String::new()));
+        let expected = format!("{}: {reason}", setup.entry.display());
+        assert!(err.contains(&expected), "{err}");
+    };
+    fs::create_dir(&setup.entry).unwrap();
+    stops("not a regular file");
+    fs::remove_dir(&setup.entry).unwrap();
+    // Without a writer, this would block.
+    let made = Command::new("mkfifo").arg(&setup.entry).status().unwrap();
+    assert!(made.success());
+    stops("not a regular file");
+    if !rustix::process::geteuid().is_root() {
+        setup.put(&setup.nar);
+        fs::set_permissions(&setup.entry, fs::Permissions::from_mode(0)).unwrap();
+        stops("Permission denied");
+    }
+    assert!(setup.requests.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_repair_is_reported_if_evaluation_fails_after_it() {
+    let setup = Setup::new();
+    let hash = sri(&setup.nar);
+    let flake = format!(
+        r#"{{ outputs = _: let
+          tree = builtins.fetchTree {{ type = "tarball"; url = "{URL}"; narHash = "{hash}"; }};
+          text = builtins.readFile "${{tree}}/flake.nix";
+        in {{ works = text; fails = builtins.seq text (throw "no"); }}; }}"#
+    );
+    fs::write(setup.fx.flake.join("flake.nix"), flake).unwrap();
+    fs::remove_file(setup.fx.flake.join("flake.lock")).unwrap();
+    assert_success(&setup.eval(&[".#works"]));
+    setup.spoil();
+    let line = format!("{} of ", setup.entry.display());
+    let offline = setup.eval(&["--offline", ".#fails"]);
+    assert!(
+        !stderr(&offline).contains("warning"),
+        "{}",
+        stderr(&offline)
+    );
+    let out = setup.eval(&[".#fails"]);
+    let err = stderr(&out);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(err.starts_with("warning: the cached copy "), "{err}");
+    assert_eq!(err.matches(&line).count(), 1, "{err}");
+    assert!(err.contains("error: ") && err.contains("no"), "{err}");
+    assert_eq!(fs::read(&setup.entry).unwrap(), setup.nar);
 }
 
 #[test]
