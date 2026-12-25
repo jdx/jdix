@@ -2,15 +2,17 @@
 //! used offline, and online while the reference still has the same commit. This
 //! directory has a size limit, so it is separate from the locked inputs. A source that
 //! both have takes the space of one where the file system can share it.
-use crate::cache::{Cache, MAX_RECORD, new_file, open_flags, share};
+use crate::cache::{Cache, MAX_RECORD, open_flags, share};
 use jdix_core::FileLock;
 use jdix_nix_build::{ReferenceCache, SourceCache};
 use jdix_store::source::PinnedArchive;
-use rustix::fs::{AtFlags, CWD, FileType};
+use rustix::fs::{self, AtFlags, Dir, Mode, OFlags};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
+use std::ffi::{OsStr, OsString};
 use std::fs::File;
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -50,92 +52,69 @@ impl<'a> Remotes<'a> {
         }
     }
 
-    fn record_path(&self, key: &str) -> PathBuf {
-        self.dir
-            .join(format!("{RECORD}{}", hex::encode(Sha256::digest(key))))
+    fn open(&self) -> Option<Folder> {
+        Folder::open(&self.dir).ok()
     }
 
-    fn source_path(&self, nar_hash: &str) -> PathBuf {
-        source_path(&self.dir, nar_hash)
-    }
-
-    // Entries are only read if this user alone can have written them.
-    fn open(&self, path: &Path) -> Option<File> {
-        if !self.dir.symlink_metadata().ok()?.is_dir() {
-            return None;
-        }
-        crate::fs::private_dir(&self.dir).ok()?;
-        open(path)
-    }
-
-    fn write(
-        &self,
-        path: &Path,
-        make: impl FnMut(&Path) -> io::Result<File>,
-        fill: impl FnOnce(&mut File) -> io::Result<()>,
-    ) -> io::Result<()> {
-        publish(&self.dir, path, make, fill)
-    }
-
-    // Another process that is storing something keeps this for the whole time, so don't wait.
-    fn lock(&self) -> io::Result<FileLock> {
+    // For writing. Another process that is storing something keeps the lock for the whole
+    // time, so don't wait.
+    fn lock(&self) -> io::Result<(Folder, FileLock)> {
         crate::fs::private_dir(&self.dir).map_err(io::Error::other)?;
-        FileLock::try_exclusive(File::open(&self.dir)?)
+        let folder = Folder::open(&self.dir)?;
+        let lock = folder.lock()?;
+        Ok((folder, lock))
     }
 
-    fn write_record(&self, path: &Path, record: &str) -> io::Result<()> {
-        self.write(path, new_file, |file| file.write_all(record.as_bytes()))
-    }
-
-    fn write_source(&self, nar_hash: &str, source: &PinnedArchive) -> io::Result<()> {
-        let path = self.source_path(nar_hash);
+    fn write_source(
+        &self,
+        folder: &Folder,
+        nar_hash: &str,
+        source: &PinnedArchive,
+    ) -> io::Result<()> {
+        let name = source_name(nar_hash);
         // A locked input can have the same contents. Its file is not checked yet.
         if let Ok(Some(input)) = self.inputs.open_file(nar_hash)
             && has_hash(&input, source)
-            && self
-                .write(&path, |path| shared(&input, path), |_| Ok(()))
-                .is_ok()
+            && folder.share(&name, &input).is_ok()
         {
             return Ok(());
         }
         // The command that runs now needs space too.
         let needed = self.limits.free.saturating_add(source.nar_size() as u64);
-        if crate::store::available_bytes(&self.dir).is_some_and(|free| free < needed) {
+        if folder.available_bytes().is_some_and(|free| free < needed) {
             return Err(io::Error::other("too little free disk space to keep it"));
         }
         // Reading checks the hash, so a file that a crash cut short does no harm, and
         // nothing has to wait for the disk.
-        self.write(&path, new_file, |file| {
-            io::copy(&mut source.reader(), file).map(drop)
-        })
+        folder.write(&name, &mut source.reader())
     }
 
     // Remove what is over the limits, least recently used first, and what no record
     // needs. The caller holds the lock.
-    fn clean(&self) -> io::Result<()> {
+    fn clean(&self, folder: &Folder) -> io::Result<()> {
         let mut records = Vec::new();
         let mut others = Vec::new();
-        for entry in std::fs::read_dir(&self.dir)? {
-            let entry = entry?;
-            let path = entry.path();
-            let name = entry.file_name();
+        for name in folder.names()? {
             if !name.as_encoded_bytes().starts_with(RECORD.as_bytes()) {
-                others.push(path);
+                others.push(name);
                 continue;
             }
-            let used = entry.metadata().and_then(|meta| meta.modified());
-            let source = read(&path).and_then(|text| source_of(&text));
-            records.push((used.unwrap_or(SystemTime::UNIX_EPOCH), path, source));
+            let file = folder.file(&name);
+            let used = file
+                .as_ref()
+                .and_then(|file| file.metadata().ok()?.modified().ok());
+            let source = file.and_then(read).and_then(|text| source_of(&text));
+            records.push((used.unwrap_or(SystemTime::UNIX_EPOCH), name, source));
         }
         records.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
         let mut kept = BTreeSet::new();
         let mut references = 0;
         let mut bytes = 0;
-        for (_, path, source) in records {
-            let source = source.map(|hash| self.source_path(&hash));
+        for (_, name, source) in records {
+            let source = source.map(|hash| OsString::from(source_name(&hash)));
             let size = source
                 .as_ref()
-                .and_then(|source| source.symlink_metadata().ok())
+                .and_then(|source| folder.file(source)?.metadata().ok())
                 .map(|meta| meta.len());
             let more = match (&source, size) {
                 (Some(source), Some(_)) if kept.contains(source) => 0,
@@ -150,17 +129,16 @@ impl<'a> Remotes<'a> {
                 bytes += more;
                 kept.insert(source);
             } else {
-                let _ = std::fs::remove_file(path);
+                let _ = folder.remove(&name);
             }
         }
-        for path in others {
+        for name in others {
             // Also what a killed process left. Something else is not ours.
-            let name = path.file_name().unwrap_or_default().as_encoded_bytes();
             let ours = [SOURCE, TEMPORARY]
                 .iter()
-                .any(|start| name.starts_with(start.as_bytes()));
-            if ours && !kept.contains(&path) {
-                let _ = std::fs::remove_file(path);
+                .any(|start| name.as_encoded_bytes().starts_with(start.as_bytes()));
+            if ours && !kept.contains(&name) {
+                let _ = folder.remove(&name);
             }
         }
         Ok(())
@@ -169,20 +147,15 @@ impl<'a> Remotes<'a> {
 
 impl ReferenceCache for Remotes<'_> {
     fn record(&self, key: &str) -> Option<String> {
-        let path = self.record_path(key);
-        let mut file = self.open(&path)?;
-        let mut text = String::new();
-        (&mut file)
-            .take(MAX_RECORD)
-            .read_to_string(&mut text)
-            .ok()?;
+        let file = self.open()?.file(record_name(key))?;
+        let text = read(&file)?;
         // The order of removal goes by this time.
         let _ = file.set_modified(SystemTime::now());
         Some(text)
     }
 
     fn source(&self, nar_hash: &str) -> Option<File> {
-        self.open(&self.source_path(nar_hash))
+        self.open()?.file(source_name(nar_hash))
     }
 
     fn store(
@@ -192,48 +165,51 @@ impl ReferenceCache for Remotes<'_> {
         nar_hash: &str,
         source: &PinnedArchive,
     ) -> io::Result<()> {
-        let _lock = self.lock()?;
-        let path = self.record_path(key);
-        let write_record = || self.write_record(&path, record);
+        let (folder, _lock) = self.lock()?;
+        let name = record_name(key);
+        let write_record = || folder.write(&name, &mut record.as_bytes());
         // Such as an archive that is downloaded each time. This needs no space for the
         // source.
-        if open(&self.source_path(nar_hash)).is_some_and(|kept| has_hash(&kept, source)) {
+        let there = folder.file(source_name(nar_hash));
+        if there.is_some_and(|kept| has_hash(&kept, source)) {
             let stored = write_record();
             if stored.is_err() {
                 // It can name an older source.
-                let _ = std::fs::remove_file(&path);
+                let _ = folder.remove(&name);
             }
-            return stored.and(self.clean());
+            return stored.and(self.clean(&folder));
         }
-        match std::fs::remove_file(&path) {
+        match folder.remove(&name) {
             Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(err),
             _ => {}
         }
         // The old source can make room for the new one.
-        self.clean()?;
+        self.clean(&folder)?;
         let stored = if source.nar_size() as u64 > self.limits.source {
             Err(io::Error::other("the source is too large to keep"))
         } else {
-            self.write_source(nar_hash, source)
+            self.write_source(&folder, nar_hash, source)
                 .and_then(|()| write_record())
         };
-        stored.and(self.clean())
+        stored.and(self.clean(&folder))
     }
 
     fn renew(&self, key: &str, old: &str, new: &str, nar_hash: &str) -> io::Result<()> {
-        let _lock = self.lock()?;
-        let path = self.record_path(key);
+        let (folder, _lock) = self.lock()?;
+        let name = record_name(key);
         // The source was checked before the lock, and its file can have lost its name since.
-        let there = open(&self.source_path(nar_hash)).is_some();
-        match read(&path) {
+        let there = folder.file(source_name(nar_hash)).is_some();
+        match folder.file(&name).and_then(read) {
             Some(record) if record != old => return Ok(()),
             Some(_) if there => {}
             _ => {
-                self.clean()?;
+                self.clean(&folder)?;
                 return Err(io::Error::other("another process removed it"));
             }
         }
-        self.write_record(&path, new).and(self.clean())
+        folder
+            .write(&name, &mut new.as_bytes())
+            .and(self.clean(&folder))
     }
 
     fn dir(&self) -> Option<&Path> {
@@ -244,83 +220,113 @@ impl ReferenceCache for Remotes<'_> {
 /// After a locked input was stored in `inputs`, let the same source in this cache use
 /// that file.
 pub(crate) fn share_input(cache_dir: &Path, nar_hash: &str, input: &Path) {
-    // Everything goes through this one, so nothing else can take its place.
-    let Some(dir) = open_dir(&cache_dir.join("remotes")) else {
+    let Ok(folder) = Folder::open(&cache_dir.join("remotes")) else {
         return;
     };
     let name = source_name(nar_hash);
-    let _ = (|| -> io::Result<()> {
-        // Most inputs are not there.
-        rustix::fs::statat(&dir, &name, AtFlags::SYMLINK_NOFOLLOW)?;
-        let _lock = FileLock::try_exclusive(dir.try_clone()?)?;
+    // Most inputs are not there.
+    if folder.file(&name).is_none() {
+        return;
+    }
+    let _ = folder.lock().and_then(|_lock| {
         // It can have been removed before the lock.
-        let kept = rustix::fs::statat(&dir, &name, AtFlags::SYMLINK_NOFOLLOW)?;
-        if FileType::from_raw_mode(kept.st_mode) != FileType::RegularFile {
-            return Ok(());
+        folder.file(&name).ok_or(io::ErrorKind::NotFound)?;
+        let input = File::options()
+            .read(true)
+            .custom_flags(open_flags())
+            .open(input)?;
+        if !input.metadata()?.is_file() {
+            return Err(io::ErrorKind::InvalidData.into());
         }
-        let input = open(input).ok_or(io::ErrorKind::NotFound)?;
-        // Only one process at a time has the lock, so one name is enough.
-        let temporary = format!("{TEMPORARY}input");
-        let _ = rustix::fs::unlinkat(&dir, &temporary, AtFlags::empty());
-        share(&input, &dir, Path::new(&temporary))?;
-        let renamed = rustix::fs::renameat(&dir, &temporary, &dir, &name);
-        // Renaming does nothing if both are the same file.
-        let _ = rustix::fs::unlinkat(&dir, &temporary, AtFlags::empty());
-        Ok(renamed?)
-    })();
+        folder.share(&name, &input)
+    });
 }
 
-// Open the directory if this user alone can have written to it.
-fn open_dir(path: &Path) -> Option<File> {
-    let dir = File::options()
-        .read(true)
-        .custom_flags(open_flags())
-        .open(path)
-        .ok()?;
-    crate::fs::is_private(&dir.metadata().ok()?).then_some(dir)
+/// The opened directory of this cache. It was checked after it was opened, and everything
+/// in it is used through it, so this keeps working in the directory that was checked.
+struct Folder(File);
+
+impl Folder {
+    // Fails unless this user alone can have written to it.
+    fn open(path: &Path) -> io::Result<Self> {
+        let dir = File::options()
+            .read(true)
+            .custom_flags(open_flags())
+            .open(path)?;
+        if !crate::fs::is_private(&dir.metadata()?) {
+            return Err(io::Error::other("not a private directory"));
+        }
+        Ok(Self(dir))
+    }
+
+    fn lock(&self) -> io::Result<FileLock> {
+        FileLock::try_exclusive(self.0.try_clone()?)
+    }
+
+    // An ordinary file, for reading.
+    fn file(&self, name: impl AsRef<OsStr>) -> Option<File> {
+        let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+        let file = fs::openat(&self.0, name.as_ref(), flags, Mode::empty()).ok()?;
+        let file = File::from(file);
+        file.metadata().ok()?.is_file().then_some(file)
+    }
+
+    fn names(&self) -> io::Result<Vec<OsString>> {
+        let mut names = Vec::new();
+        for entry in Dir::read_from(&self.0)? {
+            let entry = entry?;
+            let name = entry.file_name().to_bytes();
+            if !matches!(name, b"." | b"..") {
+                names.push(OsStr::from_bytes(name).to_owned());
+            }
+        }
+        Ok(names)
+    }
+
+    fn remove(&self, name: impl AsRef<OsStr>) -> io::Result<()> {
+        Ok(fs::unlinkat(&self.0, name.as_ref(), AtFlags::empty())?)
+    }
+
+    fn write(&self, name: &str, contents: &mut dyn Read) -> io::Result<()> {
+        self.publish(name, |temporary| {
+            let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC;
+            let file = fs::openat(&self.0, temporary, flags, Mode::RUSR | Mode::WUSR)?;
+            io::copy(contents, &mut File::from(file)).map(drop)
+        })
+    }
+
+    fn share(&self, name: &str, input: &File) -> io::Result<()> {
+        self.publish(name, |temporary| share(input, &self.0, temporary.as_ref()))
+    }
+
+    // Make a file with a temporary name, then replace the one with this name. The caller
+    // holds the lock, so one temporary name is enough.
+    fn publish(&self, name: &str, make: impl FnOnce(&str) -> io::Result<()>) -> io::Result<()> {
+        let temporary = format!("{TEMPORARY}file");
+        let _ = self.remove(&temporary);
+        let made =
+            make(&temporary).and_then(|()| Ok(fs::renameat(&self.0, &temporary, &self.0, name)?));
+        // Renaming does nothing if both are the same file.
+        let _ = self.remove(&temporary);
+        made
+    }
+
+    fn available_bytes(&self) -> Option<u64> {
+        Some(crate::store::available(&fs::fstatvfs(&self.0).ok()?))
+    }
+}
+
+fn record_name(key: &str) -> String {
+    format!("{RECORD}{}", hex::encode(Sha256::digest(key)))
 }
 
 fn source_name(nar_hash: &str) -> String {
     format!("{SOURCE}{}", hex::encode(Sha256::digest(nar_hash)))
 }
 
-fn source_path(dir: &Path, nar_hash: &str) -> PathBuf {
-    dir.join(source_name(nar_hash))
-}
-
-fn publish(
-    dir: &Path,
-    path: &Path,
-    make: impl FnMut(&Path) -> io::Result<File>,
-    fill: impl FnOnce(&mut File) -> io::Result<()>,
-) -> io::Result<()> {
-    let mut temp = tempfile::Builder::new()
-        .prefix(TEMPORARY)
-        .make_in(dir, make)?;
-    fill(temp.as_file_mut())?;
-    temp.persist(path).map(drop).map_err(|err| err.error)
-}
-
-fn shared(input: &File, path: &Path) -> io::Result<File> {
-    share(input, CWD, path)?;
-    File::open(path)
-}
-
-fn open(path: &Path) -> Option<File> {
-    let file = File::options()
-        .read(true)
-        .custom_flags(open_flags())
-        .open(path)
-        .ok()?;
-    file.metadata().ok()?.is_file().then_some(file)
-}
-
-fn read(path: &Path) -> Option<String> {
+fn read(file: impl Read) -> Option<String> {
     let mut text = String::new();
-    open(path)?
-        .take(MAX_RECORD)
-        .read_to_string(&mut text)
-        .ok()?;
+    file.take(MAX_RECORD).read_to_string(&mut text).ok()?;
     Some(text)
 }
 
@@ -357,6 +363,16 @@ mod tests {
     use jdix_store::source::{TarballLimits, nar_from_files, nar_hash};
     use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
     use std::time::Duration;
+
+    impl Remotes<'_> {
+        fn record_path(&self, key: &str) -> PathBuf {
+            self.dir.join(record_name(key))
+        }
+
+        fn source_path(&self, nar_hash: &str) -> PathBuf {
+            self.dir.join(source_name(nar_hash))
+        }
+    }
 
     const ANY_DISK: Limits = Limits { free: 0, ..LIMITS };
 
@@ -673,6 +689,40 @@ mod tests {
         symlink("elsewhere", &path).unwrap();
         fx.inputs.store(&hash, &nar).unwrap();
         assert!(path.is_symlink());
+    }
+
+    #[test]
+    fn it_keeps_working_in_the_folder_that_was_checked() {
+        let fx = Fixture::new();
+        let remotes = fx.remotes();
+        let hash = store(&remotes, "a", "a").unwrap();
+        let (folder, _lock) = remotes.lock().unwrap();
+        // Another folder has the name now.
+        let checked = fx.dir.path().join("checked");
+        std::fs::rename(&remotes.dir, &checked).unwrap();
+        std::fs::create_dir(&remotes.dir).unwrap();
+        for name in [record_name("a"), source_name(&hash)] {
+            std::fs::write(remotes.dir.join(name), "foreign").unwrap();
+        }
+        let text = |name: String| folder.file(name).and_then(read).unwrap();
+        assert_eq!(text(record_name("a")), record(&hash));
+        assert_ne!(text(source_name(&hash)), "foreign");
+        let (archive, other) = source("b");
+        remotes.write_source(&folder, &other, &archive).unwrap();
+        folder
+            .write(&record_name("b"), &mut record(&other).as_bytes())
+            .unwrap();
+        remotes.clean(&folder).unwrap();
+        assert_eq!(folder.names().unwrap().len(), 4);
+        assert_eq!(std::fs::read_dir(&checked).unwrap().count(), 4);
+        folder.remove(record_name("b")).unwrap();
+        remotes.clean(&folder).unwrap();
+        assert_eq!(std::fs::read_dir(&checked).unwrap().count(), 2);
+        // Nothing was changed there.
+        assert_eq!(fx.names(), 2);
+        for name in [record_name("a"), source_name(&hash)] {
+            assert_eq!(std::fs::read(remotes.dir.join(name)).unwrap(), b"foreign");
+        }
     }
 
     #[test]
