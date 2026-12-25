@@ -450,6 +450,7 @@ impl FetchedSources {
             let kind = match pin.location {
                 Location::Git { .. } => "a Git input",
                 Location::CachedPath => "a substituted input",
+                Location::File { .. } | Location::EmptyFile => FILE,
                 _ => "one input",
             };
             let in_file = matches!(
@@ -458,6 +459,8 @@ impl FetchedSources {
             ) && spool(cache).is_some();
             let (limits, most) = if in_file {
                 (budget.file_limits(copies), LargeSource::MAX_FILE_NAR)
+            } else if file {
+                (budget.limits(copies), MAX_FILE)
             } else {
                 (budget.limits(copies), LargeSource::MAX_NAR)
             };
@@ -498,6 +501,8 @@ impl FetchedSources {
             answered.set(false);
             // What a failure below cost beyond the bytes received.
             let mut work = Work::default();
+            // Whether a download is stored, and in a file.
+            let mut spooled = None;
             let found = if let Some(found) = cached {
                 found
             } else if let Err(err) = check_room(limits, shared[0]) {
@@ -575,6 +580,31 @@ impl FetchedSources {
                 }
                 .map_err(|err| err.naming_limits(kind, most))
             };
+            let found = match found {
+                Ok(input) if !hit => {
+                    let stored =
+                        with_room(&mut nars, &mut files, |_| store(cache, nar_hash, &input.0));
+                    match stored {
+                        Ok(file) => {
+                            spooled = Some(file);
+                            Ok(input)
+                        }
+                        Err(err) => {
+                            let err = Failure::from(err);
+                            Err(match &damaged {
+                                Some(place) => {
+                                    let note = format!("{place} is damaged and was not replaced");
+                                    return Err(err.with_note(&note).into());
+                                }
+                                // As if it had not fitted while it was unpacked.
+                                None if budget.is_large(&input.0) => err.full_disk_as_limit(),
+                                None => err,
+                            })
+                        }
+                    }
+                }
+                found => found,
+            };
             let input = match found {
                 Ok(input) => input,
                 Err(err) if hit && err.is_damaged() && damaged.is_none() => {
@@ -625,17 +655,7 @@ impl FetchedSources {
                     continue;
                 }
             };
-            let (archive, count) = if hit {
-                input
-            } else {
-                let spooled =
-                    with_room(&mut nars, &mut files, |_| store(cache, nar_hash, &input.0))
-                        .map_err(|err| match &damaged {
-                            Some(place) => Failure::from(err)
-                                .with_note(&format!("{place} is damaged and was not replaced"))
-                                .into(),
-                            None => err,
-                        })?;
+            let (archive, count) = if let Some(spooled) = spooled {
                 if damaged.is_some() {
                     replaced.insert(nar_hash);
                 }
@@ -652,6 +672,8 @@ impl FetchedSources {
                 } else {
                     input
                 }
+            } else {
+                input
             };
             if !archive.is_resident() {
                 files = files.saturating_sub(1);
@@ -1092,11 +1114,15 @@ fn reopen(
     None
 }
 
-// What one input may use. A plain file is one entry and stays below 64 MiB.
+// A plain file, and what it may have.
+const FILE: &str = "a file input";
+const MAX_FILE: usize = 64 << 20;
+
+// What one input may use. A plain file is one entry.
 fn allowance(limits: TarballLimits, file: bool) -> TarballLimits {
     if file {
         TarballLimits {
-            nar_bytes: limits.nar_bytes.min(64 << 20),
+            nar_bytes: limits.nar_bytes.min(MAX_FILE),
             entries: 1,
         }
     } else {

@@ -224,7 +224,7 @@ fn only_an_unusable_response_has_a_warning() {
     };
     let over_limit = format!(
         "source archive content exceeds size limit (limits: {} and 400,000 entries for one input, \
-         {} GiB and 2,000,000 for all inputs)",
+         {} GiB and 2,000,000 entries for all inputs)",
         if LargeSource::MAX_NAR == 1 << 30 {
             "1 GiB"
         } else {

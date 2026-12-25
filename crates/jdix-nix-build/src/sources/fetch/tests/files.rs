@@ -61,6 +61,16 @@ fn reads_a_pinned_file_without_turning_it_into_a_directory() {
 }
 
 #[test]
+fn a_file_over_its_limit_is_told_that_limit() {
+    let lock = file().to_string();
+    let err = FetchedSources::fetch(&lock, digest(&lock), |_| Ok(io::repeat(0)))
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(err.contains("(limits: 64 MiB for a file input, "), "{err}");
+}
+
+#[test]
 fn reads_a_pinned_file_from_other_hosts() {
     let raw = format!("https://raw.githubusercontent.com/demo/repo/{REV}/macosx-amd64/list.json");
     read_pinned(&raw, &["", "file+"]);
