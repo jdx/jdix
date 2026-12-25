@@ -422,6 +422,9 @@ fn hold_for_repair(store: &Path, store_path: &str) -> io::Result<(PathBuf, Store
         ));
     }
     clear_stages(&store)?;
+    for entry in fs::read_dir(&store)? {
+        clear_swapped(&entry?)?;
+    }
     Ok((store, activity))
 }
 
@@ -581,8 +584,14 @@ fn swap_staged(
         Replacing::FailSync => Err(invalid("could not sync")),
         _ => synced,
     };
-    // What stays of the old one, a later install clears.
+    // What stays of the old one, a later install clears, or if it is no
+    // directory, a repair or collection.
     let Stage { dir, lock: _lock } = staged.stage;
+    #[cfg(test)]
+    if REPLACING.get() == Replacing::DieAfterSwap {
+        let _ = dir.keep();
+        return Ok(Err(invalid("stopped after the swap")));
+    }
     let _ = claim::remove_stage(store_dir, &dir.keep());
     Ok(synced)
 }
@@ -633,6 +642,7 @@ enum Replacing {
     /// As [Self::NoSwap], and fail with the old object moved aside.
     FailMove,
     FailSync,
+    DieAfterSwap,
 }
 
 #[cfg(test)]
@@ -1430,6 +1440,20 @@ fn clear_stages(path: &Path) -> io::Result<()> {
             && let Some(_lock) = try_lock_stage(&entry.path())?
         {
             claim::remove_stage(&store, &entry.path())?;
+        }
+    }
+    Ok(())
+}
+
+/// Remove `entry` of a store if it has a stage's name but is no directory: what
+/// [swap_staged] took out, if its process died then. Links are not followed, and
+/// a file of another user stays. No lock is on the entry itself, so the caller
+/// holds the store exclusively.
+pub(crate) fn clear_swapped(entry: &fs::DirEntry) -> io::Result<()> {
+    if is_stage_name(&entry.file_name()) {
+        let meta = entry.metadata()?;
+        if !meta.is_dir() && meta.uid() == rustix::process::geteuid().as_raw() {
+            fs::remove_file(entry.path())?;
         }
     }
     Ok(())

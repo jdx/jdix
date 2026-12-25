@@ -1295,6 +1295,59 @@ fn a_damaged_object_is_replaced_only_by_a_verified_one() {
     assert!(!fixture.object().exists());
 }
 
+/// If the process dies after the swap, the old one has a stage's name. A repair
+/// and a collection remove it, whatever it is, and nothing that it links to.
+#[test]
+fn what_a_swap_took_out_is_removed_later() {
+    let fixture = Fixture::new();
+    let root = format!("{PREFIX}{NAME}");
+    let one = |key: &str| Ok(fixture.cache.fetch(key));
+    let replace = || {
+        let client = &fixture.cache.client;
+        client.replace_damaged(&fixture.store, &root, one)
+    };
+    let outside = tempfile::tempdir().unwrap();
+    let mine = outside.path().join("mine");
+    fs::write(&mine, "mine").unwrap();
+    let entries = || fs::read_dir(&fixture.store).unwrap().count();
+    let collect = || {
+        let policy = crate::gc::AutoGcPolicy {
+            interval_secs: 0,
+            ..Default::default()
+        };
+        let live = || Ok(BTreeSet::from([root.clone()]));
+        crate::gc::auto_collect_garbage(&fixture.store, &policy, live).unwrap();
+    };
+    for collected in [false, true] {
+        for old in ["file", "link", "link to a directory"] {
+            make_writable(&fixture.object(), 0).unwrap();
+            fs::remove_dir_all(fixture.object()).unwrap();
+            match old {
+                "file" => fs::write(fixture.object(), "file").unwrap(),
+                "link" => symlink(&mine, fixture.object()).unwrap(),
+                _ => symlink(outside.path(), fixture.object()).unwrap(),
+            }
+            REPLACING.set(Replacing::DieAfterSwap);
+            assert!(replace().unwrap().unsynced.is_some());
+            REPLACING.set(Replacing::Normal);
+            assert_eq!(entries(), 2, "{old}");
+            assert_eq!(fixture.reuse().unwrap(), 0);
+            // Another name is not ours.
+            let other = fixture.store.join(".mise-pkg-stage-notes.txt");
+            fs::write(&other, "").unwrap();
+            if collected {
+                collect();
+            } else {
+                replace().unwrap();
+            }
+            assert!(other.exists());
+            fs::remove_file(other).unwrap();
+            assert_eq!(entries(), 1, "{old}");
+            assert_eq!(fs::read(&mine).unwrap(), b"mine");
+        }
+    }
+}
+
 /// Whoever looks finds an object at the path all the time.
 #[test]
 fn a_replacement_leaves_no_gap() {
