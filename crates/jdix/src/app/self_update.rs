@@ -9,6 +9,7 @@ use std::fs;
 use std::io::{Cursor, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
+use std::process::{Command, Stdio};
 use tar::Archive;
 
 const REPO_API: &str = "https://api.github.com/repos/jdx/jdix/releases";
@@ -29,7 +30,11 @@ struct Asset {
 }
 
 pub fn run(ctx: &Context, version: Option<&str>, check: bool, yes: bool) -> Result<()> {
-    let target = current_target()?;
+    let target = target(
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        cfg!(target_env = "musl"),
+    )?;
     let current = env!("CARGO_PKG_VERSION");
     let client = Http {
         offline: ctx.globals.offline,
@@ -125,13 +130,17 @@ pub fn run(ctx: &Context, version: Option<&str>, check: bool, yes: bool) -> Resu
     Ok(())
 }
 
-fn current_target() -> Result<&'static str> {
-    match (std::env::consts::OS, std::env::consts::ARCH) {
-        ("linux", "x86_64") => Ok("x86_64-unknown-linux-gnu"),
-        ("linux", "aarch64") => Ok("aarch64-unknown-linux-gnu"),
-        ("macos", "x86_64") => Ok("x86_64-apple-darwin"),
-        ("macos", "aarch64") => Ok("aarch64-apple-darwin"),
-        (os, arch) => Err(Error::Unsupported(format!("self-update on {arch}-{os}"))),
+/// The release file of the same kind as this program. The one for glibc
+/// doesn't start on a system without it, such as Alpine.
+fn target(os: &str, arch: &str, musl: bool) -> Result<&'static str> {
+    match (os, arch, musl) {
+        ("linux", "x86_64", false) => Ok("x86_64-unknown-linux-gnu"),
+        ("linux", "x86_64", true) => Ok("x86_64-unknown-linux-musl"),
+        ("linux", "aarch64", false) => Ok("aarch64-unknown-linux-gnu"),
+        ("linux", "aarch64", true) => Ok("aarch64-unknown-linux-musl"),
+        ("macos", "x86_64", _) => Ok("x86_64-apple-darwin"),
+        ("macos", "aarch64", _) => Ok("aarch64-apple-darwin"),
+        (os, arch, _) => Err(Error::Unsupported(format!("self-update on {arch}-{os}"))),
     }
 }
 
@@ -228,6 +237,7 @@ fn extract_jdix_binary(archive_bytes: &[u8]) -> Result<Vec<u8>> {
     ))
 }
 
+/// Replace the program at `dest`, unless the new one doesn't start here.
 fn replace_executable(dest: &Path, bytes: &[u8]) -> Result<()> {
     let parent = dest.parent().ok_or_else(|| {
         Error::msg(format!(
@@ -248,9 +258,36 @@ fn replace_executable(dest: &Path, bytes: &[u8]) -> Result<()> {
     temp.as_file()
         .set_permissions(fs::Permissions::from_mode(0o755))?;
     temp.as_file().sync_all()?;
+    // Linux runs no file that is open for writing.
+    let temp = temp.into_temp_path();
+    check_starts(&temp).map_err(|reason| {
+        Error::msg(format!(
+            "the downloaded jdix does not start on this system ({reason}); kept {}",
+            dest.display()
+        ))
+    })?;
     temp.persist(dest)
         .map_err(|err| Error::msg(format!("cannot replace {}: {}", dest.display(), err.error)))?;
     Ok(())
+}
+
+fn check_starts(program: &Path) -> std::result::Result<(), String> {
+    let output = Command::new(program)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|err| err.to_string())?;
+    if output.status.success() {
+        return Ok(());
+    }
+    // The dynamic loader names a missing library or version here.
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let reason = stderr.lines().next().unwrap_or_default().trim();
+    Err(if reason.is_empty() {
+        output.status.to_string()
+    } else {
+        format!("{}: {reason}", output.status)
+    })
 }
 
 #[cfg(test)]
@@ -315,6 +352,57 @@ mod tests {
         assert_eq!(fs::read(&dest).unwrap(), extracted);
         let mode = fs::metadata(&dest).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o755);
+    }
+
+    #[test]
+    fn a_program_that_does_not_start_replaces_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("jdix");
+        fs::write(&dest, b"old").unwrap();
+        for (program, reason) in [
+            // As with a missing dynamic loader.
+            ("#!/missing/loader\n", "No such file or directory"),
+            (
+                "#!/bin/sh\necho 'GLIBC_9.9 not found' >&2\nexit 1\n",
+                "GLIBC_9.9 not found",
+            ),
+            ("#!/bin/sh\nexit 3\n", "3"),
+        ] {
+            let error = replace_executable(&dest, program.as_bytes())
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("does not start"), "{error}");
+            assert!(error.contains(reason), "{error}");
+            assert_eq!(fs::read(&dest).unwrap(), b"old");
+            assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+        }
+    }
+
+    #[test]
+    fn an_update_keeps_the_kind_of_the_installed_program() {
+        let assets: Vec<Asset> = [
+            "aarch64-apple-darwin",
+            "aarch64-unknown-linux-gnu",
+            "aarch64-unknown-linux-musl",
+            "x86_64-unknown-linux-gnu",
+            "x86_64-unknown-linux-musl",
+        ]
+        .map(|target| Asset {
+            name: format!("jdix-{target}.tar.gz"),
+            browser_download_url: String::new(),
+        })
+        .into();
+        for (os, arch, musl, expected) in [
+            ("linux", "x86_64", false, "jdix-x86_64-unknown-linux-gnu"),
+            ("linux", "x86_64", true, "jdix-x86_64-unknown-linux-musl"),
+            ("linux", "aarch64", false, "jdix-aarch64-unknown-linux-gnu"),
+            ("linux", "aarch64", true, "jdix-aarch64-unknown-linux-musl"),
+            ("macos", "aarch64", false, "jdix-aarch64-apple-darwin"),
+        ] {
+            let asset = find_archive_asset(&assets, target(os, arch, musl).unwrap()).unwrap();
+            assert_eq!(asset.name, format!("{expected}.tar.gz"));
+        }
+        assert!(target("freebsd", "x86_64", false).is_err());
     }
 
     #[test]
