@@ -182,13 +182,14 @@ jdix store info .#default
 | The last build of each output of a project | stays | goes after 7 unused days (`gc-grace-days`) |
 | Older builds | go at once | go after 7 unused days |
 | Builds of remote flakes | go after 7 unused days | go after 7 unused days |
-| Builds of `jdix` 1.5 or older that no newer version has used | go 7 days after a newer version first saw them | the same |
+| Builds of `jdix` 1.5 or older that no newer version has used | stay | go after 7 unused days, counted from when a newer version first saw them |
 | Builds for a development shell | stay | stay |
 
-- When free space drops below `min-free`, the automatic collection doesn't wait: it deletes the oldest builds first, and the last one of each output only after all others. Builds of `jdix` 1.5 or older still get their 7 days.
+- When free space drops below `min-free`, the automatic collection doesn't wait: it deletes the oldest builds first, and the last one of each output only after all others. Builds of `jdix` 1.5 or older count as last ones.
+- Builds of `jdix` 1.5 or older don't say which project they are for, so `jdix store gc` can't tell which one is the last. It keeps them and says how many there are and how much space they take. With `auto-gc = false` nothing deletes them: remove their directories in `local` yourself while no `jdix` runs, if you need the space.
 - To keep a build, keep a link to it: `jdix build -o my-build`.
 - `jdix store gc --dry-run` says how many builds would go and how much space that frees. Add `-v` to list them.
-- Nothing is deleted while another `jdix` builds, or if a record that says what is needed can't be read. `jdix store gc` tells you so.
+- Nothing is deleted while another `jdix` builds, or if a record that says what is needed can't be read. `jdix store gc` tells you so. For a record that can't be read, the automatic collection does, too, and names the file.
 - The first automatic collection, and one after a break of a week or more, only looks. The next one deletes.
 
 When used through `mise`, automatic GC, `mise prune`, and `mise nix store gc` operate on the same shared store while preserving active tool installs, `[packages]` library groups, and live flake roots.

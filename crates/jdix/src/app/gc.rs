@@ -53,7 +53,8 @@ pub fn gc(ctx: &Context, cmd: StoreGc) -> Result<()> {
         // Only what the builds add. They can share files with the others.
         let before = freed.bytes();
         let mut old = 0;
-        for path in old_builds(ctx, &root, &dead).iter().flat_map(Plan::paths) {
+        let plan = old_builds(ctx, &root, &dead);
+        for path in plan.iter().flat_map(Plan::paths) {
             (ctx.report()).debug(&format!("old local build: {}", path.display()));
             freed.add(path);
             old += 1;
@@ -63,6 +64,7 @@ pub fn gc(ctx: &Context, cmd: StoreGc) -> Result<()> {
             let builds = old_builds::count(old);
             (ctx.report()).progress(&format!("{builds} would be deleted too, {size} freed"));
         }
+        plan.iter().for_each(|plan| say_unrecorded(ctx, plan));
         return Ok(());
     }
     // The prefixes that go first say when a build was used, too.
@@ -107,8 +109,11 @@ pub fn gc(ctx: &Context, cmd: StoreGc) -> Result<()> {
         deleting.done();
     }
     let max = max.map(|max| max.saturating_sub(shared_bytes));
-    if let Some(old) = old.filter(|_| max != Some(0)) {
-        delete_old_builds(ctx, &root, &old, max);
+    if let Some(old) = old {
+        if max != Some(0) {
+            delete_old_builds(ctx, &root, &old, max);
+        }
+        say_unrecorded(ctx, &old);
     }
     let links = Status::start("deleting unused links...");
     store::forget_stale_roots(&root)?;
@@ -157,12 +162,40 @@ fn delete_old_builds(ctx: &Context, root: &Path, old: &Plan, max: Option<u64>) {
     }
 }
 
+/// Say which builds stay although nothing may need them, and what becomes of them.
+fn say_unrecorded(ctx: &Context, plan: &Plan) {
+    let mut size = old_builds::Freed::default();
+    let mut count = 0;
+    for path in plan.unrecorded() {
+        size.add(path);
+        count += 1;
+    }
+    if count == 0 {
+        return;
+    }
+    let (s, them, they) = match count {
+        1 => ("", "it", "it stays"),
+        _ => ("s", "them", "they stay"),
+    };
+    let then = if ctx.config.auto_gc {
+        let days = old_builds::UNKNOWN_STAYS.as_secs() / 86_400;
+        let days = days.max(ctx.config.gc_grace_days);
+        format!("the automatic collection deletes {them} after {days} unused days")
+    } else {
+        format!("{they} while auto-gc is off")
+    };
+    (ctx.report()).progress(&format!(
+        "keeping {count} local build{s} of jdix 1.5 or earlier, {}: {then}",
+        store::human(size.bytes())
+    ));
+}
+
 fn keep_busy(ctx: &Context) {
     (ctx.report()).progress("not looking for old local builds while another jdix uses them");
 }
 
 fn keep_builds(ctx: &Context, err: &jdix_flake::Error) {
-    ctx.warn(&format!("not looking for old local builds: {err}"));
+    ctx.warn(&format!("not deleting old local builds: {err}"));
 }
 
 fn keep_shared(err: &jdix_flake::Error) {

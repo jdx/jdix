@@ -219,8 +219,12 @@ fn a_dry_run_counts_old_local_builds() {
     }
     let (unread, err) = dry_run(&[]);
     assert_eq!(unread, out);
-    let start = "warning: not looking for old local builds: cannot read the record of ";
-    assert!(err.starts_with(start), "{err}");
+    let start = format!(
+        "warning: not deleting old local builds: cannot read {}/runtime/",
+        fx.canonical_root().display()
+    );
+    assert_eq!(err.lines().count(), 1, "{err}");
+    assert!(err.starts_with(&start), "{err}");
 }
 
 /// `store gc` with `options`: its stdout, and its stderr without the steps.
@@ -342,15 +346,72 @@ fn a_linked_build_of_an_earlier_version_stays() {
     see();
     gc(&fx, &[]);
     assert_eq!(works(&fx), [&*old]);
-    // That counts as a use. Without the link, it goes a week later.
+    // That counts as a use.
     assert!(!is_old(&old.join("seen")));
     fs::remove_file(&link).unwrap();
-    gc(&fx, &[]);
-    assert_eq!(works(&fx), [&*old]);
     see();
-    let (_, err) = gc(&fx, &[]);
-    assert!(err.contains("1 old local build deleted, "), "{err}");
+    // It can be the last one of its project, which nobody can tell.
+    for options in [&["--dry-run"][..], &[]] {
+        let (_, err) = gc(&fx, options);
+        let said = "keeping 1 local build of jdix 1.5 or earlier, ";
+        assert!(err.contains(said), "{err}");
+        let then = "iB: the automatic collection deletes it after 7 unused days\n";
+        assert!(err.ends_with(then), "{err}");
+        assert_eq!(works(&fx), [&*old]);
+    }
+    let mut off = fx.jdix();
+    off.args(["store", "gc"]).env("JDIX_AUTO_GC", "false");
+    let err = stderr(&off.output().unwrap());
+    assert!(err.contains("iB: it stays while auto-gc is off\n"), "{err}");
+    // The prefix that went said when it was used, too.
+    see();
+    let mut other = command(&fx, "other");
+    let out = collecting(&mut other).output().unwrap();
+    let said = "auto-gc: deleted 1 old local build, ";
+    assert!(stderr(&out).contains(said), "{}", stderr(&out));
     assert!(works(&fx).is_empty());
+}
+
+/// As for somebody who never had any deleted, with the limit that macOS sets.
+#[test]
+fn hundreds_of_old_builds_go_with_few_open_files() {
+    let Some(fx) = fixture(COPY) else { return };
+    let first = added(&fx, || assert_success(&build(&fx)));
+    let note = notes(&first).remove(0);
+    for n in 0..400 {
+        let work = fx.root.join("local").join(format!("{n:064x}"));
+        fs::create_dir_all(work.join("store")).unwrap();
+        fs::write(work.join("store/file"), [1; 5000]).unwrap();
+        let note = work.join(note.file_name().unwrap());
+        fs::write(&note, "").unwrap();
+        age(&note);
+        let work = fs::File::open(&work).unwrap();
+        work.set_modified(SystemTime::UNIX_EPOCH).unwrap();
+    }
+    // Nothing finished these, so the last of them stays beside the finished one.
+    let last = fx.root.join("local").join(format!("{:064x}", 400));
+    fs::create_dir_all(last.join("store")).unwrap();
+    fs::write(last.join(note.file_name().unwrap()), "").unwrap();
+    let run = |options: &[&str]| {
+        let jdix = fx.jdix();
+        let mut command = fx.command("/bin/sh");
+        command.args(["-c", "ulimit -n 256 && exec \"$@\"", "sh"]);
+        command.arg(jdix.get_program()).args(["store", "gc"]);
+        let out = command.args(options).output().unwrap();
+        assert_success(&out);
+        let err = stderr(&out);
+        assert!(!err.contains("warning"), "{err}");
+        let said = err.lines().find(|line| line.starts_with("400 "));
+        said.unwrap_or_else(|| panic!("{err}")).to_owned()
+    };
+    let dry = run(&["--dry-run"]);
+    let expected = dry.replace("would be deleted too", "deleted");
+    assert_ne!(dry, expected);
+    assert_eq!(run(&[]), expected);
+    let mut kept = vec![first, last];
+    kept.sort();
+    assert_eq!(works(&fx), kept);
+    assert_eq!(left_over(&fx), 0);
 }
 
 #[cfg(debug_assertions)]

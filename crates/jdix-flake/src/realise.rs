@@ -1188,14 +1188,18 @@ impl Runtime {
         root: &Path,
         identity: &str,
     ) -> Result<Option<T>> {
+        Self::read_path(&Self::path_in(root, identity))
+    }
+
+    /// Where a record in `root` is.
+    pub(crate) fn path_in(root: &Path, identity: &str) -> PathBuf {
         let key = hex::encode(Sha256::digest(identity));
-        Self::read_path(&root.join("runtime").join(format!("{key}.json")))
+        root.join("runtime").join(format!("{key}.json"))
     }
 
     /// Remove a record in `root`, returning whether one existed. The caller has the lock.
     pub(crate) fn remove_in(root: &Path, identity: &str) -> Result<bool> {
-        let key = hex::encode(Sha256::digest(identity));
-        Self::remove_path(&root.join("runtime").join(format!("{key}.json")))
+        Self::remove_path(&Self::path_in(root, identity))
     }
 
     fn record(&self, identity: &str) -> PathBuf {
@@ -1514,7 +1518,7 @@ impl Session {
                     }
                 }
                 Err(err) => {
-                    (self.report).debug(&format!("auto-gc of old local builds skipped: {err}"))
+                    (self.report).warn(&format!("not deleting old local builds: {err}"));
                 }
             }
         }
