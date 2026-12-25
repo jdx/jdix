@@ -1,0 +1,97 @@
+---
+title: Binary relocation
+description: Exact format support, size limits, prefix-length math, and edge-case rules for jdix's rootless binary relocator.
+---
+
+# Binary relocation
+
+In [rootless mode](/guides/system-store) (the default), `jdix` rewrites `/nix/store/<32-char-hash>-<name>` paths inside installed store objects into fixed-width aliases of the exact same byte length under your private store root (`~/.jdix` or `JDIX_ROOT`).
+
+When a package hits any limit documented below, switch to the [opt-in single-user `/nix/store`](/guides/system-store#opt-in-single-user-nix-store) to run binaries verbatim with zero relocation.
+
+## Supported formats
+
+| Format | Support & details |
+|---|---|
+| **UTF-8 scripts & text** | Rewritten directly; streamed up to 4 GiB. |
+| **NUL-delimited string lists** | Lists of NUL-ended strings (such as `printf '%s\0'` output), when each store path is a whole string. |
+| **GNU Info files** | Rewritten including the NUL bytes of their image and index directives. |
+| **ELF binaries** | 64-bit, plus 32-bit x86 and little-endian ARM; streamed up to 4 GiB. |
+| **ELF relocatable objects (`.o`)** | Standalone `.o` files (such as DMD's `libphobos2.so` companion object) follow the same rules and 512 MiB limit as `ar` archive members. |
+| **Mach-O binaries** | Single-arch and universal binaries (up to 512 MiB), re-signed in-process in Rust and verified with `codesign --verify --strict --all-architectures`. |
+| **GNU/BSD `ar` static archives** | String literals (including native OCaml strings/source file names and DMD strings on Linux, plus named read-only character arrays in ELF objects) in x86-64, AArch64, and i386 ELF or arm64 Mach-O objects. |
+| **CPython `.pyc` bytecode** | Hash-based CPython 3.10 to 3.15 bytecode, updating source hashes automatically. |
+| **zsh wordcode dumps** | Rewritten in place. |
+| **PHP `.phar` archives** | Updates checksums and valid SHA-1, SHA-256, or SHA-512 signatures; refuses archives that name a store path anywhere outside their stub and uncompressed text files. |
+| **terminfo databases** | Rewritten in place. |
+| **Compiled OCaml files** | Typed trees, interfaces, native and bytecode libraries, and bytecode programs. |
+| **Compiled Erlang & Elixir (`.beam`)** | Rewritten in uncompressed chunks (see [Erlang & Elixir caveats](#erlang-and-elixir-modules)). |
+| **TeX / Metafont dumps** | File names in uncompressed dumps (`tex.fmt`, `mf.base`). |
+| **ConTeXt & Fontconfig caches** | Rehashed for the private store paths (see below). |
+
+Unchanged files are deduplicated via reflinks (`FICLONE` / `clonefile`) or hard links from the private store.
+
+## Prefix length, names & shared strings
+
+A relocated path keeps the name of its package, such as `gcc-16.2.0`, because a linker can store another string (such as the version `16.2.0`) as the trailing suffix of that path.
+
+- The alias prefix is the store root plus five more bytes.
+- Up to **41 bytes** keeps the entire package name (**40** with more than 32 packages in an installation; **39** with more than 1,024).
+- A longer prefix keeps as much of the end of the name as fits. An ELF binary that refers to the lost start of a name is refused with an error naming the longest prefix that preserves that string.
+- In ARM32 binaries and code for architectures other than x86 and AArch64, this is only detected for addresses in data sections.
+
+## Large files
+
+- Files up to **512 MiB** are read whole.
+- Files from **512 MiB to 4 GiB** are streamed when they are ELF binaries, static archives, UTF-8 text, or contain no store paths to rewrite.
+- Refused above 512 MiB: all other formats (including Mach-O), CPython `.pyc` bytecode of any content, checked CPython bytecode whose source file exceeds 512 MiB, and static archives with any member over 512 MiB.
+
+## Format-specific rules & caveats
+
+### ELF object files & kernel modules
+
+- Compressed sections (such as GCC's LTO bytecode) are not read in either standalone `.o` files or static archive members: store paths inside them stay unchanged, and linking with that bytecode compiles the original `/nix/store` paths in. Use `/nix/store` mode for packages that depend on such paths.
+- A signed Linux kernel module that names a store path is refused.
+
+### Split constants in ELF binaries
+
+Compilers sometimes emit a path string as overlapping 16-byte constants.
+
+- When the last constant starts inside a store name, `jdix` rewrites it if it directly follows a store path of the closure, repeats the end of the preceding constants, and either completes the store name or continues a path the same file also names whole. Without this, Clang 21 libraries fail to locate their resource directory (`'stddef.h' file not found`).
+- In static archives (x86-64), only the resource-directory copy in `clang::driver::Driver::GetResourcesPath` (or `clang::GetResourcesPath` in Clang 22) is read and rewritten as a whole. An archive where a whole store path appears in split constants of any other function is refused.
+- **Known limits:** Constants without that evidence keep their original bytes, so a program may look for a missing path (known cases: the default plugin directory in `libheif` and one configuration path in `libcamera`). The same applies to constants of 8 bytes or less inside x86-64/aarch64 instructions, ELF files over 512 MiB, and Mach-O binaries. Conversely, unrelated text matching all of those conditions is also rewritten. If a package fails this way, use `/nix/store` mode.
+
+### Erlang and Elixir modules
+
+- Store paths are rewritten in uncompressed strings of `LitT` (literals), `Line` (file names), `Attr`/`CInf` (attributes and compile info), `Dbgi` (debug info), `Docs`, and Elixir `ExCk`/`Meta` chunks.
+- **Compressed literals (Erlang 24–27):** Compilers in Erlang 24–27 compress module literals, including strings in code. Store paths inside compressed literals **keep pointing at `/nix/store` without an error**, and code using them fails on a machine without `/nix/store`.
+- **Refused cases:** A visible store path in an atom, shared binary data (`StrT`), another chunk, a string containing a NUL byte (which may be binary data with its own checksum), or a character list when the private store path contains non-ASCII characters stops the install. Use `/nix/store` mode for those packages.
+
+### Linked CPython caches
+
+A Python environment may symlink to the `.pyc` caches of another object, either as a whole `__pycache__` directory or file by file:
+
+- Accepted when the link reaches a cache of the same name and the environment's own `.py` file is absent or links to that cache's source (for a linked directory, this must hold for every cache in it).
+- A link to a single cache is also accepted when relocation leaves the environment's `.py` file unchanged.
+
+### ConTeXt in TeX Live
+
+ConTeXt locates files via databases under `share/texmf-var/*-cache/context`, named after hashes of the paths they describe.
+
+- `jdix` stores them under hashes of the relocated paths and omits the compiled copies (`.luc`, `.lub`, `.lud`) so ConTeXt reads the Lua text beside them.
+- A cache whose names do not match its paths, or a symlink into one from elsewhere, stops the install.
+
+### Fontconfig caches
+
+`fc-cache` databases (used on NixOS font packages) are named after hashes of their font directory paths:
+
+- `jdix` rewrites the paths inside each cache and renames it for the relocated directory.
+- Fontconfig uses the relocated cache when the store prefix is **at most 34 bytes** (the default `~/.jdix` under `/home` with a username up to 17 characters) and no two objects in the installation collide on name and digest prefix.
+- With a longer prefix or a collision, a shorter relocated name could be reused by a different package later; `jdix` drops the prebuilt cache so Fontconfig builds its own cache in the user-owned cache directory instead.
+- Supports Fontconfig 2.13–2.18 caches for 64-bit little-endian hosts. Unknown versions, mismatched cache names, and symlinks to caches from elsewhere or through another symlink stop the install.
+
+### Checksummed archives & embedded ZIPs
+
+- Checksummed archives (ZIP, JAR, tar) whose checksums would break under byte rewriting are detected and refused rather than silently corrupted.
+- **Script + ZIP** (such as an Erlang escript or Python zipapp): accepted when only the script prefix names store paths. `jdix` inflates ZIP members (one level deep; nested archives are not unpacked) to verify none contains a store path.
+- **ELF + embedded ZIP** (such as MuPDF's hyphenation patterns): accepted under the same condition when the ELF contains at most one ZIP, and refused if there is a second ZIP or if a member is itself an archive/compressed file or embeds a store path in UTF-16.
