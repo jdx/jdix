@@ -576,7 +576,9 @@ fn commands_that_only_look_need_trust_for_network_access() {
         if !stderr(out).contains("-looked-") || !stderr(out).contains("is not valid") {
             assert_success(out);
         }
-        assert!(stderr(out).contains(BUILT), "{command:?}: {}", stderr(out));
+        // One derivation or several.
+        let said = stderr(out);
+        assert!(said.contains(" will be built:"), "{command:?}: {said}");
     };
     for command in commands {
         // Without network access.
@@ -591,7 +593,7 @@ fn commands_that_only_look_need_trust_for_network_access() {
                 err.contains(REFUSAL) && err.contains("-fetched-1.drv") && err.contains(how),
                 "{command:?}: {err}"
             );
-            assert!(!err.contains(BUILT), "{command:?}: {err}");
+            assert!(!err.contains(" will be built:"), "{command:?}: {err}");
             for dir in builds(&fx) {
                 let started = fs::read_dir(dir.join("builds")).unwrap().count();
                 assert_eq!(started, 0, "{command:?}");
@@ -682,45 +684,54 @@ fn a_review_of_a_hook_needs_trust_only_for_what_evaluation_reads() {
 #[test]
 fn only_a_local_project_is_told_to_trust_itself() {
     const REFUSAL: &str = "not starting builders that need network access:";
-    let Some(fx) = fixture() else { return };
-    shell(&fx);
-    // It gets as far as a builder that this host may have no network for.
-    let started = |reference: &str| {
-        let mut command = fx.jdix();
-        command.current_dir(&fx.base);
-        let args = ["eval", "--raw", &format!("{reference}#netdev.name")];
-        let out = command.args(args).output().unwrap();
-        (!stderr(&out).contains(REFUSAL), stderr(&out))
+    if crate::sandbox_shell().is_none() {
+        return;
+    }
+    let project = || {
+        let fx = fixture().unwrap();
+        shell(&fx);
+        fx
     };
-    let git = |args: &[&str]| {
-        let mut command = fx.command("git");
-        let out = command.arg("-C").arg(&fx.flake).args(args).output();
-        assert_success(&out.unwrap());
-    };
-    let dir = fx.flake.canonicalize().unwrap();
-    let dir = dir.display();
-    let check = |reference: String| {
-        let (starts, err) = started(&reference);
-        assert!(!starts, "{reference}: {err}");
+    // Each has its own project: what was built once is read again without a builder.
+    for (git, scheme) in [
+        (false, "path:"),
+        (false, ""),
+        (true, "path:"),
+        (true, ""),
+        (true, "git+file://"),
+    ] {
+        let fx = project();
+        if git {
+            for args in [["init", "-q"], ["add", "."]] {
+                let mut command = fx.command("git");
+                let out = command.arg("-C").arg(&fx.flake).args(args).output();
+                assert_success(&out.unwrap());
+            }
+        }
+        let dir = fx.flake.canonicalize().unwrap();
+        let reference = format!("{scheme}{}", dir.display());
+        // It gets as far as a builder that this host may have no network for.
+        let started = || {
+            let mut command = fx.jdix();
+            command.current_dir(&fx.base);
+            let args = ["eval", "--raw", &format!("{reference}#netdev.name")];
+            let out = command.args(args).output().unwrap();
+            (!stderr(&out).contains(REFUSAL), stderr(&out))
+        };
+        let (starts, err) = started();
+        assert!(!starts, "{git}, {reference}: {err}");
         let mut lines = err.lines().map(str::trim);
         let line = lines.find(|line| line.starts_with("jdix trust "));
-        let line = line.unwrap_or_else(|| panic!("{reference}: {err}"));
+        let line = line.unwrap_or_else(|| panic!("{git}, {reference}: {err}"));
         assert_success(&crate::trust::strict::printed(
             &|program| fx.command(program),
             line,
         ));
-        let (starts, err) = started(&reference);
-        assert!(starts, "{reference}: {err}");
-        assert_success(&run(&fx, &["trust", "--untrust"]));
-    };
-    check(format!("path:{dir}"));
-    check(dir.to_string());
-    git(&["init", "-q"]);
-    git(&["add", "."]);
-    check(format!("path:{dir}"));
-    check(dir.to_string());
-    check(format!("git+file://{dir}"));
+        let (starts, err) = started();
+        assert!(starts, "{git}, {reference}: {err}");
+    }
 
+    let fx = project();
     let flake = fs::read_to_string(fx.flake.join("flake.nix")).unwrap();
     // The proxy here has a password, which no builder may get.
     let own = "outputHashMode = \"flat\";\n        https_proxy = \"\";";
