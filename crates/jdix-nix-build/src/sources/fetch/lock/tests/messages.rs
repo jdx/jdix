@@ -416,8 +416,8 @@ fn at(error: jdix_nix_eval::Error) -> jdix_nix_eval::Error {
 fn a_throw_keeps_its_lines() {
     use crate::{FetchedSources, Installable};
     use jdix_nix_eval::Error;
-    let throw = || Error::Throw("Too old.\nerror: \u{1b}[2Jrun x\r\n\n  y\u{202e}\n".into());
-    let shown = "Too old.\n    error: \\u{1b}[2Jrun x\n    \n      y\\u{202e}";
+    let throw = || Error::Throw("Too old.\nerror: \u{1b}[2Jrun x\r\n\n\ty\rz\u{202e}\n".into());
+    let shown = "Too old.\n    error: \\u{1b}[2Jrun x\n    \n    \ty\\u{d}z\\u{202e}";
     let position = "\n  while evaluating the binding at f\\u{a}error: x:1:2";
     let select = |err| FetchedSources::selection_error(Installable::Package("x"), err).to_string();
     let start = "invalid build input: flake package: ";

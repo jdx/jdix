@@ -256,11 +256,7 @@ impl std::fmt::Display for Message<'_> {
         // comes after them, or it could choose the prefix.
         let starts = |words: &[&str]| words.iter().any(|word| self.text.starts_with(word));
         // Their text has [evaluation_text](sources), which chose the line breaks.
-        let lines = || {
-            let text = text.to_string();
-            let lines = text.split('\n').map(printable::printable_text);
-            lines.collect::<Vec<_>>().join("\n")
-        };
+        let lines = || printable::printable_lines(&text.to_string());
         if starts(&[
             "flake.lock: checking flake inputs: ",
             "flake declarations: ",
@@ -280,8 +276,7 @@ impl std::fmt::Display for Message<'_> {
         }
         // The end of what setup printed.
         if starts(&["development shell setup failed ("]) {
-            let text = printable::printable_lines(&text.to_string());
-            return write!(f, "{}{text}", self.derivation);
+            return write!(f, "{}{}", self.derivation, lines());
         }
         let prefix = if starts(&["flake.lock", "the new flake.lock"]) {
             ""

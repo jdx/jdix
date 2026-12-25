@@ -415,19 +415,17 @@ fn shim_argv(argv: &[OsString]) -> Option<Vec<OsString>> {
 }
 
 /// Print `error: ...`, with continuation lines under the message as upstream
-/// does. Whatever the error quotes, its URLs lose their secrets here, and it
-/// cannot control the terminal.
+/// does.
 pub fn print_error(err: &Error) {
-    eprintln!(
-        "{}",
-        error_text(&printable_lines(&redact_text(&err.to_string())))
-    );
+    eprintln!("{}", error_text(&err.to_string()));
 }
 
 /// `error: <message>`, continuation lines indented under the message and
 /// blank lines left empty. A message that starts with a newline leaves
-/// `error:` alone on its line.
+/// `error:` alone on its line. Whatever the message quotes, its URLs lose their
+/// secrets here, and it cannot control the terminal.
 fn error_text(message: &str) -> String {
+    let message = printable_lines(&redact_text(message));
     let mut out = String::from("error:");
     for (i, line) in message.split('\n').enumerate() {
         if i > 0 {
@@ -679,6 +677,10 @@ mod tests {
         assert_eq!(
             super::error_text("\n… while x\n\nerror: y"),
             "error:\n       … while x\n\n       error: y"
+        );
+        assert_eq!(
+            super::error_text("a\u{1b}[2J\n\tb\u{202e} https://u:SECRET@h.example/x"),
+            "error: a\\u{1b}[2J\n       \tb\\u{202e} https://***@h.example/x"
         );
     }
 }

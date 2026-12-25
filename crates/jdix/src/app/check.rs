@@ -77,7 +77,7 @@ pub fn check(ctx: &Context, cmd: &Check) -> Result<()> {
         // The flake chooses the names, and must not add lines with them.
         let shown = one_line(name);
         if let Some(err) = &outcome.error {
-            let text = error_text(&redact_text(&format!("check '{shown}': {err}")));
+            let text = error_text(&format!("check '{shown}': {err}"));
             jdix_ui::progress::eprintln(&text);
             failed.push(shown.clone());
         }

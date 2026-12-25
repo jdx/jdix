@@ -1963,6 +1963,23 @@ fn flake_texts_are_shown_with_control_characters_as_escapes() {
     assert!(!out.status.success());
     let expected = "one\n       \ttwo\\u{1b}[2J\\u{202e}";
     assert!(stderr(&out).contains(expected), "{}", stderr(&out));
+
+    // The lines of a throw keep their tabs in each command.
+    let sys = system();
+    let nix = format!(
+        "{{ outputs = _: let x = throw \"{text}\"; in {{ packages.{sys}.x = x; checks.{sys}.x = x; }}; }}"
+    );
+    fs::write(dir.join("flake.nix"), nix).unwrap();
+    let package = format!("{url}#x");
+    for args in [&["build", &package][..], &["check", "--flake", &url]] {
+        let out = fx.jdix().args(args).output().unwrap();
+        assert!(!out.status.success());
+        let text = stderr(&out);
+        assert!(
+            text.contains("\n           \ttwo\\u{1b}[2J\\u{202e}"),
+            "{text:?}"
+        );
+    }
 }
 
 #[test]

@@ -1,6 +1,6 @@
 //! Names and reasons from a lock, a URL or a server, made safe to print.
 use super::lock::reference::redact_url;
-use jdix_core::printable::{is_unprintable, printable_text};
+use jdix_core::printable::is_unprintable;
 use jdix_nix_eval::{Error, locked_inputs};
 
 const MAX_LABEL: usize = 80;
@@ -40,8 +40,8 @@ pub(crate) fn evaluation_text(err: &Error) -> String {
     let text = err.to_string();
     match err {
         Error::Throw(_) | Error::Abort(_) => {
-            let lines = text.trim_end().lines().map(printable_text);
-            lines.collect::<Vec<_>>().join("\n    ")
+            let lines: Vec<_> = text.trim_end().lines().collect();
+            lines.join("\n    ")
         }
         Error::At { error, .. } => match text.strip_prefix(&error.to_string()) {
             Some(position) => evaluation_text(error) + position,
