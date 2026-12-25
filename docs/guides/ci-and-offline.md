@@ -191,6 +191,7 @@ jdix store info .#default
 - Builds of `jdix` 1.5 or older don't say which project they are for, so `jdix store gc` can't tell which one is the last. It keeps them and says how many there are and how much space they take. With `auto-gc = false` nothing deletes them: remove their directories in `local` yourself while no `jdix` runs, if you need the space.
 - To keep a build, keep a link to it: `jdix build -o my-build`.
 - `jdix store gc --dry-run` says how many builds would go and how much space that frees. Add `-v` to list them.
+- `jdix` deletes a directory in `local` only if it has the private state directory that every version of `jdix` makes in it. It never changes any other directory there, or one that it can't read. `jdix store gc` says how many there are and how much space they take.
 - Nothing is deleted while another `jdix` builds, or if a record that says what is needed can't be read. `jdix store gc` tells you so. For a record that can't be read, the automatic collection does, too, and names the file.
 - The first automatic collection, and one after a break of a week or more, only looks. The next one deletes.
 

@@ -64,7 +64,10 @@ pub fn gc(ctx: &Context, cmd: StoreGc) -> Result<()> {
             let builds = old_builds::count(old);
             (ctx.report()).progress(&format!("{builds} would be deleted too, {size} freed"));
         }
-        plan.iter().for_each(|plan| say_unrecorded(ctx, plan));
+        if let Some(plan) = &plan {
+            say_unrecorded(ctx, plan);
+            say_unidentified(ctx, &root, plan);
+        }
         return Ok(());
     }
     // The prefixes that go first say when a build was used, too.
@@ -83,6 +86,9 @@ pub fn gc(ctx: &Context, cmd: StoreGc) -> Result<()> {
         let deleted = store::delete(&garbage)?;
         deleting.advance();
         let Some(size) = deleted else {
+            for err in garbage.errors() {
+                ctx.warn(&err.to_string());
+            }
             continue;
         };
         let name = garbage
@@ -114,6 +120,7 @@ pub fn gc(ctx: &Context, cmd: StoreGc) -> Result<()> {
             delete_old_builds(ctx, &root, &old, max);
         }
         say_unrecorded(ctx, &old);
+        say_unidentified(ctx, &root, &old);
     }
     let links = Status::start("deleting unused links...");
     store::forget_stale_roots(&root)?;
@@ -188,6 +195,27 @@ fn say_unrecorded(ctx: &Context, plan: &Plan) {
         "keeping {count} local build{s} of jdix 1.5 or earlier, {}: {then}",
         store::human(size.bytes())
     ));
+}
+
+fn say_unidentified(ctx: &Context, root: &Path, plan: &Plan) {
+    let mut size = old_builds::Freed::default();
+    let mut count = 0;
+    for path in plan.unidentified() {
+        size.add(path);
+        count += 1;
+    }
+    if count > 0 {
+        let directories = if count == 1 {
+            "directory"
+        } else {
+            "directories"
+        };
+        (ctx.report()).progress(&format!(
+            "keeping {count} {directories} in {} that jdix did not make or cannot read, {}",
+            root.join("local").display(),
+            store::human(size.bytes())
+        ));
+    }
 }
 
 fn keep_busy(ctx: &Context) {

@@ -8,6 +8,9 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+/// Every version since 1.0 leaves this in the directory of a build.
+const STATE: &str = ".mise-pkg-state-store";
+
 fn list(dir: &Path) -> Vec<PathBuf> {
     let entries = fs::read_dir(dir).unwrap();
     let mut paths: Vec<_> = entries.map(|entry| entry.unwrap().path()).collect();
@@ -334,6 +337,28 @@ fn a_failed_build_does_not_replace_a_good_one() {
     assert!(!stderr(&out).contains("will be built"), "{}", stderr(&out));
 }
 
+#[test]
+fn a_directory_that_jdix_did_not_make_is_only_counted() {
+    let Some(fx) = fixture(COPY) else { return };
+    let build = added(&fx, || assert_success(&build(&fx)));
+    let state = build.join(STATE);
+    assert!(state.is_dir());
+    let foreign = build.with_file_name("a".repeat(64));
+    fs::create_dir_all(foreign.join("store")).unwrap();
+    fs::write(foreign.join("store/file"), "text").unwrap();
+    let before = self::state(&foreign);
+    for options in [&["--dry-run"][..], &[]] {
+        let (_, err) = gc(&fx, options);
+        let local = fx.root.join("local");
+        let said = format!(
+            "keeping 1 directory in {} that jdix did not make or cannot read, ",
+            local.display()
+        );
+        assert!(err.lines().last().unwrap().starts_with(&said), "{err}");
+        assert_eq!(self::state(&foreign), before);
+    }
+}
+
 /// jdix 1.4 and earlier don't record the prefix of a build, and leave no note.
 #[test]
 fn a_linked_build_of_an_earlier_version_stays() {
@@ -400,6 +425,7 @@ fn hundreds_of_old_builds_go_with_few_open_files() {
     for n in 0..400 {
         let work = fx.root.join("local").join(format!("{n:064x}"));
         fs::create_dir_all(work.join("store")).unwrap();
+        fs::create_dir(work.join(STATE)).unwrap();
         fs::write(work.join("store/file"), [1; 5000]).unwrap();
         let note = work.join(note.file_name().unwrap());
         fs::write(&note, "").unwrap();
@@ -410,6 +436,7 @@ fn hundreds_of_old_builds_go_with_few_open_files() {
     // Nothing finished these, so the last of them stays beside the finished one.
     let last = fx.root.join("local").join(format!("{:064x}", 400));
     fs::create_dir_all(last.join("store")).unwrap();
+    fs::create_dir(last.join(STATE)).unwrap();
     fs::write(last.join(note.file_name().unwrap()), "").unwrap();
     let run = |options: &[&str]| {
         let jdix = fx.jdix();
