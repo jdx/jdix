@@ -60,9 +60,14 @@ impl Cache {
         std::mem::take(&mut self.damage().messages)
     }
 
-    /// The label of an input whose entry is missing until it is substituted again.
-    pub(crate) fn hidden_damaged(&self) -> Option<String> {
-        self.damage().hidden.values().next().cloned()
+    /// Entries that are missing until they are substituted again: NAR hash and label.
+    pub(crate) fn hidden_damaged(&self) -> BTreeMap<String, String> {
+        self.damage().hidden.clone()
+    }
+
+    /// Show such entries again.
+    pub(crate) fn show_damaged(&self) {
+        self.damage().hidden.clear();
     }
 
     fn open_entry(&self, nar_hash: &str) -> io::Result<Option<File>> {
