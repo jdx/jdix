@@ -1,5 +1,6 @@
 //! Reviewed Go module vendor derivations with explicit host approvals.
 use super::{GoVendorRecord, LocalBuildReceipt, LocalPackage, RecordedPlan, Target};
+use crate::closure::program::{MAX_VENDOR_ENTRIES, vendor_nar};
 use crate::closure::{CacheTransport, Transport};
 use crate::derivation::store::{private_dir, store_dir, store_name};
 use crate::sources::SourceNar;
@@ -10,7 +11,7 @@ use crate::{
 use jdix_nix_eval::verified::FlakeClosure;
 use jdix_store::{
     Client,
-    source::{Entry, LargeSource, nar_from_directory, nar_hash},
+    source::{Entry, LargeSource, nar_hash},
 };
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
@@ -388,7 +389,7 @@ pub(super) fn load_vendor_nars(
         if !nars.contains_key(path) {
             // Re-encode the bounded tree, including on replay. Supplying the
             // bytes to the planner rechecks the recursive pin and store identity.
-            let nar = nar_from_directory(&store.join(store_name(path)?), |_| true)?;
+            let nar = vendor_nar(&store.join(store_name(path)?), MAX_VENDOR_ENTRIES)?;
             remaining = remaining.checked_sub(nar.len()).ok_or_else(|| {
                 BuildError::Invalid(format!(
                     "fixed output NARs exceed the byte budget at {path}"

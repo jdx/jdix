@@ -166,6 +166,26 @@ impl Budget {
         true
     }
 
+    /// Like [Self::keep], for an input that is only stored for now, in any order. A
+    /// large one costs the others what a refused one does: [Self::admit] checks later
+    /// whether all of them fit.
+    #[must_use]
+    pub(super) fn keep_stored(
+        &mut self,
+        archive: &PinnedArchive,
+        entries: usize,
+        copies: usize,
+    ) -> bool {
+        if entries <= ORDINARY_ENTRIES {
+            return self.keep(archive, entries, copies);
+        }
+        self.charge(Work {
+            bytes: archive.nar_size(),
+            entries,
+        });
+        true
+    }
+
     /// Charge an input that gave no archive.
     pub(super) fn waste(&mut self, work: Work) {
         self.charge(work);
@@ -310,6 +330,23 @@ mod tests {
             assert_eq!(budget.keep(&archive, 1, copies), fits);
             let left = if fits { (0, 0) } else { (nar_bytes, entries) };
             assert_eq!((budget.nar_bytes, budget.entries), left);
+        }
+    }
+
+    #[test]
+    fn a_large_input_that_is_only_stored_leaves_room_for_the_others() {
+        let nar = jdix_store::source::nar_from_files([]).unwrap();
+        let hash = jdix_store::source::nar_hash(&nar);
+        let archive = TarballLimits::default().verify_nar(nar, &hash).unwrap();
+        // The large one comes first, and all together are over the total.
+        for (large, copies) in [(900_000, 1), (ORDINARY_ENTRIES + 1, 2)] {
+            let mut budget = Budget::new(usize::MAX, 4 * ORDINARY_ENTRIES);
+            assert!(budget.keep_stored(&archive, large, copies));
+            for _ in 0..3 {
+                assert!(budget.keep_stored(&archive, ORDINARY_ENTRIES, 1));
+            }
+            assert_eq!(budget.entries, 0);
+            assert!(!budget.keep_stored(&archive, 1, 1));
         }
     }
 

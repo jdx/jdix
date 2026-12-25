@@ -214,7 +214,7 @@ pub(super) fn substitute<R: Read>(
             Err(err) => Err(err),
         };
         let found = found.and_then(|archive| {
-            if budget.keep(&archive, archive.entries(), labels.len()) {
+            if budget.keep_stored(&archive, archive.entries(), labels.len()) {
                 Ok(archive)
             } else {
                 let most = LargeSource::MAX_NAR;

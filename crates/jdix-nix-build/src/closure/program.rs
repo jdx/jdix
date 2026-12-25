@@ -21,6 +21,7 @@ mod go_vendor;
 mod substitution;
 pub(crate) use go_vendor::GoVendorEnv;
 pub use go_vendor::{GoVendorLimits, GoVendorOutput};
+pub(super) use go_vendor::{MAX_ENTRIES as MAX_VENDOR_ENTRIES, vendor_nar};
 
 /// A selected executable and its authenticated, verbatim runtime closure.
 pub struct CachedProgram(SandboxedProgram);
