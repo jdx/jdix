@@ -8,8 +8,12 @@
 
 use crate::BuildError;
 
-/// Runs before setup. What it reads is compared in [RECORD].
+/// Runs before setup. It says that `/build` is there and waits until jdix has
+/// opened that. What it reads after that is compared in [RECORD].
 pub(super) const BEFORE: &str = r#"
+printf '%s\n' ready || exit 125
+while read -r; do :; done
+exec < /dev/null
 readonly mise_dev_before="$(shopt -p; ulimit -Sa; echo hard; ulimit -Ha)"
 "#;
 
@@ -27,7 +31,10 @@ pub(super) const RECORD: &str = r#"
     mise_dev_options=$(builtin set +o)
     mise_dev_shopts=$(builtin shopt -p)
     mise_dev_limits=$(builtin ulimit -Sa; builtin echo hard; builtin ulimit -Ha)
-    builtin shopt -u nocasematch nullglob failglob
+    builtin shopt -u nocasematch failglob
+    builtin shopt -s nullglob dotglob
+    mise_dev_files=(/build/*)
+    builtin shopt -u nullglob
 } >&2
 builtin printf 'unset -v mise_dev_state\n' || builtin exit 125
 # `compgen` is missing from Bash built without programmable completion, as
@@ -52,7 +59,7 @@ for mise_dev_name in "${mise_dev_names[@]}"; do
     [[ $mise_dev_seen != *":$mise_dev_name:"* ]] || builtin continue
     mise_dev_seen+=$mise_dev_name:
     case $mise_dev_name in
-    mise_dev_flags | mise_dev_traps | mise_dev_posix | mise_dev_options | mise_dev_shopts | mise_dev_limits | \
+    mise_dev_flags | mise_dev_traps | mise_dev_files | mise_dev_posix | mise_dev_options | mise_dev_shopts | mise_dev_limits | \
     mise_dev_limit | mise_dev_kind | mise_dev_names | mise_dev_name | mise_dev_seen | mise_dev_line | mise_dev_before | \
     mise_dev_home | mise_dev_dir | mise_dev_root | mise_dev_argv | mise_setup_status | \
     BASH | BASH_ALIASES | BASH_ARGC | BASH_ARGV | BASH_ARGV0 | BASH_CMDS | BASH_COMMAND | \
@@ -99,7 +106,7 @@ builtin printf '%s\n' "$mise_dev_traps"
 for mise_dev_line in T E f v x u e; do
     [[ $mise_dev_flags != *$mise_dev_line* ]] || builtin printf 'builtin set -%s\n' "$mise_dev_line"
 done
-builtin printf 'mise_dev_state=done\n' || builtin exit 125
+builtin printf '# %s\nmise_dev_state=done\n' "${#mise_dev_files[@]}" || builtin exit 125
 builtin exit 0
 "#;
 
@@ -123,14 +130,18 @@ builtin eval -- "$mise_dev_state"
 unset -v mise_dev_state
 "#;
 
-/// The state in the output of [RECORD], if that is complete.
-pub(super) fn parse(output: &[u8]) -> Result<&[u8], BuildError> {
-    let whole = output.starts_with(b"unset -v mise_dev_state\n")
-        && output.ends_with(b"\nmise_dev_state=done\n");
-    if whole && !output.contains(&0) {
-        return Ok(output);
-    }
-    Err(BuildError::Invalid(
-        "the setup of the development shell left no complete record of its environment".into(),
-    ))
+/// The state in the output of [RECORD], if that is complete, and how many
+/// entries `/build` had.
+pub(super) fn parse(output: &[u8]) -> Result<(&[u8], usize), BuildError> {
+    let files = output
+        .strip_suffix(b"\nmise_dev_state=done\n")
+        .filter(|_| output.starts_with(b"unset -v mise_dev_state\n") && !output.contains(&0))
+        .and_then(|rest| rest.rsplit(|byte| *byte == b'\n').next())
+        .and_then(|line| std::str::from_utf8(line.strip_prefix(b"# ")?).ok())
+        .and_then(|count| count.parse().ok());
+    files.map(|files| (output, files)).ok_or_else(|| {
+        BuildError::Invalid(
+            "the setup of the development shell left no complete record of its environment".into(),
+        )
+    })
 }

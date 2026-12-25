@@ -2,9 +2,11 @@
 
 use super::store::{Context, LocalObject, Placeholders, Pool, StorePlan, check_sandbox_paths};
 use super::{Derivation, STORE, references};
+#[cfg(target_os = "linux")]
+use crate::sandbox::{ShellData, Workspace, files};
 use crate::{BuildError, Input};
 #[cfg(target_os = "linux")]
-use crate::{SandboxError, check_sandbox, sandbox::Workspace};
+use crate::{SandboxError, check_sandbox};
 use BuildError::{Invalid, Unsupported};
 use jdix_nix_eval::verified::FlakeClosure;
 use jdix_store::source::{Entry, LargeSource};
@@ -557,8 +559,11 @@ impl DevShellPlan {
     /// before that in a sandbox of its own, without a checkout. It gets null
     /// stdin, and what it prints is copied to stderr. The command starts in the
     /// state that setup left in its shell: variables, functions, aliases,
-    /// options, traps, umask and limits. Files that setup writes, also in
-    /// /build, and processes that it starts end with its sandbox.
+    /// options, traps, umask and limits. What setup leaves there runs with
+    /// the hook and the command. Both see the files, directories
+    /// and links that setup left in /build: up to 256 entries and 64 MiB. If
+    /// there is more, all of them are left out, with a warning. Processes that
+    /// setup starts end with its sandbox.
     ///
     /// See [Self::run_trusted] for the trust and exit status contract. If setup
     /// fails, its status is returned and nothing else runs. If it ends
@@ -573,7 +578,8 @@ impl DevShellPlan {
     /// within it (use `.` for the root). Neither may traverse symlinks or
     /// parent components. The entire checkout is visible at /workspace,
     /// including untracked files, Git metadata, sockets and nested mounts.
-    /// Only supply a trusted tree safe to expose to the command.
+    /// Only supply a trusted tree safe to expose to setup and the command.
+    /// Setup runs without it, but what it leaves runs with it.
     /// Keep it and its ancestors stable until the command exits. The sandbox
     /// may lack host supplementary groups. It returns 125 before the command if
     /// it cannot read and traverse the checkout root and working directory.
@@ -693,7 +699,7 @@ impl DevShellPlan {
     ///
     /// Pass a [LargeSource] such as [crate::LocalFlake::source] or a selected
     /// [jdix_store::source::SourceSnapshot::index] safe to share with
-    /// the command. No live checkout is mounted. Each invocation
+    /// setup and the command. No live checkout is mounted. Each invocation
     /// creates a fresh /workspace in tmpfs, including any selected Git metadata.
     /// Writes disappear on exit. Use a relative directory in the snapshot as
     /// `cwd`, or `.` for its root. Links are not followed when choosing it.
@@ -747,21 +753,37 @@ impl DevShellPlan {
         let setup = Script {
             text: format!("{ENTER}{}{RUN_SETUP}{}", state::BEFORE, state::RECORD),
             data: None,
+            files: None,
         };
         check_hook(hook)?;
-        let output = self.launch(None, setup, &[] as &[&OsStr], |command| {
-            let mut relay = crate::relay::Relay::new()?;
-            command.stderr(relay.to(std::io::stderr())?).output()
+        let info = crate::sandbox::files::info()?;
+        let result = self.launch_with(None, setup, Some(&info), &[] as &[&OsStr], |command| {
+            run_setup(command, &info)
         });
         // Nothing of it is left, so the command hasn't started.
-        let output = output.map_err(|error| match error {
+        let SetupRun { output, left } = result.map_err(|error| match error {
             BuildError::Sandbox(SandboxError::Command(error)) => SandboxError::Launch(error).into(),
             error => error,
         })?;
         if !output.status.success() {
             return Ok(output.status);
         }
-        let state = state::parse(&output.stdout)?;
+        let (state, entries) = state::parse(&output.stdout)?;
+        let files = left
+            .expect("a started sandbox")
+            .and_then(|files| files.check());
+        let files = files
+            .inspect_err(|reason| {
+                // Those that the derivation declares, and stdenv's `env-vars`.
+                if entries > self.plan.build_files.len() + 1 {
+                    let _paused = jdix_core::progress::pause();
+                    eprintln!(
+                        "warning: the hook and the command run without the files that setup \
+                         left in /build: {reason}"
+                    );
+                }
+            })
+            .ok();
         let (before, after) = match (&checkout, hook) {
             (Some(checkout), _) if checkout.libraries.is_some() => {
                 (READ_LIBRARIES, EXPORT_LIBRARIES)
@@ -772,6 +794,7 @@ impl DevShellPlan {
         let command = Script {
             text: format!("{before}{ENTER}{}{LEAVE}{after}{EXEC}", state::RESTORE),
             data: Some([hook.unwrap_or_default().as_bytes(), b"\0", state].concat()),
+            files,
         };
         self.launch(checkout, command, argv, Command::status)
     }
@@ -878,6 +901,18 @@ impl DevShellPlan {
         argv: &[impl AsRef<OsStr>],
         run: impl FnOnce(&mut Command) -> std::io::Result<T>,
     ) -> Result<T, BuildError> {
+        self.launch_with(checkout, script, None, argv, run)
+    }
+
+    /// Like [Self::launch], and Bubblewrap writes about its processes to `info`.
+    fn launch_with<T: CommandOutcome>(
+        &self,
+        checkout: Option<Checkout<'_>>,
+        script: Script,
+        info: Option<&std::fs::File>,
+        argv: &[impl AsRef<OsStr>],
+        run: impl FnOnce(&mut Command) -> std::io::Result<T>,
+    ) -> Result<T, BuildError> {
         check_sandbox()?;
         let etc = tempfile::tempdir()?;
         StorePlan::write_etc(etc.path())?;
@@ -888,9 +923,14 @@ impl DevShellPlan {
         // Keep the private lower tree alive until the child has exited.
         // The script, its name, both directories and the library paths.
         let more = argv.len() + 4 + if libraries.is_some() { 2 } else { 0 };
+        let data = ShellData {
+            hook: script.data.as_deref(),
+            info,
+            files: script.files.as_ref(),
+        };
         let (mut command, lower) =
             self.plan
-                .dev_command(etc.path(), root, script.data.as_deref(), libraries, more)?;
+                .dev_command(etc.path(), root, data, libraries, more)?;
         command.arg(script.text).arg("mise-develop");
         if let Some(group) = libraries {
             command.arg(&group.pkg_config).arg(&group.cmake);
@@ -920,6 +960,61 @@ struct Script {
     text: String,
     /// The contents of `/mise-shell-hook`, without the last NUL.
     data: Option<Vec<u8>>,
+    /// What `/build` holds instead of the files that the derivation declares.
+    files: Option<files::Files>,
+}
+
+/// How setup ended, and what it left in `/build` if it started.
+#[cfg(target_os = "linux")]
+struct SetupRun {
+    output: Output,
+    left: Option<Result<files::Files, String>>,
+}
+
+/// Run `command` with [state::BEFORE], and copy what setup prints to stderr
+/// meanwhile. No process of its sandbox is left when this returns.
+#[cfg(target_os = "linux")]
+fn run_setup(command: &mut Command, info: &std::fs::File) -> std::io::Result<SetupRun> {
+    use std::io::{BufRead, BufReader, Read};
+    use std::process::Stdio;
+    let mut relay = crate::relay::Relay::new()?;
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(relay.to(std::io::stderr())?)
+        .spawn()?;
+    let mut finish = || {
+        let mut stdout = BufReader::new(child.stdout.take().expect("piped"));
+        let mut ready = String::new();
+        stdout.by_ref().take(64).read_line(&mut ready)?;
+        let mut setup = match &*ready {
+            "ready\n" => Some(files::Setup::new(info)?),
+            _ => None,
+        };
+        // Now it starts setup.
+        drop(child.stdin.take());
+        let mut state = Vec::new();
+        stdout.read_to_end(&mut state)?;
+        let status = child.wait()?;
+        if let Some(setup) = &mut setup {
+            setup.wait()?;
+        }
+        Ok((status, state, setup))
+    };
+    let result: std::io::Result<_> = finish();
+    if result.is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    let (status, stdout, setup) = result?;
+    Ok(SetupRun {
+        left: setup.filter(|_| status.success()).map(files::Setup::read),
+        output: Output {
+            status,
+            stdout,
+            stderr: Vec::new(),
+        },
+    })
 }
 
 /// Run the fixed `head` fragment, setup and then the fixed `tail` fragment:
@@ -935,6 +1030,7 @@ fn script(hook: Option<Hook<'_>>, head: &str, tail: &str) -> Result<Script, Buil
     Ok(Script {
         text: format!("{head}{before}{ENTER}{RUN_SETUP}{LEAVE}{after}{tail}"),
         data: text.map(|text| text.as_bytes().to_owned()),
+        files: None,
     })
 }
 
@@ -972,6 +1068,13 @@ trait CommandOutcome {
 impl CommandOutcome for ExitStatus {
     fn status(self) -> ExitStatus {
         self
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl CommandOutcome for SetupRun {
+    fn status(self) -> ExitStatus {
+        self.output.status
     }
 }
 

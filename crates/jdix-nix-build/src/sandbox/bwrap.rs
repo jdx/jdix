@@ -5,6 +5,8 @@ use super::Workspace;
 #[cfg(target_os = "linux")]
 mod devices;
 #[cfg(target_os = "linux")]
+pub(crate) mod files;
+#[cfg(target_os = "linux")]
 mod filter;
 #[cfg(target_os = "linux")]
 pub(crate) mod network;
@@ -628,6 +630,18 @@ enum Closure {
     View,
     /// The same, with the view's network.
     Networked,
+}
+
+/// What a development shell gets besides its inputs and the project.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Default)]
+pub(crate) struct ShellData<'a> {
+    /// The contents of `/mise-shell-hook`, without the last NUL.
+    pub(crate) hook: Option<&'a [u8]>,
+    /// Where Bubblewrap writes about its processes, for [files::Setup].
+    pub(crate) info: Option<&'a fs::File>,
+    /// What `/build` holds instead of the files that the derivation declares.
+    pub(crate) files: Option<&'a files::Files>,
 }
 
 /// A complete command before its descriptors are attached.
@@ -1279,7 +1293,7 @@ impl StorePlan {
         &self,
         etc: &Path,
         checkout: Option<Workspace<'_>>,
-        hook: Option<&[u8]>,
+        data: ShellData<'_>,
         libraries: Option<&crate::DevShellLibraries>,
         more: usize,
     ) -> Result<(Command, Option<snapshot::Lower>), BuildError> {
@@ -1300,7 +1314,7 @@ impl StorePlan {
                 launcher,
                 checkout.as_ref(),
                 staged,
-                hook,
+                data,
                 libraries,
                 closure,
             )?;
@@ -1337,7 +1351,7 @@ impl StorePlan {
         launcher: &Launcher,
         checkout: Option<&Workspace<'_>>,
         overlay: Option<&Command>,
-        hook: Option<&[u8]>,
+        data: ShellData<'_>,
         libraries: Option<&crate::DevShellLibraries>,
         closure: Closure,
     ) -> Result<Launch, BuildError> {
@@ -1356,14 +1370,27 @@ impl StorePlan {
         let mut fd = FREE_FD;
         self.mount_sandbox_paths(&mut sandbox);
         let (mut more, mut hidden): (usize, &[&str]) = (0, &[]);
-        if let Some(data) = hook {
+        if let Some(info) = data.info {
+            mappings.push(FdMapping {
+                parent_fd: info.try_clone()?.into(),
+                child_fd: fd,
+            });
+            sandbox.args(["--info-fd", &fd.to_string()]);
+            fd += 1;
+        }
+        if let Some(data) = data.hook {
             mappings.push(dev_file(fd, data, true)?);
             sandbox.args(["--ro-bind-data", &fd.to_string(), "/mise-shell-hook"]);
             fd += 1;
         }
         // Copy into the sandbox's fresh tmpfs before setup. Only the
         // hashed names and descriptor numbers appear in launcher argv.
-        for (name, text) in &self.build_files {
+        // Those that setup left include them.
+        let declared = data.files.is_none().then_some(&self.build_files);
+        if let Some(files) = data.files {
+            (fd, more) = files.mount(launcher, fd, &mut sandbox, &mut mappings)?;
+        }
+        for (name, text) in declared.into_iter().flatten() {
             mappings.push(dev_file(fd, text.as_bytes(), false)?);
             sandbox.args(["--file", &fd.to_string(), &format!("/build/{name}")]);
             fd = fd
@@ -1391,7 +1418,7 @@ impl StorePlan {
                 } else {
                     // A small snapshot passes --perms inside its --args blob.
                     let (perms, count) = snapshot::mount(source, fd, &mut sandbox, &mut mappings)?;
-                    more = count;
+                    more += count;
                     hidden = if perms { &["--perms"] } else { &[] };
                 }
             }
@@ -1706,12 +1733,20 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
+    pub(super) fn shell_data(hook: Option<&[u8]>) -> ShellData<'_> {
+        ShellData {
+            hook,
+            ..Default::default()
+        }
+    }
+
+    #[cfg(target_os = "linux")]
     #[test]
     fn only_explicit_hook_calls_mount_code_and_keep_it_off_argv() {
         let plan = store_plan("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-tool");
         for hook in [None, Some(b"echo private-hook-marker".as_slice())] {
             let (command, _lower) = plan
-                .dev_command(Path::new("/etc"), None, hook, None, 0)
+                .dev_command(Path::new("/etc"), None, shell_data(hook), None, 0)
                 .unwrap();
             assert_eq!(command.get_envs().count(), 0);
             assert!(

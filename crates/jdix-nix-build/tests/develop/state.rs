@@ -203,3 +203,122 @@ fn a_command_runs_only_after_a_complete_setup() {
     let status = plan.status_trusted(&["no-such-command"]).unwrap();
     assert_eq!(status.code(), Some(127));
 }
+
+/// Set in the process that runs [shows_what_setup_left]'s body.
+const FILES: &str = "JDIX_TEST_SETUP_FILES";
+
+/// Run `script` after `setup`, and return the status and what that printed.
+fn after(setup: &str, script: &str) -> (Option<i32>, String) {
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "--include-ignored", "--nocapture"])
+        .arg("state::shows_what_setup_left")
+        .env(FILES, format!("{setup}\0{script}").replace('\0', "\u{1}"))
+        .output()
+        .unwrap();
+    let text = [output.stdout, output.stderr].concat();
+    (output.status.code(), String::from_utf8(text).unwrap())
+}
+
+#[test]
+#[ignore = "a helper process of the tests below"]
+fn shows_what_setup_left() {
+    let Ok(both) = std::env::var(FILES) else {
+        return;
+    };
+    let (setup, script) = both.split_once('\u{1}').unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let (mut closure, objects) = fixture(temp.path());
+    assert!(stage_bash_with_cc(temp.path(), &objects[1]));
+    let busybox = std::env::var_os("MISE_PKG_TEST_STATIC_SH").unwrap();
+    for name in [
+        "busybox", "ls", "stat", "cat", "mkdir", "ln", "chmod", "mkfifo", "sleep", "cp",
+    ] {
+        let path = objects[2].path.join("bin").join(name);
+        fs::copy(&busybox, &path).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o555)).unwrap();
+    }
+    let setup = format!("export PATH=$nativeBuildInputs/bin\n{setup}");
+    fs::write(objects[0].path.join("setup"), setup).unwrap();
+    let drv = closure.derivations.get_mut(&closure.drv_path).unwrap();
+    drv.json["env"]["passAsFile"] = json!("MESSAGE");
+    drv.json["env"]["shellHook"] = json!("true");
+    let plan = DevShellPlan::new(&closure, &objects).unwrap();
+    let status = plan
+        .status_trusted_with_hook(&["/bin/sh", "-c", script])
+        .unwrap();
+    assert_eq!(status.code(), Some(0));
+}
+
+#[test]
+#[ignore = "requires Linux Bubblewrap, a C compiler and MISE_PKG_TEST_STATIC_SH pointing to a trusted static BusyBox"]
+fn the_command_gets_the_files_that_setup_left() {
+    let setup = r#"
+umask 022
+cd /build
+echo variables > env-vars
+mkdir -p empty deep/er closed
+echo config > deep/er/conf
+export CONF=/build/deep/er/conf
+echo inner > closed/inner
+echo secret > secret
+echo changed > "$MESSAGEPath"
+cp $nativeBuildInputs/bin/busybox busybox-copy
+./busybox-copy true
+printf 'a\nb' > $'odd\n\xff name'
+ln -s "$stdenv/setup" store
+ln -s ../../etc/passwd outside
+ln -s /no/such/place nowhere
+ln -s deep/er way
+mkfifo pipe
+(trap '' HUP TERM; while :; do echo more; sleep 0.001; done >> grows) &
+chmod 0 secret closed
+chmod 750 busybox-copy
+chmod 555 deep/er
+chmod 0 .
+"#;
+    let script = r#"
+set -e
+cd /build
+[[ $(<$CONF) == config && $(<env-vars) == variables && $(<"$MESSAGEPath") == changed ]]
+[[ $(<way/conf) == config && -d empty && ! -e pipe ]]
+[[ $(<$'odd\n\xff name') == $'a\nb' ]]
+[[ $(stat -c %a busybox-copy secret closed deep/er empty deep) == $'750\n0\n0\n555\n755\n755' ]]
+[[ $(stat -c %N store outside nowhere) == *"-> '$stdenv/setup'"*"'../../etc/passwd'"*"'/no/such/place'"* ]]
+chmod 700 secret closed
+[[ $(<secret) == secret && $(<closed/inner) == inner ]]
+./busybox-copy true
+size=$(stat -c %s grows)
+sleep 0.1
+[[ $size == $(stat -c %s grows) ]]
+echo new > deep/new
+echo complete
+"#;
+    let (code, shown) = after(setup, script);
+    assert_eq!(code, Some(0), "{shown}");
+    assert!(shown.contains("complete\n"), "{shown}");
+    assert!(!shown.contains("warning"), "{shown}");
+}
+
+#[test]
+#[ignore = "requires Linux Bubblewrap, a C compiler and MISE_PKG_TEST_STATIC_SH pointing to a trusted static BusyBox"]
+fn too_many_files_of_setup_are_all_left_out_with_a_warning() {
+    let script = r#"
+[[ $(ls -A /build) == .attr-* && $(<"$MESSAGEPath") == literal* ]] && echo complete
+"#;
+    for (setup, reason) in [
+        (
+            "for ((i = 0; i < 260; i++)); do : > /build/$i; done",
+            "more than 256 entries",
+        ),
+        (
+            "ls > /build/a; for i in {1..70}; do cat $nativeBuildInputs/bin/busybox; done > /build/large",
+            "64 MiB",
+        ),
+    ] {
+        let (code, shown) = after(setup, script);
+        assert_eq!(code, Some(0), "{shown}");
+        assert!(shown.contains("complete\n"), "{shown}");
+        assert_eq!(shown.matches("warning: ").count(), 1, "{shown}");
+        assert!(shown.contains(reason), "{shown}");
+    }
+}
