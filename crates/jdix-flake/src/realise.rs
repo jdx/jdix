@@ -1201,7 +1201,7 @@ struct Signed {
     prefix: Option<String>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Local {
     /// Of the receipt. Empty for a development shell, which keeps none.
     pin: String,
@@ -1212,7 +1212,7 @@ pub(crate) struct Local {
     /// What the build uses from [Runtime::store]. Without this, as for every
     /// build of jdix 1.5 and earlier, its own store has all its objects.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    shared: Option<Shared>,
+    pub(crate) shared: Option<Shared>,
 }
 
 impl Local {
@@ -1252,7 +1252,7 @@ impl Local {
 
 /// Signed objects in [Runtime::store] that a local build uses. The automatic
 /// collection keeps them while the build's directory exists.
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Shared {
     /// The name of the build's directory in `<root>/local`.
     pub(crate) build: String,
@@ -1519,13 +1519,19 @@ impl Runtime {
 
     /// The record and its date, both from one opened file.
     fn read_path<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<Option<Dated<T>>> {
-        Self::look_at(path)?.transpose().map_err(Error::msg)
+        let record = Self::look_at(path)?.transpose();
+        record.map_err(|damage| Error::msg(format!("cannot read {}: {damage}", path.display())))
     }
 
-    /// A record, or what is wrong with it. An error if it can't be read at all.
+    /// A record, or why its text is damaged. An error, which names the file, if it can't
+    /// be read at all, or if it is whole but not of a form that this version knows: then
+    /// it may be of a newer one, and nothing may replace it.
     fn look_at<T: for<'de> Deserialize<'de>>(
         path: &Path,
     ) -> Result<Option<std::result::Result<Dated<T>, String>>> {
+        let unreadable = |err: &dyn std::fmt::Display| {
+            Error::msg(format!("cannot read {}: {err}", path.display()))
+        };
         let file = match File::options()
             .read(true)
             .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
@@ -1533,18 +1539,26 @@ impl Runtime {
         {
             Ok(file) => file,
             Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(err) => return Err(err.into()),
+            Err(err) => return Err(unreadable(&err)),
         };
-        let meta = file.metadata()?;
+        let meta = file.metadata().map_err(|err| unreadable(&err))?;
         if !meta.is_file() || meta.len() > MAX_RECEIPT {
-            return Ok(Some(Err("invalid jdix receipt".into())));
+            return Err(unreadable(&"invalid jdix receipt"));
         }
-        match serde_json::from_reader(file.take(MAX_RECEIPT)) {
-            Err(err) if err.is_io() => Err(err.into()),
-            record => Ok(Some(match record {
-                Ok(record) => Ok((record, Self::modified_at(&meta))),
-                Err(err) => Err(err.to_string()),
-            })),
+        let mut bytes = Vec::new();
+        (file.take(MAX_RECEIPT).read_to_end(&mut bytes)).map_err(|err| unreadable(&err))?;
+        let err = match serde_json::from_slice(&bytes) {
+            Ok(record) => return Ok(Some(Ok((record, Self::modified_at(&meta))))),
+            Err(err) => err,
+        };
+        // A field that doesn't fit can come before the place where the text is cut off.
+        match serde_json::from_slice::<serde_json::Value>(&bytes) {
+            Err(broken) => Ok(Some(Err(broken.to_string()))),
+            Ok(_) => Err(Error::msg(format!(
+                "cannot use {}: {err}. A newer jdix may have written it. It can be deleted, \
+                 which only costs checking or building again",
+                path.display()
+            ))),
         }
     }
 
@@ -2250,11 +2264,13 @@ impl Session {
             Ok(relocated)
         };
         let go_proxy = PublicGoProxy::undecided();
+        // Not below, where an error means to build again and replace the record.
+        let saved = runtime.usable::<Local>(&*self.report)?;
         // A record that no longer restores vouches for nothing: build afresh.
         let mut damage = None;
         let mut replaced = BTreeSet::new();
         let mut restore = |again: &mut bool| {
-            let Some(saved) = runtime.usable::<Local>(&*self.report)? else {
+            let Some(saved) = saved.clone() else {
                 return Ok(None);
             };
             let pin = (saved.pin()).ok_or_else(|| Error::msg("invalid jdix receipt"))?;

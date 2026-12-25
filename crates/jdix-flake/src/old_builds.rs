@@ -926,8 +926,7 @@ struct Recorded {
 fn recorded(root: &Path, name: &str, dir: &Path) -> Result<Recorded> {
     let receipt = dir.join(RECEIPT);
     let receipt_at = modified(&receipt)?;
-    let record = Runtime::read_in::<Local>(root, &format!("local:{name}"))
-        .map_err(|err| unreadable(&Runtime::path_in(root, &format!("local:{name}")), err))?;
+    let record = Runtime::read_in::<Local>(root, &format!("local:{name}"))?;
     let finished = match name.starts_with(SHELL) {
         true => modified(&dir.join(OPENED))?.is_some(),
         false => record.is_some() && receipt_at.is_some(),

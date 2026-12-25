@@ -177,6 +177,11 @@ struct Kept<C> {
     failed: Option<u64>,
 }
 
+/// Whether this version can use the kept `record` as a capture.
+pub(crate) fn is_capture(record: Value) -> bool {
+    serde_json::from_value::<Kept<Captured>>(record).is_ok()
+}
+
 /// How long an outdated capture is used before the next attempt to replace it,
 /// which can take a build.
 const RETRY_SECS: u64 = 3600;

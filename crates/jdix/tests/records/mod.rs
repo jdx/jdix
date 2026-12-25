@@ -1,23 +1,23 @@
 //! Records that a full or failing disk, or another program, cut off. They are only ever
-//! replaced as a whole, so no command leaves one like that.
+//! replaced as a whole, so no command leaves one like that. And records of a form that a
+//! later version could write, which nothing may replace.
 use crate::sharing::{COPY, build, collecting, command, fixture, names, record, shared, text};
 use crate::support::{Fixture, assert_success, stderr, stdout};
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Output;
+use std::process::{Command, Output};
 
 fn path_of(fx: &Fixture, identity: &str) -> PathBuf {
     let name = format!("{}.json", hex::encode(Sha256::digest(identity)));
     fx.root.join("runtime").join(name)
 }
 
-fn damages(whole: &[u8]) -> [Vec<u8>; 4] {
+fn damages(whole: &[u8]) -> [Vec<u8>; 3] {
     [
         Vec::new(),
         whole[..whole.len() / 2].to_vec(),
         vec![0; whole.len()],
-        b"{}".to_vec(),
     ]
 }
 
@@ -90,29 +90,35 @@ fn a_question_about_a_package_does_not_fail() {
     assert_eq!(fs::read_to_string(&record).unwrap(), "{");
 }
 
+/// A development shell `dev` whose inputs are all in the cache.
 #[cfg(target_os = "linux")]
-#[test]
-fn the_receipt_of_a_development_shell_is_made_again() {
-    let Some(fx) = fixture(COPY) else { return };
+fn develop(fx: &Fixture) -> Command {
     let flake = fx.flake.join("flake.nix");
     let nix = fs::read_to_string(&flake).unwrap();
-    let dev = r#"      dev = derivation {
+    if !nix.contains("local dev;") {
+        let dev = r#"      dev = derivation {
         name = "dev-${hello.name}";
         inherit system stdenv;
         builder = "${sh}/bin/sh";
       };
       fail = mk"#;
-    let nix = nix.replacen("      fail = mk", dev, 1).replacen(
-        "other stdenv local;",
-        "other stdenv local dev;",
-        1,
-    );
-    fs::write(&flake, nix).unwrap();
-    let run = || {
-        let mut command = fx.shim();
-        command.args(["develop", ".#dev", "-c", "/usr/bin/env"]);
-        command.output().unwrap()
-    };
+        let nix = nix.replacen("      fail = mk", dev, 1).replacen(
+            "other stdenv local;",
+            "other stdenv local dev;",
+            1,
+        );
+        fs::write(&flake, nix).unwrap();
+    }
+    let mut command = fx.shim();
+    command.args(["develop", ".#dev", "-c", "/usr/bin/env"]);
+    command
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn the_receipt_of_a_development_shell_is_made_again() {
+    let Some(fx) = fixture(COPY) else { return };
+    let run = || develop(&fx).output().unwrap();
     // The fixture's shell is no Bash, so what comes after the inputs fails.
     let first = stderr(&run());
     let drv = fx.eval_raw(".#dev.drvPath");
@@ -139,7 +145,7 @@ fn a_collection_keeps_every_object() {
     let before = names(&shared(&fx));
     assert!(!before.is_empty());
     let said = "not deleting unused store objects";
-    for damaged in &damages(&whole)[..3] {
+    for damaged in &damages(&whole) {
         fs::write(&other, damaged).unwrap();
         let out = collecting(&mut command(&fx, "stdenv")).output().unwrap();
         assert_success(&out);
@@ -155,4 +161,145 @@ fn a_collection_keeps_every_object() {
     assert_success(&out);
     assert!(!stderr(&out).contains(said), "{}", stderr(&out));
     assert!(!names(&shared(&fx)).is_superset(&before));
+}
+
+/// `whole` as a later version could write it: with other forms of `fields`.
+fn newer(whole: &[u8], fields: &[&str]) -> String {
+    let mut record: serde_json::Value = serde_json::from_slice(whole).unwrap();
+    for field in fields {
+        let old = record.pointer_mut(field).unwrap();
+        *old = serde_json::json!({ "is": old.take() });
+    }
+    record["version"] = 7.into();
+    record.to_string()
+}
+
+/// No command may change `record` or anything it could need, once it has a form of a later
+/// version. Each of `needing` has to fail, and to say what to do.
+fn stays(fx: &Fixture, record: &Path, text: &str, needing: &mut [Command]) {
+    fs::write(record, text).unwrap();
+    let objects = names(&shared(fx));
+    let unchanged = |what: &str| {
+        assert_eq!(fs::read_to_string(record).unwrap(), text, "{what}");
+        assert!(names(&shared(fx)).is_superset(&objects), "{what}");
+    };
+    let said = format!("cannot use {}: ", record.display());
+    for command in &mut *needing {
+        let out = collecting(command).output().unwrap();
+        let err = stderr(&out);
+        assert!(!out.status.success(), "{err}");
+        assert!(err.contains(&said), "{command:?}: {err}");
+        assert!(err.contains("A newer jdix may have written it. It can be deleted"));
+        unchanged(&format!("{command:?}"));
+    }
+    // Afterwards, no prefix uses the objects.
+    assert_success(&fx.shim().args(["store", "gc"]).output().unwrap());
+    unchanged("store gc");
+    let out = collecting(&mut command(fx, "stdenv")).output().unwrap();
+    assert_success(&out);
+    let err = stderr(&out);
+    assert!(err.contains("not deleting unused store objects"), "{err}");
+    assert!(err.contains(&*record.to_string_lossy()), "{err}");
+    unchanged("automatic collection");
+}
+
+fn run(fx: &Fixture, attr: &str) -> Command {
+    let mut command = fx.shim();
+    command.args(["run", &format!(".#{attr}")]);
+    command
+}
+
+#[test]
+fn a_newer_record_of_a_package_stays() {
+    let Some(fx) = fixture(COPY) else { return };
+    for fields in [&["/root"][..], &["/prefix"], &["/narinfos"]] {
+        assert_success(&command(&fx, "other").output().unwrap());
+        let record = path_of(&fx, &format!("output:{}", fx.out_path("other")));
+        let text = newer(&fs::read(&record).unwrap(), fields);
+        let mut needing = [command(&fx, "other"), run(&fx, "other")];
+        stays(&fx, &record, &text, &mut needing);
+        // As the message says.
+        fs::remove_file(&record).unwrap();
+    }
+}
+
+#[test]
+fn a_newer_record_of_a_local_build_stays() {
+    let Some(fx) = fixture(COPY) else { return };
+    for fields in [&["/pin"][..], &["/prefix"], &["/shared/objects"]] {
+        assert_eq!(text(&build(&fx)), "first\n");
+        let record = record(&fx);
+        let newer = newer(&fs::read(&record).unwrap(), fields);
+        let work = fs::read_dir(fx.root.join("local")).unwrap();
+        let work = work.map(|entry| entry.unwrap().path()).next().unwrap();
+        let receipt = fs::read(work.join("receipt.json")).unwrap();
+        let mut needing = [command(&fx, "local"), run(&fx, "local")];
+        stays(&fx, &record, &newer, &mut needing);
+        assert_eq!(fs::read(work.join("receipt.json")).unwrap(), receipt);
+        fs::remove_file(&record).unwrap();
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn newer_records_of_a_development_shell_stay() {
+    let Some(fx) = fixture(COPY) else { return };
+    develop(&fx).output().unwrap();
+    let drv = fx.eval_raw(".#dev.drvPath");
+    let receipt = path_of(&fx, &format!("devshell:{drv}"));
+    let whole = fs::read(&receipt).unwrap();
+    for field in ["/receipt", "/receipt/drv_path", "/receipt/narinfos"] {
+        let text = newer(&whole, &[field]);
+        stays(&fx, &receipt, &text, &mut [develop(&fx)]);
+        fs::write(&receipt, &whole).unwrap();
+    }
+
+    let path = serde_json::json!({ "PATH": { "type": "exported", "value": "/s/bin" } });
+    crate::keep_capture(&fx, &drv, path);
+    assert_success(&develop(&fx).output().unwrap());
+    let capture = path_of(&fx, &format!("devenv-v2:{drv}"));
+    let whole = fs::read(&capture).unwrap();
+    for field in ["/prefix", "/outputs", "/transform_version"] {
+        let text = newer(&whole, &[field]);
+        let mut dev = fx.jdix();
+        dev.args(["dev", ".#dev", "--", "/usr/bin/env"]);
+        stays(&fx, &capture, &text, &mut [develop(&fx), dev]);
+    }
+}
+
+/// These can come right again without anybody losing the record.
+#[test]
+fn a_record_that_cannot_be_opened_stays() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let Some(fx) = fixture(COPY) else { return };
+    for attr in ["other", "local"] {
+        assert_success(&command(&fx, attr).output().unwrap());
+        let record = match attr {
+            "local" => record(&fx),
+            _ => path_of(&fx, &format!("output:{}", fx.out_path(attr))),
+        };
+        let whole = fs::read(&record).unwrap();
+        let said = format!("cannot read {}: ", record.display());
+        let refused = || {
+            let out = command(&fx, attr).output().unwrap();
+            assert!(!out.status.success());
+            assert!(stderr(&out).contains(&said), "{}", stderr(&out));
+        };
+        fs::set_permissions(&record, fs::Permissions::from_mode(0o000)).unwrap();
+        // Root can read it anyway.
+        if fs::read(&record).is_err() {
+            refused();
+        }
+        fs::set_permissions(&record, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(fs::read(&record).unwrap(), whole);
+
+        let away = record.with_extension("away");
+        fs::rename(&record, &away).unwrap();
+        symlink(&away, &record).unwrap();
+        refused();
+        assert_eq!(fs::read_link(&record).unwrap(), away);
+        assert_eq!(fs::read(&away).unwrap(), whole);
+        fs::rename(&away, &record).unwrap();
+        assert_success(&command(&fx, attr).output().unwrap());
+    }
 }
