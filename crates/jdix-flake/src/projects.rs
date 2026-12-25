@@ -103,8 +103,9 @@ impl Usage {
     }
 }
 
-/// Note in the opened directory `work` that a collection found it in use at `now`, or found it then for the
-/// first time without a note of its use, as jdix 1.5 and earlier leave it.
+/// Note in the opened directory `work` that a collection found it in use at `now`, or
+/// found it then for the first time without a note of its use, as jdix 1.5 and earlier
+/// leave it.
 pub(crate) fn see(work: &File, now: SystemTime) -> io::Result<()> {
     date(work, Path::new(SEEN), now)
 }

@@ -999,6 +999,9 @@ fn live_runtime_store_roots(root: &Path, runtime_dir: &Path) -> io::Result<BTree
             let live = shared.is_live(root);
             if live.map_err(|err| io::Error::other(err.to_string()))? {
                 live_roots.extend(shared.objects);
+            } else if shared.build.starts_with(crate::old_builds::SHELL) {
+                // The name of this record isn't known when the directory is deleted.
+                stale_devshell_receipts.push(path);
             }
         } else if obj.contains_key("env") && obj.contains_key("prefix") || obj.contains_key("pin") {
             // Captured devenv metadata, or a local build with a store of its
@@ -1892,5 +1895,39 @@ mod tests {
         assert!(live_obj.exists());
         assert!(live_receipt.exists());
         assert!(live_capture.exists());
+    }
+
+    #[test]
+    fn auto_gc_store_forgets_a_shell_without_its_directory() {
+        let (_dir, root) = private_root();
+        let runtime_dir = root.join("runtime");
+        let runtime_store = runtime_dir.join("store");
+        for dir in [&runtime_dir, &runtime_store, &root.join("local")] {
+            crate::fs::private_dir(dir).unwrap();
+        }
+        let shell = |n: usize, there: bool| {
+            let build = format!("shell-{n}");
+            if there {
+                crate::fs::private_dir(&root.join("local").join(&build)).unwrap();
+            }
+            let name = format!("{}-input", n.to_string().repeat(32));
+            let object = make_runtime_store_object(&runtime_store, &name, b"input");
+            let shared = serde_json::json!({
+                "build": build,
+                "objects": [format!("/nix/store/{name}")],
+            });
+            let record = runtime_dir.join(format!("{n}.json"));
+            let text = serde_json::json!({ "pin": "", "shared": shared }).to_string();
+            fs::write(&record, text).unwrap();
+            [object, record]
+        };
+        let (gone, there) = (shell(1, false), shell(2, true));
+        let policy = AutoGcPolicy {
+            interval_secs: 0,
+            ..AutoGcPolicy::default()
+        };
+        assert_eq!(auto_gc_store(&root, &policy, true).unwrap().deleted, 1);
+        assert!(gone.iter().all(|path| !path.exists()));
+        assert!(there.iter().all(|path| path.exists()));
     }
 }

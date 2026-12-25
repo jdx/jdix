@@ -1023,10 +1023,12 @@ fn capture_flake(
         }
     };
     // Its inputs were built here, unless a cache had them all.
-    shell_usage(flake, closure).note(
-        &session.root.join("local").join(shell_build(closure)),
-        &*session.report,
-    );
+    let work = session.root.join("local").join(shell_build(closure));
+    if crate::old_builds::is_build(&work) {
+        // Without it, a later shell doesn't replace an earlier one.
+        let _ = std::fs::write(work.join(crate::realise::OPENED), "");
+        shell_usage(flake, closure).note(&work, &*session.report);
+    }
     drop(runtime);
     session.maybe_auto_gc();
     let captured = with_origin(captured);
@@ -1114,7 +1116,7 @@ fn dev_shell_plan(
 /// development shell are built.
 fn shell_build(closure: &FlakeClosure) -> String {
     let key = hex::encode(Sha256::digest(closure.drv_path.as_bytes()));
-    format!("shell-{key}")
+    format!("{}{key}", crate::old_builds::SHELL)
 }
 
 fn shell_usage(flake: &Flake, closure: &FlakeClosure) -> Usage {
