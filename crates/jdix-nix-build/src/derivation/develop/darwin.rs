@@ -6,7 +6,7 @@ mod snapshot;
 use self::snapshot::Snapshot;
 use super::environment::{self, DevEnvironment, DevShellOutput};
 use super::reuse::environment_value;
-use super::{DevShellPlan, SETUP};
+use super::{DevShellPlan, ENTER, LEAVE, RUN_SETUP};
 use crate::derivation::store::{private_dir, relocation_trees, remove_tree, store_name};
 use crate::derivation::{physical, rewrite};
 use crate::{BuildError, BuildError::Invalid, SandboxError, check_sandbox, paths, sandbox};

@@ -206,6 +206,7 @@ fn a_command_runs_only_after_a_complete_setup() {
         ("exit 7", 7),
         ("exit 0", 125),
         ("set -e; (exit 5)", 5),
+        ("alias builtin=:", 37),
         // What it starts ends with it.
         ("while :; do :; done & true", 37),
         ("test ! -e /workspace", 37),
@@ -213,6 +214,15 @@ fn a_command_runs_only_after_a_complete_setup() {
     ] {
         let status = run(setup, "exit 37").unwrap();
         assert_eq!(status.code(), Some(code), "{setup}");
+    }
+    // Nothing could be recorded with these. The status depends on the Bash.
+    for setup in [
+        "builtin() { :; }",
+        "builtin() { command builtin \"$@\"; }; export() { :; }; set -eu",
+        "shopt -s expand_aliases; alias builtin=: export=:",
+    ] {
+        let code = run(setup, "exit 37").unwrap().code();
+        assert!(matches!(code, Some(1 | 127)), "{setup}: {code:?}");
     }
     assert_eq!(run("true", "kill -9 $$").unwrap().code(), Some(137));
     assert_eq!(run("true", "exit 126").unwrap().signal(), None);
@@ -272,7 +282,7 @@ fn shows_what_setup_left() {
     fs::write(objects[0].path.join("setup"), setup).unwrap();
     let drv = closure.derivations.get_mut(&closure.drv_path).unwrap();
     drv.json["env"]["passAsFile"] = json!("MESSAGE");
-    drv.json["env"]["shellHook"] = json!("true");
+    drv.json["env"]["shellHook"] = json!("if declare -F state > /dev/null; then state; fi");
     let plan = DevShellPlan::new(&closure, &objects).unwrap();
     let command = ["/bin/sh", "-c", script];
     let names: Vec<_> = (0..std::env::var(SNAPSHOT).unwrap().parse().unwrap())
@@ -312,8 +322,10 @@ ln -s deep/er way
 mkfifo pipe
 (trap '' HUP TERM; while :; do echo more; sleep 0.001; done >> grows) &
 chmod 0 secret closed
-chmod 750 busybox-copy
+chmod 6750 busybox-copy
 chmod 555 deep/er
+mkdir -m 1777 shared
+mkdir -m 2755 group
 chmod 0 .
 "#;
     let script = r#"
@@ -323,6 +335,7 @@ cd /build
 [[ $(<way/conf) == config && -d empty && ! -e pipe ]]
 [[ $(<$'odd\n\xff name') == $'a\nb' ]]
 [[ $(stat -c %a busybox-copy secret closed deep/er empty deep) == $'750\n0\n0\n555\n755\n755' ]]
+[[ $(stat -c %a shared group) == $'1777\n755' ]]
 [[ $(stat -c %N store outside nowhere) == *"-> '$stdenv/setup'"*"'../../etc/passwd'"*"'/no/such/place'"* ]]
 chmod 700 secret closed
 [[ $(<secret) == secret && $(<closed/inner) == inner ]]
@@ -341,6 +354,28 @@ echo complete
 
 #[test]
 #[ignore = "requires Linux Bubblewrap, a C compiler and MISE_PKG_TEST_STATIC_SH pointing to a trusted static BusyBox"]
+fn what_setup_removed_stays_removed() {
+    let setup = r#"
+[[ -f $MESSAGEPath ]]
+shopt -s nullglob dotglob
+for file in /build/*; do busybox rm -r "$file"; done
+shopt -u nullglob dotglob
+unset IFS HOSTTYPE MACHTYPE OSTYPE HOSTNAME OPTERR PS4 TERM
+"#;
+    let script = r#"
+[[ -z $(ls -A /build) ]] && echo complete
+"#;
+    let hook = "echo \"left:${IFS+IFS}${HOSTTYPE+HOSTTYPE}${MACHTYPE+MACHTYPE}${OSTYPE+OSTYPE}\
+${HOSTNAME+HOSTNAME}${OPTERR+OPTERR}${PS4+PS4}${TERM+TERM}.\"";
+    let (code, shown) = after(&format!("{setup}\nstate() {{ {hook}; }}"), script);
+    assert_eq!(code, Some(0), "{shown}");
+    assert!(shown.contains("complete\n"), "{shown}");
+    assert!(shown.contains("left:.\n"), "{shown}");
+    assert!(!shown.contains("warning"), "{shown}");
+}
+
+#[test]
+#[ignore = "requires Linux Bubblewrap, a C compiler and MISE_PKG_TEST_STATIC_SH pointing to a trusted static BusyBox"]
 fn too_many_files_of_setup_are_all_left_out_with_a_warning() {
     let script = r#"
 [[ $(ls -A /build) == .attr-* && $(<"$MESSAGEPath") == literal* ]] && echo complete
@@ -351,12 +386,12 @@ fn too_many_files_of_setup_are_all_left_out_with_a_warning() {
             "more than 256 entries",
         ),
         (
-            "for i in {1..70}; do cat $nativeBuildInputs/bin/busybox; done > /build/large",
+            "for i in {1..65}; do printf '%1048576s' ''; done > /build/large",
             "64 MiB",
         ),
         // Neither shows in the number of files.
         (
-            "echo changed > \"$MESSAGEPath\"; for i in {1..70}; do cat $nativeBuildInputs/bin/busybox; done > /build/env-vars",
+            "echo changed > \"$MESSAGEPath\"; for i in {1..65}; do printf '%1048576s' ''; done > /build/env-vars",
             "64 MiB",
         ),
         (
@@ -371,7 +406,7 @@ fn too_many_files_of_setup_are_all_left_out_with_a_warning() {
         assert!(shown.contains(reason), "{shown}");
     }
     // Nothing is missing that the command could look for.
-    let setup = "for i in {1..70}; do cat $nativeBuildInputs/bin/busybox; done > /build/env-vars";
+    let setup = "for i in {1..65}; do printf '%1048576s' ''; done > /build/env-vars";
     let (code, shown) = after(setup, script);
     assert_eq!(code, Some(0), "{shown}");
     assert!(!shown.contains("warning"), "{shown}");

@@ -206,9 +206,16 @@ fn read(root: &OwnedFd) -> Result<Files, Option<io::Error>> {
                 return Err(None);
             }
             let stat = statat(&dir, name, AtFlags::SYMLINK_NOFOLLOW).map_err(error)?;
-            let mode = stat.st_mode & 0o777;
             let path = parent.join(OsStr::from_bytes(name.to_bytes()));
             let kind = FileType::from_raw_mode(stat.st_mode);
+            // No program gets to run as another user or group. Only a
+            // directory has a use for the sticky bit.
+            let kept = if kind == FileType::Directory {
+                0o1777
+            } else {
+                0o777
+            };
+            let mode = stat.st_mode & kept;
             // No process is left that could put a link in its place.
             let allow = |needed: u32| {
                 if mode & needed == needed {
@@ -243,10 +250,6 @@ fn read(root: &OwnedFd) -> Result<Files, Option<io::Error>> {
 }
 
 impl Files {
-    pub(crate) fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-
     /// Whether Bubblewrap can make them all: before 0.5.0 it can't give a file
     /// a mode, so programs would lose theirs.
     fn fits(&self, modes: bool) -> bool {

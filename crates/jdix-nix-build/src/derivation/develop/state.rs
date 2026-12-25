@@ -21,6 +21,13 @@ readonly mise_dev_before="$(shopt -p; ulimit -Sa; echo hard; ulimit -Ha)"
 /// state. Setup can leave traps and options behind that would disturb this, so
 /// it saves them first and prints them last.
 pub(super) const RECORD: &str = r#"
+# All of this depends on `builtin`. In POSIX mode a function can't replace
+# `export`, which fails if there is no function of the name.
+if (POSIXLY_CORRECT=1; \export -f builtin) 2> /dev/null ||
+    [[ $BASHOPTS == *expand_aliases* && -n ${BASH_ALIASES[builtin]-} ]]; then
+    unset -v mise_dev_state
+    : "${mise_dev_state:?setup replaces the Bash command builtin, which a development shell needs}"
+fi
 {
     mise_dev_flags=$-
     builtin set +euxvfTE
@@ -158,7 +165,9 @@ while IFS= builtin read -r -d '' mise_dev_name; do
     *) unset -v "$mise_dev_name" 2> /dev/null || : ;;
     esac
 done < /proc/self/environ
-unset -v mise_dev_name
+# Bash makes these itself, and setup can have removed them.
+unset -v mise_dev_name HOSTNAME HOSTTYPE IFS MACHTYPE OLDPWD OPTERR OPTIND OSTYPE PATH PS4 PWD \
+    SHELL SHLVL TERM
 set +e
 builtin eval -- "$mise_dev_state"
 [[ ${mise_dev_state-} == done ]] || builtin exit 125

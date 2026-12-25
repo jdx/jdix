@@ -786,7 +786,6 @@ impl DevShellPlan {
             self.launch(checkout.as_ref(), command, argv, Command::status)
         };
         let reason = match left.read().and_then(files::Files::check) {
-            Ok(files) if files.is_empty() => return run(None),
             // The project can leave too little room for them. Setup has run, so
             // go on without them then.
             Ok(files) => match run(Some(files)) {
