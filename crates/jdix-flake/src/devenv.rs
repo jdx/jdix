@@ -1152,7 +1152,11 @@ fn local_plan(
     crate::fs::private_dir(&builds)?;
     crate::projects::record(&work, &evaluation.flake)?;
     shell_usage(&evaluation.flake, closure).note(&work, &*session.report);
-    let earlier = crate::projects::earlier(&session.root, &evaluation.flake)?;
+    let earlier = crate::projects::earlier(
+        &session.root,
+        &evaluation.flake,
+        &session.finished.borrow().dirs(&evaluation.flake),
+    )?;
     let inputs = evaluation.inputs(session)?;
     let go_proxy = jdix_nix_build::PublicGoProxy::undecided();
     let mut options = jdix_nix_build::PlanOptions::new()
@@ -1183,7 +1187,7 @@ fn local_plan(
     }
     substituter.flush_debug(&*session.report);
     let mut recorded = recorded?;
-    recorded.take_finished(&session.finished.borrow())?;
+    recorded.take_finished(&session.finished.borrow().of(&evaluation.flake))?;
     session.warn_skipped(&evaluation.flake, inputs);
     crate::realise::warn_damaged(&*session.report, recorded.plan());
     session.allow_builds(&evaluation.flake, recorded.plan())?;

@@ -168,21 +168,25 @@ pub(crate) fn is_digest(text: &str) -> bool {
 }
 
 /// What the builds in `<root>/local` for the project of `flake` left, the
-/// newest first. The caller holds the runtime lock, as every build does.
-pub(crate) fn earlier(root: &Path, flake: &Flake) -> Result<EarlierBuilds> {
-    let Some(id) = id(flake) else {
-        return Ok(EarlierBuilds::default());
-    };
-    let mut builds: Vec<(SystemTime, PathBuf)> = Vec::new();
-    for entry in fs::read_dir(root.join("local")).map_err(Error::from)? {
-        let work = entry?.path();
-        if let Ok(Some(modified)) = recorded(&work, &id) {
-            builds.push((modified, work.join("builds")));
+/// newest first. `read` are the build directories of what this session's evaluations of
+/// it read. They come before, and are all there is for a remote flake. The caller holds
+/// the runtime lock, as every build does.
+pub(crate) fn earlier(root: &Path, flake: &Flake, read: &[PathBuf]) -> Result<EarlierBuilds> {
+    let mut dirs = read.to_vec();
+    if let Some(id) = id(flake) {
+        let mut builds: Vec<(SystemTime, PathBuf)> = Vec::new();
+        for entry in fs::read_dir(root.join("local")).map_err(Error::from)? {
+            let work = entry?.path();
+            if let Ok(Some(modified)) = recorded(&work, &id) {
+                builds.push((modified, work.join("builds")));
+            }
         }
+        builds.sort_by(|a, b| b.cmp(a));
+        builds.truncate(MAX_BUILDS);
+        let new = builds.into_iter().map(|(_, path)| path);
+        dirs.extend(new.filter(|path| !read.contains(path)));
     }
-    builds.sort_by(|a, b| b.cmp(a));
-    builds.truncate(MAX_BUILDS);
-    Ok(EarlierBuilds::new(builds.into_iter().map(|(_, path)| path)))
+    Ok(EarlierBuilds::new(dirs))
 }
 
 /// When the build in `work` was recorded, if that was for the project `id`.

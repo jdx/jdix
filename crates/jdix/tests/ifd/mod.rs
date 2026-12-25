@@ -398,16 +398,22 @@ fn before_trust_only_builders_without_network_start() {
     assert!(err.contains(REFUSAL), "{err}");
 }
 
-/// The build uses the very output that evaluation read, also in another process:
-/// a second run of this builder makes other bytes.
+/// Sets `id` to something else each time that it runs.
 #[cfg(target_os = "linux")]
-#[test]
-fn a_build_uses_the_output_that_evaluation_read() {
-    let Some(fx) = fixture() else { return };
-    edit(
-        &fx,
-        "      one = mk",
-        r#"      random = make "random-1" "read -r id < /proc/sys/kernel/random/uuid; echo \"\\\"$id\\\"\" > $out";
+const NEW_ID: &str = "read -r id < /proc/sys/kernel/random/uuid";
+#[cfg(target_os = "macos")]
+const NEW_ID: &str = "id=$$";
+
+/// `a` and `b` are named after `random`, whose builder never makes the same bytes
+/// twice, and have it as an input too. `more` are attributes of `random`.
+fn unreproducible(fx: &Fixture, more: &str) {
+    let text = r#"      random = derivation {
+        name = "random-1";
+        inherit system stdenv;
+        builder = "${sh}/bin/sh";
+        args = [ "-c" "@NEW_ID@; echo \"\\\"$id\\\"\" > $out" ];
+        @MORE@
+      };
       uses = name: derivation {
         name = "uses-${name}-${import random}";
         inherit system stdenv random;
@@ -416,9 +422,18 @@ fn a_build_uses_the_output_that_evaluation_read() {
       };
       a = uses "a";
       b = uses "b";
-      one = mk"#,
-    );
-    edit(&fx, "sh stdenv one", "sh stdenv a b one");
+      one = mk"#;
+    let text = text.replace("@NEW_ID@", NEW_ID).replace("@MORE@", more);
+    edit(fx, "      one = mk", &text);
+    edit(fx, "sh stdenv one", "sh stdenv a b one");
+}
+
+/// The build uses the very output that evaluation read, also in another process:
+/// a second run of this builder makes other bytes.
+#[test]
+fn a_build_uses_the_output_that_evaluation_read() {
+    let Some(fx) = fixture() else { return };
+    unreproducible(&fx, "");
     let mut read = Vec::new();
     // Built for evaluation in the same process, and then in an earlier one.
     for name in ["a", "b"] {
@@ -427,9 +442,11 @@ fn a_build_uses_the_output_that_evaluation_read() {
         let err = stderr(&out);
         let made = if name == "a" { 1 } else { 0 };
         assert_eq!(err.matches("-random-1.drv").count(), made, "{err}");
-        let path = stdout(&out).trim().to_owned();
-        let id = fs::read_to_string(&path).unwrap();
-        assert!(path.ends_with(&id.trim().replace('"', "")), "{path}: {id}");
+        let id = fs::read_to_string(stdout(&out).trim()).unwrap();
+        let eval = run(&fx, &["eval", "--raw", &format!(".#{name}.name")]);
+        assert_success(&eval);
+        let id = id.trim().replace('"', "");
+        assert_eq!(stdout(&eval).trim(), format!("uses-{name}-{id}"));
         read.push(id);
     }
     assert_eq!(read[0], read[1]);
@@ -437,6 +454,42 @@ fn a_build_uses_the_output_that_evaluation_read() {
     let out = run(&fx, &["build", ".#b"]);
     assert_success(&out);
     assert!(!stderr(&out).contains("will be built"), "{}", stderr(&out));
+}
+
+/// So does one of a remote flake, for which no earlier builds are known, also if
+/// that output needs a download. It is downloaded once.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_build_of_a_remote_flake_uses_the_output_that_evaluation_read() {
+    let Some(fx) = fixture() else { return };
+    let download = r#"dl = derivation {
+          name = "dl-1";
+          inherit system;
+          builder = "/bin/sh";
+          __structuredAttrs = true;
+          urls = [ "https://src.example/dl" ];
+          outputHashMode = "flat";
+          outputHash = "@HASH@";
+        };"#;
+    unreproducible(&fx, &download.replace("@HASH@", &crate::inputs::sri(b"dl")));
+    let flake = fs::read_to_string(fx.flake.join("flake.nix")).unwrap();
+    let archive = crate::inputs::archive(&[("flake.nix", &flake)]);
+    let ca = fx.base.join("ca.pem");
+    let hosts = ["flakes.example", "src.example"];
+    let files = [
+        ("/f.tar.gz".to_owned(), archive),
+        ("/dl".to_owned(), b"dl".to_vec()),
+    ];
+    let (proxy, requests) = crate::inputs::serve_as(&hosts, files.into(), &ca);
+    for name in ["a", "b"] {
+        let mut jdix = fx.jdix();
+        jdix.env("SSL_CERT_FILE", &ca).env("https_proxy", &proxy);
+        let url = format!("https://flakes.example/f.tar.gz#{name}");
+        assert_success(&jdix.args(["build", &url]).output().unwrap());
+    }
+    let requests = requests.lock().unwrap();
+    let downloads = requests.iter().filter(|url| url.ends_with("/dl"));
+    assert_eq!(downloads.count(), 1, "{requests:?}");
 }
 
 /// A development shell has the output that evaluation read, too.

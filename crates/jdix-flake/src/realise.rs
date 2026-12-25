@@ -87,7 +87,7 @@ pub struct Session {
     // The local builds behind the outputs that evaluation read. A package or
     // shell that needs one too takes it from here, as a second run of the
     // builder can make other bytes.
-    pub(crate) finished: RefCell<jdix_nix_build::FinishedBuilds>,
+    pub(crate) finished: RefCell<crate::imports::Finished>,
     // The directories of those, each with a shared lock, so that no collection
     // takes one away before a build has its copy.
     pub(crate) reading: RefCell<BTreeMap<PathBuf, std::fs::File>>,
@@ -2046,7 +2046,8 @@ impl Session {
         crate::fs::private_dir(&builds)?;
         crate::projects::record(&work, flake)?;
         usage.note(&work, &*self.report);
-        let earlier = crate::projects::earlier(&self.root, flake)?;
+        let earlier =
+            crate::projects::earlier(&self.root, flake, &self.finished.borrow().dirs(flake))?;
         let missing = narinfo_key(logical).ok_or_else(|| Error::msg("invalid output path"))?;
         let task = Task::start(format!("planning the build of {}", short_name(logical)));
         let mut options = jdix_nix_build::PlanOptions::new()
@@ -2083,7 +2084,7 @@ impl Session {
         }
         substituter.flush_debug(&*self.report);
         let mut recorded = recorded?;
-        recorded.take_finished(&self.finished.borrow())?;
+        recorded.take_finished(&self.finished.borrow().of(flake))?;
         self.warn_skipped(flake, inputs);
         task.finish();
         warn_damaged(&*self.report, recorded.plan());

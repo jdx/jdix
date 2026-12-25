@@ -16,14 +16,15 @@ use crate::source::Flake;
 use crate::{Error, Result, nix_config};
 use jdix_core::progress::Task;
 use jdix_nix_build::{
-    BuildCache, BuildDirs, BuildError, FetchedSources, FlakeClosure, LocalBuildReceipt,
-    LockedFetches, PlanOptions, PublicGoProxy, RecordedPlan,
+    BuildCache, BuildDirs, BuildError, FetchedSources, FinishedBuilds, FlakeClosure,
+    LocalBuildReceipt, LockedFetches, PlanOptions, PublicGoProxy, RecordedPlan,
 };
 use jdix_nix_eval::verified::{AttributeRequest, EvaluatedAttribute};
 use jdix_store::source::SourceSnapshot;
 use rustix::fs::FlockOperation;
 use sha2::{Digest, Sha256};
 use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 /// Supplies one output, or refuses it.
@@ -206,7 +207,7 @@ impl<'a> Imports<'a> {
                 .insert(work.to_owned(), dir);
         }
         let mut finished = self.session.finished.borrow_mut();
-        finished.add(receipt, &work.join("builds"));
+        finished.add(self.flake, receipt, &work.join("builds"));
     }
 
     fn build(
@@ -218,7 +219,11 @@ impl<'a> Imports<'a> {
         producer: &FlakeClosure,
     ) -> Result<(String, SourceSnapshot)> {
         let session = self.session;
-        let earlier = crate::projects::earlier(&session.root, self.flake)?;
+        let earlier = crate::projects::earlier(
+            &session.root,
+            self.flake,
+            &session.finished.borrow().dirs(self.flake),
+        )?;
         let go_proxy = PublicGoProxy::undecided();
         let options = self
             .options(runtime, &go_proxy)
@@ -242,7 +247,7 @@ impl<'a> Imports<'a> {
         }
         substituter.flush_debug(&*session.report);
         let mut recorded = recorded?;
-        recorded.take_finished(&session.finished.borrow())?;
+        recorded.take_finished(&session.finished.borrow().of(self.flake))?;
         task.finish();
         crate::realise::warn_damaged(&*session.report, recorded.plan());
         session.allow_evaluation_builds(self.flake, recorded.plan())?;
@@ -290,6 +295,39 @@ pub(crate) fn forget(root: &Path, name: &str, work: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// What the evaluations of one session built or restored, by the contents of the flake
+/// that it was for. No other flake gets any of it: whoever knows the hash of a download
+/// gets its contents from here, which can be private.
+#[derive(Default)]
+pub(crate) struct Finished(BTreeMap<String, (FinishedBuilds, Vec<PathBuf>)>);
+
+impl Finished {
+    fn add(&mut self, flake: &Flake, receipt: &LocalBuildReceipt, builds: &Path) {
+        let (finished, dirs) = self
+            .0
+            .entry(flake.snapshot.nar_hash().to_owned())
+            .or_default();
+        finished.add(receipt, builds);
+        if !dirs.iter().any(|dir| dir == builds) {
+            dirs.push(builds.to_owned());
+        }
+    }
+
+    /// The builds that `flake` can take.
+    pub(crate) fn of(&self, flake: &Flake) -> FinishedBuilds {
+        let found = self.0.get(flake.snapshot.nar_hash());
+        found
+            .map(|(finished, _)| finished.clone())
+            .unwrap_or_default()
+    }
+
+    /// Where they are, with the downloads that they needed.
+    pub(crate) fn dirs(&self, flake: &Flake) -> Vec<PathBuf> {
+        let found = self.0.get(flake.snapshot.nar_hash());
+        found.map(|(_, dirs)| dirs.clone()).unwrap_or_default()
+    }
 }
 
 fn receipt(work: &Path, key: &str) -> PathBuf {
