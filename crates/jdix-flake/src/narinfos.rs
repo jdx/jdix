@@ -22,6 +22,9 @@ use std::path::{Path, PathBuf};
 const MAX_FILES: usize = 1 << 16;
 const MAX_TOTAL: u64 = 64 << 20;
 
+/// How the name of a file starts until it is complete.
+const TEMP: &str = ".narinfo-";
+
 /// What installs and [crate::metadata] read. A cache can add other fields, and
 /// they could say anything.
 const FIELDS: [&str; 10] = [
@@ -99,7 +102,9 @@ impl Narinfos {
             }
             // Not synced: a file that a power loss cuts short is refused, and
             // replaced online.
-            let mut temp = tempfile::NamedTempFile::new_in(&self.dir)?;
+            let mut temp = tempfile::Builder::new()
+                .prefix(TEMP)
+                .tempfile_in(&self.dir)?;
             temp.write_all(text.as_bytes())?;
             temp.persist(self.dir.join(key)).map_err(|err| err.error)?;
         }
@@ -108,12 +113,16 @@ impl Narinfos {
 
     /// Remove every file without an object in the store, and what an
     /// interrupted [Self::keep] left. Returns the number and size of the rest.
-    /// The caller holds the lock of the runtime directory.
-    pub(crate) fn prune(&self) -> io::Result<(usize, u64)> {
-        let entries = match fs::read_dir(&self.dir) {
+    /// A link or a directory that isn't private is an error, and files with
+    /// other names than jdix gives stay. The caller holds the lock of the runtime
+    /// directory.
+    pub(crate) fn prune(&self) -> Result<(usize, u64)> {
+        match self.dir.symlink_metadata() {
             Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok((0, 0)),
-            entries => entries?,
+            meta => meta?,
         };
+        crate::fs::private_dir(&self.dir)?;
+        let entries = fs::read_dir(&self.dir)?;
         let mut objects = BTreeSet::new();
         for object in fs::read_dir(&self.store)? {
             let name = object?.file_name();
@@ -125,14 +134,14 @@ impl Narinfos {
         for entry in entries {
             let entry = entry?;
             let meta = entry.metadata()?;
-            if meta.is_dir() {
-                continue;
-            }
-            if entry
-                .file_name()
+            let name = entry.file_name();
+            let Some(name) = name
                 .to_str()
-                .is_some_and(|name| objects.contains(name))
-            {
+                .filter(|name| !meta.is_dir() && (is_key(name) || name.starts_with(TEMP)))
+            else {
+                continue;
+            };
+            if objects.contains(name) {
                 files += 1;
                 total += meta.len();
             } else {
@@ -204,17 +213,44 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let narinfos = Narinfos::new(root.path());
         assert_eq!(narinfos.prune().unwrap(), (0, 0));
-        fs::create_dir_all(&narinfos.dir).unwrap();
+        crate::fs::private_dir(&narinfos.dir).unwrap();
         let hash = "0".repeat(32);
         fs::create_dir_all(narinfos.store.join(format!("{hash}-there"))).unwrap();
         let there = narinfos.dir.join(format!("{hash}.narinfo"));
         let gone = narinfos.dir.join(format!("{}.narinfo", "1".repeat(32)));
         fs::write(&there, "four").unwrap();
         fs::write(&gone, "").unwrap();
-        fs::write(narinfos.dir.join(".tmpabc"), "").unwrap();
+        fs::write(narinfos.dir.join(format!("{TEMP}abc")), "").unwrap();
+        fs::write(narinfos.dir.join("thesis.txt"), "mine").unwrap();
         assert_eq!(narinfos.prune().unwrap(), (1, 4));
         assert!(there.exists() && !gone.exists());
-        assert_eq!(fs::read_dir(&narinfos.dir).unwrap().count(), 1);
+        assert!(narinfos.dir.join("thesis.txt").exists());
+        assert_eq!(fs::read_dir(&narinfos.dir).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn a_collection_follows_no_link() {
+        let base = tempfile::tempdir().unwrap();
+        let (root, foreign) = (base.path().join("root"), base.path().join("foreign"));
+        let narinfos = Narinfos::new(&root);
+        for dir in [&root, &foreign, &root.join("runtime"), &narinfos.store] {
+            crate::fs::private_dir(dir).unwrap();
+        }
+        let names = [
+            "thesis.txt".to_owned(),
+            format!("{}.narinfo", "1".repeat(32)),
+        ];
+        for name in &names {
+            fs::write(foreign.join(name), "mine").unwrap();
+        }
+        std::os::unix::fs::symlink(&foreign, &narinfos.dir).unwrap();
+        assert!(narinfos.prune().is_err());
+        let report = crate::store::auto_gc_store(&root, &Default::default(), true).unwrap();
+        assert!(!report.skipped_throttled && !report.skipped_busy);
+        for name in &names {
+            assert!(foreign.join(name).exists(), "{name}");
+        }
+        assert!(narinfos.dir.is_symlink());
     }
 
     #[test]

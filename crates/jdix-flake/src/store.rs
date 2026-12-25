@@ -983,7 +983,9 @@ pub fn auto_gc_store(
         live_runtime_store_roots(root, &runtime_dir)
     })?;
     if !report.skipped_throttled && !report.skipped_busy {
-        crate::narinfos::Narinfos::new(root).prune()?;
+        // These files are small. One that can't be removed must not keep the
+        // collection from freeing anything next time.
+        let _ = crate::narinfos::Narinfos::new(root).prune();
     }
     Ok(report)
 }

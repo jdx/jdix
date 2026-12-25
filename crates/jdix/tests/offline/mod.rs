@@ -156,7 +156,7 @@ fn collection_removes_what_no_object_needs() {
         assert_success(&command(&fx, attr).output().unwrap());
     }
     assert!(file(&fx, "other").exists());
-    let left = kept(&fx).join(".tmpleft");
+    let left = kept(&fx).join(".narinfo-left");
     fs::write(&left, "").unwrap();
     assert_success(&fx.shim().args(["store", "gc"]).output().unwrap());
     assert_success(&collecting(&mut command(&fx, "stdenv")).output().unwrap());
