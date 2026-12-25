@@ -19,7 +19,7 @@ use super::{
 };
 use crate::BuildError;
 use declare::Declaration;
-use graph::{Edge, Flat, Graph, Node, PathBudget, ROOT};
+use graph::{Edge, Flat, Graph, KeptPath, Node, PathBudget, ROOT};
 use jdix_core::printable::printable_text;
 use jdix_nix_eval::locked_inputs::{Forge, flake_directory};
 use jdix_store::source::{
@@ -311,10 +311,11 @@ impl FlakeLocker {
     ) -> Result<(Resolver<'a, S>, Option<Graph>), BuildError> {
         let root =
             source.and_then(|(source, dir)| own::Place::of_root(source, dir, &self.flake_nix));
+        let paths = PathBudget::new();
         // Only an update of single inputs asks what the user's flakes name.
         let own = match &root {
             Some(root) if !self.downloaded_root && matches!(self.update, Update::Inputs(_)) => {
-                OwnFlakes::of_root(root, &self.flake_nix)
+                OwnFlakes::of_root(root, &self.flake_nix, &paths)?
             }
             _ => OwnFlakes::default(),
         };
@@ -325,7 +326,7 @@ impl FlakeLocker {
             graph: Graph::empty(),
             olds: Vec::new(),
             overrides: BTreeMap::new(),
-            paths: PathBudget::new(),
+            paths,
             update: &self.update,
             spool: self.spool.as_ref(),
             copied: HashMap::new(),
@@ -355,7 +356,9 @@ impl FlakeLocker {
                     "invalid input path '{input}' for --override-input"
                 )));
             }
-            if let btree_map::Entry::Vacant(entry) = resolver.overrides.entry(path) {
+            if let btree_map::Entry::Vacant(entry) =
+                resolver.overrides.entry(resolver.paths.keep(&path, &[])?)
+            {
                 entry.insert(Override {
                     reference: Some(reference::parse(reference)?),
                     command_line: true,
@@ -366,14 +369,15 @@ impl FlakeLocker {
         if let Some(old) = &old {
             resolver.olds.push(OldLock {
                 graph: old.clone(),
-                prefix: Vec::new(),
+                prefix: resolver.paths.keep(&[], &[])?,
                 downloaded: self.downloaded_root,
             });
         }
         // An update of everything keeps only what jdix cannot resolve again.
         let keeps = old.is_some() && self.update != Update::All;
         let root_old = keeps.then_some((0, ROOT));
-        let declarations = declare::inputs(&self.flake_nix, &root_dir.unwrap_or_default())?;
+        let root_dir = root_dir.unwrap_or_default();
+        let declarations = declare::inputs(&self.flake_nix, &root_dir, &resolver.paths)?;
         let wants = resolver.declared(ROOT, &[], declarations)?;
         resolver.compute(ROOT, wants, &[], root_old.as_slice(), true, None)?;
         Ok((resolver, old))
@@ -595,7 +599,7 @@ fn diff(
 /// fetched input flake's own lock at `prefix`.
 struct OldLock {
     graph: Graph,
-    prefix: Vec<String>,
+    prefix: KeptPath,
     /// The lock came with a downloaded flake: an input, or the root if `prefix`
     /// is empty.
     downloaded: bool,
@@ -609,10 +613,10 @@ struct Override {
     typed: bool,
     ignored: Vec<String>,
     origin: Origin,
-    follows: Option<Vec<String>>,
+    follows: Option<KeptPath>,
     flake: Option<bool>,
     // Why this override cannot be locked, if an input needs it.
-    problem: Option<String>,
+    problem: Option<Rc<str>>,
     // It is from [FlakeLocker::override_input], which replaces the source of an input
     // and not what a flake declares.
     command_line: bool,
@@ -621,26 +625,31 @@ struct Override {
 }
 
 impl Override {
-    // An override that the flake at `base` declares.
-    fn declared(declaration: &Declaration, base: &[String], downloaded: bool) -> Self {
-        Self {
+    // An override that a flake declares.
+    fn declared(
+        declaration: &Declaration,
+        origin: &Origin,
+        paths: &PathBudget,
+    ) -> Result<Self, BuildError> {
+        let base = origin.flake.as_deref().unwrap_or_default();
+        let follows = declaration.follows.as_ref();
+        Ok(Self {
             reference: declaration.reference.clone(),
             unread_options: declaration.unread_options,
             typed: declaration.typed,
             ignored: declaration.ignored.clone(),
-            origin: Origin::declared(base, downloaded),
-            follows: declaration
-                .follows
-                .as_ref()
-                .map(|follows| [base, follows].concat()),
+            origin: origin.clone(),
+            follows: follows
+                .map(|follows| paths.keep(base, follows))
+                .transpose()?,
             flake: declaration.flake,
             ..Self::default()
-        }
+        })
     }
 
-    fn apply(&self, want: Want) -> Want {
+    fn apply(&self, want: Want, paths: &PathBudget) -> Result<Want, BuildError> {
         if let Some(follows) = &self.follows {
-            return Want::Follows(follows.clone());
+            return Ok(Want::Follows(paths.join(follows, &[])?));
         }
         let declared = match &want {
             Want::Input(input) => input.flake,
@@ -652,7 +661,7 @@ impl Override {
                 // A `follows` is not a reference that `original` could have.
                 _ => reference.clone(),
             };
-            return Want::Input(WantedInput {
+            return Ok(Want::Input(WantedInput {
                 original,
                 replaced_by: self.command_line.then(|| reference.clone()),
                 unread_options: self.unread_options,
@@ -661,12 +670,12 @@ impl Override {
                 argument: false,
                 origin: self.origin.clone(),
                 flake: self.flake.unwrap_or(declared),
-            });
+            }));
         }
-        match (self.flake, want) {
+        Ok(match (self.flake, want) {
             (Some(flake), Want::Input(input)) => Want::Input(WantedInput { flake, ..input }),
             (_, want) => want,
-        }
+        })
     }
 
     // The first override of a path wins, field by field.
@@ -754,7 +763,7 @@ fn fetched_dir(fetched: &Fetched<'_>) -> String {
 }
 
 // Overrides by the input path that each is for.
-type Overrides = Vec<(Vec<String>, Override)>;
+type Overrides = Vec<(KeptPath, Override)>;
 
 struct OpenFlake<'a> {
     node: usize,
@@ -770,8 +779,8 @@ struct Resolver<'a, S> {
     send: S,
     graph: Graph,
     olds: Vec<OldLock>,
-    overrides: BTreeMap<Vec<String>, Override>,
-    // For the paths in `overrides`, and those that inputs follow.
+    overrides: BTreeMap<KeptPath, Override>,
+    // Makes every input path that is kept.
     paths: PathBudget,
     update: &'a Update,
     spool: Option<&'a Spool>,
@@ -811,15 +820,13 @@ where
         declarations: BTreeMap<String, Declaration>,
     ) -> Result<BTreeMap<String, Want>, BuildError> {
         let mut wants = BTreeMap::new();
-        let origin = Origin::declared(prefix, self.entries[id].downloaded);
+        let downloaded = self.entries[id].downloaded;
+        let origin = Origin::declared(self.paths.keep(prefix, &[])?, downloaded);
         for (name, declaration) in declarations {
             let path = [prefix, std::slice::from_ref(&name)].concat();
-            self.collect_overrides(&path, &declaration.inputs, prefix, origin.downloaded)?;
+            self.collect_overrides(&path, &declaration.inputs, &origin)?;
             let want = match declaration.follows {
-                Some(follows) => {
-                    self.pay(prefix, &follows)?;
-                    Want::Follows([prefix, &follows].concat())
-                }
+                Some(follows) => Want::Follows(self.paths.join(prefix, &follows)?),
                 None => Want::Input(WantedInput {
                     original: declaration.reference.unwrap_or_else(|| indirect(&name)),
                     replaced_by: None,
@@ -836,32 +843,20 @@ where
         Ok(wants)
     }
 
-    // Before keeping the path of `below` below `above`.
-    fn pay(&mut self, above: &[String], below: &[String]) -> Result<(), BuildError> {
-        self.paths
-            .take(above.iter().chain(below))
-            .ok_or_else(declare::too_long)
-    }
-
     fn collect_overrides(
         &mut self,
         path: &[String],
         nested: &BTreeMap<String, Declaration>,
-        base: &[String],
-        downloaded: bool,
+        origin: &Origin,
     ) -> Result<(), BuildError> {
         for (name, declaration) in nested {
-            self.pay(path, std::slice::from_ref(name))?;
-            if let Some(follows) = &declaration.follows {
-                self.pay(base, follows)?;
-            }
-            let path = [path, std::slice::from_ref(name)].concat();
-            let incoming = Override::declared(declaration, base, downloaded);
+            let path = self.paths.keep(path, std::slice::from_ref(name))?;
+            let incoming = Override::declared(declaration, origin, &self.paths)?;
             self.overrides
                 .entry(path.clone())
                 .or_default()
                 .merge(incoming);
-            self.collect_overrides(&path, &declaration.inputs, base, downloaded)?;
+            self.collect_overrides(&path, &declaration.inputs, origin)?;
         }
         Ok(())
     }
@@ -894,18 +889,19 @@ where
         });
         for (name, want) in wants {
             let path = [prefix, std::slice::from_ref(&name)].concat();
-            if let Some(problem) = self
-                .overrides
-                .get(&path)
-                .and_then(|rule| rule.problem.as_ref())
+            if let Some(rule) = self.overrides.get(path.as_slice())
+                && let Some(problem) = &rule.problem
             {
+                let flake = rule.origin.flake.as_deref().unwrap_or_default();
                 return Err(BuildError::Unsupported(format!(
-                    "input '{}': {problem}",
-                    path.join("/")
+                    "input '{}': the override in the flake of input '{}' cannot be locked: \
+                     {problem}",
+                    path.join("/"),
+                    flake.join("/")
                 )));
             }
-            let want = match self.overrides.get(&path) {
-                Some(rule) => rule.apply(want),
+            let want = match self.overrides.get(path.as_slice()) {
+                Some(rule) => rule.apply(want, &self.paths)?,
                 None => want,
             };
             let edge = match want {
@@ -1102,7 +1098,7 @@ where
         }
         if flake {
             let flake_nix = fetched.flake_nix.as_deref().unwrap_or_default();
-            let declarations = declare::inputs(flake_nix, &fetched_dir(&fetched))
+            let declarations = declare::inputs(flake_nix, &fetched_dir(&fetched), &self.paths)
                 .map_err(|err| in_input(path, err))?;
             let old = self.own_lock(id, path, fetched.flake_lock.as_deref())?;
             if !declarations.is_empty() {
@@ -1157,9 +1153,9 @@ where
             return false;
         };
         own::parent(old).is_none_or(|parent| {
-            *flake == [prefix.as_slice(), &parent].concat()
+            **flake == *[prefix, &parent[..]].concat()
                 || self.root.is_none()
-                    && (*flake == parent || prefix.is_empty() && flake.ends_with(&parent))
+                    && (**flake == *parent || prefix.is_empty() && flake.ends_with(&parent))
         })
     }
 
@@ -1207,14 +1203,15 @@ where
         parent_real: bool,
     ) -> Result<usize, BuildError> {
         let old = &self.olds[lock].graph.nodes[node];
-        let flake = origin.flake.as_ref().unwrap_or(&self.olds[lock].prefix);
+        let flake = origin.flake.as_deref();
+        let flake = flake.unwrap_or(&self.olds[lock].prefix);
         if let Some(attrs) = self.refused_path(lock, old) {
             return Err(self.refuse_entry(path, attrs, lock, flake));
         }
         let recorded = self.recorded_parent(lock, old);
         let parent = match &recorded {
             // The declarations say it for sure.
-            _ if origin.declared && own::is_relative(&old.locked) => Some(flake.clone()),
+            _ if origin.declared && own::is_relative(&old.locked) => Some(flake.to_vec()),
             // Older versions of Nix wrote none. Nix 2.36.0 adds the flake above.
             None if own::is_relative(&old.locked) => Some(path[..path.len() - 1].to_vec()),
             _ => recorded.clone(),
@@ -1257,7 +1254,7 @@ where
                             .is_some_and(|parent| !parent.starts_with(path));
                     let declared = self
                         .overrides
-                        .get(&child_path)
+                        .get(child_path.as_slice())
                         .is_some_and(|rule| rule.reference.is_some());
                     stale |= parent_real && outside && !declared && !updates_below;
                     Want::Input(WantedInput {
@@ -1267,18 +1264,21 @@ where
                         typed: false,
                         ignored: Vec::new(),
                         argument: false,
-                        origin: self.recorded_origin(id, &child_path, lock, child),
+                        origin: self.recorded_origin(id, &child_path, lock, child)?,
                         flake: child.flake,
                     })
                 }
                 Edge::Follows(target) => {
-                    let target = [prefix.as_slice(), target].concat();
+                    let target = self
+                        .paths
+                        .join(&prefix, target)
+                        .map_err(|_| graph::too_deep())?;
                     // A follows edge pointing outside this input came from
                     // an override by its parent. If the parent no longer
                     // declares it, the input's own declaration applies.
                     let declared = self
                         .overrides
-                        .get(&child_path)
+                        .get(child_path.as_slice())
                         .is_some_and(|rule| rule.follows.is_some() || rule.replaces_follows);
                     stale |= parent_real && !target.starts_with(path) && !declared;
                     Want::Follows(target)
@@ -1312,7 +1312,7 @@ where
             }
             let fetched = self.fetch_locked(path, &old.locked, old.flake)?;
             let flake_nix = fetched.flake_nix.as_deref().unwrap_or_default();
-            let declarations = declare::inputs(flake_nix, &fetched_dir(&fetched))
+            let declarations = declare::inputs(flake_nix, &fetched_dir(&fetched), &self.paths)
                 .map_err(|err| in_input(path, err))?;
             let mut olds = vec![(lock, node)];
             olds.extend(self.own_lock(id, path, fetched.flake_lock.as_deref())?);
@@ -1330,7 +1330,7 @@ where
     // Whether the kept entry at `path` is a flake in the root's own source that has an
     // updated input. It can have changed since it was locked, so read its inputs again.
     fn changes_live(&self, path: &[String], old: &Node, origin: &Origin) -> bool {
-        let Some(mut above) = origin.flake.as_ref().map(Vec::len) else {
+        let Some(mut above) = origin.flake.as_ref().map(|flake| flake.len()) else {
             return false;
         };
         if !origin.declared
@@ -1384,8 +1384,8 @@ where
         let above = match &origin.flake {
             Some(flake) if origin.declared => Some(flake.len()),
             flake => {
-                let recorded = flake.clone().unwrap_or_default();
-                self.naming_flake(path, &recorded, &original)?
+                let recorded = flake.as_deref().unwrap_or_default();
+                self.naming_flake(path, recorded, &original)?
             }
         };
         let base = above.map(|len| self.place(&path[..len])).transpose()?;
@@ -1409,7 +1409,7 @@ where
         }
         let files = flake.then(|| place.read(&label)).transpose()?;
         let parent = self.parent(&path[..above])?;
-        origin.flake = Some(path[..above].to_vec());
+        origin.flake = Some(self.paths.keep(&path[..above], &[])?);
         origin.downloaded |= self.entries[self.open[above].node].downloaded;
         let node = Node {
             locked: original.clone(),
@@ -1421,8 +1421,8 @@ where
         let id = self.create(node, &original, origin)?;
         if let Some(files) = files {
             let flake_nix = files.flake_nix.unwrap_or_default();
-            let declarations =
-                declare::inputs(&flake_nix, &place.dir).map_err(|err| in_input(path, err))?;
+            let declarations = declare::inputs(&flake_nix, &place.dir, &self.paths)
+                .map_err(|err| in_input(path, err))?;
             let mut olds: Vec<_> = previous.filter(|_| keep).into_iter().collect();
             olds.extend(self.own_lock(id, path, files.flake_lock.as_deref())?);
             if !declarations.is_empty() {
@@ -1439,26 +1439,36 @@ where
     // Who named the reference of an entry that only an old lock names, for the input at
     // `path` of the flake `id`. The lock does not say, so it is the user only if the
     // text of one of their flakes has it or if nothing above it was downloaded.
-    fn recorded_origin(&self, id: usize, path: &[String], lock: usize, node: &Node) -> Origin {
+    fn recorded_origin(
+        &self,
+        id: usize,
+        path: &[String],
+        lock: usize,
+        node: &Node,
+    ) -> Result<Origin, BuildError> {
         let recorded = own::is_relative(&node.locked)
             .then(|| self.recorded_parent(lock, node))
             .flatten();
         if let Some(flake) = self.own.names(path, &node.original, recorded.as_deref()) {
-            return Origin::declared(flake, false);
+            return Ok(Origin::declared(flake, false));
         }
         let above = self.nearest_download(id, &path[..path.len() - 1]);
-        Origin {
+        let flake = recorded.as_deref().or(above);
+        Ok(Origin {
             downloaded: above.is_some(),
-            flake: recorded.or_else(|| above.map(<[String]>::to_vec)),
+            flake: flake
+                .map(|flake| self.paths.keep(flake, &[]))
+                .transpose()
+                .map_err(|_| graph::too_deep())?,
             declared: false,
-        }
+        })
     }
 
     // The input path from the root that an old node has as its `parent`. In its own
     // lock the path starts at the root of that.
     fn recorded_parent(&self, lock: usize, node: &Node) -> Option<Vec<String>> {
         let parent = own::parent(node)?;
-        Some([self.olds[lock].prefix.as_slice(), &parent].concat())
+        Some([&*self.olds[lock].prefix, &parent].concat())
     }
 
     // An input path as the `parent` of an entry.
@@ -1569,7 +1579,7 @@ where
             // was not, the update is refused.
             let origin = &self.entries[id].origin;
             if let Some(flake) = origin.flake.as_ref().filter(|_| origin.declared) {
-                self.own.read_relative(path, flake, &old);
+                self.own.read_relative(path, flake, &old, &self.paths)?;
             }
             return Ok(());
         }
@@ -1582,7 +1592,7 @@ where
         }
         let flake_nix = fetched.flake_nix.as_deref().unwrap_or_default();
         self.own
-            .read_absolute(path, source, flake_nix)
+            .read_absolute(path, source, flake_nix, &self.paths)
             .map_err(|err| in_input(path, err))
     }
 
@@ -1643,34 +1653,32 @@ where
             return Ok(Vec::new());
         };
         let downloaded = self.entries[self.open[flake.len()].node].downloaded;
-        let rules = declare::overrides(&flake_nix, &dir).map_err(|err| in_input(flake, err))?;
-        for (input, declaration) in &rules {
-            self.pay(flake, input).map_err(|err| in_input(flake, err))?;
-            if let Ok(Declaration {
-                follows: Some(follows),
-                ..
-            }) = declaration
-            {
-                self.pay(flake, follows)
-                    .map_err(|err| in_input(flake, err))?;
-            }
+        self.rules(flake, &flake_nix, &dir, downloaded)
+            .map_err(|err| in_input(flake, err))
+    }
+
+    // The overrides that the text of the flake at `flake` declares.
+    fn rules(
+        &self,
+        flake: &[String],
+        flake_nix: &str,
+        dir: &str,
+        downloaded: bool,
+    ) -> Result<Overrides, BuildError> {
+        let origin = Origin::declared(self.paths.keep(flake, &[])?, downloaded);
+        let mut rules = Vec::new();
+        for (input, declaration) in declare::overrides(flake_nix, dir, &self.paths)? {
+            let rule = match declaration {
+                Ok(declaration) => Override::declared(&declaration, &origin, &self.paths)?,
+                Err(problem) => Override {
+                    problem: Some(problem),
+                    origin: origin.clone(),
+                    ..Override::default()
+                },
+            };
+            rules.push((self.paths.keep(flake, &input)?, rule));
         }
-        Ok(rules
-            .into_iter()
-            .map(|(input, declaration)| {
-                let rule = match declaration {
-                    Ok(declaration) => Override::declared(&declaration, flake, downloaded),
-                    Err(problem) => Override {
-                        problem: Some(format!(
-                            "the override in the flake of input '{}' cannot be locked: {problem}",
-                            flake.join("/")
-                        )),
-                        ..Override::default()
-                    },
-                };
-                ([flake, &input].concat(), rule)
-            })
-            .collect())
+        Ok(rules)
     }
 
     // Where the files of the flake at `path` are, which is the updated input's
@@ -1706,7 +1714,7 @@ where
             if above != parent.len() {
                 let parent = self.parent(&path[..above])?;
                 self.graph.nodes[id].extra.insert("parent".into(), parent);
-                self.entries[id].origin.flake = Some(path[..above].to_vec());
+                self.entries[id].origin.flake = Some(self.paths.keep(&path[..above], &[])?);
             }
             let downloaded = self.entries[self.open[above].node].downloaded;
             self.entries[id].downloaded |= downloaded;
@@ -1867,7 +1875,7 @@ where
                     // updated input and for one that it replaces above that.
                     let last = depth + 1 == names.len();
                     let input = [path, &names[..=depth]].concat();
-                    if self.overrides.get(&input).is_some_and(|rule| {
+                    if self.overrides.get(input.as_slice()).is_some_and(|rule| {
                         rule.follows.is_some()
                             || rule.command_line
                             || rule.reference.as_ref().is_some_and(|reference| {
@@ -1904,7 +1912,7 @@ where
         let graph = Graph::parse(text).map_err(|err| in_lock_of(path, err))?;
         self.olds.push(OldLock {
             graph,
-            prefix: path.to_vec(),
+            prefix: self.paths.keep(path, &[])?,
             downloaded: self.entries[id].downloaded,
         });
         Ok(Some((self.olds.len() - 1, ROOT)))

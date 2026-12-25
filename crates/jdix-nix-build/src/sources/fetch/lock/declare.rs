@@ -10,6 +10,7 @@ use crate::sources::fetch::evaluation_text;
 use jdix_nix_eval::{CompatibilityTarget, Value};
 use jdix_store::source::{LargeSource, nar_from_files, nar_hash};
 use std::collections::BTreeMap;
+use std::rc::Rc;
 
 const MAX_DEPTH: usize = 16;
 
@@ -56,6 +57,7 @@ impl Declaration {
 pub(super) fn inputs(
     flake_nix: &str,
     dir: &str,
+    paths: &PathBudget,
 ) -> Result<BTreeMap<String, Declaration>, BuildError> {
     let mut out = BTreeMap::new();
     for (name, value) in evaluate(flake_nix, dir)? {
@@ -63,7 +65,7 @@ pub(super) fn inputs(
         if name == "self" {
             continue;
         }
-        out.insert(name.clone(), declaration(&name, &value, 0)?);
+        out.insert(name.clone(), declaration(&name, &value, 0, paths)?);
     }
     let arguments = jdix_nix_eval::flake_output_arguments(flake_nix).map_err(invalid)?;
     for name in arguments.into_iter().filter(|name| name != "self") {
@@ -82,28 +84,31 @@ pub(super) fn inputs(
 pub(super) fn references(
     flake_nix: &str,
     dir: &str,
+    paths: &PathBudget,
 ) -> Result<Vec<(Vec<String>, Attrs)>, BuildError> {
     let mut out = Vec::new();
-    let mut budget = PathBudget::new();
     for (name, value) in evaluate(flake_nix, dir)? {
         if name != "self" {
-            collect_references(vec![name], value, &mut budget, &mut out)?;
+            collect_references(vec![name], value, paths, &mut out)?;
         }
     }
     Ok(out)
 }
 
-type NamedOverride = (Vec<String>, Result<Declaration, String>);
+type NamedOverride = (Vec<String>, Result<Declaration, Rc<str>>);
 
 /// The overrides that a flake declares below its inputs, by input path from that
 /// flake. The flake is in `dir` of its source. An override that cannot be locked
 /// comes with the reason, which matters only to a caller that needs it.
-pub(super) fn overrides(flake_nix: &str, dir: &str) -> Result<Vec<NamedOverride>, BuildError> {
+pub(super) fn overrides(
+    flake_nix: &str,
+    dir: &str,
+    paths: &PathBudget,
+) -> Result<Vec<NamedOverride>, BuildError> {
     let mut out = Vec::new();
-    let mut budget = PathBudget::new();
     for (name, value) in evaluate(flake_nix, dir)? {
         if name != "self" {
-            collect_overrides(vec![name], value, &mut budget, &mut out)?;
+            collect_overrides(vec![name], value, paths, &mut out)?;
         }
     }
     Ok(out)
@@ -112,42 +117,39 @@ pub(super) fn overrides(flake_nix: &str, dir: &str) -> Result<Vec<NamedOverride>
 fn collect_overrides(
     path: Vec<String>,
     value: Value,
-    budget: &mut PathBudget,
+    paths: &PathBudget,
     out: &mut Vec<NamedOverride>,
 ) -> Result<(), BuildError> {
     // The first name is an input of the flake itself.
     let is_override = path.len() > 1;
     let Value::Attrs(mut fields) = value else {
         if is_override {
-            out.push((path, Err("it is not an attribute set".to_owned())));
+            out.push((path, Err("it is not an attribute set".into())));
         }
         return Ok(());
     };
     if path.len() - 1 > MAX_DEPTH {
-        out.push((
-            path,
-            Err("input overrides are nested too deeply".to_owned()),
-        ));
+        out.push((path, Err("input overrides are nested too deeply".into())));
         return Ok(());
     }
     match fields.remove("inputs") {
         Some(Value::Attrs(children)) => {
             for (name, value) in children {
-                budget
-                    .take(path.iter().chain([&name]))
-                    .ok_or_else(too_long)?;
-                collect_overrides([path.as_slice(), &[name]].concat(), value, budget, out)?;
+                let path = paths.join(&path, &[name])?;
+                collect_overrides(path, value, paths, out)?;
             }
         }
         Some(_) if is_override => {
-            out.push((path, Err("its 'inputs' is not an attribute set".to_owned())));
+            out.push((path, Err("its 'inputs' is not an attribute set".into())));
             return Ok(());
         }
         _ => {}
     }
     if is_override {
-        let declaration =
-            declaration(&path.join("/"), &Value::Attrs(fields), 0).map_err(|err| err.to_string());
+        let declaration = match declaration(&path.join("/"), &Value::Attrs(fields), 0, paths) {
+            Ok(declaration) => Ok(declaration),
+            Err(err) => Err(paths.message(&err.to_string())?),
+        };
         out.push((path, declaration));
     }
     Ok(())
@@ -250,7 +252,7 @@ fn evaluate_in(flake_nix: &str, dir: &str, expression: &str) -> Option<Value> {
 fn collect_references(
     path: Vec<String>,
     value: Value,
-    budget: &mut PathBudget,
+    paths: &PathBudget,
     out: &mut Vec<(Vec<String>, Attrs)>,
 ) -> Result<(), BuildError> {
     let Value::Attrs(mut fields) = value else {
@@ -261,13 +263,11 @@ fn collect_references(
     }
     if let Some(Value::Attrs(children)) = fields.remove("inputs") {
         for (name, value) in children {
-            budget
-                .take(path.iter().chain([&name]))
-                .ok_or_else(too_long)?;
-            collect_references([path.as_slice(), &[name]].concat(), value, budget, out)?;
+            let path = paths.join(&path, &[name])?;
+            collect_references(path, value, paths, out)?;
         }
     }
-    let Ok(declared) = declaration(&path.join("/"), &Value::Attrs(fields), 0) else {
+    let Ok(declared) = declaration(&path.join("/"), &Value::Attrs(fields), 0, paths) else {
         return Ok(());
     };
     // An input without a reference has its name looked up in a registry.
@@ -314,7 +314,12 @@ pub(super) fn self_request(flake_nix: &str, dir: &str) -> Result<Option<&'static
     }))
 }
 
-fn declaration(name: &str, value: &Value, depth: usize) -> Result<Declaration, BuildError> {
+fn declaration(
+    name: &str,
+    value: &Value,
+    depth: usize,
+    paths: &PathBudget,
+) -> Result<Declaration, BuildError> {
     if depth > MAX_DEPTH {
         return Err(invalid("input overrides are nested too deeply"));
     }
@@ -337,14 +342,15 @@ fn declaration(name: &str, value: &Value, depth: usize) -> Result<Declaration, B
                 declaration.follows = Some(if path.is_empty() {
                     Vec::new()
                 } else {
-                    path.split('/').map(str::to_owned).collect()
+                    paths.split(path)?
                 });
             }
             ("inputs", Value::Attrs(children)) => {
                 for (child, value) in children {
-                    declaration
-                        .inputs
-                        .insert(child.clone(), declaration_at(name, child, value, depth)?);
+                    declaration.inputs.insert(
+                        child.clone(),
+                        declaration_at(name, child, value, depth, paths)?,
+                    );
                 }
             }
             ("url" | "flake" | "follows" | "inputs", _) => {
@@ -455,8 +461,9 @@ fn declaration_at(
     child: &str,
     value: &Value,
     depth: usize,
+    paths: &PathBudget,
 ) -> Result<Declaration, BuildError> {
-    declaration(&format!("{parent}/{child}"), value, depth + 1)
+    declaration(&format!("{parent}/{child}"), value, depth + 1, paths)
 }
 
 #[cfg(test)]
@@ -487,7 +494,7 @@ mod tests {
             ("a", "../../a/b", None),
         ] {
             let flake = format!("{{ inputs.a.inputs.b.url = {literal}; outputs = _: {{ }}; }}");
-            let named = references(&flake, dir).unwrap_or_default();
+            let named = references(&flake, dir, &PathBudget::new()).unwrap_or_default();
             let named = named
                 .iter()
                 .find(|(input, _)| *input == path)
