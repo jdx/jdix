@@ -3,8 +3,8 @@
 //! as trustworthy as that download, so the cache must be private to the user.
 use super::reference::{self, Attrs};
 use super::{
-    FetchedFlake, MAX_ARCHIVE_ENTRIES, Source, check_pin, fetched, flag, github_repository,
-    optional, resolve_ref, resolve_source, sorted, text,
+    FetchedFlake, GITHUB, MAX_ARCHIVE_ENTRIES, Source, check_git, check_pin, fetched, flag,
+    github_repository, only, optional, resolve_ref, resolve_source, sorted, text,
 };
 use crate::sources::fetch::{Request, cache};
 use crate::{BuildError, printable_text};
@@ -111,11 +111,12 @@ pub fn fetch_flake_with<R: Read>(
                 == optional(&now, "rev")
             && let Some(mut source) = record.open(cache, &original)
         {
-            // Another branch can be the default one now.
-            if optional(&now, "type") == Some("git")
-                && let Some(name) = now.get("ref")
-            {
-                source.locked.insert("ref".into(), name.clone());
+            // Another branch can be the default one now, or none.
+            if optional(&now, "type") == Some("git") {
+                match now.get("ref") {
+                    Some(name) => source.locked.insert("ref".into(), name.clone()),
+                    None => source.locked.remove("ref"),
+                };
             }
             let checked = SystemTime::now();
             let stored = Record::new(&original, &source, checked)
@@ -156,11 +157,15 @@ fn look_up<R: Read>(
     now: &mut Attrs,
     label: &str,
 ) -> Result<(), BuildError> {
+    let github = optional(now, "type") == Some("github");
+    match github {
+        true => only(now, &GITHUB, label)?,
+        false => check_git(now, label)?,
+    }
     if now.contains_key("rev") {
         return Ok(());
     }
     let name = optional(now, "ref");
-    let github = optional(now, "type") == Some("github");
     let base = match github {
         true => github_repository(
             optional(now, "host"),

@@ -23,12 +23,15 @@ struct Limits {
     references: usize,
     bytes: u64,
     source: u64,
+    // The free space that has to be left on the disk.
+    free: u64,
 }
 
 const LIMITS: Limits = Limits {
     references: 16,
     bytes: 2 << 30,
     source: 1 << 30,
+    free: 1 << 30,
 };
 
 pub(crate) struct Remotes<'a> {
@@ -83,6 +86,11 @@ impl<'a> Remotes<'a> {
                 .is_ok()
         {
             return Ok(());
+        }
+        // The command that runs now needs space too.
+        let needed = self.limits.free.saturating_add(source.nar_size() as u64);
+        if crate::store::available_bytes(&self.dir).is_some_and(|free| free < needed) {
+            return Err(io::Error::other("too little free disk space to keep it"));
         }
         // Reading checks the hash, so a file that a crash cut short does no harm, and
         // nothing has to wait for the disk.
@@ -185,6 +193,8 @@ impl ReferenceCache for Remotes<'_> {
             Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(err),
             _ => {}
         }
+        // The old source can make room for the new one.
+        self.clean()?;
         let stored = if source.nar_size() as u64 > self.limits.source {
             Err(io::Error::other("the source is too large to keep"))
         } else {
@@ -285,6 +295,8 @@ mod tests {
     use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
     use std::time::Duration;
 
+    const ANY_DISK: Limits = Limits { free: 0, ..LIMITS };
+
     struct Fixture {
         dir: tempfile::TempDir,
         inputs: Cache,
@@ -298,7 +310,10 @@ mod tests {
         }
 
         fn remotes(&self) -> Remotes<'_> {
-            Remotes::new(self.dir.path(), &self.inputs)
+            let mut remotes = Remotes::new(self.dir.path(), &self.inputs);
+            // Whatever disk the tests run on.
+            remotes.limits = ANY_DISK;
+            remotes
         }
 
         fn names(&self) -> usize {
@@ -372,11 +387,11 @@ mod tests {
         for limits in [
             Limits {
                 references: 3,
-                ..LIMITS
+                ..ANY_DISK
             },
             Limits {
                 bytes: 3 * size,
-                ..LIMITS
+                ..ANY_DISK
             },
         ] {
             let mut remotes = fx.remotes();
@@ -405,6 +420,22 @@ mod tests {
         // Offline, the old one would be a surprise.
         assert_eq!(remotes.record("a"), None);
         assert_eq!(fx.names(), 0);
+    }
+
+    #[test]
+    fn a_nearly_full_disk_keeps_nothing_new() {
+        let fx = Fixture::new();
+        let mut remotes = fx.remotes();
+        store(&remotes, "a", "old").unwrap();
+        remotes.limits.free = u64::MAX;
+        let err = store(&remotes, "a", "new").unwrap_err();
+        assert!(err.to_string().contains("free disk space"), "{err}");
+        assert_eq!(remotes.record("a"), None);
+        assert_eq!(fx.names(), 0);
+        // A locked input is there already, so sharing it needs no space.
+        let (archive, hash) = source("new");
+        fx.inputs.store(&hash, &archive.nar().unwrap()).unwrap();
+        store(&remotes, "a", "new").unwrap();
     }
 
     #[test]

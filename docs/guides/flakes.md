@@ -284,7 +284,7 @@ Each use checks the source against the hash from its first download. If the sour
 
 This is only for flakes that you name on the command line. `jdix lock`, `jdix update` and `--override-input` still need the network for a reference that they have to resolve.
 
-`jdix` keeps the sources of at most 16 references and 2 GiB in total, and removes the least recently used ones first. It does not keep one over 1 GiB, or one from a URL with a password or an unknown query parameter. The source of a private repository is kept like any other, so it stays usable offline after you lose access. If the disk is full, nothing is kept and the command goes on. To force a new download, delete the folder. You can do that at any time.
+`jdix` keeps the sources of at most 16 references and 2 GiB in total, and removes the least recently used ones first. It does not keep one over 1 GiB, or one from a URL with a password or an unknown query parameter. It also keeps none that would leave less than 1 GiB of free disk space. If a source cannot be kept, the command goes on without that. The source of a private repository is kept like any other. After you lose access, it stays usable offline, and also online by a reference with the full commit. To force a new download, delete the folder. You can do that at any time.
 
 ## When a flake is evaluated again
 

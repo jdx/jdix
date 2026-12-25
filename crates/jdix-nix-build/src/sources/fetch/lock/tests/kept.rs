@@ -327,16 +327,18 @@ fn an_unchanged_git_commit_is_not_downloaded_again() {
     let rev = hex::encode(fixture.rev);
     let server = Server::new(fixture.repo);
     let url = "https://git.example.com/team/lib.git";
-    let refs = |default: &str| {
+    let refs = |default: Option<&str>| {
         let mut refs = Fake::default();
-        let mut all = vec![("HEAD".into(), rev.clone(), Some(default.to_owned()))];
+        let mut all = vec![("HEAD".into(), rev.clone(), default.map(str::to_owned))];
         for name in ["refs/heads/main", "refs/heads/next"] {
             all.push((name.into(), rev.clone(), None));
         }
         refs.refs.insert(url.to_owned(), all);
         refs
     };
-    let (main, next) = (refs("refs/heads/main"), refs("refs/heads/next"));
+    let main = refs(Some("refs/heads/main"));
+    // Then another branch is the default one, and then none.
+    let others = [refs(Some("refs/heads/next")), refs(None)];
     let packs = RefCell::new(0);
     let send = |refs: &Fake, request: &Request<'_>| {
         let is = |text: &[u8]| {
@@ -366,12 +368,37 @@ fn an_unchanged_git_commit_is_not_downloaded_again() {
         let offline = fetch_flake_with(&reference, &cache, true, refused).unwrap();
         same(&offline, &fresh);
         // The lock names the default branch.
-        let fresh = fetch_flake(&reference, |r| send(&next, r)).unwrap();
-        packs.take();
-        let renamed = fetch_flake_with(&reference, &cache, false, |r| send(&next, r)).unwrap();
-        assert_eq!(packs.take(), 0);
-        same(&renamed, &fresh);
-        let offline = fetch_flake_with(&reference, &cache, true, refused).unwrap();
-        same(&offline, &fresh);
+        for refs in &others {
+            let fresh = fetch_flake(&reference, |r| send(refs, r)).unwrap();
+            packs.take();
+            let found = fetch_flake_with(&reference, &cache, false, |r| send(refs, r)).unwrap();
+            assert_eq!(packs.take(), 0);
+            same(&found, &fresh);
+            let offline = fetch_flake_with(&reference, &cache, true, refused).unwrap();
+            same(&offline, &fresh);
+        }
+    }
+}
+
+#[test]
+fn an_unsupported_reference_is_refused_without_a_request() {
+    let cache = Kept::new();
+    for (parameters, part) in [
+        ("lfs=1", "'lfs'"),
+        ("exportIgnore=1", "'exportIgnore'"),
+        ("allRefs=1", "'allRefs'"),
+        ("lastModified=1", "'lastModified'"),
+        ("revCount=1", "'revCount'"),
+        ("submodules=1", "submodules"),
+        ("dir=../a", "'dir'"),
+    ] {
+        let reference = format!("git+https://git.example.com/lib.git?{parameters}");
+        let error = |result: Result<_, BuildError>| result.err().unwrap().to_string();
+        let expected = error(fetch_flake(&reference, offline).map(drop));
+        assert!(expected.contains(part), "{expected}");
+        for no_network in [false, true] {
+            let found = fetch_flake_with(&reference, &cache, no_network, offline).map(drop);
+            assert_eq!(error(found), expected);
+        }
     }
 }

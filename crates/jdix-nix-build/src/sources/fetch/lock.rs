@@ -2050,6 +2050,17 @@ fn in_lock_of(path: &[String], err: BuildError) -> BuildError {
 
 // The evaluator reads no other directory of a Git input, so do not record or
 // keep one.
+// What is refused before the first request for a Git input.
+fn check_git(original: &Attrs, label: &str) -> Result<(), BuildError> {
+    only(original, &GIT, label)?;
+    if flag(original, "submodules") {
+        return Err(BuildError::Unsupported(format!(
+            "input '{label}': Git submodules"
+        )));
+    }
+    check_git_directory(original, label)
+}
+
 fn check_git_directory(original: &Attrs, label: &str) -> Result<(), BuildError> {
     match original.get("dir") {
         Some(dir)
@@ -2384,6 +2395,19 @@ fn check_pin(original: &Attrs, nar_hash: &str, label: &str) -> Result<(), BuildE
 }
 
 // The attributes of a tarball or file input, and those that the lock repeats.
+const GITHUB: [&str; 8] = [
+    "type", "owner", "repo", "ref", "rev", "dir", "host", "narHash",
+];
+const GIT: [&str; 8] = [
+    "type",
+    "url",
+    "ref",
+    "rev",
+    "dir",
+    "shallow",
+    "submodules",
+    "narHash",
+];
 const DOWNLOAD: [&str; 7] = [
     "type",
     "url",
@@ -2531,13 +2555,7 @@ fn github<R: Read>(
     spool: Option<&Spool>,
     label: &str,
 ) -> Result<Source, BuildError> {
-    only(
-        original,
-        &[
-            "type", "owner", "repo", "ref", "rev", "dir", "host", "narHash",
-        ],
-        label,
-    )?;
+    only(original, &GITHUB, label)?;
     let owner = text(original, "owner", label)?;
     let repo = text(original, "repo", label)?;
     let host = optional(original, "host");
@@ -2618,26 +2636,7 @@ fn git_source<R: Read>(
     limits: TarballLimits,
     label: &str,
 ) -> Result<Source, BuildError> {
-    only(
-        original,
-        &[
-            "type",
-            "url",
-            "ref",
-            "rev",
-            "dir",
-            "shallow",
-            "submodules",
-            "narHash",
-        ],
-        label,
-    )?;
-    if flag(original, "submodules") {
-        return Err(BuildError::Unsupported(format!(
-            "input '{label}': Git submodules"
-        )));
-    }
-    check_git_directory(original, label)?;
+    check_git(original, label)?;
     let url = text(original, "url", label)?;
     let shallow = flag(original, "shallow");
     let named = optional(original, "ref");
