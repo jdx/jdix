@@ -267,7 +267,7 @@ impl Go {
             .iter()
             .any(|path| Path::new(path).exists())
         {
-            eprintln!("skipped: no script(1)");
+            skipped("no script(1)");
             return None;
         }
         let jdix = env!("CARGO_BIN_EXE_jdix");
@@ -296,7 +296,6 @@ impl Go {
     /// Put what `both` is built with in the cache. False without a sandbox.
     fn can_build(&self) -> bool {
         let Some(shell) = crate::sandbox_shell() else {
-            eprintln!("skipped: no sandbox or static shell");
             return false;
         };
         let bin = Node::Dir(vec![("sh", Node::File(shell, true))]);

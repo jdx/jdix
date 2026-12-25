@@ -166,6 +166,7 @@ fn a_wrong_download_does_not_replace_a_damaged_entry() {
 #[test]
 fn a_read_only_cache_keeps_its_damaged_entry() {
     if rustix::process::geteuid().is_root() {
+        skipped("root can write everywhere");
         return;
     }
     let setup = Setup::new();

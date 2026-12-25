@@ -91,7 +91,7 @@ pub(crate) fn on_terminal(
     use std::io::{Read, Write};
     use std::process::Stdio;
     if !std::path::Path::new("/usr/bin/script").exists() {
-        eprintln!("skipped: no script(1)");
+        crate::support::skipped("no script(1)");
         return None;
     }
     let mut child = script
@@ -1461,6 +1461,7 @@ fn network_builds_in_an_envrc_need_a_yes() {
         }
         let err = build(true, false);
         if err.contains("the build sandbox is unavailable") {
+            crate::support::skipped("no build sandbox");
             return;
         }
         // No cache here has pasta. Another host may lack more.
@@ -1477,6 +1478,7 @@ fn network_builds_in_an_envrc_need_a_yes() {
         // A command that somebody asked for is no different from before.
         let err = build(false, false);
         if err.contains("the build sandbox is unavailable") {
+            crate::support::skipped("no build sandbox");
             return;
         }
         assert!(err.contains("(with network access)"), "{answer:?}: {err}");
