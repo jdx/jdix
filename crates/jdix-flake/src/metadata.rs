@@ -122,7 +122,9 @@ pub fn parse_narinfo(text: &str, registration: u64) -> Option<(String, Info)> {
 pub fn closure_infos(session: &Session, logical: &str) -> Result<Option<BTreeMap<String, Info>>> {
     // One record, which is only ever replaced as a whole. It needs no lock.
     let identity = format!("output:{logical}");
-    let Some((record, date)) = Runtime::read_dated::<Value>(&session.root, &identity)? else {
+    let Some((record, date)) =
+        Runtime::usable_dated::<Value>(&session.root, &identity, &*session.report)?
+    else {
         return Ok(None);
     };
     let registration = date.unwrap_or(0);

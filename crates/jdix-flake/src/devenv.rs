@@ -1008,7 +1008,7 @@ fn capture_flake(
         }
     };
     let saved = runtime
-        .read::<Kept<Captured>>()?
+        .usable::<Kept<Captured>>(&*session.report)?
         .filter(|saved| kept(&session.root, &saved.captured.prefix, &closure.drv_path));
     let current = saved
         .as_ref()
@@ -1115,7 +1115,7 @@ fn dev_shell_plan(
         receipt: DevShellReceipt,
     }
     let identity = format!("devshell:{}", closure.drv_path);
-    if let Some(saved) = runtime.read_for::<Saved>(&identity)? {
+    if let Some(saved) = runtime.usable_for::<Saved>(&identity, &*session.report)? {
         let plan = saved
             .receipt
             .replay(snapshot, closure, &session.client.borrow(), &runtime.store)

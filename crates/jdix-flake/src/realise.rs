@@ -1329,6 +1329,9 @@ pub struct Runtime {
     metadata: PathBuf,
 }
 
+/// A record, and when it was published, as [Runtime::modified].
+type Dated<T> = (T, Option<u64>);
+
 impl Runtime {
     pub fn open(root: &Path, identity: &str) -> Result<Self> {
         let dir = root.join("runtime");
@@ -1411,7 +1414,7 @@ impl Runtime {
     pub(crate) fn read_dated<T: for<'de> Deserialize<'de>>(
         root: &Path,
         identity: &str,
-    ) -> Result<Option<(T, Option<u64>)>> {
+    ) -> Result<Option<Dated<T>>> {
         Self::read_path(&Self::path_in(root, identity))
     }
 
@@ -1459,8 +1462,70 @@ impl Runtime {
         Self::publish_path(&self.record(identity), value)
     }
 
+    /// [Self::read], but a damaged record counts as none, and `report` hears of it. What
+    /// it was about is then verified or built as if for the first time. The file stays
+    /// until a new record replaces it.
+    ///
+    /// Only for a caller that makes the thing again. Whoever deletes because there is no
+    /// record needs [Self::read_in].
+    pub(crate) fn usable<T: for<'de> Deserialize<'de>>(
+        &self,
+        report: &dyn Reporter,
+    ) -> Result<Option<T>> {
+        Ok(Self::usable_at(&self.metadata, report)?.map(|(value, _)| value))
+    }
+
+    /// [Self::usable] for another identity under the same lock.
+    pub(crate) fn usable_for<T: for<'de> Deserialize<'de>>(
+        &self,
+        identity: &str,
+        report: &dyn Reporter,
+    ) -> Result<Option<T>> {
+        Ok(Self::usable_at(&self.record(identity), report)?.map(|(value, _)| value))
+    }
+
+    /// [Self::usable] for a record in `root`, without the lock.
+    pub(crate) fn usable_in<T: for<'de> Deserialize<'de>>(
+        root: &Path,
+        identity: &str,
+        report: &dyn Reporter,
+    ) -> Result<Option<T>> {
+        Ok(Self::usable_dated(root, identity, report)?.map(|(value, _)| value))
+    }
+
+    /// [Self::usable_in] with the date, as [Self::read_dated].
+    pub(crate) fn usable_dated<T: for<'de> Deserialize<'de>>(
+        root: &Path,
+        identity: &str,
+        report: &dyn Reporter,
+    ) -> Result<Option<Dated<T>>> {
+        Self::usable_at(&Self::path_in(root, identity), report)
+    }
+
+    fn usable_at<T: for<'de> Deserialize<'de>>(
+        path: &Path,
+        report: &dyn Reporter,
+    ) -> Result<Option<Dated<T>>> {
+        Ok(match Self::look_at(path)? {
+            Some(Err(damage)) => {
+                let path = path.display();
+                report.warn(&format!("ignoring the damaged record {path}: {damage}"));
+                None
+            }
+            Some(Ok(record)) => Some(record),
+            None => None,
+        })
+    }
+
     /// The record and its date, both from one opened file.
-    fn read_path<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<Option<(T, Option<u64>)>> {
+    fn read_path<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<Option<Dated<T>>> {
+        Self::look_at(path)?.transpose().map_err(Error::msg)
+    }
+
+    /// A record, or what is wrong with it. An error if it can't be read at all.
+    fn look_at<T: for<'de> Deserialize<'de>>(
+        path: &Path,
+    ) -> Result<Option<std::result::Result<Dated<T>, String>>> {
         let file = match File::options()
             .read(true)
             .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
@@ -1472,10 +1537,15 @@ impl Runtime {
         };
         let meta = file.metadata()?;
         if !meta.is_file() || meta.len() > MAX_RECEIPT {
-            return Err(Error::msg("invalid jdix receipt"));
+            return Ok(Some(Err("invalid jdix receipt".into())));
         }
-        let value = serde_json::from_reader(file.take(MAX_RECEIPT))?;
-        Ok(Some((value, Self::modified_at(&meta))))
+        match serde_json::from_reader(file.take(MAX_RECEIPT)) {
+            Err(err) if err.is_io() => Err(err.into()),
+            record => Ok(Some(match record {
+                Ok(record) => Ok((record, Self::modified_at(&meta))),
+                Err(err) => Err(err.to_string()),
+            })),
+        }
     }
 
     pub fn publish(&self, value: &impl Serialize) -> Result<()> {
@@ -1808,15 +1878,11 @@ impl Session {
                 }
             }
         }
-        let left = |err: &Error| {
-            self.report.warn(&format!(
-                "could not remove the signed metadata of deleted store objects: {err}"
-            ));
-        };
+        let warn = |message: &str| self.report.warn(message);
         let policy = &self.settings.auto_gc;
         // Without new garbage the next command can do it.
         let patience = patience.filter(|_| waited && evicted);
-        match crate::store::auto_gc_store_with(&self.root, policy, evicted, left, patience) {
+        match crate::store::auto_gc_store_with(&self.root, policy, evicted, warn, patience) {
             Ok(report) if report.deleted > 0 => {
                 let reason = if report.triggered_by_low_space {
                     " (low free space)"
@@ -1924,7 +1990,7 @@ impl Session {
                 self.runtime(&identity)?
             }
         };
-        let saved = runtime.read::<Signed>()?;
+        let saved = runtime.usable::<Signed>(&*self.report)?;
 
         // A kept prefix that still verifies is reused as it is.
         if let Some(Signed {
@@ -2140,7 +2206,8 @@ impl Session {
             return Ok(true);
         }
         let identity = format!("output:{logical}");
-        Ok(Runtime::read_in::<Signed>(&self.root, &identity)?.is_some())
+        let record = Runtime::usable_in::<Signed>(&self.root, &identity, &*self.report)?;
+        Ok(record.is_some())
     }
 
     /// Returns whether it had to build, too.
@@ -2187,7 +2254,7 @@ impl Session {
         let mut damage = None;
         let mut replaced = BTreeSet::new();
         let mut restore = |again: &mut bool| {
-            let Some(saved) = runtime.read::<Local>()? else {
+            let Some(saved) = runtime.usable::<Local>(&*self.report)? else {
                 return Ok(None);
             };
             let pin = (saved.pin()).ok_or_else(|| Error::msg("invalid jdix receipt"))?;

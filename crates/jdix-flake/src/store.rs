@@ -986,7 +986,14 @@ fn collect_narinfo_store_paths(
     }
 }
 
-fn live_runtime_store_roots(root: &Path, runtime_dir: &Path) -> io::Result<BTreeSet<String>> {
+/// The objects in `<root>/runtime/store` that the records of live prefixes name. Nobody
+/// knows which ones a damaged record named, so with one these are all objects, and
+/// `damaged` says which record it is.
+fn live_runtime_store_roots(
+    root: &Path,
+    runtime_dir: &Path,
+    damaged: &mut Option<String>,
+) -> io::Result<BTreeSet<String>> {
     // Acquire the prefix-store lock non-blockingly so holding `<root>/runtime`
     // exclusively never stalls behind a concurrent `store gc` or prefix lock.
     let _store = store_lock(root, FlockOperation::NonBlockingLockShared)?;
@@ -1009,7 +1016,13 @@ fn live_runtime_store_roots(root: &Path, runtime_dir: &Path) -> io::Result<BTree
         if path.extension().and_then(|e| e.to_str()) != Some("json") {
             continue;
         }
-        let value = read_runtime_json(&path)?;
+        let value = match read_runtime_json(&path) {
+            Err(err) if err.kind() == io::ErrorKind::InvalidData => {
+                *damaged = Some(format!("{}: {err}", path.display()));
+                continue;
+            }
+            value => value?,
+        };
         let Some(obj) = value.as_object() else {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -1041,6 +1054,8 @@ fn live_runtime_store_roots(root: &Path, runtime_dir: &Path) -> io::Result<BTree
                     .and_then(|v| v.as_str())
                     .is_some_and(|id| live_prefix_ids.contains(id)),
                 Err(err) if err.kind() == io::ErrorKind::NotFound => false,
+                // It is one of the records here, too.
+                Err(err) if err.kind() == io::ErrorKind::InvalidData => true,
                 Err(err) => return Err(err),
             };
             if is_live {
@@ -1076,6 +1091,13 @@ fn live_runtime_store_roots(root: &Path, runtime_dir: &Path) -> io::Result<BTree
         }
     }
 
+    if damaged.is_some() {
+        let names = fs::read_dir(runtime_dir.join("store"))?;
+        return names
+            .map(|entry| Ok(entry?.file_name().to_string_lossy().into_owned()))
+            .collect();
+    }
+
     // Only retire orphaned devshell receipts after every receipt in
     // `runtime_dir` validated cleanly.
     for stale in stale_devshell_receipts {
@@ -1104,13 +1126,13 @@ pub fn auto_gc_store(
     auto_gc_store_with(root, policy, force_interval, |_| {}, None)
 }
 
-/// [auto_gc_store], which tells `left` why it could not remove the metadata of
-/// the objects that are gone.
+/// [auto_gc_store], which tells `warn` why it could not remove the metadata of
+/// the objects that are gone, or why it keeps all objects.
 pub(crate) fn auto_gc_store_with(
     root: &Path,
     policy: &AutoGcPolicy,
     force_interval: bool,
-    left: impl FnOnce(&Error),
+    warn: impl Fn(&str),
     patience: Option<&crate::waiting::Patience<'_>>,
 ) -> Result<jdix_store::gc::AutoGcReport> {
     if !policy.enabled {
@@ -1152,14 +1174,22 @@ pub(crate) fn auto_gc_store_with(
         max_free: policy.max_free,
         max_deletions: policy.max_deletions,
     };
+    let mut damaged = None;
     let report = jdix_store::gc::auto_collect_garbage(&runtime_store, &store_policy, || {
-        live_runtime_store_roots(root, &runtime_dir)
+        live_runtime_store_roots(root, &runtime_dir, &mut damaged)
     })?;
+    if let Some(damaged) = damaged {
+        warn(&format!(
+            "not deleting unused store objects, as nobody can tell which ones a damaged record needs. Build what it belongs to again, or delete it: {damaged}"
+        ));
+    }
     if !report.skipped_throttled && !report.skipped_busy {
         // These files are small. One that can't be removed must not keep the
         // collection from freeing anything next time.
         if let Err(err) = crate::narinfos::Narinfos::new(root).prune() {
-            left(&err);
+            warn(&format!(
+                "could not remove the signed metadata of deleted store objects: {err}"
+            ));
         }
     }
     Ok(report)
@@ -1940,6 +1970,21 @@ mod tests {
             max_free: 0,
             max_deletions: 64,
         };
+        // A damaged record can be about any object or capture.
+        for (name, text) in [("unknown", ""), (dead_name, "{\"receipt\"")] {
+            let damaged = runtime_dir.join(format!("{name}.json"));
+            fs::write(&damaged, text).unwrap();
+            let warned = std::cell::RefCell::new(Vec::new());
+            let warn = |message: &str| warned.borrow_mut().push(message.to_owned());
+            let report = auto_gc_store_with(&root, &policy, true, warn, None).unwrap();
+            assert_eq!(report.deleted, 0);
+            assert!(dead_obj.exists() && dead_receipt.exists() && dead_capture.exists());
+            let warned = warned.into_inner();
+            assert_eq!(warned.len(), 1);
+            assert!(warned[0].contains(&*damaged.to_string_lossy()));
+            fs::remove_file(&damaged).unwrap();
+        }
+
         let report = auto_gc_store(&root, &policy, true).unwrap();
         assert_eq!(report.deleted, 1);
         assert!(!dead_obj.exists());
