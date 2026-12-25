@@ -146,7 +146,7 @@ fn lock_of(nixpkgs: &str, mut nodes: Map<String, Value>) -> Value {
         root.push('_');
     }
     nodes.insert(root.clone(), json!({ "inputs": { "nixpkgs": nixpkgs } }));
-    json!({ "nodes": nodes, "root": root, "version": 7 })
+    super::sorted(json!({ "nodes": nodes, "root": root, "version": 7 }))
 }
 
 /// The node an input leads to: its name, or the path from the root that it

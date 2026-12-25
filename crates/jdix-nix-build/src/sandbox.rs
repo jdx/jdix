@@ -201,6 +201,8 @@ pub enum SandboxCheck {
 /// An error means no build can run here, so a caller can go straight to a
 /// binary cache. A kernel that can't load the filter for system calls that
 /// Nix refuses to builders is no error: builds then run without that filter.
+/// If the user of this process could change kernel settings or the host's device
+/// files, as root can, the mounts that prevent this must work too.
 /// A success is a host-level diagnostic: see [SandboxCheck]. A verified result
 /// is remembered for the process.
 pub fn check_sandbox() -> Result<SandboxCheck, SandboxError> {

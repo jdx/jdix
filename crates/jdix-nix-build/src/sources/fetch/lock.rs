@@ -13,7 +13,6 @@ mod own;
 pub(super) mod reference;
 
 use super::failure::Failure;
-use super::notice::printable_text;
 use super::{
     MAX_ENTRIES, MAX_NAR_BYTES, Request, descriptor_headroom, download_key, forge_archive, get,
     git, release,
@@ -21,6 +20,7 @@ use super::{
 use crate::BuildError;
 use declare::Declaration;
 use graph::{Edge, Flat, Graph, Node, ROOT};
+use jdix_core::printable::printable_text;
 use jdix_nix_eval::locked_inputs::{Forge, flake_directory};
 use jdix_store::source::{
     Download, LargeSource, PinnedArchive, Spool, SpoolError, TarballLimits, TarballWork,
@@ -372,7 +372,7 @@ impl FlakeLocker {
         let (new, mut warnings) = (resolver.graph, resolver.warnings);
         new.check_follows()?;
 
-        let flat = new.flatten();
+        let flat = new.flatten()?;
         if let Update::Inputs(inputs) = &self.update {
             for input in inputs {
                 if !new.has_input(input) {
@@ -392,14 +392,28 @@ impl FlakeLocker {
             None => true,
         };
         let changes = if write {
-            diff(&before.flatten(), &flat)
+            match before.flatten() {
+                Ok(before) => diff(&before, &flat),
+                // An entry that this update keeps, as for an input that only the arguments
+                // of `outputs` name, is in the new lock, which has the same limit. Only
+                // the list needs all of the old one.
+                Err(_) if self.update == Update::All => {
+                    warnings.push(
+                        "cannot list the changes, because the previous lock file is too large"
+                            .to_owned(),
+                    );
+                    Vec::new()
+                }
+                Err(err) => return Err(err),
+            }
         } else {
             Vec::new()
         };
         Ok(LockOutcome {
             lock,
             changes,
-            warnings,
+            // They quote names and URLs of flakes.
+            warnings: warnings.iter().map(|text| printable_text(text)).collect(),
             created: old.is_none(),
             write,
         })
@@ -419,7 +433,8 @@ impl LockOutcome {
         &self.lock
     }
 
-    /// What changed, in input path order. Empty when nothing did.
+    /// What changed, in input path order. Empty when nothing did, or when the old lock
+    /// is too large to list it, which [Self::warnings] then says.
     pub fn changes(&self) -> &[LockChange] {
         &self.changes
     }
@@ -466,13 +481,13 @@ impl std::fmt::Display for LockTarget {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             LockTarget::Locked { url, last_modified } => {
-                write!(f, "'{}'", jdix_core::redact::url(url))?;
+                write!(f, "'{}'", printable_text(&jdix_core::redact::url(url)))?;
                 if let Some(time) = last_modified {
                     write!(f, " ({})", date(*time))?;
                 }
                 Ok(())
             }
-            LockTarget::Follows(path) => write!(f, "follows '{path}'"),
+            LockTarget::Follows(path) => write!(f, "follows '{}'", printable_text(path)),
         }
     }
 }
@@ -480,12 +495,15 @@ impl std::fmt::Display for LockTarget {
 impl std::fmt::Display for LockChange {
     /// One entry of the change list, without a trailing newline.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (Self::Added { input, .. } | Self::Updated { input, .. } | Self::Removed { input }) =
+            self;
+        let input = printable_text(input);
         match self {
-            LockChange::Added { input, to } => write!(f, "• Added input '{input}':\n    {to}"),
-            LockChange::Updated { input, from, to } => {
+            LockChange::Added { to, .. } => write!(f, "• Added input '{input}':\n    {to}"),
+            LockChange::Updated { from, to, .. } => {
                 write!(f, "• Updated input '{input}':\n    {from}\n  → {to}")
             }
-            LockChange::Removed { input } => write!(f, "• Removed input '{input}'"),
+            LockChange::Removed { .. } => write!(f, "• Removed input '{input}'"),
         }
     }
 }
@@ -872,7 +890,7 @@ where
                 .reuse(path, lock, node, wanted.origin, parent_real)
                 .map(Some);
         }
-        let label = printable_text(&path.join("/"));
+        let label = path.join("/");
         let name = reference::to_url(&wanted.original);
         if let Some(node) = self.current_entry(path)
             && same(&self.olds[0].graph.nodes[node])
@@ -970,15 +988,15 @@ where
         if !ignored.is_empty() {
             self.warnings.push(format!(
                 "input '{}': like Nix, jdix ignores {} in its URL",
-                printable_text(&path.join("/")),
-                printable_text(&ignored.join(", "))
+                path.join("/"),
+                ignored.join(", ")
             ));
         }
         let unread = reference::unread_parameters(&original);
         if !unread.is_empty() {
             self.warnings.push(format!(
                 "input '{}': jdix sends '{}' in its URL to the server and does not use it otherwise; evaluation fails if it needs this input",
-                printable_text(&path.join("/")),
+                path.join("/"),
                 unread.join("', '")
             ));
         }
@@ -1372,7 +1390,7 @@ where
     ) -> BuildError {
         let lock = &self.olds[lock];
         if lock.downloaded && lock.prefix.is_empty() {
-            downloaded::refuse(path, attrs)
+            downloaded::refuse(&path.iter().map(String::as_str).collect::<Vec<_>>(), attrs)
         } else {
             self.refuse_local(path, attrs, flake)
         }
@@ -1744,7 +1762,7 @@ where
         let Some(text) = flake_lock else {
             return Ok(None);
         };
-        let graph = Graph::parse(text).map_err(|err| in_input(path, err))?;
+        let graph = Graph::parse(text).map_err(|err| in_lock_of(path, err))?;
         self.olds.push(OldLock {
             graph,
             prefix: path.to_vec(),
@@ -1821,7 +1839,14 @@ fn is_below(path: &[String], above: &[String]) -> bool {
 }
 
 fn fetch_key(original: &Attrs, flake: bool) -> String {
-    format!("{flake}{}", Value::Object(original.clone()))
+    format!("{flake}{}", sorted(original.clone()))
+}
+
+/// The attributes as JSON with sorted keys, also if serde_json's `preserve_order` is on.
+fn sorted(attrs: Attrs) -> Value {
+    let mut value = Value::Object(attrs);
+    value.sort_all_objects();
+    value
 }
 
 /// Whether a reference reads an absolute path of this machine. The null device
@@ -1874,6 +1899,19 @@ fn override_option(input: &str) -> String {
 
 fn in_input(path: &[String], err: BuildError) -> BuildError {
     let context = |message: String| format!("input '{}': {message}", path.join("/"));
+    match err {
+        BuildError::Invalid(message) => BuildError::Invalid(context(message)),
+        BuildError::Unsupported(message) => BuildError::Unsupported(context(message)),
+        other => other,
+    }
+}
+
+// An error of [Graph::parse] starts with the name of the file.
+fn in_lock_of(path: &[String], err: BuildError) -> BuildError {
+    let context = |message: String| match message.strip_prefix("flake.lock") {
+        Some(rest) => format!("flake.lock of input '{}'{rest}", path.join("/")),
+        None => format!("flake.lock of input '{}': {message}", path.join("/")),
+    };
     match err {
         BuildError::Invalid(message) => BuildError::Invalid(context(message)),
         BuildError::Unsupported(message) => BuildError::Unsupported(context(message)),
@@ -1979,13 +2017,13 @@ pub fn prefetch_flake<R: Read>(
     let store_path = source
         .archive
         .index()
-        .map_err(|err| BuildError::Invalid(format!("{label}: {err}")))?
+        .map_err(|err| BuildError::Invalid(format!("flake reference '{label}': {err}")))?
         .source_path()?;
     let mut locked = source.locked;
     locked.remove("narHash");
     Ok(Prefetched {
-        locked: Value::Object(locked),
-        original: Value::Object(original),
+        locked: sorted(locked),
+        original: sorted(original),
         nar_hash: source.nar_hash,
         store_path,
     })
@@ -2009,7 +2047,7 @@ pub fn fetch_flake<R: Read>(
     let store_path = source
         .archive
         .index()
-        .map_err(|err| BuildError::Invalid(format!("{label}: {err}")))?
+        .map_err(|err| BuildError::Invalid(format!("flake reference '{label}': {err}")))?
         .source_path()?;
     let dir = optional(&source.locked, "dir").unwrap_or_default();
     let flake_dir = flake_directory(dir).unwrap_or_else(|| dir.to_owned());
@@ -2040,8 +2078,8 @@ pub fn fetch_flake<R: Read>(
     }
     Ok(FetchedFlake {
         flake,
-        locked: Value::Object(source.locked),
-        original: Value::Object(original),
+        locked: sorted(source.locked),
+        original: sorted(original),
         nar_hash: source.nar_hash,
         store_path,
     })
@@ -2068,13 +2106,15 @@ impl Prefetched {
 
     /// The `--json` document, compact with sorted keys, without a newline.
     pub fn json(&self) -> String {
-        serde_json::json!({
+        let mut document = serde_json::json!({
             "hash": self.nar_hash,
             "locked": self.locked,
             "original": self.original,
             "storePath": self.store_path,
-        })
-        .to_string()
+        });
+        // Its fields are public, so a caller can have changed them.
+        document.sort_all_objects();
+        document.to_string()
     }
 }
 
@@ -2168,7 +2208,8 @@ fn flag(attrs: &Attrs, key: &str) -> bool {
 }
 
 fn only(attrs: &Attrs, allowed: &[&str], label: &str) -> Result<(), BuildError> {
-    match attrs.keys().find(|key| !allowed.contains(&key.as_str())) {
+    let others = attrs.keys().filter(|key| !allowed.contains(&key.as_str()));
+    match others.min() {
         Some(key) => Err(BuildError::Unsupported(format!(
             "input '{label}': attribute '{key}' of a {} input",
             optional(attrs, "type").unwrap_or("typeless")

@@ -7,6 +7,9 @@ use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard};
 use tempfile::TempDir;
 
+#[path = "support/terminal.rs"]
+mod terminal;
+
 const DRV: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-demo.drv";
 const TOOL_DRV: &str = "ffffffffffffffffffffffffffffffff-tool.drv";
 const TOOL: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-tool";
@@ -101,6 +104,16 @@ impl Fixture {
             &self.inputs,
         )
     }
+}
+
+#[test]
+fn a_builder_gets_no_terminal() {
+    let Some(shown) = terminal::rerun() else {
+        let f = Fixture::new(&format!("{}\necho > \"$out\"", terminal::PROBE));
+        f.plan().unwrap().execute_trusted().unwrap();
+        return;
+    };
+    terminal::check(&shown, 1);
 }
 
 #[test]

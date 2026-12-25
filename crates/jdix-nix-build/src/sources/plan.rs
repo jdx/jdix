@@ -53,6 +53,7 @@ impl LocalFlake {
                 max_jobs: options.max_jobs,
                 fixed_builders: options.fixed_builders,
                 recorded: &[],
+                signed_store: options.signed_store,
             },
             fetch,
         )

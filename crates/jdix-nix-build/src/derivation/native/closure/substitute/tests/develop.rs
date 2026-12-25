@@ -409,6 +409,27 @@ fn reused_inputs_are_relocated_once_then_verified_unchanged() {
 mod snapshot;
 
 #[test]
+fn the_setup_of_a_shell_gets_no_terminal() {
+    use crate::test_support::terminal;
+    let Some(shown) = terminal::rerun() else {
+        let (fixture, _) = stage(terminal::PROBE);
+        let objects = dev_shell_inputs(
+            &fixture.closure,
+            &fixture.client,
+            &fixture.store,
+            &BTreeMap::new(),
+            |key| fixture.fetch(key),
+        )
+        .unwrap();
+        let plan = DevShellPlan::new(&fixture.closure, &objects).unwrap();
+        let output = plan.capture_setup(&fixture.prefix).unwrap();
+        assert!(output.status.success(), "{output:?}");
+        return;
+    };
+    terminal::check(&shown, 1);
+}
+
+#[test]
 fn environment_capture_refuses_an_old_bash_and_inputs_relocate_for_the_host() {
     let (fixture, _) = stage("set -eu\nexport answer=40 PATH=\"$nativeBuildInputs\"\n");
     let objects = dev_shell_inputs(

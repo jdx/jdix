@@ -6,7 +6,9 @@
 //! Later calls reuse that record, so shell activation (direnv) never runs
 //! package code.
 use crate::flakeref::{FlakeRef, Installable};
-use crate::realise::{Evaluation, MARKER, Marker, Missing, Prefix, Runtime, Session};
+use crate::realise::{
+    Evaluation, Local, MARKER, Marker, Missing, Prefix, Runtime, Session, Shared,
+};
 use crate::source::Flake;
 use crate::{Error, Result, store};
 use jdix_core::progress::Task;
@@ -175,14 +177,18 @@ impl Captured {
         root.join(&self.prefix)
     }
 
+    /// The entries of one part of [Self::env] by name, whatever order it has them in:
+    /// a crate of the program can enable serde_json's `preserve_order`.
+    fn sorted(&self, part: &str) -> BTreeMap<&String, &Value> {
+        self.env[part].as_object().into_iter().flatten().collect()
+    }
+
     /// Names of the variables that carry code, sorted (see
     /// [jdix_core::is_code_bearing]).
     pub fn code_bearing(&self) -> Vec<&str> {
-        let Some(vars) = self.env["variables"].as_object() else {
-            return Vec::new();
-        };
-        vars.iter()
-            .filter(|(name, var)| code_bearing(name, var))
+        self.sorted("variables")
+            .into_iter()
+            .filter(|&(name, var)| code_bearing(name, var))
             .map(|(name, _)| name.as_str())
             .collect()
     }
@@ -190,11 +196,9 @@ impl Captured {
     /// Names of the variables that steer jdix, mise, Nix or Go, sorted (see
     /// [jdix_core::steers]).
     pub fn steering(&self) -> Vec<&str> {
-        let Some(vars) = self.env["variables"].as_object() else {
-            return Vec::new();
-        };
-        vars.iter()
-            .filter(|(name, var)| steering(name, var, &self.outputs))
+        self.sorted("variables")
+            .into_iter()
+            .filter(|&(name, var)| steering(name, var, &self.outputs))
             .map(|(name, _)| name.as_str())
             .collect()
     }
@@ -242,7 +246,9 @@ impl Captured {
 
     /// The `--json` document. Keys are sorted, as upstream prints them.
     pub fn json(&self) -> String {
-        self.env.to_string()
+        let mut env = self.env.clone();
+        env.sort_all_objects();
+        env.to_string()
     }
 
     /// The Bash script, with outputs under `$PWD/outputs`. It ends by
@@ -271,67 +277,65 @@ impl Captured {
             out += &format!("export {name}=\"$NIX_BUILD_TOP\"\n");
         }
         let local = |text: &str| self.local(cwd, text);
-        if let Some(vars) = self.env["variables"].as_object() {
-            for (name, var) in vars {
-                if NOT_IN_SCRIPT.contains(&name.as_str())
-                    || READ_ONLY.contains(&name.as_str())
-                    || !is_variable_name(name)
-                    || (!hook && name == "shellHook")
-                {
-                    continue;
+        for (name, var) in self.sorted("variables") {
+            if NOT_IN_SCRIPT.contains(&name.as_str())
+                || READ_ONLY.contains(&name.as_str())
+                || !is_variable_name(name)
+                || (!hook && name == "shellHook")
+            {
+                continue;
+            }
+            // Bash before 4 has no associative arrays and evaluates the keys
+            // as numbers, so it leaves them out. `BASH_VERSINFO` is
+            // read-only in every Bash.
+            let associative = var["type"] == "associative";
+            if associative {
+                out += "if [[ ${BASH_VERSINFO[0]} -ge 4 ]]; then\n";
+            }
+            // An integer turns the empty string into a number, whichever
+            // Bash this is and however the variable became one. Then it
+            // gets its own value back. `printf` only fails for a
+            // read-only one, where an assignment would end the script.
+            if !hook {
+                out += &format!(
+                    "nix_saved_value=${{{name}-}}\nif builtin printf -v {name} %s '' 2>/dev/null; then\nif [[ -n ${name} ]]; then {name}=$nix_saved_value; else\n"
+                );
+            }
+            match (var["type"].as_str(), &var["value"]) {
+                (Some("exported"), Value::String(v)) => {
+                    out += &format!("{name}={}\nexport {name}\n", quote(&local(v)));
                 }
-                // Bash before 4 has no associative arrays and evaluates the keys
-                // as numbers, so it leaves them out. `BASH_VERSINFO` is
-                // read-only in every Bash.
-                let associative = var["type"] == "associative";
-                if associative {
-                    out += "if [[ ${BASH_VERSINFO[0]} -ge 4 ]]; then\n";
+                (Some("var"), Value::String(v)) => {
+                    out += &format!("{name}={}\n", quote(&local(v)));
                 }
-                // An integer turns the empty string into a number, whichever
-                // Bash this is and however the variable became one. Then it
-                // gets its own value back. `printf` only fails for a
-                // read-only one, where an assignment would end the script.
-                if !hook {
-                    out += &format!(
-                        "nix_saved_value=${{{name}-}}\nif builtin printf -v {name} %s '' 2>/dev/null; then\nif [[ -n ${name} ]]; then {name}=$nix_saved_value; else\n"
-                    );
-                }
-                match (var["type"].as_str(), &var["value"]) {
-                    (Some("exported"), Value::String(v)) => {
-                        out += &format!("{name}={}\nexport {name}\n", quote(&local(v)));
+                (Some("array"), Value::Array(items)) => {
+                    out += &format!("declare -a {name}=(");
+                    for item in items {
+                        out += &quote(&local(item.as_str().unwrap_or_default()));
+                        out += " ";
                     }
-                    (Some("var"), Value::String(v)) => {
-                        out += &format!("{name}={}\n", quote(&local(v)));
-                    }
-                    (Some("array"), Value::Array(items)) => {
-                        out += &format!("declare -a {name}=(");
-                        for item in items {
-                            out += &quote(&local(item.as_str().unwrap_or_default()));
-                            out += " ";
-                        }
-                        out += ")\n";
-                    }
-                    (Some("associative"), Value::Object(items)) => {
-                        out += &format!("declare -A {name}=(");
-                        for (key, item) in items {
-                            out += &format!(
-                                "[{}]={} ",
-                                quote(key),
-                                quote(&local(item.as_str().unwrap_or_default()))
-                            );
-                        }
-                        out += ")\n";
-                    }
-                    _ if hook && !associative => {}
-                    // Something has to follow the check above.
-                    _ => out += ":\n",
+                    out += ")\n";
                 }
-                if !hook {
-                    out += "fi; fi\n";
+                (Some("associative"), Value::Object(items)) => {
+                    out += &format!("declare -A {name}=(");
+                    for (key, item) in items.iter().collect::<BTreeMap<_, _>>() {
+                        out += &format!(
+                            "[{}]={} ",
+                            quote(key),
+                            quote(&local(item.as_str().unwrap_or_default()))
+                        );
+                    }
+                    out += ")\n";
                 }
-                if associative {
-                    out += "fi\n";
-                }
+                _ if hook && !associative => {}
+                // Something has to follow the check above.
+                _ => out += ":\n",
+            }
+            if !hook {
+                out += "fi; fi\n";
+            }
+            if associative {
+                out += "fi\n";
             }
         }
         if !hook {
@@ -344,10 +348,9 @@ impl Captured {
         // Without the hook, a function called `builtin` is left out: the
         // script, and much shell integration, relies on that command to get
         // past functions.
-        let functions: Vec<_> = self.env["bashFunctions"]
-            .as_object()
+        let functions: Vec<_> = self
+            .sorted("bashFunctions")
             .into_iter()
-            .flatten()
             .filter(|(name, _)| hook || *name != "builtin")
             .collect();
         if !functions.is_empty() {
@@ -436,10 +439,8 @@ impl Captured {
     /// than Bash. `PATH` and `XDG_DATA_DIRS` hold only the shell's entries;
     /// the caller appends the current value.
     pub fn exported(&self, cwd: &Path) -> Vec<(String, String)> {
-        let Some(vars) = self.env["variables"].as_object() else {
-            return Vec::new();
-        };
-        vars.iter()
+        self.sorted("variables")
+            .into_iter()
             .filter(|(name, _)| !NOT_IN_SCRIPT.contains(&name.as_str()) && is_variable_name(name))
             .filter_map(|(name, var)| match (var["type"].as_str(), &var["value"]) {
                 (Some("exported"), Value::String(v)) => Some((name.clone(), self.local(cwd, v))),
@@ -976,12 +977,14 @@ fn dev_shell_plan(
             .map_err(|err| crate::realise::receipt_replay_error(&closure.drv_path, err));
     }
     let substituter = session.substituter();
-    let result = snapshot.dev_shell_recorded_concurrent(
-        closure,
-        &session.client.borrow(),
-        &runtime.store,
-        |key| substituter.get(key),
-    );
+    let result = session.repairing(&runtime.store, || {
+        snapshot.dev_shell_recorded_concurrent(
+            closure,
+            &session.client.borrow(),
+            &runtime.store,
+            |key| substituter.get(key),
+        )
+    });
     substituter.flush_debug(&*session.report);
     match result {
         Ok((plan, receipt)) => {
@@ -992,7 +995,7 @@ fn dev_shell_plan(
             session.report.debug(&format!(
                 "building the development shell's inputs: {substitution}"
             ));
-            local_plan(session, evaluation, fetches)
+            local_plan(session, evaluation, runtime, fetches)
         }
     }
 }
@@ -1000,6 +1003,7 @@ fn dev_shell_plan(
 fn local_plan(
     session: &Session,
     evaluation: &Evaluation,
+    runtime: &Runtime,
     fetches: &jdix_nix_build::LockedFetches<'_, crate::realise::Send>,
 ) -> Result<DevShellPlan> {
     let snapshot = &evaluation.flake.snapshot;
@@ -1020,7 +1024,8 @@ fn local_plan(
         }
     }
     let key = hex::encode(Sha256::digest(closure.drv_path.as_bytes()));
-    let work = session.root.join("local").join(format!("shell-{key}"));
+    let build = format!("shell-{key}");
+    let work = session.root.join("local").join(&build);
     crate::realise::remove_tree(&work)?;
     let (store, builds) = (work.join("store"), work.join("builds"));
     crate::fs::private_dir(&store)?;
@@ -1031,7 +1036,8 @@ fn local_plan(
         .with_public_go_proxy(&go_proxy)
         .with_fixed_builders()
         .with_inputs(inputs)
-        .with_fetches(fetches);
+        .with_fetches(fetches)
+        .with_signed_store(&runtime.store);
     if let Some(cores) = session.settings.cores {
         options = options.with_cores(cores);
     }
@@ -1039,23 +1045,31 @@ fn local_plan(
         options = options.with_max_jobs(max_jobs);
     }
     let substituter = session.substituter();
-    let recorded = snapshot.plan_dev_shell_recorded_concurrent(
-        closure,
-        &session.client.borrow(),
-        jdix_nix_build::BuildDirs::new(&store, &builds),
-        options,
-        |key: &str| substituter.get(key),
-    );
+    let recorded = session.repairing(&runtime.store, || {
+        snapshot.plan_dev_shell_recorded_concurrent(
+            closure,
+            &session.client.borrow(),
+            jdix_nix_build::BuildDirs::new(&store, &builds),
+            options,
+            |key: &str| substituter.get(key),
+        )
+    });
     substituter.flush_debug(&*session.report);
     let recorded = recorded?;
     session.warn_skipped(&evaluation.flake, inputs);
     crate::realise::check_offline_for_plan(session.settings.offline, recorded.plan())?;
     session.check_network_trust(&evaluation.flake, recorded.plan())?;
     crate::realise::announce(&*session.report, recorded.plan());
+    let shared = Shared::new(build, recorded.plan());
     let mut send = session.sender();
     let (plan, _receipt) = session.asking_for_go_modules(&evaluation.flake, |ask| {
         recorded.realize_dev_shell_trusted_choosing(closure, |request| send(request), ask)
     })?;
+    // The next change of the project most likely needs the same objects.
+    runtime.publish_for(
+        &format!("shell-objects:{}", closure.drv_path),
+        &Local::shell(shared),
+    )?;
     Ok(plan)
 }
 
@@ -1249,8 +1263,11 @@ fn record(env: &DevEnvironment, cores: Option<u32>, prefix: String) -> Result<Ca
         .iter()
         .map(|(name, body)| (name.clone(), Value::String(function_body(&logical(body)))))
         .collect();
+    let mut environment = json!({ "bashFunctions": functions, "variables": variables });
+    // The kept record has this order.
+    environment.sort_all_objects();
     Ok(Captured {
-        env: json!({ "bashFunctions": functions, "variables": variables }),
+        env: environment,
         outputs: env
             .outputs
             .iter()
@@ -1413,6 +1430,24 @@ mod tests {
             prefix: "ab".into(),
             origin: None,
         }
+    }
+
+    // `test:json-order` in mise.toml runs this with serde_json's `preserve_order`.
+    #[test]
+    fn json_and_associative_arrays_have_sorted_keys() {
+        let mut shell = captured();
+        shell.env = json!({ "variables": {
+            "map": { "value": { "z": "1", "a": "2" }, "type": "associative" },
+        }, "bashFunctions": {} });
+        assert_eq!(
+            shell.json(),
+            r#"{"bashFunctions":{},"variables":{"map":{"type":"associative","value":{"a":"2","z":"1"}}}}"#
+        );
+        let script = shell.script(Path::new("/work"));
+        assert!(
+            script.contains("declare -A map=(['a']='2' ['z']='1' )"),
+            "{script}"
+        );
     }
 
     #[test]

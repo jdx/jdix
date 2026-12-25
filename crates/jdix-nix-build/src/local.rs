@@ -6,7 +6,7 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, PoisonError};
 
 mod imports;
 mod untracked;
@@ -100,11 +100,11 @@ impl LocalFlake {
         };
         source
             .file(&format!("{prefix}flake.nix"))
-            .map_err(|err| BuildError::Invalid(format!("local flake.nix: {err}")))?;
+            .map_err(|err| BuildError::Invalid(format!("flake.nix: {err}")))?;
         let lock = if has_lock {
             let bytes = source
                 .file(&format!("{prefix}flake.lock"))
-                .map_err(|err| BuildError::Invalid(format!("local flake.lock: {err}")))?;
+                .map_err(|err| BuildError::Invalid(format!("flake.lock: {err}")))?;
             crate::sources::check_lock_size(bytes.len())?;
             std::str::from_utf8(bytes)
                 .map_err(|_| BuildError::Invalid("flake.lock is not UTF-8".into()))?
@@ -139,7 +139,7 @@ impl LocalFlake {
             return Ok(false);
         }
         jdix_nix_eval::verified::requests_submodules(&self.source()?, &self.flake_dir, self.profile)
-            .map_err(|err| BuildError::Invalid(format!("local flake.nix: {err}")))
+            .map_err(|err| BuildError::Invalid(format!("flake.nix: {err}")))
     }
 
     /// Choose resource limits for every evaluation of this snapshot, including
@@ -591,14 +591,14 @@ impl LocalFlake {
         let trace = SourceTrace::new();
         let root = self.bound_source(inputs)?.traced(&trace);
         let snapshot = root.nar_hash().to_owned();
-        let counted = fetcher.map(|inner| Counted {
+        let recorded = fetcher.map(|inner| Recorded {
             inner,
-            used: AtomicBool::new(false),
+            fetches: Mutex::default(),
         });
         let resolved = evaluate(
             &root,
             &trace,
-            counted
+            recorded
                 .as_ref()
                 .map(|fetcher| fetcher as &dyn crate::LockedFetcher),
         )?;
@@ -616,7 +616,10 @@ impl LocalFlake {
                 installable: format!("{installable:?}"),
             },
             overridden: self.has_overrides(),
-            fetched: counted.is_some_and(|fetcher| fetcher.used.into_inner()),
+            fetches: recorded.map_or_else(Vec::new, |fetcher| {
+                let fetches = fetcher.fetches.into_inner();
+                fetches.unwrap_or_else(PoisonError::into_inner)
+            }),
             imported: false,
             incomplete: !inputs.unavailable().is_empty(),
         })
@@ -647,7 +650,7 @@ impl LocalFlake {
     fn bound_source(&self, inputs: &FetchedSources) -> Result<LargeSource<'_>, BuildError> {
         if self.lock != inputs.lock() {
             return Err(BuildError::Invalid(
-                "local flake lock does not match fetched inputs".into(),
+                "flake.lock does not match the fetched inputs".into(),
             ));
         }
         Ok(self.source()?)
@@ -662,7 +665,7 @@ pub struct TracedResolution {
     reads: SourceReads,
     context: TracedContext,
     overridden: bool,
-    fetched: bool,
+    fetches: Vec<TracedFetch>,
     imported: bool,
     incomplete: bool,
 }
@@ -718,25 +721,43 @@ impl TracedResolution {
         self.incomplete
     }
 
-    // Whether evaluated code fetched a locked source, whose metadata
-    // (such as a tarball's lastModified) comes from the fetcher.
-    pub(crate) fn fetched(&self) -> bool {
-        self.fetched
+    // Every source that evaluated code fetched, in order.
+    pub(crate) fn fetches(&self) -> &[TracedFetch] {
+        &self.fetches
     }
 }
 
-// Notes whether evaluated code fetched anything.
-struct Counted<'a> {
-    inner: &'a dyn crate::LockedFetcher,
-    used: AtomicBool,
+// A source that evaluated code fetched, and all that it saw of it. No hash
+// covers the time, so it is kept too.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TracedFetch {
+    pub(crate) request: crate::LockedFetch,
+    // None if the fetch failed.
+    pub(crate) found: Option<(String, u64)>,
 }
 
-impl crate::LockedFetcher for Counted<'_> {
+// Notes what evaluated code fetched.
+struct Recorded<'a> {
+    inner: &'a dyn crate::LockedFetcher,
+    fetches: Mutex<Vec<TracedFetch>>,
+}
+
+impl crate::LockedFetcher for Recorded<'_> {
     fn fetch(
         &self,
         request: &crate::LockedFetch,
     ) -> Result<jdix_nix_eval::verified::FetchedArchive<'_>, String> {
-        self.used.store(true, Ordering::Relaxed);
-        self.inner.fetch(request)
+        let answer = self.inner.fetch(request);
+        self.fetches
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(TracedFetch {
+                request: request.clone(),
+                found: answer
+                    .as_ref()
+                    .ok()
+                    .map(|fetched| (fetched.nar_hash.to_owned(), fetched.last_modified)),
+            });
+        answer
     }
 }

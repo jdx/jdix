@@ -76,6 +76,8 @@ mod go_settings;
 mod local;
 mod output;
 mod paths;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod relay;
 mod runtime;
 mod sandbox;
 mod sources;
@@ -134,11 +136,12 @@ pub use sources::{
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use sources::{
     FetchedFlake, FlakeLocker, LockChange, LockOutcome, LockTarget, Prefetched, fetch_flake,
-    locked_flake_url, prefetch_flake, printable_text, reference_parameters,
+    locked_flake_url, prefetch_flake, reference_parameters,
 };
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use sources::{ShallowGitCache, ShallowGitPolicy, ShallowGitResolution};
 
+use jdix_core::printable;
 use jdix_core::redact::{self, Redacted};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -221,6 +224,90 @@ impl BuildError {
     }
 }
 
+/// The message of [BuildError::Unsupported] or [BuildError::Invalid]. They also carry
+/// the errors about a flake's lock and inputs, where no derivation is involved,
+/// because a new variant would break callers that match all of them.
+///
+/// Such a message quotes names, URLs and other text that a downloaded flake chooses, so
+/// this one place escapes its control characters. Other messages can have lines of a
+/// build log and stay as they are.
+struct Message<'a> {
+    text: &'a str,
+    /// What comes before a message about a derivation.
+    derivation: &'static str,
+    /// What comes before a message about an input.
+    input: &'static str,
+}
+
+impl<'a> Message<'a> {
+    fn new(text: &'a str, derivation: &'static str, input: &'static str) -> Self {
+        Self {
+            text,
+            derivation,
+            input,
+        }
+    }
+}
+
+impl std::fmt::Display for Message<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let text = Redacted(self.text);
+        // jdix's own words that such a message starts with. Text from a flake only
+        // comes after them, or it could choose the prefix.
+        let starts = |words: &[&str]| words.iter().any(|word| self.text.starts_with(word));
+        // Their text has [evaluation_text](sources), which chose the line breaks.
+        let lines = || {
+            let text = text.to_string();
+            let lines = text.split('\n').map(printable::printable_text);
+            lines.collect::<Vec<_>>().join("\n")
+        };
+        if starts(&[
+            "flake.lock: checking flake inputs: ",
+            "flake declarations: ",
+        ]) {
+            return f.write_str(&lines());
+        }
+        if starts(&["flake.nix: error: "]) {
+            return write!(f, "{}{}", self.input, lines());
+        }
+        if starts(&[
+            "flake package: ",
+            "flake dev shell: ",
+            "flake app: ",
+            "flake installable: ",
+        ]) {
+            return write!(f, "{}{}", self.derivation, lines());
+        }
+        let prefix = if starts(&["flake.lock", "the new flake.lock"]) {
+            ""
+        } else if starts(&[
+            "input '",
+            "flake reference '",
+            "flake.nix: ",
+            "source node ",
+            "cached source node ",
+            "missing source node ",
+            "substituted source node ",
+            "cannot lock the dirty Git tree ",
+        ]) {
+            self.input
+        } else {
+            return write!(f, "{}{text}", self.derivation);
+        };
+        write!(
+            f,
+            "{prefix}{}",
+            printable::printable_text(&text.to_string())
+        )
+    }
+}
+
+/// `text` with control characters and text direction marks as escapes, so that
+/// they cannot change what a terminal shows.
+pub fn printable_text(text: &str) -> String {
+    printable::printable_text(text)
+}
+
 /// An error of this crate. Its texts can quote URLs from a flake, a lockfile or
 /// a server, so both `Display` and `Debug` leave out what may be a secret in one.
 #[derive(thiserror::Error)]
@@ -236,13 +323,13 @@ pub enum BuildError {
         #[source]
         source: serde_json::Error,
     },
-    #[error("unsupported derivation: {}", Redacted(.0))]
+    #[error("{}", Message::new(.0, "unsupported derivation: ", "not supported: "))]
     Unsupported(String),
     /// Evaluation failed. The evaluator's error is kept as it is, so a
     /// caller can match [jdix_nix_eval::Error::MissingAttribute].
     #[error(transparent)]
     Eval(jdix_nix_eval::Error),
-    #[error("invalid build input: {}", Redacted(.0))]
+    #[error("{}", Message::new(.0, "invalid build input: ", ""))]
     Invalid(String),
     #[error("private build directory already exists: {0}")]
     Occupied(PathBuf),
@@ -272,7 +359,7 @@ pub enum BuildError {
     Fixed { drv: String, reason: String },
     #[error("binary cache: {}", Redacted(.0))]
     Cache(#[from] jdix_store::Error),
-    #[error("fetching {}: {}", redact::url(.url), Redacted(.source))]
+    #[error("fetching {}: {}", printable::printable_text(&redact::url(.url)), printable::printable_text(&Redacted(.source).to_string()))]
     Fetch {
         url: String,
         #[source]
@@ -281,6 +368,18 @@ pub enum BuildError {
 }
 
 impl BuildError {
+    /// The text inside of an `Unsupported` or `Invalid` error about a source, on one
+    /// line and safe to print. The text itself can have anything from a flake, a lock
+    /// or a server in it.
+    pub(crate) fn reason(&self) -> Option<String> {
+        match self {
+            Self::Unsupported(text) | Self::Invalid(text) => {
+                Some(printable::printable_text(&Redacted(text).to_string()))
+            }
+            _ => None,
+        }
+    }
+
     /// A failed request for `url`, without what may be a secret in it.
     pub(crate) fn fetch(url: &str, source: std::io::Error) -> Self {
         Self::Fetch {
@@ -412,7 +511,8 @@ impl BuildPlan {
         self.directory.join("out")
     }
 
-    /// Run synchronously, inheriting stdout and stderr. The caller must trust
+    /// Run synchronously and copy what the builder prints to stdout and
+    /// stderr. It never gets these streams themselves. The caller must trust
     /// the entire plan, isolate the process as required and prevent concurrent
     /// modification of the store. Builders must wait for their children.
     ///
@@ -456,14 +556,29 @@ impl BuildPlan {
         for name in ["PWD", "NIX_BUILD_TOP", "TMP", "TEMP", "TMPDIR", "TEMPDIR"] {
             command.env(name, &work);
         }
-        let status = if self.isolated {
+        let mut command = if self.isolated {
             self.isolate(&command)?
-                .stdin(Stdio::null())
-                .status()
-                .map_err(SandboxError::Launch)?
         } else {
-            command.stdin(Stdio::null()).status()?
+            command
         };
+        command.stdin(Stdio::null());
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let status = {
+            let mut relay = relay::Relay::new()?;
+            command
+                .stdout(relay.to(std::io::stdout())?)
+                .stderr(relay.to(std::io::stderr())?);
+            command.status()
+        };
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let status = command.status();
+        let status = status.map_err(|error| {
+            if self.isolated {
+                BuildError::from(SandboxError::Launch(error))
+            } else {
+                error.into()
+            }
+        })?;
         if !status.success() {
             return Err(BuildError::Failed(status));
         }

@@ -292,6 +292,13 @@ pub fn asks_about_code() -> bool {
     prompter().can_ask() && std::env::var_os("DIRENV_IN_ENVRC").is_none()
 }
 
+/// JSON for a text that others read. Its keys are sorted, also if a dependency
+/// enables serde_json's `preserve_order`.
+pub fn sorted(mut value: serde_json::Value) -> serde_json::Value {
+    value.sort_all_objects();
+    value
+}
+
 pub fn warn(message: &str) {
     jdix_ui::progress::eprintln(&redact_text(&format!("warning: {message}")));
 }

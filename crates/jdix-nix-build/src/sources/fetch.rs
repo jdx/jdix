@@ -1,5 +1,5 @@
 use crate::BuildError;
-use jdix_core::{progress::Task, redact};
+use jdix_core::{printable, progress::Task, redact};
 use jdix_nix_eval::locked_inputs::{self, FetchPin, Forge, Location};
 use jdix_store::source::{LargeSource, PinnedArchive, TarballLimits, TarballWork};
 use sha2::{Digest, Sha256};
@@ -62,8 +62,7 @@ pub use lock::{
     locked_flake_url, prefetch_flake, reference::reference_parameters,
 };
 pub use locked::{LockedFetchPolicy, LockedFetches};
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-pub use notice::printable_text;
+pub(crate) use notice::{evaluation_text, inputs_text};
 pub use substitute::MissingPaths;
 
 /// Uncompressed NARs for every non-root node of a pinned v7 flake lock,
@@ -283,7 +282,8 @@ impl FetchedSources {
     }
 
     /// Why each input without an archive is unavailable, by node label.
-    /// Empty except after [Self::fetch_available].
+    /// Empty except after [Self::fetch_available]. A reason is safe to print, but a
+    /// label is as the lock has it.
     pub fn unavailable(&self) -> &BTreeMap<String, String> {
         &self.unavailable
     }
@@ -616,7 +616,8 @@ impl FetchedSources {
         let withheld = if self.unavailable.is_empty() {
             BTreeMap::new()
         } else {
-            locked_inputs::withheld(&self.lock, &self.unavailable).map_err(lock_error)?
+            locked_inputs::withheld(&self.lock, &self.unavailable)
+                .map_err(|err| lock_error(&self.lock, err))?
         };
         let labels = self.labels.iter();
         Ok(labels
@@ -675,15 +676,15 @@ fn authenticated_pins(
 ) -> Result<(Pins, BTreeMap<String, String>), BuildError> {
     super::check_lock_size(lock.len())?;
     if Sha256::digest(lock)[..] != lock_sha256 {
-        return Err(BuildError::Invalid("flake lock digest mismatch".into()));
+        return Err(BuildError::Invalid("flake.lock digest mismatch".into()));
     }
     if !set_aside {
-        let pins = locked_inputs::fetch_pins(lock).map_err(lock_error)?;
+        let pins = locked_inputs::fetch_pins(lock).map_err(|err| lock_error(lock, err))?;
         return Ok((pins, BTreeMap::new()));
     }
-    let found = locked_inputs::fetch_available_pins(lock).map_err(lock_error)?;
+    let found = locked_inputs::fetch_available_pins(lock).map_err(|err| lock_error(lock, err))?;
     let reasons = found.unavailable.into_iter();
-    let reasons = reasons.map(|(label, err)| (label, err.to_string()));
+    let reasons = reasons.map(|(label, err)| (label, printable::printable_text(&err.to_string())));
     Ok((found.pins, reasons.collect()))
 }
 
@@ -735,8 +736,48 @@ impl Accept {
     };
 }
 
-fn lock_error(err: locked_inputs::Error) -> BuildError {
-    let message = format!("flake lock: {err}");
+/// What is wrong with `lock`, and with which of its inputs.
+pub(super) fn lock_message(lock: &str, err: &locked_inputs::Error) -> String {
+    let (label, reason) = node_and_reason(err);
+    let Some(label) = label else {
+        return format!("flake.lock: {reason}");
+    };
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let input =
+        lock::downloaded::input_name(&serde_json::from_str(lock).unwrap_or_default(), label);
+    // Elsewhere nothing here reads the inputs of a lock.
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let input = {
+        let _ = lock;
+        format!("node '{label}'")
+    };
+    format!("flake.lock: {input}: {reason}")
+}
+
+// An error of the evaluator has the label of the node, such as `nixpkgs_2`, for which a
+// message has a better name. An error without a label is about the whole lock, or its
+// reason has the labels.
+fn node_and_reason(err: &locked_inputs::Error) -> (Option<&str>, String) {
+    use locked_inputs::Error;
+    let (label, reason) = match err {
+        Error::AtNode { node, error } => (node, error.to_string()),
+        Error::UnsupportedSource(node) => (node, "unsupported locked source".to_owned()),
+        Error::UnsupportedFeature { node, feature } => {
+            (node, format!("unsupported locked source: {feature}"))
+        }
+        Error::InvalidSource(node) => (node, "invalid locked source".to_owned()),
+        Error::Unlocked(node) => (node, "missing narHash or other source pin".to_owned()),
+        other => return (None, other.to_string()),
+    };
+    (Some(label), reason)
+}
+
+fn lock_error(lock: &str, err: locked_inputs::Error) -> BuildError {
+    let message = lock_message(lock, &err);
+    locked_error(message, err)
+}
+
+fn locked_error(message: String, err: locked_inputs::Error) -> BuildError {
     match err {
         locked_inputs::Error::UnsupportedSource(_)
         | locked_inputs::Error::UnsupportedFeature { .. } => BuildError::Unsupported(message),

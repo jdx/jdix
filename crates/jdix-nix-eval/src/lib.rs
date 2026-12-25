@@ -243,6 +243,7 @@ pub use plan::{
 };
 pub use print::{Output, Printed, RenderError};
 
+use jdix_core::printable::{printable_lines, printable_text};
 use std::collections::BTreeMap;
 use std::fmt;
 
@@ -363,6 +364,8 @@ impl Error {
     }
 }
 
+// Shown text is safe to print: names and other text from outside are on one line, with
+// `{:?}` or [printable_text]. Only a `throw` or an `abort` keeps its lines.
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -371,7 +374,8 @@ impl fmt::Display for Error {
             Self::UnavailableInput { input, reason } => {
                 write!(
                     f,
-                    "flake input {input:?} is needed but unavailable: {reason}"
+                    "flake input {input:?} is needed but unavailable: {}",
+                    printable_text(reason)
                 )
             }
             Self::Duplicate(name) => write!(f, "duplicate binding {name:?}"),
@@ -383,7 +387,7 @@ impl fmt::Display for Error {
                     if i > 0 {
                         f.write_str(if i + 1 == paths.len() { " or " } else { ", " })?;
                     }
-                    write!(f, "'{path}'")?;
+                    write!(f, "'{}'", printable_text(path))?;
                 }
                 Ok(())
             }
@@ -404,10 +408,13 @@ impl fmt::Display for Error {
                 f,
                 "Path '{path}' in the repository \"{root}\" is not tracked by Git.\n\
                  To make it visible to Nix, run:\n\ngit -C \"{root}\" add {force}-N \"{path}\"",
+                path = printable_text(path),
                 force = if *ignored { "-f " } else { "" },
-                root = repository.display()
+                root = printable_text(&repository.to_string_lossy())
             ),
-            Self::SourceRead(reason) => write!(f, "reading a verified source: {reason}"),
+            Self::SourceRead(reason) => {
+                write!(f, "reading a verified source: {}", printable_text(reason))
+            }
             Self::Inputs(error) => write!(f, "checking flake inputs: {error}"),
             Self::InvalidLock => {
                 f.write_str("expected a version 7 flake lock with only the root node")
@@ -415,20 +422,22 @@ impl fmt::Display for Error {
             Self::InvalidPackage(reason) => write!(f, "invalid package: {reason}"),
             Self::DivisionByZero => f.write_str("division by zero"),
             Self::Overflow => f.write_str("integer overflow"),
-            Self::Throw(message) => f.write_str(message),
-            Self::PureEval(message) => f.write_str(message),
-            Self::Fetch(message) => write!(f, "fetching {message}"),
+            Self::Throw(message) => f.write_str(&printable_lines(message)),
+            Self::PureEval(message) => f.write_str(&printable_text(message)),
+            Self::Fetch(message) => write!(f, "fetching {}", printable_text(message)),
             Self::FetchUnavailable(request) => write!(
                 f,
-                "fetching {request} during evaluation is not enabled, and the flake lock does not provide it"
+                "fetching {} during evaluation is not enabled, and the flake lock does not provide it",
+                printable_text(request)
             ),
             Self::LookupPath(name) => {
                 write!(
                     f,
-                    "lookup path <{name}> not found: no search path is configured"
+                    "lookup path <{}> not found: no search path is configured",
+                    printable_text(name)
                 )
             }
-            Self::Abort(message) => write!(f, "evaluation aborted: {message}"),
+            Self::Abort(message) => write!(f, "evaluation aborted: {}", printable_lines(message)),
             Self::AssertionFailed => f.write_str("assertion failed"),
             Self::Recursion => f.write_str("infinite recursion"),
             Self::Limit => f.write_str("Nix expression exceeds evaluator limits"),
@@ -437,9 +446,15 @@ impl fmt::Display for Error {
             Self::UnrealizedOutput { drv_path, output } => write!(
                 f,
                 "cannot build '{drv_path}^{output}' during evaluation because the option \
-                 'allow-import-from-derivation' is disabled"
+                 'allow-import-from-derivation' is disabled",
+                drv_path = printable_text(drv_path),
+                output = printable_text(output)
             ),
-            Self::UnsupportedBuiltin(name) => write!(f, "unsupported Nix built-in builtins.{name}"),
+            Self::UnsupportedBuiltin(name) => write!(
+                f,
+                "unsupported Nix built-in builtins.{}",
+                printable_text(name)
+            ),
             Self::At {
                 file,
                 line,
@@ -447,7 +462,8 @@ impl fmt::Display for Error {
                 error,
             } => write!(
                 f,
-                "{error}\n  while evaluating the binding at {file}:{line}:{column}"
+                "{error}\n  while evaluating the binding at {}:{line}:{column}",
+                printable_text(file)
             ),
         }
     }

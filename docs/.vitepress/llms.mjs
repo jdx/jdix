@@ -4,7 +4,12 @@ import { join, relative, resolve } from "node:path";
 function walkMarkdown(dir) {
   const files = [];
   for (const entry of readdirSync(dir, { withFileTypes: true })) {
-    if (entry.name.startsWith(".") || entry.name === "node_modules" || entry.name === "public") {
+    if (
+      entry.name.startsWith(".") ||
+      entry.name === "node_modules" ||
+      entry.name === "public" ||
+      entry.name === "design"
+    ) {
       continue;
     }
     const full = join(dir, entry.name);

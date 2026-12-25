@@ -170,7 +170,7 @@ fn run(
     }
     let mut out = std::io::stdout().lock();
     if cmd.json {
-        writeln!(out, "{}", serde_json::to_string(&entries)?)?;
+        writeln!(out, "{}", super::sorted(entries.into()))?;
     } else if cmd.print_out_paths {
         for b in &built {
             for (_, realised) in &b.outputs {
@@ -342,7 +342,7 @@ fn dry_run(session: &Session, wanted: Vec<Wanted>, as_json: bool) -> Result<()> 
     })?;
     announce_builds(&to_build);
     if as_json {
-        println!("{}", serde_json::to_string(&entries)?);
+        println!("{}", super::sorted(entries.into()));
     }
     Ok(())
 }

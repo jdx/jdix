@@ -76,6 +76,7 @@ impl ClosurePlan {
                 max_jobs: options.max_jobs,
                 fixed_builders: options.fixed_builders,
                 recorded: &[],
+                signed_store: None,
             },
             fetch,
         )
@@ -165,6 +166,7 @@ impl LocalFlake {
                 max_jobs: options.max_jobs,
                 fixed_builders: options.fixed_builders,
                 recorded: &[],
+                signed_store: options.signed_store,
             },
             fetch,
         )
@@ -250,6 +252,7 @@ pub(super) fn stage_with_transport<'a, T: CacheTransport>(
         imported_outputs: closure.imported_outputs.clone(),
         client,
         store,
+        signed_store: store,
         transport,
         objects: BTreeMap::new(),
         verified: Default::default(),
