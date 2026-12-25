@@ -23,6 +23,7 @@ mod fingerprint;
 mod nar;
 mod owner;
 mod replay;
+mod syncs;
 
 pub use claim::Claim;
 
@@ -2453,7 +2454,12 @@ fn stage_archive<R: Read>(
     open: impl FnOnce() -> io::Result<R>,
 ) -> io::Result<Staged> {
     let mut directories = Vec::new();
-    let (stage, tree) = nar::extract(open()?, links, basename.len(), &mut directories, batched)?;
+    let mut syncs = syncs::Syncs::new(batched);
+    let extracted = nar::extract(open()?, links, basename.len(), &mut directories, &mut syncs);
+    let (stage, tree) = match extracted {
+        Ok(extracted) => extracted,
+        Err(error) => return syncs.finish(Err(error)),
+    };
     let mut staged = Staged {
         directories: SealedDirs(directories),
         stage,
@@ -2461,14 +2467,16 @@ fn stage_archive<R: Read>(
         fingerprint: None,
         deferred: BTreeSet::new(),
     };
-    for dir in &staged.directories.0 {
-        // Extraction records directories in postorder. Seal them after the
-        // files and children, before publishing the root.
+    // Extraction records directories in postorder. Seal them after the
+    // files and children, before publishing the root.
+    let sealed = staged.directories.0.iter().try_for_each(|dir| {
         fs::set_permissions(dir, fs::Permissions::from_mode(0o555))?;
         nar::normalize_mtime(dir)?;
-        sync_directory(dir, batched)?;
-    }
-    verify_staged(&mut staged, basename, links, expected)?;
+        syncs.directory(dir)
+    });
+    // Reading the tree back needs no sync, so it can go on beside them.
+    let verified = sealed.and_then(|()| verify_staged(&mut staged, basename, links, expected));
+    syncs.finish(verified)?;
     Ok(staged)
 }
 
@@ -2743,15 +2751,6 @@ fn flush_device(dir: &File, _: bool) -> io::Result<()> {
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn flush_device(_: &File, _: bool) -> io::Result<()> {
     Ok(())
-}
-
-/// Persist a staged directory's entries, unless [flush_device] covers
-/// them.
-fn sync_directory(dir: &Path, batched: bool) -> io::Result<()> {
-    if batched {
-        return Ok(());
-    }
-    Ok(fsync(File::open(dir)?)?)
 }
 
 // The registry validates all paths and matches the exact installed name

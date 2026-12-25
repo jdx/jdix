@@ -10,18 +10,18 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, mpsc};
 use std::thread::{self, JoinHandle};
 
 /// At most this many threads work for one walk.
-pub(super) const MOST_THREADS: usize = 8;
+pub const MOST_THREADS: usize = 8;
 /// At most this many jobs wait or run, however small, so a tree of many
 /// empty files cannot queue a job and its paths for each.
-pub(super) const MOST_JOBS: usize = 8 * MOST_THREADS;
+pub const MOST_JOBS: usize = 8 * MOST_THREADS;
 /// At most this many bytes belong to jobs that wait or run, unless one job
 /// alone has more.
 const MOST_BYTES: usize = 256 << 20;
 
 /// One job. It is given its number.
-pub(super) type Work = Box<dyn FnOnce(usize) -> io::Result<()> + Send>;
+pub type Work = Box<dyn FnOnce(usize) -> io::Result<()> + Send>;
 
-pub(super) struct Ordered {
+pub struct Ordered {
     threads: usize,
     shared: Arc<Shared>,
     jobs: Option<mpsc::Sender<Job>>,
@@ -56,7 +56,7 @@ struct State {
     failed: Option<(usize, io::Error)>,
 }
 
-pub(super) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+pub fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -134,7 +134,7 @@ impl State {
 impl Ordered {
     /// Run jobs on up to `threads` threads, each started once it is needed.
     /// Without any, the caller does each job in turn. `what` names a job.
-    pub(super) fn new(threads: usize, what: &'static str) -> Self {
+    pub fn new(threads: usize, what: &'static str) -> Self {
         let (jobs, receiver) = mpsc::channel();
         Self {
             threads,
@@ -152,26 +152,23 @@ impl Ordered {
     }
 
     /// Name `object` in the errors of the jobs that follow.
-    #[cfg(target_os = "linux")]
-    pub(super) fn object(&mut self, object: &Path) {
+    pub fn object(&mut self, object: &Path) {
         self.object = Some(object.into());
     }
 
     /// The number of the next job.
-    #[cfg(target_os = "linux")]
-    pub(super) fn next(&self) -> usize {
+    pub fn next(&self) -> usize {
         self.next
     }
 
-    #[cfg(target_os = "linux")]
-    pub(super) fn threads(&self) -> usize {
+    pub fn threads(&self) -> usize {
         self.threads
     }
 
     /// Do `work`, which holds up to `bytes` bytes in memory, once fewer than
     /// `most` jobs wait or run. Once any job has failed this returns an
     /// error, which only stops the walk: [Self::finish] has the failure.
-    pub(super) fn run(&mut self, bytes: usize, most: usize, work: Work) -> io::Result<()> {
+    pub fn run(&mut self, bytes: usize, most: usize, work: Work) -> io::Result<()> {
         let mut state = lock(&self.shared.state);
         while state.failed.is_none()
             && state.jobs > 0
@@ -229,21 +226,21 @@ impl Ordered {
 
     /// Take the next number for a job done elsewhere, whose failure is
     /// passed to [Self::fail].
-    pub(super) fn reserve(&mut self) -> usize {
+    pub fn reserve(&mut self) -> usize {
         self.next += 1;
         self.next - 1
     }
 
     /// Record the failure of the job numbered `at` by [Self::reserve], and
     /// return an error that stops the walk.
-    pub(super) fn fail(&self, at: usize, error: io::Error) -> io::Error {
+    pub fn fail(&self, at: usize, error: io::Error) -> io::Error {
         lock(&self.shared.state).fail(at, error);
         self.stopped()
     }
 
     /// Wait until every job is done, and return the failure with the lowest
     /// number, if any, with that number. No job runs after this.
-    pub(super) fn finish(&mut self) -> Option<(usize, io::Error)> {
+    pub fn finish(&mut self) -> Option<(usize, io::Error)> {
         self.jobs.take();
         for worker in self.workers.drain(..) {
             // A panic was recorded as the failure of its job.

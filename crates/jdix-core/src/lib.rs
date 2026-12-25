@@ -4,6 +4,9 @@ mod env_code;
 mod env_steering;
 mod file_lock;
 mod links;
+// Shared by the crates of jdix, no public API.
+#[doc(hidden)]
+pub mod ordered;
 mod policy;
 pub mod printable;
 pub mod progress;
