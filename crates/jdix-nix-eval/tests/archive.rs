@@ -212,7 +212,7 @@ fn explicit_path_strings_use_the_complete_verified_source() {
 fn archive_evaluation_is_bounded_independently_of_the_callers_stack() {
     let nar = fixture();
     let source = LargeSource::verify(&nar, PIN).unwrap();
-    let expr = "let f = n: if n == 0 then 42 else f (n - 1); in f 64";
+    let expr = "let f = n: if n == 0 then 42 else f (n - 1); in f 100";
     assert_eq!(Nix2_36.evaluate(expr), Err(Error::Limit));
     std::thread::scope(|scope| {
         std::thread::Builder::new()
@@ -420,7 +420,7 @@ fn nixpkgs_profile_expands_only_the_selected_call() {
     let source = LargeSource::verify(&nar, PIN).unwrap();
     let large =
         |expr: &str| Nix2_36.evaluate_archive_with_profile(expr, &source, ArchiveProfile::Nixpkgs);
-    let deep = "let f = n: if n == 0 then 2 else f (n - 1); in f 140";
+    let deep = "let f = n: if n == 0 then 2 else f (n - 1); in f 200";
     for expr in [deep, "import ./big + import ./more"] {
         assert_eq!(Nix2_36.evaluate_archive(expr, &source), Err(Error::Limit));
         assert_eq!(large(expr), Ok(Value::Int(2)));

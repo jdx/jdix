@@ -335,9 +335,9 @@ fn deeper_closure_calls_still_have_a_hard_limit() {
         &Error::Limit
     );
     count(560, ClosureProfile::Nixpkgs).unwrap();
-    count(8000, ClosureProfile::Nixpkgs).unwrap();
+    count(20_000, ClosureProfile::Nixpkgs).unwrap();
     assert_eq!(
-        count(8250, ClosureProfile::Nixpkgs).unwrap_err().root(),
+        count(20_500, ClosureProfile::Nixpkgs).unwrap_err().root(),
         &Error::Limit
     );
 }

@@ -342,6 +342,13 @@ pub enum Error {
     /// Archive mount or copy-index capacity is exhausted, distinct from the
     /// evaluator work budget ([Self::Limit]).
     Capacity,
+    /// The thread that evaluates could not start, for example because a limit
+    /// on address space leaves no room for its stack.
+    #[non_exhaustive]
+    Worker {
+        stack_bytes: usize,
+        reason: String,
+    },
     /// A `builtins` attribute this evaluator does not implement, by name.
     UnsupportedBuiltin(String),
     /// An error raised while evaluating the binding defined at a source
@@ -355,6 +362,13 @@ pub enum Error {
 }
 
 impl Error {
+    pub(crate) fn worker(stack_bytes: usize, err: &std::io::Error) -> Self {
+        Self::Worker {
+            stack_bytes,
+            reason: err.to_string(),
+        }
+    }
+
     /// The underlying error, without any source position.
     pub fn root(&self) -> &Error {
         match self {
@@ -454,6 +468,16 @@ impl fmt::Display for Error {
             Self::Recursion => f.write_str("infinite recursion"),
             Self::Limit => f.write_str("Nix expression exceeds evaluator limits"),
             Self::Capacity => f.write_str("Nix archive capacity exceeds evaluator limits"),
+            Self::Worker {
+                stack_bytes,
+                reason,
+            } => write!(
+                f,
+                "cannot start a thread for evaluation, which needs {} MiB of address space for \
+                 its stack: {} (is there a limit on address space or threads, such as ulimit -v?)",
+                stack_bytes >> 20,
+                printable_text(reason)
+            ),
             // Nix 2.36's message with `allow-import-from-derivation = false`.
             Self::UnrealizedOutput { drv_path, output } => write!(
                 f,

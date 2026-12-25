@@ -1138,6 +1138,29 @@ fn every_command_evaluates_deep_recursion() {
     assert!(stderr(&out).contains(LIMIT), "{}", stderr(&out));
 }
 
+/// Evaluation reserves a large stack. A host can refuse that.
+#[cfg(target_os = "linux")]
+#[test]
+fn too_little_address_space_for_evaluation_is_named() {
+    let fx = Fixture::new();
+    // Enough for the program, but not for the stack beside it.
+    let stack_mib = if cfg!(debug_assertions) { 1280 } else { 160 };
+    let out = fx
+        .command("/bin/sh")
+        .arg("-c")
+        .arg(format!("ulimit -v {} && exec \"$@\"", stack_mib << 10))
+        .args(["sh", env!("CARGO_BIN_EXE_jdix"), "eval", "--expr", "1"])
+        .output()
+        .unwrap();
+    let err = stderr(&out);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(
+        err.contains("cannot start a thread for evaluation"),
+        "{err}"
+    );
+    assert!(err.contains("ulimit -v"), "{err}");
+}
+
 #[test]
 fn empty_key_and_substituter_lists() {
     let fx = Fixture::cached();
