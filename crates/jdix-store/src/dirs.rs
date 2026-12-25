@@ -7,12 +7,37 @@ use crate::nar::invalid;
 use rustix::fs::{Mode, OFlags, Stat, fstat, openat};
 use std::fs::File;
 use std::io;
+use std::os::fd::AsFd;
 
 /// A directory's device and inode.
 pub(crate) type Identity = (rustix::fs::Dev, u64);
 
 pub(crate) fn identity(stat: &Stat) -> Identity {
     (stat.st_dev, stat.st_ino)
+}
+
+/// Which mount a descriptor's inode is on. Stat of a mount point already
+/// reports the mounted filesystem, so a directory is compared with its
+/// parent. Without mount IDs (before Linux 5.8, or off Linux) the device
+/// number stands in, which misses a bind mount of the same filesystem.
+pub(crate) fn mount(fd: impl AsFd) -> io::Result<(bool, u64)> {
+    #[cfg(target_os = "linux")]
+    {
+        use rustix::fs::{AtFlags, StatxFlags, statx};
+        use rustix::io::Errno;
+        let flags = AtFlags::EMPTY_PATH | AtFlags::SYMLINK_NOFOLLOW;
+        match statx(&fd, "", flags, StatxFlags::MNT_ID) {
+            Ok(stat)
+                if StatxFlags::from_bits_retain(stat.stx_mask).contains(StatxFlags::MNT_ID) =>
+            {
+                return Ok((true, stat.stx_mnt_id));
+            }
+            // An older container runtime refuses the call instead.
+            Ok(_) | Err(Errno::NOSYS | Errno::PERM) => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok((false, fstat(fd)?.st_dev as u64))
 }
 
 /// The directory above `dir`. It must be the directory `id` names, the one

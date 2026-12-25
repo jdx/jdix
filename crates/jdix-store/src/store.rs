@@ -1469,7 +1469,7 @@ fn install_lock(store: &Path, system: bool) -> io::Result<StoreLock> {
 }
 
 /// Remove abandoned stages from a locked store.
-fn clear_stages(path: &Path) -> io::Result<()> {
+pub(crate) fn clear_stages(path: &Path) -> io::Result<()> {
     let store = File::open(path)?;
     for entry in fs::read_dir(path)? {
         let entry = entry?;
@@ -1477,6 +1477,33 @@ fn clear_stages(path: &Path) -> io::Result<()> {
             && let Some(_lock) = try_lock_stage(&entry.path())?
         {
             claim::remove_stage(&store, &entry.path())?;
+        }
+    }
+    Ok(())
+}
+
+/// Remove what a killed jdix 1.5 or older can have left in a store: the name
+/// that an [anonymous_file] had for a moment where the system can't make one
+/// without. The file is empty for as long as it has the name. Downloads hold
+/// the store shared, so the caller, which holds it exclusively, takes none
+/// away. Anything else stays.
+pub(crate) fn clear_temporary(store: &Path) -> io::Result<()> {
+    for entry in fs::read_dir(store)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let temporary = name
+            .as_encoded_bytes()
+            .strip_prefix(b".tmp")
+            .is_some_and(|random| {
+                random.len() == 6 && random.iter().all(u8::is_ascii_alphanumeric)
+            });
+        if !temporary {
+            continue;
+        }
+        // Links are not followed.
+        let meta = entry.metadata()?;
+        if meta.is_file() && meta.len() == 0 && meta.uid() == rustix::process::geteuid().as_raw() {
+            fs::remove_file(entry.path())?;
         }
     }
     Ok(())
@@ -2902,9 +2929,25 @@ pub(super) fn copy_buffered(mut reader: impl Read, mut writer: impl Write) -> io
     }
 }
 
+/// A file without a name on the filesystem of `store`. Some systems, such as
+/// macOS, can only make one with a name and remove that. This happens in a
+/// stage, which is cleared if the process dies in between.
+fn anonymous_file(store: &Path) -> io::Result<File> {
+    #[cfg(target_os = "linux")]
+    {
+        use rustix::fs::{Mode, OFlags, open};
+        let flags = OFlags::RDWR | OFlags::TMPFILE | OFlags::CLOEXEC;
+        if let Ok(file) = open(store, flags, Mode::RUSR | Mode::WUSR) {
+            return Ok(file.into());
+        }
+    }
+    let stage = Stage::new(store, 40)?;
+    tempfile::tempfile_in(stage.dir.path())
+}
+
 // Spool a compressed transfer of at most `limit` bytes to an anonymous file.
 fn spooled_file(store: &Path, reader: impl Read, limit: u64) -> io::Result<File> {
-    let mut file = tempfile::tempfile_in(store)?;
+    let mut file = anonymous_file(store)?;
     if copy_buffered(reader.take(limit + 1), &mut file)? > limit {
         return Err(invalid("size exceeded"));
     }
@@ -2915,7 +2958,7 @@ fn spooled_file(store: &Path, reader: impl Read, limit: u64) -> io::Result<File>
 // Spool bounded inputs to anonymous files so a partially authenticated NAR
 // is never interpreted as filesystem operations.
 fn verified_file(store: &Path, reader: impl Read, size: u64, expected: &str) -> io::Result<File> {
-    let mut file = tempfile::tempfile_in(store)?;
+    let mut file = anonymous_file(store)?;
     let mut writer = CheckedWriter::new(&mut file, size);
     copy_buffered(reader.take(size + 1), &mut writer)?;
     writer.finish(expected)?;
