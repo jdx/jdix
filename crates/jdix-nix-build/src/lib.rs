@@ -138,8 +138,9 @@ pub use sources::{
 };
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use sources::{
-    FetchedFlake, FlakeLocker, LockChange, LockOutcome, LockTarget, Prefetched, fetch_flake,
-    locked_flake_url, prefetch_flake, reference_parameters,
+    FetchedFlake, FlakeLocker, KeptSource, LockChange, LockOutcome, LockTarget, Prefetched,
+    ReferenceCache, RemoteFlake, fetch_flake, fetch_flake_with, locked_flake_url, prefetch_flake,
+    reference_parameters,
 };
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use sources::{ShallowGitCache, ShallowGitPolicy, ShallowGitResolution};

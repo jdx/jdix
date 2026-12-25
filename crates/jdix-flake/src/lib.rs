@@ -26,6 +26,7 @@ pub mod old_builds;
 pub mod outputs;
 mod projects;
 pub mod realise;
+mod remotes;
 pub mod share;
 pub mod source;
 pub mod store;

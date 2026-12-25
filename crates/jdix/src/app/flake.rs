@@ -24,14 +24,7 @@ pub(super) fn home() -> Option<PathBuf> {
 fn open_flake(ctx: &Context, text: Option<&str>) -> Result<Flake> {
     let flake = flakeref::parse_flake(text.unwrap_or("."), home().as_deref())?;
     if flake.remote_url()?.is_some() {
-        let session = ctx.session_for_lock()?;
-        let mut send = session.sender();
-        Ok(source::open_with(
-            &ctx.report(),
-            ctx.config.warn_dirty,
-            &flake,
-            |request| send(request),
-        )?)
+        Ok(ctx.session_for_lock()?.open_flake(&flake)?)
     } else {
         Ok(source::open(&ctx.report(), ctx.config.warn_dirty, &flake)?)
     }
