@@ -215,6 +215,8 @@ If you didn't expect that, look at who changed `flake.lock`. `jdix update dep` g
 
 Large archives of locked inputs are downloaded and unpacked in the [cache directory](../cli/configuration.md#cache-dir), not in memory, also while `jdix` locks them. One downloaded archive may unpack to 3 GiB on 64-bit systems, and all inputs of a project together to 4 GiB. In the worst case, `jdix` needs up to 8 GiB of temporary disk space there, besides the inputs that stay in the cache. Git inputs, `jdix prefetch` and a flake that you name directly by a remote reference still need the memory for their whole contents. If the disk is full, `jdix` stops with an error that names the directory, and frees what it used. If it had already read or unpacked more than 1 GiB of an input that evaluation does not need, it leaves out that input with a warning instead. A copy of an input with a filter, or of only a part of it, may have 1 GiB.
 
+Every cached input is checked against the hash in `flake.lock` before it is used. If an entry of the cache is damaged, `jdix` says so in one line, fetches the input again and replaces the entry once the new download has the pinned hash. A download with another hash is still an error. Offline, or if the input cannot be fetched, `jdix` stops and names the damaged file, also if evaluation does not need that input. Run the command again with network access, or delete the file.
+
 ### Channels and other moving tarballs
 
 An input can follow a NixOS channel through its tarball instead of `github:NixOS/nixpkgs`:

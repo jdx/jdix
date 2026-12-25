@@ -1,6 +1,7 @@
 //! Downloads for fetches an evaluated expression locks itself, as pure Nix
 //! allows: GitHub and Git commits, and HTTPS tarballs and files with a NAR
 //! hash.
+use super::failure::Failure;
 use super::{Request, SourceCache, cache};
 use crate::derivation::store::store_name;
 use crate::{BuildError, FlakeClosure};
@@ -213,11 +214,36 @@ where
             nar_bytes: budget.nar_bytes.min(LargeSource::MAX_NAR),
             entries: budget.entries,
         };
-        let fetched = match self.cached(request, limits)? {
+        // Names the cached copy, if it is damaged.
+        let mut damaged = None;
+        let noted = |err: BuildError, damaged: &Option<String>| match damaged {
+            Some(place) => {
+                let err = Failure::from(err);
+                let note = super::damaged_note(place, &err);
+                err.with_note(&note).into()
+            }
+            None => err,
+        };
+        let fetched = match self.cached(request, limits, &mut damaged)? {
             Some(fetched) => fetched,
             None => {
-                let mut fetched = download(&mut *send, request, limits)?;
-                self.cache.store(&fetched.nar_hash, fetched.nar())?;
+                let mut fetched =
+                    download(&mut *send, request, limits).map_err(|err| noted(err, &damaged))?;
+                // Contents with another hash than the record's replace nothing.
+                if damaged.is_some()
+                    && let Some((nar_hash, _)) = self.record(request)?
+                    && nar_hash != fetched.nar_hash
+                {
+                    return Err(noted(
+                        BuildError::Invalid(format!(
+                            "cached record for {request} names a different NAR"
+                        )),
+                        &damaged,
+                    ));
+                }
+                self.cache
+                    .store(&fetched.nar_hash, fetched.nar())
+                    .map_err(|err| noted(err.into(), &damaged))?;
                 let record = serde_json::json!({
                     "narHash": fetched.nar_hash,
                     "lastModified": fetched.last_modified,
@@ -258,20 +284,35 @@ where
         &self,
         request: &LockedFetch,
         limits: TarballLimits,
+        damaged: &mut Option<String>,
     ) -> Result<Option<Fetched>, BuildError> {
         let Some((nar_hash, last_modified)) = self.record(request)? else {
             return Ok(None);
         };
-        let Some(reader) = self.cache.open(&nar_hash)? else {
-            return Ok(None);
+        let label = request.to_string();
+        let verified = match self.cache.open(&nar_hash) {
+            Ok(None) => return Ok(None),
+            Ok(Some(reader)) => cache::verify(
+                cache::Cached::Reader(reader),
+                &nar_hash,
+                limits,
+                &label,
+                matches!(request, LockedFetch::File { .. } | LockedFetch::Url { .. }),
+            ),
+            Err(err) if cache::is_damage(&err) => Err(cache::damage(&label, &err)),
+            Err(err) => return Err(err.into()),
         };
-        let (archive, _) = cache::verify(
-            cache::Cached::Reader(reader),
-            &nar_hash,
-            limits,
-            &request.to_string(),
-            matches!(request, LockedFetch::File { .. } | LockedFetch::Url { .. }),
-        )?;
+        let archive = match verified {
+            Ok((archive, _)) => archive,
+            // The record stays, so the new download must have the same hash.
+            Err(err) if err.is_damaged() => {
+                let place = cache::place(self.cache, &nar_hash);
+                cache::report(self.cache, &nar_hash, &label, &place, false);
+                *damaged = Some(place);
+                return Ok(None);
+            }
+            Err(err) => return Err(err.into()),
+        };
         let flat_digest = if let LockedFetch::Url { sha256, .. } = request {
             let nar = archive
                 .resident_nar()

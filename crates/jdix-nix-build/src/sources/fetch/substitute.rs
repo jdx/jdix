@@ -116,9 +116,13 @@ pub(super) fn substitute<R: Read>(
     // Refuse every conflict before the first download.
     let mut missing = Vec::new();
     for (nar_hash, labels) in paths {
-        // The fetch verifies an existing entry and refuses a damaged one.
-        if cache::open(cache, nar_hash, false, false)?.is_some() {
-            continue;
+        // The fetch verifies an existing entry, refuses a damaged one and tells the
+        // cache, which then reports a miss here.
+        match cache::open(cache, nar_hash, false, false) {
+            Ok(None) => {}
+            Ok(Some(_)) => continue,
+            Err(err) if cache::is_damage(&err) => continue,
+            Err(err) => return Err(err.into()),
         }
         let label = labels[0];
         if let Some((git, _)) = pins

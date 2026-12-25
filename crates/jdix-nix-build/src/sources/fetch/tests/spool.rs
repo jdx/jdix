@@ -290,6 +290,41 @@ fn a_large_entry_that_comes_as_a_stream_is_a_miss() {
     assert_eq!(inputs.source("lib").unwrap().nar_hash(), hash);
 }
 
+#[test]
+fn a_damaged_entry_of_a_large_input_is_replaced() {
+    let tarball = github_tarball(&big_flake());
+    let hash = hash_of(&tarball);
+    let lock = lock(&hash);
+    let cache = Spooling::new();
+    let accept = Accept {
+        ordinary: 1 << 20,
+        ..Accept::AVAILABLE
+    };
+    let fetch = |online: bool| {
+        FetchedSources::fetch_inner(&lock, digest(&lock), &cache, accept, 64, |_| {
+            if online {
+                Ok(io::Cursor::new(&tarball))
+            } else {
+                Err(io::ErrorKind::NotConnected.into())
+            }
+        })
+    };
+    fetch(true).unwrap();
+    let path = cache.cache.path(&hash);
+    let mut entry = fs::read(&path).unwrap();
+    let middle = entry.len() / 2;
+    entry[middle] ^= 1;
+    fs::remove_file(&path).unwrap();
+    fs::write(&path, &entry).unwrap();
+    // It is not one that cannot be had, although nothing needs it.
+    let err = fetch(false).err().unwrap();
+    assert!(err.to_string().contains("damaged"), "{err}");
+    assert!(fs::read(&path).unwrap() == entry);
+    let inputs = fetch(true).unwrap();
+    assert_eq!(inputs.downloads(), 1);
+    assert_eq!(inputs.source("lib").unwrap().nar_hash(), hash);
+}
+
 // A lock of "big" and "lib", which both come from GitHub.
 fn two_inputs(big: &str, lib: &str) -> String {
     let mut node = github(big, json!({}));

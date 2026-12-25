@@ -284,6 +284,10 @@ Every local build runs under `/usr/bin/bwrap` with:
 Every local build runs under `/usr/bin/sandbox-exec` with:
 
 - Default-deny profile blocking network access (except for the fixed outputs above), IPC, Mach services (except narrowly scoped derivations requesting `configd`), host files, and process-table sysctls (`kern.proc`)
+- Builds that `jdix` runs at store paths, without network access, may list `/private` and `/tmp`, because some programs open every directory above the one they use, and these builds are below `/private/tmp`. Nothing else can list either directory: not builds with network access, not the recorded setup of a development shell, and not builds that a Rust program starts with `BuildPlan` or `RelocatedBuildGraph`.
+  - *Visible:* the names of the entries directly in these two directories, and all details that macOS gives when listing them, such as type, size, times, owner, permissions, Finder info, whether there are extended attributes, and how many entries a subdirectory has. None of the rules we tried hides them.
+  - *Closed:* file contents, link targets, the names in subdirectories such as `/private/etc`, access control lists, and the names and values of extended attributes. A build cannot change or create an entry in the two directories, apart from its own files.
+  - A build can save these names and details in its output, and a build with network access can use that output.
 - Signals restricted to processes in the same sandbox (a build can still probe whether a PID exists)
 - All filesystem paths passed strictly as `-D` parameters rather than interpolated into profile text
 - `/usr/bin/env` trampoline to pass derivation variables safely across SIP
