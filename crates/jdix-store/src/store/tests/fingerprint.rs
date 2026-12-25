@@ -15,10 +15,14 @@ impl Fixture {
 
     /// A store at the path `store` gives for a fresh temporary directory.
     fn at(store: impl FnOnce(&Path) -> PathBuf) -> Self {
+        Self::holding(&tree("bin", "bin"), store)
+    }
+
+    /// As [Self::at], with the object `bytes`, a NAR.
+    fn holding(bytes: &[u8], store: impl FnOnce(&Path) -> PathBuf) -> Self {
         let temp = tempfile::tempdir().unwrap();
         let store = store(temp.path());
-        let bytes = tree("bin", "bin");
-        let cache = Cache::new(&bytes, &bytes);
+        let cache = Cache::new(bytes, bytes);
         let fixture = Self {
             _temp: temp,
             store,
@@ -1257,6 +1261,8 @@ fn a_damaged_object_is_replaced_only_by_a_verified_one() {
     let stays = || {
         assert_eq!(fs::read(&bin).unwrap(), b"DATA");
         assert_eq!(fs::read_dir(&fixture.store).unwrap().count(), 1);
+        let mode = fixture.object().metadata().unwrap().mode();
+        assert_eq!(mode & 0o777, 0o555);
         assert!(fixture.install().is_err());
     };
     let bad: [Fetch; 4] = [&no_narinfo, &no_archive, &cut, &unsigned];
@@ -1264,18 +1270,177 @@ fn a_damaged_object_is_replaced_only_by_a_verified_one() {
         assert!(replace(fetch).is_err());
         stays();
     }
-    FAIL_REPLACING.set(true);
+    REPLACING.set(Replacing::FailMove);
     let err = replace(&one).unwrap_err().to_string();
     assert!(err.contains("stopped while replacing"), "{err}");
     stays();
+    for how in [Replacing::Normal, Replacing::NoSwap, Replacing::FailSync] {
+        Fixture::settle();
+        fixture.edit(b"DATA");
+        assert!(fixture.install().is_err());
+        REPLACING.set(how);
+        // An error after the swap says so, as the new object is in place.
+        let replaced = replace(&one).unwrap();
+        assert_eq!(replaced.unsynced.is_some(), how == Replacing::FailSync);
+        assert_eq!(fs::read(&bin).unwrap(), b"data");
+        assert_eq!(fs::read_dir(&fixture.store).unwrap().count(), 1);
+        assert_eq!(fixture.reuse().unwrap(), 0);
+    }
+    REPLACING.set(Replacing::Normal);
+    // A file in place of the directory, too.
+    fs::set_permissions(fixture.object(), fs::Permissions::from_mode(0o755)).unwrap();
+    fs::remove_dir_all(fixture.object()).unwrap();
+    fs::write(fixture.object(), "file").unwrap();
     replace(&one).unwrap();
-    assert_eq!(fs::read(&bin).unwrap(), b"data");
-    assert_eq!(fs::read_dir(&fixture.store).unwrap().count(), 1);
     assert_eq!(fixture.reuse().unwrap(), 0);
     // It replaces only what is there.
     assert!(remove_damaged(&fixture.store, &root).unwrap());
     assert!(replace(&one).is_err());
     assert!(!fixture.object().exists());
+}
+
+/// The swap can succeed and sealing the new object again fail. It is sealed
+/// then, or the replacement fails. What was there goes in any case, and what its
+/// links lead to stays as it is.
+#[test]
+fn a_new_object_is_sealed_after_an_error_that_followed_the_swap() {
+    #[rustfmt::skip]
+    let bytes = nar(&[
+        "(", "type", "directory",
+        "entry", "(", "name", "bin", "node",
+        "(", "type", "regular", "executable", "", "contents", "data", ")", ")",
+        "entry", "(", "name", "share", "node", "(", "type", "directory", ")", ")",
+        ")",
+    ]);
+    let fixture = Fixture::holding(&bytes, |temp| temp.join("store"));
+    let root = format!("{PREFIX}{NAME}");
+    let one = |key: &str| Ok(fixture.cache.fetch(key));
+    let client = &fixture.cache.client;
+    let outside = tempfile::tempdir().unwrap();
+    fs::set_permissions(outside.path(), fs::Permissions::from_mode(0o750)).unwrap();
+    let mode = |path: &Path| path.metadata().unwrap().mode() & 0o777;
+    let object = fixture.object();
+    for old in ["sealed", "link inside", "file"] {
+        for how in [Replacing::Normal, Replacing::NoSwap, Replacing::FailSeal] {
+            Fixture::settle();
+            if old == "sealed" {
+                fixture.edit(b"DATA");
+            } else {
+                make_writable(&object, 0).unwrap();
+                fs::remove_dir_all(&object).unwrap();
+            }
+            match old {
+                "sealed" => {}
+                "file" => fs::write(&object, "file").unwrap(),
+                _ => {
+                    // Where the new object has a directory.
+                    fs::create_dir(&object).unwrap();
+                    symlink(outside.path(), object.join("share")).unwrap();
+                    fs::set_permissions(&object, fs::Permissions::from_mode(0o555)).unwrap();
+                }
+            }
+            assert!(fixture.install().is_err());
+            super::FAIL_RESEAL.set(true);
+            REPLACING.set(how);
+            let replaced = client.replace_damaged(&fixture.store, &root, one);
+            super::FAIL_RESEAL.set(false);
+            REPLACING.set(Replacing::Normal);
+            assert_eq!(fs::read_dir(&fixture.store).unwrap().count(), 1, "{old}");
+            assert_eq!(mode(outside.path()), 0o750);
+            assert_eq!(fs::read(object.join("bin")).unwrap(), b"data");
+            if how == Replacing::FailSeal {
+                let err = replaced.unwrap_err().to_string();
+                assert!(err.contains("could not seal it at all"), "{err}");
+                assert_eq!(mode(&object), 0o755);
+                // No one takes it for the object, and a repair can go on.
+                assert!(fixture.install().is_err());
+                client.replace_damaged(&fixture.store, &root, one).unwrap();
+            } else {
+                assert!(replaced.unwrap().unsynced.is_none());
+            }
+            assert_eq!(mode(&object), 0o555);
+            fixture.reuse().unwrap();
+        }
+    }
+}
+
+/// If the process dies after the swap, the old one has a stage's name. A repair
+/// and a collection remove it, whatever it is, and nothing that it links to.
+#[test]
+fn what_a_swap_took_out_is_removed_later() {
+    let fixture = Fixture::new();
+    let root = format!("{PREFIX}{NAME}");
+    let one = |key: &str| Ok(fixture.cache.fetch(key));
+    let replace = || {
+        let client = &fixture.cache.client;
+        client.replace_damaged(&fixture.store, &root, one)
+    };
+    let outside = tempfile::tempdir().unwrap();
+    let mine = outside.path().join("mine");
+    fs::write(&mine, "mine").unwrap();
+    let entries = || fs::read_dir(&fixture.store).unwrap().count();
+    let collect = || {
+        let policy = crate::gc::AutoGcPolicy {
+            interval_secs: 0,
+            ..Default::default()
+        };
+        let live = || Ok(BTreeSet::from([root.clone()]));
+        crate::gc::auto_collect_garbage(&fixture.store, &policy, live).unwrap();
+    };
+    for collected in [false, true] {
+        for old in ["file", "link", "link to a directory"] {
+            make_writable(&fixture.object(), 0).unwrap();
+            fs::remove_dir_all(fixture.object()).unwrap();
+            match old {
+                "file" => fs::write(fixture.object(), "file").unwrap(),
+                "link" => symlink(&mine, fixture.object()).unwrap(),
+                _ => symlink(outside.path(), fixture.object()).unwrap(),
+            }
+            REPLACING.set(Replacing::DieAfterSwap);
+            assert!(replace().unwrap().unsynced.is_some());
+            REPLACING.set(Replacing::Normal);
+            assert_eq!(entries(), 2, "{old}");
+            assert_eq!(fixture.reuse().unwrap(), 0);
+            // Another name is not ours.
+            let other = fixture.store.join(".mise-pkg-stage-notes.txt");
+            fs::write(&other, "").unwrap();
+            if collected {
+                collect();
+            } else {
+                replace().unwrap();
+            }
+            assert!(other.exists());
+            fs::remove_file(other).unwrap();
+            assert_eq!(entries(), 1, "{old}");
+            assert_eq!(fs::read(&mine).unwrap(), b"mine");
+        }
+    }
+}
+
+/// Whoever looks finds an object at the path all the time.
+#[test]
+fn a_replacement_leaves_no_gap() {
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    let fixture = Fixture::new();
+    let root = format!("{PREFIX}{NAME}");
+    let one = |key: &str| Ok(fixture.cache.fetch(key));
+    let (path, done) = (fixture.object(), AtomicBool::new(false));
+    let gaps = std::thread::scope(|scope| {
+        let watch = scope.spawn(|| {
+            let mut gaps = 0;
+            while !done.load(Relaxed) {
+                gaps += usize::from(path.symlink_metadata().is_err());
+            }
+            gaps
+        });
+        for _ in 0..100 {
+            let client = &fixture.cache.client;
+            client.replace_damaged(&fixture.store, &root, one).unwrap();
+        }
+        done.store(true, Relaxed);
+        watch.join().unwrap()
+    });
+    assert_eq!(gaps, 0);
 }
 
 /// If the process dies while it removes an object, the object is already gone

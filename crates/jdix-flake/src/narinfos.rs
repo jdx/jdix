@@ -261,21 +261,12 @@ fn merged(new: &str, kept: &str) -> Option<String> {
     (both != new && both.len() as u64 <= MAX_NARINFO_SIZE).then_some(both)
 }
 
-/// What a signature covers, each exactly as it is in the text. None if one is
-/// missing or there twice.
-fn signed_fields(text: &str) -> Option<[&str; 4]> {
-    let mut fields = [None; 4];
-    for line in text.lines() {
-        let (name, value) = line.split_once(": ")?;
-        let names = ["StorePath", "NarHash", "NarSize", "References"];
-        if let Some(at) = names.iter().position(|field| *field == name)
-            && fields[at].replace(value).is_some()
-        {
-            return None;
-        }
-    }
-    let [path, hash, size, references] = fields;
-    Some([path?, hash?, size?, references.unwrap_or("")])
+/// What a signature covers, however the text spells it: caches write a hash in
+/// hex or in Nix's base 32, and the references in any order. A reader brings
+/// them into one form before it checks a signature, so one fits either text.
+fn signed_fields(text: &str) -> Option<(String, String, u64, Vec<String>)> {
+    let (path, info) = crate::metadata::parse_narinfo(text, 0)?;
+    Some((path, info.nar_hash, info.nar_size, info.references))
 }
 
 fn same_lines(a: &str, b: &str) -> bool {
@@ -460,6 +451,17 @@ mod tests {
         narinfos.keep(&first, bytes(&one)).unwrap();
         narinfos.keep(&second, bytes(&two)).unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), before);
+        // Another spelling of the same fields doesn't matter.
+        let zeros = |digits| format!("NarHash: sha256:{}", "0".repeat(digits));
+        let hex = two[0].1.replace(&zeros(52), &zeros(64));
+        assert_ne!(hex, two[0].1);
+        for (kept, client, new) in [(&one[0].1, &second, &hex), (&hex, &first, &one[0].1)] {
+            fs::write(&path, kept).unwrap();
+            let new = [(key.clone(), new.clone())];
+            narinfos.keep(client, bytes(&new)).unwrap();
+            assert!(usable(&first) && usable(&second));
+        }
+        fs::write(&path, &before).unwrap();
         // A client keeps only what it trusts itself.
         narinfos
             .keep(&first, bytes(&signed_by(9, &[&hash]).1))

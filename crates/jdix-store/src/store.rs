@@ -422,6 +422,9 @@ fn hold_for_repair(store: &Path, store_path: &str) -> io::Result<(PathBuf, Store
         ));
     }
     clear_stages(&store)?;
+    for entry in fs::read_dir(&store)? {
+        clear_swapped(&entry?)?;
+    }
     Ok((store, activity))
 }
 
@@ -444,7 +447,14 @@ impl Client {
     /// install refused, with a new download. Unlike with [remove_damaged], the
     /// old one stays until the new one is complete and has the contents that a
     /// trusted key signed. `fetch` gets the key of the narinfo, then that of
-    /// the archive. On an error, the object is still there.
+    /// the archive. On an error, the old object is still there, unless the new
+    /// one took its place and could not be made read-only. An install refuses
+    /// that one, too.
+    ///
+    /// The two change places in one step, so that a process that dies leaves
+    /// either. A file system that can't do that needs two steps: if the process
+    /// dies between them, the object is missing, and the next install downloads
+    /// it.
     ///
     /// Locks and refuses the same as [remove_damaged].
     pub fn replace_damaged<R: Read>(
@@ -452,7 +462,7 @@ impl Client {
         store: &Path,
         store_path: &str,
         mut fetch: impl FnMut(&str) -> io::Result<R>,
-    ) -> Result<(), Error> {
+    ) -> Result<Replaced, Error> {
         let local = |source| Error::Store {
             path: store_path.to_owned(),
             source,
@@ -482,6 +492,16 @@ impl Client {
     }
 }
 
+/// What [Client::replace_damaged] did.
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct Replaced {
+    /// Why the store could not be synced after that. The new object is at its
+    /// path and its contents are on disk, but after a power loss the old one
+    /// can be back.
+    pub unsynced: Option<io::Error>,
+}
+
 /// [Client::replace_damaged] for an object that the caller authenticated and
 /// whose `store` it holds.
 fn replace_object<R: Read>(
@@ -489,7 +509,7 @@ fn replace_object<R: Read>(
     name: &str,
     object: &Object,
     fetch: &mut impl FnMut(&str) -> io::Result<R>,
-) -> io::Result<()> {
+) -> io::Result<Replaced> {
     let path = store.join(name);
     let links = nar::Links {
         store,
@@ -505,50 +525,167 @@ fn replace_object<R: Read>(
     let staged = stage_one(object, name, &links, fetch, &budget, batched)?;
     flush_device(&store_dir, batched)?;
 
-    // Only now the old one leaves its path, into a stage of its own.
-    let old = Stage::new(store, 40)?;
-    let aside = old.dir.path().join("old");
-    if path.symlink_metadata()?.is_dir() {
-        // Moving a directory to another parent needs write access to it.
+    fingerprint::forget_one(store, name)?;
+    let new = staged.tree.symlink_metadata()?;
+    let old = path.symlink_metadata()?;
+    if old.is_dir() {
+        // Moving a directory to another parent needs write access to it, and
+        // on macOS 15 any move does.
         fs::set_permissions(&path, fs::Permissions::from_mode(0o700))?;
     }
-    fingerprint::forget_one(store, name)?;
-    fs::rename(&path, &aside)?;
-    let expected = (object.nar_size, object.nar_hash.as_str());
+    let replaced = match swap_staged(staged, &path, &store_dir) {
+        Ok(result) => result,
+        Err(staged) => {
+            let expected = (object.nar_size, object.nar_hash.as_str());
+            move_aside(*staged, &path, &links, expected, &store_dir)
+        }
+    };
+    let Err(error) = replaced else {
+        return Ok(Replaced { unsynced: None });
+    };
+    // Some errors follow the move.
+    let now = path.symlink_metadata()?;
+    if (now.dev(), now.ino()) == (new.dev(), new.ino()) {
+        let unsynced = match now.is_dir() && now.mode() != new.mode() {
+            true => {
+                seal_moved(&path, &new)?;
+                sync_store(&store_dir).err()
+            }
+            false => Some(error),
+        };
+        return Ok(Replaced { unsynced });
+    }
+    if old.is_dir() {
+        // Seal it again. It is damaged either way.
+        let _ = fs::set_permissions(&path, old.permissions());
+    }
+    Err(error)
+}
+
+/// Seal the directory `new` at `path`, which was opened up to be moved there. No
+/// one may take it for an object before that.
+fn seal_moved(path: &Path, new: &fs::Metadata) -> io::Result<()> {
+    use rustix::fs::{Mode, OFlags, fchmod, open};
+    #[cfg(test)]
+    if REPLACING.get() == Replacing::FailSeal {
+        return Err(invalid("could not seal it at all"));
+    }
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let tree = File::from(open(path, flags, Mode::empty())?);
+    let meta = tree.metadata()?;
+    if (meta.dev(), meta.ino()) != (new.dev(), new.ino()) {
+        return Err(invalid("the new object was replaced"));
+    }
+    fchmod(&tree, Mode::from_raw_mode(new.mode() as _))?;
+    tree.sync_all()
+}
+
+/// Put a verified and flushed tree at `path` in one step, and remove what was
+/// there. Gives the tree back if the file system can't do that.
+fn swap_staged(
+    mut staged: Staged,
+    path: &Path,
+    store_dir: &File,
+) -> Result<io::Result<()>, Box<Staged>> {
+    #[cfg(test)]
+    if REPLACING.get() == Replacing::NoSwap || REPLACING.get() == Replacing::FailMove {
+        return Err(Box::new(staged));
+    }
+    // The stage's lock is on the tree itself if that is a directory.
+    let swapped = jdix_core::sealed::exchange_paths_locked(&staged.stage.lock, &staged.tree, path);
+    #[cfg(test)]
+    let swapped = swapped.and_then(|()| match tests::FAIL_RESEAL.get() {
+        true => fs::set_permissions(path, fs::Permissions::from_mode(0o755))
+            .and(Err(io::Error::other("could not seal it again"))),
+        false => Ok(()),
+    });
+    if let Err(error) = &swapped
+        && error.kind() == io::ErrorKind::Unsupported
+    {
+        return Err(Box::new(staged));
+    }
+    // An error can follow the swap too. So the stage has either tree now, and
+    // making its directories writable by path could follow links of the old one.
+    staged.directories.0.clear();
+    let synced = swapped.and_then(|()| {
+        if let Some(fingerprint) = staged.fingerprint.take() {
+            fingerprint::record_published(fingerprint, path);
+        }
+        sync_store(store_dir)
+    });
+    #[cfg(test)]
+    let synced = match REPLACING.get() {
+        Replacing::FailSync => Err(invalid("could not sync")),
+        _ => synced,
+    };
+    // What stays of the old one, a later install clears, or if it is no
+    // directory, a repair or collection.
+    let Stage { dir, lock: _lock } = staged.stage;
+    #[cfg(test)]
+    if REPLACING.get() == Replacing::DieAfterSwap {
+        let _ = dir.keep();
+        return Ok(Err(invalid("stopped after the swap")));
+    }
+    let _ = claim::remove_stage(store_dir, &dir.keep());
+    Ok(synced)
+}
+
+/// As [swap_staged] in two steps, for a file system that can't swap. If this
+/// process is killed between them, the object is missing and gets downloaded.
+fn move_aside(
+    staged: Staged,
+    path: &Path,
+    links: &nar::Links,
+    expected: (u64, &str),
+    store_dir: &File,
+) -> io::Result<()> {
+    let old = Stage::new(links.store, 40)?;
+    let aside = old.dir.path().join("old");
+    jdix_core::sealed::rename(path, &aside)?;
+    let admit = || {
+        #[cfg(test)]
+        if REPLACING.get() == Replacing::FailMove {
+            return Err(invalid("stopped while replacing"));
+        }
+        Ok(())
+    };
     let published = publish_staged(
         staged,
-        &path,
-        &links,
+        path,
+        links,
         expected,
         false,
-        (&store_dir, false),
-        || {
-            #[cfg(test)]
-            if FAIL_REPLACING.take() {
-                return Err(invalid("stopped while replacing"));
-            }
-            Ok(())
-        },
+        (store_dir, false),
+        admit,
     );
-    if let Err(error) = published {
-        if path.symlink_metadata().is_err() {
-            fs::rename(&aside, &path)?;
-        }
-        return Err(error);
+    if published.is_err() && path.symlink_metadata().is_err() {
+        jdix_core::sealed::rename(&aside, path)?;
     }
-    // It is at its path and synced. What stays of the old one, a later install
-    // clears.
     let Stage { dir, lock: _lock } = old;
-    let _ = claim::remove_stage(&store_dir, &dir.keep());
-    Ok(())
+    let _ = claim::remove_stage(store_dir, &dir.keep());
+    published.map(drop)
+}
+
+/// What a test makes of [Client::replace_damaged].
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq)]
+enum Replacing {
+    Normal,
+    /// Act as a file system that can't swap.
+    NoSwap,
+    /// As [Self::NoSwap], and fail with the old object moved aside.
+    FailMove,
+    FailSync,
+    /// Fail to seal the new object after an error that followed the move.
+    FailSeal,
+    DieAfterSwap,
 }
 
 #[cfg(test)]
 thread_local! {
     /// Make the next [remove_damaged] on this thread stop halfway.
     static CRASH_REMOVING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// Make the next [Client::replace_damaged] on this thread fail to publish.
-    static FAIL_REPLACING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static REPLACING: std::cell::Cell<Replacing> = const { std::cell::Cell::new(Replacing::Normal) };
 }
 
 /// Publish a local object, such as a build output, verbatim at
@@ -1339,6 +1476,20 @@ fn clear_stages(path: &Path) -> io::Result<()> {
             && let Some(_lock) = try_lock_stage(&entry.path())?
         {
             claim::remove_stage(&store, &entry.path())?;
+        }
+    }
+    Ok(())
+}
+
+/// Remove `entry` of a store if it has a stage's name but is no directory: what
+/// [swap_staged] took out, if its process died then. Links are not followed, and
+/// a file of another user stays. No lock is on the entry itself, so the caller
+/// holds the store exclusively.
+pub(crate) fn clear_swapped(entry: &fs::DirEntry) -> io::Result<()> {
+    if is_stage_name(&entry.file_name()) {
+        let meta = entry.metadata()?;
+        if !meta.is_dir() && meta.uid() == rustix::process::geteuid().as_raw() {
+            fs::remove_file(entry.path())?;
         }
     }
     Ok(())

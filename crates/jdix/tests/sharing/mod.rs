@@ -260,12 +260,19 @@ fn a_damaged_object_is_downloaded_again() {
     // Without the archive there is no build, and none with wrong contents. Once
     // it is back, the next build works again.
     damage(&fx);
+    let bad = fs::read(data(&fx)).unwrap();
     archives(&fx, false);
-    edit(&fx, "third");
-    for _ in 0..2 {
-        let out = build(&fx);
-        assert_ne!(out.status.code(), Some(0));
-        assert_eq!(stdout(&out), "");
+    for text in ["second", "third"] {
+        edit(&fx, text);
+        for _ in 0..2 {
+            let out = build(&fx);
+            assert_ne!(out.status.code(), Some(0));
+            assert_eq!(stdout(&out), "");
+            let err = stderr(&out);
+            assert!(err.contains("could not download it again"), "{err}");
+            // The old object stays until there is a new one.
+            assert_eq!(fs::read(data(&fx)).unwrap(), bad);
+        }
     }
     archives(&fx, true);
     assert_eq!(text(&build(&fx)), "third\n");

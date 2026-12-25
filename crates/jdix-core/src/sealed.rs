@@ -67,6 +67,26 @@ pub fn rename_path_noreplace_locked(lock: &FileLock, from: &Path, to: &Path) -> 
     })
 }
 
+#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+/// Swap `new` and `old` in one step, so that neither name is ever free. As for
+/// [rename_path_noreplace_locked], the caller holds `lock` on `new`, which can
+/// be a sealed directory and then stays one. If `old` is a directory, its owner
+/// must be able to write in it.
+///
+/// Unsupported if the file system or the kernel can't do that, and then nothing
+/// has moved. Another error can also follow the swap, if `new` could not be
+/// sealed again.
+pub fn exchange_paths_locked(lock: &FileLock, new: &Path, old: &Path) -> io::Result<()> {
+    use rustix::io::Errno;
+    retrying_unsealed(CWD, new, Some(lock), || {
+        renameat_with(CWD, new, CWD, old, RenameFlags::EXCHANGE).map_err(|error| match error {
+            // Linux says INVAL of a file system without it.
+            Errno::INVAL | Errno::NOSYS | Errno::NOTSUP => io::ErrorKind::Unsupported.into(),
+            error => error.into(),
+        })
+    })
+}
+
 /// [std::fs::rename], where what moves may be a sealed directory.
 pub fn rename(from: &Path, to: &Path) -> io::Result<()> {
     retrying_unsealed(CWD, from, None, || std::fs::rename(from, to))
@@ -243,6 +263,34 @@ mod tests {
         assert!(!from.exists());
         assert_eq!(mode(&to), 0o555);
         wait_until_sealed(&to);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+    #[test]
+    fn a_sealed_directory_is_swapped_for_anything_and_stays_sealed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (new, old) = (dir.path().join("new"), dir.path().join("old"));
+        for file in [false, true] {
+            sealed(&new);
+            if file {
+                fs::write(&old, "old").unwrap();
+            } else {
+                fs::create_dir(&old).unwrap();
+                fs::write(old.join("old"), "").unwrap();
+            }
+            let lock = FileLock::try_exclusive(fs::File::open(&new).unwrap()).unwrap();
+            exchange_paths_locked(&lock, &new, &old).unwrap();
+            assert_eq!(mode(&old), 0o555);
+            assert!(if file {
+                new.is_file()
+            } else {
+                new.join("old").exists()
+            });
+            drop(lock);
+            fs::remove_dir(&old).unwrap();
+            let _ = fs::remove_dir_all(&new);
+            let _ = fs::remove_file(&new);
+        }
     }
 
     #[test]
