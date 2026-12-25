@@ -1,4 +1,5 @@
 use super::*;
+use crate::nar;
 use crate::source::{Entry, nar_from_directory, nar_hash};
 use std::fs;
 use std::io::{Seek, SeekFrom, Write};
@@ -250,4 +251,62 @@ fn a_reader_returns_the_checked_bytes_in_order() {
     assert!(read.len() <= at && nar.starts_with(&read));
     file.set_len(at as u64).unwrap();
     assert!(lazy.reader().read_to_end(&mut Vec::new()).is_err());
+}
+
+#[test]
+fn an_archive_over_the_memory_limit_is_only_read_from_its_file() {
+    if LargeSource::MAX_FILE_NAR == LargeSource::MAX_NAR {
+        return;
+    }
+    // One file of zeros, which takes no disk space.
+    let zeros = LargeSource::MAX_NAR as u64;
+    let mut start = Vec::new();
+    for part in [
+        nar::MAGIC,
+        b"(",
+        b"type",
+        b"directory",
+        b"entry",
+        b"(",
+        b"name",
+        b"zeros",
+        b"node",
+        b"(",
+        b"type",
+        b"regular",
+        b"contents",
+    ] {
+        nar::write_string(&mut start, part).unwrap();
+    }
+    start.extend_from_slice(&zeros.to_le_bytes());
+    let mut end = Vec::new();
+    for _ in 0..3 {
+        nar::write_string(&mut end, b")").unwrap();
+    }
+    let mut file = tempfile::tempfile().unwrap();
+    file.write_all(&start).unwrap();
+    file.seek(SeekFrom::Current(zeros as i64)).unwrap();
+    file.write_all(&end).unwrap();
+    let open = || file.try_clone().unwrap();
+
+    let most = TarballLimits {
+        nar_bytes: usize::MAX,
+        entries: usize::MAX,
+    };
+    let archive = most.read_spooled(open(), None).unwrap();
+    assert!(archive.nar_size() > LargeSource::MAX_NAR);
+    let pin = archive.nar_hash();
+    let archive = most.read_large_nar_file(open(), &pin).unwrap();
+    assert!(!archive.is_resident());
+    assert_eq!(archive.entries(), 2);
+    // Neither the default limits nor the older function allow it.
+    for result in [
+        most.read_nar_file(open(), &pin),
+        TarballLimits::default().read_large_nar_file(open(), &pin),
+    ] {
+        let Err(ReadNarError::Invalid(err)) = result else {
+            panic!("expected a limit")
+        };
+        assert!(LimitExceeded::is_in(&err), "{err}");
+    }
 }

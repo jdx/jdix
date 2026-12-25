@@ -90,7 +90,7 @@ pub struct Contents<'a>(Body<'a>);
 enum Body<'a> {
     // A caller's buffer, of any length.
     Bytes(&'a [u8]),
-    // A range of an indexed archive, which is at most LargeSource::MAX_NAR.
+    // A range of an indexed archive, which is at most LargeSource::MAX_FILE_NAR.
     Indexed {
         backing: Backing<'a>,
         offset: u32,
@@ -155,7 +155,7 @@ impl std::fmt::Debug for Contents<'_> {
 }
 
 // Byte ranges of one node in its backing archive. Every indexed archive
-// is at most LargeSource::MAX_NAR bytes, so 32-bit offsets suffice.
+// is at most LargeSource::MAX_FILE_NAR bytes, so 32-bit offsets suffice.
 #[derive(Clone, Copy, Debug)]
 struct Raw {
     // All bytes needed after the standalone NAR header. Only a directory

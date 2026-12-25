@@ -193,17 +193,37 @@ impl TarballLimits {
     /// during this pass and fails if the bytes differ. Read at most one
     /// chunk past the limit to detect overflow.
     pub fn read_nar_file(self, file: File, nar_hash: &str) -> Result<PinnedArchive, ReadNarError> {
-        let parallel = thread::available_parallelism().is_ok_and(|n| n.get() > 1);
-        self.read_nar_file_with(file, Some(nar_hash), parallel)
+        self.read_nar_file_up_to(LargeSource::MAX_NAR, file, Some(nar_hash))
+    }
+
+    /// Like [Self::read_nar_file], for up to [LargeSource::MAX_FILE_NAR]. A
+    /// larger archive than [LargeSource::MAX_NAR] cannot be read into memory
+    /// later, so its file has to stay open.
+    pub fn read_large_nar_file(
+        self,
+        file: File,
+        nar_hash: &str,
+    ) -> Result<PinnedArchive, ReadNarError> {
+        self.read_nar_file_up_to(LargeSource::MAX_FILE_NAR, file, Some(nar_hash))
     }
 
     // A NAR that this process wrote to a private file. Without a pin, only
-    // compute its hash.
+    // compute its hash. The caller has checked the size against its own limit.
     pub(crate) fn read_spooled(
         self,
         file: File,
         nar_hash: Option<&str>,
     ) -> Result<PinnedArchive, ReadNarError> {
+        self.read_nar_file_up_to(LargeSource::MAX_FILE_NAR, file, nar_hash)
+    }
+
+    fn read_nar_file_up_to(
+        mut self,
+        most: usize,
+        file: File,
+        nar_hash: Option<&str>,
+    ) -> Result<PinnedArchive, ReadNarError> {
+        self.nar_bytes = self.nar_bytes.min(most);
         let parallel = thread::available_parallelism().is_ok_and(|n| n.get() > 1);
         self.read_nar_file_with(file, nar_hash, parallel)
     }
@@ -214,7 +234,7 @@ impl TarballLimits {
         nar_hash: Option<&str>,
         parallel: bool,
     ) -> Result<PinnedArchive, ReadNarError> {
-        let max = self.nar_bytes.min(LargeSource::MAX_NAR);
+        let max = self.nar_bytes;
         let (scan, size, digest, blocks) = thread::scope(|scope| {
             let mut input = Chunks {
                 file: &file,

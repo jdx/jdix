@@ -53,6 +53,31 @@ impl Failure {
         }
     }
 
+    /// Name the limits of such an input, `kind`, if it is over one.
+    pub(super) fn naming_limits(mut self, kind: &str, nar_bytes: usize) -> Self {
+        if !self.is_limit() {
+            return self;
+        }
+        let gib = |bytes: usize| match bytes >> 30 {
+            0 => format!("{} MiB", bytes >> 20),
+            gib => format!("{gib} GiB"),
+        };
+        let limits = format!(
+            "(limits: {} and 400,000 entries for {kind}, {} and 2,000,000 for all inputs)",
+            gib(nar_bytes),
+            gib(super::MAX_NAR_BYTES),
+        );
+        self.error = match self.error {
+            BuildError::Invalid(text) => BuildError::Invalid(format!("{text} {limits}")),
+            BuildError::Fetch { url, source } => BuildError::Fetch {
+                url,
+                source: io::Error::new(source.kind(), format!("{source} {limits}")),
+            },
+            other => other,
+        };
+        self
+    }
+
     pub(super) fn error(&self) -> &BuildError {
         &self.error
     }

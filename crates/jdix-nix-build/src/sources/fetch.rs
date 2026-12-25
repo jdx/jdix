@@ -11,7 +11,8 @@ use std::sync::OnceLock;
 
 // Room for several nixpkgs-sized inputs next to ordinary ones (matching
 // LockedFetchPolicy::default). Each archive is further limited by
-// LargeSource: 1 GiB on 64-bit (512 MiB on 32-bit) and 400,000 entries.
+// LargeSource: 1 GiB on 64-bit (512 MiB on 32-bit), or 3 GiB if it stays in a
+// file, and 400,000 entries.
 #[cfg(target_pointer_width = "64")]
 const MAX_NAR_BYTES: usize = 4 << 30;
 #[cfg(not(target_pointer_width = "64"))]
@@ -46,7 +47,7 @@ mod lock;
 mod locked;
 mod notice;
 mod substitute;
-use budget::{Budget, Work, check_room};
+use budget::{Budget, Work, check_room, transfer_limit};
 pub use cache::SourceCache;
 use failure::Failure;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -174,10 +175,17 @@ impl FetchedSources {
     ///
     /// Each archive is limited to `LargeSource::MAX_NAR` (1 GiB on 64-bit,
     /// 512 MiB on 32-bit) of NAR bytes and 400,000 entries,
-    /// which fits nixpkgs, and each transfer to its NAR limit plus a quarter
-    /// and 1 MiB for archive overhead. Across all labels the limits are
-    /// 4 GiB of NAR bytes (1 GiB on 32-bit targets) and 2,000,000 entries. [super::FlakeSources::verify]
-    /// accepts only 64 MiB in total. Gzip, xz and uncompressed tar archives
+    /// which fits nixpkgs. With [SourceCache::spool] and
+    /// [SourceCache::open_file], a downloaded archive, but no Git or
+    /// substituted input, may have `LargeSource::MAX_FILE_NAR` (3 GiB on
+    /// 64-bit Linux and macOS). Such an input is not in memory unless
+    /// [Self::nar] or [Self::archives] loads it.
+    ///
+    /// Each transfer is limited to its NAR limit plus a quarter and 1 MiB for
+    /// archive overhead. Across all labels the limits are 4 GiB of NAR bytes
+    /// (1 GiB on 32-bit targets) and 2,000,000 entries. An input over
+    /// `LargeSource::MAX_NAR` is counted after all others.
+    /// [super::FlakeSources::verify] accepts only 64 MiB in total. Gzip, xz and uncompressed tar archives
     /// are accepted. Linux and macOS also support zstd.
     pub fn fetch<R: Read>(
         lock: &str,
@@ -363,7 +371,8 @@ impl FetchedSources {
                 .1
                 .push(label);
         }
-        let mut budget = Budget::new(accept.nar_bytes, accept.entries);
+        let mut budget = Budget::with_ordinary(accept.nar_bytes, accept.entries, accept.ordinary);
+        let mut large = Vec::new();
         let mut downloads = 0;
         let mut nars = Vec::with_capacity(unique.len());
         let mut labels = BTreeMap::new();
@@ -398,7 +407,21 @@ impl FetchedSources {
         for ((url, nar_hash, file), pin, shared, absent, _) in groups {
             task.message(shared[0]);
             let copies = shared.len();
-            let limits = budget.limits(copies);
+            // Only a downloaded archive goes through files as a whole.
+            let kind = match pin.location {
+                Location::Git { .. } => "a Git input",
+                Location::CachedPath => "a substituted input",
+                _ => "one input",
+            };
+            let in_file = matches!(
+                pin.location,
+                Location::Forge { .. } | Location::Tarball { .. }
+            ) && spool(cache).is_some();
+            let (limits, most) = if in_file {
+                (budget.file_limits(copies), LargeSource::MAX_FILE_NAR)
+            } else {
+                (budget.limits(copies), LargeSource::MAX_NAR)
+            };
             // A group present at the start that has since gone is downloaded.
             let cached = if absent {
                 None
@@ -414,6 +437,7 @@ impl FetchedSources {
             let mut work = Work::default();
             let found = if let Some(cached) = cached {
                 cache::verify(cached, nar_hash, limits, shared[0], file)
+                    .map_err(|err| err.naming_limits(kind, most))
             } else if let Err(err) = check_room(limits, shared[0]) {
                 Err(err)
             } else {
@@ -487,6 +511,7 @@ impl FetchedSources {
                         .into()),
                     },
                 }
+                .map_err(|err| err.naming_limits(kind, most))
             };
             let input = match found {
                 Ok(input) => input,
@@ -495,13 +520,12 @@ impl FetchedSources {
                         Some(reason) if accept.unavailable => reason,
                         _ => return Err(err.into()),
                     };
-                    // Which limit an input is over is not known, so charge all
-                    // that it was allowed.
                     if err.is_limit() {
-                        work = Work::all(allowance(limits, file));
+                        budget.waste_limits(allowance(limits, file), received.get());
+                    } else {
+                        work.bytes = work.bytes.max(received.get());
+                        budget.waste_read(limits, work);
                     }
-                    work.bytes = work.bytes.max(received.get());
-                    budget.waste(work);
                     // An unsupported Git feature is not a bad response.
                     let bad = err.is_limit()
                         || (err.is_unsupported() && !matches!(pin.location, Location::Git { .. }));
@@ -525,7 +549,7 @@ impl FetchedSources {
                 if spooled {
                     // The archive reads the file that the cache now has too.
                     let (mut archive, count) = input;
-                    if files == 0 {
+                    if files == 0 && fits_in_memory(&archive) {
                         release(&mut archive)?;
                     }
                     (archive, count)
@@ -536,7 +560,13 @@ impl FetchedSources {
                 }
             };
             if !archive.is_resident() {
-                files -= 1;
+                files = files.saturating_sub(1);
+            }
+            if budget.is_large(&archive) {
+                let reserved = budget.reserve(&archive, copies);
+                large.push((archive, shared, reserved, answered.get()));
+                task.advance(1);
+                continue;
             }
             budget.keep(&archive, count, copies);
             for label in shared {
@@ -544,6 +574,31 @@ impl FetchedSources {
             }
             nars.push(archive);
             task.advance(1);
+        }
+        for (archive, shared, reserved, answered) in large {
+            if budget.admit(&archive, shared.len(), reserved) {
+                for label in shared {
+                    labels.insert(label.to_owned(), nars.len());
+                }
+                nars.push(archive);
+                continue;
+            }
+            let err = Failure::limit(BuildError::Invalid(format!(
+                "source node {:?}: unpacks to {} MiB, too much beside the other inputs",
+                shared[0],
+                archive.nar_size() >> 20
+            )))
+            .naming_limits("one input", LargeSource::MAX_FILE_NAR);
+            let reason = match err.reason() {
+                Some(reason) if accept.unavailable => reason,
+                _ => return Err(err.into()),
+            };
+            for label in shared {
+                if answered {
+                    unusable.insert(label.to_owned());
+                }
+                unavailable.insert(label.to_owned(), reason.clone());
+            }
         }
         task.finish();
         Ok(Self {
@@ -713,6 +768,8 @@ struct Accept {
     nar_bytes: usize,
     /// The entries of all inputs together.
     entries: usize,
+    /// The NAR bytes of an input that can be in memory.
+    ordinary: usize,
 }
 
 impl Accept {
@@ -721,18 +778,21 @@ impl Accept {
         unavailable: false,
         nar_bytes: MAX_NAR_BYTES,
         entries: MAX_ENTRIES,
+        ordinary: LargeSource::MAX_NAR,
     };
     const GIT: Self = Self {
         git: true,
         unavailable: false,
         nar_bytes: MAX_NAR_BYTES,
         entries: MAX_ENTRIES,
+        ordinary: LargeSource::MAX_NAR,
     };
     const AVAILABLE: Self = Self {
         git: true,
         unavailable: true,
         nar_bytes: MAX_NAR_BYTES,
         entries: MAX_ENTRIES,
+        ordinary: LargeSource::MAX_NAR,
     };
 }
 
@@ -792,11 +852,16 @@ fn locked_error(message: String, err: locked_inputs::Error) -> BuildError {
 
 // Read one retained archive into memory and close its file.
 fn release_one(nars: &mut [PinnedArchive]) -> Result<bool, BuildError> {
-    let Some(archive) = nars.iter_mut().rev().find(|nar| !nar.is_resident()) else {
+    let mut files = nars.iter_mut().rev();
+    let Some(archive) = files.find(|nar| !nar.is_resident() && fits_in_memory(nar)) else {
         return Ok(false);
     };
     release(archive)?;
     Ok(true)
+}
+
+fn fits_in_memory(archive: &PinnedArchive) -> bool {
+    archive.nar_size() <= LargeSource::MAX_NAR
 }
 
 // Read an archive into memory and close its file.
@@ -936,17 +1001,9 @@ fn download<R: Read>(
     cache: &dyn SourceCache,
     work: &mut Work,
 ) -> Result<(PinnedArchive, usize), Failure> {
-    // One transfer serves every label sharing the pin. A compressed
-    // archive can exceed its NAR through headers, padding and
-    // incompressible content, so allow a quarter more plus 1 MiB.
-    let max_transfer = limits.nar_bytes + limits.nar_bytes / 4 + (1 << 20);
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    let spool = cache.spool();
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    let spool = {
-        let _ = cache;
-        None
-    };
+    // One transfer serves every label sharing the pin.
+    let max_transfer = transfer_limit(limits.nar_bytes);
+    let spool = spool(cache);
     let archive = send(&get(url))
         .and_then(|r| Download::read(r, max_transfer, spool.as_ref()))
         .map_err(|source| transfer_error(url, source))?;
@@ -957,7 +1014,7 @@ fn download<R: Read>(
     }
     // An xz file can use something unsupported after any amount of data.
     let mut unpacked = TarballWork::default();
-    let result = archive.unpack(Some(nar_hash), limits, &mut unpacked);
+    let result = archive.unpack_large(Some(nar_hash), limits, &mut unpacked);
     *work = Work {
         bytes: unpacked.bytes.min(limits.nar_bytes),
         entries: unpacked.entries.min(limits.entries),
@@ -1013,7 +1070,20 @@ fn transfer_error(url: &str, source: io::Error) -> BuildError {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-use jdix_store::source::Download;
+use jdix_store::source::{Download, Spool};
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn spool(cache: &dyn SourceCache) -> Option<Spool> {
+    cache.spool()
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+type Spool = ();
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn spool(_: &dyn SourceCache) -> Option<Spool> {
+    None
+}
 
 // Elsewhere every download stays in memory.
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -1021,7 +1091,7 @@ struct Download(Vec<u8>);
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 impl Download {
-    fn read(reader: impl Read, max: usize, _: Option<&()>) -> io::Result<Self> {
+    fn read(reader: impl Read, max: usize, _: Option<&Spool>) -> io::Result<Self> {
         let mut bytes = Vec::new();
         reader.take(max as u64 + 1).read_to_end(&mut bytes)?;
         Ok(Self(bytes))
@@ -1031,7 +1101,7 @@ impl Download {
         self.0.len()
     }
 
-    fn unpack(
+    fn unpack_large(
         self,
         nar_hash: Option<&str>,
         limits: TarballLimits,

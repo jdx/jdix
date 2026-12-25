@@ -85,7 +85,8 @@ pub(super) enum Cached<'a> {
     Reader(Box<dyn Read + 'a>),
 }
 
-/// Prefer a file for a directory input while `keep` allows retaining one.
+/// Prefer a file for a directory input while `keep` allows retaining one, and
+/// always for one that is too large for memory. Few of those fit into a lock.
 /// A regular-file input is small and always read into memory, as is a
 /// directory input once no more files may stay open: its file is then read
 /// like a stream and closed. A failed [SourceCache::open_file] falls back
@@ -99,7 +100,8 @@ pub(super) fn open<'a>(
 ) -> io::Result<Option<Cached<'a>>> {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     if !file && let Ok(Some(mut entry)) = cache.open_file(hash) {
-        if keep {
+        let size = entry.metadata().map_or(0, |entry| entry.len());
+        if keep || size > jdix_store::source::LargeSource::MAX_NAR as u64 {
             return Ok(Some(Cached::File(entry)));
         }
         // Positional reads ignore the cursor; a stream starts from it.
@@ -136,7 +138,7 @@ pub(super) fn verify(
 ) -> Result<(PinnedArchive, usize), Failure> {
     let archive = match cached {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        Cached::File(entry) => limits.read_nar_file(entry, hash),
+        Cached::File(entry) => limits.read_large_nar_file(entry, hash),
         Cached::Reader(reader) if file => limits.read_file_nar(reader, hash),
         Cached::Reader(reader) => limits.read_nar(reader, hash),
     }

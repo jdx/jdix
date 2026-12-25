@@ -208,3 +208,86 @@ fn a_plan_reads_a_large_input_from_its_file() {
     assert_eq!(streamed.nar_hash, expected.nar_hash);
     assert!(fs::read(streamed.path.join("flake.nix")).unwrap() == flake);
 }
+
+// A lock of "big" and "lib", which both come from GitHub.
+fn two_inputs(big: &str, lib: &str) -> String {
+    let mut node = github(big, json!({}));
+    for part in ["locked", "original"] {
+        node[part]["repo"] = json!("big");
+    }
+    json!({"version": 7, "root": "root", "nodes": {
+        "root": {"inputs": {"big": "big", "lib": "lib"}},
+        "big": node,
+        "lib": github(lib, json!({})),
+    }})
+    .to_string()
+}
+
+#[test]
+fn a_large_input_does_not_take_the_room_of_the_others() {
+    let (big, lib) = (github_tarball(&big_flake()), github_tarball(FLAKE));
+    let size = |tarball: &[u8]| {
+        let (nar, _) =
+            jdix_store::source::nar_from_unpinned_tarball(tarball, Default::default()).unwrap();
+        (nar.archive.nar_size(), nar.archive.entries())
+    };
+    let ((big_size, big_entries), (lib_size, lib_entries)) = (size(&big), size(&lib));
+    let lock = two_inputs(&hash_of(&big), &hash_of(&lib));
+    // An input over this size is a large one.
+    let ordinary = 2 * lib_size;
+    let both = (big_size + lib_size, big_entries + lib_entries);
+    for (nar_bytes, fits) in [(both.0, true), (both.0 - 1, false)] {
+        let accept = Accept {
+            nar_bytes,
+            entries: both.1,
+            ordinary,
+            ..Accept::AVAILABLE
+        };
+        let cache = Spooling::new();
+        for round in ["downloaded", "cached"] {
+            let fetch = |accept| {
+                FetchedSources::fetch_inner(&lock, digest(&lock), &cache, accept, 64, |request| {
+                    assert_eq!(round, "downloaded");
+                    let big_one = request.url.contains("/big/");
+                    Ok(io::Cursor::new(if big_one { &big } else { &lib }))
+                })
+            };
+            let inputs = fetch(accept).unwrap();
+            let found = inputs.unavailable();
+            // The other input is there in any case.
+            assert!(!found.contains_key("lib"), "{round}: {found:?}");
+            assert!(inputs.source("lib").is_ok());
+            assert_eq!(inputs.source("big").is_ok(), fits, "{round}: {found:?}");
+            if !fits {
+                let reason = &found["big"];
+                assert!(
+                    reason.contains("too much beside the other inputs"),
+                    "{reason}"
+                );
+                assert!(reason.contains("for all inputs"), "{reason}");
+                let warned = inputs.warnings().contains_key("big");
+                assert_eq!(warned, round == "downloaded");
+            }
+            let strict = fetch(Accept {
+                unavailable: false,
+                ..accept
+            });
+            assert_eq!(strict.is_ok(), fits, "{round}");
+        }
+    }
+}
+
+#[test]
+fn an_entry_too_large_for_memory_stays_a_file() {
+    use crate::sources::fetch::cache::{Cached, open};
+    let cache = Spooling::new();
+    for (size, stays) in [
+        (LargeSource::MAX_NAR as u64, false),
+        (LargeSource::MAX_NAR as u64 + 1, true),
+    ] {
+        let file = File::create(cache.cache.path("big")).unwrap();
+        file.set_len(size).unwrap();
+        let entry = open(&cache, "big", false, false).unwrap().unwrap();
+        assert_eq!(matches!(entry, Cached::File(_)), stays);
+    }
+}

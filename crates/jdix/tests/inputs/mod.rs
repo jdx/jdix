@@ -57,7 +57,7 @@ fn oversized() -> Vec<u8> {
     let mut header = tar::Header::new_ustar();
     header.set_path("top/large").unwrap();
     header.set_mode(0o644);
-    header.set_size(2 << 30);
+    header.set_size(4 << 30);
     header.set_cksum();
     header.as_bytes().to_vec()
 }
@@ -422,7 +422,11 @@ fn an_unusable_response_for_an_unused_input_is_a_warning() {
 
     for (path, reason) in [
         ("/page.tar.gz", "unsupported source archive format"),
-        ("/large.tar.gz", "source archive content exceeds size limit"),
+        (
+            "/large.tar.gz",
+            "source archive content exceeds size limit (limits: 3 GiB and 400,000 entries for \
+             one input, 4 GiB and 2,000,000 for all inputs)",
+        ),
     ] {
         let lock = dep(path);
         let warning =

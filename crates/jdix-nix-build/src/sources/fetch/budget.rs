@@ -1,15 +1,25 @@
 //! What all inputs of one lock may use together.
 use super::failure::Failure;
 use crate::BuildError;
-use jdix_store::source::{PinnedArchive, TarballLimits};
+use jdix_store::source::{LargeSource, PinnedArchive, TarballLimits};
 
 /// The size of the smallest archive, an empty directory.
 const MIN_NAR: usize = 96;
 
 /// What is left for the inputs that follow.
+///
+/// An input over [LargeSource::MAX_NAR] stays in a file and is a *large* one. The
+/// others come first: a project may do without a large input, so that input must not
+/// take what a needed one has to have. A large one therefore costs the others only
+/// what a refused input costs, and has to fit into what they leave
+/// ([Self::reserve], [Self::admit]).
 pub(super) struct Budget {
     nar_bytes: usize,
     entries: usize,
+    /// The size from which an input is a large one.
+    ordinary: usize,
+    /// What may still be unpacked for large inputs, whether or not they fit.
+    large: usize,
 }
 
 /// What reading one input cost, whether or not that gave an archive.
@@ -32,18 +42,68 @@ impl Work {
 
 impl Budget {
     pub(super) fn new(nar_bytes: usize, entries: usize) -> Self {
-        Self { nar_bytes, entries }
+        Self::with_ordinary(nar_bytes, entries, LargeSource::MAX_NAR)
+    }
+
+    pub(super) fn with_ordinary(nar_bytes: usize, entries: usize, ordinary: usize) -> Self {
+        Self {
+            nar_bytes,
+            entries,
+            ordinary,
+            large: nar_bytes,
+        }
     }
 
     /// The limits of the next input, which `copies` labels share. Each input
     /// also keeps to the store's bounds for one archive (LargeSource::MAX_NAR,
     /// 400,000 entries).
     pub(super) fn limits(&self, copies: usize) -> TarballLimits {
-        let per_archive = TarballLimits::default();
         TarballLimits {
-            nar_bytes: (self.nar_bytes / copies).min(per_archive.nar_bytes),
-            entries: (self.entries / copies).min(per_archive.entries),
+            nar_bytes: (self.nar_bytes / copies).min(self.ordinary),
+            entries: (self.entries / copies).min(TarballLimits::default().entries),
         }
+    }
+
+    /// Like [Self::limits], for an input that stays in a file if it is large.
+    pub(super) fn file_limits(&self, copies: usize) -> TarballLimits {
+        let limits = self.limits(copies);
+        // What is left now cannot grow, so a larger input could never fit.
+        let most = (self.nar_bytes / copies)
+            .min(self.large)
+            .min(LargeSource::MAX_FILE_NAR);
+        TarballLimits {
+            nar_bytes: limits.nar_bytes.max(most),
+            ..limits
+        }
+    }
+
+    pub(super) fn is_large(&self, archive: &PinnedArchive) -> bool {
+        archive.nar_size() > self.ordinary
+    }
+
+    /// Set aside what a large input costs the others, until [Self::admit].
+    pub(super) fn reserve(&mut self, archive: &PinnedArchive, copies: usize) -> Work {
+        self.large = self.large.saturating_sub(archive.nar_size());
+        let cost = Work {
+            bytes: self.limits(copies).nar_bytes,
+            entries: archive.entries().min(self.entries),
+        };
+        self.charge(cost);
+        cost
+    }
+
+    /// Charge a large input that `copies` labels use in full, if it fits into what
+    /// is left and what was `reserved` for it. Return whether it did.
+    pub(super) fn admit(&mut self, archive: &PinnedArchive, copies: usize, reserved: Work) -> bool {
+        let left = (
+            (self.nar_bytes + reserved.bytes).checked_sub(archive.nar_size() * copies),
+            (self.entries + reserved.entries).checked_sub(archive.entries() * copies),
+        );
+        let (Some(nar_bytes), Some(entries)) = left else {
+            return false;
+        };
+        (self.nar_bytes, self.entries) = (nar_bytes, entries);
+        true
     }
 
     /// Charge an archive that `copies` labels use. It kept to [Self::limits].
@@ -54,9 +114,47 @@ impl Budget {
 
     /// Charge an input that gave no archive.
     pub(super) fn waste(&mut self, work: Work) {
+        self.charge(work);
+    }
+
+    /// Like [Self::waste], for an input that was read under `limits`. If it could have
+    /// been a large one, it costs the others at most what an ordinary one can.
+    pub(super) fn waste_read(&mut self, limits: TarballLimits, mut work: Work) {
+        if limits.nar_bytes > self.ordinary {
+            let ordinary = transfer_limit(self.ordinary);
+            if work.bytes > ordinary {
+                self.large = self.large.saturating_sub(work.bytes);
+            }
+            work.bytes = work.bytes.min(ordinary);
+        }
+        self.charge(work);
+    }
+
+    /// Charge an input that is over `limits`, after `received` bytes. Which limit it is
+    /// over is not known, so charge all that it was allowed.
+    pub(super) fn waste_limits(&mut self, limits: TarballLimits, received: usize) {
+        let mut work = Work::all(limits);
+        if limits.nar_bytes > self.ordinary {
+            self.large = self.large.saturating_sub(limits.nar_bytes);
+            work.bytes = self.ordinary;
+        }
+        work.bytes = work.bytes.max(received);
+        if limits.nar_bytes > self.ordinary {
+            work.bytes = work.bytes.min(transfer_limit(self.ordinary));
+        }
+        self.charge(work);
+    }
+
+    fn charge(&mut self, work: Work) {
         self.nar_bytes = self.nar_bytes.saturating_sub(work.bytes);
         self.entries = self.entries.saturating_sub(work.entries);
     }
+}
+
+/// The transfer that an archive of `nar_bytes` may take. A compressed archive can
+/// exceed its NAR through headers, padding and incompressible content.
+pub(super) fn transfer_limit(nar_bytes: usize) -> usize {
+    nar_bytes + nar_bytes / 4 + (1 << 20)
 }
 
 /// Refuse to request an input if no archive could be within its limits.
@@ -104,5 +202,26 @@ mod tests {
             entries: 6,
         });
         assert_eq!(budget.limits(1).entries, 0);
+    }
+    #[test]
+    fn only_an_input_in_a_file_may_be_large() {
+        let all = crate::sources::fetch::MAX_NAR_BYTES;
+        let mut budget = Budget::new(all, 2_000_000);
+        assert_eq!(budget.limits(1).nar_bytes, LargeSource::MAX_NAR);
+        assert_eq!(budget.file_limits(1).nar_bytes, LargeSource::MAX_FILE_NAR);
+        assert_eq!(budget.file_limits(1).entries, budget.limits(1).entries);
+        // Labels that share an input are charged for each.
+        let shared = (all / 2).min(LargeSource::MAX_FILE_NAR);
+        assert_eq!(budget.file_limits(2).nar_bytes, shared);
+        // Reading one that is refused costs the others no more than an ordinary input.
+        let left = all - LargeSource::MAX_NAR;
+        budget.waste_limits(budget.file_limits(1), 0);
+        assert_eq!(budget.nar_bytes, left);
+        // The work for large inputs has its own end.
+        if LargeSource::MAX_FILE_NAR > LargeSource::MAX_NAR {
+            assert_eq!(budget.large, all - LargeSource::MAX_FILE_NAR);
+            budget.waste_limits(budget.file_limits(1), 0);
+        }
+        assert_eq!(budget.file_limits(1), budget.limits(1));
     }
 }
