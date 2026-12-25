@@ -10,6 +10,7 @@ mod go_proxy;
 #[cfg(target_os = "linux")]
 mod gpu;
 mod inputs;
+mod offline;
 mod rebuilds;
 mod sharing;
 mod support;

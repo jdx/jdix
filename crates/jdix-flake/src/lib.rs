@@ -19,6 +19,7 @@ pub use jdix_http as http;
 mod memory;
 pub use jdix_nix_build::MaxJobs;
 pub mod metadata;
+mod narinfos;
 pub mod nix_config;
 pub mod outputs;
 pub mod realise;

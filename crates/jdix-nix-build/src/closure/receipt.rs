@@ -91,6 +91,13 @@ impl ClosurePlan {
 }
 
 impl SubstitutionReceipt {
+    /// The narinfos that this holds, by key (`<hash>.narinfo`), as the caches
+    /// sent them. Only a successful replay has checked them.
+    pub fn narinfos(&self) -> impl Iterator<Item = (&str, &str)> {
+        let narinfos = self.narinfos.iter();
+        narinfos.map(|(key, text)| (key.as_str(), text.as_str()))
+    }
+
     /// Relocate the same output into a fresh private prefix without a
     /// transport. Apply [ClosurePlan::substitute]'s trust and directory
     /// requirements. Recheck the caller's selection, every signature and

@@ -971,10 +971,12 @@ fn dev_shell_plan(
     }
     let identity = format!("devshell:{}", closure.drv_path);
     if let Some(saved) = runtime.read_for::<Saved>(&identity)? {
-        return saved
+        let plan = saved
             .receipt
             .replay(snapshot, closure, &session.client.borrow(), &runtime.store)
-            .map_err(|err| crate::realise::receipt_replay_error(&closure.drv_path, err));
+            .map_err(|err| crate::realise::receipt_replay_error(&closure.drv_path, err))?;
+        session.keep_replayed(saved.receipt.narinfos());
+        return Ok(plan);
     }
     let substituter = session.substituter();
     let result = session.repairing(&runtime.store, || {
@@ -985,6 +987,9 @@ fn dev_shell_plan(
             |key| substituter.get(key),
         )
     });
+    if result.is_ok() {
+        substituter.keep_narinfos(&*session.report);
+    }
     substituter.flush_debug(&*session.report);
     match result {
         Ok((plan, receipt)) => {
@@ -1054,6 +1059,9 @@ fn local_plan(
             |key: &str| substituter.get(key),
         )
     });
+    if recorded.is_ok() {
+        substituter.keep_narinfos(&*session.report);
+    }
     substituter.flush_debug(&*session.report);
     let recorded = recorded?;
     session.warn_skipped(&evaluation.flake, inputs);

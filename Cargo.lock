@@ -2076,6 +2076,7 @@ name = "jdix-flake"
 version = "1.5.0"
 dependencies = [
  "base64",
+ "ed25519-dalek",
  "gix",
  "hex",
  "jdix-core",
