@@ -684,3 +684,58 @@ fn only_a_local_project_is_told_to_trust_itself() {
     assert!(err.contains(REFUSAL) && err.contains(copy), "{err}");
     assert!(!err.contains("If you trust its code"), "{err}");
 }
+
+/// What evaluation read goes after 7 unused days, without `store gc`. If it is needed
+/// again, it is built again.
+#[test]
+fn what_evaluation_read_goes_when_nobody_needs_it() {
+    let Some(fx) = fixture() else { return };
+    fx.publish("hello", &hello_tree(), &fx.trusted);
+    // This also looks for old builds the first time.
+    let eval = |auto: &str| {
+        let mut command = fx.jdix();
+        let command = crate::sharing::collecting(&mut command).env("JDIX_AUTO_GC", auto);
+        let out = command.args(["build", ".#hello", "-v"]).output().unwrap();
+        assert_success(&out);
+        stderr(&out)
+    };
+    eval("true");
+    let first = run(&fx, &["eval", "--raw", ".#one.name"]);
+    assert_success(&first);
+    let [dir] = &builds(&fx)[..] else { panic!() };
+    let unused = || {
+        let long_ago = std::time::SystemTime::UNIX_EPOCH;
+        let notes = fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path());
+        let notes = notes.filter(|path| path.is_file());
+        for path in notes.chain([dir.clone()]) {
+            fs::File::open(path)
+                .unwrap()
+                .set_modified(long_ago)
+                .unwrap();
+        }
+    };
+    unused();
+    for options in [&["--dry-run"][..], &[]] {
+        let out = fx.jdix().args(["store", "gc"]).args(options).output();
+        let out = out.unwrap();
+        assert_success(&out);
+        assert!(!stderr(&out).contains("local build"), "{}", stderr(&out));
+    }
+    eval("false");
+    assert!(dir.exists());
+    // A use counts.
+    assert_success(&run(&fx, &["eval", "--raw", ".#one.name"]));
+    eval("true");
+    assert!(dir.exists());
+    unused();
+    let err = eval("true");
+    let said = "auto-gc: deleted 1 old local build, ";
+    assert!(err.contains(said) && !dir.exists(), "{err}");
+
+    let again = run(&fx, &["eval", "--raw", ".#one.name"]);
+    assert_success(&again);
+    assert_eq!(stdout(&again), stdout(&first));
+    assert!(stderr(&again).contains(BUILT), "{}", stderr(&again));
+}

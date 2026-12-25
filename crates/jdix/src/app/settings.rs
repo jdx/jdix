@@ -156,7 +156,7 @@ pub struct Settings {
     )]
     pub cache_dir: Option<PathBuf>,
 
-    /// Automatically reclaim unrooted store prefixes past the grace period or when free disk space drops below `min-free`.
+    /// Automatically reclaim unrooted store prefixes and old local builds past the grace period or when free disk space drops below `min-free`.
     ///
     /// Global/operator only.
     #[usage(
@@ -167,7 +167,7 @@ pub struct Settings {
     )]
     pub auto_gc: bool,
 
-    /// Days to keep unrooted store prefixes since last use before routine automatic GC removes them.
+    /// Days to keep unrooted store prefixes and local builds since last use before routine automatic GC removes them.
     ///
     /// Global/operator only.
     #[usage(

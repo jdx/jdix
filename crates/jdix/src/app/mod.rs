@@ -272,6 +272,7 @@ impl Context {
         session.no_build = self.config.no_local_builds;
         session.max_jobs = self.config.max_jobs;
         session.import_from_derivation = self.config.import_from_derivation;
+        session.collect_old_builds();
         // A NixOS system needs more than the standard limits. Limits are not
         // reservations, so an evaluation that fits the standard ones costs
         // the same, and nothing is evaluated twice to find out.

@@ -1,8 +1,11 @@
 //! `jdix store gc`: collection is jdix-flake's, the output upstream's.
 use super::args::{StoreForgetReceipt, StoreGc};
 use super::{Context, Error, Result, dirs, store};
-use jdix_flake::share;
+use jdix_flake::old_builds::{self, Plan};
+use jdix_flake::store::Garbage;
+use jdix_flake::{Reporter, share};
 use jdix_ui::progress::Status;
+use std::path::Path;
 
 pub fn forget_receipt(ctx: &Context, cmd: StoreForgetReceipt) -> Result<()> {
     let root = dirs::root_from(ctx.config.root.as_deref())?;
@@ -43,8 +46,29 @@ pub fn gc(ctx: &Context, cmd: StoreGc) -> Result<()> {
         }
         let count = dead.len() + shared.len();
         println!("{count} store paths would be deleted");
+        let mut freed = old_builds::Freed::default();
+        for path in dead.iter().map(|dead| &dead.dir).chain(&shared) {
+            freed.add(path);
+        }
+        // Only what the builds add. They can share files with the others.
+        let before = freed.bytes();
+        let mut old = 0;
+        let plan = old_builds(ctx, &root, &dead);
+        for path in plan.iter().flat_map(Plan::paths) {
+            (ctx.report()).debug(&format!("old local build: {}", path.display()));
+            freed.add(path);
+            old += 1;
+        }
+        if old > 0 {
+            let size = store::human(freed.bytes() - before);
+            let builds = old_builds::count(old);
+            (ctx.report()).progress(&format!("{builds} would be deleted too, {size} freed"));
+        }
+        plan.iter().for_each(|plan| say_unrecorded(ctx, plan));
         return Ok(());
     }
+    // The prefixes that go first say when a build was used, too.
+    let old = old_builds(ctx, &root, &dead);
     let deleting = Status::counted("deleting garbage...", dead.len());
     let mut freed = 0u64;
     let mut count = 0usize;
@@ -71,16 +95,25 @@ pub fn gc(ctx: &Context, cmd: StoreGc) -> Result<()> {
     }
     deleting.done();
     let max = max.map(|max| max.saturating_sub(freed));
+    let mut shared_bytes = 0;
     if max != Some(0) {
         let deleting = Status::start("deleting unused shared files...");
         match share::collect(&root, max) {
             Ok(shared) => {
-                freed += shared.freed_bytes;
+                shared_bytes = shared.freed_bytes;
+                freed += shared_bytes;
                 count += shared.deleted;
             }
             Err(err) => keep_shared(&err),
         }
         deleting.done();
+    }
+    let max = max.map(|max| max.saturating_sub(shared_bytes));
+    if let Some(old) = old {
+        if max != Some(0) {
+            delete_old_builds(ctx, &root, &old, max);
+        }
+        say_unrecorded(ctx, &old);
     }
     let links = Status::start("deleting unused links...");
     store::forget_stale_roots(&root)?;
@@ -88,6 +121,81 @@ pub fn gc(ctx: &Context, cmd: StoreGc) -> Result<()> {
     jdix_ui::progress::stop();
     println!("{count} store paths deleted, {} freed", store::human(freed));
     Ok(())
+}
+
+/// The local builds that nobody needs once `dead` is gone, or None if nobody can tell now.
+fn old_builds(ctx: &Context, root: &Path, dead: &[Garbage]) -> Option<Plan> {
+    match old_builds::garbage(root, dead) {
+        Ok(Some(plan)) => Some(plan),
+        Ok(None) => {
+            keep_busy(ctx);
+            None
+        }
+        Err(err) => {
+            keep_builds(ctx, &err);
+            None
+        }
+    }
+}
+
+fn delete_old_builds(ctx: &Context, root: &Path, old: &Plan, max: Option<u64>) {
+    // Without any, this only notes what is in use.
+    let some = old.paths().next().is_some();
+    let deleting = some.then(|| Status::start("deleting old local builds..."));
+    let collected = old_builds::collect(root, old, max);
+    if let Some(deleting) = deleting {
+        deleting.done();
+    }
+    match collected {
+        Ok(Some(collected)) => {
+            for err in &collected.errors {
+                ctx.warn(&err.to_string());
+            }
+            if collected.deleted > 0 {
+                let builds = old_builds::count(collected.deleted);
+                let size = store::human(collected.freed_bytes);
+                (ctx.report()).progress(&format!("{builds} deleted, {size} freed"));
+            }
+        }
+        Ok(None) => keep_busy(ctx),
+        Err(err) => keep_builds(ctx, &err),
+    }
+}
+
+/// Say which builds stay although nothing may need them, and what becomes of them.
+fn say_unrecorded(ctx: &Context, plan: &Plan) {
+    let mut size = old_builds::Freed::default();
+    let mut count = 0;
+    for path in plan.unrecorded() {
+        size.add(path);
+        count += 1;
+    }
+    if count == 0 {
+        return;
+    }
+    let (s, them, they) = match count {
+        1 => ("", "it", "it stays"),
+        _ => ("s", "them", "they stay"),
+    };
+    let then = if ctx.config.auto_gc {
+        let days = old_builds::UNKNOWN_STAYS.as_secs() / 86_400;
+        let days = days.max(ctx.config.gc_grace_days);
+        format!("the automatic collection deletes {them} after {days} unused days")
+    } else {
+        format!("{they} while auto-gc is off")
+    };
+    (ctx.report()).progress(&format!(
+        "keeping {count} local build{s} of jdix 1.5 or earlier, {}: {then}",
+        store::human(size.bytes())
+    ));
+}
+
+fn keep_busy(ctx: &Context) {
+    (ctx.report()).progress("not looking for old local builds while another jdix uses them");
+}
+
+fn keep_builds(ctx: &Context, err: &jdix_flake::Error) {
+    ctx.warn(&format!("not deleting old local builds: {err}"));
 }
 
 fn keep_shared(err: &jdix_flake::Error) {

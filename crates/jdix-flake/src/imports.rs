@@ -21,6 +21,7 @@ use jdix_nix_build::{
 };
 use jdix_nix_eval::verified::{AttributeRequest, EvaluatedAttribute};
 use jdix_store::source::SourceSnapshot;
+use rustix::fs::FlockOperation;
 use sha2::{Digest, Sha256};
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
@@ -137,9 +138,9 @@ impl<'a> Imports<'a> {
     /// name goes, unless this one reads from it.
     fn fresh(&self, key: &str, used: &[PathBuf]) -> Result<PathBuf> {
         let local = self.session.root.join("local");
-        let mut work = local.join(format!("import-{key}"));
+        let mut work = local.join(format!("{PREFIX}{key}"));
         if used.contains(&work) {
-            work = local.join(format!("import-{key}-2"));
+            work = local.join(format!("{PREFIX}{key}-2"));
         }
         crate::realise::remove_tree(&work)?;
         crate::fs::private_dir(&work)?;
@@ -178,7 +179,8 @@ impl<'a> Imports<'a> {
             return Ok(None);
         };
         let work = self.session.root.join("local").join(saved.build()?);
-        let receipt = LocalBuildReceipt::open(&receipt(&work, key), saved.pin()?)?;
+        let pin = (saved.pin()).ok_or_else(|| Error::msg("invalid jdix receipt"))?;
+        let receipt = LocalBuildReceipt::open(&receipt(&work, key), pin)?;
         let go_proxy = PublicGoProxy::undecided();
         let snapshot = receipt.replay_source(
             &self.flake.snapshot,
@@ -191,8 +193,18 @@ impl<'a> Imports<'a> {
         Ok(Some((work, (receipt.store_path().to_owned(), snapshot))))
     }
 
-    /// Let later builds of this session take what `receipt` has.
+    /// Let later builds of this session take what `receipt` has. The runtime lock is
+    /// held here, but not until they do.
     fn finished(&self, receipt: &LocalBuildReceipt, work: &Path) {
+        // Without the lock, a collection could only make them build it again.
+        if let Ok(dir) = std::fs::File::open(work)
+            && rustix::fs::flock(&dir, FlockOperation::NonBlockingLockShared).is_ok()
+        {
+            self.session
+                .reading
+                .borrow_mut()
+                .insert(work.to_owned(), dir);
+        }
         let mut finished = self.session.finished.borrow_mut();
         finished.add(receipt, &work.join("builds"));
     }
@@ -249,6 +261,35 @@ impl<'a> Imports<'a> {
         runtime.publish_for(identity, &Local::imported(pin, shared))?;
         Ok((path, snapshot))
     }
+}
+
+/// How the directory in `<root>/local` of what an evaluation built starts.
+const PREFIX: &str = "import-";
+
+/// Whether `name` is that of such a directory.
+pub(crate) fn is_import(name: &str) -> bool {
+    let key = name.strip_prefix(PREFIX);
+    key.is_some_and(|key| crate::projects::is_digest(key.strip_suffix("-2").unwrap_or(key)))
+}
+
+/// Remove the records in `root` of what the directory `name` had, which is in `work`
+/// now. A record can be of another directory by now, and stays then. The caller holds
+/// the runtime lock.
+pub(crate) fn forget(root: &Path, name: &str, work: &Path) -> Result<()> {
+    for entry in std::fs::read_dir(work)? {
+        let file = entry?.file_name();
+        let key = file.to_str().and_then(|file| file.strip_prefix("receipt-"));
+        let Some(key) = key.and_then(|key| key.strip_suffix(".json")) else {
+            continue;
+        };
+        let identity = format!("import:{key}");
+        if let Some(saved) = Runtime::read_in::<Local>(root, &identity)?
+            && saved.build()? == name
+        {
+            Runtime::remove_in(root, &identity)?;
+        }
+    }
+    Ok(())
 }
 
 fn receipt(work: &Path, key: &str) -> PathBuf {

@@ -22,6 +22,7 @@ pub use jdix_nix_build::MaxJobs;
 pub mod metadata;
 mod narinfos;
 pub mod nix_config;
+pub mod old_builds;
 pub mod outputs;
 mod projects;
 pub mod realise;
