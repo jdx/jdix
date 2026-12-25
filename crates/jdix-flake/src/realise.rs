@@ -68,6 +68,8 @@ pub struct Session {
     pub profile: ClosureProfile,
     // Flake URL and input of each skipped input already reported.
     skipped: RefCell<BTreeSet<(String, String)>>,
+    // Derivations that this session fetched, built or took from earlier builds.
+    seen: RefCell<BTreeSet<String>>,
     // Saved evaluations of local flakes, opened on first use. None when the
     // directory cannot be used, which only costs evaluations.
     evaluations: OnceCell<Option<ActivationCache>>,
@@ -238,6 +240,7 @@ impl Session {
             overrides: Vec::new(),
             profile: ClosureProfile::default(),
             skipped: RefCell::default(),
+            seen: RefCell::default(),
             evaluations: OnceCell::new(),
             kept: None,
             settings,
@@ -1623,6 +1626,33 @@ impl Session {
         }
     }
 
+    /// Say which finished downloads `plan` takes from earlier builds, as the
+    /// flake may have wanted new contents under the old hash. One that this
+    /// session got itself, for another package, is not worth a word: pass the
+    /// result to [Self::remember_got] once `plan` is realized.
+    pub(crate) fn announce_reused(&self, plan: &ClosurePlan) -> Vec<String> {
+        let mut seen = self.seen.borrow_mut();
+        let mut new = Vec::new();
+        for drv in plan.reused() {
+            if seen.insert(drv.clone()) {
+                new.push(short_name(drv));
+            }
+        }
+        if let Some(text) = reused_text(&new) {
+            self.report.progress(&text);
+        }
+        plan.fetches()
+            .iter()
+            .chain(plan.builds())
+            .cloned()
+            .collect()
+    }
+
+    /// Don't announce these derivations, whose outputs this session got.
+    pub(crate) fn remember_got(&self, drvs: Vec<String>) {
+        self.seen.borrow_mut().extend(drvs);
+    }
+
     /// Whether a build can use `logical` without a cache or a builder:
     /// it is realised, or a recorded substitution can replay it. The
     /// record is not verified here.
@@ -1670,7 +1700,7 @@ impl Session {
         let runtime = Runtime::open(&self.root, &format!("local:{key}"))?;
         let work = self.root.join("local").join(&key);
         let (store, builds) = (work.join("store"), work.join("builds"));
-        let receipt_path = work.join("receipt.json");
+        let receipt_path = work.join(RECEIPT);
         let relocate = |package: jdix_nix_build::LocalPackage| -> Result<Report> {
             let task = Task::start(format!("relocating {}", short_name(logical)));
             let report = package.relocate(&prefix, &prefix)?;
@@ -1723,7 +1753,7 @@ impl Session {
             let package = package.inspect_err(|err| {
                 let object = damaged_object(&runtime.store, err);
                 if let Some(object) = object.filter(|object| !replaced.contains(&object.path)) {
-                    match self.replace_offline(&runtime.store, &object) {
+                    match self.replace(&runtime.store, &object) {
                         Ok(true) => *again = replaced.insert(object.path),
                         Ok(false) => {}
                         Err(err) => damage = Some(err),
@@ -1778,6 +1808,8 @@ impl Session {
         crate::fs::private_dir(&work)?;
         crate::fs::private_dir(&store)?;
         crate::fs::private_dir(&builds)?;
+        crate::projects::record(&work, flake)?;
+        let earlier = crate::projects::earlier(&self.root, flake)?;
         let missing = narinfo_key(logical).ok_or_else(|| Error::msg("invalid output path"))?;
         let task = Task::start(format!("planning the build of {}", short_name(logical)));
         let mut options = jdix_nix_build::PlanOptions::new()
@@ -1785,7 +1817,8 @@ impl Session {
             .with_fixed_builders()
             .with_inputs(inputs)
             .with_fetches(fetches)
-            .with_signed_store(&runtime.store);
+            .with_signed_store(&runtime.store)
+            .with_earlier_builds(&earlier);
         if let Some(cores) = self.settings.cores {
             options = options.with_cores(cores);
         }
@@ -1815,16 +1848,19 @@ impl Session {
         let recorded = recorded?;
         self.warn_skipped(flake, inputs);
         task.finish();
+        warn_damaged(&*self.report, recorded.plan());
         check_no_build_for_plan(self.no_build, recorded.plan().builds())?;
         check_offline_for_plan(self.settings.offline, recorded.plan())?;
         self.check_network_trust(flake, recorded.plan())?;
         check_sandbox_for_plan(recorded.plan().builds(), require_sandbox)?;
         announce(&*self.report, recorded.plan());
+        let got = self.announce_reused(recorded.plan());
         let shared = Shared::new(key, recorded.plan());
         let mut send = self.sender();
         let (package, receipt) = self.asking_for_go_modules(flake, |ask| {
             recorded.realize_trusted_choosing(|request| send(request), ask)
         })?;
+        self.remember_got(got);
         let report = relocate(package)?;
         let pin = receipt.publish(&receipt_path)?;
         // The record names the prefix only once that is sure to be kept. The
@@ -1845,8 +1881,8 @@ impl Session {
     }
 
     /// Run `install`, which installs signed objects into the shared `store`. If
-    /// it refuses one there because it is damaged, remove that one and run it
-    /// again, which downloads it. The caller holds the [Runtime], which keeps
+    /// it refuses one there because it is damaged, replace that one and run it
+    /// again. The caller holds the [Runtime], which keeps
     /// out every build that could be using the object.
     pub(crate) fn repairing<T>(
         &self,
@@ -1863,54 +1899,53 @@ impl Session {
             let Some(object) = object.filter(|object| !repaired.contains(&object.path)) else {
                 return Err(err.into());
             };
-            if self.replace_offline(store, &object)? {
-                repaired.insert(object.path);
-                continue;
-            }
-            let Damaged {
-                path,
-                there,
-                reason: source,
-            } = object;
-            jdix_store::remove_damaged(store, &path).map_err(|err| {
-                Error::msg(format!(
-                    "{path} is damaged ({source}), and {} could not be removed: {err}",
-                    there.display()
-                ))
-            })?;
-            self.report.warn(&format!(
-                "{path} was damaged ({source}); downloading it again"
-            ));
-            repaired.insert(path);
+            // If no cache lists it any more, the next try finds that out, too.
+            self.replace(store, &object)?;
+            repaired.insert(object.path);
         }
     }
 
-    /// Offline, only a cache on this machine can still send a damaged `object`.
-    /// Get it from there and return true. If that fails, the object stays, and
-    /// the error says what repairs it. Online this does nothing: false.
-    fn replace_offline(&self, store: &Path, object: &Damaged) -> Result<bool> {
-        if !self.settings.offline {
-            return Ok(false);
-        }
+    /// Download a damaged `object` again and return true. The old one stays
+    /// until the new one is verified, and on an error, which says what to do.
+    /// Offline, only a cache on this machine can send it. False if no cache
+    /// that could be asked lists it: online, a build can do without it then.
+    fn replace(&self, store: &Path, object: &Damaged) -> Result<bool> {
         let Damaged {
             path,
             there,
             reason,
         } = object;
+        let offline = self.settings.offline;
         let local = |base: &String| base.starts_with("file://");
-        if self.substituters.borrow().iter().any(local) {
+        if !offline || self.substituters.borrow().iter().any(local) {
             let substituter = self.substituter();
             let client = self.client.borrow().clone();
-            let replaced = client.replace_damaged(store, path, |key| substituter.get(key));
+            let mut unlisted = false;
+            let replaced = client.replace_damaged(store, path, |key| {
+                let body = substituter.get(key);
+                unlisted |= key.ends_with(".narinfo") && body.as_ref().is_err_and(is_missing);
+                body
+            });
             substituter.flush_debug(&*self.report);
             match replaced {
-                Ok(()) => {
+                Ok(replaced) => {
                     self.report.warn(&format!(
-                        "{path} was damaged ({reason}); replaced it from a cache on this machine"
+                        "{path} was damaged ({reason}); replaced it from a cache"
                     ));
+                    if let Some(err) = replaced.unsynced {
+                        self.report
+                            .warn(&format!("could not sync {}: {err}", store.display()));
+                    }
                     return Ok(true);
                 }
-                Err(err) => self.report.debug(&format!("replacing {path}: {err}")),
+                Err(err) if offline => self.report.debug(&format!("replacing {path}: {err}")),
+                Err(_) if unlisted => return Ok(false),
+                Err(err) => {
+                    return Err(Error::msg(format!(
+                        "{path} is damaged ({reason}) in {}, and jdix could not download it again: {err}",
+                        there.display()
+                    )));
+                }
             }
         }
         Err(Error::msg(format!(
@@ -2167,6 +2202,58 @@ fn ask_each<T>(
         .unwrap_or_else(|| io::ErrorKind::NotFound.into()))
 }
 
+/// The receipt of a finished package build, in its directory.
+const RECEIPT: &str = "receipt.json";
+/// An empty file in the directory of a finished development shell, which has no
+/// receipt there.
+pub(crate) const FINISHED: &str = "finished";
+
+/// Name the downloads of earlier builds without their pinned contents. A build
+/// that never finished can have half of one, which is no reason to warn.
+pub(crate) fn warn_damaged(report: &dyn Reporter, plan: &ClosurePlan) {
+    for path in plan.damaged_downloads() {
+        let text = format!(
+            "not using the download in {}: it is incomplete or damaged",
+            path.display()
+        );
+        if may_have_finished(path) {
+            report.warn(&text);
+        } else {
+            report.debug(&text);
+        }
+    }
+}
+
+/// Whether the build that left `path`, which is
+/// `<root>/local/<build>/builds/<derivation>/<output>`, may have finished.
+fn may_have_finished(path: &Path) -> bool {
+    path.ancestors().nth(3).is_none_or(|work| {
+        let has = |name| work.join(name).symlink_metadata().is_ok();
+        has(RECEIPT) || has(FINISHED)
+    })
+}
+
+/// One line about the downloads `names` from earlier builds, if there are any.
+fn reused_text(names: &[&str]) -> Option<String> {
+    const NAMED: usize = 3;
+    let names: Vec<_> = names
+        .iter()
+        .map(|name| name.strip_suffix(".drv").unwrap_or(name))
+        .map(jdix_nix_build::printable_text)
+        .collect();
+    let what = match &names[..] {
+        [] => return None,
+        [name] => format!("the finished download {name}"),
+        names if names.len() <= NAMED => {
+            format!("{} finished downloads ({})", names.len(), names.join(", "))
+        }
+        names => format!("{} finished downloads", names.len()),
+    };
+    Some(format!(
+        "reusing {what} from earlier builds; after a lock file change, update the hash in the flake"
+    ))
+}
+
 /// Say what will be downloaded and built, as upstream does before building.
 pub fn announce(report: &dyn Reporter, plan: &ClosurePlan) {
     let (fetches, builds) = (plan.fetches(), plan.builds());
@@ -2187,6 +2274,9 @@ pub fn announce(report: &dyn Reporter, plan: &ClosurePlan) {
             };
             report.progress(&format!("  {drv}{network}"));
         }
+    }
+    for drv in plan.reused() {
+        report.debug(&format!("taking {drv} from an earlier build"));
     }
     if !fetches.is_empty() {
         report.progress(&format!(
@@ -2460,6 +2550,37 @@ mod tests {
         });
         assert_eq!(result, Err("HTTP status 401".to_owned()));
         assert_eq!(log, "a b 1 a");
+    }
+
+    #[test]
+    fn reused_downloads_are_one_line() {
+        let start = |names: &[&str]| {
+            let text = reused_text(names)?;
+            assert!(!text.contains('\n'));
+            Some(text.split(" from earlier").next().unwrap().to_owned())
+        };
+        assert_eq!(start(&[]), None);
+        assert_eq!(
+            start(&["a-1.drv"]).unwrap(),
+            "reusing the finished download a-1"
+        );
+        assert_eq!(
+            start(&["a.drv", "b\u{1b}[2J\n.drv"]).unwrap(),
+            r"reusing 2 finished downloads (a, b\u{1b}[2J\u{a})"
+        );
+        assert_eq!(start(&["a"; 4]).unwrap(), "reusing 4 finished downloads");
+    }
+
+    #[test]
+    fn only_a_build_that_may_have_finished_warns() {
+        let temp = tempfile::tempdir().unwrap();
+        let download = |build: &str| temp.path().join(build).join("builds/drv/out");
+        for (build, file) in [("done", RECEIPT), ("shell-1", FINISHED)] {
+            fs::create_dir(temp.path().join(build)).unwrap();
+            assert!(!may_have_finished(&download(build)));
+            fs::write(temp.path().join(build).join(file), "").unwrap();
+            assert!(may_have_finished(&download(build)));
+        }
     }
 
     #[test]

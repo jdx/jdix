@@ -228,6 +228,70 @@ fn a_file_that_git_add_would_not_provide_is_not_suggested() {
     }
 }
 
+/// The command works as it is printed, whatever the name of the file is.
+#[test]
+fn the_suggested_command_adds_a_file_with_any_name() {
+    let names = [
+        "-n.nix",
+        "a b's.nix",
+        "$(touch pwned)`touch pwned`\".nix",
+        "[y]*.nix",
+        "a\u{202e}b!.nix",
+        "a\u{1b}[2J\nb.nix",
+    ];
+    let outputs: String = (names.iter().enumerate())
+        .map(|(i, name)| {
+            let name = name
+                .replace('\\', "\\\\")
+                .replace('"', "\\\"")
+                .replace('$', "\\$");
+            format!("n{i} = import (./. + \"/{name}\");")
+        })
+        .collect();
+    let project = Project::locked(&outputs);
+    project.write("y-other.nix", "0\n");
+    for name in names {
+        project.write(name, "1\n");
+    }
+    for (i, name) in names.iter().enumerate() {
+        let attribute = format!(".#n{i}");
+        let text = stderr(&project.eval(&attribute));
+        assert!(!text.contains(['\u{1b}', '\u{202e}']), "{text:?}");
+        let (_, command) = text.split_once("run:\n\n").expect(&text);
+        let command = command.lines().next().unwrap();
+        let out = Command::new("sh")
+            .current_dir(&project.fx.base)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .args(["-c", command])
+            .output()
+            .unwrap();
+        assert_success(&out);
+        assert_success(&project.eval(&attribute));
+        let tracked = project.git(&["ls-files", "-z"]);
+        assert!(tracked.split('\0').any(|path| path == *name), "{tracked:?}");
+    }
+    assert!(!project.git(&["ls-files"]).contains("y-other"));
+    assert!(!project.fx.base.join("pwned").exists());
+}
+
+/// The shell would drop the line break, and Git would look behind the link.
+#[test]
+fn a_link_whose_name_ends_in_a_line_break_is_not_suggested() {
+    let project = Project::locked(
+        r#"below = builtins.readDir (./. + "/link\n/sub"); link = builtins.readDir (./. + "/link\n");"#,
+    );
+    project.write("real/sub/file", "1\n");
+    symlink("real", project.dir.join("link\n")).unwrap();
+    for attribute in [".#below", ".#link"] {
+        let text = stderr(&project.eval(attribute));
+        assert!(
+            text.starts_with("error: missing source file \"link"),
+            "{text}"
+        );
+        assert!(!text.contains("git -C"), "{text}");
+    }
+}
+
 #[test]
 fn a_lock_file_above_the_current_directory_is_tracked() {
     let project = Project::new("v = dep.v;");

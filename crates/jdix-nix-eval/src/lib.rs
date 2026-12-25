@@ -243,7 +243,7 @@ pub use plan::{
 };
 pub use print::{Output, Printed, RenderError};
 
-use jdix_core::printable::{printable_lines, printable_text};
+use jdix_core::printable::{printable_lines, printable_text, shell_quoted};
 use std::collections::BTreeMap;
 use std::fmt;
 
@@ -404,14 +404,26 @@ impl fmt::Display for Error {
                 path,
                 repository,
                 ignored,
-            } => write!(
-                f,
-                "Path '{path}' in the repository \"{root}\" is not tracked by Git.\n\
-                 To make it visible to Nix, run:\n\ngit -C \"{root}\" add {force}-N \"{path}\"",
-                path = printable_text(path),
-                force = if *ignored { "-f " } else { "" },
-                root = printable_text(&repository.to_string_lossy())
-            ),
+            } => {
+                let root = repository.to_string_lossy();
+                // Git would read these as an option or as a pattern.
+                let special = path.starts_with(['-', ':']) || path.contains(['*', '?', '[', '\\']);
+                let (literal, end) = match special {
+                    true => ("--literal-pathspecs ", "-- "),
+                    false => ("", ""),
+                };
+                write!(
+                    f,
+                    "Path '{}' in the repository \"{}\" is not tracked by Git.\n\
+                     To make it visible to Nix, run:\n\n\
+                     git -C {} {literal}add {}-N {end}{}",
+                    printable_text(path),
+                    printable_text(&root),
+                    shell_quoted(&root),
+                    if *ignored { "-f " } else { "" },
+                    shell_quoted(path),
+                )
+            }
             Self::SourceRead(reason) => {
                 write!(f, "reading a verified source: {}", printable_text(reason))
             }

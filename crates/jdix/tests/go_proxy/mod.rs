@@ -458,7 +458,13 @@ fn public_modules_are_fetched_without_a_question() {
             assert_eq!(go.sent(), [""; 0], "{args:?}");
             assert!(!stderr(&out).contains("getting"), "{}", stderr(&out));
         }
+        // The modules of this one are in that build of the same project.
+        let out = go.jdix(&["build", ".#two"]);
+        assert_success(&out);
+        assert_eq!(go.sent(), [""; 0]);
+        assert!(!stderr(&out).contains("getting"), "{}", stderr(&out));
     }
+    let go = Go::new(&[LIB]);
     if let Some(out) = go.terminal("build .#two", "") {
         let text = stdout(&out).replace('\r', "");
         assert!(out.status.success(), "{text}");

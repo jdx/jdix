@@ -3,11 +3,12 @@
 //! of everything that a dependency fetcher's lockfile is made from.
 
 use super::{
-    Cache, CacheTransport, Derivations, FixedOutputNars, STORE, base, collect_source_texts,
-    local_file,
+    Cache, CacheTransport, Derivations, EarlierBuilds, FixedOutputNars, STORE, base,
+    collect_source_texts, local_file,
 };
 use crate::derivation::{
-    Download, MAX_MIRRORS, Refusal, read_list, validate_store_build_json, write_text_mirrors,
+    Download, MAX_MIRRORS, Recorded, Refusal, read_list, validate_store_build_json,
+    write_text_mirrors,
 };
 use crate::sources::SourceNar;
 use crate::{BuildError, Input, PublicGoProxy, ShallowGitSources};
@@ -15,6 +16,7 @@ use BuildError::{Invalid, Unsupported};
 use jdix_store::derivation::FixedHash;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 use std::rc::Rc;
 
 /// The mirrors list a fetcher expands its `mirror://` URLs with.
@@ -73,14 +75,62 @@ impl<'a> PlanState<'_, 'a> {
     }
 }
 
+/// The fixed outputs that are here already, and where the plan looks for more.
+pub(super) struct Present<'a> {
+    pub(super) recorded: Recorded<'a>,
+    pub(super) earlier: Option<&'a EarlierBuilds>,
+    /// Where to copy an output from, by its base name, or None if it is in no
+    /// earlier build. Only outputs that were looked for are here.
+    looked: BTreeMap<&'a str, Option<PathBuf>>,
+    /// See [super::ClosurePlan::damaged_downloads].
+    damaged: Vec<PathBuf>,
+}
+
+impl<'a> Present<'a> {
+    pub(super) fn new(recorded: Recorded<'a>, earlier: Option<&'a EarlierBuilds>) -> Self {
+        Self {
+            recorded,
+            earlier,
+            looked: BTreeMap::new(),
+            damaged: Vec::new(),
+        }
+    }
+
+    /// Look for the output of `drv`, which the binary cache lacks, in earlier
+    /// builds. That reads all of it, once for all derivations with this output.
+    fn look(&mut self, derivations: &Derivations<'a>, drv: &'a str) -> Result<(), BuildError> {
+        let Some(earlier) = self.earlier else {
+            return Ok(());
+        };
+        let declared = derivations.output(drv, "out")?;
+        let name = base(declared);
+        if !self.looked.contains_key(name) {
+            let json = serde_json::to_string(&derivations.closure.derivations[drv].json)?;
+            let path = earlier.find(drv, &json, declared, &mut self.damaged);
+            self.looked.insert(name, path.map(ToOwned::to_owned));
+        }
+        if self.looked[name].is_some() {
+            self.recorded.drvs.insert(base(drv));
+        }
+        Ok(())
+    }
+
+    /// The recorded outputs, those to take from earlier builds by base name,
+    /// and the damaged ones.
+    pub(super) fn into_parts(self) -> (Recorded<'a>, BTreeMap<String, PathBuf>, Vec<PathBuf>) {
+        let found = self.looked.into_iter();
+        let found = found.filter_map(|(name, path)| Some((name.to_owned(), path?)));
+        (self.recorded, found.collect(), self.damaged)
+    }
+}
+
 /// Decides which fixed outputs can be fetched as the plan grows.
 pub(super) struct Siblings<'a, 's> {
     derivations: &'a Derivations<'a>,
     fixed_nars: &'a FixedOutputNars<'a>,
     git: Option<&'s ShallowGitSources<'s>>,
     public_go_proxy: Option<&'a PublicGoProxy>,
-    /// The base names of the derivations that a receipt lists as fetched.
-    recorded: &'a BTreeSet<&'a str>,
+    pub(super) present: Present<'a>,
     /// What [Self::reads] and [Self::source] found, and the mirrors lists.
     checked: BTreeMap<&'a str, Checked<'a>>,
     texts: BTreeMap<String, Result<(), String>>,
@@ -95,18 +145,40 @@ impl<'a, 's> Siblings<'a, 's> {
         fixed_nars: &'a FixedOutputNars<'a>,
         git: Option<&'s ShallowGitSources<'s>>,
         public_go_proxy: Option<&'a PublicGoProxy>,
-        recorded: &'a BTreeSet<&'a str>,
+        present: Present<'a>,
     ) -> Self {
         Self {
             derivations,
             fixed_nars,
             git,
             public_go_proxy,
-            recorded,
+            present,
             checked: BTreeMap::new(),
             texts: BTreeMap::new(),
             lists: BTreeMap::new(),
             builders: false,
+        }
+    }
+
+    /// How to get the output of `drv`, which the plan needs and the binary cache
+    /// lacks: from an earlier build if one has it, else as
+    /// [Derivations::recipe] says.
+    pub(super) fn recipe(&mut self, drv: &'a str) -> Result<Result<Download, Refusal>, BuildError> {
+        self.present.look(self.derivations, drv)?;
+        self.derivations
+            .recipe(drv, self.public_go_proxy, &self.present.recorded)
+    }
+
+    /// As [Self::recipe] for what the plan may come to need. An earlier build is
+    /// only asked if nothing else has the output.
+    fn possible_recipe(&mut self, drv: &'a str) -> Result<Result<Download, Refusal>, BuildError> {
+        let recorded = &self.present.recorded;
+        match self
+            .derivations
+            .recipe(drv, self.public_go_proxy, recorded)?
+        {
+            Err(_) if self.present.earlier.is_some() => self.recipe(drv),
+            recipe => Ok(recipe),
         }
     }
 
@@ -244,18 +316,15 @@ impl<'a, 's> Siblings<'a, 's> {
             Some(recipe) => recipe,
             // Only a derivation that is needed has to be valid.
             None => {
-                parsed = self
-                    .derivations
-                    .recipe(drv, self.public_go_proxy, self.recorded)
-                    .unwrap_or_else(|e| {
-                        Err(Refusal {
-                            reason: match e {
-                                Unsupported(reason) => reason,
-                                e => e.to_string(),
-                            },
-                            runnable: false,
-                        })
-                    });
+                parsed = self.possible_recipe(drv).unwrap_or_else(|e| {
+                    Err(Refusal {
+                        reason: match e {
+                            Unsupported(reason) => reason,
+                            e => e.to_string(),
+                        },
+                        runnable: false,
+                    })
+                });
                 &parsed
             }
         };

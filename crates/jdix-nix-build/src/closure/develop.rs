@@ -77,6 +77,7 @@ impl ClosurePlan {
                 fixed_builders: options.fixed_builders,
                 recorded: &[],
                 signed_store: None,
+                earlier: None,
             },
             fetch,
         )
@@ -167,6 +168,7 @@ impl LocalFlake {
                 fixed_builders: options.fixed_builders,
                 recorded: &[],
                 signed_store: options.signed_store,
+                earlier: options.earlier,
             },
             fetch,
         )

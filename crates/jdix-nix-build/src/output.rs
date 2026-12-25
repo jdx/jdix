@@ -562,6 +562,37 @@ pub(super) fn canonicalize(path: &Path) -> Result<(), BuildError> {
     Ok(())
 }
 
+/// Copy what a NAR holds of the tree at `from` to `to`, which must not exist.
+/// Links are copied as links. The copy shares no file with the original, though
+/// some file systems let both use the same blocks until one changes.
+pub(crate) fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut pending = vec![(from.to_owned(), to.to_owned())];
+    while let Some((from, to)) = pending.pop() {
+        let meta = from.symlink_metadata()?;
+        if meta.is_dir() {
+            // Writable until [canonicalize] seals it.
+            fs::create_dir(&to)?;
+            for entry in fs::read_dir(&from)? {
+                let entry = entry?;
+                pending.push((entry.path(), to.join(entry.file_name())));
+            }
+        } else if meta.is_symlink() {
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(fs::read_link(&from)?, &to)?;
+            #[cfg(not(unix))]
+            return Err(std::io::ErrorKind::Unsupported.into());
+        } else if meta.is_file() {
+            fs::copy(&from, &to)?;
+        } else {
+            return Err(std::io::Error::other(format!(
+                "unsupported file type: {}",
+                from.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// The NAR digest of a fixed output, whose contents are pinned by its hash
 /// rather than audited for references. The root must be a regular file,
 /// directory or symlink. Links are hashed as data and never followed. As in
@@ -769,6 +800,35 @@ mod tests {
         [A, SELF]
             .map(|p| (p.as_bytes()[11..43].try_into().unwrap(), p.to_owned()))
             .into()
+    }
+
+    #[test]
+    fn a_copy_has_the_same_nar_and_no_shared_file() {
+        use std::os::unix::fs::MetadataExt;
+        let tmp = temp_dir();
+        let (from, to) = (tmp.path().join("from"), tmp.path().join("to"));
+        fs::create_dir_all(from.join("dir/empty")).unwrap();
+        fs::write(from.join("dir/data"), "data").unwrap();
+        fs::write(from.join("run"), "#!/bin/sh\n").unwrap();
+        fs::set_permissions(from.join("run"), fs::Permissions::from_mode(0o755)).unwrap();
+        symlink("dir/data", from.join("link")).unwrap();
+        symlink("/nowhere", from.join("broken")).unwrap();
+        canonicalize(&from).unwrap();
+        copy_tree(&from, &to).unwrap();
+        canonicalize(&to).unwrap();
+        let digest = |path: &Path| nar_digest::<sha2::Sha256>(path).unwrap();
+        assert_eq!(digest(&from), digest(&to));
+        assert_eq!(
+            fs::read_link(to.join("link")).unwrap(),
+            Path::new("dir/data")
+        );
+        let inode = |path: &Path| path.symlink_metadata().unwrap().ino();
+        assert_ne!(inode(&from.join("dir/data")), inode(&to.join("dir/data")));
+        // An existing target is refused.
+        assert!(copy_tree(&from, &to).is_err());
+        let socket = tmp.path().join("s");
+        let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        assert!(copy_tree(&socket, &tmp.path().join("new")).is_err());
     }
 
     // Outputs may nest 256 levels, more than a process may hold open.

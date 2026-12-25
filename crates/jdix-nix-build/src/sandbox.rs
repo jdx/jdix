@@ -1,4 +1,5 @@
 use crate::{BuildError, BuildPlan};
+use jdix_core::printable::{printable_lines, printable_text};
 use std::fmt;
 use std::io;
 use std::process::Command;
@@ -41,19 +42,20 @@ pub(crate) enum Workspace<'a> {
 /// requires: Bubblewrap on Linux, `sandbox-exec` (Seatbelt) on macOS.
 #[derive(Debug, thiserror::Error)]
 pub enum SandboxError {
-    #[error("could not launch {LAUNCHER} for isolated build{LAUNCH_ADVICE}: {0}")]
+    #[error("could not launch {LAUNCHER} for isolated build{LAUNCH_ADVICE}: {}", printable_lines(&.0.to_string()))]
     Launch(#[source] io::Error),
     /// A development command was started, or may have been: its sandbox
     /// and arguments were ready, and then starting it or waiting for it
     /// failed. Unlike [Self::Launch], it may still be running.
-    #[error("could not run or wait for the development command in {LAUNCHER}: {0}")]
+    #[error("could not run or wait for the development command in {LAUNCHER}: {}", printable_lines(&.0.to_string()))]
     Command(#[source] io::Error),
     /// The host's sandbox tool is too old for an option this sandbox needs.
     /// Only Linux reports it.
     #[error(
         "{LAUNCHER} is {version}, which lacks {option} (added in Bubblewrap {since}). \
          Install Bubblewrap {since} or later as {LAUNCHER}. Installs from a binary \
-         cache need no sandbox"
+         cache need no sandbox",
+        version = printable_text(version)
     )]
     Outdated {
         /// `bwrap --version` output, such as `bubblewrap 0.9.0`.
@@ -61,7 +63,7 @@ pub enum SandboxError {
         option: &'static str,
         since: &'static str,
     },
-    #[error("{NAME} could not create the build sandbox: {message}{hint}")]
+    #[error("{NAME} could not create the build sandbox: {}{hint}", printable_lines(.message))]
     Setup {
         /// The sandbox tool's own diagnostic, or its exit status if it
         /// printed none.

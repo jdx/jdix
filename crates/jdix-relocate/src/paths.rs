@@ -8,7 +8,7 @@ use std::ffi::OsStr;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 pub(crate) const STORE: &str = "/nix/store/";
 pub(crate) const NIX32: &[u8] = b"0123456789abcdfghijklmnpqrsvwxyz";
@@ -201,7 +201,7 @@ fn sources<'a>(
 }
 
 pub(crate) struct Paths {
-    pub by_source: BTreeMap<String, PathBuf>,
+    pub by_source: Arc<BTreeMap<String, PathBuf>>,
     /// Whether the local names come from digests of the objects.
     hashed: bool,
     /// Whether every local name ends with the whole name of its object.
@@ -218,8 +218,87 @@ pub(crate) struct Paths {
 
 struct Dangling {
     prefix: Vec<u8>,
-    /// The references rewritten so far and their total length.
-    found: Mutex<(BTreeSet<String>, usize)>,
+    found: Mutex<Found>,
+}
+
+/// Distinct dangling references, each with how many were found before it.
+#[derive(Default)]
+struct Found {
+    order: BTreeMap<String, usize>,
+    /// Their total length.
+    bytes: usize,
+}
+
+impl Dangling {
+    fn found(&self) -> MutexGuard<'_, Found> {
+        self.found.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// The dangling references of files copied at the same time, each with where
+/// a copy of one file after the other would have found it first.
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+pub(crate) struct Together {
+    first: BTreeMap<String, (Place, Arc<str>)>,
+    bytes: usize,
+    /// How many the walk itself found so far.
+    walked: usize,
+}
+
+/// The number of a file in walk order, whether its own copy found the
+/// reference rather than the walk before it got there, and how many
+/// references that had found before.
+#[cfg(target_os = "linux")]
+type Place = (usize, bool, usize);
+
+#[cfg(target_os = "linux")]
+impl Together {
+    /// Take what `paths` found: with `copied` in the copy of file `at`, else
+    /// on the walk before that file. `input` names the place in errors.
+    pub(crate) fn take(&mut self, paths: &Paths, at: usize, copied: bool, input: &str) {
+        let Some(dangling) = &paths.dangling else {
+            return;
+        };
+        let found = std::mem::take(&mut *dangling.found());
+        if found.order.is_empty() {
+            return;
+        }
+        let input: Arc<str> = input.into();
+        let before = if copied { 0 } else { self.walked };
+        self.walked += if copied { 0 } else { found.order.len() };
+        for (key, order) in found.order {
+            let place = (at, copied, before + order);
+            match self.first.get_mut(&key) {
+                Some(first) if first.0 <= place => {}
+                Some(first) => *first = (place, input.clone()),
+                None => {
+                    self.bytes += key.len();
+                    self.first.insert(key, (place, input.clone()));
+                }
+            }
+        }
+    }
+
+    /// Whether there are more than one relocation may rewrite.
+    pub(crate) fn too_many(&self) -> bool {
+        self.first.len() > MAX_DANGLING || self.bytes > MAX_DANGLING_BYTES
+    }
+
+    /// Record in `paths` what the files up to number `last` hold, in their
+    /// order. Fails as a copy of one after the other does.
+    pub(crate) fn settle(self, paths: &Paths, last: usize) -> io::Result<()> {
+        let mut found: Vec<_> = self.first.into_iter().collect();
+        found.sort_by_key(|(_, (place, _))| *place);
+        for (key, ((at, ..), input)) in found {
+            if at > last {
+                break;
+            }
+            (paths.record_dangling(&key))
+                .map_err(|e| io::Error::new(e.kind(), format!("{input}: {e}")))?;
+        }
+        Ok(())
+    }
 }
 
 /// A closure object and normalized in-object path a symlink accepted by
@@ -316,7 +395,7 @@ impl Paths {
             paths.insert(path.clone(), prefix.join(alias));
         }
         Ok(Self {
-            by_source: paths,
+            by_source: Arc::new(paths),
             hashed,
             whole,
             store: None,
@@ -326,6 +405,23 @@ impl Paths {
                 found: Mutex::default(),
             }),
         })
+    }
+
+    /// The same names, with a list of dangling references of its own, for
+    /// the copy of one file beside others. [Together] takes the list.
+    #[cfg(target_os = "linux")]
+    pub fn for_file(&self) -> Self {
+        Self {
+            by_source: self.by_source.clone(),
+            hashed: self.hashed,
+            whole: self.whole,
+            store: self.store.clone(),
+            physical_store_depth: self.physical_store_depth,
+            dangling: self.dangling.as_ref().map(|dangling| Dangling {
+                prefix: dangling.prefix.clone(),
+                found: Mutex::default(),
+            }),
+        }
     }
 
     /// Whether the objects' local names come from their store paths and NAR
@@ -356,7 +452,7 @@ impl Paths {
     pub fn dangling(&self) -> BTreeSet<String> {
         self.dangling
             .as_ref()
-            .map(|d| d.found.lock().unwrap_or_else(|e| e.into_inner()).0.clone())
+            .map(|d| d.found().order.keys().cloned().collect())
             .unwrap_or_default()
     }
 
@@ -437,7 +533,7 @@ impl Paths {
             .map(|path| (path.clone(), prefix.join(&path[STORE.len()..])))
             .collect();
         Ok(Self {
-            by_source,
+            by_source: Arc::new(by_source),
             hashed: false,
             whole: true,
             store: Some(prefix.to_owned()),
@@ -622,10 +718,10 @@ impl Paths {
         if self.target(key).is_some() || self.suffixed(key)?.is_some() {
             return Ok(());
         }
-        let mut found = dangling.found.lock().unwrap_or_else(|e| e.into_inner());
-        let (found, bytes) = &mut *found;
-        if !found.contains(key) {
-            if found.len() == MAX_DANGLING {
+        let mut found = dangling.found();
+        let Found { order, bytes } = &mut *found;
+        if !order.contains_key(key) {
+            if order.len() == MAX_DANGLING {
                 return Err(unsupported(format!(
                     "more than {MAX_DANGLING} dangling store references"
                 )));
@@ -637,7 +733,7 @@ impl Paths {
                 )));
             }
             *bytes += key.len();
-            found.insert(key.to_owned());
+            order.insert(key.to_owned(), order.len());
         }
         Ok(())
     }
