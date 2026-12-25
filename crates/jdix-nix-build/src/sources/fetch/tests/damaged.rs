@@ -305,3 +305,56 @@ fn a_damaged_store_path_needs_a_substituter() {
     assert_eq!((reports.len(), reports[0].substituted), (1, true));
     assert_eq!(cache.contents(&hash), b"damaged");
 }
+
+// The entry can be intact: another version, or a lock with fewer inputs, may
+// allow more.
+#[test]
+fn an_entry_over_a_limit_is_not_damaged_unless_its_hash_differs() {
+    let nar = expected_nar();
+    let hash = sri(&nar);
+    let lock = lock(&hash);
+    let requests = RefCell::new(0);
+    let fetch = |cache: &Watched, accept| {
+        FetchedSources::fetch_inner(&lock, digest(&lock), cache, accept, 64, |_| {
+            *requests.borrow_mut() += 1;
+            Err(io::Error::other("offline")) as io::Result<io::Empty>
+        })
+    };
+    let small = Accept {
+        nar_bytes: nar.len(),
+        ..Accept::AVAILABLE
+    };
+    let few = Accept {
+        // One for each label.
+        entries: 3,
+        ..Accept::AVAILABLE
+    };
+    for reopen in [false, true] {
+        let mut wrong = nar.clone();
+        let run = wrong.windows(RUN.len()).position(|w| w == RUN).unwrap();
+        wrong[run] ^= 1;
+        for (accept, contents, damaged) in [
+            // Too large to read, so its hash is not known.
+            (small, &nar, false),
+            (small, &wrong, false),
+            // Too many entries, but all of it was read.
+            (few, &nar, false),
+            (few, &wrong, true),
+        ] {
+            let cache = Watched::new(reopen).with(&hash, contents);
+            let result = fetch(&cache, accept);
+            assert_eq!(
+                result.is_err(),
+                damaged,
+                "{reopen} {:?}",
+                result.map(|found| found.unavailable().clone())
+            );
+            assert_eq!(cache.reports.borrow().len(), usize::from(damaged));
+            assert_eq!(requests.take() > 0, damaged);
+            if let Ok(inputs) = result {
+                assert!(inputs.unavailable()["lib"].contains("cached source node"));
+            }
+            assert_eq!(cache.contents(&hash), *contents);
+        }
+    }
+}

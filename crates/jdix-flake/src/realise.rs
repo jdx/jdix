@@ -446,10 +446,22 @@ impl Session {
             return result;
         }
         // Only a substituter has the input of such an entry. Now it is a miss.
-        if result.is_err() && self.cache.hides_damaged() {
+        if let Err(first) = &result
+            && let Some(damaged) = self.cache.hidden_damaged()
+        {
             let again = self.fetch_inputs_once(report, flake, applied, missing);
-            // An input that cannot be had is no reason to go on with the entry there.
-            if again.is_err() || !self.cache.hides_damaged() {
+            if self.cache.hidden_damaged().as_ref() == Some(&damaged) {
+                // An input that cannot be had is no reason to go on with the entry there.
+                let reason = match &again {
+                    Ok(inputs) => inputs.unavailable().get(&damaged).cloned(),
+                    Err(err) => Some(err.error.to_string()),
+                };
+                if let Some(reason) = reason {
+                    let first = &first.error;
+                    result =
+                        Err(Error::msg(format!("{first}; fetching it again: {reason}")).into());
+                }
+            } else {
                 result = again;
             }
         }

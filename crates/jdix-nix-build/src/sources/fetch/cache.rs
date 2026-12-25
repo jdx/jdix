@@ -93,6 +93,8 @@ pub trait SourceCache {
 pub struct DamagedEntry<'a> {
     /// The hash that names the entry.
     pub nar_hash: &'a str,
+    /// The node label of an input with this entry, or what evaluation fetched.
+    pub label: &'a str,
     /// One line for the user, safe to print. It names the input, and the file if
     /// [SourceCache::entry_path] does.
     pub message: String,
@@ -112,10 +114,13 @@ pub(super) fn report(
     place: &str,
     substituted: bool,
 ) {
-    let label = printable_text(label);
     cache.damaged(&DamagedEntry {
         nar_hash,
-        message: format!("{place} of '{label}' is damaged and gets fetched again"),
+        label,
+        message: format!(
+            "{place} of '{}' is damaged and gets fetched again",
+            printable_text(label)
+        ),
         substituted,
     });
 }

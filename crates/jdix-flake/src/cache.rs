@@ -5,7 +5,7 @@ use jdix_core::printable::printable_text;
 use jdix_nix_build::{DamagedEntry, SourceCache};
 use jdix_store::source::Spool;
 use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
@@ -29,8 +29,9 @@ pub struct Cache {
 struct Damaged {
     /// What the user was not told yet.
     messages: Vec<String>,
-    /// Entries to report as missing, so that they are substituted again.
-    hidden: BTreeSet<String>,
+    /// Entries to report as missing, so that they are substituted again, with
+    /// the label of an input that has each.
+    hidden: BTreeMap<String, String>,
 }
 
 impl Cache {
@@ -59,13 +60,13 @@ impl Cache {
         std::mem::take(&mut self.damage().messages)
     }
 
-    /// Whether an entry is missing until it is substituted again.
-    pub(crate) fn hides_damaged(&self) -> bool {
-        !self.damage().hidden.is_empty()
+    /// The label of an input whose entry is missing until it is substituted again.
+    pub(crate) fn hidden_damaged(&self) -> Option<String> {
+        self.damage().hidden.values().next().cloned()
     }
 
     fn open_entry(&self, nar_hash: &str) -> io::Result<Option<File>> {
-        if self.damage().hidden.contains(nar_hash) {
+        if self.damage().hidden.contains_key(nar_hash) {
             return Ok(None);
         }
         self.open_path(self.path("", nar_hash))
@@ -243,7 +244,8 @@ impl SourceCache for Cache {
         let mut damage = self.damage();
         damage.messages.push(entry.message.clone());
         if entry.substituted {
-            damage.hidden.insert(entry.nar_hash.to_owned());
+            let label = entry.label.to_owned();
+            damage.hidden.insert(entry.nar_hash.to_owned(), label);
         }
     }
 

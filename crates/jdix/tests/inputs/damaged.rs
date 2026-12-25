@@ -220,20 +220,26 @@ fn a_damaged_store_path_is_substituted_again() {
     let eval = |args: &[&str]| run(fx.jdix().args(["eval", "--raw"]).args(args));
     // Create the cache.
     assert_eq!(eval(&[".#needs"]).status.code(), Some(1));
-    let stops = |args: &[&str]| {
+    let stops = |args: &[&str], reason: &str| {
         for attr in [".#needs", ".#ok"] {
             fs::write(&entry, b"damaged").unwrap();
             let out = eval(&[args, &[attr]].concat());
             assert_eq!((out.status.code(), stdout(&out)), (Some(1), String::new()));
             let err = stderr(&out);
             let expected = format!("the cached copy {} is damaged. Run", entry.display());
-            assert!(err.contains(&expected), "{err}");
+            assert!(err.contains(&expected) && err.contains(reason), "{err}");
             assert_eq!(fs::read(&entry).unwrap(), b"damaged");
         }
     };
     // No cache has it.
-    stops(&["--offline"]);
-    stops(&[]);
+    stops(&["--offline"], "is damaged. Run this again");
+    stops(&[], "fetching it again: ");
+    stops(&[], "locked store path is not in the binary cache");
+    // One has it, but not with a trusted signature.
+    let untrusted = SigningKey::from_bytes(&[9; 32]);
+    publish_path(&fx.cache, &path, &lib_tree(), &untrusted, KEY_NAME);
+    stops(&[], "fetching it again: ");
+    stops(&[], "signature");
 
     publish_path(&fx.cache, &path, &lib_tree(), &fx.trusted, KEY_NAME);
     let target = fx.base.join("target");
