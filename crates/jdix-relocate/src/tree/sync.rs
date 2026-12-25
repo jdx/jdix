@@ -12,7 +12,7 @@
 // beneath it. Elsewhere, and on an older kernel, each file is synced once it
 // is written, on a few threads, which reports its errors, and the final
 // syncfs still makes the directories, links and sealed modes durable.
-use super::ordered::{MOST_THREADS, Ordered};
+use super::ordered::{MOST_JOBS, MOST_THREADS, Ordered};
 use std::fs::File;
 use std::io;
 use std::path::Path;
@@ -25,8 +25,12 @@ pub(crate) struct Writes {
     // Whether the final sync alone covers the files too.
     batched: bool,
     wrote: bool,
-    // Syncs the files where the final sync alone does not cover them.
+    // Copy files, or only sync them.
     threads: Option<Ordered>,
+    #[cfg(test)]
+    hook: Option<Hook>,
+    // The number of the one file these are the writes of.
+    at: usize,
 }
 
 impl Writes {
@@ -39,7 +43,11 @@ impl Writes {
         if let Some(forced) = FORCE_BATCHED.with(|b| b.get()) {
             self.batched = forced;
         }
-        self.threads = (!self.batched).then(threads);
+        self.threads = Some(threads(self.batched));
+        #[cfg(test)]
+        {
+            self.hook = HOOK.with_borrow(Clone::clone);
+        }
         self.output = Some(dir);
         Ok(())
     }
@@ -49,6 +57,37 @@ impl Writes {
         if let Some(threads) = &mut self.threads {
             threads.object(object);
         }
+    }
+
+    /// Whether [Self::file] can run copies beside the walk.
+    pub(crate) fn beside(&self) -> bool {
+        self.threads.is_some()
+    }
+
+    /// The number of the next file.
+    pub(crate) fn next(&self) -> usize {
+        self.threads.as_ref().map_or(0, Ordered::next)
+    }
+
+    /// Copy one file, holding up to `bytes` bytes in memory, on a thread if
+    /// there are any. `copy` gets the writes to use for it. The error may be
+    /// of an earlier file.
+    pub(crate) fn file(
+        &mut self,
+        bytes: usize,
+        copy: impl FnOnce(usize, Self) -> io::Result<()> + Send + 'static,
+    ) -> io::Result<()> {
+        let writes = Self {
+            batched: self.batched,
+            #[cfg(test)]
+            hook: self.hook.clone(),
+            ..Self::default()
+        };
+        // Also a file that is a new link to its input.
+        self.wrote = true;
+        let threads = (self.threads.as_mut()).ok_or_else(|| io::Error::other("no threads"))?;
+        let copy = move |at| copy(at, Self { at, ..writes });
+        threads.run(bytes, MOST_JOBS, Box::new(copy))
     }
 
     /// A file the copy wrote and is done with. It is closed once synced,
@@ -62,22 +101,19 @@ impl Writes {
         if super::SKIP_SYNC.with(|skip| skip.get()) {
             return Ok(());
         }
-        match &mut self.threads {
-            Some(threads) => {
-                #[cfg(test)]
-                let hook = HOOK.with_borrow(Clone::clone);
-                // Each waiting file is open, so only one for each thread.
-                let most = threads.threads();
-                let sync = move |_at| {
-                    #[cfg(test)]
-                    if let Some(hook) = hook {
-                        return hook(_at, &file);
-                    }
-                    file.sync_all()
-                };
-                threads.run(0, most, Box::new(sync))
+        #[cfg(test)]
+        let hook = self.hook.clone();
+        let sync = move |_at| {
+            #[cfg(test)]
+            if let Some(hook) = hook {
+                return hook(_at, &file);
             }
-            None => file.sync_all(),
+            file.sync_all()
+        };
+        match &mut self.threads {
+            // Each waiting file is open, so only one for each thread.
+            Some(threads) => threads.run(0, threads.threads(), Box::new(sync)),
+            None => sync(self.at),
         }
     }
 
@@ -85,10 +121,12 @@ impl Writes {
     /// failure of the first one written that has any, which precedes any
     /// error the copy met since. Must succeed before the copy is published.
     pub(crate) fn wait(&mut self) -> io::Result<()> {
-        match self.threads.take() {
-            Some(mut threads) => threads.finish().map_or(Ok(()), |(_, error)| Err(error)),
-            None => Ok(()),
-        }
+        self.failed().map_or(Ok(()), |(_, error)| Err(error))
+    }
+
+    /// [Self::wait], returning the failure with the number of its file.
+    pub(crate) fn failed(&mut self) -> Option<(usize, io::Error)> {
+        self.threads.take()?.finish()
     }
 
     /// A directory, symbolic link or hard link the copy created.
@@ -114,26 +152,26 @@ impl Writes {
     }
 }
 
-/// Threads that sync written files. Each file still gets its own fsync whose
-/// result counts, but the copy does not wait for one before it writes the
-/// next, and the filesystem can put several into one journal commit.
-fn threads() -> Ordered {
+/// Threads that copy files. A file that needs an fsync of its own gets it
+/// there, and its result counts, but no other file waits for it, and the
+/// filesystem can put several into one journal commit.
+fn threads(batched: bool) -> Ordered {
     let cores = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
     let files = rustix::process::getrlimit(rustix::process::Resource::Nofile).current;
-    let limit = limit(cores, files);
+    let limit = limit(cores, files, batched);
     #[cfg(test)]
     let limit = LIMIT.get().unwrap_or(limit);
-    // One thread gains nothing over syncing each file in turn.
-    Ordered::new(if limit < 2 { 0 } else { limit }, "syncing a file")
+    // One thread gains little over copying each file in turn.
+    Ordered::new(if limit < 2 { 0 } else { limit }, "copying a file")
 }
 
-/// How many files may be open for syncing at once: at most [MOST_THREADS],
-/// two for each core, since the threads mostly wait for the disk, and one for
-/// each 32 files the process may have open.
-fn limit(cores: usize, descriptors: Option<u64>) -> usize {
+/// How many files may be copied at once: at most [MOST_THREADS], one for each
+/// core, or two where the threads mostly wait for each file's sync, and one
+/// for each 32 files the process may have open. A copy opens a few at a time.
+fn limit(cores: usize, descriptors: Option<u64>, batched: bool) -> usize {
     let descriptors = descriptors.map_or(usize::MAX, |n| usize::try_from(n).unwrap_or(usize::MAX));
     MOST_THREADS
-        .min(cores.saturating_mul(2))
+        .min(cores.saturating_mul(if batched { 1 } else { 2 }))
         .min(descriptors / 32)
 }
 
@@ -192,7 +230,8 @@ mod tests {
             output: Some(File::open(dir).unwrap()),
             batched,
             wrote: false,
-            threads: (!batched).then(threads),
+            threads: Some(threads(batched)),
+            ..Writes::default()
         }
     }
 
@@ -209,10 +248,13 @@ mod tests {
             (32, Some(0), 0),
         ] {
             assert_eq!(
-                limit(cores, descriptors),
+                limit(cores, descriptors, false),
                 expected,
                 "{cores} {descriptors:?}"
             );
+        }
+        for (cores, expected) in [(32, 8), (4, 4), (1, 1)] {
+            assert_eq!(limit(cores, None, true), expected);
         }
     }
 

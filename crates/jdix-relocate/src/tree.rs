@@ -11,6 +11,8 @@ use std::io::{self, ErrorKind, Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Component, Path, PathBuf};
+#[cfg(target_os = "linux")]
+use std::sync::atomic::Ordering::Relaxed;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[cfg(target_os = "macos")]
@@ -23,6 +25,8 @@ mod ordered;
 pub(crate) use existing::LABELED;
 pub(crate) use existing::{Checks, Existing, check_host};
 pub(crate) use fontconfig::directory_time;
+#[cfg(target_os = "linux")]
+mod beside;
 #[cfg(target_os = "linux")]
 pub(crate) mod sync;
 
@@ -66,7 +70,7 @@ const VERIFY_BATCH: usize = 32;
 #[derive(Default)]
 pub struct CopyState {
     pub report: Report,
-    pub(crate) roots: BTreeMap<String, PathBuf>,
+    pub(crate) roots: std::sync::Arc<BTreeMap<String, PathBuf>>,
     pub(crate) existing: Option<Existing>,
     /// Comparisons with an existing tree, run while the walk goes on.
     pub(crate) checks: Option<Checks>,
@@ -95,7 +99,10 @@ pub struct CopyState {
     // Set once the filesystem refuses to clone, so unchanged files are not
     // compared against their input again.
     #[cfg(target_os = "linux")]
-    no_clone: bool,
+    no_clone: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    // What the copies of files beside the walk return.
+    #[cfg(target_os = "linux")]
+    beside: beside::Beside,
     // Hard-link unchanged read-only inputs that cannot be cloned.
     #[cfg(target_os = "linux")]
     pub(crate) link: bool,
@@ -263,7 +270,7 @@ impl CopyState {
                     None
                 }
                 // Without reflinks the contents were not compared yet.
-                None if !sign && self.link && self.no_clone => {
+                None if !sign && self.link && self.no_clone.load(Relaxed) => {
                     if self.link_unchanged(input, output, &data, executable)? {
                         return Ok(Copied::file(executable, &data));
                     }
@@ -327,7 +334,7 @@ impl CopyState {
         data: &[u8],
     ) -> io::Result<Option<(File, bool)>> {
         use rustix::io::Errno;
-        if self.no_clone || !same_contents(input, data)? {
+        if self.no_clone.load(Relaxed) || !same_contents(input, data)? {
             return Ok(None);
         }
         let file = File::create_new(output)?;
@@ -338,7 +345,7 @@ impl CopyState {
             }
             // The output filesystem has no reflinks.
             Err(Errno::OPNOTSUPP | Errno::NOTTY | Errno::NOSYS) => {
-                self.no_clone = true;
+                self.no_clone.store(true, Relaxed);
             }
             // This file only: an input on another filesystem, or one the
             // filesystem cannot share.
@@ -625,18 +632,25 @@ impl CopyState {
         self.writes.created();
     }
 
-    /// Wait until every file written so far is synced. A failure to sync
-    /// one precedes `copied`'s own error, which the walk met later.
-    pub(crate) fn synced<T>(&mut self, copied: io::Result<T>) -> io::Result<T> {
-        #[cfg(target_os = "linux")]
-        self.writes.wait()?;
+    /// Wait until every file so far is copied and synced. The failure of one
+    /// precedes `copied`'s own error, which the walk met later.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn synced<T>(&mut self, paths: &Paths, copied: io::Result<T>) -> io::Result<T> {
+        let failed = self.writes.failed();
+        self.settle(paths, failed)?;
         copied
     }
 
-    /// Name the object at `input` in the errors of its files' syncs.
+    #[cfg(not(target_os = "linux"))]
+    pub(crate) fn synced<T>(&mut self, _: &Paths, copied: io::Result<T>) -> io::Result<T> {
+        copied
+    }
+
+    /// Name the object at `input` in the errors of its files.
     #[cfg(target_os = "linux")]
     pub(crate) fn object(&mut self, input: &Path) {
         self.writes.object(input);
+        self.beside.object(input);
     }
 
     /// Complete the copy into `output`, the directory holding every tree.
@@ -696,8 +710,15 @@ thread_local! {
     pub(crate) static SEALED_UNFLUSHED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-enum Copied {
+/// What a copy returns for the digest of an entry.
+pub(crate) enum Copied {
     Ready([u8; 32]),
+    /// A file whose copy may still run, on another thread.
+    #[cfg(target_os = "linux")]
+    Later(std::sync::Arc<std::sync::OnceLock<[u8; 32]>>),
+    /// A directory with such files.
+    #[cfg(target_os = "linux")]
+    Directory(Vec<(OsString, Copied)>),
     #[cfg(target_os = "macos")]
     Image(binary::Unsigned, bool),
     #[cfg(target_os = "macos")]
@@ -726,9 +747,22 @@ impl Copied {
         )
     }
 
-    fn digest(self) -> io::Result<[u8; 32]> {
+    /// The digest, once [CopyState::synced] has returned.
+    pub(crate) fn digest(self) -> io::Result<[u8; 32]> {
         match self {
             Self::Ready(hash) => Ok(hash),
+            #[cfg(target_os = "linux")]
+            Self::Later(hash) => {
+                (hash.get().copied()).ok_or_else(|| io::Error::other("a file was not copied"))
+            }
+            #[cfg(target_os = "linux")]
+            Self::Directory(entries) => {
+                let mut hash = DirectoryDigest::new();
+                for (name, node) in entries {
+                    hash.add(&name, node.digest()?);
+                }
+                Ok(hash.finish())
+            }
             #[cfg(target_os = "macos")]
             Self::Image(..) | Self::Reused(_) => Err(invalid("unsigned Mach-O in relocated tree")),
         }
@@ -1089,7 +1123,7 @@ pub fn copy(
     paths: &Paths,
     source: &str,
     state: &mut CopyState,
-) -> io::Result<[u8; 32]> {
+) -> io::Result<Copied> {
     #[cfg(target_os = "macos")]
     if state.existing.is_none()
         && !state.no_tree_clone
@@ -1115,7 +1149,7 @@ pub fn copy(
         let [node] = nodes;
         node
     };
-    node.digest()
+    Ok(node)
 }
 
 // A node's digest commits to its type and payload. Directories contain a
@@ -1134,6 +1168,9 @@ fn copy_node(
         return Err(unsupported("tree is too deep"));
     }
     let meta = input.symlink_metadata()?;
+    // The number of the first file copied after what the walk does here.
+    #[cfg(target_os = "linux")]
+    let at = state.writes.next();
     if meta.is_dir() {
         // A directory relocation leaves unchanged, cloned with its entries
         // in their sealed modes.
@@ -1150,9 +1187,12 @@ fn copy_node(
             state.created();
         }
         let names = directory_names(input)?;
-        let (mut renames, fonts) = context::renames(input, depth, paths, source)
-            .and_then(|renames| Ok((renames, fontconfig::renames(input, &names, paths)?)))
-            .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", input.display())))?;
+        let renames = context::renames(input, depth, paths, source)
+            .and_then(|renames| Ok((renames, fontconfig::renames(input, &names, paths)?)));
+        #[cfg(target_os = "linux")]
+        state.walked(paths, at, input);
+        let (mut renames, fonts) =
+            renames.map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", input.display())))?;
         state.font_caches.renamed(&fonts);
         renames.extend(fonts);
         copy_directory(
@@ -1173,20 +1213,23 @@ fn copy_node(
                 )
             },
         )
-        .map(Copied::Ready)
     } else if meta.is_symlink() {
-        check_linked_python_cache(input, depth, paths, source, &state.roots)
-            .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", input.display())))?;
-        let old = fs::read_link(input)?;
-        let target = context::check_link(&old, paths, &state.roots)
-            .and_then(|()| fontconfig::link(input, &old, paths))
-            .and_then(|new| {
-                if new.is_none() {
-                    state.font_caches.kept(input, &old);
-                }
-                paths.link(new.as_deref().unwrap_or(&old), depth)
-            })
-            .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", input.display())))?;
+        let link = || {
+            check_linked_python_cache(input, depth, paths, source, &state.roots)?;
+            let old = fs::read_link(input)?;
+            context::check_link(&old, paths, &state.roots)?;
+            let new = fontconfig::link(input, &old, paths)?;
+            let target = paths.link(new.as_deref().unwrap_or(&old), depth)?;
+            Ok((old, new.is_none(), target))
+        };
+        let link: io::Result<_> = link();
+        #[cfg(target_os = "linux")]
+        state.walked(paths, at, input);
+        let (old, kept, target) =
+            link.map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", input.display())))?;
+        if kept {
+            state.font_caches.kept(input, &old);
+        }
         if let Some(existing) = &state.existing {
             existing.link(output, &target)?;
         } else {
@@ -1208,17 +1251,60 @@ fn copy_node(
                 false => STREAM_LIMIT,
             };
             let opened = open_file(input, most)?;
-            return state
-                .stream_file(
-                    input,
-                    output,
-                    paths,
-                    executable,
-                    !executable && depth == 4,
-                    opened,
-                )
+            let copied = state.stream_file(
+                input,
+                output,
+                paths,
+                executable,
+                !executable && depth == 4,
+                opened,
+            );
+            #[cfg(target_os = "linux")]
+            state.walked(paths, at, input);
+            return copied
                 .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", input.display())));
         }
+        let file = FileCopy {
+            input,
+            output,
+            paths,
+            source,
+            depth,
+            executable,
+        };
+        #[cfg(target_os = "linux")]
+        if state.writes.beside() {
+            return state.copy_beside(file, meta.len());
+        }
+        file.run(state)
+    } else {
+        Err(invalid("unexpected special file in extracted tree"))
+    }
+}
+
+/// The copy of one file that is read whole.
+struct FileCopy<'a> {
+    input: &'a Path,
+    output: &'a Path,
+    paths: &'a Paths,
+    source: &'a str,
+    depth: usize,
+    executable: bool,
+}
+
+impl FileCopy<'_> {
+    /// Reads and writes nothing else of the output, so copies can run in any
+    /// order and beside each other.
+    fn run(self, state: &mut CopyState) -> io::Result<Copied> {
+        let Self {
+            input,
+            output,
+            paths,
+            source,
+            depth,
+            executable,
+        } = self;
+        let limit = input_limit();
         // Every format's checks run on a file read whole. Avoid unbounded
         // allocations for a larger one, whose checks fewer formats have.
         let mut data = read_file(input, limit)?;
@@ -1253,8 +1339,6 @@ fn copy_node(
         }
         .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", input.display())))?;
         state.finish_file(input, output, data, executable, rewritten)
-    } else {
-        Err(invalid("unexpected special file in extracted tree"))
     }
 }
 
@@ -1869,6 +1953,16 @@ pub(crate) fn without_sync<T>(f: impl FnOnce() -> T) -> T {
     f()
 }
 
+/// This thread's settings of tests, for a copy on another one.
+#[cfg(all(test, target_os = "linux"))]
+fn settings() -> impl FnOnce() + Send {
+    let (limit, skip) = (TEST_INPUT_LIMIT.get(), SKIP_SYNC.get());
+    move || {
+        TEST_INPUT_LIMIT.set(limit);
+        SKIP_SYNC.set(skip);
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn with_input_limit<T>(limit: u64, f: impl FnOnce() -> T) -> T {
     struct Reset(u64);
@@ -2180,7 +2274,7 @@ fn copy_directory(
     state: &mut CopyState,
     renames: &context::Renames,
     mut child: impl FnMut(&std::ffi::OsStr, &mut CopyState) -> io::Result<Copied>,
-) -> io::Result<[u8; 32]> {
+) -> io::Result<Copied> {
     if !renames.is_empty() {
         names.retain(|name| renames.get(name) != Some(&None));
         names.sort_by(|a, b| copied_name(renames, a).cmp(copied_name(renames, b)));
@@ -2188,7 +2282,7 @@ fn copy_directory(
     if state.existing.is_some() {
         existing::names(output, names.iter().map(|name| copied_name(renames, name)))?;
     }
-    let mut hash = DirectoryDigest::new();
+    let mut entries = Vec::with_capacity(names.len());
     #[cfg(target_os = "macos")]
     // Reuse signs each copy alone in its own private directory.
     let group_size = if state.existing.is_some() || state.scratch && can_group(input, depth, &names)
@@ -2231,15 +2325,23 @@ fn copy_directory(
             sign_images(&mut nodes, state)?;
             let taken = nodes.len();
             for (name, node) in group.iter().zip(nodes) {
-                hash.add(copied_name(renames, name), node.digest()?);
+                entries.push((copied_name(renames, name).to_owned(), node));
             }
             rest = &rest[taken..];
             continue;
         }
-        hash.add(copied_name(renames, name), node.digest()?);
+        entries.push((copied_name(renames, name).to_owned(), node));
         rest = tail;
     }
-    Ok(hash.finish())
+    #[cfg(target_os = "linux")]
+    if (entries.iter()).any(|(_, node)| !matches!(node, Copied::Ready(_))) {
+        return Ok(Copied::Directory(entries));
+    }
+    let mut hash = DirectoryDigest::new();
+    for (name, node) in entries {
+        hash.add(&name, node.digest()?);
+    }
+    Ok(Copied::Ready(hash.finish()))
 }
 
 /// Recompute the receipt digest without following links or transforming files.

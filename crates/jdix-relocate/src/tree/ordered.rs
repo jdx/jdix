@@ -157,6 +157,12 @@ impl Ordered {
         self.object = Some(object.into());
     }
 
+    /// The number of the next job.
+    #[cfg(target_os = "linux")]
+    pub(super) fn next(&self) -> usize {
+        self.next
+    }
+
     #[cfg(target_os = "linux")]
     pub(super) fn threads(&self) -> usize {
         self.threads

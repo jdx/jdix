@@ -200,6 +200,49 @@ pub struct Report {
 }
 
 impl Report {
+    /// Add the counts of `other`, the report of one file.
+    #[cfg(target_os = "linux")]
+    fn add(&mut self, other: &Self) {
+        // Names every field, so that a new one is not forgotten.
+        let Self {
+            transform_version: _,
+            objects: _,
+            dangling: _,
+            text_files_changed,
+            elf_files_changed,
+            terminfo_files_changed,
+            python_bytecode_changed,
+            python_source_hashes_changed,
+            macho_files_signed,
+            archives_changed,
+            zsh_wordcode_changed,
+            typelib_files_changed,
+            ghc_iface_files_changed,
+            ghc_pkg_db_files_changed,
+            jimage_files_changed,
+            ocaml_files_changed,
+            beam_files_changed,
+            phar_files_changed,
+            links_changed,
+        } = other;
+        self.text_files_changed += text_files_changed;
+        self.elf_files_changed += elf_files_changed;
+        self.terminfo_files_changed += terminfo_files_changed;
+        self.python_bytecode_changed += python_bytecode_changed;
+        self.python_source_hashes_changed += python_source_hashes_changed;
+        self.macho_files_signed += macho_files_signed;
+        self.archives_changed += archives_changed;
+        self.zsh_wordcode_changed += zsh_wordcode_changed;
+        self.typelib_files_changed += typelib_files_changed;
+        self.ghc_iface_files_changed += ghc_iface_files_changed;
+        self.ghc_pkg_db_files_changed += ghc_pkg_db_files_changed;
+        self.jimage_files_changed += jimage_files_changed;
+        self.ocaml_files_changed += ocaml_files_changed;
+        self.beam_files_changed += beam_files_changed;
+        self.phar_files_changed += phar_files_changed;
+        self.links_changed += links_changed;
+    }
+
     /// Check a completed relocation at its final private prefix against
     /// this trusted report. Recompute aliases and hash every reported tree
     /// without following symlinks, and check that nothing exists in the
@@ -749,7 +792,8 @@ fn copy_all(
     state.roots = sources
         .iter()
         .map(|(source, input)| (source.store_path.clone(), input.clone()))
-        .collect();
+        .collect::<std::collections::BTreeMap<_, _>>()
+        .into();
     // The caller checked that the output is private.
     #[cfg(target_os = "macos")]
     {
@@ -776,6 +820,7 @@ fn copy_all(
         },
         sources.len() as u64,
     );
+    let mut nodes = Vec::with_capacity(sources.len());
     for (source, input) in sources {
         task.message(source.store_path.clone());
         #[cfg(target_os = "linux")]
@@ -787,7 +832,7 @@ fn copy_all(
         // Dangling references point into this namespace. Never create it.
         if paths::is_reserved(name.as_encoded_bytes()) {
             let reserved = invalid(format!("reserved name for {}", source.store_path));
-            return state.synced(Err(reserved));
+            return state.synced(paths, Err(reserved));
         }
         #[cfg(target_os = "linux")]
         state.object(input);
@@ -803,19 +848,22 @@ fn copy_all(
         let copied = checked
             .and(copied)
             .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", input.display())));
-        let tree_sha256 = match copied {
-            Ok(tree_sha256) => tree_sha256,
-            Err(error) => return state.synced(Err(error)),
+        match copied {
+            Ok(node) => nodes.push(node),
+            Err(error) => return state.synced(paths, Err(error)),
         };
         state.report.objects.push(RelocatedObject {
             source: (*source).clone(),
             path: path.clone(),
-            tree_sha256,
+            tree_sha256: [0; 32],
         });
         task.advance(1);
     }
     // Before anything seals the files or vouches for them.
-    state.synced(Ok(()))?;
+    state.synced(paths, Ok(()))?;
+    for (object, node) in state.report.objects.iter_mut().zip(nodes) {
+        object.tree_sha256 = node.digest()?;
+    }
     state.font_caches.check()?;
     state.report.dangling = paths.dangling();
     // Seal before the device cache flush, which then covers the sealed
