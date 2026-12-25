@@ -292,6 +292,10 @@ mod tests {
         if prepare(&directory).is_err() {
             // Not every root may make devices, and a failure leaves nothing.
             assert_eq!(fs::read_dir(parent.path()).unwrap().count(), 0);
+            assert!(
+                std::env::var_os("JDIX_TEST_REQUIRE_SETUP").is_none(),
+                "root may not make devices here"
+            );
             return;
         }
         // They are found again.

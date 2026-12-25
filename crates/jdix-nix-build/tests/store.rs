@@ -20,6 +20,8 @@ mod multi;
 mod temp;
 #[path = "support/terminal.rs"]
 mod terminal;
+#[path = "support/trace.rs"]
+mod trace;
 
 const BUSYBOX: &str = "/nix/store/11111111111111111111111111111111-busybox";
 const BUILDER: &str = "/nix/store/22222222222222222222222222222222-builder.sh";
@@ -749,11 +751,7 @@ fn no_link_to_a_system_file_is_followed() {
         return;
     }
     let tmp = tempfile::tempdir().unwrap();
-    // A file for each process, so that no call is cut in two.
-    let trace = tmp.path().join("trace");
-    let traced = std::process::Command::new("strace")
-        .args(["-ff", "-qq", "-s", "512", "-e", "trace=%file", "-o"])
-        .arg(&trace)
+    let traced = trace::file_calls(&tmp.path().join("trace"))
         .arg(std::env::current_exe().unwrap())
         .args([
             "--exact",

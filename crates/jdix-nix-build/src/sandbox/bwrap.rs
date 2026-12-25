@@ -1565,6 +1565,21 @@ mod tests {
         assert!(crate::test_support::terminal::compile_probe(
             &temp.path().join("probe")
         ));
+        // Being there is not enough: a host can refuse to let it trace.
+        let traces = temp.path().join("traces");
+        std::fs::create_dir(&traces).unwrap();
+        let output = crate::test_support::trace::file_calls(&traces.join("trace"))
+            .arg("/bin/true")
+            .output()
+            .unwrap();
+        let traced = std::fs::read_dir(&traces)
+            .unwrap()
+            .any(|file| file.unwrap().metadata().unwrap().len() > 0);
+        assert!(
+            output.status.success() && traced,
+            "strace cannot trace here: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 
     #[cfg(target_os = "linux")]

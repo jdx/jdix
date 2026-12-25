@@ -1461,7 +1461,7 @@ fn network_builds_in_an_envrc_need_a_yes() {
         }
         let err = build(true, false);
         if err.contains("the build sandbox is unavailable") {
-            crate::support::skipped("no build sandbox");
+            crate::support::skipped(&err);
             return;
         }
         // No cache here has pasta. Another host may lack more.
@@ -1478,7 +1478,7 @@ fn network_builds_in_an_envrc_need_a_yes() {
         // A command that somebody asked for is no different from before.
         let err = build(false, false);
         if err.contains("the build sandbox is unavailable") {
-            crate::support::skipped("no build sandbox");
+            crate::support::skipped(&err);
             return;
         }
         assert!(err.contains("(with network access)"), "{answer:?}: {err}");

@@ -234,6 +234,9 @@ if [[ $task == test && $(uname -s) == Linux && $(id -u) == 0 ]]; then
   # Some sandbox tests fail if this is a tmpfs.
   as_user=(setpriv --reuid tester --regid tester --init-groups
     env HOME=/home/tester USER=tester LOGNAME=tester TMPDIR=/var/tmp)
+  echo "--- Can Bubblewrap make a sandbox here?"
+  bash .buildkite/sandbox-diagnosis.sh
+  "${as_user[@]}" bash .buildkite/sandbox-diagnosis.sh
 fi
 
 status=0
