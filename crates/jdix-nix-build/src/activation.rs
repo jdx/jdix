@@ -237,7 +237,8 @@ pub enum Miss {
     /// A host error while checking. Holds its description.
     Error(String),
     /// The key does not describe the flake, or the flake cannot have an
-    /// entry: it has a lock override or expanded Git submodules.
+    /// entry: it has a lock override or expanded Git submodules, or an input that needs
+    /// [LocalFlake::accept_replaced_inputs].
     Key,
 }
 
@@ -344,7 +345,8 @@ impl ActivationCache {
     /// shell hooks and needs no snapshot. Authorize the source as for a
     /// fresh evaluation first: a hit grants nothing a fresh evaluation of
     /// the same tree would not. Entries describe the lock file, so evaluate
-    /// without a lookup when inputs are overridden.
+    /// without a lookup when inputs are overridden. This doesn't read the lock, so first
+    /// show the user what [replaced_inputs](crate::replaced_inputs) returns for it.
     pub fn lookup(&self, key: &ActivationKey<'_>, source: ActivationSource<'_>) -> Lookup {
         let last_modified = source.last_modified.filter(|_| source.git.is_none());
         let (file, mut stored, result) =
@@ -403,6 +405,7 @@ impl ActivationCache {
         flake: &LocalFlake,
     ) -> Result<Activation, Miss> {
         if flake.has_overrides()
+            || flake.refuses_replaced_inputs()
             || flake.git().is_some_and(LocalGitRevision::has_submodules)
             || key.flake_dir != flake.flake_dir()
             || key.profile != flake.profile()

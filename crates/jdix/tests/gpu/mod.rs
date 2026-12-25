@@ -349,3 +349,31 @@ fn strict_trust_covers_the_mesa_of_a_project() {
         .env("JDIX_STRICT_TRUST", "1");
     assert_mesa(&fx, &values(&command.output().unwrap()));
 }
+
+/// The Mesa comes from the lock that the program's flake has been evaluated with.
+#[test]
+fn a_replaced_nixpkgs_is_named_once() {
+    if has_drivers() {
+        return;
+    }
+    let fx = with_mesa();
+    let dir = project(&fx);
+    let other = fx.base.join("other");
+    let copied = Command::new("cp")
+        .arg("-r")
+        .args([&fx.flake, &other])
+        .status();
+    assert!(copied.unwrap().success());
+    let url = format!("git+file://{}", other.display());
+    let lock = ["lock", "--override-input", "nixpkgs", &url];
+    assert_success(&jdix(&fx, &dir, &lock).output().unwrap());
+    let out = jdix(&fx, &dir, &["run", "--gpu"]).output().unwrap();
+    assert_mesa(&fx, &values(&out));
+    let log = stderr(&out);
+    assert_eq!(log.matches("is locked to '").count(), 1, "{log}");
+    let line = format!(
+        "input 'nixpkgs' of 'path:{}' is locked to '{url}",
+        dir.display()
+    );
+    assert!(log.contains(&line), "{log}");
+}

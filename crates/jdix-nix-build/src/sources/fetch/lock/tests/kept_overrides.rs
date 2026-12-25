@@ -42,7 +42,7 @@ impl Repos {
             )
     }
 
-    fn url(&self, name: &str) -> String {
+    pub(super) fn url(&self, name: &str) -> String {
         format!("git+file://{}", self.repos[name].path().display())
     }
 
@@ -412,8 +412,14 @@ fn an_update_does_not_open_another_place_than_the_reference_names() {
         old["nodes"]["dep"] = old_dep();
         let new = FlakeLocker::new(&root, Some(&old.to_string()))
             .update_inputs(["mine/dep"])
-            .resolve(|request| fake.send(request))
-            .unwrap();
+            .resolve(|request| fake.send(request));
+        if reference == &relative {
+            // Nothing keeps the other place of a relative path.
+            let err = new.unwrap_err().to_string();
+            assert!(err.contains("the relative path './mine' is in"), "{err}");
+            continue;
+        }
+        let new = new.unwrap();
         assert_eq!(json(new.lock())["nodes"]["x"]["original"]["repo"], "x");
         assert!(
             new.warnings()[0].contains("input 'mine' cannot be read here"),
