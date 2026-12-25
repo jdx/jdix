@@ -128,6 +128,8 @@ while IFS= builtin read -r mise_dev_line; do
         builtin printf '%s\n' "$mise_dev_line"
     else
         builtin printf 'builtin %s\n' "$mise_dev_line"
+        # A text that is only a quote shows as a backslash and that.
+        [[ ${mise_dev_line%%\'*} != *\\ ]] || builtin continue
     fi
     mise_dev_line=${mise_dev_line//"$mise_dev_quote"/}
     while [[ $mise_dev_line == *\'* ]]; do

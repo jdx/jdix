@@ -60,7 +60,7 @@ umask() { echo replaced; }
 printf() { echo replaced; }
 export -f greet
 readonly -f globbed
-alias ll='ls -l "x"' long=$'a\n\'b\' \\\\ "\ntrap -- \'c'
+alias ll='ls -l "x"' long=$'a\n\'b\' \\\\ "\ntrap -- \'c' a_quote="'" zeros=$'x\ny'
 builtin umask 027
 ulimit -Sn 200
 ulimit -Hn 300
@@ -69,6 +69,8 @@ set -u -o pipefail
 set +e
 trap 'echo "usr $x"' USR1
 trap $'echo \'a\nalias b\'\n\\\\\'\'' USR2
+trap "'" URG
+trap $'echo 1\necho 2' WINCH
 trap '' HUP
 trap 'DEBUGGED=1' DEBUG
 cd /

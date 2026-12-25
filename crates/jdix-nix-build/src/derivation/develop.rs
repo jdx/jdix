@@ -804,6 +804,8 @@ impl DevShellPlan {
                  /build: {reason}"
             );
         }
+        // They would stay in memory for as long as the command runs.
+        drop(left);
         run(None)
     }
 
