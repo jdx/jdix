@@ -17,6 +17,7 @@ mod sharing;
 mod support;
 mod trust;
 mod untracked;
+mod used;
 
 use std::fs;
 use std::path::{Path, PathBuf};
