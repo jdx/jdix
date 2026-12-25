@@ -155,9 +155,8 @@ pub struct Context {
     /// The command of jdix itself that can trust a project when a person types
     /// it. None for the Nix-compatible commands and all others.
     pub typed: Option<&'static str>,
-    /// Whether the command prints an environment for a shell to load, as on
-    /// every `cd`.
-    pub loads: bool,
+    /// What the command is for, which decides about builders with network access.
+    pub builders: decide::Builders,
     /// The warnings of jdix-flake that the command has passed on. It can open one
     /// flake more than once, also in other sessions.
     pub said: Rc<RefCell<BTreeSet<String>>>,
@@ -520,7 +519,13 @@ fn run(program: Program, argv: &[OsString]) -> Result<()> {
         globals: split.globals,
         config,
         typed: None,
-        loads: matches!(cli.command, Command::PrintDevEnv(_)),
+        builders: match cli.command {
+            Command::Build(_) | Command::Run(_) | Command::Shell(_) | Command::Develop(_) => {
+                decide::Builders::Asked
+            }
+            Command::PrintDevEnv(_) => decide::Builders::Loaded,
+            _ => decide::Builders::Looks,
+        },
         said: Default::default(),
     };
     strict::tell(&ctx);

@@ -438,3 +438,171 @@ fn a_build_uses_the_output_that_evaluation_read() {
     assert_success(&out);
     assert!(!stderr(&out).contains("will be built"), "{}", stderr(&out));
 }
+
+/// Commands that only look at a project start builders without network access at
+/// once. One with network access, and what it needs, waits for the trust.
+#[cfg(target_os = "linux")]
+#[test]
+fn commands_that_only_look_need_trust_for_network_access() {
+    const REFUSAL: &str = "not starting builders that need network access:";
+    // As flake.nix has it, by the name of the output that evaluation reads.
+    let project = |read: &str| {
+        let fx = fixture().unwrap();
+        shell(&fx);
+        // `jdix ls` evaluates all that is listed.
+        edit(&fx, "bash bashenv dev netdev ", "");
+        // Its input is built here too, and must not be before the answer.
+        edit(
+            &fx,
+            "args = [ \"-c\" \"echo '\\\"net\\\"' > $out\" ];",
+            "args = [ \"-c\" \"echo '\\\"net\\\"' > $out\" ];\n        input = make \"input-1\" \"echo > $out\";",
+        );
+        let name = match read {
+            "fetched" => "looked-net",
+            _ => "looked-first-${hello.name}",
+        };
+        // The same derivation, whose path takes no build to find out.
+        let looked = format!(
+            "      looked = mk \"looked-${{import {read}}}\" {{ }};\n      expected = mk \"{name}\" {{ }};\n      one = mk"
+        );
+        edit(&fx, "      one = mk", &looked);
+        edit(&fx, "sh stdenv one", "sh stdenv looked expected one");
+        let checks = "      checks.${system}.looked = looked;\n      number = 42;";
+        edit(&fx, "      number = 42;", checks);
+        fx.publish("expected", &hello_tree(), &fx.trusted);
+        fx
+    };
+    if crate::sandbox_shell().is_none() {
+        return;
+    }
+    // Whether it is a Nix-compatible command, and its arguments.
+    let commands: [(bool, &[&str]); 8] = [
+        (false, &["eval", "--raw", ".#looked.name"]),
+        (false, &["eval", ".#looked", "--apply", "x: x.name"]),
+        (false, &["ls"]),
+        (false, &["ls", "--json"]),
+        (false, &["store", "info", ".#looked"]),
+        (true, &["eval", "--raw", ".#looked.name"]),
+        (true, &["flake", "show"]),
+        (true, &["path-info", ".#looked"]),
+    ];
+    let start = |fx: &Fixture, (nix, args): (bool, &[&str])| {
+        let mut command = if nix { fx.shim() } else { fx.jdix() };
+        command.args(args).output().unwrap()
+    };
+    // Path information is only there for what is in the store, which comes after
+    // the evaluation.
+    let evaluated = |command: (bool, &[&str]), out: &Output| {
+        if !stderr(out).contains("-looked-") || !stderr(out).contains("is not valid") {
+            assert_success(out);
+        }
+        assert!(stderr(out).contains(BUILT), "{command:?}: {}", stderr(out));
+    };
+    for command in commands {
+        // Without network access.
+        let fx = project("generated");
+        evaluated(command, &start(&fx, command));
+
+        let fx = project("fetched");
+        let root = fx.flake.canonicalize().unwrap();
+        let refused = |out: &Output, how: &str| {
+            let err = failure(out);
+            assert!(
+                err.contains(REFUSAL) && err.contains("-fetched-1.drv") && err.contains(how),
+                "{command:?}: {err}"
+            );
+            assert!(!err.contains(BUILT), "{command:?}: {err}");
+            for dir in builds(&fx) {
+                let started = fs::read_dir(dir.join("builds")).unwrap().count();
+                assert_eq!(started, 0, "{command:?}");
+            }
+        };
+        let out = start(&fx, command);
+        let trust = format!("jdix trust {}", root.display());
+        refused(&out, &trust);
+        assert_success(&run(&fx, &["trust", "--ignore"]));
+        refused(&start(&fx, command), "ignore");
+
+        assert_success(&run(&fx, &["trust"]));
+        let out = start(&fx, command);
+        let err = stderr(&out);
+        assert!(!err.contains(REFUSAL), "{command:?}: {err}");
+        if !err.contains("jdix needs") {
+            evaluated(command, &out);
+            assert!(err.contains("(with network access)"), "{command:?}: {err}");
+        }
+    }
+    // A command that builds or runs what it names needs no answer, as before.
+    for args in [
+        &["build", ".#looked"][..],
+        &["x", ".#looked", "--", "hello"],
+        &["run", ".#looked"],
+        &["check"],
+    ] {
+        let fx = project("fetched");
+        let err = stderr(&run(&fx, args));
+        assert!(!err.contains(REFUSAL), "{args:?}: {err}");
+    }
+}
+
+/// Every reference to a local project names a command that trusts it. A flake from
+/// elsewhere can't be trusted, so its message promises no such thing.
+#[cfg(target_os = "linux")]
+#[test]
+fn only_a_local_project_is_told_to_trust_itself() {
+    const REFUSAL: &str = "not starting builders that need network access:";
+    let Some(fx) = fixture() else { return };
+    shell(&fx);
+    // It gets as far as a builder that this host may have no network for.
+    let started = |reference: &str| {
+        let mut command = fx.jdix();
+        command.current_dir(&fx.base);
+        let args = ["eval", "--raw", &format!("{reference}#netdev.name")];
+        let out = command.args(args).output().unwrap();
+        (!stderr(&out).contains(REFUSAL), stderr(&out))
+    };
+    let git = |args: &[&str]| {
+        let mut command = fx.command("git");
+        let out = command.arg("-C").arg(&fx.flake).args(args).output();
+        assert_success(&out.unwrap());
+    };
+    let dir = fx.flake.canonicalize().unwrap();
+    let dir = dir.display();
+    let check = |reference: String| {
+        let (starts, err) = started(&reference);
+        assert!(!starts, "{reference}: {err}");
+        let mut lines = err.lines().map(str::trim);
+        let line = lines.find(|line| line.starts_with("jdix trust "));
+        let line = line.unwrap_or_else(|| panic!("{reference}: {err}"));
+        assert_success(&crate::trust::strict::printed(
+            &|program| fx.command(program),
+            line,
+        ));
+        let (starts, err) = started(&reference);
+        assert!(starts, "{reference}: {err}");
+        assert_success(&run(&fx, &["trust", "--untrust"]));
+    };
+    check(format!("path:{dir}"));
+    check(dir.to_string());
+    git(&["init", "-q"]);
+    git(&["add", "."]);
+    check(format!("path:{dir}"));
+    check(dir.to_string());
+    check(format!("git+file://{dir}"));
+
+    let flake = fs::read_to_string(fx.flake.join("flake.nix")).unwrap();
+    // The proxy here has a password, which no builder may get.
+    let own = "outputHashMode = \"flat\";\n        https_proxy = \"\";";
+    let flake = flake.replace("outputHashMode = \"flat\";", own);
+    let archive = crate::inputs::archive(&[("flake.nix", &flake)]);
+    let ca = fx.base.join("ca.pem");
+    let files = [("/f.tar.gz".to_owned(), archive)];
+    let (proxy, _requests) = crate::inputs::serve_as(&["flakes.example"], files.into(), &ca);
+    let mut jdix = fx.jdix();
+    jdix.env("SSL_CERT_FILE", &ca).env("https_proxy", &proxy);
+    let url = "https://flakes.example/f.tar.gz#netdev.name";
+    let err = failure(&jdix.args(["eval", "--raw", url]).output().unwrap());
+    let copy = "it can't be trusted. To use it anyway, get a local copy";
+    assert!(err.contains(REFUSAL) && err.contains(copy), "{err}");
+    assert!(!err.contains("If you trust its code"), "{err}");
+}

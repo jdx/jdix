@@ -271,9 +271,20 @@ Every local build runs under `/usr/bin/bwrap` with:
 
 A flake can read the output of a derivation while it is evaluated, for example to import a generated Nix file (import from derivation). As Nix does by default, `jdix` then gets that output from a binary cache or builds it, and goes on. So **every command that evaluates a flake can start its builders**: not only `jdix build`, but also `jdix eval`, `jdix ls`, `jdix nix flake show`, `jdix check` and `jdix nix path-info`.
 
-- **Before trust:** `jdix env` and an `.envrc` start such builders before you trust the project, as they already do for the other inputs of its shell. The same rules decide about both: always in the sandbox above, and no build without a sandbox. A builder [with network access](#fixed-outputs-with-network-access) starts there only for a trusted project. After `jdix trust --ignore`, a command starts what its ordinary builds may.
+The rules are those for all other local builds: always in the sandbox above, and no build without a sandbox. The difference before you trust a project is what a builder [with network access](#fixed-outputs-with-network-access) may do, because it can send its inputs, which can be the project's files, anywhere:
+
+| Command | Builders without network access | Builders with network access |
+| --- | --- | --- |
+| Builds or runs what you name: `jdix build`, `run`, `x`, `dev`, `check`, and `jdix nix build`, `run`, `shell`, `develop` | start at once | start at once |
+| Prints an environment: `jdix env`, `jdix nix print-dev-env` | start at once | only for a trusted project. Typing the command is enough, see [below](#fixed-outputs-with-network-access) |
+| Only looks at a project: `jdix eval`, `ls`, `store info`, `trust --show hook`, and `jdix nix eval`, `flake show`, `path-info` | start at once | only for a trusted project. Typing the command does not trust it |
+| Any command in an `.envrc` | start at once | only for a trusted project |
+
+- **Without the trust:** the command stops before that builder or anything it needs starts, and prints the `jdix trust` command for the project. Builds without network access that the same evaluation needed earlier are done by then. After `jdix trust --ignore` the table is the same as before trust. In CI, your own project counts as trusted.
+- **Flakes from elsewhere:** a flake that you name with a remote reference, such as `github:` or a tarball URL, can't be trusted. To let `jdix eval` and the like start its builders with network access, get a local copy and trust that.
 - **Announced:** each is listed under "will be built" before it starts.
-- **What is read:** only the output that the derivation declares, with the bytes that were built or signed, and other store objects only if they are in its closure. The code in it has the limits of any other file of the flake. One evaluation reads at most 64 outputs and 512 MiB of them.
+- **What is read:** only the output that the derivation declares, with the bytes that were built or signed, and other store objects only if they are in its closure. The code in it has the limits of any other file of the flake. One evaluation reads at most 64 outputs and 1 GiB of them (512 MiB on a 32-bit system).
+- **One build for both:** a builder doesn't always make the same bytes twice. A package or shell that needs the same derivation takes a copy of what evaluation read, checked against the hash from that build, instead of building it again.
 - **Turned off:** `allow-import-from-derivation = false` in `nix.conf`, with `--option`, or in the flake's `nixConfig` makes such a read an error. A flake can't turn it on again. `--no-build`, `--dry-run`, `max-jobs = 0` and the tools of `jdix mcp` allow only what a cache or an earlier build has.
 - **Rust API:** off by default, see `Session::import_from_derivation` and `DerivationImports`.
 

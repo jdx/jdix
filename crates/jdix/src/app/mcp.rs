@@ -432,7 +432,7 @@ mod tests {
             globals: Globals::default(),
             config: Config::default(),
             typed: None,
-            loads: false,
+            builders: Default::default(),
             said: Default::default(),
         }
     }
