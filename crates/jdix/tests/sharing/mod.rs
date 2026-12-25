@@ -173,7 +173,11 @@ fn a_builder_reaches_only_its_own_inputs() {
     let script = format!(
         r#"{{
   store=${{tool%/*}}
-  cd "$store" && for path in *; do echo "sees $path"; done
+  # In two parts, so that the output refers to none of them.
+  cd "$store" && for path in * .[!.]*; do
+    rest=${{path#????????????????}}
+    echo "sees ${{path%"$rest"}} $rest"
+  done
   cd /
   for dir in "{store}" "$store"; do
     if read line < "$dir/{other}/file"; then echo "read $dir/{other}"; fi
@@ -208,26 +212,29 @@ fn a_builder_reaches_only_its_own_inputs() {
     // Not on macOS, where the shell has no other programs.
     let programs = expected.contains(&"has programs");
     assert_eq!(programs, cfg!(target_os = "linux"), "{seen}");
-    let mut inputs: BTreeSet<&str> = expected[..expected.len() - 1]
+    assert!(expected.contains(&"reads its input"), "{seen}");
+    let seen_names: BTreeSet<String> = expected[..expected.len() - 1]
         .iter()
         .filter(|line| !["has programs", "reads its input"].contains(line))
         .map(|line| {
             line.strip_prefix("sees ")
                 .unwrap_or_else(|| panic!("{seen}"))
+                .replacen(' ', "", 1)
         })
         .collect();
-    let stdenv = name_of(&fx, "stdenv");
-    assert!(expected.contains(&"reads its input"), "{seen}");
-    if programs {
-        assert!(inputs.remove(sh.as_str()), "{seen}");
+    // Its inputs, and the output, which the shell made already.
+    let mut names = BTreeSet::from(["sh", "stdenv", "local"].map(|attr| name_of(&fx, attr)));
+    let source = seen_names.iter().find(|name| name.ends_with("-secret"));
+    names.insert(source.unwrap_or_else(|| panic!("{seen}")).clone());
+    // A pattern that matches nothing stays, and on macOS the directory also
+    // has two files of jdix.
+    let hidden: &[&str] = if cfg!(target_os = "macos") {
+        &[".alive", ".builder"]
     } else {
-        // On macOS it can't even list the directory that its inputs are in.
-        assert!(inputs.remove("*"), "{seen}");
-    }
-    inputs.remove(stdenv.as_str());
-    // The output itself, which the shell made already, and the source.
-    inputs.retain(|name| !name.ends_with("-secret") && !name.contains("-local-"));
-    assert!(inputs.is_empty(), "{seen}");
+        &[".[!.]*"]
+    };
+    names.extend(hidden.iter().map(|name| (*name).to_owned()));
+    assert_eq!(seen_names, names);
     assert_eq!(fs::read(&sh_path).unwrap(), before);
     assert_eq!(
         fs::read(store.join(&other).join("file")).unwrap(),
