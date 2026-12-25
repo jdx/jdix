@@ -405,8 +405,8 @@ names "$NIX_STORE" then
 "#;
 
 /// A build lists its own private store directory, with its inputs, its
-/// outputs and the executor's files. It can't list the one of another build,
-/// and can't open, change or create anything else in either.
+/// outputs and the executor's files. It can't list the one of a build at
+/// another path, and can't open, change or create anything else in either.
 #[test]
 fn a_build_lists_only_its_own_store_directory() {
     use jdix_core::progress::{Event, Recorder};

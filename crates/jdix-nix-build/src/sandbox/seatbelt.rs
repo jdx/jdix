@@ -292,6 +292,8 @@ pub(crate) fn isolate_command(
 /// it may list `/private` and `/tmp`, see [PARENT_NAMES], and `physical`, the
 /// canonical private store directory. That one is made for this build and
 /// holds `read`, the outputs and two files of the executor, which stay closed.
+/// The rule is for the path, so a process that outlives its build could also
+/// list the directory of a later build there.
 pub(crate) fn isolate_store_command(
     read: &[PathBuf],
     write: &[PathBuf],
