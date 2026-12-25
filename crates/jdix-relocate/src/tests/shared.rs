@@ -1,6 +1,6 @@
 use super::existing::supports_reuse;
 use super::*;
-use crate::{SharedObject, SharedObjects};
+use crate::{SharedObject, SharedObjects, remove_tree};
 use std::collections::BTreeSet;
 
 const APP: &str = "/nix/store/11111111111111111111111111111111-app";
@@ -250,6 +250,100 @@ fn an_unchanged_object_is_not_read_again() {
     fs::write(&lib, format!("self {LIB} not {TOOL}\n")).unwrap();
     assert!(root.different(false).is_empty());
     assert_eq!(root.at("state").read_dir().unwrap().count(), 2);
+}
+
+#[test]
+fn a_quick_look_finds_what_is_not_in_its_place() {
+    let root = Root::new();
+    if !supports_reuse(&root.at("share")) {
+        return;
+    }
+    let (lib, tool) = (local(&root.shared(), LIB), local(&root.shared(), TOOL));
+    let state = root.at("state");
+    let look_for = |object: &StoreObject, at: &Path| {
+        SharedObjects::are_in_place(&state, [(object, at.to_owned())])
+    };
+    let look = |path: &str, at: &Path| look_for(&object(path), at);
+    assert!(!look(LIB, &lib));
+    root.publish(&[LIB, TOOL]);
+    assert!(look(LIB, &lib) && look(TOOL, &tool));
+    // Not the same object, or not with these contents.
+    assert!(!look(LIB, &tool));
+    let mut other = object(LIB);
+    other.nar_hash = other.nar_hash.replacen('0', "1", 1);
+    assert!(!look_for(&other, &lib));
+    let both = [object(TOOL), object(LIB)];
+    let all = |second: &Path| {
+        let at = [tool.clone(), second.to_owned()];
+        SharedObjects::are_in_place(&state, both.iter().zip(at))
+    };
+    assert!(all(&lib) && !all(&tool));
+
+    // A changed mode shows, even once it is what it was.
+    fs::set_permissions(&lib, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(!look(LIB, &lib));
+    fs::set_permissions(&lib, fs::Permissions::from_mode(0o555)).unwrap();
+    assert!(!look(LIB, &lib));
+    // The next check finds nothing wrong and leaves a new fingerprint.
+    assert!(root.different(false).is_empty());
+    assert!(look(LIB, &lib));
+
+    // A damaged fingerprint vouches for nothing. A missing one says nothing.
+    let manifest = state.join(lib.file_name().unwrap());
+    let whole = fs::read(&manifest).unwrap();
+    fs::write(&manifest, &whole[..200]).unwrap();
+    assert!(!look(LIB, &lib));
+    fs::remove_file(&manifest).unwrap();
+    assert!(look(LIB, &lib));
+    remove_tree(&lib).unwrap();
+    assert!(!look(LIB, &lib));
+    // Nor does one that others could have written.
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o777)).unwrap();
+    assert!(!look(TOOL, &tool));
+}
+
+/// Until somebody repairs it, and whatever its fingerprint said before.
+#[test]
+fn a_quick_look_refuses_what_a_check_found_different() {
+    let root = Root::new();
+    if !supports_reuse(&root.at("share")) {
+        return;
+    }
+    let lib = local(&root.shared(), LIB);
+    let state = root.at("state");
+    let manifest = state.join(lib.file_name().unwrap());
+    let wanted = object(LIB);
+    let look = || SharedObjects::are_in_place(&state, [(&wanted, lib.clone())]);
+    root.publish(&[LIB, TOOL]);
+    for lost in [false, true] {
+        fs::set_permissions(&lib, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(lib.join("extra"), "").unwrap();
+        fs::set_permissions(&lib, fs::Permissions::from_mode(0o555)).unwrap();
+        if lost {
+            fs::remove_file(&manifest).unwrap();
+        }
+        assert_eq!(root.different(false).len(), 1);
+        assert!(!look());
+        // It still is, and no check takes the word of its fingerprint.
+        assert_eq!(root.different(false).len(), 1);
+        assert!(!look());
+
+        fs::set_permissions(&lib, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::remove_file(lib.join("extra")).unwrap();
+        fs::set_permissions(&lib, fs::Permissions::from_mode(0o555)).unwrap();
+        assert!(!look());
+        // One that is good again but can't be recorded has no fingerprint.
+        let alone = || crate::fingerprint::Alone {
+            object: &wanted,
+            path: lib.clone(),
+            manifest: manifest.clone(),
+        };
+        let touch = || fs::set_permissions(&lib, fs::Permissions::from_mode(0o555));
+        crate::fingerprint::recording(&state, &[alone()], touch, |(), _| true).unwrap();
+        assert!(!manifest.exists() && look());
+        assert!(root.different(false).is_empty());
+        assert!(manifest.exists() && look());
+    }
 }
 
 #[test]

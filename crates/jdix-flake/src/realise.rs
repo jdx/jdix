@@ -9,7 +9,6 @@ use crate::http::{self, Http};
 use crate::narinfos::Narinfos;
 use crate::nix_config;
 use crate::remotes::Remotes;
-use crate::share::Refused;
 use crate::source::{self, Flake};
 use crate::{Error, Reporter, Result, Settings, TrustPolicy};
 use jdix_core::FileLock;
@@ -1382,7 +1381,7 @@ impl Prefix {
     }
 
     /// [Self::retain], saying whether the prefix refers to shared objects.
-    fn retain_with(&mut self, logical: &str, path: &Path, shared: bool) -> Result<()> {
+    pub(crate) fn retain_with(&mut self, logical: &str, path: &Path, shared: bool) -> Result<()> {
         let mut marker = tempfile::NamedTempFile::new_in(&self.dir)?;
         serde_json::to_writer(
             &mut marker,
@@ -2082,18 +2081,8 @@ impl Session {
         if self.self_contained {
             return Ok(None);
         }
-        match crate::share::relocate(runtime, &self.root, package, dir, every_byte) {
-            Ok(relocated) => Ok(Some(relocated)),
-            Err(err) => {
-                let said = format!("not sharing the dependencies of this build: {err}");
-                match err {
-                    Refused::Unsupported(_) => self.report.debug(&said),
-                    Refused::Failed(_) => self.report.warn(&said),
-                }
-                crate::share::abandon(dir)?;
-                Ok(None)
-            }
-        }
+        let package = ("build", package as &dyn crate::share::Sharing);
+        crate::share::try_relocate(runtime, &self.root, &*self.report, package, dir, every_byte)
     }
 
     /// The path of `logical` in the prefix that `saved` names, if that is

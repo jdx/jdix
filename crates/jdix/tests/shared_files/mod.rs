@@ -8,6 +8,9 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
+#[cfg(target_os = "linux")]
+mod shells;
+
 /// A root as short as a user's, so that there is room for digests in the names.
 struct Shared {
     fx: Fixture,
@@ -145,6 +148,10 @@ fn names(fx: &Fixture) -> Vec<String> {
     share(fx).into_keys().collect()
 }
 
+fn inode(fx: &Fixture, name: &str) -> u64 {
+    fs::metadata(&share(fx)[name]).unwrap().ino()
+}
+
 /// `<root>/<id>` of a built path.
 fn prefix(path: &Path) -> &Path {
     path.parent().unwrap().parent().unwrap()
@@ -200,19 +207,18 @@ fn builds_share_their_signed_dependencies() {
     let one = build(&fx, "one");
     check(&fx, &one);
     assert_eq!(names(&fx), ["lib-1", "tool-1"]);
-    let inode = |fx: &Fixture| fs::metadata(&share(fx)["lib-1"]).unwrap().ino();
-    let before = inode(&fx);
+    let before = inode(&fx, "lib-1");
     let two = build(&fx, "two");
     check(&fx, &two);
     assert_eq!(names(&fx), ["lib-1", "more-1", "tool-1"]);
-    assert_eq!(inode(&fx), before);
+    assert_eq!(inode(&fx, "lib-1"), before);
     for path in [&one, &two] {
         assert_eq!(fs::read_dir(path.parent().unwrap()).unwrap().count(), 1);
     }
     // Again: checked, not copied.
     assert_eq!(build(&fx, "one"), one);
     assert_eq!(build(&fx, "two"), two);
-    assert_eq!(inode(&fx), before);
+    assert_eq!(inode(&fx, "lib-1"), before);
     assert_eq!(fx.prefixes().len(), 2);
     check_clean(&fx);
 }

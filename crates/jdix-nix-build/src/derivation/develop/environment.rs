@@ -6,6 +6,7 @@ use crate::derivation::store::store_name;
 use crate::{BuildError, BuildError::Invalid};
 use serde::Serialize;
 use std::collections::BTreeMap;
+use std::path::Path;
 
 /// Runs after setup returned, in the same top-level shell. Bash builtins
 /// only, a fixed text with no interpolated values. Each record is a tag,
@@ -174,13 +175,31 @@ impl DevEnvironment {
     /// spelling would name another relocated object, and paths that are not
     /// UTF-8. On error the environment is left partly rewritten: discard it.
     pub fn relocate(&mut self, report: &jdix_relocate::Report) -> Result<(), BuildError> {
+        let objects = report.objects.iter();
+        self.rename(objects.map(|object| (&object.source, &*object.path)))
+    }
+
+    /// As [Self::relocate], for inputs of which some are in `shared`, and the
+    /// others in `report`, from [crate::DevShellPlan::relocate_inputs_beside].
+    pub fn relocate_beside(
+        &mut self,
+        report: &jdix_relocate::Report,
+        shared: &jdix_relocate::SharedObjects,
+    ) -> Result<(), BuildError> {
+        let own = (report.objects.iter()).map(|object| (&object.source, &*object.path));
+        self.rename(own.chain(shared.objects()))
+    }
+
+    fn rename<'a>(
+        &mut self,
+        objects: impl Iterator<Item = (&'a jdix_relocate::StoreObject, &'a Path)>,
+    ) -> Result<(), BuildError> {
         let mut names = BTreeMap::new();
-        for object in &report.objects {
-            let path = object
-                .path
+        for (source, path) in objects {
+            let path = path
                 .to_str()
                 .ok_or_else(|| Invalid("non-UTF-8 relocation prefix".into()))?;
-            names.insert(store_name(&object.source.store_path)?, path);
+            names.insert(store_name(&source.store_path)?, path);
         }
         let rewrite = |value: &mut String| -> Result<(), BuildError> {
             *value = environment_value(value, &names)?;
@@ -588,7 +607,8 @@ set -u
 "#,
         )
         .unwrap();
-        let script = format!("{KEEP_STDOUT}{}{CAPTURE}", super::super::SETUP);
+        use super::super::{ENTER, LEAVE, RUN_SETUP};
+        let script = [KEEP_STDOUT, ENTER, RUN_SETUP, LEAVE, CAPTURE].concat();
         let output = Command::new(bash)
             .env_clear()
             .env("stdenv", &home)
