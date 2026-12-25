@@ -9,9 +9,11 @@
 // created inside it, so an error from any write of the copy still fails
 // it. Only filesystems whose own superblock records those errors qualify:
 // a stacked one such as OverlayFS can lose an error on the filesystem
-// beneath it. Elsewhere, and on an older kernel, each file is synced as it
-// is written, which reports its errors, and the final syncfs still makes
-// the directories, links and sealed modes durable.
+// beneath it. Elsewhere, and on an older kernel, each file is synced once it
+// is written, on a few [threads], which reports its errors, and the final
+// syncfs still makes the directories, links and sealed modes durable.
+pub(crate) mod threads;
+
 use std::fs::File;
 use std::io;
 use std::path::Path;
@@ -24,6 +26,8 @@ pub(crate) struct Writes {
     // Whether the final sync alone covers the files too.
     batched: bool,
     wrote: bool,
+    // Syncs the files where the final sync alone does not cover them.
+    threads: Option<threads::Threads>,
 }
 
 impl Writes {
@@ -36,11 +40,20 @@ impl Writes {
         if let Some(forced) = FORCE_BATCHED.with(|b| b.get()) {
             self.batched = forced;
         }
+        self.threads = (!self.batched).then(threads::Threads::new);
         self.output = Some(dir);
         Ok(())
     }
 
-    /// A file the copy wrote and closes with this call.
+    /// Name `object` in the errors of the files synced from now on.
+    pub(crate) fn object(&mut self, object: &Path) {
+        if let Some(threads) = &mut self.threads {
+            threads.object(object);
+        }
+    }
+
+    /// A file the copy wrote and is done with. It is closed once synced,
+    /// before [Self::wait] returns. The error may be of an earlier file.
     pub(crate) fn sync(&mut self, file: File) -> io::Result<()> {
         self.wrote = true;
         if self.batched {
@@ -50,7 +63,20 @@ impl Writes {
         if super::SKIP_SYNC.with(|skip| skip.get()) {
             return Ok(());
         }
-        file.sync_all()
+        match &mut self.threads {
+            Some(threads) => threads.sync(file),
+            None => file.sync_all(),
+        }
+    }
+
+    /// Wait until every file so far is synced and closed. Fails with the
+    /// failure of the first one written that has any, which precedes any
+    /// error the copy met since. Must succeed before the copy is published.
+    pub(crate) fn wait(&mut self) -> io::Result<()> {
+        match self.threads.take() {
+            Some(mut threads) => threads.wait(),
+            None => Ok(()),
+        }
     }
 
     /// A directory, symbolic link or hard link the copy created.
@@ -60,7 +86,8 @@ impl Writes {
 
     /// Persist everything written into the output. A copy that wrote
     /// nothing, such as a check of an existing installation, syncs nothing.
-    pub(crate) fn finish(self) -> io::Result<()> {
+    pub(crate) fn finish(mut self) -> io::Result<()> {
+        self.wait()?;
         let Some(dir) = self.output.filter(|_| self.wrote) else {
             return Ok(());
         };
@@ -123,6 +150,7 @@ mod tests {
             output: Some(File::open(dir).unwrap()),
             batched,
             wrote: false,
+            threads: (!batched).then(threads::Threads::new),
         }
     }
 
@@ -161,7 +189,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         // Linux rejects fsync on /dev/null: only the fallback syncs it.
         let null = || File::open("/dev/null").unwrap();
-        assert!(writes(dir.path(), false).sync(null()).is_err());
+        SYNCS.with(|n| n.set(0));
+        let mut failing = writes(dir.path(), false);
+        let _ = failing.sync(null());
+        assert!(failing.finish().is_err());
+        assert_eq!(SYNCS.with(|n| n.get()), 0);
         writes(dir.path(), true).sync(null()).unwrap();
         SYNCS.with(|n| n.set(0));
         let mut fallback = writes(dir.path(), false);
