@@ -291,7 +291,6 @@ fn no_sandbox_means_no_build() {
 }
 
 /// A shell whose name is read from what is built, and a stand-in for its Bash.
-#[cfg(target_os = "linux")]
 fn shell(fx: &Fixture) {
     edit(
         fx,
@@ -523,7 +522,6 @@ fn a_shell_uses_the_output_that_evaluation_read() {
 
 /// Commands that only look at a project start builders without network access at
 /// once. One with network access, and what it needs, waits for the trust.
-#[cfg(target_os = "linux")]
 #[test]
 fn commands_that_only_look_need_trust_for_network_access() {
     const REFUSAL: &str = "not starting builders that need network access:";
@@ -681,7 +679,6 @@ fn a_review_of_a_hook_needs_trust_only_for_what_evaluation_reads() {
 
 /// Every reference to a local project names a command that trusts it. A flake from
 /// elsewhere can't be trusted, so its message promises no such thing.
-#[cfg(target_os = "linux")]
 #[test]
 fn only_a_local_project_is_told_to_trust_itself() {
     const REFUSAL: &str = "not starting builders that need network access:";
