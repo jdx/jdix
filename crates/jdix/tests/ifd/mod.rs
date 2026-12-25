@@ -400,11 +400,12 @@ fn before_trust_only_builders_without_network_start() {
     assert!(err.contains(REFUSAL), "{err}");
 }
 
-/// Sets `id` to something else each time that it runs.
+/// Sets `id` to something else each time that it runs. It is long, so that the names it
+/// is in leave room for the prefix of a test.
 #[cfg(target_os = "linux")]
 const NEW_ID: &str = "read -r id < /proc/sys/kernel/random/uuid";
 #[cfg(target_os = "macos")]
-const NEW_ID: &str = "id=$$";
+const NEW_ID: &str = "id=$$-0123456789abcdef0123456789abcdef";
 
 /// `a` and `b` are named after `random`, whose builder never makes the same bytes
 /// twice, and have it as an input too. `more` are attributes of `random`.
