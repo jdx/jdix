@@ -4,7 +4,7 @@ use super::{
     Body, BuildDirs, CacheTransport, FixedOutputNars, Goal, LocalInputs, PlanOptions,
     SharedTransport, Transport, execute::Realization,
 };
-use crate::derivation::store::relocation_trees;
+use crate::derivation::store::{relocation_trees, shared_objects};
 use crate::sources::SourceNar;
 use crate::{
     BuildCache, BuildError, ClosurePlan, ClosureReport, DevShellPlan, FetchedOutput, LocalBuild,
@@ -185,36 +185,10 @@ impl LocalPackage {
         let signed: BTreeMap<_, _> = (self.plan.signed_objects())
             .map(|object| (object.store_path.as_str(), object))
             .collect();
-        let mut wanted: BTreeMap<_, _> = (self.result.closure.iter())
+        let dependencies = (self.result.closure.iter())
             .filter(|object| object.store_path != self.plan.store_path)
-            .filter(|object| signed.get(object.store_path.as_str()) == Some(object))
-            .map(|object| (object.store_path.as_str(), object))
-            .collect();
-        loop {
-            let count = wanted.len();
-            let known: BTreeSet<_> = wanted.keys().copied().collect();
-            wanted.retain(|_, object| {
-                (object.references.iter()).all(|path| known.contains(path.as_str()))
-            });
-            if wanted.len() == count {
-                break;
-            }
-        }
-        if wanted.is_empty() {
-            let none = "no dependency of the package is signed";
-            return Err(io::Error::new(io::ErrorKind::Unsupported, none).into());
-        }
-        let objects = (wanted.values())
-            .map(|object| {
-                let source = jdix_relocate::StoreObject {
-                    store_path: object.store_path.clone(),
-                    nar_hash: object.nar_hash.clone(),
-                };
-                let references = object.references.clone();
-                jdix_relocate::SharedObject::new(source, object.path.clone(), references)
-            })
-            .collect();
-        Ok(jdix_relocate::SharedObjects::new(dir, objects)?)
+            .filter(|object| signed.get(object.store_path.as_str()) == Some(object));
+        shared_objects(dir, dependencies)
     }
 
     /// Relocate the objects of the package that are not in `shared`, from
@@ -1012,6 +986,7 @@ impl RecordedPlan {
         let mut cache = BuildCache::recording();
         let result = self.plan.realize_with_fetcher(&mut cache, upstream)?;
         let shell = DevShellPlan::new(closure, &result.closure)?;
+        let shell = shell.with_signed(self.plan.signed_objects());
         Ok((shell, Self::receipt(self.inputs, cache, result.fetched)))
     }
 
@@ -1188,8 +1163,10 @@ impl LocalBuildReceipt {
         dirs: BuildDirs<'_>,
         options: PlanOptions<'_>,
     ) -> Result<DevShellPlan, BuildError> {
-        let (_, result) = self.restore(root, closure, Target::DevShell, client, dirs, options)?;
-        DevShellPlan::new(closure, &result.closure)
+        let (plan, result) =
+            self.restore(root, closure, Target::DevShell, client, dirs, options)?;
+        let shell = DevShellPlan::new(closure, &result.closure)?;
+        Ok(shell.with_signed(plan.signed_objects()))
     }
 
     /// Recheck the exact producer output against the independently trusted

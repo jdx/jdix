@@ -1,5 +1,5 @@
-//! Signed objects that local builds share: `<root>/jdixs` has each once,
-//! relocated, and the prefixes of builds refer to them there.
+//! Signed objects that local builds and development shells share: `<root>/jdixs`
+//! has each once, relocated, and the prefixes refer to them there.
 //!
 //! A prefix names what it uses in a list beside it, before anything is looked up
 //! or written in the shared directory. Collection deletes only what no
@@ -7,10 +7,10 @@
 //! [Runtime] writes there, so two builds never do at the same time.
 use crate::realise::{KeptMarker, MARKER, Runtime, remove_tree};
 use crate::store::{DETACHED_PREFIX, prefixes, store_lock, tree_size};
-use crate::{Error, Result};
+use crate::{Error, Reporter, Result};
 use jdix_core::{FileLock, sealed};
-use jdix_nix_build::{BuildError, LocalPackage};
-use jdix_relocate::{Report, SharedObjects};
+use jdix_nix_build::{BuildError, DevShellPlan, LocalPackage};
+use jdix_relocate::{Report, SharedObjects, StoreObject};
 use rustix::fs::FlockOperation;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -130,13 +130,98 @@ pub(crate) fn uses(dir: &Path) -> bool {
     !matches!(list(dir), Ok(None))
 }
 
+/// Whether what the prefix in `dir` shares is there, by the quick look of
+/// [SharedObjects::are_in_place]. The caller holds the prefix.
+pub(crate) fn in_place(root: &Path, dir: &Path) -> bool {
+    let objects = match list(dir) {
+        Ok(None) => return true,
+        Ok(Some(list)) => list.objects,
+        Err(_) => return false,
+    };
+    let share = root.join(DIR);
+    let objects: Vec<_> = (objects.into_iter())
+        .map(|entry| {
+            let object = StoreObject {
+                store_path: entry.store_path,
+                nar_hash: entry.nar_hash,
+            };
+            (object, share.join(entry.name))
+        })
+        .collect();
+    let objects = objects.iter().map(|(object, path)| (object, path.clone()));
+    SharedObjects::are_in_place(&share.join(STATE), objects)
+}
+
+/// What has signed objects to share.
+pub(crate) trait Sharing {
+    fn shared_objects(&self, dir: &Path) -> std::result::Result<SharedObjects, BuildError>;
+    /// Relocate the others into the empty `prefix`.
+    fn relocate_beside(
+        &self,
+        shared: &SharedObjects,
+        prefix: &Path,
+    ) -> std::result::Result<Report, BuildError>;
+}
+
+impl Sharing for LocalPackage {
+    fn shared_objects(&self, dir: &Path) -> std::result::Result<SharedObjects, BuildError> {
+        self.shared_objects(dir)
+    }
+
+    fn relocate_beside(
+        &self,
+        shared: &SharedObjects,
+        prefix: &Path,
+    ) -> std::result::Result<Report, BuildError> {
+        self.relocate_beside(shared, prefix)
+    }
+}
+
+impl Sharing for DevShellPlan {
+    fn shared_objects(&self, dir: &Path) -> std::result::Result<SharedObjects, BuildError> {
+        self.shared_objects(dir)
+    }
+
+    fn relocate_beside(
+        &self,
+        shared: &SharedObjects,
+        prefix: &Path,
+    ) -> std::result::Result<Report, BuildError> {
+        self.relocate_inputs_beside(shared, prefix)
+    }
+}
+
+/// [relocate], or None if `package` needs a prefix with everything, which is then
+/// empty again. `what` it is, for the message.
+pub(crate) fn try_relocate(
+    runtime: &Runtime,
+    root: &Path,
+    report: &dyn Reporter,
+    (what, package): (&str, &dyn Sharing),
+    dir: &Path,
+    every_byte: bool,
+) -> Result<Option<(SharedObjects, Report)>> {
+    match relocate(runtime, root, package, dir, every_byte) {
+        Ok(relocated) => Ok(Some(relocated)),
+        Err(err) => {
+            let said = format!("not sharing the dependencies of this {what}: {err}");
+            match err {
+                Refused::Unsupported(_) => report.debug(&said),
+                Refused::Failed(_) => report.warn(&said),
+            }
+            abandon(dir)?;
+            Ok(None)
+        }
+    }
+}
+
 /// Relocate `package` into the empty prefix in `dir`, with its signed
 /// dependencies in the shared directory. With `every_byte`, those that
 /// are there already are compared in full.
-pub(crate) fn relocate(
+fn relocate(
     runtime: &Runtime,
     root: &Path,
-    package: &LocalPackage,
+    package: &dyn Sharing,
     dir: &Path,
     every_byte: bool,
 ) -> std::result::Result<(SharedObjects, Report), Refused> {
@@ -159,7 +244,7 @@ pub(crate) fn verify(
 
 /// Undo what a failed [relocate] left in `dir`, which then has an empty prefix that
 /// uses nothing shared.
-pub(crate) fn abandon(dir: &Path) -> Result<()> {
+fn abandon(dir: &Path) -> Result<()> {
     remove(&dir.join(STAGE))?;
     remove(&dir.join("r"))?;
     crate::fs::private_dir(&dir.join("r"))?;
@@ -178,7 +263,7 @@ fn remove(tree: &Path) -> Result<()> {
 fn provide(
     _: &Runtime,
     root: &Path,
-    package: &LocalPackage,
+    package: &dyn Sharing,
     dir: &Path,
     every_byte: bool,
 ) -> std::result::Result<SharedObjects, Refused> {

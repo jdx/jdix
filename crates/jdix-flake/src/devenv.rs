@@ -937,8 +937,9 @@ fn capture_flake(
     Ok((captured, evaluation.flake))
 }
 
-/// Whether kept prefix `id` still holds the capture of `drv_path`. After
-/// `store gc` removes a prefix, a later one can reuse its id.
+/// Whether kept prefix `id` still holds the capture of `drv_path`, and what it
+/// shares is in its place. After `store gc` removes a prefix, a later one can
+/// reuse its id.
 fn kept(root: &Path, id: &str, drv_path: &str) -> bool {
     let Some(prefix) = Prefix::existing(root, id) else {
         return false;
@@ -947,6 +948,7 @@ fn kept(root: &Path, id: &str, drv_path: &str) -> bool {
         .ok()
         .and_then(|bytes| serde_json::from_slice::<Marker>(&bytes).ok())
         .is_some_and(|marker| marker.logical == drv_path && marker.path == prefix.path())
+        && crate::share::in_place(root, &prefix.dir)
 }
 
 /// Refuse a capture larger than [Runtime::read] accepts, before it is kept.
@@ -1123,11 +1125,11 @@ fn capture_plan(
     runtime: &Runtime,
 ) -> Result<Captured> {
     let task = Task::start("relocating the development shell");
-    let (env, mut prefix) = capture_environment(session, plan)?;
+    let (env, mut prefix, shared) = capture_environment(session, plan, runtime)?;
     task.finish();
     let captured = record(&env, session.settings.cores, prefix.id())?;
     keepable(&captured)?;
-    prefix.retain(drv_path, &prefix.path())?;
+    prefix.retain_with(drv_path, &prefix.path(), shared)?;
     runtime.publish(&Kept {
         captured: &captured,
         transform_version: jdix_relocate::TRANSFORM_VERSION,
@@ -1137,21 +1139,32 @@ fn capture_plan(
 }
 
 /// Run the shell's setup in this platform's sandbox. The variables and
-/// functions it left name the inputs in the returned prefix.
+/// functions it left name the inputs in the returned prefix, or in the shared
+/// directory if that prefix uses it.
 #[cfg(target_os = "linux")]
-fn capture_environment(session: &Session, plan: &DevShellPlan) -> Result<(DevEnvironment, Prefix)> {
+fn capture_environment(
+    session: &Session,
+    plan: &DevShellPlan,
+    runtime: &Runtime,
+) -> Result<(DevEnvironment, Prefix, bool)> {
     let mut env = plan.environment_trusted()?;
     let prefix = Prefix::new(&session.root)?;
-    let report = plan.relocate_inputs(&prefix.path(), &prefix.path())?;
-    env.relocate(&report)?;
-    Ok((env, prefix))
+    let shell = ("development shell", plan as &dyn crate::share::Sharing);
+    let (root, report) = (&session.root, &*session.report);
+    let shared = crate::share::try_relocate(runtime, root, report, shell, &prefix.dir, false)?;
+    match &shared {
+        Some((shared, own)) => env.relocate_beside(own, shared)?,
+        None => env.relocate(&plan.relocate_inputs(&prefix.path(), &prefix.path())?)?,
+    }
+    Ok((env, prefix, shared.is_some()))
 }
 
 #[cfg(not(target_os = "linux"))]
 fn capture_environment(
     _session: &Session,
     _plan: &DevShellPlan,
-) -> Result<(DevEnvironment, Prefix)> {
+    _runtime: &Runtime,
+) -> Result<(DevEnvironment, Prefix, bool)> {
     Err(unsupported())
 }
 
