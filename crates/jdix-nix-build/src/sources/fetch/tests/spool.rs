@@ -532,6 +532,56 @@ fn a_large_input_in_the_cache_comes_before_a_large_download() {
     }
 }
 
+/// As above, with an ordinary input that takes the room that both would need.
+#[test]
+fn a_large_download_does_not_replace_a_cached_input_beside_an_ordinary_one() {
+    let flake = |size: usize, end: &[u8]| {
+        let mut flake = FLAKE.to_vec();
+        flake.extend(b"# line\n".repeat(size / 7));
+        flake.extend(end);
+        github_tarball(&flake)
+    };
+    let size = 16 << 18;
+    let trees = [flake(size, b""), flake(size, b"#\n"), flake(9 << 18, b"")];
+    let names = ["a", "b", "s"];
+    let nodes = names.map(|name| {
+        let at = names.iter().position(|other| *other == name).unwrap();
+        let mut node = github(&hash_of(&trees[at]), json!({}));
+        for part in ["locked", "original"] {
+            node[part]["repo"] = json!(name);
+        }
+        node
+    });
+    let lock = json!({"version": 7, "root": "root", "nodes": {
+        "root": {"inputs": {"a": "a", "b": "b", "s": "s"}},
+        "a": nodes[0], "b": nodes[1], "s": nodes[2],
+    }})
+    .to_string();
+    let accept = Accept {
+        nar_bytes: 40 << 18,
+        ordinary: 10 << 18,
+        ..Accept::AVAILABLE
+    };
+    // The first fetch stores both, so then the order in the lock decides.
+    for (cached, kept) in [(0, ["a", "a"]), (1, ["b", "a"])] {
+        let cache = Spooling::new();
+        let tree = &trees[cached];
+        fetch(&cache, &super::lock(&hash_of(tree)), tree).unwrap();
+        for kept in kept {
+            let inputs =
+                FetchedSources::fetch_inner(&lock, digest(&lock), &cache, accept, 64, |request| {
+                    let at = names
+                        .iter()
+                        .position(|name| request.url.contains(&format!("/{name}/")));
+                    Ok(io::Cursor::new(&trees[at.unwrap()]))
+                })
+                .unwrap();
+            let found = inputs.labels().collect::<Vec<_>>();
+            assert_eq!(found, [kept, "s"], "{:?}", inputs.unavailable());
+        }
+    }
+}
+
 #[test]
 fn an_archive_too_large_for_memory_is_not_released() {
     use crate::sources::fetch::release_up_to;

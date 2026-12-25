@@ -462,7 +462,11 @@ impl FetchedSources {
                 Location::Forge { .. } | Location::Tarball { .. }
             ) && spool(cache).is_some();
             let (limits, most) = if in_file {
-                (budget.file_limits(copies), LargeSource::MAX_FILE_NAR)
+                let limits = match held {
+                    0 => budget.file_limits(copies),
+                    _ => budget.cached_limits(copies),
+                };
+                (limits, LargeSource::MAX_FILE_NAR)
             } else if file {
                 (budget.limits(copies), MAX_FILE)
             } else {
@@ -694,8 +698,8 @@ impl FetchedSources {
                 files = files.saturating_sub(1);
             }
             if budget.is_large(&archive) {
-                let reserved = budget.reserve(&archive, copies);
-                large.push((archive, shared, reserved, answered.get()));
+                budget.reserve(&archive, copies);
+                large.push((archive, shared, hit, answered.get()));
                 task.advance(1);
                 continue;
             }
@@ -706,8 +710,11 @@ impl FetchedSources {
             nars.push(archive);
             task.advance(1);
         }
-        for (archive, shared, reserved, answered) in large {
-            if budget.admit(&archive, shared.len(), reserved) {
+        budget.settle();
+        // A download must not replace what an earlier fetch used.
+        large.sort_by_key(|(_, _, hit, _)| !hit);
+        for (archive, shared, _, answered) in large {
+            if budget.admit(&archive, shared.len()) {
                 for label in shared {
                     labels.insert(label.to_owned(), nars.len());
                 }
