@@ -22,7 +22,7 @@ const LOOKUP: Duration = Duration::from_secs(5);
 /// should get that instead.
 const PROGRAMS: [(&str, Version, Version); 2] = [
     // Of `fetchYarnBerryDeps`. 1.2.3 ignores all.
-    ("yarn-berry-3-fetcher", [1, 3, 0], [1, 3, 0]),
+    ("yarn-berry-3-fetcher", [1, 3, 0], [1, 3, 3]),
     ("yarn-berry-4-fetcher", [1, 3, 0], [1, 3, 3]),
 ];
 
