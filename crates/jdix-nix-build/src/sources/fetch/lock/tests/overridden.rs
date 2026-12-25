@@ -390,3 +390,122 @@ fn a_lock_to_evaluate_names_only_the_override() {
         );
     }
 }
+
+/// A lock doesn't say who replaced a source with a local one: the user, or whoever wrote
+/// the file. So nothing below it is resolved until the command line names it again.
+#[test]
+fn a_kept_local_override_has_to_be_named_again_to_update_below_it() {
+    let mut repos = Repos::new();
+    let repo = |time| {
+        let repo = GitRepo::new();
+        let sub = flake(&repos.input("q", "x"));
+        let dep = flake(&(repos.input("x", "x") + r#"inputs.s.url = "path:./s"; "#));
+        repo.commit(
+            &[
+                ("flake.nix", dep.as_bytes()),
+                ("s/flake.nix", sub.as_bytes()),
+            ],
+            time,
+        );
+        repo
+    };
+    let dep = repo(TIME);
+    let git = format!("git+file://{}", dep.path().display());
+    let path = git.replace("git+file://", "path:");
+    let mid = flake(&format!(r#"inputs.dep.url = "github:o/dep/{REV_A}";"#));
+    let mid_repo = GitRepo::new();
+    mid_repo.commit(&[("flake.nix", mid.as_bytes())], TIME);
+    let mid_url = format!("git+file://{}", mid_repo.path().display());
+
+    let remote = format!("github:o/dep/{REV_A}");
+    let other = repos.url("z");
+    let plain = |url: &str| flake(&format!(r#"inputs.dep.url = "{url}";"#));
+    // Of one of the user's flakes that is in the lock as declared.
+    let nested = plain(&mid_url);
+    let mut cases = Vec::new();
+    for reference in [&git, &path] {
+        cases.extend([
+            (plain(&remote), "dep", reference),
+            (plain(&other), "dep", reference),
+            (nested.clone(), "dep/dep", reference),
+        ]);
+    }
+    let locks: Vec<_> = cases
+        .iter()
+        .map(|(root, input, reference)| {
+            let locker = FlakeLocker::new(root, None).override_input(input, reference);
+            locker.resolve(offline).unwrap().lock().to_owned()
+        })
+        .collect();
+    let old = json(&locks[0])["nodes"]["x"]["locked"]["rev"].clone();
+    let new = repos.commit("x", "");
+    assert_ne!(old, new);
+    for ((root, input, reference), lock) in cases.iter().zip(&locks) {
+        // Without an update, all stays as it is.
+        let kept = FlakeLocker::new(root, Some(lock)).resolve(offline).unwrap();
+        assert_eq!(kept.lock(), lock);
+        for below in ["x", "s", "s/q"] {
+            let below = format!("{input}/{below}");
+            let update = || FlakeLocker::new(root, Some(lock)).update_inputs([&*below]);
+            let err = update().resolve(offline).unwrap_err().to_string();
+            assert!(
+                err.contains(&format!("input '{below}': flake.lock has")),
+                "{err}"
+            );
+            let again = format!("pass --override-input {input} REFERENCE again");
+            assert!(err.contains(&again), "{err}");
+            // As the message says.
+            let updated = update().override_input(input, reference);
+            let updated = updated.resolve(offline).unwrap();
+            assert!(updated.lock().contains(&new), "{below} {}", updated.lock());
+        }
+    }
+}
+
+/// The same lock from somebody else, with a path that nobody named on this machine.
+/// Nothing opens it, and the error is not the one from reading it.
+#[test]
+fn a_local_path_that_only_the_lock_names_is_never_opened() {
+    let repos = Repos::new();
+    let root = flake(&format!(r#"inputs.dep.url = "github:o/dep/{REV_A}";"#));
+    let over = |reference: &str| {
+        let locker = FlakeLocker::new(&root, None).override_input("dep", reference);
+        locker.resolve(offline).unwrap().lock().to_owned()
+    };
+    let lock = over(&repos.url("dep"));
+    let missing = "file:///work/missing";
+    let mut foreign = json(&lock);
+    foreign["nodes"]["dep"]["locked"]["url"] = missing.into();
+    let foreign = foreign.to_string();
+    let follows = format!(
+        r#"{{ inputs.dep.url = "github:o/dep/{REV_A}"; {}
+           inputs.dep.inputs.x.follows = "y"; outputs = _: {{ }}; }}"#,
+        repos.input("y", "y")
+    );
+    let refused = |locker: FlakeLocker| {
+        let err = locker.resolve(offline).unwrap_err().to_string();
+        assert!(err.contains(missing), "{err}");
+        assert!(
+            err.contains("pass --override-input dep REFERENCE again"),
+            "{err}"
+        );
+    };
+    refused(FlakeLocker::new(&root, Some(&foreign)).update_inputs(["dep/x"]));
+    let kept = FlakeLocker::new(&root, Some(&foreign))
+        .resolve(offline)
+        .unwrap();
+    assert_eq!(json(kept.lock()), json(&foreign));
+    // An input that no longer follows another needs the flake of `dep` too.
+    let locker = FlakeLocker::new(&follows, Some(&foreign));
+    let following = locker.resolve(offline).unwrap().lock().to_owned();
+    refused(FlakeLocker::new(&root, Some(&following)));
+    let again = FlakeLocker::new(&root, Some(&following))
+        .override_input("dep", &repos.url("dep"))
+        .resolve(offline)
+        .unwrap();
+    assert_eq!(json(again.lock()), json(&lock));
+    // In a downloaded flake, all of it is refused, also without an update.
+    let downloaded = FlakeLocker::new(&root, Some(&foreign)).downloaded_root();
+    let err = downloaded.resolve(offline).unwrap_err().to_string();
+    assert!(err.contains("local path"), "{err}");
+}

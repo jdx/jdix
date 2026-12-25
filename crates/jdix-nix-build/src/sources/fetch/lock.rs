@@ -1027,7 +1027,9 @@ where
                 Some((lock, _)) if self.olds[lock].downloaded => {
                     self.refuse_entry(path, &reference, lock, flake)
                 }
-                Some(_) => refuse_recorded(path, &reference),
+                Some(_) => self
+                    .refuse_replaced_above(path)
+                    .unwrap_or_else(|| refuse_recorded(path, &reference)),
                 None => self.refuse_local(path, &reference, flake),
             });
         }
@@ -1275,17 +1277,8 @@ where
                     let flake = self.olds[lock].prefix.clone();
                     return Err(self.refuse_entry(path, &old.locked, lock, &flake));
                 }
-                // Only a registry name can stand for another place.
-                let named = optional(&old.original, "type") == Some("indirect");
-                if !named && !locked_as_named(&old.original, &old.locked) {
-                    let input = path.join("/");
-                    return Err(BuildError::Invalid(format!(
-                        "input '{input}': flake.lock has the local path '{}', which its reference \
-                         '{}' does not name; update '{input}' to correct that, or pass \
-                         --override-input {input} REFERENCE to use a local path",
-                        reference::to_url(&old.locked),
-                        reference::to_url(&old.original)
-                    )));
+                if replaces_with_local(&old) {
+                    return Err(refuse_replaced(path, path, &old));
                 }
             }
             // Inputs the old lock lacks come from the input's own lock.
@@ -1375,6 +1368,9 @@ where
         };
         let base = above.map(|len| self.place(&path[..len])).transpose()?;
         let (Some(above), Some(base)) = (above, base.flatten()) else {
+            if let Some(err) = self.refuse_replaced_above(path) {
+                return Err(err);
+            }
             return Err(BuildError::Unsupported(format!(
                 "input '{label}': the relative path '{relative}' is in the source of the flake \
                  that names it, which cannot be read here"
@@ -1491,6 +1487,32 @@ where
         ))
     }
 
+    // The error for an input at `path` that needs the files or the declarations of a flake
+    // of the user, if flake.lock has that one in place of another source. Anybody can
+    // have written that, so such a flake counts as downloaded until the command line
+    // names it again.
+    fn refuse_replaced_above(&self, path: &[String]) -> Option<BuildError> {
+        let replaced = self.replaced_flake(&path[..path.len() - 1])?;
+        let node = &self.graph.nodes[self.open[replaced.len()].node];
+        Some(refuse_replaced(path, replaced, node))
+    }
+
+    // The input that brings the flake at `path` from such a place: that flake, or one
+    // above it if all between them are local.
+    fn replaced_flake<'p>(&self, path: &'p [String]) -> Option<&'p [String]> {
+        for len in (1..=path.len()).rev() {
+            let node = &self.graph.nodes[self.open[len].node];
+            if replaces_with_local(node) {
+                return Some(&path[..len]);
+            }
+            // What a flake from elsewhere names would still be refused.
+            if !is_local(&node.locked) {
+                return None;
+            }
+        }
+        None
+    }
+
     // The closest downloaded flake among `id`, which is at `path`, and those above it.
     fn nearest_download<'p>(&self, id: usize, path: &'p [String]) -> Option<&'p [String]> {
         if self.entries[id].downloaded {
@@ -1581,10 +1603,18 @@ where
         let place = self.place(flake)?;
         let Some((flake_nix, dir)) = place.and_then(|place| Some((place.flake_nix()?, place.dir)))
         else {
+            let again = self.replaced_flake(flake).map(|replaced| {
+                let replaced = replaced.join("/");
+                format!(
+                    "; flake.lock does not record who chose the local path of '{replaced}', so \
+                     if it was you, pass --override-input {replaced} REFERENCE again"
+                )
+            });
             let (flake, updated) = (flake.join("/"), updated.join("/"));
             self.warnings.push(format!(
                 "the flake of input '{flake}' cannot be read here, so inputs that it overrides \
-                 below '{updated}' are locked without its overrides"
+                 below '{updated}' are locked without its overrides{}",
+                again.unwrap_or_default()
             ));
             return Ok(Vec::new());
         };
@@ -1952,6 +1982,28 @@ fn names_local_path(attrs: &Attrs) -> bool {
 /// relative path, which is part of the flake that names it.
 fn is_local(attrs: &Attrs) -> bool {
     optional(attrs, "type") == Some("path") || names_local_path(attrs)
+}
+
+// Whether a node is locked to a local path that its reference does not name. Only a
+// registry name can stand for another place.
+fn replaces_with_local(node: &Node) -> bool {
+    names_local_path(&node.locked)
+        && optional(&node.original, "type") != Some("indirect")
+        && !locked_as_named(&node.original, &node.locked)
+}
+
+// The input at `path` needs the flake at `replaced`, which is that input or above it.
+fn refuse_replaced(path: &[String], replaced: &[String], node: &Node) -> BuildError {
+    let replaced = replaced.join("/");
+    BuildError::Invalid(format!(
+        "input '{}': flake.lock has the local path '{}' for the input '{replaced}', which \
+         is declared as '{}', and does not record who chose it; if it was you, pass \
+         --override-input {replaced} REFERENCE again with this command, or else update \
+         '{replaced}' to go back to what is declared",
+        path.join("/"),
+        reference::to_url(&node.locked),
+        reference::to_url(&node.original)
+    ))
 }
 
 // The user may have named this path with an override on the command line.
