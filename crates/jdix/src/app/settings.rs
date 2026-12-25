@@ -647,6 +647,7 @@ fn resolve_native_with_excluded(
         cores: nix_caches.cores,
         max_jobs: nix_caches.max_jobs,
         no_local_builds: nix_caches.no_local_builds,
+        import_from_derivation: nix_caches.import_from_derivation,
         access_tokens: nix_caches.access_tokens.clone(),
         offline: settings.offline,
         root: settings.root,

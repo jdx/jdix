@@ -267,6 +267,16 @@ Every local build runs under `/usr/bin/bwrap` with:
 - Matching permissions for `/`, `/nix`, `/nix/store`, `/build`, `/tmp`, `/etc`, and `/dev/shm` and umask `022` to match Nix's sandbox (Bubblewrap < 0.5.0 can only set a subset of modes)
 - Matching Nix's syscall-filter errors for `chmod` setuid/setgid bits and extended attributes where the kernel supports seccomp filtering (for output parity; no output retains setuid/setgid bits regardless)
 
+### Builds during evaluation
+
+A flake can read the output of a derivation while it is evaluated, for example to import a generated Nix file (import from derivation). As Nix does by default, `jdix` then gets that output from a binary cache or builds it, and goes on. So **every command that evaluates a flake can start its builders**: not only `jdix build`, but also `jdix eval`, `jdix ls`, `jdix nix flake show`, `jdix check` and `jdix nix path-info`.
+
+- **Before trust:** `jdix env` and an `.envrc` start such builders before you trust the project, as they already do for the other inputs of its shell. The same rules decide about both: always in the sandbox above, and no build without a sandbox. A builder [with network access](#fixed-outputs-with-network-access) starts there only for a trusted project. After `jdix trust --ignore`, a command starts what its ordinary builds may.
+- **Announced:** each is listed under "will be built" before it starts.
+- **What is read:** only the output that the derivation declares, with the bytes that were built or signed, and other store objects only if they are in its closure. The code in it has the limits of any other file of the flake. One evaluation reads at most 64 outputs and 512 MiB of them.
+- **Turned off:** `allow-import-from-derivation = false` in `nix.conf`, with `--option`, or in the flake's `nixConfig` makes such a read an error. A flake can't turn it on again. `--no-build`, `--dry-run`, `max-jobs = 0` and the tools of `jdix mcp` allow only what a cache or an earlier build has.
+- **Rust API:** off by default, see `Session::import_from_derivation` and `DerivationImports`.
+
 ### Fixed outputs with network access
 
 `jdix` downloads most fixed-output derivations (FODs) itself. For fetchers it does not reimplement natively (such as npm, pnpm, Yarn Berry, or Composer builders), it runs the derivation's own builder inside the sandbox with network access, as Nix does. Such a builder can reach the internet or local network and transmit its declared inputs (which may include project files).

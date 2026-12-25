@@ -1240,9 +1240,10 @@ only, and settings that cannot change evaluation (`warn-dirty`, `max-jobs`, `cor
 `keep-going`, `keep-outputs`, `keep-derivations`, timeouts, `fallback`, `log-lines` and
 the like) with a literal string, integer or boolean value. Those reach jdix's
 `ignores the flake configuration setting` warning without being evaluated. Settings that
-could change evaluation (`pure-eval`, `allow-import-from-derivation = true`,
-`allow-unsafe-native-code-during-evaluation` and any name not on the list) still fail
-it. This is about the flake that a command names. The `nixConfig` of its locked inputs is
+could change evaluation (`pure-eval`, `allow-unsafe-native-code-during-evaluation`
+and any name not on the list) still fail it. `allow-import-from-derivation` takes a
+literal `true` or `false`: jdix obeys a `false` without asking, because it only takes
+something away, and a `true` changes nothing. This is about the flake that a command names. The `nixConfig` of its locked inputs is
 ignored whatever it has, without a question or a warning, as in Nix 2.36.0. So is that of
 a flake that `builtins.getFlake` loads, but its values must be literals.
 

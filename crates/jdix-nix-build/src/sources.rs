@@ -19,7 +19,7 @@ pub(crate) use nar::SourceNar;
 #[cfg(test)]
 pub(crate) use retry::MAX_IMPORTED_OUTPUTS;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(crate) use retry::{Narrow, Sources, retry};
+pub(crate) use retry::{Narrow, Sources, realizing, retry};
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use fetch::{

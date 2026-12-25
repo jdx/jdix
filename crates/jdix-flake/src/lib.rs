@@ -15,6 +15,7 @@ pub mod cache;
 pub mod devenv;
 pub mod flakeref;
 pub mod fs;
+mod imports;
 pub use jdix_http as http;
 mod memory;
 pub use jdix_nix_build::MaxJobs;

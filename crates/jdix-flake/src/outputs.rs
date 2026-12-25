@@ -3,7 +3,7 @@
 use crate::flakeref::FlakeRef;
 use crate::source::Flake;
 use crate::{Result, Session};
-use jdix_nix_build::{BuildError, FetchedSources};
+use jdix_nix_build::FetchedSources;
 use jdix_nix_eval::Printed;
 use jdix_nix_eval::verified::{Attribute, AttributeRequest};
 
@@ -105,7 +105,7 @@ impl Session {
                     Ok(entries)
                 }),
         };
-        let entries = listed.map_err(|err| self.flake_error(&flake, err))?;
+        let entries = listed?;
         self.warn_skipped(&flake, &inputs);
         let prefix = format!(".{}.{}", category.output(), self.system());
         Ok(entries
@@ -150,7 +150,7 @@ impl Session {
         inputs: &FetchedSources,
         category: Category,
         lister: &str,
-    ) -> std::result::Result<Vec<(String, Option<Unavailable>)>, BuildError> {
+    ) -> Result<Vec<(String, Option<Unavailable>)>> {
         let system = self.system();
         let lister = lister
             .replace("@OUTPUT@", category.output())
@@ -159,10 +159,7 @@ impl Session {
         request.apply = Some(&lister);
         request.environment = self.environment.as_ref();
         let fetches = self.fetches();
-        let evaluated =
-            flake
-                .snapshot
-                .evaluate_attribute(inputs, &system, request, Some(&fetches))?;
+        let evaluated = self.evaluate_attribute(flake, inputs, request, &fetches)?;
         Ok(entries(evaluated.value))
     }
 }

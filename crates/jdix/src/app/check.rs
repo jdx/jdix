@@ -47,7 +47,9 @@ enum Stop {
 }
 
 pub fn check(ctx: &Context, cmd: &Check) -> Result<()> {
-    let session = ctx.session_once()?;
+    let mut session = ctx.session_once()?;
+    // Not even what evaluation reads.
+    session.no_build |= cmd.dry_run;
     let system = session.system();
     let flake = flakeref::parse_flake(
         cmd.flake.as_deref().unwrap_or("."),

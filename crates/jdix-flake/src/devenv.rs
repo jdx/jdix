@@ -1131,7 +1131,7 @@ fn local_plan(
     let closure = &evaluation.resolved.closure;
     if session.no_build {
         return Err(Error::msg(format!(
-            "refusing to build '{}' locally (--no-build or max-jobs = 0) and no binary cache substituted it",
+            "refusing to build '{}' locally (--no-build, --dry-run or max-jobs = 0) and no binary cache substituted it",
             closure.drv_path
         )));
     }
@@ -1185,9 +1185,7 @@ fn local_plan(
     let recorded = recorded?;
     session.warn_skipped(&evaluation.flake, inputs);
     crate::realise::warn_damaged(&*session.report, recorded.plan());
-    crate::realise::check_offline_for_plan(session.settings.offline, recorded.plan())?;
-    session.check_network_trust(&evaluation.flake, recorded.plan())?;
-    crate::realise::announce(&*session.report, recorded.plan());
+    session.allow_builds(&evaluation.flake, recorded.plan())?;
     let got = session.announce_reused(recorded.plan());
     let shared = Shared::new(build, recorded.plan());
     let mut send = session.sender();

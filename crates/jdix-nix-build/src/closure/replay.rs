@@ -1016,6 +1016,20 @@ impl RecordedPlan {
         self.execute_source_with_cache_requests(&mut BuildCache::recording(), send)
     }
 
+    /// Like [Self::execute_source_trusted_with_requests], with a choice of Go
+    /// modules as in [Self::realize_trusted_choosing]. `builds` holds what earlier
+    /// calls with it built in the same [BuildDirs], which this one reuses. The
+    /// receipt still lists every build in this plan's graph.
+    pub fn execute_source_trusted_choosing<R: Read>(
+        self,
+        builds: &mut BuildCache,
+        send: impl FnMut(&crate::Request<'_>) -> io::Result<R>,
+        choose: impl FnMut(&[crate::GoProxyRequest]) -> Result<Option<crate::PublicGoProxy>, BuildError>,
+    ) -> Result<(SourceSnapshot, LocalBuildReceipt), BuildError> {
+        let upstream = super::execute::send_upstream(send);
+        self.execute_source_with_fetcher(builds, super::execute::asking(upstream, choose))
+    }
+
     // As above, reusing the builds of earlier recorded runs in `cache`.
     // The receipt still lists every build in this plan's graph.
     fn execute_source_with_cache<R: Read>(

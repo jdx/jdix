@@ -1,0 +1,340 @@
+//! Nix's import from derivation: get each output that evaluation reads, from a
+//! cache or by building it.
+//!
+//! Such a build is a local build like any other. [Session::allow_builds] decides about
+//! it, it runs in the same sandbox, and it leaves its directory in
+//! `<root>/local`. The evaluator gets the original bytes of that one output,
+//! and can follow links only within the output's own closure.
+//!
+//! What was built is kept with its receipt, and a later evaluation of the same
+//! files verifies and reads that instead. The evaluation itself is not saved.
+use crate::projects::Usage;
+use crate::realise::{FINISHED, Local, Runtime, Send, Session, Shared};
+use crate::source::Flake;
+use crate::{Error, Result, nix_config};
+use jdix_core::progress::Task;
+use jdix_nix_build::{
+    BuildCache, BuildDirs, BuildError, FetchedSources, FlakeClosure, LocalBuildReceipt,
+    LockedFetches, PlanOptions, PublicGoProxy, RecordedPlan,
+};
+use jdix_nix_eval::verified::{AttributeRequest, EvaluatedAttribute};
+use jdix_store::source::SourceSnapshot;
+use sha2::{Digest, Sha256};
+use std::cell::{Cell, RefCell};
+use std::path::{Path, PathBuf};
+
+/// Supplies one output, or refuses it.
+pub(crate) trait Import {
+    fn import(
+        &self,
+        producer: &FlakeClosure,
+    ) -> std::result::Result<(String, SourceSnapshot), BuildError>;
+}
+
+/// Gets the outputs that one evaluation of `flake` reads.
+pub(crate) struct Imports<'a> {
+    session: &'a Session,
+    flake: &'a Flake,
+    inputs: &'a FetchedSources,
+    fetches: &'a LockedFetches<'a, Send>,
+    state: RefCell<State>,
+    refused: RefCell<Option<Error>>,
+}
+
+/// From the first output on. The evaluator reads other objects of an output's
+/// closure only when it needs them, so the lock that keeps everything in place is
+/// held until the evaluation has ended.
+#[derive(Default)]
+struct State {
+    runtime: Option<Runtime>,
+    /// Where this evaluation builds, once it had to.
+    own: Option<PathBuf>,
+    /// The directories that it reads from.
+    used: Vec<PathBuf>,
+    builds: BuildCache,
+}
+
+impl<'a> Imports<'a> {
+    /// None if evaluation of `flake` may not read any output.
+    pub(crate) fn new(
+        session: &'a Session,
+        flake: &'a Flake,
+        inputs: &'a FetchedSources,
+        fetches: &'a LockedFetches<'a, Send>,
+    ) -> Option<Self> {
+        (session.import_from_derivation && enabled_for(flake)).then(|| Self {
+            session,
+            flake,
+            inputs,
+            fetches,
+            state: RefCell::default(),
+            refused: RefCell::default(),
+        })
+    }
+
+    fn get(&self, producer: &FlakeClosure) -> Result<(String, SourceSnapshot)> {
+        let session = self.session;
+        let output = producer.output_name.as_deref().unwrap_or("out");
+        let key = hex::encode(Sha256::digest(serde_json::to_vec(&(
+            "jdix-import-v1",
+            session.root.as_os_str().as_encoded_bytes(),
+            self.flake.snapshot.nar_hash(),
+            &producer.attribute,
+            &producer.drv_path,
+            output,
+        ))?));
+        if let Some(failed) = session.failed_imports.borrow().get(&key) {
+            return Err(Error::msg(failed.clone()));
+        }
+        let mut state = self.state.borrow_mut();
+        let state = &mut *state;
+        let runtime = match &mut state.runtime {
+            Some(runtime) => runtime,
+            none => none.insert(Runtime::open(&session.root, "import")?),
+        };
+        let identity = format!("import:{key}");
+        match self.restore(runtime, &identity, &key, producer) {
+            Ok(Some((work, found))) => {
+                self.note(&work, producer, output);
+                state.used.push(work);
+                return Ok(found);
+            }
+            Ok(None) => {}
+            // A record that no longer restores vouches for nothing.
+            Err(err) => session
+                .report
+                .debug(&format!("restoring {}: {err}", producer.drv_path)),
+        }
+        let work = match &state.own {
+            Some(work) => work.clone(),
+            None => {
+                let work = self.fresh(&key, &state.used)?;
+                state.used.push(work.clone());
+                state.own.insert(work).clone()
+            }
+        };
+        self.note(&work, producer, output);
+        let found = self.build(
+            runtime,
+            &mut state.builds,
+            &work,
+            (&identity, &key),
+            producer,
+        );
+        found.inspect_err(|err| {
+            let mut failed = session.failed_imports.borrow_mut();
+            failed.insert(key, err.to_string());
+        })
+    }
+
+    fn note(&self, work: &Path, producer: &FlakeClosure, output: &str) {
+        Usage::new(self.flake, &producer.attribute, Some(output)).note(work, &*self.session.report);
+    }
+
+    /// An empty directory to build in. What an earlier evaluation left under the
+    /// name goes, unless this one reads from it.
+    fn fresh(&self, key: &str, used: &[PathBuf]) -> Result<PathBuf> {
+        let local = self.session.root.join("local");
+        let mut work = local.join(format!("import-{key}"));
+        if used.contains(&work) {
+            work = local.join(format!("import-{key}-2"));
+        }
+        crate::realise::remove_tree(&work)?;
+        crate::fs::private_dir(&work)?;
+        crate::fs::private_dir(&work.join("store"))?;
+        crate::fs::private_dir(&work.join("builds"))?;
+        crate::projects::record(&work, self.flake)?;
+        Ok(work)
+    }
+
+    fn options<'o>(&'o self, runtime: &'o Runtime, go_proxy: &'o PublicGoProxy) -> PlanOptions<'o> {
+        let mut options = PlanOptions::new()
+            .with_public_go_proxy(go_proxy)
+            .with_fixed_builders()
+            .with_inputs(self.inputs)
+            .with_fetches(self.fetches)
+            .with_signed_store(&runtime.store);
+        if let Some(cores) = self.session.settings.cores {
+            options = options.with_cores(cores);
+        }
+        if let Some(max_jobs) = self.session.max_jobs {
+            options = options.with_max_jobs(max_jobs);
+        }
+        options
+    }
+
+    /// Verify and read what an earlier evaluation of the same files got.
+    /// Nothing is built or sent.
+    fn restore(
+        &self,
+        runtime: &Runtime,
+        identity: &str,
+        key: &str,
+        producer: &FlakeClosure,
+    ) -> Result<Option<(PathBuf, (String, SourceSnapshot))>> {
+        let Some(saved) = runtime.read_for::<Local>(identity)? else {
+            return Ok(None);
+        };
+        let work = self.session.root.join("local").join(saved.build()?);
+        let receipt = LocalBuildReceipt::open(&receipt(&work, key), saved.pin()?)?;
+        let go_proxy = PublicGoProxy::undecided();
+        let snapshot = receipt.replay_source(
+            &self.flake.snapshot,
+            producer,
+            &self.session.client.borrow(),
+            BuildDirs::new(&work.join("store"), &work.join("builds")),
+            self.options(runtime, &go_proxy),
+        )?;
+        Ok(Some((work, (receipt.store_path().to_owned(), snapshot))))
+    }
+
+    fn build(
+        &self,
+        runtime: &Runtime,
+        builds: &mut BuildCache,
+        work: &Path,
+        (identity, key): (&str, &str),
+        producer: &FlakeClosure,
+    ) -> Result<(String, SourceSnapshot)> {
+        let session = self.session;
+        let earlier = crate::projects::earlier(&session.root, self.flake)?;
+        let go_proxy = PublicGoProxy::undecided();
+        let options = self
+            .options(runtime, &go_proxy)
+            .with_earlier_builds(&earlier);
+        let (store, build) = (work.join("store"), work.join("builds"));
+        let name = crate::realise::short_name(&producer.drv_path);
+        let task = Task::start(format!("planning {name} for evaluation"));
+        let substituter = session.substituter();
+        let recorded = session.repairing(&runtime.store, || {
+            RecordedPlan::for_source_concurrent(
+                &self.flake.snapshot,
+                producer,
+                &session.client.borrow(),
+                BuildDirs::new(&store, &build),
+                options,
+                |key: &str| substituter.get(key),
+            )
+        });
+        if recorded.is_ok() {
+            substituter.keep_narinfos(&*session.report);
+        }
+        substituter.flush_debug(&*session.report);
+        let recorded = recorded?;
+        task.finish();
+        crate::realise::warn_damaged(&*session.report, recorded.plan());
+        session.allow_builds(self.flake, recorded.plan())?;
+        let got = session.announce_reused(recorded.plan());
+        let shared = Shared::new(build_name(work)?, recorded.plan());
+        let mut send = session.sender();
+        let (snapshot, built) = session.asking_for_go_modules(self.flake, |ask| {
+            recorded.execute_source_trusted_choosing(builds, |request| send(request), ask)
+        })?;
+        session.remember_got(got);
+        let path = built.store_path().to_owned();
+        let pin = built.publish(&receipt(work, key))?;
+        // Only a warning about a damaged download depends on it.
+        let _ = std::fs::write(work.join(FINISHED), "");
+        runtime.publish_for(identity, &Local::imported(pin, shared))?;
+        Ok((path, snapshot))
+    }
+}
+
+fn receipt(work: &Path, key: &str) -> PathBuf {
+    work.join(format!("receipt-{key}.json"))
+}
+
+fn build_name(work: &Path) -> Result<String> {
+    let name = work.file_name().and_then(|name| name.to_str());
+    Ok(name
+        .ok_or_else(|| Error::msg("invalid build directory"))?
+        .to_owned())
+}
+
+impl Import for Imports<'_> {
+    fn import(
+        &self,
+        producer: &FlakeClosure,
+    ) -> std::result::Result<(String, SourceSnapshot), BuildError> {
+        self.get(producer).map_err(|err| {
+            let output = producer.output_name.as_deref().unwrap_or("out");
+            let text = format!(
+                "cannot get '{}^{output}', which evaluation reads: {err}",
+                producer.drv_path
+            );
+            *self.refused.borrow_mut() = Some(match err {
+                Error::Unsupported(_) => Error::Unsupported(text.clone()),
+                Error::Msg(_) => Error::msg(text.clone()),
+            });
+            BuildError::Invalid(text)
+        })
+    }
+}
+
+/// Refuses every output, and remembers that one was wanted.
+#[derive(Default)]
+pub(crate) struct Later(Cell<bool>);
+
+impl Later {
+    pub(crate) fn wanted(&self) -> bool {
+        self.0.get()
+    }
+}
+
+impl Import for Later {
+    fn import(
+        &self,
+        _: &FlakeClosure,
+    ) -> std::result::Result<(String, SourceSnapshot), BuildError> {
+        self.0.set(true);
+        Err(BuildError::Unsupported("a build on this thread".into()))
+    }
+}
+
+/// Whether `flake` leaves import from derivation on. A flake can turn it off for
+/// itself without trust, but never on for a session.
+pub(crate) fn enabled_for(flake: &Flake) -> bool {
+    nix_config::read(flake)
+        .get("allow-import-from-derivation")
+        .is_none_or(|value| value != "false")
+}
+
+impl Session {
+    /// What [Self::flake_error] says, or why an output was refused.
+    pub(crate) fn evaluation_error(
+        &self,
+        flake: &Flake,
+        err: BuildError,
+        imports: Option<Imports<'_>>,
+    ) -> Error {
+        let refused = imports.and_then(|imports| imports.refused.into_inner());
+        let err = self.flake_error(flake, err);
+        refused.unwrap_or(err)
+    }
+
+    /// Evaluate an attribute of an open flake, as
+    /// [jdix_nix_build::LocalFlake::evaluate_attribute] does. With
+    /// [Self::import_from_derivation] this gets the outputs of derivations that
+    /// evaluation reads, and so can build.
+    pub fn evaluate_attribute(
+        &self,
+        flake: &Flake,
+        inputs: &FetchedSources,
+        request: AttributeRequest<'_>,
+        fetches: &LockedFetches<'_, Send>,
+    ) -> Result<EvaluatedAttribute> {
+        let (snapshot, system) = (&flake.snapshot, self.system());
+        let imports = Imports::new(self, flake, inputs, fetches);
+        let evaluated = match &imports {
+            Some(imports) => snapshot.evaluate_attribute_with_imports_trusted(
+                inputs,
+                &system,
+                request,
+                Some(fetches),
+                |producer| imports.import(producer),
+            ),
+            None => snapshot.evaluate_attribute(inputs, &system, request, Some(fetches)),
+        };
+        evaluated.map_err(|err| self.evaluation_error(flake, err, imports))
+    }
+}

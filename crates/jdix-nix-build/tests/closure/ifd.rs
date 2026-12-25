@@ -1147,3 +1147,121 @@ fn a_local_build_reuses_an_imported_output_and_rejects_a_different_realization()
     // Only the producer's build directory was created; the consumer never ran.
     assert_eq!(mismatch_dirs.builds.read_dir().unwrap().count(), 1);
 }
+
+/// Attributes and `--impure` evaluations read outputs too, only from the callback.
+/// Its refusal is the error, also inside `tryEval`.
+#[test]
+fn attributes_and_impure_evaluations_read_supplied_outputs() {
+    use jdix_nix_build::{BuildDirs, BuildError, LockedFetchPolicy, LockedFetches, RecordedPlan};
+    use jdix_nix_eval::{Printed, verified::Attribute, verified::AttributeRequest};
+    let read = r#"import generated + builtins.getEnv "TAG""#;
+    let (root, sources, system) = substituted(read);
+    let producer = producer(&root, &sources, &system);
+    let mut cache = FakeCache::new();
+    let answer = Node::File(br#""answer""#.to_vec(), false);
+    cache.add(&producer.outputs()["out"], answer, &[]);
+    let (dirs, client) = (Dirs::new(), cache.client());
+    let mut builds = BuildCache::default();
+    let mut realize = |producer: &FlakeClosure| {
+        let dirs = BuildDirs::new(&dirs.store, &dirs.builds);
+        let options = PlanOptions::new();
+        let fetch = |key: &str| cache.fetch(key);
+        let plan = RecordedPlan::for_source(&root, producer, &client, dirs, options, fetch)?;
+        let (snapshot, receipt) = plan.execute_source_trusted_choosing(
+            &mut builds,
+            |_| -> io::Result<io::Empty> { panic!("no downloads") },
+            |_| panic!("no Go modules"),
+        )?;
+        Ok((receipt.store_path().to_owned(), snapshot))
+    };
+    let path = format!("packages.{system}.default.name");
+    let mut request = AttributeRequest::new(Attribute::Fragment(&path));
+    let value = root
+        .evaluate_attribute_with_imports_trusted(&sources, &system, request, None, &mut realize)
+        .unwrap();
+    assert_eq!(value.value, Printed::String("answer".into()));
+
+    struct Nothing;
+    impl jdix_nix_build::LockedFetcher for Nothing {
+        fn fetch(
+            &self,
+            _: &jdix_nix_build::LockedFetch,
+        ) -> Result<jdix_nix_build::FetchedArchive<'_>, String> {
+            panic!("no fetches")
+        }
+    }
+    let environment = [("TAG".to_owned(), "-x".to_owned())].into();
+    let resolved = root
+        .resolve_with_imports_trusted_with_env(
+            &sources,
+            &system,
+            DEFAULT,
+            (&Nothing, Some(&environment)),
+            &mut realize,
+        )
+        .unwrap();
+    assert!(resolved.closure.drv_path.ends_with("-answer-x.drv"));
+
+    request = AttributeRequest::new(Attribute::Fragment(&path));
+    request.apply = Some("x: (builtins.tryEval x).success");
+    let error = root
+        .evaluate_attribute_with_imports_trusted(&sources, &system, request, None, |_| {
+            Err(BuildError::Invalid("not today".into()))
+        })
+        .unwrap_err();
+    assert!(error.to_string().contains("not today"), "{error}");
+}
+
+/// A fixed output that only its own builder makes: refused, unless the caller
+/// allows such builders, which have network access.
+#[test]
+fn producers_get_no_network_unless_the_caller_allows_it() {
+    let system = format!("{}-linux", std::env::consts::ARCH);
+    let (root, sources) = {
+        let dir = tempfile::tempdir().unwrap();
+        let flake = r#"{
+          outputs = { self }: let
+            system = "SYSTEM";
+            mk = name: attrs: derivation ({ inherit name system; builder = "/never"; } // attrs);
+            sh = mk "sh" { };
+            stdenv = mk "stdenv" { shell = "${sh}/bin/sh"; };
+            fetched = mk "fetched" {
+              inherit stdenv;
+              builder = "${sh}/bin/sh";
+              outputHashMode = "flat";
+              outputHashAlgo = "sha256";
+              outputHash = "HASH";
+            };
+          in { packages.SYSTEM = { default = mk (import fetched) { }; inherit sh stdenv; }; };
+        }"#
+        .replace("SYSTEM", &system)
+        .replace("HASH", &"0".repeat(64));
+        fs::write(dir.path().join("flake.nix"), flake).unwrap();
+        let root = LocalFlake::snapshot(dir.path(), |_| true).unwrap();
+        let sources = root.fetch::<io::Empty>(|_| panic!("no inputs")).unwrap();
+        (root, sources)
+    };
+    let mut cache = FakeCache::new();
+    for name in ["sh", "stdenv"] {
+        let closure = root.closure(&sources, &system, name).unwrap();
+        // Never a program: no builder of this test can start.
+        cache.add(&closure.outputs()["out"], Node::Dir(vec![]), &[]);
+    }
+    let client = cache.client();
+    let error = |allow: bool| {
+        let dirs = Dirs::new();
+        let directories = (dirs.store.as_path(), dirs.builds.as_path());
+        let fetch = |key: &str| cache.fetch(key);
+        let mut imports = DerivationImports::realize(&client, directories, fetch, no_upstream);
+        if allow {
+            imports = imports.with_fixed_builders();
+        }
+        root.resolve_with_derivation_imports(&sources, &system, DEFAULT, &mut imports)
+            .unwrap_err()
+            .to_string()
+    };
+    let (refused, allowed) = (error(false), error(true));
+    let unsupported = "unsupported fetcher";
+    assert!(refused.contains(unsupported), "{refused}");
+    assert!(!allowed.contains(unsupported), "{allowed}");
+}

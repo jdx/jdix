@@ -266,6 +266,10 @@ fn decide(policy: &Trust, flake: &Flake, settings: &BTreeMap<String, String>) ->
         .get("substituters")
         .is_some_and(|value| !value.trim().is_empty() && urls(value).is_empty());
     for (name, value) in settings {
+        // jdix-flake obeys a no, and a yes changes nothing.
+        if name == "allow-import-from-derivation" {
+            continue;
+        }
         let is_cache = CACHES.contains(&name.as_str());
         if !PROMPTS.contains(&name.as_str()) && !is_cache {
             warn(&format!(
