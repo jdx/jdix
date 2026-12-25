@@ -1485,9 +1485,10 @@ pub fn write_profile(root: &Path, profile: &Path, captured: &Captured) -> Result
     let json = captured.json();
     let digest = hex::encode(&Sha256::digest(json.as_bytes())[..16]);
     let target = captured.dir(root).join(format!("env-{digest}.json"));
-    if !target.exists() {
-        let temp = tempfile::NamedTempFile::new_in(captured.dir(root))?;
-        fs::write(temp.path(), &json)?;
+    if !fs::read(&target).is_ok_and(|kept| kept == json.as_bytes()) {
+        let mut temp = tempfile::NamedTempFile::new_in(captured.dir(root))?;
+        std::io::Write::write_all(&mut temp, json.as_bytes())?;
+        temp.as_file().sync_all()?;
         temp.persist(&target).map_err(|e| e.error)?;
     }
     let profile = std::path::absolute(profile)?;
@@ -2549,6 +2550,14 @@ eval \"${shellHook:-}\"
         );
         // As upstream, no lock file is left beside the profile.
         assert!(!dir.path().join("flake-profile.lock").exists());
+        assert_eq!(generations(dir.path(), "flake-profile").unwrap().len(), 2);
+        // A file that was cut off is written again, for the same generation.
+        let whole = fs::read(&profile).unwrap();
+        for damaged in [&whole[..whole.len() / 2], b""] {
+            fs::write(fs::canonicalize(&profile).unwrap(), damaged).unwrap();
+            write_profile(&root, &profile, &c).unwrap();
+            assert_eq!(fs::read(&profile).unwrap(), whole);
+        }
         assert_eq!(generations(dir.path(), "flake-profile").unwrap().len(), 2);
     }
 
