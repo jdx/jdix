@@ -144,11 +144,9 @@ const INPUT: &str = "process-exec file-read*";
 /// of these whose profile fits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Compare {
-    /// The whole name.
+    /// The whole name. As many fit as with a rule for each path, but that takes much
+    /// longer with many of them.
     Names,
-    /// The whole path, in a rule for each object. That is smaller for some builds
-    /// with very long names or directories.
-    Paths,
     /// The hash with the `-` after it.
     Hashes,
     /// The first 16 characters of the hash. They are 80 bits, so two objects with the
@@ -157,12 +155,12 @@ enum Compare {
 }
 
 impl Compare {
-    const ALL: [Self; 4] = [Self::Names, Self::Paths, Self::Hashes, Self::Starts];
+    const ALL: [Self; 3] = [Self::Names, Self::Hashes, Self::Starts];
 
     /// The regular expression for `name`, which follows the one for its directory.
     fn expression(self, name: &str) -> String {
         match self {
-            Self::Names | Self::Paths => plain_text(name),
+            Self::Names => plain_text(name),
             Self::Hashes => name[..33].to_owned(),
             Self::Starts => name[..16].to_owned(),
         }
@@ -171,7 +169,7 @@ impl Compare {
     /// The regular expression for what follows the name.
     fn end(self) -> &'static str {
         match self {
-            Self::Names | Self::Paths => "(/|$)",
+            Self::Names => "(/|$)",
             Self::Hashes | Self::Starts => "",
         }
     }
@@ -217,7 +215,7 @@ fn store_object(path: &Path) -> Option<(&str, &str)> {
 struct Profile {
     text: String,
     params: Vec<OsString>,
-    /// The directories of the paths in `params`, which take up space only once.
+    /// The directories in `size`.
     directories: BTreeSet<PathBuf>,
     /// About how many bytes the rules for paths take up once compiled.
     size: usize,
@@ -229,8 +227,7 @@ impl Profile {
         let mut objects: BTreeMap<&str, BTreeSet<String>> = BTreeMap::new();
         let mut own = Vec::new();
         for path in inputs {
-            let Some((directory, name)) = store_object(path).filter(|_| compare != Compare::Paths)
-            else {
+            let Some((directory, name)) = store_object(path) else {
                 own.push(path);
                 continue;
             };
@@ -241,6 +238,7 @@ impl Profile {
             }
         }
         for (directory, expressions) in objects {
+            self.count_directory(Path::new(directory));
             let directory = plain_text(directory);
             let mut group = String::new();
             for expression in expressions {
@@ -256,7 +254,7 @@ impl Profile {
             self.allow_group(&directory, &group, compare);
             if compare != Compare::Names {
                 let ends = BESIDE.map(plain_text).join("|");
-                self.push(&format!(
+                self.text.push_str(&format!(
                     "(deny {INPUT} (regex #\"^{directory}/[^/]+({ends})(/|$)\"))\n"
                 ));
             }
@@ -269,15 +267,23 @@ impl Profile {
 
     fn allow_group(&mut self, directory: &str, group: &str, compare: Compare) {
         let end = compare.end();
-        self.push(&format!(
+        self.text.push_str(&format!(
             "(allow {INPUT} (regex #\"^{directory}/({group}){end}\"))\n"
         ));
+        // Measured. The backslashes of [plain_text] are gone once compiled, and each
+        // name has its own copy of the end.
+        self.size += group.bytes().filter(|c| *c != b'\\').count() + 20;
+        if !end.is_empty() {
+            self.size += 8 * (1 + group.matches('|').count());
+        }
     }
 
-    fn push(&mut self, rule: &str) {
-        // The backslashes of [plain_text] are gone once compiled.
-        self.size += rule.bytes().filter(|c| *c != b'\\').count();
-        self.text.push_str(rule);
+    /// Count the directory of a path, which takes up space only once.
+    fn count_directory(&mut self, directory: &Path) {
+        if !self.directories.contains(directory) {
+            self.size += directory.as_os_str().len() + 8;
+            self.directories.insert(directory.to_owned());
+        }
     }
 
     /// The size of this profile if `sandbox-exec` refuses it for that. It says so
@@ -289,7 +295,17 @@ impl Profile {
             .stdin(Stdio::null())
             .output()
             .map_err(SandboxError::Launch)?;
-        Ok(compiled_size(&String::from_utf8_lossy(&output.stderr)))
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let Some(message) = setup_failure(output.status.success(), &stderr) else {
+            return Ok(None);
+        };
+        match compiled_size(&message) {
+            Some(size) => Ok(Some(size)),
+            None => Err(SandboxError::Setup {
+                message,
+                hint: SandboxHint::Unknown,
+            }),
+        }
     }
 
     fn arguments(&self) -> impl Iterator<Item = &OsStr> {
@@ -300,12 +316,8 @@ impl Profile {
     }
 
     fn allow(&mut self, operations: &str, filter: &str, path: &Path) {
-        self.size += path.file_name().map_or(0, OsStr::len) + 8;
-        let directory = path.parent().unwrap_or(path);
-        if !self.directories.contains(directory) {
-            self.size += directory.as_os_str().len() + 8;
-            self.directories.insert(directory.to_owned());
-        }
+        self.size += path.file_name().map_or(0, OsStr::len) + 9;
+        self.count_directory(path.parent().unwrap_or(path));
         let name = format!("P{}", self.params.len());
         let mut param = OsString::from(format!("{name}="));
         param.push(path);
@@ -889,11 +901,6 @@ pub(crate) mod tests {
         assert_eq!(opened_besides(Compare::Names), [""; 0]);
     }
 
-    #[test]
-    fn rules_for_paths_open_only_the_inputs() {
-        assert_eq!(opened_besides(Compare::Paths), [""; 0]);
-    }
-
     /// A store has no two objects with one hash.
     #[test]
     fn rules_for_hashes_open_only_names_with_the_same_hash() {
@@ -1030,8 +1037,7 @@ pub(crate) mod tests {
             (dir, "x", 1_300, Some(Compare::Names)),
             (dir, usual, 1_200, Some(Compare::Hashes)),
             (dir, longest, 250, Some(Compare::Names)),
-            (&long, longest, 265, Some(Compare::Paths)),
-            (&long, usual, 850, Some(Compare::Paths)),
+            (&long, longest, 250, Some(Compare::Names)),
             (dir, usual, 1_600, Some(Compare::Hashes)),
             (dir, usual, 3_300, Some(Compare::Starts)),
             (dir, usual, 5_000, None),
@@ -1080,6 +1086,52 @@ pub(crate) mod tests {
         }
     }
 
+    /// A build that fits with a rule for each path must not get rules that allow more.
+    #[test]
+    fn builds_whose_paths_fit_open_only_the_inputs() {
+        let tmp = tempfile::Builder::new().tempdir_in("/private/tmp").unwrap();
+        let write = [tmp.path().to_owned()];
+        let command = Command::new("/usr/bin/true");
+        let long = &Path::new("/private/tmp").join("d".repeat(150));
+        for (directory, name) in [
+            (Path::new("/nix/store"), "x"),
+            (Path::new("/nix/store"), "a-package-with-a-usual-name-1.0"),
+            (Path::new("/nix/store"), &"n".repeat(178)),
+            (long, "x"),
+            (long, &"n".repeat(178)),
+        ] {
+            let inputs = objects(directory, 2_000, name);
+            let names = |count: usize| profile(&inputs[..count], &write, Compare::Names);
+            let paths = |count: usize| {
+                let mut profile = profile(&[], &write, Compare::Names);
+                for path in &inputs[..count] {
+                    profile.allow(INPUT, "subpath", path);
+                }
+                profile
+            };
+            let fits = |profile: Profile| profile.too_large().unwrap().is_none();
+            // The largest number of inputs that fits.
+            let (mut most, mut large) = (1, inputs.len());
+            while large - most > 1 {
+                let middle = usize::midpoint(most, large);
+                if fits(names(middle)) {
+                    most = middle;
+                } else {
+                    large = middle;
+                }
+            }
+            assert!(!fits(paths(most + 1)), "{most} of {directory:?}, {name}");
+            for (count, compare) in [(most, Compare::Names), (most + 1, Compare::Hashes)] {
+                let command = isolate_command(&inputs[..count], &write[0], &command).unwrap();
+                let expected = profile(&inputs[..count], &write, compare).text;
+                assert!(
+                    command.get_args().any(|arg| arg == &expected[..]),
+                    "{count}"
+                );
+            }
+        }
+    }
+
     /// The calculated size decides what fits, so it must be close to the real one.
     #[test]
     fn the_calculated_size_of_a_profile_is_close() {
@@ -1092,7 +1144,7 @@ pub(crate) mod tests {
                     let of = |count| profile(&objects(directory, count, name), &[], compare);
                     // Only one that is too large gets its real size reported.
                     let profile = of(8_500_000 / of(100).size);
-                    let real = profile.too_large().unwrap().unwrap();
+                    let real = profile.too_large().unwrap().expect("too large");
                     let calculated = profile.size;
                     let lengths = (name.len(), directory.as_os_str().len());
                     let what = format!("{compare:?} {lengths:?}: {calculated}, really {real}");
