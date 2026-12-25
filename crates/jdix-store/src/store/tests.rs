@@ -2458,3 +2458,65 @@ fn install_source_verbatim_preserves_interior_links_and_rejects_root_links() {
             .is_err()
     );
 }
+
+#[test]
+fn a_verified_nar_file_installs_like_its_bytes() {
+    use crate::source::{TarballLimits, nar_from_files, nar_hash};
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let new_store = |name: &str| {
+        let store = root.join(name);
+        fs::DirBuilder::new().mode(0o700).create(&store).unwrap();
+        store
+    };
+    let body = vec![7; 3 << 20];
+    let bytes = nar_from_files([
+        ("bin/run", &b"#!/bin/sh\n"[..], true),
+        ("data", &body[..], false),
+    ])
+    .unwrap();
+    let digest: [u8; 32] = Sha256::digest(&bytes).into();
+    let path = crate::identity::nar("demo-src", digest, &[]).unwrap();
+    let file = root.join("demo.nar");
+    let open = |bytes: &[u8]| {
+        fs::write(&file, bytes).unwrap();
+        TarballLimits::default()
+            .read_nar_file(File::open(&file).unwrap(), &nar_hash(bytes))
+            .unwrap()
+    };
+    let archive = open(&bytes);
+    assert!(!archive.is_resident());
+
+    let store = new_store("streamed");
+    let installed = install_pinned_source_verbatim(&store, &path, &archive).unwrap();
+    let expected = install_source_verbatim(&new_store("memory"), &path, &bytes).unwrap();
+    assert_eq!(installed.nar_hash, expected.nar_hash);
+    assert!(fs::read(installed.path.join("data")).unwrap() == body);
+    // Either one reuses the other's object.
+    for reused in [
+        install_pinned_source_verbatim(&store, &path, &archive).unwrap(),
+        install_source_verbatim(&store, &path, &bytes).unwrap(),
+    ] {
+        assert_eq!(reused, installed);
+    }
+
+    // Another identity, or bytes changed after verification, publish nothing.
+    let store = new_store("refused");
+    let empty = || fs::read_dir(&store).unwrap().next().is_none();
+    let other = crate::identity::nar("demo-src", [1; 32], &[]).unwrap();
+    let err = install_pinned_source_verbatim(&store, &other, &archive).unwrap_err();
+    assert!(err.to_string().contains("does not match its store path"));
+    let at = bytes.len() / 2;
+    std::os::unix::fs::FileExt::write_all_at(
+        &File::options().write(true).open(&file).unwrap(),
+        b"!",
+        at as u64,
+    )
+    .unwrap();
+    let err = install_pinned_source_verbatim(&store, &path, &archive).unwrap_err();
+    assert!(
+        err.to_string().contains("changed after verification"),
+        "{err}"
+    );
+    assert!(empty());
+}

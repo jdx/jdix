@@ -138,6 +138,37 @@ pub fn install_source_verbatim(
     install_recursive_nar(store, store_path, nar, None, true)
 }
 
+/// Like [install_source_verbatim], for an archive that was verified before.
+///
+/// An archive that keeps its bytes in a file (see
+/// [crate::source::PinnedArchive::nar_file]) is copied block by block, without
+/// loading it. Every block is checked against the pass that computed the
+/// archive's hash, and that hash must give `store_path`. As for each new
+/// object, the unpacked tree is read back and must have the same hash before
+/// it is published.
+pub fn install_pinned_source_verbatim(
+    store: &Path,
+    store_path: &str,
+    archive: &crate::source::PinnedArchive,
+) -> io::Result<InstalledSource> {
+    if let Some(nar) = archive.resident_nar() {
+        return install_source_verbatim(store, store_path, nar);
+    }
+    let bad_path = || invalid("invalid recursive source store path");
+    crate::metadata::path_hash(store_path).ok_or_else(bad_path)?;
+    let size = archive.nar_size();
+    if size > crate::source::LargeSource::MAX_NAR {
+        return Err(invalid("source NAR exceeds size limit"));
+    }
+    let basename = &store_path[PREFIX.len()..];
+    let (_, name) = basename.split_once('-').ok_or_else(bad_path)?;
+    let digest = archive.digest();
+    if crate::identity::nar(name, digest, &[]).map_err(|_| bad_path())? != store_path {
+        return Err(invalid("source NAR does not match its store path"));
+    }
+    publish_verified_nar(store, basename, archive.reader(), (size, digest), true)
+}
+
 /// Materialize an uncompressed, reference-free recursive fixed output.
 /// The caller authenticates the derivation's expected `hash` and `store_path`.
 /// Verify the full digest and store identity before publication or reuse.
@@ -207,7 +238,7 @@ pub fn install_text(
         crate::nar::write_string(&mut nar, token)?;
     }
     let digest: [u8; 32] = Sha256::digest(&nar).into();
-    publish_verified_nar(store, basename, &nar, digest, false)
+    publish_verified_nar(store, basename, &*nar, (nar.len(), digest), false)
 }
 
 fn install_recursive_nar(
@@ -268,14 +299,15 @@ fn install_recursive_nar(
             return Err(invalid("source NAR does not match its store path"));
         }
     }
-    publish_verified_nar(store, basename, nar, digest, verbatim)
+    publish_verified_nar(store, basename, nar, (nar.len(), digest), verbatim)
 }
 
+// `nar` has `size` bytes with the SHA-256 `digest`.
 fn publish_verified_nar(
     store: &Path,
     basename: &str,
-    nar: &[u8],
-    digest: [u8; 32],
+    nar: impl io::Read,
+    (size, digest): (usize, [u8; 32]),
     verbatim: bool,
 ) -> io::Result<InstalledSource> {
     // The system store always keeps links verbatim, as at their original paths.
@@ -295,7 +327,7 @@ fn publish_verified_nar(
         fingerprinted: false,
         deferred: None,
     };
-    let expected = (nar.len() as u64, nar_hash.as_str());
+    let expected = (size as u64, nar_hash.as_str());
     let publication = install_archive(&path, &links, expected, false, None, || Ok(()), || Ok(nar))?;
     if let Publication::Reused = publication {
         crate::gc::check_reuse(store, basename)?;
@@ -370,11 +402,12 @@ pub fn remove_damaged(store: &Path, store_path: &str) -> io::Result<bool> {
     owner::ownership(&path, true)?.require_own()?;
     fingerprint::forget_one(&store, name)?;
     if meta.is_dir() {
-        // Under a stage's name, a later install clears what is left.
+        // Under a stage's name, a later install clears what is left. The object
+        // is sealed, and macOS 15 refuses a plain rename of it.
         let stage = tempfile::Builder::new()
             .prefix(STAGE_PREFIX)
             .rand_bytes(40 - STAGE_PREFIX.len())
-            .make_in(&store, |stage| fs::rename(&path, stage))?;
+            .make_in(&store, |stage| jdix_core::sealed::rename(&path, stage))?;
         let (_, stage) = stage.into_parts();
         #[cfg(test)]
         if CRASH_REMOVING.take() {

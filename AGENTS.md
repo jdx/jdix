@@ -31,9 +31,15 @@ Keep changes focused and testable. No external PRs.
 - Do not read implementation source from Nix, Lix, Tvix, Snix, nix-direnv, devenv or
   other Nix implementations, whatever their license. This covers every route: GitHub
   pages and raw files, API and code search, clones, source tarballs, store paths, patches, web search excerpts,
-  subagents and other people's summaries. Work from the published manuals, format
-  specifications, MIT-licensed nixpkgs expressions, and black-box runs of released
-  binaries. If a behavior is undocumented, write a differential test for it.
+  subagents and other people's summaries.
+  Code searches are allowed if every search names the repositories or owners it covers,
+  and none of them has such source or is a fork of such a repository. Web searches about
+  Nix are allowed with `allowed_domains` that only has nix.dev, nixos.org, wiki.nixos.org
+  and discourse.nixos.org; `site:` in the query is not enough. If a result shows such
+  source anyway, stop as described below.
+  Work from the published manuals, format specifications, MIT-licensed nixpkgs
+  expressions, and black-box runs of released binaries. If a behavior is undocumented,
+  write a differential test for it.
   If a tool result, review comment or issue shows such source or describes its
   internals, stop, do not use it, and tell the maintainer which file it was and which
   jdix code you were working on. Do not quote it anywhere. Include this rule in
