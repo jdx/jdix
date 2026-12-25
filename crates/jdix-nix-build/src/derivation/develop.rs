@@ -2,13 +2,15 @@
 
 use super::store::{Context, LocalObject, Placeholders, Pool, StorePlan, check_sandbox_paths};
 use super::{Derivation, STORE, references};
+#[cfg(target_os = "linux")]
+use crate::sandbox::{ShellData, Workspace, files};
 use crate::{BuildError, Input};
 #[cfg(target_os = "linux")]
-use crate::{SandboxError, check_sandbox, sandbox::Workspace};
+use crate::{SandboxError, check_sandbox};
 use BuildError::{Invalid, Unsupported};
 use jdix_nix_eval::verified::FlakeClosure;
 use jdix_store::source::{Entry, LargeSource};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 #[cfg(target_os = "linux")]
 use std::{
@@ -22,10 +24,13 @@ pub use host::{DevShellLaunch, DevShellProgram, HookExports};
 #[cfg(target_os = "macos")]
 mod darwin;
 mod reuse;
+mod share;
 pub use capture::{DataVariables, DevShellEnv};
 mod environment;
 #[cfg(target_os = "linux")]
 mod libraries;
+#[cfg(target_os = "linux")]
+mod state;
 pub use environment::{DevEnvironment, DevShellOutput, ShellVariable};
 #[cfg(target_os = "linux")]
 pub use libraries::DevShellLibraries;
@@ -48,7 +53,7 @@ fi
 
 // Source at Bash top level so declarations survive. Keep the original argv
 // even if setup uses `set --`. Never interpolate user text into shell code.
-const SETUP: &str = r#"
+const ENTER: &str = r#"
 set -e
 readonly mise_dev_home="$NIX_BUILD_TOP"
 readonly mise_dev_dir="$1"
@@ -62,6 +67,9 @@ if [[ $mise_dev_dir != "$mise_dev_home" ]] &&
     echo "development checkout or working directory is inaccessible in the sandbox" >&2
     exit 125
 fi
+"#;
+
+const RUN_SETUP: &str = r#"
 trap 'if (( $? == 0 )); then echo "stdenv setup exited before the command" >&2; exit 125; fi' EXIT
 if [[ -n ${NIX_ATTRS_SH_FILE-} ]]; then
     . "$NIX_ATTRS_SH_FILE" </dev/null >&2
@@ -69,6 +77,9 @@ fi
 . "$stdenv/setup" </dev/null >&2
 mise_setup_status=$?
 if (( mise_setup_status != 0 )); then exit "$mise_setup_status"; fi
+"#;
+
+const LEAVE: &str = r#"
 export HOME="$mise_dev_home"
 builtin cd -P -- "$mise_dev_dir" || exit 125
 [[ . -ef "$mise_dev_dir" ]] || exit 125
@@ -129,6 +140,8 @@ exec -- "${mise_dev_argv[@]}"
 /// supports opting into a live checkout or running the shell hook.
 pub struct DevShellPlan {
     plan: StorePlan,
+    /// The store paths of the inputs that a binary cache signed.
+    signed: BTreeSet<String>,
     hook: Option<String>,
     /// The hook with resolved placeholders. On Linux the output is
     /// `/build/out` here, as in the rest of the environment.
@@ -288,6 +301,7 @@ impl DevShellPlan {
         Ok(Self {
             command_hook,
             plan,
+            signed: BTreeSet::new(),
             hook,
             #[cfg(target_os = "linux")]
             output_slots,
@@ -528,8 +542,7 @@ impl DevShellPlan {
     pub fn capture_env(&self) -> Result<DevShellEnv, BuildError> {
         let output = self.launch(
             None,
-            None,
-            ("", capture::CAPTURE),
+            script(None, "", capture::CAPTURE)?,
             &[] as &[&OsStr],
             Command::output,
         )?;
@@ -542,13 +555,25 @@ impl DevShellPlan {
     }
 
     /// Run with inherited stdin, stdout and stderr, in a fresh private /build.
-    /// The caller hands over its own streams, also a terminal: setup and the
-    /// command can use it as any program started there. So can they with every
-    /// other method here that returns only a status.
-    /// See [Self::run_trusted] for the trust and exit status contract. Setup
-    /// receives null stdin. This does not allocate a terminal or enable hooks.
+    /// The caller hands over its own streams, also a terminal: the command can
+    /// use it as any program started there. This does not allocate a terminal
+    /// or enable hooks.
+    ///
+    /// As with every other method here that returns only a status, setup runs
+    /// before that in a sandbox of its own, without a checkout. It gets null
+    /// stdin, and what it prints is copied to stderr. The command starts in the
+    /// state that setup left in its shell: variables, functions, aliases,
+    /// options, traps, umask and limits. What setup leaves there runs with
+    /// the hook and the command. Both see the files, directories
+    /// and links that setup left in /build: up to 256 entries and 64 MiB. If
+    /// there is more, all of them are left out, with a warning. Processes that
+    /// setup starts end with its sandbox.
+    ///
+    /// See [Self::run_trusted] for the trust and exit status contract. If setup
+    /// fails, its status is returned and nothing else runs. If it ends
+    /// successfully without returning to its shell, this fails.
     pub fn status_trusted(&self, argv: &[impl AsRef<OsStr>]) -> Result<ExitStatus, BuildError> {
-        self.invoke(argv, None, None, Command::status)
+        self.status(argv, None, None)
     }
 
     /// Like [Self::status_trusted], with an explicit read-only checkout.
@@ -558,8 +583,9 @@ impl DevShellPlan {
     /// parent components. The entire checkout is visible at /workspace,
     /// including untracked files, Git metadata, sockets and nested mounts.
     /// Only supply a trusted tree safe to expose to setup and the command.
+    /// Setup runs without it, but what it leaves runs with it.
     /// Keep it and its ancestors stable until the command exits. The sandbox
-    /// may lack host supplementary groups. It returns 125 before setup if
+    /// may lack host supplementary groups. It returns 125 before the command if
     /// it cannot read and traverse the checkout root and working directory.
     ///
     /// Requires Linux openat2 and Bubblewrap --ro-bind-fd. Failure never
@@ -570,12 +596,7 @@ impl DevShellPlan {
         checkout: &Path,
         cwd: &Path,
     ) -> Result<ExitStatus, BuildError> {
-        self.invoke(
-            argv,
-            Some(Checkout::open(checkout, cwd)?),
-            None,
-            Command::status,
-        )
+        self.status(argv, Some(Checkout::open(checkout, cwd)?), None)
     }
 
     /// Run in a read-only checkout with one verified library group.
@@ -589,7 +610,7 @@ impl DevShellPlan {
     ) -> Result<ExitStatus, BuildError> {
         let mut checkout = Checkout::open(checkout, cwd)?;
         checkout.libraries = Some(libraries);
-        self.invoke(argv, Some(checkout), None, Command::status)
+        self.status(argv, Some(checkout), None)
     }
 
     /// Run setup with null stdin in a fresh private /build, copy what it
@@ -612,8 +633,11 @@ impl DevShellPlan {
     pub fn environment_trusted(&self) -> Result<DevEnvironment, BuildError> {
         let output = self.launch(
             None,
-            self.command_hook.as_deref().map(Hook::Setup),
-            (environment::KEEP_STDOUT, environment::CAPTURE),
+            script(
+                self.command_hook.as_deref().map(Hook::Setup),
+                environment::KEEP_STDOUT,
+                environment::CAPTURE,
+            )?,
             &[] as &[&str],
             |command| {
                 let mut relay = crate::relay::Relay::new()?;
@@ -637,7 +661,7 @@ impl DevShellPlan {
     }
 
     /// Like [Self::run_trusted], explicitly trusting the shell hook as Bash
-    /// code for this invocation. The hook runs after setup in the same shell
+    /// code for this invocation. The hook runs after setup in the shell
     /// that launches the command, with access to its streams and arguments.
     /// It can export variables, change directories, replace the command or
     /// exit early, even with status zero. A plain `false` does not abort
@@ -655,7 +679,7 @@ impl DevShellPlan {
         &self,
         argv: &[impl AsRef<OsStr>],
     ) -> Result<ExitStatus, BuildError> {
-        self.invoke(argv, None, self.command_hook.as_deref(), Command::status)
+        self.status(argv, None, self.command_hook.as_deref())
     }
 
     /// Like [Self::status_trusted_in], explicitly trusting the hook with the
@@ -667,11 +691,10 @@ impl DevShellPlan {
         checkout: &Path,
         cwd: &Path,
     ) -> Result<ExitStatus, BuildError> {
-        self.invoke(
+        self.status(
             argv,
             Some(Checkout::open(checkout, cwd)?),
             self.command_hook.as_deref(),
-            Command::status,
         )
     }
 
@@ -701,12 +724,7 @@ impl DevShellPlan {
         snapshot: &LargeSource<'_>,
         cwd: &Path,
     ) -> Result<ExitStatus, BuildError> {
-        self.invoke(
-            argv,
-            Some(Checkout::snapshot(snapshot, cwd)?),
-            None,
-            Command::status,
-        )
+        self.status(argv, Some(Checkout::snapshot(snapshot, cwd)?), None)
     }
 
     /// Like [Self::status_trusted_in_snapshot], explicitly running the
@@ -718,12 +736,80 @@ impl DevShellPlan {
         snapshot: &LargeSource<'_>,
         cwd: &Path,
     ) -> Result<ExitStatus, BuildError> {
-        self.invoke(
+        self.status(
             argv,
             Some(Checkout::snapshot(snapshot, cwd)?),
             self.command_hook.as_deref(),
-            Command::status,
         )
+    }
+
+    /// Run setup in a sandbox of its own, without the checkout and with pipes.
+    /// Then run the hook and the command in another one, with the caller's
+    /// streams and in the state that setup left in its shell. A failed setup
+    /// ends this with its status.
+    fn status(
+        &self,
+        argv: &[impl AsRef<OsStr>],
+        checkout: Option<Checkout<'_>>,
+        hook: Option<&str>,
+    ) -> Result<ExitStatus, BuildError> {
+        check_command(argv)?;
+        let setup = Script {
+            text: format!("{ENTER}{}{RUN_SETUP}{}", state::BEFORE, state::RECORD),
+            data: None,
+            files: None,
+        };
+        check_hook(hook)?;
+        let info = crate::sandbox::files::info()?;
+        let result = self.launch_with(None, setup, Some(&info), &[] as &[&OsStr], |command| {
+            run_setup(command, &info)
+        });
+        // Nothing of it is left, so the command hasn't started.
+        let SetupRun { output, left } = result.map_err(|error| match error {
+            BuildError::Sandbox(SandboxError::Command(error)) => SandboxError::Launch(error).into(),
+            error => error,
+        })?;
+        if !output.status.success() {
+            return Ok(output.status);
+        }
+        let (state, entries) = state::parse(&output.stdout)?;
+        let left = left.ok_or_else(state::incomplete)?;
+        let (before, after) = match (&checkout, hook) {
+            (Some(checkout), _) if checkout.libraries.is_some() => {
+                (READ_LIBRARIES, EXPORT_LIBRARIES)
+            }
+            (_, Some(_)) => ("", HOOK),
+            _ => ("", ""),
+        };
+        let run = |files| {
+            let command = Script {
+                text: format!("{before}{ENTER}{}{LEAVE}{after}{EXEC}", state::RESTORE),
+                data: Some([hook.unwrap_or_default().as_bytes(), b"\0", state].concat()),
+                files,
+            };
+            self.launch(checkout.as_ref(), command, argv, Command::status)
+        };
+        let reason = match left.read().and_then(files::Files::check) {
+            // The project can leave too little room for them. Setup has run, so
+            // go on without them then.
+            Ok(files) => match run(Some(files)) {
+                Err(error) if !error.may_have_launched() && error.snapshot_cleanup().is_none() => {
+                    error.to_string()
+                }
+                result => return result,
+            },
+            Err(reason) => reason,
+        };
+        if left.left_more(&self.plan.build_files, entries) {
+            let _paused = jdix_core::progress::pause();
+            eprintln!(
+                "warning: the hook and the command run without the files that setup left in \
+                 /build: {reason}"
+            );
+        }
+        // They would stay in memory for as long as the command runs.
+        drop(left);
+        run(None)
     }
 
     fn invoke<T: CommandOutcome>(
@@ -733,13 +819,9 @@ impl DevShellPlan {
         hook: Option<&str>,
         run: impl FnOnce(&mut Command) -> std::io::Result<T>,
     ) -> Result<T, BuildError> {
-        if argv.first().is_none_or(|arg| {
-            let program = arg.as_ref().as_encoded_bytes();
-            program.is_empty() || program.starts_with(b"-")
-        }) {
-            return Err(Invalid("expected a development command".into()));
-        }
-        self.launch(checkout, hook.map(Hook::Run), ("", EXEC), argv, run)
+        check_command(argv)?;
+        let script = script(hook.map(Hook::Run), "", EXEC)?;
+        self.launch(checkout.as_ref(), script, argv, run)
     }
 
     /// Like [Self::capture_env], over a durable relocated copy of the inputs
@@ -809,7 +891,7 @@ impl DevShellPlan {
         let mut command =
             plan.relocated_dev_command(etc.path(), inputs, &shell, &env, &files, 4)?;
         let output = command
-            .arg(format!("{SETUP}{}", capture::CAPTURE))
+            .arg(format!("{ENTER}{RUN_SETUP}{LEAVE}{}", capture::CAPTURE))
             .arg("mise-develop")
             .arg("/build")
             .arg("/workspace")
@@ -823,53 +905,47 @@ impl DevShellPlan {
         )
     }
 
-    /// Run the fixed `head` fragment, setup and then the fixed `tail`
-    /// fragment, which receives `argv`: [EXEC] for a command, or a capture
-    /// script for the environment. Every error raised once `run` is called
-    /// is one [BuildError::may_have_launched] reports; every earlier one is
-    /// raised before anything starts.
+    /// Run `script`, which receives `argv`. Every error raised once `run` is
+    /// called is one [BuildError::may_have_launched] reports; every earlier one
+    /// is raised before anything starts.
     fn launch<T: CommandOutcome>(
         &self,
-        checkout: Option<Checkout<'_>>,
-        hook: Option<Hook<'_>>,
-        (head, tail): (&str, &str),
+        checkout: Option<&Checkout<'_>>,
+        script: Script,
         argv: &[impl AsRef<OsStr>],
         run: impl FnOnce(&mut Command) -> std::io::Result<T>,
     ) -> Result<T, BuildError> {
-        // Linux limits each exec string to 32 pages. Enforce the 4 KiB
-        // page bound even on larger-page hosts, before any setup or hook
-        // side effects. Use the prepared text after placeholder expansion.
-        const MAX_HOOK_BYTES: usize = 128 * 1024 - b"shellHook=\0".len();
-        let text = hook.map(|(Hook::Run(text) | Hook::Setup(text))| text);
-        if text.is_some_and(|text| text.len() > MAX_HOOK_BYTES) {
-            return Err(Unsupported(
-                "shellHook environment entry exceeds 128 KiB".into(),
-            ));
-        }
+        self.launch_with(checkout, script, None, argv, run)
+    }
+
+    /// Like [Self::launch], and Bubblewrap writes about its processes to `info`.
+    fn launch_with<T: CommandOutcome>(
+        &self,
+        checkout: Option<&Checkout<'_>>,
+        script: Script,
+        info: Option<&std::fs::File>,
+        argv: &[impl AsRef<OsStr>],
+        run: impl FnOnce(&mut Command) -> std::io::Result<T>,
+    ) -> Result<T, BuildError> {
         check_sandbox()?;
         let etc = tempfile::tempdir()?;
         StorePlan::write_etc(etc.path())?;
         let (root, cwd, libraries) = match checkout {
-            Some(checkout) => (Some(checkout.root), checkout.cwd, checkout.libraries),
-            None => (None, PathBuf::from("/build"), None),
+            Some(checkout) => (Some(&checkout.root), &*checkout.cwd, checkout.libraries),
+            None => (None, Path::new("/build"), None),
         };
         // Keep the private lower tree alive until the child has exited.
         // The script, its name, both directories and the library paths.
         let more = argv.len() + 4 + if libraries.is_some() { 2 } else { 0 };
+        let data = ShellData {
+            hook: script.data.as_deref(),
+            info,
+            files: script.files.as_ref(),
+        };
         let (mut command, lower) =
             self.plan
-                .dev_command(etc.path(), root, text, libraries, more)?;
-        // Only fixed script fragments belong in Bash source. Neither hook
-        // text nor user arguments are interpolated into it.
-        let (before, extra) = match (libraries, hook) {
-            (Some(_), _) => (READ_LIBRARIES, EXPORT_LIBRARIES),
-            (_, Some(Hook::Run(_))) => ("", HOOK),
-            (_, Some(Hook::Setup(_))) => (SETUP_HOOK, ""),
-            _ => ("", ""),
-        };
-        command
-            .arg(format!("{head}{before}{SETUP}{extra}{tail}"))
-            .arg("mise-develop");
+                .dev_command(etc.path(), root, data, libraries, more)?;
+        command.arg(script.text).arg("mise-develop");
         if let Some(group) = libraries {
             command.arg(&group.pkg_config).arg(&group.cmake);
         }
@@ -891,6 +967,112 @@ impl DevShellPlan {
     }
 }
 
+/// What a development shell's Bash runs.
+#[cfg(target_os = "linux")]
+struct Script {
+    /// Only fixed fragments belong in here, neither a hook nor arguments.
+    text: String,
+    /// The contents of `/mise-shell-hook`, without the last NUL.
+    data: Option<Vec<u8>>,
+    /// What `/build` holds instead of the files that the derivation declares.
+    files: Option<files::Files>,
+}
+
+/// How setup ended, and what it left in `/build` if it started.
+#[cfg(target_os = "linux")]
+struct SetupRun {
+    output: Output,
+    left: Option<files::Setup>,
+}
+
+/// Run `command` with [state::BEFORE], and copy what setup prints to stderr
+/// meanwhile. No process of its sandbox is left when this returns.
+#[cfg(target_os = "linux")]
+fn run_setup(command: &mut Command, info: &std::fs::File) -> std::io::Result<SetupRun> {
+    use std::io::{BufRead, BufReader, Read};
+    use std::process::Stdio;
+    let mut relay = crate::relay::Relay::new()?;
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(relay.to(std::io::stderr())?)
+        .spawn()?;
+    let mut finish = || {
+        let mut stdout = BufReader::new(child.stdout.take().expect("piped"));
+        let mut ready = String::new();
+        stdout.by_ref().take(64).read_line(&mut ready)?;
+        let mut setup = match &*ready {
+            "ready\n" => Some(files::Setup::new(info)?),
+            _ => None,
+        };
+        // Now it starts setup.
+        drop(child.stdin.take());
+        let mut state = Vec::new();
+        stdout.read_to_end(&mut state)?;
+        let status = child.wait()?;
+        if let Some(setup) = &mut setup {
+            setup.wait()?;
+        }
+        Ok((status, state, setup))
+    };
+    let result: std::io::Result<_> = finish();
+    if result.is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    let (status, stdout, setup) = result?;
+    Ok(SetupRun {
+        left: setup,
+        output: Output {
+            status,
+            stdout,
+            stderr: Vec::new(),
+        },
+    })
+}
+
+/// Run the fixed `head` fragment, setup and then the fixed `tail` fragment:
+/// [EXEC] for a command, or a capture script for the environment.
+#[cfg(target_os = "linux")]
+fn script(hook: Option<Hook<'_>>, head: &str, tail: &str) -> Result<Script, BuildError> {
+    let (text, before, after) = match hook {
+        Some(Hook::Run(text)) => (Some(text), "", HOOK),
+        Some(Hook::Setup(text)) => (Some(text), SETUP_HOOK, ""),
+        None => (None, "", ""),
+    };
+    check_hook(text)?;
+    Ok(Script {
+        text: format!("{head}{before}{ENTER}{RUN_SETUP}{LEAVE}{after}{tail}"),
+        data: text.map(|text| text.as_bytes().to_owned()),
+        files: None,
+    })
+}
+
+/// Linux limits each exec string to 32 pages. Enforce the 4 KiB page bound
+/// even on larger-page hosts, before any setup or hook side effects. `hook` is
+/// the prepared text after placeholder expansion.
+#[cfg(target_os = "linux")]
+fn check_hook(hook: Option<&str>) -> Result<(), BuildError> {
+    const MAX_HOOK_BYTES: usize = 128 * 1024 - b"shellHook=\0".len();
+    if hook.is_some_and(|text| text.len() > MAX_HOOK_BYTES) {
+        return Err(Unsupported(
+            "shellHook environment entry exceeds 128 KiB".into(),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn check_command(argv: &[impl AsRef<OsStr>]) -> Result<(), BuildError> {
+    if argv.first().is_none_or(|arg| {
+        let program = arg.as_ref().as_encoded_bytes();
+        program.is_empty() || program.starts_with(b"-")
+    }) {
+        return Err(Invalid("expected a development command".into()));
+    }
+    Ok(())
+}
+
 #[cfg(target_os = "linux")]
 trait CommandOutcome {
     fn status(self) -> ExitStatus;
@@ -900,6 +1082,13 @@ trait CommandOutcome {
 impl CommandOutcome for ExitStatus {
     fn status(self) -> ExitStatus {
         self
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl CommandOutcome for SetupRun {
+    fn status(self) -> ExitStatus {
+        self.output.status
     }
 }
 

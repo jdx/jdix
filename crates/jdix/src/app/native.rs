@@ -265,6 +265,10 @@ pub struct Build {
     /// Link the output here
     #[usage(short = 'o', long)]
     pub out_link: Option<PathBuf>,
+    /// Keep everything a local build uses in its own directory, so that it can
+    /// be copied without the rest of ~/.jdix
+    #[usage(long)]
+    pub self_contained: bool,
     /// Print JSON
     #[usage(long)]
     pub json: bool,
@@ -867,6 +871,7 @@ pub fn run(argv: &[OsString]) -> Result<()> {
             ctx.typed = Some("jdix build");
             ctx.globals.keep_going = cmd.keep_going;
             cmd.build.apply(&mut ctx)?;
+            ctx.globals.self_contained = cmd.self_contained;
             if cmd.all && cmd.out_link.is_some() {
                 return Err(Error::Usage(
                     "--all does not take --out-link: numbered links would name other packages \

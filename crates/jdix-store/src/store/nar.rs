@@ -1,4 +1,5 @@
 //! [Nix Archive format](https://nix.dev/manual/nix/latest/protocols/nix-archive)
+use super::syncs::Syncs;
 use super::{HashSet, PREFIX, Stage, invalid};
 use crate::nar::{self, MAGIC, MAX_DEPTH, MAX_NODES, Sink, padding, write_string as string};
 use rustix::fs::{AtFlags, CWD, Timespec, Timestamps, UTIME_OMIT, utimensat};
@@ -297,7 +298,7 @@ pub(super) fn extract(
     links: &Links,
     basename_len: usize,
     directories: &mut Vec<PathBuf>,
-    batched: bool,
+    syncs: &mut Syncs,
 ) -> io::Result<(Stage, PathBuf)> {
     let extracted = nar::decode(input, |root| {
         // Match final path lengths even while staging. Directory roots fill
@@ -316,7 +317,7 @@ pub(super) fn extract(
             tree,
             directories,
             links,
-            batched,
+            syncs,
         })
     })?;
     Ok((extracted.stage, extracted.tree))
@@ -327,8 +328,7 @@ struct Extraction<'a> {
     stage: Stage,
     tree: PathBuf,
     directories: &'a mut Vec<PathBuf>,
-    // The publisher syncs the whole object at once.
-    batched: bool,
+    syncs: &'a mut Syncs,
 }
 
 impl Extraction<'_> {
@@ -362,10 +362,7 @@ impl<R: Read> Sink<R> for Extraction<'_> {
         let mode = if executable { 0o555 } else { 0o444 };
         file.set_permissions(fs::Permissions::from_mode(mode))?;
         normalize_mtime(&path)?;
-        if self.batched {
-            return Ok(());
-        }
-        sync_file(&file)
+        self.syncs.file(file)
     }
 
     fn symlink(&mut self, path: &[u8], target: Vec<u8>, depth: usize, _: &R) -> io::Result<()> {
@@ -384,19 +381,6 @@ fn check_owner(path: &Path, meta: &fs::Metadata) -> io::Result<()> {
         return Ok(());
     }
     Err(super::owner::foreign(path))
-}
-
-// On macOS sync_all requests F_FULLFSYNC, a flush of the whole device
-// cache for every file. Hand the file to the device and let the publisher
-// flush the cache once for the object.
-#[cfg(target_os = "macos")]
-fn sync_file(file: &File) -> io::Result<()> {
-    Ok(rustix::io::retry_on_intr(|| rustix::fs::fsync(file))?)
-}
-
-#[cfg(not(target_os = "macos"))]
-fn sync_file(file: &File) -> io::Result<()> {
-    file.sync_all()
 }
 
 // Check only the root node as [encode] would: owner, sealed mode, store

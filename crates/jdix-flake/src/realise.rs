@@ -19,7 +19,7 @@ use jdix_nix_build::{
     Installable, LocalBuildReceipt, LockedFetchPolicy, LockedFetcher, LockedFetches, PublicGoProxy,
     Request, ResolvedInstallable, SandboxCheck, SubstitutionReceipt, check_sandbox, printable_text,
 };
-use jdix_relocate::Report;
+use jdix_relocate::{Report, SharedObjects};
 use jdix_store::Client;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -56,6 +56,10 @@ pub struct Session {
     /// Refuse local builds; only realised outputs, signed substitutions, and
     /// fixed-output fetches may succeed.
     pub no_build: bool,
+    /// Give every local build a prefix with everything it uses, which works
+    /// without the rest of [Self::root]. By default builds share the files of their signed
+    /// dependencies.
+    pub self_contained: bool,
     /// How many derivations build at the same time. `None` chooses a number
     /// from the CPUs and [Settings::cores](crate::Settings::cores).
     pub max_jobs: Option<crate::MaxJobs>,
@@ -236,6 +240,7 @@ impl Session {
             cache: Cache::open(&settings.cache_dir)?,
             environment: None,
             no_build: false,
+            self_contained: false,
             max_jobs: None,
             overrides: Vec::new(),
             profile: ClosureProfile::default(),
@@ -437,6 +442,67 @@ impl Session {
         applied: &nix_config::Applied,
         missing: Missing,
     ) -> std::result::Result<FetchedSources, InputError> {
+        // Another flake may have left some. This fetch finds out by itself.
+        self.cache.show_damaged();
+        // Only a substituter has the input of some damaged entries. The fetch stops at
+        // the first one, which is a miss from then on. Each round finds another one.
+        let mut found = BTreeMap::new();
+        let result = loop {
+            let result = self.fetch_inputs_once(report, flake, applied, missing);
+            if self.settings.offline {
+                if result.is_err() {
+                    // The error says it, and nothing is fetched again.
+                    self.cache.take_damaged();
+                }
+                return result;
+            }
+            let mut hidden = self.cache.hidden_damaged();
+            if let Err(err) = &result {
+                hidden.retain(|hash, _| !found.contains_key(hash));
+                if let Some(hash) = hidden.into_keys().next() {
+                    found.insert(hash, err.error.to_string());
+                    continue;
+                }
+            }
+            break result;
+        };
+        // An input that cannot be had is no reason to go on with the entry there.
+        let hidden = self.cache.hidden_damaged();
+        let result = if hidden.is_empty() {
+            result
+        } else {
+            let mut reasons = Vec::new();
+            for (hash, label) in &hidden {
+                reasons.extend(found.remove(hash));
+                if let Ok(inputs) = &result
+                    && let Some(reason) = inputs.unavailable().get(label)
+                {
+                    reasons.push(format!("fetching it again: {reason}"));
+                }
+            }
+            if let Err(err) = &result {
+                reasons.push(format!("fetching it again: {}", err.error));
+            }
+            Err(Error::msg(reasons.join("; ")).into())
+        };
+        self.warn_damaged_inputs(report);
+        result
+    }
+
+    /// Say which entries of the source cache were damaged, once each.
+    fn warn_damaged_inputs(&self, report: &dyn Reporter) {
+        for message in self.cache.take_damaged() {
+            report.warn(&message);
+        }
+    }
+
+    fn fetch_inputs_once(
+        &self,
+        report: &dyn Reporter,
+        flake: &Flake,
+        applied: &nix_config::Applied,
+        missing: Missing,
+    ) -> std::result::Result<FetchedSources, InputError> {
         let snapshot = &flake.snapshot;
         let (substituters, client) = self.caches(applied)?;
         let substitute = |key: &str| self.substitute_reporting(report, &substituters, key);
@@ -544,6 +610,12 @@ impl Session {
     /// Say a missing attribute as upstream does, naming the flake, and for a
     /// lock that disagrees with a flake.nix, how to lock the input again.
     pub fn flake_error(&self, flake: &Flake, err: jdix_nix_build::BuildError) -> Error {
+        if self.settings.offline {
+            // Nothing was fetched again.
+            self.cache.take_damaged();
+        } else {
+            self.warn_damaged_inputs(&*self.report);
+        }
         if let jdix_nix_build::BuildError::Eval(inner) = &err {
             if matches!(inner, jdix_nix_eval::Error::MissingAttribute(_)) {
                 return Error::msg(format!(
@@ -633,6 +705,8 @@ impl Session {
     /// succeeded, and so did without them. [Self::resolve] does it itself.
     /// After a reused evaluation, the plan of a local build shows it instead.
     pub fn warn_skipped(&self, flake: &Flake, inputs: &FetchedSources) {
+        // Of sources that the evaluation itself fetched.
+        self.warn_damaged_inputs(&*self.report);
         for (input, warning) in inputs.warnings() {
             let key = (flake.url(), input.to_owned());
             if self.skipped.borrow_mut().insert(key) {
@@ -698,6 +772,7 @@ impl Session {
                 evaluated
             }
         };
+        self.warn_damaged_inputs(&*self.report);
         self.report_reuse(&flake, reuse.as_ref());
         Ok(Evaluation {
             flake,
@@ -942,6 +1017,10 @@ pub(crate) struct KeptMarker {
     /// a marker from before this field.
     #[serde(default)]
     pub(crate) transform_version: u32,
+    /// Whether the prefix refers to objects in the shared directory. jdix 1.5
+    /// and earlier never do.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) shared: bool,
 }
 
 pub const MARKER: &str = "marker.json";
@@ -1279,6 +1358,11 @@ impl Prefix {
     /// Keep the prefix, so that other commands can use it. They find it by
     /// its marker, which appears complete or not at all.
     pub fn retain(&mut self, logical: &str, path: &Path) -> Result<()> {
+        self.retain_with(logical, path, false)
+    }
+
+    /// [Self::retain], saying whether the prefix refers to shared objects.
+    pub(crate) fn retain_with(&mut self, logical: &str, path: &Path, shared: bool) -> Result<()> {
         let mut marker = tempfile::NamedTempFile::new_in(&self.dir)?;
         serde_json::to_writer(
             &mut marker,
@@ -1288,6 +1372,7 @@ impl Prefix {
                     path: path.to_owned(),
                 },
                 transform_version: jdix_relocate::TRANSFORM_VERSION,
+                shared,
             },
         )?;
         marker.as_file().sync_all()?;
@@ -1313,21 +1398,7 @@ impl Drop for Prefix {
 
 /// Remove a tree whose directories may be read-only.
 pub fn remove_tree(path: &Path) -> io::Result<()> {
-    fn writable(path: &Path) -> io::Result<()> {
-        let meta = path.symlink_metadata()?;
-        if meta.is_dir() {
-            fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
-            for entry in fs::read_dir(path)? {
-                writable(&entry?.path())?;
-            }
-        }
-        Ok(())
-    }
-    match writable(path) {
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
-        other => other?,
-    }
-    fs::remove_dir_all(path)
+    jdix_core::tree::remove(path)
 }
 
 fn selected(report: &Report, logical: &str) -> Result<PathBuf> {
@@ -1681,10 +1752,11 @@ impl Session {
         let logical = &closure.outputs()[name];
         let prefix = dir.path();
         // Where a finished build is in its prefix.
-        let locate = |report: &Report| -> Result<PathBuf> {
-            match purpose {
-                Purpose::Run(app) => Ok(app.path(report, &prefix)?),
-                Purpose::Build(_) => selected(report, logical),
+        let locate = |(report, shared): &(Report, Option<SharedObjects>)| -> Result<PathBuf> {
+            match (purpose, shared) {
+                (Purpose::Run(app), Some(shared)) => Ok(app.path_beside(report, shared, &prefix)?),
+                (Purpose::Run(app), None) => Ok(app.path(report, &prefix)?),
+                (Purpose::Build(_), _) => selected(report, logical),
             }
         };
         let keep = matches!(purpose, Purpose::Build(_));
@@ -1701,19 +1773,21 @@ impl Session {
         let work = self.root.join("local").join(&key);
         let (store, builds) = (work.join("store"), work.join("builds"));
         let receipt_path = work.join(RECEIPT);
-        let relocate = |package: jdix_nix_build::LocalPackage| -> Result<Report> {
+        let usage = crate::projects::Usage::new(flake, &closure.attribute, Some(name));
+        let place = dir.dir.clone();
+        // Another build of it can have been changed since, so `again` reads every byte.
+        let relocate = |package: jdix_nix_build::LocalPackage, again: bool| -> Result<_> {
             let task = Task::start(format!("relocating {}", short_name(logical)));
-            let report = package.relocate(&prefix, &prefix)?;
+            let relocated = match self.relocate_shared(&runtime, &package, &place, again)? {
+                Some((shared, report)) => (report, Some(shared)),
+                None => (package.relocate(&prefix, &prefix)?.relocation, None),
+            };
             task.finish();
-            if report
-                .relocation
-                .objects
-                .first()
-                .is_none_or(|o| &o.source.store_path != logical)
-            {
+            let first = relocated.0.objects.first();
+            if first.is_none_or(|o| &o.source.store_path != logical) {
                 return Err(Error::msg("unexpected local build output"));
             }
-            Ok(report.relocation)
+            Ok(relocated)
         };
         let go_proxy = PublicGoProxy::undecided();
         // A record that no longer restores vouches for nothing: build afresh.
@@ -1771,12 +1845,14 @@ impl Session {
         };
         match restored {
             Ok(Some((package, mut saved))) => {
+                usage.note(&work, &*self.report);
                 self.warn_skipped(flake, inputs);
-                if keep && let Some(path) = self.kept_local(&package, &saved, logical) {
+                if keep && let Some(path) = self.kept_local(&runtime, &package, &saved, logical) {
                     return Ok(path);
                 }
-                let path = locate(&relocate(package)?)?;
-                dir.retain(logical, &path)?;
+                let relocated = relocate(package, true)?;
+                let path = locate(&relocated)?;
+                dir.retain_with(logical, &path, relocated.1.is_some())?;
                 if keep {
                     let reusable = self.reusable_prefix(&dir);
                     if saved.prefix != reusable {
@@ -1809,6 +1885,7 @@ impl Session {
         crate::fs::private_dir(&store)?;
         crate::fs::private_dir(&builds)?;
         crate::projects::record(&work, flake)?;
+        usage.note(&work, &*self.report);
         let earlier = crate::projects::earlier(&self.root, flake)?;
         let missing = narinfo_key(logical).ok_or_else(|| Error::msg("invalid output path"))?;
         let task = Task::start(format!("planning the build of {}", short_name(logical)));
@@ -1861,13 +1938,13 @@ impl Session {
             recorded.realize_trusted_choosing(|request| send(request), ask)
         })?;
         self.remember_got(got);
-        let report = relocate(package)?;
+        let relocated = relocate(package, false)?;
         let pin = receipt.publish(&receipt_path)?;
         // The record names the prefix only once that is sure to be kept. The
         // build itself is worth recording either way.
         // A program runs from this prefix too; keep it until `store gc`.
-        let path = locate(&report).and_then(|path| {
-            dir.retain(logical, &path)?;
+        let path = locate(&relocated).and_then(|path| {
+            dir.retain_with(logical, &path, relocated.1.is_some())?;
             Ok(path)
         });
         runtime.publish(&Local {
@@ -1972,24 +2049,46 @@ impl Session {
         }
     }
 
+    /// Relocate `package` into the prefix in `dir`, sharing its signed dependencies
+    /// with other builds. None, with the prefix empty again, if it has to hold
+    /// them itself.
+    fn relocate_shared(
+        &self,
+        runtime: &Runtime,
+        package: &jdix_nix_build::LocalPackage,
+        dir: &Path,
+        every_byte: bool,
+    ) -> Result<Option<(SharedObjects, Report)>> {
+        if self.self_contained {
+            return Ok(None);
+        }
+        let package = ("build", package as &dyn crate::share::Sharing);
+        crate::share::try_relocate(runtime, &self.root, &*self.report, package, dir, every_byte)
+    }
+
     /// The path of `logical` in the prefix that `saved` names, if that is
     /// still what this version would relocate `package` to, byte for byte.
     fn kept_local(
         &self,
+        runtime: &Runtime,
         package: &jdix_nix_build::LocalPackage,
         saved: &Local,
         logical: &str,
     ) -> Option<PathBuf> {
         let dir = Prefix::existing(&self.root, saved.prefix.as_deref()?)?;
         let task = Task::start(format!("verifying {}", short_name(logical)));
-        let verified = if crate::store::is_current(&dir.dir) {
-            package
-                .verify_relocated(&dir.path())
-                .map_err(Error::from)
-                .and_then(|report| selected(&report, logical))
-        } else {
+        let shared = crate::share::uses(&dir.dir);
+        let report = if !crate::store::is_current(&dir.dir) {
             Err(Error::msg("relocated by another version"))
+        } else if shared && self.self_contained {
+            Err(Error::msg("it refers to shared files"))
+        } else if shared {
+            crate::share::verify(runtime, &self.root, package, &dir.dir)
+                .map_err(|err| Error::msg(err.to_string()))
+        } else {
+            (package.verify_relocated(&dir.path())).map_err(Error::from)
         };
+        let verified = report.and_then(|report| selected(&report, logical));
         match verified {
             Ok(path) => {
                 task.finish();
@@ -2594,6 +2693,11 @@ mod tests {
 
     // A session without network or caches, below `base`.
     fn offline_session(base: &Path) -> Session {
+        session_with(base, Vec::new(), Vec::new())
+    }
+
+    // It is offline only without substituters.
+    fn session_with(base: &Path, substituters: Vec<String>, keys: Vec<String>) -> Session {
         let root = base.join("root");
         fs::create_dir(&root).unwrap();
         fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
@@ -2601,9 +2705,9 @@ mod tests {
             Settings {
                 root,
                 cache_dir: base.join("cache"),
-                substituters: Vec::new(),
-                trusted_public_keys: Vec::new(),
-                offline: true,
+                offline: substituters.is_empty(),
+                substituters,
+                trusted_public_keys: keys,
                 connect_timeout: 0,
                 system: None,
                 warn_dirty: false,
@@ -2755,6 +2859,107 @@ mod tests {
         assert!(inputs.unavailable().contains_key("dep"));
     }
 
+    // Store paths come only from a binary cache. The fetch finds damaged entries in
+    // the order of their hashes and stops at each.
+    #[test]
+    fn one_of_two_damaged_store_paths_cannot_be_had() {
+        use base64::prelude::{BASE64_STANDARD, Engine as _};
+        use ed25519_dalek::{Signer, SigningKey};
+        use jdix_nix_build::SourceCache as _;
+        let key = SigningKey::from_bytes(&[7; 32]);
+        let public = BASE64_STANDARD.encode(key.verifying_key().as_bytes());
+        let mut trees = ["{ outputs = _: { }; }", "{ outputs = _: { v = 2; }; }"].map(|text| {
+            let nar = jdix_store::source::nar_from_files([("flake.nix", text.as_bytes(), false)])
+                .unwrap();
+            (jdix_store::source::nar_hash(&nar), nar)
+        });
+        trees.sort();
+        let paths = trees.each_ref().map(|(hash, nar)| {
+            let source = jdix_store::source::LargeSource::verify(nar, hash).unwrap();
+            source.source_path().unwrap()
+        });
+        for (missing, available) in [(Missing::Refuse, 0), (Missing::Refuse, 1)]
+            .into_iter()
+            .chain([(Missing::Record, 0), (Missing::Record, 1)])
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let base = dir.path().canonicalize().unwrap();
+            let flake = base.join("flake");
+            let served = base.join("served");
+            fs::create_dir_all(served.join("nar")).unwrap();
+            fs::create_dir(&flake).unwrap();
+            fs::write(
+                flake.join("flake.nix"),
+                r#"{ inputs.a.url = "nixpkgs"; inputs.b.url = "nixpkgs"; outputs = _: { }; }"#,
+            )
+            .unwrap();
+            let node = |n: usize| {
+                serde_json::json!({
+                    "locked": {"type": "path", "path": paths[n], "narHash": trees[n].0, "lastModified": 0},
+                    "original": {"type": "indirect", "id": "nixpkgs"},
+                })
+            };
+            let lock = serde_json::json!({"version": 7, "root": "root", "nodes": {
+                "root": {"inputs": {"a": "a", "b": "b"}}, "a": node(0), "b": node(1),
+            }});
+            fs::write(flake.join("flake.lock"), lock.to_string()).unwrap();
+            let publish = |n: usize| {
+                let (hash, nar) = &trees[n];
+                let digest = BASE64_STANDARD.decode(&hash["sha256-".len()..]).unwrap();
+                let hash = jdix_store::derivation::FixedHash::Flat(digest.try_into().unwrap());
+                let file = format!("nar/{}.nar", hash.encode("nix32").unwrap());
+                let hash = format!("sha256:{}", hash.encode("nix32").unwrap());
+                let fingerprint = format!("1;{};{hash};{};", paths[n], nar.len());
+                let signature = BASE64_STANDARD.encode(key.sign(fingerprint.as_bytes()).to_bytes());
+                fs::write(served.join(&file), nar).unwrap();
+                let info = format!(
+                    "StorePath: {1}\nURL: {file}\nCompression: none\nFileHash: {hash}\nFileSize: {0}\nNarHash: {hash}\nNarSize: {0}\nReferences: \nSig: t:{signature}\n",
+                    nar.len(),
+                    paths[n]
+                );
+                let name = &paths[n]["/nix/store/".len()..][..32];
+                fs::write(served.join(format!("{name}.narinfo")), info).unwrap();
+            };
+            publish(available);
+            let session = session_with(
+                &base,
+                vec![format!("file://{}", served.display())],
+                vec![format!("t:{public}")],
+            );
+            let entry = |n: usize| session.cache.entry_path(&trees[n].0).unwrap();
+            let spoil = |n: usize| fs::write(entry(n), b"damaged").unwrap();
+            let reference = crate::flakeref::parse_flake(flake.to_str().unwrap(), None).unwrap();
+            spoil(0);
+            spoil(1);
+            let gone = 1 - available;
+            // A second try in the same session learns nothing from the first.
+            for _ in 0..2 {
+                let err = session.open_with(&reference, missing).err().unwrap();
+                let err = err.to_string();
+                let named = |n: usize| err.contains(&entry(n).display().to_string());
+                assert!(named(gone) && !named(available), "{err}");
+                assert!(err.contains("fetching it again: "), "{err}");
+                assert!(err.contains("not in the binary cache"), "{err}");
+                assert_eq!(fs::read(entry(gone)).unwrap(), b"damaged");
+                // Without the first input, `Refuse` does not get to the second.
+                let repaired = matches!(missing, Missing::Record) || available == 0;
+                let expected = if repaired {
+                    &trees[available].1[..]
+                } else {
+                    b"damaged"
+                };
+                assert_eq!(fs::read(entry(available)).unwrap(), expected);
+            }
+            // With both, one command repairs both.
+            publish(gone);
+            spoil(available);
+            session.open_with(&reference, missing).unwrap();
+            for n in [0, 1] {
+                assert_eq!(fs::read(entry(n)).unwrap(), trees[n].1);
+            }
+        }
+    }
+
     #[test]
     fn names_from_a_flake_are_escaped_once() {
         use jdix_nix_eval::Error as EvalError;
@@ -2854,6 +3059,32 @@ mod tests {
     }
 
     #[test]
+    fn removing_a_tree_leaves_what_its_links_lead_to() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let (tree, other) = (dir.path().join("tree"), dir.path().join("other"));
+        let link = dir.path().join("link");
+        for dir in [tree.join("in"), other.clone()] {
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("file"), "text").unwrap();
+        }
+        std::os::unix::fs::symlink(&other, tree.join("in/link")).unwrap();
+        std::os::unix::fs::symlink(&other, &link).unwrap();
+        for dir in [&tree.join("in"), &tree, &other] {
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o555)).unwrap();
+        }
+        remove_tree(&tree).unwrap();
+        remove_tree(&tree).unwrap();
+        assert!(!tree.exists());
+        remove_tree(&link).unwrap();
+        assert!(link.symlink_metadata().is_err());
+        let mode = fs::metadata(&other).unwrap().permissions().mode();
+        assert_eq!(mode & 0o7777, 0o555);
+        assert_eq!(fs::read_to_string(other.join("file")).unwrap(), "text");
+        fs::set_permissions(&other, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[test]
     fn a_prefix_of_this_version_is_found_before_an_earlier_one() {
         const LOGICAL: &str = "/nix/store/x";
         let dir = tempfile::tempdir().unwrap();
@@ -2880,6 +3111,7 @@ mod tests {
                 let marker = KeptMarker {
                     marker,
                     transform_version: jdix_relocate::TRANSFORM_VERSION,
+                    shared: false,
                 };
                 let mut marker = serde_json::to_value(marker).unwrap();
                 if other.id() != prefix.id() {

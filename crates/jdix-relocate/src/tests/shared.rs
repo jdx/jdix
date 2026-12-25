@@ -1,0 +1,484 @@
+use super::existing::supports_reuse;
+use super::*;
+use crate::{SharedObject, SharedObjects, remove_tree};
+use std::collections::BTreeSet;
+
+const APP: &str = "/nix/store/11111111111111111111111111111111-app";
+const TOOL: &str = "/nix/store/22222222222222222222222222222222-tool";
+const LIB: &str = "/nix/store/33333333333333333333333333333333-lib";
+
+/// A root short enough for names from digests, with `share`, `state` and the
+/// unrelocated trees in `in`.
+struct Root(Temp);
+
+impl Root {
+    fn new() -> Self {
+        let tmp = Path::new("/tmp").canonicalize().unwrap();
+        let dir = Builder::new().prefix("s").rand_bytes(5).tempdir_in(tmp);
+        let dir = dir.unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let root = Self(dir.into());
+        for name in ["share", "state", "in"] {
+            root.private(name);
+        }
+        let write = |object: &str, name: &str, text: &str| {
+            let dir = root.tree(object);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join(name), text).unwrap();
+        };
+        // The library names a path that is no dependency of its own but one of the app.
+        write(LIB, "lib", &format!("self {LIB} not {TOOL}\n"));
+        write(TOOL, "tool", &format!("self {TOOL} uses {LIB}/lib\n"));
+        symlink(
+            format!("./../{}/lib", name(LIB)),
+            root.tree(TOOL).join("near"),
+        )
+        .unwrap();
+        write(APP, "app", &format!("self {APP} uses {TOOL}/tool\n"));
+        symlink(format!("{LIB}/lib"), root.tree(APP).join("whole")).unwrap();
+        // How the private store keeps relative links between objects.
+        let link = format!("./../{}/tool", name(TOOL));
+        symlink(link, root.tree(APP).join("near")).unwrap();
+        let link = format!("./../{}/app", name(APP));
+        symlink(link, root.tree(APP).join("own")).unwrap();
+        root
+    }
+
+    fn at(&self, name: &str) -> PathBuf {
+        self.0.path().join(name)
+    }
+
+    fn private(&self, name: &str) -> PathBuf {
+        let dir = self.at(name);
+        fs::create_dir(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        dir
+    }
+
+    fn tree(&self, object: &str) -> PathBuf {
+        self.at("in").join(name(object))
+    }
+
+    fn shared(&self) -> SharedObjects {
+        let shared = |path: &str, closure: &[&str]| {
+            let closure = closure.iter().map(|path| (*path).to_owned()).collect();
+            SharedObject::new(object(path), self.tree(path), closure)
+        };
+        let objects = vec![shared(TOOL, &[LIB]), shared(LIB, &[])];
+        SharedObjects::new(&self.at("share"), objects).unwrap()
+    }
+
+    fn own(&self) -> [(StoreObject, PathBuf); 1] {
+        [(object(APP), self.tree(APP))]
+    }
+
+    /// Relocate `wanted` and move them to their places.
+    fn publish(&self, wanted: &[&str]) {
+        let shared = self.shared();
+        let wanted: BTreeSet<_> = wanted.iter().map(|path| (*path).to_owned()).collect();
+        let stage = self.private("stage");
+        shared.relocate(&wanted, &stage).unwrap();
+        for (object, path) in shared.objects() {
+            if wanted.contains(&object.store_path) {
+                let from = stage.join(path.file_name().unwrap());
+                jdix_core::sealed::rename(&from, path).unwrap();
+            }
+        }
+        fs::remove_dir(&stage).unwrap();
+        shared.record(&wanted, &self.at("state")).unwrap();
+    }
+
+    fn different(&self, every_byte: bool) -> Vec<String> {
+        let checked = self.shared().check(&self.at("state"), every_byte);
+        checked.unwrap().into_keys().collect()
+    }
+}
+
+fn name(path: &str) -> &str {
+    &path["/nix/store/".len()..]
+}
+
+fn object(path: &str) -> StoreObject {
+    StoreObject {
+        store_path: path.into(),
+        nar_hash: format!("sha256:{}", "0".repeat(52)),
+    }
+}
+
+fn local(shared: &SharedObjects, wanted: &str) -> PathBuf {
+    let mut objects = shared.objects();
+    let found = objects.find(|(object, _)| object.store_path == wanted);
+    found.unwrap().1.to_owned()
+}
+
+fn text(path: PathBuf) -> String {
+    fs::read_to_string(path).unwrap()
+}
+
+#[test]
+fn a_prefix_refers_to_the_shared_objects() {
+    let root = Root::new();
+    if !supports_reuse(&root.at("share")) {
+        return;
+    }
+    root.publish(&[LIB, TOOL]);
+    let shared = root.shared();
+    let (tool, lib) = (local(&shared, TOOL), local(&shared, LIB));
+    let prefix = root.private("p");
+    let report = shared.relocate_trees(&root.own(), &prefix).unwrap();
+
+    assert_eq!(report.objects.len(), 1);
+    let app = &report.objects[0].path;
+    assert_eq!(prefix.read_dir().unwrap().count(), 1);
+    assert_eq!(
+        text(app.join("app")),
+        format!("self {} uses {}/tool\n", app.display(), tool.display())
+    );
+    assert_eq!(fs::read_link(app.join("near")).unwrap(), tool.join("tool"));
+    assert_eq!(fs::read_link(app.join("whole")).unwrap(), lib.join("lib"));
+    let own = fs::read_link(app.join("own")).unwrap();
+    assert!(own.is_relative());
+    assert_eq!(app.join(own).canonicalize().unwrap(), app.join("app"));
+    assert_eq!(
+        text(tool.join("tool")),
+        format!("self {} uses {}/lib\n", tool.display(), lib.display())
+    );
+    assert!(fs::read_link(tool.join("near")).unwrap().is_relative());
+    assert_eq!(text(tool.join("near")), text(lib.join("lib")));
+
+    assert_eq!(shared.verify_trees(&root.own(), &prefix).unwrap(), report);
+    shared.verify_at(&report, &prefix).unwrap();
+    // It does not pass for a prefix that holds its whole closure.
+    let all: Vec<_> = [APP, TOOL, LIB]
+        .map(|path| (object(path), root.tree(path)))
+        .into();
+    assert!(crate::verify_relocated_trees(&all, &prefix).is_err());
+    let whole = root.private("w");
+    relocate_trees(&all, &whole, &whole).unwrap();
+    assert!(shared.verify_trees(&root.own(), &whole).is_err());
+
+    let file = app.join("app");
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+    fs::write(&file, text(file.clone()).replace("self", "SELF")).unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o444)).unwrap();
+    assert!(shared.verify_trees(&root.own(), &prefix).is_err());
+    assert!(shared.verify_at(&report, &prefix).is_err());
+}
+
+// The library names the tool, which it has no reference to. Whoever needs it
+// first must not decide where that leads.
+#[test]
+fn a_shared_object_depends_on_its_own_closure_only() {
+    let root = Root::new();
+    if !supports_reuse(&root.at("share")) {
+        return;
+    }
+    root.publish(&[LIB, TOOL]);
+    let (lib, tool) = (local(&root.shared(), LIB), local(&root.shared(), TOOL));
+    let both = text(lib.join("lib"));
+    assert!(
+        both.contains("/_") && !both.contains(tool.to_str().unwrap()),
+        "{both}"
+    );
+    let time = lib.metadata().unwrap().modified().unwrap();
+    assert_eq!(
+        time,
+        std::time::UNIX_EPOCH + std::time::Duration::from_secs(1)
+    );
+
+    crate::remove_tree(&lib).unwrap();
+    let alone = SharedObject::new(object(LIB), root.tree(LIB), BTreeSet::new());
+    let shared = SharedObjects::new(&root.at("share"), vec![alone]).unwrap();
+    let stage = root.private("alone");
+    shared.relocate(&[LIB.to_owned()].into(), &stage).unwrap();
+    let staged = stage.join(lib.file_name().unwrap());
+    assert_eq!(text(staged.join("lib")), both);
+    assert_eq!(staged.metadata().unwrap().modified().unwrap(), time);
+}
+
+#[test]
+fn a_check_finds_missing_and_changed_objects() {
+    let root = Root::new();
+    if !supports_reuse(&root.at("share")) {
+        return;
+    }
+    assert_eq!(root.different(false), [TOOL, LIB]);
+    root.publish(&[LIB]);
+    assert_eq!(root.different(false), [TOOL]);
+    root.publish(&[TOOL]);
+    for every_byte in [true, false] {
+        assert!(root.different(every_byte).is_empty());
+    }
+
+    // Same length, mode and time.
+    let file = local(&root.shared(), LIB).join("lib");
+    let time = file.metadata().unwrap().modified().unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+    fs::write(&file, text(file.clone()).replace("self", "SELF")).unwrap();
+    let opened = fs::File::options().write(true).open(&file).unwrap();
+    opened.set_modified(time).unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o444)).unwrap();
+    for every_byte in [true, false, false] {
+        assert_eq!(root.different(every_byte), [LIB], "{every_byte}");
+    }
+
+    // An extra file, too, and a manifest vouches only for its own object.
+    let tool = local(&root.shared(), TOOL);
+    fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(tool.join("extra"), "").unwrap();
+    fs::set_permissions(&tool, fs::Permissions::from_mode(0o555)).unwrap();
+    assert_eq!(root.different(false), [TOOL, LIB]);
+}
+
+#[test]
+fn an_unchanged_object_is_not_read_again() {
+    let root = Root::new();
+    if !supports_reuse(&root.at("share")) {
+        return;
+    }
+    root.publish(&[LIB, TOOL]);
+    let lib = root.tree(LIB).join("lib");
+    // The comparison would fail with another source.
+    fs::write(&lib, "other").unwrap();
+    assert!(root.different(false).is_empty());
+    assert_eq!(root.different(true), [LIB]);
+    // Every manifest is of the version, path and contents.
+    for entry in root.at("state").read_dir().unwrap() {
+        fs::remove_file(entry.unwrap().path()).unwrap();
+    }
+    assert_eq!(root.different(false), [LIB]);
+    fs::write(&lib, format!("self {LIB} not {TOOL}\n")).unwrap();
+    assert!(root.different(false).is_empty());
+    assert_eq!(root.at("state").read_dir().unwrap().count(), 2);
+}
+
+#[test]
+fn a_quick_look_finds_what_is_not_in_its_place() {
+    let root = Root::new();
+    if !supports_reuse(&root.at("share")) {
+        return;
+    }
+    let (lib, tool) = (local(&root.shared(), LIB), local(&root.shared(), TOOL));
+    let state = root.at("state");
+    let look_for = |object: &StoreObject, at: &Path| {
+        SharedObjects::are_in_place(&state, [(object, at.to_owned())])
+    };
+    let look = |path: &str, at: &Path| look_for(&object(path), at);
+    assert!(!look(LIB, &lib));
+    root.publish(&[LIB, TOOL]);
+    assert!(look(LIB, &lib) && look(TOOL, &tool));
+    // Not the same object, or not with these contents.
+    assert!(!look(LIB, &tool));
+    let mut other = object(LIB);
+    other.nar_hash = other.nar_hash.replacen('0', "1", 1);
+    assert!(!look_for(&other, &lib));
+    let both = [object(TOOL), object(LIB)];
+    let all = |second: &Path| {
+        let at = [tool.clone(), second.to_owned()];
+        SharedObjects::are_in_place(&state, both.iter().zip(at))
+    };
+    assert!(all(&lib) && !all(&tool));
+
+    // A changed mode shows, even once it is what it was.
+    fs::set_permissions(&lib, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(!look(LIB, &lib));
+    fs::set_permissions(&lib, fs::Permissions::from_mode(0o555)).unwrap();
+    assert!(!look(LIB, &lib));
+    // The next check finds nothing wrong and leaves a new fingerprint.
+    assert!(root.different(false).is_empty());
+    assert!(look(LIB, &lib));
+
+    // A damaged fingerprint vouches for nothing. A missing one says nothing.
+    let manifest = state.join(lib.file_name().unwrap());
+    let whole = fs::read(&manifest).unwrap();
+    fs::write(&manifest, &whole[..200]).unwrap();
+    assert!(!look(LIB, &lib));
+    fs::remove_file(&manifest).unwrap();
+    assert!(look(LIB, &lib));
+    remove_tree(&lib).unwrap();
+    assert!(!look(LIB, &lib));
+    // Nor does one that others could have written.
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o777)).unwrap();
+    assert!(!look(TOOL, &tool));
+}
+
+/// Until somebody repairs it, and whatever its fingerprint said before.
+#[test]
+fn a_quick_look_refuses_what_a_check_found_different() {
+    let root = Root::new();
+    if !supports_reuse(&root.at("share")) {
+        return;
+    }
+    let lib = local(&root.shared(), LIB);
+    let state = root.at("state");
+    let manifest = state.join(lib.file_name().unwrap());
+    let wanted = object(LIB);
+    let look = || SharedObjects::are_in_place(&state, [(&wanted, lib.clone())]);
+    root.publish(&[LIB, TOOL]);
+    for lost in [false, true] {
+        fs::set_permissions(&lib, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(lib.join("extra"), "").unwrap();
+        fs::set_permissions(&lib, fs::Permissions::from_mode(0o555)).unwrap();
+        if lost {
+            fs::remove_file(&manifest).unwrap();
+        }
+        assert_eq!(root.different(false).len(), 1);
+        assert!(!look());
+        // It still is, and no check takes the word of its fingerprint.
+        assert_eq!(root.different(false).len(), 1);
+        assert!(!look());
+
+        fs::set_permissions(&lib, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::remove_file(lib.join("extra")).unwrap();
+        fs::set_permissions(&lib, fs::Permissions::from_mode(0o555)).unwrap();
+        assert!(!look());
+        // One that is good again but can't be recorded has no fingerprint.
+        let alone = || crate::fingerprint::Alone {
+            object: &wanted,
+            path: lib.clone(),
+            manifest: manifest.clone(),
+        };
+        let touch = || fs::set_permissions(&lib, fs::Permissions::from_mode(0o555));
+        crate::fingerprint::recording(&state, &[alone()], touch, |(), _| true).unwrap();
+        assert!(!manifest.exists() && look());
+        assert!(root.different(false).is_empty());
+        assert!(manifest.exists() && look());
+    }
+}
+
+#[test]
+fn a_long_shared_directory_is_unsupported() {
+    let root = Root::new();
+    for (len, fits) in [(34, true), (35, false)] {
+        let rest = len - root.0.path().as_os_str().len() - 1;
+        let dir = root.private(&"d".repeat(rest));
+        let shared = SharedObject::new(object(LIB), root.tree(LIB), BTreeSet::new());
+        match SharedObjects::new(&dir, vec![shared]) {
+            Ok(_) => assert!(fits),
+            Err(error) => {
+                assert!(!fits);
+                assert_eq!(error.kind(), ErrorKind::Unsupported);
+            }
+        }
+    }
+}
+
+// They are compared at the same time, but what is reported doesn't show it.
+#[test]
+fn each_of_many_objects_reports_its_first_difference() {
+    let root = Root::new();
+    if !supports_reuse(&root.at("share")) {
+        return;
+    }
+    let path = |at: usize| format!("/nix/store/{:0>32}-many", at + 100);
+    let objects = (0..40).map(|at| {
+        let tree = root.tree(&path(at));
+        fs::create_dir(&tree).unwrap();
+        for file in 0..20 {
+            let text = format!("{} in {}\n", path(at), file).repeat(500);
+            fs::write(tree.join(format!("{file:02}")), text).unwrap();
+        }
+        SharedObject::new(object(&path(at)), tree, BTreeSet::new())
+    });
+    let shared = SharedObjects::new(&root.at("share"), objects.collect()).unwrap();
+    let state = root.at("state");
+    let stage = root.private("stage");
+    let missing = shared.check(&state, true).unwrap();
+    assert_eq!(missing.len(), 40);
+    shared
+        .relocate(&missing.into_keys().collect(), &stage)
+        .unwrap();
+    for (_, to) in shared.objects() {
+        jdix_core::sealed::rename(&stage.join(to.file_name().unwrap()), to).unwrap();
+    }
+    assert!(shared.check(&state, true).unwrap().is_empty());
+
+    // The last byte of the first one, so that later files fail earlier.
+    for (at, file) in [(7, "03"), (7, "04"), (7, "19"), (21, "00"), (39, "19")] {
+        let file = local(&shared, &path(at)).join(file);
+        let mut bytes = fs::read(&file).unwrap();
+        *bytes.last_mut().unwrap() = b'x';
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+        fs::write(&file, bytes).unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o444)).unwrap();
+    }
+    crate::remove_tree(&local(&shared, &path(30))).unwrap();
+    for _ in 0..5 {
+        for every_byte in [true, false] {
+            let different = shared.check(&state, every_byte).unwrap();
+            let expected = [7, 21, 30, 39].map(path);
+            assert_eq!(different.keys().cloned().collect::<Vec<_>>(), expected);
+            for (at, file) in [(7, "03"), (21, "00"), (39, "19")] {
+                let error = different[&path(at)].to_string();
+                let file = local(&shared, &path(at)).join(file);
+                let tree = root.tree(&path(at));
+                assert!(error.starts_with(tree.to_str().unwrap()), "{error}");
+                assert!(error.ends_with(file.to_str().unwrap()), "{error}");
+            }
+            assert_eq!(different[&path(30)].kind(), ErrorKind::NotFound);
+        }
+    }
+}
+
+// What is read whole is the original, whatever is left of the installed file.
+#[test]
+fn the_originals_decide_how_much_memory_a_comparison_may_take() {
+    let root = Root::new();
+    let shared = root.shared();
+    let needed = |path: &str| crate::shared::needed(&shared, path);
+    let small = needed(LIB);
+    assert_eq!(small, 3 * text(root.tree(LIB).join("lib")).len());
+    let large = root.tree(LIB).join("sub");
+    fs::create_dir(&large).unwrap();
+    let large = fs::File::create(large.join("large")).unwrap();
+    large.set_len(200 << 20).unwrap();
+    // The installed object is missing here, and would say nothing.
+    assert!(!local(&shared, LIB).exists());
+    assert_eq!(needed(LIB), 600 << 20);
+    // Nobody knows: no other comparison beside it.
+    crate::remove_tree(&root.tree(LIB)).unwrap();
+    assert!(needed(LIB) > 1 << 40);
+}
+
+#[test]
+fn a_check_reports_a_task_only_when_it_compares() {
+    use jdix_core::progress::{Outcome, Recorder, outcomes};
+    let root = Root::new();
+    if !supports_reuse(&root.at("share")) {
+        return;
+    }
+    let tasks = |every_byte: bool| {
+        let (different, events) = Recorder::record(|| root.different(every_byte));
+        (different.len(), outcomes(&events))
+    };
+    // Both are missing, so there is nothing to compare.
+    assert_eq!(tasks(true), (2, vec![]));
+    root.publish(&[LIB, TOOL]);
+    assert_eq!(tasks(false), (0, vec![]));
+    let compared = ("verifying store paths".to_owned(), Outcome::Done);
+    assert_eq!(tasks(true), (0, vec![compared]));
+}
+
+#[test]
+fn every_dependency_of_a_shared_object_is_shared() {
+    let root = Root::new();
+    let shared = SharedObject::new(object(TOOL), root.tree(TOOL), [LIB.to_owned()].into());
+    assert!(SharedObjects::new(&root.at("share"), vec![shared]).is_err());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_host_that_labels_files_shares_nothing() {
+    let root = Root::new();
+    if !supports_reuse(&root.at("share")) {
+        return;
+    }
+    root.publish(&[LIB, TOOL]);
+    let stage = root.private("stage");
+    crate::tree::LABELED.set(true);
+    let relocated = root.shared().relocate(&[LIB.to_owned()].into(), &stage);
+    let checked = root.shared().check(&root.at("state"), true);
+    crate::tree::LABELED.set(false);
+    assert_eq!(relocated.unwrap_err().kind(), ErrorKind::Unsupported);
+    assert_eq!(checked.unwrap_err().kind(), ErrorKind::Unsupported);
+}

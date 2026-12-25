@@ -582,3 +582,58 @@ fn fetchurl_downloads_caches_plans_and_installs_flat_file() {
     assert_eq!(cached.downloads(), 0);
     assert_eq!(cached.plan_sources(&again).unwrap(), planned);
 }
+
+#[test]
+fn a_damaged_tree_in_the_cache_is_fetched_again() {
+    let served = served();
+    let (_dir, root) = snapshot(&flake(&served.data_hash));
+    let transport = |request: &Request<'_>| {
+        Ok(Cursor::new(match request.url {
+            TARBALL => served.data.clone(),
+            _ => served.github.clone(),
+        }))
+    };
+    let cache = Cache::default();
+    let first = LockedFetches::new(&cache, LockedFetchPolicy::default(), transport);
+    let expected = resolve(&root, &first).unwrap().drv_path;
+    let good = cache.nars.lock().unwrap().clone();
+    let records = cache.records.lock().unwrap().clone();
+    // The commit has no hash in the flake, only in its record.
+    for hash in [&served.data_hash, &served.github_hash] {
+        let spoil = || {
+            let mut nars = cache.nars.lock().unwrap();
+            let nar = nars.get_mut(hash).unwrap();
+            nar[good[hash].len() / 2] ^= 1;
+        };
+        spoil();
+        let bad = cache.nars.lock().unwrap()[hash].clone();
+        let err = resolve(
+            &root,
+            &LockedFetches::new(&cache, LockedFetchPolicy::default(), offline),
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("offline: ") && err.contains("the cached copy is damaged"),
+            "{err}"
+        );
+        // Other contents are refused.
+        let other = |_: &Request<'_>| Ok(Cursor::new(tarball("top", &[("default.nix", "{ }")])));
+        let err = resolve(
+            &root,
+            &LockedFetches::new(&cache, LockedFetchPolicy::default(), other),
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("it was fetched because the cached copy is damaged"),
+            "{err}"
+        );
+        assert_eq!(cache.nars.lock().unwrap()[hash], bad);
+        assert_eq!(cache.nars.lock().unwrap().len(), good.len());
+
+        let again = LockedFetches::new(&cache, LockedFetchPolicy::default(), transport);
+        assert_eq!(resolve(&root, &again).unwrap().drv_path, expected);
+        assert_eq!(again.downloads(), 1);
+        assert_eq!(*cache.nars.lock().unwrap(), good);
+        assert_eq!(*cache.records.lock().unwrap(), records);
+    }
+}

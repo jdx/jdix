@@ -20,7 +20,8 @@ use backend::{LAUNCH_ADVICE, LAUNCHER, NAME};
 pub(crate) use bwrap::network::{NetworkHelper, is_local_address, name_servers};
 #[cfg(target_os = "linux")]
 pub(crate) use bwrap::{
-    GoVendorMount, check_linux32, go_vendor_command, linux32, program_command, start_build,
+    GoVendorMount, ShellData, check_linux32, files, go_vendor_command, linux32, program_command,
+    start_build,
 };
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) use bwrap::{SETARCH, hide_shells, own_umask};

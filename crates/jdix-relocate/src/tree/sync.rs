@@ -12,7 +12,7 @@
 // beneath it. Elsewhere, and on an older kernel, each file is synced once it
 // is written, on a few threads, which reports its errors, and the final
 // syncfs still makes the directories, links and sealed modes durable.
-use super::ordered::{MOST_JOBS, MOST_THREADS, Ordered};
+use jdix_core::ordered::{MOST_JOBS, MOST_THREADS, Ordered};
 use std::fs::File;
 use std::io;
 use std::path::Path;

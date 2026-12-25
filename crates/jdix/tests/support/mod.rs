@@ -98,7 +98,7 @@ pub fn private(paths: &[&Path]) {
 /// write. On a disk that is still writing a build, one such wait can take most
 /// of a minute. Without enough memory for that, or permission to run programs
 /// there, the usual directory.
-fn memory() -> PathBuf {
+pub fn memory() -> PathBuf {
     #[cfg(target_os = "linux")]
     {
         use rustix::fs::{StatVfsMountFlags, statvfs};
@@ -296,16 +296,33 @@ impl Fixture {
 
 /// Put `tree` in `cache` as `store_path`, signed by `key`.
 pub fn publish_path(cache: &Path, store_path: &str, tree: &Node, key: &SigningKey, key_name: &str) {
+    publish_with(cache, store_path, &[], tree, key, key_name);
+}
+
+/// [publish_path] of an object that refers to `references`, in order.
+pub fn publish_with(
+    cache: &Path,
+    store_path: &str,
+    references: &[&str],
+    tree: &Node,
+    key: &SigningKey,
+    key_name: &str,
+) {
     let nar = nar(tree);
     let nar_hash = format!("sha256:{}", nix32(&Sha256::digest(&nar)));
-    let fingerprint = format!("1;{store_path};{nar_hash};{};", nar.len());
+    let fingerprint = format!(
+        "1;{store_path};{nar_hash};{};{}",
+        nar.len(),
+        references.join(",")
+    );
     let signature = base64(&key.sign(fingerprint.as_bytes()).to_bytes());
     let url = format!("nar/{}.nar", &nar_hash["sha256:".len()..]);
     let narinfo = format!(
         "StorePath: {store_path}\nURL: {url}\nCompression: none\n\
          FileHash: {nar_hash}\nFileSize: {size}\nNarHash: {nar_hash}\n\
-         NarSize: {size}\nReferences: \nSig: {key_name}:{signature}\n",
+         NarSize: {size}\nReferences: {names}\nSig: {key_name}:{signature}\n",
         size = nar.len(),
+        names = references.join(" ").replace("/nix/store/", ""),
     );
     let hash = &store_path["/nix/store/".len().."/nix/store/".len() + 32];
     fs::create_dir_all(cache.join("nar")).unwrap();

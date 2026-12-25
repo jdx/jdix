@@ -60,8 +60,20 @@ impl FetchedSources {
                 nar_bytes: remaining.nar_bytes / copies,
                 entries: remaining.entries / copies,
             };
+            // This check fetches nothing, so it can only name the entry.
+            let damaged = |err: super::Failure| match err.is_damaged() {
+                true => {
+                    let place = super::cache::place(cache, hash);
+                    err.with_note(&format!("{place} is damaged. {}", super::REPAIR))
+                }
+                false => err,
+            };
             let reader = cache
-                .open(hash)?
+                .open(hash)
+                .map_err(|err| match super::cache::is_damage(&err) {
+                    true => damaged(super::cache::damage(id, &err)),
+                    false => err.into(),
+                })?
                 .ok_or_else(|| invalid(format!("missing cached node {id:?}")))?;
             let mut files = BTreeMap::new();
             if raw {
@@ -72,7 +84,8 @@ impl FetchedSources {
                     limits,
                     id,
                     true,
-                )?;
+                )
+                .map_err(damaged)?;
                 remaining.nar_bytes -= archive.nar_size() * copies;
                 remaining.entries -= count * copies;
             } else {
@@ -87,7 +100,7 @@ impl FetchedSources {
                         hash,
                         flake.then_some((name.as_str(), left / copies)),
                     )
-                    .map_err(|e| super::cache::source_error(id, e))?;
+                    .map_err(|e| damaged(super::cache::source_error(id, e)))?;
                 remaining.nar_bytes -= index.nar_size() * copies;
                 remaining.entries -= index.entries() * copies;
                 if !dir.is_empty() && !index.is_directory(&dir) {

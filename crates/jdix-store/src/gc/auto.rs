@@ -23,7 +23,7 @@ use std::fs::{self, File};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::io::{self, Read, Write};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::path::{Path, PathBuf};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -422,30 +422,6 @@ fn tree_size(path: &Path) -> u64 {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn remove_store_object(path: &Path) -> io::Result<()> {
-    let meta = match path.symlink_metadata() {
-        Ok(meta) => meta,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(err) => return Err(err),
-    };
-    if meta.is_dir() {
-        let mut stack = vec![path.to_path_buf()];
-        while let Some(dir) = stack.pop() {
-            let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
-            for entry in fs::read_dir(&dir)? {
-                let entry_path = entry?.path();
-                if entry_path.symlink_metadata()?.is_dir() {
-                    stack.push(entry_path);
-                }
-            }
-        }
-        fs::remove_dir_all(path)
-    } else {
-        fs::remove_file(path)
-    }
-}
-
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn normalize_root_name(entry: &str) -> Option<&str> {
     let name = entry.strip_prefix(metadata::PREFIX).unwrap_or(entry);
     let full = format!("{}{name}", metadata::PREFIX);
@@ -638,7 +614,7 @@ pub(crate) fn auto_collect_garbage_with(
 
             let path = store.join(&name);
             let size = tree_size(&path);
-            match remove_store_object(&path) {
+            match jdix_core::tree::remove(&path) {
                 Ok(()) => {
                     batch_deleted += 1;
                     report.deleted += 1;

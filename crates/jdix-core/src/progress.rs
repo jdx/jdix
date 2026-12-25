@@ -109,6 +109,7 @@ pub trait Sink: Send + Sync {
 }
 
 static GLOBAL: OnceLock<Arc<dyn Sink>> = OnceLock::new();
+static QUIET: AtomicBool = AtomicBool::new(false);
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
 thread_local! {
@@ -205,6 +206,18 @@ pub fn enter<R>(context: Option<&Context>, f: impl FnOnce() -> R) -> R {
 /// message formatted in a loop.
 pub fn enabled() -> bool {
     current().is_some()
+}
+
+/// Say whether the user asked for no messages, as with `--quiet`, for the
+/// whole process. A sink decides for itself what it shows. This is for
+/// messages that go to stderr when there is no sink.
+pub fn set_quiet(quiet: bool) {
+    QUIET.store(quiet, Ordering::Relaxed);
+}
+
+/// Whether the user asked for no messages, see [set_quiet].
+pub fn quiet() -> bool {
+    QUIET.load(Ordering::Relaxed)
 }
 
 struct State {

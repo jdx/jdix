@@ -73,6 +73,7 @@ cmd build help="Build outputs and print their paths" effect=write {
     flag "-o --out-link" help="Link the output here" {
         arg <OUT_LINK>
     }
+    flag --self-contained help="Keep everything a local build uses in its own directory, so that it can be copied without the rest of ~/.jdix"
     flag --json help="Print JSON"
     flag --dry-run help="Show what would be built"
     flag "-k --keep-going" help="Continue after a failed build"

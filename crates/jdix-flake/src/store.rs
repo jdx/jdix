@@ -20,7 +20,7 @@ use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const AUTO_GC_STAMP: &str = "gc.last";
-const DETACHED_PREFIX: &str = ".gc-removing-";
+pub(crate) const DETACHED_PREFIX: &str = ".gc-removing-";
 static DETACH_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Default minimum seconds between routine automatic GC checks (24 hours).
@@ -237,7 +237,7 @@ pub fn is_outdated(root: &Path, realised: &Realised) -> bool {
 }
 
 /// Kept prefixes and their markers.
-fn prefixes(root: &Path) -> Result<Vec<(PathBuf, Option<Marker>)>> {
+pub(crate) fn prefixes(root: &Path) -> Result<Vec<(PathBuf, Option<Marker>)>> {
     let mut found = Vec::new();
     for entry in fs::read_dir(root)? {
         let entry = entry?;
@@ -298,6 +298,20 @@ fn touch_prefix_at(dir: &Path, now: u64) {
 
 /// Find a realised output by its logical path.
 pub fn find_realised(root: &Path, logical: &str) -> Result<Option<Realised>> {
+    find_realised_in(root, logical, |_| true)
+}
+
+/// Like [find_realised], but only in a prefix that has everything the output
+/// uses, not in one that refers to shared files.
+pub fn find_self_contained(root: &Path, logical: &str) -> Result<Option<Realised>> {
+    find_realised_in(root, logical, |dir| !crate::share::uses(dir))
+}
+
+fn find_realised_in(
+    root: &Path,
+    logical: &str,
+    wanted: impl Fn(&Path) -> bool,
+) -> Result<Option<Realised>> {
     let mut prefixes = prefixes(root)?;
     // An earlier version may have changed text in programs.
     prefixes.sort_by_cached_key(|(dir, marker)| {
@@ -308,6 +322,7 @@ pub fn find_realised(root: &Path, logical: &str) -> Result<Option<Realised>> {
         if let Some(marker) = marker
             && marker.logical == logical
             && marker.path.starts_with(&dir)
+            && wanted(&dir)
             && hold(&dir).is_ok()
             // The prefix held now may be a newer one than the marker's.
             && read_marker(&dir).is_some_and(|now| {
@@ -342,9 +357,9 @@ fn roots(root: &Path) -> Result<Roots> {
         let Ok(link) = fs::read_link(&record) else {
             continue;
         };
-        let target = match fs::read_link(&link) {
+        let targets = match fs::read_link(&link) {
             Ok(target) => resolve_profile(&link, target),
-            Err(err) if gone(&err) => None,
+            Err(err) if gone(&err) => Vec::new(),
             Err(err) => {
                 return Err(Error::msg(format!(
                     "cannot read garbage collector root '{}': {err}",
@@ -353,13 +368,15 @@ fn roots(root: &Path) -> Result<Roots> {
             }
         };
         // A link that now points elsewhere is no longer a root either.
-        match target.as_deref().and_then(|t| t.strip_prefix(root).ok()) {
-            Some(rel) => {
-                if let Some(first) = rel.components().next() {
-                    roots.live.push(root.join(first));
-                }
+        let mut stale = true;
+        for rel in targets.iter().filter_map(|t| t.strip_prefix(root).ok()) {
+            stale = false;
+            if let Some(first) = rel.components().next() {
+                roots.live.push(root.join(first));
             }
-            None => roots.stale.push(record),
+        }
+        if stale {
+            roots.stale.push(record);
         }
     }
     Ok(roots)
@@ -391,20 +408,20 @@ pub fn forget_stale_roots(root: &Path) -> Result<()> {
     Ok(())
 }
 
-// A profile link points at a generation link beside it; follow that hop.
-fn resolve_profile(link: &Path, target: PathBuf) -> Option<PathBuf> {
-    let target = if target.is_relative() {
-        link.parent()?.join(target)
-    } else {
-        target
+// A profile link points at a generation link beside it; follow that hop. An output
+// can be a link too, which may lead out of its prefix, so both count.
+fn resolve_profile(link: &Path, target: PathBuf) -> Vec<PathBuf> {
+    let target = match (target.is_relative(), link.parent()) {
+        (true, Some(parent)) => parent.join(target),
+        _ => target,
     };
     match fs::read_link(&target) {
-        Ok(next) if next.is_absolute() => Some(next),
-        _ => Some(target),
+        Ok(next) if next.is_absolute() => vec![target, next],
+        _ => vec![target],
     }
 }
 
-fn tree_size(path: &Path) -> u64 {
+pub(crate) fn tree_size(path: &Path) -> u64 {
     let Ok(meta) = path.symlink_metadata() else {
         return 0;
     };
@@ -771,6 +788,11 @@ fn auto_gc_with(
             Ok(()) => {
                 report.deleted += 1;
                 report.freed_bytes = report.freed_bytes.saturating_add(size);
+                // Most of its size can be what only this one shared, which counts
+                // before another prefix has to go. Below, an error is reported.
+                if low_space_target.is_some() {
+                    report.freed_bytes += collect_shared(root).unwrap_or(0);
+                }
             }
             Err(err) if err.kind() == io::ErrorKind::NotFound => {}
             Err(err) => return Err(err.into()),
@@ -779,8 +801,19 @@ fn auto_gc_with(
 
     if !preempted {
         record_last_gc(root, now);
+        report.freed_bytes += collect_shared(root)?;
     }
     Ok(report)
+}
+
+/// Delete the shared objects no prefix uses any more, unless another process has
+/// the store locked, and return the bytes freed.
+fn collect_shared(root: &Path) -> Result<u64> {
+    match store_lock(root, FlockOperation::NonBlockingLockExclusive) {
+        Ok(store) => Ok(crate::share::collect_locked(root, None, store)?.freed_bytes),
+        Err(err) if err.kind() == io::ErrorKind::WouldBlock => Ok(0),
+        Err(err) => Err(err.into()),
+    }
 }
 
 fn read_runtime_json(path: &Path) -> io::Result<serde_json::Value> {
@@ -1293,6 +1326,143 @@ mod tests {
         assert!(!oldest.exists());
         assert!(!middle.exists());
         assert!(newest.exists());
+    }
+
+    fn share(root: &Path, prefix: &Path, names: &[&str]) {
+        crate::fs::private_dir(&root.join("jdixs/.jdix")).unwrap();
+        let entry = |name: &&str| {
+            fs::write(root.join("jdixs").join(name), [b'x'; 100]).unwrap();
+            serde_json::json!({ "name": name, "store_path": name, "nar_hash": "" })
+        };
+        let objects: Vec<_> = names.iter().map(entry).collect();
+        let list = serde_json::json!({ "version": 1, "objects": objects });
+        fs::write(prefix.join("shared.json"), list.to_string()).unwrap();
+    }
+
+    fn shared(root: &Path) -> Vec<String> {
+        let entries = fs::read_dir(root.join("jdixs")).unwrap();
+        let mut names: Vec<_> = entries
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .filter(|name| name != ".jdix")
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// `result` leads to an output that is a link out of its prefix.
+    #[test]
+    fn a_link_to_an_output_that_is_a_link_keeps_its_prefix() {
+        let (dir, root) = private_root();
+        let prefix = make_prefix(&root, "aa", "/nix/store/1", b"1", 1);
+        fs::create_dir_all(prefix.join("r")).unwrap();
+        fs::create_dir_all(root.join("jdixs/tool")).unwrap();
+        let output = prefix.join("r/output");
+        std::os::unix::fs::symlink(root.join("jdixs/tool"), &output).unwrap();
+        let result = dir.path().join("result");
+        std::os::unix::fs::symlink(&output, &result).unwrap();
+        let record = roots_dir(&root).unwrap().join("result");
+        std::os::unix::fs::symlink(&result, &record).unwrap();
+        assert!(garbage(&root).unwrap().is_empty());
+        fs::remove_file(&result).unwrap();
+        assert_eq!(garbage(&root).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn auto_gc_deletes_shared_objects_with_their_last_prefix() {
+        let (_dir, root) = private_root();
+        let now = 1_700_000_000u64;
+        let old = make_prefix(&root, "aa", "/nix/store/1", b"1", now - 999_999);
+        let new = make_prefix(&root, "bb", "/nix/store/2", b"2", now - 10);
+        share(&root, &old, &["AAAAAAAA-both", "BBBBBBBB-old"]);
+        share(&root, &new, &["AAAAAAAA-both"]);
+        let policy = AutoGcPolicy::default();
+        let report = auto_gc_at(&root, &policy, now, Some(u64::MAX)).unwrap();
+        assert_eq!(report.deleted, 1);
+        assert!(report.freed_bytes >= 100);
+        assert_eq!(shared(&root), ["AAAAAAAA-both"]);
+        // A build that has only its list so far is one more user.
+        fs::remove_file(new.join(MARKER)).unwrap();
+        let _held = File::open(&new).unwrap();
+        rustix::fs::flock(&_held, FlockOperation::LockShared).unwrap();
+        auto_gc_at(&root, &policy, now + 999_999, Some(u64::MAX)).unwrap();
+        assert_eq!(shared(&root), ["AAAAAAAA-both"]);
+    }
+
+    /// Or a prefix more than needed would go.
+    #[test]
+    fn low_space_counts_the_shared_objects_of_each_prefix() {
+        let (_dir, root) = private_root();
+        let now = 1_700_000_000u64;
+        let old = make_prefix(&root, "aa", "/nix/store/1", b"1", now - 300);
+        let new = make_prefix(&root, "bb", "/nix/store/2", b"2", now - 200);
+        share(&root, &old, &["AAAAAAAA-old"]);
+        share(&root, &new, &["BBBBBBBB-new"]);
+        let policy = AutoGcPolicy {
+            min_free: 1000,
+            ..AutoGcPolicy::default()
+        };
+        let there = root.join("jdixs/AAAAAAAA-old");
+        let free = || Some(if there.exists() { 900 } else { 1000 });
+        let report = auto_gc_with(&root, &policy, now, free).unwrap();
+        assert_eq!(report.deleted, 1);
+        assert!(new.exists());
+        assert_eq!(shared(&root), ["BBBBBBBB-new"]);
+    }
+
+    #[test]
+    fn low_space_still_deletes_prefixes_if_a_list_is_unreadable() {
+        let (_dir, root) = private_root();
+        let now = 1_700_000_000u64;
+        let one = make_prefix(&root, "aa", "/nix/store/1", b"1", now - 300);
+        let two = make_prefix(&root, "bb", "/nix/store/2", b"2", now - 200);
+        let bad = make_prefix(&root, "cc", "/nix/store/3", b"3", now - 100);
+        share(&root, &one, &["AAAAAAAA-one"]);
+        fs::write(bad.join("shared.json"), "{").unwrap();
+        let policy = AutoGcPolicy {
+            min_free: 1000,
+            ..AutoGcPolicy::default()
+        };
+        let free = || Some(if two.exists() { 900 } else { 1000 });
+        assert!(auto_gc_with(&root, &policy, now, free).is_err());
+        assert!(!one.exists() && !two.exists() && bad.exists());
+        assert_eq!(shared(&root), ["AAAAAAAA-one"]);
+    }
+
+    #[test]
+    fn collections_at_the_same_time_all_succeed() {
+        let (_dir, root) = private_root();
+        let id = |at: usize| format!("p{at:02}");
+        for at in 0..60 {
+            let prefix = make_prefix(&root, &id(at), &format!("/nix/store/{at}"), b"x", 1);
+            let deep = prefix.join("r/out/a/b/c");
+            fs::create_dir_all(&deep).unwrap();
+            fs::write(deep.join("file"), "").unwrap();
+            if at % 2 == 0 {
+                // As an interrupted collection leaves one.
+                let left = root.join(format!("{DETACHED_PREFIX}{}", id(at)));
+                fs::rename(&prefix, left).unwrap();
+            }
+        }
+        std::thread::scope(|scope| {
+            for at in 0..6 {
+                let root = &root;
+                scope.spawn(move || {
+                    if at % 2 == 0 {
+                        let policy = AutoGcPolicy::default();
+                        auto_gc_at(root, &policy, 1_700_000_000, Some(u64::MAX)).unwrap();
+                    } else {
+                        for garbage in garbage(root).unwrap() {
+                            delete(&garbage).unwrap();
+                        }
+                        forget_stale_roots(root).unwrap();
+                    }
+                });
+            }
+        });
+        forget_stale_roots(&root).unwrap();
+        let left = fs::read_dir(&root).unwrap().map(|entry| entry.unwrap());
+        let mut names = left.map(|entry| entry.file_name().into_string().unwrap());
+        assert!(!names.any(|name| name.starts_with('p') || name.starts_with(DETACHED_PREFIX)));
     }
 
     #[test]

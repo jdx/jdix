@@ -77,6 +77,8 @@ fn fixture(dir: &Path) -> (PathBuf, StoreInputs) {
              #include <stdlib.h>\n\
              #include <string.h>\n\
              #include <unistd.h>\n\
+             #include <fcntl.h>\n\
+             #include <sys/file.h>\n\
              #include <sys/stat.h>\n\
              #include <servers/bootstrap.h>\n\
              int main(int argc, char **argv) {{\n\
@@ -87,6 +89,16 @@ fn fixture(dir: &Path) -> (PathBuf, StoreInputs) {
                  setsid();\n\
                  return sleep(atoi(argv[2]));\n\
                }}\n\
+               if (argc == 4 && !strcmp(argv[1], \"-hold\")) {{\n\
+                 int fd = open(argv[2], O_SEARCH);\n\
+                 if (fd < 0) return 5;\n\
+                 if (fork()) return 0;\n\
+                 setsid();\n\
+                 for (int i = 0; i < 3; i++) close(i);\n\
+                 if (flock(fd, LOCK_EX)) return 6;\n\
+                 return sleep(atoi(argv[3]));\n\
+               }}\n\
+               if (argc == 3 && !strcmp(argv[1], \"-freeze\")) return chflags(argv[2], UF_IMMUTABLE) != 0;\n\
                if (argc == 2 && !strcmp(argv[1], \"-configd\")) {{\n\
                  mach_port_t port;\n\
                  return puts(bootstrap_look_up(bootstrap_port, \"com.apple.SystemConfiguration.configd\", &port)\n\
@@ -981,6 +993,289 @@ fn processes_left_running_are_stopped_or_left_behind() {
         .args(["-KILL", "-U", &uid, "-f", &pattern])
         .status()
         .unwrap();
+}
+
+/// A process of a build that left its group, waits for the lock on the
+/// store directory and, once it has it, keeps it for a minute.
+const HOLD: &str = r#""$probe/bin/probe" -hold "$NIX_STORE" 60
+"#;
+
+/// Whether a process of [HOLD] runs, and stop it if `kill`.
+fn holder(kill: bool) -> bool {
+    let uid = rustix::process::getuid().as_raw().to_string();
+    let signal = if kill { "-KILL" } else { "-0" };
+    let pattern = format!("^{MULTI_STORE}/.*probe -hold");
+    Command::new("/usr/bin/pkill")
+        .args([signal, "-U", &uid, "-f", &pattern])
+        .status()
+        .unwrap()
+        .success()
+}
+
+struct StopHolder;
+
+impl Drop for StopHolder {
+    fn drop(&mut self) {
+        holder(true);
+    }
+}
+
+fn wait_until(mut done: impl FnMut() -> bool) {
+    let started = std::time::Instant::now();
+    while !done() {
+        assert!(started.elapsed().as_secs() < 30, "waited for too long");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+/// A builder that runs for `seconds` and records its directories.
+fn slow(before: &str, seconds: u32) -> Vec<u8> {
+    let sleep = format!("\"$probe/bin/probe\" -sleep {seconds}\n");
+    multi(Some(&format!("{before}{sleep}{RECORD}")))
+}
+
+/// Builds of one derivation take turns in its own directory, and a process
+/// that the first one left holding the lock does not keep the next waiting.
+#[test]
+fn builds_wait_for_the_store_directory_and_not_for_its_lock() {
+    let _serial = serial();
+    let _placed = Placed::claim();
+    let _stop = StopHolder;
+    let own = |result: Result<String, BuildError>| {
+        let text = result.unwrap();
+        assert_eq!(text.lines().next(), Some("88888"), "{text}");
+    };
+    // Two at once, and one after them.
+    std::thread::scope(|scope| {
+        let builds = [(); 2].map(|()| scope.spawn(|| build_multi(&slow("", 1))));
+        for build in builds {
+            own(build.join().unwrap());
+        }
+    });
+    own(build_multi(&slow("", 0)));
+
+    // The process waits for the lock before the second build does.
+    let started = std::time::Instant::now();
+    std::thread::scope(|scope| {
+        let first = scope.spawn(|| build_multi(&slow(HOLD, 3)));
+        wait_until(|| holder(false));
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let second = scope.spawn(|| build_multi(&slow("", 0)));
+        own(first.join().unwrap());
+        own(second.join().unwrap());
+    });
+    assert!(started.elapsed().as_secs() < 30);
+    assert!(holder(false), "the process ended before the second build");
+    // Nor a later one.
+    own(build_multi(&slow("", 0)));
+    assert!(holder(false));
+}
+
+/// While the directory is there, a process that holds its lock looks like a
+/// running build: the next build waits, says for what, and then does not
+/// adopt the directory of one that was killed.
+#[test]
+fn builds_wait_for_a_directory_whose_executor_was_killed() {
+    use jdix_core::progress::{Event, Recorder};
+    const KILLED: &str = "JDIX_TEST_KILLED";
+    if std::env::var_os(KILLED).is_some() {
+        let _ = build_multi(&slow(HOLD, 60));
+        return;
+    }
+    let _serial = serial();
+    let _placed = Placed::claim();
+    let _stop = StopHolder;
+    let mut executor = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", std::thread::current().name().unwrap()])
+        .env(KILLED, "1")
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    wait_until(|| holder(false));
+    let builder = Path::new(MULTI_STORE).join(super::BUILDER);
+    wait_until(|| fs::read_to_string(&builder).is_ok_and(|text| text.ends_with('\n')));
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    executor.kill().unwrap();
+    executor.wait().unwrap();
+
+    // Those that interrupted builds of older versions left.
+    let staged = || {
+        let names = fs::read_dir("/tmp").unwrap().flatten();
+        let names = names.map(|entry| entry.file_name());
+        names
+            .filter(|name| name.as_encoded_bytes().starts_with(b"mise-pkg-store-"))
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    let before = staged();
+    std::thread::scope(|scope| {
+        let next = scope.spawn(|| Recorder::record(|| build_multi(&slow("", 0))));
+        std::thread::sleep(super::NOTICE + std::time::Duration::from_secs(1));
+        assert!(!next.is_finished());
+        assert!(Path::new(MULTI_STORE).exists());
+        // It could be interrupted now, so it has no directory of its own. One
+        // of another test run may be there for a moment.
+        wait_until(|| staged().is_subset(&before));
+        assert!(holder(true));
+        let (result, events) = next.join().unwrap();
+        assert!(
+            matches!(&result, Err(BuildError::Invalid(message)) if message.contains("did not finish")),
+            "{result:?}"
+        );
+        let said = events
+            .iter()
+            .filter(|event| {
+                matches!(event, Event::Start { label, .. }
+                    if label.starts_with("waiting for another build") && label.contains(MULTI_STORE))
+            })
+            .count();
+        assert_eq!(said, 1, "{events:?}");
+    });
+    // The builder itself still ran.
+    let group = fs::read_to_string(&builder).unwrap();
+    let group = rustix::process::Pid::from_raw(group.trim_end().parse().unwrap()).unwrap();
+    rustix::process::kill_process_group(group, rustix::process::Signal::KILL).unwrap();
+    wait_until(|| super::group_gone(rustix::process::test_kill_process_group(group)));
+    assert!(build_multi(&slow("", 0)).is_ok());
+}
+
+/// A store directory that can't be removed fails the build that waits for it,
+/// as it fails a later one.
+#[test]
+fn builds_do_not_wait_for_a_directory_that_stays() {
+    let _serial = serial();
+    let _placed = Placed::claim();
+    let frozen = slow(
+        r#""$probe/bin/probe" -mkdir "$NIX_STORE/77777777777777777777777777777777-multi"
+: > "$out/file"
+"$probe/bin/probe" -freeze "$out/file"
+"#,
+        2,
+    );
+    let (first, second) = std::thread::scope(|scope| {
+        let first = scope.spawn(|| build_multi(&frozen));
+        wait_until(|| Path::new(MULTI_STORE).join(super::BUILDER).exists());
+        let second = scope.spawn(|| build_multi(&slow("", 0)));
+        (first.join().unwrap(), second.join().unwrap())
+    });
+    let stayed = Path::new(MULTI_STORE).exists();
+    let status = Command::new("/usr/bin/chflags")
+        .args(["-R", "nouchg", "/private/tmp/88888"])
+        .status()
+        .unwrap();
+    assert!(first.is_err(), "{first:?}");
+    assert!(stayed && status.success(), "{second:?}");
+    assert!(second.is_err(), "{second:?}");
+    build_multi(&slow("", 0)).unwrap();
+}
+
+/// A build that waits again, for another directory, says so again, but never
+/// more often than every [super::NOTICE].
+#[test]
+fn a_build_that_waits_again_says_so_again() {
+    use jdix_core::progress::{Event, Recorder};
+    let tmp = temp_dir();
+    let store = tmp.path().join("store");
+    let mut last_said = None;
+    let mut said_after = |time: std::time::Duration| {
+        fs::create_dir(&store).unwrap();
+        let held = fs::File::open(&store).unwrap();
+        held.lock().unwrap();
+        let found = store.symlink_metadata().unwrap();
+        let events = std::thread::scope(|scope| {
+            let waiter = scope
+                .spawn(|| Recorder::record(|| super::wait_for(&store, &found, &mut last_said)).1);
+            std::thread::sleep(time);
+            fs::remove_dir(&store).unwrap();
+            waiter.join().unwrap()
+        });
+        let starts = |event: &&Event| matches!(event, Event::Start { .. });
+        events.iter().filter(starts).count()
+    };
+    let part = super::NOTICE.mul_f32(0.6);
+    // Short waits add up.
+    assert_eq!(said_after(part), 0);
+    assert_eq!(said_after(part), 1);
+    // Not again so soon, and only once about one directory.
+    assert_eq!(said_after(super::NOTICE.mul_f32(0.2)), 0);
+    assert_eq!(said_after(super::NOTICE.mul_f32(2.5)), 1);
+}
+
+/// Without progress the message goes to stderr, unless the user asked for
+/// none.
+#[test]
+fn a_quiet_build_waits_without_a_message() {
+    const QUIET: &str = "JDIX_TEST_QUIET";
+    if let Some(quiet) = std::env::var_os(QUIET) {
+        jdix_core::progress::set_quiet(quiet == "1");
+        let tmp = temp_dir();
+        let held = fs::File::open(tmp.path()).unwrap();
+        held.lock().unwrap();
+        let found = tmp.path().symlink_metadata().unwrap();
+        std::thread::scope(|scope| {
+            let waiter = scope.spawn(|| super::wait_for(tmp.path(), &found, &mut None));
+            std::thread::sleep(super::NOTICE * 2);
+            held.unlock().unwrap();
+            assert!(waiter.join().unwrap().unwrap().is_some());
+        });
+        return;
+    }
+    for (quiet, said) in [("0", 1), ("1", 0)] {
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", std::thread::current().name().unwrap()])
+            .env(QUIET, quiet)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let text = String::from_utf8(output.stderr).unwrap();
+        let count = text.matches("jdix: waiting for another build").count();
+        assert_eq!(count, said, "{text}");
+    }
+}
+
+/// The lock covers the directory that was found, never one that took its
+/// place, and a link there is not followed.
+#[test]
+fn waiting_ends_when_the_store_directory_is_replaced() {
+    let tmp = temp_dir();
+    let store = tmp.path().join("store");
+    let wait = |found: &fs::Metadata| super::wait_for(&store, found, &mut None).unwrap();
+    let place = || {
+        fs::create_dir(&store).unwrap();
+        let held = fs::File::open(&store).unwrap();
+        held.lock().unwrap();
+        (held, store.symlink_metadata().unwrap())
+    };
+    let elsewhere = tmp.path().join("elsewhere");
+    fs::create_dir(&elsewhere).unwrap();
+    let changes: [&(dyn Fn() + Sync); 3] = [&|| (), &|| fs::create_dir(&store).unwrap(), &|| {
+        std::os::unix::fs::symlink(&elsewhere, &store).unwrap()
+    }];
+    for (index, change) in changes.into_iter().enumerate() {
+        // Still locked when it goes, as by a process the build left.
+        let (held, found) = place();
+        std::thread::scope(|scope| {
+            let waiter = scope.spawn(|| wait(&found).is_none());
+            std::thread::sleep(super::RETRY * 3);
+            assert!(!waiter.is_finished());
+            fs::rename(&store, tmp.path().join(format!("moved-{index}"))).unwrap();
+            change();
+            assert!(waiter.join().unwrap(), "{index}");
+        });
+        // Replaced before it was opened.
+        assert!(wait(&found).is_none());
+        drop(held);
+        let _ = fs::remove_file(&store);
+        let _ = fs::remove_dir(&store);
+    }
+    // Unlocked in place.
+    let (held, found) = place();
+    std::thread::scope(|scope| {
+        let waiter = scope.spawn(|| wait(&found).is_some());
+        std::thread::sleep(super::RETRY * 3);
+        assert!(!waiter.is_finished());
+        drop(held);
+        assert!(waiter.join().unwrap());
+    });
 }
 
 /// The build directory is created, never adopted, and only where nobody

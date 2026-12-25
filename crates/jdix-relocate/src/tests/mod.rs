@@ -34,6 +34,7 @@ mod ocaml;
 mod ocaml_archive;
 mod phar;
 mod sealed;
+mod shared;
 mod shared_strings;
 mod shared_tables;
 mod shell;

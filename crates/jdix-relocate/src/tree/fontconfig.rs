@@ -88,6 +88,18 @@ impl Links {
         }
     }
 
+    /// [Self::check] for a copy of some objects of a closure only, which can't
+    /// tell the caches of the others that got a new name.
+    pub(crate) fn check_alone(&self) -> io::Result<()> {
+        match self.kept.first() {
+            Some((input, _)) => Err(unsupported(format!(
+                "{}: symlink that can lead to a Fontconfig cache of another object",
+                input.display()
+            ))),
+            None => Ok(()),
+        }
+    }
+
     /// Refuses a link that keeps the old name of a cache. Fontconfig only
     /// links to the cache itself, next to the link.
     pub(crate) fn check(&self) -> io::Result<()> {

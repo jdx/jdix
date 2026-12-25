@@ -4,12 +4,19 @@ mod env_code;
 mod env_steering;
 mod file_lock;
 mod links;
+// Shared by the crates of jdix, no public API.
+#[doc(hidden)]
+pub mod ordered;
 mod policy;
 pub mod printable;
 pub mod progress;
 pub mod redact;
 #[cfg(unix)]
 pub mod sealed;
+// Shared by the crates of jdix, no public API.
+#[cfg(unix)]
+#[doc(hidden)]
+pub mod tree;
 
 pub use env_code::{
     CODE_BEARING, CODE_BEARING_PREFIXES, CodeClass, DATA_EXCEPTIONS, EnvPolicy, NUMERIC,

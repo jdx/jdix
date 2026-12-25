@@ -24,6 +24,7 @@ pub mod nix_config;
 pub mod outputs;
 mod projects;
 pub mod realise;
+pub mod share;
 pub mod source;
 pub mod store;
 
