@@ -5,18 +5,18 @@ use std::os::unix::process::ExitStatusExt;
 
 /// Prints the state of the shell that runs it.
 const SHOW: &str = r#"
-trap - DEBUG
+builtin trap - DEBUG
 LC_ALL=C
 echo "$PWD $(builtin umask) $IFS"
-set +o
-shopt -p
-trap -p
-alias -p
-ulimit -Sn
-ulimit -Hn
-declare -f
-declare -F
-for name in "${!STATE_@}" OLDPWD HOME PATH; do declare -p "$name"; done
+builtin set +o
+builtin shopt -p
+builtin trap -p
+builtin alias -p
+builtin ulimit -Sn
+builtin ulimit -Hn
+builtin declare -f
+builtin declare -F
+for name in "${!STATE_@}" OLDPWD HOME PATH; do builtin declare -p "$name"; done
 echo "$DEBUGGED"
 "#;
 
@@ -60,7 +60,7 @@ umask() { echo replaced; }
 printf() { echo replaced; }
 export -f greet
 readonly -f globbed
-alias ll='ls -l "x"'
+alias ll='ls -l "x"' long=$'a\n\'b\' \\\\ "\ntrap -- \'c'
 builtin umask 027
 ulimit -Sn 200
 ulimit -Hn 300
@@ -68,11 +68,20 @@ shopt -s nullglob dotglob
 set -u -o pipefail
 set +e
 trap 'echo "usr $x"' USR1
+trap $'echo \'a\nalias b\'\n\\\\\'\'' USR2
 trap '' HUP
 trap 'DEBUGGED=1' DEBUG
 cd /
 IFS=:
 mise_dev_name=changed
+"#;
+
+/// Functions of these names must not get what the state holds.
+const REPLACE: &str = r#"
+for STATE_NAME in alias declare export set shopt trap typeset ulimit unset; do
+    eval "$STATE_NAME() { echo 'replaced $STATE_NAME'; }"
+done
+builtin export -f declare
 "#;
 
 /// What [terminal::rerun] showed between two lines.
@@ -83,13 +92,23 @@ fn between<'a>(shown: &'a str, start: &str, end: &str) -> &'a str {
 
 #[test]
 fn the_hook_and_the_command_get_the_state_that_setup_left() {
+    check_state(SETUP);
+}
+
+#[test]
+fn functions_of_setup_that_replace_builtins_leave_the_state_alone() {
+    let setup = format!("{SETUP}{REPLACE}");
+    check_state(&setup);
+}
+
+fn check_state(setup: &str) {
     let temp = tempfile::tempdir().unwrap();
     let (mut closure, objects) = fixture(temp.path());
     if !stage_bash_with_cc(temp.path(), &objects[1]) {
         return;
     }
     let Some(shown) = terminal::rerun() else {
-        fs::write(objects[0].path.join("setup"), SETUP).unwrap();
+        fs::write(objects[0].path.join("setup"), setup).unwrap();
         let drv = closure.derivations.get_mut(&closure.drv_path).unwrap();
         drv.json["env"]["shellHook"] = json!(SHOW);
         let plan = DevShellPlan::new(&closure, &objects).unwrap();
@@ -206,10 +225,20 @@ fn a_command_runs_only_after_a_complete_setup() {
 
 /// Set in the process that runs [shows_what_setup_left]'s body.
 const FILES: &str = "JDIX_TEST_SETUP_FILES";
+/// How many files that process has in a snapshot, if any.
+const SNAPSHOT: &str = "JDIX_TEST_SNAPSHOT_FILES";
 
 /// Run `script` after `setup`, and return the status and what that printed.
 fn after(setup: &str, script: &str) -> (Option<i32>, String) {
-    let output = Command::new(std::env::current_exe().unwrap())
+    after_with(0, setup, script)
+}
+
+/// The same with `files` in a snapshot, and with the usual limit of open files.
+fn after_with(files: usize, setup: &str, script: &str) -> (Option<i32>, String) {
+    let output = Command::new("/usr/bin/prlimit")
+        .args(["--nofile=1024:1024", "--"])
+        .arg(std::env::current_exe().unwrap())
+        .env(SNAPSHOT, files.to_string())
         .args(["--exact", "--include-ignored", "--nocapture"])
         .arg("state::shows_what_setup_left")
         .env(FILES, format!("{setup}\0{script}").replace('\0', "\u{1}"))
@@ -231,7 +260,7 @@ fn shows_what_setup_left() {
     assert!(stage_bash_with_cc(temp.path(), &objects[1]));
     let busybox = std::env::var_os("MISE_PKG_TEST_STATIC_SH").unwrap();
     for name in [
-        "busybox", "ls", "stat", "cat", "mkdir", "ln", "chmod", "mkfifo", "sleep", "cp",
+        "busybox", "ls", "stat", "cat", "mkdir", "ln", "chmod", "mkfifo", "sleep", "cp", "wc",
     ] {
         let path = objects[2].path.join("bin").join(name);
         fs::copy(&busybox, &path).unwrap();
@@ -243,10 +272,19 @@ fn shows_what_setup_left() {
     drv.json["env"]["passAsFile"] = json!("MESSAGE");
     drv.json["env"]["shellHook"] = json!("true");
     let plan = DevShellPlan::new(&closure, &objects).unwrap();
-    let status = plan
-        .status_trusted_with_hook(&["/bin/sh", "-c", script])
-        .unwrap();
-    assert_eq!(status.code(), Some(0));
+    let command = ["/bin/sh", "-c", script];
+    let names: Vec<_> = (0..std::env::var(SNAPSHOT).unwrap().parse().unwrap())
+        .map(|name: usize| name.to_string())
+        .collect();
+    let status = if names.is_empty() {
+        plan.status_trusted_with_hook(&command)
+    } else {
+        let files = names.iter().map(|name| (&**name, &b"x"[..], false));
+        let nar = nar_from_files(files).unwrap();
+        let source = LargeSource::verify(&nar, &nar_hash(&nar)).unwrap();
+        plan.status_trusted_in_snapshot_with_hook(&command, &source, Path::new("."))
+    };
+    assert_eq!(status.unwrap().code(), Some(0));
 }
 
 #[test]
@@ -314,6 +352,15 @@ fn too_many_files_of_setup_are_all_left_out_with_a_warning() {
             "for i in {1..70}; do cat $nativeBuildInputs/bin/busybox; done > /build/large",
             "64 MiB",
         ),
+        // Neither shows in the number of files.
+        (
+            "echo changed > \"$MESSAGEPath\"; for i in {1..70}; do cat $nativeBuildInputs/bin/busybox; done > /build/env-vars",
+            "64 MiB",
+        ),
+        (
+            "mkdir /build/env-vars; for ((i = 0; i < 260; i++)); do : > /build/env-vars/$i; done",
+            "more than 256 entries",
+        ),
     ] {
         let (code, shown) = after(setup, script);
         assert_eq!(code, Some(0), "{shown}");
@@ -326,6 +373,21 @@ fn too_many_files_of_setup_are_all_left_out_with_a_warning() {
     let (code, shown) = after(setup, script);
     assert_eq!(code, Some(0), "{shown}");
     assert!(!shown.contains("warning"), "{shown}");
+}
+
+#[test]
+#[ignore = "requires Linux Bubblewrap, a C compiler and MISE_PKG_TEST_STATIC_SH pointing to a trusted static BusyBox"]
+fn files_of_setup_leave_room_for_those_of_the_project() {
+    let setup = "for ((i = 0; i < 200; i++)); do echo $i > /build/$i; done";
+    let script = "test $(ls /workspace | wc -l) = $FILES && ls /build";
+    for (files, kept) in [(100, true), (400, false)] {
+        let setup = format!("{setup}; export FILES={files}");
+        let (code, shown) = after_with(files, &setup, script);
+        assert_eq!(code, Some(0), "{shown}");
+        assert_eq!(shown.contains("\n199\n"), kept, "{shown}");
+        let warning = "open files than the limit of 1024";
+        assert_eq!(shown.contains(warning), !kept, "{shown}");
+    }
 }
 
 #[test]

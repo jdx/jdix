@@ -769,21 +769,7 @@ impl DevShellPlan {
             return Ok(output.status);
         }
         let (state, entries) = state::parse(&output.stdout)?;
-        let files = left
-            .ok_or_else(state::incomplete)?
-            .and_then(|files| files.check());
-        let files = files
-            .inspect_err(|reason| {
-                // Those that the derivation declares are there again.
-                if entries > self.plan.build_files.len() {
-                    let _paused = jdix_core::progress::pause();
-                    eprintln!(
-                        "warning: the hook and the command run without the files that setup \
-                         left in /build: {reason}"
-                    );
-                }
-            })
-            .ok();
+        let left = left.ok_or_else(state::incomplete)?;
         let (before, after) = match (&checkout, hook) {
             (Some(checkout), _) if checkout.libraries.is_some() => {
                 (READ_LIBRARIES, EXPORT_LIBRARIES)
@@ -791,12 +777,34 @@ impl DevShellPlan {
             (_, Some(_)) => ("", HOOK),
             _ => ("", ""),
         };
-        let command = Script {
-            text: format!("{before}{ENTER}{}{LEAVE}{after}{EXEC}", state::RESTORE),
-            data: Some([hook.unwrap_or_default().as_bytes(), b"\0", state].concat()),
-            files,
+        let run = |files| {
+            let command = Script {
+                text: format!("{before}{ENTER}{}{LEAVE}{after}{EXEC}", state::RESTORE),
+                data: Some([hook.unwrap_or_default().as_bytes(), b"\0", state].concat()),
+                files,
+            };
+            self.launch(checkout.as_ref(), command, argv, Command::status)
         };
-        self.launch(checkout, command, argv, Command::status)
+        let reason = match left.read().and_then(files::Files::check) {
+            Ok(files) if files.is_empty() => return run(None),
+            // The project can leave too little room for them. Setup has run, so
+            // go on without them then.
+            Ok(files) => match run(Some(files)) {
+                Err(error) if !error.may_have_launched() && error.snapshot_cleanup().is_none() => {
+                    error.to_string()
+                }
+                result => return result,
+            },
+            Err(reason) => reason,
+        };
+        if left.left_more(&self.plan.build_files, entries) {
+            let _paused = jdix_core::progress::pause();
+            eprintln!(
+                "warning: the hook and the command run without the files that setup left in \
+                 /build: {reason}"
+            );
+        }
+        run(None)
     }
 
     fn invoke<T: CommandOutcome>(
@@ -807,7 +815,8 @@ impl DevShellPlan {
         run: impl FnOnce(&mut Command) -> std::io::Result<T>,
     ) -> Result<T, BuildError> {
         check_command(argv)?;
-        self.launch(checkout, script(hook.map(Hook::Run), "", EXEC)?, argv, run)
+        let script = script(hook.map(Hook::Run), "", EXEC)?;
+        self.launch(checkout.as_ref(), script, argv, run)
     }
 
     /// Like [Self::capture_env], over a durable relocated copy of the inputs
@@ -896,7 +905,7 @@ impl DevShellPlan {
     /// is raised before anything starts.
     fn launch<T: CommandOutcome>(
         &self,
-        checkout: Option<Checkout<'_>>,
+        checkout: Option<&Checkout<'_>>,
         script: Script,
         argv: &[impl AsRef<OsStr>],
         run: impl FnOnce(&mut Command) -> std::io::Result<T>,
@@ -907,7 +916,7 @@ impl DevShellPlan {
     /// Like [Self::launch], and Bubblewrap writes about its processes to `info`.
     fn launch_with<T: CommandOutcome>(
         &self,
-        checkout: Option<Checkout<'_>>,
+        checkout: Option<&Checkout<'_>>,
         script: Script,
         info: Option<&std::fs::File>,
         argv: &[impl AsRef<OsStr>],
@@ -917,8 +926,8 @@ impl DevShellPlan {
         let etc = tempfile::tempdir()?;
         StorePlan::write_etc(etc.path())?;
         let (root, cwd, libraries) = match checkout {
-            Some(checkout) => (Some(checkout.root), checkout.cwd, checkout.libraries),
-            None => (None, PathBuf::from("/build"), None),
+            Some(checkout) => (Some(&checkout.root), &*checkout.cwd, checkout.libraries),
+            None => (None, Path::new("/build"), None),
         };
         // Keep the private lower tree alive until the child has exited.
         // The script, its name, both directories and the library paths.
@@ -968,7 +977,7 @@ struct Script {
 #[cfg(target_os = "linux")]
 struct SetupRun {
     output: Output,
-    left: Option<Result<files::Files, String>>,
+    left: Option<files::Setup>,
 }
 
 /// Run `command` with [state::BEFORE], and copy what setup prints to stderr
@@ -1008,7 +1017,7 @@ fn run_setup(command: &mut Command, info: &std::fs::File) -> std::io::Result<Set
     }
     let (status, stdout, setup) = result?;
     Ok(SetupRun {
-        left: setup.filter(|_| status.success()).map(files::Setup::read),
+        left: setup,
         output: Output {
             status,
             stdout,

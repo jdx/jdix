@@ -37,7 +37,7 @@ pub(super) const RECORD: &str = r#"
     builtin shopt -u nullglob
     # stdenv writes this one for every shell.
     mise_dev_count=${#mise_dev_files[@]}
-    [[ ! -e /build/env-vars ]] || mise_dev_count=$((mise_dev_count - 1))
+    [[ ! -f /build/env-vars ]] || mise_dev_count=$((mise_dev_count - 1))
 } >&2
 builtin printf 'unset -v mise_dev_state\n' || builtin exit 125
 # `compgen` is missing from Bash built without programmable completion, as
@@ -79,11 +79,26 @@ builtin printf '%s\n' "$mise_dev_options"
 # Functions can only be read again with the patterns that they use, and without
 # aliases. From here on they can replace what isn't called as a builtin.
 builtin printf 'shopt -s extglob\n'
-builtin declare -f
+mise_dev_names=()
+mise_dev_kind=
 while IFS= builtin read -r mise_dev_line; do
-    [[ $mise_dev_line == "declare -f "* ]] || builtin printf '%s\n' "$mise_dev_line"
+    case $mise_dev_line in
+    '') ;;
+    *' declare') mise_dev_kind=$mise_dev_line ;;
+    *) mise_dev_names[${#mise_dev_names[@]}]=${mise_dev_line##* } ;;
+    esac
 done <<< "$(builtin declare -F)"
-builtin alias -p
+[[ ${#mise_dev_names[@]} == 0 ]] || builtin declare -f -- "${mise_dev_names[@]}"
+# Bash also prints the attributes of a function, with a `declare` that a
+# function of this name would get. So that one comes last and without them.
+if [[ -n $mise_dev_kind ]]; then
+    mise_dev_line=$(builtin declare -f declare)
+    [[ $mise_dev_line != *$'\n'"$mise_dev_kind" ]] || mise_dev_line=${mise_dev_line%$'\n'*}
+    builtin printf '%s\n' "$mise_dev_line"
+fi
+while IFS= builtin read -r mise_dev_line; do
+    [[ $mise_dev_line == "declare -f "* ]] || builtin printf 'builtin %s\n' "$mise_dev_line"
+done <<< "$(builtin declare -F)"
 # Such as `open files  (-n) 1024`. The soft limits come first, as in `before`.
 if [[ $mise_dev_before != *$'\n'"$mise_dev_limits" ]]; then
     mise_dev_kind=S
@@ -104,7 +119,22 @@ while IFS= builtin read -r mise_dev_line; do
 done <<< "$mise_dev_shopts"
 [[ $'\n'$mise_dev_shopts$'\n' == *$'\n''shopt -s extglob'$'\n'* ]] ||
     builtin printf 'builtin shopt -u extglob\n'
-builtin printf '%s\n' "$mise_dev_traps"
+# These have a quoted text that can take several lines, but only the first one
+# is a command. Each quote in the text shows as four characters.
+mise_dev_quote="'\\''"
+mise_dev_inside=
+while IFS= builtin read -r mise_dev_line; do
+    if [[ -n $mise_dev_inside || -z $mise_dev_line ]]; then
+        builtin printf '%s\n' "$mise_dev_line"
+    else
+        builtin printf 'builtin %s\n' "$mise_dev_line"
+    fi
+    mise_dev_line=${mise_dev_line//"$mise_dev_quote"/}
+    while [[ $mise_dev_line == *\'* ]]; do
+        mise_dev_line=${mise_dev_line#*\'}
+        [[ -n $mise_dev_inside ]] && mise_dev_inside= || mise_dev_inside=1
+    done
+done <<< "$(builtin alias -p)"$'\n'"$mise_dev_traps"
 [[ $mise_dev_posix != posix ]] || builtin printf 'builtin set -o posix\n'
 for mise_dev_line in T E f v x u e; do
     [[ $mise_dev_flags != *$mise_dev_line* ]] || builtin printf 'builtin set -%s\n' "$mise_dev_line"
@@ -129,8 +159,8 @@ done < /proc/self/environ
 unset -v mise_dev_name
 set +e
 builtin eval -- "$mise_dev_state"
-[[ ${mise_dev_state-} == done ]] || exit 125
-unset -v mise_dev_state
+[[ ${mise_dev_state-} == done ]] || builtin exit 125
+builtin unset -v mise_dev_state
 "#;
 
 /// The state in the output of [RECORD], if that is complete, and how many

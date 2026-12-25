@@ -5,7 +5,7 @@
 //! processes are gone. So no file is ever in a directory of the host, and the
 //! kernel frees them all if jdix is killed.
 
-use super::{Command, Launcher, dev_file};
+use super::{BuildError, Command, Launcher, dev_file};
 use command_fds::FdMapping;
 use rustix::fs::{
     AtFlags, Dir, FileType, Mode, OFlags, ResolveFlags, chmodat, fchmod, openat, openat2,
@@ -15,14 +15,14 @@ use rustix::io::Errno;
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{self, Seek};
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 /// Each file needs a descriptor until the sandbox has started, and many
-/// systems allow 1024. A snapshot can need half of them.
+/// systems allow 1024. [check_descriptors] counts what else needs one.
 pub(crate) const MAX_ENTRIES: usize = 256;
 /// Both copies are in memory for as long as the command runs.
 pub(crate) const MAX_BYTES: u64 = 64 << 20;
@@ -91,18 +91,80 @@ impl Setup {
 
     /// What is in `/build`, or why it can't be handed on. Call [Self::wait]
     /// first.
-    pub(crate) fn read(self) -> Result<Files, String> {
-        let unreadable = |error: io::Error| format!("they can't be read ({error})");
-        let build = self.build.map_err(unreadable)?;
+    pub(crate) fn read(&self) -> Result<Files, String> {
+        let unreadable = |error: &io::Error| format!("they can't be read ({error})");
+        let build = self.build.as_ref().map_err(unreadable)?;
         // Setup can have changed the mode. Each sandbox starts with this one.
-        fchmod(&build, Mode::RWXU).map_err(|error| unreadable(error.into()))?;
-        read(&build).map_err(|error| match error {
-            Some(error) => unreadable(error),
+        fchmod(build, Mode::RWXU).map_err(|error| unreadable(&error.into()))?;
+        read(build).map_err(|error| match error {
+            Some(error) => unreadable(&error),
             None => format!(
                 "there are more than {MAX_ENTRIES} entries or {} MiB",
                 MAX_BYTES >> 20
             ),
         })
+    }
+
+    /// Whether setup left more than the `declared` files as they were and
+    /// stdenv's `env-vars`, which it writes for every shell. If that can't be
+    /// seen here, it counts as more if the shell `listed` anything else.
+    pub(crate) fn left_more(&self, declared: &[(String, String)], listed: usize) -> bool {
+        match &self.build {
+            Ok(build) => left_more(build, declared).unwrap_or(true),
+            Err(_) => listed > 0,
+        }
+    }
+}
+
+fn left_more(build: &OwnedFd, declared: &[(String, String)]) -> io::Result<bool> {
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let dir = openat(build, ".", flags | OFlags::DIRECTORY, Mode::empty())?;
+    for entry in Dir::read_from(&dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if matches!(name.to_bytes(), b"." | b"..") {
+            continue;
+        }
+        let stat = statat(&dir, name, AtFlags::SYMLINK_NOFOLLOW)?;
+        if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
+            return Ok(true);
+        }
+        if name.to_bytes() == b"env-vars" {
+            continue;
+        }
+        let text = declared
+            .iter()
+            .find(|(file, _)| file.as_bytes() == name.to_bytes())
+            .map(|(_, text)| text.as_bytes())
+            .filter(|text| text.len() as u64 == stat.st_size as u64);
+        let Some(text) = text else { return Ok(true) };
+        let mut found = vec![0; text.len()];
+        File::from(openat(&dir, name, flags, Mode::empty())?).read_exact_at(&mut found, 0)?;
+        if found != text {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Refuse `mappings` that the child couldn't make. It moves those that are in
+/// the way of others above all of them first.
+pub(super) fn check_descriptors(mappings: &[FdMapping]) -> Result<(), BuildError> {
+    use rustix::process::{Resource, getrlimit};
+    /// For what other threads and starting a program open.
+    const RESERVE: u64 = 32;
+    let highest = mappings
+        .iter()
+        .map(|mapping| mapping.parent_fd.as_raw_fd().max(mapping.child_fd))
+        .max()
+        .unwrap_or(0);
+    match getrlimit(Resource::Nofile).current {
+        Some(limit) if highest as u64 + mappings.len() as u64 + RESERVE > limit => {
+            Err(BuildError::Unsupported(format!(
+                "they need more open files than the limit of {limit}"
+            )))
+        }
+        _ => Ok(()),
     }
 }
 
@@ -181,6 +243,10 @@ fn read(root: &OwnedFd) -> Result<Files, Option<io::Error>> {
 }
 
 impl Files {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
     /// Whether Bubblewrap can make them all: before 0.5.0 it can't give a file
     /// a mode, so programs would lose theirs.
     fn fits(&self, modes: bool) -> bool {

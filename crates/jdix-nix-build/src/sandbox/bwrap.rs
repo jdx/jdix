@@ -1292,7 +1292,7 @@ impl StorePlan {
     pub(crate) fn dev_command(
         &self,
         etc: &Path,
-        checkout: Option<Workspace<'_>>,
+        checkout: Option<&Workspace<'_>>,
         data: ShellData<'_>,
         libraries: Option<&crate::DevShellLibraries>,
         more: usize,
@@ -1302,7 +1302,7 @@ impl StorePlan {
         let launcher = &Launcher::ask();
         let mut overlay = Command::new(LAUNCHER);
         let mut lower = None;
-        if let Some(Workspace::Snapshot(source)) = &checkout
+        if let Some(Workspace::Snapshot(source)) = checkout
             && source.entries().nth(512 + 1).is_some()
         {
             require_options(launcher, &overlay, &["--overlay-src", "--tmp-overlay"])?;
@@ -1310,14 +1310,8 @@ impl StorePlan {
         }
         let staged = lower.is_some().then_some(&overlay);
         let command = launch(launcher, None, &self.objects(), |closure| {
-            let mut launch = self.dev_launch(
-                launcher,
-                checkout.as_ref(),
-                staged,
-                data,
-                libraries,
-                closure,
-            )?;
+            let mut launch =
+                self.dev_launch(launcher, checkout, staged, data, libraries, closure)?;
             launch.command = self.command(launcher, launch.command, etc);
             launch.more += more;
             Ok(launch)
@@ -1426,6 +1420,9 @@ impl StorePlan {
         }
         if closure == Closure::View {
             sandbox.args(["--remount-ro", "/nix/store"]);
+        }
+        if data.files.is_some() {
+            files::check_descriptors(&mappings)?;
         }
         Ok(Launch {
             command: sandbox,

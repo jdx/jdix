@@ -1052,7 +1052,7 @@ mod tests {
             let (mut command, _) = plan
                 .dev_command(
                     &etc,
-                    Some(Workspace::ReadOnly(root)),
+                    Some(&Workspace::ReadOnly(root)),
                     shell_data(hook),
                     None,
                     1,
@@ -1276,7 +1276,7 @@ mod tests {
             };
             let (mut command, lower) = plan.dev_command(
                 &etc,
-                Some(checkout),
+                Some(&checkout),
                 Default::default(),
                 libraries,
                 more + 1,

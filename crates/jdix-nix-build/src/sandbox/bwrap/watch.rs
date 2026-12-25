@@ -360,7 +360,7 @@ mod tests {
                 let checkout = Workspace::ReadOnly(fs::File::open(root).unwrap().into());
                 let made = plan.dev_command(
                     &root.join("etc"),
-                    Some(checkout),
+                    Some(&checkout),
                     Default::default(),
                     None,
                     1,
