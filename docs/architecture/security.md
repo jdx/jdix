@@ -239,7 +239,7 @@ For `--offline`, `jdix` also keeps the signed metadata (narinfo) of these object
 - **What it shows:** Only the fields that `jdix` needs, without the address of the cache. The signature line names the key, though, and that is often the cache's host (such as `cache.nixos.org-1`).
 - **Removal:** The automatic collection removes the files with their objects.
 
-If the contents of an object are wrong, jdix says so, removes it and downloads it again before it builds anything. Offline, it stops with an error instead.
+If the contents of an object are wrong, jdix says so, removes it and downloads it again before it builds anything. With `--offline`, only a cache on this machine (`file://`) can replace it. Without one, jdix stops with an error.
 
 ### Finished downloads
 

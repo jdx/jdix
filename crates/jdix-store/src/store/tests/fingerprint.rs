@@ -65,6 +65,19 @@ impl Fixture {
     }
 }
 
+/// Make every directory in the tree writable, for edits and for cleaning up.
+fn make_writable(path: &Path, depth: usize) -> io::Result<()> {
+    assert!(depth <= 4 * crate::nar::MAX_DEPTH);
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    for entry in fs::read_dir(path)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            make_writable(&entry.path(), depth + 1)?;
+        }
+    }
+    Ok(())
+}
+
 impl Drop for Fixture {
     fn drop(&mut self) {
         let _ = make_writable(&self.store, 0);
@@ -1218,6 +1231,35 @@ fn an_interrupted_removal_leaves_no_object() {
         .map(|entry| entry.unwrap().file_name())
         .collect();
     assert_eq!(names, [NAME]);
+}
+
+/// An edit can make an object deeper than any that an install accepts. It goes
+/// all the same, at once or after an interruption, and nothing that a link in
+/// it points to does.
+#[test]
+fn a_damaged_object_of_any_depth_is_removed() {
+    let fixture = Fixture::new();
+    let root = format!("{PREFIX}{NAME}");
+    let outside = tempfile::tempdir().unwrap();
+    fs::write(outside.path().join("file"), "mine").unwrap();
+    for interrupted in [false, true] {
+        fs::set_permissions(fixture.object(), fs::Permissions::from_mode(0o755)).unwrap();
+        let mut path = fixture.object();
+        for _ in 0..3 * crate::nar::MAX_DEPTH {
+            path.push("d");
+            fs::create_dir(&path).unwrap();
+        }
+        std::os::unix::fs::symlink(outside.path(), path.join("link")).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o555)).unwrap();
+        // Still too deep for anything that reads it as an object.
+        assert!(fixture.install().is_err());
+        CRASH_REMOVING.set(interrupted);
+        let removed = remove_damaged(&fixture.store, &root);
+        assert_eq!(removed.is_err(), interrupted, "{removed:?}");
+        assert_eq!(fixture.reuse().unwrap(), 0);
+        assert_eq!(fs::read_dir(&fixture.store).unwrap().count(), 1);
+    }
+    assert!(outside.path().join("file").exists());
 }
 
 /// Removal waits for an install that holds the store, as in another process.
