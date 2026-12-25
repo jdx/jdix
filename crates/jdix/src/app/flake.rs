@@ -4,6 +4,7 @@ use super::flakeref;
 
 use super::source::{self, Flake};
 use super::{Context, Error, Result};
+use jdix_core::printable::{printable_lines, printable_text};
 use jdix_flake::http::redact_text;
 use jdix_nix_eval::verified::{Attribute, AttributeRequest};
 use jdix_nix_eval::{CompatibilityTarget, Expression};
@@ -162,6 +163,7 @@ fn input_tree(
         let last = i + 1 == count;
         let branch = if last { "└───" } else { "├───" };
         let child = format!("{prefix}{}", if last { "    " } else { "│   " });
+        let name = printable_text(name);
         match target {
             Value::String(key) => {
                 let locked = &lock["nodes"][key.as_str()]["locked"];
@@ -169,7 +171,8 @@ fn input_tree(
                     .as_u64()
                     .map(|t| format!(" ({})", local_time(t)))
                     .unwrap_or_default();
-                let _ = writeln!(out, "{prefix}{branch}{name}: {}{date}", locked_url(locked));
+                let url = printable_text(&locked_url(locked));
+                let _ = writeln!(out, "{prefix}{branch}{name}: {url}{date}");
                 if seen.insert(key.clone()) {
                     input_tree(lock, key, &child, out, seen);
                     seen.remove(key);
@@ -180,7 +183,7 @@ fn input_tree(
                 let _ = writeln!(
                     out,
                     "{prefix}{branch}{name} follows input '{}'",
-                    path.join("/")
+                    printable_text(&path.join("/"))
                 );
             }
             _ => {}
@@ -224,10 +227,14 @@ pub fn metadata(ctx: &Context, cmd: FlakeMetadata) -> Result<()> {
         return Ok(());
     }
     let mut text = String::new();
-    let _ = writeln!(text, "Resolved URL:  {}", flake.url());
-    let _ = writeln!(text, "Locked URL:    {}", flake.locked_url());
+    let _ = writeln!(text, "Resolved URL:  {}", printable_text(&flake.url()));
+    let _ = writeln!(
+        text,
+        "Locked URL:    {}",
+        printable_text(&flake.locked_url())
+    );
     if let Some(d) = &description {
-        let _ = writeln!(text, "Description:   {d}");
+        let _ = writeln!(text, "Description:   {}", printable_lines(d));
     }
     let _ = writeln!(text, "Path:          {path}");
     match &flake.git {
@@ -301,9 +308,16 @@ let
 in builtins.mapAttrs classify outputs
 "#;
 
-/// The text a leaf shows after its name, by top-level category.
+/// The text a leaf shows after its name, by top-level category. A description can
+/// have several lines.
 fn leaf_text(category: &str, node: &Value) -> String {
-    let s = |key: &str| node[key].as_str().unwrap_or_default().to_owned();
+    let s = |key: &str| {
+        let text = node[key].as_str().unwrap_or_default();
+        match key {
+            "description" => printable_lines(text),
+            _ => printable_text(text),
+        }
+    };
     match node["t"].as_str().unwrap_or_default() {
         "drv" => match category {
             "devShells" | "devShell" => format!("development environment '{}'", s("name")),
@@ -390,21 +404,18 @@ impl Show {
     }
 
     fn label(&mut self, category: &str, path: &[&str], node: &Value) -> String {
-        let name = path.last().copied().unwrap_or_default();
+        let name = printable_text(path.last().copied().unwrap_or_default());
+        let path = printable_text(&path.join("."));
         match node["t"].as_str().unwrap_or_default() {
-            "set" => name.to_owned(),
+            "set" => name,
             "omitted" => {
-                self.warnings.push(format!(
-                    "{} omitted (use '--all-systems' to show)",
-                    path.join(".")
-                ));
+                self.warnings
+                    .push(format!("{path} omitted (use '--all-systems' to show)"));
                 format!("{name} omitted (use '--all-systems' to show)")
             }
             "legacy" => {
-                self.warnings.push(format!(
-                    "{} omitted (use '--legacy' to show)",
-                    path.join(".")
-                ));
+                self.warnings
+                    .push(format!("{path} omitted (use '--legacy' to show)"));
                 format!("{name} omitted (use '--legacy' to show)")
             }
             _ => format!("{name}: {}", leaf_text(category, node)),
@@ -448,7 +459,7 @@ pub fn show(ctx: &Context, cmd: FlakeShow) -> Result<()> {
         }
         writeln!(out, "{}", super::sorted(json))?;
     } else {
-        writeln!(out, "{}", flake.locked_url())?;
+        writeln!(out, "{}", printable_text(&flake.locked_url()))?;
         write!(out, "{}", show.text)?;
     }
     Ok(())
@@ -1146,6 +1157,63 @@ mod tests {
         // file between its fork and its exec, which closes it. The
         // watchdog bounds the wait.
         rustix::fs::flock(&other, rustix::fs::FlockOperation::LockExclusive).unwrap();
+    }
+
+    #[test]
+    fn names_from_a_flake_do_not_control_the_terminal() {
+        let _watchdog = crate::app::watchdog::Watchdog::start();
+        let (name, shown) = ("a\u{1b}[2J\nb\u{202e}", r"a\u{1b}[2J\u{a}b\u{202e}");
+        let lock = json!({
+            "nodes": {
+                "a": {"locked": {"type":"github","owner":name,"repo":"a"}, "inputs": {name: [name, "b"]}},
+                "root": {"inputs": {name: "a"}}
+            },
+            "root": "root", "version": 7
+        });
+        assert_eq!(
+            inputs_text(&lock),
+            format!(
+                "Inputs:\n└───{shown}: github:{shown}/a\n    └───{shown} follows input '{shown}/b'\n"
+            )
+        );
+
+        let mut show = Show {
+            text: String::new(),
+            warnings: Vec::new(),
+        };
+        let lines = "one\n\ttwo\u{1b}[2J";
+        let tree = json!({"t": "set", "children": {
+            name: {"t": "set", "children": {
+                "1": {"t": "omitted"},
+                "2": {"t": "legacy"},
+                "3": {"t": "drv", "name": name, "description": lines},
+                "4": {"t": "app", "description": lines},
+                "5": {"t": "template", "description": lines},
+            }},
+        }});
+        let json = show.node("", &[], &tree, "");
+        assert_eq!(
+            show.text,
+            format!(
+                "└───{shown}\n    \
+                 ├───1 omitted (use '--all-systems' to show)\n    \
+                 ├───2 omitted (use '--legacy' to show)\n    \
+                 ├───3: package '{shown}'\n    \
+                 ├───4: app: one\n\ttwo\\u{{1b}}[2J\n    \
+                 └───5: template: one\n\ttwo\\u{{1b}}[2J\n"
+            )
+        );
+        assert_eq!(
+            show.warnings,
+            [
+                format!("{shown}.1 omitted (use '--all-systems' to show)"),
+                format!("{shown}.2 omitted (use '--legacy' to show)"),
+            ]
+        );
+        // Other programs read this.
+        assert_eq!(json[name]["3"]["name"], name);
+        assert_eq!(json[name]["3"]["description"], lines);
+        assert_eq!(json[name]["4"]["description"], lines);
     }
 
     #[test]

@@ -448,25 +448,7 @@ pub(super) fn shell_word(text: &str) -> String {
     {
         text.to_owned()
     } else if text.contains(|c: char| c.is_control() || reorders(c)) {
-        // Print no terminal controls, in a form that Bash, zsh and fish all
-        // read back.
-        let mut word = String::from("\"$(printf '");
-        for c in text.chars() {
-            match c {
-                '%' => word += "%%",
-                c if matches!(c, '\'' | '\\' | '!') || c.is_control() || reorders(c) => {
-                    for byte in c.encode_utf8(&mut [0; 4]).bytes() {
-                        word += &format!("\\{byte:03o}");
-                    }
-                }
-                c => word.push(c),
-            }
-        }
-        // `$(..)` drops a newline at the end. Only paths have one.
-        if text.ends_with('\n') {
-            word.push('/');
-        }
-        word + "')\""
+        jdix_core::printable::shell_quoted(text)
     } else {
         devenv::quote(text)
     }

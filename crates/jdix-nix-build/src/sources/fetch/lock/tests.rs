@@ -691,6 +691,20 @@ fn prefetches_a_github_revision() {
 }
 
 #[test]
+fn a_prefetch_message_escapes_the_reference() {
+    let prefetched = Prefetched {
+        locked: serde_json::json!({"type": "tarball", "url": "https://h/a\u{1b}[2J\nb\u{202e}.tar"}),
+        original: serde_json::json!({}),
+        nar_hash: "sha256-x".into(),
+        store_path: "/nix/store/x-source".into(),
+    };
+    let message = prefetched.message();
+    let start = r"Downloaded 'https://h/a\u{1b}[2J\u{a}b\u{202e}.tar' to ";
+    assert!(message.starts_with(start), "{message:?}");
+    assert!(prefetched.json().contains(r"/a\u001b[2J\nb"));
+}
+
+#[test]
 fn fetches_a_github_flake_with_self_metadata() {
     use jdix_nix_eval::verified::{Attribute, AttributeRequest};
 
