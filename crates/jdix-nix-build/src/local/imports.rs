@@ -244,14 +244,14 @@ impl LocalFlake {
             // The evaluator reports a read of an output with Nix's message.
             let root = self.bound_source(inputs)?;
             return inputs.resolve_installable_at(
-                &root,
-                &self.flake_dir,
+                (&root, &self.flake_dir),
                 system,
                 installable,
                 SourceOptions {
                     fetcher,
                     ..self.source_options()
                 },
+                self.accept_replaced,
                 |err| err,
             );
         }
@@ -297,7 +297,8 @@ impl LocalFlake {
                     &self.lock,
                     root,
                     &self.flake_dir,
-                    AvailableInputs::new(sources, inputs.unavailable()),
+                    AvailableInputs::new(sources, inputs.unavailable())
+                        .accept_replaced(self.accept_replaced),
                     system,
                     installable,
                     SourceOptions {

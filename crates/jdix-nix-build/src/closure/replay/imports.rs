@@ -276,7 +276,7 @@ impl<'a> DerivationImports<'a> {
         let mut fetched = super::borrow_fetched(&owned);
         if let Some(fetches) = self.fetches {
             for (path, nar) in fetches.sources(producer)? {
-                fetched.entry(path).or_insert(nar);
+                fetched.entry(path).or_insert(nar.into());
             }
         }
         let target = Target::source(producer)?;

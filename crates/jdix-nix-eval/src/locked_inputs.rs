@@ -21,6 +21,7 @@ mod forge;
 mod git;
 mod mismatch;
 mod release;
+mod replaced;
 mod source;
 mod trees;
 mod wire;
@@ -37,25 +38,26 @@ pub const MAX_LOCK_BYTES: usize = 256 * 1024;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-pub use declarations::{ignored_setting, reconcile};
 #[cfg(feature = "verified-sources")]
-pub(crate) use declarations::{output_argument_names, requests_submodules};
+pub(crate) use declarations::{Replaced, output_argument_names, requests_submodules};
+pub use declarations::{ignored_setting, reconcile};
 pub use download::{canonical_download_url, names_archive, same_download_url, same_typed_url};
 #[cfg(feature = "verified-sources")]
-pub use fetch::{AvailablePins, fetch_available_pins};
+pub use fetch::{AvailablePins, fetch_available_pins, fetch_available_pins_with};
 pub use fetch::{FetchPin, Location, fetch_pins};
 #[cfg(feature = "verified-sources")]
 pub(crate) use fetch::{KeptHash, KeptSource, kept_hashes};
 pub use forge::{ForeignHost, forge_host, forge_path};
 pub use mismatch::{InputMismatch, InputSource};
 pub use release::nixos_release_path;
+pub use replaced::{ReplacedInput, replaced_input_warnings, replaced_inputs};
 #[cfg(feature = "verified-sources")]
 pub(crate) use source::sha256_sri as valid_nar_hash;
 pub use source::{Forge, Source, flake_directory};
 pub(crate) use trees::Prepared;
 #[cfg(feature = "verified-sources")]
 pub use trees::withheld;
-pub use trees::{FlakeInput, reconcile_all, reconcile_all_with_overrides};
+pub use trees::{FlakeInput, reconcile_all, reconcile_all_with, reconcile_all_with_overrides};
 #[cfg(feature = "verified-sources")]
 pub(crate) use trees::{RootTree, Spelling, check_archives};
 
@@ -124,6 +126,9 @@ pub enum Error {
     /// A node type that cannot be fetched, such as `path` or `mercurial`.
     UnsupportedType(String),
     InvalidSource(String),
+    /// An input is locked to another source than its flake declares, as after an override,
+    /// and the caller does not accept that. See [replaced_inputs].
+    ReplacedInput(Box<ReplacedInput>),
     /// An input below one from `--override-input` whose `outPath` Nix spells
     /// in more than one way, such as with `dir=/sub` or a relative path.
     UnsettledDirectory(String),
@@ -174,6 +179,10 @@ impl fmt::Display for Error {
                 write!(f, "input {name:?} does not match its lock declaration")
             }
             Self::InputMismatch(mismatch) => mismatch.fmt(f),
+            Self::ReplacedInput(replaced) => write!(
+                f,
+                "{replaced}, which is not accepted here; an update of that input locks what is declared"
+            ),
             Self::MissingSubmodules => f.write_str(
                 "the flake sets inputs.self.submodules = true, but its source has no submodule files",
             ),

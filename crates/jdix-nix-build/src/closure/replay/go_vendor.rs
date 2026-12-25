@@ -2,16 +2,16 @@
 use super::{GoVendorRecord, LocalBuildReceipt, LocalPackage, RecordedPlan, Target};
 use crate::closure::{CacheTransport, Transport};
 use crate::derivation::store::{private_dir, store_dir, store_name};
+use crate::sources::SourceNar;
 use crate::{
     BuildDirs, BuildError, CachedProgram, ClosureReport, FetchedSources, GoProxyLimits,
     GoVendorLimits, LocalFlake, MaxJobs, PlanOptions, PublicGoProxy,
 };
 use jdix_nix_eval::verified::FlakeClosure;
 use jdix_store::{
-    Client, identity,
+    Client,
     source::{Entry, LargeSource, nar_from_directory, nar_hash},
 };
-use sha2::{Digest, Sha256};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Read};
@@ -145,8 +145,10 @@ impl<'a> GoVendorPackage<'a> {
         if !package.outputs.contains_key(name)
             || package.json["env"]["goModules"].as_str() != Some(recipe.output)
             || package.json["env"]["src"].as_str() != Some(recipe.source)
-            || (recipe.source_nar != root.nar()
-                && !is_filtered_root_subset(&source, recipe.source_nar)?)
+            || !match recipe.source_nar.bytes() {
+                Some(nar) => nar == root.nar() || is_filtered_root_subset(&source, nar)?,
+                None => false,
+            }
             || !package.json["inputs"]["drvs"][store_name(drv)?]["outputs"]
                 .as_array()
                 .is_some_and(|outputs| outputs.iter().any(|out| out == "out"))
@@ -430,20 +432,19 @@ fn validate_vendor_recipe(
     let go = Path::new(toolchain).join("bin/go");
     let recipe = root.vendor_recipe_with_sources(closure, drv, &go, extra_sources)?;
     verify_source_identity(recipe.source, recipe.source_nar)?;
-    let source = LargeSource::verify(recipe.source_nar, &nar_hash(recipe.source_nar))?;
+    let source = recipe.source_nar.index()?;
     let sums = std::str::from_utf8(source.file("go.sum")?)
         .map_err(|_| BuildError::Invalid("expected UTF-8 go.sum".into()))?;
     proxy.check_go_sum(sums)?;
     Ok(sums.to_owned())
 }
 
-fn verify_source_identity(store_path: &str, nar: &[u8]) -> Result<(), BuildError> {
+fn verify_source_identity(store_path: &str, nar: SourceNar<'_>) -> Result<(), BuildError> {
     let base = store_name(store_path)?;
     let (_, name) = base
         .split_once('-')
         .ok_or_else(|| BuildError::Invalid(format!("invalid source store path {store_path}")))?;
-    let expected = identity::nar(name, Sha256::digest(nar).into(), &[])?;
-    if expected != store_path {
+    if nar.store_path(name)? != store_path {
         return Err(BuildError::Invalid(format!(
             "source NAR identity mismatch for {store_path}"
         )));

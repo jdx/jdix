@@ -41,8 +41,9 @@ pub mod system;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use store::{
     Installed, InstalledSource, MAX_TEXT, VerifiedGroup, VerifiedObjects,
-    forget_verbatim_fingerprints, install_fixed_nar, install_fixed_nar_verbatim, install_source,
-    install_source_verbatim, install_text, remove_damaged, state_directory,
+    forget_verbatim_fingerprints, install_fixed_nar, install_fixed_nar_verbatim,
+    install_pinned_source_verbatim, install_source, install_source_verbatim, install_text,
+    remove_damaged, state_directory,
 };
 
 use ed25519_dalek::VerifyingKey;
@@ -100,6 +101,7 @@ pub enum Compression {
 
 /// One or more named Ed25519 trust anchors. Defaults to cache.nixos.org-1.
 /// A narinfo is accepted when any one of the keys signed it.
+#[derive(Clone)]
 pub struct Client {
     keys: Vec<(String, VerifyingKey)>,
 }

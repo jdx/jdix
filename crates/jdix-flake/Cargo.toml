@@ -24,3 +24,6 @@ tempfile = "3"
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+ed25519-dalek = { version = "3", default-features = false }

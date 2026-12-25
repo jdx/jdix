@@ -36,6 +36,22 @@ enum Data {
     File(FileNar),
 }
 
+enum NarReader<'a> {
+    Memory(&'a [u8]),
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    File(file::FileReader<'a>),
+}
+
+impl io::Read for NarReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Memory(nar) => nar.read(buf),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            Self::File(file) => file.read(buf),
+        }
+    }
+}
+
 impl std::fmt::Debug for PinnedArchive {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PinnedArchive")
@@ -193,6 +209,16 @@ impl PinnedArchive {
                 })?;
                 Ok(nar)
             }
+        }
+    }
+
+    /// Read the exact canonical bytes in order, without loading them all. The
+    /// bytes from a file are checked block by block before they are returned.
+    pub fn reader(&self) -> impl io::Read + '_ {
+        match &self.data {
+            Data::Memory(nar) => NarReader::Memory(nar),
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            Data::File(file) => NarReader::File(file.reader()),
         }
     }
 

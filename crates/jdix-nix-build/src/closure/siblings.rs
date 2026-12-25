@@ -9,6 +9,7 @@ use super::{
 use crate::derivation::{
     Download, MAX_MIRRORS, Refusal, read_list, validate_store_build_json, write_text_mirrors,
 };
+use crate::sources::SourceNar;
 use crate::{BuildError, Input, PublicGoProxy, ShallowGitSources};
 use BuildError::{Invalid, Unsupported};
 use jdix_store::derivation::FixedHash;
@@ -45,7 +46,7 @@ pub(super) struct Reads<'a> {
 }
 
 type Checked<'a> = Result<Rc<Reads<'a>>, String>;
-type Sources<'s> = Cow<'s, BTreeMap<String, &'s [u8]>>;
+type Sources<'s> = Cow<'s, BTreeMap<String, SourceNar<'s>>>;
 
 /// How far the plan is.
 pub(super) struct PlanState<'p, 'a> {
@@ -485,7 +486,7 @@ impl<'a, 's> Siblings<'a, 's> {
         };
         let (text, origin) = if let Some(nar) = local {
             // Bound it as a cached list's read is, before copying.
-            match local_file(nar) {
+            match nar.bytes().and_then(local_file) {
                 Some(text) if text.len() as u64 <= MAX_MIRRORS => {
                     (text.to_vec(), MirrorOrigin::LocalSource)
                 }

@@ -1,6 +1,7 @@
 use super::offline;
 use crate::closure::SharedTransport;
 use crate::closure::develop::{stage, stage_with_transport};
+use crate::sources::SourceNar;
 use crate::{BuildError, DevShellPlan, LocalFlake};
 use jdix_nix_eval::verified::FlakeClosure;
 use jdix_store::Client;
@@ -32,7 +33,7 @@ impl LocalFlake {
         store: &Path,
         fetch: impl FnMut(&str) -> io::Result<R>,
     ) -> Result<(DevShellPlan, DevShellReceipt), BuildError> {
-        let sources = self.plan_sources(closure)?;
+        let sources = SourceNar::all(&self.plan_sources(closure)?);
         let cache = stage(closure, client, store, &sources, fetch)?;
         let objects: Vec<_> = cache.objects.into_values().collect();
         let plan = DevShellPlan::new(closure, &objects)?;
@@ -53,7 +54,7 @@ impl LocalFlake {
         store: &Path,
         fetch: impl Fn(&str) -> io::Result<R> + Sync,
     ) -> Result<(DevShellPlan, DevShellReceipt), BuildError> {
-        let sources = self.plan_sources(closure)?;
+        let sources = SourceNar::all(&self.plan_sources(closure)?);
         let cache = stage_with_transport(
             closure,
             client,
@@ -72,6 +73,13 @@ impl LocalFlake {
 }
 
 impl DevShellReceipt {
+    /// The narinfos that this holds, by key (`<hash>.narinfo`), as the caches
+    /// sent them. Only a successful replay has checked them.
+    pub fn narinfos(&self) -> impl Iterator<Item = (&str, &str)> {
+        let narinfos = self.narinfos.iter();
+        narinfos.map(|(key, text)| (key.as_str(), text.as_str()))
+    }
+
     /// Reconstruct the plan offline from the same authenticated snapshot and
     /// closure. Reverify signed metadata, installed trees and source identities.
     /// The snapshot and evaluator supply local sources. Missing cache objects
@@ -88,7 +96,7 @@ impl DevShellReceipt {
                 "receipt does not match the selected development shell".into(),
             ));
         }
-        let sources = root.plan_sources(closure)?;
+        let sources = SourceNar::all(&root.plan_sources(closure)?);
         let cache = stage(closure, client, store, &sources, |key| {
             offline(&self.narinfos, key)
         })?;

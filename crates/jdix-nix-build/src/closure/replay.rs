@@ -5,6 +5,7 @@ use super::{
     SharedTransport, Transport, execute::Realization,
 };
 use crate::derivation::store::relocation_trees;
+use crate::sources::SourceNar;
 use crate::{
     BuildCache, BuildError, ClosurePlan, ClosureReport, DevShellPlan, FetchedOutput, LocalBuild,
     LocalFlake,
@@ -24,13 +25,10 @@ pub use imports::DerivationImports;
 
 // Trees fetched during evaluation or from locked flake inputs, selected for
 // one closure. The planner verifies each store identity.
-type Fetched<'a> = BTreeMap<String, &'a [u8]>;
+type Fetched<'a> = BTreeMap<String, SourceNar<'a>>;
 
-fn borrow_fetched<'a>(fetched: &'a BTreeMap<String, Cow<'a, [u8]>>) -> Fetched<'a> {
-    fetched
-        .iter()
-        .map(|(path, nar)| (path.clone(), nar.as_ref()))
-        .collect()
+fn borrow_fetched<'a>(fetched: &Fetched<'a>) -> Fetched<'a> {
+    fetched.clone()
 }
 
 // The fetched trees whose cache metadata `narinfos` did not record. Planning
@@ -50,9 +48,10 @@ fn unprobed<'a>(fetched: &Fetched<'a>, narinfos: &BTreeMap<String, Option<String
 }
 
 // The root's own sources, then fetched trees for paths it does not have.
-fn with_fetched<'a>(mut sources: Fetched<'a>, fetched: &Fetched<'a>) -> Fetched<'a> {
+fn with_fetched<'a>(own: BTreeMap<String, &'a [u8]>, fetched: &Fetched<'a>) -> Fetched<'a> {
+    let mut sources = SourceNar::all(&own);
     for (path, nar) in fetched {
-        sources.entry(path.clone()).or_insert(nar);
+        sources.entry(path.clone()).or_insert(*nar);
     }
     sources
 }
@@ -1299,12 +1298,12 @@ mod tests {
     fn the_roots_own_sources_win_over_fetched_trees() {
         let own = BTreeMap::from([("/nix/store/a".to_owned(), &b"own"[..])]);
         let fetched = BTreeMap::from([
-            ("/nix/store/a".to_owned(), &b"fetched"[..]),
-            ("/nix/store/b".to_owned(), &b"extra"[..]),
+            ("/nix/store/a".to_owned(), SourceNar::Bytes(b"fetched")),
+            ("/nix/store/b".to_owned(), SourceNar::Bytes(b"extra")),
         ]);
         let merged = with_fetched(own, &fetched);
-        assert_eq!(merged["/nix/store/a"], b"own");
-        assert_eq!(merged["/nix/store/b"], b"extra");
+        assert!(merged["/nix/store/a"].is(b"own"));
+        assert!(merged["/nix/store/b"].is(b"extra"));
         assert_eq!(merged.len(), 2);
     }
 
@@ -1314,9 +1313,9 @@ mod tests {
         let miss = "/nix/store/1c8j6wg2gn3xkl9i5h4pcmd7q1lzby6f-miss";
         let new = "/nix/store/2c8j6wg2gn3xkl9i5h4pcmd7q1lzby6f-new";
         let fetched = BTreeMap::from([
-            (hit.to_owned(), &b"a"[..]),
-            (miss.to_owned(), &b"b"[..]),
-            (new.to_owned(), &b"c"[..]),
+            (hit.to_owned(), SourceNar::Bytes(b"a")),
+            (miss.to_owned(), SourceNar::Bytes(b"b")),
+            (new.to_owned(), SourceNar::Bytes(b"c")),
         ]);
         let narinfos = BTreeMap::from([
             (

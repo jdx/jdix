@@ -6,6 +6,7 @@ use crate::batch::Evaluated;
 use crate::cache::Cache;
 use crate::flakeref::FlakeRef;
 use crate::http::{self, Http};
+use crate::narinfos::Narinfos;
 use crate::nix_config;
 use crate::source::{self, Flake};
 use crate::{Error, Reporter, Result, Settings, TrustPolicy};
@@ -343,26 +344,44 @@ impl Session {
             Some(source.clone())
         });
         if let Some(source) = kept {
-            return self.admit(source);
+            return self.admit(report, source);
         }
         let source = source::open_with(report, self.settings.warn_dirty, flake, self.sender())?;
         if let Some(kept) = &self.kept {
             let source = (flake.clone(), source.clone());
             kept.sources.borrow_mut().push(source);
         }
-        self.admit(source)
+        self.admit(report, source)
     }
 
     /// Refuse a downloaded flake that names local inputs, before anything
     /// opens them. Every flake comes through here.
-    fn admit(&self, mut flake: Flake) -> Result<Flake> {
+    fn admit(&self, report: &dyn Reporter, mut flake: Flake) -> Result<Flake> {
         // With overrides, the locker makes this check for the inputs that they
         // do not replace.
         if flake.is_remote() && self.overrides.is_empty() {
             flake.snapshot.refuse_local_inputs()?;
         }
+        // With overrides, [Self::override_inputs] does this for the lock that counts.
+        if self.overrides.is_empty() {
+            self.accept_replaced(report, &mut flake);
+        }
         flake.snapshot = flake.snapshot.with_closure_profile(self.profile);
         Ok(flake)
+    }
+
+    /// Accept inputs that are not what their flake declares and say which, if the user
+    /// gets to see that. Everything that evaluates a flake, or reuses an evaluation of
+    /// it, gets here first.
+    fn accept_replaced(&self, report: &dyn Reporter, flake: &mut Flake) {
+        // A recorder in `report` keeps the lines for the session's own.
+        if !self.report.shows_replaced_inputs() {
+            return;
+        }
+        let replaced = flake.snapshot.accept_replaced_inputs();
+        for line in jdix_nix_build::replaced_input_warnings(&flake.url(), &replaced) {
+            report.replaced_input(&line);
+        }
     }
 
     fn override_inputs(
@@ -392,7 +411,7 @@ impl Session {
                 for warning in outcome.warnings() {
                     report.warn(warning);
                 }
-                let lock = outcome.lock().to_owned();
+                let lock = outcome.lock_to_evaluate().to_owned();
                 if let Some((locks, key)) = locks {
                     locks.borrow_mut().insert(key, lock.clone());
                 }
@@ -402,6 +421,7 @@ impl Session {
         let overridden = self.overrides.iter().map(|(input, _)| input.clone());
         let overridden = overridden.collect();
         flake.snapshot.set_lock_override(lock, overridden);
+        self.accept_replaced(report, flake);
         Ok(())
     }
 
@@ -480,10 +500,17 @@ impl Session {
     /// substituter that fails passes the key to the next. Only a narinfo
     /// that every substituter reports missing is a miss, as is every
     /// narinfo when none is configured; otherwise the first failure is the
-    /// error. Offline, a network substituter has nothing, so only local
-    /// caches can hit. Callers verify what comes back.
+    /// error. Offline, a network substituter has nothing, so only local caches
+    /// can hit, and the narinfos kept for objects that are here. Callers verify
+    /// what comes back.
     pub fn substitute(&self, key: &str) -> io::Result<Box<dyn Read>> {
-        self.substitute_reporting(&*self.report, &self.substituters.borrow(), key)
+        let result = self.substitute_reporting(&*self.report, &self.substituters.borrow(), key);
+        match result {
+            Err(err) if self.settings.offline && err.kind() == io::ErrorKind::NotFound => {
+                kept_narinfo(&Narinfos::new(&self.root), &self.client.borrow(), key)
+            }
+            result => result,
+        }
     }
 
     fn substitute_reporting(
@@ -505,6 +532,9 @@ impl Session {
             substituters: self.substituters.borrow().clone(),
             http: self.http.clone(),
             debug: Mutex::new(Vec::new()),
+            client: self.client.borrow().clone(),
+            narinfos: Narinfos::new(&self.root),
+            seen: Mutex::default(),
         }
     }
 
@@ -983,6 +1013,31 @@ impl Shared {
     }
 }
 
+/// An object that is in the shared store with other contents than signed.
+struct Damaged {
+    /// Its store path.
+    path: String,
+    there: PathBuf,
+    reason: String,
+}
+
+/// The object in the shared `store` that made an install or a restore fail.
+fn damaged_object(store: &Path, err: &BuildError) -> Option<Damaged> {
+    let BuildError::Cache(jdix_store::Error::Store { path, source }) = err else {
+        return None;
+    };
+    let there = store.join(path.strip_prefix("/nix/store/")?);
+    let damaged = matches!(
+        source.kind(),
+        io::ErrorKind::InvalidData | io::ErrorKind::PermissionDenied
+    );
+    (damaged && there.symlink_metadata().is_ok()).then(|| Damaged {
+        path: path.clone(),
+        there,
+        reason: source.to_string(),
+    })
+}
+
 /// Receipts for one identity, under an exclusive lock on the runtime
 /// directory. Open one per process at a time: a second open waits for the
 /// first. Use [Self::read_for] and [Self::publish_for] for other records.
@@ -1315,7 +1370,13 @@ impl Session {
                 self.report.debug(&format!("auto-gc skipped: {err}"));
             }
         }
-        match crate::store::auto_gc_store(&self.root, &self.settings.auto_gc, evicted_prefixes) {
+        let left = |err: &Error| {
+            self.report.warn(&format!(
+                "could not remove the signed metadata of deleted store objects: {err}"
+            ));
+        };
+        let policy = &self.settings.auto_gc;
+        match crate::store::auto_gc_store_with(&self.root, policy, evicted_prefixes, left) {
             Ok(report) if report.deleted > 0 => {
                 let reason = if report.triggered_by_low_space {
                     " (low free space)"
@@ -1380,6 +1441,14 @@ impl Session {
         )
     }
 
+    /// Keep the narinfos of a receipt that was just replayed, as jdix 1.5 and
+    /// earlier have only the receipt. The caller holds the [Runtime].
+    pub(crate) fn keep_replayed<'a>(&self, narinfos: impl Iterator<Item = (&'a str, &'a str)>) {
+        let narinfos = narinfos.map(|(key, text)| (key, text.as_bytes()));
+        let kept = Narinfos::new(&self.root).keep(&self.client.borrow(), narinfos);
+        report_kept(kept, &*self.report);
+    }
+
     fn realise_with<'a>(
         &self,
         flake: &Flake,
@@ -1422,6 +1491,7 @@ impl Session {
             ) {
                 Ok(report) => {
                     task.finish();
+                    self.keep_replayed(receipt.narinfos());
                     let path = selected(&report, &logical)?;
                     drop(runtime);
                     self.maybe_auto_gc();
@@ -1451,6 +1521,7 @@ impl Session {
             ) {
                 Ok(report) => {
                     task.finish();
+                    self.keep_replayed(saved.receipt.narinfos());
                     substituted = Some((report, saved.receipt, false));
                 }
                 // A stale or unverifiable receipt vouches for nothing.
@@ -1480,6 +1551,9 @@ impl Session {
                     |key| substituter.get(key),
                 )
             });
+            if result.is_ok() {
+                substituter.keep_narinfos(&*self.report);
+            }
             substituter.flush_debug(&*self.report);
             substituted = result?.map(|(report, receipt)| (report, receipt, true));
             // A miss is not a failure: the build below takes over.
@@ -1613,8 +1687,10 @@ impl Session {
         };
         let go_proxy = PublicGoProxy::undecided();
         // A record that no longer restores vouches for nothing: build afresh.
-        let restored = runtime.read::<Local>().and_then(|saved| {
-            let Some(saved) = saved else {
+        let mut damage = None;
+        let mut replaced = BTreeSet::new();
+        let mut restore = |again: &mut bool| {
+            let Some(saved) = runtime.read::<Local>()? else {
                 return Ok(None);
             };
             let mut pin = [0u8; 32];
@@ -1643,9 +1719,26 @@ impl Session {
                 &self.client.borrow(),
                 jdix_nix_build::BuildDirs::new(&store, &builds),
                 options,
-            )?;
+            );
+            let package = package.inspect_err(|err| {
+                let object = damaged_object(&runtime.store, err);
+                if let Some(object) = object.filter(|object| !replaced.contains(&object.path)) {
+                    match self.replace_offline(&runtime.store, &object) {
+                        Ok(true) => *again = replaced.insert(object.path),
+                        Ok(false) => {}
+                        Err(err) => damage = Some(err),
+                    }
+                }
+            })?;
             Ok(Some((package, saved)))
-        });
+        };
+        let restored: Result<_> = loop {
+            let mut again = false;
+            let restored = restore(&mut again);
+            if !again {
+                break restored;
+            }
+        };
         match restored {
             Ok(Some((package, mut saved))) => {
                 self.warn_skipped(flake, inputs);
@@ -1668,7 +1761,14 @@ impl Session {
                 return Ok(path);
             }
             Ok(None) => {}
-            Err(err) => self.report.debug(&format!("restoring {logical}: {err}")),
+            Err(err) => {
+                // A new plan needs the same object. Stop while the finished
+                // build is still there for when it is repaired.
+                if let Some(damage) = damage {
+                    return Err(damage);
+                }
+                self.report.debug(&format!("restoring {logical}: {err}"));
+            }
         }
         if !is_fixed_output(closure, name) {
             require_sandbox()?;
@@ -1708,6 +1808,9 @@ impl Session {
                 },
             )
         });
+        if recorded.is_ok() {
+            substituter.keep_narinfos(&*self.report);
+        }
         substituter.flush_debug(&*self.report);
         let recorded = recorded?;
         self.warn_skipped(flake, inputs);
@@ -1750,36 +1853,25 @@ impl Session {
         store: &Path,
         mut install: impl FnMut() -> std::result::Result<T, jdix_nix_build::BuildError>,
     ) -> Result<T> {
-        use jdix_nix_build::BuildError::Cache;
         let mut repaired = BTreeSet::new();
         loop {
-            let (path, source) = match install() {
-                Err(Cache(jdix_store::Error::Store { path, source })) => (path, source),
+            let err = match install() {
+                Err(err) => err,
                 result => return result.map_err(Error::from),
             };
-            let there = path
-                .strip_prefix("/nix/store/")
-                .map(|name| store.join(name))
-                .filter(|there| there.symlink_metadata().is_ok());
-            let damaged = matches!(
-                source.kind(),
-                io::ErrorKind::InvalidData | io::ErrorKind::PermissionDenied
-            );
-            let Some(there) = there.filter(|_| damaged && !repaired.contains(&path)) else {
-                return Err(jdix_nix_build::BuildError::from(jdix_store::Error::Store {
-                    path,
-                    source,
-                })
-                .into());
+            let object = damaged_object(store, &err);
+            let Some(object) = object.filter(|object| !repaired.contains(&object.path)) else {
+                return Err(err.into());
             };
-            // A cache on this machine can still have it.
-            let local = |base: &String| base.starts_with("file://");
-            if self.settings.offline && !self.substituters.borrow().iter().any(local) {
-                return Err(Error::msg(format!(
-                    "{path} is damaged ({source}) in {}, and jdix can't download it again offline",
-                    there.display()
-                )));
+            if self.replace_offline(store, &object)? {
+                repaired.insert(object.path);
+                continue;
             }
+            let Damaged {
+                path,
+                there,
+                reason: source,
+            } = object;
             jdix_store::remove_damaged(store, &path).map_err(|err| {
                 Error::msg(format!(
                     "{path} is damaged ({source}), and {} could not be removed: {err}",
@@ -1791,6 +1883,41 @@ impl Session {
             ));
             repaired.insert(path);
         }
+    }
+
+    /// Offline, only a cache on this machine can still send a damaged `object`.
+    /// Get it from there and return true. If that fails, the object stays, and
+    /// the error says what repairs it. Online this does nothing: false.
+    fn replace_offline(&self, store: &Path, object: &Damaged) -> Result<bool> {
+        if !self.settings.offline {
+            return Ok(false);
+        }
+        let Damaged {
+            path,
+            there,
+            reason,
+        } = object;
+        let local = |base: &String| base.starts_with("file://");
+        if self.substituters.borrow().iter().any(local) {
+            let substituter = self.substituter();
+            let client = self.client.borrow().clone();
+            let replaced = client.replace_damaged(store, path, |key| substituter.get(key));
+            substituter.flush_debug(&*self.report);
+            match replaced {
+                Ok(()) => {
+                    self.report.warn(&format!(
+                        "{path} was damaged ({reason}); replaced it from a cache on this machine"
+                    ));
+                    return Ok(true);
+                }
+                Err(err) => self.report.debug(&format!("replacing {path}: {err}")),
+            }
+        }
+        Err(Error::msg(format!(
+            "{path} is damaged ({reason}) in {}, and jdix can't download it again offline. \
+             The next build without --offline repairs it",
+            there.display()
+        )))
     }
 
     /// The id of a prefix just written, unless this host makes every later
@@ -1896,16 +2023,50 @@ pub(crate) struct Substituter {
     substituters: Vec<String>,
     http: Http,
     debug: Mutex<Vec<String>>,
+    client: Client,
+    narinfos: Narinfos,
+    /// The narinfos that caches sent, by key, for [Self::keep_narinfos].
+    seen: Mutex<BTreeMap<String, Vec<u8>>>,
 }
 
 impl Substituter {
     pub(crate) fn get(&self, key: &str) -> io::Result<Box<dyn Read>> {
-        substitute_from(&self.substituters, &self.http, key, |msg| {
+        let result = substitute_from(&self.substituters, &self.http, key, |msg| {
             self.debug
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .push(msg);
-        })
+        });
+        if !key.ends_with(".narinfo") {
+            return result;
+        }
+        match result {
+            Err(err) if self.http.offline && err.kind() == io::ErrorKind::NotFound => {
+                kept_narinfo(&self.narinfos, &self.client, key)
+            }
+            Ok(body) if !self.http.offline => {
+                let mut bytes = Vec::new();
+                // The caller refuses one that is longer.
+                body.take(jdix_store::MAX_NARINFO_SIZE + 1)
+                    .read_to_end(&mut bytes)
+                    // Only a cache that has none may answer NotFound.
+                    .map_err(|err| io::Error::other(format!("{key}: {err}")))?;
+                self.seen
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .insert(key.to_owned(), bytes.clone());
+                Ok(Box::new(io::Cursor::new(bytes)))
+            }
+            result => result,
+        }
+    }
+
+    /// Keep the narinfos of the objects that were installed, for offline use.
+    /// The caller holds the [Runtime]. A failure costs only that.
+    pub(crate) fn keep_narinfos(&self, report: &dyn Reporter) {
+        let seen = std::mem::take(&mut *self.seen.lock().unwrap_or_else(PoisonError::into_inner));
+        let seen = seen.iter().map(|(key, bytes)| (&**key, &**bytes));
+        report_kept(self.narinfos.keep(&self.client, seen), report);
     }
 
     pub(crate) fn flush_debug(self, report: &dyn Reporter) {
@@ -1916,6 +2077,20 @@ impl Substituter {
         {
             report.debug(&msg);
         }
+    }
+}
+
+fn report_kept(kept: Result<()>, report: &dyn Reporter) {
+    if let Err(err) = kept {
+        report.debug(&format!("keeping signed metadata for offline use: {err}"));
+    }
+}
+
+/// The narinfo kept for `key`, or the answer of a cache that has none.
+fn kept_narinfo(narinfos: &Narinfos, client: &Client, key: &str) -> io::Result<Box<dyn Read>> {
+    match narinfos.read(client, key)? {
+        Some(text) => Ok(Box::new(io::Cursor::new(text))),
+        None => Err(io::ErrorKind::NotFound.into()),
     }
 }
 
@@ -3181,7 +3356,7 @@ mod tests {
             } else {
                 Missing::Refuse
             };
-            let mut flake = session.admit(flake)?;
+            let mut flake = session.admit(&crate::Quiet, flake)?;
             Inputs::new(nix_config::Applied::default(), missing)
                 .fetch(&session, &crate::Quiet, &mut flake)
                 .map(|_| ())

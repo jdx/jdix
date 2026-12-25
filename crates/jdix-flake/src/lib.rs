@@ -19,6 +19,7 @@ pub use jdix_http as http;
 mod memory;
 pub use jdix_nix_build::MaxJobs;
 pub mod metadata;
+mod narinfos;
 pub mod nix_config;
 pub mod outputs;
 pub mod realise;
@@ -143,6 +144,18 @@ impl fmt::Debug for Settings {
 pub trait Reporter {
     /// Something the user should see: a dirty tree, an ignored setting.
     fn warn(&self, _message: &str) {}
+    /// Whether the user gets to see each [Self::replaced_input]. By default they don't, and
+    /// a flake whose lock has an input from another source than declared is refused with
+    /// an error that names both sources.
+    fn shows_replaced_inputs(&self) -> bool {
+        false
+    }
+    /// An input that a lock has from another source than its flake declares, or their
+    /// number. Evaluation uses it, and nothing else tells the user. Called only with
+    /// [Self::shows_replaced_inputs]. The default is [Self::warn].
+    fn replaced_input(&self, message: &str) {
+        self.warn(message);
+    }
     /// What is about to happen: derivations to build.
     fn progress(&self, _message: &str) {}
     /// Detail for `-v`.

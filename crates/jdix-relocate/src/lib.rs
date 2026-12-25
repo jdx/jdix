@@ -786,8 +786,11 @@ fn copy_all(
         let name = path.file_name().unwrap();
         // Dangling references point into this namespace. Never create it.
         if paths::is_reserved(name.as_encoded_bytes()) {
-            return Err(invalid(format!("reserved name for {}", source.store_path)));
+            let reserved = invalid(format!("reserved name for {}", source.store_path));
+            return state.synced(Err(reserved));
         }
+        #[cfg(target_os = "linux")]
+        state.object(input);
         let target = output.join(name);
         // An existing tree's files are compared on other threads. The first
         // mismatch in walk order is the one reported, as when comparing each
@@ -797,9 +800,13 @@ fn copy_all(
         }
         let copied = tree::copy(input, &target, paths, &source.store_path, &mut state);
         let checked = state.checks.take().map_or(Ok(()), tree::Checks::finish);
-        let tree_sha256 = checked
+        let copied = checked
             .and(copied)
-            .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", input.display())))?;
+            .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", input.display())));
+        let tree_sha256 = match copied {
+            Ok(tree_sha256) => tree_sha256,
+            Err(error) => return state.synced(Err(error)),
+        };
         state.report.objects.push(RelocatedObject {
             source: (*source).clone(),
             path: path.clone(),
@@ -807,6 +814,8 @@ fn copy_all(
         });
         task.advance(1);
     }
+    // Before anything seals the files or vouches for them.
+    state.synced(Ok(()))?;
     state.font_caches.check()?;
     state.report.dangling = paths.dangling();
     // Seal before the device cache flush, which then covers the sealed

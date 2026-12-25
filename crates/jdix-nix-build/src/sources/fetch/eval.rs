@@ -77,16 +77,17 @@ impl FetchedSources {
         let root = LargeSource::verify(root_nar, root_nar_hash)
             .map_err(|err| BuildError::Invalid(format!("root source: {err}")))?;
         let options = SourceOptions::default();
-        self.resolve_installable_at(&root, "", system, installable, options, |err| err)
+        self.resolve_installable_at((&root, ""), system, installable, options, false, |err| err)
     }
 
+    /// `root_dir` is the directory of the flake in `root`.
     pub(crate) fn resolve_installable_at(
         &self,
-        root: &LargeSource<'_>,
-        root_dir: &str,
+        (root, root_dir): (&LargeSource<'_>, &str),
         system: &str,
         installable: Installable<'_>,
         options: SourceOptions<'_>,
+        accept_replaced: bool,
         explain: impl FnOnce(jdix_nix_eval::Error) -> jdix_nix_eval::Error,
     ) -> Result<ResolvedInstallable, BuildError> {
         self.with_sources(|sources| {
@@ -94,7 +95,7 @@ impl FetchedSources {
                 &self.lock,
                 root,
                 root_dir,
-                AvailableInputs::new(sources, &self.unavailable),
+                AvailableInputs::new(sources, &self.unavailable).accept_replaced(accept_replaced),
                 system,
                 installable,
                 options,
@@ -110,13 +111,14 @@ impl FetchedSources {
         system: &str,
         request: verified::AttributeRequest<'_>,
         options: SourceOptions<'_>,
+        accept_replaced: bool,
     ) -> Result<verified::EvaluatedAttribute, BuildError> {
         self.with_sources(|sources| {
             verified::evaluate_attribute_with_available(
                 &self.lock,
                 root,
                 root_dir,
-                AvailableInputs::new(sources, &self.unavailable),
+                AvailableInputs::new(sources, &self.unavailable).accept_replaced(accept_replaced),
                 system,
                 request,
                 options,
