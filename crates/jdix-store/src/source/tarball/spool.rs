@@ -3,6 +3,11 @@
 //! each has no name, or loses it right after it was made. The NAR is hashed
 //! from the file that it was written to, and that same open file is then read
 //! on demand, with every block checked against that pass.
+mod stream;
+
+pub(super) use stream::Pieces;
+pub use stream::UnpackedDownload;
+
 use super::{
     Data, Packed, SPOOL_THRESHOLD, TarballLimits, TarballNar, TarballWork, Tree, read_packed,
 };

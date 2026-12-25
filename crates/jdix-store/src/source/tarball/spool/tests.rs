@@ -4,13 +4,13 @@ use crate::source::{LimitExceeded, nar_hash};
 use flate2::{Compression, write::GzEncoder};
 
 // More than stays in memory after unpacking.
-const BIG: usize = 9 << 20;
+pub(super) const BIG: usize = 9 << 20;
 
-fn body(len: usize) -> Vec<u8> {
+pub(super) fn body(len: usize) -> Vec<u8> {
     (0..len).map(|i| (i / 7 % 251) as u8).collect()
 }
 
-fn tar(size: usize) -> Vec<u8> {
+pub(super) fn tar(size: usize) -> Vec<u8> {
     let mut tar = tar::Builder::new(Vec::new());
     for (path, len) in [("top/z", size), ("top/a/small", 3), ("top/a/empty", 0)] {
         let mut header = tar::Header::new_gnu();
@@ -24,10 +24,27 @@ fn tar(size: usize) -> Vec<u8> {
     tar.into_inner().unwrap()
 }
 
-fn gzip(bytes: &[u8]) -> Vec<u8> {
+pub(super) fn gzip(bytes: &[u8]) -> Vec<u8> {
     let mut gz = GzEncoder::new(Vec::new(), Compression::fast());
     gz.write_all(bytes).unwrap();
     gz.finish().unwrap()
+}
+
+// The same tar archive in each format.
+pub(super) fn archives(size: usize) -> [Vec<u8>; 5] {
+    let plain = tar(size);
+    let mut bz = bzip2::write::BzEncoder::new(Vec::new(), bzip2::Compression::fast());
+    bz.write_all(&plain).unwrap();
+    let mut xz =
+        lzma_rust2::XzWriter::new(Vec::new(), lzma_rust2::XzOptions::with_preset(0)).unwrap();
+    xz.write_all(&plain).unwrap();
+    [
+        gzip(&plain),
+        bz.finish().unwrap(),
+        xz.finish().unwrap(),
+        zstd::encode_all(&plain[..], 1).unwrap(),
+        plain,
+    ]
 }
 
 fn unpack(
@@ -46,7 +63,7 @@ fn unpack(
     download.unpack(pin, limits, &mut TarballWork::default())
 }
 
-fn is_empty(dir: &tempfile::TempDir) -> bool {
+pub(super) fn is_empty(dir: &tempfile::TempDir) -> bool {
     std::fs::read_dir(dir.path()).unwrap().next().is_none()
 }
 
@@ -84,19 +101,7 @@ fn temporary_files_give_the_same_archive_as_memory() {
     let spool = Spool::new(dir.path());
     let limits = TarballLimits::default();
     for (size, spooled) in [(10, false), (BIG, true)] {
-        let plain = tar(size);
-        let mut bz = bzip2::write::BzEncoder::new(Vec::new(), bzip2::Compression::fast());
-        bz.write_all(&plain).unwrap();
-        let mut xz =
-            lzma_rust2::XzWriter::new(Vec::new(), lzma_rust2::XzOptions::with_preset(0)).unwrap();
-        xz.write_all(&plain).unwrap();
-        let archives = [
-            gzip(&plain),
-            bz.finish().unwrap(),
-            xz.finish().unwrap(),
-            zstd::encode_all(&plain[..], 1).unwrap(),
-            plain,
-        ];
+        let archives = archives(size);
         let (expected, hash) = nar_from_unpinned_tarball(&archives[0], limits).unwrap();
         for archive in &archives {
             for memory in [16, 1 << 30] {
@@ -162,7 +167,7 @@ fn a_download_over_its_limit_stops_after_one_byte_more() {
     }
 }
 
-struct Broken;
+pub(super) struct Broken;
 
 impl Read for Broken {
     fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {

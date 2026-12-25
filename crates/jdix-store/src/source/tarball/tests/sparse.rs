@@ -38,6 +38,37 @@ fn sparse(t: &mut tar::Builder<Vec<u8>>, mode: u32, records: &[u8], data: &[u8])
     raw(t, "top/GNUSparseFile.1/s", EntryType::Regular, mode, data);
 }
 
+/// A tar archive with a sparse file, and where the map of that file starts in it.
+pub(in super::super) fn archive() -> (Vec<u8>, usize) {
+    let (file, parts) = middle();
+    let mut tar = tar::Builder::new(Vec::new());
+    sparse(&mut tar, 0o644, &records("307200"), &stored(&file, &parts));
+    raw(&mut tar, "top/z", EntryType::Regular, 0o644, b"after\n");
+    // Two headers and the records.
+    (tar.into_inner().unwrap(), 3 * 512)
+}
+
+/// Archives that are refused: a wrong map, other versions, and a missing name.
+pub(in super::super) fn refused() -> Vec<Vec<u8>> {
+    let older = pax(&[("GNU.sparse.size", "9"), ("GNU.sparse.map", "0,1")]);
+    let nameless = pax(&[
+        ("GNU.sparse.major", "1"),
+        ("GNU.sparse.minor", "0"),
+        ("GNU.sparse.realsize", "9"),
+    ]);
+    let (one, none) = (stored(b"x", &[(0, 1)]), stored(&[], &[]));
+    [
+        (records("0"), one),
+        (records("9"), b"x\n".repeat(256)),
+        (records("99999999999"), none.clone()),
+        (older, none.clone()),
+        (nameless, none),
+    ]
+    .iter()
+    .map(|(records, data)| gzip(|t| sparse(t, 0o644, records, data)))
+    .collect()
+}
+
 fn unpacked(archive: &[u8]) -> (String, TarballWork) {
     let mut work = TarballWork::default();
     let limits = TarballLimits::default();

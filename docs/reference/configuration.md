@@ -1,6 +1,6 @@
 ---
 title: Configuration
-description: Configure jdix via config.toml, jdix.toml, jdix.local.toml, nix.conf, environment variables, the shared trust store, and mise.toml.
+description: Configure jdix via config.toml, jdix.toml, jdix.local.toml, nix.conf, environment variables, the trust store, and mise.toml.
 ---
 
 # Configuration
@@ -112,20 +112,19 @@ extra-trusted-public-keys = my-team.cachix.org-1:BASE64_KEY=
 | `JDIX_EXTRA_SUBSTITUTERS` | Comma-separated binary cache URLs appended after `substituters`. With `JDIX_EXTRA_TRUSTED_PUBLIC_KEYS`, this allows [caches in CI](../guides/ci-and-offline.md#caches-in-ci). Not for `jdix nix` |
 | `JDIX_TRUSTED_PUBLIC_KEYS` | Comma-separated Ed25519 keys (`name:base64`), replacing lower-precedence keys |
 | `JDIX_EXTRA_TRUSTED_PUBLIC_KEYS` | Comma-separated Ed25519 keys appended after `trusted-public-keys`. Not for `jdix nix` |
-| `JDIX_TRUST_DIR` | Override the directory holding the shared trust grant store. It must be an absolute path: with any other, `jdix` starts no program of a project, since it could not tell whether you ignore it |
+| `JDIX_TRUST_DIR` | Override the directory holding the trust store. It must be an absolute path: with any other, `jdix` starts no program of a project, since it could not tell whether you ignore it |
 | `JDIX_STRICT_TRUST` | Set to `1` or `true` to turn on [strict trust](/architecture/security#strict-trust). It can't turn off `strict-trust` in `config.toml` |
 | `JDIX_PROMPT` | Set to `false` to never ask a question, even on a terminal (`MISE_PROMPT=false` works too). Commands that need a confirmation fail with the `--yes` command to run instead |
 | `JDIX_PROGRESS` | Set to `false` to show no progress at all, for scripts that read stderr. Builder output still goes to stderr |
 | `GOPRIVATE`, `GONOPROXY`, `GOPROXY`, `GOENV`, `GONOSUMDB`, `GOSUMDB` | Your Go settings. They can keep Go modules from the public proxy, and the last two only matter for builders with network access, see [Go modules](../architecture/security.md#go-modules) |
 | `CI` | Any value but empty, `0` or `false` turns questions off and prints progress as plain lines |
-| `MISE_FLAKE` | Attach a flake reference to `mise` commands for the current shell |
 | `MISE_NIX_ROOT` | Override the private Nix store root when invoked through `mise` |
 | `MISE_NIX_INDEX` | Control catalog lookup mode in `mise` (`auto`, `nixpkgs`, or a custom feed URL) |
 | `NIX_CONFIG` | Newline-separated `nix.conf` overrides for a single invocation |
 
-## Shared trust store (`jdix trust` / `mise trust`)
+## Trust store (`jdix trust`)
 
-`jdix` and `mise` share one persistent per-project trust store outside your repositories. Manage grants anytime with `jdix trust` (or `mise trust`):
+`jdix` keeps its answers and grants for each project outside your repositories. `mise trust` is [separate](/guides/mise-integration#trust-and-stores). Manage them anytime with `jdix trust`:
 
 ```sh
 jdix trust                         # trust the project's code; caches still need a grant
@@ -155,10 +154,6 @@ Grants persist across online and offline runs and, unless the project is ignored
 When using `jdix` through [mise](https://mise.jdx.dev):
 
 ```toml
-# Attach a flake's devShell beneath [tools] and [env]
-[flake]
-ref = "." # or ".#ci"
-
 [settings]
 # Prefer signed Nix catalog builds for supported registry tools
 nix.prefer = true
@@ -174,4 +169,4 @@ nix.system_store = true
 "nix:zlib" = "*"
 ```
 
-See [Using jdix with mise](/guides/mise-integration) for full precedence rules (`--flake` > `mise.toml` > `[flake]`) and lockfile behavior.
+See [Using jdix with mise](/guides/mise-integration) for flakes in `mise`.

@@ -442,6 +442,8 @@ impl FetchedSources {
         // Whether a server answered any of the group's requests.
         let answered = Cell::new(false);
         let mut unusable = BTreeSet::new();
+        // An input whose connection broke off after it had used up a part of the limits.
+        let mut broken = None;
         let mut send = |request: &Request<'_>| {
             let inner = send(request)?;
             answered.set(true);
@@ -652,6 +654,16 @@ impl FetchedSources {
                     return Err(err.with_note(&note).into());
                 }
                 Err(mut err) => {
+                    if let Some(label) = broken
+                        && err.is_limit()
+                        && unstored.is_none()
+                        && limits.nar_bytes < most
+                    {
+                        err = err.with_note(&format!(
+                            "the connection for source node {label:?} broke off, and what was \
+                             unpacked of it counts for all inputs, so trying again can help"
+                        ));
+                    }
                     // The disk had room for every ordinary input. Go on without
                     // this one, as if large inputs were not accepted.
                     if in_file && !stores && budget.is_large_work(work, received.get()) {
@@ -667,6 +679,11 @@ impl FetchedSources {
                         budget.waste_limits(allowance(limits, file), received.get());
                     } else {
                         budget.waste_read(limits, work, received.get());
+                        if matches!(err.error(), BuildError::Fetch { .. })
+                            && work.bytes > received.get()
+                        {
+                            broken = Some(shared[0]);
+                        }
                     }
                     // An unsupported Git feature is not a bad response.
                     let bad = err.is_limit()
@@ -1206,26 +1223,41 @@ fn download<R: Read>(
     cache: &dyn SourceCache,
     work: &mut Work,
 ) -> Result<(PinnedArchive, usize), Failure> {
+    let mut unpacked = TarballWork::default();
+    let result = download_unpacking(send, url, nar_hash, limits, label, cache, &mut unpacked);
+    // Whatever went wrong, what was unpacked until then counts.
+    *work = Work {
+        bytes: unpacked.bytes.min(limits.nar_bytes),
+        entries: unpacked.entries.min(limits.entries),
+    };
+    result
+}
+
+fn download_unpacking<R: Read>(
+    send: &mut impl FnMut(&Request<'_>) -> io::Result<R>,
+    url: &str,
+    nar_hash: &str,
+    limits: TarballLimits,
+    label: &str,
+    cache: &dyn SourceCache,
+    work: &mut TarballWork,
+) -> Result<(PinnedArchive, usize), Failure> {
     // One transfer serves every label sharing the pin.
     let max_transfer = transfer_limit(limits.nar_bytes);
     let spool = spool(cache);
     let archive = send(&get(url))
-        .and_then(|r| Download::read(r, max_transfer, spool.as_ref()))
+        .and_then(|r| Download::read_unpacking(r, max_transfer, spool.as_ref(), limits, work))
         .map_err(|source| transfer_error(url, source))?;
     if archive.len() > max_transfer {
+        // This is charged all that it was allowed.
         return Err(Failure::limit(BuildError::Invalid(format!(
             "source node {label:?}: download exceeds the remaining budget"
         ))));
     }
     // An xz file can use something unsupported after any amount of data.
-    let mut unpacked = TarballWork::default();
-    let result = archive.unpack_large(Some(nar_hash), limits, &mut unpacked);
-    *work = Work {
-        bytes: unpacked.bytes.min(limits.nar_bytes),
-        entries: unpacked.entries.min(limits.entries),
-    };
-    let unpacked =
-        result.map_err(|err| Failure::archive(&err, format!("source node {label:?}: {err}")))?;
+    let unpacked = archive
+        .finish(Some(nar_hash), work)
+        .map_err(|err| Failure::archive(&err, format!("source node {label:?}: {err}")))?;
     let entries = unpacked.archive.entries();
     Ok((unpacked.archive, entries))
 }
@@ -1290,29 +1322,38 @@ fn spool(_: &dyn SourceCache) -> Option<Spool> {
     None
 }
 
-// Elsewhere every download stays in memory.
+// Elsewhere every download stays in memory, and is unpacked once it is there.
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-struct Download(Vec<u8>);
+struct Download {
+    bytes: Vec<u8>,
+    limits: TarballLimits,
+}
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 impl Download {
-    fn read(reader: impl Read, max: usize, _: Option<&Spool>) -> io::Result<Self> {
+    fn read_unpacking(
+        reader: impl Read,
+        max: usize,
+        _: Option<&Spool>,
+        limits: TarballLimits,
+        _: &mut TarballWork,
+    ) -> io::Result<Self> {
         let mut bytes = Vec::new();
         reader.take(max as u64 + 1).read_to_end(&mut bytes)?;
-        Ok(Self(bytes))
+        Ok(Self { bytes, limits })
     }
 
     fn len(&self) -> usize {
-        self.0.len()
+        self.bytes.len()
     }
 
-    fn unpack_large(
+    fn finish(
         self,
         nar_hash: Option<&str>,
-        limits: TarballLimits,
         work: &mut TarballWork,
     ) -> io::Result<jdix_store::source::TarballNar> {
-        limits.unpack_tarball(&self.0, nar_hash.unwrap_or_default(), work)
+        self.limits
+            .unpack_tarball(&self.bytes, nar_hash.unwrap_or_default(), work)
     }
 }
 

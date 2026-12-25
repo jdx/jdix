@@ -282,7 +282,11 @@ impl std::fmt::Display for Message<'_> {
         if starts(&["development shell setup failed ("]) {
             return write!(f, "{}{}", self.derivation, lines());
         }
-        let prefix = if starts(&["flake.lock", "the new flake.lock"]) {
+        let prefix = if starts(&[
+            "flake.lock",
+            "the new flake.lock",
+            "a writable copy of more than 512 ",
+        ]) {
             ""
         } else if starts(&[
             "input '",

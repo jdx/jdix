@@ -88,7 +88,7 @@ By default, `jdix` keeps everything inside your user directories and never touch
 | Private Nix store, relocated prefixes & live roots | `~/.jdix` |
 | Source & evaluation cache | `$XDG_CACHE_HOME/jdix` |
 | Configuration | `$XDG_CONFIG_HOME/jdix/config.toml` (plus `nix.conf`) |
-| Shared trust store | `$XDG_STATE_HOME/jdix/trust` |
+| Trust store | `$XDG_STATE_HOME/jdix/trust` |
 
 Override the root directory with `JDIX_ROOT` (or `MISE_NIX_ROOT` when invoked through `mise`).
 
@@ -105,6 +105,6 @@ rm -rf ~/.jdix ~/.cache/jdix ~/.config/jdix ~/.local/state/jdix
 
 Before you do:
 
-- `~/.local/state/jdix` has the answers that you gave with `jdix trust`, which `mise` uses too. The other directories belong to `jdix` alone.
+- These directories belong to `jdix` alone. `~/.local/state/jdix` has the answers that you gave with `jdix trust`. What you trusted with `mise trust` is [separate](/guides/mise-integration#trust-and-stores) and stays.
 - If you set `JDIX_ROOT`, `JDIX_CACHE_DIR` or `JDIX_TRUST_DIR`, or `root` or `cache-dir` in `~/.config/jdix/config.toml`, delete those directories instead of the default ones. The root needs the `chmod` as well.
 - With an `XDG_*_HOME` variable, it is the `jdix` directory in there.

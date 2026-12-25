@@ -1,4 +1,4 @@
-mod sparse;
+pub(super) mod sparse;
 mod storage;
 
 use super::*;

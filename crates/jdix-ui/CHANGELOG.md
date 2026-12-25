@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.6.0](https://github.com/jdx/jdix/compare/jdix-ui-v1.5.0...jdix-ui-v1.6.0) - 2026-12-25
+
+### Fixed
+
+- *(nix-build)* don't wait for a macOS store directory that is gone ([#1072](https://github.com/jdx/jdix/pull/1072))
+
 ## [1.4.0](https://github.com/jdx/jdix/compare/jdix-ui-v1.3.0...jdix-ui-v1.4.0) - 2026-12-24
 
 ### Added

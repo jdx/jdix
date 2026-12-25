@@ -14,8 +14,9 @@ Because `jdix` is a single user-space binary with a self-contained store under `
 ```yaml
 - uses: jdx/mise-action@v3
 - run: |
-    mise trust --allow project
-    mise nix dev -- cargo test
+    mise settings experimental=true
+    mise trust .
+    mise exec --flake -- cargo test
 ```
 
 Or with standalone `jdix`:
@@ -124,7 +125,7 @@ jdix dev --deny-write -- make check
 jdix run --deny-all .#tool -- --version
 ```
 
-In `mise`, the exact same `--deny-net`, `--deny-write`, and `--deny-all` flags apply across `mise nix dev`, `mise x --flake .`, and `mise run --flake .`.
+`mise exec --flake` and `mise run --flake` have flags of the same names.
 
 ## Busy servers
 
@@ -196,4 +197,4 @@ jdix store info .#default
 - Nothing is deleted while another `jdix` builds, or if a record that says what is needed can't be read. `jdix store gc` tells you so. For a record that can't be read, the automatic collection does, too, and names the file.
 - The first automatic collection, and one after a break of a week or more, only looks. The next one deletes.
 
-When used through `mise`, automatic GC, `mise prune`, and `mise nix store gc` operate on the same shared store while preserving active tool installs, `[packages]` library groups, and live flake roots.
+When used through `mise`, automatic GC, `mise prune`, and `mise nix store gc` work on mise's own store and preserve active tool installs, `[packages]` library groups, and live flake roots.

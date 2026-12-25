@@ -38,8 +38,8 @@ pub trait SourceCache {
     /// Where to keep the temporary files of a large download, on Linux and macOS.
     /// With a directory, a large input is never held in memory as a whole while
     /// it is downloaded, unpacked and stored. Use a private directory on the
-    /// disk of the cache. The default, None, keeps downloads and their NARs in
-    /// memory. A cache with a directory has to override [Self::store_file] too.
+    /// disk of the cache. The default, None, keeps their NARs in memory. A cache
+    /// with a directory has to override [Self::store_file] too.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn spool(&self) -> Option<jdix_store::source::Spool> {
         None

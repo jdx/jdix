@@ -16,7 +16,7 @@ description: How jdix isolates builds, authenticates binary caches and the signe
 
 ## Unified persistent trust & grant model
 
-Rather than scattering separate CLI approval flags across commands, `jdix trust` and `mise trust` share **one scoped, persistent per-project trust store**.
+Rather than scattering separate CLI approval flags across commands, `jdix` keeps **one persistent answer for each project**. `mise trust` is [separate](/guides/mise-integration#trust-and-stores): neither tool follows the other's answer, also not to ignore a project.
 
 ### One answer for each project
 
@@ -170,7 +170,7 @@ When you intentionally allow the public proxy to see a private module name (or o
 
 ### Code-bearing environment variables
 
-On data-only paths (`mise activate`, `mise shell`, `jdix env`, `jdix x` / `mise x` without `--hook`), code-bearing variables of an untrusted project are dropped and reported on stderr:
+On data-only paths (`jdix env`, and `jdix x` without `--hook`), code-bearing variables of an untrusted project are dropped and reported on stderr. (`mise` [refuses an untrusted flake](/guides/mise-integration#trust-and-stores) instead, also with `mise exec --flake`, and `mise activate` and `mise shell` load none.) They are:
 
 - **Runtime search paths:** `PYTHONPATH`, `RUBYLIB`, `PERL5LIB`, `LD_LIBRARY_PATH`, `NODE_OPTIONS`.
 - **Shell & loader injection vectors:** `BASH_ENV`, `PROMPT_COMMAND`, `LD_PRELOAD`, `DYLD_INSERT_LIBRARIES`, `BASH_FUNC_*`, `GIT_SSH_COMMAND`, `DIRENV_*`, plus prompt/shell tool variables (`STARSHIP_*`, `POSH_*`, `POWERLEVEL9K_*`, `ATUIN_*`, `FZF_*`).
@@ -305,7 +305,7 @@ The rules are those for all other local builds: always in the sandbox above, and
 
 Every local build runs under `/usr/bin/sandbox-exec` with:
 
-- Default-deny profile blocking network access (except for the fixed outputs above), IPC, Mach services (except narrowly scoped derivations requesting `configd`), host files, and process-table sysctls (`kern.proc`)
+- Default-deny profile blocking network access (except for the fixed outputs above), IPC, Mach services (except narrowly scoped derivations requesting `configd`), host files, and lists and details of processes that aren't the build's own
 - Builds that `jdix` runs at store paths, without network access, may list `/private` and `/tmp`, because some programs open every directory above the one they use, and these builds are below `/private/tmp`. Nothing else can list either directory: not builds with network access, not the recorded setup of a development shell, and not builds that a Rust program starts with `BuildPlan` or `RelocatedBuildGraph`.
   - *Visible:* the names of the entries directly in these two directories, and all details that macOS gives when listing them, such as type, size, times, owner, permissions, Finder info, whether there are extended attributes, and how many entries a subdirectory has. None of the rules we tried hides them.
   - *Closed:* file contents, link targets, the names in subdirectories such as `/private/etc`, access control lists, and the names and values of extended attributes. A build cannot change or create an entry in the two directories, apart from its own files.
@@ -315,7 +315,7 @@ Every local build runs under `/usr/bin/sandbox-exec` with:
   - *Closed:* the contents, access control lists and extended attributes of `.alive` and `.builder`, everything inside `.done`, and the directory of a build at another path. A build cannot create, change, rename or delete anything there except its outputs.
   - The rule is for the path, so a process that keeps running after its build could also list the directory of a later build at the same path.
   - A build that lists this directory and writes the names into its output refers to those inputs, as on Linux. Such a build can fail if it limits its references or if the `jdix` folder has a long path.
-- Signals restricted to processes in the same sandbox (a build can still probe whether a PID exists)
+- Signals restricted to processes in the same sandbox. A build that knows or guesses the PID of another process can still learn that it exists, its process group and session, its priority, how it is signed, and when it forks, runs another program or ends.
 - All filesystem paths passed strictly as `-D` parameters rather than interpolated into profile text
 - `/usr/bin/env` trampoline to pass derivation variables safely across SIP
 - Outputs moved into a write-protected `.done` staging directory immediately upon exit before auditing and publication

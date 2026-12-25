@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.6.0](https://github.com/jdx/jdix/compare/v1.5.0...v1.6.0) - 2026-12-25
+
+### Added
+
+- build offline after an edit when every object is here ([#1058](https://github.com/jdx/jdix/pull/1058))
+
+### Fixed
+
+- escape control characters in derivation errors and flake output ([#1062](https://github.com/jdx/jdix/pull/1062))
+
+### Other
+
+- *(deps)* update cargo-jdx dependencies ([#1095](https://github.com/jdx/jdix/pull/1095))
+
 ## [1.5.0](https://github.com/jdx/jdix/compare/v1.4.0...v1.5.0) - 2026-12-25
 
 ### Added
