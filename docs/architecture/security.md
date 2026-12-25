@@ -252,6 +252,8 @@ After an edit, a download with a pinned hash (such as the packages of an npm loc
 
 ## Build sandboxing
 
+On Linux and macOS, sandboxed builders and the recorded setup of a development shell write to pipes, and `jdix` copies what they print. They never get your terminal. Programs that you start in a shell do, and so does everything that a caller of the Rust API starts with inherited streams, such as `DevShellPlan::status_trusted` and `SandboxedProgram::status_trusted`: the caller hands over its own streams.
+
 ### Linux (Bubblewrap)
 
 Every local build runs under `/usr/bin/bwrap` with:
@@ -261,6 +263,7 @@ Every local build runs under `/usr/bin/bwrap` with:
 - Cleared environment (`env_clear`) and closed ambient file descriptors (`fdguard`)
 - Only declared inputs mounted read-only at `/nix/store/<path>`, plus a private writable build directory and `/dev` + `/proc`
 - Kernel settings in `/proc` mounted read-only where the user could modify them (such as root); the build aborts if that fails
+- The device files in `/dev` are the host's. Where the user of `jdix` owns them, as root does, each has a read-only mount: programs can read and write the device, but not change its mode, owner, times or attributes. On a host without the programs for such mounts, a sandbox gets device files that `jdix` made, which belong to another user. The build aborts if that fails
 - Matching permissions for `/`, `/nix`, `/nix/store`, `/build`, `/tmp`, `/etc`, and `/dev/shm` and umask `022` to match Nix's sandbox (Bubblewrap < 0.5.0 can only set a subset of modes)
 - Matching Nix's syscall-filter errors for `chmod` setuid/setgid bits and extended attributes where the kernel supports seccomp filtering (for output parity; no output retains setuid/setgid bits regardless)
 

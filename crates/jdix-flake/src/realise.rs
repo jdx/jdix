@@ -17,7 +17,7 @@ use jdix_nix_build::activation::{ActivationCache, Miss, Reuse};
 use jdix_nix_build::{
     AppProgram, BuildError, ClosurePlan, ClosureProfile, FetchedSources, GoProxyRequest,
     Installable, LocalBuildReceipt, LockedFetchPolicy, LockedFetcher, LockedFetches, PublicGoProxy,
-    Request, ResolvedInstallable, SandboxCheck, SubstitutionReceipt, check_sandbox,
+    Request, ResolvedInstallable, SandboxCheck, SubstitutionReceipt, check_sandbox, printable_text,
 };
 use jdix_relocate::Report;
 use jdix_store::Client;
@@ -150,7 +150,8 @@ impl Inputs {
         // The build may fail for want of one of these before it can warn.
         for label in inputs.warnings().keys() {
             report.debug(&format!(
-                "flake input '{label}' is unavailable: {}",
+                "flake input '{}' is unavailable: {}",
+                printable_text(label),
                 inputs.unavailable()[*label]
             ));
         }
@@ -433,7 +434,10 @@ impl Session {
             if warned.contains_key(input.as_str()) {
                 continue;
             }
-            report.debug(&format!("flake input '{input}' is unavailable: {reason}"));
+            report.debug(&format!(
+                "flake input '{}' is unavailable: {reason}",
+                printable_text(input)
+            ));
         }
         Ok(inputs)
     }
@@ -521,21 +525,18 @@ impl Session {
     /// Say a missing attribute as upstream does, naming the flake, and for a
     /// lock that disagrees with a flake.nix, how to lock the input again.
     pub fn flake_error(&self, flake: &Flake, err: jdix_nix_build::BuildError) -> Error {
-        match err {
-            jdix_nix_build::BuildError::Eval(err) => {
-                if matches!(err, jdix_nix_eval::Error::MissingAttribute(_)) {
-                    Error::msg(format!(
-                        "flake '{}' {err}",
-                        jdix_core::redact::url(&flake.url())
-                    ))
-                } else if let Some(command) = self.relock_command(flake, &err) {
-                    Error::msg(format!("{err}\n{command}"))
-                } else {
-                    Error::msg(err.to_string())
-                }
+        if let jdix_nix_build::BuildError::Eval(inner) = &err {
+            if matches!(inner, jdix_nix_eval::Error::MissingAttribute(_)) {
+                return Error::msg(format!(
+                    "flake '{}' {err}",
+                    printable_text(&jdix_core::redact::url(&flake.url()))
+                ));
             }
-            other => other.into(),
+            if let Some(command) = self.relock_command(flake, inner) {
+                return Error::msg(format!("{err}\n{command}"));
+            }
         }
+        err.into()
     }
 
     // Only for the lock file of a local flake, as it is there. An error inside
@@ -570,6 +571,9 @@ impl Session {
             ("To lock it as declared".to_owned(), "lock".to_owned(), "")
         } else {
             let input = mismatch.flake.join("/");
+            if !input.chars().all(plain) {
+                return None;
+            }
             (
                 format!("To update '{input}' and lock its inputs as declared"),
                 format!("update {input}"),
@@ -1415,6 +1419,14 @@ impl Session {
         )
     }
 
+    /// Keep the narinfos of a receipt that was just replayed, as jdix 1.5 and
+    /// earlier have only the receipt. The caller holds the [Runtime].
+    pub(crate) fn keep_replayed<'a>(&self, narinfos: impl Iterator<Item = (&'a str, &'a str)>) {
+        let narinfos = narinfos.map(|(key, text)| (key, text.as_bytes()));
+        let kept = Narinfos::new(&self.root).keep(&self.client.borrow(), narinfos);
+        report_kept(kept, &*self.report);
+    }
+
     fn realise_with<'a>(
         &self,
         flake: &Flake,
@@ -1457,6 +1469,7 @@ impl Session {
             ) {
                 Ok(report) => {
                     task.finish();
+                    self.keep_replayed(receipt.narinfos());
                     let path = selected(&report, &logical)?;
                     drop(runtime);
                     self.maybe_auto_gc();
@@ -1486,6 +1499,7 @@ impl Session {
             ) {
                 Ok(report) => {
                     task.finish();
+                    self.keep_replayed(saved.receipt.narinfos());
                     substituted = Some((report, saved.receipt, false));
                 }
                 // A stale or unverifiable receipt vouches for nothing.
@@ -2017,9 +2031,8 @@ impl Substituter {
     /// The caller holds the [Runtime]. A failure costs only that.
     pub(crate) fn keep_narinfos(&self, report: &dyn Reporter) {
         let seen = std::mem::take(&mut *self.seen.lock().unwrap_or_else(PoisonError::into_inner));
-        if let Err(err) = self.narinfos.keep(&self.client, &seen) {
-            report.debug(&format!("keeping signed metadata for offline use: {err}"));
-        }
+        let seen = seen.iter().map(|(key, bytes)| (&**key, &**bytes));
+        report_kept(self.narinfos.keep(&self.client, seen), report);
     }
 
     pub(crate) fn flush_debug(self, report: &dyn Reporter) {
@@ -2030,6 +2043,12 @@ impl Substituter {
         {
             report.debug(&msg);
         }
+    }
+}
+
+fn report_kept(kept: Result<()>, report: &dyn Reporter) {
+    if let Err(err) = kept {
+        report.debug(&format!("keeping signed metadata for offline use: {err}"));
     }
 }
 
@@ -2662,6 +2681,62 @@ mod tests {
         assert!(session.open(&reference).is_err());
         let (_, inputs) = session.open_available(&reference).unwrap();
         assert!(inputs.unavailable().contains_key("dep"));
+    }
+
+    #[test]
+    fn names_from_a_flake_are_escaped_once() {
+        use jdix_nix_eval::Error as EvalError;
+        #[derive(Clone, Default)]
+        struct Log(std::rc::Rc<RefCell<Vec<String>>>);
+        impl Reporter for Log {
+            fn debug(&self, message: &str) {
+                self.0.borrow_mut().push(message.to_owned());
+            }
+        }
+        // The evaluator refuses control characters in the names of a lock, but not
+        // this mark.
+        let (mark, name) = ("a\u{202e}b", "a\u{1b}[2J\nerror: \u{202e}b");
+        let shown = r"a\u{1b}[2J\u{a}error: \u{202e}b";
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let flake = base.join("flake");
+        fs::create_dir(&flake).unwrap();
+        let nix =
+            format!(r#"{{ inputs."{mark}".url = "github:example/dep"; outputs = _: {{ }}; }}"#);
+        fs::write(flake.join("flake.nix"), nix).unwrap();
+        let dep = serde_json::json!({"type": "github", "owner": "example", "repo": "dep"});
+        let mut locked = dep.clone();
+        locked["rev"] = "1".repeat(40).into();
+        locked["narHash"] = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".into();
+        let lock = serde_json::json!({"version": 7, "root": "root", "nodes": {
+            "root": {"inputs": {mark: mark}},
+            mark: {"locked": locked, "original": dep},
+        }});
+        fs::write(flake.join("flake.lock"), lock.to_string()).unwrap();
+        let log = Log::default();
+        let mut session = offline_session(&base);
+        session.report = Box::new(log.clone());
+        let reference = crate::flakeref::parse_flake(flake.to_str().unwrap(), None).unwrap();
+        let (flake, _) = session.open_available(&reference).unwrap();
+        let logged = log.0.borrow().join("\n");
+        let start = r"flake input 'a\u{202e}b' is unavailable: ";
+        assert!(logged.contains(start), "{logged:?}");
+        assert!(!logged.contains('\u{202e}'), "{logged:?}");
+
+        let error = |err| {
+            session
+                .flake_error(&flake, BuildError::Eval(err))
+                .to_string()
+        };
+        let missing = error(EvalError::MissingAttribute(vec![name.into()]));
+        let end = format!("' does not provide attribute '{shown}'");
+        assert!(missing.ends_with(&end), "{missing:?}");
+        assert_eq!(missing.lines().count(), 1);
+        assert_eq!(error(EvalError::PureEval(name.into())), shown,);
+        assert_eq!(
+            error(EvalError::Throw("Too old.\n\n\trun x".into())),
+            "Too old.\n\n\trun x"
+        );
     }
 
     #[test]

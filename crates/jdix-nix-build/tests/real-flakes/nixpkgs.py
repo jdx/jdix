@@ -421,7 +421,7 @@ def bucket(error):
     # which may start on the next line. Each side's prefix is not part of it.
     start = error.rfind("error:")
     text = error[start + len("error:"):] if start >= 0 else error
-    text = re.sub(r"^\s*(invalid build input: )?(flake package: )?", "", text)
+    text = re.sub(r"^\s*(invalid build input: )?(flake package: |flake\.lock: )?", "", text)
     lines = [l.strip() for l in text.splitlines() if l.strip()]
     text = lines[0] if lines else ""
     text = re.sub(r"/nix/store/[a-z0-9]{32}-[^\s'\"`]*", "<path>", text)

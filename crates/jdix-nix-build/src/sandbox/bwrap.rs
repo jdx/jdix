@@ -3,9 +3,13 @@
 #[cfg(target_os = "linux")]
 use super::Workspace;
 #[cfg(target_os = "linux")]
+mod devices;
+#[cfg(target_os = "linux")]
 mod filter;
 #[cfg(target_os = "linux")]
 pub(crate) mod network;
+#[cfg(target_os = "linux")]
+mod nodes;
 #[cfg(target_os = "linux")]
 mod settings;
 #[cfg(target_os = "linux")]
@@ -189,9 +193,20 @@ fn setup_failure(code: Option<i32>, stderr: &str) -> Option<String> {
 }
 
 pub(super) fn probe() -> Result<SandboxCheck, SandboxError> {
+    #[cfg(target_os = "linux")]
+    {
+        devices::check_present()?;
+        nodes::check_files()?;
+    }
     let (check, _filter) = probe_by(run_probe);
     #[cfg(target_os = "linux")]
     filter::choose(_filter);
+    // What refuses a build besides a failure of this probe.
+    #[cfg(target_os = "linux")]
+    if matches!(check, Ok(SandboxCheck::Verified)) {
+        settings::check()?;
+        devices::check_host()?;
+    }
     check
 }
 
@@ -683,11 +698,12 @@ fn launch(
 fn watched(
     launcher: &Launcher,
     sandbox: Command,
-    mappings: Vec<command_fds::FdMapping>,
+    mut mappings: Vec<command_fds::FdMapping>,
     more: usize,
     build: bool,
 ) -> Result<Command, BuildError> {
     settings::check()?;
+    let sandbox = devices::protect(sandbox, &mut mappings)?;
     Ok(watch::watched(launcher, sandbox, mappings, more, build)?)
 }
 
@@ -736,7 +752,7 @@ fn bind_view(sandbox: &mut Command) {
 fn guarded_sandbox(mut command: Command) -> Command {
     command.env_clear().args(ISOLATION);
     #[cfg(target_os = "linux")]
-    command.args(settings::options());
+    command.args(settings::options()).args(nodes::options());
     // Mark ambient descriptors before adding any explicit mount mappings.
     #[cfg(target_os = "linux")]
     agent_bridle_fdguard::deny_inherited_fds(&mut command);

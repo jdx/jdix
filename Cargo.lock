@@ -1956,7 +1956,7 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 
 [[package]]
 name = "jdix"
-version = "1.4.0"
+version = "1.5.0"
 dependencies = [
  "base64",
  "console",
@@ -1989,7 +1989,7 @@ dependencies = [
 
 [[package]]
 name = "jdix-brew"
-version = "1.4.0"
+version = "1.5.0"
 dependencies = [
  "flate2",
  "hex",
@@ -2005,7 +2005,7 @@ dependencies = [
 
 [[package]]
 name = "jdix-catalog"
-version = "1.4.0"
+version = "1.5.0"
 dependencies = [
  "ed25519-dalek",
  "hex",
@@ -2022,7 +2022,7 @@ dependencies = [
 
 [[package]]
 name = "jdix-compat"
-version = "1.4.0"
+version = "1.5.0"
 dependencies = [
  "agent-bridle-fdguard",
  "hex",
@@ -2035,7 +2035,7 @@ dependencies = [
 
 [[package]]
 name = "jdix-conda"
-version = "1.4.0"
+version = "1.5.0"
 dependencies = [
  "bzip2",
  "hex",
@@ -2055,7 +2055,7 @@ dependencies = [
 
 [[package]]
 name = "jdix-core"
-version = "1.4.0"
+version = "1.5.0"
 dependencies = [
  "http",
  "rustix",
@@ -2065,7 +2065,7 @@ dependencies = [
 
 [[package]]
 name = "jdix-env"
-version = "1.4.0"
+version = "1.5.0"
 dependencies = [
  "jdix-core",
  "tempfile",
@@ -2073,7 +2073,7 @@ dependencies = [
 
 [[package]]
 name = "jdix-flake"
-version = "1.4.0"
+version = "1.5.0"
 dependencies = [
  "base64",
  "ed25519-dalek",
@@ -2094,7 +2094,7 @@ dependencies = [
 
 [[package]]
 name = "jdix-http"
-version = "1.4.0"
+version = "1.5.0"
 dependencies = [
  "jdix-core",
  "proptest",
@@ -2106,7 +2106,7 @@ dependencies = [
 
 [[package]]
 name = "jdix-index"
-version = "1.4.0"
+version = "1.5.0"
 dependencies = [
  "ed25519-dalek",
  "hex",
@@ -2120,7 +2120,7 @@ dependencies = [
 
 [[package]]
 name = "jdix-lib"
-version = "1.4.0"
+version = "1.5.0"
 dependencies = [
  "bzip2",
  "ed25519-dalek",
@@ -2146,7 +2146,7 @@ dependencies = [
 
 [[package]]
 name = "jdix-nix-build"
-version = "1.4.0"
+version = "1.5.0"
 dependencies = [
  "agent-bridle-fdguard",
  "base64",
@@ -2178,7 +2178,7 @@ dependencies = [
 
 [[package]]
 name = "jdix-nix-eval"
-version = "1.4.0"
+version = "1.5.0"
 dependencies = [
  "hex",
  "jdix-core",
@@ -2196,7 +2196,7 @@ dependencies = [
 
 [[package]]
 name = "jdix-nix-runtime"
-version = "1.4.0"
+version = "1.5.0"
 dependencies = [
  "agent-bridle-fdguard",
  "lzma-rust2",
@@ -2209,7 +2209,7 @@ dependencies = [
 
 [[package]]
 name = "jdix-relocate"
-version = "1.4.0"
+version = "1.5.0"
 dependencies = [
  "crc32fast",
  "data-encoding",
@@ -2228,7 +2228,7 @@ dependencies = [
 
 [[package]]
 name = "jdix-store"
-version = "1.4.0"
+version = "1.5.0"
 dependencies = [
  "base64",
  "bzip2",
@@ -2249,7 +2249,7 @@ dependencies = [
 
 [[package]]
 name = "jdix-trust"
-version = "1.4.0"
+version = "1.5.0"
 dependencies = [
  "rustix",
  "serde",
@@ -2261,7 +2261,7 @@ dependencies = [
 
 [[package]]
 name = "jdix-ui"
-version = "1.4.0"
+version = "1.5.0"
 dependencies = [
  "clx",
  "console",
@@ -2566,7 +2566,7 @@ checksum = "1d2b4046473812197907d3510c72cd3a6aa9e8556e92f873b8f6c616ef0ab713"
 
 [[package]]
 name = "mise-pkg-cli"
-version = "1.4.0"
+version = "1.5.0"
 dependencies = [
  "ed25519-dalek",
  "jdix-catalog",

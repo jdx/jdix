@@ -100,11 +100,11 @@ impl LocalFlake {
         };
         source
             .file(&format!("{prefix}flake.nix"))
-            .map_err(|err| BuildError::Invalid(format!("local flake.nix: {err}")))?;
+            .map_err(|err| BuildError::Invalid(format!("flake.nix: {err}")))?;
         let lock = if has_lock {
             let bytes = source
                 .file(&format!("{prefix}flake.lock"))
-                .map_err(|err| BuildError::Invalid(format!("local flake.lock: {err}")))?;
+                .map_err(|err| BuildError::Invalid(format!("flake.lock: {err}")))?;
             crate::sources::check_lock_size(bytes.len())?;
             std::str::from_utf8(bytes)
                 .map_err(|_| BuildError::Invalid("flake.lock is not UTF-8".into()))?
@@ -139,7 +139,7 @@ impl LocalFlake {
             return Ok(false);
         }
         jdix_nix_eval::verified::requests_submodules(&self.source()?, &self.flake_dir, self.profile)
-            .map_err(|err| BuildError::Invalid(format!("local flake.nix: {err}")))
+            .map_err(|err| BuildError::Invalid(format!("flake.nix: {err}")))
     }
 
     /// Choose resource limits for every evaluation of this snapshot, including
@@ -650,7 +650,7 @@ impl LocalFlake {
     fn bound_source(&self, inputs: &FetchedSources) -> Result<LargeSource<'_>, BuildError> {
         if self.lock != inputs.lock() {
             return Err(BuildError::Invalid(
-                "local flake lock does not match fetched inputs".into(),
+                "flake.lock does not match the fetched inputs".into(),
             ));
         }
         Ok(self.source()?)

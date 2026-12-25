@@ -126,7 +126,7 @@ run = "bash scripts/check-usage-specs.sh"
 description = "Run the Rust and Bats suites"
 # Cargo tests build both executables. Finish that build before Bats reads them.
 depends = ["test:cargo"]
-run = ["bats test", "python3 -B -m unittest catalog.test_refresh catalog.test_r2 catalog.test_select tools.test_source_policy"]
+run = [{ task = "test:json-order" }, "bats test", "python3 -B -m unittest catalog.test_refresh catalog.test_r2 catalog.test_select tools.test_source_policy"]
 
 [tasks."policy:scan"]
 description = "Check this branch's local agent transcripts against the source policy"
@@ -163,6 +163,14 @@ description = "Run the store and build tests as on macOS 15, which refuses to re
 # that nothing is compiled again; the filter picks the tests.
 env = { JDIX_TEST_REFUSE_SEALED_RENAMES = "1" }
 run = "cargo nextest run --workspace --all-features --locked -E 'package(jdix-core) + package(jdix-store) + package(jdix-env) + package(jdix-nix-build) + package(jdix-lib)'"
+
+[tasks."test:json-order"]
+description = "Check that texts have sorted keys in a program that enables serde_json/preserve_order"
+# mise enables it, and Cargo then uses it for jdix too. The feature is only named
+# here, so no crate depends on it. This compiles serde_json and what uses it once
+# more, so it covers only the libraries that write such texts. The other tests cover
+# the jdix program as it is built.
+run = "cargo nextest run --locked --all-features --features serde_json/preserve_order -p jdix-nix-eval -p jdix-nix-build -p jdix-flake -p jdix-trust --lib --test flake_closure -E 'test(=tests::answer::files_have_sorted_keys) + test(/^sources::fetch::lock::|^devenv::|^source::|^flakeref::/) + binary(flake_closure)'"
 
 [tasks.fuzz]
 description = "Run the parser property tests with many more cases"

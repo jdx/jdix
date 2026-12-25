@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.5.0](https://github.com/jdx/jdix/compare/jdix-nix-eval-v1.4.0...jdix-nix-eval-v1.5.0) - 2026-12-25
+
+### Fixed
+
+- *(nixpkgs)* select common tools such as nodejs, ruby and neovim ([#1037](https://github.com/jdx/jdix/pull/1037))
+
+### Other
+
+- *(flake)* reuse saved evaluations that fetched pinned sources ([#1039](https://github.com/jdx/jdix/pull/1039))
+
 ## [1.4.0](https://github.com/jdx/jdix/compare/jdix-nix-eval-v1.3.0...jdix-nix-eval-v1.4.0) - 2026-12-24
 
 ### Added

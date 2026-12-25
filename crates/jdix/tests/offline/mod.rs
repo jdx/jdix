@@ -122,6 +122,8 @@ fn the_keys_that_are_trusted_now_decide() {
     let out = offline_command(&fx, "local", Some(foreign)).output();
     let err = refused(&out.unwrap());
     // As if no cache had it. The file is good for whoever trusts its key.
+    let missing = format!("{}/bin/sh is not in the binary cache", name_of(&fx, "sh"));
+    assert!(err.contains(&missing), "{err}");
     assert!(!err.contains("is damaged"), "{err}");
     // The right name with another key is a wrong signature.
     let trusted = fs::read_to_string(file(&fx, "sh")).unwrap();
@@ -132,6 +134,34 @@ fn the_keys_that_are_trusted_now_decide() {
     let err = refused(&out.unwrap());
     assert!(err.contains("is damaged"), "{err}");
     assert_eq!(text(&offline(&fx)), "second\n");
+}
+
+/// jdix 1.5 has only receipts for the packages that it got from a cache. Using
+/// one again keeps its metadata, without asking a cache.
+#[test]
+fn a_replayed_receipt_keeps_its_metadata() {
+    let Some(fx) = fixture(COPY) else { return };
+    for attr in ["sh", "stdenv"] {
+        assert_success(&command(&fx, attr).output().unwrap());
+    }
+    remove(&kept(&fx));
+    // Once from the finished prefixes, and once without them.
+    for round in ["first", "second"] {
+        for attr in ["sh", "stdenv"] {
+            let out = offline_command(&fx, attr, None).output().unwrap();
+            assert_success(&out);
+            assert!(file(&fx, attr).exists(), "{round}");
+        }
+        edit(&fx, round);
+        assert_eq!(text(&offline(&fx)), format!("{round}\n"));
+        remove(&kept(&fx));
+        for entry in fs::read_dir(&fx.root).unwrap() {
+            let path = entry.unwrap().path();
+            if path.join("marker.json").exists() {
+                remove(&path);
+            }
+        }
+    }
 }
 
 #[test]

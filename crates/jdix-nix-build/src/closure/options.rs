@@ -390,7 +390,7 @@ impl<'a> PlanOptions<'a> {
             Some(inputs) => {
                 if root.lock() != inputs.lock() {
                     return Err(BuildError::Invalid(
-                        "local flake lock does not match fetched inputs".into(),
+                        "flake.lock does not match the fetched inputs".into(),
                     ));
                 }
                 inputs.plan_sources(closure)?

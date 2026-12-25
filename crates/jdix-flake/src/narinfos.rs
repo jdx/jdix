@@ -11,7 +11,7 @@
 //! jdix 1.5 and earlier don't look at this directory.
 use crate::Result;
 use jdix_store::{Client, MAX_NARINFO_SIZE};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
@@ -43,6 +43,7 @@ const FIELDS: [&str; 10] = [
 pub(crate) struct Narinfos {
     dir: PathBuf,
     store: PathBuf,
+    max_files: usize,
 }
 
 impl Narinfos {
@@ -52,6 +53,7 @@ impl Narinfos {
         Self {
             dir: runtime.join("narinfos"),
             store: runtime.join("store"),
+            max_files: MAX_FILES,
         }
     }
 
@@ -62,30 +64,41 @@ impl Narinfos {
             return Ok(None);
         }
         let path = self.dir.join(key);
-        let text = match read_file(&path) {
+        let checked = match read_file(&path) {
             Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
-            text => text.map_err(|err| damaged(&path, err))?,
+            Err(err) => Err(damaged(&path, err)),
+            Ok(text) => match client.check_narinfo(key, &text) {
+                Ok(object) => Ok((object, text)),
+                Err(err) => Err(damaged(&path, err)),
+            },
         };
-        let object = client
-            .check_narinfo(key, &text)
-            .map_err(|err| damaged(&path, err))?;
-        Ok(object
-            .is_some_and(|object| self.has(&object))
-            .then_some(text))
+        match checked {
+            Ok((object, text)) => Ok(object
+                .is_some_and(|object| self.has(&object))
+                .then_some(text)),
+            // It is of no use without its object, whatever it says.
+            Err(_) if !self.objects()?.contains(key) => Ok(None),
+            Err(err) => Err(err),
+        }
     }
 
     /// Keep those of `narinfos` that `client` trusts and whose objects are in
     /// the store. The caller holds the lock of the runtime directory.
-    pub(crate) fn keep(&self, client: &Client, narinfos: &BTreeMap<String, Vec<u8>>) -> Result<()> {
+    pub(crate) fn keep<'a>(
+        &self,
+        client: &Client,
+        narinfos: impl IntoIterator<Item = (&'a str, &'a [u8])>,
+    ) -> Result<()> {
         let mut new = Vec::new();
         for (key, bytes) in narinfos {
             let Some(text) = std::str::from_utf8(bytes).ok().and_then(known_fields) else {
                 continue;
             };
+            if !is_key(key) || read_file(&self.dir.join(key)).is_ok_and(|kept| kept == text) {
+                continue;
+            }
             let object = client.check_narinfo(key, &text).ok().flatten();
-            if object.is_some_and(|object| self.has(&object))
-                && read_file(&self.dir.join(key)).ok().as_ref() != Some(&text)
-            {
+            if object.is_some_and(|object| self.has(&object)) {
                 new.push((key, text));
             }
         }
@@ -94,11 +107,24 @@ impl Narinfos {
         }
         crate::fs::private_dir(&self.dir)?;
         let (mut files, mut total) = self.prune()?;
-        for (key, text) in new {
-            files += 1;
-            total += text.len() as u64;
-            if files > MAX_FILES || total > MAX_TOTAL {
-                return Err(crate::Error::msg("too many files"));
+        // What a new file replaces, which the numbers above include.
+        let mut new: Vec<_> = new
+            .into_iter()
+            .map(|(key, text)| {
+                let old = self.dir.join(key).symlink_metadata().ok();
+                (key, text, old.map(|meta| meta.len()))
+            })
+            .collect();
+        // Replacements first, as one can make room, and a damaged file is worse
+        // than none.
+        new.sort_by_key(|(_, _, old)| old.is_none());
+        let mut full = false;
+        for (key, text, old) in new {
+            let files_after = files + usize::from(old.is_none());
+            let total_after = total.saturating_sub(old.unwrap_or(0)) + text.len() as u64;
+            if files_after > self.max_files || total_after > MAX_TOTAL {
+                full = true;
+                continue;
             }
             // Not synced: a file that a power loss cuts short is refused, and
             // replaced online.
@@ -107,6 +133,10 @@ impl Narinfos {
                 .tempfile_in(&self.dir)?;
             temp.write_all(text.as_bytes())?;
             temp.persist(self.dir.join(key)).map_err(|err| err.error)?;
+            (files, total) = (files_after, total_after);
+        }
+        if full {
+            return Err(crate::Error::msg("too many files"));
         }
         Ok(())
     }
@@ -123,13 +153,7 @@ impl Narinfos {
         };
         crate::fs::private_dir(&self.dir)?;
         let entries = fs::read_dir(&self.dir)?;
-        let mut objects = BTreeSet::new();
-        for object in fs::read_dir(&self.store)? {
-            let name = object?.file_name();
-            if let Some((hash, _)) = name.to_str().and_then(|name| name.split_once('-')) {
-                objects.insert(format!("{hash}.narinfo"));
-            }
-        }
+        let objects = self.objects()?;
         let (mut files, mut total) = (0, 0);
         for entry in entries {
             let entry = entry?;
@@ -149,6 +173,18 @@ impl Narinfos {
             }
         }
         Ok((files, total))
+    }
+
+    /// The keys of all objects in the store.
+    fn objects(&self) -> io::Result<BTreeSet<String>> {
+        let mut objects = BTreeSet::new();
+        for object in fs::read_dir(&self.store)? {
+            let name = object?.file_name();
+            if let Some((hash, _)) = name.to_str().and_then(|name| name.split_once('-')) {
+                objects.insert(format!("{hash}.narinfo"));
+            }
+        }
+        Ok(objects)
     }
 
     fn has(&self, object: &str) -> bool {
@@ -253,39 +289,94 @@ mod tests {
         assert!(narinfos.dir.is_symlink());
     }
 
+    /// A client, and a narinfo that it trusts for each of `hashes`, by key.
+    fn signed(hashes: &[&str]) -> (Client, Vec<(String, String)>) {
+        use base64::prelude::*;
+        use ed25519_dalek::{Signer, SigningKey};
+        let secret = SigningKey::from_bytes(&[7; 32]);
+        let public = BASE64_STANDARD.encode(secret.verifying_key().as_bytes());
+        let client = Client::with_keys(&[&format!("test:{public}")]).unwrap();
+        let nar = "0".repeat(52);
+        let narinfo = |hash: &&str| {
+            let path = format!("/nix/store/{hash}-new");
+            let signature = secret.sign(format!("1;{path};sha256:{nar};1;").as_bytes());
+            let text = format!(
+                "StorePath: {path}\nURL: nar/{nar}.nar\nCompression: none\nFileHash: sha256:{nar}\nFileSize: 1\n\
+                 NarHash: sha256:{nar}\nNarSize: 1\nReferences: \nSig: test:{}\n",
+                BASE64_STANDARD.encode(signature.to_bytes())
+            );
+            (format!("{hash}.narinfo"), text)
+        };
+        (client, hashes.iter().map(narinfo).collect())
+    }
+
+    fn bytes(all: &[(String, String)]) -> impl Iterator<Item = (&str, &[u8])> {
+        all.iter().map(|(key, text)| (&**key, text.as_bytes()))
+    }
+
     #[test]
     fn no_more_than_the_limit_is_kept() {
-        use ed25519_dalek::{Signer, SigningKey};
         let root = tempfile::tempdir().unwrap();
         let narinfos = Narinfos::new(root.path());
-        let secret = SigningKey::from_bytes(&[7; 32]);
-        let encode =
-            |bytes: &[u8]| base64::Engine::encode(&base64::prelude::BASE64_STANDARD, bytes);
-        let key = format!("test:{}", encode(secret.verifying_key().as_bytes()));
-        let client = Client::with_keys(&[&key]).unwrap();
-        let (hash, nar) = ("0".repeat(32), "0".repeat(52));
-        let path = format!("/nix/store/{hash}-new");
-        let signature = secret.sign(format!("1;{path};sha256:{nar};1;").as_bytes());
-        let text = format!(
-            "StorePath: {path}\nURL: nar/{nar}.nar\nCompression: none\nFileHash: sha256:{nar}\nFileSize: 1\n\
-             NarHash: sha256:{nar}\nNarSize: 1\nReferences: \nSig: test:{}\n",
-            encode(&signature.to_bytes())
-        );
+        let (hash, big) = ("0".repeat(32), "1".repeat(32));
+        let (client, all) = signed(&[&hash]);
+        let (key, text) = all[0].clone();
         fs::create_dir_all(narinfos.store.join(format!("{hash}-new"))).unwrap();
-        crate::fs::private_dir(&narinfos.dir).unwrap();
-        let big = "1".repeat(32);
         fs::create_dir_all(narinfos.store.join(format!("{big}-big"))).unwrap();
+        crate::fs::private_dir(&narinfos.dir).unwrap();
         let big = narinfos.dir.join(format!("{big}.narinfo"));
         File::create(&big).unwrap().set_len(MAX_TOTAL).unwrap();
-        let key = format!("{hash}.narinfo");
-        let seen = BTreeMap::from([(key.clone(), text.clone().into_bytes())]);
-        assert!(narinfos.keep(&client, &seen).is_err());
+        assert!(narinfos.keep(&client, bytes(&all)).is_err());
         assert_eq!(narinfos.read(&client, &key).unwrap(), None);
         fs::remove_file(big).unwrap();
-        narinfos.keep(&client, &seen).unwrap();
+        narinfos.keep(&client, bytes(&all)).unwrap();
         assert_eq!(narinfos.read(&client, &key).unwrap(), Some(text));
         fs::remove_dir(narinfos.store.join(format!("{hash}-new"))).unwrap();
         assert_eq!(narinfos.read(&client, &key).unwrap(), None);
         assert_eq!(narinfos.read(&client, "../x.narinfo").unwrap(), None);
+    }
+
+    #[test]
+    fn a_damaged_file_is_replaced_at_the_limit() {
+        let root = tempfile::tempdir().unwrap();
+        let mut narinfos = Narinfos::new(root.path());
+        narinfos.max_files = 2;
+        let hashes = ["0", "1", "2"].map(|digit| digit.repeat(32));
+        let (client, all) = signed(&hashes.each_ref().map(|hash| &**hash));
+        for hash in &hashes {
+            fs::create_dir_all(narinfos.store.join(format!("{hash}-new"))).unwrap();
+        }
+        narinfos.keep(&client, bytes(&all[1..])).unwrap();
+        let read = |at: usize| narinfos.read(&client, &all[at].0);
+        // By number, and by size: the good one fits only in place of the bad.
+        for size in [4, MAX_TOTAL] {
+            let file = File::create(narinfos.dir.join(&all[2].0)).unwrap();
+            file.set_len(size).unwrap();
+            assert!(read(2).unwrap_err().to_string().contains("is damaged"));
+            // The first is one too many, but doesn't stop the last.
+            assert!(narinfos.keep(&client, bytes(&all)).is_err());
+            assert_eq!(read(0).unwrap(), None);
+            assert_eq!(read(2).unwrap().as_ref(), Some(&all[2].1));
+            assert_eq!(narinfos.prune().unwrap().0, 2);
+        }
+    }
+
+    #[test]
+    fn a_damaged_file_without_an_object_is_missing() {
+        let root = tempfile::tempdir().unwrap();
+        let narinfos = Narinfos::new(root.path());
+        let hash = "0".repeat(32);
+        let (client, all) = signed(&[&hash]);
+        let object = narinfos.store.join(format!("{hash}-new"));
+        fs::create_dir_all(&object).unwrap();
+        crate::fs::private_dir(&narinfos.dir).unwrap();
+        let path = narinfos.dir.join(&all[0].0);
+        for bad in [&b"half"[..], b"\xff"] {
+            fs::write(&path, bad).unwrap();
+            assert!(narinfos.read(&client, &all[0].0).is_err());
+            fs::remove_dir(&object).unwrap();
+            assert_eq!(narinfos.read(&client, &all[0].0).unwrap(), None);
+            fs::create_dir(&object).unwrap();
+        }
     }
 }

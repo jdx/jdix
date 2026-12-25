@@ -84,7 +84,7 @@ impl Setup {
 /// The locked revisions and followed inputs by input path.
 fn view(lock: &str) -> Vec<String> {
     let graph = Graph::parse(lock).unwrap();
-    let flat = graph.flatten().into_iter();
+    let flat = graph.flatten().unwrap().into_iter();
     flat.map(|(path, target)| match target {
         Flat::Follows(to) => format!("{} -> {}", path.join("/"), to.join("/")),
         Flat::Locked(locked) => {
