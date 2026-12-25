@@ -1,11 +1,11 @@
 //! Directory and option types for planning and replaying closures.
 use super::EarlierBuilds;
+use crate::sources::SourceNar;
 use crate::{
     BuildError, FetchedSources, FixedOutputNars, LocalFlake, LockedFetches, MaxJobs, PublicGoProxy,
     Request, ShallowGitSources,
 };
 use jdix_nix_eval::verified::FlakeClosure;
-use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::io::{self, Read};
 use std::path::Path;
@@ -130,6 +130,10 @@ impl<'a> ClosureOptions<'a> {
     pub const fn with_sources(mut self, sources: &'a BTreeMap<String, &'a [u8]>) -> Self {
         self.sources = Some(sources);
         self
+    }
+
+    pub(crate) fn source_nars(&self) -> BTreeMap<String, SourceNar<'a>> {
+        self.sources.map(SourceNar::all).unwrap_or_default()
     }
 
     /// Supply recursive fixed-output NARs to use after a definite cache miss.
@@ -385,7 +389,7 @@ impl<'a> PlanOptions<'a> {
         &self,
         root: &LocalFlake,
         closure: &FlakeClosure,
-    ) -> Result<BTreeMap<String, Cow<'a, [u8]>>, BuildError> {
+    ) -> Result<BTreeMap<String, SourceNar<'a>>, BuildError> {
         let mut sources = match self.inputs {
             Some(inputs) => {
                 if root.lock() != inputs.lock() {
@@ -399,7 +403,7 @@ impl<'a> PlanOptions<'a> {
         };
         if let Some(fetches) = self.fetches {
             for (path, nar) in fetches.plan_sources(closure)? {
-                sources.entry(path).or_insert(Cow::Borrowed(nar));
+                sources.entry(path).or_insert(nar.into());
             }
         }
         Ok(sources)

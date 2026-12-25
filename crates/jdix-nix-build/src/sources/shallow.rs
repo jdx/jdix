@@ -1,6 +1,7 @@
 //! Retain the original NARs behind explicit shallow Git fetchTree grants.
 
 use crate::derivation::store::store_name;
+use crate::sources::SourceNar;
 use crate::{BuildError, LocalFlake};
 use jdix_nix_eval::locked_inputs::{FetchPin, Location};
 use jdix_nix_eval::verified::{FetchTree, FlakeClosure};
@@ -104,17 +105,39 @@ impl<'a> ShallowGitSources<'a> {
         closure: &'s FlakeClosure,
     ) -> Result<BTreeMap<String, &'s [u8]>, BuildError> {
         let mut sources = root.plan_sources(closure)?;
-        self.add_copies(&mut sources, &closure.sources)?;
+        for (path, nar) in self.copies(&closure.sources)? {
+            if sources
+                .insert(path, nar)
+                .is_some_and(|previous| previous != nar)
+            {
+                return Err(conflict());
+            }
+        }
         Ok(sources)
     }
 
     pub(crate) fn add_copies<'s>(
         &'s self,
-        sources: &mut BTreeMap<String, &'s [u8]>,
+        sources: &mut BTreeMap<String, SourceNar<'s>>,
         paths: &BTreeSet<String>,
     ) -> Result<(), BuildError> {
+        for (path, nar) in self.copies(paths)? {
+            if let Some(previous) = sources.insert(path, nar.into())
+                && !previous.is(nar)
+            {
+                return Err(conflict());
+            }
+        }
+        Ok(())
+    }
+
+    fn copies<'s>(
+        &'s self,
+        paths: &BTreeSet<String>,
+    ) -> Result<BTreeMap<String, &'s [u8]>, BuildError> {
+        let mut copies = BTreeMap::new();
         if self.snapshots.is_empty() {
-            return Ok(());
+            return Ok(copies);
         }
         // A copy keeps the NAR digest, but its name changes the store
         // identity. Bound the cross product before computing any hashes.
@@ -136,16 +159,16 @@ impl<'a> ShallowGitSources<'a> {
                 entries = entries
                     .checked_sub(snapshot.index.entries().count())
                     .ok_or_else(limit)?;
-                if let Some(previous) = sources.insert(candidate, snapshot.nar)
-                    && previous != snapshot.nar
-                {
-                    return Err(BuildError::Invalid("conflicting local source NARs".into()));
-                }
+                copies.insert(candidate, snapshot.nar);
                 break;
             }
         }
-        Ok(())
+        Ok(copies)
     }
+}
+
+fn conflict() -> BuildError {
+    BuildError::Invalid("conflicting local source NARs".into())
 }
 
 impl ShallowGitSources<'_> {

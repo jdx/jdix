@@ -7,6 +7,7 @@ use crate::derivation::{
 };
 #[cfg(target_os = "linux")]
 use crate::sandbox::NetworkHelper;
+use crate::sources::SourceNar;
 use crate::{BuildError, BuildGraph, Input, LocalObject, MaxJobs, PublicGoProxy, StoreInputs};
 use BuildError::{Invalid, Unsupported};
 use execute::Realization;
@@ -118,7 +119,7 @@ pub(crate) enum Goal<'a> {
 pub struct FixedOutputNars<'a>(BTreeMap<String, &'a [u8]>);
 
 pub(crate) struct LocalInputs<'a> {
-    pub(crate) sources: Cow<'a, BTreeMap<String, &'a [u8]>>,
+    pub(crate) sources: Cow<'a, BTreeMap<String, SourceNar<'a>>>,
     pub(crate) git: Option<&'a crate::ShallowGitSources<'a>>,
     pub(crate) fixed_nars: &'a FixedOutputNars<'a>,
     pub(crate) public_go_proxy: Option<&'a PublicGoProxy>,
@@ -298,7 +299,6 @@ impl ClosurePlan {
         options: ClosureOptions<'_>,
         fetch: impl FnMut(&str) -> io::Result<R>,
     ) -> Result<Self, BuildError> {
-        let empty_sources = BTreeMap::new();
         let empty_fixed = FixedOutputNars::default();
         Self::for_goal(
             closure,
@@ -306,7 +306,7 @@ impl ClosurePlan {
             client,
             dirs.as_tuple(),
             LocalInputs {
-                sources: Cow::Borrowed(options.sources.unwrap_or(&empty_sources)),
+                sources: Cow::Owned(options.source_nars()),
                 git: None,
                 fixed_nars: options.fixed_nars.unwrap_or(&empty_fixed),
                 public_go_proxy: options.public_go_proxy,
@@ -1964,7 +1964,7 @@ impl<T: CacheTransport> Cache<'_, T> {
         &mut self,
         path: &str,
         drv: &str,
-        sources: &BTreeMap<String, &[u8]>,
+        sources: &BTreeMap<String, SourceNar<'_>>,
         local: &mut BTreeSet<String>,
         cached: &mut Vec<String>,
     ) -> Result<(), BuildError> {
@@ -1988,7 +1988,7 @@ impl<T: CacheTransport> Cache<'_, T> {
         shell: Option<&str>,
         mut cached_sources: Vec<String>,
         required_sources: BTreeSet<String>,
-        sources: &BTreeMap<String, &[u8]>,
+        sources: &BTreeMap<String, SourceNar<'_>>,
     ) -> Result<BTreeSet<String>, BuildError> {
         if let Some(shell) = shell {
             let shell_object = format!("{STORE}{}", object_name(shell)?);
@@ -2007,13 +2007,14 @@ impl<T: CacheTransport> Cache<'_, T> {
     fn install_sources(
         &mut self,
         required_sources: BTreeSet<String>,
-        sources: &BTreeMap<String, &[u8]>,
+        sources: &BTreeMap<String, SourceNar<'_>>,
     ) -> Result<BTreeSet<String>, BuildError> {
         // Finish every signed cache lookup first. A local source must never
         // satisfy a probe for /bin/sh, a derivation output or a cache reference.
         let mut local_sources = BTreeSet::new();
         for path in required_sources {
-            let installed = jdix_store::install_source_verbatim(self.store, &path, sources[&path])
+            let installed = sources[&path]
+                .install(self.store, &path)
                 .map_err(|e| Invalid(format!("local source {path}: {e}")))?;
             self.add_local_source(path, installed, &mut local_sources)?;
         }

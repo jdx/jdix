@@ -135,6 +135,14 @@ impl FileNar {
         Ok(())
     }
 
+    pub(crate) fn reader(&self) -> FileReader<'_> {
+        FileReader {
+            nar: self,
+            ahead: Ahead::default(),
+            at: 0,
+        }
+    }
+
     // `bytes` starts at a block boundary and ends at one or at the end.
     fn check(&self, from: usize, bytes: &[u8]) -> io::Result<()> {
         for (i, block) in bytes.chunks(BLOCK).enumerate() {
@@ -151,6 +159,31 @@ impl FileNar {
 pub(crate) struct Ahead {
     from: usize,
     buf: Vec<u8>,
+}
+
+/// All checked bytes of a [FileNar] in order, a chunk at a time.
+pub(crate) struct FileReader<'a> {
+    nar: &'a FileNar,
+    ahead: Ahead,
+    at: u32,
+}
+
+impl Read for FileReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let size = self.nar.size;
+        let len = buf.len().min((size - self.at) as usize).min(CHUNK);
+        let mut out = &mut buf[..len];
+        let ahead = &mut self.ahead;
+        self.nar
+            .each_ahead(ahead, self.at, len as u32, size, |bytes| {
+                let (now, rest) = std::mem::take(&mut out).split_at_mut(bytes.len());
+                now.copy_from_slice(bytes);
+                out = rest;
+                Ok(())
+            })?;
+        self.at += len as u32;
+        Ok(len)
+    }
 }
 
 impl TarballLimits {

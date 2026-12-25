@@ -626,13 +626,14 @@ impl FetchedSources {
             .collect())
     }
 
-    /// The NARs of fetched flake input trees that `closure` uses directly as
+    /// The archives of fetched flake input trees that `closure` uses directly as
     /// derivation sources (excluding entries already exported in
     /// `closure.generated_sources`), keyed by original store path.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(crate) fn plan_sources(
         &self,
         closure: &jdix_nix_eval::verified::FlakeClosure,
-    ) -> Result<BTreeMap<String, Cow<'_, [u8]>>, BuildError> {
+    ) -> Result<BTreeMap<String, super::SourceNar<'_>>, BuildError> {
         if self.nars.is_empty() || closure.sources.is_empty() {
             return Ok(BTreeMap::new());
         }
@@ -640,10 +641,9 @@ impl FetchedSources {
         let mut seen = vec![false; self.nars.len()];
         for (label, index) in self.usable()? {
             if !std::mem::replace(&mut seen[index], true) {
-                unique.push((label, index, self.source(label)?));
+                unique.push((index, self.source(label)?));
             }
         }
-        let mut loaded: Vec<Option<Cow<'_, [u8]>>> = (0..self.nars.len()).map(|_| None).collect();
         let mut sources = BTreeMap::new();
         for path in &closure.sources {
             if closure.generated_sources.contains_key(path)
@@ -654,21 +654,9 @@ impl FetchedSources {
                 continue;
             }
             let name = &crate::derivation::store::store_name(path)?[33..];
-            for &(label, index, ref source) in &unique {
+            for &(index, ref source) in &unique {
                 if source.named_source_path(name)? == *path {
-                    let nar = match &loaded[index] {
-                        Some(Cow::Borrowed(slice)) => Cow::Borrowed(*slice),
-                        Some(Cow::Owned(bytes)) => Cow::Owned(bytes.clone()),
-                        None => {
-                            let nar = self.nar(label)?.expect("known source label");
-                            loaded[index] = Some(match &nar {
-                                Cow::Borrowed(slice) => Cow::Borrowed(*slice),
-                                Cow::Owned(bytes) => Cow::Owned(bytes.clone()),
-                            });
-                            nar
-                        }
-                    };
-                    sources.insert(path.clone(), nar);
+                    sources.insert(path.clone(), (&self.nars[index]).into());
                     break;
                 }
             }

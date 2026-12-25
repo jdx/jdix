@@ -3,6 +3,7 @@ use super::{
     LocalBuild, LocalInputs, PlanOptions,
 };
 use super::{Cache, CacheTransport, Derivations, STORE, Transport, base, object_name, store_dir};
+use crate::sources::SourceNar;
 use crate::{BuildCache, BuildError, LocalFlake, LocalObject};
 use BuildError::{Invalid, Unsupported};
 use jdix_nix_eval::verified::FlakeClosure;
@@ -59,7 +60,6 @@ impl ClosurePlan {
         options: ClosureOptions<'_>,
         fetch: impl FnMut(&str) -> io::Result<R>,
     ) -> Result<Self, BuildError> {
-        let empty_sources = BTreeMap::new();
         let empty_fixed = FixedOutputNars::default();
         Self::for_goal(
             closure,
@@ -67,7 +67,7 @@ impl ClosurePlan {
             client,
             dirs.as_tuple(),
             LocalInputs {
-                sources: Cow::Borrowed(options.sources.unwrap_or(&empty_sources)),
+                sources: Cow::Owned(options.source_nars()),
                 git: None,
                 fixed_nars: options.fixed_nars.unwrap_or(&empty_fixed),
                 public_go_proxy: options.public_go_proxy,
@@ -148,9 +148,9 @@ impl LocalFlake {
             trees.verify_selection(self, closure, false)?;
         }
         let fetched = options.plan_sources(self, closure)?;
-        let mut sources = self.plan_sources(closure)?;
-        for (path, nar) in &fetched {
-            sources.entry(path.clone()).or_insert(nar.as_ref());
+        let mut sources = SourceNar::all(&self.plan_sources(closure)?);
+        for (path, nar) in fetched {
+            sources.entry(path).or_insert(nar);
         }
         ClosurePlan::for_goal(
             closure,
@@ -202,7 +202,7 @@ pub fn dev_shell_inputs<R: Read>(
     sources: &BTreeMap<String, &[u8]>,
     fetch: impl FnMut(&str) -> io::Result<R>,
 ) -> Result<Vec<LocalObject>, BuildError> {
-    let cache = stage(closure, client, store, sources, fetch)?;
+    let cache = stage(closure, client, store, &SourceNar::all(sources), fetch)?;
     Ok(cache.objects.into_values().collect())
 }
 
@@ -210,7 +210,7 @@ pub(super) fn stage<'a, R: Read, F: FnMut(&str) -> io::Result<R>>(
     closure: &FlakeClosure,
     client: &'a Client,
     store: &'a Path,
-    sources: &BTreeMap<String, &[u8]>,
+    sources: &BTreeMap<String, SourceNar<'_>>,
     fetch: F,
 ) -> Result<Cache<'a, Transport<F>>, BuildError> {
     stage_with_transport(closure, client, store, sources, Transport::new(fetch))
@@ -220,7 +220,7 @@ pub(super) fn stage_with_transport<'a, T: CacheTransport>(
     closure: &FlakeClosure,
     client: &'a Client,
     store: &'a Path,
-    sources: &BTreeMap<String, &[u8]>,
+    sources: &BTreeMap<String, SourceNar<'_>>,
     transport: T,
 ) -> Result<Cache<'a, T>, BuildError> {
     store_dir(store)?;
