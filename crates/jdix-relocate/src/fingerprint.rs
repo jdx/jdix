@@ -57,7 +57,7 @@ const FORMAT: u32 = 2;
 const MANIFEST_LIMIT: u64 = 1 << 30;
 /// Relocation allows 256 levels below each object's root, which is one
 /// level below the prefix this walk starts from.
-const MAX_DEPTH: usize = 257;
+pub(crate) const MAX_DEPTH: usize = 257;
 
 /// Check an existing `prefix` that holds `closure` with `full`, or by its
 /// fingerprint when `check` allows and nothing changed since it was taken.
@@ -141,12 +141,40 @@ impl Alone<'_> {
         read(&self.manifest, &self.binding())
             .is_some_and(|(_, recorded)| unchanged(&self.path, &recorded))
     }
+
+    /// Whether the entry of the object itself is as recorded, without a look at what
+    /// is in it. Without a manifest, whether there is one. The caller checked that
+    /// nobody else can write where the manifest is.
+    fn in_place(&self) -> bool {
+        let mut now = Vec::new();
+        if describe(&self.path, &[], &mut now).is_err() {
+            return false;
+        }
+        let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+        let mut file = match rustix::fs::open(&self.manifest, flags, Mode::empty()) {
+            Ok(file) => File::from(file),
+            Err(error) => return error == rustix::io::Errno::NOENT,
+        };
+        // The report has no objects, and the first entry is the object.
+        let mut expected = self.binding();
+        put_report(&mut expected, &Report::default());
+        let mut start = vec![0; expected.len() + size_of::<u64>() + now.len()];
+        file.read_exact(&mut start).is_ok() && start.starts_with(&expected) && start.ends_with(&now)
+    }
+}
+
+/// Whether each of `objects`, with their manifests in `dir`, is [Alone::in_place].
+pub(crate) fn in_place<'a>(dir: &Path, objects: impl IntoIterator<Item = Alone<'a>>) -> bool {
+    let probe = dir.join("manifest");
+    let mut objects = objects.into_iter();
+    private_parent(&probe).is_ok() && objects.all(|object| object.in_place())
 }
 
 /// Run `check`, which vouches for every byte of some of `objects` and returns whether
 /// it did for each, and record those that did not change meanwhile. All are
 /// on one file system, and `dir` holds the manifests. What can't be recorded has every
-/// byte read again next time.
+/// byte read again next time. What the check refused is never [Alone::in_place] until
+/// a later check or repair vouches for it, even if this process ends before that.
 pub(crate) fn recording<T>(
     dir: &Path,
     objects: &[Alone<'_>],
@@ -164,8 +192,11 @@ pub(crate) fn recording<T>(
     });
     let checked = check()?;
     for (object, before) in objects.iter().zip(before) {
+        if !vouched(&checked, object.object) {
+            refuse(&object.manifest);
+            continue;
+        }
         let recorded = settled
-            && vouched(&checked, object.object)
             && before.is_some_and(|before| {
                 snapshot(&object.path).is_ok_and(|after| after == before.bytes)
                     && write_with(
@@ -521,6 +552,20 @@ fn write_with(
         let _ = fs::remove_file(&temporary);
     }
     written
+}
+
+/// Leave a manifest at `path` that matches nothing.
+fn refuse(path: &Path) {
+    let cut = || {
+        // On a full disk.
+        let file = File::options().write(true).open(path)?;
+        file.set_len(MAGIC.len() as u64)
+    };
+    if write_with(path, MAGIC, &Report::default(), &[], false).is_err()
+        && (private_parent(path).is_err() || !replaceable(path) || cut().is_err())
+    {
+        forget(path);
+    }
 }
 
 /// Remove the manifest at `path`, if it is one in a private directory.

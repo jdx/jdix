@@ -473,7 +473,7 @@ pub fn relocate_linked(
 /// could be a link someone else controls. The caller holds exclusive
 /// access, as for relocation.
 pub fn remove_tree(path: &Path) -> io::Result<()> {
-    tree::remove(path)
+    jdix_core::tree::remove(path)
 }
 
 /// On Linux and macOS, verify an existing private prefix against an
@@ -836,14 +836,13 @@ fn copy_some(
     if sealing {
         tree::clear_acl(output)?;
     }
-    let task = Task::counted(
-        if sealing {
-            "relocating store paths"
-        } else {
-            "verifying store paths"
-        },
-        sources.len() as u64,
-    );
+    let count = sources.len() as u64;
+    let task = match (sealing, shared) {
+        (true, _) => Task::counted("relocating store paths", count),
+        (false, None) => Task::counted("verifying store paths", count),
+        // One of several at once, which the caller reports.
+        (false, Some(_)) => Task::none(),
+    };
     let mut nodes = Vec::with_capacity(sources.len());
     for (source, input) in sources {
         task.message(source.store_path.clone());
@@ -865,7 +864,10 @@ fn copy_some(
         // mismatch in walk order is the one reported, as when comparing each
         // in turn, before any error the walk met later.
         if state.existing.is_some() {
-            state.checks = Some(tree::Checks::new());
+            state.checks = Some(match shared {
+                None => tree::Checks::new(),
+                Some(_) => tree::Checks::of_several(),
+            });
         }
         let own = shared.map(|shared| shared.closure(source)).transpose()?;
         if let Some(own) = &own {

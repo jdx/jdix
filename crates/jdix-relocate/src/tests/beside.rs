@@ -15,7 +15,7 @@ fn relocated(
     batched: bool,
 ) -> io::Result<Report> {
     for entry in prefix.read_dir().unwrap() {
-        crate::tree::remove(&entry.unwrap().path()).unwrap();
+        crate::remove_tree(&entry.unwrap().path()).unwrap();
     }
     LIMIT.set(Some(threads));
     FORCE_BATCHED.set(Some(batched));

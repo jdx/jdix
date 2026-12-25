@@ -146,9 +146,9 @@ fn an_input_unavailable_once_is_still_verified_before_use() {
     // A changed cache entry is an error too, not an unavailable input.
     let last = cache.0.borrow()[&hash].len() - 40;
     cache.0.borrow_mut().get_mut(&hash).unwrap()[last] ^= 1;
-    let err = fetch(refused).err().unwrap();
+    let err = fetch(refused).err().unwrap().to_string();
     assert!(
-        matches!(&err, BuildError::Invalid(message) if message.contains("cached source")),
+        err.contains("host is blocked") && err.contains("the cached copy is damaged"),
         "{err}"
     );
 }
@@ -749,7 +749,7 @@ fn fetch_tree(
     nar: &[u8],
 ) -> Vec<Result<BTreeMap<String, String>, BuildError>> {
     fn fetch(lock: &str, cache: &dyn SourceCache) -> Result<BTreeMap<String, String>, BuildError> {
-        let send = serve(|| panic!("the entry is cached"));
+        let send = serve(|| Err(io::Error::other("the entry is cached")));
         FetchedSources::fetch_available(lock, digest(lock), cache, send)
             .map(|inputs| inputs.unavailable().clone())
     }
@@ -801,8 +801,8 @@ fn a_cached_tree_that_is_wrong_is_not_over_a_limit() {
     }
     for (nar, hash) in cases {
         for found in fetch_tree(&tree_lock(&hash, 1), &hash, &nar) {
-            let err = found.unwrap_err();
-            assert!(matches!(err, BuildError::Invalid(_)), "{err}");
+            let err = found.unwrap_err().to_string();
+            assert!(err.contains("the cached copy is damaged"), "{err}");
         }
     }
 }

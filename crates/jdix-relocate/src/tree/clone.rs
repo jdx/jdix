@@ -24,10 +24,11 @@
 //! goes through the per-file copy, which reports any error itself.
 
 use super::{
-    DirectoryDigest, Identity, Object, Paths, cache_source, check_linked_python_cache,
-    directory_names, file_digest, input_limit, link_digest, read_file, sealed_mode,
+    DirectoryDigest, Object, Paths, cache_source, check_linked_python_cache, directory_names,
+    file_digest, input_limit, link_digest, read_file, sealed_mode,
 };
 use crate::{Report, binary};
+use jdix_core::tree::Identity;
 use sha2::Digest as _;
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
@@ -196,7 +197,7 @@ pub(super) fn entry(input: &Path, output: &Path, identity: Identity) -> io::Resu
     // Non-blocking, so that a FIFO swapped in cannot stall the open.
     let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
     let source = open(input, flags, Mode::empty())?;
-    if super::identity(&fstat(&source)?) != identity {
+    if jdix_core::tree::identity(&fstat(&source)?) != identity {
         return Err(crate::invalid(format!(
             "{} changed during relocation",
             input.display()

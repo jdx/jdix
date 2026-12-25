@@ -5,7 +5,7 @@ use jdix_store::source::{LargeSource, PinnedArchive, TarballLimits, TarballWork}
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 use std::cell::Cell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{self, Read};
 use std::sync::OnceLock;
 
@@ -47,7 +47,7 @@ mod locked;
 mod notice;
 mod substitute;
 use budget::{Budget, Work, check_room};
-pub use cache::SourceCache;
+pub use cache::{DamagedEntry, SourceCache};
 use failure::Failure;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) use git::demand::GitDemands;
@@ -259,6 +259,9 @@ impl FetchedSources {
     /// is more. Once a shared limit is used up, no other input is requested.
     /// Cached inputs are read before the first request.
     ///
+    /// A damaged cache entry ([SourceCache::damaged]) is fetched again and
+    /// replaced. If that fails for any reason, so does this call.
+    ///
     /// The `flake.nix` of an unavailable flake cannot be compared with the
     /// lock, so evaluation also refuses any input locked below it. Every input
     /// that evaluation can read has passed the same checks as after
@@ -343,8 +346,8 @@ impl FetchedSources {
             accept.unavailable.then_some(accept.replaced),
         )?;
         // Group labels by the exact download and expected hash.
-        // Cache-only keys sort ahead of downloads. A miss or invalid
-        // cache entry must fail before any transport call can populate it.
+        // Cache-only keys sort ahead of downloads. A miss or damaged entry
+        // there must fail before any transport call can populate it.
         let mut unique = BTreeMap::new();
         let mut infos = BTreeMap::new();
         for (label, pin) in &pins {
@@ -394,13 +397,25 @@ impl FetchedSources {
         // opened again when its group is processed, one at a time.
         let mut groups = Vec::with_capacity(unique.len());
         for (key, (pin, shared)) in unique {
-            let present = cache::open(cache, key.1, key.2, false)?.is_some();
+            let present = match cache::open(cache, key.1, key.2, false) {
+                Ok(entry) => entry.is_some(),
+                Err(err) if cache::is_damage(&err) => true,
+                Err(err) => return Err(err.into()),
+            };
             let absent = claims_metadata(&pin.location) && !present;
             groups.push((key, pin, shared, absent, present));
         }
         // Cached inputs come first, so no download that fails can use up the
         // limits they need. The order is otherwise unchanged.
         groups.sort_by_key(|(.., present)| !present);
+        // A damaged entry is a miss, so its input is fetched after all others.
+        // The last field is the text that names such an entry.
+        let mut groups: VecDeque<_> = groups
+            .into_iter()
+            .map(|(key, pin, shared, absent, _)| (key, pin, shared, absent, None))
+            .collect();
+        // Hashes that this call replaced. Their entries passed all checks here.
+        let mut replaced = BTreeSet::new();
         // Bytes of the current group's responses.
         let received = Cell::new(0);
         // Whether a server answered any of the group's requests.
@@ -415,17 +430,28 @@ impl FetchedSources {
             })
         };
         let task = Task::counted("fetching flake inputs", groups.len() as u64);
-        for ((url, nar_hash, file), pin, shared, absent, _) in groups {
+        while let Some((key, pin, shared, absent, damaged)) = groups.pop_front() {
+            let (ref url, nar_hash, file) = key;
             task.message(shared[0]);
             let copies = shared.len();
             let limits = budget.limits(copies);
             // A group present at the start that has since gone is downloaded.
-            let cached = if absent {
+            // So is a damaged one, which must not be read twice, unless another
+            // group has replaced the entry since.
+            let refetch = damaged.is_some()
+                && (!replaced.contains(nar_hash) || claims_metadata(&pin.location));
+            let cached = if absent || refetch {
                 None
             } else {
-                with_room(&mut nars, &mut files, |files| {
+                match with_room(&mut nars, &mut files, |files| {
                     cache::open(cache, nar_hash, file, files > 0)
-                })?
+                }) {
+                    Ok(entry) => entry.map(Ok),
+                    Err(BuildError::Io(err)) if cache::is_damage(&err) => {
+                        Some(Err(cache::damage(shared[0], &err)))
+                    }
+                    Err(err) => return Err(err),
+                }
             };
             let hit = cached.is_some();
             received.set(0);
@@ -433,7 +459,7 @@ impl FetchedSources {
             // What a failure below cost beyond the bytes received.
             let mut work = Work::default();
             let found = if let Some(cached) = cached {
-                cache::verify(cached, nar_hash, limits, shared[0], file)
+                cached.and_then(|cached| cache::verify(cached, nar_hash, limits, shared[0], file))
             } else if let Err(err) = check_room(limits, shared[0]) {
                 Err(err)
             } else {
@@ -493,10 +519,10 @@ impl FetchedSources {
                         Some(url) => {
                             make_room(&mut nars, &mut files, TRANSPORT_HEADROOM)?;
                             if file {
-                                download_file(&mut send, &url, nar_hash, limits, shared[0])
+                                download_file(&mut send, url, nar_hash, limits, shared[0])
                             } else {
                                 download(
-                                    &mut send, &url, nar_hash, limits, shared[0], cache, &mut work,
+                                    &mut send, url, nar_hash, limits, shared[0], cache, &mut work,
                                 )
                             }
                         }
@@ -510,6 +536,24 @@ impl FetchedSources {
             };
             let input = match found {
                 Ok(input) => input,
+                Err(err) if hit && err.is_damaged() && damaged.is_none() => {
+                    let place = cache::place(cache, nar_hash);
+                    let substituted = matches!(pin.location, Location::CachedPath);
+                    cache::report(cache, nar_hash, shared[0], &place, substituted);
+                    if substituted {
+                        let note = format!("{place} is damaged. {REPAIR}");
+                        return Err(err.with_note(&note).into());
+                    }
+                    groups.push_back((key, pin, shared, absent, Some(place)));
+                    continue;
+                }
+                // Something is wrong here, so this is not just an input that cannot
+                // be had, also if nothing needs it.
+                Err(err) if damaged.is_some() => {
+                    let place = damaged.as_deref().unwrap_or_default();
+                    let note = damaged_note(place, &err);
+                    return Err(err.with_note(&note).into());
+                }
                 Err(err) => {
                     let reason = match err.reason() {
                         Some(reason) if accept.unavailable => reason,
@@ -540,7 +584,16 @@ impl FetchedSources {
                 input
             } else {
                 let spooled =
-                    with_room(&mut nars, &mut files, |_| store(cache, nar_hash, &input.0))?;
+                    with_room(&mut nars, &mut files, |_| store(cache, nar_hash, &input.0))
+                        .map_err(|err| match &damaged {
+                            Some(place) => Failure::from(err)
+                                .with_note(&format!("{place} is damaged and was not replaced"))
+                                .into(),
+                            None => err,
+                        })?;
+                if damaged.is_some() {
+                    replaced.insert(nar_hash);
+                }
                 downloads += usize::from(pin.location != Location::EmptyFile);
                 if spooled {
                     // The archive reads the file that the cache now has too.
@@ -872,6 +925,17 @@ fn make_room(
         }
     }
     Ok(())
+}
+
+/// How to replace a damaged entry of the cache.
+const REPAIR: &str = "Run this again with network access to replace it, or delete it";
+
+// Why an input whose cached copy is damaged was fetched, for the error `err` of that.
+fn damaged_note(place: &str, err: &Failure) -> String {
+    match err.error() {
+        BuildError::Fetch { .. } => format!("{place} is damaged. {REPAIR}"),
+        _ => format!("it was fetched because {place} is damaged"),
+    }
 }
 
 // Whether a download checks metadata that a cache hit takes from the lock.

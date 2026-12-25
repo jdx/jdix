@@ -1429,6 +1429,43 @@ mod tests {
     }
 
     #[test]
+    fn collections_at_the_same_time_all_succeed() {
+        let (_dir, root) = private_root();
+        let id = |at: usize| format!("p{at:02}");
+        for at in 0..60 {
+            let prefix = make_prefix(&root, &id(at), &format!("/nix/store/{at}"), b"x", 1);
+            let deep = prefix.join("r/out/a/b/c");
+            fs::create_dir_all(&deep).unwrap();
+            fs::write(deep.join("file"), "").unwrap();
+            if at % 2 == 0 {
+                // As an interrupted collection leaves one.
+                let left = root.join(format!("{DETACHED_PREFIX}{}", id(at)));
+                fs::rename(&prefix, left).unwrap();
+            }
+        }
+        std::thread::scope(|scope| {
+            for at in 0..6 {
+                let root = &root;
+                scope.spawn(move || {
+                    if at % 2 == 0 {
+                        let policy = AutoGcPolicy::default();
+                        auto_gc_at(root, &policy, 1_700_000_000, Some(u64::MAX)).unwrap();
+                    } else {
+                        for garbage in garbage(root).unwrap() {
+                            delete(&garbage).unwrap();
+                        }
+                        forget_stale_roots(root).unwrap();
+                    }
+                });
+            }
+        });
+        forget_stale_roots(&root).unwrap();
+        let left = fs::read_dir(&root).unwrap().map(|entry| entry.unwrap());
+        let mut names = left.map(|entry| entry.file_name().into_string().unwrap());
+        assert!(!names.any(|name| name.starts_with('p') || name.starts_with(DETACHED_PREFIX)));
+    }
+
+    #[test]
     fn auto_gc_respects_max_deletions_in_routine_pass() {
         let (_dir, root) = private_root();
         let now = 1_700_000_000u64;

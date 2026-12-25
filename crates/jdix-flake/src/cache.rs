@@ -1,13 +1,16 @@
 //! Verified flake inputs, keyed by NAR hash, shared across commands.
 //! mise-pkg authenticates every entry against the lock before use.
 use jdix_core::FileLock;
-use jdix_nix_build::SourceCache;
+use jdix_core::printable::printable_text;
+use jdix_nix_build::{DamagedEntry, SourceCache};
 use jdix_store::source::Spool;
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 const MAX_RECORD: u64 = 64 * 1024;
@@ -18,13 +21,27 @@ const OLD: Duration = Duration::from_secs(24 * 60 * 60);
 
 pub struct Cache {
     dir: PathBuf,
+    damaged: Mutex<Damaged>,
+}
+
+/// What this process found out about damaged entries.
+#[derive(Default)]
+struct Damaged {
+    /// What the user was not told yet.
+    messages: Vec<String>,
+    /// Entries to report as missing, so that they are substituted again, with
+    /// the label of an input that has each.
+    hidden: BTreeMap<String, String>,
 }
 
 impl Cache {
     pub fn open(cache_dir: &std::path::Path) -> crate::Result<Self> {
         let dir = cache_dir.join("inputs");
         crate::fs::private_dir(&dir)?;
-        let cache = Self { dir };
+        let cache = Self {
+            dir,
+            damaged: Mutex::default(),
+        };
         cache.remove_leftovers();
         Ok(cache)
     }
@@ -32,6 +49,32 @@ impl Cache {
     /// The private directory for the temporary files of large inputs.
     pub fn spool(&self) -> Spool {
         Spool::new(&self.dir)
+    }
+
+    fn damage(&self) -> MutexGuard<'_, Damaged> {
+        self.damaged.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// One line for each damaged entry since the last call.
+    pub(crate) fn take_damaged(&self) -> Vec<String> {
+        std::mem::take(&mut self.damage().messages)
+    }
+
+    /// Entries that are missing until they are substituted again: NAR hash and label.
+    pub(crate) fn hidden_damaged(&self) -> BTreeMap<String, String> {
+        self.damage().hidden.clone()
+    }
+
+    /// Show such entries again.
+    pub(crate) fn show_damaged(&self) {
+        self.damage().hidden.clear();
+    }
+
+    fn open_entry(&self, nar_hash: &str) -> io::Result<Option<File>> {
+        if self.damage().hidden.contains_key(nar_hash) {
+            return Ok(None);
+        }
+        self.open_path(self.path("", nar_hash))
     }
 
     // Entries get a temporary name first. A process that was killed leaves it.
@@ -90,13 +133,25 @@ impl Cache {
     }
 
     fn open_path(&self, path: PathBuf) -> io::Result<Option<File>> {
+        let named = |kind, what: &str| {
+            let path = printable_text(&path.display().to_string());
+            io::Error::new(kind, format!("{path}: {what}"))
+        };
         match File::options()
             .read(true)
-            .custom_flags(libc_nofollow())
-            .open(path)
+            .custom_flags(open_flags())
+            .open(&path)
         {
-            Ok(file) => Ok(Some(file)),
+            Ok(file) if file.metadata()?.is_file() => Ok(Some(file)),
+            Ok(_) => Err(named(io::ErrorKind::Other, "not a regular file")),
             Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+            // jdix writes no links here, so this is not its entry.
+            Err(err) if err.raw_os_error() == Some(rustix::io::Errno::LOOP.raw_os_error()) => Err(
+                io::Error::new(io::ErrorKind::InvalidData, "the entry is a symbolic link"),
+            ),
+            Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+                Err(named(err.kind(), &err.to_string()))
+            }
             Err(err) => Err(err),
         }
     }
@@ -167,19 +222,36 @@ fn copy(from: &File, to: &mut File) -> io::Result<()> {
     }
 }
 
-fn libc_nofollow() -> i32 {
-    rustix::fs::OFlags::NOFOLLOW.bits() as i32
+// Opening a FIFO without the second flag waits for a writer.
+fn open_flags() -> i32 {
+    use rustix::fs::OFlags;
+    (OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32
 }
 
 impl SourceCache for Cache {
     fn open(&self, nar_hash: &str) -> io::Result<Option<Box<dyn Read + '_>>> {
         Ok(self
-            .open_path(self.path("", nar_hash))?
+            .open_entry(nar_hash)?
             .map(|f| Box::new(f) as Box<dyn Read>))
     }
 
     fn store(&self, nar_hash: &str, nar: &[u8]) -> io::Result<()> {
-        self.write(self.path("", nar_hash), nar, true)
+        self.write(self.path("", nar_hash), nar, true)?;
+        self.damage().hidden.remove(nar_hash);
+        Ok(())
+    }
+
+    fn entry_path(&self, nar_hash: &str) -> Option<PathBuf> {
+        Some(self.path("", nar_hash))
+    }
+
+    fn damaged(&self, entry: &DamagedEntry<'_>) {
+        let mut damage = self.damage();
+        damage.messages.push(entry.message.clone());
+        if entry.substituted {
+            let label = entry.label.to_owned();
+            damage.hidden.insert(entry.nar_hash.to_owned(), label);
+        }
     }
 
     fn spool(&self) -> Option<Spool> {
@@ -191,17 +263,17 @@ impl SourceCache for Cache {
         let shared = nar
             .sync_all()
             .and_then(|()| self.publish(&path, true, |path| share(nar, path), |()| Ok(())));
-        match shared {
-            Ok(()) => Ok(()),
+        if shared.is_err() {
             // Some file systems can do neither.
-            Err(_) => self
-                .publish(&path, true, new_file, |file| copy(nar, file))
-                .map_err(|err| self.explain(err)),
+            self.publish(&path, true, new_file, |file| copy(nar, file))
+                .map_err(|err| self.explain(err))?;
         }
+        self.damage().hidden.remove(nar_hash);
+        Ok(())
     }
 
     fn open_file(&self, nar_hash: &str) -> io::Result<Option<File>> {
-        self.open_path(self.path("", nar_hash))
+        self.open_entry(nar_hash)
     }
 
     fn open_record(&self, key: &str) -> io::Result<Option<String>> {

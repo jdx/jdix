@@ -7,10 +7,12 @@ use crate::fingerprint::{self, Alone};
 use crate::paths::{self, Paths};
 use crate::{Closure, Report, StoreObject, canonical_object, check_overlap, copy_some, invalid};
 use crate::{tree, unsupported};
+use jdix_core::ordered::{self, Ordered};
+use jdix_core::progress::Task;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 /// An object that prefixes can share.
 #[derive(Clone, Debug)]
@@ -41,10 +43,11 @@ impl SharedObject {
 /// [crate::relocate_trees], and keeps what is in the directory immutable while a
 /// prefix uses it. This only reads the directory: publish what
 /// [Self::relocate] wrote elsewhere by renaming it to its name there.
+#[derive(Clone)]
 pub struct SharedObjects {
-    dir: PathBuf,
-    objects: BTreeMap<String, SharedObject>,
-    paths: Paths,
+    dir: Arc<Path>,
+    objects: Arc<BTreeMap<String, SharedObject>>,
+    paths: Arc<Paths>,
 }
 
 impl SharedObjects {
@@ -77,9 +80,9 @@ impl SharedObjects {
             return Err(invalid(format!("missing closure object {path}")));
         }
         Ok(Self {
-            dir: dir.to_owned(),
-            objects: found,
-            paths,
+            dir: dir.into(),
+            objects: found.into(),
+            paths: paths.into(),
         })
     }
 
@@ -185,30 +188,88 @@ impl SharedObjects {
         let compared = fingerprint::recording(
             manifests,
             &unread,
-            || {
-                let mut different = BTreeMap::new();
-                for Alone { object, .. } in &unread {
-                    let mut state = tree::CopyState::default();
-                    state.existing = Some(existing.clone());
-                    let source = [(*object, self.objects[&object.store_path].tree.clone())];
-                    let compared = copy_some(&source, &self.paths, &self.dir, state, Some(self));
-                    match compared {
-                        Ok(_) => {}
-                        Err(error) if error.kind() == io::ErrorKind::Unsupported => {
-                            return Err(error);
-                        }
-                        Err(error) => {
-                            different.insert(object.store_path.clone(), error);
-                        }
-                    }
-                }
-                Ok(different)
-            },
+            || self.compare(&existing, &unread),
             |different, object| !different.contains_key(&object.store_path),
         )?;
         existing.finish()?;
         different.extend(compared);
         Ok(different)
+    }
+
+    /// Whether every one of `objects` is at its path in a shared directory, by a quick
+    /// look that needs no source: the path itself has not changed since
+    /// [Self::check] or [Self::record] left its fingerprint in `manifests`. An object
+    /// that was deleted, replaced or made writable shows, and so does an entry added
+    /// right in it. A change to a file inside does not: only [Self::check]
+    /// finds that. Without a fingerprint, something at the path is enough.
+    pub fn are_in_place<'a>(
+        manifests: &Path,
+        objects: impl IntoIterator<Item = (&'a StoreObject, PathBuf)>,
+    ) -> bool {
+        let alone = |(object, path): (&'a StoreObject, PathBuf)| Alone {
+            object,
+            manifest: manifests.join(path.file_name().unwrap_or_default()),
+            path,
+        };
+        fingerprint::in_place(manifests, objects.into_iter().map(alone))
+    }
+
+    /// Compare every byte of `unread`, several objects at once, and return why some
+    /// differ.
+    fn compare(
+        &self,
+        existing: &tree::Existing,
+        unread: &[Alone<'_>],
+    ) -> io::Result<BTreeMap<String, io::Error>> {
+        if unread.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let cores = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+        let threads = cores.min(ordered::MOST_THREADS);
+        let trees: Vec<_> = (unread.iter())
+            .map(|alone| &*self.objects[&alone.object.store_path].tree)
+            .collect();
+        let needed = memory(&trees, threads);
+        let mut jobs = Ordered::new(threads, "comparing a shared object");
+        let task = Arc::new(Task::counted("verifying store paths", unread.len() as u64));
+        let different = Arc::new(Mutex::new(BTreeMap::new()));
+        #[cfg(test)]
+        let labeled = tree::LABELED.get();
+        for (Alone { object, .. }, needed) in unread.iter().zip(needed) {
+            let shared = self.clone();
+            let existing = existing.clone();
+            let object = (*object).clone();
+            let (done, different) = (Arc::clone(&task), Arc::clone(&different));
+            task.message(object.store_path.clone());
+            let work = move |_| {
+                #[cfg(test)]
+                tree::LABELED.set(labeled);
+                let mut state = tree::CopyState::default();
+                state.existing = Some(existing);
+                let source = [(&object, shared.objects[&object.store_path].tree.clone())];
+                let compared = copy_some(&source, &shared.paths, &shared.dir, state, Some(&shared));
+                done.advance(1);
+                match compared {
+                    Ok(_) => Ok(()),
+                    // Of the host, so the other objects need no check.
+                    Err(error) if error.kind() == io::ErrorKind::Unsupported => Err(error),
+                    Err(error) => {
+                        ordered::lock(&different).insert(object.store_path, error);
+                        Ok(())
+                    }
+                }
+            };
+            if jobs.run(needed, 2 * threads, Box::new(work)).is_err() {
+                break;
+            }
+        }
+        if let Some((_, error)) = jobs.finish() {
+            return Err(error);
+        }
+        if let Some(task) = Arc::into_inner(task) {
+            task.finish();
+        }
+        Ok(std::mem::take(&mut ordered::lock(&different)))
     }
 
     /// Record the fingerprints of the `wanted` objects, by store path, right after
@@ -307,4 +368,57 @@ impl SharedObjects {
             .into();
         copy_some(&sources, &paths, prefix, state, None)
     }
+}
+
+/// How much memory the comparison of each of `trees` with what is installed can take.
+/// The originals decide: what is installed can be cut short, and is read in small
+/// pieces. One that can't be told takes all there is.
+fn memory(trees: &[&Path], threads: usize) -> Vec<usize> {
+    let one = |tree: &&Path| match largest(tree, 0) {
+        // A file, its relocated bytes and those of another being compared can be in
+        // memory together.
+        Ok(size) => {
+            usize::try_from(size).map_or(UNKNOWN, |size| size.saturating_mul(3).min(UNKNOWN))
+        }
+        Err(_) => UNKNOWN,
+    };
+    let chunk = trees.len().div_ceil(threads).max(1);
+    std::thread::scope(|scope| {
+        let parts: Vec<_> = (trees.chunks(chunk))
+            .map(|trees| {
+                let work = move || trees.iter().map(one).collect::<Vec<_>>();
+                let thread = std::thread::Builder::new().spawn_scoped(scope, work);
+                (trees.len(), thread)
+            })
+            .collect();
+        let part = |(count, thread): (usize, io::Result<std::thread::ScopedJoinHandle<'_, _>>)| {
+            let sizes = thread.ok().and_then(|thread| thread.join().ok());
+            sizes.unwrap_or_else(|| vec![UNKNOWN; count])
+        };
+        parts.into_iter().flat_map(part).collect()
+    })
+}
+
+/// More than the budget, so nothing else runs beside it. Small enough to add to.
+const UNKNOWN: usize = usize::MAX / 2;
+
+/// The size of the largest file in `tree`.
+fn largest(tree: &Path, depth: usize) -> io::Result<u64> {
+    let meta = tree.symlink_metadata()?;
+    if !meta.is_dir() {
+        return Ok(meta.len());
+    }
+    if depth > fingerprint::MAX_DEPTH {
+        return Err(unsupported("tree is too deep"));
+    }
+    let mut most = 0;
+    for entry in tree.read_dir()? {
+        most = most.max(largest(&entry?.path(), depth + 1)?);
+    }
+    Ok(most)
+}
+
+#[cfg(test)]
+pub(crate) fn needed(shared: &SharedObjects, store_path: &str) -> usize {
+    memory(&[&shared.objects[store_path].tree], 1)[0]
 }

@@ -58,6 +58,9 @@ impl Test {
         let hook: Hook = Arc::new(move |file| {
             use std::os::fd::AsRawFd;
             let path = fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))?;
+            // A failed extraction removes its stage before the last syncs end.
+            let path = path.to_str().unwrap();
+            let path = Path::new(path.strip_suffix(" (deleted)").unwrap_or(path));
             let mut below = path.strip_prefix(&store).unwrap().components();
             below.next();
             // Its mode and time are part of what the sync makes durable.
