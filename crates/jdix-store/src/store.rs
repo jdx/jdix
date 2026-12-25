@@ -447,7 +447,9 @@ impl Client {
     /// install refused, with a new download. Unlike with [remove_damaged], the
     /// old one stays until the new one is complete and has the contents that a
     /// trusted key signed. `fetch` gets the key of the narinfo, then that of
-    /// the archive. On an error, the old object is still there.
+    /// the archive. On an error, the old object is still there, unless the new
+    /// one took its place and could not be made read-only. An install refuses
+    /// that one, too.
     ///
     /// The two change places in one step, so that a process that dies leaves
     /// either. A file system that can't do that needs two steps: if the process
@@ -544,15 +546,38 @@ fn replace_object<R: Read>(
     // Some errors follow the move.
     let now = path.symlink_metadata()?;
     if (now.dev(), now.ino()) == (new.dev(), new.ino()) {
-        return Ok(Replaced {
-            unsynced: Some(error),
-        });
+        let unsynced = match now.is_dir() && now.mode() != new.mode() {
+            true => {
+                seal_moved(&path, &new)?;
+                sync_store(&store_dir).err()
+            }
+            false => Some(error),
+        };
+        return Ok(Replaced { unsynced });
     }
     if old.is_dir() {
         // Seal it again. It is damaged either way.
         let _ = fs::set_permissions(&path, old.permissions());
     }
     Err(error)
+}
+
+/// Seal the directory `new` at `path`, which was opened up to be moved there. No
+/// one may take it for an object before that.
+fn seal_moved(path: &Path, new: &fs::Metadata) -> io::Result<()> {
+    use rustix::fs::{Mode, OFlags, fchmod, open};
+    #[cfg(test)]
+    if REPLACING.get() == Replacing::FailSeal {
+        return Err(invalid("could not seal it at all"));
+    }
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let tree = File::from(open(path, flags, Mode::empty())?);
+    let meta = tree.metadata()?;
+    if (meta.dev(), meta.ino()) != (new.dev(), new.ino()) {
+        return Err(invalid("the new object was replaced"));
+    }
+    fchmod(&tree, Mode::from_raw_mode(new.mode() as _))?;
+    tree.sync_all()
 }
 
 /// Put a verified and flushed tree at `path` in one step, and remove what was
@@ -568,17 +593,26 @@ fn swap_staged(
     }
     // The stage's lock is on the tree itself if that is a directory.
     let swapped = jdix_core::sealed::exchange_paths_locked(&staged.stage.lock, &staged.tree, path);
-    match swapped {
-        Err(error) if error.kind() == io::ErrorKind::Unsupported => return Err(Box::new(staged)),
-        Err(error) => return Ok(Err(error)),
-        Ok(()) => {}
+    #[cfg(test)]
+    let swapped = swapped.and_then(|()| match tests::FAIL_RESEAL.get() {
+        true => fs::set_permissions(path, fs::Permissions::from_mode(0o755))
+            .and(Err(io::Error::other("could not seal it again"))),
+        false => Ok(()),
+    });
+    if let Err(error) = &swapped
+        && error.kind() == io::ErrorKind::Unsupported
+    {
+        return Err(Box::new(staged));
     }
-    // The sealed directories are at `path` now, and the stage has the old tree.
+    // An error can follow the swap too. So the stage has either tree now, and
+    // making its directories writable by path could follow links of the old one.
     staged.directories.0.clear();
-    if let Some(fingerprint) = staged.fingerprint.take() {
-        fingerprint::record_published(fingerprint, path);
-    }
-    let synced = sync_store(store_dir);
+    let synced = swapped.and_then(|()| {
+        if let Some(fingerprint) = staged.fingerprint.take() {
+            fingerprint::record_published(fingerprint, path);
+        }
+        sync_store(store_dir)
+    });
     #[cfg(test)]
     let synced = match REPLACING.get() {
         Replacing::FailSync => Err(invalid("could not sync")),
@@ -642,6 +676,8 @@ enum Replacing {
     /// As [Self::NoSwap], and fail with the old object moved aside.
     FailMove,
     FailSync,
+    /// Fail to seal the new object after an error that followed the move.
+    FailSeal,
     DieAfterSwap,
 }
 
