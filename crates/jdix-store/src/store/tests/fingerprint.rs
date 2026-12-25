@@ -1264,18 +1264,59 @@ fn a_damaged_object_is_replaced_only_by_a_verified_one() {
         assert!(replace(fetch).is_err());
         stays();
     }
-    FAIL_REPLACING.set(true);
+    REPLACING.set(Replacing::FailMove);
     let err = replace(&one).unwrap_err().to_string();
     assert!(err.contains("stopped while replacing"), "{err}");
     stays();
+    for how in [Replacing::Normal, Replacing::NoSwap, Replacing::FailSync] {
+        Fixture::settle();
+        fixture.edit(b"DATA");
+        assert!(fixture.install().is_err());
+        REPLACING.set(how);
+        // An error after the swap says so, as the new object is in place.
+        let replaced = replace(&one).unwrap();
+        assert_eq!(replaced.unsynced.is_some(), how == Replacing::FailSync);
+        assert_eq!(fs::read(&bin).unwrap(), b"data");
+        assert_eq!(fs::read_dir(&fixture.store).unwrap().count(), 1);
+        assert_eq!(fixture.reuse().unwrap(), 0);
+    }
+    REPLACING.set(Replacing::Normal);
+    // A file in place of the directory, too.
+    fs::set_permissions(fixture.object(), fs::Permissions::from_mode(0o755)).unwrap();
+    fs::remove_dir_all(fixture.object()).unwrap();
+    fs::write(fixture.object(), "file").unwrap();
     replace(&one).unwrap();
-    assert_eq!(fs::read(&bin).unwrap(), b"data");
-    assert_eq!(fs::read_dir(&fixture.store).unwrap().count(), 1);
     assert_eq!(fixture.reuse().unwrap(), 0);
     // It replaces only what is there.
     assert!(remove_damaged(&fixture.store, &root).unwrap());
     assert!(replace(&one).is_err());
     assert!(!fixture.object().exists());
+}
+
+/// Whoever looks finds an object at the path all the time.
+#[test]
+fn a_replacement_leaves_no_gap() {
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    let fixture = Fixture::new();
+    let root = format!("{PREFIX}{NAME}");
+    let one = |key: &str| Ok(fixture.cache.fetch(key));
+    let (path, done) = (fixture.object(), AtomicBool::new(false));
+    let gaps = std::thread::scope(|scope| {
+        let watch = scope.spawn(|| {
+            let mut gaps = 0;
+            while !done.load(Relaxed) {
+                gaps += usize::from(path.symlink_metadata().is_err());
+            }
+            gaps
+        });
+        for _ in 0..100 {
+            let client = &fixture.cache.client;
+            client.replace_damaged(&fixture.store, &root, one).unwrap();
+        }
+        done.store(true, Relaxed);
+        watch.join().unwrap()
+    });
+    assert_eq!(gaps, 0);
 }
 
 /// If the process dies while it removes an object, the object is already gone

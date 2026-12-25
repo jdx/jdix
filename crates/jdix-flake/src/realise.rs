@@ -1704,7 +1704,7 @@ impl Session {
             let package = package.inspect_err(|err| {
                 let object = damaged_object(&runtime.store, err);
                 if let Some(object) = object.filter(|object| !replaced.contains(&object.path)) {
-                    match self.replace_offline(&runtime.store, &object) {
+                    match self.replace(&runtime.store, &object) {
                         Ok(true) => *again = replaced.insert(object.path),
                         Ok(false) => {}
                         Err(err) => damage = Some(err),
@@ -1826,8 +1826,8 @@ impl Session {
     }
 
     /// Run `install`, which installs signed objects into the shared `store`. If
-    /// it refuses one there because it is damaged, remove that one and run it
-    /// again, which downloads it. The caller holds the [Runtime], which keeps
+    /// it refuses one there because it is damaged, replace that one and run it
+    /// again. The caller holds the [Runtime], which keeps
     /// out every build that could be using the object.
     pub(crate) fn repairing<T>(
         &self,
@@ -1844,54 +1844,53 @@ impl Session {
             let Some(object) = object.filter(|object| !repaired.contains(&object.path)) else {
                 return Err(err.into());
             };
-            if self.replace_offline(store, &object)? {
-                repaired.insert(object.path);
-                continue;
-            }
-            let Damaged {
-                path,
-                there,
-                reason: source,
-            } = object;
-            jdix_store::remove_damaged(store, &path).map_err(|err| {
-                Error::msg(format!(
-                    "{path} is damaged ({source}), and {} could not be removed: {err}",
-                    there.display()
-                ))
-            })?;
-            self.report.warn(&format!(
-                "{path} was damaged ({source}); downloading it again"
-            ));
-            repaired.insert(path);
+            // If no cache lists it any more, the next try finds that out, too.
+            self.replace(store, &object)?;
+            repaired.insert(object.path);
         }
     }
 
-    /// Offline, only a cache on this machine can still send a damaged `object`.
-    /// Get it from there and return true. If that fails, the object stays, and
-    /// the error says what repairs it. Online this does nothing: false.
-    fn replace_offline(&self, store: &Path, object: &Damaged) -> Result<bool> {
-        if !self.settings.offline {
-            return Ok(false);
-        }
+    /// Download a damaged `object` again and return true. The old one stays
+    /// until the new one is verified, and on an error, which says what to do.
+    /// Offline, only a cache on this machine can send it. False if no cache
+    /// that could be asked lists it: online, a build can do without it then.
+    fn replace(&self, store: &Path, object: &Damaged) -> Result<bool> {
         let Damaged {
             path,
             there,
             reason,
         } = object;
+        let offline = self.settings.offline;
         let local = |base: &String| base.starts_with("file://");
-        if self.substituters.borrow().iter().any(local) {
+        if !offline || self.substituters.borrow().iter().any(local) {
             let substituter = self.substituter();
             let client = self.client.borrow().clone();
-            let replaced = client.replace_damaged(store, path, |key| substituter.get(key));
+            let mut unlisted = false;
+            let replaced = client.replace_damaged(store, path, |key| {
+                let body = substituter.get(key);
+                unlisted |= key.ends_with(".narinfo") && body.as_ref().is_err_and(is_missing);
+                body
+            });
             substituter.flush_debug(&*self.report);
             match replaced {
-                Ok(()) => {
+                Ok(replaced) => {
                     self.report.warn(&format!(
-                        "{path} was damaged ({reason}); replaced it from a cache on this machine"
+                        "{path} was damaged ({reason}); replaced it from a cache"
                     ));
+                    if let Some(err) = replaced.unsynced {
+                        self.report
+                            .warn(&format!("could not sync {}: {err}", store.display()));
+                    }
                     return Ok(true);
                 }
-                Err(err) => self.report.debug(&format!("replacing {path}: {err}")),
+                Err(err) if offline => self.report.debug(&format!("replacing {path}: {err}")),
+                Err(_) if unlisted => return Ok(false),
+                Err(err) => {
+                    return Err(Error::msg(format!(
+                        "{path} is damaged ({reason}) in {}, and jdix could not download it again: {err}",
+                        there.display()
+                    )));
+                }
             }
         }
         Err(Error::msg(format!(
