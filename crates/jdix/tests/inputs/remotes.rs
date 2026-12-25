@@ -95,6 +95,67 @@ fn a_remote_flake_builds_offline_from_its_kept_source() {
     assert!(stderr(&out).contains("in offline mode"), "{}", stderr(&out));
 }
 
+/// Its evaluation is saved like that of a local flake.
+#[test]
+fn a_remote_flake_is_evaluated_again_only_if_it_changed_what_that_saw() {
+    const THIRD: &str = "3333333333333333333333333333333333333333";
+    let fx = Fixture::new();
+    let ca = fx.base.join("ca.pem");
+    let flake = format!(
+        r#"{{ outputs = {{ self }}: let
+            published = name: derivation {{ inherit name; system = "{0}"; builder = "/never"; }};
+        in {{ packages.{0} = {{
+            default = published "at-${{builtins.readFile ./name}}";
+            revision = published "rev-${{self.shortRev}}";
+        }}; }}; }}"#,
+        crate::support::system()
+    );
+    let source =
+        |name, readme| archive(&[("flake.nix", &*flake), ("name", name), ("README", readme)]);
+    let archives = [
+        (FIRST, source("one", "x")),
+        (SECOND, source("one", "y")),
+        (THIRD, source("two", "y")),
+    ];
+    let dry_run = |attr: &str, proxy: &str, more: &[&str]| {
+        let mut command = fx.jdix();
+        command
+            .env("SSL_CERT_FILE", &ca)
+            .env("https_proxy", proxy)
+            .args(["-v", "build", "--dry-run", "--json"])
+            .arg(format!("github:o/a{attr}"))
+            .args(more);
+        crate::evaluations::built(&run(&mut command))
+    };
+    let at = |rev| serve_as(&["github.com"], forge(rev, &archives), &ca).0;
+
+    let proxy = at(FIRST);
+    assert_eq!(dry_run("", &proxy, &[]), ("at-one".into(), false));
+    assert_eq!(dry_run("", &proxy, &[]), ("at-one".into(), true));
+    assert_eq!(dry_run("", &proxy, &["--offline"]), ("at-one".into(), true));
+    let revision = "#revision";
+    assert_eq!(
+        dry_run(revision, &proxy, &[]),
+        ("rev-1111111".into(), false)
+    );
+    assert_eq!(dry_run(revision, &proxy, &[]), ("rev-1111111".into(), true));
+    // Another reference has its own.
+    let fixed = format!("/{FIRST}");
+    assert_eq!(dry_run(&fixed, &proxy, &[]), ("at-one".into(), false));
+
+    let proxy = at(SECOND);
+    assert_eq!(dry_run("", &proxy, &[]), ("at-one".into(), true));
+    assert_eq!(
+        dry_run(revision, &proxy, &[]),
+        ("rev-2222222".into(), false)
+    );
+
+    let proxy = at(THIRD);
+    assert_eq!(dry_run("", &proxy, &[]), ("at-two".into(), false));
+    assert_eq!(dry_run("", &proxy, &["--offline"]), ("at-two".into(), true));
+    assert_eq!(dry_run(&fixed, &proxy, &[]), ("at-one".into(), true));
+}
+
 /// `jdix lock` pins what the server says now, or nothing.
 #[test]
 fn a_kept_source_is_not_locked_offline() {

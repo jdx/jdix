@@ -2246,10 +2246,13 @@ pub fn fetch_flake<R: Read>(
     };
     let label = printable_text(&redact_url(reference));
     let source = resolve_source(&mut send, &original, limits, None, &label)?;
-    fetched(source, original, &label)
+    let found = fetched(source, original, &label)?;
+    // [crate::LocalFlake::nar] cannot fail after this.
+    found.flake.read_nar()?;
+    Ok(found)
 }
 
-// The snapshot of a verified source.
+// The snapshot of a verified source. A large one can still be in its file.
 fn fetched(source: Source, original: Attrs, label: &str) -> Result<FetchedFlake, BuildError> {
     let store_path = source
         .archive
@@ -2274,7 +2277,7 @@ fn fetched(source: Source, original: Attrs, label: &str) -> Result<FetchedFlake,
             printable_text(&flake_nix)
         )));
     }
-    let mut flake = crate::LocalFlake::from_archive(source.archive, &flake_dir)?;
+    let mut flake = crate::LocalFlake::from_verified(source.archive, &flake_dir)?;
     let last_modified = source.locked.get("lastModified").and_then(Value::as_u64);
     if let Some(rev) = source.locked.get("rev").and_then(Value::as_str) {
         let rev_count = source.locked.get("revCount").and_then(Value::as_u64);

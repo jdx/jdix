@@ -1,4 +1,4 @@
-//! Bind the local root and its lock to one immutable, in-memory snapshot.
+//! Bind the local root and its lock to one immutable snapshot.
 use crate::{BuildError, ClosureProfile, FetchedSources, Installable, ResolvedInstallable};
 use jdix_nix_eval::verified::{FlakeClosure, LocalGitRevision, SourceOptions};
 use jdix_store::source::{LargeSource, PinnedArchive, SourceReads, SourceSnapshot, SourceTrace};
@@ -8,8 +8,11 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 
+mod contents;
 mod imports;
 mod untracked;
+
+use contents::Contents;
 
 const EMPTY_LOCK: &str = r#"{"version":7,"root":"root","nodes":{"root":{"inputs":{}}}}"#;
 
@@ -18,7 +21,7 @@ const EMPTY_LOCK: &str = r#"{"version":7,"root":"root","nodes":{"root":{"inputs"
 /// Clones share the contents.
 #[derive(Clone)]
 pub struct LocalFlake {
-    snapshot: SourceSnapshot,
+    snapshot: Contents,
     lock: String,
     overridden_inputs: Vec<String>,
     lock_override: bool,
@@ -69,19 +72,34 @@ impl LocalFlake {
         gitlinks: &BTreeSet<PathBuf>,
     ) -> Result<Self, BuildError> {
         let snapshot = SourceSnapshot::capture(root, include, gitlinks)?;
-        Self::from_snapshot(snapshot, flake_dir, !gitlinks.is_empty())
+        Self::from_contents(
+            Contents::Captured(snapshot),
+            flake_dir,
+            !gitlinks.is_empty(),
+        )
     }
 
     /// Build a flake snapshot from a verified [PinnedArchive], such as one
     /// fetched from a remote repository or tarball. `flake_dir` is a canonical
     /// slash-separated directory path within the archive, or empty.
     pub fn from_archive(archive: PinnedArchive, flake_dir: &str) -> Result<Self, BuildError> {
-        let snapshot = SourceSnapshot::from_pinned(archive)?;
-        Self::from_snapshot(snapshot, flake_dir, false)
+        let flake = Self::from_verified(archive, flake_dir)?;
+        // [Self::nar] cannot fail after this.
+        flake.read_nar()?;
+        Ok(flake)
     }
 
-    fn from_snapshot(
-        snapshot: SourceSnapshot,
+    /// Like [Self::from_archive], but leave a large archive in its file. Only
+    /// [Self::read_nar] loads all of it.
+    pub(crate) fn from_verified(
+        archive: PinnedArchive,
+        flake_dir: &str,
+    ) -> Result<Self, BuildError> {
+        Self::from_contents(Contents::archive(archive), flake_dir, false)
+    }
+
+    fn from_contents(
+        snapshot: Contents,
         flake_dir: &str,
         omitted_gitlinks: bool,
     ) -> Result<Self, BuildError> {
@@ -334,7 +352,30 @@ impl LocalFlake {
     }
 
     /// Exact bytes for replay or source materialization.
+    ///
+    /// # Panics
+    ///
+    /// The source of a flake from [fetch_flake_with](crate::fetch_flake_with) can still be
+    /// in the file of its [ReferenceCache](crate::ReferenceCache). The first call then
+    /// reads all of it, and panics if the file cannot be read or was changed. Use
+    /// [Self::source] to read such a flake.
     pub fn nar(&self) -> &[u8] {
+        self.read_nar()
+            .expect("the file of a flake's source stays readable and unchanged")
+    }
+
+    pub(crate) fn nar_digest(&self) -> Result<[u8; 32], BuildError> {
+        self.snapshot.nar_digest()
+    }
+
+    /// Whether this is a downloaded archive, so that no directory of this machine has
+    /// its files.
+    pub(crate) fn is_detached(&self) -> bool {
+        self.snapshot.is_archive()
+    }
+
+    /// [Self::nar], with the error of a source that is still in a file.
+    pub(crate) fn read_nar(&self) -> io::Result<&[u8]> {
         self.snapshot.nar()
     }
 
@@ -675,7 +716,8 @@ impl LocalFlake {
 
     /// The [activation](crate::activation::ActivationCache) key of an
     /// installable of this snapshot. `root` is the absolute source root it
-    /// was captured from. See
+    /// was captured from. For a flake from an archive, it is any relative path that
+    /// names the source, such as a hash of its URL. See
     /// [ActivationKey::salt](crate::activation::ActivationKey::salt) for
     /// what `salt` must hold.
     pub fn activation_key<'a>(

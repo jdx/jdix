@@ -13,6 +13,7 @@ use crate::source::{self, Flake};
 use crate::{Error, Reporter, Result, Settings, TrustPolicy};
 use jdix_core::FileLock;
 use jdix_core::progress::Task;
+use jdix_core::redact;
 use jdix_http::Retry;
 use jdix_nix_build::activation::{ActivationCache, Miss, Reuse};
 use jdix_nix_build::{
@@ -24,6 +25,7 @@ use jdix_relocate::{Report, SharedObjects};
 use jdix_store::Client;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 use std::cell::{OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
@@ -742,8 +744,9 @@ impl Session {
     /// The flake is still snapshotted, its Git state read and its
     /// `nixConfig` decided on first, so a saved evaluation never skips a
     /// warning or a trust question. Evaluations with [Self::environment] or
-    /// [Self::overrides], and those of remote flakes, are never saved.
-    /// So are those of a flake with an input that cannot be had.
+    /// [Self::overrides], and those of a remote flake whose URL may have a
+    /// password, are never saved. So are those of a flake with an input that
+    /// cannot be had.
     pub fn evaluate(
         &self,
         flake: &FlakeRef,
@@ -817,9 +820,10 @@ impl Session {
             return Found::Evaluate(None);
         };
         let (system, salt) = (self.system(), self.evaluation_salt(applied));
+        let root = saved_root(flake);
         let key = flake
             .snapshot
-            .activation_key(&flake.root, &system, installable, &salt);
+            .activation_key(&root, &system, installable, &salt);
         match cache.saved_with_fetches(&key, &flake.snapshot, fetches) {
             Ok(resolved) => Found::Saved(Box::new(resolved)),
             Err(miss) => Found::Evaluate(Some(Saving { cache, salt, miss })),
@@ -828,8 +832,8 @@ impl Session {
 
     /// Why no evaluation of this flake is saved, whatever it reads.
     fn never_saved(&self, flake: &Flake) -> Option<&'static str> {
-        if flake.is_remote() {
-            Some("a remote flake")
+        if flake.is_remote() && redact::url(&flake.url()) != flake.url() {
+            Some("its URL may have a password")
         } else if self.environment.is_some() {
             Some("impure")
         } else if !self.overrides.is_empty() {
@@ -885,6 +889,18 @@ impl Session {
         ))
         .into()
     }
+}
+
+/// What tells the saved evaluations of this flake from those of others: its
+/// directory, or its reference if it is remote. An evaluation is compared with the
+/// source, so it can still hold after a branch moved.
+fn saved_root(flake: &Flake) -> Cow<'_, Path> {
+    if !flake.is_remote() {
+        return Cow::Borrowed(&flake.root);
+    }
+    // Relative, so it is no directory of a local flake.
+    let name = hex::encode(Sha256::digest(flake.url()));
+    Cow::Owned(PathBuf::from(format!("remote-{name}")))
 }
 
 /// Why the locked inputs of a flake did not open.
@@ -950,7 +966,8 @@ pub(crate) fn evaluate(
         )?;
         return Ok((resolved, None));
     };
-    let key = snapshot.activation_key(&flake.root, system, installable, &salt);
+    let root = saved_root(flake);
+    let key = snapshot.activation_key(&root, system, installable, &salt);
     let found = cache.resolve_missed_with_fetches(&key, snapshot, miss, || {
         snapshot.resolve_installable_traced(inputs, system, installable, Some(fetcher))
     })?;

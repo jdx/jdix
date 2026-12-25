@@ -264,7 +264,7 @@ The same holds below a flake that you replaced with a local one. After `jdix loc
 
 ## Offline & checkout guarantees
 
-- **Saved evaluations:** An unchanged local flake is [not evaluated again](#when-a-flake-is-evaluated-again).
+- **Saved evaluations:** An unchanged flake is [not evaluated again](#when-a-flake-is-evaluated-again).
 - **Zero checkout edits:** Build outputs, receipts, evaluation caches, and relocated prefixes live outside the repository.
 - **Offline replay:** Once evaluated and realized, `jdix build --offline`, `jdix run --offline`, `jdix x --offline`, and `jdix dev --offline` verify cached NARs and receipts locally with zero network requests.
 - **Remote flakes:** `--offline` also works for a flake such as `github:owner/repo` or `nixpkgs#hello` that you used before. See [below](#remote-flakes-that-you-used-before).
@@ -290,15 +290,16 @@ This is only for flakes that you name on the command line. `jdix lock`, `jdix up
 
 ## When a flake is evaluated again
 
-`jdix dev`, `env`, `x`, `build`, `check`, `run` and `nix path-info` save the evaluation of a local flake in the `evaluations` folder of the [cache directory](../cli/configuration.md#cache-dir), by default `$XDG_CACHE_HOME/jdix/evaluations`. The next run reuses it if all of these are the same:
+`jdix dev`, `env`, `x`, `build`, `check`, `run` and `nix path-info` save the evaluation of a flake in the `evaluations` folder of the [cache directory](../cli/configuration.md#cache-dir), by default `$XDG_CACHE_HOME/jdix/evaluations`. The next run reuses it if all of these are the same:
 
 - every project file and directory listing that the evaluation read, including `flake.nix` and `flake.lock`
 - whether the Git tree is dirty, and the revision if the flake uses it (for example `self.rev`)
+- for a remote flake, the reference, such as `github:owner/repo`. A new commit there only means a new evaluation if it changed one of the things above
 - the selected output and the system
 - the binary caches, trusted keys and accepted `nixConfig` settings
 - the `jdix` binary
 
-Anything else, such as an unreadable entry, also means a new evaluation. Each run still reads the project's files and Git state and still checks trust, so a reused evaluation never hides a question or a warning.
+Anything else, such as an unreadable entry, also means a new evaluation. Each run still reads the project's files and Git state, or checks the source of a remote flake against its hash, and still checks trust, so a reused evaluation never hides a question or a warning.
 
 A reused evaluation does not fetch the locked inputs or check them again. They were checked when it was saved, and they are checked before a local build uses them. To check them now, for example in CI, run `jdix ls` or `jdix eval`. Both fail if an input does not match its hash in `flake.lock`. They cannot check an input that is unavailable, and they fail then only if the evaluation needs it.
 
@@ -306,7 +307,7 @@ A flake's code can also fetch a source itself, for example with `builtins.fetchT
 
 These are evaluated every time:
 
-- remote flakes, such as `github:owner/repo`
+- remote flakes whose URL may have a password
 - `--impure` and `--override-input`
 - flakes with a locked input that `jdix` could not get, even if nothing needs it
 - `jdix eval` and `jdix ls`
