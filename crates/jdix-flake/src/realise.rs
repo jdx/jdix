@@ -8,6 +8,7 @@ use crate::flakeref::FlakeRef;
 use crate::http::{self, Http};
 use crate::narinfos::Narinfos;
 use crate::nix_config;
+use crate::share::Refused;
 use crate::source::{self, Flake};
 use crate::{Error, Reporter, Result, Settings, TrustPolicy};
 use jdix_core::FileLock;
@@ -19,7 +20,7 @@ use jdix_nix_build::{
     Installable, LocalBuildReceipt, LockedFetchPolicy, LockedFetcher, LockedFetches, PublicGoProxy,
     Request, ResolvedInstallable, SandboxCheck, SubstitutionReceipt, check_sandbox, printable_text,
 };
-use jdix_relocate::Report;
+use jdix_relocate::{Report, SharedObjects};
 use jdix_store::Client;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -56,6 +57,10 @@ pub struct Session {
     /// Refuse local builds; only realised outputs, signed substitutions, and
     /// fixed-output fetches may succeed.
     pub no_build: bool,
+    /// Give every local build a prefix with everything it uses, which works
+    /// without the rest of [Self::root]. By default builds share the files of their signed
+    /// dependencies.
+    pub self_contained: bool,
     /// How many derivations build at the same time. `None` chooses a number
     /// from the CPUs and [Settings::cores](crate::Settings::cores).
     pub max_jobs: Option<crate::MaxJobs>,
@@ -236,6 +241,7 @@ impl Session {
             cache: Cache::open(&settings.cache_dir)?,
             environment: None,
             no_build: false,
+            self_contained: false,
             max_jobs: None,
             overrides: Vec::new(),
             profile: ClosureProfile::default(),
@@ -942,6 +948,10 @@ pub(crate) struct KeptMarker {
     /// a marker from before this field.
     #[serde(default)]
     pub(crate) transform_version: u32,
+    /// Whether the prefix refers to objects in the shared directory. jdix 1.5
+    /// and earlier never do.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) shared: bool,
 }
 
 pub const MARKER: &str = "marker.json";
@@ -1279,6 +1289,11 @@ impl Prefix {
     /// Keep the prefix, so that other commands can use it. They find it by
     /// its marker, which appears complete or not at all.
     pub fn retain(&mut self, logical: &str, path: &Path) -> Result<()> {
+        self.retain_with(logical, path, false)
+    }
+
+    /// [Self::retain], saying whether the prefix refers to shared objects.
+    fn retain_with(&mut self, logical: &str, path: &Path, shared: bool) -> Result<()> {
         let mut marker = tempfile::NamedTempFile::new_in(&self.dir)?;
         serde_json::to_writer(
             &mut marker,
@@ -1288,6 +1303,7 @@ impl Prefix {
                     path: path.to_owned(),
                 },
                 transform_version: jdix_relocate::TRANSFORM_VERSION,
+                shared,
             },
         )?;
         marker.as_file().sync_all()?;
@@ -1681,10 +1697,11 @@ impl Session {
         let logical = &closure.outputs()[name];
         let prefix = dir.path();
         // Where a finished build is in its prefix.
-        let locate = |report: &Report| -> Result<PathBuf> {
-            match purpose {
-                Purpose::Run(app) => Ok(app.path(report, &prefix)?),
-                Purpose::Build(_) => selected(report, logical),
+        let locate = |(report, shared): &(Report, Option<SharedObjects>)| -> Result<PathBuf> {
+            match (purpose, shared) {
+                (Purpose::Run(app), Some(shared)) => Ok(app.path_beside(report, shared, &prefix)?),
+                (Purpose::Run(app), None) => Ok(app.path(report, &prefix)?),
+                (Purpose::Build(_), _) => selected(report, logical),
             }
         };
         let keep = matches!(purpose, Purpose::Build(_));
@@ -1702,19 +1719,20 @@ impl Session {
         let (store, builds) = (work.join("store"), work.join("builds"));
         let receipt_path = work.join(RECEIPT);
         let usage = crate::projects::Usage::new(flake, &closure.attribute, Some(name));
-        let relocate = |package: jdix_nix_build::LocalPackage| -> Result<Report> {
+        let place = dir.dir.clone();
+        // Another build of it can have been changed since, so `again` reads every byte.
+        let relocate = |package: jdix_nix_build::LocalPackage, again: bool| -> Result<_> {
             let task = Task::start(format!("relocating {}", short_name(logical)));
-            let report = package.relocate(&prefix, &prefix)?;
+            let relocated = match self.relocate_shared(&runtime, &package, &place, again)? {
+                Some((shared, report)) => (report, Some(shared)),
+                None => (package.relocate(&prefix, &prefix)?.relocation, None),
+            };
             task.finish();
-            if report
-                .relocation
-                .objects
-                .first()
-                .is_none_or(|o| &o.source.store_path != logical)
-            {
+            let first = relocated.0.objects.first();
+            if first.is_none_or(|o| &o.source.store_path != logical) {
                 return Err(Error::msg("unexpected local build output"));
             }
-            Ok(report.relocation)
+            Ok(relocated)
         };
         let go_proxy = PublicGoProxy::undecided();
         // A record that no longer restores vouches for nothing: build afresh.
@@ -1774,11 +1792,12 @@ impl Session {
             Ok(Some((package, mut saved))) => {
                 usage.note(&work, &*self.report);
                 self.warn_skipped(flake, inputs);
-                if keep && let Some(path) = self.kept_local(&package, &saved, logical) {
+                if keep && let Some(path) = self.kept_local(&runtime, &package, &saved, logical) {
                     return Ok(path);
                 }
-                let path = locate(&relocate(package)?)?;
-                dir.retain(logical, &path)?;
+                let relocated = relocate(package, true)?;
+                let path = locate(&relocated)?;
+                dir.retain_with(logical, &path, relocated.1.is_some())?;
                 if keep {
                     let reusable = self.reusable_prefix(&dir);
                     if saved.prefix != reusable {
@@ -1864,13 +1883,13 @@ impl Session {
             recorded.realize_trusted_choosing(|request| send(request), ask)
         })?;
         self.remember_got(got);
-        let report = relocate(package)?;
+        let relocated = relocate(package, false)?;
         let pin = receipt.publish(&receipt_path)?;
         // The record names the prefix only once that is sure to be kept. The
         // build itself is worth recording either way.
         // A program runs from this prefix too; keep it until `store gc`.
-        let path = locate(&report).and_then(|path| {
-            dir.retain(logical, &path)?;
+        let path = locate(&relocated).and_then(|path| {
+            dir.retain_with(logical, &path, relocated.1.is_some())?;
             Ok(path)
         });
         runtime.publish(&Local {
@@ -1975,24 +1994,56 @@ impl Session {
         }
     }
 
+    /// Relocate `package` into the prefix in `dir`, sharing its signed dependencies
+    /// with other builds. None, with the prefix empty again, if it has to hold
+    /// them itself.
+    fn relocate_shared(
+        &self,
+        runtime: &Runtime,
+        package: &jdix_nix_build::LocalPackage,
+        dir: &Path,
+        every_byte: bool,
+    ) -> Result<Option<(SharedObjects, Report)>> {
+        if self.self_contained {
+            return Ok(None);
+        }
+        match crate::share::relocate(runtime, &self.root, package, dir, every_byte) {
+            Ok(relocated) => Ok(Some(relocated)),
+            Err(err) => {
+                let said = format!("not sharing the dependencies of this build: {err}");
+                match err {
+                    Refused::Unsupported(_) => self.report.debug(&said),
+                    Refused::Failed(_) => self.report.warn(&said),
+                }
+                crate::share::abandon(dir)?;
+                Ok(None)
+            }
+        }
+    }
+
     /// The path of `logical` in the prefix that `saved` names, if that is
     /// still what this version would relocate `package` to, byte for byte.
     fn kept_local(
         &self,
+        runtime: &Runtime,
         package: &jdix_nix_build::LocalPackage,
         saved: &Local,
         logical: &str,
     ) -> Option<PathBuf> {
         let dir = Prefix::existing(&self.root, saved.prefix.as_deref()?)?;
         let task = Task::start(format!("verifying {}", short_name(logical)));
-        let verified = if crate::store::is_current(&dir.dir) {
-            package
-                .verify_relocated(&dir.path())
-                .map_err(Error::from)
-                .and_then(|report| selected(&report, logical))
-        } else {
+        let shared = crate::share::uses(&dir.dir);
+        let report = if !crate::store::is_current(&dir.dir) {
             Err(Error::msg("relocated by another version"))
+        } else if shared && self.self_contained {
+            Err(Error::msg("it refers to shared files"))
+        } else if shared {
+            crate::share::verify(runtime, &self.root, package, &dir.dir)
+                .map_err(|err| Error::msg(err.to_string()))
+        } else {
+            (package.verify_relocated(&dir.path())).map_err(Error::from)
         };
+        let verified = report.and_then(|report| selected(&report, logical));
         match verified {
             Ok(path) => {
                 task.finish();
@@ -2883,6 +2934,7 @@ mod tests {
                 let marker = KeptMarker {
                     marker,
                     transform_version: jdix_relocate::TRANSFORM_VERSION,
+                    shared: false,
                 };
                 let mut marker = serde_json::to_value(marker).unwrap();
                 if other.id() != prefix.id() {

@@ -200,6 +200,7 @@ impl Context {
 
     fn evaluating(&self, mut session: realise::Session) -> Result<realise::Session> {
         session.no_build |= self.globals.no_build;
+        session.self_contained = self.globals.self_contained;
         session.overrides = self.globals.overrides.clone();
         if self.globals.impure {
             session.environment = Some(eval::environment(std::env::vars_os()));

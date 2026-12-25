@@ -26,6 +26,18 @@ type Labels = OnceLock<&'static str>;
 
 impl Existing {
     pub(crate) fn open(prefix: &Path, paths: &Paths) -> io::Result<Self> {
+        let target = Self::within(prefix)?;
+        names(
+            prefix,
+            (paths.by_source.values())
+                .filter(|path| paths.in_prefix(path))
+                .map(|p| p.file_name().unwrap()),
+        )?;
+        Ok(target)
+    }
+
+    /// For some of the objects in `prefix`, which can hold others.
+    pub(crate) fn within(prefix: &Path) -> io::Result<Self> {
         super::check_prefix(prefix)?;
         let labels = Arc::new(Labels::new());
         let target = Self {
@@ -33,10 +45,6 @@ impl Existing {
             labels,
         };
         target.directory_mode(prefix, 0o700)?;
-        names(
-            prefix,
-            paths.by_source.values().map(|p| p.file_name().unwrap()),
-        )?;
         Ok(target)
     }
 
