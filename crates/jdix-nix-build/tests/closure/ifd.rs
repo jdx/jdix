@@ -1152,7 +1152,7 @@ fn a_local_build_reuses_an_imported_output_and_rejects_a_different_realization()
 /// Its refusal is the error, also inside `tryEval`.
 #[test]
 fn attributes_and_impure_evaluations_read_supplied_outputs() {
-    use jdix_nix_build::{BuildDirs, BuildError, LockedFetchPolicy, LockedFetches, RecordedPlan};
+    use jdix_nix_build::{BuildDirs, BuildError, RecordedPlan};
     use jdix_nix_eval::{Printed, verified::Attribute, verified::AttributeRequest};
     let read = r#"import generated + builtins.getEnv "TAG""#;
     let (root, sources, system) = substituted(read);
