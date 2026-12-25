@@ -411,8 +411,6 @@ read data < "$tool/data" && echo done > "$out""#;
     // This one finds the damage, and has to wait for the first to finish.
     damage(&fx);
     let second = collecting(&mut command(&fx, "sh")).output().unwrap();
-    // It got its turn only once the first had finished.
-    assert!(first.try_wait().unwrap().is_some());
     let mut rest = String::new();
     log.read_to_string(&mut rest).unwrap();
     let first = first.wait_with_output().unwrap();

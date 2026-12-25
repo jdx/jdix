@@ -233,7 +233,7 @@ A normal user can't set a file's change time, so an edit shows even if it restor
 
 A builder can't reach the store or the record of these checks. On Linux it sees only its own inputs, mounted read-only. On macOS it gets copies of them, and its profile allows no access to the store.
 
-If the contents of an object are wrong, jdix says so, removes it and downloads it again before it builds anything. Offline, it stops with an error instead.
+If the contents of an object are wrong, jdix says so, removes it and downloads it again before it builds anything. With `--offline`, only a cache on this machine (`file://`) can replace it. Without one, jdix stops with an error.
 
 ## Build sandboxing
 
