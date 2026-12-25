@@ -489,6 +489,7 @@ fn a_build_of_a_remote_flake_uses_the_output_that_evaluation_read() {
         let url = format!("https://flakes.example/f.tar.gz#{name}");
         assert_success(&jdix.args(["build", &url]).output().unwrap());
     }
+    nothing_saved(&fx);
     let requests = requests.lock().unwrap();
     let downloads = requests.iter().filter(|url| url.ends_with("/dl"));
     assert_eq!(downloads.count(), 1, "{requests:?}");
