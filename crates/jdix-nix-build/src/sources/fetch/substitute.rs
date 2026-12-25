@@ -105,7 +105,7 @@ pub(super) fn substitute<R: Read>(
     set_aside: bool,
     mut fetch: impl FnMut(&str) -> io::Result<R>,
 ) -> Result<(usize, MissingPaths), BuildError> {
-    let (pins, _) = authenticated_pins(lock, lock_sha256, set_aside)?;
+    let (pins, _) = authenticated_pins(lock, lock_sha256, set_aside.then_some((&[], false)))?;
     let mut paths: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
     for (label, pin) in &pins {
         // Reading the pins checked that the path is the narHash's.

@@ -1,9 +1,12 @@
 //! Command dispatch, program names and error output.
+use std::cell::RefCell;
+use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fmt;
 use std::io;
 use std::path::Path;
 use std::process::ExitCode;
+use std::rc::Rc;
 
 mod args;
 mod build;
@@ -154,6 +157,9 @@ pub struct Context {
     /// Whether the command prints an environment for a shell to load, as on
     /// every `cd`.
     pub loads: bool,
+    /// The warnings of jdix-flake that the command has passed on. It can open one
+    /// flake more than once, also in other sessions.
+    pub said: Rc<RefCell<BTreeSet<String>>>,
 }
 
 impl Context {
@@ -167,6 +173,8 @@ impl Context {
     pub fn report(&self) -> Report {
         Report {
             verbosity: self.globals.verbosity,
+            said: Rc::clone(&self.said),
+            replaced_known: false,
         }
     }
 
@@ -176,13 +184,13 @@ impl Context {
     }
 
     /// Like [Self::session], for a command that opens the same flake for each
-    /// of its outputs: it reads the flake once, warns once, and asks once
-    /// whether to trust it.
+    /// of its outputs: it reads the flake once, and asks once whether to
+    /// trust it.
     pub fn session_once(&self) -> Result<realise::Session> {
         let (settings, report, trust) = self.parts()?;
         let mut session = self.open(
             settings,
-            Box::new(once::Report::new(report)),
+            Box::new(report),
             Box::new(once::Trust::new(trust)),
         )?;
         session.keep_sources();
@@ -303,15 +311,36 @@ pub fn warn(message: &str) {
     jdix_ui::progress::eprintln(&redact_text(&format!("warning: {message}")));
 }
 
-/// Warnings and progress on stderr, detail with `-v`.
+/// Warnings and progress on stderr, detail with `-v`. Each warning once.
 pub struct Report {
     verbosity: i32,
+    said: Rc<RefCell<BTreeSet<String>>>,
+    /// The user has been told about the replaced inputs of the lock in use.
+    replaced_known: bool,
 }
 
 impl jdix_flake::Reporter for Report {
     fn warn(&self, message: &str) {
-        if self.verbosity >= 0 {
+        if self.verbosity >= 0 && self.said.borrow_mut().insert(message.to_owned()) {
             warn(message);
+        }
+    }
+
+    // Also with `--quiet`, by which the user chose not to see them.
+    fn shows_replaced_inputs(&self) -> bool {
+        true
+    }
+
+    fn replaced_input(&self, message: &str) {
+        if self.replaced_known {
+            return;
+        }
+        if let Some(mark) = mcp::mark() {
+            if self.said.borrow_mut().insert(message.to_owned()) {
+                jdix_ui::progress::eprintln(&format!("{mark}{message}"));
+            }
+        } else {
+            self.warn(message);
         }
     }
 
@@ -335,6 +364,10 @@ pub fn main() -> ExitCode {
     }
     if argv.get(1).is_some_and(|arg| arg == hold::ARG) {
         return hold::main(&argv[2..]);
+    }
+    if argv.get(1).is_some_and(|arg| arg == mcp::CHILD) {
+        argv.remove(1);
+        mcp::read_mark();
     }
     jdix_ui::progress::init();
     let program = match Program::from_argv0(&argv[0]) {
@@ -480,6 +513,7 @@ fn run(program: Program, argv: &[OsString]) -> Result<()> {
         config,
         typed: None,
         loads: matches!(cli.command, Command::PrintDevEnv(_)),
+        said: Default::default(),
     };
     strict::tell(&ctx);
     let trailing = split.trailing;

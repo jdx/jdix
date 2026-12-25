@@ -1,3 +1,5 @@
+#[cfg(feature = "verified-sources")]
+use super::declarations::Replaced;
 use super::source::{component, sha256_sri, subdirectory};
 use super::{Error, Forge, at_node, wire};
 use std::collections::BTreeMap;
@@ -189,7 +191,23 @@ pub struct AvailablePins {
 /// ```
 #[cfg(feature = "verified-sources")]
 pub fn fetch_available_pins(lock: &str) -> Result<AvailablePins, Error> {
+    fetch_available_pins_with(lock, &[], false)
+}
+
+/// Like [fetch_available_pins], for an evaluation with these `overridden_inputs` and
+/// this [accept_replaced](crate::verified::AvailableInputs::accept_replaced).
+#[cfg(feature = "verified-sources")]
+pub fn fetch_available_pins_with(
+    lock: &str,
+    overridden_inputs: &[String],
+    accept_replaced: bool,
+) -> Result<AvailablePins, Error> {
     let raw = wire::parse(lock)?;
+    let replaced = Replaced {
+        all: accept_replaced,
+        overridden: overridden_inputs,
+    };
+    let refused = std::cell::LazyCell::new(|| super::replaced::refusals(&raw));
     let mut found = AvailablePins::default();
     for (id, node) in &raw.nodes {
         if *id == raw.root || node.relative().is_some() {
@@ -205,12 +223,16 @@ pub fn fetch_available_pins(lock: &str) -> Result<AvailablePins, Error> {
             continue;
         }
         // Some sources can be fetched, but evaluation does not support them.
-        let usable = || super::declarations::supported(id, node);
+        let usable = || super::declarations::supported(id, node, replaced.accepts(&raw, id));
         match parse(id, node).and_then(|pin| usable().map(|()| pin)) {
             Ok(pin) => {
                 found.pins.insert(id.clone(), pin);
             }
             Err(err) if err.is_unsupported() => {
+                let err = match refused.get(id.as_str()) {
+                    Some(refused) if !replaced.accepts(&raw, id) => refused.clone(),
+                    _ => err,
+                };
                 found.unavailable.insert(id.clone(), err);
             }
             Err(err) => return Err(err),

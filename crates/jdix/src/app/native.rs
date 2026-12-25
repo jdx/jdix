@@ -719,6 +719,7 @@ pub fn run(argv: &[OsString]) -> Result<()> {
                         config: super::config::Config::default(),
                         typed: None,
                         loads: false,
+                        said: Default::default(),
                     };
                     super::trust::trust(&ctx, cmd)
                 }
@@ -749,6 +750,7 @@ pub fn run(argv: &[OsString]) -> Result<()> {
         config,
         typed: None,
         loads: matches!(cli.command, Verb::Env(_)),
+        said: Default::default(),
     };
     super::strict::tell(&ctx);
     // A no uses no caches, and must not depend on what the project asks for.

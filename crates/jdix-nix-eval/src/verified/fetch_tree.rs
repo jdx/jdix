@@ -151,6 +151,11 @@ pub struct AvailableInputs<'a> {
     /// `sources`. One that is supplied must match its pin, but evaluation
     /// cannot read it, not even by its store path.
     pub unavailable: &'a BTreeMap<String, String>,
+    /// Accept inputs that the lock has from another source than their flake declares.
+    /// Evaluation then uses what is locked and says nothing: the caller must show the
+    /// user what [crate::locked_inputs::replaced_inputs] returns for this lock. Without
+    /// this, such an input is an error, except one in [SourceOptions::overridden_inputs].
+    pub accept_replaced: bool,
 }
 
 impl<'a> AvailableInputs<'a> {
@@ -161,7 +166,15 @@ impl<'a> AvailableInputs<'a> {
         Self {
             sources,
             unavailable,
+            accept_replaced: false,
         }
+    }
+
+    /// Set [Self::accept_replaced], which has what the caller must do for it.
+    #[must_use]
+    pub fn accept_replaced(mut self, accept: bool) -> Self {
+        self.accept_replaced = accept;
+        self
     }
 }
 

@@ -196,7 +196,7 @@ fn declared(declaration: &Fields, flake: &[String], name: &str) -> Option<InputS
 }
 
 // The attributes of a reference as a URL, without credentials.
-fn reference<'a>(get: &dyn Fn(&str) -> Option<&'a str>) -> Option<String> {
+pub(super) fn reference<'a>(get: &dyn Fn(&str) -> Option<&'a str>) -> Option<String> {
     let mut url = match (get("type"), get("url")) {
         (None | Some("tarball" | "file"), Some(url)) => url.to_owned(),
         (Some(kind), Some(url)) => format!("{kind}+{url}"),

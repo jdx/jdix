@@ -224,7 +224,7 @@ fn rejects_redirects_and_original_fetch_options_even_when_graph_resolution_succe
         assert!(resolve(&text).is_ok());
         assert!(matches!(
             reconcile(ROOT, &text),
-            Err(Error::InvalidSource(_) | Error::UnsupportedSource(_))
+            Err(Error::InvalidSource(_) | Error::UnsupportedSource(_) | Error::ReplacedInput(_))
         ));
     }
 }
@@ -330,10 +330,10 @@ fn an_https_archive_needs_a_matching_tarball_lock() {
     // The lock can repeat a plain URL, but not one with a query.
     let queried = format!("{url}?x=1");
     pin["locked"] = json!({"type": "tarball", "url": queried, "narHash": hash});
-    assert_eq!(
+    assert!(matches!(
         reconcile(&source, &tarball_lock.to_string()),
-        Err(Error::UnsupportedSource("helpers_2".into()))
-    );
+        Err(Error::ReplacedInput(_))
+    ));
     tarball_lock["nodes"]["helpers_2"]["locked"]["url"] = json!(url);
     reconcile(&source, &tarball_lock.to_string()).unwrap();
 }
@@ -929,7 +929,7 @@ fn rejects_ambiguous_or_malformed_github_names_even_when_identical() {
         assert!(
             matches!(
                 reconcile(&source, &named.to_string()),
-                Err(Error::UnsupportedSource(_))
+                Err(Error::UnsupportedSource(_) | Error::ReplacedInput(_))
             ),
             "{name}"
         );
@@ -2029,22 +2029,24 @@ fn github_names_ignore_case_only_between_the_halves_of_a_lock_node() {
     ] {
         let mut wrong = data.clone();
         wrong["nodes"]["helpers_2"]["original"][key] = json!(name);
-        assert_eq!(
-            reconcile(&flake(urls[0]), &wrong.to_string()),
-            Err(Error::InvalidSource("helpers_2".into())),
+        assert!(
+            matches!(
+                reconcile(&flake(urls[0]), &wrong.to_string()),
+                Err(Error::ReplacedInput(_))
+            ),
             "{name}"
         );
     }
     for half in ["original", "locked"] {
         data["nodes"]["helpers_2"][half]["type"] = json!("gitlab");
     }
-    assert_eq!(
+    assert!(matches!(
         reconcile(
             &flake(r#"lib.url = "gitlab:Tools/Helpers";"#),
             &data.to_string()
         ),
-        Err(Error::InvalidSource("helpers_2".into()))
-    );
+        Err(Error::ReplacedInput(_))
+    ));
 }
 
 // Nix 2.36.1 stores each of these as `original.ref`, unchanged.
