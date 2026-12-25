@@ -812,8 +812,9 @@ impl RecordedPlan {
     /// the same bytes twice, so do this with the receipts of such outputs.
     ///
     /// As in Nix, the same derivation is the same build. What ran may still differ
-    /// in the sandbox's `/bin/sh`, which each plan has from the package or shell
-    /// that it is for. A build is only taken if all local builds that it needs were
+    /// from what this plan would run: each plan has the sandbox's `/bin/sh` from the
+    /// package or shell that it is for, and an input that was built for `finished`
+    /// can come signed from a cache here, with other bytes. A build is only taken if all local builds that it needs were
     /// taken too. Its outputs are copied into this plan's own build directory and
     /// checked there against the receipt. The new receipt lists them like all other
     /// builds, with the [LocalBuild::recipe_id] of this plan. What can't be taken is
