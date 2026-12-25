@@ -493,8 +493,13 @@ pub(crate) mod tests {
             .tempfile_in("/private/tmp")
             .unwrap();
         fs::write(file.path(), "secret\n").unwrap();
-        let link = entry.path().with_extension("link");
-        std::os::unix::fs::symlink("target", &link).unwrap();
+        // Removed when it is dropped, also if the test fails.
+        let link = tempfile::Builder::new()
+            .prefix("jdix-test-names-")
+            .make_in("/private/tmp", |path| {
+                std::os::unix::fs::symlink("target", path)
+            })
+            .unwrap();
 
         let store = tempfile::Builder::new().tempdir_in("/private/tmp").unwrap();
         let physical = store.path();
@@ -532,7 +537,7 @@ pub(crate) mod tests {
             .env_clear()
             .env("dir", entry.path())
             .env("file", file.path())
-            .env("link", &link)
+            .env("link", link.path())
             .env("PATH", &tool);
         command.args([
             "-c",
@@ -582,7 +587,6 @@ pub(crate) mod tests {
         .unwrap()
         .output()
         .unwrap();
-        let _ = fs::remove_file(&link);
         assert!(output.status.success(), "{output:?}");
         String::from_utf8(output.stdout).unwrap()
     }
