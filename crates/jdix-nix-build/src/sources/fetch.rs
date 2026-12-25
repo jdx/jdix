@@ -660,12 +660,11 @@ impl FetchedSources {
                         _ => return Err(err.into()),
                     };
                     if let Some(size) = unstored {
-                        budget.waste_read(limits, size);
+                        budget.waste_read(limits, size, received.get());
                     } else if err.is_limit() {
                         budget.waste_limits(allowance(limits, file), received.get());
                     } else {
-                        work.bytes = work.bytes.max(received.get());
-                        budget.waste_read(limits, work);
+                        budget.waste_read(limits, work, received.get());
                     }
                     // An unsupported Git feature is not a bad response.
                     let bad = err.is_limit()
