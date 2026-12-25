@@ -57,11 +57,13 @@ fn output_for(situation: Situation) -> ProgressOutput {
     }
 }
 
-/// Silence progress UI and library progress events (for `-q`/`--quiet`).
+/// Silence progress UI, library progress events and what libraries say when
+/// progress is off (for `-q`/`--quiet`).
 pub fn disable() {
     stop();
     progress::set_output(ProgressOutput::Text);
     crate::events::set_quiet(true);
+    jdix_core::progress::set_quiet(true);
 }
 
 /// Finish drawing: leave the last frame on screen and show the cursor.

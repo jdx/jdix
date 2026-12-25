@@ -48,7 +48,8 @@ const FALLBACKS: usize = 64;
 /// lock again, see [wait_for].
 const RETRY: Duration = Duration::from_millis(100);
 
-/// How long such a build waits before it says so.
+/// How long such a build waits before it says so, and before it says so again
+/// about another directory.
 const NOTICE: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 10 });
 
 /// The characters of a fallback private store directory's five, see
@@ -216,7 +217,7 @@ impl StorePlan {
         let mut fallbacks = 0;
         // The plan created the build's directory, so it shows this user.
         let uid = fs::metadata(&self.directory)?.uid();
-        let mut waiting = Waiting::default();
+        let mut last_said = None;
         loop {
             let fresh = tempfile::Builder::new()
                 .prefix("mise-pkg-store-")
@@ -291,7 +292,7 @@ impl StorePlan {
                 build = fallback_build_name()?;
                 continue;
             }
-            let Some(_other) = wait_for(&store, &found, &mut waiting)? else {
+            let Some(_other) = wait_for(&store, &found, &mut last_said)? else {
                 continue;
             };
             match store.symlink_metadata() {
@@ -959,23 +960,6 @@ fn trusted_parent(parent: &Path) -> Result<rustix::fd::OwnedFd, BuildError> {
     Ok(dir)
 }
 
-/// What a build that waits for others has said so far.
-#[derive(Default)]
-struct Waiting {
-    since: Option<Instant>,
-    /// Shown until the wait is over, when progress is.
-    task: Option<Task>,
-    told: bool,
-}
-
-impl Waiting {
-    fn over(&mut self) {
-        if let Some(task) = self.task.take() {
-            task.finish();
-        }
-    }
-}
-
 /// Whether both are the same file or directory.
 fn same(a: &fs::Metadata, b: &fs::Metadata) -> bool {
     (a.dev(), a.ino()) == (b.dev(), b.ino())
@@ -985,11 +969,12 @@ fn same(a: &fs::Metadata, b: &fs::Metadata) -> bool {
 /// may hold. Returns `None` once something else or nothing is at `store`.
 /// The other build is done then, but a process it left running can hold the
 /// lock on the removed directory for as long as it likes. So never wait for
-/// the lock alone.
+/// the lock alone. `last_said` is when this build first waited or last said
+/// that it does.
 fn wait_for(
     store: &Path,
     found: &fs::Metadata,
-    waiting: &mut Waiting,
+    last_said: &mut Option<Instant>,
 ) -> io::Result<Option<FileLock>> {
     let flags = rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::DIRECTORY;
     let opened = fs::OpenOptions::new()
@@ -1010,36 +995,40 @@ fn wait_for(
     if !same(&directory.metadata()?, found) {
         return Ok(None);
     }
-    loop {
+    // Shown until the wait is over, when progress is.
+    let mut task = None;
+    let mut told = false;
+    let lock = loop {
         match directory.try_lock() {
-            Ok(()) => {
-                waiting.over();
-                return Ok(Some(FileLock::held(directory)));
-            }
+            Ok(()) => break Some(FileLock::held(directory)),
             Err(fs::TryLockError::WouldBlock) => (),
             Err(fs::TryLockError::Error(e)) if e.kind() == io::ErrorKind::Interrupted => (),
             Err(fs::TryLockError::Error(e)) => return Err(e),
         }
         if !current()? {
-            waiting.over();
-            return Ok(None);
+            break None;
         }
-        let since = *waiting.since.get_or_insert_with(Instant::now);
-        if !waiting.told && since.elapsed() >= NOTICE {
-            waiting.told = true;
+        let since = last_said.get_or_insert_with(Instant::now);
+        if !told && since.elapsed() >= NOTICE {
+            told = true;
+            *since = Instant::now();
             let text = format!(
                 "waiting for another build, or a process it left running, to release {0} \
-                 (`lsof {0}` lists what uses it)",
+                 (`lsof {0}` lists them and any other jdix that waits)",
                 store.display()
             );
             if progress::enabled() {
-                waiting.task = Some(Task::start(text));
-            } else {
+                task = Some(Task::start(text));
+            } else if !progress::quiet() {
                 tell(&format!("jdix: {text}"));
             }
         }
         thread::sleep(RETRY);
+    };
+    if let Some(task) = task {
+        task.finish();
     }
+    Ok(lock)
 }
 
 /// Write a line to stderr, but don't wait for long on a full one.

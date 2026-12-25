@@ -1056,15 +1056,77 @@ fn builds_do_not_wait_for_a_directory_that_stays() {
     build_multi(&slow("", 0)).unwrap();
 }
 
+/// A build that waits again, for another directory, says so again, but never
+/// more often than every [super::NOTICE].
+#[test]
+fn a_build_that_waits_again_says_so_again() {
+    use jdix_core::progress::{Event, Recorder};
+    let tmp = temp_dir();
+    let store = tmp.path().join("store");
+    let mut last_said = None;
+    let mut said_after = |time: std::time::Duration| {
+        fs::create_dir(&store).unwrap();
+        let held = fs::File::open(&store).unwrap();
+        held.lock().unwrap();
+        let found = store.symlink_metadata().unwrap();
+        let events = std::thread::scope(|scope| {
+            let waiter = scope
+                .spawn(|| Recorder::record(|| super::wait_for(&store, &found, &mut last_said)).1);
+            std::thread::sleep(time);
+            fs::remove_dir(&store).unwrap();
+            waiter.join().unwrap()
+        });
+        let starts = |event: &&Event| matches!(event, Event::Start { .. });
+        events.iter().filter(starts).count()
+    };
+    let part = super::NOTICE.mul_f32(0.6);
+    // Short waits add up.
+    assert_eq!(said_after(part), 0);
+    assert_eq!(said_after(part), 1);
+    // Not again so soon, and only once about one directory.
+    assert_eq!(said_after(super::NOTICE.mul_f32(0.2)), 0);
+    assert_eq!(said_after(super::NOTICE.mul_f32(2.5)), 1);
+}
+
+/// Without progress the message goes to stderr, unless the user asked for
+/// none.
+#[test]
+fn a_quiet_build_waits_without_a_message() {
+    const QUIET: &str = "JDIX_TEST_QUIET";
+    if let Some(quiet) = std::env::var_os(QUIET) {
+        jdix_core::progress::set_quiet(quiet == "1");
+        let tmp = temp_dir();
+        let held = fs::File::open(tmp.path()).unwrap();
+        held.lock().unwrap();
+        let found = tmp.path().symlink_metadata().unwrap();
+        std::thread::scope(|scope| {
+            let waiter = scope.spawn(|| super::wait_for(tmp.path(), &found, &mut None));
+            std::thread::sleep(super::NOTICE * 2);
+            held.unlock().unwrap();
+            assert!(waiter.join().unwrap().unwrap().is_some());
+        });
+        return;
+    }
+    for (quiet, said) in [("0", 1), ("1", 0)] {
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", std::thread::current().name().unwrap()])
+            .env(QUIET, quiet)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let text = String::from_utf8(output.stderr).unwrap();
+        let count = text.matches("jdix: waiting for another build").count();
+        assert_eq!(count, said, "{text}");
+    }
+}
+
 /// The lock covers the directory that was found, never one that took its
 /// place, and a link there is not followed.
 #[test]
 fn waiting_ends_when_the_store_directory_is_replaced() {
     let tmp = temp_dir();
     let store = tmp.path().join("store");
-    let wait = |found: &fs::Metadata| {
-        super::wait_for(&store, found, &mut super::Waiting::default()).unwrap()
-    };
+    let wait = |found: &fs::Metadata| super::wait_for(&store, found, &mut None).unwrap();
     let place = || {
         fs::create_dir(&store).unwrap();
         let held = fs::File::open(&store).unwrap();
