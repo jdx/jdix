@@ -24,7 +24,8 @@ fn invalid(message: &str) -> io::Error {
 ///
 /// On macOS, a file flag or access control list that stops the removal is taken
 /// off, as a sandboxed program can set both on its own files. That never
-/// changes `path`'s parent, nor what a link leads to.
+/// changes `path`'s parent, nor what a symbolic link leads to. A file with a
+/// second hard link elsewhere loses them there too, as both are the same file.
 ///
 /// Several can remove the same tree at once. Each returns once it is gone.
 pub fn remove(path: &Path) -> io::Result<()> {

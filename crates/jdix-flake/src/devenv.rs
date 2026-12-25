@@ -564,8 +564,8 @@ impl Captured {
             // library by its path, so they need no search path.
             let value = var["value"].as_str();
             let below = value.and_then(|value| Path::new(value).strip_prefix(&named).ok());
-            // `<prefix>/r`. A longer path is one that the project chose.
-            if below.is_some_and(|below| below.components().count() == 2) {
+            // `<prefix>/r`. Any other path is one that the project chose.
+            if below.is_some_and(|below| below.components().count() == 2 && below.ends_with("r")) {
                 var["type"] = "var".into();
             }
             return;
@@ -2077,6 +2077,12 @@ eval \"${shellHook:-}\"
         assert_eq!(stores(&shell, false, Some("/mine")), "/root/ab/r");
         let flags = &shell.env["variables"]["NIX_LDFLAGS"]["value"];
         assert_eq!(flags, "-L/root/ab/r/x/lib");
+
+        // The project's own one, as deep below the root.
+        let own = json!({ "type": "exported", "value": "/root/custom/store" });
+        shell.env["variables"]["NIX_STORE"] = own.clone();
+        shell.place_store(Path::new("/root"));
+        assert_eq!(shell.env["variables"]["NIX_STORE"], own);
     }
 
     #[test]

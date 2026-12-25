@@ -1242,9 +1242,17 @@ fn a_builder_can_not_keep_its_directory_by_locking_files() {
 "#,
         2,
     );
+    let output = Path::new(MULTI_STORE).join("77777777777777777777777777777777-multi");
+    let top = PathBuf::from(build_top());
+    let locked = |file: &Path| {
+        use std::os::macos::fs::MetadataExt as _;
+        const UF_IMMUTABLE: u32 = 2;
+        fs::symlink_metadata(file).is_ok_and(|found| found.st_flags() & UF_IMMUTABLE != 0)
+    };
     let (first, second) = std::thread::scope(|scope| {
         let first = scope.spawn(|| build_multi(&frozen));
-        wait_until(|| Path::new(MULTI_STORE).join(super::BUILDER).exists());
+        // Both files are locked while the builder still runs.
+        wait_until(|| locked(&output.join("file")) && locked(&top.join("file")));
         let second = scope.spawn(|| build_multi(&slow("", 0)));
         (first.join().unwrap(), second.join().unwrap())
     });
