@@ -202,17 +202,18 @@ pub fn dev_shell_inputs<R: Read>(
     sources: &BTreeMap<String, &[u8]>,
     fetch: impl FnMut(&str) -> io::Result<R>,
 ) -> Result<Vec<LocalObject>, BuildError> {
-    let cache = stage(closure, client, store, &SourceNar::all(sources), fetch)?;
+    let (cache, _) = stage(closure, client, store, &SourceNar::all(sources), fetch)?;
     Ok(cache.objects.into_values().collect())
 }
 
+/// The objects, and the store paths of those that no cache signed.
 pub(super) fn stage<'a, R: Read, F: FnMut(&str) -> io::Result<R>>(
     closure: &FlakeClosure,
     client: &'a Client,
     store: &'a Path,
     sources: &BTreeMap<String, SourceNar<'_>>,
     fetch: F,
-) -> Result<Cache<'a, Transport<F>>, BuildError> {
+) -> Result<(Cache<'a, Transport<F>>, BTreeSet<String>), BuildError> {
     stage_with_transport(closure, client, store, sources, Transport::new(fetch))
 }
 
@@ -222,7 +223,7 @@ pub(super) fn stage_with_transport<'a, T: CacheTransport>(
     store: &'a Path,
     sources: &BTreeMap<String, SourceNar<'_>>,
     transport: T,
-) -> Result<Cache<'a, T>, BuildError> {
+) -> Result<(Cache<'a, T>, BTreeSet<String>), BuildError> {
     store_dir(store)?;
     let root = closure.drv_path.as_str();
     let graph = Derivations::new(closure)?;
@@ -314,5 +315,5 @@ pub(super) fn stage_with_transport<'a, T: CacheTransport>(
     })?;
     let mut local_sources = cache.install_sources(local, sources)?;
     cache.install_source_texts(&needed_texts, closure, &graph.edges, &mut local_sources)?;
-    Ok(cache)
+    Ok((cache, local_sources))
 }

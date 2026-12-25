@@ -62,11 +62,13 @@ pub(crate) fn fixture(script: &str) -> Option<Fixture> {
 pub(crate) const COPY: &str =
     r#"read line < "$src"; read data < "$tool/data"; [ $data = data ] && echo "$line" > "$out""#;
 
+/// Build `attr` of the fixture's flake, or a whole installable with a `#`.
 pub(crate) fn command(fx: &Fixture, attr: &str) -> Command {
     let mut command = fx.shim();
+    let own = format!(".#{attr}");
     command
         .args(["build", "-v", "--no-link", "--print-out-paths"])
-        .arg(format!(".#{attr}"));
+        .arg(if attr.contains('#') { attr } else { &own });
     command
 }
 

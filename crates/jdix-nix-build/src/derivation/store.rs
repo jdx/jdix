@@ -1145,6 +1145,42 @@ pub(crate) fn relocate_objects(
     Ok(jdix_relocate::relocate_trees(&trees, output, prefix)?)
 }
 
+/// Those of `signed` whose whole closure is among them, for a private directory `dir`
+/// where several prefixes use them.
+#[cfg(unix)]
+pub(crate) fn shared_objects<'a>(
+    dir: &Path,
+    signed: impl Iterator<Item = &'a LocalObject>,
+) -> Result<jdix_relocate::SharedObjects, BuildError> {
+    let mut wanted: BTreeMap<_, _> = signed
+        .map(|object| (object.store_path.as_str(), object))
+        .collect();
+    loop {
+        let known: BTreeSet<_> = wanted.keys().copied().collect();
+        wanted.retain(|_, object| {
+            (object.references.iter()).all(|path| known.contains(path.as_str()))
+        });
+        if wanted.len() == known.len() {
+            break;
+        }
+    }
+    if wanted.is_empty() {
+        let none = "no dependency is signed";
+        return Err(std::io::Error::new(std::io::ErrorKind::Unsupported, none).into());
+    }
+    let objects = (wanted.values())
+        .map(|object| {
+            let source = jdix_relocate::StoreObject {
+                store_path: object.store_path.clone(),
+                nar_hash: object.nar_hash.clone(),
+            };
+            let references = object.references.clone();
+            jdix_relocate::SharedObject::new(source, object.path.clone(), references)
+        })
+        .collect();
+    Ok(jdix_relocate::SharedObjects::new(dir, objects)?)
+}
+
 #[cfg(unix)]
 pub(crate) fn relocation_trees<'a>(
     objects: impl IntoIterator<Item = &'a LocalObject>,

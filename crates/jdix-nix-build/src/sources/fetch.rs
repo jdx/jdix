@@ -60,7 +60,9 @@ pub(crate) use lock::downloaded::check_lock as check_downloaded_lock;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use lock::{
     FetchedFlake, FlakeLocker, LockChange, LockOutcome, LockTarget, Prefetched, fetch_flake,
-    locked_flake_url, prefetch_flake, reference::reference_parameters,
+    kept::{KeptSource, ReferenceCache, RemoteFlake, fetch_flake_with},
+    locked_flake_url, prefetch_flake,
+    reference::reference_parameters,
 };
 pub use locked::{LockedFetchPolicy, LockedFetches};
 pub(crate) use notice::{evaluation_text, inputs_text};

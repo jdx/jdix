@@ -8,7 +8,7 @@ use crate::flakeref::FlakeRef;
 use crate::http::{self, Http};
 use crate::narinfos::Narinfos;
 use crate::nix_config;
-use crate::share::Refused;
+use crate::remotes::Remotes;
 use crate::source::{self, Flake};
 use crate::{Error, Reporter, Result, Settings, TrustPolicy};
 use jdix_core::FileLock;
@@ -355,12 +355,30 @@ impl Session {
         if let Some(source) = kept {
             return self.admit(report, source);
         }
-        let source = source::open_with(report, self.settings.warn_dirty, flake, self.sender())?;
+        let source = self.source(report, flake)?;
         if let Some(kept) = &self.kept {
             let source = (flake.clone(), source.clone());
             kept.sources.borrow_mut().push(source);
         }
         self.admit(report, source)
+    }
+
+    /// The source of a flake for inspection, without its inputs and any check of its
+    /// lock. A remote flake can come from the cache, as in [Self::open].
+    pub fn open_flake(&self, flake: &FlakeRef) -> Result<Flake> {
+        self.source(&*self.report, flake)
+    }
+
+    fn source(&self, report: &dyn Reporter, flake: &FlakeRef) -> Result<Flake> {
+        let remotes = Remotes::new(&self.settings.cache_dir, &self.cache);
+        source::open_kept(
+            report,
+            self.settings.warn_dirty,
+            self.settings.offline,
+            flake,
+            &remotes,
+            self.sender(),
+        )
     }
 
     /// Refuse a downloaded flake that names local inputs, before anything
@@ -1363,7 +1381,7 @@ impl Prefix {
     }
 
     /// [Self::retain], saying whether the prefix refers to shared objects.
-    fn retain_with(&mut self, logical: &str, path: &Path, shared: bool) -> Result<()> {
+    pub(crate) fn retain_with(&mut self, logical: &str, path: &Path, shared: bool) -> Result<()> {
         let mut marker = tempfile::NamedTempFile::new_in(&self.dir)?;
         serde_json::to_writer(
             &mut marker,
@@ -2063,18 +2081,8 @@ impl Session {
         if self.self_contained {
             return Ok(None);
         }
-        match crate::share::relocate(runtime, &self.root, package, dir, every_byte) {
-            Ok(relocated) => Ok(Some(relocated)),
-            Err(err) => {
-                let said = format!("not sharing the dependencies of this build: {err}");
-                match err {
-                    Refused::Unsupported(_) => self.report.debug(&said),
-                    Refused::Failed(_) => self.report.warn(&said),
-                }
-                crate::share::abandon(dir)?;
-                Ok(None)
-            }
-        }
+        let package = ("build", package as &dyn crate::share::Sharing);
+        crate::share::try_relocate(runtime, &self.root, &*self.report, package, dir, every_byte)
     }
 
     /// The path of `logical` in the prefix that `saved` names, if that is

@@ -7,6 +7,7 @@ mod declare;
 pub(crate) mod downloaded;
 mod graph;
 mod immutable;
+pub(in crate::sources) mod kept;
 mod link;
 mod origin;
 mod own;
@@ -2104,6 +2105,17 @@ fn in_lock_of(path: &[String], err: BuildError) -> BuildError {
     }
 }
 
+// What is refused before the first request for a Git input.
+fn check_git(original: &Attrs, label: &str) -> Result<(), BuildError> {
+    only(original, &GIT, label)?;
+    if flag(original, "submodules") {
+        return Err(BuildError::Unsupported(format!(
+            "input '{label}': Git submodules"
+        )));
+    }
+    check_git_directory(original, label)
+}
+
 // The evaluator reads no other directory of a Git input, so do not record or
 // keep one.
 fn check_git_directory(original: &Attrs, label: &str) -> Result<(), BuildError> {
@@ -2234,6 +2246,11 @@ pub fn fetch_flake<R: Read>(
     };
     let label = printable_text(&redact_url(reference));
     let source = resolve_source(&mut send, &original, limits, None, &label)?;
+    fetched(source, original, &label)
+}
+
+// The snapshot of a verified source.
+fn fetched(source: Source, original: Attrs, label: &str) -> Result<FetchedFlake, BuildError> {
     let store_path = source
         .archive
         .index()
@@ -2434,6 +2451,21 @@ fn check_pin(original: &Attrs, nar_hash: &str, label: &str) -> Result<(), BuildE
     }
 }
 
+// The attributes of a GitHub and of a Git input.
+const GITHUB: [&str; 8] = [
+    "type", "owner", "repo", "ref", "rev", "dir", "host", "narHash",
+];
+const GIT: [&str; 8] = [
+    "type",
+    "url",
+    "ref",
+    "rev",
+    "dir",
+    "shallow",
+    "submodules",
+    "narHash",
+];
+
 // The attributes of a tarball or file input, and those that the lock repeats.
 const DOWNLOAD: [&str; 7] = [
     "type",
@@ -2582,23 +2614,14 @@ fn github<R: Read>(
     spool: Option<&Spool>,
     label: &str,
 ) -> Result<Source, BuildError> {
-    only(
-        original,
-        &[
-            "type", "owner", "repo", "ref", "rev", "dir", "host", "narHash",
-        ],
-        label,
-    )?;
+    only(original, &GITHUB, label)?;
     let owner = text(original, "owner", label)?;
     let repo = text(original, "repo", label)?;
     let host = optional(original, "host");
     let rev = match optional(original, "rev") {
         Some(rev) => rev.to_owned(),
         None => {
-            let base = format!(
-                "https://{}/{owner}/{repo}.git",
-                host.unwrap_or("github.com")
-            );
+            let base = github_repository(host, owner, repo);
             resolve_ref(send, &base, optional(original, "ref"), label)?.0
         }
     };
@@ -2617,6 +2640,13 @@ fn github<R: Read>(
         nar_hash,
         warning: None,
     })
+}
+
+fn github_repository(host: Option<&str>, owner: &str, repo: &str) -> String {
+    format!(
+        "https://{}/{owner}/{repo}.git",
+        host.unwrap_or("github.com")
+    )
 }
 
 /// Resolve a branch, tag, full reference name or `HEAD` (when `name` is
@@ -2664,26 +2694,7 @@ fn git_source<R: Read>(
     limits: TarballLimits,
     label: &str,
 ) -> Result<Source, BuildError> {
-    only(
-        original,
-        &[
-            "type",
-            "url",
-            "ref",
-            "rev",
-            "dir",
-            "shallow",
-            "submodules",
-            "narHash",
-        ],
-        label,
-    )?;
-    if flag(original, "submodules") {
-        return Err(BuildError::Unsupported(format!(
-            "input '{label}': Git submodules"
-        )));
-    }
-    check_git_directory(original, label)?;
+    check_git(original, label)?;
     let url = text(original, "url", label)?;
     let shallow = flag(original, "shallow");
     let named = optional(original, "ref");

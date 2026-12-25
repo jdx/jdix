@@ -486,7 +486,7 @@ fn unescape(field: &[u8]) -> PathBuf {
 mod tests {
     use super::super::{
         MAX_ARGUMENTS, VIEW_PATHS, Workspace, check_arguments, program_command,
-        tests::{FORCED, OpenFiles, bubblewrap_arguments, starter, store_plan},
+        tests::{FORCED, OpenFiles, bubblewrap_arguments, shell_data, starter, store_plan},
     };
     use super::*;
     use crate::{DevShellLibraries, LocalObject, StorePlan};
@@ -779,7 +779,9 @@ mod tests {
             let command = plan.isolate(&store, &build, &etc).unwrap();
             assert_eq!(starter(&command), starts, "{count}");
             // Here a view would show one more mount.
-            let (shell, _) = plan.dev_command(&etc, None, None, None, 1).unwrap();
+            let (shell, _) = plan
+                .dev_command(&etc, None, Default::default(), None, 1)
+                .unwrap();
             assert_eq!(starter(&shell), LAUNCHER);
             let objects: Vec<_> = std::mem::take(&mut plan.closure).into_values().collect();
             let program = program_command(Path::new("/x"), &objects, &["x"]).unwrap();
@@ -929,7 +931,9 @@ mod tests {
             fs::create_dir(&etc).unwrap();
             StorePlan::write_etc(&etc).unwrap();
             plan.args = vec!["-c".into()];
-            let (mut command, _) = plan.dev_command(&etc, None, None, None, 1).unwrap();
+            let (mut command, _) = plan
+                .dev_command(&etc, None, Default::default(), None, 1)
+                .unwrap();
             command.arg(format!("{PRINT_MODES}; umask; touch /etc/x /x /nix/x"));
             let (stdout, stderr) = output(command);
             let what = format!("{count} {view}");
@@ -1046,12 +1050,18 @@ mod tests {
         let shell = |plan: &StorePlan, hook| {
             let root = File::open(&checkout).unwrap().into();
             let (mut command, _) = plan
-                .dev_command(&etc, Some(Workspace::ReadOnly(root)), hook, None, 1)
+                .dev_command(
+                    &etc,
+                    Some(&Workspace::ReadOnly(root)),
+                    shell_data(hook),
+                    None,
+                    1,
+                )
                 .unwrap();
             command.arg(&script);
             output(command)
         };
-        let (stdout, stderr) = shell(&plan, Some("echo hook"));
+        let (stdout, stderr) = shell(&plan, Some(b"echo hook".as_slice()));
         let files = "text0text1text2text3text4text5text6text7";
         assert!(
             stdout.contains(&format!("checkout{files}")),
@@ -1068,7 +1078,7 @@ mod tests {
             let last = name(plan.closure.len() - 3);
             plan.closure.remove(&last);
         }
-        let small = shell(&plan, Some("echo hook"));
+        let small = shell(&plan, Some(b"echo hook".as_slice()));
         let lines = |text: &str| -> Vec<String> {
             text.lines()
                 .filter(|line| !line.bytes().all(|byte| byte.is_ascii_digit()))
@@ -1264,8 +1274,13 @@ mod tests {
                 Kind::Directory(path) => Workspace::ReadOnly(File::open(path)?.into()),
                 Kind::Snapshot(source) => Workspace::Snapshot(source),
             };
-            let (mut command, lower) =
-                plan.dev_command(&etc, Some(checkout), None, libraries, more + 1)?;
+            let (mut command, lower) = plan.dev_command(
+                &etc,
+                Some(&checkout),
+                Default::default(),
+                libraries,
+                more + 1,
+            )?;
             command.arg(&script).args(vec!["x"; more]);
             Ok::<_, BuildError>((command, lower))
         };

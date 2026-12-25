@@ -196,6 +196,24 @@ impl SharedObjects {
         Ok(different)
     }
 
+    /// Whether every one of `objects` is at its path in a shared directory, by a quick
+    /// look that needs no source: the path itself has not changed since
+    /// [Self::check] or [Self::record] left its fingerprint in `manifests`. An object
+    /// that was deleted, replaced or made writable shows, and so does an entry added
+    /// right in it. A change to a file inside does not: only [Self::check]
+    /// finds that. Without a fingerprint, something at the path is enough.
+    pub fn are_in_place<'a>(
+        manifests: &Path,
+        objects: impl IntoIterator<Item = (&'a StoreObject, PathBuf)>,
+    ) -> bool {
+        let alone = |(object, path): (&'a StoreObject, PathBuf)| Alone {
+            object,
+            manifest: manifests.join(path.file_name().unwrap_or_default()),
+            path,
+        };
+        fingerprint::in_place(manifests, objects.into_iter().map(alone))
+    }
+
     /// Compare every byte of `unread`, several objects at once, and return why some
     /// differ.
     fn compare(
