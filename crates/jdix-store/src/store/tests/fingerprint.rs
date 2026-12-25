@@ -1215,6 +1215,69 @@ fn a_damaged_object_is_removed_with_its_fingerprint() {
     assert!(fixture.object().exists());
 }
 
+type Fetch<'a> = &'a dyn Fn(&str) -> io::Result<io::Cursor<Vec<u8>>>;
+
+/// Whatever goes wrong, the damaged object stays until its replacement is
+/// verified and in its place.
+#[test]
+fn a_damaged_object_is_replaced_only_by_a_verified_one() {
+    let fixture = Fixture::new();
+    let root = format!("{PREFIX}{NAME}");
+    let client = &fixture.cache.client;
+    let one = |key: &str| Ok(io::Cursor::new(fixture.cache.fetch(key).to_vec()));
+    let bin = fixture.object().join("bin");
+    Fixture::settle();
+    fixture.edit(b"DATA");
+    assert!(fixture.install().is_err());
+    let replace = |fetch: Fetch| client.replace_damaged(&fixture.store, &root, fetch);
+    let narinfo = |key: &str| key.ends_with(".narinfo");
+    let no_narinfo = |key: &str| match narinfo(key) {
+        true => Err(io::ErrorKind::NotFound.into()),
+        false => one(key),
+    };
+    let no_archive = |key: &str| match narinfo(key) {
+        true => one(key),
+        false => Err(io::ErrorKind::NotFound.into()),
+    };
+    let cut = |key: &str| {
+        let mut bytes = one(key)?.into_inner();
+        if !narinfo(key) {
+            bytes.pop();
+        }
+        Ok(io::Cursor::new(bytes))
+    };
+    let unsigned = |key: &str| {
+        let mut bytes = one(key)?.into_inner();
+        if narinfo(key) {
+            let text = String::from_utf8(bytes).unwrap();
+            bytes = text.replace("Sig: ", "X-Sig: ").into_bytes();
+        }
+        Ok(io::Cursor::new(bytes))
+    };
+    let stays = || {
+        assert_eq!(fs::read(&bin).unwrap(), b"DATA");
+        assert_eq!(fs::read_dir(&fixture.store).unwrap().count(), 1);
+        assert!(fixture.install().is_err());
+    };
+    let bad: [Fetch; 4] = [&no_narinfo, &no_archive, &cut, &unsigned];
+    for fetch in bad {
+        assert!(replace(fetch).is_err());
+        stays();
+    }
+    FAIL_REPLACING.set(true);
+    let err = replace(&one).unwrap_err().to_string();
+    assert!(err.contains("stopped while replacing"), "{err}");
+    stays();
+    replace(&one).unwrap();
+    assert_eq!(fs::read(&bin).unwrap(), b"data");
+    assert_eq!(fs::read_dir(&fixture.store).unwrap().count(), 1);
+    assert_eq!(fixture.reuse().unwrap(), 0);
+    // It replaces only what is there.
+    assert!(remove_damaged(&fixture.store, &root).unwrap());
+    assert!(replace(&one).is_err());
+    assert!(!fixture.object().exists());
+}
+
 /// If the process dies while it removes an object, the object is already gone
 /// from its path, and the next install clears the rest.
 #[test]

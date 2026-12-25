@@ -930,6 +930,17 @@ pub fn auto_gc_store(
     policy: &AutoGcPolicy,
     force_interval: bool,
 ) -> Result<jdix_store::gc::AutoGcReport> {
+    auto_gc_store_with(root, policy, force_interval, |_| {})
+}
+
+/// [auto_gc_store], which tells `left` why it could not remove the metadata of
+/// the objects that are gone.
+pub(crate) fn auto_gc_store_with(
+    root: &Path,
+    policy: &AutoGcPolicy,
+    force_interval: bool,
+    left: impl FnOnce(&Error),
+) -> Result<jdix_store::gc::AutoGcReport> {
     if !policy.enabled {
         return Ok(jdix_store::gc::AutoGcReport {
             skipped_throttled: true,
@@ -985,7 +996,9 @@ pub fn auto_gc_store(
     if !report.skipped_throttled && !report.skipped_busy {
         // These files are small. One that can't be removed must not keep the
         // collection from freeing anything next time.
-        let _ = crate::narinfos::Narinfos::new(root).prune();
+        if let Err(err) = crate::narinfos::Narinfos::new(root).prune() {
+            left(&err);
+        }
     }
     Ok(report)
 }

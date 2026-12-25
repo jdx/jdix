@@ -343,31 +343,12 @@ pub fn forget_verbatim_fingerprints(store: &Path) -> io::Result<()> {
 /// user or that a build writes in place, the system store, and a store with a
 /// [crate::gc::Registry], which has [crate::gc::Registry::repair].
 pub fn remove_damaged(store: &Path, store_path: &str) -> io::Result<bool> {
-    crate::metadata::path_hash(store_path).ok_or_else(|| invalid("invalid store path"))?;
+    let (store, _activity) = hold_for_repair(store, store_path)?;
     let name = &store_path[PREFIX.len()..];
-    let store = store.canonicalize()?;
-    if crate::system::guard(&store)? {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "the system store has its own repair",
-        ));
-    }
-    let _activity = StoreLock::exclusive(open_private(&store)?)?;
-    if store.join(".mise-pkg-roots-v1").symlink_metadata().is_ok() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "use Registry::repair for a registry-managed store",
-        ));
-    }
-    clear_stages(&store)?;
-    claim::refuse_claimed(&store, name)?;
     let path = store.join(name);
-    let meta = match path.symlink_metadata() {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
-        meta => meta?,
+    let Some(meta) = own_object(&store, name)? else {
+        return Ok(false);
     };
-    // Also makes every directory searchable, so that nothing hides below one.
-    owner::ownership(&path, true)?.require_own()?;
     fingerprint::forget_one(&store, name)?;
     if meta.is_dir() {
         // Under a stage's name, a later install clears what is left.
@@ -389,10 +370,152 @@ pub fn remove_damaged(store: &Path, store_path: &str) -> io::Result<bool> {
     Ok(true)
 }
 
+/// Lock a private verbatim store for changing the object `store_path`, and
+/// clear abandoned stages. Returns its canonical path.
+fn hold_for_repair(store: &Path, store_path: &str) -> io::Result<(PathBuf, StoreLock)> {
+    crate::metadata::path_hash(store_path).ok_or_else(|| invalid("invalid store path"))?;
+    let store = store.canonicalize()?;
+    if crate::system::guard(&store)? {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "the system store has its own repair",
+        ));
+    }
+    let activity = StoreLock::exclusive(open_private(&store)?)?;
+    if store.join(".mise-pkg-roots-v1").symlink_metadata().is_ok() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "use Registry::repair for a registry-managed store",
+        ));
+    }
+    clear_stages(&store)?;
+    Ok((store, activity))
+}
+
+/// The object `name`, if it is there. One with a file of another user or that
+/// a build writes in place is an error.
+fn own_object(store: &Path, name: &str) -> io::Result<Option<fs::Metadata>> {
+    claim::refuse_claimed(store, name)?;
+    let path = store.join(name);
+    let meta = match path.symlink_metadata() {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        meta => meta?,
+    };
+    // Also makes every directory searchable, so that nothing hides below one.
+    owner::ownership(&path, true)?.require_own()?;
+    Ok(Some(meta))
+}
+
+impl Client {
+    /// Replace the object `store_path` in a private verbatim `store`, which an
+    /// install refused, with a new download. Unlike with [remove_damaged], the
+    /// old one stays until the new one is complete and has the contents that a
+    /// trusted key signed. `fetch` gets the key of the narinfo, then that of
+    /// the archive. On an error, the object is still there.
+    ///
+    /// Locks and refuses the same as [remove_damaged].
+    pub fn replace_damaged<R: Read>(
+        &self,
+        store: &Path,
+        store_path: &str,
+        mut fetch: impl FnMut(&str) -> io::Result<R>,
+    ) -> Result<(), Error> {
+        let local = |source| Error::Store {
+            path: store_path.to_owned(),
+            source,
+        };
+        let (store, _activity) = hold_for_repair(store, store_path).map_err(local)?;
+        let name = &store_path[PREFIX.len()..];
+        if own_object(&store, name).map_err(local)?.is_none() {
+            return Err(local(io::ErrorKind::NotFound.into()));
+        }
+        let mut text = String::new();
+        fetch(&format!("{}.narinfo", &name[..32]))
+            .and_then(|body| {
+                body.take(crate::MAX_NARINFO_SIZE + 1)
+                    .read_to_string(&mut text)
+            })
+            .map_err(local)?;
+        if text.len() as u64 > crate::MAX_NARINFO_SIZE {
+            return Err(local(invalid("narinfo is too large")));
+        }
+        let object = self
+            .parse(store_path, &text)
+            .map_err(|reason| Error::Metadata {
+                path: store_path.to_owned(),
+                reason,
+            })?;
+        replace_object(&store, name, &object, &mut fetch).map_err(local)
+    }
+}
+
+/// [Client::replace_damaged] for an object that the caller authenticated and
+/// whose `store` it holds.
+fn replace_object<R: Read>(
+    store: &Path,
+    name: &str,
+    object: &Object,
+    fetch: &mut impl FnMut(&str) -> io::Result<R>,
+) -> io::Result<()> {
+    let path = store.join(name);
+    let links = nar::Links {
+        store,
+        dependencies: HashSet::new(),
+        verbatim: true,
+        check_root_reference: true,
+        fingerprinted: false,
+        deferred: None,
+    };
+    let store_dir = File::open(store)?;
+    let batched = batched_sync(&store_dir)?;
+    let budget = TransferBudget::new(MAX_CLOSURE_SIZE);
+    let staged = stage_one(object, name, &links, fetch, &budget, batched)?;
+    flush_device(&store_dir, batched)?;
+
+    // Only now the old one leaves its path, into a stage of its own.
+    let old = Stage::new(store, 40)?;
+    let aside = old.dir.path().join("old");
+    if path.symlink_metadata()?.is_dir() {
+        // Moving a directory to another parent needs write access to it.
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700))?;
+    }
+    fingerprint::forget_one(store, name)?;
+    fs::rename(&path, &aside)?;
+    let expected = (object.nar_size, object.nar_hash.as_str());
+    let published = publish_staged(
+        staged,
+        &path,
+        &links,
+        expected,
+        false,
+        (&store_dir, false),
+        || {
+            #[cfg(test)]
+            if FAIL_REPLACING.take() {
+                return Err(invalid("stopped while replacing"));
+            }
+            Ok(())
+        },
+    );
+    if let Err(error) = published {
+        if path.symlink_metadata().is_err() {
+            fs::rename(&aside, &path)?;
+        }
+        return Err(error);
+    }
+    // It is at its path and synced. What stays of the old one, a later install
+    // clears.
+    let Stage { dir, lock: _lock } = old;
+    let _ = claim::remove_stage(&store_dir, &dir.keep());
+    Ok(())
+}
+
 #[cfg(test)]
 thread_local! {
     /// Make the next [remove_damaged] on this thread stop halfway.
     static CRASH_REMOVING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Make the next [Client::replace_damaged] on this thread fail to publish.
+    static FAIL_REPLACING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Publish a local object, such as a build output, verbatim at

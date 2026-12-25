@@ -179,6 +179,52 @@ fn a_damaged_object_is_not_used_offline() {
     assert_eq!(text(&offline(&fx)), "third\n");
 }
 
+/// A cache on this machine can send a damaged object, also if it lacks the
+/// metadata. The object stays until its replacement is there.
+#[test]
+fn a_damaged_object_is_replaced_from_a_local_cache() {
+    let Some(fx) = fixture(COPY) else { return };
+    assert_eq!(text(&build(&fx)), "first\n");
+    let good = fs::read(data(&fx)).unwrap();
+    for attr in ["sh", "stdenv"] {
+        fs::remove_file(fx.cache.join(file(&fx, attr).file_name().unwrap())).unwrap();
+    }
+    let offline = || command(&fx, "local").arg("--offline").output().unwrap();
+    // For the finished build, which needs the object too, and for a new one.
+    for round in ["first", "second"] {
+        edit(&fx, round);
+        damage(&fx);
+        let bad = fs::read(data(&fx)).unwrap();
+        archives(&fx, false);
+        for _ in 0..2 {
+            let err = refused(&offline());
+            assert!(err.contains(&name_of(&fx, "sh")), "{err}");
+            assert!(err.contains("without --offline repairs it"), "{err}");
+            assert_eq!(fs::read(data(&fx)).unwrap(), bad);
+        }
+        archives(&fx, true);
+        let out = offline();
+        assert_eq!(text(&out), format!("{round}\n"));
+        assert!(stderr(&out).contains("replaced it from a cache"));
+        assert_eq!(fs::read(data(&fx)).unwrap(), good);
+    }
+}
+
+#[test]
+fn metadata_that_stays_after_a_collection_is_reported() {
+    let Some(fx) = fixture(COPY) else { return };
+    assert_eq!(text(&build(&fx)), "first\n");
+    remove(&kept(&fx));
+    symlink(&fx.flake, kept(&fx)).unwrap();
+    let out = collecting(&mut command(&fx, "stdenv")).output().unwrap();
+    assert_success(&out);
+    let err = stderr(&out);
+    assert!(
+        err.contains("could not remove the signed metadata"),
+        "{err}"
+    );
+}
+
 #[test]
 fn collection_removes_what_no_object_needs() {
     let Some(fx) = fixture(COPY) else { return };

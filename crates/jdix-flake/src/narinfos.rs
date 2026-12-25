@@ -25,9 +25,10 @@ const MAX_TOTAL: u64 = 64 << 20;
 /// How the name of a file starts until it is complete.
 const TEMP: &str = ".narinfo-";
 
-/// What installs and [crate::metadata] read. A cache can add other fields, and
-/// they could say anything.
-const FIELDS: [&str; 10] = [
+/// What installs read, which [Client::check_narinfo] checks the form of. A cache
+/// can add other fields, and they could say anything. So could `Deriver`, which
+/// nobody signs either.
+const FIELDS: [&str; 8] = [
     "StorePath",
     "URL",
     "Compression",
@@ -36,9 +37,10 @@ const FIELDS: [&str; 10] = [
     "NarHash",
     "NarSize",
     "References",
-    "Deriver",
-    "Sig",
 ];
+
+/// As many signatures as [Client::check_narinfo] accepts.
+const MAX_SIGNATURES: usize = 16;
 
 pub(crate) struct Narinfos {
     dir: PathBuf,
@@ -94,12 +96,21 @@ impl Narinfos {
             let Some(text) = std::str::from_utf8(bytes).ok().and_then(known_fields) else {
                 continue;
             };
-            if !is_key(key) || read_file(&self.dir.join(key)).is_ok_and(|kept| kept == text) {
+            if !is_key(key) {
                 continue;
             }
+            let kept = read_file(&self.dir.join(key)).ok();
+            let both = kept.as_ref().and_then(|kept| merged(&text, kept));
+            let wanted = both.as_ref().unwrap_or(&text);
+            if kept.is_some_and(|kept| same_lines(&kept, wanted)) {
+                continue;
+            }
+            // Its own signatures have to do, whatever the kept ones say.
             let object = client.check_narinfo(key, &text).ok().flatten();
             if object.is_some_and(|object| self.has(&object)) {
-                new.push((key, text));
+                let both =
+                    both.filter(|both| matches!(client.check_narinfo(key, both), Ok(Some(_))));
+                new.push((key, both.unwrap_or(text)));
             }
         }
         if new.is_empty() {
@@ -227,12 +238,74 @@ fn damaged(path: &Path, err: impl std::fmt::Display) -> io::Error {
     )
 }
 
-/// The narinfo with only [FIELDS], or None if it isn't one.
+/// `new` with the signatures of `kept` too, if both are for the same contents.
+/// Projects can trust different keys, and offline each needs its own. Who reads
+/// the file checks them. None if there is nothing to add.
+fn merged(new: &str, kept: &str) -> Option<String> {
+    let kept = known_fields(kept)?;
+    if signed_fields(new)? != signed_fields(&kept)? {
+        return None;
+    }
+    let signatures = |text: &str| {
+        text.lines()
+            .filter(|line| line.starts_with("Sig: "))
+            .count()
+    };
+    let mut both = new.to_owned();
+    for line in kept.lines().filter(|line| line.starts_with("Sig: ")) {
+        if signatures(&both) < MAX_SIGNATURES && !both.lines().any(|other| other == line) {
+            both.push_str(line);
+            both.push('\n');
+        }
+    }
+    (both != new && both.len() as u64 <= MAX_NARINFO_SIZE).then_some(both)
+}
+
+/// What a signature covers, each exactly as it is in the text. None if one is
+/// missing or there twice.
+fn signed_fields(text: &str) -> Option<[&str; 4]> {
+    let mut fields = [None; 4];
+    for line in text.lines() {
+        let (name, value) = line.split_once(": ")?;
+        let names = ["StorePath", "NarHash", "NarSize", "References"];
+        if let Some(at) = names.iter().position(|field| *field == name)
+            && fields[at].replace(value).is_some()
+        {
+            return None;
+        }
+    }
+    let [path, hash, size, references] = fields;
+    Some([path?, hash?, size?, references.unwrap_or("")])
+}
+
+fn same_lines(a: &str, b: &str) -> bool {
+    let sorted = |text: &str| {
+        let mut lines: Vec<_> = text.lines().map(str::to_owned).collect();
+        lines.sort_unstable();
+        lines
+    };
+    a == b || sorted(a) == sorted(b)
+}
+
+/// Whether `value` is a key's name and 64 bytes in Base64, as an Ed25519
+/// signature is.
+fn is_signature(value: &str) -> bool {
+    value.split_once(':').is_some_and(|(name, signature)| {
+        let digits = signature.strip_suffix("==").unwrap_or_default();
+        !name.is_empty()
+            && digits.len() == 86
+            && digits
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"+/".contains(&byte))
+    })
+}
+
+/// The narinfo with only [FIELDS] and signatures, or None if it isn't one.
 fn known_fields(text: &str) -> Option<String> {
     let mut known = String::new();
     for line in text.lines() {
-        let (name, _) = line.split_once(": ")?;
-        if FIELDS.contains(&name) {
+        let (name, value) = line.split_once(": ")?;
+        if FIELDS.contains(&name) || (name == "Sig" && is_signature(value)) {
             known.push_str(line);
             known.push('\n');
         }
@@ -291,18 +364,24 @@ mod tests {
 
     /// A client, and a narinfo that it trusts for each of `hashes`, by key.
     fn signed(hashes: &[&str]) -> (Client, Vec<(String, String)>) {
+        signed_by(7, hashes)
+    }
+
+    /// [signed] with the key that is made from `secret`, `test-<secret>`.
+    fn signed_by(secret: u8, hashes: &[&str]) -> (Client, Vec<(String, String)>) {
         use base64::prelude::*;
         use ed25519_dalek::{Signer, SigningKey};
-        let secret = SigningKey::from_bytes(&[7; 32]);
+        let name = format!("test-{secret}");
+        let secret = SigningKey::from_bytes(&[secret; 32]);
         let public = BASE64_STANDARD.encode(secret.verifying_key().as_bytes());
-        let client = Client::with_keys(&[&format!("test:{public}")]).unwrap();
+        let client = Client::with_keys(&[&format!("{name}:{public}")]).unwrap();
         let nar = "0".repeat(52);
         let narinfo = |hash: &&str| {
             let path = format!("/nix/store/{hash}-new");
             let signature = secret.sign(format!("1;{path};sha256:{nar};1;").as_bytes());
             let text = format!(
                 "StorePath: {path}\nURL: nar/{nar}.nar\nCompression: none\nFileHash: sha256:{nar}\nFileSize: 1\n\
-                 NarHash: sha256:{nar}\nNarSize: 1\nReferences: \nSig: test:{}\n",
+                 NarHash: sha256:{nar}\nNarSize: 1\nReferences: \nSig: {name}:{}\n",
                 BASE64_STANDARD.encode(signature.to_bytes())
             );
             (format!("{hash}.narinfo"), text)
@@ -359,6 +438,65 @@ mod tests {
             assert_eq!(read(2).unwrap().as_ref(), Some(&all[2].1));
             assert_eq!(narinfos.prune().unwrap().0, 2);
         }
+    }
+
+    #[test]
+    fn signatures_for_the_same_contents_are_kept_together() {
+        let root = tempfile::tempdir().unwrap();
+        let narinfos = Narinfos::new(root.path());
+        let hash = "0".repeat(32);
+        fs::create_dir_all(narinfos.store.join(format!("{hash}-new"))).unwrap();
+        let (first, one) = signed_by(7, &[&hash]);
+        let (second, two) = signed_by(8, &[&hash]);
+        let key = &one[0].0;
+        let path = narinfos.dir.join(key);
+        let usable = |client: &Client| narinfos.read(client, key).unwrap().is_some();
+        narinfos.keep(&first, bytes(&one)).unwrap();
+        assert!(usable(&first) && !usable(&second));
+        narinfos.keep(&second, bytes(&two)).unwrap();
+        assert!(usable(&first) && usable(&second));
+        // Then there is nothing to write, whoever comes next.
+        let before = fs::read_to_string(&path).unwrap();
+        narinfos.keep(&first, bytes(&one)).unwrap();
+        narinfos.keep(&second, bytes(&two)).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), before);
+        // A client keeps only what it trusts itself.
+        narinfos
+            .keep(&first, bytes(&signed_by(9, &[&hash]).1))
+            .unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), before);
+        // Other contents have other signatures, and one that somebody put there
+        // counts for nobody.
+        let other = one[0].1.replace("NarSize: 1", "NarSize: 2");
+        fs::write(&path, &other).unwrap();
+        narinfos.keep(&second, bytes(&two)).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), two[0].1);
+        let made_up = format!("Sig: test-7:{}==\n", "A".repeat(86));
+        fs::write(&path, format!("{}{made_up}", two[0].1)).unwrap();
+        assert!(narinfos.read(&first, key).is_err());
+        narinfos.keep(&first, bytes(&one)).unwrap();
+        assert!(usable(&first) && usable(&second));
+        // At most as many as a reader accepts, and always the new one.
+        let many: String = (0..16)
+            .map(|at| format!("Sig: other-{at}:{}==\n", "A".repeat(86)))
+            .collect();
+        let unsigned = two[0].1.split("Sig: ").next().unwrap();
+        fs::write(&path, format!("{unsigned}{many}")).unwrap();
+        narinfos.keep(&first, bytes(&one)).unwrap();
+        assert!(usable(&first));
+        assert_eq!(
+            fs::read_to_string(&path).unwrap().matches("Sig: ").count(),
+            16
+        );
+    }
+
+    #[test]
+    fn only_checked_values_are_written() {
+        let hash = "0".repeat(32);
+        let text = &signed(&[&hash]).1[0].1;
+        let more =
+            "Deriver: https://secret.example\nCA: x\nSig: https://secret.example\nSig: a:b\n";
+        assert_eq!(known_fields(&format!("{text}{more}")).as_ref(), Some(text));
     }
 
     #[test]

@@ -235,11 +235,11 @@ A builder can't reach the store or the record of these checks. On Linux it sees 
 
 For `--offline`, `jdix` also keeps the signed metadata (narinfo) of these objects in `runtime/narinfos`:
 
-- **No extra trust:** A file there counts no more than an answer from a cache. With `--offline`, `jdix` checks its signature against the keys trusted at that moment, and the object against it as above. Metadata that only other keys signed counts as missing. Without `--offline`, `jdix` always asks the cache.
+- **No extra trust:** A file there counts no more than an answer from a cache. With `--offline`, `jdix` checks its signature against the keys trusted at that moment, and the object against it as above. If caches with different keys signed the same contents, one file has the signatures of all of them, at most 16, and each project uses those of its own keys. Metadata that only other keys signed counts as missing. Without `--offline`, `jdix` always asks the cache.
 - **What it shows:** Only the fields that `jdix` needs, without the address of the cache. The signature line names the key, though, and that is often the cache's host (such as `cache.nixos.org-1`).
 - **Removal:** The automatic collection removes the files with their objects.
 
-If the contents of an object are wrong, jdix says so, removes it and downloads it again before it builds anything. With `--offline`, only a cache on this machine (`file://`) can replace it. Without one, jdix stops with an error.
+If the contents of an object are wrong, jdix says so, removes it and downloads it again before it builds anything. With `--offline`, only a cache on this machine (`file://`) can replace it, and the old object stays until the new one is verified. Without a replacement, jdix stops with an error.
 
 ## Build sandboxing
 
