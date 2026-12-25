@@ -1285,8 +1285,8 @@ fn check_universal<A: FatArch>(bytes: &[u8]) -> io::Result<Vec<Slice<'_>>> {
             if !matches!(slice.cpu, macho::CPU_TYPE_X86_64 | macho::CPU_TYPE_ARM64) {
                 return Err(unsupported("expected an arm64 or x86_64 Mach-O slice"));
             }
-            // lipo can hide an arm64 slice from the count, with its directory
-            // entry after the others. Nothing here would check or sign that.
+            // Anything else could be a slice that isn't counted, which nothing
+            // here would check or sign.
             // The slice is in the file, so its start and end are too.
             let start = arches[0].file_range().0 as usize;
             if end != bytes.len() as u64 || bytes[directory..start].iter().any(|&b| b != 0) {
@@ -1323,6 +1323,11 @@ fn check_universal<A: FatArch>(bytes: &[u8]) -> io::Result<Vec<Slice<'_>>> {
 fn check_slice(bytes: &[u8]) -> io::Result<Slice<'_>> {
     let malformed = |e: object::Error| invalid(e.to_string());
     let mut entitlements = Entitlements::default();
+    // The parser takes the magic of either byte order. With the other one,
+    // codesign takes a file with one slice for plain data and refuses a pair.
+    if magic(bytes) != Some(macho::MH_CIGAM_64) {
+        return Err(unsupported("expected a little-endian 64-bit Mach-O"));
+    }
     let header = macho::MachHeader64::<LittleEndian>::parse(bytes, 0).map_err(malformed)?;
     // Commands can share a signature, which each of them reads.
     let mut unread = bytes.len();

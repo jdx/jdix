@@ -317,9 +317,9 @@ impl Report {
 /// included, or with bytes the format does not explain is refused),
 /// ELF64 of either byte order, little-endian ELF32 for x86 and ARM and little-endian
 /// Mach-O 64, either thin or universal with an arm64 slice, an x86_64 slice or
-/// one of each. Only universal executables, dylibs and bundles can change, and
-/// two slices must have identical entitlement blobs. Changed Mach-O images
-/// require ad hoc signing on macOS.
+/// one of each. A universal file can only change if it is an executable, dylib or
+/// bundle, and two slices must have identical entitlement blobs. Changed Mach-O
+/// images require ad hoc signing on macOS.
 /// The V8 startup snapshot of Node.js 18, 19 or 20 in an ELF or Mach-O program
 /// has its checksum recorded again if it matched before. A big-endian program
 /// with one is refused.

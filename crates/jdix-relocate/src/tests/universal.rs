@@ -126,7 +126,7 @@ fn rejects_malformed_universal_macho() {
     let objects = jq();
     let paths = Paths::new(Path::new("/Users/test/.p"), &objects).unwrap();
     let valid = universal(false, slices(&objects[0].store_path));
-    let assert_rejected = |case, mut bytes: Vec<u8>| {
+    let assert_rejected = |case: &str, mut bytes: Vec<u8>| {
         assert!(
             binary::rewrite(&mut bytes, &paths, &mut Report::default()).is_err(),
             "{case} was accepted"
@@ -150,6 +150,15 @@ fn rejects_malformed_universal_macho() {
     let mut malformed_command = valid.clone();
     malformed_command[X86_OFFSET + 36..X86_OFFSET + 40].fill(0);
     assert_rejected("malformed second slice load command", malformed_command);
+
+    for (case, offset) in [("arm64", ARM_OFFSET), ("x86_64", X86_OFFSET)] {
+        let mut other_order = valid.clone();
+        other_order[offset..offset + 4].reverse();
+        assert_rejected(
+            &format!("{case} magic in the other byte order"),
+            other_order,
+        );
+    }
 
     let mut bad_alignment = valid.clone();
     bad_alignment[HEADER_SIZE + 16..HEADER_SIZE + 20].copy_from_slice(&u32::MAX.to_be_bytes());
@@ -228,7 +237,7 @@ fn rejects_a_malformed_universal_macho_with_one_slice() {
             bytes[at..at + data.len()].copy_from_slice(data);
             bytes
         };
-        // Two slices and entries, one counted, as with `lipo -hideARM64`.
+        // Two slices and entries, one counted.
         let mut hidden = container(
             fat64,
             &[(ARM_OFFSET, x86.clone()), (X86_OFFSET, arm.clone())],
@@ -266,6 +275,7 @@ fn rejects_a_malformed_universal_macho_with_one_slice() {
             ("another CPU subtype", put(HEADER_SIZE + 4, 2)),
             ("an unlinked object", in_slice(12, 1)),
             ("a 32-bit slice", in_slice(0, 0xfeed_face)),
+            ("a magic in the other byte order", in_slice(0, 0xcffa_edfe)),
             ("a malformed load command", in_slice(36, 0)),
         ];
         for (case, mut bytes) in cases {
