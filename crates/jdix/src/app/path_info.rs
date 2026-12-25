@@ -156,7 +156,7 @@ pub fn path_info(ctx: &Context, cmd: PathInfo) -> Result<()> {
         } else {
             json!({"info": map, "storeDir": "/nix/store", "version": 2})
         };
-        writeln!(out, "{value}")?;
+        writeln!(out, "{}", super::sorted(value))?;
         return Ok(());
     }
     let width = if cmd.size || cmd.closure_size {

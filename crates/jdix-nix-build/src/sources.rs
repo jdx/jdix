@@ -20,7 +20,7 @@ pub(crate) use retry::{Narrow, Sources, retry};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use fetch::{
     FetchedFlake, FlakeLocker, LockChange, LockOutcome, LockTarget, Prefetched, fetch_flake,
-    locked_flake_url, prefetch_flake, printable_text, reference_parameters,
+    locked_flake_url, prefetch_flake, reference_parameters,
 };
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use fetch::{ShallowGitCache, ShallowGitPolicy, ShallowGitResolution};
@@ -79,12 +79,12 @@ impl<'a> FlakeSources<'a> {
     ) -> Result<Self, BuildError> {
         check_lock_size(lock.len())?;
         if Sha256::digest(lock)[..] != lock_sha256 {
-            return Err(BuildError::Invalid("flake lock digest mismatch".into()));
+            return Err(BuildError::Invalid("flake.lock digest mismatch".into()));
         }
         // Resolve only the authenticated bytes. A caller-supplied Graph has
         // public fields and may no longer describe the pinned lock.
         let graph = locked_inputs::resolve(lock)
-            .map_err(|err| BuildError::Invalid(format!("flake lock: {err}")))?;
+            .map_err(|err| BuildError::Invalid(fetch::lock_message(lock, &err)))?;
         if archives.len() != graph.nodes.len() - 1 || graph.has_relative_inputs() {
             return Err(BuildError::Invalid(
                 "expected one NAR per non-root node".into(),

@@ -30,7 +30,7 @@ fn serve<R: BufRead, W: Write>(ctx: &Context, reader: R, mut writer: W) -> Resul
             continue;
         }
         if let Some(response) = handle_line(ctx, trimmed) {
-            writeln!(writer, "{}", serde_json::to_string(&response)?)?;
+            writeln!(writer, "{}", super::sorted(response))?;
             writer.flush()?;
         }
     }

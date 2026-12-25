@@ -220,7 +220,7 @@ pub fn metadata(ctx: &Context, cmd: FlakeMetadata) -> Result<()> {
             None => {}
         }
         m.insert("url".into(), flake.locked_url().into());
-        writeln!(out, "{}", Value::Object(m))?;
+        writeln!(out, "{}", super::sorted(Value::Object(m)))?;
         return Ok(());
     }
     let mut text = String::new();
@@ -435,7 +435,7 @@ pub fn show(ctx: &Context, cmd: FlakeShow) -> Result<()> {
             .to_json()
             .map_err(|err| Error::msg(err.to_string()))?,
     )?;
-    let root = json!({"t": "set", "children": tree});
+    let root = super::sorted(json!({"t": "set", "children": tree}));
     let mut show = Show {
         text: String::new(),
         warnings: Vec::new(),
@@ -446,7 +446,7 @@ pub fn show(ctx: &Context, cmd: FlakeShow) -> Result<()> {
         for warning in &show.warnings {
             ctx.warn(warning);
         }
-        writeln!(out, "{json}")?;
+        writeln!(out, "{}", super::sorted(json))?;
     } else {
         writeln!(out, "{}", flake.locked_url())?;
         write!(out, "{}", show.text)?;

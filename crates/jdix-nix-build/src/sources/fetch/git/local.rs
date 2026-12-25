@@ -38,7 +38,9 @@ pub(in crate::sources::fetch) enum Selector<'a> {
 }
 
 fn git_error(label: &str, err: impl std::fmt::Display) -> BuildError {
-    BuildError::Invalid(format!("{label}: reading the Git repository: {err}"))
+    BuildError::Invalid(format!(
+        "source node {label:?}: reading the Git repository: {err}"
+    ))
 }
 
 /// Read a commit and its tree from the repository at `path`. With
@@ -54,12 +56,16 @@ pub(in crate::sources::fetch) fn read(
     let repo = gix::open_opts(path, gix::open::Options::isolated())
         .map_err(|err| git_error(label, err))?;
     if repo.object_hash() != gix::hash::Kind::Sha1 {
-        return Err(BuildError::Unsupported(format!("{label}: SHA-256 Git repositories")).into());
+        return Err(BuildError::Unsupported(format!(
+            "source node {label:?}: SHA-256 Git repositories"
+        ))
+        .into());
     }
     let (id, reference) = match selector {
         Selector::Rev(rev) => {
-            let id = tree::hex_id(rev.as_bytes())
-                .ok_or_else(|| BuildError::Invalid(format!("{label}: invalid git rev")))?;
+            let id = tree::hex_id(rev.as_bytes()).ok_or_else(|| {
+                BuildError::Invalid(format!("source node {label:?}: invalid git rev"))
+            })?;
             (id, None)
         }
         Selector::Reference(name) => {
@@ -83,7 +89,7 @@ pub(in crate::sources::fetch) fn read(
             }
             let id = found.ok_or_else(|| {
                 BuildError::Invalid(format!(
-                    "{label}: cannot find Git reference '{}' in '{}'",
+                    "source node {label:?}: cannot find Git reference '{}' in '{}'",
                     shown_name(name),
                     path.display()
                 ))
@@ -95,7 +101,7 @@ pub(in crate::sources::fetch) fn read(
             let reference = head.referent_name().map(|name| name.as_bstr().to_string());
             let id = head.id().ok_or_else(|| {
                 BuildError::Invalid(format!(
-                    "{label}: the Git repository '{}' has no commits",
+                    "source node {label:?}: the Git repository '{}' has no commits",
                     path.display()
                 ))
             })?;
@@ -171,7 +177,7 @@ pub(in crate::sources::fetch) fn read(
     let nar_hash = jdix_store::source::nar_hash(&nar);
     let archive = limits
         .verify_nar(nar, &nar_hash)
-        .map_err(|err| Failure::archive(&err, format!("{label}: {err}")))?;
+        .map_err(|err| Failure::archive(&err, format!("source node {label:?}: {err}")))?;
     Ok(LocalCommit {
         archive,
         entries,

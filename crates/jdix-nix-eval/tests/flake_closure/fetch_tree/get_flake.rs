@@ -779,8 +779,11 @@ fn unpinned_or_unsupported_inputs_are_refused() {
     // Nix would update a lock that lacks a declared input.
     let text = lock(json!({}), json!({}));
     let err = run(&[("flake.nix", declared), ("flake.lock", &text)]);
+    // The error names the flake whose lock it is about.
+    let name = format!("github:example/app/{REV}");
     assert!(matches!(err, Error::Inputs(error)
-        if matches!(&*error, locked_inputs::Error::AtNode { .. })));
+        if matches!(&*error, locked_inputs::Error::AtNode { node, error }
+            if *node == name && matches!(**error, locked_inputs::Error::AtNode { .. }))));
 }
 
 /// The root flake, whose `sub` flake loads the flake beside it from the same

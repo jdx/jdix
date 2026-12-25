@@ -2,6 +2,7 @@
 //! Labels are assigned again on every write, so copied subtrees and
 //! re-resolved inputs get stable, upstream-compatible names.
 
+use super::downloaded::input_name;
 use super::reference::Attrs;
 use crate::BuildError;
 use serde_json::{Map, Value};
@@ -9,6 +10,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 pub(super) const ROOT: usize = 0;
 const MAX_NODES: usize = 10_000;
+// For all paths that [Graph::flatten] returns.
+const MAX_PATH_BYTES: usize = 64 << 20;
 // Follows edges taken while resolving one path. More means a cycle.
 const MAX_FOLLOWS_HOPS: usize = 256;
 
@@ -35,7 +38,7 @@ pub(super) struct Graph {
 }
 
 fn invalid(reason: impl std::fmt::Display) -> BuildError {
-    BuildError::Invalid(format!("flake lock: {reason}"))
+    BuildError::Invalid(format!("flake.lock: {reason}"))
 }
 
 impl Graph {
@@ -65,10 +68,12 @@ impl Graph {
         let value: Value = serde_json::from_str(text).map_err(invalid)?;
         let version = value["version"].as_u64();
         if !matches!(version, Some(5..=7)) {
-            return Err(BuildError::Unsupported(format!(
-                "flake lock version {}",
-                value["version"]
-            )));
+            return Err(BuildError::Unsupported(match &value["version"] {
+                Value::Null => "flake.lock has no version".to_owned(),
+                version => {
+                    format!("flake.lock has version {version}, but jdix reads versions 5 to 7")
+                }
+            }));
         }
         let root = value["root"]
             .as_str()
@@ -82,6 +87,9 @@ impl Graph {
         if !nodes.contains_key(root) {
             return Err(invalid(format!("missing root node '{root}'")));
         }
+        let at = |label: &str, reason: String| {
+            invalid(format!("{}: {reason}", input_name(&value, label)))
+        };
         let mut ids = HashMap::new();
         ids.insert(root, ROOT);
         for label in nodes.keys() {
@@ -95,7 +103,7 @@ impl Graph {
         for (label, node) in nodes {
             let object = node
                 .as_object()
-                .ok_or_else(|| invalid(format!("node '{label}' is not an object")))?;
+                .ok_or_else(|| at(label, "not an object".into()))?;
             let mut parsed = Node {
                 flake: true,
                 ..Node::default()
@@ -105,14 +113,15 @@ impl Graph {
                     "inputs" => {
                         let inputs = value
                             .as_object()
-                            .ok_or_else(|| invalid(format!("node '{label}': bad inputs")))?;
+                            .ok_or_else(|| at(label, "bad inputs".into()))?;
                         for (name, edge) in inputs {
                             let edge = match edge {
                                 Value::String(target) => {
                                     Edge::Node(*ids.get(target.as_str()).ok_or_else(|| {
-                                        invalid(format!(
-                                            "node '{label}' refers to a missing node '{target}'"
-                                        ))
+                                        at(
+                                            label,
+                                            format!("'{name}' refers to a missing node '{target}'"),
+                                        )
                                     })?)
                                 }
                                 Value::Array(path) => Edge::Follows(
@@ -120,10 +129,12 @@ impl Graph {
                                         .map(|part| part.as_str().map(str::to_owned))
                                         .collect::<Option<_>>()
                                         .ok_or_else(|| {
-                                            invalid(format!("node '{label}': bad follows path"))
+                                            at(label, format!("bad follows path of '{name}'"))
                                         })?,
                                 ),
-                                _ => return Err(invalid(format!("node '{label}': bad input"))),
+                                _ => {
+                                    return Err(at(label, format!("bad value of '{name}'")));
+                                }
                             };
                             parsed.inputs.insert(name.clone(), edge);
                         }
@@ -131,7 +142,7 @@ impl Graph {
                     "locked" | "original" => {
                         let attrs = value
                             .as_object()
-                            .ok_or_else(|| invalid(format!("node '{label}': bad {key}")))?
+                            .ok_or_else(|| at(label, format!("bad '{key}'")))?
                             .clone();
                         if key == "locked" {
                             parsed.locked = attrs;
@@ -142,7 +153,7 @@ impl Graph {
                     "flake" => {
                         parsed.flake = value
                             .as_bool()
-                            .ok_or_else(|| invalid(format!("node '{label}': bad flake flag")))?;
+                            .ok_or_else(|| at(label, "bad 'flake'".into()))?;
                     }
                     _ => {
                         parsed.extra.insert(key.clone(), value.clone());
@@ -151,7 +162,7 @@ impl Graph {
             }
             let id = ids[label.as_str()];
             if id != ROOT && (parsed.locked.is_empty() || parsed.original.is_empty()) {
-                return Err(invalid(format!("node '{label}' is not locked")));
+                return Err(at(label, "not locked".into()));
             }
             graph.nodes[id] = parsed;
         }
@@ -201,8 +212,11 @@ impl Graph {
         lock.insert("nodes".into(), Value::Object(nodes));
         lock.insert("root".into(), "root".into());
         lock.insert("version".into(), 7.into());
-        let mut text = serde_json::to_string_pretty(&Value::Object(lock))
-            .expect("JSON values always serialize");
+        let mut lock = Value::Object(lock);
+        // A program that enables serde_json's `preserve_order` would keep the order
+        // of insertion.
+        lock.sort_all_objects();
+        let mut text = serde_json::to_string_pretty(&lock).expect("JSON values always serialize");
         text.push('\n');
         text
     }
@@ -238,8 +252,11 @@ impl Graph {
     }
 
     /// Every input path reachable from the root and its edge, visiting each
-    /// node's inputs once, through the first path that reaches it.
-    pub(super) fn flatten(&self) -> BTreeMap<Vec<String>, Flat<'_>> {
+    /// node's inputs once, through the first path that reaches it. Nodes below each
+    /// other repeat the names above them, so the paths can be far longer than the lock.
+    /// Refuse more than any real lock has.
+    pub(super) fn flatten(&self) -> Result<BTreeMap<Vec<String>, Flat<'_>>, BuildError> {
+        let mut left = MAX_PATH_BYTES;
         let mut out = BTreeMap::new();
         let mut seen = HashSet::from([ROOT]);
         let mut prefix: Vec<String> = Vec::new();
@@ -250,8 +267,13 @@ impl Graph {
                 prefix.pop();
                 continue;
             };
-            let mut path = prefix.clone();
-            path.push(name.clone());
+            let mut path = Vec::with_capacity(prefix.len() + 1);
+            for part in prefix.iter().chain([name]) {
+                left = left
+                    .checked_sub(part.len() + size_of::<String>())
+                    .ok_or_else(|| invalid("its inputs are nested too deeply"))?;
+                path.push(part.clone());
+            }
             match edge {
                 Edge::Node(child) => {
                     out.insert(path, Flat::Locked(&self.nodes[*child].locked));
@@ -265,7 +287,7 @@ impl Graph {
                 }
             }
         }
-        out
+        Ok(out)
     }
 
     /// The node an input path from the root reaches, following `follows`
@@ -302,7 +324,7 @@ impl Graph {
     /// Check that every `follows` edge leads to an input, without a cycle,
     /// as a reader of the lock requires. An empty path names the root.
     pub(super) fn check_follows(&self) -> Result<(), BuildError> {
-        for (path, flat) in self.flatten() {
+        for (path, flat) in self.flatten()? {
             if let Flat::Follows(target) = flat
                 && self.find(target).is_none()
             {

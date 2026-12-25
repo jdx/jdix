@@ -328,6 +328,7 @@ impl FlakeClosure {
         // Passing the map to json! would serialize every cloned derivation again.
         let mut graph = serde_json::json!({ "version": 4 });
         graph["derivations"] = serde_json::Value::Object(derivations);
+        graph.sort_all_objects();
         graph
     }
 }

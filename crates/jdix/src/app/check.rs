@@ -121,7 +121,10 @@ pub fn check(ctx: &Context, cmd: &Check) -> Result<()> {
 
     announce_builds(&to_build);
     if cmd.json {
-        println!("{}", json!({ "system": system, "checks": results }));
+        println!(
+            "{}",
+            super::sorted(json!({ "system": system, "checks": results }))
+        );
     }
     if !checks.is_empty() && ctx.globals.verbosity >= 0 {
         let text = summary(checks.len(), &failed, cmd.dry_run);

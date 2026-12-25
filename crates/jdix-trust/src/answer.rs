@@ -683,8 +683,10 @@ fn refusal_bytes(root: &Path, answer: &str, via: &str) -> Result<Vec<u8>> {
     top.insert("answer".into(), answer.into());
     top.insert("granted".into(), rfc3339_utc(SystemTime::now()).into());
     top.insert("via".into(), via.into());
-    let mut bytes = serde_json::to_vec_pretty(&Value::Object(top))
-        .map_err(|e| Error::invalid(e.to_string()))?;
+    let mut top = Value::Object(top);
+    // Sorted also if a crate of the program enables `preserve_order`.
+    top.sort_all_objects();
+    let mut bytes = serde_json::to_vec_pretty(&top).map_err(|e| Error::invalid(e.to_string()))?;
     bytes.push(b'\n');
     Ok(bytes)
 }
