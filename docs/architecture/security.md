@@ -219,7 +219,7 @@ On data-only paths (`mise activate`, `mise shell`, `jdix env`, `jdix x` / `mise 
 
 ### Objects shared between builds
 
-Objects that a binary cache signed are in one store, `runtime/store` in jdix's directory, for packages, development shells and local builds. So a build after an edit downloads and unpacks only what is new. A project's sources, `.drv` files, downloads by hash and build outputs can hold secrets, so a local build keeps them in its own directory, and no other project's build uses them. The one exception is a development shell whose inputs are all in the cache: its sources are in `runtime/store` too, where no builder of another project can see them.
+Objects that a binary cache signed are in one store, `runtime/store` in jdix's directory, for packages, development shells and local builds. So a build after an edit downloads and unpacks only what is new. A project's sources, `.drv` files, downloads by hash and build outputs can hold secrets, so a local build keeps them in its own directory, and no other project's build uses them. Within a project, a new build takes [finished downloads](#finished-downloads) from earlier ones. The one exception is a development shell whose inputs are all in the cache: its sources are in `runtime/store` too, where no builder of another project can see them.
 
 | When | What jdix checks |
 |---|---|
@@ -240,6 +240,15 @@ For `--offline`, `jdix` also keeps the signed metadata (narinfo) of these object
 - **Removal:** The automatic collection removes the files with their objects.
 
 If the contents of an object are wrong, jdix says so, removes it and downloads it again before it builds anything. With `--offline`, only a cache on this machine (`file://`) can replace it, and the old object stays until the new one is verified. Without a replacement, jdix stops with an error.
+
+### Finished downloads
+
+After an edit, a download with a pinned hash (such as the packages of an npm lock file) often has another derivation but the same hash and name. A new local build then takes it from an earlier build of the same project. Neither the download nor its builder starts, so it needs no yes for builders with network access. It needs no network either, with one exception: if `jdix` has its own fetcher for it, planning still wants what that fetcher would read, such as nixpkgs' list of mirrors for a `mirror://` URL. If that is not on the machine, it comes from a binary cache, or it is downloaded or built under the same rules as any other input.
+
+- **Checked twice:** `jdix` looks for one only if the build may need it and no binary cache has it. It hashes the whole contents against the pinned hash (SHA-256 or SHA-512) before it uses them, then makes a copy for the new build and hashes that too. It leaves incomplete or damaged ones alone and downloads them again, with a warning if the earlier build had finished.
+- **Same project only:** Whoever knows a hash could otherwise get contents that are private. So only builds of the same canonical directory count, the one that [trust](#one-answer-for-each-project) goes by. Two checkouts are two projects, and a remote flake is none. `jdix` writes a digest of that directory beside each new build, where no builder can change it. The path is all that counts: a project that is later put at the same path gets the finished downloads of the earlier one if it names their hashes. This matters on CI machines that keep jdix's directory and check out different projects at one path. If those must not share downloads, give each project its own path or its own `JDIX_ROOT`.
+- **The hash alone decides, as in Nix:** If you change a lock file but not its hash in the flake, you still get the old contents, without an error about the hash. `jdix` says when it reuses a download. A machine without the old download still reports the wrong hash. So set the new hash too. A changed hash is always a new download.
+- **Limits:** `jdix` looks into the 64 newest builds of the project, and never takes outputs of ordinary builds this way. Builds of jdix 1.5 and earlier have no record of their project, so the first build after an update downloads once more.
 
 ## Build sandboxing
 

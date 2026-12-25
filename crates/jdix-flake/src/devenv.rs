@@ -1035,6 +1035,8 @@ fn local_plan(
     let (store, builds) = (work.join("store"), work.join("builds"));
     crate::fs::private_dir(&store)?;
     crate::fs::private_dir(&builds)?;
+    crate::projects::record(&work, &evaluation.flake)?;
+    let earlier = crate::projects::earlier(&session.root, &evaluation.flake)?;
     let inputs = evaluation.inputs(session)?;
     let go_proxy = jdix_nix_build::PublicGoProxy::undecided();
     let mut options = jdix_nix_build::PlanOptions::new()
@@ -1042,7 +1044,8 @@ fn local_plan(
         .with_fixed_builders()
         .with_inputs(inputs)
         .with_fetches(fetches)
-        .with_signed_store(&runtime.store);
+        .with_signed_store(&runtime.store)
+        .with_earlier_builds(&earlier);
     if let Some(cores) = session.settings.cores {
         options = options.with_cores(cores);
     }
@@ -1065,14 +1068,19 @@ fn local_plan(
     substituter.flush_debug(&*session.report);
     let recorded = recorded?;
     session.warn_skipped(&evaluation.flake, inputs);
+    crate::realise::warn_damaged(&*session.report, recorded.plan());
     crate::realise::check_offline_for_plan(session.settings.offline, recorded.plan())?;
     session.check_network_trust(&evaluation.flake, recorded.plan())?;
     crate::realise::announce(&*session.report, recorded.plan());
+    let got = session.announce_reused(recorded.plan());
     let shared = Shared::new(build, recorded.plan());
     let mut send = session.sender();
     let (plan, _receipt) = session.asking_for_go_modules(&evaluation.flake, |ask| {
         recorded.realize_dev_shell_trusted_choosing(closure, |request| send(request), ask)
     })?;
+    session.remember_got(got);
+    // Only a warning about a damaged download depends on it.
+    let _ = std::fs::write(work.join(crate::realise::FINISHED), "");
     // The next change of the project most likely needs the same objects.
     runtime.publish_for(
         &format!("shell-objects:{}", closure.drv_path),

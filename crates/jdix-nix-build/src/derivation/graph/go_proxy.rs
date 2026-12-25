@@ -9,7 +9,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 impl BuildGraph {
     /// If the fetcher asks for Go modules, realize what the sources with their
-    /// `go.sum` need and nothing else, then ask about all modules at once. The
+    /// `go.sum` need and nothing else, then ask about all modules at once. Those
+    /// from an earlier build are not asked for, as nothing is sent for them. The
     /// receipts stay in `cache`, so the run after this uses the same sources.
     ///
     /// Only where a source itself needs Go modules is there another question
@@ -28,7 +29,7 @@ impl BuildGraph {
         let mut open: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
         let mut index = None;
         for (at, node) in self.nodes.iter().enumerate() {
-            if is_go(node) {
+            if is_go(node) && !self.is_earlier(node) {
                 let index = index.get_or_insert_with(|| self.index());
                 open.insert(at, self.below(at, index));
             }

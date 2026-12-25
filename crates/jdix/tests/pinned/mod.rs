@@ -1,0 +1,386 @@
+//! A new build takes a finished download of the same project by its pinned
+//! hash. jdix downloads it itself at first. Then the flake wants the same
+//! contents from a builder that can only fail, and the server is gone.
+use crate::sharing::{edit, remove, text};
+use crate::support::{Fixture, Node, assert_success, stderr};
+use std::collections::BTreeMap;
+use std::fs;
+use std::os::unix::fs::symlink;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+/// jdix's own download, and a builder that fails.
+const GOOD: &str = "download";
+const BAD: &str = "exit 1";
+const USE: &str = r#"read a < "$deps"; read b < "$src"; echo "$a $b" > "$out""#;
+
+/// The package `local` uses `deps`, which the file `fetch` says how to get.
+fn fixture() -> Option<Fixture> {
+    let shell = crate::sandbox_shell()?;
+    let fx = Fixture::new();
+    let path = fx.flake.join("flake.nix");
+    let packages = format!(
+        r#"      sh = mk "sh-${{hello.name}}" {{ }};
+      stdenv = mk "stdenv-${{hello.name}}" {{ shell = "${{sh}}/bin/sh"; }};
+      deps = derivation ({{
+        name = "deps-${{hello.name}}";
+        inherit system;
+        outputHashMode = "flat";
+        outputHashAlgo = "sha256";
+        outputHash = "{}";
+      }} // (if builtins.readFile ./fetch == "download" then {{
+        builder = "/bin/sh";
+        __structuredAttrs = true;
+        urls = [ "https://src.example/src" ];
+      }} else {{
+        inherit stdenv;
+        builder = "${{sh}}/bin/sh";
+        args = [ "-c" (builtins.readFile ./fetch) ];
+      }}));
+      local = mk "local-${{hello.name}}" {{
+        inherit stdenv deps;
+        src = ./secret;
+        builder = "${{sh}}/bin/sh";
+        args = [ "-c" (builtins.readFile ./script) ];
+      }};
+      fail = mk"#,
+        crate::inputs::sri(b"done\n")
+    );
+    let flake = fs::read_to_string(&path).unwrap();
+    let flake = flake.replacen("      fail = mk", &packages, 1).replacen(
+        "inherit hello fail;",
+        "inherit hello fail sh stdenv deps local;",
+        1,
+    );
+    fs::write(&path, flake).unwrap();
+    edit(&fx, "first");
+    fs::write(fx.flake.join("fetch"), GOOD).unwrap();
+    fs::write(fx.flake.join("script"), USE).unwrap();
+    let bin = Node::Dir(vec![("sh", Node::File(shell, true))]);
+    fx.publish("sh", &Node::Dir(vec![("bin", bin)]), &fx.trusted);
+    fx.publish("stdenv", &Node::Dir(vec![]), &fx.trusted);
+    Some(fx)
+}
+
+fn command(fx: &Fixture) -> Command {
+    let mut command = fx.shim();
+    command.args(["build", "-v", "--no-link", "--print-out-paths", ".#local"]);
+    command
+}
+
+/// Without the server.
+fn build(fx: &Fixture) -> Output {
+    command(fx).output().unwrap()
+}
+
+/// With the server, which has the download.
+fn download(fx: &Fixture) -> Output {
+    serving(fx, command(fx))
+}
+
+fn serving(fx: &Fixture, mut command: Command) -> Output {
+    let ca = fx.base.join("ca.pem");
+    let served = BTreeMap::from([("/src", b"done\n".to_vec())]);
+    let proxy = crate::inputs::serve(served, &ca);
+    command.env("SSL_CERT_FILE", &ca).env("https_proxy", proxy);
+    command.output().unwrap()
+}
+
+fn fetch(fx: &Fixture, script: &str) {
+    fs::write(fx.flake.join("fetch"), script).unwrap();
+}
+
+fn refused(out: &Output) -> String {
+    let err = stderr(out);
+    assert_ne!(out.status.code(), Some(0), "{err}");
+    err
+}
+
+/// Every file called `name` in the directories of local builds, or for None
+/// the finished downloads.
+fn files(fx: &Fixture, name: Option<&str>) -> Vec<PathBuf> {
+    let list = |dir: &Path| -> Vec<PathBuf> {
+        let entries = fs::read_dir(dir).into_iter().flatten();
+        entries.map(|entry| entry.unwrap().path()).collect()
+    };
+    let works = list(&fx.root.join("local"));
+    let found = works.iter().flat_map(|work| match name {
+        Some(name) => vec![work.join(name)],
+        None => list(&work.join("builds"))
+            .iter()
+            .flat_map(|build| list(build))
+            .filter(|path| path.to_str().unwrap().contains("-deps-"))
+            .collect(),
+    });
+    let found: Vec<_> = found.filter(|path| path.is_file()).collect();
+    assert!(!found.is_empty());
+    found
+}
+
+#[test]
+fn an_edit_takes_the_finished_download() {
+    let Some(fx) = fixture() else { return };
+    assert_eq!(text(&download(&fx)), "done first\n");
+    fetch(&fx, BAD);
+    edit(&fx, "second");
+    let out = build(&fx);
+    assert_eq!(text(&out), "done second\n");
+    assert!(stderr(&out).contains("from earlier builds"));
+    assert!(!stderr(&out).contains("with network access"));
+    assert!(!stderr(&out).contains("fetched by pinned hash"));
+    // Offline too, where no such builder may start, and from the build before,
+    // whose own copy is all that is left.
+    let first = files(&fx, None).len();
+    assert_eq!(first, 2);
+    edit(&fx, "third");
+    let out = command(&fx).arg("--offline").output().unwrap();
+    assert_eq!(text(&out), "done third\n");
+    // A finished build is found again as before.
+    assert_eq!(text(&build(&fx)), "done third\n");
+    // Another hash is another download.
+    let flake = fx.flake.join("flake.nix");
+    let changed = fs::read_to_string(&flake).unwrap().replace(
+        &crate::inputs::sri(b"done\n"),
+        &crate::inputs::sri(b"other\n"),
+    );
+    fs::write(&flake, changed).unwrap();
+    refused(&build(&fx));
+}
+
+/// One line on stderr that says so, unless `--quiet`.
+#[test]
+fn reuse_is_announced() {
+    let Some(fx) = fixture() else { return };
+    assert_eq!(text(&download(&fx)), "done first\n");
+    fetch(&fx, BAD);
+    let build = |script: &str, args: &[&str]| {
+        edit(&fx, script);
+        let mut command = fx.shim();
+        command.args(["build", "--no-link"]).args(args);
+        let out = command.output().unwrap();
+        assert_success(&out);
+        out
+    };
+    let lines = |out: &Output| -> Vec<String> {
+        let err = stderr(out);
+        let lines = err.lines().filter(|line| line.contains("reusing"));
+        lines.map(str::to_owned).collect()
+    };
+    // The second package takes the same download, which is said once.
+    let out = build("second", &["--json", ".#local", ".#deps"]);
+    let said = lines(&out);
+    assert_eq!(said.len(), 1, "{said:?}");
+    let start = "reusing the finished download deps-";
+    assert!(said[0].starts_with(start), "{said:?}");
+    assert!(said[0].ends_with("update the hash in the flake"));
+    serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap();
+    assert!(lines(&build("third", &["--quiet", ".#local"])).is_empty());
+}
+
+/// A build that was stopped can leave half a download, which is not damage.
+#[test]
+fn an_unfinished_build_is_no_reason_to_warn() {
+    let Some(fx) = fixture() else { return };
+    fs::write(fx.flake.join("script"), "exit 1").unwrap();
+    refused(&download(&fx));
+    let path = files(&fx, None).remove(0);
+    remove(&path);
+    fs::write(&path, "do").unwrap();
+    fs::write(fx.flake.join("script"), USE).unwrap();
+    let mut command = fx.shim();
+    command.args(["build", "--no-link", "--offline", ".#local"]);
+    let err = refused(&command.output().unwrap());
+    assert!(!err.contains("incomplete or damaged"), "{err}");
+    let out = download(&fx);
+    assert_eq!(text(&out), "done first\n");
+    assert!(stderr(&out).contains("incomplete or damaged"));
+}
+
+/// The same for the inputs of a development shell, which has no receipt.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_shell_says_that_it_finished() {
+    let Some(fx) = fixture() else { return };
+    let shell = |fx: &Fixture| {
+        let mut command = fx.shim();
+        command.args(["develop", ".#local", "-c", "true"]);
+        command
+    };
+    // The fixture's shell is no Bash, so what comes after the inputs fails.
+    refused(&serving(&fx, shell(&fx)));
+    let path = files(&fx, None).remove(0);
+    remove(&path);
+    fs::write(&path, "evil\n").unwrap();
+    for finished in [true, false] {
+        let name = if finished { "finished" } else { "project" };
+        edit(&fx, name);
+        if !finished {
+            fs::remove_file(files(&fx, Some("finished")).remove(0)).unwrap();
+        }
+        let err = refused(&shell(&fx).arg("--offline").output().unwrap());
+        let warned = err.contains("it is incomplete or damaged");
+        assert_eq!(warned, finished, "{err}");
+    }
+}
+
+#[test]
+fn a_download_outlives_a_failed_build() {
+    let Some(fx) = fixture() else { return };
+    fs::write(fx.flake.join("script"), "exit 1").unwrap();
+    refused(&download(&fx));
+    fs::write(fx.flake.join("script"), USE).unwrap();
+    fetch(&fx, BAD);
+    assert_eq!(text(&build(&fx)), "done first\n");
+}
+
+#[test]
+fn another_project_does_not_get_it() {
+    let Some(fx) = fixture() else { return };
+    assert_eq!(text(&download(&fx)), "done first\n");
+    fetch(&fx, BAD);
+    edit(&fx, "second");
+    let other = fx.base.join("other");
+    fs::create_dir(&other).unwrap();
+    for entry in fs::read_dir(&fx.flake).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_file() {
+            fs::copy(&path, other.join(path.file_name().unwrap())).unwrap();
+        }
+    }
+    let out = command(&fx).current_dir(&other).output().unwrap();
+    let err = refused(&out);
+    assert!(!err.contains("from earlier builds"), "{err}");
+    // The first project still does, by any way to its directory.
+    let link = fx.base.join("link");
+    symlink(&fx.flake, &link).unwrap();
+    let out = command(&fx).current_dir(&link).output().unwrap();
+    assert_eq!(text(&out), "done second\n");
+}
+
+#[test]
+fn an_unclear_record_means_no_reuse() {
+    let Some(fx) = fixture() else { return };
+    assert_eq!(text(&download(&fx)), "done first\n");
+    let record = files(&fx, Some("project")).remove(0);
+    let id = fs::read_to_string(&record).unwrap();
+    assert!(id.len() == 64 && id.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    fetch(&fx, BAD);
+    let bad = [
+        String::new(),
+        id[1..].to_owned(),
+        format!("{id}\n"),
+        id.to_uppercase(),
+        "0".repeat(64),
+    ];
+    for (round, bad) in bad.iter().enumerate() {
+        fs::write(&record, bad).unwrap();
+        edit(&fx, &format!("round {round}"));
+        refused(&build(&fx));
+    }
+    // As in every build of jdix 1.5 and earlier.
+    fs::remove_file(&record).unwrap();
+    edit(&fx, "none");
+    refused(&build(&fx));
+    let elsewhere = fx.base.join("elsewhere");
+    fs::write(&elsewhere, &id).unwrap();
+    symlink(&elsewhere, &record).unwrap();
+    edit(&fx, "link");
+    refused(&build(&fx));
+    fs::remove_file(&record).unwrap();
+    fs::write(&record, &id).unwrap();
+    edit(&fx, "good");
+    assert_eq!(text(&build(&fx)), "done good\n");
+}
+
+#[test]
+fn a_damaged_download_is_fetched_again() {
+    let Some(fx) = fixture() else { return };
+    assert_eq!(text(&download(&fx)), "done first\n");
+    let path = files(&fx, None).remove(0);
+    remove(&path);
+    fs::write(&path, "evil\n").unwrap();
+    edit(&fx, "second");
+    let out = command(&fx).arg("--offline").output().unwrap();
+    let err = refused(&out);
+    assert!(err.contains("it is incomplete or damaged"), "{err}");
+    let out = download(&fx);
+    assert_eq!(text(&out), "done second\n");
+    assert!(stderr(&out).contains("fetched by pinned hash"));
+    // Of two copies, the good one counts.
+    fetch(&fx, BAD);
+    edit(&fx, "third");
+    assert_eq!(text(&build(&fx)), "done third\n");
+}
+
+#[test]
+fn a_link_in_its_place_is_not_followed() {
+    let Some(fx) = fixture() else { return };
+    assert_eq!(text(&download(&fx)), "done first\n");
+    let path = files(&fx, None).remove(0);
+    remove(&path);
+    let elsewhere = fx.base.join("elsewhere");
+    fs::write(&elsewhere, "done\n").unwrap();
+    symlink(&elsewhere, &path).unwrap();
+    fetch(&fx, BAD);
+    edit(&fx, "second");
+    refused(&build(&fx));
+    assert_success(&fx.shim().args(["store", "gc"]).output().unwrap());
+}
+
+#[test]
+fn another_name_mode_or_hash_is_another_download() {
+    let Some(fx) = fixture() else { return };
+    assert_eq!(text(&download(&fx)), "done first\n");
+    let flake = fx.flake.join("flake.nix");
+    let good = fs::read_to_string(&flake).unwrap();
+    let hash = crate::inputs::sri(b"done\n");
+    let changes = [
+        ("deps-${hello.name}", "deps-2-${hello.name}".to_owned()),
+        ("\"flat\"", "\"recursive\"".to_owned()),
+        (&*hash, crate::inputs::sri(b"other\n")),
+    ];
+    fetch(&fx, BAD);
+    for (from, to) in &changes {
+        assert_eq!(good.matches(from).count(), 1, "{from}");
+        fs::write(&flake, good.replace(from, to)).unwrap();
+        let err = refused(&build(&fx));
+        assert!(!err.contains("from earlier builds"), "{from}: {err}");
+    }
+    // The server still has the old contents, so a new hash asks it and fails.
+    fetch(&fx, GOOD);
+    let err = refused(&download(&fx));
+    assert!(err.contains("fetched by pinned hash"), "{err}");
+    assert!(err.contains("hash mismatch"), "{err}");
+    fetch(&fx, BAD);
+    fs::write(&flake, &good).unwrap();
+    edit(&fx, "second");
+    assert_eq!(text(&build(&fx)), "done second\n");
+}
+
+#[test]
+fn a_rebuild_is_never_answered_from_an_earlier_build() {
+    let Some(fx) = fixture() else { return };
+    assert_eq!(text(&download(&fx)), "done first\n");
+    edit(&fx, "second");
+    for flag in ["--rebuild", "--check"] {
+        let err = refused(&command(&fx).arg(flag).output().unwrap());
+        assert!(err.contains("cannot compare a fresh build"), "{err}");
+        assert!(!err.contains("from earlier builds"), "{err}");
+    }
+}
+
+#[test]
+fn a_build_does_not_need_the_one_it_took_from() {
+    let Some(fx) = fixture() else { return };
+    assert_eq!(text(&download(&fx)), "done first\n");
+    let first = files(&fx, Some("project")).remove(0);
+    fetch(&fx, BAD);
+    edit(&fx, "second");
+    assert_eq!(text(&build(&fx)), "done second\n");
+    remove(first.parent().unwrap());
+    assert_success(&fx.shim().args(["store", "gc"]).output().unwrap());
+    let out = command(&fx).arg("--offline").output().unwrap();
+    assert_eq!(text(&out), "done second\n");
+    edit(&fx, "third");
+    assert_eq!(text(&build(&fx)), "done third\n");
+}

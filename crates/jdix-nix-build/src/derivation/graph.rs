@@ -1,4 +1,4 @@
-use super::fixed::{Fetcher, Fixed, FixedSource, InlineMirrors, declared_out, is_fixed};
+use super::fixed::{Fetcher, Fixed, FixedSource, InlineMirrors, Recorded, declared_out, is_fixed};
 use super::go_builder::GoBuilder;
 use super::proxy::Lookup;
 use super::store::{Built, Pool, StoreInputs, StoreOutputs, StorePlan, check_references};
@@ -92,6 +92,8 @@ pub struct BuildGraph {
     cores: Option<u32>,
     max_jobs: Option<MaxJobs>,
     pinned_outputs: BTreeMap<String, String>,
+    /// Fixed outputs to copy from earlier builds, by base name.
+    earlier: BTreeMap<String, PathBuf>,
     /// Gives fixed-output builders their network.
     #[cfg(target_os = "linux")]
     network: Option<crate::sandbox::NetworkHelper>,
@@ -159,7 +161,7 @@ impl BuildGraph {
             builds,
             inputs,
             preferred,
-            (&BTreeSet::new(), &BTreeSet::new()),
+            (&BTreeSet::new(), &Recorded::default()),
             &InlineMirrors::new(),
         )
     }
@@ -168,15 +170,15 @@ impl BuildGraph {
     /// development shell's inputs need. Every derivation must be reachable
     /// from one of them. [Self::order] ends with the last root unless
     /// another root depends on it. The builders of the fixed outputs in `run`,
-    /// which must be among those in `preferred`, run with network access. A
-    /// receipt lists those in `recorded` as fetched, see [Fixed::recorded].
+    /// which must be among those in `preferred`, run with network access.
+    /// Those in `recorded` are here already, see [Fixed::recorded].
     pub(crate) fn from_json_roots(
         json: &[u8],
         roots: &[&str],
         builds: &Path,
         inputs: &StoreInputs,
         preferred: &BTreeSet<String>,
-        (run, recorded): (&BTreeSet<String>, &BTreeSet<&str>),
+        (run, recorded): (&BTreeSet<String>, &Recorded<'_>),
         inline_mirrors: &InlineMirrors,
     ) -> Result<Self, BuildError> {
         if !cfg!(any(target_os = "linux", target_os = "macos")) {
@@ -230,8 +232,8 @@ impl BuildGraph {
         }
         for (name, value) in raw_fixed {
             let mut fixed = Fixed::parse(&name, value.get(), &input_outputs, inline_mirrors)?;
-            if recorded.contains(name.as_str()) {
-                fixed = fixed.recorded(value.get(), &input_outputs)?;
+            if let Some(known) = recorded.get(&name) {
+                fixed = fixed.recorded(value.get(), &input_outputs, known)?;
             }
             drvs.insert(name, Recipe::Fixed(fixed));
         }
@@ -627,6 +629,7 @@ impl BuildGraph {
             cores: inputs.cores,
             max_jobs: None,
             pinned_outputs: BTreeMap::new(),
+            earlier: BTreeMap::new(),
             #[cfg(target_os = "linux")]
             network: None,
             nodes,
@@ -642,6 +645,19 @@ impl BuildGraph {
         self.pool.check_pinned(&pinned_outputs)?;
         self.pinned_outputs = pinned_outputs;
         Ok(self)
+    }
+
+    /// Take these fixed outputs from earlier builds instead of fetching them.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) fn with_earlier(mut self, earlier: BTreeMap<String, PathBuf>) -> Self {
+        self.earlier = earlier;
+        self
+    }
+
+    /// Whether the node's output comes from an earlier build.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn is_earlier(&self, node: &Node) -> bool {
+        matches!(&node.recipe, Recipe::Fixed(fixed) if self.earlier.contains_key(&fixed.out))
     }
 
     #[cfg(target_os = "linux")]

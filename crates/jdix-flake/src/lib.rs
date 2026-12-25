@@ -22,6 +22,7 @@ pub mod metadata;
 mod narinfos;
 pub mod nix_config;
 pub mod outputs;
+mod projects;
 pub mod realise;
 pub mod source;
 pub mod store;
