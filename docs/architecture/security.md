@@ -292,6 +292,7 @@ Every local build runs under `/usr/bin/sandbox-exec` with:
   - *Visible:* the names of the entries directly in it, and all details that macOS gives when listing them. These are the build's inputs, which it can read anyway, its outputs, and the files `.alive` and `.builder` of `jdix`. After the builder exits, there is also the `.done` directory described below.
   - *Closed:* the contents, access control lists and extended attributes of `.alive` and `.builder`, everything inside `.done`, and the directory of a build at another path. A build cannot create, change, rename or delete anything there except its outputs.
   - The rule is for the path, so a process that keeps running after its build could also list the directory of a later build at the same path.
+  - A build that lists this directory and writes the names into its output refers to those inputs, as on Linux. Such a build can fail if it limits its references or if the `jdix` folder has a long path.
 - Signals restricted to processes in the same sandbox (a build can still probe whether a PID exists)
 - All filesystem paths passed strictly as `-D` parameters rather than interpolated into profile text
 - `/usr/bin/env` trampoline to pass derivation variables safely across SIP
