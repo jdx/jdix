@@ -279,6 +279,7 @@ Every local build runs under `/usr/bin/sandbox-exec` with:
   - *Visible:* the names of the entries directly in these two directories, and all details that macOS gives when listing them, such as type, size, times, owner, permissions, Finder info, whether there are extended attributes, and how many entries a subdirectory has. None of the rules we tried hides them.
   - *Closed:* file contents, link targets, the names in subdirectories such as `/private/etc`, access control lists, and the names and values of extended attributes. A build cannot change or create an entry in the two directories, apart from its own files.
   - A build can save these names and details in its output, and a build with network access can use that output.
+- The same builds may also list their own private store directory, so that programs such as rsync can write to an output. It is a directory in `/tmp` that `jdix` makes for one build and removes afterwards. It holds the build's inputs, which the build can read anyway, its outputs, and two files of `jdix`, `.alive` and `.builder`. A build sees the names and details of these two files, but cannot open or change them. It cannot list the directory of another build.
 - Signals restricted to processes in the same sandbox (a build can still probe whether a PID exists)
 - All filesystem paths passed strictly as `-D` parameters rather than interpolated into profile text
 - `/usr/bin/env` trampoline to pass derivation variables safely across SIP

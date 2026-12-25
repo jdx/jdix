@@ -15,7 +15,7 @@
 //! and the system configuration service for a store-path build whose
 //! derivation asks for exactly that, as nixpkgs' Python packages do. A
 //! store-path build without network access may also list `/private` and `/tmp`,
-//! but not open what is in them.
+//! but not open what is in them, and its own private store directory.
 //!
 //! A build may signal the processes in its own sandbox and no others.
 
@@ -289,11 +289,14 @@ pub(crate) fn isolate_command(
 /// ancestors may be links, such as `/tmp` for `/private/tmp`. Resolving one
 /// needs its metadata. With `host_shell`, the host's `/bin/sh` works too,
 /// and with `configd`, the system configuration service. Without `network`,
-/// it may list `/private` and `/tmp`, see [PARENT_NAMES].
+/// it may list `/private` and `/tmp`, see [PARENT_NAMES], and `physical`, the
+/// canonical private store directory. That one is made for this build and
+/// holds `read`, the outputs and two files of the executor, which stay closed.
 pub(crate) fn isolate_store_command(
     read: &[PathBuf],
     write: &[PathBuf],
     store: &Path,
+    physical: &Path,
     cwd: &Path,
     grants: StoreGrants,
     builder: &Command,
@@ -318,6 +321,7 @@ pub(crate) fn isolate_store_command(
         }
     } else {
         profile.text.push_str(PARENT_NAMES);
+        profile.allow("file-read-data", "literal", physical);
     }
     launch(profile, cwd, builder)
 }
@@ -536,6 +540,7 @@ pub(crate) mod tests {
         command
             .env_clear()
             .env("dir", entry.path())
+            .env("store", physical)
             .env("file", file.path())
             .env("link", link.path())
             .env("PATH", &tool);
@@ -545,6 +550,7 @@ pub(crate) mod tests {
             has() { for name in "$1"/*; do case "$name" in *"${2##*/}") echo "$3" ;; esac; done; }
             has /tmp "$dir" "lists /tmp"
             has /private/tmp "$file" "lists /private/tmp"
+            has "$store" tool "lists its own store directory"
             has "$dir" inner "lists a directory in it"
             has /private tmp "lists /private"
             has /private/var tmp "lists /private/var"
@@ -580,6 +586,7 @@ pub(crate) mod tests {
             &[tool],
             std::slice::from_ref(&build),
             &store,
+            physical,
             &build,
             grants,
             &command,
@@ -597,7 +604,8 @@ pub(crate) mod tests {
             PARENT_NAMES,
             "(allow file-read-data (literal \"/private\") (literal \"/private/tmp\"))\n"
         );
-        let listed = "lists /tmp\nlists /private/tmp\nlists /private\n";
+        let listed = "lists /tmp\nlists /private/tmp\n\
+                      lists its own store directory\nlists /private\n";
         assert_eq!(above_the_build(false), format!("{listed}{OWN}"));
     }
 

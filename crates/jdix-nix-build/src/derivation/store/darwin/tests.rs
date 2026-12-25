@@ -97,6 +97,8 @@ fn fixture(dir: &Path) -> (PathBuf, StoreInputs) {
                  return !getcwd(cwd, sizeof cwd) || puts(cwd) < 0;\n\
                }}\n\
                if (argc == 4 && !strcmp(argv[1], \"-ln\")) return symlink(argv[2], argv[3]) != 0;\n\
+               if (argc == 4 && !strcmp(argv[1], \"-rename\")) return rename(argv[2], argv[3]) != 0;\n\
+               if (argc == 3 && !strcmp(argv[1], \"-remove\")) return remove(argv[2]) != 0;\n\
                if (argc == 3 && !strcmp(argv[1], \"-mkdir\")) return mkdir(argv[2], 0755) != 0;\n\
                if (argc == 4 && !strcmp(argv[1], \"-chmod\"))\n\
                  return chmod(argv[3], strtol(argv[2], NULL, 8)) != 0;\n\
@@ -369,6 +371,116 @@ fn independent_builds_overlap_and_keep_their_logs_apart() {
     // Each builder's lines belong to its own task.
     assert_eq!(lines[line("left begins")].0, lines[line("left ends")].0);
     assert_ne!(lines[line("left begins")].0, lines[line("right begins")].0);
+}
+
+/// What a build does to its own private store directory and to `$other`, the
+/// one of a build that runs at the same time.
+const LOOK: &str = r#"
+"$probe/bin/probe" -sleep 2
+# A pattern stays as it is in a directory that can't be listed.
+names() {
+  for path in "$1"/* "$1"/.[!.]*; do
+    case "${path##*/}" in '*' | '.[!.]*') ;; *) echo "$2 ${path##*/}" ;; esac
+  done
+}
+names "$NIX_STORE" own
+for path in /tmp/*; do test "$path" = "$other" && echo "the other build runs"; done
+names "$other" other
+for store in "$NIX_STORE" "$other"; do
+  for file in .alive .builder; do
+    (read -r line < "$store/$file") 2>/dev/null && echo "opens $file"
+    (echo x > "$store/$file") 2>/dev/null && echo "writes $file"
+    "$probe/bin/probe" -rename "$store/$file" "$store/moved" && echo "renames $file"
+    "$probe/bin/probe" -remove "$store/$file" && echo "removes $file"
+  done
+  (echo x > "$store/new") 2>/dev/null && echo "creates a file"
+  "$probe/bin/probe" -mkdir "$store/new" && echo "creates a directory"
+  "$probe/bin/probe" -rename "$store" "$store.moved" && echo "renames a store directory"
+done
+"$probe/bin/probe" -rename "$tool" "$NIX_STORE/moved" && echo "renames an input"
+"$probe/bin/probe" -remove "$tool/data" && echo "removes a file of an input"
+"$probe/bin/probe" -sleep 1
+echo > "$out"
+names "$NIX_STORE" then
+"#;
+
+/// A build lists its own private store directory, with its inputs, its
+/// outputs and the executor's files. It can't list the one of another build,
+/// and can't open, change or create anything else in either.
+#[test]
+fn a_build_lists_only_its_own_store_directory() {
+    use jdix_core::progress::{Event, Recorder};
+
+    let _serial = serial();
+    let tmp = temp_dir();
+    let (builds, inputs) = fixture(&tmp.path().canonicalize().unwrap());
+    let sh = format!("{TOOL}/bin/sh");
+    let dep = json!({ "outputs": ["out"], "dynamicOutputs": {} });
+    let out = |c: &str, name: &str| format!("{STORE}{}-{name}", c.repeat(32));
+    let node = |name: &str, out: &str, script: &str, other: &str, needs: &[&str]| {
+        let mut drvs = serde_json::Map::new();
+        for need in [TOOL_DRV, PROBE_DRV].iter().chain(needs) {
+            drvs.insert((*need).to_owned(), dep.clone());
+        }
+        json!({
+            "version": 4,
+            "name": name,
+            "system": host_system(),
+            "builder": sh,
+            "args": ["-c", script],
+            "env": {
+                "builder": sh, "name": name, "system": host_system(), "out": out,
+                "tool": TOOL, "probe": PROBE, "other": other,
+            },
+            "inputs": { "srcs": [], "drvs": drvs },
+            "outputs": { "out": { "path": &out[STORE.len()..] } },
+        })
+    };
+    let drv = |c: &str, name: &str| format!("{}-{name}.drv", c.repeat(32));
+    let (left, right, root) = (drv("3", "left"), drv("4", "right"), drv("5", "root"));
+    let doc = json!({
+        "version": 4,
+        "derivations": {
+            &left: node("left", &out("y", "left"), LOOK, "/tmp/zzzzz", &[]),
+            &right: node("right", &out("z", "right"), LOOK, "/tmp/yyyyy", &[]),
+            &root: node("root", &out("x", "root"), "echo > $out", "", &[&left, &right]),
+        },
+    });
+    let graph = BuildGraph::from_json(&serde_json::to_vec(&doc).unwrap(), &root, &builds, &inputs)
+        .unwrap()
+        .with_max_jobs(crate::MaxJobs::Limit(std::num::NonZeroU32::new(2).unwrap()));
+    let (built, events) = Recorder::record(|| graph.execute_trusted(&mut BuildCache::default()));
+    built.unwrap();
+    let mut logs = BTreeMap::<_, Vec<String>>::new();
+    for event in &events {
+        if let Event::Log { id, line } = event {
+            logs.entry(format!("{id:?}"))
+                .or_default()
+                .push(line.clone());
+        }
+    }
+    let mut logs: Vec<_> = logs.into_values().collect();
+    logs.sort_by_key(|lines| lines.iter().any(|line| line.ends_with("-right")));
+    let expected = |own: &str| {
+        let names = |when: &str, own: &[&str]| -> Vec<String> {
+            let inputs = [&TOOL[STORE.len()..], &PROBE[STORE.len()..]];
+            let mut names: Vec<&str> = inputs.iter().chain(own).copied().collect();
+            names.sort_unstable();
+            names.extend([".alive", ".builder"]);
+            names.iter().map(|name| format!("{when} {name}")).collect()
+        };
+        let both = vec!["the other build runs".to_owned()];
+        [
+            names("own", &[]),
+            both,
+            names("then", &[&own[STORE.len()..]]),
+        ]
+        .concat()
+    };
+    assert_eq!(
+        logs,
+        [expected(&out("y", "left")), expected(&out("z", "right"))]
+    );
 }
 
 /// The builder sees the private paths, and the graph it saves names the store
