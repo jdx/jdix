@@ -139,11 +139,13 @@ fn prefixes(fx: &Fixture) -> usize {
 }
 
 /// Its package `local` is a program that prints the source's line and the data of a
-/// signed dependency, which it finds among the shared files.
+/// signed dependency, which it finds among the shared files. With an argument, it says
+/// that it started and waits for a line first.
 const PROGRAM: &str = r##"read line < "$src"; read data < "$tool/data"
 tool() { if [ -e "$tool/bin/mkdir" ]; then c=$1; shift; "$tool/bin/$c" "$@"; else "$tool/bin/busybox" "$@"; fi; }
 tool mkdir -p "$out/bin"; program="$out/bin/${name%%-*}"
 [ $data = data ] && echo "#!/bin/sh
+[ \$# = 0 ] || { echo started; read go; }
 read data < $tool/data
 echo $line \$data" > "$program" && tool chmod 755 "$program""##;
 
@@ -311,6 +313,39 @@ fn a_finished_result_is_not_used_against_no_build() {
     drop(held);
 }
 
+/// The program runs from a prefix that no link and no lock of a build keeps.
+#[test]
+fn a_program_that_did_not_wait_keeps_its_files() {
+    let Some(fx) = program() else { return };
+    assert_success(&run(&fx, "local").output().unwrap());
+    let _held = hold(&fx);
+    let mut command = run(&fx, "local");
+    command.args(["--", "wait"]);
+    command.stdin(Stdio::piped()).stdout(Stdio::piped());
+    let mut child = command.spawn().unwrap();
+    let mut out = BufReader::new(child.stdout.take().unwrap());
+    let mut line = String::new();
+    out.read_line(&mut line).unwrap();
+    assert_eq!(line, "started\n");
+    let mut gc = fx.shim();
+    gc.args(["store", "gc"]);
+    #[cfg(debug_assertions)]
+    gc.env("JDIX_TEST_GC_WAITS", "0");
+    assert_success(&gc.output().unwrap());
+    let kept = prefixes(&fx);
+    std::io::Write::write_all(&mut child.stdin.take().unwrap(), b"go\n").unwrap();
+    line.clear();
+    out.read_line(&mut line).unwrap();
+    assert!(child.wait().unwrap().success());
+    assert_eq!((&*line, kept), ("first data\n", 1));
+    // What held it for the program ends a moment after that.
+    let end = Instant::now() + LONG;
+    while prefixes(&fx) > 0 {
+        assert!(Instant::now() < end);
+        assert_success(&gc.output().unwrap());
+    }
+}
+
 /// What a collection could take from a command that has no lock: the prefix, what it
 /// shares, the signed objects and the build's directory. With all of them going away
 /// all the time, every command still gives the right result.
@@ -407,4 +442,112 @@ fn a_finished_shell_needs_no_lock() {
         assert!(start(command).finish().contains("mine"), "{args:?}");
     }
     assert_eq!(listing(&runtime), before);
+}
+
+/// Keeps the root locked nearly all the time, as builds back to back do: one of two
+/// always waits for the lock already.
+struct Builders(std::sync::Arc<AtomicBool>, Vec<std::thread::JoinHandle<()>>);
+
+impl Builders {
+    fn new(fx: &Fixture) -> Self {
+        let going = std::sync::Arc::new(AtomicBool::new(true));
+        let builder = |_| {
+            let (dir, going) = (fx.root.join("runtime"), going.clone());
+            std::thread::spawn(move || {
+                while going.load(Ordering::Relaxed) {
+                    let held = FileLock::exclusive(File::open(&dir).unwrap()).unwrap();
+                    std::thread::sleep(Duration::from_millis(300));
+                    drop(held);
+                }
+            })
+        };
+        Self(going.clone(), (0..2).map(builder).collect())
+    }
+}
+
+impl Drop for Builders {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Relaxed);
+        for thread in self.1.drain(..) {
+            let _ = thread.join();
+        }
+    }
+}
+
+fn local_builds(fx: &Fixture) -> usize {
+    fs::read_dir(fx.root.join("local")).unwrap().count()
+}
+
+#[test]
+fn store_gc_gets_its_turn_beside_builds() {
+    let Some(fx) = fixture(COPY) else { return };
+    for secret in ["first", "second", "third"] {
+        edit(&fx, secret);
+        assert_success(&build(&fx));
+    }
+    assert_eq!(local_builds(&fx), 3);
+    let _builders = Builders::new(&fx);
+    let out = fx.shim().args(["store", "gc"]).output().unwrap();
+    assert_success(&out);
+    let err = stderr(&out);
+    assert!(err.contains("2 old local builds deleted, "), "{err}");
+    assert_eq!(local_builds(&fx), 1);
+}
+
+#[test]
+fn an_overdue_collection_gets_its_turn_beside_builds() {
+    let Some(fx) = fixture(COPY) else { return };
+    let grace = |command: &mut Command| {
+        collecting(command).env("JDIX_GC_GRACE_DAYS", "0");
+    };
+    for secret in ["first", "second"] {
+        edit(&fx, secret);
+        assert_success(&build(&fx));
+    }
+    let mut builds = vec![fx.root.join("local")];
+    builds.extend(listing(&builds[0]).into_keys());
+    for path in builds.iter().filter(|path| {
+        let name = path.file_name().unwrap().to_str().unwrap();
+        name.starts_with("used-") || name == "receipt.json"
+    }) {
+        let old = std::time::SystemTime::now() - Duration::from_secs(40 * 86_400);
+        File::open(path).unwrap().set_modified(old).unwrap();
+    }
+    // The last look was three days ago.
+    let stamp = File::create(fx.root.join("gc.builds")).unwrap();
+    let old = std::time::SystemTime::now() - Duration::from_secs(3 * 86_400);
+    stamp.set_modified(old).unwrap();
+    for entry in fs::read_dir(&fx.root).unwrap() {
+        if entry.as_ref().unwrap().path().join("marker.json").exists() {
+            remove(&entry.unwrap().path());
+        }
+    }
+    let _builders = Builders::new(&fx);
+    edit(&fx, "third");
+    let mut command = build_command(&fx);
+    grace(&mut command);
+    let out = command.output().unwrap();
+    assert_success(&out);
+    assert_eq!(local_builds(&fx), 1, "{}", stderr(&out));
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn store_gc_does_not_wait_for_ever() {
+    let Some(fx) = fixture(COPY) else { return };
+    for secret in ["first", "second"] {
+        edit(&fx, secret);
+        assert_success(&build(&fx));
+    }
+    let _held = hold(&fx);
+    let mut gc = fx.shim();
+    gc.args(["store", "gc"]).env("JDIX_TEST_GC_WAITS", "1500");
+    let out = gc.output().unwrap();
+    assert_success(&out);
+    let err = stderr(&out);
+    let said = "not looking for old local builds while another jdix uses them\n";
+    assert!(err.contains("waiting for another jdix to finish"), "{err}");
+    assert!(err.contains(said), "{err}");
+    // The rest needs no turn.
+    assert_eq!((prefixes(&fx), local_builds(&fx)), (0, 2));
 }

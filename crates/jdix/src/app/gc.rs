@@ -1,11 +1,23 @@
 //! `jdix store gc`: collection is jdix-flake's, the output upstream's.
 use super::args::{StoreForgetReceipt, StoreGc};
 use super::{Context, Error, Result, dirs, store};
-use jdix_flake::old_builds::{self, Plan};
+use jdix_flake::old_builds::{self, Plan, Turn};
 use jdix_flake::store::Garbage;
 use jdix_flake::{Reporter, share};
 use jdix_ui::progress::Status;
 use std::path::Path;
+use std::time::Duration;
+
+/// How long `store gc` waits for builds, before it looks and again before it deletes
+/// old ones.
+fn waits() -> Duration {
+    #[cfg(debug_assertions)]
+    if let Some(millis) = std::env::var_os("JDIX_TEST_GC_WAITS") {
+        let millis = millis.to_str().and_then(|millis| millis.parse().ok());
+        return Duration::from_millis(millis.expect("a number"));
+    }
+    Duration::from_secs(60)
+}
 
 pub fn forget_receipt(ctx: &Context, cmd: StoreForgetReceipt) -> Result<()> {
     let root = dirs::root_from(ctx.config.root.as_deref())?;
@@ -29,6 +41,11 @@ pub fn gc(ctx: &Context, cmd: StoreGc) -> Result<()> {
     };
     let root = dirs::root_from(ctx.config.root.as_deref())?;
     // Plain output keeps upstream's lines; a terminal gets spinners.
+    // Before anything is locked that a build can be waiting for.
+    let turn = match cmd.dry_run {
+        true => Ok(None),
+        false => Turn::wait(&root, waits(), &ctx.report()),
+    };
     let scan = Status::start("finding garbage collector roots...");
     let dead = store::garbage(&root)?;
     scan.done();
@@ -72,7 +89,12 @@ pub fn gc(ctx: &Context, cmd: StoreGc) -> Result<()> {
         return Ok(());
     }
     // The prefixes that go first say when a build was used, too.
-    let old = old_builds(ctx, &root, &dead);
+    let old = match turn {
+        Ok(Some(turn)) => known(ctx, turn.garbage(&root, &dead).map(Some)),
+        // For the message, or in case it is free just now.
+        Ok(None) => old_builds(ctx, &root, &dead),
+        Err(err) => known(ctx, Err(err)),
+    };
     let deleting = Status::counted("deleting garbage...", dead.len());
     let mut freed = 0u64;
     let mut count = 0usize;
@@ -133,7 +155,11 @@ pub fn gc(ctx: &Context, cmd: StoreGc) -> Result<()> {
 
 /// The local builds that nobody needs once `dead` is gone, or None if nobody can tell now.
 fn old_builds(ctx: &Context, root: &Path, dead: &[Garbage]) -> Option<Plan> {
-    match old_builds::garbage(root, dead) {
+    known(ctx, old_builds::garbage(root, dead))
+}
+
+fn known(ctx: &Context, plan: jdix_flake::Result<Option<Plan>>) -> Option<Plan> {
+    match plan {
         Ok(Some(plan)) => Some(plan),
         Ok(None) => {
             keep_busy(ctx);
@@ -150,7 +176,7 @@ fn delete_old_builds(ctx: &Context, root: &Path, old: &Plan, max: Option<u64>) {
     // Without any, this only notes what is in use.
     let some = old.paths().next().is_some();
     let deleting = some.then(|| Status::start("deleting old local builds..."));
-    let collected = old_builds::collect(root, old, max);
+    let collected = old_builds::collect_within(root, old, max, waits(), &ctx.report());
     if let Some(deleting) = deleting {
         deleting.done();
     }

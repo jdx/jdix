@@ -110,6 +110,19 @@ fn hold_with(dir: &Path, file: File, operation: FlockOperation) -> io::Result<()
     Ok(())
 }
 
+/// Stop holding `dir`, as if this process had ended.
+#[cfg(test)]
+pub(crate) fn forget_held(dir: &Path) {
+    let mut held = HELD.lock().unwrap_or_else(PoisonError::into_inner);
+    held.retain(|(held, file)| {
+        let other = held != dir;
+        if !other {
+            rustix::fs::flock(file, FlockOperation::Unlock).unwrap();
+        }
+        other
+    });
+}
+
 /// The prefixes this process holds. Before it execs a program, a CLI can
 /// pass them to a helper process that calls [hold_prefixes], so they stay
 /// held while the program runs. The locks are never handed to the program
@@ -1045,7 +1058,7 @@ pub fn auto_gc_store(
     policy: &AutoGcPolicy,
     force_interval: bool,
 ) -> Result<jdix_store::gc::AutoGcReport> {
-    auto_gc_store_with(root, policy, force_interval, |_| {})
+    auto_gc_store_with(root, policy, force_interval, |_| {}, None)
 }
 
 /// [auto_gc_store], which tells `left` why it could not remove the metadata of
@@ -1055,6 +1068,7 @@ pub(crate) fn auto_gc_store_with(
     policy: &AutoGcPolicy,
     force_interval: bool,
     left: impl FnOnce(&Error),
+    patience: Option<&crate::waiting::Patience<'_>>,
 ) -> Result<jdix_store::gc::AutoGcReport> {
     if !policy.enabled {
         return Ok(jdix_store::gc::AutoGcReport {
@@ -1067,27 +1081,17 @@ pub(crate) fn auto_gc_store_with(
     if !runtime_store.is_dir() {
         return Ok(jdix_store::gc::AutoGcReport::default());
     }
-    let runtime_lock = match File::options()
-        .read(true)
-        .custom_flags((rustix::fs::OFlags::DIRECTORY | rustix::fs::OFlags::NOFOLLOW).bits() as i32)
-        .open(&runtime_dir)
-    {
-        Ok(file) => file,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+    let runtime = match crate::realise::Runtime::lock_within(root, patience) {
+        Err(_) if !runtime_dir.is_dir() => {
             return Ok(jdix_store::gc::AutoGcReport::default());
         }
-        Err(err) => return Err(err.into()),
+        runtime => runtime?,
     };
-    let _runtime = match rustix::fs::flock(&runtime_lock, FlockOperation::NonBlockingLockExclusive)
-    {
-        Ok(()) => FileLock::held(runtime_lock),
-        Err(rustix::io::Errno::WOULDBLOCK) => {
-            return Ok(jdix_store::gc::AutoGcReport {
-                skipped_busy: true,
-                ..jdix_store::gc::AutoGcReport::default()
-            });
-        }
-        Err(err) => return Err(io::Error::from(err).into()),
+    let Some(_runtime) = runtime else {
+        return Ok(jdix_store::gc::AutoGcReport {
+            skipped_busy: true,
+            ..jdix_store::gc::AutoGcReport::default()
+        });
     };
 
     let store_policy = jdix_store::gc::AutoGcPolicy {

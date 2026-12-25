@@ -37,15 +37,68 @@ pub(crate) fn exclusive(
         };
         if start.elapsed() >= SHORT {
             said.set(true);
-            report.progress(&match holder(&file) {
-                Some(holder) => format!("waiting for another jdix to finish: {holder}"),
-                None => "waiting for another jdix to finish".to_owned(),
-            });
+            report.progress(&waiting_for(&file));
         } else {
             std::thread::sleep(Duration::from_millis(20));
         }
     }
     FileLock::exclusive(file)
+}
+
+fn waiting_for(file: &File) -> String {
+    match holder(file) {
+        Some(holder) => format!("waiting for another jdix to finish: {holder}"),
+        None => "waiting for another jdix to finish".to_owned(),
+    }
+}
+
+/// How long a collection waits for its turn.
+pub(crate) struct Patience<'a> {
+    until: Instant,
+    /// What for, in front of the message.
+    what: &'a str,
+    report: &'a dyn Reporter,
+    said: Cell<bool>,
+}
+
+impl<'a> Patience<'a> {
+    pub(crate) fn new(limit: Duration, what: &'a str, report: &'a dyn Reporter) -> Self {
+        Self {
+            until: Instant::now() + limit,
+            what,
+            report,
+            said: Cell::new(false),
+        }
+    }
+
+    /// Lock `file` exclusively, or None if that takes too long.
+    ///
+    /// Asking again and again would never get a turn beside commands that wait for the
+    /// lock themselves. So a thread queues with them. If it gets the lock after
+    /// this gave up, it unlocks it at once.
+    pub(crate) fn exclusive(&self, file: File) -> io::Result<Option<FileLock>> {
+        let file = match try_exclusive(file)? {
+            Ok(lock) => return Ok(Some(lock)),
+            Err(file) => file,
+        };
+        let same = file.try_clone()?;
+        let (send, receive) = std::sync::mpsc::channel();
+        std::thread::Builder::new().spawn(move || {
+            let _ = send.send(FileLock::exclusive(file));
+        })?;
+        let left = || self.until.saturating_duration_since(Instant::now());
+        if !self.said.get() {
+            match receive.recv_timeout(SHORT.min(left())) {
+                Ok(lock) => return lock.map(Some),
+                Err(_) if left().is_zero() => return Ok(None),
+                Err(_) => {}
+            }
+            self.said.set(true);
+            let text = waiting_for(&same);
+            self.report.progress(&format!("{}{text}", self.what));
+        }
+        receive.recv_timeout(left()).ok().transpose()
+    }
 }
 
 /// Who has `file` locked, as far as the system tells.
@@ -270,6 +323,27 @@ mod tests {
         fn progress(&self, message: &str) {
             self.0.borrow_mut().push(message.to_owned());
         }
+    }
+
+    #[test]
+    fn patience_ends_and_leaves_nothing_locked() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = || File::open(dir.path()).unwrap();
+        let lines = Lines(Vec::new().into());
+        let held = FileLock::exclusive(open()).unwrap();
+        let start = Instant::now();
+        let patience = Patience::new(SHORT * 2, "cleaning up: ", &lines);
+        assert!(patience.exclusive(open()).unwrap().is_none());
+        assert!((SHORT * 2..SHORT * 20).contains(&start.elapsed()));
+        // Nothing is left, so this does not wait.
+        assert!(patience.exclusive(open()).unwrap().is_none());
+        drop(held);
+        // The threads that gave up are still there. They let go.
+        let patience = Patience::new(SHORT * 20, "", &lines);
+        assert!(patience.exclusive(open()).unwrap().is_some());
+        let lines = lines.0.into_inner();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].starts_with("cleaning up: waiting for another jdix"));
     }
 
     #[test]

@@ -10,6 +10,7 @@ use crate::narinfos::Narinfos;
 use crate::nix_config;
 use crate::remotes::Remotes;
 use crate::source::{self, Flake, RemoteInfo};
+use crate::waiting::Patience;
 use crate::{Error, Reporter, Result, Settings, TrustPolicy};
 use jdix_core::FileLock;
 use jdix_core::progress::Task;
@@ -1247,16 +1248,23 @@ impl Runtime {
     /// The lock of [Self::open], or None if another process has it. Nothing is
     /// created: without the directory, nobody uses it.
     pub(crate) fn try_lock(root: &Path) -> Result<Option<FileLock>> {
+        Self::lock_within(root, None)
+    }
+
+    /// [Self::try_lock], waiting for as long as `patience` says.
+    pub(crate) fn lock_within(
+        root: &Path,
+        patience: Option<&Patience<'_>>,
+    ) -> Result<Option<FileLock>> {
         let flags = rustix::fs::OFlags::DIRECTORY | rustix::fs::OFlags::NOFOLLOW;
         let dir = File::options()
             .read(true)
             .custom_flags(flags.bits() as i32)
             .open(root.join("runtime"))?;
-        match rustix::fs::flock(&dir, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
-            Ok(()) => Ok(Some(FileLock::held(dir))),
-            Err(rustix::io::Errno::WOULDBLOCK) => Ok(None),
-            Err(err) => Err(io::Error::from(err).into()),
-        }
+        Ok(match patience {
+            Some(patience) => patience.exclusive(dir)?,
+            None => crate::waiting::try_exclusive(dir)?.ok(),
+        })
     }
 
     /// Read a record in `root`. It is only ever replaced as a whole. But without the
@@ -1581,6 +1589,9 @@ fn located(
     }
 }
 
+/// How long a command waits for the overdue collection of local builds.
+const AUTO_GC_WAITS: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// What the realised path is for.
 #[derive(Clone, Copy)]
 pub enum Purpose<'a> {
@@ -1604,6 +1615,15 @@ impl Session {
     /// `self.settings.auto_gc`. Errors are reported via debug logging and never
     /// fail the caller's command.
     pub fn maybe_auto_gc(&self) {
+        self.auto_gc(false);
+    }
+
+    /// [Self::maybe_auto_gc]. After a command that took its time, it can be `patient`: if
+    /// others have kept local builds from being collected for a day more than they should, it
+    /// waits a moment for its turn.
+    fn auto_gc(&self, patient: bool) {
+        let patience = Patience::new(AUTO_GC_WAITS, "cleaning up: ", &*self.report);
+        let patience = patient.then_some(&patience);
         // Whether objects in the runtime store can have become unused.
         let mut evicted = false;
         let warn = |err: &Error| self.report.warn(&err.to_string());
@@ -1626,11 +1646,13 @@ impl Session {
                 self.report.debug(&format!("auto-gc skipped: {err}"));
             }
         }
+        let mut waited = false;
         if self.collects_old_builds {
             let (policy, now) = (&self.settings.auto_gc, std::time::SystemTime::now());
             let available = |_| crate::store::available_bytes(&self.root);
-            match crate::old_builds::auto_collect(&self.root, policy, now, &available) {
+            match crate::old_builds::auto_collect(&self.root, policy, now, &available, patience) {
                 Ok(collected) => {
+                    waited = collected.late;
                     if collected.deleted > 0 {
                         evicted = true;
                         let reason = match collected.triggered_by_low_space {
@@ -1658,7 +1680,9 @@ impl Session {
             ));
         };
         let policy = &self.settings.auto_gc;
-        match crate::store::auto_gc_store_with(&self.root, policy, evicted, left) {
+        // Without new garbage the next command can do it.
+        let patience = patience.filter(|_| waited && evicted);
+        match crate::store::auto_gc_store_with(&self.root, policy, evicted, left, patience) {
             Ok(report) if report.deleted > 0 => {
                 let reason = if report.triggered_by_low_space {
                     " (low free space)"
@@ -1801,6 +1825,7 @@ impl Session {
         let mut dir = Prefix::new(&self.root)?;
         let mut prefix = dir.path();
         let mut substituted = None;
+        let mut fresh = false;
         // A replay records this version's relocation in the receipt, which
         // the publish below keeps.
         if let Some(mut saved) = saved {
@@ -1850,6 +1875,7 @@ impl Session {
             }
             substituter.flush_debug(&*self.report);
             substituted = result?;
+            fresh = substituted.is_some();
             // A miss is not a failure: the build below takes over.
             task.finish();
         }
@@ -1861,7 +1887,7 @@ impl Session {
                 prefix: Some(dir.id()),
             })?;
             drop(runtime);
-            self.maybe_auto_gc();
+            self.auto_gc(fresh && matches!(purpose, Purpose::Build(_)));
             return Ok(Realised { path });
         }
         drop(runtime);
@@ -1872,8 +1898,9 @@ impl Session {
                 closure.drv_path
             )));
         }
-        let path = self.build_locally(flake, inputs()?, resolved, purpose, fetches, dir)?;
-        self.maybe_auto_gc();
+        let (path, built) =
+            self.build_locally(flake, inputs()?, resolved, purpose, fetches, dir)?;
+        self.auto_gc(built && matches!(purpose, Purpose::Build(_)));
         Ok(Realised { path })
     }
 
@@ -1959,6 +1986,7 @@ impl Session {
         Ok(Runtime::read_in::<Signed>(&self.root, &identity)?.is_some())
     }
 
+    /// Returns whether it had to build, too.
     fn build_locally(
         &self,
         flake: &Flake,
@@ -1967,7 +1995,7 @@ impl Session {
         purpose: Purpose<'_>,
         fetches: &LockedFetches<'_, Send>,
         mut dir: Prefix,
-    ) -> Result<PathBuf> {
+    ) -> Result<(PathBuf, bool)> {
         let closure = &resolved.closure;
         let name = purpose.output();
         let logical = &closure.outputs()[name];
@@ -2051,7 +2079,8 @@ impl Session {
                 if let Some((dir, (report, shared))) =
                     self.kept_local(Some(&runtime), &package, &saved, logical)
                 {
-                    return located(purpose, &report, shared.as_ref(), logical, &dir.path());
+                    let path = located(purpose, &report, shared.as_ref(), logical, &dir.path())?;
+                    return Ok((path, false));
                 }
                 let relocated = relocate(package, true)?;
                 let path = locate(&relocated)?;
@@ -2065,7 +2094,7 @@ impl Session {
                         self.report.debug(&format!("recording {logical}: {err}"));
                     }
                 }
-                return Ok(path);
+                return Ok((path, false));
             }
             Ok(None) => {}
             Err(err) => {
@@ -2150,7 +2179,7 @@ impl Session {
             prefix: (path.is_ok()).then(|| self.reusable_prefix(&dir)).flatten(),
             shared: Some(shared),
         })?;
-        path
+        Ok((path?, true))
     }
 
     /// Run `install`, which installs signed objects into the shared `store`. If
@@ -2939,6 +2968,25 @@ mod tests {
             result.map_err(|err| err.to_string()),
             log.into_inner().join(" "),
         )
+    }
+
+    #[test]
+    fn a_prefix_found_without_the_lock_is_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut prefix = Prefix::new(dir.path()).unwrap();
+        prefix.retain("/nix/store/x", &prefix.path()).unwrap();
+        let id = prefix.id();
+        let lock = || {
+            let file = File::open(&prefix.dir).unwrap();
+            crate::waiting::try_exclusive(file).unwrap()
+        };
+        // As another process would find it.
+        crate::store::forget_held(&prefix.dir);
+        let collecting = lock().unwrap();
+        assert!(Prefix::try_existing(dir.path(), &id).is_none());
+        drop(collecting);
+        assert!(Prefix::try_existing(dir.path(), &id).is_some());
+        assert!(lock().is_err());
     }
 
     #[test]
