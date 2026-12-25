@@ -123,6 +123,8 @@ fn every_command_that_evaluates_builds_once_and_announces_it() {
         &["x", ".#one", "--", "hello"],
         &["store", "gc"],
         &["eval", "--raw", ".#one.name"],
+        // For path-info. The collection only keeps it while `x` still holds it.
+        &["build", ".#one"],
     ] {
         let out = run(&fx, args);
         assert_success(&out);
@@ -756,6 +758,8 @@ fn what_evaluation_read_goes_when_nobody_needs_it() {
     let first = run(&fx, &["eval", "--raw", ".#one.name"]);
     assert_success(&first);
     let [dir] = &builds(&fx)[..] else { panic!() };
+    let sign = jdix_store::state_directory(&dir.join("store")).unwrap();
+    assert!(sign.is_dir());
     let unused = || {
         let long_ago = std::time::SystemTime::UNIX_EPOCH;
         let notes = fs::read_dir(dir)

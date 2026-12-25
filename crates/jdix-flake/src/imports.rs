@@ -145,7 +145,10 @@ impl<'a> Imports<'a> {
         }
         crate::realise::remove_tree(&work)?;
         crate::fs::private_dir(&work)?;
-        crate::fs::private_dir(&work.join("store"))?;
+        // As for a package: this shows that jdix made it.
+        let store = work.join("store");
+        crate::fs::private_dir(&jdix_store::state_directory(&store)?)?;
+        crate::fs::private_dir(&store)?;
         crate::fs::private_dir(&work.join("builds"))?;
         crate::projects::record(&work, self.flake)?;
         Ok(work)

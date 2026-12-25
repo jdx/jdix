@@ -1539,7 +1539,8 @@ impl Session {
     pub fn maybe_auto_gc(&self) {
         // Whether objects in the runtime store can have become unused.
         let mut evicted = false;
-        match crate::store::auto_gc(&self.root, &self.settings.auto_gc) {
+        let warn = |err: &Error| self.report.warn(&err.to_string());
+        match crate::store::auto_gc_warning(&self.root, &self.settings.auto_gc, &warn) {
             Ok(report) if report.deleted > 0 => {
                 evicted = true;
                 let reason = if report.triggered_by_low_space {
@@ -1560,7 +1561,8 @@ impl Session {
         }
         if self.collects_old_builds {
             let (policy, now) = (&self.settings.auto_gc, std::time::SystemTime::now());
-            match crate::old_builds::auto_collect(&self.root, policy, now, None) {
+            let available = |_| crate::store::available_bytes(&self.root);
+            match crate::old_builds::auto_collect(&self.root, policy, now, &available) {
                 Ok(collected) => {
                     if collected.deleted > 0 {
                         evicted = true;
@@ -2042,6 +2044,8 @@ impl Session {
         // Fresh state: an earlier failed attempt leaves nothing to trust.
         remove_tree(&work)?;
         crate::fs::private_dir(&work)?;
+        // Shows that jdix made it, before anything else is there.
+        crate::fs::private_dir(&jdix_store::state_directory(&store)?)?;
         crate::fs::private_dir(&store)?;
         crate::fs::private_dir(&builds)?;
         crate::projects::record(&work, flake)?;
