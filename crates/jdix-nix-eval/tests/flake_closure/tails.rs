@@ -34,5 +34,5 @@ fn branches_reuse_their_frame_without_losing_their_scope() {
 
 #[test]
 fn calls_still_consume_depth_in_tail_position() {
-    assert_eq!(countdown(600).unwrap_err().root(), &Error::Limit);
+    assert_eq!(countdown(1100).unwrap_err().root(), &Error::Limit);
 }

@@ -269,7 +269,7 @@ fn closure_profile_is_local_and_survives_generated_input_retries() {
     use jdix_nix_build::{ClosureProfile, EvaluationStep};
 
     // Each pass must cross the default depth limit before seeing the import.
-    let deep = "let go = n: if n == 0 then true else go (n - 1); in assert go 560;";
+    let deep = "let go = n: if n == 0 then true else go (n - 1); in assert go 1100;";
     let root = snapshot(&format!(r#"{deep} import (mk "first")"#));
     let inputs = root.fetch(no_network).unwrap();
     let select = Installable::Package("default");

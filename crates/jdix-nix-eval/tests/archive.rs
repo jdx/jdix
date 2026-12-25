@@ -420,7 +420,7 @@ fn nixpkgs_profile_expands_only_the_selected_call() {
     let source = LargeSource::verify(&nar, PIN).unwrap();
     let large =
         |expr: &str| Nix2_36.evaluate_archive_with_profile(expr, &source, ArchiveProfile::Nixpkgs);
-    let deep = "let f = n: if n == 0 then 2 else f (n - 1); in f 200";
+    let deep = "let f = n: if n == 0 then 2 else f (n - 1); in f 400";
     for expr in [deep, "import ./big + import ./more"] {
         assert_eq!(Nix2_36.evaluate_archive(expr, &source), Err(Error::Limit));
         assert_eq!(large(expr), Ok(Value::Int(2)));

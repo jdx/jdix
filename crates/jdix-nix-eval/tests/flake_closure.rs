@@ -331,10 +331,10 @@ fn deeper_closure_calls_still_have_a_hard_limit() {
         profiled(&archive(&[("flake.nix", &flake)]), profile)
     };
     assert_eq!(
-        count(560, ClosureProfile::Standard).unwrap_err().root(),
+        count(1100, ClosureProfile::Standard).unwrap_err().root(),
         &Error::Limit
     );
-    count(560, ClosureProfile::Nixpkgs).unwrap();
+    count(1100, ClosureProfile::Nixpkgs).unwrap();
     count(20_000, ClosureProfile::Nixpkgs).unwrap();
     assert_eq!(
         count(20_500, ClosureProfile::Nixpkgs).unwrap_err().root(),
@@ -360,14 +360,14 @@ fn nixpkgs_closures_force_long_lazy_list_chains() {
             .replace("COUNT", &n.to_string());
         profiled(&archive(&[("flake.nix", &flake)]), profile)
     };
-    let plan = count(400, ClosureProfile::Nixpkgs).unwrap();
+    let plan = count(800, ClosureProfile::Nixpkgs).unwrap();
     assert!(
-        plan.drv_path.ends_with("-deps-400.drv"),
+        plan.drv_path.ends_with("-deps-800.drv"),
         "{}",
         plan.drv_path
     );
     assert_eq!(
-        count(400, ClosureProfile::Standard).unwrap_err().root(),
+        count(800, ClosureProfile::Standard).unwrap_err().root(),
         &Error::Limit
     );
 }

@@ -669,7 +669,7 @@ impl CompatibilityTarget {
     ///
     /// Each call starts one scoped worker with a 16 MiB stack and waits for
     /// it to finish. Callers should bound concurrent calls. The evaluation
-    /// depth limit is 192. Failure to start the worker returns [Error::Worker].
+    /// depth limit is 384. Failure to start the worker returns [Error::Worker].
     #[cfg(feature = "verified-sources")]
     pub fn evaluate_archive(
         self,

@@ -90,7 +90,7 @@ impl Limits {
             tokens: 1 << 20,
             json_bytes: STANDARD_JSON_BYTES,
             stack_bytes: 64 << 20,
-            depth: 512,
+            depth: 1024,
             ..ArchiveProfile::Nixpkgs.limits()
         }
     }
@@ -239,7 +239,7 @@ impl ArchiveProfile {
                 toml_bytes: eval::DEFAULT_TOML_BYTES,
                 json_bytes: parse::MAX_SOURCE,
                 stack_bytes: 16 << 20,
-                depth: 192,
+                depth: 384,
                 files: bundle::MAX_FILES,
                 paths: 2 * bundle::MAX_FILES,
                 bytes: parse::MAX_SOURCE,
@@ -373,7 +373,7 @@ mod tests {
     #[test]
     fn only_the_nixpkgs_profiles_expand_json_and_depth_budgets() {
         for (limits, json_bytes, depth) in [
-            (ArchiveProfile::Standard.limits(), parse::MAX_SOURCE, 192),
+            (ArchiveProfile::Standard.limits(), parse::MAX_SOURCE, 384),
             (
                 ArchiveProfile::Nixpkgs.limits(),
                 parse::MAX_SOURCE,
@@ -384,7 +384,7 @@ mod tests {
                 MAX_MANIFEST,
                 NIXPKGS_DEPTH,
             ),
-            (ClosureProfile::Standard.limits(), 3 << 20, 512),
+            (ClosureProfile::Standard.limits(), 3 << 20, 1024),
             (
                 ClosureProfile::Nixpkgs.limits(),
                 MAX_MANIFEST,
