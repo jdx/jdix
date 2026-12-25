@@ -2,11 +2,11 @@ use super::offline;
 use crate::closure::SharedTransport;
 use crate::closure::develop::{stage, stage_with_transport};
 use crate::sources::SourceNar;
-use crate::{BuildError, DevShellPlan, LocalFlake};
+use crate::{BuildError, DevShellPlan, LocalFlake, LocalObject};
 use jdix_nix_eval::verified::FlakeClosure;
 use jdix_store::Client;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Read};
 use std::path::Path;
 
@@ -18,6 +18,17 @@ use std::path::Path;
 pub struct DevShellReceipt {
     drv_path: String,
     narinfos: BTreeMap<String, String>,
+}
+
+/// The plan over `objects`, of which no cache signed those in `local`.
+fn shell(
+    closure: &FlakeClosure,
+    objects: BTreeMap<String, LocalObject>,
+    local: &BTreeSet<String>,
+) -> Result<DevShellPlan, BuildError> {
+    let objects: Vec<_> = objects.into_values().collect();
+    let signed = (objects.iter()).filter(|object| !local.contains(&object.store_path));
+    Ok(DevShellPlan::new(closure, &objects)?.with_signed(signed))
 }
 
 impl LocalFlake {
@@ -34,9 +45,8 @@ impl LocalFlake {
         fetch: impl FnMut(&str) -> io::Result<R>,
     ) -> Result<(DevShellPlan, DevShellReceipt), BuildError> {
         let sources = SourceNar::all(&self.plan_sources(closure)?);
-        let cache = stage(closure, client, store, &sources, fetch)?;
-        let objects: Vec<_> = cache.objects.into_values().collect();
-        let plan = DevShellPlan::new(closure, &objects)?;
+        let (cache, local) = stage(closure, client, store, &sources, fetch)?;
+        let plan = shell(closure, cache.objects, &local)?;
         let receipt = DevShellReceipt {
             drv_path: closure.drv_path.clone(),
             narinfos: cache.transport.into_narinfos()?,
@@ -55,15 +65,14 @@ impl LocalFlake {
         fetch: impl Fn(&str) -> io::Result<R> + Sync,
     ) -> Result<(DevShellPlan, DevShellReceipt), BuildError> {
         let sources = SourceNar::all(&self.plan_sources(closure)?);
-        let cache = stage_with_transport(
+        let (cache, local) = stage_with_transport(
             closure,
             client,
             store,
             &sources,
             SharedTransport::new(fetch),
         )?;
-        let objects: Vec<_> = cache.objects.into_values().collect();
-        let plan = DevShellPlan::new(closure, &objects)?;
+        let plan = shell(closure, cache.objects, &local)?;
         let receipt = DevShellReceipt {
             drv_path: closure.drv_path.clone(),
             narinfos: cache.transport.into_narinfos()?,
@@ -97,7 +106,7 @@ impl DevShellReceipt {
             ));
         }
         let sources = SourceNar::all(&root.plan_sources(closure)?);
-        let cache = stage(closure, client, store, &sources, |key| {
+        let (cache, local) = stage(closure, client, store, &sources, |key| {
             offline(&self.narinfos, key)
         })?;
         if cache.transport.narinfos.len() != self.narinfos.len() {
@@ -105,7 +114,6 @@ impl DevShellReceipt {
                 "unused development shell metadata".into(),
             ));
         }
-        let objects: Vec<_> = cache.objects.into_values().collect();
-        DevShellPlan::new(closure, &objects)
+        shell(closure, cache.objects, &local)
     }
 }

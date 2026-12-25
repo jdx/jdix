@@ -141,6 +141,33 @@ impl Alone<'_> {
         read(&self.manifest, &self.binding())
             .is_some_and(|(_, recorded)| unchanged(&self.path, &recorded))
     }
+
+    /// Whether the entry of the object itself is as recorded, without a look at what
+    /// is in it. Without a manifest, whether there is one. The caller checked that
+    /// nobody else can write where the manifest is.
+    fn in_place(&self) -> bool {
+        let mut now = Vec::new();
+        if describe(&self.path, &[], &mut now).is_err() {
+            return false;
+        }
+        let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+        let mut file = match rustix::fs::open(&self.manifest, flags, Mode::empty()) {
+            Ok(file) => File::from(file),
+            Err(error) => return error == rustix::io::Errno::NOENT,
+        };
+        // The report has no objects, and the first entry is the object.
+        let mut expected = self.binding();
+        put_report(&mut expected, &Report::default());
+        let mut start = vec![0; expected.len() + size_of::<u64>() + now.len()];
+        file.read_exact(&mut start).is_ok() && start.starts_with(&expected) && start.ends_with(&now)
+    }
+}
+
+/// Whether each of `objects`, with their manifests in `dir`, is [Alone::in_place].
+pub(crate) fn in_place<'a>(dir: &Path, objects: impl IntoIterator<Item = Alone<'a>>) -> bool {
+    let probe = dir.join("manifest");
+    let mut objects = objects.into_iter();
+    private_parent(&probe).is_ok() && objects.all(|object| object.in_place())
 }
 
 /// Run `check`, which vouches for every byte of some of `objects` and returns whether
