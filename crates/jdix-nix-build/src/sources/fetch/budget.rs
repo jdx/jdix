@@ -20,6 +20,8 @@ pub(super) struct Budget {
     ordinary: usize,
     /// What may still be unpacked for large inputs, whether or not they fit.
     large: usize,
+    /// What large inputs cost the others until [Self::settle].
+    reserved: Work,
 }
 
 /// What reading one input cost, whether or not that gave an archive.
@@ -51,6 +53,7 @@ impl Budget {
             entries,
             ordinary,
             large: nar_bytes,
+            reserved: Work::default(),
         }
     }
 
@@ -66,9 +69,21 @@ impl Budget {
 
     /// Like [Self::limits], for an input that stays in a file if it is large.
     pub(super) fn file_limits(&self, copies: usize) -> TarballLimits {
-        let limits = self.limits(copies);
+        self.limits_with(self.nar_bytes, self.limits(copies), copies)
+    }
+
+    /// Like [Self::file_limits], for a large input in the cache. It is admitted before
+    /// the downloads, so what those have reserved is still free for it.
+    pub(super) fn cached_limits(&self, copies: usize) -> TarballLimits {
+        let mut limits = self.limits(copies);
+        let entries = self.entries + self.reserved.entries;
+        limits.entries = (entries / copies).min(TarballLimits::default().entries);
+        self.limits_with(self.nar_bytes + self.reserved.bytes, limits, copies)
+    }
+
+    fn limits_with(&self, left: usize, limits: TarballLimits, copies: usize) -> TarballLimits {
         // What is left now cannot grow, so a larger input could never fit.
-        let most = (self.nar_bytes / copies)
+        let most = (left / copies)
             .min(self.large)
             .min(LargeSource::MAX_FILE_NAR);
         TarballLimits {
@@ -106,23 +121,31 @@ impl Budget {
         work.bytes > self.ordinary || received > transfer_limit(self.ordinary)
     }
 
-    /// Set aside what a large input costs the others, until [Self::admit].
-    pub(super) fn reserve(&mut self, archive: &PinnedArchive, copies: usize) -> Work {
+    /// Set aside what a large input costs the others, until [Self::settle].
+    pub(super) fn reserve(&mut self, archive: &PinnedArchive, copies: usize) {
         self.large = self.large.saturating_sub(archive.nar_size());
         let cost = Work {
             bytes: self.limits(copies).nar_bytes,
             entries: archive.entries().min(self.entries),
         };
         self.charge(cost);
-        cost
+        self.reserved.bytes += cost.bytes;
+        self.reserved.entries += cost.entries;
+    }
+
+    /// Give back what was reserved, once all inputs are read.
+    pub(super) fn settle(&mut self) {
+        let reserved = std::mem::take(&mut self.reserved);
+        self.nar_bytes += reserved.bytes;
+        self.entries += reserved.entries;
     }
 
     /// Charge a large input that `copies` labels use in full, if it fits into what
-    /// is left and what was `reserved` for it. Return whether it did.
-    pub(super) fn admit(&mut self, archive: &PinnedArchive, copies: usize, reserved: Work) -> bool {
+    /// is left after [Self::settle]. Return whether it did.
+    pub(super) fn admit(&mut self, archive: &PinnedArchive, copies: usize) -> bool {
         let left = (
-            (self.nar_bytes + reserved.bytes).checked_sub(archive.nar_size() * copies),
-            (self.entries + reserved.entries).checked_sub(archive.entries() * copies),
+            self.nar_bytes.checked_sub(archive.nar_size() * copies),
+            self.entries.checked_sub(archive.entries() * copies),
         );
         let (Some(nar_bytes), Some(entries)) = left else {
             return false;
