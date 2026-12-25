@@ -179,7 +179,8 @@ impl FetchedSources {
     /// [SourceCache::open_file], a downloaded archive, but no Git or
     /// substituted input, may have `LargeSource::MAX_FILE_NAR` (3 GiB on
     /// 64-bit Linux and macOS). Such an input is not in memory unless
-    /// [Self::nar] or [Self::archives] loads it.
+    /// [Self::nar] or [Self::archives] loads it. Without
+    /// [SourceCache::open_file], it is downloaded again each time.
     ///
     /// Each transfer is limited to its NAR limit plus a quarter and 1 MiB for
     /// archive overhead. Across all labels the limits are 4 GiB of NAR bytes
@@ -450,14 +451,26 @@ impl FetchedSources {
                     cache::open(cache, nar_hash, file, files > 0)
                 })?
             };
+            // Without [SourceCache::open_file] an entry comes as a stream, which
+            // is read into memory. One that is too large for that is a miss.
+            let stream = in_file && matches!(cached, Some(cache::Cached::Reader(_)));
+            let cached = cached
+                .map(|cached| {
+                    let mut limits = limits;
+                    if stream {
+                        limits.nar_bytes = limits.nar_bytes.min(accept.ordinary);
+                    }
+                    cache::verify(cached, nar_hash, limits, shared[0], file)
+                        .map_err(|err| err.naming_limits(kind, most))
+                })
+                .filter(|found| !(stream && found.as_ref().is_err_and(Failure::is_limit)));
             let hit = cached.is_some();
             received.set(0);
             answered.set(false);
             // What a failure below cost beyond the bytes received.
             let mut work = Work::default();
-            let found = if let Some(cached) = cached {
-                cache::verify(cached, nar_hash, limits, shared[0], file)
-                    .map_err(|err| err.naming_limits(kind, most))
+            let found = if let Some(found) = cached {
+                found
             } else if let Err(err) = check_room(limits, shared[0]) {
                 Err(err)
             } else {

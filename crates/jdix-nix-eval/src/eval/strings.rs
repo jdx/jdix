@@ -368,7 +368,7 @@ impl<'a> Eval<'a> {
                         source.record_missing(&path);
                         Error::MissingSource(path.clone())
                     }
-                    _ => Error::InvalidSourcePath,
+                    _ => super::closure::copy_error(&err),
                 };
                 let basename = path.rsplit('/').next().unwrap_or_default();
                 // A directory inside a filtered view, exported on its own.

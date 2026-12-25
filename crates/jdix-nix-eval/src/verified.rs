@@ -277,7 +277,9 @@ pub struct FlakeClosure {
     pub sources: BTreeSet<String>,
     /// Canonical NARs from filtered sources, root flake subpaths and copies
     /// of locked inputs or imported outputs, keyed by their referenced store
-    /// paths. A copy of a whole input has the input's archive. A copy's
+    /// paths. A copy of a whole input has the input's archive, except that one
+    /// over [LargeSource::MAX_NAR] is only in [Self::sources], under whatever
+    /// name: take it from the input itself, which has the same NAR hash. A copy's
     /// links can leave its root, so stage it with
     /// [jdix_store::install_source_verbatim]. An imported
     /// symlink cannot be used as a standalone source. Use `builtins.path`

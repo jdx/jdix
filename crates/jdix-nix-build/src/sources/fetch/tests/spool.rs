@@ -152,7 +152,6 @@ fn a_lock_is_the_same_with_and_without_temporary_files() {
 #[test]
 fn a_plan_reads_a_large_input_from_its_file() {
     use crate::sources::SourceNar;
-    use jdix_store::source::nar_from_files;
     use std::os::unix::fs::DirBuilderExt;
 
     let flake = big_flake();
@@ -172,7 +171,7 @@ fn a_plan_reads_a_large_input_from_its_file() {
     let lock = locked.lock();
     let cache = Spooling::new();
     let inputs = fetch(&cache, lock, &tarball).unwrap();
-    let root = nar_from_files([
+    let root = jdix_store::source::nar_from_files([
         ("flake.lock", lock.as_bytes(), false),
         ("flake.nix", root_flake.as_bytes(), false),
     ])
@@ -207,6 +206,88 @@ fn a_plan_reads_a_large_input_from_its_file() {
     let (streamed, expected) = (install("streamed", *nar), install("bytes", loaded));
     assert_eq!(streamed.nar_hash, expected.nar_hash);
     assert!(fs::read(streamed.path.join("flake.nix")).unwrap() == flake);
+}
+
+#[test]
+fn a_plan_finds_a_renamed_input_without_its_exported_copy() {
+    let tarball = github_tarball(&big_flake());
+    let root_flake = r#"{
+      inputs.lib = { url = "github:demo/lib/REV"; flake = false; };
+      outputs = inputs: {
+        packages.x86_64-linux.default = derivation {
+          name = "demo"; system = "x86_64-linux"; builder = "/never";
+          src = map (name: builtins.path { path = inputs.lib; inherit name; }) [ "a" "b" ];
+        };
+      };
+    }"#
+    .replace("REV", REV);
+    let locked = crate::FlakeLocker::new(&root_flake, None)
+        .resolve(|_: &Request<'_>| Ok(io::Cursor::new(&tarball)))
+        .unwrap();
+    let lock = locked.lock();
+    let cache = Spooling::new();
+    let inputs = fetch(&cache, lock, &tarball).unwrap();
+    let root = jdix_store::source::nar_from_files([
+        ("flake.lock", lock.as_bytes(), false),
+        ("flake.nix", root_flake.as_bytes(), false),
+    ])
+    .unwrap();
+    let mut closure = inputs
+        .closure(&root, &sri(&root), "x86_64-linux", "default")
+        .unwrap();
+    // As evaluation leaves it for an input over 1 GiB.
+    let exported = std::mem::take(&mut closure.generated_sources);
+    assert_eq!(exported.len(), 2);
+    let planned = inputs.plan_sources(&closure).unwrap();
+    assert!(planned.keys().eq(exported.keys()));
+    for (path, nar) in planned {
+        assert!(matches!(nar, crate::sources::SourceNar::Archive(_)));
+        assert!(nar.is(&exported[&path]));
+    }
+}
+
+// Has files for downloads, but serves its entries only as streams.
+struct Streaming(Spooling);
+
+impl SourceCache for Streaming {
+    fn open(&self, hash: &str) -> io::Result<Option<Box<dyn io::Read + '_>>> {
+        self.0.open(hash)
+    }
+    fn store(&self, hash: &str, nar: &[u8]) -> io::Result<()> {
+        self.0.store(hash, nar)
+    }
+    fn spool(&self) -> Option<Spool> {
+        self.0.spool()
+    }
+    fn store_file(&self, hash: &str, nar: &File) -> io::Result<()> {
+        self.0.store_file(hash, nar)
+    }
+}
+
+#[test]
+fn a_large_entry_that_comes_as_a_stream_is_a_miss() {
+    let tarball = github_tarball(&big_flake());
+    let hash = hash_of(&tarball);
+    let lock = lock(&hash);
+    let cache = Streaming(Spooling::new());
+    let fetch = |ordinary| {
+        let accept = Accept {
+            ordinary,
+            ..Accept::AVAILABLE
+        };
+        FetchedSources::fetch_inner(&lock, digest(&lock), &cache, accept, 64, |_| {
+            Ok(io::Cursor::new(&tarball))
+        })
+        .unwrap()
+    };
+    for _ in 0..2 {
+        let inputs = fetch(1 << 20);
+        assert_eq!(inputs.downloads(), 1);
+        assert_eq!(inputs.source("lib").unwrap().nar_hash(), hash);
+    }
+    let inputs = fetch(LargeSource::MAX_NAR);
+    assert_eq!(inputs.downloads(), 0);
+    assert_eq!(inputs.source("lib").unwrap().nar_hash(), hash);
 }
 
 // A lock of "big" and "lib", which both come from GitHub.

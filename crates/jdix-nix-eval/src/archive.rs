@@ -300,10 +300,16 @@ pub(crate) fn on_worker_with<T: Send>(
     serve: impl FnOnce(),
 ) -> Result<T> {
     let progress = jdix_core::progress::context();
+    #[cfg(all(test, feature = "verified-sources"))]
+    let export = crate::eval::closure::TEST_EXPORT.get();
     std::thread::scope(|scope| {
         let worker = std::thread::Builder::new()
             .stack_size(limits.stack_bytes)
-            .spawn_scoped(scope, || jdix_core::progress::enter(progress.as_ref(), run))
+            .spawn_scoped(scope, || {
+                #[cfg(all(test, feature = "verified-sources"))]
+                crate::eval::closure::TEST_EXPORT.set(export);
+                jdix_core::progress::enter(progress.as_ref(), run)
+            })
             .map_err(|_| Error::Limit)?;
         serve();
         worker

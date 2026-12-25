@@ -1,6 +1,7 @@
 use super::directory::entry_kind;
 use super::{Eval, Head, Id, Thunk};
 use crate::bundle::{SourcePath, TreeId};
+use crate::eval::closure::copy_error;
 use crate::eval::context::{ArchiveCopy, FilteredCopy};
 use crate::eval::{Plain, StringBuffer};
 use crate::{Error, Result};
@@ -167,21 +168,13 @@ impl<'a> Eval<'a> {
         };
         // A final symlink keeps its own basename but contributes the
         // referred node's contents, unlike string interpolation.
-        let source_error = |err: io::Error| {
-            if let Some(error) = err
-                .get_ref()
-                .and_then(|error| error.downcast_ref::<Error>())
-            {
-                return error.clone();
+        let source_error = |err: io::Error| match err.kind() {
+            ErrorKind::QuotaExceeded => Error::Limit,
+            ErrorKind::NotFound => {
+                source.record_missing(&path);
+                Error::MissingSource(path.to_string())
             }
-            match err.kind() {
-                ErrorKind::QuotaExceeded => Error::Limit,
-                ErrorKind::NotFound => {
-                    source.record_missing(&path);
-                    Error::MissingSource(path.to_string())
-                }
-                _ => Error::InvalidSourcePath,
-            }
+            _ => copy_error(&err),
         };
         let mut filtered = None;
         let mut named = None;
