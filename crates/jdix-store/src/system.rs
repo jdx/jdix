@@ -243,10 +243,21 @@ pub fn is_system_store(path: &Path) -> bool {
     path.as_os_str() == STORE
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How often [guard] still admits a store in this thread, if limited.
+    pub(crate) static ADMITTED: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
 /// For an installer handed `store`: refuse every path under `/nix` except a
 /// valid [SystemStore], and say whether `store` is that store. A store
 /// outside `/nix` passes untouched, as before.
 pub(crate) fn guard(store: &Path) -> io::Result<bool> {
+    #[cfg(test)]
+    match ADMITTED.get() {
+        Some(0) => return Err(io::Error::other("not admitted")),
+        left => ADMITTED.set(left.map(|left| left - 1)),
+    }
     if !store.starts_with("/nix") {
         // Another spelling of /nix, as on a case-insensitive file system,
         // or a link to it, would skip these checks.

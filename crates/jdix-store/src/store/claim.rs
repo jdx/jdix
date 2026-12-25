@@ -573,6 +573,28 @@ fn open_unsealed(dir: &File, name: &CStr, stat: &rustix::fs::Stat) -> io::Result
     Ok(opened)
 }
 
+/// Refuse the directory at `name` in `dir`, which `stat` found there, if
+/// something is mounted on it. What is mounted there is not ours to change.
+fn same_mount(dir: &File, name: &CStr, stat: &rustix::fs::Stat) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    let same = {
+        // A path descriptor needs no access to the directory.
+        let entry = open_at(dir, name, OFlags::PATH | OFlags::DIRECTORY, Mode::empty())?;
+        same(&entry, stat)?;
+        crate::dirs::mount(dir)? == crate::dirs::mount(&entry)?
+    };
+    #[cfg(not(target_os = "linux"))]
+    let same = {
+        let _ = name;
+        crate::dirs::mount(dir)? == (false, stat.st_dev as u64)
+    };
+    if same {
+        Ok(())
+    } else {
+        Err(invalid("mount inside a tree to remove"))
+    }
+}
+
 /// Remove `stage`, a path directly in `store`, where the caller keeps everyone
 /// else out of it. A damaged object can be deeper than any that an install
 /// accepts, and must still go, as a stage that stays fails every install.
@@ -586,7 +608,7 @@ pub(super) fn remove_stage(store: &File, stage: &Path) -> io::Result<()> {
 /// followed, and every step is relative to a held directory. A subtree at
 /// [MAX_DEPTH] is moved up to the top of the tree and removed in a later
 /// pass, so a tree of any depth goes, while at most [MAX_DEPTH] descriptors
-/// are open at once.
+/// are open at once. Nothing on another mount is changed.
 fn remove_tree_at(dir: &File, name: &CStr) -> io::Result<()> {
     fn remove(
         top: &File,
@@ -603,6 +625,7 @@ fn remove_tree_at(dir: &File, name: &CStr) -> io::Result<()> {
         if FileType::from_raw_mode(stat.st_mode) != FileType::Directory {
             return rustix::fs::unlinkat(dir, name, AtFlags::empty()).map_err(errno);
         }
+        same_mount(dir, name, &stat)?;
         if depth >= MAX_DEPTH {
             // Nothing else writes in the tree: its claim is being finished
             // under the exclusive store lock, or its stage is locked. Moving a directory to another
@@ -634,6 +657,7 @@ fn remove_tree_at(dir: &File, name: &CStr) -> io::Result<()> {
     if FileType::from_raw_mode(stat.st_mode) != FileType::Directory {
         return rustix::fs::unlinkat(dir, name, AtFlags::empty()).map_err(errno);
     }
+    same_mount(dir, name, &stat)?;
     let top = open_unsealed(dir, name, &stat)?;
     // Each pass empties the top but for the subtrees it moved there, each
     // MAX_DEPTH levels shallower than it was.

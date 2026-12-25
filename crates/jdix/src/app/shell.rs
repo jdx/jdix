@@ -589,6 +589,16 @@ pub fn env(ctx: &Context, cmd: super::native::Env) -> Result<()> {
     if cmd.json {
         writeln!(out, "{}", captured.json())?;
     } else if cmd.zsh || cmd.fish {
+        if captured.hides_store() {
+            let line = match cmd.fish {
+                // Erasing it could delete a universal one of the user for good,
+                // and fish exports that one past a global one that isn't
+                // exported. An empty one counts as none.
+                true => "set -gx NIX_STORE",
+                false => "unset NIX_STORE",
+            };
+            writeln!(out, "{line}")?;
+        }
         for (name, value) in captured.exported(&cwd) {
             let line = match (cmd.fish, name.as_str()) {
                 (false, "PATH" | "XDG_DATA_DIRS") => format!(
