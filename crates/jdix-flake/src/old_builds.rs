@@ -228,7 +228,11 @@ pub(crate) fn auto_collect(
         // Without it, the next command looks again.
         let _ = stamp(root, now, due);
     }
-    deleted?;
+    match deleted {
+        // With little space it looks more often, but says this only once in a while.
+        Err(_) if due == Due::NotYet => {}
+        deleted => deleted?,
+    }
     Ok(collected)
 }
 
@@ -654,6 +658,8 @@ fn old(builds: &[Build], now: SystemTime) -> Vec<&Build> {
             let waits = build.doubtful || build.notes.is_empty();
             !build.live
                 && !build.unrecorded
+                // It can have been used after all others.
+                && !build.ahead
                 && !last.is(build)
                 && (!waits || build.unused_for(UNKNOWN_STAYS, now))
         })
@@ -1021,6 +1027,10 @@ mod tests {
             root.build("a", 40, &[("a", 40)]);
             root.check(&[]);
             root.build("b", 40, &[("b", 40)]);
+            if ahead {
+                root.check(&[&earlier]);
+                continue;
+            }
             root.check(&[&doubtful, &earlier]);
             root.see(&doubtful, 6);
             root.check(&[&earlier]);
@@ -1246,6 +1256,32 @@ mod tests {
     }
 
     #[test]
+    fn the_automatic_collection_repeats_an_error_only_after_the_interval() {
+        let root = Root::new();
+        let old = root.build("old", 50, &[("a", 50)]);
+        root.build("other", 1, &[]);
+        root.record("other", "{");
+        let policy = AutoGcPolicy {
+            min_free: 1000,
+            ..AutoGcPolicy::default()
+        };
+        let fails = |seconds| {
+            let now = root.now + Duration::from_secs(seconds);
+            match auto_collect(&root.path, &policy, now, Some(0)) {
+                Ok(collected) => {
+                    assert_eq!(collected.deleted, 0);
+                    false
+                }
+                Err(err) => err.to_string().starts_with("cannot read "),
+            }
+        };
+        assert!(fails(60));
+        assert!(!fails(120) && !fails(DAY));
+        assert!(fails(DAY + 60) && !fails(DAY + 120));
+        assert!(old.exists());
+    }
+
+    #[test]
     fn the_automatic_collection_can_be_turned_off() {
         let root = Root::new();
         let old = root.build("old", 50, &[("a", 50)]);
@@ -1345,12 +1381,20 @@ mod tests {
         root.build("new", 40, &[("a", 40)]);
         let old = root.build("old", 60, &[("a", 60)]);
         let note = File::open(future.join(format!("used-{}", digest("a")))).unwrap();
-        let time = root.now + Duration::from_secs(DAY);
+        let time = root.now + Duration::from_secs(100 * DAY);
         note.set_modified(time).unwrap();
         root.check(&[&old]);
-        // It doesn't stay forever.
-        root.see(&future, 7);
-        root.check(&[&old, &future]);
+        // It can be the last one all the same. The automatic collection doesn't ask that.
+        root.see(&future, 30);
+        root.check(&[&old]);
+        root.looked();
+        let policy = AutoGcPolicy {
+            grace_secs: 45 * DAY,
+            ..AutoGcPolicy::default()
+        };
+        assert_eq!(root.auto_with(&policy, 0, None), 1);
+        assert_eq!(root.auto(1, None), 2);
+        assert!(!old.exists() && !future.exists());
     }
 
     #[test]
