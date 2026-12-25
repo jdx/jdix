@@ -563,6 +563,9 @@ fn send_once(
     max_redirects: u32,
     max_redirects_will_error: bool,
 ) -> io::Result<ureq::http::Response<ureq::Body>> {
+    if needs_thread(agent, url, max_redirects) {
+        check_thread(url)?;
+    }
     match body {
         Some(body) => {
             let mut req = agent
@@ -590,6 +593,35 @@ fn send_once(
         }
     }
     .map_err(|err| download_error(url, err))
+}
+
+/// Whether ureq may look up the name of a proxy on a new thread. It does so if there
+/// is a timeout for that. A redirect that it follows can lead from a host without the
+/// proxy to one with it.
+fn needs_thread(agent: &Agent, url: &str, max_redirects: u32) -> bool {
+    let config = agent.config();
+    let Some(proxy) = config.proxy() else {
+        return false;
+    };
+    let direct = || url.parse().is_ok_and(|uri| proxy.is_no_proxy(&uri));
+    config.timeouts().connect.is_some() && (max_redirects > 0 || !direct())
+}
+
+/// ureq panics if the system refuses it a thread, so find out before that.
+fn check_thread(url: &str) -> io::Result<()> {
+    match std::thread::Builder::new().spawn(|| {}) {
+        Ok(thread) => {
+            let _ = thread.join();
+            Ok(())
+        }
+        Err(err) => Err(io::Error::new(
+            err.kind(),
+            format!(
+                "unable to download '{}': the system allows no further thread: {err}",
+                redact_url(url)
+            ),
+        )),
+    }
 }
 
 fn request_retrying(
@@ -1423,6 +1455,29 @@ mod tests {
             }
         });
         (port, seen)
+    }
+
+    #[test]
+    fn a_thread_is_only_needed_to_look_up_a_proxy() {
+        let proxy = Proxy {
+            url: "http://127.0.0.1:9".into(),
+            no_proxy: vec!["direct.example".into()],
+        };
+        let agent = |timeout, proxy| new_agent(timeout, RootCerts::WebPki, proxy).unwrap();
+        let (direct, proxied) = ("https://direct.example/a", "https://a.example/a");
+        for (timeout, proxy, url, redirects, needed) in [
+            (5, Some(&proxy), proxied, 0, true),
+            (5, Some(&proxy), proxied, 5, true),
+            (5, Some(&proxy), direct, 0, false),
+            // It can redirect to a host that goes through the proxy.
+            (5, Some(&proxy), direct, 5, true),
+            // Without a timeout, the lookup is on the same thread.
+            (0, Some(&proxy), proxied, 5, false),
+            (5, None, proxied, 5, false),
+        ] {
+            let found = needs_thread(&agent(timeout, proxy), url, redirects);
+            assert_eq!(found, needed, "{timeout} {url} {redirects}");
+        }
     }
 
     #[test]
