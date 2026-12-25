@@ -284,6 +284,32 @@ fn retry_after_detach_preserves_survivor_age_and_obeys_a_new_owner() -> io::Resu
 }
 
 #[test]
+fn a_leftover_that_stays_does_not_block_a_recovery() -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    if rustix::process::geteuid().is_root() {
+        // Root can remove it.
+        return Ok(());
+    }
+    let tmp = tempfile::tempdir()?;
+    let store = interrupted(tmp.path(), "purged")?;
+    let registry = Registry::open(&store)?;
+    let journal = store.join(RECORD);
+    assert!(journal.try_exists()?);
+    let left = store.join(".tmpAb12Cd");
+    fs::write(&left, "")?;
+    let cache = package();
+    let recovery = || registry.reclaim(&cache.client, 2, 0, 0, || Ok(vec![]));
+    fs::set_permissions(&store, fs::Permissions::from_mode(0o500))?;
+    let result = recovery();
+    fs::set_permissions(&store, fs::Permissions::from_mode(0o700))?;
+    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+    assert!(left.try_exists()? && !journal.try_exists()?);
+    recovery()?;
+    assert!(!left.try_exists()?);
+    Ok(())
+}
+
+#[test]
 fn prepared_removal_does_not_outlive_a_new_pin() -> io::Result<()> {
     let tmp = tempfile::tempdir()?;
     let store = interrupted(tmp.path(), "prepared")?;

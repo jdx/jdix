@@ -135,7 +135,9 @@ impl Registry {
         external_roots: impl FnOnce() -> io::Result<Vec<Root<'a>>>,
     ) -> io::Result<Reclaimed> {
         let observation = self.observation()?;
-        // The store may have become one that a fresh open refuses.
+        // The store may have become one that a fresh open refuses. Finishing a
+        // committed removal writes too, so its journal then stays until the
+        // store is admitted again.
         crate::system::guard(&self.store)?;
         let store = observation.activity.file();
         check_directory(store, &self.store)?;
@@ -146,6 +148,7 @@ impl Registry {
         // even if another install has since left a missing proof. Only the
         // fully verified live snapshot below can authorize a new detach.
         Journal::recover_pending(store, &parent, &registry, client)?;
+        store::clear_temporary(&self.store)?;
         store::clear_stages(&self.store)?;
         inventory::clear_pending(&registry)?;
 

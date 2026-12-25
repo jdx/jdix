@@ -666,6 +666,67 @@ fn a_store_that_is_no_longer_admitted_is_not_cleaned() {
     assert!(!left.exists() && !stage.exists());
 }
 
+const MOUNTED: &str = "TEST_STORE_MOUNTED_STAGE";
+
+// Runs inside the mount namespace that bwrap sets up.
+#[test]
+#[ignore = "run by a_mount_inside_a_stage_keeps_its_contents"]
+fn mounted_stage_child() {
+    let store = std::path::PathBuf::from(std::env::var_os(MOUNTED).unwrap());
+    let error = crate::store::clear_stages(&store).unwrap_err();
+    assert!(error.to_string().contains("mount inside"), "{error}");
+}
+
+// Needs bwrap and user namespaces, and skips without them.
+#[test]
+fn a_mount_inside_a_stage_keeps_its_contents() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
+    // Also where the removal would first move a deep directory.
+    for depth in [0, 1, crate::nar::MAX_DEPTH - 1, crate::nar::MAX_DEPTH + 2] {
+        let (temp, store, _registry) = setup();
+        let stage = store.join(format!("{STAGE_PREFIX}{}", "a".repeat(24)));
+        let mut target = stage.clone();
+        target.extend(std::iter::repeat_n("d", depth));
+        fs::create_dir_all(&target).unwrap();
+        let mounted = temp.path().join("mounted");
+        fs::create_dir(&mounted).unwrap();
+        fs::write(mounted.join("file"), "data").unwrap();
+        fs::set_permissions(&mounted, fs::Permissions::from_mode(0o750)).unwrap();
+        let bwrap = |args: &[&std::ffi::OsStr]| {
+            Command::new("bwrap")
+                .args(["--dev-bind", "/", "/"])
+                .args(args)
+                .env(MOUNTED, &store)
+                .status()
+        };
+        if !bwrap(&["--".as_ref(), "true".as_ref()]).is_ok_and(|status| status.success()) {
+            eprintln!("skipped: bwrap cannot create a mount namespace here");
+            return;
+        }
+        let exe = std::env::current_exe().unwrap();
+        let test = module_path!().split_once("::").unwrap().1;
+        let status = bwrap(&[
+            "--bind".as_ref(),
+            mounted.as_os_str(),
+            target.as_os_str(),
+            "--".as_ref(),
+            exe.as_os_str(),
+            "--exact".as_ref(),
+            format!("{test}::mounted_stage_child").as_ref(),
+            "--ignored".as_ref(),
+            "--quiet".as_ref(),
+        ]);
+        assert!(status.unwrap().success(), "{depth}");
+        assert_eq!(fs::read(mounted.join("file")).unwrap(), b"data");
+        let mode = mounted.metadata().unwrap().permissions().mode();
+        assert_eq!(mode & 0o7777, 0o750);
+        // Without the mount, it goes.
+        crate::store::clear_stages(&store).unwrap();
+        assert!(!stage.exists());
+    }
+}
+
 #[test]
 fn an_anonymous_file_leaves_no_name() {
     let (_temp, store, _registry) = setup();

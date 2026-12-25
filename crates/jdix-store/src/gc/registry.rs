@@ -380,9 +380,9 @@ impl Registry {
     fn observation(&self) -> io::Result<Observation<'_>> {
         let activity = StoreLock::try_exclusive(store::open_private(&self.store)?)?;
         // An observation may still read a store that a fresh open refuses, but
-        // not change it.
+        // not change it. What stays is refused where it matters.
         if crate::system::guard(&self.store).is_ok() {
-            store::clear_temporary(&self.store)?;
+            let _ = store::clear_temporary(&self.store);
         }
         Ok(Observation {
             registry: self,
