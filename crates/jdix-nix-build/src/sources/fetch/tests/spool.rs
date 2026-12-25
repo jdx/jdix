@@ -643,6 +643,29 @@ fn a_large_download_does_not_replace_a_cached_input_beside_an_ordinary_one() {
     }
 }
 
+/// As when it was refused for its size.
+#[test]
+fn a_large_input_that_cannot_be_stored_costs_what_an_ordinary_one_can() {
+    let trees = [
+        ("a", sized_flake(30 << 18, b"")),
+        ("s", sized_flake(9 << 18, b"")),
+    ];
+    let lock = lock_of(&trees);
+    let mut cache = Spooling::new();
+    cache.fails = Some((io::ErrorKind::StorageFull, 10 << 18));
+    let accept = Accept {
+        nar_bytes: 32 << 18,
+        ordinary: 22 << 18,
+        ..Accept::AVAILABLE
+    };
+    let inputs =
+        FetchedSources::fetch_inner(&lock, digest(&lock), &cache, accept, 64, serve(&trees))
+            .unwrap();
+    let found = inputs.unavailable();
+    assert!(found["a"].contains("no room in /cache"), "{found:?}");
+    assert!(inputs.source("s").is_ok(), "{found:?}");
+}
+
 /// A cache in which one entry looks large until it is opened for the second time.
 struct Replaced {
     cache: Spooling,
