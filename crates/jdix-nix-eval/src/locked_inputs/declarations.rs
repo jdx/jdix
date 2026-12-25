@@ -821,12 +821,21 @@ fn cache_hint(expr: &Expr) -> bool {
 
 // Settings for the command line, downloads and builds. None of them can change
 // what a flake evaluates to, so a literal value passes through unread, and the
-// caller may report it as ignored.
-const INERT_SETTINGS: [&str; 15] = [
+// caller may report it as ignored. No other name is ever reported.
+const INERT_SETTINGS: [&str; 24] = [
+    // Native evaluation never builds a derivation to import it.
+    "allow-import-from-derivation",
+    "bash-prompt",
+    "bash-prompt-prefix",
+    "bash-prompt-suffix",
     "builders-use-substitutes",
+    "commit-lock-file-summary",
     "connect-timeout",
     "cores",
     "download-attempts",
+    // A caller may offer these and the other caches and keys to the user.
+    "extra-substituters",
+    "extra-trusted-public-keys",
     "fallback",
     "http-connections",
     "keep-derivations",
@@ -836,9 +845,17 @@ const INERT_SETTINGS: [&str; 15] = [
     "max-jobs",
     "max-silent-time",
     "stalled-download-timeout",
+    "substituters",
     "timeout",
+    "trusted-public-keys",
     "warn-dirty",
 ];
+
+/// `name` as [crate::verified::ResolvedInstallable::ignored_nix_config] holds
+/// it, if it is the name of a setting that can be reported there.
+pub fn ignored_setting(name: &str) -> Option<&'static str> {
+    INERT_SETTINGS.iter().find(|inert| **inert == name).copied()
+}
 
 // A string, an integer, `true` or `false`: nothing to evaluate.
 fn literal_scalar(expr: &Expr) -> bool {
@@ -853,25 +870,20 @@ fn literal_scalar(expr: &Expr) -> bool {
 // evaluates to. Do not evaluate, store or relay any of these values. Only the
 // static names are safe to expose in diagnostics, even for a verified source.
 fn inert_setting(name: &str, value: &Expr) -> Option<&'static str> {
-    Some(match (name, value) {
-        ("extra-substituters", hint) if cache_hint(hint) => "extra-substituters",
-        ("extra-trusted-public-keys", hint) if cache_hint(hint) => "extra-trusted-public-keys",
-        // Neither changes evaluation. A caller may offer them to the user.
-        ("substituters", hint) if cache_hint(hint) => "substituters",
-        ("trusted-public-keys", hint) if cache_hint(hint) => "trusted-public-keys",
-        ("bash-prompt", Expr::String(_)) => "bash-prompt",
-        ("bash-prompt-prefix", Expr::String(_)) => "bash-prompt-prefix",
-        ("bash-prompt-suffix", Expr::String(_)) => "bash-prompt-suffix",
-        ("commit-lock-file-summary", Expr::String(_)) => "commit-lock-file-summary",
-        // Native evaluation never builds a derivation to import it.
-        ("allow-import-from-derivation", Expr::Var(flag, _)) if flag == "false" => {
-            "allow-import-from-derivation"
-        }
-        (name, hint) if literal_scalar(hint) => {
-            INERT_SETTINGS.iter().find(|inert| **inert == name)?
-        }
-        _ => return None,
-    })
+    let name = ignored_setting(name)?;
+    let literal = match name {
+        "extra-substituters"
+        | "extra-trusted-public-keys"
+        | "substituters"
+        | "trusted-public-keys" => cache_hint(value),
+        "bash-prompt"
+        | "bash-prompt-prefix"
+        | "bash-prompt-suffix"
+        | "commit-lock-file-summary" => matches!(value, Expr::String(_)),
+        "allow-import-from-derivation" => matches!(value, Expr::Var(flag, _) if flag == "false"),
+        _ => literal_scalar(value),
+    };
+    literal.then_some(name)
 }
 
 // The root's settings could apply, so refuse one that jdix would have to obey.

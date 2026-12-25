@@ -38,9 +38,9 @@ pub const MAX_LOCK_BYTES: usize = 256 * 1024;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-pub use declarations::reconcile;
 #[cfg(feature = "verified-sources")]
 pub(crate) use declarations::{Replaced, output_argument_names, requests_submodules};
+pub use declarations::{ignored_setting, reconcile};
 pub use download::{canonical_download_url, names_archive, same_download_url, same_typed_url};
 #[cfg(feature = "verified-sources")]
 pub use fetch::{AvailablePins, fetch_available_pins, fetch_available_pins_with};

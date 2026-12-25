@@ -27,7 +27,7 @@ const scenarios: Scenario[] = [
     copy: "Use an existing flake.nix and flake.lock directly — no Nix installation, no nix-daemon, no root, and no ./result clutter in your checkout. Prebuilt inputs come from cache.nixos.org with verified signatures; anything uncached builds in a local sandbox.",
     link: "/guides/flakes",
     linkText: "Explore flake workflows",
-    badge: "rootless · ~/.local/share/jdix",
+    badge: "rootless · ~/.jdix",
     lines: [
       { kind: "cmd", text: "git clone https://github.com/oxalica/nil && cd nil" },
       { kind: "cmd", text: "jdix dev -- cargo test" },

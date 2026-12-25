@@ -858,6 +858,8 @@ fn imports_keep_the_links_nixos_makes_to_the_system() {
         "/run/systemd/resolve/stub-resolv.conf",
         "/run/systemd/resolve/resolv.conf",
         "/run/opengl-driver/share/egl/egl_external_platform.d/",
+        "/etc/environment",
+        "../../../etc/environment",
     ] {
         let root = store_root();
         let store = SystemStore::open_in(root.path()).unwrap();
