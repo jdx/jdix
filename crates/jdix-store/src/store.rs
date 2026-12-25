@@ -520,13 +520,14 @@ fn replace_object<R: Read>(
     let staged = stage_one(object, name, &links, fetch, &budget, batched)?;
     flush_device(&store_dir, batched)?;
 
-    if path.symlink_metadata()?.is_dir() {
+    fingerprint::forget_one(store, name)?;
+    let new = staged.tree.symlink_metadata()?;
+    let old = path.symlink_metadata()?;
+    if old.is_dir() {
         // Moving a directory to another parent needs write access to it, and
         // on macOS 15 any move does.
         fs::set_permissions(&path, fs::Permissions::from_mode(0o700))?;
     }
-    fingerprint::forget_one(store, name)?;
-    let new = staged.tree.symlink_metadata()?;
     let replaced = match swap_staged(staged, &path, &store_dir) {
         Ok(result) => result,
         Err(staged) => {
@@ -543,6 +544,10 @@ fn replace_object<R: Read>(
         return Ok(Replaced {
             unsynced: Some(error),
         });
+    }
+    if old.is_dir() {
+        // Seal it again. It is damaged either way.
+        let _ = fs::set_permissions(&path, old.permissions());
     }
     Err(error)
 }
@@ -593,7 +598,7 @@ fn move_aside(
 ) -> io::Result<()> {
     let old = Stage::new(links.store, 40)?;
     let aside = old.dir.path().join("old");
-    fs::rename(path, &aside)?;
+    jdix_core::sealed::rename(path, &aside)?;
     let admit = || {
         #[cfg(test)]
         if REPLACING.get() == Replacing::FailMove {
@@ -611,7 +616,7 @@ fn move_aside(
         admit,
     );
     if published.is_err() && path.symlink_metadata().is_err() {
-        fs::rename(&aside, path)?;
+        jdix_core::sealed::rename(&aside, path)?;
     }
     let Stage { dir, lock: _lock } = old;
     let _ = claim::remove_stage(store_dir, &dir.keep());

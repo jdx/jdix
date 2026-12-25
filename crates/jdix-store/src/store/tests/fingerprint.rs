@@ -1257,6 +1257,8 @@ fn a_damaged_object_is_replaced_only_by_a_verified_one() {
     let stays = || {
         assert_eq!(fs::read(&bin).unwrap(), b"DATA");
         assert_eq!(fs::read_dir(&fixture.store).unwrap().count(), 1);
+        let mode = fixture.object().metadata().unwrap().mode();
+        assert_eq!(mode & 0o777, 0o555);
         assert!(fixture.install().is_err());
     };
     let bad: [Fetch; 4] = [&no_narinfo, &no_archive, &cut, &unsigned];
