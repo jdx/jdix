@@ -48,17 +48,25 @@ impl ReferenceCache for Kept {
         key: &str,
         record: &str,
         nar_hash: &str,
-        source: Option<&PinnedArchive>,
+        source: &PinnedArchive,
     ) -> io::Result<()> {
         if self.full {
             return Err(io::ErrorKind::StorageFull.into());
         }
-        if let Some(source) = source {
-            std::fs::write(self.path(nar_hash), source.nar()?)?;
-        }
-        assert!(self.path(nar_hash).exists());
+        std::fs::write(self.path(nar_hash), source.nar()?)?;
         self.records.borrow_mut().insert(key.into(), record.into());
         Ok(())
+    }
+
+    fn renew(&self, key: &str, old: &str, new: &str, nar_hash: &str) -> io::Result<()> {
+        assert!(self.path(nar_hash).exists());
+        let replaced = self.records.borrow_mut().insert(key.into(), new.into());
+        assert_eq!(replaced.as_deref(), Some(old));
+        Ok(())
+    }
+
+    fn dir(&self) -> Option<&Path> {
+        Some(self.dir.path())
     }
 }
 
@@ -254,6 +262,67 @@ fn what_is_damaged_or_foreign_is_not_used() {
 }
 
 #[test]
+fn a_commit_with_other_contents_than_before_is_an_error() {
+    let fixed = format!("github:o/x/{REV_A}");
+    for reference in ["github:o/x", &fixed] {
+        let mut fake = github();
+        let cache = Kept::new();
+        let first = fetch_flake_with(reference, &cache, false, |r| fake.send(r)).unwrap();
+        let old = first.fetched.nar_hash;
+        let records = cache.records.borrow().clone();
+        // The server has something else for it now.
+        fake.github("o", "x", REV_A, &[("flake.nix", FLAKE)]);
+        // The source that is there is still right.
+        let found = fetch_flake_with(reference, &cache, false, |r| fake.send(r)).unwrap();
+        assert_eq!(found.fetched.nar_hash, old);
+
+        let new = fetch_flake(reference, |r| fake.send(r)).unwrap().nar_hash;
+        for damage in [true, false] {
+            match damage {
+                true => std::fs::write(cache.path(&old), "damaged").unwrap(),
+                false => std::fs::remove_file(cache.path(&old)).unwrap(),
+            }
+            cache.records.replace(records.clone());
+            let err = fetch_flake_with(reference, &cache, false, |r| fake.send(r));
+            let err = err.err().unwrap().to_string();
+            let dir = cache.dir.path().display().to_string();
+            for part in [&old, &new, &dir] {
+                assert!(err.contains(part), "{err}");
+            }
+            assert_eq!(*cache.records.borrow(), records);
+            assert!(!cache.path(&new).exists());
+        }
+        // The user can name the new contents, but no others.
+        let pinned = |hash: &str| {
+            let hash = hash.replace('+', "%2B").replace('/', "%2F");
+            let pinned = format!("{reference}?narHash={hash}");
+            fetch_flake_with(&pinned, &cache, false, |r| fake.send(r))
+        };
+        for wrong in [&old, &sri(b"other")] {
+            let err = pinned(wrong).err().unwrap().to_string();
+            assert!(err.contains("SHA-256 mismatch"), "{err}");
+            assert_eq!(*cache.records.borrow(), records);
+        }
+        let found = pinned(&new).unwrap();
+        assert_eq!((found.kept, found.fetched.nar_hash), (None, new.clone()));
+        assert!(
+            cache
+                .records
+                .borrow()
+                .values()
+                .all(|now| now.contains(&new))
+        );
+        let found = fetch_flake_with(reference, &cache, true, refused).unwrap();
+        assert_eq!(found.fetched.nar_hash, new);
+        cache.records.replace(records);
+        // A damaged record says nothing, so this is a first download.
+        cache.edit(|record| record.replace("sha256-", "sha256-x"));
+        let found = fetch_flake_with(reference, &cache, false, |r| fake.send(r)).unwrap();
+        assert_eq!((found.kept, found.fetched.nar_hash), (None, new));
+    }
+}
+
+#[test]
 fn a_cache_that_cannot_store_stops_nothing() {
     let fake = github();
     let mut cache = Kept::new();
@@ -309,6 +378,11 @@ fn references_with_a_secret_are_not_kept() {
     for url in [
         "https://user:hunter2@example.com/x.tar.gz",
         "https://example.com/x.tar.gz?key=hunter2",
+        // Messages show these, but nothing says what they are for this server.
+        "https://example.com/x.tar.gz?service=hunter2",
+        "https://example.com/x.tar.gz?host=hunter2&ref=main",
+        "https://example.com/x.tar.gz?ref=main&ref=main;service=hunter2",
+        "http://example.com/x.tar.gz",
     ] {
         fake.bodies
             .insert(url.into(), github_tarball(REV_A, files, TIME));
@@ -317,6 +391,27 @@ fn references_with_a_secret_are_not_kept() {
         assert!(cache.records.borrow().is_empty(), "{url}");
         assert_eq!(std::fs::read_dir(cache.dir.path()).unwrap().count(), 0);
         assert!(fetch_flake_with(url, &cache, true, refused).is_err());
+    }
+}
+
+#[test]
+fn an_archive_with_known_parameters_is_kept() {
+    let url = "https://example.com/x.tar.gz?ref=main&sha=1";
+    let mut fake = Fake::default();
+    let files: &[(&str, &[u8])] = &[("flake.nix", FLAKE)];
+    fake.bodies
+        .insert(url.into(), github_tarball(REV_A, files, TIME));
+    let cache = Kept::new();
+    let first = fetch_flake_with(url, &cache, false, |r| fake.send(r)).unwrap();
+    let found = fetch_flake_with(url, &cache, true, refused).unwrap();
+    same(&found, &first.fetched);
+    // Neither the URL nor what the server's link adds to it is in the record.
+    let link = format!("https://example.com/x-1.tar.gz?rev={REV_B}&service=hunter2");
+    fake.links = Some(format!("<{link}>; rel=\"immutable\""));
+    let cache = Kept::new();
+    fetch_flake_with(url, &cache, false, |r| fake.send(r)).unwrap();
+    for record in cache.records.borrow().values() {
+        assert!(!record.contains("hunter2") && !record.contains("example.com"));
     }
 }
 

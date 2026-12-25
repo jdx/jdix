@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::fs::File;
 use std::io::{self, Read};
+use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const VERSION: u64 = 1;
@@ -30,15 +31,26 @@ pub trait ReferenceCache {
     /// the file unchanged while it is in use, but it can lose its name.
     fn source(&self, nar_hash: &str) -> Option<File>;
 
-    /// Replace what is stored under `key`. Without a `source`, the one with this hash is
-    /// already there. An error stops nothing: it becomes [RemoteFlake::not_kept].
+    /// Replace what is stored under `key`. An error stops nothing: it becomes
+    /// [RemoteFlake::not_kept].
     fn store(
         &self,
         key: &str,
         record: &str,
         nar_hash: &str,
-        source: Option<&PinnedArchive>,
+        source: &PinnedArchive,
     ) -> io::Result<()>;
+
+    /// Replace the record `old` under `key`. Both are for the source with this hash. Another
+    /// process can have changed the cache since `old` was read, so change nothing if the
+    /// record is another one now, and don't keep it if the source is gone. An error is like
+    /// one of [store](Self::store).
+    fn renew(&self, key: &str, old: &str, new: &str, nar_hash: &str) -> io::Result<()>;
+
+    /// The directory that the user can delete to start again, for an error message.
+    fn dir(&self) -> Option<&Path> {
+        None
+    }
 }
 
 /// The result of [fetch_flake_with].
@@ -72,8 +84,9 @@ pub struct KeptSource {
 ///
 /// The kept source must match the hash that was recorded when it was downloaded, and any
 /// `narHash` in the reference. A record or source that is damaged or does not belong to the
-/// reference counts as missing. References with a password or an unknown query parameter
-/// are not kept.
+/// reference counts as missing. But if its commit is downloaded again and has other
+/// contents than the record says, that is an error. References with a password or an
+/// unknown query parameter are not kept, and neither is a URL without HTTPS.
 pub fn fetch_flake_with<R: Read>(
     reference: &str,
     cache: &dyn ReferenceCache,
@@ -91,9 +104,13 @@ pub fn fetch_flake_with<R: Read>(
             _ => {}
         }
     }
+    let text = key.as_deref().and_then(|key| cache.record(key));
     let record = key
         .as_deref()
-        .and_then(|key| Record::parse(&cache.record(key)?, key));
+        .zip(text.as_deref())
+        .and_then(|(key, text)| Record::parse(text, key));
+    // The server says what the reference is at some time after this.
+    let checked = SystemTime::now();
     let fixed = is_commit(optional(&original, "rev")) && !is_archive(&original);
     let done = |source: Source, kept: Option<SystemTime>, not_kept| {
         Ok(RemoteFlake {
@@ -113,30 +130,36 @@ pub fn fetch_flake_with<R: Read>(
     let mut now = original.clone();
     if !offline && key.is_some() && !is_archive(&original) {
         look_up(&mut send, &mut now, &label)?;
-        if let (Some(key), Some(record)) = (&key, &record)
-            && is_commit(optional(&now, "rev"))
-            && optional(&record.extra, "rev").or(optional(&original, "rev"))
-                == optional(&now, "rev")
-            && let Some(mut source) = record.open(cache, &original)
-        {
-            // Another branch can be the default one now, or none.
-            if optional(&now, "type") == Some("git") {
-                match now.get("ref") {
-                    Some(name) => source.locked.insert("ref".into(), name.clone()),
-                    None => source.locked.remove("ref"),
-                };
-            }
-            let checked = SystemTime::now();
-            let stored = Record::new(&original, &source, checked)
-                .map(|record| cache.store(key, &record.render(key), &source.nar_hash, None));
-            return done(source, Some(checked), stored.and_then(Result::err));
+    }
+    // What the record says about the same commit.
+    let same = record.as_ref().filter(|record| {
+        let recorded = optional(&record.extra, "rev").or(optional(&original, "rev"));
+        let rev = optional(&now, "rev");
+        !is_archive(&original) && is_commit(rev) && recorded == rev
+    });
+    if !offline
+        && let (Some(key), Some(old), Some(record)) = (&key, &text, same)
+        && let Some(mut source) = record.open(cache, &original)
+    {
+        // Another branch can be the default one now, or none.
+        if optional(&now, "type") == Some("git") {
+            match now.get("ref") {
+                Some(name) => source.locked.insert("ref".into(), name.clone()),
+                None => source.locked.remove("ref"),
+            };
         }
+        let stored = Record::new(&original, &source, checked)
+            .map(|record| cache.renew(key, old, &record.render(key), &source.nar_hash));
+        return done(source, Some(checked), stored.and_then(Result::err));
     }
     let source = resolve_source(&mut send, &now, limits(), None, &label)?;
+    // A hash in the reference says what the contents have to be. It was checked now.
+    if let Some(record) = same.filter(|_| !original.contains_key("narHash")) {
+        record.check_same(&source.nar_hash, cache.dir(), &label)?;
+    }
     let stored = key.as_deref().and_then(|key| {
-        let record = Record::new(&original, &source, SystemTime::now())?;
-        let archive = Some(&source.archive);
-        Some(cache.store(key, &record.render(key), &source.nar_hash, archive))
+        let record = Record::new(&original, &source, checked)?;
+        Some(cache.store(key, &record.render(key), &source.nar_hash, &source.archive))
     });
     done(source, None, stored.and_then(Result::err))
 }
@@ -204,9 +227,27 @@ fn key(original: &Attrs) -> Option<String> {
     Some(sorted(key).to_string())
 }
 
-// Whether nothing in this URL is hidden in messages, such as a password.
+// The query parameters of an archive or its immutable link that are known to select the
+// source and hold no secret. Messages show some more.
+const KNOWN: [&str; 7] = [
+    "dir",
+    "lastModified",
+    "narHash",
+    "ref",
+    "rev",
+    "revCount",
+    "sha",
+];
+
+// Whether a source of this URL can be kept. There must be no password in it, and nothing
+// that could be one.
 fn is_public(url: &str) -> bool {
-    url.starts_with("https://") && redact::url(url) == url
+    let query = url.split_once('?').map_or("", |(_, query)| query);
+    // Some servers also separate parameters with a semicolon.
+    let known = !query.contains(';')
+        && reference::parameters(url, query)
+            .is_ok_and(|all| all.iter().all(|param| KNOWN.contains(&&*param.name)));
+    known && url.starts_with("https://") && redact::url(url) == url
 }
 
 // The part of the locked attributes that the reference itself has.
@@ -294,6 +335,27 @@ impl Record {
             extra: body["locked"].as_object()?.clone(),
         };
         record.is_valid().then_some(record)
+    }
+
+    // A commit always has the same contents.
+    fn check_same(
+        &self,
+        nar_hash: &str,
+        dir: Option<&Path>,
+        label: &str,
+    ) -> Result<(), BuildError> {
+        let recorded = optional(&self.extra, "narHash").unwrap_or_default();
+        if recorded == nar_hash {
+            return Ok(());
+        }
+        let rev = optional(&self.extra, "rev").map_or(String::new(), |rev| format!(" {rev}"));
+        let dir = dir.map_or("the cache".into(), |dir| {
+            format!("'{}'", printable_text(&dir.display().to_string()))
+        });
+        Err(BuildError::Invalid(format!(
+            "'{label}': commit{rev} has other contents than when it was downloaded before: \
+             expected {recorded}, got {nar_hash}; if you trust the new contents, delete {dir}"
+        )))
     }
 
     // The source, if it is all there.
