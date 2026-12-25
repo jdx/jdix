@@ -7,6 +7,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.5.0](https://github.com/jdx/jdix/compare/jdix-nix-build-v1.4.0...jdix-nix-build-v1.5.0) - 2026-12-25
+
+### Added
+
+- *(build)* run the builder of fixed outputs that jdix cannot fetch ([#1002](https://github.com/jdx/jdix/pull/1002))
+
+### Fixed
+
+- *(nix-build)* let builders write to pipes ([#1055](https://github.com/jdx/jdix/pull/1055))
+- *(store)* install packages with systemd's link to /etc/environment ([#1046](https://github.com/jdx/jdix/pull/1046))
+- *(nix-build)* run the measured Yarn 3 fetchers behind a proxy ([#1044](https://github.com/jdx/jdix/pull/1044))
+- *(nix-build)* keep local builds that 1.4.0 made with its own fetchers ([#1042](https://github.com/jdx/jdix/pull/1042))
+- *(nix-build)* build ordinary derivations that list impureEnvVars ([#1043](https://github.com/jdx/jdix/pull/1043))
+- *(nix-build)* keep private Go modules and the user's proxy in network builders ([#1040](https://github.com/jdx/jdix/pull/1040))
+- *(nix-build)* keep network builders on Linux away from this machine ([#1036](https://github.com/jdx/jdix/pull/1036))
+- *(nix-build)* say early what a builder with network access needs ([#1034](https://github.com/jdx/jdix/pull/1034))
+- *(relocate)* keep the names of store paths, whose ends programs can share ([#1035](https://github.com/jdx/jdix/pull/1035))
+- *(nix-build)* give fixed-output builders on macOS only TCP over IPv4 ([#1032](https://github.com/jdx/jdix/pull/1032))
+- *(store)* install packages on macOS 15 ([#1033](https://github.com/jdx/jdix/pull/1033))
+- *(cli)* start builders with network access only for trusted projects in jdix env ([#1028](https://github.com/jdx/jdix/pull/1028))
+- *(nix-runtime)* start Bubblewrap with only the descriptors it needs ([#1022](https://github.com/jdx/jdix/pull/1022))
+- *(nix-build)* set a build's umask on hosts without /bin/sh ([#1018](https://github.com/jdx/jdix/pull/1018))
+- *(nix-build)* refuse the system calls that Nix refuses to builders ([#1017](https://github.com/jdx/jdix/pull/1017))
+
+### Other
+
+- *(flake)* reuse saved evaluations that fetched pinned sources ([#1039](https://github.com/jdx/jdix/pull/1039))
+- *(nix-build)* build the child process helper of the unit tests only on Linux ([#1045](https://github.com/jdx/jdix/pull/1045))
+- *(jdix)* reuse the relocated copy of a local build ([#1038](https://github.com/jdx/jdix/pull/1038))
+- *(nix-build)* unpack large flake inputs in temporary files ([#1030](https://github.com/jdx/jdix/pull/1030))
+- *(real-flakes)* refresh the Linux scoreboard for jdix 1.4.0 ([#1029](https://github.com/jdx/jdix/pull/1029))
+- *(flake)* share the dev shell record between Linux and macOS ([#1027](https://github.com/jdx/jdix/pull/1027))
+- *(nix-build)* compile the sandbox tests again ([#1026](https://github.com/jdx/jdix/pull/1026))
+- *(build)* fetch npm, pnpm, Yarn Berry and Composer dependencies with their own builders ([#1006](https://github.com/jdx/jdix/pull/1006))
+
 ## [1.4.0](https://github.com/jdx/jdix/compare/jdix-nix-build-v1.3.0...jdix-nix-build-v1.4.0) - 2026-12-24
 
 ### Added
