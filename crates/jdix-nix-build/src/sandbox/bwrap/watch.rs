@@ -358,7 +358,13 @@ mod tests {
             "shell" => {
                 let script = std::mem::replace(&mut plan.args, vec!["-c".into()]).remove(1);
                 let checkout = Workspace::ReadOnly(fs::File::open(root).unwrap().into());
-                let made = plan.dev_command(&root.join("etc"), Some(checkout), None, None, 1);
+                let made = plan.dev_command(
+                    &root.join("etc"),
+                    Some(&checkout),
+                    Default::default(),
+                    None,
+                    1,
+                );
                 let (mut command, lower) = made.unwrap();
                 command.arg(script);
                 (command, Box::new(lower))
@@ -1063,7 +1069,8 @@ mod tests {
             FORCED_SHELL.set(Some(Some(shell)));
             for view in [false, true] {
                 FORCED.set(Some(view));
-                let made = plan.dev_command(&root.path().join("etc"), None, None, None, 1);
+                let made =
+                    plan.dev_command(&root.path().join("etc"), None, Default::default(), None, 1);
                 let (mut dev, _lower) = made.unwrap();
                 let program = program_command(Path::new("/x"), &objects, &["x"]).unwrap();
                 let (ran, output) = runs_it(&mut dev);

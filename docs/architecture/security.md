@@ -252,7 +252,7 @@ After an edit, a download with a pinned hash (such as the packages of an npm loc
 
 ## Build sandboxing
 
-On Linux and macOS, sandboxed builders and the recorded setup of a development shell write to pipes, and `jdix` copies what they print. They never get your terminal. Programs that you start in a shell do, and so does everything that a caller of the Rust API starts with inherited streams, such as `DevShellPlan::status_trusted` and `SandboxedProgram::status_trusted`: the caller hands over its own streams.
+On Linux and macOS, sandboxed builders and the setup of a development shell write to pipes, and `jdix` copies what they print. They never get your terminal. A shell's hook and the programs that you start in it do, and so does everything that a caller of the Rust API starts with inherited streams, such as `DevShellPlan::status_trusted` and `SandboxedProgram::status_trusted`: the caller hands over its own streams.
 
 ### Linux (Bubblewrap)
 

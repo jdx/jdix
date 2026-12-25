@@ -180,6 +180,8 @@ mod hooks;
 mod libraries;
 #[path = "develop/snapshot.rs"]
 mod snapshot;
+#[path = "develop/state.rs"]
+mod state;
 #[path = "support/terminal.rs"]
 mod terminal;
 
