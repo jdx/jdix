@@ -79,6 +79,8 @@ pub struct Session {
     evaluations: OnceCell<Option<ActivationCache>>,
     // With [Session::keep_sources], what this session has read so far.
     kept: Option<Kept>,
+    // See [Session::collect_old_builds].
+    collects_old_builds: bool,
 }
 
 /// What a session reads only once.
@@ -248,6 +250,7 @@ impl Session {
             seen: RefCell::default(),
             evaluations: OnceCell::new(),
             kept: None,
+            collects_old_builds: false,
             settings,
             report,
             trust,
@@ -261,6 +264,14 @@ impl Session {
     /// pinned once, too. The lock pins all other inputs.
     pub fn keep_sources(&mut self) {
         self.kept.get_or_insert_default();
+    }
+
+    /// From now on, let the automatic collection delete old local builds, too: those
+    /// that nothing used for the time in [Settings::auto_gc], or the oldest ones while
+    /// there is little free space. What a link or a running program uses stays. Going
+    /// back to a deleted build builds it again. Without this, a session deletes none.
+    pub fn collect_old_builds(&mut self) {
+        self.collects_old_builds = true;
     }
 
     pub fn system(&self) -> String {
@@ -1048,6 +1059,13 @@ pub(crate) struct Local {
 }
 
 impl Local {
+    /// That of its receipt, if it is one.
+    pub(crate) fn pin(&self) -> Option<[u8; 32]> {
+        let mut pin = [0; 32];
+        hex::decode_to_slice(&self.pin, &mut pin).ok()?;
+        Some(pin)
+    }
+
     /// The record that keeps what a development shell's inputs were built from.
     pub(crate) fn shell(shared: Shared) -> Self {
         Self {
@@ -1172,6 +1190,12 @@ impl Runtime {
     ) -> Result<Option<T>> {
         let key = hex::encode(Sha256::digest(identity));
         Self::read_path(&root.join("runtime").join(format!("{key}.json")))
+    }
+
+    /// Remove a record in `root`, returning whether one existed. The caller has the lock.
+    pub(crate) fn remove_in(root: &Path, identity: &str) -> Result<bool> {
+        let key = hex::encode(Sha256::digest(identity));
+        Self::remove_path(&root.join("runtime").join(format!("{key}.json")))
     }
 
     fn record(&self, identity: &str) -> PathBuf {
@@ -1448,10 +1472,11 @@ impl Session {
     /// `self.settings.auto_gc`. Errors are reported via debug logging and never
     /// fail the caller's command.
     pub fn maybe_auto_gc(&self) {
-        let mut evicted_prefixes = false;
+        // Whether objects in the runtime store can have become unused.
+        let mut evicted = false;
         match crate::store::auto_gc(&self.root, &self.settings.auto_gc) {
             Ok(report) if report.deleted > 0 => {
-                evicted_prefixes = true;
+                evicted = true;
                 let reason = if report.triggered_by_low_space {
                     " (low free space)"
                 } else {
@@ -1468,13 +1493,38 @@ impl Session {
                 self.report.debug(&format!("auto-gc skipped: {err}"));
             }
         }
+        if self.collects_old_builds {
+            let (policy, now) = (&self.settings.auto_gc, std::time::SystemTime::now());
+            match crate::old_builds::auto_collect(&self.root, policy, now, None) {
+                Ok(collected) => {
+                    if collected.deleted > 0 {
+                        evicted = true;
+                        let reason = match collected.triggered_by_low_space {
+                            true => " (low free space)",
+                            false => "",
+                        };
+                        self.report.debug(&format!(
+                            "auto-gc: deleted {}, {} freed{reason}",
+                            crate::old_builds::count(collected.deleted),
+                            crate::store::human(collected.freed_bytes),
+                        ));
+                    }
+                    for err in collected.errors {
+                        self.report.debug(&format!("auto-gc: {err}"));
+                    }
+                }
+                Err(err) => {
+                    (self.report).debug(&format!("auto-gc of old local builds skipped: {err}"))
+                }
+            }
+        }
         let left = |err: &Error| {
             self.report.warn(&format!(
                 "could not remove the signed metadata of deleted store objects: {err}"
             ));
         };
         let policy = &self.settings.auto_gc;
-        match crate::store::auto_gc_store_with(&self.root, policy, evicted_prefixes, left) {
+        match crate::store::auto_gc_store_with(&self.root, policy, evicted, left) {
             Ok(report) if report.deleted > 0 => {
                 let reason = if report.triggered_by_low_space {
                     " (low free space)"
@@ -1821,9 +1871,7 @@ impl Session {
             let Some(saved) = runtime.read::<Local>()? else {
                 return Ok(None);
             };
-            let mut pin = [0u8; 32];
-            hex::decode_to_slice(&saved.pin, &mut pin)
-                .map_err(|_| Error::msg("invalid jdix receipt"))?;
+            let pin = (saved.pin()).ok_or_else(|| Error::msg("invalid jdix receipt"))?;
             let receipt = LocalBuildReceipt::open(&receipt_path, pin)?;
             // Restoring sends nothing, so it needs no decision about Go modules.
             let mut options = jdix_nix_build::PlanOptions::new()

@@ -22,6 +22,8 @@ use std::time::SystemTime;
 const RECORD: &str = "project";
 /// The start of the name of a note about the use of a build.
 const USED: &str = "used";
+/// The name of a collection's own note. See [see].
+const SEEN: &str = "seen";
 /// The newest builds of a project to look into. An older one costs a download.
 const MAX_BUILDS: usize = 64;
 
@@ -95,39 +97,66 @@ impl Usage {
     }
 
     fn try_note(&self, work: &Path) -> io::Result<()> {
-        // Neither follow a link nor wait for the reader of a pipe.
-        let flags = rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK;
-        let file = File::options()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .custom_flags(flags.bits() as i32)
-            .open(work.join(&self.note))?;
-        let meta = file.metadata()?;
-        // The time of a file with another link is not only this note's.
-        if !meta.is_file() || meta.nlink() != 1 {
-            return Err(io::Error::other("the note is not a file of its own"));
-        }
-        file.set_modified(SystemTime::now())
+        date(&work.join(&self.note), SystemTime::now())
     }
 }
 
-/// The notes in `work`, by name, and when each use was. The one of a remote flake,
-/// which says nothing but the time, has no name here.
-pub(crate) fn notes(work: &Path) -> io::Result<Vec<(Option<String>, SystemTime)>> {
-    let mut notes = Vec::new();
+/// Note in `work` that a collection found it in use at `now`, or found it then for the
+/// first time without a note of its use, as jdix 1.5 and earlier leave it.
+pub(crate) fn see(work: &Path, now: SystemTime) -> io::Result<()> {
+    date(&work.join(SEEN), now)
+}
+
+/// Give the empty file `note` the time `time`.
+fn date(note: &Path, time: SystemTime) -> io::Result<()> {
+    // Neither follow a link nor wait for the reader of a pipe.
+    let flags = rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK;
+    let file = File::options()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(flags.bits() as i32)
+        .open(note)?;
+    let meta = file.metadata()?;
+    // The time of a file with another link is not only this note's.
+    if !meta.is_file() || meta.nlink() != 1 {
+        return Err(io::Error::other("the note is not a file of its own"));
+    }
+    file.set_modified(time)
+}
+
+/// The notes in the directory of a build.
+#[derive(Default)]
+pub(crate) struct Notes {
+    /// When each use was, by the name of its note. That of a remote flake, which says
+    /// nothing but the time, has no name here.
+    pub(crate) used: Vec<(Option<String>, SystemTime)>,
+    /// See [see].
+    pub(crate) seen: Option<SystemTime>,
+}
+
+pub(crate) fn notes(work: &Path) -> io::Result<Notes> {
+    let mut notes = Notes::default();
     for entry in fs::read_dir(work)? {
         let entry = entry?;
         let name = entry.file_name();
-        let Some(digest) = name.to_str().and_then(|name| name.strip_prefix(USED)) else {
+        let Some(name) = name.to_str() else { continue };
+        let digest = name.strip_prefix(USED);
+        let output = digest.and_then(|digest| digest.strip_prefix('-'));
+        let output = output.filter(|digest| is_digest(digest));
+        if output.is_none() && digest != Some("") && name != SEEN {
             continue;
-        };
-        let name = digest.strip_prefix('-').filter(|digest| is_digest(digest));
+        }
         let meta = entry.metadata()?;
-        // As in [Usage::try_note].
-        if (name.is_some() || digest.is_empty()) && meta.is_file() && meta.nlink() == 1 {
-            notes.push((name.map(str::to_owned), meta.modified()?));
+        // As in [date].
+        if !meta.is_file() || meta.nlink() != 1 {
+            continue;
+        }
+        let time = meta.modified()?;
+        match digest {
+            Some(_) => notes.used.push((output.map(str::to_owned), time)),
+            None => notes.seen = Some(time),
         }
     }
     Ok(notes)

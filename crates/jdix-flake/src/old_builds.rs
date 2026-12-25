@@ -1,121 +1,440 @@
-//! Which directories in `<root>/local` are of local builds that nobody needs any
-//! more. Only jdix uses them: to reopen a build without building it, and to take its
-//! finished downloads for the next one. Without one, a program that was built still
-//! runs, but going back to that build can need a rebuild or a download.
+//! Collection of the directories in `<root>/local` that are of local builds nobody
+//! needs any more. Only jdix uses them: to reopen a build without building it, and to
+//! take its finished downloads for the next one. Without one, a program that was built
+//! still runs, but going back to that build can need a rebuild or a download.
 //!
-//! A build stays if the prefix with its output does, if it is the last one that
-//! some output of a project used, or if nobody can tell and it was used lately.
-use crate::realise::{FINISHED, Local, MARKER, Marker, RECEIPT, Runtime};
-use crate::store::{Garbage, prefixes, store_lock};
+//! A build stays as long as the prefix with its output does. Beyond that, [collect]
+//! keeps the last build that each output of a project used, and [auto_collect] every
+//! build that was used lately. The directories of development shells always stay.
+//!
+//! Every version of jdix holds the runtime lock while it uses such a directory, so
+//! collection renames one away only under that lock, and deletes it later. A killed
+//! collection leaves a renamed directory, which the next one of any version removes.
+use crate::realise::{Local, MARKER, Marker, RECEIPT, Runtime, remove_tree};
+use crate::store::{self, AutoGcPolicy, Garbage, prefixes, store_lock};
 use crate::{Error, Result, projects};
+use jdix_core::FileLock;
+use jdix_nix_build::{BuildError, LocalBuildReceipt};
 use rustix::fs::FlockOperation;
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::fs;
+use std::fs::{self, File};
 use std::io;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-/// How long a build stays that doesn't say which project it is for: one of a remote
-/// flake, or of jdix 1.5 or earlier.
+/// How long a build stays that doesn't say which project it is for, or when it was
+/// used: one of a remote flake, or of jdix 1.5 or earlier.
 const UNKNOWN_STAYS: Duration = Duration::from_secs(7 * 24 * 60 * 60);
-const SHELL: &str = "shell-";
+/// In the root: when [auto_collect] last looked. Not empty after [Due::Late].
+const STAMP: &str = "gc.builds";
 
 struct Build {
+    /// The name of its directory.
+    name: String,
     dir: PathBuf,
     finished: bool,
-    /// Whether the prefix that has its output stays.
+    /// Whether a prefix with its output stays.
     live: bool,
+    /// Whether a link or a running program uses that prefix.
+    in_use: bool,
+    /// Whether nothing says reliably when it was used: it has no note, or a time that
+    /// is still to come.
+    unknown: bool,
     /// When each output of a project used it last, by the name of the note.
     notes: BTreeMap<String, SystemTime>,
     /// When anything did, as far as any file says.
     used: SystemTime,
+    /// When its directory was changed.
+    modified: SystemTime,
+    /// When a collection last found it in use, or found it first.
+    seen: Option<SystemTime>,
+}
+
+impl Build {
+    /// Whether nothing used it for `time`. One that is unknown counts from when a
+    /// collection first found it.
+    fn unused_for(&self, time: Duration, now: SystemTime) -> bool {
+        let last = match self.seen {
+            None if self.unknown => return false,
+            seen => seen.map_or(self.used, |seen| seen.max(self.used)),
+        };
+        now.duration_since(last).is_ok_and(|unused| unused >= time)
+    }
+}
+
+/// "1 old local build" and so on, for a message.
+pub fn count(builds: usize) -> String {
+    match builds {
+        1 => "1 old local build".into(),
+        builds => format!("{builds} old local builds"),
+    }
+}
+
+/// What [garbage] found.
+#[derive(Debug, Default)]
+pub struct Plan {
+    old: BTreeSet<PathBuf>,
+    /// When each build was used, by its name. The markers of prefixes say so, too,
+    /// and they go first.
+    used: BTreeMap<String, SystemTime>,
+}
+
+impl Plan {
+    /// The directories of the old builds, in order.
+    pub fn paths(&self) -> impl Iterator<Item = &Path> {
+        self.old.iter().map(PathBuf::as_path)
+    }
+}
+
+/// What [collect] deleted.
+#[derive(Debug, Default)]
+#[non_exhaustive]
+pub struct Collected {
+    pub deleted: usize,
+    /// On disk, as [Freed] counts.
+    pub freed_bytes: u64,
+    pub triggered_by_low_space: bool,
+    /// Why something could not be deleted. The next collection tries again.
+    pub errors: Vec<Error>,
 }
 
 /// The old local builds in `root`, once the prefixes in `dead` are gone. None if
 /// a build or a collection is running. An error if a file that says what is needed
 /// can't be read. Changes nothing.
-pub fn garbage(root: &Path, dead: &[Garbage]) -> Result<Option<Vec<PathBuf>>> {
-    let local = root.join("local");
-    match local.symlink_metadata() {
-        Ok(meta) if meta.is_dir() => {}
-        Ok(_) => return Ok(Some(Vec::new())),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Some(Vec::new())),
-        Err(err) => return Err(err.into()),
+pub fn garbage(root: &Path, dead: &[Garbage]) -> Result<Option<Plan>> {
+    if !is_there(root)? {
+        return Ok(Some(Plan::default()));
     }
-    // In the order that builds take them. Every version of jdix holds the first
-    // one while it uses a local build.
-    let Some(_runtime) = Runtime::try_lock(root)? else {
+    let Some(_locks) = lock(root, FlockOperation::NonBlockingLockShared)? else {
         return Ok(None);
     };
-    let _store = match store_lock(root, FlockOperation::NonBlockingLockShared) {
-        Err(err) if err.kind() == io::ErrorKind::WouldBlock => return Ok(None),
-        lock => lock?,
+    let now = SystemTime::now();
+    let dead = |dir: &Path| dead.iter().any(|garbage| garbage.dir == dir);
+    let builds = list(root, &BTreeMap::new(), now, |dir| {
+        let stays = !dead(dir);
+        (stays, stays)
+    })?;
+    let old = old(&builds, now).into_iter().map(|b| b.dir.clone());
+    Ok(Some(Plan {
+        old: old.collect(),
+        used: builds.iter().map(|b| (b.name.clone(), b.used)).collect(),
+    }))
+}
+
+/// Delete the builds in `plan` that are still old, until `max` bytes are freed, and
+/// note which others are in use. Call it after deleting prefixes. None if a build or a
+/// collection is running. An error if a file that says what is needed can't be read:
+/// then nothing is deleted.
+///
+/// Nothing else in this crate deletes local builds unless
+/// [Session::collect_old_builds](crate::realise::Session::collect_old_builds) asks for it.
+pub fn collect(root: &Path, plan: &Plan, max: Option<u64>) -> Result<Option<Collected>> {
+    if !is_there(root)? {
+        return Ok(Some(Collected::default()));
+    }
+    let Some(locks) = lock(root, FlockOperation::NonBlockingLockExclusive)? else {
+        return Ok(None);
     };
-    let live = Live::read(root, dead)?;
-    let mut builds = Vec::new();
-    for entry in fs::read_dir(&local)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        if let Some(name) = name.to_str()
-            && is_build(name, &entry.path())?
-        {
-            builds.push(read(root, name, entry.path(), &live)?);
-        }
-    }
-    let mut old = old(builds, SystemTime::now());
-    old.sort();
-    Ok(Some(old))
+    let now = SystemTime::now();
+    let builds = list(root, &plan.used, now, |_| (true, true))?;
+    let mut old = old(&builds, now);
+    old.retain(|build| plan.old.contains(&build.dir));
+    let mut collected = Collected::default();
+    delete(root, locks, &builds, &old, max, now, &mut collected);
+    Ok(Some(collected))
 }
 
-/// The prefixes that stay.
-struct Live {
-    ids: BTreeSet<String>,
-    /// The builds of the development shells that they hold.
-    shells: BTreeSet<String>,
+/// Delete the builds that nothing used for the time that `policy` says, if it is time
+/// to look again, or the oldest ones while there is little free space. Does nothing
+/// while a build or a collection is running.
+pub(crate) fn auto_collect(
+    root: &Path,
+    policy: &AutoGcPolicy,
+    now: SystemTime,
+    available: Option<u64>,
+) -> Result<Collected> {
+    let mut collected = Collected::default();
+    if !policy.enabled {
+        return Ok(collected);
+    }
+    let low = || store::missing_space(root, policy, available);
+    if (low().is_none() && due(root, policy, now) == Due::NotYet) || !is_there(root)? {
+        return Ok(collected);
+    }
+    let Some(locks) = lock(root, FlockOperation::NonBlockingLockExclusive)? else {
+        return Ok(collected);
+    };
+    // Another process can have done it meanwhile.
+    let (missing, due) = (low(), due(root, policy, now));
+    if missing.is_none() && due == Due::NotYet {
+        return Ok(collected);
+    }
+    collected.triggered_by_low_space = missing.is_some();
+    let rooted = store::rooted(root)?;
+    // The prefixes went first. The build of any that is still there stays.
+    let builds = list(root, &BTreeMap::new(), now, |dir| {
+        (true, rooted.iter().any(|rooted| rooted == dir))
+    })?;
+    let grace = Duration::from_secs(policy.grace_secs);
+    let last = Last::of(&builds);
+    let mut old: Vec<_> = (builds.iter().filter(|build| !build.live))
+        .filter(|build| match build.unknown {
+            true => {
+                matches!(due, Due::NotYet | Due::Now)
+                    && build.unused_for(grace.max(UNKNOWN_STAYS), now)
+            }
+            false if missing.is_some() => true,
+            false => due == Due::Now && build.unused_for(grace, now),
+        })
+        .collect();
+    // The last one of each output goes last.
+    old.sort_by_key(|build| (last.is(build), build.used, &build.dir));
+    if missing.is_none() {
+        old.truncate(policy.max_deletions);
+    }
+    delete(root, locks, &builds, &old, missing, now, &mut collected);
+    if due != Due::NotYet {
+        // Without it, the next command looks again.
+        let _ = stamp(root, now, due);
+    }
+    Ok(collected)
 }
 
-impl Live {
-    fn read(root: &Path, dead: &[Garbage]) -> Result<Self> {
-        let mut live = Self {
-            ids: BTreeSet::new(),
-            shells: BTreeSet::new(),
-        };
-        for (dir, _) in prefixes(root)? {
-            if dead.iter().any(|garbage| garbage.dir == dir) {
-                continue;
-            }
-            if let Some(id) = dir.file_name().and_then(|id| id.to_str()) {
-                live.ids.insert(id.to_owned());
-            }
-            let path = dir.join(MARKER);
-            let marker = match fs::read(&path) {
-                // Another command is still making it.
-                Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
-                marker => marker.map_err(|err| unreadable(&path, err))?,
-            };
-            let marker: Marker =
-                serde_json::from_slice(&marker).map_err(|err| unreadable(&path, err))?;
-            // The marker of a shell has its derivation, which also names its build.
-            let digest = hex::encode(Sha256::digest(marker.logical));
-            live.shells.insert(format!("{SHELL}{digest}"));
-        }
-        Ok(live)
+#[derive(Clone, Copy, PartialEq)]
+enum Due {
+    NotYet,
+    /// Only look, because this is the first time.
+    First,
+    /// Only look. The last time is so long ago that the clock can have been changed.
+    /// If the next time is as late, nobody runs jdix more often.
+    Late,
+    Now,
+}
+
+fn due(root: &Path, policy: &AutoGcPolicy, now: SystemTime) -> Due {
+    let Ok(meta) = root.join(STAMP).symlink_metadata() else {
+        return Due::First;
+    };
+    let passed = meta.modified().ok().map(|last| now.duration_since(last));
+    let Some(Ok(passed)) = passed else {
+        return Due::First;
+    };
+    if passed.as_secs() < policy.interval_secs {
+        Due::NotYet
+    } else if passed >= UNKNOWN_STAYS && meta.len() == 0 {
+        Due::Late
+    } else {
+        Due::Now
     }
+}
+
+fn stamp(root: &Path, now: SystemTime, due: Due) -> io::Result<()> {
+    let flags = rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK;
+    let file = File::options()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(flags.bits() as i32)
+        .open(root.join(STAMP))?;
+    file.set_len(u64::from(due == Due::Late))?;
+    file.set_modified(now)
+}
+
+fn is_there(root: &Path) -> Result<bool> {
+    is_dir(&root.join("local"))
+}
+
+/// In the order that builds take them, and given up the other way round.
+struct Locks {
+    _store: FileLock,
+    _runtime: FileLock,
+}
+
+fn lock(root: &Path, store: FlockOperation) -> Result<Option<Locks>> {
+    let Some(runtime) = Runtime::try_lock(root)? else {
+        return Ok(None);
+    };
+    match store_lock(root, store) {
+        Err(err) if err.kind() == io::ErrorKind::WouldBlock => Ok(None),
+        store => Ok(Some(Locks {
+            _store: store?,
+            _runtime: runtime,
+        })),
+    }
+}
+
+/// Delete `old`, some of `builds`, until about `max` bytes are freed, and note
+/// which others are in use.
+fn delete(
+    root: &Path,
+    locks: Locks,
+    builds: &[Build],
+    old: &[&Build],
+    max: Option<u64>,
+    now: SystemTime,
+    collected: &mut Collected,
+) {
+    let failed = |dir: &Path, err: &dyn std::fmt::Display| {
+        Error::msg(format!("cannot delete {}: {err}", dir.display()))
+    };
+    let mut freed = Freed::default();
+    let mut detached = Vec::new();
+    for build in old {
+        // Counting can take long, and builds wait for the lock. So this counts now
+        // only if it has to.
+        if let Some(max) = max {
+            if freed.bytes() >= max {
+                break;
+            }
+            freed.add(&build.dir);
+        }
+        match detach(root, build) {
+            Ok(there) => detached.extend(there),
+            Err(err) => collected.errors.push(failed(&build.dir, &err)),
+        }
+    }
+    for build in builds {
+        if !old.iter().any(|old| old.dir == build.dir) {
+            // Without a note it only stays longer.
+            let _ = keep(build, now);
+        }
+    }
+    drop(locks);
+    for (dir, _lock) in &detached {
+        if max.is_none() {
+            freed.add(dir);
+        }
+        match remove_tree(dir) {
+            Err(err) if err.kind() != io::ErrorKind::NotFound => {
+                collected.errors.push(failed(dir, &err));
+            }
+            _ => collected.deleted += 1,
+        }
+        crate::share::step("deleted a build");
+    }
+    collected.freed_bytes = freed.bytes();
+}
+
+/// Move `build` out of the way, so that no other command finds it, and forget it. The
+/// lock is held until it is deleted.
+fn detach(root: &Path, build: &Build) -> Result<Option<(PathBuf, FileLock)>> {
+    let lock = File::open(&build.dir)?;
+    rustix::fs::flock(&lock, FlockOperation::NonBlockingLockExclusive).map_err(io::Error::from)?;
+    let lock = FileLock::held(lock);
+    let Some(detached) = store::detach_prefix(root, &build.dir)? else {
+        return Ok(None);
+    };
+    crate::share::step("detached a build");
+    // Without its directory, the record only takes space.
+    let _ = forget(root, &build.name);
+    crate::share::step("forgot a build");
+    Ok(Some((detached, lock)))
+}
+
+/// Remove the record of the build `name`. The caller holds the runtime lock.
+fn forget(root: &Path, name: &str) -> Result<bool> {
+    Runtime::remove_in(root, &format!("local:{name}"))
+}
+
+/// Do what a collection that was killed had left to do for the renamed directory
+/// `file_name`, before that is deleted. False if this has to wait for another command.
+pub(crate) fn finish(root: &Path, file_name: &str) -> bool {
+    let name = file_name.strip_prefix(store::DETACHED_PREFIX);
+    let name = name.and_then(|name| name.split('-').next());
+    let Some(name) = name.filter(|name| projects::is_digest(name)) else {
+        return true;
+    };
+    let _runtime = match Runtime::try_lock(root) {
+        Ok(Some(lock)) => lock,
+        Ok(None) => return false,
+        // Then there is no record either.
+        Err(_) => return true,
+    };
+    // It can have been built again.
+    let gone = root.join("local").join(name).symlink_metadata();
+    if gone.is_err_and(|err| err.kind() == io::ErrorKind::NotFound) {
+        let _ = forget(root, name);
+    }
+    true
+}
+
+/// Note what later collections can't see any more: that `build` is in use now, or was
+/// found now, and when an earlier version used it.
+fn keep(build: &Build, now: SystemTime) -> io::Result<()> {
+    let first = build.unknown && build.seen.is_none();
+    if build.in_use || first {
+        projects::see(&build.dir, now)?;
+    }
+    // A new note changes this time.
+    if build.in_use || first || build.used > build.modified {
+        File::open(&build.dir)?.set_modified(build.used)?;
+    }
+    Ok(())
+}
+
+/// A prefix, and what its marker says.
+struct Kept {
+    id: String,
+    /// None while another command is still making it.
+    marker: Option<(String, SystemTime)>,
+    stays: bool,
+    in_use: bool,
 }
 
 fn unreadable(path: &Path, err: impl std::fmt::Display) -> Error {
     Error::msg(format!("cannot read {}: {err}", path.display()))
 }
 
-/// Whether jdix made `dir`. A root can be a directory that other programs use, too.
+/// The local builds in `root`. `state` says of the directory of each prefix whether it
+/// stays and whether it is in use. `used` has times of use that are known already.
+fn list(
+    root: &Path,
+    used: &BTreeMap<String, SystemTime>,
+    now: SystemTime,
+    state: impl Fn(&Path) -> (bool, bool),
+) -> Result<Vec<Build>> {
+    let mut kept = Vec::new();
+    for (dir, _) in prefixes(root)? {
+        let path = dir.join(MARKER);
+        let marker = match fs::read(&path) {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+            marker => {
+                let marker = marker.map_err(|err| unreadable(&path, err))?;
+                let marker: Marker =
+                    serde_json::from_slice(&marker).map_err(|err| unreadable(&path, err))?;
+                let used = modified(&path)?.unwrap_or(SystemTime::UNIX_EPOCH);
+                Some((marker.logical, used))
+            }
+        };
+        let (stays, in_use) = state(&dir);
+        let id = dir.file_name().and_then(|id| id.to_str());
+        kept.push(Kept {
+            id: id.unwrap_or_default().to_owned(),
+            marker,
+            stays,
+            in_use,
+        });
+    }
+    let mut builds = Vec::new();
+    for entry in fs::read_dir(root.join("local"))? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if let Some(name) = name.to_str()
+            && is_build(name, &entry.path())?
+        {
+            let used = used.get(name).copied();
+            builds.push(read(root, name, entry.path(), &kept, used, now)?);
+        }
+    }
+    Ok(builds)
+}
+
+/// Whether jdix made `dir` for a build. A root can be a directory that other programs
+/// use, too.
 fn is_build(name: &str, dir: &Path) -> Result<bool> {
-    Ok(
-        projects::is_digest(name.strip_prefix(SHELL).unwrap_or(name))
-            && is_dir(dir)?
-            && is_dir(&dir.join("store"))?,
-    )
+    Ok(projects::is_digest(name) && is_dir(dir)? && is_dir(&dir.join("store"))?)
 }
 
 fn is_dir(path: &Path) -> Result<bool> {
@@ -126,42 +445,69 @@ fn is_dir(path: &Path) -> Result<bool> {
     }
 }
 
-fn read(root: &Path, name: &str, dir: PathBuf, live: &Live) -> Result<Build> {
-    let mut used = modified(&dir)?.unwrap_or(SystemTime::UNIX_EPOCH);
-    let mut also = |time: Option<SystemTime>| used = used.max(time.unwrap_or(used));
-    let (finished, live) = if name.starts_with(SHELL) {
-        let finished = modified(&dir.join(FINISHED))?;
-        also(finished);
-        (finished.is_some(), live.shells.contains(name))
-    } else {
-        let receipt = modified(&dir.join(RECEIPT))?;
-        also(receipt);
-        let record = Runtime::read_in::<Local>(root, &format!("local:{name}"))
-            .map_err(|err| Error::msg(format!("cannot read the record of {name}: {err}")))?;
-        let prefix = record.as_ref().and_then(|record| record.prefix.as_ref());
-        if let Some(id) = prefix {
-            // Neither a link to it nor a program in it leaves a note, but jdix does
-            // there. A later prefix can have the same name: then this waits for that one.
-            if id.bytes().all(|b| b.is_ascii_alphanumeric()) {
-                also(modified(&root.join(id).join(MARKER))?);
-            }
-        }
-        let live = prefix.is_some_and(|id| live.ids.contains(id));
-        (record.is_some() && receipt.is_some(), live)
-    };
-    let mut notes = BTreeMap::new();
-    for (note, time) in projects::notes(&dir).map_err(|err| unreadable(&dir, err))? {
-        also(Some(time));
-        if let Some(note) = note {
-            notes.insert(note, time);
+fn read(
+    root: &Path,
+    name: &str,
+    dir: PathBuf,
+    kept: &[Kept],
+    known: Option<SystemTime>,
+    now: SystemTime,
+) -> Result<Build> {
+    let mut times = Vec::from_iter(known);
+    let modified_at = modified(&dir)?;
+    times.extend(modified_at);
+    let receipt = dir.join(RECEIPT);
+    let receipt_at = modified(&receipt)?;
+    times.extend(receipt_at);
+    let record = Runtime::read_in::<Local>(root, &format!("local:{name}"))
+        .map_err(|err| Error::msg(format!("cannot read the record of {name}: {err}")))?;
+    let finished = record.is_some() && receipt_at.is_some();
+    let (mut output, mut newer) = (None, false);
+    if let Some(record) = &record
+        && finished
+        && let Some(pin) = record.pin()
+    {
+        match LocalBuildReceipt::open(&receipt, pin) {
+            Ok(receipt) => output = Some(receipt.store_path().to_owned()),
+            Err(BuildError::Io(err)) => return Err(unreadable(&receipt, err)),
+            // Of a later version.
+            Err(BuildError::Unsupported(_)) => newer = true,
+            // No version can reopen this build.
+            Err(_) => {}
         }
     }
+    // Neither a link to a prefix nor a program in it leaves a note here, and jdix 1.4
+    // and earlier don't record which one a build has. A later prefix can have the
+    // same id: then this build only stays longer.
+    let id = record.as_ref().and_then(|record| record.prefix.as_ref());
+    let (mut live, mut in_use) = (false, false);
+    for prefix in kept {
+        let marker = prefix.marker.as_ref();
+        let same = marker.is_some_and(|(logical, _)| Some(logical) == output.as_ref());
+        if same || Some(&prefix.id) == id {
+            live |= prefix.stays;
+            in_use |= prefix.in_use;
+            times.extend(marker.map(|(_, used)| *used));
+        }
+    }
+    let found = projects::notes(&dir).map_err(|err| unreadable(&dir, err))?;
+    times.extend(found.used.iter().map(|(_, time)| *time));
+    // A time that is still to come says nothing.
+    let all = times.len();
+    times.retain(|time| *time <= now);
     Ok(Build {
+        name: name.to_owned(),
         dir,
         finished,
         live,
-        notes,
-        used,
+        in_use,
+        unknown: found.used.is_empty() || newer || times.len() < all,
+        used: times.into_iter().max().unwrap_or(SystemTime::UNIX_EPOCH),
+        modified: modified_at.unwrap_or(SystemTime::UNIX_EPOCH),
+        seen: found.seen.filter(|seen| *seen <= now),
+        notes: (found.used.into_iter())
+            .filter_map(|(note, time)| Some((note?, time)))
+            .collect(),
     })
 }
 
@@ -173,35 +519,50 @@ fn modified(path: &Path) -> Result<Option<SystemTime>> {
     }
 }
 
-fn old(builds: Vec<Build>, now: SystemTime) -> Vec<PathBuf> {
-    // A time in the future says nothing about the order. Such a build stays, and no
-    // other one goes because of it.
-    let (builds, _): (Vec<_>, Vec<_>) = builds.into_iter().partition(|build| build.used <= now);
-    // jdix 1.5 and earlier leave no note when they use a build, but one used for
-    // another project says nothing about this one. So the last build by either time stays.
-    let mut last: BTreeMap<(&str, bool), (SystemTime, SystemTime)> = BTreeMap::new();
-    for build in &builds {
-        for (note, time) in &build.notes {
-            let last = last
-                .entry((note, build.finished))
-                .or_insert((*time, build.used));
-            *last = (last.0.max(*time), last.1.max(build.used));
+/// The last use of each output of a project, separately for finished builds and others.
+/// An unfinished one can have downloads that the next build takes.
+///
+/// jdix 1.5 and earlier leave no note when they use a build, but one used for
+/// another project says nothing about this one. So there are two times, that of
+/// the note and that of any use, and the last build by either is a last one.
+struct Last<'a>(BTreeMap<(&'a str, bool), (SystemTime, SystemTime)>);
+
+impl<'a> Last<'a> {
+    fn of(builds: &'a [Build]) -> Self {
+        let mut last = BTreeMap::new();
+        // No other build goes because of an unknown one.
+        for build in builds.iter().filter(|build| !build.unknown) {
+            for (note, time) in &build.notes {
+                let last =
+                    (last.entry((note.as_str(), build.finished))).or_insert((*time, build.used));
+                *last = (last.0.max(*time), last.1.max(build.used));
+            }
         }
+        Self(last)
     }
-    let stays = |build: &Build| {
-        if build.live {
-            return true;
-        }
-        if build.notes.is_empty() {
-            return now.duration_since(build.used).unwrap_or_default() < UNKNOWN_STAYS;
-        }
+
+    fn is(&self, build: &Build) -> bool {
         build.notes.iter().any(|(note, time)| {
-            let last = last[&(note.as_str(), build.finished)];
-            *time == last.0 || build.used == last.1
+            let last = self.0.get(&(note.as_str(), build.finished));
+            last.is_some_and(|last| *time == last.0 || build.used == last.1)
         })
-    };
-    let old = builds.iter().filter(|build| !stays(build));
-    old.map(|build| build.dir.clone()).collect()
+    }
+}
+
+/// What [collect] deletes.
+fn old(builds: &[Build], now: SystemTime) -> Vec<&Build> {
+    let last = Last::of(builds);
+    let mut old: Vec<_> = (builds.iter())
+        .filter(|build| {
+            !build.live
+                && match build.unknown || build.notes.is_empty() {
+                    true => build.unused_for(UNKNOWN_STAYS, now),
+                    false => !last.is(build),
+                }
+        })
+        .collect();
+    old.sort_by_key(|build| (build.used, &build.dir));
+    old
 }
 
 /// The space that deleting some trees frees.
@@ -247,6 +608,7 @@ impl Freed {
 mod tests {
     use super::*;
     use crate::store;
+    use sha2::{Digest, Sha256};
     use std::fs::File;
     use std::os::unix::fs::{PermissionsExt, symlink};
 
@@ -328,7 +690,64 @@ mod tests {
         }
 
         fn result(&self) -> Result<Option<Vec<PathBuf>>> {
-            garbage(&self.path, &store::garbage(&self.path).unwrap())
+            let plan = garbage(&self.path, &store::garbage(&self.path).unwrap())?;
+            Ok(plan.map(|plan| plan.paths().map(Path::to_owned).collect()))
+        }
+
+        /// As `store gc` does it. The names of what is left in `local`.
+        fn collect(&self) -> Collected {
+            let dead = store::garbage(&self.path).unwrap();
+            let plan = garbage(&self.path, &dead).unwrap().unwrap();
+            for dead in dead {
+                store::delete(&dead).unwrap();
+            }
+            let collected = collect(&self.path, &plan, None).unwrap().unwrap();
+            assert!(collected.errors.is_empty(), "{:?}", collected.errors);
+            collected
+        }
+
+        /// The automatic collection in `days`, with `available` bytes free of 1000.
+        fn auto(&self, days: u64, available: Option<u64>) -> usize {
+            let policy = AutoGcPolicy {
+                min_free: available.map_or(0, |_| 1000),
+                ..AutoGcPolicy::default()
+            };
+            self.auto_with(&policy, days, available)
+        }
+
+        fn auto_with(&self, policy: &AutoGcPolicy, days: u64, available: Option<u64>) -> usize {
+            // A little later than the times in files that were written just now.
+            let now = self.now + Duration::from_secs(days * DAY + 60);
+            let collected = auto_collect(&self.path, policy, now, available).unwrap();
+            assert!(collected.errors.is_empty(), "{:?}", collected.errors);
+            collected.deleted
+        }
+
+        /// Look for the first time, one day ago.
+        fn looked(&self) {
+            stamp(&self.path, self.now - Duration::from_secs(DAY), Due::First).unwrap();
+        }
+
+        fn see(&self, dir: &Path, days: u64) {
+            let modified = modified(dir).unwrap().unwrap();
+            self.write(&dir.join("seen"), "", days);
+            File::open(dir).unwrap().set_modified(modified).unwrap();
+        }
+
+        fn has_record(&self, name: &str) -> bool {
+            let file = digest(&format!("local:{}", digest(name)));
+            self.path
+                .join("runtime")
+                .join(format!("{file}.json"))
+                .exists()
+        }
+
+        fn left_over(&self) -> usize {
+            let entries = fs::read_dir(&self.path).unwrap();
+            let names = entries.map(|entry| entry.unwrap().file_name());
+            names
+                .filter(|name| name.to_str().unwrap().starts_with(store::DETACHED_PREFIX))
+                .count()
         }
 
         #[track_caller]
@@ -408,33 +827,252 @@ mod tests {
     }
 
     #[test]
-    fn shells_are_like_builds() {
+    fn the_directories_of_shells_stay() {
         let root = Root::new();
-        let shell = |drv: &str, days| {
-            let dir = root.unfinished(&format!("shell-{}", digest(drv)), days, &[("s", days)]);
-            root.write(&dir.join(FINISHED), "", days);
-            root.date(&dir, days);
-            dir
-        };
-        let old = shell("/nix/store/old.drv", 50);
-        shell("/nix/store/new.drv", 40);
-        root.check(&[&old]);
-        let prefix = root.prefix("abc", "/nix/store/old.drv", 50);
-        root.check(&[&old]);
-        root.link(&prefix);
+        for drv in ["old", "new"] {
+            let shell = root.unfinished(&format!("shell-{}", digest(drv)), 50, &[("s", 50)]);
+            root.write(&shell.join(crate::realise::FINISHED), "", 50);
+            root.date(&shell, 50);
+        }
         root.check(&[]);
+        root.looked();
+        assert_eq!(root.auto(1, Some(0)), 0);
     }
 
     #[test]
     fn a_build_that_names_no_project_stays_for_a_week() {
         let root = Root::new();
-        let old = root.build("old", 8, &[]);
-        root.build("new", 6, &[]);
+        let old = root.build("old", 80, &[]);
+        let new = root.build("new", 80, &[]);
         let remote = root.build("remote", 30, &[]);
-        root.check(&[&old, &remote]);
         root.write(&remote.join("used"), "", 6);
         root.date(&remote, 30);
+        // Nobody has seen the first two yet.
+        root.check(&[]);
+        assert_eq!(root.collect().deleted, 0);
+        assert!(old.join("seen").exists() && new.join("seen").exists());
+        assert!(!remote.join("seen").exists());
+        // What a collection writes is no use.
+        assert_eq!(
+            modified(&old).unwrap().unwrap(),
+            root.now - Duration::from_secs(80 * DAY)
+        );
+        root.see(&old, 7);
+        root.see(&new, 6);
         root.check(&[&old]);
+        root.write(&remote.join("used"), "", 8);
+        root.date(&remote, 30);
+        root.check(&[&old, &remote]);
+        assert_eq!(root.collect().deleted, 2);
+        assert!(new.exists() && !old.exists() && !remote.exists());
+    }
+
+    #[test]
+    fn collection_deletes_what_the_plan_says() {
+        let root = Root::new();
+        let old = root.build("old", 50, &[("a", 50)]);
+        let run = root.build("prefix goes", 45, &[("a", 45)]);
+        let new = root.build("new", 40, &[("a", 40)]);
+        // Read-only directories in it, as in a store.
+        fs::create_dir(old.join("store/x")).unwrap();
+        fs::write(old.join("store/x/file"), [1; 5000]).unwrap();
+        fs::set_permissions(old.join("store/x"), fs::Permissions::from_mode(0o555)).unwrap();
+        root.date(&old, 50);
+        root.prefix("abc", "/nix/store/x", 45);
+        root.record("prefix goes", "{\"pin\":\"\",\"prefix\":\"abc\"}");
+        root.check(&[&old, &run]);
+        let mut freed = Freed::default();
+        [&old, &run].iter().for_each(|dir| freed.add(dir));
+        let collected = root.collect();
+        assert_eq!(collected.deleted, 2);
+        assert!(freed.bytes() >= 5000);
+        assert_eq!(collected.freed_bytes, freed.bytes());
+        assert!(!old.exists() && !run.exists() && new.exists());
+        assert!(!root.has_record("old") && root.has_record("new"));
+        assert_eq!(root.left_over(), 0);
+        root.check(&[]);
+    }
+
+    #[test]
+    fn collection_looks_again_before_it_deletes() {
+        let root = Root::new();
+        let names = ["used", "linked", "gone", "old"];
+        let builds = names.map(|name| root.build(name, 50, &[("a", 50)]));
+        root.build("new", 40, &[("a", 40)]);
+        let dead = store::garbage(&root.path).unwrap();
+        let plan = garbage(&root.path, &dead).unwrap().unwrap();
+        assert_eq!(plan.paths().count(), 4);
+        // Meanwhile other commands use one, link one and delete one.
+        let note = builds[0].join(format!("used-{}", digest("a")));
+        root.write(&note, "", 0);
+        root.prefix("abc", "/nix/store/x", 50);
+        root.record("linked", "{\"pin\":\"\",\"prefix\":\"abc\"}");
+        fs::remove_dir_all(&builds[2]).unwrap();
+        let busy = Runtime::open(&root.path, "x").unwrap();
+        assert!(collect(&root.path, &plan, None).unwrap().is_none());
+        drop(busy);
+        assert!(builds[3].exists());
+        let collected = collect(&root.path, &plan, None).unwrap().unwrap();
+        assert_eq!(collected.deleted, 1);
+        assert!(builds[0].exists() && builds[1].exists() && !builds[3].exists());
+        // It was not in the plan.
+        assert!(root.path.join("local").join(digest("new")).exists());
+    }
+
+    #[test]
+    fn collection_stops_at_the_limit() {
+        let root = Root::new();
+        let old = [3, 2, 1].map(|n| {
+            let old = root.build(&format!("old{n}"), 50 + n, &[("a", 50 + n)]);
+            fs::write(old.join("store/file"), [1; 5000]).unwrap();
+            root.date(&old.join("store/file"), 50);
+            root.date(&old, 50 + n);
+            old
+        });
+        root.build("new", 40, &[("a", 40)]);
+        let plan = garbage(&root.path, &[]).unwrap().unwrap();
+        let none = collect(&root.path, &plan, Some(0)).unwrap().unwrap();
+        assert_eq!((none.deleted, none.freed_bytes), (0, 0));
+        let one = collect(&root.path, &plan, Some(1)).unwrap().unwrap();
+        assert!(one.deleted == 1 && one.freed_bytes >= 5000);
+        // The oldest.
+        assert!(!old[0].exists() && old[1].exists() && old[2].exists());
+    }
+
+    #[test]
+    fn a_use_that_only_a_deleted_prefix_showed_is_not_forgotten() {
+        let root = Root::new();
+        // jdix 1.5 used the old one again.
+        let old = root.build("old", 50, &[("a", 50)]);
+        let new = root.build("new", 40, &[("a", 40)]);
+        root.prefix("abc", "/nix/store/x", 10);
+        root.record("old", "{\"pin\":\"\",\"prefix\":\"abc\"}");
+        for _ in 0..2 {
+            assert_eq!(root.collect().deleted, 0);
+            assert!(old.exists() && new.exists());
+        }
+        assert!(!root.path.join("abc").exists());
+    }
+
+    #[test]
+    fn a_killed_collection_is_finished_by_the_next_one() {
+        let root = Root::new();
+        let local = root.path.join("local");
+        let left = |name: &str, n: u32| {
+            let detached = format!("{}{}-1-{n}", store::DETACHED_PREFIX, digest(name));
+            fs::rename(local.join(digest(name)), root.path.join(detached)).unwrap();
+        };
+        root.build("one", 1, &[("a", 1)]);
+        left("one", 0);
+        // This one was built again since.
+        root.build("two", 1, &[("a", 1)]);
+        left("two", 1);
+        root.build("two", 0, &[("a", 0)]);
+        let busy = Runtime::open(&root.path, "x").unwrap();
+        store::forget_stale_roots(&root.path).unwrap();
+        assert_eq!(root.left_over(), 2);
+        drop(busy);
+        store::forget_stale_roots(&root.path).unwrap();
+        assert_eq!(root.left_over(), 0);
+        assert!(!root.has_record("one") && root.has_record("two"));
+        assert!(local.join(digest("two")).exists());
+    }
+
+    #[test]
+    fn the_automatic_collection_waits_for_a_week() {
+        let root = Root::new();
+        let old = root.build("old", 7, &[("a", 7)]);
+        let new = root.build("new", 5, &[("a", 5)]);
+        let live = root.build("live", 50, &[("a", 50)]);
+        let link = root.prefix("abc", "/nix/store/x", 50);
+        root.link(&link);
+        root.record("live", "{\"pin\":\"\",\"prefix\":\"abc\"}");
+        let unknown = root.build("unknown", 90, &[]);
+        // The first time it only looks, and then not again on the same day.
+        assert_eq!(root.auto(0, None), 0);
+        assert_eq!(root.auto(0, None), 0);
+        assert!(old.exists() && unknown.join("seen").exists());
+        assert_eq!(root.auto(1, None), 1);
+        assert!(!old.exists() && new.exists());
+        // The last one of a project goes, too.
+        assert_eq!(root.auto(2, None), 1);
+        assert!(!new.exists());
+        assert_eq!(root.auto(6, None), 0);
+        assert_eq!(root.auto(7, None), 1);
+        assert!(!unknown.exists());
+        // This one counts from when its link was there last.
+        fs::remove_file(root.path.join("result")).unwrap();
+        fs::remove_dir_all(&link).unwrap();
+        assert_eq!(root.auto(13, None), 0);
+        assert_eq!(root.auto(14, None), 1);
+        assert!(!live.exists());
+    }
+
+    #[test]
+    fn the_automatic_collection_can_be_turned_off() {
+        let root = Root::new();
+        let old = root.build("old", 50, &[("a", 50)]);
+        root.looked();
+        let off = AutoGcPolicy {
+            enabled: false,
+            min_free: 1000,
+            ..AutoGcPolicy::default()
+        };
+        assert_eq!(root.auto_with(&off, 1, Some(0)), 0);
+        assert!(old.exists() && !old.join("seen").exists());
+    }
+
+    #[test]
+    fn a_changed_clock_deletes_nothing() {
+        let root = Root::new();
+        let old = root.build("old", 0, &[("a", 0)]);
+        assert_eq!(root.auto(0, None), 0);
+        // Forward for one command, and back.
+        assert_eq!(root.auto(400, None), 0);
+        assert_eq!(root.auto(1, None), 0);
+        assert_eq!(root.auto(2, None), 0);
+        assert!(old.exists());
+        // Somebody who runs jdix every ten days gets the space back all the same.
+        assert_eq!(root.auto(12, None), 0);
+        assert_eq!(root.auto(22, None), 1);
+    }
+
+    #[test]
+    fn little_space_takes_the_oldest_first_and_the_last_of_a_project_last() {
+        let root = Root::new();
+        let last = root.build("last", 50, &[("b", 50)]);
+        let old = root.build("old", 3, &[("a", 3)]);
+        let new = root.build("new", 1, &[("a", 1)]);
+        let live = root.build("live", 60, &[("a", 60)]);
+        root.prefix("abc", "/nix/store/x", 60);
+        root.record("live", "{\"pin\":\"\",\"prefix\":\"abc\"}");
+        let unknown = root.build("unknown", 90, &[]);
+        assert_eq!(root.auto(0, Some(1000)), 0);
+        for next in [&old, &last, &new] {
+            assert!(next.exists());
+            // One is enough for the single byte that is missing.
+            assert_eq!(root.auto(0, Some(999)), 1);
+            assert!(!next.exists());
+        }
+        assert_eq!(root.auto(0, Some(0)), 0);
+        assert!(live.exists() && unknown.exists());
+    }
+
+    #[test]
+    fn existing_calls_delete_no_local_build() {
+        let root = Root::new();
+        let old = root.build("old", 50, &[("a", 50)]);
+        root.build("new", 40, &[("a", 40)]);
+        root.looked();
+        let policy = AutoGcPolicy {
+            interval_secs: 0,
+            grace_secs: 0,
+            min_free: u64::MAX,
+            ..AutoGcPolicy::default()
+        };
+        store::auto_gc(&root.path, &policy).unwrap();
+        store::auto_gc_store(&root.path, &policy, true).unwrap();
+        assert!(old.exists() && !old.join("seen").exists());
     }
 
     #[test]
@@ -445,6 +1083,9 @@ mod tests {
         let note = one.join(format!("used-{}", digest("a")));
         fs::hard_link(&note, root.path.join("other")).unwrap();
         root.date(&one, 50);
+        // Then nobody can tell.
+        root.check(&[]);
+        root.see(&one, 7);
         root.check(&[&one]);
         fs::remove_file(&note).unwrap();
         symlink(root.path.join("other"), &note).unwrap();
@@ -463,12 +1104,16 @@ mod tests {
         let time = root.now + Duration::from_secs(DAY);
         note.set_modified(time).unwrap();
         root.check(&[&old]);
+        // It doesn't stay forever.
+        root.see(&future, 7);
+        root.check(&[&old, &future]);
     }
 
     #[test]
     fn only_directories_that_jdix_made_count() {
         let root = Root::new();
         let old = root.build("old", 50, &[]);
+        root.see(&old, 8);
         let local = root.path.join("local");
         let inside = root.unfinished("inside", 50, &[]);
         root.unfinished(&digest("x").to_uppercase(), 50, &[]);
@@ -516,6 +1161,7 @@ mod tests {
     fn a_running_build_or_collection_is_not_waited_for() {
         let root = Root::new();
         let old = root.build("old", 50, &[]);
+        root.see(&old, 8);
         let runtime = Runtime::open(&root.path, "x").unwrap();
         assert!(root.result().unwrap().is_none());
         drop(runtime);

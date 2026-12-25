@@ -344,6 +344,11 @@ struct Roots {
     stale: Vec<PathBuf>,
 }
 
+/// The prefixes that live roots point into. The caller holds the store lock.
+pub(crate) fn rooted(root: &Path) -> Result<Vec<PathBuf>> {
+    Ok(roots(root)?.live)
+}
+
 /// A link that is missing, or no longer a symlink, is no longer a root.
 /// One that cannot be read may still be: say so rather than guess.
 fn roots(root: &Path) -> Result<Roots> {
@@ -503,7 +508,7 @@ pub fn garbage(root: &Path) -> Result<Vec<Garbage>> {
 /// a failed rename leaves `dir` intact; once renamed, no concurrent reader or
 /// `link_root` can observe or reuse the prefix, so recursive deletion can
 /// proceed after releasing the store lock.
-fn detach_prefix(root: &Path, dir: &Path) -> io::Result<Option<PathBuf>> {
+pub(crate) fn detach_prefix(root: &Path, dir: &Path) -> io::Result<Option<PathBuf>> {
     let name = dir
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -546,7 +551,9 @@ fn sweep_detached(root: &Path) {
         };
         if rustix::fs::flock(&lock, FlockOperation::NonBlockingLockExclusive).is_ok() {
             let _lock = FileLock::held(lock);
-            let _ = realise::remove_tree(&path);
+            if crate::old_builds::finish(root, &name.to_string_lossy()) {
+                let _ = realise::remove_tree(&path);
+            }
         }
     }
 }
@@ -635,6 +642,20 @@ fn low_space_goal(
         .or_else(|| available_bytes(root))
         .filter(|&avail| avail < policy.min_free)
         .map(|_| policy.max_free.max(policy.min_free))
+}
+
+/// How many bytes to free if there is little free space, as [low_space_goal].
+pub(crate) fn missing_space(
+    root: &Path,
+    policy: &AutoGcPolicy,
+    available: Option<u64>,
+) -> Option<u64> {
+    if policy.min_free == 0 {
+        return None;
+    }
+    let available = available.or_else(|| available_bytes(root))?;
+    let goal = low_space_goal(root, policy, Some(available))?;
+    Some(goal.saturating_sub(available))
 }
 
 /// Opportunistically reclaim unrooted, unlocked prefixes according to `policy`.
