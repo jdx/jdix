@@ -2247,7 +2247,9 @@ pub fn fetch_flake<R: Read>(
     };
     let missing = |err: &io::Error| err.kind() == io::ErrorKind::NotFound;
     if let Ok(tree) = source.archive.index()
-        && tree.file(&flake_nix).is_err_and(|err| missing(&err))
+        && tree
+            .file_contents(&flake_nix)
+            .is_err_and(|err| missing(&err))
     {
         return Err(BuildError::Invalid(format!(
             "'{}' does not contain a '{}'",
@@ -2357,10 +2359,14 @@ fn read_flake_in(tree: &LargeSource<'_>, dir: &str, label: &str) -> Result<Flake
     };
     let read = |name: &str, max: usize| -> Result<Option<String>, BuildError> {
         let file = path(name);
-        match tree.file(&file) {
-            Ok(bytes) if bytes.len() > max => Err(BuildError::Invalid(format!(
+        let found = tree.file_contents(&file);
+        // Before the file is read.
+        if found.as_ref().is_ok_and(|contents| contents.len() > max) {
+            return Err(BuildError::Invalid(format!(
                 "input '{label}': '{file}' is too large"
-            ))),
+            )));
+        }
+        match found.and_then(|contents| contents.bytes()) {
             Ok(bytes) => String::from_utf8(bytes.to_vec()).map(Some).map_err(|_| {
                 BuildError::Invalid(format!("input '{label}': '{file}' is not UTF-8"))
             }),

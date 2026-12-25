@@ -162,16 +162,22 @@ impl<'a> Eval<'a> {
         };
         let entry = file("flake.nix");
         let source = self.archive_source(tree)?;
-        if source.file(&entry).is_err() || source.resolve(dir).ok().is_none_or(|(at, _)| at != dir)
+        if source.file_contents(&entry).is_err()
+            || source.resolve(dir).ok().is_none_or(|(at, _)| at != dir)
         {
             return Err(Error::Fetch(format!(
                 "{}: '{entry}' is not a file in the tree",
                 reference.source
             )));
         }
-        let text = match source.file(&file("flake.lock")) {
-            Ok(bytes) => {
-                self.charge(bytes.len())?;
+        let text = match source.file_contents(&file("flake.lock")) {
+            Ok(contents) => {
+                self.charge(contents.len())?;
+                // Before the file is read.
+                if contents.len() > locked_inputs::MAX_LOCK_BYTES {
+                    return Err(invalid(locked_inputs::Error::Limit));
+                }
+                let bytes = contents.bytes().map_err(|_| Error::InvalidSourcePath)?;
                 Some(
                     std::str::from_utf8(bytes)
                         .map_err(|_| invalid(locked_inputs::Error::InvalidLock))?,

@@ -165,6 +165,19 @@ pub(super) enum Cached<'a> {
     Reader(Box<dyn Read + 'a>),
 }
 
+impl Cached<'_> {
+    /// The size of an entry that is a file, or 0.
+    pub(super) fn file_size(&self) -> usize {
+        match self {
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            Self::File(entry) => entry.metadata().map_or(0, |entry| {
+                usize::try_from(entry.len()).unwrap_or(usize::MAX)
+            }),
+            Self::Reader(_) => 0,
+        }
+    }
+}
+
 /// Prefer a file for a directory input while `keep` allows retaining one, and
 /// always for one that is too large for memory. Few of those fit into a lock.
 /// A regular-file input is small and always read into memory, as is a
