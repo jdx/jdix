@@ -3,6 +3,7 @@
 use super::CachedProgram;
 use crate::derivation::store::{private_dir, store_dir, store_name};
 use crate::derivation::{host_system, supplied_nar_hash};
+use crate::relay::Relay;
 use crate::{BuildError, GoProxyInput, LocalFlake, SandboxError, check_sandbox, sandbox};
 use jdix_nix_eval::verified::FlakeClosure;
 use jdix_store::source::nar_from_directory;
@@ -13,7 +14,7 @@ use std::fs;
 use std::io;
 use std::os::fd::AsRawFd;
 use std::path::Path;
-use std::process::Child;
+use std::process::{Child, Command};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -151,7 +152,7 @@ impl LocalFlake {
         let proxy_path =
             identity::nar("offline-go-proxy", Sha256::digest(proxy.nar()).into(), &[])?;
         let proxy = install_source_verbatim(store, &proxy_path, proxy.nar())?;
-        let (mut command, mount) = sandbox::go_vendor_command(
+        let (command, mount) = sandbox::go_vendor_command(
             &toolchain.executable,
             &toolchain.objects,
             (&source.path, &proxy.path),
@@ -162,9 +163,7 @@ impl LocalFlake {
         let deadline = Instant::now()
             .checked_add(limits.wall_time)
             .ok_or_else(|| BuildError::Invalid("invalid Go vendor wall time".into()))?;
-        let child = command.spawn().map_err(SandboxError::Launch)?;
-        drop(command);
-        let volume = wait(child, mount, deadline)?;
+        let volume = run(command, mount, deadline)?;
         let vendor = Path::new(&format!("/proc/self/fd/{}", volume.as_raw_fd())).join("vendor");
         if !fs::symlink_metadata(&vendor)?.is_dir() {
             return Err(BuildError::Output(vendor));
@@ -304,6 +303,24 @@ fn unsupported() -> BuildError {
     )
 }
 
+/// Run the vendor command and return its output directory.
+fn run(
+    mut command: Command,
+    mount: sandbox::GoVendorMount,
+    deadline: Instant,
+) -> Result<fs::File, BuildError> {
+    let mut relay = Relay::new()?;
+    command
+        .stdout(relay.to(io::stdout())?)
+        .stderr(relay.to(io::stderr())?);
+    let child = command.spawn().map_err(SandboxError::Launch)?;
+    drop(command);
+    let output = wait(child, mount, deadline);
+    // Time for the last lines, also after the deadline.
+    relay.finish_by(deadline.max(Instant::now() + Duration::from_secs(1)));
+    output
+}
+
 fn wait(
     mut child: Child,
     mut mount: sandbox::GoVendorMount,
@@ -350,6 +367,47 @@ fn wait(
 }
 
 #[cfg(test)]
+#[test]
+fn the_vendor_command_gets_no_terminal() {
+    use crate::test_support::terminal;
+    if crate::check_sandbox().is_err() {
+        return;
+    }
+    let tool = tempfile::tempdir().unwrap();
+    let probe = tool.path().join("probe");
+    if !terminal::compile_probe(&probe) {
+        return;
+    }
+    let Some(shown) = terminal::rerun() else {
+        let dirs = [(); 2].map(|()| tempfile::tempdir().unwrap());
+        let store_path = "/nix/store/11111111111111111111111111111111-probe";
+        let object = crate::LocalObject {
+            store_path: store_path.into(),
+            nar_hash: format!("sha256:{}", "0".repeat(52)),
+            path: tool.path().into(),
+            references: Default::default(),
+        };
+        let root = Path::new(store_path);
+        let limits = GoVendorLimits::default();
+        let (command, mount) = sandbox::go_vendor_command(
+            &root.join("probe"),
+            &[object],
+            (dirs[0].path(), dirs[0].path()),
+            dirs[1].path(),
+            &GoVendorEnv {
+                root,
+                arch: "amd64",
+                cgo: "0",
+            },
+            limits,
+        )
+        .unwrap();
+        run(command, mount, Instant::now() + limits.wall_time).unwrap();
+        return;
+    };
+    terminal::check(&shown, 1);
+}
+
 #[test]
 #[ignore = "requires Linux Bubblewrap"]
 fn timeout_before_release_does_not_start_the_vendor_command() {

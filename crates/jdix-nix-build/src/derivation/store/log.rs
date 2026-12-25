@@ -1,8 +1,8 @@
 //! A builder's output, reported line by line as progress.
 //!
-//! With no progress sink installed, the builder writes to the caller's
-//! stderr, as it always has. With one, both of its streams go through a
-//! pipe and each line becomes an [Event::Log](jdix_core::progress::Event::Log)
+//! With no progress sink installed, what the builder prints is copied to the
+//! caller's stderr, see [crate::relay]. With one, both of its streams go through
+//! another pipe and each line becomes an [Event::Log](jdix_core::progress::Event::Log)
 //! of a `building <name>` task, which the host shows or keeps as it
 //! chooses. macOS builds read their own pipe and report through
 //! [jdix_core::progress::Logger] the same way.
@@ -55,7 +55,7 @@ pub(super) fn display_name<'a>(mut outputs: impl Iterator<Item = &'a str>) -> &'
 #[cfg(not(target_os = "macos"))]
 mod linux {
     use super::LineBuffer;
-    use crate::{BuildError, SandboxError, sandbox::start_build};
+    use crate::{BuildError, SandboxError, relay::Relay, sandbox::start_build};
     use jdix_core::progress::{self, Task};
     use rustix::event::{PollFd, PollFlags, Timespec, poll};
     use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
@@ -192,7 +192,9 @@ mod linux {
         name: &str,
     ) -> Result<ExitStatus, BuildError> {
         let Some(mut capture) = Capture::attach(&mut command, name)? else {
-            command.stdout(io::stderr());
+            let mut relay = Relay::new()?;
+            let pipe = relay.to(io::stderr())?;
+            command.stdout(pipe.try_clone()?).stderr(pipe);
             let mut started = start_build(command).map_err(SandboxError::Launch)?;
             return Ok(started.child.wait().map_err(SandboxError::Launch)?);
         };
