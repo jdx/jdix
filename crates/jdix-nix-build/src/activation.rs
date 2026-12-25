@@ -36,6 +36,9 @@
 //! already open. It compares the trace with that snapshot and its own Git
 //! metadata instead of the host tree, so a hit describes exactly the source
 //! the caller authorized and goes on to use.
+//!
+//! A flake from an archive ([LocalFlake::from_archive]) has no host tree. Its
+//! entries have no stat fingerprints and are only compared with a snapshot.
 use crate::local::TracedFetch;
 use crate::{
     BuildError, ClosureProfile, Installable, LocalFlake, LockedFetch, LockedFetcher,
@@ -60,7 +63,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 const MAGIC: &[u8; 16] = b"mise-pkg-activ\x00\x01";
-const FORMAT: u32 = 6;
+const FORMAT: u32 = 7;
 // A file changed less than this long before it was fingerprinted could
 // change again without a visible stat change, so it is always rehashed.
 const RACY: Duration = Duration::from_secs(2);
@@ -103,7 +106,8 @@ pub struct ActivationCache {
 /// [ActivationCache::lookup] and [ActivationCache::store].
 #[derive(Clone, Copy)]
 pub struct ActivationKey<'a> {
-    /// The absolute source root the snapshot was captured from.
+    /// The absolute source root the snapshot was captured from, or for a flake
+    /// from an archive the name of its source. See [LocalFlake::activation_key].
     pub root: &'a Path,
     /// The flake directory relative to `root`, as for [LocalFlake::snapshot_at].
     pub flake_dir: &'a str,
@@ -228,7 +232,8 @@ pub enum Miss {
     /// The modification time of a tree without Git metadata differs in a
     /// way the evaluation could see.
     LastModified,
-    /// A source path the evaluation read changed. Holds the archive path.
+    /// A source path the evaluation read changed. Holds the archive path, which is
+    /// empty for the root.
     Changed(String),
     /// The evaluation fetched a source that cannot be had again, that has
     /// another hash or time now, or that no fetcher was given for. Names the
@@ -619,7 +624,8 @@ impl ActivationCache {
         }
         // Compare resolved paths: a root reached through a link or given
         // relative would not lexically contain the canonical cache path.
-        if self.dir.starts_with(key.root.canonicalize()?) {
+        let detached = flake.is_detached();
+        if !detached && self.dir.starts_with(key.root.canonicalize()?) {
             return Ok(Err(Skipped::Key));
         }
         let Some(evaluator) = evaluator_identity() else {
@@ -644,7 +650,7 @@ impl ActivationCache {
         {
             return Ok(Err(Skipped::Key));
         }
-        let facts = match record(&source, reads, key.root)? {
+        let facts = match record(&source, reads, (!detached).then_some(key.root))? {
             Ok(facts) => facts,
             Err(skipped) => return Ok(Err(skipped)),
         };
@@ -1194,17 +1200,29 @@ impl Kind {
 
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
 struct Facts {
+    // The evaluation saw the identity of an archive, so only the same one will do.
+    // The rest is empty then.
+    whole: bool,
     nodes: BTreeMap<String, Node>,
     listings: BTreeMap<String, Vec<(String, Kind)>>,
 }
 
 // Expand the trace against the snapshot the evaluation read. A file whose
-// host contents differ from the snapshot skips the store.
+// host contents differ from the snapshot skips the store. An archive has no
+// `root` on the host.
 fn record(
     source: &LargeSource<'_>,
     reads: &SourceReads,
-    root: &Path,
+    root: Option<&Path>,
 ) -> Result<Result<Facts, Skipped>, BuildError> {
+    // Two archives with one identity have the same files, so no file has to be
+    // compared. A checkout still says which file changed.
+    if root.is_none() && reads.identity {
+        return Ok(Ok(Facts {
+            whole: true,
+            ..Facts::default()
+        }));
+    }
     // Take nodes from the index itself rather than resolving each path
     // again: the index can hold names that resolution rejects.
     let index: BTreeMap<&[u8], Entry<'_>> = source.entries().collect();
@@ -1242,7 +1260,7 @@ fn record(
             }
         }
     }
-    let mut host = Tree::open(root)?;
+    let mut host = root.map(Tree::open).transpose()?;
     let mut facts = Facts::default();
     for (path, entry) in nodes {
         let Ok(text) = std::str::from_utf8(path) else {
@@ -1259,14 +1277,18 @@ fn record(
                 let bytes = contents.bytes()?;
                 let size = bytes.len() as u64;
                 let sha256 = hex(&Sha256::digest(bytes));
-                match fingerprint(&mut host, path, executable, size, &sha256)? {
-                    Some(stat) => Node::File {
-                        executable,
-                        size,
-                        sha256,
-                        stat: (!stat.racy()).then_some(stat),
+                let stat = match &mut host {
+                    Some(host) => match fingerprint(host, path, executable, size, &sha256)? {
+                        Some(stat) => (!stat.racy()).then_some(stat),
+                        None => return Ok(Err(Skipped::Changed(text.to_owned()))),
                     },
-                    None => return Ok(Err(Skipped::Changed(text.to_owned()))),
+                    None => None,
+                };
+                Node::File {
+                    executable,
+                    size,
+                    sha256,
+                    stat,
                 }
             }
         };
@@ -1312,6 +1334,9 @@ fn children<'i>(index: &BTreeMap<&'i [u8], Entry<'_>>) -> HashMap<&'i [u8], Vec<
 
 // Compare what an evaluation read with another snapshot of the source.
 fn check_snapshot(facts: &Facts, flake: &LocalFlake) -> Result<(), Miss> {
+    if facts.whole {
+        return Err(Miss::Changed(String::new()));
+    }
     let source = flake.source().map_err(host_error)?;
     let index: BTreeMap<&[u8], Entry<'_>> = source.entries().collect();
     for (path, node) in &facts.nodes {
@@ -1540,6 +1565,9 @@ impl<'a> Host<'a> {
 
     // Returns whether any fingerprint was refreshed.
     fn check(&mut self, facts: &mut Facts) -> Result<bool, Miss> {
+        if facts.whole {
+            return Err(Miss::Changed(String::new()));
+        }
         let mut refreshed = false;
         for (path, node) in &mut facts.nodes {
             let changed = || Miss::Changed(path.clone());

@@ -717,6 +717,7 @@ fn a_download_without_a_free_thread_is_an_error() {
     let out = run(&mut command);
     // The limit is not for root.
     if out.status.success() {
+        skipped("root can start as many threads as it wants");
         return;
     }
     let log = stderr(&out);

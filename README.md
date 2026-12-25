@@ -26,7 +26,7 @@ Prebuilt binaries for Linux (`x86_64` and `aarch64`, glibc and musl) and Apple S
 
 The `jdix` binary is built on the workspace libraries and has two faces in one:
 
-- **Native `jdix` CLI** (aligned with `mise`, mirrored 1:1 under `mise nix <cmd>`): `jdix dev`, `x`, `run`, `env`, `build`, `eval`, `info`, `ls`, `lock`, `update`, `prefetch`, `store setup|status|teardown|gc|info`, `trust`, and `doctor`, backed by `jdix.toml` / `config.toml` + `nix.conf` and one shared persistent trust store.
+- **Native `jdix` CLI** (`mise nix <cmd>` has part of it): `jdix dev`, `x`, `run`, `env`, `build`, `eval`, `info`, `ls`, `lock`, `update`, `prefetch`, `store setup|status|teardown|gc|info`, `trust`, and `doctor`, backed by `jdix.toml` / `config.toml` + `nix.conf` and one persistent trust store.
 - **Strict Nix 2.36.x compatibility shim** (`argv[0] == "nix"` via an opt-in symlink, or `jdix nix <args...>`): drop-in compatibility for `direnv`, `devenv`, Makefiles, and CI scripts (`build`, `run`, `shell`, `develop`, `print-dev-env`, `flake metadata|show|lock|update|prefetch`, `eval`, `path-info`, `store gc`, `profile wipe-history`).
 
 On crates.io, `jdix` is the CLI, `jdix-lib` is the root library API, and the other `jdix-*` crates cover one subsystem each. They all share one version, so upgrade them together.
@@ -57,7 +57,7 @@ Every selection evaluated natively is checked for exact `.drv` closure and outpu
 | `jdix-store` | Binary-cache substitution & NAR verification, private rootless store, opt-in single-user `/nix/store`, deduplication, live roots, safe GC |
 | `jdix-relocate` | Fixed-width store-path rewriting for binaries/scripts/bytecode, with in-place ad-hoc Mach-O signing on macOS |
 | `jdix-env` | Dev-shell and library environment assembly (`pkg-config`, CMake, runtime paths) |
-| `jdix-trust` | Shared persistent trust and grant store used by `jdix` and `mise` |
+| `jdix-trust` | Persistent trust and grant store |
 | `jdix-ui` | Terminal prompts and progress output shared by the `jdix` and `mise-pkg` CLIs |
 | `jdix-index` | Signed bucketed client feed, rollback floors, and offline verification ([README](https://github.com/jdx/jdix/blob/main/crates/jdix-index/README.md)) |
 | `jdix-catalog` | Catalog staging, verification, and promotion protocol ([README](https://github.com/jdx/jdix/blob/main/crates/jdix-catalog/README.md)) |

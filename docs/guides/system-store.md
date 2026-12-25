@@ -36,7 +36,7 @@ jdix store status            # check health at any time
 jdix store teardown          # remove the store and reverse setup
 ```
 
-*(When using `mise`, run `mise nix store setup|status|teardown` — both tools share the exact same store and state, and `jdix doctor` / `mise nix doctor` verifies store health.)*
+*(When using `mise`, run `mise nix store setup|status|teardown` — both tools use the same `/nix/store`, and `jdix doctor` checks it.)*
 
 ### What `setup` does
 

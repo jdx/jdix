@@ -19,7 +19,7 @@ Read from, in ascending precedence — the last one that names a setting wins:
 - **Scope:** only from your own configuration, never from a project file
 - **Set with:** `JDIX_AUTO_GC`
 
-Automatically reclaim unrooted store prefixes past the grace period or when free disk space drops below `min-free`.
+Automatically reclaim unrooted store prefixes and old local builds past the grace period or when free disk space drops below `min-free`.
 
 Global/operator only.
 
@@ -75,7 +75,7 @@ In a project file, keys require a `nix-config` trust grant before they are added
 - **Scope:** only from your own configuration, never from a project file
 - **Set with:** `JDIX_GC_GRACE_DAYS`
 
-Days to keep unrooted store prefixes since last use before routine automatic GC removes them.
+Days to keep unrooted store prefixes and local builds since last use before routine automatic GC removes them.
 
 Global/operator only.
 

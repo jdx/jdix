@@ -8,7 +8,7 @@ use jdix_nix_build::{
     LockedFetcher, ResolvedInstallable, SourceCache, TracedResolution,
 };
 use jdix_nix_eval::verified::{Attribute, AttributeRequest};
-use jdix_store::source::{nar_from_files, nar_hash};
+use jdix_store::source::{TarballLimits, nar_from_files, nar_hash};
 use std::collections::BTreeSet;
 use std::fs;
 use std::io;
@@ -1540,6 +1540,120 @@ fn a_snapshot_lookup_compares_the_selection_policy_and_metadata() {
         resolve(&project, &flake, SELECTED).1,
         Reuse::Stored(Miss::Git)
     );
+}
+
+/// The files of `project` as a downloaded archive, which is still in a file.
+fn archived(project: &Project) -> LocalFlake {
+    let captured = project.snapshot();
+    let mut file = tempfile::tempfile().unwrap();
+    io::Write::write_all(&mut file, captured.nar()).unwrap();
+    let archive = TarballLimits::default()
+        .read_large_nar_file(file, captured.nar_hash())
+        .unwrap();
+    LocalFlake::from_archive(archive, "")
+        .unwrap()
+        .with_archive_source()
+        .with_last_modified(project.last_modified.unwrap_or(1))
+}
+
+fn resolve_archive(
+    project: &Project,
+    flake: &LocalFlake,
+    installable: Installable<'_>,
+) -> (ResolvedInstallable, Reuse) {
+    // No directory of this name exists.
+    let key = ActivationKey {
+        root: Path::new("remote-1"),
+        ..project.key(installable, SYSTEM)
+    };
+    let evaluate = || Ok::<_, std::convert::Infallible>(traced(flake, SYSTEM, installable));
+    let found = project.cache().resolve(&key, flake, evaluate).unwrap();
+    assert_eq!(
+        found.resolved,
+        traced(flake, SYSTEM, installable).into_resolved()
+    );
+    (found.resolved, found.reuse)
+}
+
+#[test]
+fn an_archive_is_only_compared_with_what_the_evaluation_saw_of_it() {
+    let mut project = Project::new();
+    let whole = Installable::Package("whole");
+    let time = Installable::Package("time");
+    for installable in [DEFAULT, whole, time] {
+        let flake = archived(&project);
+        let (_, reuse) = resolve_archive(&project, &flake, installable);
+        assert_eq!(reuse, Reuse::Stored(Miss::Absent));
+        let (_, reuse) = resolve_archive(&project, &archived(&project), installable);
+        assert_eq!(reuse, Reuse::Hit);
+    }
+
+    // Another commit, with a change that only one of them can see.
+    project.write("README.md", "edited");
+    let flake = archived(&project);
+    assert_eq!(resolve_archive(&project, &flake, DEFAULT).1, Reuse::Hit);
+    assert_eq!(resolve_archive(&project, &flake, time).1, Reuse::Hit);
+    let (_, reuse) = resolve_archive(&project, &flake, whole);
+    assert_eq!(reuse, Reuse::Stored(changed("")));
+    assert_eq!(resolve_archive(&project, &flake, whole).1, Reuse::Hit);
+
+    project.last_modified = Some(2);
+    let flake = archived(&project);
+    assert_eq!(resolve_archive(&project, &flake, DEFAULT).1, Reuse::Hit);
+    let (_, reuse) = resolve_archive(&project, &flake, time);
+    assert_eq!(reuse, Reuse::Stored(Miss::LastModified));
+
+    for (path, text) in [
+        ("data.txt", "DATA"),
+        ("modules/b.nix", "{}"),
+        ("flake.lock", &format!("{LOCK}\n")),
+    ] {
+        project.write(path, text);
+        let flake = archived(&project);
+        let (_, reuse) = resolve_archive(&project, &flake, DEFAULT);
+        let seen = path.replace("/b.nix", "");
+        assert_eq!(reuse, Reuse::Stored(changed(&seen)));
+    }
+}
+
+/// A caller can change the file afterwards.
+#[test]
+fn an_archive_that_a_caller_gave_does_not_need_its_file() {
+    let project = Project::new();
+    let captured = project.snapshot();
+    let mut file = tempfile::tempfile().unwrap();
+    io::Write::write_all(&mut file, captured.nar()).unwrap();
+    let archive = TarballLimits::default()
+        .read_large_nar_file(file.try_clone().unwrap(), captured.nar_hash())
+        .unwrap();
+    let flake = LocalFlake::from_archive(archive, "").unwrap();
+    file.set_len(0).unwrap();
+    assert_eq!(flake.nar(), captured.nar());
+    let source = flake.source().unwrap();
+    let lock = source.file_contents("flake.lock").unwrap();
+    assert_eq!(lock.bytes().unwrap(), LOCK.as_bytes());
+    let evaluated = |flake| traced(flake, SYSTEM, DEFAULT).into_resolved();
+    assert_eq!(evaluated(&flake), evaluated(&captured));
+}
+
+/// Even if a caller names a directory with the same files.
+#[test]
+fn an_archive_that_was_seen_as_a_whole_never_matches_a_directory() {
+    let mut project = Project::new();
+    project.archive = true;
+    project.last_modified = Some(1);
+    let whole = Installable::Package("whole");
+    for (installable, hit) in [(DEFAULT, true), (whole, false)] {
+        let flake = archived(&project);
+        let key = project.key(installable, SYSTEM);
+        let evaluation = traced(&flake, SYSTEM, installable);
+        let stored = project.cache().store(&key, &flake, &evaluation, b"payload");
+        stored.unwrap().unwrap();
+        match project.lookup(installable, SYSTEM) {
+            Lookup::Hit(_) => assert!(hit),
+            Lookup::Miss(miss) => assert_eq!((hit, miss), (false, changed(""))),
+        }
+    }
 }
 
 #[test]
