@@ -81,6 +81,12 @@ impl Budget {
         archive.nar_size() > self.ordinary
     }
 
+    /// Whether an input that took this much `work`, or `received` bytes, is over what an
+    /// ordinary one may use.
+    pub(super) fn is_large_work(&self, work: Work, received: usize) -> bool {
+        work.bytes > self.ordinary || received > transfer_limit(self.ordinary)
+    }
+
     /// Set aside what a large input costs the others, until [Self::admit].
     pub(super) fn reserve(&mut self, archive: &PinnedArchive, copies: usize) -> Work {
         self.large = self.large.saturating_sub(archive.nar_size());
@@ -210,6 +216,11 @@ mod tests {
         assert_eq!(budget.limits(1).nar_bytes, LargeSource::MAX_NAR);
         assert_eq!(budget.file_limits(1).nar_bytes, LargeSource::MAX_FILE_NAR);
         assert_eq!(budget.file_limits(1).entries, budget.limits(1).entries);
+        let work = |bytes| Work { bytes, entries: 0 };
+        let most = LargeSource::MAX_NAR;
+        assert!(!budget.is_large_work(work(most), transfer_limit(most)));
+        assert!(budget.is_large_work(work(most + 1), 0));
+        assert!(budget.is_large_work(work(0), transfer_limit(most) + 1));
         // Labels that share an input are charged for each.
         let shared = (all / 2).min(LargeSource::MAX_FILE_NAR);
         assert_eq!(budget.file_limits(2).nar_bytes, shared);

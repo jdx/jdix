@@ -53,6 +53,19 @@ impl Failure {
         }
     }
 
+    /// Treat a full disk as a limit, so that the flake can do without the input.
+    pub(super) fn full_disk_as_limit(mut self) -> Self {
+        if let BuildError::Io(err) = &self.error
+            && matches!(
+                err.kind(),
+                io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded
+            )
+        {
+            self.cause = Some(Cause::Limit);
+        }
+        self
+    }
+
     /// Name the limits of such an input, `kind`, if it is over one.
     pub(super) fn naming_limits(mut self, kind: &str, nar_bytes: usize) -> Self {
         if !self.is_limit() {
@@ -121,5 +134,30 @@ impl From<io::Error> for Failure {
 impl From<Failure> for BuildError {
     fn from(failure: Failure) -> Self {
         failure.error
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_full_disk_becomes_a_limit() {
+        for (kind, limit) in [
+            (io::ErrorKind::StorageFull, true),
+            (io::ErrorKind::QuotaExceeded, true),
+            (io::ErrorKind::PermissionDenied, false),
+        ] {
+            let failure = Failure::from(io::Error::new(kind, "no room in /cache"));
+            assert!(!failure.is_limit() && failure.reason().is_none());
+            let failure = failure.full_disk_as_limit();
+            assert_eq!(failure.is_limit(), limit);
+            let reason = failure.reason();
+            assert_eq!(reason.is_some_and(|text| text.contains("/cache")), limit);
+            // Where every input is needed, it is still an I/O error.
+            assert!(matches!(BuildError::from(failure), BuildError::Io(_)));
+        }
+        let failure = Failure::from(BuildError::Invalid("hash mismatch".into()));
+        assert!(!failure.full_disk_as_limit().is_limit());
     }
 }

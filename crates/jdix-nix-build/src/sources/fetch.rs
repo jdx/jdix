@@ -535,7 +535,12 @@ impl FetchedSources {
             };
             let input = match found {
                 Ok(input) => input,
-                Err(err) => {
+                Err(mut err) => {
+                    // The disk had room for every ordinary input. Go on without
+                    // this one, as if large inputs were not accepted.
+                    if in_file && budget.is_large_work(work, received.get()) {
+                        err = err.full_disk_as_limit();
+                    }
                     let reason = match err.reason() {
                         Some(reason) if accept.unavailable => reason,
                         _ => return Err(err.into()),
