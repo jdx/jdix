@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.5.0](https://github.com/jdx/jdix/compare/jdix-store-v1.4.0...jdix-store-v1.5.0) - 2026-12-25
+
+### Fixed
+
+- *(store)* install packages with systemd's link to /etc/environment ([#1046](https://github.com/jdx/jdix/pull/1046))
+- *(store)* install packages on macOS 15 ([#1033](https://github.com/jdx/jdix/pull/1033))
+
+### Other
+
+- *(nix-build)* unpack large flake inputs in temporary files ([#1030](https://github.com/jdx/jdix/pull/1030))
+
 ## [1.4.0](https://github.com/jdx/jdix/compare/jdix-store-v1.3.0...jdix-store-v1.4.0) - 2026-12-24
 
 ### Added
