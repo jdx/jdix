@@ -25,7 +25,7 @@ use jdix_core::printable::printable_text;
 use jdix_nix_eval::locked_inputs::{Forge, flake_directory};
 use jdix_store::source::{
     Download, LargeSource, PinnedArchive, Spool, SpoolError, TarballLimits, TarballWork,
-    canonical_nar_hash, nar_from_directory,
+    UnpackedDownload, canonical_nar_hash, nar_from_directory,
 };
 use origin::{Entry, Origin};
 use own::OwnFlakes;
@@ -2552,7 +2552,7 @@ fn resolve_source<R: Read>(
             let archive = download(send, url, Some(&link), limits, spool, label)?;
             check_link(optional(original, "rev"), link.get(), label)?;
             let (archive, nar_hash, last_modified) =
-                unpack(archive, optional(original, "narHash"), limits, label)?;
+                unpack(archive, optional(original, "narHash"), label)?;
             let mut locked = Attrs::new();
             if last_modified > 0 {
                 locked.insert("lastModified".into(), last_modified.into());
@@ -2633,8 +2633,7 @@ fn github<R: Read>(
     };
     let url = forge_archive(Forge::Github, host, owner, repo, &rev);
     let archive = download(send, &url, None, limits, spool, label)?;
-    let (archive, nar_hash, last_modified) =
-        unpack(archive, optional(original, "narHash"), limits, label)?;
+    let (archive, nar_hash, last_modified) = unpack(archive, optional(original, "narHash"), label)?;
     let mut locked = Attrs::new();
     copy(original, &mut locked, &["dir", "host", "owner", "repo"]);
     locked.insert("lastModified".into(), last_modified.into());
@@ -2857,7 +2856,7 @@ fn fetch_locked_source<R: Read>(
                 BuildError::Invalid(format!("input '{label}': no archive to download"))
             })?;
             let archive = download(send, &url, None, limits, spool, label)?;
-            unpack(archive, Some(nar_hash), limits, label)?.0
+            unpack(archive, Some(nar_hash), label)?.0
         }
         "git" => {
             text(locked, "url", label)?;
@@ -2941,10 +2940,13 @@ fn download<R: Read>(
     limits: TarballLimits,
     spool: Option<&Spool>,
     label: &str,
-) -> Result<Download, BuildError> {
+) -> Result<UnpackedDownload, BuildError> {
     let max = transfer_limit(archive_limits(limits, spool).nar_bytes);
     let archive = send(&Request { link, ..get(url) })
-        .and_then(|response| Download::read(response, max, spool))
+        .and_then(|response| {
+            // As in [unpack], locking only charges the archives that it uses.
+            Download::read_unpacking(response, max, spool, limits, &mut TarballWork::default())
+        })
         .map_err(|source| {
             if SpoolError::is_in(&source) {
                 return source.into();
@@ -3026,18 +3028,17 @@ fn check_link(
     )))
 }
 
-// Unpack an archive. With a pinned hash the NAR must match it.
+// Check an unpacked archive. With a pinned hash the NAR must match it.
 fn unpack(
-    archive: Download,
+    archive: UnpackedDownload,
     pinned: Option<&str>,
-    limits: TarballLimits,
     label: &str,
 ) -> Result<(PinnedArchive, String, u64), BuildError> {
     let spooled = archive.is_spooled();
     // Without a digest, the text matches no source.
     let hash = pinned.map(|hash| canonical_nar_hash(hash).unwrap_or_else(|| hash.to_owned()));
     let tarball = archive
-        .unpack_large(hash.as_deref(), limits, &mut TarballWork::default())
+        .finish(hash.as_deref(), &mut TarballWork::default())
         .map_err(|err| {
             let most = match spooled {
                 true => LargeSource::MAX_FILE_NAR,

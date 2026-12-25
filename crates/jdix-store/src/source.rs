@@ -30,7 +30,7 @@ pub use limit::LimitExceeded;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use limit::holds;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub use tarball::{Download, Spool, SpoolError};
+pub use tarball::{Download, Spool, SpoolError, UnpackedDownload};
 pub use tarball::{
     Fetchzip, TarballLimits, TarballNar, TarballWork, nar_from_files, nar_from_tarball,
     nar_from_unpinned_tarball, nar_from_zip,

@@ -20,7 +20,7 @@ mod zip;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use spool::SpoolFile;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub use spool::{Download, Spool, SpoolError};
+pub use spool::{Download, Spool, SpoolError, UnpackedDownload};
 pub use zip::nar_from_zip;
 
 /// Per-archive budgets. Both are capped at the store's own limits:
@@ -222,47 +222,49 @@ fn count(mut tree: Tree, archive: Packed<'_>, work: &mut TarballWork) -> io::Res
 }
 
 // A compressed or plain archive, before it is unpacked.
-#[derive(Clone, Copy)]
 enum Packed<'a> {
     Slice(&'a [u8]),
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     File(&'a SpoolFile),
+    // Read once, while it arrives.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    Pieces(spool::Pieces),
 }
 
 impl<'a> Packed<'a> {
-    // Enough of the start to tell the format.
-    fn head(self) -> io::Result<Vec<u8>> {
+    // Enough of the start to tell the format, and the decoded archive.
+    fn decompress(self) -> io::Result<(Vec<u8>, Box<dyn Read + 'a>)> {
         let mut head = Vec::with_capacity(512);
-        match self {
-            Self::Slice(bytes) => head.extend_from_slice(&bytes[..bytes.len().min(512)]),
+        let decoded = match self {
+            Self::Slice(bytes) => {
+                head.extend_from_slice(&bytes[..bytes.len().min(512)]);
+                decoder(&head, bytes)
+            }
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             Self::File(file) => {
                 spool::SpoolReader::new(file)
                     .take(512)
                     .read_to_end(&mut head)?;
+                let file = spool::SpoolReader::new(file);
+                decoder(&head, io::BufReader::with_capacity(256 << 10, file))
             }
-        }
-        Ok(head)
-    }
-
-    fn decompress(self, head: &[u8]) -> io::Result<Box<dyn Read + 'a>> {
-        match self {
-            Self::Slice(bytes) => decoder(head, bytes),
             #[cfg(any(target_os = "linux", target_os = "macos"))]
-            Self::File(file) => decoder(
-                head,
-                io::BufReader::with_capacity(256 << 10, spool::SpoolReader::new(file)),
-            ),
-        }
+            Self::Pieces(mut pieces) => {
+                pieces.by_ref().take(512).read_to_end(&mut head)?;
+                let all = io::Cursor::new(head.clone()).chain(pieces);
+                decoder(&head, io::BufReader::with_capacity(256 << 10, all))
+            }
+        }?;
+        Ok((head, decoded))
     }
 }
 
 fn fill(tree: &mut Tree, archive: Packed<'_>, bytes: &mut usize) -> io::Result<()> {
     let limits = tree.limits;
-    let head = archive.head()?;
+    let (head, decoded) = archive.decompress()?;
     let decoded = Bounded {
         inner: Counted {
-            inner: archive.decompress(&head)?,
+            inner: decoded,
             bytes,
         },
         // Content is charged against the NAR budget. Headers, extension
@@ -367,7 +369,7 @@ pub fn nar_from_files<'a>(
 
 #[cfg(test)]
 fn decompress(archive: &[u8]) -> io::Result<Box<dyn Read + '_>> {
-    Packed::Slice(archive).decompress(archive)
+    Ok(Packed::Slice(archive).decompress()?.1)
 }
 
 // `head` is the start of what `archive` reads.
