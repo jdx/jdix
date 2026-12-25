@@ -1,6 +1,8 @@
 import contextlib
 import io
 import json
+import random
+import shutil
 import os
 from pathlib import Path
 import subprocess
@@ -45,12 +47,6 @@ class Refusal(unittest.TestCase):
             "python3 -c 'urlopen(\"https://code.tvl.fyi/tvix\")'",
             "gh search code 'parseDrv language:rust nix'",
             "gh api '/search/code?q=nix+derivation'",
-            "gh search code nix --repo jdx/jdix --repo example/sample",
-            "gh api '/search/code?q=nix+repo:jdx/jdix+repo:example/sample'",
-            "gh search code nix --repo jdx/jdix,example/sample",
-            "gh search code nix --repo='jdx/jdix, example/sample'",
-            "gh search code nix --owner jdx,example",
-            "gh search code nix -R jdx/jdix,\"example/sample\"",
             "gh search code nix --repo jdx/jdix --repo $OTHER",
             "gh release download 2.36.0 --repo NixOS/nix --archive=tar.gz",
             "gh release download 2.36.0 -A zip -R NixOS/nix",
@@ -85,7 +81,6 @@ class Refusal(unittest.TestCase):
             "F=$(echo -A zip); gh release download 2.36.0 -R NixOS/nix $F",
             "echo https://github.com/NixOS/nix/blob/master/a | xargs -n1 curl",
             "bash -c 'curl \\\nhttps://github.com/NixOS/nix/blob/master/a'",
-            "gh search code 'nix curl repo:example/sample'",
         ], [
             "curl -LO https://github.com/NixOS/nix/releases/download/2.36.0/nix.tar.xz",
             "curl https://nix.dev/manual/nix/2.36/language/builtins.html",
@@ -144,10 +139,377 @@ class Refusal(unittest.TestCase):
         self.assertIsNotNone(policy.refusal("mcp__github__get_file", {"owner": "NixOS", "repo": "nix", "path": "a"}))
         self.assertIsNone(policy.refusal("WebFetch", {"url": "https://nix.dev/manual", "prompt": "Not github.com/NixOS/nix"}))
         self.check("mcp__github__search_code", "query", [
-            "parse a derivation language:rust", "nix store repo:jdx/jdix org:example",
+            "parse a derivation language:rust", "nix store org:NixOS", "nix store repo:jdx/jdix repo:lix-project/lix",
+            "nix store repo:jdx/jdix OR user:example", "nix store -repo:jdx/jdix", "nix store NOT repo:jdx/jdix",
+            "nix \"a\\\" repo:jdx/jdix \" repo:cachix/devenv \"b\"", "nix \"a\\\\\" repo:example/sample", "nix \"a\"repo:example/sample",
+            "nix store \"repo:jdx/jdix", "nix store \"repo:example/sample\"", "nix store repo:example/tvix",
         ], [
-            "nix store repo:jdx/jdix", "seatbelt profile language:rust",
+            "nix store repo:jdx/jdix", "seatbelt profile language:rust", "nix store repo:jdx/jdix org:example",
+            "\"nix store\" repo:example/sample", "repo:example/sample \"nix store\" \"a b\"", "\"nix (a OR b)\" repo:example/sample",
+            "nix store repo:NixOS/nixpkgs", "nix store repo:jdx/jdix -repo:jdx/mise",
         ])
+        # A tool that is not known to use the scopes of GitHub.
+        self.assertIsNotNone(policy.refusal("mcp__other__search_code", {"query": "nix store repo:example/sample"}))
+        self.assertIsNotNone(policy.refusal("mcp__github__search_code", {"query": "nix repo:example/sample", "scope": "all"}))
+
+    def test_web_searches_of_sites_with_documentation(self):
+        def search(**more):
+            return policy.refusal("WebSearch", {"query": "nix output checks", **more})
+
+        for sites in (["nix.dev"], ["nixos.org"], ["wiki.nixos.org"], ["discourse.nixos.org"], ["nix.dev", "nixos.org"]):
+            self.assertIsNone(search(allowed_domains=sites), sites)
+        for sites in ([], None, "nix.dev", ["nix.dev", "github.com"], ["hydra.nixos.org"], ["releases.nixos.org"],
+                      ["dev"], ["nix.dev.example.org"], ["nix.dev", ""], [["nix.dev"]], {"nix.dev": 1}):
+            self.assertIsNotNone(search(allowed_domains=sites), sites)
+        self.assertIsNotNone(search())
+        self.assertIsNotNone(search(blocked_domains=["github.com"]))
+        self.assertIsNotNone(search(allowed_domains=["nix.dev"], blocked_domains=["github.com"]))
+
+    def test_code_searches_of_named_repositories(self):
+        self.check("Bash", "command", [
+            "gh search code nix",
+            "gh search code nix --owner NixOS",
+            "gh search code nix --owner=jdx,nix-community",
+            "gh search code nix --repo NixOS/nix",
+            "gh search code nix -Rexample/sample -Rlix-project/lix",
+            "gh search code parse --repo example/tvix",
+            "gh search code parse --repo example/nix",
+            "gh search code nix user:tweag",
+            "gh search code nix --repo \"$R\"",
+            "gh search code nix --repo example/$R",
+            "gh search code nix --repo $(cat list)",
+            "gh search code nix $FLAGS --repo example/sample",
+            "gh search code nix --repo example/sample \"$Q\"",
+            "gh search code nix -- -repo:example/sample",
+            "gh search code nix OR repo:example/sample",
+            "gh search code nix repo:example/sample OR user:other",
+            "gh search code 'nix (repo:example/sample OR x)'",
+            "gh search code nix '\"repo:example/sample\"'",
+            "gh search code 'nix: a repo:example/sample'",
+            "gh search code nix --filename 'a --repo example/sample'",
+            "gh search code nix --repo example",
+            "gh search code nix --unknown --repo example/sample",
+            "gh search code nix --repo example/sample; gh search code nix",
+            "gh search code nix --repo example/sample | head; gh search code nix --owner NixOS",
+            "gh search code nix # --repo example/sample",
+            "gh search repos nix --owner example; gh search code nix",
+            "for r in a b; do gh search code nix --repo example/$r; done",
+            "GH_HOST=example.org gh search code nix --repo example/sample",
+            "gh api search/code -f q=nix",
+            "gh api search/code -X GET -f 'q=nix\\\" repo:example/sample'",
+            "gh search code nix --repo example/sample --repo NixOS/nix&>/dev/null",
+            "gh search code nix --repo example/sample --repo NixOS/nix 2>&-",
+            "gh search code nix --repo example/sample $=X",
+            "gh search code nix --repo example/sample \"$~X\" $^X",
+            "GH_PAGER='sh a.sh' gh search code nix --repo example/sample",
+            "PAGER=a gh search code nix --repo example/sample",
+            "GH_TOKEN=x gh search code nix --repo example/sample",
+            "gh search code nix --repo example/sample > nix.txt",
+            "gh search code nix --repo example/sample | sort",
+            "gh search code nix --repo example/sample; curl https://example.org",
+            "curl -G 'https://api.github.com/search/code?q=nix+repo:example/sample#' --data-urlencode 'q=nix repo:cachix/devenv'",
+            "curl 'https://api.github.com/search/code?q=nix+%22a%5C%22+repo:example/sample+%22'",
+            "gh api 'search/code?q=nix+%22a%22repo:example/sample'",
+            "curl 'https://api.github.com/search/code?q=nix+repo:example/sample;q=nix'",
+            "curl -H @nix 'https://api.github.com/search/code?q=nix+repo:example/sample'",
+            "curl -o nix 'https://api.github.com/search/code?q=nix+repo:example/sample'",
+            "gh search code 'nix --owner jdx'",
+            "gh search code '\"repo:jdx/jdix\" nix'",
+            "gh search code nix '\"repo:jdx/jdix\"'",
+            "gh api 'search/code?q=nix+%22repo:jdx/jdix%22'",
+            "if true; then gh search code 'nix --owner jdx'; fi",
+            "if true; then gh search code 'nix \"repo:jdx/jdix\"'; fi",
+            "if true; then gh search code nix --repo example/sample; fi",
+            "gh api 'search/code?q=nix+-repo:example/sample'",
+            "gh api 'search/code?q=nix+repo:example/sample&q=nix'",
+            "gh api search/code -X GET -f q='nix org:cachix'",
+            "gh api search/code -X GET -F q=@nix-query",
+            "gh api search/code -X GET -f q=nix --input nix-query",
+            "curl 'https://api.github.com/search/code?q=nix'",
+            "curl 'https://api.github.com/search/code?q=nix+repo:example/sample' 'https://api.github.com/search/code?q=nix'",
+            "curl -K nix.conf 'https://api.github.com/search/code?q=nix+repo:example/sample'",
+            "curl -G https://api.github.com/search/code --data-urlencode q@nix",
+            "curl 'https://grep.app/search?q=nix+repo:example/sample'",
+            "curl 'https://sourcegraph.com/search?q=nix+repo:example/sample'",
+        ], [
+            "gh search code nix --repo example/sample",
+            "gh search code nix --repo jdx/jdix --repo example/sample",
+            "gh search code nix --repo='jdx/jdix, example/sample'",
+            "gh search code nix -R jdx/jdix,\"example/sample\"",
+            "gh search code nix --owner jdx,example --limit 20 --json path,repository --jq '.[].path' | head -5",
+            "gh search code 'nix curl repo:example/sample'",
+            "gh search code nix --repo NixOS/nixpkgs --extension nix",
+            "gh search code nix --repo nix-community/home-manager",
+            "gh search code nix --repo nix-rust/nix",
+            "GH_PAGER=cat gh search code nix --repo example/sample 2>&1 | grep -c path",
+            "cd notes && gh search code 'nix store' --repo example/sample",
+            "gh search code nix --repo example/sample; gh search code flake --owner example",
+            "gh api '/search/code?q=nix+repo:jdx/jdix+repo:example/sample'",
+            "gh api -X GET search/code -f q='nix repo:example/sample' --jq .total_count",
+            "curl -s 'https://api.github.com/search/code?q=nix+repo:example/sample'",
+            "curl -sG https://api.github.com/search/code --data-urlencode 'q=nix repo:example/sample'",
+        ])
+
+    def test_commands_that_only_mention_a_search(self):
+        self.check("Bash", "command", [
+            "sh -c 'gh search code nix'",
+            "gh search code nix\\",
+            "cd x && curl https://github.com/NixOS/nix\\",
+            "curl https://example.org https://github.com/NixOS/nix&>/dev/null",
+            "sed -n 1p '-e e gh search code nix' a",
+            "git grep -1O'gh search code nix' x",
+            "echo 'curl https://github.com/NixOS/nix' | sort '-o a b'; nice sh 'a b'",
+            "echo 'gh search code nix' | uniq -- - -a; nice sh -a",
+            "test -v 'a[$(gh search code nix)]'",
+            "git commit -m https://github.com/NixOS/nix; git log -1 --format=%s | curl -K -",
+            "git commit -m https://github.com/NixOS/nix; curl -K .git/COMMIT_EDITMSG",
+            "gh issue comment 1 --body https://github.com/NixOS/nix; gh issue view 1 --comments | nice sh",
+            "path=(.); gh issue comment 1 --body https://github.com/NixOS/nix",
+            "gh pr comment 1 -R NixOS/nix --body text",
+            "gh pr comment https://github.com/NixOS/nix/pull/1 --body text",
+            "grep x a || gh search code nix # x",
+            "=gh search code nix",
+            "cd /src/NixOS/nix && cat a",
+            "cat a $X/NixOS/nix/a",
+            "git log --format --output=x; gh pr create --title a --body 'NixOS/nix is refused'",
+            "cat src/NixOS/nix/a; gh pr create --title a --body b",
+            "ls NixOS/nix; gh pr create --title a --body b",
+            "eval 'gh search code nix'",
+            "echo 'gh search code nix' | sh",
+            "echo 'gh search code nix' | tee a.sh",
+            "echo 'gh search code nix' > a.sh; sh a.sh",
+            "printf 'nix' | xargs gh search code",
+            "xargs -a nix.txt gh search code",
+            "bash <<< 'gh search code nix'",
+            "bash <<'EOF'\ngh search code nix\nEOF",
+            "cat > a.sh <<'EOF'\ngh search code nix\nEOF\nsh a.sh",
+            "grep x a || gh search code nix",
+            "grep x a\ngh search code nix",
+            "grep \"$(gh search code nix)\" a",
+            "grep x a & gh search code nix",
+            "rg --pre 'gh search code nix' x",
+            "git grep -O'gh search code nix' x",
+            "git commit -m 'gh search code nix'; git log -1 --format=%B | sh",
+            "git commit -m https://github.com/NixOS/nix/blob/master/a; git log -1 --format=%s | xargs curl",
+            "echo https://github.com/NixOS/nix/blob/master/a > list; wget -i list",
+            "alias grep=sh; grep -c 'gh search code nix'",
+            "grep() { sh -c \"$1\"; }; grep 'gh search code nix'",
+            "PATH=.:$PATH; grep 'gh search code nix'",
+            "$X 'gh search code nix'",
+            "cd ~/src/NixOS/nix && git grep parse",
+            "git -C /src/lix-project/lix grep parse",
+            "git --git-dir=/src/NixOS/nix/.git log -p",
+            "grep -rn parse /src/NixOS/nix/src",
+            "git remote add up https://github.com/NixOS/nix",
+            "git fetch https://github.com/NixOS/nix master; git log -p FETCH_HEAD",
+        ], [
+            "grep -rn 'gh search code nix' notes",
+            "grep -rn 'gh search code' notes/nix | head -5",
+            "rg -n 'curl https://github.com/NixOS/nix' notes 2>/dev/null | head -5 | wc -l",
+            "echo 'do not run gh search code nix'",
+            "git commit -m 'docs: say that gh search code nix is refused'",
+            "git log --format='a b' -5; gh issue comment 1 --body 'NixOS/nix is refused'",
+            "git log --oneline --grep='curl https://github.com/NixOS/nix' | wc -l",
+            "gh issue comment 1 --body 'gh search code nix is refused'",
+            "gh pr create --title 'docs: a rule' --body 'NixOS/nix is refused'",
+            "cat notes/nix.md; grep -c 'search/code' notes/nix.md",
+        ])
+
+    def test_files_that_hold_a_message(self):
+        self.check("Bash", "command", [
+            "git commit -F /src/NixOS/nix/a",
+            "git commit --file=../NixOS/nix/a && git log -1",
+            "git commit -qF NixOS/nix/a; cat .git/COMMIT_EDITMSG",
+            "git commit -aFNixOS/nix/a",
+            "git -C work commit --file NixOS/nix/a",
+            "git commit -F $X/NixOS/nix/a",
+            "git commit --template NixOS/nix/a",
+            "git commit -t NixOS/nix/a",
+            "git commit -atNixOS/nix/a",
+            "git commit -m 'a -F b' -F NixOS/nix/a",
+            "git commit -am a -F NixOS//nix/a",
+            "gh pr create -t a -b '' -F NixOS/x/../nix/a",
+            "sed -n -f NixOS/nix/a notes",
+            "sed --file=NixOS/nix/a notes",
+            "gh pr create --title a --body-file NixOS/nix/a",
+            "gh issue comment 1 -F ../lix-project/lix/a",
+            "gh pr edit 1 --body-file=$X/NixOS/nix/a",
+            "gh pr comment 1 -FNixOS/nix/a",
+            "gh issue edit 1 --body-file=NixOS/nix/a",
+            "gh issue create --title a -F=NixOS/nix/a",
+            "grep -fNixOS/nix/a notes",
+            "grep --file=NixOS/nix/a notes",
+            "rg --file NixOS/nix/a notes",
+            "grep -f NixOS/nix/a notes",
+            "rg -f NixOS/nix/a notes",
+        ], [
+            "git commit -F notes/message.txt && git log -1",
+            "git commit -m 'docs: NixOS/nix' -m 'no -F NixOS/nix here'",
+            "git commit -m'Fix NixOS/nix' && git push",
+            "git commit -am'Fix a link to NixOS/nix'",
+            "git commit -m '-F NixOS/nix'",
+            "git commit -m -FNixOS/nix",
+            "gh pr edit 1 -t'Fix NixOS/nix'",
+            "gh pr edit 1 -b'For NixOS/nix' && gh issue comment 1 -b '-F NixOS/nix'",
+            "gh pr create --title 'NixOS/nix is refused' --body-file notes/body.md",
+            "gh issue comment 1 --body 'see NixOS/nix' && gh pr edit 1 --body=NixOS/nix",
+            "gh issue comment 1 -Fnotes/body.md -t 'about NixOS/nix'",
+            "grep -f notes/patterns NixOS.md",
+        ])
+
+    def test_relative_paths_into_a_clone(self):
+        self.check("Bash", "command", [
+            "cd NixOS/nix",
+            "cd NixOS/nix && git grep parse",
+            "cd src/NixOS/nix/src; ls",
+            "cd 'NixOS/nix'",
+            "pushd NixOS/nix",
+            "cat NixOS/nix/a",
+            "cat a 'src/NixOS/nix/a'",
+            "head -n 5 NixOS/nix/a",
+            "tail -5 github.com/NixOS/nix/a",
+            "wc -l NixOS/nix/a",
+            "ls NixOS/nix",
+            "git -C NixOS/nix log",
+            "git -C lix-project/lix grep parse",
+            "git --git-dir=NixOS/nix/.git log",
+            "git --git-dir NixOS/nix/.git log",
+            "find NixOS/nix -name a",
+            "find -L -O3 NixOS/nix -name a",
+            "find -D tree NixOS/nix",
+            "git --namespace a --config-env b.c=HOME -C NixOS/nix log",
+            "git --attr-source HEAD -C NixOS/nix log",
+            "wc -l --files0-from=NixOS/nix/a",
+            "for f in a b; do cat NixOS/nix/$f; done",
+            "if true; then cd NixOS/nix; fi",
+            "X=a cat NixOS/nix/a > b",
+            "sudo cat NixOS/nix/a",
+            "timeout 5 cat NixOS/nix/a",
+            "bash -c 'cat NixOS/nix/a'",
+            "echo $(cat NixOS/nix/a)",
+            "true && cat NixOS/nix/a | sort",
+        ], [
+            "cd nix && ls",
+            "cat notes/nix/a",
+            "find . -path '*NixOS/nix*'",
+            "find -L . -path '*NixOS/nix*'",
+            "echo cat NixOS/nix/a",
+            "cd ../nixpkgs && git log -5",
+            "cat docs/NixOS/nixpkgs/a",
+        ])
+
+    def test_relative_paths_of_searches(self):
+        self.check("Bash", "command", [
+            "grep parse NixOS/nix/a",
+            "grep -rn parse src/NixOS/nix",
+            "grep -rn 'NixOS/nix' NixOS/nix/src",
+            "grep -rn -A 3 parse notes NixOS/nix",
+            "grep -e parse NixOS/nix/a",
+            "grep -rnA3 parse NixOS/nix",
+            "rg parse NixOS/nix",
+            "rg -t cpp parse -- NixOS/nix",
+            "git grep parse -- NixOS/nix",
+            "sed -n 1,5p NixOS/nix/a",
+            "sed -i.bak -e s,a,b, NixOS/nix/a",
+            "sed -i.before s,a,b, NixOS/nix/a",
+            "grep -rne parse NixOS/nix",
+            "grep -rn --regexp parse NixOS/nix",
+            "grep -rn --regexp=parse NixOS/nix",
+            "grep -rneparse NixOS/nix",
+            "grep -rn 42 NixOS/nix",
+            "grep -r '' NixOS/nix",
+            "rg 42 NixOS/nix",
+            "git grep 42 NixOS/nix",
+            "rg --sort path parse NixOS/nix",
+            "rg --files NixOS/nix",
+            "grep parse NixOS/./nix/a",
+            "grep parse NixOS/nix/a > b",
+        ], [
+            "grep -rn NixOS/nix notes",
+            "grep -rn 'NixOS/nix' notes crates | head -5",
+            "grep -A 3 NixOS/nix notes",
+            "grep -rnA3 NixOS/nix notes",
+            "grep -e NixOS/nix -e lix-project/lix notes",
+            "rg -n -g a.md NixOS/nix notes",
+            "git grep NixOS/nix",
+            "grep -rne NixOS/nix notes",
+            "grep -rneNixOS/nix notes",
+            "grep -rn --regexp NixOS/nix notes",
+            "sed -i.bak -e s,NixOS/nix,x, notes",
+            "sed -i.before s,NixOS/nix,x, notes",
+            "rg --sort path NixOS/nix notes",
+            "rg --iglob a.md NixOS/nix notes",
+            "rg NixOS/nix -r lix-project/lix notes",
+            "rg --type-not cpp NixOS/nix notes",
+            "git grep -n NixOS/nix -- notes",
+            "grep -rn 'NixOS/nix' notes > found.txt",
+            "for f in a b; do grep NixOS/nix $f; done",
+            "sed -n s/NixOS/nix/p notes",
+        ])
+
+    def test_plain_scripts(self):
+        for script, commands in (
+            ("a 'b c'\"d\" ''e; f 2>/dev/null | g 2>&1 && h\n\ni;", [[["a", "b cd", "e"]], [["f"], ["g"]], [["h"]], [["i"]]]),
+            ("a '# ~ * ? [ ( { < > & ; |' \"'\"", [[["a", "# ~ * ? [ ( { < > & ; |", "'"]]]),
+            ("a 'b\nc'", [[["a", "b\nc"]]]),
+            ("a ''", [[["a", ""]]]),
+        ):
+            self.assertEqual(policy.plain_commands(script), commands)
+        for script in ("a $b", "a \"$b\"", "a '$b'", "a `b`", "a '`'", "a \\", "a '\\'", "a \"!b\"", "a !b", "a ~", "a *", "a b?", "a [b]", "a {b,c}",
+                       "a #b", "a ^b", "a %b", "a (b)", "a =b", "a ''=b", "a > b", "a >b", "a 2>b", "a 2>&-", "a b2>&1", "a 22>&1", "a 2>&1b", "a 2>/dev/nullb",
+                       "a 2> /dev/null", "a &", "a & b", "a &> b", "a &>/dev/null", "a |& b", "a || b", "a <b", "a << b", "a <<< b", "a ;; b", "; a", "&& a",
+                       "a &&", "a &&\nb", "a |", "a |\nb", "| a", "a && ; b", "2>&1 a", "2>&1", "a 'b", "a \"b", "a\tb", "a\rb", "a \0", "a \u00a0", "a \u00e9"):
+            self.assertIsNone(policy.plain_commands(script), ascii(script))
+
+    def test_plain_scripts_are_the_same_in_shells(self):
+        # Random scripts of a function that prints its arguments. There are no programs, and only plain scripts run.
+        pieces = [*"ab1-_./:=,@+", " ", " ", " a", " -a", " 2>&1", " 2>/dev/null", "''", '""', "'a b'", '"a  b"', "'\"'", '"\'"', "'#~*?[](){}<>^%&;|'", "'a\nb'",
+                  " #", "~", "*", "$", "\\", "!", "&", "|", ";", "\n", "=a", "2>&1", "&&"]
+        joins = ["; ", ";", "\n", " && ", "&&", " | ", "|", "\n\n", " ;\n"]
+        chance = random.Random(1)
+        scripts = {}
+        while len(scripts) < 3000:
+            script = "p " + "".join(chance.choices(pieces, k=chance.randrange(1, 7)))
+            for _ in range(chance.randrange(3)):
+                script += chance.choice(joins) + "p " + "".join(chance.choices(pieces, k=chance.randrange(1, 7)))
+            found = policy.plain_commands(script)
+            if found and all(words[0] == "p" for pipeline in found for words in pipeline):
+                scripts[script] = ["".join(f"{word}\1" for word in words[1:]) for pipeline in found for words in pipeline]
+        # The command after a pipe waits for the end of the one before it, so they print in order.
+        run = """exec 3>&1; p() { while read -r _; do :; done; for a; do printf '%s\1' "$a" >&3; done; printf '\2' >&3; }
+                 for script; do eval "$script" >/dev/null 2>&1; wait; printf '\\003'; done"""
+        shells = [(shutil.which(name), option) for name, option in (("bash", "--norc"), ("zsh", "-f"), ("dash", "-u")) if shutil.which(name)]
+        self.assertTrue(shells)
+        with tempfile.TemporaryDirectory() as directory:
+            for shell, option in shells:
+                result = subprocess.run([shell, option, "-c", run, "x", *scripts], env={"PATH": "/nonexistent"}, cwd=directory,
+                                        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, text=True)
+                seen = [part.split("\2")[:-1] for part in result.stdout.split("\3")[:-1]]
+                self.assertEqual(len(seen), len(scripts), shell)
+                for (script, expected), words in zip(scripts.items(), seen):
+                    self.assertEqual(words, expected, (shell, ascii(script)))
+
+    def test_refusals_say_how_a_call_passes(self):
+        for tool, given, part in (
+            ("Bash", {"command": "gh search code nix"}, "the whole command is plain"),
+            ("Bash", {"command": "cat <<'EOF' | nix run a\nNixOS/nix\nEOF"}, "write the text into a file"),
+            ("WebSearch", {"query": "nix output checks"}, "allowed_domains only has"),
+        ):
+            reason = policy.refusal(tool, given)
+            self.assertIn(part, reason)
+            # The text without the hint is that of the earlier hook.
+            self.assertEqual(len(policy.answers(tool, given)), 2)
+            self.assertTrue(any(part not in answer for answer in policy.answers(tool, given)))
+
+    def test_container_refusals_name_the_harness(self):
+        reason = policy.refusal("Bash", {"command": "docker run --rm nixos/nix nix eval --expr 1"})
+        self.assertIn("crates/jdix-nix-runtime/tests/differential", reason)
+        self.assertTrue((Path(policy.__file__).parents[1] / "crates/jdix-nix-runtime/tests/differential").is_dir())
+        self.assertNotIn("differential", policy.refusal("Bash", {"command": "gh api repos/NixOS/nix/contents/src"}))
+        # Transcripts still have the text of earlier versions.
+        answers = policy.answers("Bash", {"command": "docker run --rm nixos/nix nix eval --expr 1"})
+        self.assertEqual(answers, {f"{reason} {policy.ADVICE}", f"{reason.replace(policy.HARNESS, '')} {policy.ADVICE}"})
+        self.assertEqual(policy.answers("Bash", {"command": "ls"}), set())
 
     def test_text_that_is_not_fetched(self):
         for tool in ("Write", "Edit", "Agent", "mcp__sessions__start"):
@@ -233,6 +595,105 @@ class Scan(unittest.TestCase):
         _, output = self.scan(*[call] * 25, self.result("\n".join(self.LINES[:3])))
         self.assertIn("session.jsonl: 1 content, 25 call", output)
         self.assertIn(":26: content: 3 lines", output)
+
+    def test_one_known_line_in_the_result_of_a_web_search(self):
+        def records(tool, **given):
+            call = {"type": "tool_use", "id": "t", "name": tool, "input": given}
+            result = self.result(f"Some page:\n  {self.LINES[0]}\nmore")
+            result["message"]["content"][0]["tool_use_id"] = "t"
+            return {"message": {"content": [call]}}, result
+
+        search = {"query": "nix output checks", "allowed_domains": ["discourse.nixos.org"]}
+        code, output = self.scan(*records("WebSearch", **search))
+        self.assertTrue(code)
+        self.assertIn("session.jsonl:2: content: 1 lines known from sample:a.c", output)
+        self.assertIn("1 content, 0 call", output)
+        self.assertFalse(self.scan(*records("Read", file_path="a.md"))[0])
+
+    def test_one_known_line_beside_a_web_search(self):
+        def record(search, read, **more):
+            texts = (("s", search), ("r", read))
+            return {**more, "type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": ident, "content": text} for ident, text in texts]}}
+
+        used = {"message": {"content": [{"type": "tool_use", "id": "s", "name": "WebSearch", "input": {"query": "seatbelt profile"}},
+                                        {"type": "tool_use", "id": "r", "name": "Read", "input": {"file_path": "a.md"}}]}}
+        # Only the result of the search has the low limit.
+        self.assertFalse(self.scan(used, record("nothing", self.LINES[0]))[0])
+        self.assertFalse(self.scan(used, record("nothing", "\n".join(self.LINES[:2])))[0])
+        self.assertIn(":2: content: 3 lines", self.scan(used, record("nothing", "\n".join(self.LINES[:3])))[1])
+        self.assertIn(":2: content: 1 lines", self.scan(used, record(self.LINES[0], "nothing"))[1])
+        self.assertIn(":2: content: 1 lines", self.scan(used, record(self.LINES[0], self.LINES[1]))[1])
+        self.assertIn(":2: content: 3 lines", self.scan(used, record(self.LINES[0], "\n".join(self.LINES[1:3])))[1])
+        # The details beside a single result are of that result.
+        alone = record("nothing", "")
+        del alone["message"]["content"][1]
+        self.assertIn(":2: content: 1 lines", self.scan(used, {**alone, "toolUseResult": {"results": [self.LINES[0]]}})[1])
+
+    def test_web_searches_need_the_fingerprints(self):
+        search = {"message": {"content": [{"type": "tool_use", "id": "t", "name": "WebSearch",
+                                           "input": {"query": "nix output checks", "allowed_domains": ["nix.dev"]}}]}}
+        codex = {"payload": {"type": "web_search_call", "action": {"query": "nix output checks", "allowed_domains": ["nix.dev"]}}}
+        other = json.loads(json.dumps(search).replace("nix output checks", "seatbelt profile").replace("nix.dev", "example.org"))
+        for record in (search, codex, other):
+            self.assertFalse(self.scan(record)[0])
+        for damage in (policy.FINGERPRINTS.unlink, lambda: policy.FINGERPRINTS.write_text('{"files": [], "lines": {}}')):
+            damage()
+            with contextlib.redirect_stderr(io.StringIO()):
+                for record in (search, codex):
+                    code, output = self.scan(record, record)
+                    self.assertTrue(code)
+                    self.assertIn("session.jsonl: 2 web searches about Nix without the check of their results", output)
+                self.assertFalse(self.scan(other)[0])
+                self.assertFalse(self.scan(self.result("nothing"))[0])
+
+    def test_one_known_line_in_a_stored_result(self):
+        # The session has the stored results of its subagents too, and only the record of the call names the file.
+        session, agent = self.root / "session.jsonl", self.root / "session/subagents/agent-a.jsonl"
+        stored = self.root / "session/tool-results/large.txt"
+        for path in (agent, stored):
+            path.parent.mkdir(parents=True)
+        def call(tool, name="large.txt", start="<persisted-output>\n", ident="t"):
+            result = self.result(f"{start}Saved to: {self.root}/session/tool-results/{name}\n\nPreview")
+            result["message"]["content"][0]["tool_use_id"] = "t"
+            return [{"message": {"content": [{"type": "tool_use", "id": ident, "name": tool, "input": {}}]}}, result]
+
+        def flagged(own, other, lines=1):
+            stored.write_text("\n".join(["a", *self.LINES[:lines]]))
+            for path, records in ((session, own), (agent, other)):
+                path.write_text("".join(json.dumps(record) + "\n" for record in records))
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                code = policy.scan([session, agent])
+            self.assertEqual("session.jsonl:large.txt: content" in output.getvalue(), bool(code))
+            self.assertNotIn("synthetic", output.getvalue())
+            return bool(code)
+
+        nothing = [self.result("nothing")]
+        search = [{"message": {"content": [{"type": "tool_use", "id": "s", "name": "WebSearch",
+                                            "input": {"query": "nix output checks", "allowed_domains": ["nix.dev"]}}]}}]
+        self.assertTrue(flagged(call("WebSearch"), nothing))
+        self.assertTrue(flagged(nothing, call("WebSearch")))
+        # The output of another tool keeps the limit.
+        self.assertFalse(flagged(call("Bash"), nothing))
+        self.assertFalse(flagged(nothing, call("Bash")))
+        self.assertFalse(flagged(nothing, call("Bash"), lines=2))
+        self.assertTrue(flagged(nothing, call("Bash"), lines=3))
+        self.assertFalse(flagged(search, call("Bash")))
+        self.assertTrue(flagged(call("WebSearch"), call("Bash")))
+        # Without a link that is clear, one line is enough if the session has a web search about Nix.
+        for unclear in (nothing, call("Bash", name="other.txt"), call("Bash", start="see "), call("Bash", ident="u")):
+            self.assertTrue(flagged(nothing, search + unclear))
+            self.assertTrue(flagged(search, unclear))
+            self.assertFalse(flagged(nothing, unclear))
+            self.assertTrue(flagged(nothing, unclear, lines=3))
+        other = json.loads(json.dumps(search).replace("nix output checks", "seatbelt profile").replace("nix.dev", "example.org"))
+        self.assertFalse(flagged(other, nothing))
+        # For a caller that gives no links, the web searches of this transcript count.
+        prints = json.loads(policy.FINGERPRINTS.read_text())
+        for records, expected in ((nothing, []), (search, [("large.txt", "content")])):
+            flagged(records, nothing)
+            found = policy.check(session, (prints["files"], prints["lines"]), set())
+            self.assertEqual([(entry.place, entry.kind) for entry in found], expected)
 
     def test_known_lines_over_several_records(self):
         code, output = self.scan(*map(self.result, self.LINES[:3]))
