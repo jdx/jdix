@@ -1354,7 +1354,13 @@ impl Session {
                 self.report.debug(&format!("auto-gc skipped: {err}"));
             }
         }
-        match crate::store::auto_gc_store(&self.root, &self.settings.auto_gc, evicted_prefixes) {
+        let left = |err: &Error| {
+            self.report.warn(&format!(
+                "could not remove the signed metadata of deleted store objects: {err}"
+            ));
+        };
+        let policy = &self.settings.auto_gc;
+        match crate::store::auto_gc_store_with(&self.root, policy, evicted_prefixes, left) {
             Ok(report) if report.deleted > 0 => {
                 let reason = if report.triggered_by_low_space {
                     " (low free space)"
@@ -1683,8 +1689,9 @@ impl Session {
         let go_proxy = PublicGoProxy::undecided();
         // A record that no longer restores vouches for nothing: build afresh.
         let mut damage = None;
-        let restored = runtime.read::<Local>().and_then(|saved| {
-            let Some(saved) = saved else {
+        let mut replaced = BTreeSet::new();
+        let mut restore = |again: &mut bool| {
+            let Some(saved) = runtime.read::<Local>()? else {
                 return Ok(None);
             };
             let mut pin = [0u8; 32];
@@ -1715,11 +1722,24 @@ impl Session {
                 options,
             );
             let package = package.inspect_err(|err| {
-                damage = damaged_object(&runtime.store, err)
-                    .and_then(|object| self.offline_damage(&object));
+                let object = damaged_object(&runtime.store, err);
+                if let Some(object) = object.filter(|object| !replaced.contains(&object.path)) {
+                    match self.replace_offline(&runtime.store, &object) {
+                        Ok(true) => *again = replaced.insert(object.path),
+                        Ok(false) => {}
+                        Err(err) => damage = Some(err),
+                    }
+                }
             })?;
             Ok(Some((package, saved)))
-        });
+        };
+        let restored: Result<_> = loop {
+            let mut again = false;
+            let restored = restore(&mut again);
+            if !again {
+                break restored;
+            }
+        };
         match restored {
             Ok(Some((package, mut saved))) => {
                 self.warn_skipped(flake, inputs);
@@ -1849,8 +1869,9 @@ impl Session {
             let Some(object) = object.filter(|object| !repaired.contains(&object.path)) else {
                 return Err(err.into());
             };
-            if let Some(damage) = self.offline_damage(&object) {
-                return Err(damage);
+            if self.replace_offline(store, &object)? {
+                repaired.insert(object.path);
+                continue;
             }
             let Damaged {
                 path,
@@ -1870,19 +1891,38 @@ impl Session {
         }
     }
 
-    /// The error for a damaged object that no cache can send again now.
-    fn offline_damage(&self, object: &Damaged) -> Option<Error> {
-        // A cache on this machine can still have it.
-        let local = |base: &String| base.starts_with("file://");
-        if !self.settings.offline || self.substituters.borrow().iter().any(local) {
-            return None;
+    /// Offline, only a cache on this machine can still send a damaged `object`.
+    /// Get it from there and return true. If that fails, the object stays, and
+    /// the error says what repairs it. Online this does nothing: false.
+    fn replace_offline(&self, store: &Path, object: &Damaged) -> Result<bool> {
+        if !self.settings.offline {
+            return Ok(false);
         }
-        Some(Error::msg(format!(
-            "{} is damaged ({}) in {}, and jdix can't download it again offline. \
+        let Damaged {
+            path,
+            there,
+            reason,
+        } = object;
+        let local = |base: &String| base.starts_with("file://");
+        if self.substituters.borrow().iter().any(local) {
+            let substituter = self.substituter();
+            let client = self.client.borrow().clone();
+            let replaced = client.replace_damaged(store, path, |key| substituter.get(key));
+            substituter.flush_debug(&*self.report);
+            match replaced {
+                Ok(()) => {
+                    self.report.warn(&format!(
+                        "{path} was damaged ({reason}); replaced it from a cache on this machine"
+                    ));
+                    return Ok(true);
+                }
+                Err(err) => self.report.debug(&format!("replacing {path}: {err}")),
+            }
+        }
+        Err(Error::msg(format!(
+            "{path} is damaged ({reason}) in {}, and jdix can't download it again offline. \
              The next build without --offline repairs it",
-            object.path,
-            object.reason,
-            object.there.display()
+            there.display()
         )))
     }
 
