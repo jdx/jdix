@@ -630,6 +630,43 @@ fn collection_clears_what_a_killed_download_left() {
 }
 
 #[test]
+fn a_store_that_is_no_longer_admitted_is_not_cleaned() {
+    use crate::system::ADMITTED;
+    let chain = Chain::new(2);
+    let (_temp, store, registry) = setup();
+    drop(chain.install(&registry).unwrap());
+    let reclaim = || registry.reclaim(chain.client(), 1, 0, 0, || Ok(vec![]));
+    let inspect = || registry.with_candidates(chain.client(), 1, 0, || Ok(vec![]), |_, _| Ok(()));
+    let limited = |admitted: usize, run: &dyn Fn() -> io::Result<()>| {
+        ADMITTED.set(Some(admitted));
+        let result = run();
+        ADMITTED.set(None);
+        result
+    };
+    // An observation doesn't need it.
+    limited(0, &inspect).unwrap();
+    let left = store.join(".tmpAb12Cd");
+    let stage = store.join(format!("{STAGE_PREFIX}{}", "a".repeat(24)));
+    fs::write(&left, "").unwrap();
+    fs::create_dir(&stage).unwrap();
+    let refused = |admitted, run: &dyn Fn() -> io::Result<()>| {
+        let error = limited(admitted, run).unwrap_err();
+        assert_eq!(error.to_string(), "not admitted");
+    };
+    let initialize = || Registry::initialize(&store).map(drop);
+    // Also if that changes after the first look.
+    refused(0, &initialize);
+    refused(1, &initialize);
+    refused(0, &|| reclaim().map(drop));
+    assert!(limited(0, &inspect).is_err());
+    assert!(left.exists() && stage.exists());
+    refused(1, &|| reclaim().map(drop));
+    assert!(stage.exists());
+    reclaim().unwrap();
+    assert!(!left.exists() && !stage.exists());
+}
+
+#[test]
 fn an_anonymous_file_leaves_no_name() {
     let (_temp, store, _registry) = setup();
     let count = || fs::read_dir(&store).unwrap().count();

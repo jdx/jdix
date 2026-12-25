@@ -135,6 +135,8 @@ impl Registry {
         external_roots: impl FnOnce() -> io::Result<Vec<Root<'a>>>,
     ) -> io::Result<Reclaimed> {
         let observation = self.observation()?;
+        // The store may have become one that a fresh open refuses.
+        crate::system::guard(&self.store)?;
         let store = observation.activity.file();
         check_directory(store, &self.store)?;
         let registry = self.store.join(super::DIRECTORY);

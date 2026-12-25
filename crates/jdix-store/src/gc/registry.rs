@@ -215,6 +215,7 @@ impl Registry {
             return Err(e);
         }
         let dir = StoreLock::try_exclusive(store::open_private(&store)?)?;
+        crate::system::guard(&store)?;
         store::clear_temporary(&store)?;
         // A legacy store can contain two independent names with the same
         // cache key. Do not activate rules that would disable warm reuse.
@@ -378,7 +379,11 @@ impl Registry {
 
     fn observation(&self) -> io::Result<Observation<'_>> {
         let activity = StoreLock::try_exclusive(store::open_private(&self.store)?)?;
-        store::clear_temporary(&self.store)?;
+        // An observation may still read a store that a fresh open refuses, but
+        // not change it.
+        if crate::system::guard(&self.store).is_ok() {
+            store::clear_temporary(&self.store)?;
+        }
         Ok(Observation {
             registry: self,
             activity,
