@@ -82,6 +82,51 @@ impl Failure {
         }
     }
 
+    /// Treat a full disk as a limit, so that the flake can do without the input. The
+    /// same if a file of this size can't be stored at all.
+    pub(super) fn full_disk_as_limit(mut self) -> Self {
+        if let BuildError::Io(err) = &self.error
+            && matches!(
+                err.kind(),
+                io::ErrorKind::StorageFull
+                    | io::ErrorKind::QuotaExceeded
+                    | io::ErrorKind::FileTooLarge
+            )
+        {
+            self.cause = Some(Cause::Limit);
+        }
+        self
+    }
+
+    /// Name the limits of such an input, `kind`, if it is over one.
+    pub(super) fn naming_limits(mut self, kind: &str, nar_bytes: usize) -> Self {
+        if !self.is_limit() {
+            return self;
+        }
+        let gib = |bytes: usize| match bytes >> 30 {
+            0 => format!("{} MiB", bytes >> 20),
+            gib => format!("{gib} GiB"),
+        };
+        let entries = match kind {
+            super::FILE => "",
+            _ => " and 400,000 entries",
+        };
+        let limits = format!(
+            "(limits: {}{entries} for {kind}, {} and 2,000,000 entries for all inputs)",
+            gib(nar_bytes),
+            gib(super::MAX_NAR_BYTES),
+        );
+        self.error = match self.error {
+            BuildError::Invalid(text) => BuildError::Invalid(format!("{text} {limits}")),
+            BuildError::Fetch { url, source } => BuildError::Fetch {
+                url,
+                source: io::Error::new(source.kind(), format!("{source} {limits}")),
+            },
+            other => other,
+        };
+        self
+    }
+
     pub(super) fn error(&self) -> &BuildError {
         &self.error
     }
@@ -140,5 +185,31 @@ impl From<io::Error> for Failure {
 impl From<Failure> for BuildError {
     fn from(failure: Failure) -> Self {
         failure.error
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_full_disk_becomes_a_limit() {
+        for (kind, limit) in [
+            (io::ErrorKind::StorageFull, true),
+            (io::ErrorKind::QuotaExceeded, true),
+            (io::ErrorKind::FileTooLarge, true),
+            (io::ErrorKind::PermissionDenied, false),
+        ] {
+            let failure = Failure::from(io::Error::new(kind, "no room in /cache"));
+            assert!(!failure.is_limit() && failure.reason().is_none());
+            let failure = failure.full_disk_as_limit();
+            assert_eq!(failure.is_limit(), limit);
+            let reason = failure.reason();
+            assert_eq!(reason.is_some_and(|text| text.contains("/cache")), limit);
+            // Where every input is needed, it is still an I/O error.
+            assert!(matches!(BuildError::from(failure), BuildError::Io(_)));
+        }
+        let failure = Failure::from(BuildError::Invalid("hash mismatch".into()));
+        assert!(!failure.full_disk_as_limit().is_limit());
     }
 }

@@ -645,13 +645,16 @@ fn prefix_last_used(dir: &Path) -> u64 {
 }
 
 pub(crate) fn available_bytes(root: &Path) -> Option<u64> {
-    let stat = rustix::fs::statvfs(root).ok()?;
+    Some(available(&rustix::fs::statvfs(root).ok()?))
+}
+
+pub(crate) fn available(stat: &rustix::fs::StatVfs) -> u64 {
     let block = if stat.f_frsize > 0 {
         stat.f_frsize
     } else {
         stat.f_bsize
     };
-    Some(stat.f_bavail.saturating_mul(block))
+    stat.f_bavail.saturating_mul(block)
 }
 
 fn low_space_goal(

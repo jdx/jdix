@@ -11,6 +11,7 @@ use crate::bundle::{Bundle, TreeId};
 use crate::print::Printed;
 use crate::verified::{Attribute, Installable, TreePin};
 use crate::{Error, Result};
+use jdix_store::source::{LargeSource, LimitExceeded};
 use serde_json::Value as Json;
 use std::collections::{BTreeMap, BTreeSet, btree_map};
 use std::rc::Rc;
@@ -714,7 +715,7 @@ impl<'a> Eval<'a> {
                 })
                 .map_err(|err| match err.kind() {
                     std::io::ErrorKind::QuotaExceeded => Error::Limit,
-                    _ => Error::InvalidSourcePath,
+                    _ => copy_error(&err),
                 })?;
             if &copied != path || nar.len() != copy.nar_size {
                 return Err(Error::InvalidSourcePath);
@@ -740,6 +741,9 @@ impl<'a> Eval<'a> {
         let mut exhausted = false;
         for (locked, path, (tree, relative)) in copies {
             if locked && exhausted {
+                continue;
+            }
+            if locked && relative.is_empty() && self.is_large_input(tree, &path)? {
                 continue;
             }
             let budget = self.budget;
@@ -782,19 +786,64 @@ impl<'a> Eval<'a> {
         })
     }
 
+    // Whether `path` is a complete input that is too large for memory, under any
+    // name. Whoever installs the sources finds it by its hash and reads its file.
+    fn is_large_input(&self, tree: TreeId, path: &str) -> Result<bool> {
+        let archive = self.archive_source(tree)?;
+        if archive.nar_size() <= largest_export() {
+            return Ok(false);
+        }
+        let name = path.split_once('-').ok_or(Error::InvalidSourcePath)?.1;
+        let whole = archive.named_source_path(name);
+        Ok(whole.map_err(|_| Error::InvalidSourcePath)? == path)
+    }
+
     // Serialize a copy of `relative` in `tree`, metered by the budget.
     fn copied_nar(&mut self, tree: TreeId, relative: &str) -> Result<Option<Vec<u8>>> {
         let archive = self.archive_source(tree)?;
         archive
             .copied_nar_metered(relative, |bytes| {
+                // The size of the copy comes here before it is made.
+                if bytes > largest_export() {
+                    return Err(std::io::Error::other(Error::Unsupported(LARGE_COPY)));
+                }
                 self.charge(bytes + 32)
                     .map_err(|_| std::io::ErrorKind::QuotaExceeded.into())
             })
             .map_err(|err| match err.kind() {
                 std::io::ErrorKind::QuotaExceeded => Error::Limit,
-                _ => Error::InvalidSourcePath,
+                _ => copy_error(&err),
             })
     }
+}
+
+#[cfg(target_pointer_width = "64")]
+const LARGE_COPY: &str = "a copy of more than 1 GiB that is not a complete flake input";
+#[cfg(not(target_pointer_width = "64"))]
+const LARGE_COPY: &str = "a copy of more than 512 MiB that is not a complete flake input";
+
+/// Why a copy of a source could not be made or hashed.
+pub(super) fn copy_error(err: &std::io::Error) -> Error {
+    let inner = err.get_ref().and_then(|err| err.downcast_ref::<Error>());
+    match inner {
+        Some(err) => err.clone(),
+        None if LimitExceeded::is_in(err) => Error::Unsupported(LARGE_COPY),
+        None => Error::InvalidSourcePath,
+    }
+}
+
+/// The largest archive to export in memory.
+fn largest_export() -> usize {
+    #[cfg(test)]
+    if let Some(limit) = TEST_EXPORT.get() {
+        return limit;
+    }
+    LargeSource::MAX_NAR
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_EXPORT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
 
 #[test]
@@ -991,6 +1040,9 @@ fn short_texts_count_as_copies() {
         assert!(counted >= bytes, "{body}: {counted} of {bytes}");
     }
 }
+
+#[cfg(all(test, target_pointer_width = "64"))]
+mod large;
 
 #[cfg(test)]
 mod charges {

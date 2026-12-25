@@ -144,7 +144,8 @@ pub fn install_source_verbatim(
 /// An archive that keeps its bytes in a file (see
 /// [crate::source::PinnedArchive::nar_file]) is copied block by block, without
 /// loading it. Every block is checked against the pass that computed the
-/// archive's hash, and that hash must give `store_path`. As for each new
+/// archive's hash, and that hash must give `store_path`. It may have
+/// [crate::source::LargeSource::MAX_FILE_NAR]. As for each new
 /// object, the unpacked tree is read back and must have the same hash before
 /// it is published.
 pub fn install_pinned_source_verbatim(
@@ -158,7 +159,7 @@ pub fn install_pinned_source_verbatim(
     let bad_path = || invalid("invalid recursive source store path");
     crate::metadata::path_hash(store_path).ok_or_else(bad_path)?;
     let size = archive.nar_size();
-    if size > crate::source::LargeSource::MAX_NAR {
+    if size > crate::source::LargeSource::MAX_FILE_NAR {
         return Err(invalid("source NAR exceeds size limit"));
     }
     let basename = &store_path[PREFIX.len()..];

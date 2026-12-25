@@ -452,8 +452,9 @@ impl StorePlan {
             configd: self.configd,
             network: self.pin.is_some(),
         };
-        let mut sandboxed =
-            sandbox::isolate_store_command(&read, &write, store, build, grants, &command)?;
+        let mut sandboxed = sandbox::isolate_store_command(
+            &read, &write, store, physical, build, grants, &command,
+        )?;
         // With progress shown, the builder's lines are reported, not
         // copied to stderr: the host shows them.
         let task = progress::enabled().then(|| {

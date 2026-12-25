@@ -8,6 +8,7 @@ use crate::flakeref::FlakeRef;
 use crate::http::{self, Http};
 use crate::narinfos::Narinfos;
 use crate::nix_config;
+use crate::remotes::Remotes;
 use crate::source::{self, Flake};
 use crate::{Error, Reporter, Result, Settings, TrustPolicy};
 use jdix_core::FileLock;
@@ -365,12 +366,30 @@ impl Session {
         if let Some(source) = kept {
             return self.admit(report, source);
         }
-        let source = source::open_with(report, self.settings.warn_dirty, flake, self.sender())?;
+        let source = self.source(report, flake)?;
         if let Some(kept) = &self.kept {
             let source = (flake.clone(), source.clone());
             kept.sources.borrow_mut().push(source);
         }
         self.admit(report, source)
+    }
+
+    /// The source of a flake for inspection, without its inputs and any check of its
+    /// lock. A remote flake can come from the cache, as in [Self::open].
+    pub fn open_flake(&self, flake: &FlakeRef) -> Result<Flake> {
+        self.source(&*self.report, flake)
+    }
+
+    fn source(&self, report: &dyn Reporter, flake: &FlakeRef) -> Result<Flake> {
+        let remotes = Remotes::new(&self.settings.cache_dir, &self.cache);
+        source::open_kept(
+            report,
+            self.settings.warn_dirty,
+            self.settings.offline,
+            flake,
+            &remotes,
+            self.sender(),
+        )
     }
 
     /// Refuse a downloaded flake that names local inputs, before anything

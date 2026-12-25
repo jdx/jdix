@@ -10,6 +10,8 @@ struct Spooling {
     temporary: tempfile::TempDir,
     // The hashes that came as a file.
     files: RefCell<Vec<String>>,
+    // Why nothing over this size can be stored.
+    fails: Option<(io::ErrorKind, u64)>,
 }
 
 impl Spooling {
@@ -18,6 +20,14 @@ impl Spooling {
             cache: FileCache(tempfile::tempdir().unwrap()),
             temporary: tempfile::tempdir().unwrap(),
             files: RefCell::default(),
+            fails: None,
+        }
+    }
+
+    fn check_room(&self, size: u64) -> io::Result<()> {
+        match self.fails {
+            Some((kind, most)) if size > most => Err(io::Error::new(kind, "no room in /cache")),
+            _ => Ok(()),
         }
     }
 
@@ -33,6 +43,7 @@ impl SourceCache for Spooling {
 
     fn store(&self, hash: &str, nar: &[u8]) -> io::Result<()> {
         assert_eq!(sri(nar), hash);
+        self.check_room(nar.len() as u64)?;
         self.cache.store(hash, nar)
     }
 
@@ -45,6 +56,7 @@ impl SourceCache for Spooling {
     }
 
     fn store_file(&self, hash: &str, nar: &File) -> io::Result<()> {
+        self.check_room(nar.metadata()?.len())?;
         self.files.borrow_mut().push(hash.to_owned());
         // What a cache gets that only has `store`.
         struct Plain<'a>(&'a Spooling);
@@ -152,7 +164,6 @@ fn a_lock_is_the_same_with_and_without_temporary_files() {
 #[test]
 fn a_plan_reads_a_large_input_from_its_file() {
     use crate::sources::SourceNar;
-    use jdix_store::source::nar_from_files;
     use std::os::unix::fs::DirBuilderExt;
 
     let flake = big_flake();
@@ -172,7 +183,7 @@ fn a_plan_reads_a_large_input_from_its_file() {
     let lock = locked.lock();
     let cache = Spooling::new();
     let inputs = fetch(&cache, lock, &tarball).unwrap();
-    let root = nar_from_files([
+    let root = jdix_store::source::nar_from_files([
         ("flake.lock", lock.as_bytes(), false),
         ("flake.nix", root_flake.as_bytes(), false),
     ])
@@ -207,4 +218,558 @@ fn a_plan_reads_a_large_input_from_its_file() {
     let (streamed, expected) = (install("streamed", *nar), install("bytes", loaded));
     assert_eq!(streamed.nar_hash, expected.nar_hash);
     assert!(fs::read(streamed.path.join("flake.nix")).unwrap() == flake);
+}
+
+#[test]
+fn a_plan_finds_a_renamed_input_without_its_exported_copy() {
+    let tarball = github_tarball(&big_flake());
+    let root_flake = r#"{
+      inputs.lib = { url = "github:demo/lib/REV"; flake = false; };
+      outputs = inputs: {
+        packages.x86_64-linux.default = derivation {
+          name = "demo"; system = "x86_64-linux"; builder = "/never";
+          src = map (name: builtins.path { path = inputs.lib; inherit name; }) [ "a" "b" ];
+        };
+      };
+    }"#
+    .replace("REV", REV);
+    let locked = crate::FlakeLocker::new(&root_flake, None)
+        .resolve(|_: &Request<'_>| Ok(io::Cursor::new(&tarball)))
+        .unwrap();
+    let lock = locked.lock();
+    let cache = Spooling::new();
+    let inputs = fetch(&cache, lock, &tarball).unwrap();
+    let root = jdix_store::source::nar_from_files([
+        ("flake.lock", lock.as_bytes(), false),
+        ("flake.nix", root_flake.as_bytes(), false),
+    ])
+    .unwrap();
+    let mut closure = inputs
+        .closure(&root, &sri(&root), "x86_64-linux", "default")
+        .unwrap();
+    // As evaluation leaves it for an input over 1 GiB.
+    let exported = std::mem::take(&mut closure.generated_sources);
+    assert_eq!(exported.len(), 2);
+    let planned = inputs.plan_sources(&closure).unwrap();
+    assert!(planned.keys().eq(exported.keys()));
+    for (path, nar) in planned {
+        assert!(matches!(nar, crate::sources::SourceNar::Archive(_)));
+        assert!(nar.is(&exported[&path]));
+    }
+}
+
+// Has files for downloads, but serves its entries only as streams.
+struct Streaming(Spooling);
+
+impl SourceCache for Streaming {
+    fn open(&self, hash: &str) -> io::Result<Option<Box<dyn io::Read + '_>>> {
+        self.0.open(hash)
+    }
+    fn store(&self, hash: &str, nar: &[u8]) -> io::Result<()> {
+        self.0.store(hash, nar)
+    }
+    fn spool(&self) -> Option<Spool> {
+        self.0.spool()
+    }
+    fn store_file(&self, hash: &str, nar: &File) -> io::Result<()> {
+        self.0.store_file(hash, nar)
+    }
+}
+
+#[test]
+fn a_large_entry_that_comes_as_a_stream_is_a_miss() {
+    let tarball = github_tarball(&big_flake());
+    let hash = hash_of(&tarball);
+    let lock = lock(&hash);
+    let cache = Streaming(Spooling::new());
+    let fetch = |ordinary| {
+        let accept = Accept {
+            ordinary,
+            ..Accept::AVAILABLE
+        };
+        FetchedSources::fetch_inner(&lock, digest(&lock), &cache, accept, 64, |_| {
+            Ok(io::Cursor::new(&tarball))
+        })
+        .unwrap()
+    };
+    for _ in 0..2 {
+        let inputs = fetch(1 << 20);
+        assert_eq!(inputs.downloads(), 1);
+        assert_eq!(inputs.source("lib").unwrap().nar_hash(), hash);
+    }
+    let inputs = fetch(LargeSource::MAX_NAR);
+    assert_eq!(inputs.downloads(), 0);
+    assert_eq!(inputs.source("lib").unwrap().nar_hash(), hash);
+}
+
+#[test]
+fn a_damaged_entry_of_a_large_input_is_replaced() {
+    let tarball = github_tarball(&big_flake());
+    let hash = hash_of(&tarball);
+    let lock = lock(&hash);
+    let cache = Spooling::new();
+    let accept = Accept {
+        ordinary: 1 << 20,
+        ..Accept::AVAILABLE
+    };
+    let fetch = |online: bool| {
+        FetchedSources::fetch_inner(&lock, digest(&lock), &cache, accept, 64, |_| {
+            if online {
+                Ok(io::Cursor::new(&tarball))
+            } else {
+                Err(io::ErrorKind::NotConnected.into())
+            }
+        })
+    };
+    fetch(true).unwrap();
+    let path = cache.cache.path(&hash);
+    let mut entry = fs::read(&path).unwrap();
+    let middle = entry.len() / 2;
+    entry[middle] ^= 1;
+    fs::remove_file(&path).unwrap();
+    fs::write(&path, &entry).unwrap();
+    // It is not one that cannot be had, although nothing needs it.
+    let err = fetch(false).err().unwrap();
+    assert!(err.to_string().contains("damaged"), "{err}");
+    assert!(fs::read(&path).unwrap() == entry);
+    let inputs = fetch(true).unwrap();
+    assert_eq!(inputs.downloads(), 1);
+    assert_eq!(inputs.source("lib").unwrap().nar_hash(), hash);
+}
+
+// A lock of "big" and "lib", which both come from GitHub.
+fn two_inputs(big: &str, lib: &str) -> String {
+    let mut node = github(big, json!({}));
+    for part in ["locked", "original"] {
+        node[part]["repo"] = json!("big");
+    }
+    json!({"version": 7, "root": "root", "nodes": {
+        "root": {"inputs": {"big": "big", "lib": "lib"}},
+        "big": node,
+        "lib": github(lib, json!({})),
+    }})
+    .to_string()
+}
+
+#[test]
+fn a_large_input_does_not_take_the_room_of_the_others() {
+    let (big, lib) = (github_tarball(&big_flake()), github_tarball(FLAKE));
+    let size = |tarball: &[u8]| {
+        let (nar, _) =
+            jdix_store::source::nar_from_unpinned_tarball(tarball, Default::default()).unwrap();
+        (nar.archive.nar_size(), nar.archive.entries())
+    };
+    let ((big_size, big_entries), (lib_size, lib_entries)) = (size(&big), size(&lib));
+    let lock = two_inputs(&hash_of(&big), &hash_of(&lib));
+    // An input over this size is a large one.
+    let ordinary = 2 * lib_size;
+    let both = (big_size + lib_size, big_entries + lib_entries);
+    for (nar_bytes, fits) in [(both.0, true), (both.0 - 1, false)] {
+        let accept = Accept {
+            nar_bytes,
+            entries: both.1,
+            ordinary,
+            ..Accept::AVAILABLE
+        };
+        let cache = Spooling::new();
+        for round in ["downloaded", "cached"] {
+            let fetch = |accept| {
+                FetchedSources::fetch_inner(&lock, digest(&lock), &cache, accept, 64, |request| {
+                    assert_eq!(round, "downloaded");
+                    let big_one = request.url.contains("/big/");
+                    Ok(io::Cursor::new(if big_one { &big } else { &lib }))
+                })
+            };
+            let inputs = fetch(accept).unwrap();
+            let found = inputs.unavailable();
+            // The other input is there in any case.
+            assert!(!found.contains_key("lib"), "{round}: {found:?}");
+            assert!(inputs.source("lib").is_ok());
+            assert_eq!(inputs.source("big").is_ok(), fits, "{round}: {found:?}");
+            if !fits {
+                let reason = &found["big"];
+                // The size of a cached one is known before it is read.
+                let text = match round {
+                    "downloaded" => "too much beside the other inputs",
+                    _ => "exceeds the remaining byte budget",
+                };
+                assert!(reason.contains(text), "{reason}");
+                assert!(reason.contains("for all inputs"), "{reason}");
+                let warned = inputs.warnings().contains_key("big");
+                assert_eq!(warned, round == "downloaded");
+            }
+            let strict = fetch(Accept {
+                unavailable: false,
+                ..accept
+            });
+            assert_eq!(strict.is_ok(), fits, "{round}");
+        }
+    }
+}
+
+/// As when the disk is full while it is unpacked.
+#[test]
+fn a_large_input_that_cannot_be_stored_is_left_out() {
+    let (big, lib) = (github_tarball(&big_flake()), github_tarball(FLAKE));
+    let fetch = |hash: &str, kind, ordinary, unavailable| {
+        let mut cache = Spooling::new();
+        cache.fails = Some((kind, 1 << 20));
+        let lock = two_inputs(hash, &hash_of(&lib));
+        let accept = Accept {
+            ordinary,
+            unavailable,
+            ..Accept::AVAILABLE
+        };
+        let inputs =
+            FetchedSources::fetch_inner(&lock, digest(&lock), &cache, accept, 64, |request| {
+                let big_one = request.url.contains("/big/");
+                Ok(io::Cursor::new(if big_one { &big } else { &lib }))
+            });
+        assert_eq!(fs::read_dir(cache.temporary.path()).unwrap().count(), 0);
+        inputs
+    };
+    let hash = hash_of(&big);
+    // The input is over the first size and under the second.
+    let (small, all) = (1 << 20, LargeSource::MAX_NAR);
+    for kind in [
+        io::ErrorKind::StorageFull,
+        io::ErrorKind::QuotaExceeded,
+        io::ErrorKind::FileTooLarge,
+    ] {
+        let inputs = fetch(&hash, kind, small, true).unwrap();
+        assert!(inputs.source("lib").is_ok());
+        let reason = &inputs.unavailable()["big"];
+        assert!(reason.contains("no room in /cache"), "{reason}");
+        assert!(inputs.warnings().contains_key("big"));
+        // An ordinary input stops the fetch, and so does one that must be there.
+        for (ordinary, unavailable) in [(all, true), (small, false)] {
+            let err = fetch(&hash, kind, ordinary, unavailable).err().unwrap();
+            assert!(matches!(&err, BuildError::Io(err) if err.kind() == kind));
+        }
+    }
+    let err = fetch(&hash, io::ErrorKind::PermissionDenied, small, true);
+    assert!(matches!(err, Err(BuildError::Io(_))));
+    // Wrong contents are never just left out.
+    let wrong = hash_of(&lib);
+    let err = fetch(&wrong, io::ErrorKind::StorageFull, small, true);
+    assert!(err.err().unwrap().to_string().contains("mismatch"));
+}
+
+#[test]
+fn a_cache_without_store_file_never_reads_a_large_input_into_memory() {
+    let cache = FileCache(tempfile::tempdir().unwrap());
+    let file = tempfile::tempfile().unwrap();
+    file.set_len(LargeSource::MAX_NAR as u64 + 1).unwrap();
+    let err = cache.store_file("sha256-", &file).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::FileTooLarge);
+}
+
+/// Neither Git nor a binary cache can use what a large input in a file may read.
+#[test]
+fn only_an_input_that_stays_in_a_file_holds_a_share() {
+    let trees = [
+        ("a", sized_flake(9 << 18, b"")),
+        ("b", sized_flake(16 << 18, b"")),
+    ];
+    let mut lock: serde_json::Value = serde_json::from_str(&lock_of(&trees)).unwrap();
+    let hash = lock["nodes"]["a"]["locked"]["narHash"].clone();
+    let git = json!({"type": "git", "url": "https://example.org/a.git", "rev": REV});
+    lock["nodes"]["a"]["original"] = git.clone();
+    lock["nodes"]["a"]["locked"] = git;
+    lock["nodes"]["a"]["locked"]["narHash"] = hash.clone();
+    let lock = lock.to_string();
+    let cache = Replaced {
+        cache: Spooling::new(),
+        hash: hash.as_str().unwrap().to_owned(),
+        size: 30 << 18,
+        opened: Cell::new(false),
+        there: true,
+    };
+    let tree = &trees[0].1;
+    fetch(&cache.cache, &super::lock(&cache.hash), tree).unwrap();
+    let accept = Accept {
+        nar_bytes: 40 << 18,
+        ordinary: 10 << 18,
+        ..Accept::AVAILABLE
+    };
+    let inputs =
+        FetchedSources::fetch_inner(&lock, digest(&lock), &cache, accept, 64, serve(&trees))
+            .unwrap();
+    assert!(cache.opened.get());
+    assert!(inputs.source("b").is_ok(), "{:?}", inputs.unavailable());
+}
+
+/// The tar is over the size of an ordinary input, but its NAR is not.
+#[test]
+fn an_ordinary_input_that_cannot_be_stored_stops_the_fetch() {
+    let tarball = github_tarball(FLAKE);
+    let hash = hash_of(&tarball);
+    let lock = lock(&hash);
+    let ordinary = nar_size(&tarball);
+    let mut cache = Spooling::new();
+    cache.fails = Some((io::ErrorKind::StorageFull, 0));
+    let accept = Accept {
+        ordinary,
+        ..Accept::AVAILABLE
+    };
+    let err = FetchedSources::fetch_inner(&lock, digest(&lock), &cache, accept, 64, |_| {
+        Ok(io::Cursor::new(&tarball))
+    });
+    assert!(matches!(err, Err(BuildError::Io(_))));
+}
+
+fn nar_size(tarball: &[u8]) -> usize {
+    let limits = TarballLimits::default();
+    let (nar, _) = jdix_store::source::nar_from_unpinned_tarball(tarball, limits).unwrap();
+    nar.archive.nar_size()
+}
+
+/// Fetch the inputs "big" and "lib", with only `cached` in the cache.
+fn fetch_with_cached(
+    big: &[u8],
+    lib: &[u8],
+    cached: &[u8],
+    accept: Accept<'_>,
+) -> (FetchedSources, usize) {
+    let cache = Spooling::new();
+    fetch(&cache, &lock(&hash_of(cached)), cached).unwrap();
+    let lock = two_inputs(&hash_of(big), &hash_of(lib));
+    let inputs = FetchedSources::fetch_inner(&lock, digest(&lock), &cache, accept, 64, |request| {
+        let big_one = request.url.contains("/big/");
+        Ok(io::Cursor::new(if big_one { big } else { lib }))
+    })
+    .unwrap();
+    let downloads = inputs.downloads();
+    (inputs, downloads)
+}
+
+#[test]
+fn a_large_input_in_the_cache_does_not_take_the_room_of_the_others() {
+    let (big, lib) = (github_tarball(&big_flake()), github_tarball(FLAKE));
+    let size = nar_size(&lib);
+    let accept = Accept {
+        // Too little for both once a large input has cost its share.
+        nar_bytes: 2 * size + size / 2,
+        ordinary: 2 * size,
+        ..Accept::AVAILABLE
+    };
+    let (inputs, downloads) = fetch_with_cached(&big, &lib, &big, accept);
+    assert!(inputs.source("lib").is_ok(), "{:?}", inputs.unavailable());
+    assert!(inputs.unavailable().contains_key("big"));
+    assert_eq!(downloads, 1);
+}
+
+/// Otherwise one fetch would leave out what the last one used, and the other way round.
+#[test]
+fn a_large_input_in_the_cache_comes_before_a_large_download() {
+    let big = github_tarball(&big_flake());
+    let mut other = big_flake();
+    other.extend(b"# other\n");
+    let other = github_tarball(&other);
+    let accept = Accept {
+        nar_bytes: nar_size(&big) * 3 / 2,
+        ordinary: 1 << 20,
+        ..Accept::AVAILABLE
+    };
+    for (first, second) in [(&big, &other), (&other, &big)] {
+        for (cached, kept, left_out) in [(first, "big", "lib"), (second, "lib", "big")] {
+            let (inputs, _) = fetch_with_cached(first, second, cached, accept);
+            assert!(inputs.source(kept).is_ok(), "{:?}", inputs.unavailable());
+            assert!(inputs.unavailable().contains_key(left_out));
+        }
+    }
+}
+
+// A tree of nearly `size` bytes that ends with `end`.
+fn sized_flake(size: usize, end: &[u8]) -> Vec<u8> {
+    let mut flake = FLAKE.to_vec();
+    flake.extend(b"# line\n".repeat(size / 7));
+    flake.extend(end);
+    github_tarball(&flake)
+}
+
+// A lock with these inputs, and a transport for them.
+fn lock_of(trees: &[(&str, Vec<u8>)]) -> String {
+    let mut nodes = json!({"root": {"inputs": {}}});
+    for (name, tree) in trees {
+        let mut node = github(&hash_of(tree), json!({}));
+        for part in ["locked", "original"] {
+            node[part]["repo"] = json!(name);
+        }
+        nodes[*name] = node;
+        nodes["root"]["inputs"][*name] = json!(name);
+    }
+    json!({"version": 7, "root": "root", "nodes": nodes}).to_string()
+}
+
+fn serve<'a>(
+    trees: &'a [(&str, Vec<u8>)],
+) -> impl FnMut(&Request<'_>) -> io::Result<io::Cursor<&'a [u8]>> {
+    move |request| {
+        let mut trees = trees.iter();
+        let tree = trees.find(|(name, _)| request.url.contains(&format!("/{name}/")));
+        Ok(io::Cursor::new(tree.unwrap().1.as_slice()))
+    }
+}
+
+/// As above, with an ordinary input that takes the room that both would need.
+#[test]
+fn a_large_download_does_not_replace_a_cached_input_beside_an_ordinary_one() {
+    let size = 16 << 18;
+    let trees = [
+        ("a", sized_flake(size, b"")),
+        ("b", sized_flake(size, b"#\n")),
+        ("s", sized_flake(9 << 18, b"")),
+    ];
+    let lock = lock_of(&trees);
+    let accept = Accept {
+        nar_bytes: 40 << 18,
+        ordinary: 10 << 18,
+        ..Accept::AVAILABLE
+    };
+    // The first fetch stores both, so then the order in the lock decides.
+    for (cached, kept) in [(0, ["a", "a"]), (1, ["b", "a"])] {
+        let cache = Spooling::new();
+        let tree = &trees[cached].1;
+        fetch(&cache, &super::lock(&hash_of(tree)), tree).unwrap();
+        for kept in kept {
+            let send = serve(&trees);
+            let inputs =
+                FetchedSources::fetch_inner(&lock, digest(&lock), &cache, accept, 64, send)
+                    .unwrap();
+            let found = inputs.labels().collect::<Vec<_>>();
+            assert_eq!(found, [kept, "s"], "{:?}", inputs.unavailable());
+        }
+    }
+}
+
+/// As when it was refused for its size.
+#[test]
+fn a_large_input_that_cannot_be_stored_costs_what_an_ordinary_one_can() {
+    let trees = [
+        ("a", sized_flake(30 << 18, b"")),
+        ("s", sized_flake(9 << 18, b"")),
+    ];
+    let lock = lock_of(&trees);
+    let mut cache = Spooling::new();
+    cache.fails = Some((io::ErrorKind::StorageFull, 10 << 18));
+    let accept = Accept {
+        nar_bytes: 32 << 18,
+        ordinary: 22 << 18,
+        ..Accept::AVAILABLE
+    };
+    let inputs =
+        FetchedSources::fetch_inner(&lock, digest(&lock), &cache, accept, 64, serve(&trees))
+            .unwrap();
+    let found = inputs.unavailable();
+    assert!(found["a"].contains("no room in /cache"), "{found:?}");
+    assert!(inputs.source("s").is_ok(), "{found:?}");
+}
+
+/// A cache in which one entry looks large until it is opened for the second time.
+struct Replaced {
+    cache: Spooling,
+    hash: String,
+    size: u64,
+    opened: Cell<bool>,
+    // What the second time finds: the right entry, or none.
+    there: bool,
+}
+
+impl SourceCache for Replaced {
+    fn open(&self, hash: &str) -> io::Result<Option<Box<dyn io::Read + '_>>> {
+        self.cache.open(hash)
+    }
+
+    fn store(&self, hash: &str, nar: &[u8]) -> io::Result<()> {
+        self.cache.store(hash, nar)
+    }
+
+    fn open_file(&self, hash: &str) -> io::Result<Option<File>> {
+        if hash != self.hash || (self.opened.get() && self.there) {
+            return self.cache.open_file(hash);
+        }
+        if self.opened.replace(true) {
+            return Ok(None);
+        }
+        let file = tempfile::tempfile()?;
+        file.set_len(self.size)?;
+        Ok(Some(file))
+    }
+
+    fn spool(&self) -> Option<Spool> {
+        self.cache.spool()
+    }
+
+    fn store_file(&self, hash: &str, nar: &File) -> io::Result<()> {
+        self.cache.store_file(hash, nar)
+    }
+}
+
+/// An ordinary input must not get the room that a large one has reserved.
+#[test]
+fn an_entry_that_is_replaced_after_the_order_is_set_has_its_own_limits() {
+    let trees = [
+        ("a", sized_flake(15 << 18, b"")),
+        ("s", sized_flake(9 << 18, b"")),
+        ("t", sized_flake(9 << 18, b"#\n")),
+    ];
+    let lock = lock_of(&trees);
+    let accept = Accept {
+        nar_bytes: 26 << 18,
+        ordinary: 10 << 18,
+        ..Accept::AVAILABLE
+    };
+    for there in [true, false] {
+        let cache = Replaced {
+            cache: Spooling::new(),
+            hash: hash_of(&trees[1].1),
+            size: (10 << 18) + 1,
+            opened: Cell::new(false),
+            there,
+        };
+        if there {
+            fetch(&cache.cache, &super::lock(&cache.hash), &trees[1].1).unwrap();
+        }
+        let send = serve(&trees);
+        let inputs =
+            FetchedSources::fetch_inner(&lock, digest(&lock), &cache, accept, 64, send).unwrap();
+        assert!(cache.opened.get());
+        assert!(inputs.source("t").is_ok());
+        let reason = &inputs.unavailable()["s"];
+        assert!(reason.contains("for all inputs"), "{reason}");
+        // Its limits refuse it, and not only the check at the end.
+        assert!(!reason.contains("too much beside"), "{reason}");
+        let used: usize = inputs.nars.iter().map(PinnedArchive::nar_size).sum();
+        assert!(used <= accept.nar_bytes);
+    }
+}
+
+#[test]
+fn an_archive_too_large_for_memory_is_not_released() {
+    use crate::sources::fetch::release_up_to;
+    let tarball = github_tarball(&big_flake());
+    let cache = Spooling::new();
+    let mut inputs = fetch(&cache, &lock(&hash_of(&tarball)), &tarball).unwrap();
+    let archive = &mut inputs.nars[0];
+    let size = archive.nar_size();
+    for (most, released) in [(size - 1, false), (size, true)] {
+        release_up_to(archive, most).unwrap();
+        assert_eq!(archive.is_resident(), released);
+    }
+}
+
+#[test]
+fn an_entry_too_large_for_memory_stays_a_file() {
+    use crate::sources::fetch::cache::{Cached, open};
+    let cache = Spooling::new();
+    for (size, stays) in [
+        (LargeSource::MAX_NAR as u64, false),
+        (LargeSource::MAX_NAR as u64 + 1, true),
+    ] {
+        let file = File::create(cache.cache.path("big")).unwrap();
+        file.set_len(size).unwrap();
+        let entry = open(&cache, "big", false, false).unwrap().unwrap();
+        assert_eq!(matches!(entry, Cached::File(_)), stays);
+    }
 }

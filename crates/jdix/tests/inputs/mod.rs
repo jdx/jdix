@@ -19,6 +19,7 @@ use std::sync::{Arc, Mutex};
 
 mod damaged;
 mod mismatch;
+mod remotes;
 
 const LIB: &str = r#"{ outputs = { self }: { name = "lib"; }; }"#;
 
@@ -58,7 +59,7 @@ fn oversized() -> Vec<u8> {
     let mut header = tar::Header::new_ustar();
     header.set_path("top/large").unwrap();
     header.set_mode(0o644);
-    header.set_size(2 << 30);
+    header.set_size(4 << 30);
     header.set_cksum();
     header.as_bytes().to_vec()
 }
@@ -163,6 +164,16 @@ fn answer(
     log: &Requests,
 ) -> std::io::Result<()> {
     let head = read_head(&mut stream)?;
+    // Closing a connection with unread data can lose the answer.
+    let length = head.lines().find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        let given = name.eq_ignore_ascii_case("content-length");
+        given.then(|| value.trim().parse().ok()).flatten()
+    });
+    std::io::copy(
+        &mut Read::by_ref(&mut stream).take(length.unwrap_or(0)),
+        &mut std::io::sink(),
+    )?;
     let path = head.split([' ', '?']).nth(1).unwrap_or_default();
     log.lock().unwrap().push(path.to_owned());
     let (status, body) = match files.get(path) {
@@ -421,9 +432,18 @@ fn an_unusable_response_for_an_unused_input_is_a_warning() {
             .args(args))
     };
 
+    // One input and all of them may have less on 32-bit hosts.
+    let (one, all) = match usize::BITS {
+        32 => ("512 MiB", "1 GiB"),
+        _ => ("3 GiB", "4 GiB"),
+    };
+    let over_limit = format!(
+        "source archive content exceeds size limit (limits: {one} and 400,000 entries for \
+         one input, {all} and 2,000,000 entries for all inputs)"
+    );
     for (path, reason) in [
         ("/page.tar.gz", "unsupported source archive format"),
-        ("/large.tar.gz", "source archive content exceeds size limit"),
+        ("/large.tar.gz", over_limit.as_str()),
     ] {
         let lock = dep(path);
         let warning =
