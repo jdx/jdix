@@ -710,6 +710,18 @@
             }
           },
           {
+            "name": "self-contained",
+            "usage": "--self-contained",
+            "help": "Keep everything a local build uses in its own directory, so that it can be copied without the rest of ~/.jdix",
+            "help_first_line": "Keep everything a local build uses in its own directory, so that it can be copied without the rest of ~/.jdix",
+            "short": [],
+            "long": [
+              "self-contained"
+            ],
+            "hide": false,
+            "global": false
+          },
+          {
             "name": "json",
             "usage": "--json",
             "help": "Print JSON",

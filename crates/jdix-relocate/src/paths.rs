@@ -407,6 +407,61 @@ impl Paths {
         })
     }
 
+    /// The same names for the objects of `closure` alone, which are the ones
+    /// [Self::new] gives them: only for names from digests. An object outside
+    /// it is as absent as one outside the closure.
+    pub fn only<'a>(&self, closure: impl Iterator<Item = &'a String>) -> io::Result<Self> {
+        if !self.hashed {
+            return Err(unsupported("local names depend on the whole closure"));
+        }
+        let by_source = closure
+            .map(|path| {
+                let local = (self.by_source.get(path))
+                    .ok_or_else(|| invalid(format!("missing closure object {path}")))?;
+                Ok((path.clone(), local.clone()))
+            })
+            .collect::<io::Result<_>>()?;
+        Ok(self.with(by_source))
+    }
+
+    /// The names of [Self::new], but with the objects of `elsewhere` where
+    /// that has them, which is in another directory. Those must keep the length of
+    /// every path.
+    pub fn beside(&self, elsewhere: &BTreeMap<String, PathBuf>) -> io::Result<Self> {
+        let mut by_source = (*self.by_source).clone();
+        for (path, local) in elsewhere {
+            if local.as_os_str().len() != path.len() {
+                return Err(invalid(format!("{path} maps to a path of another length")));
+            }
+            let here = (by_source.get_mut(path))
+                .ok_or_else(|| invalid(format!("missing closure object {path}")))?;
+            *here = local.clone();
+        }
+        Ok(self.with(by_source))
+    }
+
+    fn with(&self, by_source: BTreeMap<String, PathBuf>) -> Self {
+        Self {
+            by_source: Arc::new(by_source),
+            hashed: self.hashed,
+            whole: self.whole,
+            store: self.store.clone(),
+            physical_store_depth: self.physical_store_depth,
+            dangling: self.dangling.as_ref().map(|dangling| Dangling {
+                prefix: dangling.prefix.clone(),
+                found: Mutex::default(),
+            }),
+        }
+    }
+
+    /// Whether the object at `local` is in the prefix, not beside it.
+    pub fn in_prefix(&self, local: &Path) -> bool {
+        let parent = local.parent().map(|parent| parent.as_os_str().as_bytes());
+        self.dangling
+            .as_ref()
+            .is_none_or(|dangling| parent == Some(&dangling.prefix))
+    }
+
     /// The same names, with a list of dangling references of its own, for
     /// the copy of one file beside others. [Together] takes the list.
     #[cfg(target_os = "linux")]
@@ -892,7 +947,7 @@ impl Paths {
     /// A relative link that climbs to the store directory and continues into
     /// another object, as signed, with the object's name at `offset`. It
     /// stays relative: relocated objects are siblings too, so only the name
-    /// changes.
+    /// changes. An object beside the prefix gets an absolute link.
     fn sibling_link(&self, signed: &[u8], offset: usize) -> io::Result<PathBuf> {
         let (climb, path) = signed.split_at(offset);
         let path = std::str::from_utf8(path).map_err(|_| invalid("invalid sibling symlink"))?;
@@ -904,6 +959,11 @@ impl Paths {
         let local = self
             .target(&source)
             .ok_or_else(|| invalid(format!("unmapped sibling symlink to {source}")))?;
+        if !self.in_prefix(&local) {
+            let mut relocated = local.into_owned().into_os_string();
+            relocated.push(suffix);
+            return Ok(relocated.into());
+        }
         let mut relocated = climb.to_vec();
         relocated.extend_from_slice(local.file_name().unwrap().as_bytes());
         relocated.extend_from_slice(suffix.as_bytes());

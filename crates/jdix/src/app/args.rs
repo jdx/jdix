@@ -19,6 +19,8 @@ pub struct Globals {
     pub no_build: bool,
     pub offline: bool,
     pub impure: bool,
+    /// `jdix build --self-contained`.
+    pub self_contained: bool,
     pub system: Option<String>,
     pub no_warn_dirty: bool,
     /// `--override-input input ref`, in order.
