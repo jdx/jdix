@@ -412,7 +412,10 @@ fn long_names_of_overrides_are_bounded() {
     assert_eq!(overrides(&long).unwrap_err().to_string(), TOO_LONG);
     assert_eq!(references(&long).unwrap_err().to_string(), TOO_LONG);
     let named = own::names_input(&long, "", &["x".into()], &reference::Attrs::new());
-    assert_eq!(named.unwrap_err().to_string(), TOO_LONG);
+    let error = named.unwrap_err();
+    assert_eq!(error.to_string(), TOO_LONG);
+    // The root is no input.
+    assert_eq!(in_input(&[], error).to_string(), TOO_LONG);
 
     let small = "{ inputs.a.url = \"path:./sub\"; outputs = _: { }; }";
     let source = |root: &str| {

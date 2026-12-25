@@ -2076,7 +2076,11 @@ fn override_option(input: &str) -> String {
     format!("inputs.{}.url", input.replace('/', ".inputs."))
 }
 
+// The root is no input, so an error about it stays as it is.
 fn in_input(path: &[String], err: BuildError) -> BuildError {
+    if path.is_empty() {
+        return err;
+    }
     let context = |message: String| format!("input '{}': {message}", path.join("/"));
     match err {
         BuildError::Invalid(message) => BuildError::Invalid(context(message)),
