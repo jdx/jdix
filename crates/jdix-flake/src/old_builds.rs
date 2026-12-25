@@ -546,8 +546,8 @@ struct Entry {
 }
 
 /// The sign is the state directory that the store of every build has beside it. All
-/// versions since 1.0 make it with the first object, so also a build that failed or was
-/// killed has it. Later ones make it before the store.
+/// versions since 1.0 make it with the first object, so also most builds that failed or
+/// were killed have it. Later ones make it before the store and anything else.
 fn entries(root: &Path) -> Result<Vec<Entry>> {
     let mut entries = Vec::new();
     for entry in fs::read_dir(root.join("local"))? {
@@ -559,11 +559,14 @@ fn entries(root: &Path) -> Result<Vec<Entry>> {
         let store = dir.join("store");
         let state = jdix_store::state_directory(&store)?;
         // One that is closed to this user stays, and says nothing about the others.
-        let made = match (is_dir(&dir), is_dir(&store)) {
-            (Ok(false), _) | (_, Ok(false)) => continue,
-            (Ok(true), Ok(true)) => is_dir(&state).unwrap_or(false),
-            _ => false,
+        let made = match is_dir(&dir) {
+            Ok(false) => continue,
+            Ok(true) => is_dir(&state).unwrap_or(false),
+            Err(_) => false,
         };
+        if !made && matches!(is_dir(&store), Ok(false)) {
+            continue;
+        }
         entries.push(Entry {
             name: name.to_owned(),
             dir,
@@ -1166,6 +1169,18 @@ mod tests {
         assert!(!old.exists() && !prefix.exists() && closed.exists());
     }
 
+    #[test]
+    fn a_build_that_was_killed_before_its_store_goes() {
+        let root = Root::new();
+        let killed = root.path.join("local").join(digest("killed"));
+        fs::create_dir_all(killed.join(STATE)).unwrap();
+        root.date(&killed, 50);
+        root.check(&[]);
+        root.looked();
+        assert_eq!([1, 7, 8].map(|days| root.auto(days, None)), [0, 0, 1]);
+        assert!(!killed.exists());
+    }
+
     /// Also if its files have the names of those that jdix writes.
     #[test]
     fn a_directory_that_jdix_did_not_make_stays_as_it_is() {
@@ -1295,7 +1310,7 @@ mod tests {
         let held = File::open(&prefix).unwrap();
         rustix::fs::flock(&held, FlockOperation::LockShared).unwrap();
         root.check(&[]);
-        drop(held);
+        held.unlock().unwrap();
         fs::remove_dir_all(&prefix).unwrap();
         root.check(&[&old]);
     }
