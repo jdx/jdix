@@ -67,38 +67,48 @@ pub(super) fn unwrap(data: &[u8]) -> Option<Range<usize>> {
 /// A store path up to the dash after its hash.
 const HEAD: usize = NAME_AT + 1;
 
+/// The hashes of the store paths in `data`, at any bit.
+pub(super) fn hashes(data: &[u8]) -> impl Iterator<Item = [u8; 32]> {
+    scan(data).into_iter().map(|path| path.hash)
+}
+
 /// Rewrite the store paths of a member of an archive, which can be hidden
-/// from a search for bytes. It is only changed if there is no error, except by
-/// the last check. One with a hash of itself is refused.
-pub(super) fn rewrite(data: &mut [u8], paths: &Paths) -> io::Result<bool> {
-    relocate(data, paths, false)
+/// from a search for bytes. `hashes` are those of the whole archive, sorted,
+/// of which no part may be left. The member is only changed if there is no
+/// error, except by the last check. One with a hash of itself is refused.
+pub(super) fn rewrite(data: &mut [u8], paths: &Paths, hashes: &[[u8; 32]]) -> io::Result<bool> {
+    relocate(data, paths, &scan(data), hashes, false)
 }
 
 /// Rewrite a file of its own like a member of an archive, and clear the hash
 /// of its contents if it changes.
 pub(super) fn rewrite_file(data: &mut [u8], paths: &Paths) -> io::Result<bool> {
-    if !is_wrapped(data) {
-        return relocate(data, paths, true);
-    }
     if scan(data).is_empty() {
         return Ok(false);
     }
-    let inner = unwrap(data).ok_or_else(|| unsupported("unsupported wrapper of LLVM bitcode"))?;
-    relocate(&mut data[inner], paths, true)
-}
-
-fn relocate(data: &mut [u8], paths: &Paths, clear: bool) -> io::Result<bool> {
+    let inner = match is_wrapped(data) {
+        true => unwrap(data).ok_or_else(|| unsupported("unsupported wrapper of LLVM bitcode"))?,
+        false => 0..data.len(),
+    };
+    let data = &mut data[inner];
     let found = scan(data);
-    if found.is_empty() {
-        return Ok(false);
-    }
-    let refused = || unsupported("unsupported LLVM bitcode or store reference outside its strings");
     let mut hashes: Vec<_> = found.iter().map(|path| path.hash).collect();
     hashes.sort_unstable();
     hashes.dedup();
+    relocate(data, paths, &found, &hashes, true)
+}
+
+fn relocate(
+    data: &mut [u8],
+    paths: &Paths,
+    found: &[Found],
+    hashes: &[[u8; 32]],
+    clear: bool,
+) -> io::Result<bool> {
+    let refused = || unsupported("unsupported LLVM bitcode or store reference outside its strings");
     let Walk {
         texts, names, hash, ..
-    } = Walk::read(data, &hashes).ok_or_else(refused)?;
+    } = Walk::read(data, hashes).ok_or_else(refused)?;
     if !clear && hash.is_some() {
         return Err(refused());
     }
@@ -125,15 +135,16 @@ fn relocate(data: &mut [u8], paths: &Paths, clear: bool) -> io::Result<bool> {
     for name in &names {
         data[name.clone()].fill(REMOVED);
     }
+    let changed = !(changed.is_empty() && names.is_empty());
     if let Some(hash) = hash
-        && !(changed.is_empty() && names.is_empty())
+        && changed
     {
         clear_numbers(data, hash);
     }
-    if !scan(data).is_empty() || has_piece(data, &hashes) {
+    if !scan(data).is_empty() || has_piece(data, hashes) {
         return Err(refused());
     }
-    Ok(true)
+    Ok(changed)
 }
 
 /// The `width` bits at bit `at`, the lowest first.

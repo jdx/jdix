@@ -511,6 +511,73 @@ fn a_path_split_after_its_first_folder_loses_its_hash() {
 }
 
 #[test]
+fn no_member_keeps_a_part_of_a_path_that_another_one_shows() {
+    let prefix = private();
+    let both = |a: &Module, b: &Module| {
+        [
+            gnu(&[("a.o", a.bytes()), ("b.o", b.bytes())]),
+            gnu(&[("b.o", b.bytes()), ("a.o", a.bytes())]),
+            bsd(&[("a.o", &wrap(&a.bytes())), ("b.o", &wrap(&b.bytes()))]),
+        ]
+    };
+    let visible = Module::default().visible();
+    let hidden = Module::string(As::Fixed(7), ROOT);
+    let numbers = [
+        As::Integers(8),
+        As::Integers(4),
+        As::Array(1),
+        As::Array(2),
+        As::Array(4),
+        As::Array(8),
+    ];
+    for encoding in numbers {
+        for text in [ROOT, &ROOT[11..], &ROOT[16..32]] {
+            let part = Module::string(encoding, text);
+            for (i, bytes) in both(&visible, &part).into_iter().enumerate() {
+                refused(format!("{encoding:?} {text} {i}"), bytes);
+            }
+            // The hash is only visible in code, or only in 7 bits.
+            refused(
+                "code",
+                gnu(&[("a.o", elf(ROOT, b"")), ("b.o", part.bytes())]),
+            );
+            let mut other = hidden.clone();
+            other.debug = vec![format!("{OTHER}/x.h")];
+            refused("7 bits", both(&other, &part)[0].clone());
+        }
+        // Not a part of any path that is visible. The scan reads single bytes.
+        let other = Module::string(encoding, &OTHER[11..]);
+        for bytes in both(&visible, &other) {
+            rewritten(prefix.path(), &bytes).unwrap();
+        }
+    }
+
+    // The name of a split path, in a member without a whole one.
+    let split = |name: &str| Module {
+        debug: vec!["/nix".into(), name.into()],
+        ..Module::default()
+    };
+    let removed = split(&ROOT[5..].replace(&ROOT[11..43], &"e".repeat(32)));
+    let old = gnu(&[("a.o", visible.bytes()), ("b.o", split(&ROOT[5..]).bytes())]);
+    let new = rewritten(prefix.path(), &old).unwrap();
+    let shown = visible.map(&|bytes| {
+        let mut bytes = bytes.to_vec();
+        let paths = Paths::new(prefix.path(), &[source()]).unwrap();
+        paths.rewrite(&mut bytes).unwrap();
+        bytes
+    });
+    assert!(new == gnu(&[("a.o", shown.bytes()), ("b.o", removed.bytes())]));
+
+    // What nobody can read whole can't be searched.
+    let mut unknown = Module::default().bytes();
+    unknown.extend_from_slice(&[0xff; 4]);
+    refused(
+        "unknown",
+        gnu(&[("a.o", visible.bytes()), ("b.o", unknown)]),
+    );
+}
+
+#[test]
 fn any_other_wrapper_is_refused_with_a_path() {
     let bitcode = object();
     let good = wrap(&bitcode);
@@ -792,17 +859,14 @@ fn bitcode_refuses_a_path_in_any_other_place() {
 fn bitcode_refuses_what_it_cannot_read() {
     let good = Module::string(As::Fixed(7), ROOT).visible().bytes();
     let refused = |case: &str, bytes: Vec<u8>| refused(case, gnu(&[("a.o", bytes)]));
-    for len in (4..good.len()).step_by(4) {
-        // Long enough for the visible path of the other member to count.
-        let bytes = gnu(&[("a.o", good[..len].to_vec()), ("b.o", elf(ROOT, b""))]);
-        let whole = [7, 8]
-            .iter()
-            .any(|width| holds(&good[..len], &ROOT[..44], *width));
-        let result = rewritten(private().path(), &bytes);
-        // Without the last block, the rest is a file that ends after a module.
-        let complete = len == good.len() - 16;
-        assert_eq!(result.is_err(), whole && !complete, "cut at {len}");
-    }
+    let accepted = (4..good.len()).step_by(4).filter(|len| {
+        // The visible path of the other member counts.
+        let bytes = gnu(&[("a.o", good[..*len].to_vec()), ("b.o", elf(ROOT, b""))]);
+        rewritten(private().path(), &bytes).is_ok()
+    });
+    // Nothing, only the block that names the compiler, or no names of symbols.
+    let first = 4 + 8 + 4 * u32::from_le_bytes(good[8..12].try_into().unwrap()) as usize;
+    assert_eq!(Vec::from_iter(accepted), [4, first, good.len() - 16]);
     refused("more", [&good[..], &[0; 4]].concat());
     // The wrapper that names where the bitcode is.
     let size = good.len() as u32;
@@ -1035,7 +1099,7 @@ proptest! {
             }
             let at = memchr::memmem::find(&archive, &bytes).unwrap();
             let member = &new[at..at + bytes.len()];
-            never_kept(&bytes, member)?;
+            never_kept(&archive, member)?;
         }
     }
 }
