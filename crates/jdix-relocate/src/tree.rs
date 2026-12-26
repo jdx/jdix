@@ -1041,6 +1041,7 @@ fn copy_node(
     } else if meta.is_symlink() {
         let link = || {
             check_linked_python_cache(input, depth, paths, source, &state.roots)?;
+            check_linked_package(input, depth, paths, source, &state.roots)?;
             let old = fs::read_link(input)?;
             context::check_link(&old, paths, &state.roots)?;
             let new = fontconfig::link(input, &old, paths)?;
@@ -1187,6 +1188,65 @@ fn check_package_folder(input: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// [check_package_folder] for a link to a package that changes in its own
+/// folder. The recorded hash is beside the link.
+fn check_linked_package(
+    link: &Path,
+    depth: usize,
+    paths: &Paths,
+    source: &str,
+    roots: &BTreeMap<String, PathBuf>,
+) -> io::Result<()> {
+    let is_package = |path: &Path| {
+        path.extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("nupkg"))
+    };
+    if depth == 0 || !is_package(link) {
+        return Ok(());
+    }
+    let Err(refused) = check_package_folder(link) else {
+        return Ok(());
+    };
+    let root = link.ancestors().nth(depth);
+    let at = root.and_then(|root| link.strip_prefix(root).ok());
+    let mut at = at.ok_or_else(|| invalid("invalid path"))?.to_owned();
+    let mut source = source;
+    for _ in 0..MAX_PACKAGE_LINKS {
+        let Some(root) = roots.get(source) else {
+            return Err(refused);
+        };
+        let Some(next) = paths.resolve_link(source, &at, &fs::read_link(root.join(&at))?) else {
+            return Err(refused);
+        };
+        let Some(root) = roots.get(next.source) else {
+            return Err(refused);
+        };
+        let path = match next.path.as_os_str().is_empty() {
+            true => root.clone(),
+            false => root.join(&next.path),
+        };
+        let meta = match next.path.as_os_str().is_empty() {
+            true => path.symlink_metadata()?,
+            // Behind a linked directory it isn't known.
+            false => match unlinked_metadata(root, &next.path) {
+                Ok(Some(meta)) => meta,
+                Ok(None) => return Ok(()),
+                Err(_) => return Err(refused),
+            },
+        };
+        if meta.is_symlink() && !next.path.as_os_str().is_empty() {
+            (source, at) = (next.source, next.path);
+            continue;
+        }
+        if meta.is_file() && !paths.rewrite(&mut read_file(&path, input_limit())?)? {
+            return Ok(());
+        }
+        return Err(refused);
+    }
+    Err(refused)
+}
+
+const MAX_PACKAGE_LINKS: usize = 16;
 const MAX_PYTHON_CACHE_LINKS: usize = 16;
 
 // CPython reaches a cache through a link at its name or a linked

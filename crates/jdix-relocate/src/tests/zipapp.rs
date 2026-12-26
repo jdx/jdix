@@ -9,6 +9,7 @@ use flate2::{Compression, Crc, write::DeflateEncoder};
 use std::fs;
 use std::io::{ErrorKind, Write};
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::symlink;
 use std::path::Path;
 use std::time::UNIX_EPOCH;
 
@@ -898,4 +899,44 @@ fn a_package_in_the_folder_that_nuget_unpacked_it_to_is_refused() {
     fs::write(input(source.path(), &objects[0]), changed.build()).unwrap();
     fs::write(source.path().join("other.nupkg.sha512"), "hash").unwrap();
     relocate(source.path(), output.path(), output.path(), objects).unwrap();
+}
+
+#[test]
+fn a_link_to_a_changed_package_beside_its_recorded_hash_is_refused() {
+    let objects = &jq()[..2];
+    let name = "some.package.1.0.0.nupkg";
+    let relocated = |other: Option<&str>, package: &Zip, target: &str| {
+        let (source, output) = (private(), private());
+        let folder = input(source.path(), &objects[0]).join("some.package/1.0.0");
+        fs::create_dir_all(&folder).unwrap();
+        let dep = input(source.path(), &objects[1]);
+        fs::create_dir_all(dep.join("real")).unwrap();
+        fs::write(dep.join("real").join(name), package.build()).unwrap();
+        symlink(format!("real/{name}"), dep.join(name)).unwrap();
+        symlink("real", dep.join("dir")).unwrap();
+        symlink(
+            format!("{}/{target}", objects[1].store_path),
+            folder.join(name),
+        )
+        .unwrap();
+        if let Some(other) = other {
+            fs::write(folder.join(other), "hash").unwrap();
+        }
+        relocate(source.path(), output.path(), output.path(), objects).map(drop)
+    };
+    let changed = package(&objects[0].store_path);
+    for target in [name.to_owned(), format!("real/{name}")] {
+        relocated(None, &changed, &target).unwrap();
+        for other in ["some.package.1.0.0.nupkg.sha512", ".nupkg.metadata"] {
+            let error = relocated(Some(other), &changed, &target)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("unpacked NuGet package"), "{error}");
+            // The hash of a package without a path still fits.
+            relocated(Some(other), &package("/usr"), &target).unwrap();
+        }
+    }
+    // Behind a linked directory.
+    let target = format!("dir/{name}");
+    relocated(Some(".nupkg.metadata"), &changed, &target).unwrap_err();
 }
