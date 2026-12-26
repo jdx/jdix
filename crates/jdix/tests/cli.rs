@@ -19,6 +19,7 @@ mod support;
 mod trust;
 mod untracked;
 mod used;
+mod waiting;
 
 use std::fs;
 use std::path::{Path, PathBuf};
