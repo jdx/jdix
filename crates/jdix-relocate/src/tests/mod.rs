@@ -22,6 +22,7 @@ mod ghc_hie;
 mod ghc_iface;
 mod ghc_pkg_db;
 mod gnu_archive;
+mod go;
 mod info;
 mod jimage;
 mod large;

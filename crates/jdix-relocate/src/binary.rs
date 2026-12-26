@@ -4,6 +4,7 @@ mod archive;
 mod beam;
 mod constants;
 pub(crate) mod fontconfig;
+mod go;
 mod info;
 mod jimage;
 mod ocaml;
@@ -142,7 +143,11 @@ impl Rewritten {
 /// Rewrite references to the closure into the prefix's aliases.
 fn relocate(bytes: &mut [u8], paths: &Paths, report: &mut Report) -> io::Result<Rewritten> {
     if is_archive(bytes) {
-        let changed = archive::rewrite(bytes, paths)?;
+        let changed = if go::is_archive(bytes) {
+            go::rewrite(bytes, paths)?
+        } else {
+            archive::rewrite(bytes, paths)?
+        };
         report.archives_changed += usize::from(changed);
         return Ok(Rewritten::changed(changed));
     }

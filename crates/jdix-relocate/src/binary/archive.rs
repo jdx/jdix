@@ -83,6 +83,13 @@ pub(super) fn is_object(bytes: &[u8]) -> bool {
     bytes.starts_with(b"\x7fELF") && bytes.get(16..18) == Some(&elf::ET_REL.0.to_le_bytes())
 }
 
+/// Whether the store references of an ELF object, the first of which is
+/// `first`, are all in its strings.
+pub(super) fn check_object(bytes: &[u8], first: Range<usize>) -> Option<()> {
+    let strings = elf_strings(bytes, usize::MAX, None)?;
+    within(&strings, 0, bytes, first, bytes.len())
+}
+
 /// Rewrite an object outside an archive under the rules for a member of one.
 /// A Linux kernel module can also carry a signature over its bytes, which ends
 /// in a fixed line, so a signed one is refused.
@@ -93,11 +100,9 @@ pub(super) fn rewrite_object(bytes: &mut [u8], paths: &Paths) -> io::Result<bool
     if bytes.ends_with(b"~Module signature appended~\n") {
         return Err(unsupported("store reference in a signed kernel module"));
     }
-    elf_strings(bytes, usize::MAX, None)
-        .and_then(|strings| within(&strings, 0, bytes, first, bytes.len()))
-        .ok_or_else(|| {
-            unsupported("unsupported ELF object or store reference outside its strings")
-        })?;
+    check_object(bytes, first).ok_or_else(|| {
+        unsupported("unsupported ELF object or store reference outside its strings")
+    })?;
     paths.rewrite(bytes)
 }
 
@@ -130,7 +135,7 @@ struct Member {
     function: Option<&'static [u8]>,
 }
 
-fn decimal(field: &[u8]) -> Option<usize> {
+pub(super) fn decimal(field: &[u8]) -> Option<usize> {
     let digits = std::str::from_utf8(field).ok()?.trim_end_matches(' ');
     digits.bytes().all(|b| b.is_ascii_digit()).then_some(())?;
     digits.parse().ok()
