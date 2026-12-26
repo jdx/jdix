@@ -1,27 +1,31 @@
 #!/usr/bin/env bash
 # Install the approved host outputs as data. Never run a package or its loader.
-# Usage: check-platform.sh [--since REV] [--shard I/N] [--left-out FILE]
+# Usage: check-platform.sh [--since REV] [--shard I/N] [--left-out FILE | --excuse REV]
 # With --since, install only the rows added since REV's catalog/review.json,
 # plus a fixed sample. Without it, install every approved row. --shard I/N
 # keeps the I-th of N contiguous parts of each system's rows, counting from 0.
 # Only publishing passes --left-out: up to 1% of the rows may then fail, if the
 # cache does not deliver them or they do not install. FILE names those rows.
+# With --excuse, the check passes with a warning if the only failures are rows
+# that the cache does not deliver and that REV's catalog/review.json has too.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 usage() {
-    echo "usage: $0 [--since REV] [--shard I/N] [--left-out FILE]" >&2
+    echo "usage: $0 [--since REV] [--shard I/N] [--left-out FILE | --excuse REV]" >&2
     exit 2
 }
 since=
 shard=0/1
 left_out=
+excuse=
 select=()
 while (($#)); do
     (($# >= 2)) || usage
     case $1 in
         --since) since=$2 ;;
         --left-out) left_out=$2 ;;
+        --excuse) excuse=$2 ;;
         --shard)
             shard=$2
             select+=(--shard "$2")
@@ -32,7 +36,7 @@ while (($#)); do
 done
 
 # The limit counts every approved row, so it needs a check of all of them.
-[[ -z $left_out || (-z $since && $shard == 0/1) ]] || usage
+[[ -z $left_out || (-z $since && -z $excuse && $shard == 0/1) ]] || usage
 
 cargo test --locked -p jdix-lib -p mise-pkg-cli --example check_platform
 
@@ -55,6 +59,10 @@ if [[ -n $since ]]; then
     else
         echo "Checking every row: no catalog/review.json at $since" >&2
     fi
+fi
+# Without that revision's rows, every failure counts.
+if [[ -n $excuse ]] && git show "$excuse:catalog/review.json" >"$work/known-review.json"; then
+    select+=(--excuse "$work/known-review.json" "$work/excusable.json")
 fi
 checker=$(python3 -B -m catalog.build --check "$work/approved.json" ${select[@]+"${select[@]}"})
 
@@ -81,6 +89,15 @@ if [[ -n $left_out ]]; then
         exit "$status"
     fi
     python3 -B -m catalog.select left-out "$work/approved.json" "$work/unusable.json" >"$left_out"
+    exit 0
+fi
+if ((status != 0)) && [[ -e $work/unusable.json && -e $work/excusable.json ]]; then
+    python3 -B -m catalog.select outside "$work/unusable.json" "$work/excusable.json" >"$work/warning.md"
+    cat "$work/warning.md"
+    if [[ ${BUILDKITE:-} == true ]]; then
+        buildkite-agent annotate --style warning --context "catalog-$shard" <"$work/warning.md" ||
+            echo "Cannot show the warning above on the build's page" >&2
+    fi
     exit 0
 fi
 exit "$status"

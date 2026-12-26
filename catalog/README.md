@@ -82,9 +82,13 @@ the relocated binaries and removes the prefixes. It never runs them. A pull
 request skips the catalog check unless it changes `catalog/review.json` (which
 checks the added/changed rows plus a fixed sample) or touches the code that
 fetches, verifies, relocates or selects packages (which installs every Linux
-row). Approved Apple Silicon outputs are verified in the `verify-macos` job of
-`nix-index.yml` before every publish (and new tools on both platforms in
-`nix-native.yml`).
+row). A row that the cache does not deliver only causes a warning on the
+build's page if it was approved before: a 404, or a failure of the network or
+the server. That covers up to 1% of all rows. A new row in a pull request, and
+any failure that can come from jdix itself, such as a wrong signature or a
+refused relocation, still fails the build. Approved Apple Silicon outputs are
+verified in the `verify-macos` job of `nix-index.yml` before every publish (and
+new tools on both platforms in `nix-native.yml`).
 
 A daily PR that only bumps versions merges itself. Every changed tool must
 keep its systems and all its pins, and gain one new preferred version of the same
@@ -137,7 +141,7 @@ the numbers of the days before it.
 | Tools in 24 hours | Next step after | Needed first |
 |---|---|---|
 | 25 | 3 days with merged lists | |
-| 100 | 5 days with merged lists | main and `verify-macos` install only changed rows and a sample |
+| 100 | 5 days with merged lists | main and `verify-macos` install only changed rows and a sample ([from about 700 rows](#when-checks-need-a-sample)) |
 | 250 | | a higher limit than 8,192 objects in `refresh.py`; the install jobs split over more machines; more time for the `recheck` job |
 
 The days count only if none of these stop rules was hit:
@@ -162,6 +166,13 @@ The signing job verifies the rows against the digest on green `main`. Failed
 discovery leaves those approvals in place and does not prevent renewal.
 If main's Buildkite build has not finished when a job needs it, the job waits
 up to 15 minutes. A failed build or a new commit on main stops the job at once.
+
+### When checks need a sample
+
+Build the sample when the index reaches about 700 rows, on both systems
+together. Until then main and `verify-macos` install every row each time, which
+must stay under 15 minutes per system. On Apple Silicon, 221 rows took about 2.5
+minutes on 2026-12-26, plus about 2 minutes to build the checker.
 
 ## Stage a manual pin change
 
@@ -217,7 +228,9 @@ Nothing is published if more than 1% of all rows would go. Any other failure
 stops renewal too, such as a wrong signature or hash, another HTTP status like
 403, an archive that jdix cannot unpack, or an object that disappears between
 the two captures. Renewal does not download Linux archives. Main's Buildkite
-build installs them, and renewal needs that build to have passed.
+build does, and renewal needs that build to have passed. If the cache has a
+Linux package's metadata but not its archive, that build only warns, and the
+row stays in the index.
 
 Only the `nix-index` environment on the `main` branch holds the base64
 Ed25519 seed and the R2 credentials for `mise-nix-index`. The Rust signer

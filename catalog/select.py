@@ -108,14 +108,53 @@ def left_out(rows, failed):
     return out
 
 
+def excusable(head, base, index, count):
+    """What a build may excuse in part `index` of `count`: see `outside`.
+
+    Rows that `base` has already passed their checks before. Rows new since
+    then must install. The parts share a limit of 1% of all approved rows.
+    """
+    old = {_key(row) for row in base}
+    known = [row for row in shard(head, index, count) if _key(row) in old]
+    return {"rows": known, "limit": len(head) // (100 * count)}
+
+
+def outside(failed, allowed):
+    """The failures that a build may excuse, or an error if there are others.
+
+    Only the cache can cause them: it does not deliver a package that an
+    earlier build installed. That must not stop unrelated work. Anything
+    else can come from jdix itself and has to fail the build.
+    """
+    known = {_key(row) for row in allowed["rows"]}
+    for entry in failed:
+        row = entry["row"]
+        name = f"{row['tool']} {row['version']} on {row['system']}"
+        if entry["outside"] is not True:
+            raise ValueError(f"{name} was delivered but does not install")
+        if _key(row) not in known:
+            raise ValueError(f"{name} is new here and has to install")
+    if len(failed) > allowed["limit"]:
+        raise ValueError(f"the cache does not deliver {len(failed)} rows, more than {allowed['limit']}")
+    return failed
+
+
 def main(argv):
+    if len(argv) == 3 and argv[0] == "outside":
+        from catalog import rows
+
+        with open(argv[1]) as failed, open(argv[2]) as allowed:
+            entries = outside(json.load(failed), json.load(allowed))
+        table, _ = rows.failures("The cache does not deliver some approved packages", entries)
+        print(table + "\nThe build passes anyway, because the cause is outside this repository.")
+        return
     if len(argv) == 3 and argv[0] == "left-out":
         with open(argv[1]) as rows, open(argv[2]) as failed:
             # One line of ASCII, so that it can be a job's output.
             print(json.dumps(left_out(json.load(rows), json.load(failed))))
         return
     if len(argv) != 2 or argv[0] != "host-rows":
-        sys.exit("usage: python3 -m catalog.select host-rows ROWS | left-out ROWS FAILED")
+        sys.exit("usage: python3 -m catalog.select host-rows ROWS | left-out ROWS FAILED | outside FAILED EXCUSABLE")
     host = host_system()
     # Never report an empty part on a host the check does not support,
     # such as Python running under Rosetta on an Apple Silicon Mac.

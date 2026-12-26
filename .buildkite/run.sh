@@ -202,6 +202,13 @@ if [[ $task == catalog:check ]]; then
   else
     echo "Checking every approved row"
   fi
+  # A package that the cache stops delivering must not stop unrelated work.
+  # That covers rows approved before this pull request, and all rows on main.
+  if ensure_pr_base; then
+    args+=(--excuse "$pr_merge_base")
+  elif [[ ${BUILDKITE_BRANCH:-} == main && ${BUILDKITE_PULL_REQUEST:-false} == false ]]; then
+    args+=(--excuse HEAD)
+  fi
   # A step with parallelism splits each system's rows between its jobs.
   if ((${BUILDKITE_PARALLEL_JOB_COUNT:-1} > 1)); then
     args+=(--shard "$BUILDKITE_PARALLEL_JOB/$BUILDKITE_PARALLEL_JOB_COUNT")

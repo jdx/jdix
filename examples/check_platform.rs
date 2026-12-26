@@ -89,12 +89,16 @@ mod native {
     /// absent or the network or server failed. An answer that refuses the
     /// request, a file over the limit or a local error does not count.
     fn not_delivered(exit: Option<i32>, http: &[u8]) -> bool {
+        let absent = http == b"404" || http.first() == Some(&b'5');
         match exit {
             // No address, connection or TLS session, a partial file, a
-            // timeout, an empty answer, or a failed transfer.
-            Some(6 | 7 | 18 | 28 | 35 | 52 | 55 | 56 | 92) => true,
+            // timeout, an empty answer, or a failed transfer. A refusal
+            // stays one if its body fails as well.
+            Some(6 | 7 | 18 | 28 | 35 | 52 | 55 | 56 | 92) => {
+                absent || http == b"000" || http == b"200"
+            }
             // --fail reports statuses from 400 on.
-            Some(22) => http == b"404" || http.first() == Some(&b'5'),
+            Some(22) => absent,
             _ => false,
         }
     }
@@ -290,16 +294,20 @@ mod native {
                 format!("expected relocated native executable at {}", bin.display()).into(),
             );
         }
-        if row.system == "aarch64-darwin"
-            && !Command::new("/usr/bin/codesign")
+        if row.system == "aarch64-darwin" {
+            let status = Command::new("/usr/bin/codesign")
                 .env_clear()
                 .args(["--verify", "--strict", "--all-architectures"])
                 .arg(&bin)
                 .status()
-                .map_err(|error| CannotCheck(format!("cannot run codesign: {error}")))?
-                .success()
-        {
-            return Err("invalid installed Mach-O signature".into());
+                .map_err(|error| CannotCheck(format!("cannot run codesign: {error}")))?;
+            // A signal ends codesign without a result.
+            if status.code().is_none() {
+                return Err(CannotCheck(format!("codesign did not finish: {status}")).into());
+            }
+            if !status.success() {
+                return Err("invalid installed Mach-O signature".into());
+            }
         }
         Ok(())
     }
@@ -335,8 +343,19 @@ mod native {
     /// or it cannot be installed here. A publisher can leave such a row out.
     /// Everything else, such as a wrong signature or hash, has no such mark.
     #[derive(Debug, thiserror::Error)]
-    #[error("{0}")]
-    struct Unusable(String);
+    #[error("{reason}")]
+    struct Unusable {
+        reason: String,
+        cause: Cause,
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Cause {
+        /// The cache does not deliver the package. Not a fault of jdix.
+        Cache,
+        /// The package was delivered but does not install.
+        Install,
+    }
 
     /// The check itself could not run, which says nothing about the package.
     #[derive(Debug, thiserror::Error)]
@@ -347,26 +366,34 @@ mod native {
         if error.is::<CannotCheck>() {
             error
         } else {
-            Unusable(error.to_string()).into()
+            Unusable {
+                reason: error.to_string(),
+                cause: Cause::Install,
+            }
+            .into()
         }
     }
 
     fn installation(error: InstallError) -> Box<dyn std::error::Error> {
         use jdix_store::Error::{Fetch, Store};
 
-        let unusable = match &error {
+        let cause = match &error {
             // A failed archive download is a Store error, as is a wrong hash.
             // Only the type of the source tells them apart.
             InstallError::Cache(Fetch { source, .. } | Store { source, .. }) => source
                 .get_ref()
-                .is_some_and(|source| source.is::<NotDelivered>()),
-            InstallError::Cache(_) => false,
-            InstallError::Local(_) => true,
+                .is_some_and(|source| source.is::<NotDelivered>())
+                .then_some(Cause::Cache),
+            InstallError::Cache(_) => None,
+            InstallError::Local(_) => Some(Cause::Install),
         };
-        if unusable {
-            Unusable(error.to_string()).into()
-        } else {
-            error.into()
+        match cause {
+            Some(cause) => Unusable {
+                reason: error.to_string(),
+                cause,
+            }
+            .into(),
+            None => error.into(),
         }
     }
 
@@ -375,18 +402,21 @@ mod native {
     struct Outcome {
         log: String,
         error: Option<String>,
-        /// The error is [Unusable].
-        unusable: bool,
+        /// Set if the error is [Unusable].
+        cause: Option<Cause>,
     }
 
     /// Name the failed rows for a publisher, only if it can leave out each one.
-    fn write_unusable(path: &Path, failed: &[(Resolution, String, bool)]) -> Result<()> {
-        if failed.iter().any(|(_, _, unusable)| !unusable) {
+    fn write_unusable(path: &Path, failed: &[(Resolution, String, Option<Cause>)]) -> Result<()> {
+        if failed.iter().any(|(_, _, cause)| cause.is_none()) {
             return Ok(());
         }
         let rows: Vec<_> = failed
             .iter()
-            .map(|(row, reason, _)| serde_json::json!({"row": row, "reason": reason}))
+            .map(|(row, reason, cause)| {
+                let outside = *cause == Some(Cause::Cache);
+                serde_json::json!({"row": row, "reason": reason, "outside": outside})
+            })
             .collect();
         Ok(fs::write(path, serde_json::to_vec(&rows)?)?)
     }
@@ -527,7 +557,10 @@ mod native {
                 // install leaves verified upstream objects reusable on error,
                 // so the batch's later rows still share this store.
                 let error = verify(row, &store, &prefix, &mut log).err();
-                let unusable = error.as_ref().is_some_and(|error| error.is::<Unusable>());
+                let cause = error
+                    .as_ref()
+                    .and_then(|error| error.downcast_ref::<Unusable>())
+                    .map(|error| error.cause);
                 let error = error.map(|error| error.to_string());
                 // Relocation seals each object tree read-only. remove_tree
                 // restores access only to directories inside the prefix and
@@ -536,11 +569,7 @@ mod native {
                 fs::symlink_metadata(&prefix).map_err(fatal)?;
                 jdix_relocate::remove_tree(&prefix).map_err(fatal)?;
                 // The receiver only goes away once every worker has returned.
-                let outcome = Outcome {
-                    log,
-                    error,
-                    unusable,
-                };
+                let outcome = Outcome { log, error, cause };
                 let _ = send.send((batch * queue.stride + offset, outcome));
             }
             remove_store(&store).map_err(fatal)?;
@@ -646,7 +675,7 @@ mod native {
             print!("{}", outcome.log);
             if let Some(error) = outcome.error {
                 println!("FAILED: {error}");
-                failed.push((row.clone(), error, outcome.unusable));
+                failed.push((row.clone(), error, outcome.cause));
             }
         });
         // List every failing row, even when a worker could not continue.
@@ -946,12 +975,12 @@ mod native {
             let missing = install_from(|cache| fs::remove_file(cache.join(&root)).unwrap());
             let error = missing.error.unwrap();
             assert!(error.starts_with("cache request"), "{error}");
-            assert!(missing.unusable);
+            assert_eq!(missing.cause, Some(Cause::Cache));
             // The fixture holds the signed metadata but none of the archives.
             let missing = install_from(|_| {});
             let error = missing.error.unwrap();
             assert!(error.contains(": no nar/"), "{error}");
-            assert!(missing.unusable);
+            assert_eq!(missing.cause, Some(Cause::Cache));
             let damaged = install_from(|cache| {
                 fs::create_dir(cache.join("nar")).unwrap();
                 for file in fs::read_dir(cache).unwrap() {
@@ -965,7 +994,7 @@ mod native {
             });
             let error = damaged.error.unwrap();
             assert!(!error.contains("no nar/"), "{error}");
-            assert!(!damaged.unusable, "{error}");
+            assert_eq!(damaged.cause, None, "{error}");
             let forged = install_from(|cache| {
                 let path = cache.join(&root);
                 let text = fs::read_to_string(&path).unwrap();
@@ -973,7 +1002,7 @@ mod native {
             });
             let error = forged.error.unwrap();
             assert!(error.contains("no valid trusted signature"), "{error}");
-            assert!(!forged.unusable);
+            assert_eq!(forged.cause, None);
         }
 
         #[test]
@@ -993,6 +1022,8 @@ mod native {
                 assert!(!not_delivered(Some(exit), http.as_bytes()), "{exit} {http}");
             }
             assert!(!not_delivered(None, b"000"));
+            assert!(!not_delivered(Some(28), b"403"));
+            assert!(!not_delivered(Some(18), b"302"));
         }
 
         #[test]
@@ -1013,12 +1044,21 @@ mod native {
             let work = tempfile::tempdir()?;
             let file = work.path().join("unusable.json");
             let row = fixture();
-            let failed = |unusable| (row.clone(), "why".to_owned(), unusable);
-            write_unusable(&file, &[failed(true), failed(false)])?;
+            let failed = |cause| (row.clone(), "why".to_owned(), cause);
+            write_unusable(&file, &[failed(Some(Cause::Cache)), failed(None)])?;
             assert!(!file.exists());
-            write_unusable(&file, &[failed(true)])?;
+            write_unusable(
+                &file,
+                &[failed(Some(Cause::Cache)), failed(Some(Cause::Install))],
+            )?;
             let written: serde_json::Value = serde_json::from_slice(&fs::read(&file)?)?;
-            assert_eq!(written, json!([{"row": row, "reason": "why"}]));
+            assert_eq!(
+                written,
+                json!([
+                    {"row": row, "reason": "why", "outside": true},
+                    {"row": row, "reason": "why", "outside": false},
+                ])
+            );
             Ok(())
         }
 
