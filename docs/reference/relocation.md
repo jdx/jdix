@@ -20,6 +20,7 @@ When a package hits any limit documented below, switch to the [opt-in single-use
 | **ELF relocatable objects (`.o`)** | Standalone `.o` files (such as DMD's `libphobos2.so` companion object) follow the same rules and 512 MiB limit as `ar` archive members. |
 | **Mach-O binaries** | Single-arch and universal binaries (up to 512 MiB), re-signed in-process in Rust and verified with `codesign --verify --strict --all-architectures`. On Linux, only files that name no object of the installation (see [Mach-O files on Linux](#mach-o-files-on-linux)). |
 | **GNU/BSD `ar` static archives** | String literals (including native OCaml strings/source file names and DMD strings on Linux, plus named read-only character arrays in ELF objects) in x86-64, AArch64, and i386 ELF or arm64 Mach-O objects. |
+| **Compiled packages of Go 1.16 to 1.19** | The store paths that nixpkgs compiles into `mime`, `net`, `time`, `internal/buildcfg` and `runtime/cgo`, with the hashes Go records for them. |
 | **CPython `.pyc` bytecode** | CPython 3.10 to 3.15 bytecode, updating source hashes automatically (see [timestamp-based caches](#timestamp-based-cpython-caches)). |
 | **zsh wordcode dumps** | Rewritten in place. |
 | **PHP `.phar` archives** | Updates checksums and valid SHA-1, SHA-256, or SHA-512 signatures; refuses archives that name a store path anywhere outside their stub and uncompressed text files. |
@@ -44,7 +45,7 @@ A relocated path keeps the name of its package, such as `gcc-16.2.0`, because a 
 
 - Files up to **512 MiB** are read whole.
 - Files from **512 MiB to 4 GiB** are streamed when they are ELF binaries, static archives, UTF-8 text, or contain no store paths to rewrite.
-- Refused above 512 MiB: all other formats (including Mach-O), CPython `.pyc` bytecode of any content, checked CPython bytecode whose source file exceeds 512 MiB, and static archives with any member over 512 MiB.
+- Refused above 512 MiB: all other formats (including Mach-O), CPython `.pyc` bytecode of any content, checked CPython bytecode whose source file exceeds 512 MiB, static archives with any member over 512 MiB, and Go archives with store paths.
 
 ## Format-specific rules & caveats
 
@@ -59,6 +60,7 @@ Compilers sometimes emit a path string as overlapping 16-byte constants.
 
 - When the last constant starts inside a store name, `jdix` rewrites it if it directly follows a store path of the closure, repeats the end of the preceding constants, and either completes the store name or continues a path the same file also names whole. Without this, Clang 21 libraries fail to locate their resource directory (`'stddef.h' file not found`).
 - In static archives (x86-64), only the resource-directory copy in `clang::driver::Driver::GetResourcesPath` (or `clang::GetResourcesPath` in Clang 22) is read and rewritten as a whole. An archive where a whole store path appears in split constants of any other function is refused.
+- In Go archives (`mime.a` and the like of Go 1.16 to 1.19), a path must be a whole string constant that one place uses from its start, or the loader path in the directives for the linker. An archive that uses a path in any other way is refused, and so is any other path, such as one that you compile into a package of your own with these versions. On AArch64, only Go 1.19 of nixpkgs relocates: the C objects in `net.a` of 1.16 to 1.18 name folders in DWARF 4 line tables, which are not rewritten.
 - **Known limits:** Constants without that evidence keep their original bytes, so a program may look for a missing path (known cases: the default plugin directory in `libheif` and one configuration path in `libcamera`). The same applies to constants of 8 bytes or less inside x86-64/aarch64 instructions, ELF files over 512 MiB, and Mach-O binaries. Conversely, unrelated text matching all of those conditions is also rewritten. If a package fails this way, use `/nix/store` mode.
 
 ### Erlang and Elixir modules
