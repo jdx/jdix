@@ -7,6 +7,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.7.0](https://github.com/jdx/jdix/compare/jdix-flake-v1.6.0...jdix-flake-v1.7.0) - 2026-12-26
+
+### Added
+
+- *(jdix-flake)* share large inputs between builds during evaluation ([#1114](https://github.com/jdx/jdix/pull/1114))
+- use finished results without waiting for another build ([#1107](https://github.com/jdx/jdix/pull/1107))
+- *(jdix)* build what evaluation reads ([#1105](https://github.com/jdx/jdix/pull/1105))
+- delete old builds of development shells ([#1102](https://github.com/jdx/jdix/pull/1102))
+- *(flake)* open development shells on macOS ([#1099](https://github.com/jdx/jdix/pull/1099))
+- say when a command waits for another jdix ([#1101](https://github.com/jdx/jdix/pull/1101))
+- delete old local builds ([#1087](https://github.com/jdx/jdix/pull/1087))
+
+### Fixed
+
+- check what a cache has for a fixed output before it is installed ([#1125](https://github.com/jdx/jdix/pull/1125))
+- use the source of a fixed output in more cases when a cache fails ([#1122](https://github.com/jdx/jdix/pull/1122))
+- *(jdix-flake)* clean up inputs first and across file systems ([#1118](https://github.com/jdx/jdix/pull/1118))
+- take a fixed output that is asked for itself from the binary cache ([#1116](https://github.com/jdx/jdix/pull/1116))
+- *(flake)* don't take a free directory for one in use ([#1115](https://github.com/jdx/jdix/pull/1115))
+- hide more parameters in flake references and return an error for an unreadable source ([#1113](https://github.com/jdx/jdix/pull/1113))
+- tidy up what commands do beside a build ([#1112](https://github.com/jdx/jdix/pull/1112))
+- go on when a record in the root is damaged ([#1111](https://github.com/jdx/jdix/pull/1111))
+- use the whole package by its store path after jdix run ([#1110](https://github.com/jdx/jdix/pull/1110))
+- keep finished outputs when evaluation may not build again ([#1108](https://github.com/jdx/jdix/pull/1108))
+- *(nix-eval)* allow as many nested calls as Nix ([#1104](https://github.com/jdx/jdix/pull/1104))
+
+### Other
+
+- release locks and new programs from other tests' processes ([#1119](https://github.com/jdx/jdix/pull/1119))
+
 ## [1.6.0](https://github.com/jdx/jdix/compare/jdix-flake-v1.5.0...jdix-flake-v1.6.0) - 2026-12-25
 
 ### Added

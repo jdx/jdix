@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.7.0](https://github.com/jdx/jdix/compare/jdix-nix-eval-v1.6.0...jdix-nix-eval-v1.7.0) - 2026-12-26
+
+### Added
+
+- *(jdix)* build what evaluation reads ([#1105](https://github.com/jdx/jdix/pull/1105))
+
+### Fixed
+
+- *(nix-build)* allow a flake input with 1,000,000 files and directories ([#1103](https://github.com/jdx/jdix/pull/1103))
+- *(nix-eval)* allow as many nested calls as Nix ([#1104](https://github.com/jdx/jdix/pull/1104))
+
 ## [1.6.0](https://github.com/jdx/jdix/compare/jdix-nix-eval-v1.5.0...jdix-nix-eval-v1.6.0) - 2026-12-25
 
 ### Added

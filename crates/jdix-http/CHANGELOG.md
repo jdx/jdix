@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.7.0](https://github.com/jdx/jdix/compare/jdix-http-v1.6.0...jdix-http-v1.7.0) - 2026-12-26
+
+### Fixed
+
+- use the source of a fixed output in more cases when a cache fails ([#1122](https://github.com/jdx/jdix/pull/1122))
+- take a fixed output that is asked for itself from the binary cache ([#1116](https://github.com/jdx/jdix/pull/1116))
+
 ## [1.6.0](https://github.com/jdx/jdix/compare/jdix-http-v1.5.0...jdix-http-v1.6.0) - 2026-12-25
 
 ### Fixed

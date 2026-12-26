@@ -13,7 +13,7 @@ verified-sources = ["dep:jdix-store", "serde_json/raw_value"]
 hex = "0.4"
 md-5 = "0.11"
 jdix-core.workspace = true
-jdix-store = { version = "=1.6.0", path = "../jdix-store", optional = true }
+jdix-store = { version = "=1.7.0", path = "../jdix-store", optional = true }
 serde.workspace = true
 serde_json = { version = "1.0.129", features = ["float_roundtrip"] }
 sha1 = "0.11"
