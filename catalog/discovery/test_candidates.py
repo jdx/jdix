@@ -15,8 +15,9 @@ from unittest.mock import patch
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
-from catalog.discovery import acquire_updates, candidates, collect, daily_scan, discover, native_pages, native_plan, plan_jobs, scheduled
+from catalog.discovery import acquire_updates, candidates, collect, daily_scan, discover, native_pages, native_plan, plan_jobs, release, scheduled
 from catalog.discovery.capture import digest
+from catalog.discovery.release import package_hint
 from tools import native_batches
 
 
@@ -699,6 +700,24 @@ class Replay(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "digest mismatch"):
             self.advance_daily("unverified", receipts={self.system: [(passing, "0" * 64)]})
 
+    def test_a_saved_job_that_became_ineligible_is_dropped_alone(self):
+        darwin, linux = "new.aarch64-darwin", "new.x86_64-linux"
+        with patch.object(daily_scan, "collect", side_effect=OSError("interrupted")), self.assertRaises(OSError):
+            self.advance_daily("interrupted")
+        journal = self.root / "daily-progress" / "state.json"
+        self.assertEqual(candidates.decode(journal.read_bytes())["pending"]["jobs"], [darwin, linux])
+        with (patch.dict(release.HELD, new="another project"),
+              patch.object(collect.Transport, "get", side_effect=candidates.Missing("http_404")) as fetch):
+            # The rest of the batch still gets its turn.
+            results = collect.collect(self.capture, [linux, "demo.aarch64-darwin"], 2)
+            self.assertEqual(results, {linux: "held_name", "demo.aarch64-darwin": "http_404"})
+            fetch.assert_called_once()
+            summary = self.advance_daily("resumed")
+            fetch.assert_called_once()
+            self.assertEqual(summary["attempted"], {darwin: "held_name", linux: "held_name"})
+            self.assertEqual((summary["pending_jobs"], summary["held"], summary["complete"]), ([], 2, True))
+            self.assertFalse(self.advance_daily("later")["attempted"])
+
     def test_daily_retry_budget_preserves_unattempted_jobs(self):
         darwin, linux = "new.aarch64-darwin", "new.x86_64-linux"
         budget = "request_budget_cache.nixos.org"
@@ -1050,6 +1069,36 @@ class Replay(unittest.TestCase):
         output = self.root / "collected-candidates"
         candidates.run(destination, output, self.approved, self.approved_hash)
         self.assertEqual(json.loads((output / "metrics.json").read_bytes())["signed_rows"], 2)
+
+
+class PackageHints(unittest.TestCase):
+    @staticmethod
+    def hint(attr, *, pname=None, name=None, program=None, output="out"):
+        name = name or attr
+        stored = f"{name}-1.2" + ("" if output == "out" else f"-{output}")
+        return package_hint(attr, dict(
+            system="x86_64-linux", pname=pname or attr, name=f"{name}-1.2", version="1.2",
+            outputs={"out": None, output: None}, outputName=output, meta=dict(
+                broken=False, insecure=False, unfree=False, unsupported=False, available=True,
+                mainProgram=program or attr, platforms=["x86_64-linux", "aarch64-darwin"], outputsToInstall=[output],
+            ),
+        ), {stored: {"/nix/store/" + "1" * 32 + "-" + stored}})
+
+    def test_a_different_package_name_needs_its_own_entry(self):
+        hint = self.hint("shellcheck", pname="ShellCheck", output="bin")
+        self.assertEqual((hint["name"], hint["output"], hint["program"]), ("shellcheck-1.2", "bin", "shellcheck"))
+        for attr, pname, name in (
+            ("shellcheck", "SHELLCHECK", None), ("shellcheck", "ShellCheck", "ShellCheck"),
+            ("shellcheck", "ShellCheck", "other"), ("other", "Other", None), ("other", "ShellCheck", "shellcheck"),
+        ):
+            with self.subTest(attr=attr, pname=pname, name=name), self.assertRaisesRegex(ValueError, "name_mismatch"):
+                self.hint(attr, pname=pname, name=name)
+
+    def test_the_synthesizer_helm_is_held(self):
+        # Its program is helm too, so every other check would accept it.
+        with self.assertRaisesRegex(ValueError, "held_name"):
+            self.hint("helm")
+        self.assertEqual(self.hint("kubernetes-helm", program="helm")["program"], "helm")
 
 
 if __name__ == "__main__":

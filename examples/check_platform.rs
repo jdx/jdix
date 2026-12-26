@@ -227,7 +227,9 @@ mod native {
 
     fn check_bin(row: &Resolution, output: &Path, prefix: &Path) -> Result<()> {
         let name = match row.tool.as_str() {
+            "kubernetes-helm" => "helm",
             "miller" => "mlr",
+            "opentofu" => "tofu",
             "ripgrep" => "rg",
             "yq-go" => "yq",
             tool => tool,
@@ -995,7 +997,13 @@ mod native {
             let mut contents = Vec::new();
             io::Seek::rewind(&mut file)?;
             file.read_to_end(&mut contents)?;
-            for (tool, program) in [("miller", "mlr"), ("ripgrep", "rg"), ("yq-go", "yq")] {
+            for (tool, program) in [
+                ("kubernetes-helm", "helm"),
+                ("miller", "mlr"),
+                ("opentofu", "tofu"),
+                ("ripgrep", "rg"),
+                ("yq-go", "yq"),
+            ] {
                 let dir = installed(&contents, 0o555)?;
                 let prefix = dir.path().join("p0").canonicalize()?;
                 let bin = prefix.join("out/bin");
