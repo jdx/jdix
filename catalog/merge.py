@@ -23,7 +23,7 @@ from catalog.discovery import candidates, collect, listed
 from catalog.discovery.discover import SYSTEMS, require
 from catalog.discovery.release import RELEASE, package_hint, packages, release_inputs, store_paths
 from catalog.journal import github
-from catalog.refresh import BUILDKITE, FREE, ROOT, cli_crates
+from catalog.refresh import BUILDKITE, ROOT
 from tools.native_batches import CHECKER_PROGRAMS
 
 # An older release can hold versions with holes that are fixed by now.
@@ -139,7 +139,6 @@ def main(cli):
     with open(os.environ["GITHUB_OUTPUT"], "a") as stream:
         # The merge job has no checkout. It compares main with this commit again.
         print(f"checked={main}", file=stream)
-        print("unrelated=" + json.dumps(dict(free=FREE, fixed=sorted(cli_crates()))), file=stream)
     print("These rows may merge once both fresh installations pass:", " ".join(wanted))
 
 

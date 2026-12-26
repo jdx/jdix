@@ -117,9 +117,9 @@ opens one PR that merges itself if all of this holds:
 The run then merges at once. It never leaves an auto-merge armed. It waits for a
 running `nix-index` run to finish first, because publishing aborts when main moves. If a
 check fails or is over an hour old by then, the PR stays open for a person. The
-same goes if main has changed anything since the recheck that would also stop
-the list run, such as a hold on a tool. The run looks at main right before it
-merges. A change that lands in the seconds between the two isn't noticed.
+same goes if anyone closed the PR before, even if it is open again, or if main has
+changed anything but `docs/` since the recheck. The run looks at all of this right
+before it merges. A change in the seconds between the two isn't noticed.
 
 The merge uses the workflow's own token, so GitHub starts no Actions workflow
 for that push to main. Buildkite builds such pushes too. `release-plz`, `perf` and

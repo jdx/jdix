@@ -249,7 +249,6 @@ jobs:
     timeout-minutes: 45
     outputs:
       checked: ${{ steps.recheck.outputs.checked }}
-      unrelated: ${{ steps.recheck.outputs.unrelated }}
     permissions:
       checks: read
       contents: read
@@ -300,7 +299,6 @@ jobs:
           NUMBER: ${{ needs.propose.outputs.number }}
           HEAD: ${{ needs.propose.outputs.head }}
           CHECKED: ${{ needs.recheck.outputs.checked }}
-          UNRELATED: ${{ needs.recheck.outputs.unrelated }}
           ENABLED: ${{ vars.NIX_NEW_TOOLS_MERGE }}
         # Never --auto: an armed merge could happen much later, on old checks.
         # GitHub refuses this merge if the pull request is closed, has another
@@ -321,16 +319,25 @@ jobs:
             | if ($own | length) == 3 and ($build | length) == 1
                  and all(($own + $build)[]; .conclusion == "success")
               then [($own + $build)[].completed_at | fromdate] | min else 0 end')
-          (($(date +%s) < oldest + 3600)) || stay "a check is missing or over an hour old"
+          fresh() { (($(date +%s) < oldest + 3600)) || stay "a check is missing or over an hour old"; }
+          fresh
+
+          # Whoever closed it meant to stop it, even if it is open again.
+          api "issues/$NUMBER/events?per_page=100" |
+            jq -e 'length < 100 and all(.[]; .event != "closed" and .event != "reopened")' >/dev/null ||
+            stay "someone closed it before"
 
           # Last, so that as little time as possible is left before the merge:
-          # main must have nothing newer that the checks depend on.
+          # since the recheck, only documentation may have changed on main.
           main=$(api git/ref/heads/main | jq -r .object.sha)
           api "compare/$CHECKED...$main" | jq -e '
-            (env.UNRELATED | fromjson) as $u
-            | (.status == "identical" or .status == "ahead") and (.files | length) < 300
-              and all(.files[] | .filename, (.previous_filename // empty); . as $name
-                | ($name | test("\\A(?:" + $u.free + ")\\z"))
-                  and all($u.fixed[]; . as $crate | $name | startswith($crate) | not))' >/dev/null ||
-            stay "main changed something that the checks depend on"
+            (.status == "identical" or .status == "ahead") and (.files | length) < 300
+              and all(.files[] | .filename, (.previous_filename // empty); startswith("docs/"))' >/dev/null ||
+            stay "main changed more than docs/ since the recheck"
+          # Rows that were added and removed again leave no difference.
+          rows() { api "commits?sha=$1&path=catalog/review.json&per_page=1" | jq -er '.[0].sha'; }
+          before=$(rows "$CHECKED")
+          after=$(rows "$main")
+          [[ $before == "$after" ]] || stay "main changed the approved rows since the recheck"
+          fresh
           gh pr merge "$NUMBER" --repo "$GITHUB_REPOSITORY" --squash --match-head-commit "$HEAD"

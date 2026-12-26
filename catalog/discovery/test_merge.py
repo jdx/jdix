@@ -12,7 +12,7 @@ import time
 import unittest
 from unittest.mock import patch
 
-from catalog import merge, refresh, rows
+from catalog import merge, rows
 from catalog.discovery import listed, test_candidates
 from catalog.discovery.test_candidates import encode, pin
 
@@ -90,14 +90,12 @@ class Outputs(unittest.TestCase):
             output = Path(temp, "output")
             environment = dict(TOOLS="uv jq", HEAD=head, REVIEW="{}", RELEASE="nixpkgs-1", GITHUB_OUTPUT=str(output))
             with (patch.dict(os.environ, environment), patch.object(merge, "only_rows") as only_rows,
-                  patch.object(merge, "check") as check, patch.object(merge, "passed") as passed,
-                  patch.object(merge, "cli_crates", return_value={"crates/b/", "crates/a/"})):
+                  patch.object(merge, "check") as check, patch.object(merge, "passed") as passed):
                 merge.main(Path("cli"))
             lines = dict(line.split("=", 1) for line in output.read_text().splitlines())
         main = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
         self.assertEqual(lines["checked"], main)
         self.assertEqual(check.call_args.args[-1], main)
-        self.assertEqual(json.loads(lines["unrelated"]), dict(free=refresh.FREE, fixed=["crates/a/", "crates/b/"]))
         only_rows.assert_called_once_with(head, "{}")
         passed.assert_called_once_with(head)
 
@@ -239,7 +237,8 @@ class Jobs(unittest.TestCase):
         def at(age):
             return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - age))
 
-        def step(ages=(60, 60, 60, 60), enabled="true", conclusion="success", jobs=3, build=None, files=(), status="ahead"):
+        def step(ages=(60, 60, 60, 60), enabled="true", conclusion="success", jobs=3, build=None, files=(), status="ahead",
+                 events=("labeled",), rows=("d" * 40, "d" * 40), late=False):
             names = ["reinstall (ubuntu-latest)", "reinstall (xcode-27)", "recheck"][:jobs]
             check = dict(name="final", app=dict(id=805657), head_sha=head, conclusion="success", completed_at=at(ages[3]))
             answers = {
@@ -248,6 +247,9 @@ class Jobs(unittest.TestCase):
                     *(dict(name=n, conclusion=conclusion, completed_at=at(a)) for n, a in zip(names, ages))]),
                 f"commits/{head}/check-runs?check_name=final&filter=latest": dict(check_runs=[check | (build or {})]),
                 "git/ref/heads/main": dict(object=dict(sha=main)),
+                "issues/7/events?per_page=100": [dict(event=event) for event in events],
+                f"commits?sha={checked}&path=catalog/review.json&per_page=1": [dict(sha=rows[0])],
+                f"commits?sha={main}&path=catalog/review.json&per_page=1": [dict(sha=rows[1])],
                 f"compare/{checked}...{main}": dict(status=status, files=[
                     f if isinstance(f, dict) else dict(filename=f) for f in files]),
             }
@@ -257,15 +259,23 @@ class Jobs(unittest.TestCase):
                 gh.write_text(f"""#!/usr/bin/python3 -I
 import json, sys
 if sys.argv[1] == "api":
+    if {late} and "/commits?sha={main}" in sys.argv[2]:
+        open("{temp}/late", "w")
     print(json.dumps(json.load(open("{temp}/answers"))[sys.argv[2]]))
 else:
     open("{temp}/called", "w").write(" ".join(sys.argv[1:]))
 """)
                 gh.chmod(0o700)
+                # An hour passes with the last answer from GitHub.
+                date = Path(temp, "date")
+                date.write_text(f"""#!/usr/bin/python3 -I
+import os, time
+print(int(time.time()) + 3600 * os.path.exists("{temp}/late"))
+""")
+                date.chmod(0o700)
                 result = subprocess.run(["bash", "-eo", "pipefail", "-c", script], capture_output=True, text=True, env=dict(
                     PATH=f"{temp}:" + os.environ["PATH"], HOME=os.environ["HOME"], ENABLED=enabled, NUMBER="7", HEAD=head,
-                    CHECKED=checked, GITHUB_REPOSITORY="o/r", GITHUB_RUN_ID="42",
-                    UNRELATED=json.dumps(dict(free=refresh.FREE, fixed=["crates/jdix-index/"]))))
+                    CHECKED=checked, GITHUB_REPOSITORY="o/r", GITHUB_RUN_ID="42"))
                 called = Path(temp, "called")
                 merged = called.read_text() if called.exists() else None
             self.assertEqual(result.returncode == 0, merged is not None, result.stderr)
@@ -274,7 +284,7 @@ else:
         done = f"pr merge 7 --repo o/r --squash --match-head-commit {head}"
         self.assertEqual(step(), done)
         self.assertEqual(step(status="identical"), done)
-        self.assertEqual(step(files=["docs/a.md", "README.md", "crates/jdix-indexer/src/lib.rs", "src/a.rs"]), done)
+        self.assertEqual(step(files=["docs/a.md", dict(filename="docs/new.md", previous_filename="docs/old.md")]), done)
         self.assertIn("switched off", step(enabled=""))
         self.assertIn("switched off", step(enabled="false"))
         for old in range(4):
@@ -285,11 +295,19 @@ else:
                        dict(build=dict(head_sha=main))):
             with self.subTest(change):
                 self.assertIn("a check is missing", step(**change))
-        for files in (["catalog/discovery/release.py"], ["docs/a.md", "mise.toml"], ["crates/jdix-index/src/lib.rs"],
-                      [dict(filename="docs/a.md", previous_filename="catalog/a.md")], ["x\ndocs/a.md"],
-                      [f"docs/{i}.md" for i in range(300)]):
-            with self.subTest(files[-1]):
-                self.assertIn("main changed", step(files=files))
+        for name in ("catalog/discovery/release.py", "mise.toml", "src/nix.rs", "crates/jdix-relocate/src/lib.rs",
+                     "tests/a.rs", "README.md", "x/docs/a.md", "docs"):
+            for files in (["docs/a.md", name], [dict(filename="docs/a.md", previous_filename=name)]):
+                with self.subTest(files):
+                    self.assertIn("more than docs/", step(files=files))
+        self.assertIn("more than docs/", step(files=[f"docs/{i}.md" for i in range(300)]))
+        # Rows that were added and removed again show only in the history.
+        self.assertIn("changed the approved rows", step(rows=("d" * 40, "e" * 40)))
+        for events in (["closed"], ["closed", "reopened", "labeled"], ["labeled"] * 100):
+            with self.subTest(events=len(events)):
+                self.assertIn("closed it before", step(events=events))
+        # The hour can end while the step reads the other answers.
+        self.assertIn("over an hour old", step(late=True))
         self.assertIn("main changed", step(status="diverged"))
 
     def test_nothing_from_an_installing_job_reaches_the_decision(self):
