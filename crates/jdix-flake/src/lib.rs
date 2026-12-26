@@ -19,6 +19,7 @@ mod imports;
 pub use jdix_http as http;
 mod memory;
 pub use jdix_nix_build::MaxJobs;
+mod attributes;
 mod gitconfig;
 pub mod metadata;
 mod narinfos;

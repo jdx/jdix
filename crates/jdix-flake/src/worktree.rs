@@ -5,26 +5,25 @@
 //! a `filter` never runs, and a `working-tree-encoding` is not decoded. Such a
 //! file is therefore clean only while its times are the index's. The conversions
 //! are those of gitattributes(5): line endings and `$Id$`.
-use crate::{Error, Result, gitconfig};
+use crate::attributes::Attributes;
+use crate::{Error, Reporter, Result, gitconfig};
 use gix::bstr::ByteSlice;
-use gix::filter::plumbing::{
-    eol::{self, AttributesDigest, AutoCrlf, Configuration, Mode},
-    ident,
-};
 use gix::index::{self, entry};
 use gix::objs::{
     Kind, Tree, WriteTo, compute_hash,
     tree::{Entry as TreeEntry, EntryKind},
 };
-use gix::{attrs::StateRef, open::Permissions, sec::Permission};
+use gix::{open::Permissions, sec::Permission};
 use jdix_store::source::{Entry, LargeSource};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 /// Compare HEAD's tree with the index, and the index with the files at `root`.
 /// `source` is the snapshot of the tracked files: their contents come from it.
-/// `repo` is open with nothing but its own configuration.
+/// `repo` is open with nothing but its own configuration. If converted files matter,
+/// `report` names the files of Git that can't be read.
 pub(crate) fn is_clean(
+    report: &dyn Reporter,
     repo: &gix::Repository,
     root: &Path,
     index: &index::File,
@@ -35,7 +34,8 @@ pub(crate) fn is_clean(
         return Ok(false);
     }
 
-    let repo = open(root, repo)?;
+    let mut skipped = Vec::new();
+    let repo = open(root, repo, &mut skipped)?;
     let config = repo.config_snapshot();
     let enabled = |key: &str| config.boolean(key).unwrap_or(true);
     let trust_mode = enabled("core.fileMode");
@@ -115,6 +115,13 @@ pub(crate) fn is_clean(
             if attributes.convert(path, entry.id, contents, &mut converted)? {
                 bytes = &converted;
             }
+            // Git and Nix go on without such a file, too.
+            for file in skipped.drain(..).chain(attributes.skipped.drain(..)) {
+                report.warn(&format!(
+                    "Git's file {} can't be read, so it doesn't count",
+                    file.display()
+                ));
+            }
         }
         let id = compute_hash(gix::hash::Kind::Sha1, Kind::Blob, bytes).map_err(git)?;
         if id != entry.id {
@@ -190,7 +197,11 @@ fn hash_tree(mut tree: Tree) -> Result<gix::ObjectId> {
 
 /// The repository with the user's Git configuration, which decides how files are
 /// checked out. Nothing here runs a program or takes `GIT_*` variables.
-fn open(root: &Path, repo: &gix::Repository) -> Result<gix::Repository> {
+fn open(
+    root: &Path,
+    repo: &gix::Repository,
+    skipped: &mut Vec<PathBuf>,
+) -> Result<gix::Repository> {
     let mut permissions = Permissions::isolated();
     permissions.config.system = true;
     permissions.config.git = true;
@@ -200,7 +211,7 @@ fn open(root: &Path, repo: &gix::Repository) -> Result<gix::Repository> {
     permissions.attributes.git = true;
     permissions.env.home = Permission::Allow;
     permissions.env.xdg_config_home = Permission::Allow;
-    let invalid = gitconfig::check(repo.git_dir(), repo.common_dir())?;
+    let invalid = gitconfig::check(repo.git_dir(), repo.common_dir(), skipped)?;
     let options = gix::open::Options::default().permissions(permissions);
     // Not the reason of gix: it can quote the configuration, and so a password.
     gix::open_opts(root, options).map_err(|_| {
@@ -210,165 +221,6 @@ fn open(root: &Path, repo: &gix::Repository) -> Result<gix::Repository> {
 
 fn git(err: impl std::fmt::Display) -> Error {
     Error::msg(format!("comparing the Git worktree with HEAD: {err}"))
-}
-
-struct Attributes<'a> {
-    repo: &'a gix::Repository,
-    root: &'a Path,
-    /// Directories whose attribute file was looked at.
-    checked: BTreeSet<PathBuf>,
-    stack: gix::AttributeStack<'a>,
-    found: gix::attrs::search::Outcome,
-    config: Configuration,
-}
-
-impl<'a> Attributes<'a> {
-    fn new(repo: &'a gix::Repository, root: &'a Path, index: &index::File) -> Result<Self> {
-        check_shared_attributes(repo)?;
-        let source = gix::worktree::stack::state::attributes::Source::WorktreeThenIdMapping;
-        let mut found = gix::attrs::search::Outcome::default();
-        found.initialize_with_selection(&Default::default(), ["crlf", "text", "eol", "ident"]);
-        Ok(Self {
-            repo,
-            root,
-            checked: BTreeSet::new(),
-            stack: repo
-                .attributes_only(index, source)
-                .map_err(|_| git("Git's attribute files can't be read"))?,
-            found,
-            config: configured_line_endings(&repo.config_snapshot()),
-        })
-    }
-
-    /// The checkout's attribute files for `path`, which Git needn't track.
-    fn check_attributes(&mut self, path: &gix::bstr::BStr) -> Result<()> {
-        let path = gix::path::from_bstr(path).map_err(git)?;
-        for directory in path.ancestors().skip(1) {
-            if self.checked.contains(directory) {
-                break;
-            }
-            let file = self.root.join(directory).join(".gitattributes");
-            // Neither Git nor gix follows a link here.
-            if !file.is_symlink() {
-                gitconfig::check_attributes(&file)?;
-            }
-            self.checked.insert(directory.to_owned());
-        }
-        Ok(())
-    }
-
-    /// Convert a file as Git does before it stores it. False if it stays as it is.
-    fn convert(
-        &mut self,
-        path: &gix::bstr::BStr,
-        stored: gix::ObjectId,
-        contents: &[u8],
-        out: &mut Vec<u8>,
-    ) -> Result<bool> {
-        self.check_attributes(path)?;
-        self.found.reset();
-        self.stack
-            .at_entry(path, Some(entry::Mode::FILE))
-            .map_err(|_| git("Git's attribute files can't be read"))?
-            .matching_attributes(&mut self.found);
-        let states: Vec<StateRef<'_>> = self
-            .found
-            .iter_selected()
-            .map(|found| found.assignment.state)
-            .collect();
-        let [crlf, text, eol, ident] = states[..] else {
-            return Err(git("unexpected attributes"));
-        };
-        let digest = line_endings(crlf, text, eol, self.config);
-        let repo = self.repo;
-        let mut stored_blob = |buf: &mut Vec<u8>| {
-            use gix::prelude::FindExt;
-            repo.objects.find_blob(&stored, buf)?;
-            Ok(Some(()))
-        };
-        let options = eol::convert_to_git::Options {
-            round_trip_check: None,
-            config: self.config,
-        };
-        let mut changed =
-            eol::convert_to_git(contents, digest, out, &mut stored_blob, options).map_err(git)?;
-        if matches!(ident, StateRef::Set) {
-            let mut undone = Vec::new();
-            let input = if changed { &out[..] } else { contents };
-            if ident::undo(input, &mut undone).map_err(git)? {
-                *out = undone;
-                changed = true;
-            }
-        }
-        Ok(changed)
-    }
-}
-
-/// The attribute files outside of the worktree's directories.
-fn check_shared_attributes(repo: &gix::Repository) -> Result<()> {
-    let configured = match repo.config_snapshot().trusted_path("core.attributesFile") {
-        Ok(Some(path)) => Some(path),
-        _ => gix::path::env::xdg_config("attributes", &mut |name| std::env::var_os(name)),
-    };
-    gitconfig::check_attributes(&repo.common_dir().join("info/attributes"))?;
-    configured.map_or(Ok(()), |path| gitconfig::check_attributes(&path))
-}
-
-/// `core.autocrlf` and `core.eol`. Git refuses other values than its own, but Nix
-/// goes on: it converts for the one and takes the platform's for the other.
-fn configured_line_endings(config: &gix::config::Snapshot<'_>) -> Configuration {
-    let auto_crlf = match config.try_boolean("core.autocrlf") {
-        Ok(None | Some(false)) => AutoCrlf::Disabled,
-        Ok(Some(true)) => AutoCrlf::Enabled,
-        // "input" isn't a boolean, either. It differs only on checkout.
-        Err(_) => AutoCrlf::Input,
-    };
-    let eol = config
-        .string("core.eol")
-        .and_then(|value| match value.as_bytes() {
-            b"lf" => Some(Mode::Lf),
-            b"crlf" => Some(Mode::CrLf),
-            _ => None,
-        });
-    Configuration { auto_crlf, eol }
-}
-
-/// gitattributes(5): `text`, or else the older `crlf`, says whether a file has
-/// line endings to convert, `eol` which, and the configuration decides the rest.
-fn line_endings(
-    crlf: StateRef<'_>,
-    text: StateRef<'_>,
-    eol: StateRef<'_>,
-    config: Configuration,
-) -> AttributesDigest {
-    let digest = |state: StateRef<'_>| match state {
-        StateRef::Set => Some(AttributesDigest::Text),
-        StateRef::Unset => Some(AttributesDigest::Binary),
-        StateRef::Value(value) => match value.as_bstr().as_bytes() {
-            b"auto" => Some(AttributesDigest::TextAuto),
-            b"input" => Some(AttributesDigest::TextInput),
-            _ => None,
-        },
-        StateRef::Unspecified => None,
-    };
-    let eol = match eol {
-        StateRef::Value(value) => match value.as_bstr().as_bytes() {
-            b"lf" => Some(Mode::Lf),
-            b"crlf" => Some(Mode::CrLf),
-            _ => None,
-        },
-        _ => None,
-    };
-    match (digest(text).or_else(|| digest(crlf)), eol) {
-        (Some(AttributesDigest::Binary), _) => AttributesDigest::Binary,
-        (Some(AttributesDigest::TextAuto), Some(Mode::Lf)) => AttributesDigest::TextAutoInput,
-        (Some(AttributesDigest::TextAuto), Some(Mode::CrLf)) => AttributesDigest::TextAutoCrlf,
-        (_, Some(Mode::Lf)) => AttributesDigest::TextInput,
-        (_, Some(Mode::CrLf)) => AttributesDigest::TextCrlf,
-        (Some(AttributesDigest::Text), None) => config.to_eol().into(),
-        (Some(digest), None) => digest,
-        (None, None) => config.auto_crlf.into(),
-    }
 }
 
 #[cfg(test)]
@@ -647,8 +499,9 @@ mod tests {
             );
         }
         for name in [
-            ".git/info/attributes",
+            ".git/config",
             ".git/config.worktree",
+            ".git/info/attributes",
             ".gitattributes",
         ] {
             let checkout = fresh();
@@ -661,6 +514,92 @@ mod tests {
             let err = checkout.touch().opened().unwrap_err();
             assert!(err.contains("isn't a regular file"), "{name}: {err}");
         }
+    }
+
+    #[test]
+    fn a_linked_worktree_uses_the_shared_configuration() {
+        let checkout = Checkout::new("", LF, &[("core.autocrlf", "true")]);
+        checkout.git(&["worktree", "add", "-q", "--detach", "linked"]);
+        let linked = checkout.path("linked").canonicalize().unwrap();
+        assert_eq!(std::fs::read(linked.join("f")).unwrap(), b"one\r\ntwo\r\n");
+        let open = || {
+            let flake = FlakeRef::Local {
+                path: linked.clone(),
+                git: None,
+                params: Default::default(),
+            };
+            let flake = crate::source::open(&Quiet, false, &flake);
+            flake.map(|flake| !flake.git.unwrap().dirty)
+        };
+        set_time(
+            &linked.join("f"),
+            SystemTime::now() - Duration::from_secs(99),
+        );
+        assert!(open().unwrap());
+        let mut text = std::fs::read(checkout.path(".git/config")).unwrap();
+        text.extend_from_slice(b"[url \"https://user:secret@host/\n");
+        checkout.write(".git/config", &text);
+        let err = open().unwrap_err().to_string();
+        assert!(err.contains("config is invalid"), "{err}");
+        assert!(!err.contains("secret"), "{err}");
+    }
+
+    #[test]
+    fn a_nearer_attribute_file_wins_and_counts_only_below_it() {
+        let checkout = Checkout::new("*.t eol=crlf\n", LF, &[]);
+        std::fs::create_dir_all(checkout.path("a/b")).unwrap();
+        checkout.write("a/.gitattributes", b"*.t -text\n");
+        checkout.write(
+            "a/b/.gitattributes",
+            b"[attr]lines text eol=crlf\nx.t eol=crlf text\n",
+        );
+        for name in ["a/b/x.t", "a/x.t", "b.t"] {
+            checkout.write(name, b"one\n");
+        }
+        checkout.git(&["add", "-A"]);
+        checkout.git(&["commit", "-qm", "more"]);
+        for name in ["a/b/x.t", "b.t"] {
+            checkout.write(name, b"one\r\n");
+        }
+        assert!(checkout.forget().clean());
+        checkout.write("a/x.t", b"one\r\n");
+        assert!(!checkout.clean());
+    }
+
+    /// Git and Nix go on without it. A link to itself can't be read by root, either.
+    #[cfg(unix)]
+    #[test]
+    fn an_attribute_file_that_cannot_be_read_does_not_count() {
+        #[derive(Default)]
+        struct Warnings(std::sync::Mutex<Vec<String>>);
+        impl crate::Reporter for Warnings {
+            fn warn(&self, message: &str) {
+                self.0.lock().unwrap().push(message.into());
+            }
+        }
+        let open = |checkout: &Checkout| {
+            let flake = FlakeRef::Local {
+                path: checkout.0.path().canonicalize().unwrap(),
+                git: None,
+                params: Default::default(),
+            };
+            let report = Warnings::default();
+            let flake = crate::source::open(&report, false, &flake).unwrap();
+            (!flake.git.unwrap().dirty, report.0.into_inner().unwrap())
+        };
+        let checkout = Checkout::new("", b"one\r\n", &[]);
+        let link = checkout.path(".git/loop");
+        std::os::unix::fs::symlink("loop", &link).unwrap();
+        checkout.git(&["config", "core.attributesFile", link.to_str().unwrap()]);
+        // The file's times are enough.
+        assert_eq!(open(checkout.settle()), (true, vec![]));
+        let (clean, warnings) = open(checkout.touch());
+        assert!(clean);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains(".git/loop can't be read"),
+            "{warnings:?}"
+        );
     }
 
     #[test]

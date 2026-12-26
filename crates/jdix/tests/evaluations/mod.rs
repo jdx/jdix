@@ -278,6 +278,38 @@ fn a_checkout_with_converted_line_endings_has_its_revision() {
     assert_eq!(built(&out).0, "rev-dirty");
 }
 
+/// As for another user in a container that keeps HOME=/root. Git only warns.
+#[test]
+fn a_home_that_cannot_be_read_does_not_stop_a_checkout() {
+    use std::os::unix::fs::PermissionsExt;
+    let project = Project::new();
+    project.write("README", "one\r\n");
+    project.commit();
+    fs::File::options()
+        .append(true)
+        .open(project.dir.join("README"))
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH)
+        .unwrap();
+    let home = project.fx.base.join("private");
+    fs::create_dir(&home).unwrap();
+    fs::write(home.join(".gitconfig"), "[core]\n").unwrap();
+    let mode = |mode| fs::set_permissions(&home, fs::Permissions::from_mode(mode)).unwrap();
+    mode(0o000);
+    let readable = fs::read(home.join(".gitconfig")).is_ok();
+    let out = project
+        .command(&["-v", "build", "--dry-run", "--json", ".#revision"])
+        .env("HOME", &home)
+        .output()
+        .unwrap();
+    mode(0o700);
+    let (name, _) = built(&out);
+    assert!(name != "rev-dirty", "{name}");
+    // Root reads it all the same.
+    let warned = stderr(&out).contains(".gitconfig can't be read, so it doesn't count");
+    assert_eq!(warned, !readable, "{}", stderr(&out));
+}
+
 #[test]
 fn settings_and_grants_have_their_own_evaluations() {
     let project = Project::new();

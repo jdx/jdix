@@ -826,7 +826,7 @@ fn open_git(
         .map_err(|e| Error::msg(e.to_string()))?
         .detach();
     let source = snapshot.source()?;
-    let clean = crate::worktree::is_clean(&repo, root, &index, head_tree, &source)?;
+    let clean = crate::worktree::is_clean(report, &repo, root, &index, head_tree, &source)?;
     drop(source);
     let (snapshot, git) = if clean {
         // As in Nix, a shallow source has no count.
@@ -936,11 +936,9 @@ pub fn track(root: &Path, path: &str) -> Result<()> {
 }
 
 fn open_repository(root: &Path) -> Result<gix::Repository> {
-    gix::open_opts(root, gix::open::Options::isolated()).map_err(|err| {
-        crate::gitconfig::invalid(&root.join(".git")).unwrap_or_else(|| {
-            Error::msg(format!("opening Git repository {}: {err}", root.display()))
-        })
-    })
+    crate::gitconfig::check_own(root)?;
+    gix::open_opts(root, gix::open::Options::isolated())
+        .map_err(|err| Error::msg(format!("opening Git repository {}: {err}", root.display())))
 }
 
 fn open_index(root: &Path) -> Result<(gix::Repository, gix::index::File)> {

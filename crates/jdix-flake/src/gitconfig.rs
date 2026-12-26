@@ -4,6 +4,7 @@
 //! So nothing here may wait forever, read without end, or quote what a file says.
 //! The files are data: no filter, hook or other command in them ever runs.
 use crate::{Error, Result};
+use gix::bstr::ByteSlice;
 use gix::config::{File, Source, file::Metadata, parse::Events};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -14,13 +15,18 @@ const FILES: usize = 1000;
 const BYTES: u64 = 16 << 20;
 /// gix and Git follow includes this deep.
 const DEPTH: usize = 10;
-/// Git ignores a larger attribute file.
+/// Git doesn't read a larger attribute file, either.
 const ATTRIBUTE_BYTES: u64 = 100 << 20;
 
 /// Follow all includes, also those whose condition is false, and refuse what can't be
 /// read safely. Returns the error for the first file with invalid syntax. Whether
-/// it counts is up to the caller, as a condition can be false.
-pub(crate) fn check(git_dir: &Path, common_dir: &Path) -> Result<Option<Error>> {
+/// it counts is up to the caller, as a condition can be false. Files that can't be read
+/// go to `skipped`, as gix goes on without them.
+pub(crate) fn check(
+    git_dir: &Path,
+    common_dir: &Path,
+    skipped: &mut Vec<PathBuf>,
+) -> Result<Option<Error>> {
     let mut variable = |name: &str| match name {
         "HOME" | "XDG_CONFIG_HOME" => std::env::var_os(name),
         _ => None,
@@ -29,16 +35,41 @@ pub(crate) fn check(git_dir: &Path, common_dir: &Path) -> Result<Option<Error>> 
         .into_iter()
         .filter_map(|source| source.storage_location(&mut variable));
     let own = [common_dir.join("config"), git_dir.join("config.worktree")];
-    walk(shared.chain(own).collect())
+    walk(shared.chain(own).collect(), skipped)
 }
 
-/// The error for a repository's own configuration, if its syntax is invalid.
-pub(crate) fn invalid(git_dir: &Path) -> Option<Error> {
-    let text = read(&git_dir.join("config"), false, BYTES).ok()??;
-    syntax_error(&git_dir.join("config"), &text)
+/// Look at a repository's own configuration before gix opens it: refuse what can't be
+/// read safely, and name the line of invalid syntax, which gix would quote.
+pub(crate) fn check_own(root: &Path) -> Result<()> {
+    let line = |path: &Path| -> Result<Option<String>> {
+        let text = read(path, BYTES, &mut Vec::new())?.unwrap_or_default();
+        Ok(text
+            .lines()
+            .next()
+            .map(|line| line.to_str_lossy().into_owned()))
+    };
+    let mut git_dir = root.join(".git");
+    // A linked worktree or a submodule has a file that names the directory.
+    if !git_dir.is_dir()
+        && let Some(line) = line(&git_dir)?
+        && let Some(path) = line.strip_prefix("gitdir: ")
+    {
+        git_dir = root.join(path.trim_end());
+    }
+    let common_dir = match line(&git_dir.join("commondir"))? {
+        Some(path) => git_dir.join(path.trim_end()),
+        None => git_dir.clone(),
+    };
+    for path in [common_dir.join("config"), git_dir.join("config.worktree")] {
+        let text = read(&path, BYTES, &mut Vec::new())?.unwrap_or_default();
+        if let Some(err) = syntax_error(&path, &text) {
+            return Err(err);
+        }
+    }
+    Ok(())
 }
 
-fn walk(roots: Vec<PathBuf>) -> Result<Option<Error>> {
+fn walk(roots: Vec<PathBuf>, skipped: &mut Vec<PathBuf>) -> Result<Option<Error>> {
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let program = std::env::current_exe().ok();
     let context = gix::config::path::interpolate::Context {
@@ -57,7 +88,11 @@ fn walk(roots: Vec<PathBuf>) -> Result<Option<Error>> {
                 "it includes too many files, or one of them again and again",
             ));
         }
-        let Some(text) = read(&path, depth > 0, bytes)? else {
+        // gix skips an included file that isn't a regular one.
+        if depth > 0 && std::fs::metadata(&path).is_ok_and(|meta| !meta.is_file()) {
+            continue;
+        }
+        let Some(text) = read(&path, bytes, skipped)? else {
             continue;
         };
         bytes -= text.len() as u64;
@@ -88,43 +123,25 @@ fn walk(roots: Vec<PathBuf>) -> Result<Option<Error>> {
     Ok(invalid)
 }
 
-/// Refuse an attribute file that can't be read safely.
-pub(crate) fn check_attributes(path: &Path) -> Result<()> {
-    match regular(path)? {
-        Some(size) if size > ATTRIBUTE_BYTES => {
-            Err(error(format!("{} is too large", path.display())))
+/// The text of an attribute file. Like Git and Nix, go on without one that can't be
+/// read, but put it into `skipped`.
+pub(crate) fn read_attributes(path: &Path, skipped: &mut Vec<PathBuf>) -> Result<Option<Vec<u8>>> {
+    read(path, ATTRIBUTE_BYTES, skipped)
+}
+
+/// None if there is nothing to read. A pipe or a device is refused, as it can block or
+/// never end, and so can what looks like a file in /proc or /sys.
+fn read(path: &Path, limit: u64, skipped: &mut Vec<PathBuf>) -> Result<Option<Vec<u8>>> {
+    use std::io::ErrorKind::{IsADirectory, NotADirectory, NotFound};
+    let mut skip = |err: std::io::Error| {
+        if !matches!(err.kind(), NotFound | NotADirectory | IsADirectory) {
+            skipped.push(path.to_owned());
         }
-        _ => Ok(()),
-    }
-}
-
-/// None for a file that isn't there and, like in gix, for an included one that isn't
-/// a regular file.
-fn read(path: &Path, included: bool, limit: u64) -> Result<Option<Vec<u8>>> {
-    if included && !path.is_file() {
-        return Ok(None);
-    }
-    if regular(path)?.is_none() {
-        return Ok(None);
-    }
-    let Ok(file) = std::fs::File::open(path) else {
-        return Ok(None);
+        Ok(None)
     };
-    let mut text = Vec::new();
-    if file.take(limit + 1).read_to_end(&mut text).is_err() {
-        return Ok(None);
-    }
-    if text.len() as u64 > limit {
-        return Err(error(format!("it is too large with {}", path.display())));
-    }
-    Ok(Some(text))
-}
-
-/// The size of a file. None if there is nothing to read. A pipe or a device can block
-/// or never end, and so can what looks like a file in /proc or /sys.
-fn regular(path: &Path) -> Result<Option<u64>> {
-    let Ok(meta) = std::fs::metadata(path) else {
-        return Ok(None);
+    let meta = match std::fs::metadata(path) {
+        Ok(meta) => meta,
+        Err(err) => return skip(err),
     };
     let real = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
     if meta.is_dir() || real == Path::new("/dev/null") {
@@ -133,7 +150,16 @@ fn regular(path: &Path) -> Result<Option<u64>> {
     if !meta.is_file() || real.starts_with("/proc") || real.starts_with("/sys") {
         return Err(error(format!("{} isn't a regular file", path.display())));
     }
-    Ok(Some(meta.len()))
+    let mut text = Vec::new();
+    let read =
+        std::fs::File::open(path).and_then(|file| file.take(limit + 1).read_to_end(&mut text));
+    if let Err(err) = read {
+        return skip(err);
+    }
+    if text.len() as u64 > limit {
+        return Err(error(format!("it is too large with {}", path.display())));
+    }
+    Ok(Some(text))
 }
 
 fn syntax_error(path: &Path, text: &[u8]) -> Option<Error> {
@@ -157,7 +183,7 @@ mod tests {
         for (name, text) in files {
             std::fs::write(dir.path().join(name), text).unwrap();
         }
-        let result = walk(vec![dir.path().join("config")]);
+        let result = walk(vec![dir.path().join("config")], &mut Vec::new());
         (dir, result)
     }
 
@@ -192,21 +218,26 @@ mod tests {
         let path = dir.path().join("config");
         let file = std::fs::File::create(&path).unwrap();
         file.set_len(BYTES + 1).unwrap();
-        let err = walk(vec![path.clone()]).unwrap_err().to_string();
+        let err = walk(vec![path.clone()], &mut Vec::new())
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("too large"), "{err}");
         file.set_len(ATTRIBUTE_BYTES + 1).unwrap();
-        assert!(check_attributes(&path).is_err());
+        assert!(read_attributes(&path, &mut Vec::new()).is_err());
     }
 
     #[cfg(unix)]
     #[test]
     fn devices_are_not_read() {
-        for path in ["/dev/null", "/nonexistent"] {
-            check_attributes(Path::new(path)).unwrap();
-            assert!(walk(vec![path.into()]).unwrap().is_none());
+        let mut skipped = Vec::new();
+        for path in ["/dev/null", "/nonexistent", "/dev/null/x", "/dev"] {
+            let text = read_attributes(Path::new(path), &mut skipped).unwrap();
+            assert!(text.is_none());
+            assert!(walk(vec![path.into()], &mut skipped).unwrap().is_none());
         }
-        check_attributes(Path::new("/dev/zero")).unwrap_err();
-        walk(vec!["/dev/zero".into()]).unwrap_err();
+        read_attributes(Path::new("/dev/zero"), &mut skipped).unwrap_err();
+        walk(vec!["/dev/zero".into()], &mut skipped).unwrap_err();
+        assert!(skipped.is_empty());
         let (_dir, result) = walked(&[("config", "[include]\n\tpath = /dev/zero\n")]);
         assert!(result.unwrap().is_none());
     }

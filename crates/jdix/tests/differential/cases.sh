@@ -86,8 +86,8 @@ eol() { # attributes, key=value or -, touched or newer, [contents of f instead o
   rm -rf /tmp/eol && mkdir /tmp/eol && cd /tmp/eol && git init -q -b main || return
   printf '%s\n' "$*" > case # Nix remembers the hash of a revision, so no two cases share one.
   echo '{ outputs = { self }: { x = [ (self.rev or "none") (self.dirtyRev or "none") self.narHash ]; }; }' > flake.nix
-  printf '%s\n' "$1" > .gitattributes; printf 'one\n$Id$\n' > f
-  git add -A && git commit -qm one || return
+  printf 'one\n$Id$\n' > f; git add -A && git commit -qm one || return
+  printf '%s\n' "$1" > .gitattributes; git add .gitattributes && git commit -qm two || return
   [ "$2" = - ] || git config "${2%%=*}" "${2#*=}"
   rm f flake.nix .gitattributes case .git/index && git reset -q --hard
   [ -z "${4:-}" ] || printf "$4" > f
@@ -119,7 +119,7 @@ config() { # shell command to set core.autocrlf=true somewhere; /tmp/on has it
   printf '[core]\n\tautocrlf = true\n' > /tmp/on
   echo '{ outputs = { self }: { x = [ (self.rev or "none") (self.dirtyRev or "none") ]; }; }' > flake.nix
   printf 'one\n' > f; git add -A && git commit -qm one || return
-  printf 'one\r\n' > f; rm .git/index; git read-tree HEAD
+  printf 'one\r\n' > f; rm .git/index; git read-tree HEAD; mkdir -p .git/info
   cp /root/.gitconfig /tmp/user
   eval "$1"
   nix eval --json .#x 2>/dev/null; echo "rc=$?"
@@ -143,6 +143,23 @@ case_ config-include-if /tmp 'config "git config includeIf.onbranch:main.path /t
 case_ config-broken-user /tmp 'config "echo [core > /root/.gitconfig"'
 case_ config-broken-system /tmp 'config "echo [core > /etc/gitconfig"'
 case_ config-broken-repository /tmp 'config "echo [core >> .git/config"'
+
+# A link to itself can't be read, not even by root. Such a file doesn't count.
+case_ attributes-unreadable-user /tmp 'config "echo f text > .git/info/attributes; ln -s attributes /tmp/xdg/git/attributes; export XDG_CONFIG_HOME=/tmp/xdg"'
+case_ attributes-unreadable-configured /tmp 'config "echo f text > .git/info/attributes; ln -s loop /tmp/xdg/loop; git config core.attributesFile /tmp/xdg/loop"'
+case_ attributes-unreadable-system /tmp 'config "echo f text > .git/info/attributes; ln -s gitattributes /etc/gitattributes"'
+case_ attributes-unreadable-repository /tmp 'config "git config core.autocrlf true; ln -s attributes .git/info/attributes"'
+# .git/info/attributes wins over a nearer .gitattributes, and only the root's may have macros.
+attributes() { # .git/info/attributes, d/.gitattributes
+  rm -rf /tmp/eol && mkdir -p /tmp/eol/d && cd /tmp/eol && git init -q -b main || return
+  echo '{ outputs = { self }: { x = [ (self.rev or "none") (self.dirtyRev or "none") ]; }; }' > flake.nix
+  printf 'one\n' > d/f; printf "$2" > d/.gitattributes; git add -A && git commit -qm one || return
+  printf 'one\r\n' > d/f; rm .git/index; git read-tree HEAD; mkdir -p .git/info; printf "$1" > .git/info/attributes
+  nix eval --json .#x 2>/dev/null; echo "rc=$?"
+}
+case_ attributes-info-unset /tmp 'attributes "f -text\n" "f text\n"'
+case_ attributes-info-set /tmp 'attributes "f text\n" "f -text\n"'
+case_ attributes-macro /tmp 'attributes "" "[attr]lines text\nf lines\n"'
 
 # path-info
 case_ path-info /work/sx 'nix path-info .#hello'
