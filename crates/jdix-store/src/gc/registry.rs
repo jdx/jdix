@@ -660,15 +660,13 @@ impl Observation<'_> {
             // Ownership decides before the contents, as above.
             let unowned = owner_root(store, object)?;
             let path = store.join(&object.store_path[metadata::PREFIX.len()..]);
-            let references = match local::references(&path, &removable) {
-                Ok(references)
-                    if unowned.is_some() || error.kind() == io::ErrorKind::InvalidData =>
-                {
-                    references
-                }
+            let references = match (local::references(&path, &removable), unowned) {
+                (Ok(references), Some(_)) => references,
+                (Ok(references), None) if error.kind() == io::ErrorKind::InvalidData => references,
+                (Ok(_), None) => return Err(error),
                 // Another user's tree, or one that hides its contents, must not
                 // fail every pass. But nobody knows what it needs.
-                Err(_) if let Some(kind) = unowned => {
+                (Err(_), Some(kind)) => {
                     named.push(Root {
                         kind,
                         store_path: &object.store_path,
@@ -676,8 +674,7 @@ impl Observation<'_> {
                     });
                     removable.clone()
                 }
-                Ok(_) => return Err(error),
-                Err(error) => {
+                (Err(error), None) => {
                     return Err(io::Error::new(
                         error.kind(),
                         format!(
