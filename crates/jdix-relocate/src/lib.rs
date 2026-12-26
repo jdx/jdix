@@ -716,6 +716,9 @@ pub fn relocate_store(objects: &[(StoreObject, PathBuf)], store: &Path) -> io::R
     COPIED.with_borrow_mut(|then| then.iter_mut().for_each(|then| then(&copies)));
     // Renaming streams files of any size.
     let digests = tree::digests(&copies, u64::MAX)?;
+    if digests.len() != report.objects.len() {
+        return Err(io::Error::other("a relocated object was not read again"));
+    }
     let failed = report
         .objects
         .iter()

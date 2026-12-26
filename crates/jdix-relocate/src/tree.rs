@@ -1755,7 +1755,8 @@ fn cached_source(pyc: &Path) -> Option<(PathBuf, &OsStr)> {
 #[cfg(any(target_os = "macos", test))]
 fn is_python_name(path: &Path) -> bool {
     path.file_name().is_some_and(|name| {
-        let name = name.as_bytes();
+        // The file system may ignore case.
+        let name = name.as_bytes().to_ascii_lowercase();
         name == b"__pycache__" || name.ends_with(b".py") || name.ends_with(b".pyc")
     })
 }
