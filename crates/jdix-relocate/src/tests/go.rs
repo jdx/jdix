@@ -381,6 +381,9 @@ fn go_packages_refuse_any_other_use_of_a_path() {
             p.members = vec![("notes.o", ROOT.into())];
         });
 
+        case("many directives", &|p| {
+            p.directives = directives(&format!("{ROOT}/lib/ld-linux.so.2")).repeat(9);
+        });
         case("many constants", &|p| {
             let texts = vec![format!("{ROOT}/etc/mime.types"); 9];
             *p = Package::new(go, &texts);
@@ -423,6 +426,32 @@ fn go_packages_refuse_a_layout_go_does_not_write() {
                 b[at..at + 4].copy_from_slice(&(old - 1).to_le_bytes());
             });
         }
+    }
+}
+
+#[test]
+fn an_empty_go_name_can_start_anywhere() {
+    for go in 16..=19 {
+        let package = Package::mime(go);
+        let object = package.object();
+        let name = &package.symbols[CONSTANTS][1].name;
+        let at = object.windows(name.len()).position(|w| w == name).unwrap();
+        let entry = [name.len() as u32, at as u32]
+            .map(u32::to_le_bytes)
+            .concat();
+        let bytes = package.bytes();
+        let at = bytes.windows(8).position(|w| w == entry).unwrap();
+        for start in [0, 1, bytes.len() as u32, u32::MAX] {
+            let mut bytes = bytes.clone();
+            bytes[at..at + 4].fill(0);
+            bytes[at + 4..at + 8].copy_from_slice(&start.to_le_bytes());
+            refused((go, start), bytes);
+        }
+
+        // That of a referenced symbol is no reason to refuse.
+        let mut package = Package::mime(go);
+        package.ranges = vec![(u32::MAX as usize, 0)];
+        accepted(&package);
     }
 }
 

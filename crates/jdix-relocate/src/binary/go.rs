@@ -154,8 +154,7 @@ fn code(member: &[u8]) -> Option<Vec<Text>> {
     let mut from = 0;
     while let Some(path) = next_reference(text, from) {
         // One of the directives for the linker, which are JSON.
-        text[..path.start]
-            .ends_with(b"[\"cgo_dynamic_linker\",\"")
+        (allowed.len() < MOST && text[..path.start].ends_with(b"[\"cgo_dynamic_linker\",\""))
             .then_some(())?;
         let rest = &text[path.end..];
         let end = path.end + memchr::memchr(b'"', rest)?;
@@ -253,8 +252,10 @@ const TABLES: usize = table::DATA + 1;
 const SYMBOL: usize = 21;
 /// The number of a package that stands for [table::HASHED].
 const HASHED: u32 = i32::MAX as u32 - 2;
-/// Every string constant with a path is compared with every relocation and
-/// name. The real packages have at most two.
+/// The most string constants with a path, and the most directives with one. A
+/// constant is compared with every relocation and name, and each path takes
+/// much more memory than its text. The real packages have at most two
+/// constants and one directive.
 const MOST: usize = 8;
 /// The type of a symbol with read-only data.
 const READ_ONLY: u8 = 2;
@@ -317,10 +318,14 @@ impl<'a> Object<'a> {
     /// The range that the string at the start of `entry` names.
     fn string(&self, entry: &[u8]) -> Option<Range<usize>> {
         let (len, start) = (word(entry, 0)? as usize, word(entry, 4)? as usize);
+        if len == 0 {
+            // It may say that it starts anywhere, even after the file.
+            return Some(0..0);
+        }
         let end = start.checked_add(len)?;
         // Strings come before the tables, after the header.
         let first = 20 + 4 * self.offsets.len();
-        (len == 0 || first <= start && end <= self.offsets[0]).then_some(start..end)
+        (first <= start && end <= self.offsets[0]).then_some(start..end)
     }
 
     /// The names and contents of all string constants with a store path.
@@ -355,7 +360,9 @@ impl<'a> Object<'a> {
                 continue;
             }
             let name = self.string(symbol)?;
-            let quoted = self.bytes[name.clone()]
+            let quoted = self
+                .bytes
+                .get(name.clone())?
                 .strip_prefix(b"go.string.\"")?
                 .strip_suffix(b"\"")?;
             let hash = self.offsets[table::HASHES] + i * size;
