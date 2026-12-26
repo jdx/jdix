@@ -69,7 +69,7 @@
 16	package	-	--version	y	packages
 16	shell	-	cargo --version	y	devShells
 16	package	jujutsu	--version	n	
-17	package	-	--version	y	packages
+17	package	-	--help	y	packages
 17	shell	-	ghc --version	y	devShells
 17	package	generateReplayFiles	--version	n	
 18	package	-	--version	y	packages
@@ -216,18 +216,18 @@
 50	package	lazygit	--version	n	
 51	package	-	--version	y	packages
 51	shell	-	go version	y	packages
-52	package	-	--version	y	packages
+52	package	-	version	y	packages
 52	shell	-	go version	y	packages
 53	package	-	--version	y	packages
 53	shell	-	go version	y	devShells
 53	package	docs	--version	n	
 53	package	formatter	--version	n	
 53	package	treefmt	--version	n	
-54	package	-	--version	y	packages
-54	app	-	--version	y	apps
+54	package	-	--help	y	packages
+54	app	-	--help	y	apps
 54	shell	-	go version	y	devShells
-54	package	nix-search	--version	n	
-54	app	nix-search	--version	n	
+54	package	nix-search	--help	n	
+54	app	nix-search	--help	n	
 55	package	-	--version	y	packages
 55	shell	-	go version	y	devShell
 55	package	elvish	--version	n	
@@ -245,9 +245,9 @@
 58	shell	-	python3 --version	y	devShells
 58	package	nixpkgs-review	--version	n	
 58	package	nixpkgs-review-sandbox	--version	n	
-59	package	-	--version	y	packages
+59	package	-	--help	y	packages
 59	shell	-	python3 --version	y	packages
-59	package	nix-fast-build	--version	n	
+59	package	nix-fast-build	--help	n	
 60	package	-	--version	y	packages
 60	shell	-	-	y	devShells
 60	package	vulnix	--version	n	
@@ -278,7 +278,7 @@
 68	shell	-	cargo --version	y	devShells
 69	shell	-	cargo --version	y	devShells
 70	shell	-	-	y	devShells
-70	package	build	--version	y	
+70	package	build	-	y	
 70	package	install	--version	n	
 70	package	saveFromGC	--version	n	
 71	package	-	--version	y	packages
@@ -311,10 +311,10 @@
 76	shell	-	ghc --version	y	devShells
 76	package	profiled	--version	n	
 76	package	static	--version	n	
-77	package	-	--version	y	packages
+77	package	-	--help	y	packages
 77	shell	-	ghc --version	y	devShells
 77	shell	haskell-package	ghc --version	n	
-77	package	arion	--version	n	
+77	package	arion	--help	n	
 77	package	generated-antora-files	--version	n	
 77	package	generated-option-doc-arion	--version	n	
 77	app	haskell-package-arion	--version	n	
@@ -350,21 +350,21 @@
 83	package	-	--version	y	defaultPackage
 83	shell	-	zig version	y	devShells
 83	package	libxev	--version	n	
-84	package	-	--version	y	packages
-84	app	-	--version	y	apps
+84	package	-	version	y	packages
+84	app	-	version	y	apps
 84	shell	-	-	y	devShells
 84	package	0.10.0	--version	n	
 84	package	0.10.1	--version	n	
 84	package	0.11.0	--version	n	
-84	app	zig	--version	n	
+84	app	zig	version	n	
 85	shell	-	zig version	y	devShells
 86	shell	-	zig version	y	devShells
-87	app	-	--version	y	apps
+87	app	-	version	y	apps
 87	shell	-	zig version	y	devShells
 87	shell	0_10_0	zig version	n	
 87	shell	0_10_1	zig version	n	
 87	shell	0_11_0	zig version	n	
-87	package	zig-0_10_0	--version	y	
+87	package	zig-0_10_0	version	y	
 87	package	zig-0_10_1	--version	n	
 87	package	zig-0_11_0	--version	n	
 87	app	0_10_0	--version	n	
@@ -430,7 +430,7 @@
 98	package	bbTasksFromFile	--version	n	
 99	shell	application	-	y	
 99	shell	library	-	n	
-99	package	sbt1	--version	y	
+99	package	sbt1	--script-version	y	
 100	package	add-ons-addon-google-apis-google-10	--version	y	
 100	package	add-ons-addon-google-apis-google-11	--version	n	
 100	package	add-ons-addon-google-apis-google-12	--version	n	
@@ -454,15 +454,15 @@
 103	shell	dream2nix-shell	-	n	
 103	shell	fetch-pip-metadata	python3 --version	n	
 103	shell	website	python3 --version	n	
-103	package	__pythonEnv	--version	y	
+103	package	__pythonEnv	-	y	
 103	package	fetch-pip-metadata-package	--version	n	
 103	package	website	--version	n	
 104	package	docs	--version	y	
 104	package	formatter	--version	n	
-105	package	-	--version	y	packages
+105	package	-	--help	y	packages
 105	shell	-	python3 --version	y	devShells
 105	package	doc	--version	n	
-105	package	nix-unit	--version	n	
+105	package	nix-unit	--help	n	
 106	package	-	--version	y	packages
 106	shell	-	cargo --version	y	devShells
 106	shell	flake-info	cargo --version	n	

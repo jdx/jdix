@@ -18,22 +18,24 @@ Every project is frozen at an exact commit SHA and evaluated side-by-side agains
 
 ### Latest committed snapshot
 
-These figures come from the committed scoreboards (Linux: 33 projects on `jdix` 1.4.0 and 73 on its immediately preceding commit `f9bd521a9` — identical except for stricter crafted-file relocation checks — vs. Nix 2.36.0; macOS: 20-project subset, 7 of them on the code of `jdix` 1.6.0 and the rest on an earlier release candidate, where Nix evaluates Darwin outputs on Linux). Inspect the live files linked below for per-project breakdowns.
+These figures come from the committed scoreboards (Linux: the released `jdix` 1.7.0 command vs. Nix 2.36.0; macOS: 20-project subset, 7 of them on the code of `jdix` 1.6.0 and the rest on an earlier release candidate, where Nix evaluates Darwin outputs on Linux). Inspect the live files linked below for per-project breakdowns.
 
 | Metric | Linux (`x86_64-linux`, 106 projects) | macOS (`aarch64-darwin`, 20 projects) |
 |---|---|---|
-| Selections evaluating natively / Nix | **432 / 434** (of 465) | **73 / 73** (of 81) |
-| Identical `.drv` closures & output paths | **429 (92%)** | **73 (90%)** |
+| Selections evaluating natively / Nix | **438 / 434** (of 465) | **73 / 73** (of 81) |
+| Identical derivations (Linux: root `.drv`; macOS: closures & output paths) | **434 of the 434 that Nix evaluates** | **73 (90%)** |
 | Derivation mismatches | **0** | **0** |
-| Realized selections passing smoke test | **149 / 213** (Nix: 149 / 196 tried) | **28 / 40** (no host Nix on macOS) |
-| Warm offline runs audited (`strace`) | **163 / 163** (0 network, 0 host `nix`) | N/A (no `strace` on macOS) |
-| Checkouts unchanged at final check | **106 / 106** | **20 / 20** |
+| Realized selections passing smoke test | **178 / 213** (Nix: 165 / 199 tried; both: 157) | **28 / 40** (no host Nix on macOS) |
+| Warm offline runs audited (`strace`) | **163 / 163** with 1.4.0 (0 network, 0 host `nix`), not repeated since | N/A (no `strace` on macOS) |
+| Checkouts unchanged at final check | **106 / 106** with 1.4.0, not repeated since | **20 / 20** |
 
 ::: tip About timeouts & harness timings
-On Linux, the harness caps each native build phase at 30 minutes (19 selections hit that limit; 12 of those previously built cleanly with a 90-minute cap). Harness cold/warm timings run up to 14 projects in parallel under `strace` with single-object substitution and single-core builds, so they are slower than interactive `jdix` usage (which fetches up to 16 store objects concurrently).
+On Linux, each build of 1.7.0 had 3 hours and 4 CPUs, and none reached that limit. This run publishes no times, because part of Nix's results come from an earlier run with one core.
 :::
 
 ### What the scoreboard verifies
+
+The Linux run of 1.7.0 used the released command and checked the root `.drv` of every selection (for apps, the `program` string) and point 2, with the smoke commands of dev shells and apps outside a further sandbox. The other points describe the library harness, which made the Linux run of 1.4.0 and the macOS subset.
 
 1. **Exact `.drv` closure equality:** For every selection that evaluates natively, both evaluators must pick the same root `.drv`, produce the exact same set of transitive `.drv` paths, and emit identical v4 derivation JSON for every node (plus identical app `program` strings). Any mismatch is logged as a regression case — **0 mismatches** across all natively evaluated selections.
 2. **End-to-end realization & smoke test:** For selections marked for realization in `selections.tsv`, realizes packages, apps, and dev shells from `cache.nixos.org` + local sandboxed builds and executes each selection's smoke command inside a network-less sandbox.
