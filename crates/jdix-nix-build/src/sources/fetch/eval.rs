@@ -161,8 +161,10 @@ impl FetchedSources {
             Installable::App(_) => "app",
             _ => "installable",
         };
+        // A caller can say more about these, such as how to repair the lock.
         if matches!(err, jdix_nix_eval::Error::MissingAttribute(_))
             || matches!(err.root(), jdix_nix_eval::Error::UntrackedSource { .. })
+            || mismatched_input(&err)
         {
             return BuildError::Eval(err);
         }
@@ -175,4 +177,14 @@ impl FetchedSources {
         }
         BuildError::Invalid(format!("flake {kind}: {text}"))
     }
+}
+
+/// Whether the flake's lock has another input than a flake.nix declares. In an
+/// expression, the error is about the lock of another flake.
+fn mismatched_input(err: &jdix_nix_eval::Error) -> bool {
+    use jdix_nix_eval::locked_inputs::Error;
+    let jdix_nix_eval::Error::Inputs(err) = err else {
+        return false;
+    };
+    matches!(&**err, Error::AtNode { error, .. } if matches!(**error, Error::InputMismatch(_)))
 }

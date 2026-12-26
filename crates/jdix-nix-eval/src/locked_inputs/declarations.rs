@@ -252,8 +252,7 @@ pub(super) fn check_inputs(
     let mut children = BTreeMap::new();
     let empty = Fields::default();
     let root = literal_fields(expr)?;
-    let inputs =
-        declared_inputs(root, edges, prefix.is_empty(), loaded, ignored)?.unwrap_or(&empty);
+    let inputs = declared_inputs(root, prefix.is_empty(), loaded, ignored)?.unwrap_or(&empty);
     // The lock already says how to fetch any other flake, and a relative input
     // is part of its parent's tree. Nix ignores the options of both.
     let options = self_options(inputs)?;
@@ -341,6 +340,11 @@ pub(super) fn check_inputs(
             let mismatch = mismatch(name).compare(declaration, Some(edge), raw);
             return Err(Error::InputMismatch(Box::new(mismatch)));
         }
+    }
+    // Only now, because a missing or outdated lock also lacks the arguments, and
+    // the errors above say which input a new lock would change.
+    if let Some(Expr::Lambda(lambda)) = root.get("outputs").map(value).transpose()? {
+        check_params(&lambda.param, edges)?;
     }
     Ok(CheckedInputs {
         overrides: children,
@@ -922,7 +926,6 @@ fn ignore_input_nix_config(config: &Expr, ignored: &mut BTreeSet<&'static str>) 
 
 fn declared_inputs<'a>(
     root: &'a Fields,
-    edges: &BTreeMap<String, Input>,
     is_root: bool,
     loaded: bool,
     ignored: &mut BTreeSet<&'static str>,
@@ -945,7 +948,7 @@ fn declared_inputs<'a>(
             ("description", Expr::String(_)) => {}
             ("nixConfig", config) => ignore_nix_config(config, loaded, ignored)?,
             ("inputs", expr) => inputs = Some(nested_fields(expr)?),
-            ("outputs", Expr::Lambda(lambda)) => check_params(&lambda.param, edges)?,
+            ("outputs", Expr::Lambda(_)) => {}
             _ => return Err(unsupported("flake metadata or outputs")),
         }
     }
