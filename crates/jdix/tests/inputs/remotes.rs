@@ -243,6 +243,91 @@ fn an_evaluation_from_a_url_with_a_password_is_not_saved() {
     assert!(files > 0);
 }
 
+/// A name with an `@` or a lone separator is no secret, also where messages hide it.
+#[test]
+fn a_flake_in_a_directory_with_an_at_sign_is_kept() {
+    let flake = |name: &str| {
+        format!(
+            r#"{{ outputs = _: {{ packages.{0}.default = derivation {{
+                name = "{name}"; system = "{0}"; builder = "/never";
+            }}; }}; }}"#,
+            crate::support::system()
+        )
+    };
+    let (own, other) = (flake("own"), flake("other"));
+    let dirs = ["packages/@scope/x", "a&b"];
+    let tar = |flake: &str| {
+        let files = dirs.map(|dir| format!("{dir}/flake.nix"));
+        archive(&files.each_ref().map(|name| (&**name, flake)))
+    };
+    let (first, changed) = (tar(&own), tar(&other));
+    let names = ["HEAD", "refs/tags/@scope/x@1.2", "refs/heads/a&b"];
+    let refs: String = names
+        .iter()
+        .map(|name| pkt(&format!("{FIRST} {name}")))
+        .collect();
+    let link = "/x.tar.gz?dir=packages/@scope/x";
+    for (reference, shown) in [
+        ("github:o/a?dir=packages/@scope/x", "github:o/a?dir=***"),
+        ("github:o/a?dir=a%26b", "github:o/a?dir=***"),
+        (
+            "github:o/a/@scope/x@1.2?dir=a%26b",
+            "github:o/a/@scope/x@1.2?dir=***",
+        ),
+        ("github:o/a?ref=a%26b&dir=a%26b", "github:o/a/***?dir=***"),
+        (
+            "https://github.com/x.tar.gz?dir=packages/@scope/x",
+            "https://github.com/x.tar.gz?dir=***",
+        ),
+    ] {
+        let fx = Fixture::new();
+        let ca = fx.base.join("ca.pem");
+        let serve = |tar: &Vec<u8>| {
+            let mut files = forge(FIRST, &[(FIRST, tar.clone())]);
+            files.insert(
+                "/o/a.git/git-upload-pack".into(),
+                (refs.clone() + "0000").into(),
+            );
+            files.insert(link.into(), tar.clone());
+            files.insert("/x.tar.gz".into(), tar.clone());
+            serve_as(&["github.com"], files, &ca).0
+        };
+        let proxy = serve(&first);
+        let run = |proxy: &str, more: &[&str]| {
+            let mut command = fx.jdix();
+            command
+                .env("SSL_CERT_FILE", &ca)
+                .env("https_proxy", proxy)
+                .args(["-v", "build", "--dry-run", "--json", reference])
+                .args(more);
+            command.output().unwrap()
+        };
+        for (more, again) in [(&[][..], false), (&[], true), (&["--offline"], true)] {
+            let out = run(&proxy, more);
+            let log = stderr(&out);
+            assert_eq!(
+                crate::evaluations::built(&out),
+                ("own".into(), again),
+                "{reference}"
+            );
+            assert!(log.contains(shown), "{log}");
+            assert!(
+                !log.contains("dir=packages") && !log.contains("dir=a"),
+                "{log}"
+            );
+        }
+        if reference.starts_with("https:") {
+            continue;
+        }
+        // The same commit must still have the same contents.
+        fs::remove_file(kept_source(&fx.base.join("xdg-cache/jdix"))).unwrap();
+        let out = run(&serve(&changed), &[]);
+        let log = stderr(&out);
+        assert_eq!(out.status.code(), Some(1), "{reference}: {log}");
+        assert!(log.contains("has other contents than when"), "{log}");
+    }
+}
+
 /// The messages of `jdix lock` name inputs by their attributes, which have no escapes.
 #[test]
 fn a_lock_message_hides_a_parameter_in_a_branch_or_directory() {

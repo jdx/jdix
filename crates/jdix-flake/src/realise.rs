@@ -931,14 +931,16 @@ impl Session {
 /// Whether the reference of a remote flake has a password or an unknown parameter, which
 /// can be one too. Its branch and its directory can have one in their names.
 fn may_have_password(remote: &RemoteInfo) -> bool {
-    [&remote.original, &remote.resolved]
-        .into_iter()
-        .any(|attrs| {
-            // The reference has no user info any more.
-            let url = attrs["url"].as_str().unwrap_or_default();
-            let reference = jdix_nix_build::locked_flake_url(attrs);
-            redact::url(url) != url || redact::url(&reference) != reference
+    let attrs = [&remote.original, &remote.resolved];
+    let mut attrs = attrs.into_iter().filter_map(|attrs| attrs.as_object());
+    attrs.any(|attrs| {
+        attrs.iter().any(|(name, value)| {
+            value.as_str().is_some_and(|value| match &**name {
+                "url" => redact::url_has_secret(value),
+                _ => redact::name_has_secret(value),
+            })
         })
+    })
 }
 
 /// What tells the saved evaluations of this flake from those of others: its
@@ -2845,6 +2847,11 @@ mod tests {
         // The attributes have no escapes.
         for (value, expected) in [
             ("a/b", false),
+            ("packages/@scope/x", false),
+            ("@scope/pkg@1.2.3", false),
+            ("a:b", false),
+            ("a&b;c", false),
+            ("a=b", false),
             ("x;tok=hunter2", true),
             ("x&tok=hunter2", true),
         ] {

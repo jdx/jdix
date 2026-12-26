@@ -287,7 +287,7 @@ Each use checks the source against the hash from its first download. If the sour
 
 This is only for flakes that you name on the command line. `jdix lock`, `jdix update` and `--override-input` still need the network for a reference that they have to resolve.
 
-`jdix` keeps the sources of at most 16 references and 2 GiB in total, and removes the least recently used ones first. It does not keep one over 1 GiB, or one from a URL with a password or an unknown query parameter. It also keeps none that would leave less than 1 GiB of free disk space. If a source cannot be kept, the command goes on without that. The source of a private repository is kept like any other. After you lose access, it stays usable offline, and also online by a reference with the full commit, if you used that same reference while you had access. To force a new download, delete the folder while no `jdix` command is running.
+`jdix` keeps the sources of at most 16 references and 2 GiB in total, and removes the least recently used ones first. It does not keep one over 1 GiB, or one from a URL with a password or an unknown query parameter, or with text like `;key=value` in the name of the branch or directory. It also keeps none that would leave less than 1 GiB of free disk space. If a source cannot be kept, the command goes on without that. The source of a private repository is kept like any other. After you lose access, it stays usable offline, and also online by a reference with the full commit, if you used that same reference while you had access. To force a new download, delete the folder while no `jdix` command is running.
 
 ## When a flake is evaluated again
 
@@ -308,7 +308,7 @@ A flake's code can also fetch a source itself, for example with `builtins.fetchT
 
 These are evaluated every time:
 
-- remote flakes whose URL has a password or an unknown query parameter, or a `;` or `&` in the name of its branch or directory
+- remote flakes whose URL has a password or an unknown query parameter, or a branch or directory with text like `;key=value` in its name
 - `--impure` and `--override-input`
 - flakes whose evaluation reads what a derivation builds (import from derivation)
 - flakes with a locked input that `jdix` could not get, even if nothing needs it

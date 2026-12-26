@@ -42,7 +42,7 @@ const HARMLESS: [&str; 16] = [
 pub fn url(url: &str) -> String {
     let start = url.len() - url.trim_start().len();
     let Some(end) = scheme_end(&url[start..]) else {
-        return without_scheme(url);
+        return format!("{}{}", &url[..start], without_scheme(&url[start..]));
     };
     let (scheme, rest) = url.split_at(start + end);
     let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
@@ -100,6 +100,34 @@ pub fn query(text: &str) -> String {
 /// decoded. The attributes of a flake reference have such values.
 pub fn shows_parameter(key: &str, value: &str) -> bool {
     HARMLESS.contains(&key) && harmless(key, value)
+}
+
+/// Whether the branch, the directory or another attribute of a flake reference, with its
+/// escapes decoded, looks as if it had a secret in it: an address with user info, or a
+/// `key=value` after a separator. [url] hides more, such as a plain name with an `@`.
+pub fn name_has_secret(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    let address = ["://", ":%2f", "%3a%2f", "%3a//"]
+        .iter()
+        .filter_map(|text| lower.find(text))
+        .min();
+    address.is_some_and(|at| has_at(&lower[at..])) || parameters_in(name, false).is_some()
+}
+
+/// Whether [url] hides something of the address `text` that looks like a secret. Unlike
+/// a parameter, a separator that is escaped and has no `=` after it does not.
+pub fn url_has_secret(text: &str) -> bool {
+    let escaped = ["%3b", "%3B", "%26", "%253b", "%253B", "%2526"];
+    let plain: String = text
+        .split_inclusive(['/', '?', '#', '&', ';'])
+        .map(|part| match parameters_in(part, false) {
+            Some(_) => part.to_owned(),
+            None => escaped
+                .iter()
+                .fold(part.to_owned(), |part, text| part.replace(text, "_")),
+        })
+        .collect();
+    url(&plain) != plain
 }
 
 /// `dir`, the directory of a flake, for a message. [url] hides the same ones.
@@ -643,8 +671,54 @@ mod tests {
             assert!(!shows_parameter("ref", value), "{value}");
         }
         assert!(!shows_parameter("token", "x"));
+        // Blanks before it change nothing.
+        assert_eq!(url(" github:o/r/x;SECRET"), " github:o/r/***");
         assert_eq!(directory("a/b"), "a/b");
         assert_eq!(directory("x;tok=SECRET"), "***");
+    }
+
+    /// A name that is hidden to be safe need not be a secret.
+    #[test]
+    fn only_what_looks_like_a_secret_is_one() {
+        for name in [
+            "main",
+            "packages/@scope/x",
+            "@s/p@1.2",
+            "a:b",
+            "a&b;c",
+            "a=b;c",
+        ] {
+            assert!(!name_has_secret(name), "{name}");
+        }
+        for name in [
+            "x;tok=SECRET",
+            "x&tok=SECRET",
+            "x%3Btok%3DSECRET",
+            "x%2526tok=SECRET",
+            "https://SECRET@h/x",
+            "https:%2F%2Fa:SECRET%40h",
+        ] {
+            assert!(name_has_secret(name), "{name}");
+        }
+        for text in [
+            "https://h/a@1.2.tar.gz?ref=main&dir=b",
+            "https://h/a?ref=x%26y%3Bz&rev=1",
+            "https://h/a%26b.tar.gz",
+        ] {
+            assert!(!url_has_secret(text), "{text}");
+        }
+        for text in [
+            "https://a:SECRET@h/a",
+            "https://h/a?tok=SECRET",
+            "https://h/a?SECRET",
+            "https://h/a?ref=x;SECRET",
+            "https://h/a?ref=x%3Btok=SECRET",
+            "https://h/a?ref=x%26tok%3DSECRET&rev=1",
+            "https://h/a?ref=x%26a%3ASECRET%40h",
+            "https://h/a;tok=SECRET/b",
+        ] {
+            assert!(url_has_secret(text), "{text}");
+        }
     }
 
     #[test]

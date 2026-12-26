@@ -851,11 +851,6 @@ pub(super) fn shown_url(attrs: &Attrs) -> String {
     jdix_core::redact::url(&url)
 }
 
-/// Whether these attributes have a text that [shown_url] hides.
-pub(super) fn has_hidden(attrs: &Attrs) -> bool {
-    shown_url(attrs) != to_url(attrs)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
