@@ -720,7 +720,7 @@ if let Some(report) = result {
 }
 ```
 
-Use a dedicated private verbatim store and a separate empty, short private prefix. Pass an unpublished staging directory before the prefix to stage relocation elsewhere. Publish only on success. The report distinguishes original NAR hashes from local tree digests. Only a definite miss for the root narinfo returns `None`. Missing references, verification failures and unsupported roots (including fixed outputs) return errors.
+Use a dedicated private verbatim store and a separate empty, short private prefix. Pass an unpublished staging directory before the prefix to stage relocation elsewhere. Publish only on success. The report distinguishes original NAR hashes from local tree digests. Only a definite miss for the root narinfo returns `None`. Missing references and verification failures return errors. A fixed output must have no references and the pinned hash as well, except that the signature alone counts for SHA-1 and MD5.
 
 ### Reuse a verified store offline
 

@@ -11,7 +11,9 @@
 //! A package or shell that has the same derivation as an input takes a copy too,
 //! see [Session::finished].
 use crate::projects::Usage;
-use crate::realise::{FINISHED, Local, Runtime, Send, Session, Shared};
+use crate::realise::{
+    FINISHED, Local, Runtime, Send, Session, Shared, is_fixed_output, narinfo_key,
+};
 use crate::source::Flake;
 use crate::{Error, Result, nix_config};
 use jdix_core::FileLock;
@@ -248,16 +250,36 @@ impl<'a> Imports<'a> {
         let name = crate::realise::short_name(&producer.drv_path);
         let task = Task::start(format!("planning {name} for evaluation"));
         let substituter = session.substituter();
-        let recorded = session.repairing(&runtime.store, || {
-            RecordedPlan::for_source_concurrent(
-                &self.flake.snapshot,
-                producer,
-                &session.client.borrow(),
-                BuildDirs::new(&store, &build),
-                options,
-                |key: &str| substituter.get(key),
-            )
-        });
+        let output = producer.output_name.as_deref().unwrap_or("out");
+        let plan = |hidden: Option<&str>| {
+            session.repairing(&runtime.store, || {
+                RecordedPlan::for_source_concurrent(
+                    &self.flake.snapshot,
+                    producer,
+                    &session.client.borrow(),
+                    BuildDirs::new(&store, &build),
+                    options,
+                    |key: &str| {
+                        if hidden == Some(key) {
+                            return Err(std::io::ErrorKind::NotFound.into());
+                        }
+                        substituter.get(key)
+                    },
+                )
+            })
+        };
+        let mut recorded = plan(None);
+        // If the caches fail for a fixed output, its source does as well: the pinned hash
+        // protects the result. So plan as if no cache had it.
+        if let Err(err) = &recorded
+            && is_fixed_output(producer, output)
+            && let Some(logical) = producer.outputs().get(output)
+            && let Some(key) = narinfo_key(logical)
+            && let Ok(found) = plan(Some(&key))
+        {
+            session.warn_refused(logical, &err.to_string());
+            recorded = Ok(found);
+        }
         if recorded.is_ok() {
             substituter.keep_narinfos(&*session.report);
         }

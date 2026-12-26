@@ -1,7 +1,7 @@
 use super::{STORE, lookup, output};
 use crate::derivation::{check_name, store::private_dir};
 use crate::{BuildError, ClosurePlan};
-use BuildError::{Invalid, Unsupported};
+use BuildError::Invalid;
 use jdix_nix_eval::verified::FlakeClosure;
 use jdix_relocate::{Report, StoreObject, relocate};
 use jdix_store::{CacheSource, Client, DEFAULT_CONCURRENCY, SharedCacheSource};
@@ -128,7 +128,7 @@ impl ClosurePlan {
         else {
             return Ok(None);
         };
-        Ok(Some(into_store_objects(installed)))
+        Ok(Some(into_store_objects(closure, name, &path, installed)?))
     }
 
     pub(crate) fn substitution_objects_concurrent<R: Read>(
@@ -149,7 +149,7 @@ impl ClosurePlan {
         else {
             return Ok(None);
         };
-        Ok(Some(into_store_objects(installed)))
+        Ok(Some(into_store_objects(closure, name, &path, installed)?))
     }
 
     fn prepare_substitution(
@@ -167,9 +167,6 @@ impl ClosurePlan {
         if !drv.ends_with(".drv") || root.json["version"] != 4 {
             return Err(Invalid("expected a v4 package derivation".into()));
         }
-        if root.json["outputs"][name].get("hash").is_some() {
-            return Err(Unsupported("cannot substitute a fixed-output root".into()));
-        }
         let path = format!("{STORE}{}", output(root, drv, name)?);
         private_dir(store)?;
         let canonical_store = store.canonicalize()?;
@@ -184,14 +181,29 @@ impl ClosurePlan {
     }
 }
 
-fn into_store_objects(installed: Vec<jdix_store::Installed>) -> Vec<StoreObject> {
-    installed
+/// Checks the pinned hash of a fixed output as well.
+fn into_store_objects(
+    closure: &FlakeClosure,
+    name: &str,
+    path: &str,
+    installed: Vec<jdix_store::Installed>,
+) -> Result<Vec<StoreObject>, BuildError> {
+    let drv = &closure.drv_path;
+    let json = &closure.derivations[drv].json;
+    if json["outputs"][name].get("hash").is_some() {
+        let object = installed
+            .iter()
+            .find(|entry| entry.object.store_path == path);
+        let object = object.ok_or_else(|| Invalid(format!("missing {path}")))?;
+        crate::closure::check_cached_pin(drv, json, &crate::closure::local_object(object.clone()))?;
+    }
+    Ok(installed
         .into_iter()
         .map(|entry| StoreObject {
             store_path: entry.object.store_path,
             nar_hash: entry.object.nar_hash,
         })
-        .collect()
+        .collect())
 }
 
 #[cfg(test)]

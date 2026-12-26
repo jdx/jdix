@@ -664,6 +664,22 @@ pub(crate) fn matches_pin(
     fixed.verify(path).map_err(|_| Unverified::Damaged)
 }
 
+/// Check a signed cache object at `path` as [Fetcher] does: it must match the pin, but
+/// for SHA-1 and MD5 the signature alone counts.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn check_signed(
+    drv: &str,
+    json: &str,
+    declared: &str,
+    path: &Path,
+) -> Result<(), BuildError> {
+    let fixed = planned_fixed(drv, json, declared, &BTreeMap::new())?;
+    match fixed.hash {
+        Hash::Sha1(_) | Hash::Md5(_) => Ok(()),
+        _ => fixed.verify(path),
+    }
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) fn supplied_nar_hash(
     drv: &str,

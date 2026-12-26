@@ -191,6 +191,35 @@ fn failed_root_body_is_not_a_miss() {
     assert!(matches!(result, Err(BuildError::Cache(_))));
 }
 
+/// The signature of a fixed output does not make up for what its pin rules out.
+#[test]
+fn a_cached_fixed_output_must_satisfy_its_pin() {
+    let mut fixture = Fixture::new();
+    fixture.add_root(b"42", true);
+    fixture.add(RUNTIME, "", b"42", false);
+    let drv = fixture.closure.drv_path.clone();
+    let root = fixture.closure.derivations.get_mut(&drv).unwrap();
+    // A pin that does not belong to the output path.
+    root.json["outputs"]["bin"]["hash"] = "unsupported".into();
+    let err = fixture.install().err().unwrap();
+    assert!(matches!(&err, Invalid(_)), "{err}");
+    assert!(fixture.prefix.read_dir().unwrap().next().is_none());
+
+    // A fixed output has no references.
+    let object = crate::LocalObject {
+        store_path: fixture.closure.outputs()["bin"].clone(),
+        nar_hash: String::new(),
+        path: fixture.prefix.clone(),
+        references: [RUNTIME.to_owned()].into(),
+    };
+    let json = &fixture.closure.derivations[&drv].json;
+    let err = crate::closure::check_cached_pin(&drv, json, &object).unwrap_err();
+    assert!(
+        matches!(&err, BuildError::Fixed { reason, .. } if reason.contains("references")),
+        "{err}"
+    );
+}
+
 #[test]
 fn rejects_invalid_requests_before_fetch() {
     let mut fixture = Fixture::new();
@@ -212,13 +241,6 @@ fn rejects_invalid_requests_before_fetch() {
     assert!(matches!(
         attempt(&fixture.closure, "bin", &fixture.store),
         Err(Invalid(_))
-    ));
-    let mut fixed = fixture.closure.clone();
-    fixed.derivations.get_mut(&fixed.drv_path).unwrap().json["outputs"]["bin"]["hash"] =
-        "unsupported".into();
-    assert!(matches!(
-        attempt(&fixed, "bin", &fixture.prefix),
-        Err(Unsupported(_))
     ));
     let root = fixture
         .closure

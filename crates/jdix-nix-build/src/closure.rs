@@ -2,8 +2,8 @@
 
 use crate::derivation::store::{private_dir, relocate_objects, store_dir, store_name};
 use crate::derivation::{
-    Download, InlineMirrors, Known, Recorded, Refusal, check_fixed_builder, fetch_input,
-    supplied_nar_hash, validate_fixed_build_json,
+    Download, InlineMirrors, Known, Recorded, Refusal, check_fixed_builder, check_signed,
+    fetch_input, supplied_nar_hash, validate_fixed_build_json,
 };
 #[cfg(target_os = "linux")]
 use crate::sandbox::NetworkHelper;
@@ -52,7 +52,7 @@ pub use replay::{GoVendorInput, GoVendorPackage};
 #[cfg(all(target_os = "linux", test))]
 pub(crate) use system::publish_into as publish_in_system_store;
 
-fn local_object(entry: jdix_store::Installed) -> LocalObject {
+pub(crate) fn local_object(entry: jdix_store::Installed) -> LocalObject {
     LocalObject {
         store_path: entry.object.store_path,
         nar_hash: entry.object.nar_hash,
@@ -544,6 +544,13 @@ impl ClosurePlan {
                 local.push(drv);
             }
             cache.install_many_or_each(&found_paths)?;
+            // Before anything can use what was asked for.
+            if let Some(output) = output
+                && derivations.is_fixed(root)
+                && let Some(object) = cache.objects.get(derivations.output(root, output)?)
+            {
+                check_cached_pin(root, &closure.derivations[root].json, object)?;
+            }
 
             // Derivations with the same fixed output path are fetched once. Pick
             // the first, by .drv path and with fallbacks last, with a supported
@@ -2251,6 +2258,29 @@ impl<T: CacheTransport> Cache<'_, T> {
             Err(err) => Err(err),
         }
     }
+}
+
+/// A signed cache entry for a fixed output that was asked for itself must be what its
+/// derivation pins, like a download. Otherwise this is a [BuildError::Fixed] that names
+/// `drv`.
+pub(crate) fn check_cached_pin(
+    drv: &str,
+    json: &Value,
+    object: &LocalObject,
+) -> Result<(), BuildError> {
+    let refused = |reason: &str| BuildError::Fixed {
+        drv: base(drv).to_owned(),
+        reason: format!("the output in the binary cache: {reason}"),
+    };
+    if !object.references.is_empty() {
+        return Err(refused("a fixed output can't have references"));
+    }
+    let json = serde_json::to_string(json)?;
+    let checked = check_signed(base(drv), &json, &object.store_path, &object.path);
+    checked.map_err(|err| match err {
+        BuildError::Fixed { reason, .. } => refused(&reason),
+        err => err,
+    })
 }
 
 fn is_closure_limit(err: &BuildError) -> bool {

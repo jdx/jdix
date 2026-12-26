@@ -1359,12 +1359,149 @@ fn links_are_named_by_output() {
 }
 
 #[test]
-fn a_fixed_output_root_is_fetched_rather_than_substituted() {
+fn a_fixed_output_root_comes_from_the_cache_first() {
+    let build = |fx: &Fixture, args: &[&str]| {
+        let mut jdix = fx.jdix();
+        jdix.args(["build", ".#src"]).args(args).output().unwrap()
+    };
+    let file = |text: &[u8]| Node::File(text.to_vec(), false);
+    for args in [&["--no-build"][..], &["--offline"], &[]] {
+        let fx = Fixture::new();
+        more_packages(&fx);
+        fx.publish("src", &file(b""), &fx.trusted);
+        // The second build finds what the first one left.
+        for _ in 0..2 {
+            let out = build(&fx, args);
+            assert_success(&out);
+            let path = stdout(&out);
+            assert_eq!(fs::read(path.trim_end()).unwrap(), b"", "{path}");
+            assert!(
+                !stderr(&out).contains("will be fetched"),
+                "{}",
+                stderr(&out)
+            );
+        }
+    }
+}
+
+/// Nothing that is wrong with a cache stops a fixed output that its source has. The pinned
+/// hash protects the result.
+#[test]
+fn a_fixed_output_root_is_fetched_if_its_cache_entry_cannot_be_used() {
+    let untrusted = ed25519_dalek::SigningKey::from_bytes(&UNTRUSTED);
+    let other = |fx: &Fixture| fx.publish("src", &Node::File(b"other".into(), false), &fx.trusted);
+    let unsigned = |fx: &Fixture| fx.publish("src", &Node::File(vec![], false), &untrusted);
+    // The entry is there, but its archive is not.
+    let incomplete = |fx: &Fixture| {
+        fx.publish("src", &Node::File(vec![], false), &fx.trusted);
+        fs::remove_dir_all(fx.cache.join("nar")).unwrap();
+    };
+    let unreachable = |_: &Fixture| {};
+    type Publish<'a> = &'a dyn Fn(&Fixture);
+    let cases: [(Publish, &str, Option<&str>); 4] = [
+        (&other, "hash mismatch, expected sha256-", None),
+        (&unsigned, "signature", None),
+        (&incomplete, "", None),
+        (&unreachable, "", Some("https://cache.invalid")),
+    ];
+    for (publish, reason, cache) in cases {
+        for (source, no_build, code) in [
+            (&b""[..], false, 0),
+            // This is a download and no build.
+            (b"", true, 0),
+            (b"wrong", false, 1),
+        ] {
+            let fx = Fixture::new();
+            more_packages(&fx);
+            publish(&fx);
+            let ca = fx.base.join("ca.pem");
+            let files = [("/src".to_owned(), source.to_vec())];
+            let (proxy, _) = inputs::serve_as(&["example.invalid"], files.into(), &ca);
+            for _ in 0..2 {
+                let mut jdix = fx.jdix();
+                jdix.env("SSL_CERT_FILE", &ca).env("https_proxy", &proxy);
+                if let Some(cache) = cache {
+                    jdix.env("NIX_CONFIG", format!("substituters = {cache}"));
+                }
+                jdix.args(["build", ".#src"]);
+                if no_build {
+                    jdix.arg("--no-build");
+                }
+                let out = jdix.output().unwrap();
+                let log = stderr(&out);
+                assert_eq!(out.status.code(), Some(code), "{log}");
+                let warnings: Vec<_> = log
+                    .lines()
+                    .filter(|line| line.contains("-src from the binary cache: "))
+                    .collect();
+                assert_eq!(warnings.len(), 1, "{log}");
+                assert!(warnings[0].contains(reason), "{log}");
+                if code == 0 {
+                    let path = stdout(&out);
+                    assert_eq!(fs::read(path.trim_end()).unwrap(), b"", "{path}");
+                }
+            }
+        }
+    }
+}
+
+/// One that its own builder downloads, as for npm or pnpm.
+#[test]
+fn a_fixed_output_with_its_own_builder_comes_from_the_cache_first() {
+    let tree = |text: &str| Node::Dir(vec![("a", Node::File(text.into(), false))]);
+    let hash = support::nix32(&<sha2::Sha256 as sha2::Digest>::digest(support::nar(
+        &tree("pinned"),
+    )));
+    for (text, found) in [("pinned", true), ("other", false)] {
+        let fx = Fixture::new();
+        more_packages(&fx);
+        let path = fx.flake.join("flake.nix");
+        let flake = fs::read_to_string(&path).unwrap();
+        let flake = flake
+            .replacen(
+                r#"        __structuredAttrs = true;
+        urls = [ "https://example.invalid/src" ];
+"#,
+                "",
+                1,
+            )
+            .replacen(
+                r#"outputHashMode = "flat""#,
+                r#"outputHashMode = "recursive""#,
+                1,
+            )
+            .replacen(
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                &hash,
+                1,
+            );
+        assert!(
+            flake.contains("recursive") && flake.contains(&hash),
+            "{flake}"
+        );
+        fs::write(&path, flake).unwrap();
+        fx.publish("src", &tree(text), &fx.trusted);
+        let out = fx
+            .jdix()
+            .args(["build", "--no-build", ".#src"])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.success(), found, "{}", stderr(&out));
+        if !found {
+            let log = stderr(&out);
+            let error = log.lines().find(|line| line.starts_with("error: "));
+            let named = error.is_some_and(|line| line.contains("hash mismatch, expected sha256-"));
+            assert!(named, "{log}");
+        }
+    }
+}
+
+#[test]
+fn a_fixed_output_root_that_no_cache_has_is_fetched() {
     let fx = Fixture::new();
     more_packages(&fx);
     let drv = fx.eval_raw(".#src.drvPath");
-    // Substitution refuses a fixed-output root, so this reaches the local
-    // fetcher, which offline refuses naming the missing URL.
+    // Offline, the local fetcher refuses, naming the missing URL.
     let out = fx
         .shim()
         .args(["build", ".#src", "--no-link", "--offline"])

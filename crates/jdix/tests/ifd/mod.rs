@@ -913,3 +913,68 @@ fn what_evaluation_read_goes_when_nobody_needs_it() {
     assert_eq!(stdout(&again), stdout(&first));
     assert!(stderr(&again).contains(BUILT), "{}", stderr(&again));
 }
+
+/// Evaluation reads a fetched source from the cache too, also if its URL is gone.
+#[test]
+fn a_source_that_evaluation_reads_comes_from_the_cache_first() {
+    for no_build in [true, false] {
+        let fx = Fixture::new();
+        // The hash of `"read"` and a newline.
+        edit(
+            &fx,
+            "      fail = mk",
+            r#"      src = derivation {
+        name = "src";
+        inherit system;
+        builder = "/bin/sh";
+        __structuredAttrs = true;
+        urls = [ "https://example.invalid/src" ];
+        outputHashMode = "flat";
+        outputHashAlgo = "sha256";
+        outputHash = builtins.hashString "sha256" "\"read\"\n";
+      };
+      named = mk "named-${import src}" { };
+      fail = mk"#,
+        );
+        edit(&fx, "inherit hello fail;", "inherit hello fail src named;");
+        fx.publish(
+            "src",
+            &Node::File(b"\"read\"\n".to_vec(), false),
+            &fx.trusted,
+        );
+        let mut jdix = fx.jdix();
+        jdix.args(["eval", "--raw", ".#named.name"]);
+        if no_build {
+            fs::write(fx.config.join("nix.conf"), "max-jobs = 0\n").unwrap();
+        }
+        let out = jdix.output().unwrap();
+        assert_success(&out);
+        assert_eq!(stdout(&out).trim_end(), "named-read");
+
+        // An entry with other contents than the pinned ones, or without a trusted
+        // signature, is not read. The source has to match, too.
+        let right = &b"\"read\"\n"[..];
+        let untrusted = ed25519_dalek::SigningKey::from_bytes(&crate::UNTRUSTED);
+        let ca = fx.base.join("ca.pem");
+        for (entry, key, source, code) in [
+            (&b"1"[..], &fx.trusted, right, 0),
+            (b"1", &fx.trusted, b"1", 1),
+            (right, &untrusted, right, 0),
+        ] {
+            fx.publish("src", &Node::File(entry.to_vec(), false), key);
+            fs::remove_dir_all(&fx.root).unwrap();
+            let files = [("/src".to_owned(), source.to_vec())];
+            let (proxy, _) = crate::inputs::serve_as(&["example.invalid"], files.into(), &ca);
+            let mut jdix = fx.jdix();
+            jdix.env("SSL_CERT_FILE", &ca).env("https_proxy", &proxy);
+            let out = jdix
+                .args(["eval", "--raw", ".#named.name"])
+                .output()
+                .unwrap();
+            let log = stderr(&out);
+            assert_eq!(out.status.code(), Some(code), "{log}");
+            assert!(log.contains("-src from the binary cache: "), "{log}");
+            assert_eq!(stdout(&out).trim_end(), ["named-read", ""][code as usize]);
+        }
+    }
+}

@@ -30,7 +30,7 @@ pub(crate) use fixed::downloadable;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) use fixed::{
     Download, FixedSource, InlineMirrors, Known, MAX_MIRRORS, Pin, Recorded, Refusal, Unverified,
-    fetch_input, matches_pin, read_list, supplied_nar_hash, write_text_mirrors,
+    check_signed, fetch_input, matches_pin, read_list, supplied_nar_hash, write_text_mirrors,
 };
 pub use fixed::{Fetcher, PublicGoProxy};
 #[cfg(any(target_os = "linux", target_os = "macos"))]

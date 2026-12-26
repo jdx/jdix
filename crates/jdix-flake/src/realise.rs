@@ -1824,10 +1824,11 @@ impl Session {
                 }
             }
         }
-        // A fixed output is never substituted as a root. The local planner
-        // fetches it by its pinned hash.
+        // A fixed output that no cache has is fetched below. Its pinned hash is
+        // checked either way.
         let fixed = is_fixed_output(closure, name);
-        if substituted.is_none() && !fixed {
+        let mut refused = None;
+        if substituted.is_none() {
             let task = Task::start(format!("substituting {}", short_name(&logical)));
             let substituter = self.substituter();
             let result = self.repairing(&runtime.store, || {
@@ -1845,7 +1846,19 @@ impl Session {
                 substituter.keep_narinfos(&*self.report);
             }
             substituter.flush_debug(&*self.report);
-            substituted = result?.map(|(report, receipt)| (report, receipt, true));
+            substituted = match result {
+                Ok(found) => found.map(|(report, receipt)| (report, receipt, true)),
+                // Its source does as well: the pinned hash protects the result.
+                Err(err) if fixed => {
+                    let reason = err.to_string();
+                    self.warn_refused(&logical, &reason);
+                    refused = Some(reason);
+                    dir = Prefix::new(&self.root)?;
+                    prefix = dir.path();
+                    None
+                }
+                Err(err) => return Err(err),
+            };
             // A miss is not a failure: the build below takes over.
             task.finish();
         }
@@ -1874,7 +1887,13 @@ impl Session {
                 closure.drv_path
             )));
         }
-        let path = self.build_locally(flake, inputs()?, resolved, purpose, fetches, dir)?;
+        let path = self.build_locally(flake, inputs()?, resolved, purpose, fetches, dir);
+        let path = path.map_err(|err| match (err, refused) {
+            (Error::Msg(text), Some(reason)) if self.no_build => Error::msg(format!(
+                "{text}; its entry in the binary cache cannot be used: {reason}"
+            )),
+            (err, _) => err,
+        })?;
         self.maybe_auto_gc();
         Ok(Realised { path })
     }
@@ -2199,6 +2218,13 @@ impl Session {
         path
     }
 
+    /// Say that a cache's entry for a fixed output is not used, for `reason`.
+    pub(crate) fn warn_refused(&self, output: &str, reason: &str) {
+        self.report.warn(&printable_text(&format!(
+            "not using {output} from the binary cache: {reason}"
+        )));
+    }
+
     /// Run `install`, which installs signed objects into the shared `store`. If
     /// it refuses one there because it is damaged, replace that one and run it
     /// again. The caller holds the [Runtime], which keeps
@@ -2348,7 +2374,7 @@ impl Session {
     }
 }
 
-fn is_fixed_output(closure: &jdix_nix_eval::verified::FlakeClosure, name: &str) -> bool {
+pub(crate) fn is_fixed_output(closure: &jdix_nix_eval::verified::FlakeClosure, name: &str) -> bool {
     closure
         .derivations
         .get(&closure.drv_path)
