@@ -249,6 +249,21 @@ fn chosen_runtime(path: &str) -> Vec<u8> {
     )
 }
 
+/// A program of OCaml 5.5, which names the standard library's directory in a
+/// section without a NUL. The next section starts with a letter, which a scan
+/// of the whole file would take as part of the path.
+fn standard_library(path: &str) -> Vec<u8> {
+    bytecode(
+        &format!("#!{path}/bin/ocamlrun\n"),
+        &[
+            (b"CODE", vec![0x54, 0, 0, 0]),
+            (b"DATA", tree(path).marshal()),
+            (b"OSLD", path.as_bytes().to_vec()),
+            (b"PRIM", b"caml_abs_float\0".to_vec()),
+        ],
+    )
+}
+
 fn launch_info(path: &str) -> Vec<u8> {
     let mut bytes = format!("sh\n{path}/bin\0\n").into_bytes();
     bytes.extend(support::elf(
@@ -314,6 +329,7 @@ fn files(path: &str) -> Vec<(&'static str, Vec<u8>)> {
         ("a.cma", library(b'A', &units, path)),
         ("a.byte", program(path)),
         ("runtime.byte", chosen_runtime(path)),
+        ("stdlib.byte", standard_library(path)),
         ("runtime-launch-info", launch_info(path)),
         (
             "oxcaml/runtime-launch-info",
@@ -596,6 +612,13 @@ fn refuses_compiled_ocaml_files_of_another_layout() {
         (
             "binary first line",
             bytecode("#!", &[(b"RNTM", format!("{path}\0\x01\n").into_bytes())]),
+        ),
+        (
+            "binary directory of the standard library",
+            bytecode(
+                "#!/bin/ocamlrun\n",
+                &[(b"OSLD", format!("{path}\0\x01").into_bytes())],
+            ),
         ),
         (
             "binary header",

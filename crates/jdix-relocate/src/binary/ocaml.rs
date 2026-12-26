@@ -1,6 +1,6 @@
 // Compiled OCaml files, which the compiler and its libraries install next to
 // their object code. The layouts were established by comparing files that
-// released 4.08 to 5.4 compilers wrote, and cover:
+// released 4.08 to 5.5 compilers wrote, and cover:
 //
 // - `Caml1999<kind><version>` files (`.cmt`, `.cmti`, `.cmi`, `.cmx`,
 //   `.cmxa`, `.cmo` and `.cma`): marshalled values after a 12-byte magic.
@@ -255,6 +255,15 @@ fn bytecode(bytes: &[u8]) -> io::Result<Vec<Range<usize>>> {
             b"DLPT" => {
                 let list = walk.take(len)?;
                 walk.strings.push(list);
+            }
+            // Since OCaml 5.5, the directory of the standard library, which
+            // nothing ends but its length.
+            b"OSLD" => {
+                let directory = walk.take(len)?;
+                if bytes[directory.clone()].contains(&0) {
+                    return Err(malformed());
+                }
+                walk.strings.push(directory);
             }
             b"DATA" | b"SYMB" | b"CRCS" => walk.value()?,
             // For each unit, its offset, events and source directories.
