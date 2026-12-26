@@ -11,7 +11,7 @@
 //! project last used the build: see [Usage].
 use crate::realise::OPENED;
 use crate::source::Flake;
-use crate::{Error, Reporter, Result};
+use crate::{Reporter, Result};
 use jdix_nix_build::EarlierBuilds;
 use rustix::fs::{CWD, FlockOperation, Mode, OFlags, openat};
 use sha2::{Digest, Sha256};
@@ -204,7 +204,11 @@ pub(crate) fn earlier(root: &Path, flake: &Flake, read: &[PathBuf]) -> Result<Ea
     let mut dirs = read.to_vec();
     if let Some(id) = id(flake) {
         let mut builds: Vec<(SystemTime, PathBuf)> = Vec::new();
-        for entry in fs::read_dir(root.join("local")).map_err(Error::from)? {
+        let entries = match fs::read_dir(root.join("local")) {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+            entries => Some(entries?),
+        };
+        for entry in entries.into_iter().flatten() {
             let work = entry?.path();
             if let Ok(Some(modified)) = recorded(&work, &id) {
                 builds.push((modified, work.join("builds")));

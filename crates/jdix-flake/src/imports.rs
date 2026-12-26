@@ -15,6 +15,7 @@ use crate::realise::{
     FINISHED, Local, Runtime, Send, Session, Shared, Substituter, and_no_cache, is_fixed_output,
     narinfo_key,
 };
+use crate::shortcut::Shortcut;
 use crate::source::Flake;
 use crate::{Error, Result, nix_config};
 use jdix_core::FileLock;
@@ -256,11 +257,7 @@ impl<'a> Imports<'a> {
         producer: &FlakeClosure,
     ) -> Result<(String, SourceSnapshot)> {
         let session = self.session;
-        let earlier = crate::projects::earlier(
-            &session.root,
-            self.flake,
-            &session.finished.borrow().dirs(self.flake),
-        )?;
+        let earlier = session.earlier(self.flake)?;
         let go_proxy = PublicGoProxy::undecided();
         let options = self
             .options(runtime, &go_proxy, self.shared.as_deref())
@@ -318,20 +315,26 @@ impl<'a> Imports<'a> {
         let mut substituter = session.substituter();
         substituter.shortcut = fixed.and_then(|logical| session.shortcut(logical));
         let shortcut = substituter.shortcut.clone();
-        let mut recorded = plan(&substituter, None);
+        let narinfo = fixed.and_then(|logical| narinfo_key(logical));
+        // What was downloaded here comes before any cache.
+        let here = fixed.is_some_and(|logical| earlier.may_have(logical));
+        let mut recorded = plan(&substituter, narinfo.as_deref().filter(|_| here));
+        let found = shortcut.as_ref().is_some_and(Shortcut::found);
         let failure = shortcut.map(|shortcut| shortcut.failure());
         let failure = failure.unwrap_or_default();
-        let again = failure.reason.is_some();
+        let again = here || failure.reason.is_some();
         let mut refused = failure.reason;
         // If the caches fail for a fixed output, its source does as well: the pinned hash
-        // protects the result. So plan as if no cache had it, unless that needs something
-        // else that they failed for.
+        // protects the result. So plan as if no cache had it, unless they failed for
+        // something that its source needs. If they have an entry for it, they were only
+        // asked for what that refers to.
         if let Err(err) = &recorded
-            && !substituter.others_failed()
-            && let Some(key) = fixed.and_then(|logical| narinfo_key(logical))
+            && !here
+            && (found || !substituter.others_failed())
+            && let Some(narinfo) = &narinfo
         {
             let reason = err.to_string();
-            let without = plan(&substituter, Some(&key));
+            let without = plan(&substituter, Some(narinfo));
             // The same error twice is not about the entry for the fixed output.
             if !matches!(&without, Err(err) if err.to_string() == reason) {
                 refused = Some(reason);
@@ -353,9 +356,12 @@ impl<'a> Imports<'a> {
         let (snapshot, built, shared) = match (result, refused) {
             // Its source failed too. So the caches get their usual attempts, but only once in
             // a session if they fail.
-            (Err(err), Some(refused)) => {
+            (Err(err), refused) if here || refused.is_some() => {
                 if !again || session.failing.gave_up() {
-                    return Err(and_no_cache(err, &refused));
+                    return Err(match refused {
+                        Some(refused) => and_no_cache(err, &refused),
+                        None => err,
+                    });
                 }
                 let substituter = session.substituter();
                 let recorded = plan(&substituter, None);
@@ -370,7 +376,7 @@ impl<'a> Imports<'a> {
                 if needs_source(&recorded) {
                     return Err(err);
                 }
-                execute(recorded)?
+                execute(recorded).map_err(|cache| and_no_cache(err, &cache.to_string()))?
             }
             (result, _) => result?,
         };

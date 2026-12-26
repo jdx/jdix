@@ -20,10 +20,10 @@ use jdix_core::redact;
 use jdix_http::Retry;
 use jdix_nix_build::activation::{ActivationCache, Miss, Reuse};
 use jdix_nix_build::{
-    AppProgram, BuildError, ClosurePlan, ClosureProfile, FetchedSources, GoProxyRequest,
-    Installable, LocalBuildReceipt, LockedFetchPolicy, LockedFetcher, LockedFetches, PlanOptions,
-    PublicGoProxy, Request, ResolvedInstallable, SandboxCheck, SubstitutionReceipt, check_sandbox,
-    printable_text,
+    AppProgram, BuildError, ClosurePlan, ClosureProfile, EarlierBuilds, FetchedSources,
+    GoProxyRequest, Installable, LocalBuildReceipt, LockedFetchPolicy, LockedFetcher,
+    LockedFetches, PlanOptions, PublicGoProxy, Request, ResolvedInstallable, SandboxCheck,
+    SubstitutionReceipt, check_sandbox, printable_text,
 };
 use jdix_nix_eval::verified::FlakeClosure;
 use jdix_relocate::{Report, SharedObjects};
@@ -2101,6 +2101,7 @@ impl Session {
             let key = self.local_key(flake, closure, name)?;
             Runtime::read_in::<Local>(&self.root, &format!("local:{key}"))
                 .is_ok_and(|saved| saved.is_some())
+                || self.earlier(flake)?.may_have(&logical)
         };
         if finished {
             again = true;
@@ -2483,8 +2484,7 @@ impl Session {
         crate::fs::private_dir(&builds)?;
         crate::projects::record(&work, flake)?;
         usage.note(&work, &*self.report);
-        let earlier =
-            crate::projects::earlier(&self.root, flake, &self.finished.borrow().dirs(flake))?;
+        let earlier = self.earlier(flake)?;
         let missing = narinfo_key(logical).ok_or_else(|| Error::msg("invalid output path"))?;
         let task = Task::start(format!("planning the build of {}", short_name(logical)));
         let options = PlanOptions::new()
@@ -2543,6 +2543,11 @@ impl Session {
             shared: Some(shared),
         })?;
         Ok((path?, true))
+    }
+
+    /// See [crate::projects::earlier]. The caller holds the [Runtime].
+    pub(crate) fn earlier(&self, flake: &Flake) -> Result<EarlierBuilds> {
+        crate::projects::earlier(&self.root, flake, &self.finished.borrow().dirs(flake))
     }
 
     /// Say why the caches are not used for a fixed output, if that is `new`.
@@ -2840,7 +2845,11 @@ impl Session {
 /// `err` of the source of a fixed output, with why no cache could be used instead.
 pub(crate) fn and_no_cache(err: Error, reason: &str) -> Error {
     let reason = printable_text(reason);
-    let and = |text: String| format!("{text}; the binary cache can't be used either: {reason}");
+    let and = |text: String| match text.contains('\n') {
+        // The last line can be a command to copy.
+        true => format!("{text}\nThe binary cache can't be used either: {reason}"),
+        false => format!("{text}; the binary cache can't be used either: {reason}"),
+    };
     match err {
         Error::Msg(text) => Error::Msg(and(text)),
         Error::Unsupported(text) => Error::Unsupported(and(text)),
@@ -3331,6 +3340,19 @@ fn matching_access_token<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_command_to_copy_stays_on_a_line_of_its_own() {
+        let and = |text: &str| and_no_cache(Error::msg(text), "HTTP status 503").to_string();
+        assert_eq!(
+            and("not found"),
+            "not found; the binary cache can't be used either: HTTP status 503"
+        );
+        assert_eq!(
+            and("Allow it with:\n  jdix trust /p"),
+            "Allow it with:\n  jdix trust /p\nThe binary cache can't be used either: HTTP status 503"
+        );
+    }
 
     #[test]
     fn only_a_url_that_can_hold_a_password_is_never_saved() {

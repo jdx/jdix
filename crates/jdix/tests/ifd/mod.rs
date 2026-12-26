@@ -1141,9 +1141,10 @@ fn eval_with_caches(
     fx: &Fixture,
     files: std::collections::BTreeMap<String, Vec<u8>>,
     caches: &str,
-) -> std::process::Output {
+) -> (Output, Vec<String>) {
     let ca = fx.base.join("ca.pem");
-    let (proxy, _) = crate::inputs::serve_as(&["cache.invalid"], files, &ca);
+    let hosts = ["example.invalid", "cache.invalid"];
+    let (proxy, requests) = crate::inputs::serve_as(&hosts, files, &ca);
     let public = crate::support::base64(fx.trusted.verifying_key().as_bytes());
     let name = crate::support::KEY_NAME;
     let config = format!("substituters = {caches}\ntrusted-public-keys = {name}:{public}");
@@ -1152,7 +1153,8 @@ fn eval_with_caches(
         .env("https_proxy", &proxy)
         .env("NIX_CONFIG", config);
     let out = jdix.args(["eval", "--raw", ".#named.name"]).output();
-    out.unwrap()
+    let requests = requests.lock().unwrap().clone();
+    (out.unwrap(), requests)
 }
 
 /// If one cache fails and the next one has a fixed output, there is nothing to warn about.
@@ -1167,7 +1169,7 @@ fn a_source_that_another_cache_has_gives_no_warning() {
     let narinfo = format!("/{}.narinfo", &path["/nix/store/".len()..][..32]);
     files.insert(narinfo, b"status: 503".to_vec());
     let caches = format!("https://cache.invalid file://{}", fx.cache.display());
-    let out = eval_with_caches(&fx, files, &caches);
+    let (out, _) = eval_with_caches(&fx, files, &caches);
     assert_success(&out);
     assert_eq!(stdout(&out).trim_end(), "named-read");
     let log = stderr(&out);
@@ -1187,7 +1189,7 @@ fn a_source_that_cannot_be_planned_either_names_both_reasons() {
     let path = fx.eval_raw(".#hello.outPath");
     let narinfo = format!("/{}.narinfo", &path["/nix/store/".len()..][..32]);
     files.insert(narinfo, b"status: 503".to_vec());
-    let out = eval_with_caches(&fx, files, "https://cache.invalid");
+    let (out, _) = eval_with_caches(&fx, files, "https://cache.invalid");
     let log = stderr(&out);
     assert_eq!(out.status.code(), Some(1), "{log}");
     let warned = log.matches("-src from the binary cache: ").count();
@@ -1220,4 +1222,114 @@ fn a_cached_source_is_read_whatever_its_root_is() {
             assert!(!stderr(&out).contains("from the binary cache: "));
         }
     }
+}
+
+/// As [read_built_source], but `src` is a download.
+fn read_downloaded_source(fx: &Fixture) {
+    read_built_source(fx);
+    edit(
+        fx,
+        r#"builder = "${hello}/bin/hello";"#,
+        r#"builder = "/bin/sh"; __structuredAttrs = true; urls = [ "https://example.invalid/src" ];"#,
+    );
+}
+
+fn narinfo(fx: &Fixture, name: &str) -> String {
+    let path = fx.eval_raw(&format!(".#{name}.outPath"));
+    format!("/{}.narinfo", &path["/nix/store/".len()..][..32])
+}
+
+const READ: &[u8] = b"\"read\"\n";
+
+/// A fixed output has no references. If the caches fail for one that a wrong entry names,
+/// that says nothing about the source.
+#[test]
+fn a_reference_that_cannot_be_fetched_leaves_the_source() {
+    let fx = Fixture::new();
+    read_downloaded_source(&fx);
+    let paths = ["src", "hello"].map(|name| fx.eval_raw(&format!(".#{name}.outPath")));
+    let tree = Node::File(READ.to_vec(), false);
+    let name = crate::support::KEY_NAME;
+    let references = [paths[1].as_str()];
+    crate::support::publish_with(&fx.cache, &paths[0], &references, &tree, &fx.trusted, name);
+    let mut files = cache_files(&fx);
+    files.insert(narinfo(&fx, "hello"), b"status: 503".to_vec());
+    files.insert("/src".to_owned(), READ.to_vec());
+    let (out, requests) = eval_with_caches(&fx, files, "https://cache.invalid");
+    let log = stderr(&out);
+    assert_success(&out);
+    assert_eq!(stdout(&out).trim_end(), "named-read");
+    assert!(requests.contains(&narinfo(&fx, "hello")), "{requests:?}");
+    let warned = log.matches("-src from the binary cache: ").count();
+    assert_eq!(warned, 1, "{log}");
+}
+
+/// If the source fails and what the cache then has can't be used, the error says both.
+#[test]
+fn a_cache_that_fails_after_the_source_does_not_hide_it() {
+    // The contents are not the pinned ones, or not there at all.
+    for complete in [true, false] {
+        let fx = Fixture::new();
+        read_downloaded_source(&fx);
+        fx.publish("src", &Node::File(b"1".to_vec(), false), &fx.trusted);
+        let mut files = cache_files(&fx);
+        if !complete {
+            files.retain(|path, _| !path.starts_with("/nar/"));
+        }
+        let text = files.get_mut(&narinfo(&fx, "src")).unwrap();
+        *text = [b"once: ", &text[..]].concat();
+        let (out, _) = eval_with_caches(&fx, files, "https://cache.invalid");
+        let log = stderr(&out);
+        assert_eq!(out.status.code(), Some(1), "{log}");
+        let error = log.split_once("error: ").unwrap().1;
+        let parts = error.split_once("the binary cache can't be used either: ");
+        let (source, cache) = parts.unwrap_or_else(|| panic!("{log}"));
+        assert!(source.contains("https://example.invalid/src"), "{log}");
+        assert_eq!(cache.contains("hash mismatch"), complete, "{log}");
+    }
+}
+
+/// The same if its own builder can't run.
+#[test]
+fn a_source_that_cannot_be_built_is_named_with_the_cache_entry() {
+    for off in [false, true] {
+        let fx = Fixture::new();
+        read_built_source(&fx);
+        fx.publish("hello", &hello_tree(), &fx.trusted);
+        fx.publish("src", &Node::File(b"1".to_vec(), false), &fx.trusted);
+        if off {
+            fs::write(fx.config.join("nix.conf"), "max-jobs = 0\n").unwrap();
+        }
+        let out = run(&fx, &["eval", "--raw", ".#named.name"]);
+        let log = stderr(&out);
+        assert_eq!(out.status.code(), Some(1), "{log}");
+        let error = log.split_once("error: ").unwrap().1;
+        let (source, cache) = error
+            .split_once("he binary cache can't be used either: ")
+            .unwrap_or_else(|| panic!("{log}"));
+        assert!(source.contains("src.drv"), "{log}");
+        assert!(cache.contains("hash mismatch"), "{log}");
+    }
+}
+
+/// What an earlier build of the project downloaded comes before any cache, also after an
+/// edit of something else.
+#[test]
+fn a_source_that_is_here_is_not_looked_for_in_a_cache() {
+    let fx = Fixture::new();
+    read_downloaded_source(&fx);
+    let info = narinfo(&fx, "src");
+    let failing = || std::collections::BTreeMap::from([(info.clone(), b"status: 503".to_vec())]);
+    let mut files = failing();
+    files.insert("/src".to_owned(), READ.to_vec());
+    let (out, requests) = eval_with_caches(&fx, files, "https://cache.invalid");
+    assert_success(&out);
+    assert!(requests.contains(&info), "{requests:?}");
+    edit(&fx, "named-${", "again-${");
+    let (out, requests) = eval_with_caches(&fx, failing(), "https://cache.invalid");
+    assert_success(&out);
+    assert_eq!(stdout(&out).trim_end(), "again-read");
+    assert!(requests.is_empty(), "{requests:?}");
+    let log = stderr(&out);
+    assert!(!log.contains("from the binary cache: "), "{log}");
 }
