@@ -1011,7 +1011,7 @@ fn a_process_that_only_opens_a_claim_is_left_alone() {
     let script = r#"/usr/bin/setsid sh -c 'exec 3>&- 4>&-; exec 9<"$MARKER"; exec sleep 60' &
 echo $! > "$PIDS"
 i=0
-while ! ls -l /proc/$(cat "$PIDS")/fd 2>/dev/null | grep -q claims-v1; do
+while ! ls -l /proc/$(cat "$PIDS")/fd 2>/dev/null | grep -q ' 9 -> .*claims-v1'; do
   i=$((i + 1))
   if [ $i -ge 500 ]; then
     echo "the helper never opened the claim's marker" >&2
