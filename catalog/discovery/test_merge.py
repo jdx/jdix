@@ -238,7 +238,7 @@ class Jobs(unittest.TestCase):
             return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - age))
 
         def step(ages=(60, 60, 60, 60), enabled="true", conclusion="success", jobs=3, build=None, files=(), status="ahead",
-                 events=("labeled",), rows=("d" * 40, "d" * 40), late=False):
+                 events=("labeled",), rows=("d" * 40, "d" * 40), late=False, base="main"):
             names = ["reinstall (ubuntu-latest)", "reinstall (xcode-27)", "recheck"][:jobs]
             check = dict(name="final", app=dict(id=805657), head_sha=head, conclusion="success", completed_at=at(ages[3]))
             answers = {
@@ -247,6 +247,7 @@ class Jobs(unittest.TestCase):
                     *(dict(name=n, conclusion=conclusion, completed_at=at(a)) for n, a in zip(names, ages))]),
                 f"commits/{head}/check-runs?check_name=final&filter=latest": dict(check_runs=[check | (build or {})]),
                 "git/ref/heads/main": dict(object=dict(sha=main)),
+                "pulls/7": dict(number=7, base=dict(ref=base)),
                 "issues/7/events?per_page=100": [dict(event=event) for event in events],
                 f"commits?sha={checked}&path=catalog/review.json&per_page=1": [dict(sha=rows[0])],
                 f"commits?sha={main}&path=catalog/review.json&per_page=1": [dict(sha=rows[1])],
@@ -306,6 +307,9 @@ print(int(time.time()) + 3600 * os.path.exists("{temp}/late"))
         for events in (["closed"], ["closed", "reopened", "labeled"], ["labeled"] * 100):
             with self.subTest(events=len(events)):
                 self.assertIn("closed it before", step(events=events))
+        for base in ("release", "main2", "", None):
+            with self.subTest(base=base):
+                self.assertIn("no longer targets main", step(base=base))
         # The hour can end while the step reads the other answers.
         self.assertIn("over an hour old", step(late=True))
         self.assertIn("main changed", step(status="diverged"))

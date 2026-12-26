@@ -339,5 +339,7 @@ jobs:
           before=$(rows "$CHECKED")
           after=$(rows "$main")
           [[ $before == "$after" ]] || stay "main changed the approved rows since the recheck"
+          # The merge goes to whatever branch the pull request targets by now.
+          api "pulls/$NUMBER" | jq -e '.base.ref == "main"' >/dev/null || stay "it no longer targets main"
           fresh
           gh pr merge "$NUMBER" --repo "$GITHUB_REPOSITORY" --squash --match-head-commit "$HEAD"
