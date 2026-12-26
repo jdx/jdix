@@ -397,6 +397,15 @@ const CONFIGD: &str = r#"(allow mach-lookup (global-name "com.apple.SystemConfig
 const PARENT_NAMES: &str = r#"(allow file-read-data (literal "/private") (literal "/private/tmp"))
 "#;
 
+/// Lets a store-path build follow three links in `/dev`. They lead to
+/// `/dev/fd/0` to `/dev/fd/2`, the build's own descriptors, which [BASE] opens. A
+/// link needs only its metadata for that. The other names in `/dev` stay closed.
+const STREAMS: &str = r#"(allow file-read-metadata
+  (literal "/dev/stdin")
+  (literal "/dev/stdout")
+  (literal "/dev/stderr"))
+"#;
+
 /// All that the builder of a fixed output may do on the network: TCP over
 /// IPv4 to other hosts, and names from the system's resolver through its
 /// socket. `localhost` stands for every address that this host has at that
@@ -548,7 +557,7 @@ pub(crate) fn isolate_command(
 /// Run a store-path build: execute and read `read`, also write `write`,
 /// starting in `cwd`. Builders name these through `store`, a path whose
 /// ancestors may be links, such as `/tmp` for `/private/tmp`. Resolving one
-/// needs its metadata. With `host_shell`, the host's `/bin/sh` works too,
+/// needs its metadata. `/dev/stdin` and the like work, see [STREAMS]. With `host_shell`, the host's `/bin/sh` works too,
 /// and with `configd`, the system configuration service. Without `network`,
 /// it may list `/private` and `/tmp`, see [PARENT_NAMES], and `physical`, the
 /// canonical private store directory. That one is made for this build and
@@ -564,7 +573,7 @@ pub(crate) fn isolate_store_command(
     grants: StoreGrants,
     builder: &Command,
 ) -> Result<Command, BuildError> {
-    let mut rules = String::new();
+    let mut rules = STREAMS.to_owned();
     if grants.host_shell {
         rules.push_str(HOST_SHELL);
     }
@@ -1353,7 +1362,6 @@ pub(crate) mod tests {
             test -s "$file" && echo "stats a file"
             (read -r line < /private/etc/passwd) 2>/dev/null && echo "reads /private/etc/passwd"
             test -e /private/tftpboot && echo "stats /private/tftpboot"
-            test -L /dev/stdin && echo "stats /dev/stdin"
             tools() {
                 test "$(xattr "$1" 2>/dev/null)" && echo "$3list the attributes"
                 test "$(xattr -p user.jdix "$1" 2>/dev/null)" && echo "$3read an attribute"
@@ -1413,6 +1421,121 @@ pub(crate) mod tests {
     #[test]
     fn network_builds_cannot_list_the_directories_above() {
         assert_eq!(above_the_build(true), OWN);
+    }
+
+    /// Run `script` as a store-path build whose tools are `sh`, `cat`, `ls`, `readlink`
+    /// and `tee`.
+    fn run_with_streams(network: bool, stdin: Stdio, script: &str) -> Output {
+        let store = tempfile::Builder::new().tempdir_in("/private/tmp").unwrap();
+        let physical = store.path();
+        let tool = physical.join("tool");
+        fs::create_dir(&tool).unwrap();
+        for (name, program) in [
+            ("sh", "/bin/dash"),
+            ("cat", "/bin/cat"),
+            ("ls", "/bin/ls"),
+            ("readlink", "/usr/bin/readlink"),
+            ("tee", "/usr/bin/tee"),
+        ] {
+            fs::write(tool.join(name), signed_copy(program)).unwrap();
+            fs::set_permissions(tool.join(name), fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let build = physical.join("build");
+        fs::create_dir(&build).unwrap();
+        let mut command = Command::new(tool.join("sh"));
+        command
+            .env_clear()
+            .env("PATH", &tool)
+            .args(["-euc", script]);
+        let grants = StoreGrants {
+            network,
+            ..StoreGrants::default()
+        };
+        isolate_store_command(
+            &[tool],
+            std::slice::from_ref(&build),
+            &Path::new("/tmp").join(physical.file_name().unwrap()),
+            physical,
+            &build,
+            grants,
+            &command,
+        )
+        .unwrap()
+        .stdin(stdin)
+        .output()
+        .unwrap()
+    }
+
+    #[test]
+    fn builds_open_their_standard_streams_by_name() {
+        let input = |text: &str| {
+            let mut file = tempfile::tempfile().unwrap();
+            file.write_all(text.as_bytes()).unwrap();
+            std::io::Seek::rewind(&mut file).unwrap();
+            Stdio::from(file)
+        };
+        let piped = || {
+            let (reader, mut writer) = std::io::pipe().unwrap();
+            writer.write_all(b"text\n").unwrap();
+            Stdio::from(reader)
+        };
+        let script = r#"
+            cat /dev/stdin
+            echo to stdout > /dev/stdout
+            echo to stderr > /dev/stderr
+            echo twice | tee /dev/stderr
+            echo piped | cat /dev/stdin
+            readlink /dev/stdin /dev/stdout /dev/stderr
+        "#;
+        let rest = "to stdout\ntwice\npiped\nfd/0\nfd/1\nfd/2\n";
+        for network in [false, true] {
+            for (stdin, read) in [
+                (input("text\n"), "text\n"),
+                (piped(), "text\n"),
+                (input(""), ""),
+                (Stdio::null(), ""),
+            ] {
+                let output = run_with_streams(network, stdin, script);
+                assert!(output.status.success(), "{output:?}");
+                let stdout = String::from_utf8(output.stdout).unwrap();
+                assert_eq!(stdout, format!("{read}{rest}"), "{network}");
+                assert_eq!(output.stderr, b"to stderr\ntwice\n", "{network}");
+            }
+        }
+    }
+
+    #[test]
+    fn builds_open_nothing_else_in_dev() {
+        let mut secret = tempfile::tempfile().unwrap();
+        secret.write_all(b"secret\n").unwrap();
+        std::io::Seek::rewind(&mut secret).unwrap();
+        // The launcher would inherit it.
+        rustix::io::fcntl_setfd(&secret, rustix::io::FdFlags::empty()).unwrap();
+        let secret = std::os::fd::AsRawFd::as_raw_fd(&secret);
+        let script = format!(
+            r#"
+            for name in stdin/ tty console ptmx disk0 bpf0 stdin.x autofs_nowait; do
+                test ! -e "/dev/$name" || echo "sees $name"
+                test ! -L "/dev/$name" || echo "sees the link $name"
+                ! cat "/dev/$name" 2>/dev/null || echo "reads $name"
+            done
+            ! ls /dev 2>/dev/null || echo "lists /dev"
+            ! (: > /dev/stdin) 2>/dev/null || echo "writes to its input"
+            ! (: > /dev/jdix-test) 2>/dev/null || echo "creates a file"
+            ! cat /dev/fd/{secret} 2>/dev/null || echo "reads a descriptor of another process"
+            echo done
+            "#
+        );
+        for name in ["tty", "console", "ptmx", "disk0", "autofs_nowait"] {
+            let path = Path::new("/dev").join(name);
+            assert!(path.symlink_metadata().is_ok(), "no {name} on this macOS");
+        }
+        for network in [false, true] {
+            let output = run_with_streams(network, Stdio::null(), &script);
+            assert!(output.status.success(), "{output:?}");
+            // `/dev/null` is open for reading only here.
+            assert_eq!(String::from_utf8(output.stdout).unwrap(), "done\n");
+        }
     }
 
     /// Every change needs the test below on each supported macOS.

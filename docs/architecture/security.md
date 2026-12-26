@@ -316,6 +316,7 @@ Every local build runs under `/usr/bin/sandbox-exec` with:
   - *Closed:* the contents, access control lists and extended attributes of `.alive` and `.builder`, everything inside `.done`, and the directory of a build at another path. A build cannot create, change, rename or delete anything there except its outputs.
   - The rule is for the path, so a process that keeps running after its build could also list the directory of a later build at the same path.
   - A build that lists this directory and writes the names into its output refers to those inputs, as on Linux. Such a build can fail if it limits its references or if the `jdix` folder has a long path.
+- Of `/dev`, a build can use `null`, `zero`, `random`, `urandom` and its own descriptors in `/dev/fd`. Builds that `jdix` runs at store paths may also use the names `/dev/stdin`, `/dev/stdout` and `/dev/stderr`, which are links to the first three of these descriptors. A build's input is always empty and its output goes to a pipe, so none of them leads to your terminal.
 - Signals restricted to processes in the same sandbox. A build that knows or guesses the PID of another process can still learn that it exists, its process group and session, its priority, how it is signed, and when it forks, runs another program or ends.
 - All filesystem paths passed strictly as `-D` parameters rather than interpolated into profile text
 - `/usr/bin/env` trampoline to pass derivation variables safely across SIP
