@@ -843,8 +843,7 @@ fn a_new_build_leaves_what_another_command_still_needs() {
     forget(dir);
     let marker = dir.join("marker");
     fs::write(&marker, "").unwrap();
-    let lock = fs::File::open(dir).unwrap();
-    lock.lock_shared().unwrap();
+    let lock = jdix_core::FileLock::shared(fs::File::open(dir).unwrap()).unwrap();
     eval();
     assert!(marker.exists());
     let both = builds(&fx);

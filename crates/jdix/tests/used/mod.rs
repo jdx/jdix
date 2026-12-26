@@ -811,8 +811,10 @@ fn replaced_development_shells_go() {
     // leaves the shells alone once it has waited long enough, here not at all.
     #[cfg(debug_assertions)]
     {
+        // Closing the file would not be enough: a command that another test is just
+        // starting can still share it, and the next collection doesn't wait.
         let runtime = fs::File::open(fx.root.join("runtime")).unwrap();
-        runtime.lock().unwrap();
+        let _held = jdix_core::FileLock::exclusive(runtime).unwrap();
         let mut command = fx.jdix();
         let command = command.args(["store", "gc"]);
         assert_success(&command.env("JDIX_TEST_GC_WAITS", "0").output().unwrap());

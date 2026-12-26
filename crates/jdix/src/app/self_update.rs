@@ -336,8 +336,31 @@ mod tests {
         assert!(verify_sha256(b"tampered", &digest, "test.tar.gz").is_err());
     }
 
+    /// Linux runs no file that is open for writing. A process that another test is just
+    /// starting can still share the new program that way. So a test that replaces one runs
+    /// in a process of its own: this runs the test `name` there, and is true in it.
+    fn alone(name: &str) -> bool {
+        const CHILD: &str = "JDIX_TEST_SELF_UPDATE_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            return true;
+        }
+        let (_, module) = module_path!().split_once("::").unwrap();
+        let out = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &format!("{module}::{name}"), "--test-threads=1"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stdout);
+        let passed = out.status.success() && said.contains("1 passed");
+        assert!(passed, "{said}{}", String::from_utf8_lossy(&out.stderr));
+        false
+    }
+
     #[test]
     fn extracts_binary_and_replaces_executable_atomically() {
+        if !alone("extracts_binary_and_replaces_executable_atomically") {
+            return;
+        }
         let archive = make_tar_gz("jdix-v0.1.0/bin/jdix", b"#!/bin/sh\necho new\n");
         let extracted = extract_jdix_binary(&archive).unwrap();
         assert_eq!(extracted, b"#!/bin/sh\necho new\n");
@@ -356,6 +379,9 @@ mod tests {
 
     #[test]
     fn a_program_that_does_not_start_replaces_nothing() {
+        if !alone("a_program_that_does_not_start_replaces_nothing") {
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
         let dest = dir.path().join("jdix");
         fs::write(&dest, b"old").unwrap();

@@ -533,7 +533,7 @@ fn gc_leaves_prefixes_in_use() {
     // A process that uses the prefix, such as a program jdix ran, holds a
     // shared lock on it.
     let held = fs::File::open(&prefixes[0]).unwrap();
-    rustix::fs::flock(&held, rustix::fs::FlockOperation::LockShared).unwrap();
+    let held = jdix_core::FileLock::shared(held).unwrap();
     let out = fx.shim().args(["store", "gc"]).output().unwrap();
     assert_success(&out);
     assert_eq!(stdout(&out), "0 store paths deleted, 0.0 KiB freed\n");
