@@ -23,7 +23,7 @@ from catalog.discovery import candidates, collect, listed
 from catalog.discovery.discover import SYSTEMS, require
 from catalog.discovery.release import RELEASE, package_hint, packages, release_inputs, store_paths
 from catalog.journal import github
-from catalog.refresh import BUILDKITE, FREE, cli_crates
+from catalog.refresh import BUILDKITE, FREE, ROOT, cli_crates
 from tools.native_batches import CHECKER_PROGRAMS
 
 # An older release can hold versions with holes that are fixed by now.
@@ -130,7 +130,7 @@ def check(cli, bundle, release, wanted, now, main):
 def main(cli):
     wanted = listed.names(os.environ["TOOLS"])
     only_rows(os.environ["HEAD"], os.environ["REVIEW"])
-    main = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=rows.ROOT, text=True).strip()
+    main = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
     with TemporaryDirectory() as temp:
         bundle = Path(temp)
         (bundle / "review.json").write_text(os.environ["REVIEW"])

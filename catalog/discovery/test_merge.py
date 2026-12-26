@@ -83,6 +83,25 @@ class Recheck(unittest.TestCase):
             check(good, additions=False)
 
 
+class Outputs(unittest.TestCase):
+    def test_the_recheck_passes_on_the_commit_that_it_checked(self):
+        head = "a" * 40
+        with TemporaryDirectory() as temp:
+            output = Path(temp, "output")
+            environment = dict(TOOLS="uv jq", HEAD=head, REVIEW="{}", RELEASE="nixpkgs-1", GITHUB_OUTPUT=str(output))
+            with (patch.dict(os.environ, environment), patch.object(merge, "only_rows") as only_rows,
+                  patch.object(merge, "check") as check, patch.object(merge, "passed") as passed,
+                  patch.object(merge, "cli_crates", return_value={"crates/b/", "crates/a/"})):
+                merge.main(Path("cli"))
+            lines = dict(line.split("=", 1) for line in output.read_text().splitlines())
+        main = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
+        self.assertEqual(lines["checked"], main)
+        self.assertEqual(check.call_args.args[-1], main)
+        self.assertEqual(json.loads(lines["unrelated"]), dict(free=refresh.FREE, fixed=["crates/a/", "crates/b/"]))
+        only_rows.assert_called_once_with(head, "{}")
+        passed.assert_called_once_with(head)
+
+
 class Limit(unittest.TestCase):
     def limited(self, wanted, *revisions):
         """`revisions` are the tools that main had, oldest first."""
