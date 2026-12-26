@@ -416,6 +416,20 @@ def darwin_eval_profile(out, nars=None):
 CERTS = "/etc/ssl/certs/ca-certificates.crt"
 ONLINE_MOUNTS = ["--ro-bind", "/etc/resolv.conf", "/etc/resolv.conf",
                  "--ro-bind", "/etc/ssl", "/etc/ssl"]
+# With REAL_FLAKES_KEEP_PROXY=1, the one part of the caller's environment that
+# networked steps keep: the HTTP proxy, in a container whose only way out it is.
+PROXY_VARIABLES = tuple(name for base in ("http_proxy", "https_proxy", "all_proxy", "no_proxy")
+                        for name in (base, base.upper()))
+
+
+def proxy_env():
+    if os.environ.get("REAL_FLAKES_KEEP_PROXY") != "1":
+        return {}
+    return {name: os.environ[name] for name in PROXY_VARIABLES if name in os.environ}
+
+
+def proxy_setenv():
+    return [arg for name, value in proxy_env().items() for arg in ("--setenv", name, value)]
 
 
 class Dirs:
@@ -525,7 +539,7 @@ class Nix:
             network = ONLINE_MOUNTS + [
                 "--ro-bind", "/usr", "/usr", "--symlink", "usr/lib", "/lib",
                 "--symlink", "usr/lib64", "/lib64", "--symlink", "usr/bin", "/bin",
-                "--setenv", "PATH", "/usr/bin", "--setenv", "NIX_SSL_CERT_FILE", CERTS,
+                "--setenv", "PATH", "/usr/bin", "--setenv", "NIX_SSL_CERT_FILE", CERTS, *proxy_setenv(),
             ]
         return [
             "/usr/bin/bwrap", "--unshare-all", *(["--share-net"] if network else []),
@@ -807,7 +821,7 @@ def native_ifd(data, binary, pid, kind, name, out, system, ifd, stdout, stderr):
     rev, last_modified = (data / "git" / f"{pid}.meta").read_text().split()
     (data / "mirror").mkdir(exist_ok=True)
     env = {"PATH": "/usr/bin:/bin", "HOME": str(ifd), "REAL_FLAKES_FETCH": "1",
-           "REAL_FLAKES_MIRROR": str(data / "mirror"), "REAL_FLAKES_IFD": str(ifd)}
+           "REAL_FLAKES_MIRROR": str(data / "mirror"), "REAL_FLAKES_IFD": str(ifd), **proxy_env()}
     with tempfile.TemporaryDirectory() as report:
         time_file = Path(report, "time")
         cmd = [*prlimit(), *time_command(time_file), str(binary), "eval", str(data / "nars"), system, kind,
@@ -828,7 +842,7 @@ def native_command(data, binary, pid, kind, name, out, system, online=False):
             str(binary), "eval", str(data / "nars"), system, kind, name, str(out),
             str(project), str(data / "git" / f"{pid}.tracked"), rev, last_modified,
         ]
-    network = ["--share-net", *ONLINE_MOUNTS, "--setenv", "REAL_FLAKES_FETCH", "1"] if online else []
+    network = ["--share-net", *ONLINE_MOUNTS, "--setenv", "REAL_FLAKES_FETCH", "1", *proxy_setenv()] if online else []
     return [
         "/usr/bin/bwrap", "--unshare-all", "--die-with-parent", "--new-session", "--clearenv", *network,
         "--ro-bind", "/usr", "/usr", "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64",
@@ -1240,6 +1254,9 @@ def _realize_locked(data, binary, row, project, rev, last_modified, out, result,
                 # Rust's temporary directory falls back to /tmp, which is
                 # short enough for relocated prefixes on macOS too.
                 env = {"PATH": "/usr/bin:/bin", "HOME": str(work)}
+                if mode == "online":
+                    # Never offline, which must reach nothing.
+                    env.update(proxy_env())
                 # The opt-in system store mode, see develop_local.rs.
                 if system_store:
                     env["REAL_FLAKES_SYSTEM_STORE"] = os.environ["REAL_FLAKES_SYSTEM_STORE"]

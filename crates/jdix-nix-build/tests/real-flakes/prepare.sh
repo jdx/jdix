@@ -19,13 +19,23 @@ if [[ ! -f $archive ]]; then
 fi
 # Same release and digest as jdix-nix-runtime's provisioning.
 echo "c4d1aed088f62aa729823cffa3269e880de6ce6102fecb8909f2821eedb2f2eb  $archive" | sha256sum -c - >&2
-binary=$(bash "$here/build.sh")
+# REAL_FLAKES_BINARY: a tool built elsewhere, for a container with no Rust
+# toolchain.
+binary=${REAL_FLAKES_BINARY:-$(bash "$here/build.sh")}
 mkdir -p "$data/git" "$data/nars" "$data/fetch"
 # Git runs without the operator's environment, global or system config,
 # so no credential helper, configured header or prompt can apply.
 home=$(mktemp -d)
 trap 'rm -rf -- "$home"' EXIT
-git=(env -i "PATH=$PATH" "HOME=$home" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
+# REAL_FLAKES_KEEP_PROXY=1 keeps the HTTP proxy, in a container whose only way
+# out it is.
+proxy=()
+if [[ ${REAL_FLAKES_KEEP_PROXY:-} == 1 ]]; then
+    for name in http_proxy https_proxy all_proxy no_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY; do
+        [[ -n ${!name:-} ]] && proxy+=("$name=${!name}")
+    done
+fi
+git=(env -i "PATH=$PATH" "HOME=$home" ${proxy[@]+"${proxy[@]}"} GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
      GIT_TERMINAL_PROMPT=0 git -c core.hooksPath=/dev/null -c protocol.version=2
      -c advice.detachedHead=false -c credential.helper= -c init.defaultBranch=main)
 # Lists a submodule's files if it is checked out, and else its commit.
