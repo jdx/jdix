@@ -138,17 +138,25 @@ impl<'a> Imports<'a> {
 
     /// An empty directory to build in. What an earlier evaluation left under the
     /// name goes, unless this one reads from it, a command that is still going to
-    /// build has it, see [Self::finished], or jdix did not make it.
+    /// build has it, see [Self::finished], it has a finished output, or jdix did not
+    /// make it.
     fn fresh(&self, key: &str, used: &[PathBuf]) -> Result<PathBuf> {
         let local = self.session.root.join("local");
         let names = std::iter::once(String::new()).chain(COPIES.map(|n| format!("-{n}")));
-        let mut works = names.map(|copy| local.join(format!("{PREFIX}{key}{copy}")));
-        let work = works
-            .find(|work| !used.contains(work) && crate::old_builds::is_replaceable(work))
-            .ok_or_else(|| {
-                let first = local.join(format!("{PREFIX}{key}"));
-                Error::msg(format!("{} and its copies are in use", first.display()))
-            })?;
+        let works = names.map(|copy| local.join(format!("{PREFIX}{key}{copy}")));
+        let free: Vec<_> = works
+            .filter(|work| !used.contains(work) && crate::old_builds::is_replaceable(work))
+            .collect();
+        // Whether this build may start is not known yet, and it can fail. So what has a
+        // finished output stays, see [Self::replaced]. If all nine have one, the first goes.
+        let root = &self.session.root;
+        let empty = free
+            .iter()
+            .find(|work| has_output(root, work).is_ok_and(|has_one| !has_one));
+        let work = empty.or(free.first()).cloned().ok_or_else(|| {
+            let first = local.join(format!("{PREFIX}{key}"));
+            Error::msg(format!("{} and its copies are in use", first.display()))
+        })?;
         crate::realise::remove_tree(&work)?;
         crate::fs::private_dir(&work)?;
         // As for a package: this shows that jdix made it.
@@ -271,8 +279,31 @@ impl<'a> Imports<'a> {
         let pin = built.publish(&receipt(work, key))?;
         // Only a warning about a damaged download depends on it.
         let _ = std::fs::write(work.join(FINISHED), "");
+        let old = runtime.read_for::<Local>(identity).ok().flatten();
         runtime.publish_for(identity, &Local::imported(pin, shared))?;
+        if let Some(old) = old
+            && let Err(err) = self.replaced(&old, work)
+        {
+            let message = format!("deleting an old build of {}: {err}", producer.drv_path);
+            session.report.debug(&message);
+        }
         Ok((path, snapshot))
+    }
+
+    /// Delete the directory of `old`, whose output `work` has now, unless a command or
+    /// the record of another output needs it.
+    fn replaced(&self, old: &Local, work: &Path) -> Result<()> {
+        let root = &self.session.root;
+        let name = old.build()?;
+        let dir = root.join("local").join(name);
+        if dir != work
+            && is_import(name)
+            && crate::old_builds::is_replaceable(&dir)
+            && !has_output(root, &dir)?
+        {
+            crate::realise::remove_tree(&dir)?;
+        }
+        Ok(())
     }
 }
 
@@ -296,12 +327,7 @@ pub(crate) fn is_import(name: &str) -> bool {
 /// now. A record can be of another directory by now, and stays then. The caller holds
 /// the runtime lock.
 pub(crate) fn forget(root: &Path, name: &str, work: &Path) -> Result<()> {
-    for entry in std::fs::read_dir(work)? {
-        let file = entry?.file_name();
-        let key = file.to_str().and_then(|file| file.strip_prefix("receipt-"));
-        let Some(key) = key.and_then(|key| key.strip_suffix(".json")) else {
-            continue;
-        };
+    for key in receipts(work)? {
         let identity = format!("import:{key}");
         if let Some(saved) = Runtime::read_in::<Local>(root, &identity)?
             && saved.build()? == name
@@ -347,6 +373,38 @@ impl Finished {
 
 fn receipt(work: &Path, key: &str) -> PathBuf {
     work.join(format!("receipt-{key}.json"))
+}
+
+/// Whether a record in `root` says that its output is in `work`. The caller holds the
+/// runtime lock.
+fn has_output(root: &Path, work: &Path) -> Result<bool> {
+    let name = build_name(work)?;
+    for key in receipts(work)? {
+        if let Some(saved) = Runtime::read_in::<Local>(root, &format!("import:{key}"))?
+            && saved.build()? == name
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The keys of the outputs that are finished in `work`. None if there is no directory.
+fn receipts(work: &Path) -> std::io::Result<Vec<String>> {
+    let entries = match std::fs::read_dir(work) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        entries => entries?,
+    };
+    let mut keys = Vec::new();
+    for entry in entries {
+        let file = entry?.file_name();
+        let key = file.to_str().and_then(|file| file.strip_prefix("receipt-"));
+        keys.extend(
+            key.and_then(|key| key.strip_suffix(".json"))
+                .map(str::to_owned),
+        );
+    }
+    Ok(keys)
 }
 
 fn build_name(work: &Path) -> Result<String> {
