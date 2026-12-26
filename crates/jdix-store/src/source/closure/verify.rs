@@ -1,7 +1,7 @@
 //! Check an installed object against its NAR hash while indexing its tree.
 use super::{ClosureSize, Node};
 use crate::dirs::within;
-use crate::nar::{MAGIC, MAX_DEPTH, MAX_NODES, invalid, padding, write_string};
+use crate::nar::{MAGIC, MAX_DEPTH, MAX_SOURCE_NODES, invalid, padding, write_string};
 use crate::source::{MAX_PATH, MAX_PATH_BYTES};
 use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, open, openat, readlinkat, statat};
 use sha2::{Digest, Sha256};
@@ -46,14 +46,14 @@ pub(super) fn index(
         return Err(invalid("closure object is a symlink"));
     }
     let mut file = File::from(open(root, READ, Mode::empty())?);
-    let entries = below_root.min(MAX_NODES);
+    let entries = below_root.min(MAX_SOURCE_NODES);
     let mut walk = Walk {
         out: Hasher {
             hash: Sha256::new(),
             left: max.bytes,
         },
         entries,
-        over: match below_root < MAX_NODES {
+        over: match below_root < MAX_SOURCE_NODES {
             true => || io::ErrorKind::QuotaExceeded.into(),
             false => limit,
         },

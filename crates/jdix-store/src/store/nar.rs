@@ -1,7 +1,7 @@
 //! [Nix Archive format](https://nix.dev/manual/nix/latest/protocols/nix-archive)
 use super::syncs::Syncs;
 use super::{HashSet, PREFIX, Stage, invalid};
-use crate::nar::{self, MAGIC, MAX_DEPTH, MAX_NODES, Sink, padding, write_string as string};
+use crate::nar::{self, MAGIC, MAX_DEPTH, MAX_SOURCE_NODES, Sink, padding, write_string as string};
 use rustix::fs::{AtFlags, CWD, Timespec, Timestamps, UTIME_OMIT, utimensat};
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
@@ -107,6 +107,8 @@ const SIBLING: &str = "./";
 pub(super) struct Links<'a> {
     pub store: &'a Path,
     pub dependencies: HashSet<&'a str>,
+    /// Most entries that an object to extract may have.
+    pub max_nodes: usize,
     /// Keep every target exactly as signed, without checking or following it.
     pub verbatim: bool,
     /// Require a root symlink's `/nix/store/<dep>` target to be in `dependencies`.
@@ -300,7 +302,7 @@ pub(super) fn extract(
     directories: &mut Vec<PathBuf>,
     syncs: &mut Syncs,
 ) -> io::Result<(Stage, PathBuf)> {
-    let extracted = nar::decode(input, |root| {
+    let extracted = nar::decode(input, links.max_nodes, |root| {
         // Match final path lengths even while staging. Directory roots fill
         // the stage itself. File and symlink roots require one extra path component.
         let suffix = match root {
@@ -413,7 +415,7 @@ pub(super) fn encode(
 ) -> io::Result<()> {
     jdix_core::sealed::wait_until_sealed(path);
     string(out, MAGIC)?;
-    let mut remaining = MAX_NODES - 1;
+    let mut remaining = MAX_SOURCE_NODES - 1;
     encode_node(path, out, 0, &mut remaining, links, shared)
 }
 

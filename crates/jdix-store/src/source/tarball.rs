@@ -25,7 +25,7 @@ pub use zip::nar_from_zip;
 
 /// Per-archive budgets. Both are capped at the store's own limits:
 /// [super::LargeSource::MAX_NAR] (1 GiB on 64-bit, 512 MiB on 32-bit) of NAR
-/// bytes and 400,000 entries. Functions for archives that stay in a file allow
+/// bytes and [Self::MAX_ENTRIES]. Functions for archives that stay in a file allow
 /// [super::LargeSource::MAX_FILE_NAR] instead, and say so.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TarballLimits {
@@ -94,6 +94,10 @@ pub struct TarballWork {
 }
 
 impl TarballLimits {
+    /// Most entries that any archive of a source may have, such as a flake input.
+    /// [Self::default] allows 400,000, as for the archives of a cache.
+    pub const MAX_ENTRIES: usize = 1_000_000;
+
     /// Like [nar_from_tarball], and also add to `work` what was unpacked,
     /// so that a caller can charge a refused archive to a shared limit.
     pub fn unpack_tarball(
@@ -772,7 +776,7 @@ impl Tree {
             top: None,
             limits: TarballLimits {
                 nar_bytes: limits.nar_bytes.min(most),
-                entries: limits.entries.min(nar::MAX_NODES),
+                entries: limits.entries.min(nar::MAX_SOURCE_NODES),
             },
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             spool: None,

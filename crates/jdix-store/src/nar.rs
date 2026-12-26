@@ -55,7 +55,12 @@ pub(crate) fn sibling(target: &[u8], depth: usize) -> Option<usize> {
 }
 
 pub(crate) const MAGIC: &[u8] = b"nix-archive-1";
+/// Most entries of an object in the shared store or from a cache, of a fixed output
+/// and of a build output that evaluation reads.
 pub(crate) const MAX_NODES: usize = 400_000;
+/// Most entries of a source, such as a flake input. A build can copy it to its own
+/// store, so whatever checks or reads a tree there allows as many.
+pub(crate) const MAX_SOURCE_NODES: usize = crate::source::TarballLimits::MAX_ENTRIES;
 pub(crate) const MAX_DEPTH: usize = 64;
 
 pub(crate) fn padding(len: u64) -> &'static [u8] {
@@ -98,11 +103,12 @@ struct Archive<R> {
 
 pub(crate) fn decode<R: Read, S: Sink<R>>(
     input: R,
+    max_nodes: usize,
     start: impl FnOnce(Root) -> io::Result<S>,
 ) -> io::Result<S> {
     let mut archive = Archive {
         input,
-        remaining: MAX_NODES,
+        remaining: max_nodes,
     };
     archive.expect(MAGIC)?;
     let mut buf = [0; 16];

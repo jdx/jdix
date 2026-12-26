@@ -223,7 +223,7 @@ fn only_an_unusable_response_has_a_warning() {
         (inputs, cache.0.borrow().len())
     };
     let over_limit = format!(
-        "source archive content exceeds size limit (limits: {} and 400,000 entries for one input, \
+        "source archive content exceeds size limit (limits: {} and 1,000,000 entries for one input, \
          {} GiB and 2,000,000 entries for all inputs)",
         if LargeSource::MAX_NAR == 1 << 30 {
             "1 GiB"
@@ -775,32 +775,233 @@ fn fetch_tree(
     found
 }
 
+// One archive holds at most this many entries. All labels together have twice as many.
+const MOST: usize = 1_000_000;
+
+fn unavailable_tree(nar: &[u8], copies: usize, reason: &str) {
+    let hash = nar_hash(nar);
+    for found in fetch_tree(&tree_lock(&hash, copies), &hash, nar) {
+        let found = found.unwrap();
+        assert_eq!(found.len(), copies, "{found:?}");
+        assert!(found["tree0"].contains(reason), "{found:?}");
+    }
+}
+
 #[test]
 fn a_cached_tree_over_an_entry_limit_is_unavailable() {
-    // One archive holds at most 400,000 entries. All labels together have
-    // 2,000,000, so six labels leave fewer for a source that they share.
-    let limit = 400_000;
-    for (nar, copies) in [(wide(limit), 1), (wide(limit - 1), 6)] {
-        let hash = nar_hash(&nar);
-        let lock = tree_lock(&hash, copies);
-        for found in fetch_tree(&lock, &hash, &nar) {
-            let found = found.unwrap();
-            assert_eq!(found.len(), copies, "{found:?}");
-            assert!(found["tree0"].contains("entry limit"), "{found:?}");
-        }
-    }
-    let full = wide(limit - 1);
+    unavailable_tree(&wide(MOST), 1, "entry limit");
+}
+
+#[test]
+fn labels_that_share_a_tree_divide_the_entries() {
+    unavailable_tree(&wide(399_999), 6, "entry limit");
+}
+
+#[test]
+fn a_cached_tree_with_the_most_entries_does_not_take_the_room_of_the_others() {
+    let full = wide(MOST - 1);
     let hash = nar_hash(&full);
     for found in fetch_tree(&tree_lock(&hash, 1), &hash, &full) {
         assert!(found.unwrap().is_empty());
     }
+    // Two would leave nothing for the third input.
+    unavailable_tree(
+        &full,
+        2,
+        "1000000 entries, too much beside the other inputs",
+    );
+}
+
+#[test]
+fn one_of_two_large_trees_still_fits() {
+    // Four labels use each tree. Together they are over the total, and one is not.
+    let trees = [wide(410_000), wide(410_001)];
+    let hashes = trees.each_ref().map(|nar| nar_hash(nar));
+    let cache = MemoryCache::default();
+    let mut lock: Value = serde_json::from_str(&tree_lock(&hashes[0], 8)).unwrap();
+    for index in 4..8 {
+        lock["nodes"][format!("tree{index}")]["locked"]["narHash"] = json!(hashes[1]);
+    }
+    let lib = nar_from_files([("flake.nix", LIB_FLAKE, false)]).unwrap();
+    cache.0.borrow_mut().insert(nar_hash(&lib), lib);
+    cache.0.borrow_mut().extend(hashes.into_iter().zip(trees));
+    let lock = lock.to_string();
+    let send = serve(|| Err(io::Error::other("the entries are cached")));
+    let found = FetchedSources::fetch_available(&lock, digest(&lock), &cache, send).unwrap();
+    let missing: Vec<_> = found.unavailable().keys().cloned().collect();
+    assert_eq!(missing.len(), 4, "{:?}", found.unavailable());
+    let first = missing[0] == "tree0";
+    let labels = if first { 0..4 } else { 4..8 };
+    assert_eq!(
+        missing,
+        labels.map(|i| format!("tree{i}")).collect::<Vec<_>>()
+    );
+    // Evaluation can read the other one.
+    let kept = found.source(if first { "tree4" } else { "tree0" }).unwrap();
+    assert!(kept.entries().count() > 400_000);
+}
+
+// A tarball that unpacks to [wide] with this many directories.
+fn wide_tar(children: usize) -> Vec<u8> {
+    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    let mut tar = tar::Builder::new(&mut gz);
+    for index in 0..children {
+        let mut header = tar::Header::new_ustar();
+        header.set_entry_type(tar::EntryType::Directory);
+        header.set_mode(0o755);
+        header.set_size(0);
+        header.set_mtime(0);
+        header.set_path(format!("top/{index:06}/")).unwrap();
+        header.set_cksum();
+        tar.append(&header, io::empty()).unwrap();
+    }
+    tar.finish().unwrap();
+    drop(tar);
+    gz.finish().unwrap()
+}
+
+#[test]
+fn large_trees_never_take_the_room_of_others_on_any_run() {
+    // The labels per tree, its size, whether the cache has it, and whether it has room.
+    // The large ones come first, and only one fits. What works must work on each run.
+    let trees = [
+        ("tree0", 1, 450_000, false, true),
+        ("tree1", 1, 450_001, false, false),
+        ("tree2", 4, 25_000, false, true),
+        ("tree3", 14, 100_000, true, true),
+    ];
+    let cache = MemoryCache::default();
+    let (mut lost, mut tars) = (Vec::new(), BTreeMap::new());
+    let locked = trees.map(|(repo, labels, size, cached, fits)| {
+        let nar = wide(size - 1);
+        let hash = nar_hash(&nar);
+        if !fits {
+            lost.extend((0..labels).map(|label| format!("{repo}-{label}")));
+        }
+        if cached {
+            cache.0.borrow_mut().insert(hash.clone(), nar);
+        } else {
+            tars.insert(repo, wide_tar(size - 1));
+        }
+        (repo, labels, hash)
+    });
+    let lock = trees_lock(&locked);
+    for run in 1..=3 {
+        let send = |request: &Request<'_>| -> Response {
+            let (_, tar) = tars
+                .iter()
+                .find(|(repo, _)| request.url.contains(&format!("/{repo}/")))
+                .unwrap();
+            Ok(Box::new(io::Cursor::new(tar.clone())))
+        };
+        let found = FetchedSources::fetch_available(&lock, digest(&lock), &cache, send);
+        let found = found.unwrap();
+        let missing: Vec<_> = found.unavailable().keys().cloned().collect();
+        assert_eq!(missing, lost, "run {run}: {:?}", found.unavailable());
+    }
+}
+
+// A lock with this many labels for each tree, which has the name of its repository.
+fn trees_lock(trees: &[(&str, usize, String)]) -> String {
+    let mut nodes = json!({"root": {"inputs": {}}});
+    for (repo, labels, hash) in trees {
+        for label in 0..*labels {
+            let name = format!("{repo}-{label}");
+            let mut node = json!({"flake": false});
+            node["original"] = json!({"type": "github", "owner": "demo", "repo": repo});
+            node["locked"] = node["original"].clone();
+            node["locked"]["rev"] = json!(REV);
+            node["locked"]["narHash"] = json!(hash);
+            nodes["root"]["inputs"][&name] = json!(name);
+            nodes[&name] = node;
+        }
+    }
+    json!({"version": 7, "root": "root", "nodes": nodes}).to_string()
+}
+
+// Limits with zeros left out: a tree with more than 400 entries is a large one.
+const SMALL: Accept<'static> = Accept {
+    entries: 2_000,
+    ordinary_entries: 400,
+    ..Accept::AVAILABLE
+};
+
+#[test]
+fn a_large_tree_works_from_download_to_evaluation() {
+    let mut gone = gone_node();
+    gone["flake"] = json!(false);
+    gone["locked"]["narHash"] = json!(nar_hash(&wide(699)));
+    let lock = lock_with(gone);
+    let tar = wide_tar(699);
+    let cache = MemoryCache::default();
+    let declared = format!("{DECLARED} flake = false;");
+    let name = r#"if builtins.pathExists (inputs.gone + "/000698") then "all" else throw "cut""#;
+    let mut plans = Vec::new();
+    for downloads in [2, 0] {
+        let send = serve(|| Ok(Box::new(io::Cursor::new(tar.clone()))));
+        let inputs =
+            FetchedSources::fetch_inner(&lock, digest(&lock), &cache, SMALL, 0, send).unwrap();
+        assert!(
+            inputs.unavailable().is_empty(),
+            "{:?}",
+            inputs.unavailable()
+        );
+        assert_eq!(inputs.downloads(), downloads);
+        plans.push(evaluate(&inputs, &declared, name).unwrap());
+    }
+    assert_eq!(plans[0], plans[1]);
+}
+
+#[test]
+fn a_large_tree_that_waited_in_vain_has_a_warning() {
+    // The others are downloaded after it and leave nothing.
+    let sizes = [("a", 1, 410), ("b", 5, 82)];
+    let trees = sizes.map(|(repo, labels, size)| (repo, labels, nar_hash(&wide(size - 1))));
+    let lock = trees_lock(&trees);
+    let send = |request: &Request<'_>| -> Response {
+        let size = if request.url.contains("/a/") { 410 } else { 82 };
+        Ok(Box::new(io::Cursor::new(wide_tar(size - 1))))
+    };
+    let accept = Accept {
+        entries: 410,
+        ..SMALL
+    };
+    let cache = MemoryCache::default();
+    let inputs =
+        FetchedSources::fetch_inner(&lock, digest(&lock), &cache, accept, 0, send).unwrap();
+    assert_eq!(inputs.unavailable().keys().collect::<Vec<_>>(), ["a-0"]);
+    assert_eq!(inputs.warnings().into_keys().collect::<Vec<_>>(), ["a-0"]);
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_tree_that_is_dropped_gives_its_open_file_back() {
+    // "a" waits for the others and "b" does not fit, so "c" can have the only file. What
+    // "b" cost then leaves too little for "a".
+    let cache = super::FileCache(tempfile::tempdir().unwrap());
+    let trees = [("a", 1, 410), ("b", 2, 300), ("c", 1, 10)].map(|(repo, labels, size)| {
+        let nar = wide(size - 1);
+        let hash = nar_hash(&nar);
+        cache.store(&hash, &nar).unwrap();
+        (repo, labels, hash)
+    });
+    let lock = trees_lock(&trees);
+    let accept = Accept {
+        entries: 500,
+        ..SMALL
+    };
+    let send = serve(|| Err(io::Error::other("the entries are cached")));
+    let inputs =
+        FetchedSources::fetch_inner(&lock, digest(&lock), &cache, accept, 1, send).unwrap();
+    assert_eq!(inputs.labels().collect::<Vec<_>>(), ["c-0"]);
+    assert!(!inputs.nars[inputs.labels["c-0"]].is_resident());
 }
 
 #[test]
 fn a_cached_tree_that_is_wrong_is_not_over_a_limit() {
     // Too many entries do not excuse other bytes than the pinned ones.
     let wrong = sri(b"other bytes");
-    let mut cases = vec![(wide(400_000), wrong)];
+    let mut cases = vec![(wide(MOST), wrong)];
     // The depth limit and malformed data past many entries stay errors.
     let deep = nested(65);
     let mut trailing = wide(3);

@@ -36,7 +36,9 @@ impl FetchedSources {
     /// gives, the narinfo for that path is signed by one of `client`'s keys
     /// with that NAR hash and without references, and the downloaded NAR has
     /// that hash. A path the binary cache lacks is an error. The limits of
-    /// [Self::fetch] apply.
+    /// [Self::fetch] for one input apply. Of an input with more than 400,000 entries,
+    /// only 400,000 count here, and its bytes once, so the stored trees can be over the
+    /// limits for all inputs. The fetch that follows enforces those.
     ///
     /// A missing path is refused if a `git` node of the same lock has its
     /// `narHash` and a `lastModified` or `revCount`. The stored tree would
@@ -56,7 +58,7 @@ impl FetchedSources {
         Ok(substitute(lock, lock_sha256, cache, client, budget, false, fetch)?.0)
     }
 
-    /// Like [Self::substitute_paths], but keep going past a path that cannot
+    /// Like [Self::substitute_paths], with the same limits, but keep going past a path that cannot
     /// be had: the binary cache lacks it, a transfer fails, or it is over a
     /// size or entry limit. Return the reason for each, by node label. A lock
     /// may also hold nodes that this crate does not support.
@@ -214,7 +216,7 @@ pub(super) fn substitute<R: Read>(
             Err(err) => Err(err),
         };
         let found = found.and_then(|archive| {
-            if budget.keep(&archive, archive.entries(), labels.len()) {
+            if budget.keep_stored(&archive, archive.entries(), labels.len()) {
                 Ok(archive)
             } else {
                 let most = LargeSource::MAX_NAR;

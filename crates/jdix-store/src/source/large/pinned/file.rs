@@ -251,7 +251,13 @@ impl TarballLimits {
             };
             // The fetch budget, as for an archive in memory. Indexing for
             // evaluation applies the stricter link limit.
-            let scan = match Scan::decode(&mut input, max, RootPolicy::Directory, true) {
+            let scan = match Scan::decode(
+                &mut input,
+                max,
+                RootPolicy::Directory,
+                true,
+                self.max_nodes(),
+            ) {
                 // Report too many entries only for the pinned archive.
                 Err(limit) if LimitExceeded::is_in(&limit) && !input.failed && !input.oversized => {
                     input.drain().map(|()| Err(limit))

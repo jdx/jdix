@@ -6,20 +6,30 @@ use jdix_store::source::{LargeSource, PinnedArchive, TarballLimits};
 /// The size of the smallest archive, an empty directory.
 const MIN_NAR: usize = 96;
 
+/// From this many entries on, an input is a *large* one as well.
+pub(super) const ORDINARY_ENTRIES: usize = 400_000;
+
 /// What is left for the inputs that follow.
 ///
-/// An input over [LargeSource::MAX_NAR] stays in a file and is a *large* one. The
+/// An input over [LargeSource::MAX_NAR] stays in a file and is a *large* one. So is
+/// one with more than [ORDINARY_ENTRIES], wherever it is. The
 /// others come first: a project may do without a large input, so that input must not
-/// take what a needed one has to have. A large one therefore costs the others only
-/// what a refused input costs, and has to fit into what they leave
-/// ([Self::reserve], [Self::admit]).
+/// take what a needed one has to have. One that is large by its size therefore costs the
+/// others only what a refused input costs. One that is large by its entries costs them
+/// nothing, so that it makes no difference whether it is in the cache already. Both have
+/// to fit into what the others leave ([Self::reserve], [Self::admit]).
 pub(super) struct Budget {
     nar_bytes: usize,
     entries: usize,
     /// The size from which an input is a large one.
     ordinary: usize,
+    /// The most entries of an input that is not a large one.
+    pub(super) ordinary_entries: usize,
     /// What may still be unpacked for large inputs, whether or not they fit.
     large: usize,
+    /// How many entries downloads that are large by them may still have, whether or not
+    /// they fit.
+    large_entries: usize,
     /// What large inputs cost the others until [Self::settle].
     reserved: Work,
 }
@@ -52,18 +62,20 @@ impl Budget {
             nar_bytes,
             entries,
             ordinary,
+            ordinary_entries: ORDINARY_ENTRIES,
             large: nar_bytes,
+            large_entries: entries,
             reserved: Work::default(),
         }
     }
 
     /// The limits of the next input, which `copies` labels share. Each input
     /// also keeps to the store's bounds for one archive (LargeSource::MAX_NAR,
-    /// 400,000 entries).
+    /// TarballLimits::MAX_ENTRIES).
     pub(super) fn limits(&self, copies: usize) -> TarballLimits {
         TarballLimits {
             nar_bytes: (self.nar_bytes / copies).min(self.ordinary),
-            entries: (self.entries / copies).min(TarballLimits::default().entries),
+            entries: (self.entries / copies).min(TarballLimits::MAX_ENTRIES),
         }
     }
 
@@ -77,8 +89,35 @@ impl Budget {
     pub(super) fn cached_limits(&self, copies: usize) -> TarballLimits {
         let mut limits = self.limits(copies);
         let entries = self.entries + self.reserved.entries;
-        limits.entries = (entries / copies).min(TarballLimits::default().entries);
+        limits.entries = (entries / copies).min(TarballLimits::MAX_ENTRIES);
         self.limits_with(self.nar_bytes + self.reserved.bytes, limits, copies)
+    }
+
+    /// The limits to read an input with that has `limits`. A `cached` one may be read
+    /// whatever is left, to see whether it is a large one. For a download, what large
+    /// inputs have only reserved counts as free, because they may not get it. The cost of
+    /// an input that is refused still follows from `limits`.
+    pub(super) fn read_limits(
+        &self,
+        limits: TarballLimits,
+        copies: usize,
+        cached: bool,
+    ) -> TarballLimits {
+        let entries = match (limits.entries, cached) {
+            (0, _) => 0,
+            (_, true) => TarballLimits::MAX_ENTRIES,
+            (_, false) => ((self.entries + self.reserved.entries) / copies)
+                .min(self.large_entries.max(self.ordinary_entries)),
+        };
+        TarballLimits {
+            entries: entries.min(TarballLimits::MAX_ENTRIES),
+            ..limits
+        }
+    }
+
+    /// Count a download that is large by its entries.
+    pub(super) fn downloaded_large(&mut self, entries: usize) {
+        self.large_entries = self.large_entries.saturating_sub(entries);
     }
 
     fn limits_with(&self, left: usize, limits: TarballLimits, copies: usize) -> TarballLimits {
@@ -93,7 +132,7 @@ impl Budget {
     }
 
     pub(super) fn is_large(&self, archive: &PinnedArchive) -> bool {
-        self.is_large_size(archive.nar_size())
+        self.is_large_size(archive.nar_size()) || archive.entries() > self.ordinary_entries
     }
 
     pub(super) fn is_large_size(&self, nar_size: usize) -> bool {
@@ -124,9 +163,13 @@ impl Budget {
     /// Set aside what a large input costs the others, until [Self::settle].
     pub(super) fn reserve(&mut self, archive: &PinnedArchive, copies: usize) {
         self.large = self.large.saturating_sub(archive.nar_size());
+        let most = self.limits(copies);
         let cost = Work {
-            bytes: self.limits(copies).nar_bytes,
-            entries: archive.entries().min(self.entries),
+            bytes: archive.nar_size().min(most.nar_bytes),
+            entries: archive
+                .entries()
+                .min(most.entries)
+                .min(self.ordinary_entries),
         };
         self.charge(cost);
         self.reserved.bytes += cost.bytes;
@@ -161,6 +204,26 @@ impl Budget {
         true
     }
 
+    /// Like [Self::keep], for an input that is only stored for now, in any order. A
+    /// large one costs the others what a refused one does: [Self::admit] checks later
+    /// whether all of them fit.
+    #[must_use]
+    pub(super) fn keep_stored(
+        &mut self,
+        archive: &PinnedArchive,
+        entries: usize,
+        copies: usize,
+    ) -> bool {
+        if entries <= self.ordinary_entries {
+            return self.keep(archive, entries, copies);
+        }
+        self.charge(Work {
+            bytes: archive.nar_size(),
+            entries,
+        });
+        true
+    }
+
     /// Charge an input that gave no archive.
     pub(super) fn waste(&mut self, work: Work) {
         self.charge(work);
@@ -171,6 +234,8 @@ impl Budget {
     /// ordinary one can: no more than if it had been refused at that size.
     pub(super) fn waste_read(&mut self, limits: TarballLimits, mut work: Work, received: usize) {
         let read = work.bytes.max(received);
+        // It may have been read with [Self::read_limits].
+        work.entries = work.entries.min(limits.entries);
         if limits.nar_bytes > self.ordinary {
             if read > self.ordinary {
                 self.large = self.large.saturating_sub(read);
@@ -198,9 +263,13 @@ impl Budget {
         self.charge(work);
     }
 
+    // For an input that is not kept. It costs the others no more entries than an
+    // ordinary one can.
     fn charge(&mut self, work: Work) {
         self.nar_bytes = self.nar_bytes.saturating_sub(work.bytes);
-        self.entries = self.entries.saturating_sub(work.entries);
+        self.entries = self
+            .entries
+            .saturating_sub(work.entries.min(self.ordinary_entries));
     }
 }
 
@@ -244,8 +313,10 @@ mod tests {
 
     #[test]
     fn a_failed_input_lowers_what_the_next_ones_may_use() {
-        let one = TarballLimits::default();
-        let mut budget = Budget::new(one.nar_bytes * 10, one.entries + 5);
+        let one = Budget::new(usize::MAX, usize::MAX).limits(1);
+        // One that may have more entries than an ordinary input costs no more.
+        assert!(one.entries > ORDINARY_ENTRIES);
+        let mut budget = Budget::new(one.nar_bytes * 10, ORDINARY_ENTRIES + 5);
         budget.waste(Work::all(budget.limits(1)));
         assert_eq!(budget.limits(1).entries, 5);
         assert_eq!(budget.limits(1).nar_bytes, one.nar_bytes);
@@ -300,6 +371,56 @@ mod tests {
             let left = if fits { (0, 0) } else { (nar_bytes, entries) };
             assert_eq!((budget.nar_bytes, budget.entries), left);
         }
+    }
+
+    #[test]
+    fn a_large_input_that_is_only_stored_leaves_room_for_the_others() {
+        let nar = jdix_store::source::nar_from_files([]).unwrap();
+        let hash = jdix_store::source::nar_hash(&nar);
+        let archive = TarballLimits::default().verify_nar(nar, &hash).unwrap();
+        // The large one comes first, and all together are over the total.
+        for (large, copies) in [(900_000, 1), (ORDINARY_ENTRIES + 1, 2)] {
+            let mut budget = Budget::new(usize::MAX, 4 * ORDINARY_ENTRIES);
+            assert!(budget.keep_stored(&archive, large, copies));
+            for _ in 0..3 {
+                assert!(budget.keep_stored(&archive, ORDINARY_ENTRIES, 1));
+            }
+            assert_eq!(budget.entries, 0);
+            assert!(!budget.keep_stored(&archive, 1, 1));
+        }
+    }
+
+    #[test]
+    fn a_large_input_may_be_read_into_what_others_reserved() {
+        let nar = jdix_store::source::nar_from_files([]).unwrap();
+        let hash = jdix_store::source::nar_hash(&nar);
+        let archive = TarballLimits::default().verify_nar(nar, &hash).unwrap();
+        let mut budget = Budget::new(usize::MAX, 10);
+        budget.reserve(&archive, 1);
+        let limits = budget.limits(3);
+        assert_eq!(limits.entries, 3);
+        assert_eq!(budget.read_limits(limits, 1, false).entries, 10);
+        assert_eq!(budget.read_limits(limits, 3, false).entries, 3);
+        // One that is refused after that costs the others what `limits` allow.
+        let work = Work {
+            bytes: 0,
+            entries: 10,
+        };
+        budget.waste_read(limits, work, 0);
+        assert_eq!(budget.entries, 6);
+        // Large downloads have an end of their own.
+        let mut budget = Budget::new(usize::MAX, 2_000_000);
+        let read = |budget: &Budget| budget.read_limits(budget.limits(1), 1, false).entries;
+        for left in [1_000_000, 1_000_000, ORDINARY_ENTRIES, ORDINARY_ENTRIES] {
+            assert_eq!(read(&budget), left);
+            budget.downloaded_large(900_000);
+        }
+        // They cost the others nothing.
+        assert_eq!(budget.limits(1).entries, 1_000_000);
+        // With nothing left for the others, no more is read.
+        budget.entries = 0;
+        let limits = budget.limits(1);
+        assert_eq!(budget.read_limits(limits, 1, true).entries, 0);
     }
 
     #[test]

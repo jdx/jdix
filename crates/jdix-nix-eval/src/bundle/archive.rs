@@ -12,7 +12,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 // Bounds the indexes of consulted closure objects, at about 150 bytes per
-// entry. One object can have at most 400,000 entries.
+// entry. One object can have as many.
 const MAX_CLOSURE_ENTRIES: usize = 1_000_000;
 
 // Imported closures borrow their syntax until evaluation ends. Only populate

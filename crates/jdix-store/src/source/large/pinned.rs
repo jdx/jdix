@@ -124,6 +124,15 @@ impl TarballLimits {
         Ok((archive, nar_hash, flat_digest))
     }
 
+    // Where to stop reading an archive that has too many entries for any use. One
+    // over a smaller budget is refused after it was read.
+    pub(super) fn max_nodes(self) -> usize {
+        match self.entries <= nar::MAX_NODES {
+            true => nar::MAX_NODES,
+            false => nar::MAX_SOURCE_NODES,
+        }
+    }
+
     // The caller has checked the size against LargeSource::MAX_NAR.
     fn checked_archive(
         self,
@@ -136,6 +145,7 @@ impl TarballLimits {
             nar.len(),
             policy,
             false,
+            self.max_nodes(),
         )?;
         let nar_size = nar.len();
         self.pinned(Data::Memory(nar), scan, nar_size, digest)
@@ -148,7 +158,7 @@ impl TarballLimits {
         nar_size: usize,
         digest: [u8; 32],
     ) -> io::Result<PinnedArchive> {
-        if scan.entries.len() > self.entries.min(nar::MAX_NODES) {
+        if scan.entries.len() > self.entries.min(nar::MAX_SOURCE_NODES) {
             return Err(nar::too_large("source archive exceeds entry limit"));
         }
         Ok(PinnedArchive {

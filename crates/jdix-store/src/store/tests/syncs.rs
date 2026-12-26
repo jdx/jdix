@@ -36,6 +36,7 @@ impl Test {
 
     fn links(&self) -> nar::Links<'_> {
         nar::Links {
+            max_nodes: crate::nar::MAX_NODES,
             store: &self.store,
             dependencies: HashSet::new(),
             verbatim: true,
