@@ -299,8 +299,10 @@ const DATA: u64 = 22;
 const STRINGS: u64 = 35;
 
 /// The most fields of a definition, and the most definitions for a kind of
-/// block. LLVM has a few dozen. A few bits can use a definition again, so the
-/// time is only in proportion to the file with a limit.
+/// block, in one block, and of kinds of blocks with any. LLVM has a few dozen.
+/// A few bits can use a definition again, so the time is only in proportion to
+/// the file with a limit. A definition also takes much more memory than its
+/// bits.
 const FIELDS: usize = 64;
 const SHAPES: usize = 256;
 /// Modules hold functions, which hold constants and metadata.
@@ -456,10 +458,12 @@ impl<'a> Walk<'a> {
                 2 => {
                     let shape = self.shape()?;
                     if id == BLOCK_INFO {
+                        (self.shapes.len() <= SHAPES).then_some(())?;
                         let shapes = self.shapes.entry(about?).or_default();
                         (shapes.len() < SHAPES).then_some(())?;
                         Rc::make_mut(shapes).push(shape);
                     } else {
+                        (own.len() < SHAPES).then_some(())?;
                         own.push(shape);
                     }
                 }

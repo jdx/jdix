@@ -441,6 +441,21 @@ fn bitcode_refuses_what_it_cannot_read() {
         }),
     );
     refused(
+        "many definitions in a block",
+        block(&|bits| (0..257).for_each(|_| bits.define(9, &[(4, None)]))),
+    );
+    refused(
+        "definitions for many kinds of blocks",
+        block(&|bits| {
+            bits.block(4, 0, |bits| {
+                for kind in 0..258 {
+                    bits.record(1, &[1000 + kind]);
+                    bits.define(9, &[(4, None)]);
+                }
+            });
+        }),
+    );
+    refused(
         "a definition for no block",
         block(&|bits| {
             bits.block(4, 0, |bits| bits.define(9, &[(4, None)]));
