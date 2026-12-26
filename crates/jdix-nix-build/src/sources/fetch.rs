@@ -501,6 +501,9 @@ impl FetchedSources {
             } else {
                 (budget.limits(copies), LargeSource::MAX_NAR)
             };
+            // What the input costs the others if it is refused, and what it may read.
+            let share = limits;
+            let limits = budget.read_limits(share, copies);
             // Without [SourceCache::open_file] an entry comes as a stream, which
             // is read into memory. One that is too large for that is a miss.
             let stream = in_file && matches!(cached, Some(Ok(cache::Cached::Reader(_))));
@@ -526,7 +529,7 @@ impl FetchedSources {
             let mut unstored = None;
             let found = if let Some(found) = cached {
                 found
-            } else if let Err(err) = check_room(limits, shared[0]) {
+            } else if let Err(err) = check_room(share, shared[0]) {
                 Err(err)
             } else {
                 match &pin.location {
@@ -657,7 +660,7 @@ impl FetchedSources {
                     if let Some(label) = broken
                         && err.is_limit()
                         && unstored.is_none()
-                        && limits.nar_bytes < most
+                        && share.nar_bytes < most
                     {
                         err = err.with_note(&format!(
                             "the connection for source node {label:?} broke off, and what was \
@@ -674,11 +677,11 @@ impl FetchedSources {
                         _ => return Err(err.into()),
                     };
                     if let Some(size) = unstored {
-                        budget.waste_read(limits, size, received.get());
+                        budget.waste_read(share, size, received.get());
                     } else if err.is_limit() {
-                        budget.waste_limits(allowance(limits, file), received.get());
+                        budget.waste_limits(allowance(share, file), received.get());
                     } else {
-                        budget.waste_read(limits, work, received.get());
+                        budget.waste_read(share, work, received.get());
                         if matches!(err.error(), BuildError::Fetch { .. })
                             && work.bytes > received.get()
                         {
@@ -736,7 +739,7 @@ impl FetchedSources {
                 };
                 budget.waste(Work {
                     bytes: archive.nar_size(),
-                    entries: count,
+                    entries: count.min(share.entries),
                 });
                 for label in shared {
                     if answered.get() {

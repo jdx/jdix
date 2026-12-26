@@ -813,6 +813,32 @@ fn a_cached_tree_with_the_most_entries_does_not_take_the_room_of_the_others() {
 }
 
 #[test]
+fn one_of_two_large_trees_still_fits() {
+    // Four labels use each tree. Together they are over the total, and one is not.
+    let trees = [wide(410_000), wide(410_001)];
+    let hashes = trees.each_ref().map(|nar| nar_hash(nar));
+    let cache = MemoryCache::default();
+    let mut lock: Value = serde_json::from_str(&tree_lock(&hashes[0], 8)).unwrap();
+    for index in 4..8 {
+        lock["nodes"][format!("tree{index}")]["locked"]["narHash"] = json!(hashes[1]);
+    }
+    let lib = nar_from_files([("flake.nix", LIB_FLAKE, false)]).unwrap();
+    cache.0.borrow_mut().insert(nar_hash(&lib), lib);
+    cache.0.borrow_mut().extend(hashes.into_iter().zip(trees));
+    let lock = lock.to_string();
+    let send = serve(|| Err(io::Error::other("the entries are cached")));
+    let found = FetchedSources::fetch_available(&lock, digest(&lock), &cache, send).unwrap();
+    let missing: Vec<_> = found.unavailable().keys().cloned().collect();
+    assert_eq!(missing.len(), 4, "{:?}", found.unavailable());
+    let first = missing[0] == "tree0";
+    let labels = if first { 0..4 } else { 4..8 };
+    assert_eq!(
+        missing,
+        labels.map(|i| format!("tree{i}")).collect::<Vec<_>>()
+    );
+}
+
+#[test]
 fn a_cached_tree_that_is_wrong_is_not_over_a_limit() {
     // Too many entries do not excuse other bytes than the pinned ones.
     let wrong = sri(b"other bytes");

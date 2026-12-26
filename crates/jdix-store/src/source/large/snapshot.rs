@@ -120,14 +120,15 @@ impl SourceSnapshot {
 
     /// Rebuild a bounded index borrowing the immutable snapshot. Capture
     /// already enforced the large archive byte limit and hashed these bytes.
-    /// The index holds offsets of link targets, not copies of them.
+    /// The index holds offsets of link targets, not copies of them. A captured output
+    /// has fewer entries than a source may have.
     pub fn index(&self) -> io::Result<LargeSource<'_>> {
         VerifiedSource::index(
             &self.nar,
             self.digest,
             self.nar.len(),
             RootPolicy::Output,
-            crate::nar::MAX_NODES,
+            crate::nar::MAX_SOURCE_NODES,
         )
         .map(LargeSource::untraced)
     }

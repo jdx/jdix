@@ -85,6 +85,20 @@ impl Budget {
         self.limits_with(self.nar_bytes + self.reserved.bytes, limits, copies)
     }
 
+    /// The limits to read an input with that has `limits`. Large inputs have only
+    /// reserved a part of the entries, and maybe do not get it, so another large one may
+    /// be read into that part. Its cost still follows from `limits`.
+    pub(super) fn read_limits(&self, limits: TarballLimits, copies: usize) -> TarballLimits {
+        if limits.entries == 0 {
+            return limits;
+        }
+        let entries = (self.entries + self.reserved.entries) / copies;
+        TarballLimits {
+            entries: entries.min(TarballLimits::MAX_ENTRIES),
+            ..limits
+        }
+    }
+
     fn limits_with(&self, left: usize, limits: TarballLimits, copies: usize) -> TarballLimits {
         // What is left now cannot grow, so a larger input could never fit.
         let most = (left / copies)
@@ -196,6 +210,8 @@ impl Budget {
     /// ordinary one can: no more than if it had been refused at that size.
     pub(super) fn waste_read(&mut self, limits: TarballLimits, mut work: Work, received: usize) {
         let read = work.bytes.max(received);
+        // It may have been read with [Self::read_limits].
+        work.entries = work.entries.min(limits.entries);
         if limits.nar_bytes > self.ordinary {
             if read > self.ordinary {
                 self.large = self.large.saturating_sub(read);
@@ -348,6 +364,30 @@ mod tests {
             assert_eq!(budget.entries, 0);
             assert!(!budget.keep_stored(&archive, 1, 1));
         }
+    }
+
+    #[test]
+    fn a_large_input_may_be_read_into_what_others_reserved() {
+        let nar = jdix_store::source::nar_from_files([]).unwrap();
+        let hash = jdix_store::source::nar_hash(&nar);
+        let archive = TarballLimits::default().verify_nar(nar, &hash).unwrap();
+        let mut budget = Budget::new(usize::MAX, 10);
+        budget.reserve(&archive, 1);
+        let limits = budget.limits(3);
+        assert_eq!(limits.entries, 3);
+        assert_eq!(budget.read_limits(limits, 1).entries, 10);
+        assert_eq!(budget.read_limits(limits, 3).entries, 3);
+        // One that is refused after that costs the others what `limits` allow.
+        let work = Work {
+            bytes: 0,
+            entries: 10,
+        };
+        budget.waste_read(limits, work, 0);
+        assert_eq!(budget.entries, 6);
+        // With nothing left for the others, no more is read.
+        budget.entries = 0;
+        let limits = budget.limits(1);
+        assert_eq!(budget.read_limits(limits, 1).entries, 0);
     }
 
     #[test]

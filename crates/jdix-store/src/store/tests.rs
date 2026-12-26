@@ -2470,6 +2470,22 @@ fn install_source_verbatim_preserves_interior_links_and_rejects_root_links() {
 }
 
 #[test]
+fn a_publication_keeps_to_the_entry_limit_it_is_given() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = temp.path().canonicalize().unwrap().join("store");
+    fs::DirBuilder::new().mode(0o700).create(&store).unwrap();
+    let bytes = crate::source::nar_from_files([("a/b", &b""[..], false)]).unwrap();
+    let digest: [u8; 32] = Sha256::digest(&bytes).into();
+    let name = format!("{}-demo-src", "0".repeat(32));
+    // The root, a directory and a file.
+    let publish =
+        |most| publish_verified_nar(&store, &name, &*bytes, (bytes.len(), digest), true, most);
+    assert!(publish(2).unwrap_err().to_string().contains("entry limit"));
+    assert!(!store.join(&name).exists());
+    publish(3).unwrap();
+}
+
+#[test]
 fn a_verified_nar_file_installs_like_its_bytes() {
     use crate::source::{TarballLimits, nar_from_files, nar_hash};
     let temp = tempfile::tempdir().unwrap();
