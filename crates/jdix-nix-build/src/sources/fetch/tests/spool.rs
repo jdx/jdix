@@ -213,7 +213,7 @@ fn a_plan_reads_a_large_input_from_its_file() {
     let install = |name: &str, nar: SourceNar<'_>| {
         let store = base.join(name);
         fs::DirBuilder::new().mode(0o700).create(&store).unwrap();
-        nar.install(&store, path).unwrap()
+        nar.install(&store, path, false).unwrap()
     };
     let (streamed, expected) = (install("streamed", *nar), install("bytes", loaded));
     assert_eq!(streamed.nar_hash, expected.nar_hash);

@@ -76,7 +76,9 @@ pub fn serve(files: BTreeMap<&'static str, Vec<u8>>, ca: &std::path::Path) -> St
 pub type Requests = Arc<Mutex<Vec<String>>>;
 
 /// Like [serve] for any `hosts`, also returning what was asked for. A file that
-/// starts with `location: ` is a redirect.
+/// starts with `location: ` is a redirect. One that starts with `status: ` is an error
+/// with this status, which can be tried again at once. After `once: `, only the first
+/// answer is a 503, and the others have the rest.
 ///
 /// The URL has a password of its own. A `jdix` that outlives its test can still
 /// ask the port of its old proxy, which another test may have by then. So a
@@ -175,8 +177,19 @@ fn answer(
         &mut std::io::sink(),
     )?;
     let path = head.split([' ', '?']).nth(1).unwrap_or_default();
-    log.lock().unwrap().push(path.to_owned());
-    let (status, body) = match files.get(path) {
+    let first = {
+        let mut log = log.lock().unwrap();
+        log.push(path.to_owned());
+        log.iter().filter(|asked| *asked == path).count() == 1
+    };
+    let file = files
+        .get(path)
+        .map(|body| match body.strip_prefix(b"once: ") {
+            Some(_) if first => &b"status: 503"[..],
+            Some(rest) => rest,
+            None => body,
+        });
+    let (status, body) = match file {
         Some(body) if body.starts_with(b"location: ") => {
             let line = String::from_utf8_lossy(body);
             write!(
@@ -186,7 +199,16 @@ fn answer(
             stream.conn.send_close_notify();
             return stream.flush();
         }
-        Some(body) => (200, body.as_slice()),
+        Some(body) if body.starts_with(b"status: ") => {
+            let status = String::from_utf8_lossy(&body[8..]);
+            write!(
+                stream,
+                "HTTP/1.1 {status} X\r\nretry-after: 0\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+            )?;
+            stream.conn.send_close_notify();
+            return stream.flush();
+        }
+        Some(body) => (200, body),
         None => (404, &b""[..]),
     };
     let length = body.len();
@@ -397,6 +419,50 @@ fn a_strict_capture_of_a_saved_evaluation_still_needs_every_input() {
     assert!(err.contains(missing), "{err}");
     let err = capture(capture_dir_available);
     assert!(!err.contains(missing), "{err}");
+}
+
+/// It has a finished shell without waiting only if no input has to be downloaded.
+#[test]
+fn a_strict_capture_downloads_no_input_beside_another_command() {
+    use jdix_flake::devenv::capture_dir;
+
+    let fx = Fixture::new();
+    let inputs = store_path_input(&fx);
+    let evaluation = {
+        let session = library_session(&fx);
+        let flake = jdix_flake::flakeref::parse_flake(fx.flake.to_str().unwrap(), None).unwrap();
+        let fetches = session.fetches();
+        let shell = session.evaluate(&flake, Installable::DevShell(Some("one")), &fetches);
+        shell.unwrap()
+    };
+    let value = serde_json::json!({ "TAG": { "type": "exported", "value": "mine" } });
+    crate::keep_capture(&fx, &evaluation.resolved.closure.drv_path, value);
+    let fetched = || fs::read_dir(&inputs).map_or(0, |entries| entries.count());
+    assert_ne!(fetched(), 0);
+    let hold = || {
+        let runtime = fs::File::open(fx.root.join("runtime")).unwrap();
+        jdix_core::FileLock::exclusive(runtime).unwrap()
+    };
+    let capture = || {
+        capture_dir(&library_session(&fx), &fx.flake, "one")
+            .map(|_| ())
+            .unwrap()
+    };
+    let held = hold();
+    capture();
+    drop(held);
+
+    fs::remove_dir_all(&inputs).unwrap();
+    let held = hold();
+    std::thread::scope(|scope| {
+        let waiting = scope.spawn(capture);
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        let seen = (waiting.is_finished(), fetched());
+        drop(held);
+        waiting.join().unwrap();
+        assert_eq!(seen, (false, 0));
+    });
+    assert_ne!(fetched(), 0);
 }
 
 #[test]

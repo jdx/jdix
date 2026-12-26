@@ -168,7 +168,7 @@ impl LocalFlake {
             environment,
         } = self.vendor_recipe_with_sources(closure, drv, &toolchain.executable, extra_sources)?;
         check_sandbox()?;
-        let source = source_nar.install(store, source)?;
+        let source = source_nar.install(store, source, false)?;
         let proxy_path =
             identity::nar("offline-go-proxy", Sha256::digest(proxy.nar()).into(), &[])?;
         let proxy = install_source_verbatim(store, &proxy_path, proxy.nar())?;

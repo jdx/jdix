@@ -10,7 +10,7 @@ const DISABLED: &str =
 
 /// `one` and `two` are named after what `generated` has, which is built here. Both
 /// are in the cache, and so is what builds `generated`. None without a sandbox.
-fn fixture() -> Option<Fixture> {
+pub(crate) fn fixture() -> Option<Fixture> {
     let shell = crate::sandbox_shell()?;
     let fx = Fixture::new();
     edit(
@@ -56,7 +56,7 @@ fn failure(out: &Output) -> String {
 }
 
 /// The directories of what evaluation built.
-fn builds(fx: &Fixture) -> Vec<PathBuf> {
+pub(crate) fn builds(fx: &Fixture) -> Vec<PathBuf> {
     let Ok(entries) = fs::read_dir(fx.root.join("local")) else {
         return Vec::new();
     };
@@ -951,11 +951,53 @@ fn a_source_that_evaluation_reads_comes_from_the_cache_first() {
         assert_success(&out);
         assert_eq!(stdout(&out).trim_end(), "named-read");
 
+        // A cache that fails is asked once, and again only if the source fails too.
+        let path = fx.eval_raw(".#src.outPath");
+        let narinfo = format!("/{}.narinfo", &path["/nix/store/".len()..][..32]);
+        let ca = fx.base.join("ca.pem");
+        let text = fs::read(fx.cache.join(&narinfo[1..])).unwrap();
+        for (source, asked) in [(true, 1), (false, 2)] {
+            fs::remove_dir_all(&fx.root).unwrap();
+            let mut files: std::collections::BTreeMap<_, _> = fs::read_dir(fx.cache.join("nar"))
+                .unwrap()
+                .map(|entry| entry.unwrap())
+                .map(|entry| {
+                    let name = entry.file_name().into_string().unwrap();
+                    (format!("/nar/{name}"), fs::read(entry.path()).unwrap())
+                })
+                .collect();
+            files.insert(narinfo.clone(), [b"once: ", &text[..]].concat());
+            if source {
+                files.insert("/src".to_owned(), b"\"read\"\n".to_vec());
+            }
+            let hosts = ["example.invalid", "cache.invalid"];
+            let (proxy, requests) = crate::inputs::serve_as(&hosts, files, &ca);
+            let public = crate::support::base64(fx.trusted.verifying_key().as_bytes());
+            let mut jdix = fx.jdix();
+            jdix.env("SSL_CERT_FILE", &ca)
+                .env("https_proxy", &proxy)
+                .env(
+                    "NIX_CONFIG",
+                    format!(
+                        "substituters = https://cache.invalid\ntrusted-public-keys = {}:{public}",
+                        crate::support::KEY_NAME
+                    ),
+                );
+            let out = jdix
+                .args(["eval", "--raw", ".#named.name"])
+                .output()
+                .unwrap();
+            assert_success(&out);
+            assert_eq!(stdout(&out).trim_end(), "named-read");
+            let requests = requests.lock().unwrap();
+            let found = requests.iter().filter(|path| **path == narinfo).count();
+            assert_eq!(found, asked, "{requests:?}");
+        }
+
         // An entry with other contents than the pinned ones, or without a trusted
         // signature, is not read. The source has to match, too.
         let right = &b"\"read\"\n"[..];
         let untrusted = ed25519_dalek::SigningKey::from_bytes(&crate::UNTRUSTED);
-        let ca = fx.base.join("ca.pem");
         for (entry, key, source, code) in [
             (&b"1"[..], &fx.trusted, right, 0),
             (b"1", &fx.trusted, b"1", 1),

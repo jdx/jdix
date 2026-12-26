@@ -711,6 +711,7 @@ impl RecordedPlan {
                 fixed_builders: options.fixed_builders,
                 recorded: options.recorded,
                 signed_store: options.signed_store,
+                present: options.present,
                 earlier: options.earlier,
             },
             transport,
@@ -1326,6 +1327,7 @@ impl LocalBuildReceipt {
             },
             recorded: &self.0.fetched,
             signed_store: options.signed_store,
+            present: options.present,
             earlier: None,
             #[cfg(target_os = "linux")]
             go_vendors: &[],

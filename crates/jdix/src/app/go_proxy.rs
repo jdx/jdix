@@ -552,6 +552,7 @@ impl Asked {
         dirs::private_dir(dir)?;
         let mut temp = tempfile::NamedTempFile::new_in(dir)?;
         serde_json::to_writer(&mut temp, self)?;
+        temp.as_file().sync_all()?;
         temp.persist(&path).map_err(|err| Error::from(err.error))?;
         Ok(())
     }
@@ -561,8 +562,12 @@ impl Asked {
         let Some(text) = read_limited(&path, MAX_ASKED)? else {
             return Ok(Self::default());
         };
-        serde_json::from_slice(&text)
-            .map_err(|err| Error::msg(format!("{}: {err}", path.display())))
+        // Without the list, less can be shown and allowed, never more.
+        Ok(serde_json::from_slice(&text).unwrap_or_else(|err| {
+            let path = path.display();
+            super::warn(&format!("ignoring the damaged list {path}: {err}"));
+            Self::default()
+        }))
     }
 }
 
@@ -876,6 +881,15 @@ mod tests {
                 .ends_with(":\n  corp.example/x@v1.0.0\n  github.com/a/b@v1.0.0")
         );
         assert_eq!(store.load(&root).unwrap().grants().count(), 1);
+
+        // A damaged list allows nothing, and hides no file of the project.
+        std::fs::write(Asked::file(&cache, &root), "{\"files\"").unwrap();
+        assert!(check_sum(&cache, &root, &root, &pin, &unset).is_err());
+        let own = go_sum(&["github.com/a/b"]);
+        std::fs::write(root.join("go.sum"), &own).unwrap();
+        let own = Grant::go_proxy_sum(&sha256_hex(&own)).unwrap();
+        check_sum(&cache, &root, &root, &own, &unset).unwrap();
+        assert!(check_sum(&cache, &root, &root, &pin, &unset).is_err());
     }
 
     /// `jdix trust` says what a grant covers, and does not guess.

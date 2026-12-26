@@ -28,6 +28,7 @@ mod projects;
 pub mod realise;
 mod remotes;
 pub mod share;
+mod shortcut;
 pub mod source;
 pub mod store;
 mod waiting;

@@ -14,6 +14,7 @@ mod inputs;
 mod offline;
 mod pinned;
 mod rebuilds;
+mod records;
 mod shared_files;
 mod sharing;
 mod shells;
@@ -23,6 +24,7 @@ mod untracked;
 mod used;
 mod waiting;
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use support::{
@@ -1417,7 +1419,7 @@ fn a_fixed_output_root_is_fetched_if_its_cache_entry_cannot_be_used() {
             let ca = fx.base.join("ca.pem");
             let files = [("/src".to_owned(), source.to_vec())];
             let (proxy, _) = inputs::serve_as(&["example.invalid"], files.into(), &ca);
-            for _ in 0..2 {
+            for run in 0..2 {
                 let mut jdix = fx.jdix();
                 jdix.env("SSL_CERT_FILE", &ca).env("https_proxy", &proxy);
                 if let Some(cache) = cache {
@@ -1434,13 +1436,181 @@ fn a_fixed_output_root_is_fetched_if_its_cache_entry_cannot_be_used() {
                     .lines()
                     .filter(|line| line.contains("-src from the binary cache: "))
                     .collect();
-                assert_eq!(warnings.len(), 1, "{log}");
-                assert!(warnings[0].contains(reason), "{log}");
+                // What the first run got comes before any cache.
+                if run == 1 && code == 0 {
+                    assert!(warnings.is_empty(), "{log}");
+                } else {
+                    assert_eq!(warnings.len(), 1, "{log}");
+                    assert!(warnings[0].contains(reason), "{log}");
+                }
                 if code == 0 {
                     let path = stdout(&out);
                     assert_eq!(fs::read(path.trim_end()).unwrap(), b"", "{path}");
                 }
             }
+        }
+    }
+}
+
+/// `count` more downloads, `s0` and so on, whose contents are their own names.
+fn add_downloads(fx: &Fixture, count: usize) -> Vec<String> {
+    let names: Vec<_> = (0..count).map(|i| format!("s{i}")).collect();
+    let path = fx.flake.join("flake.nix");
+    let defs: String = names
+        .iter()
+        .map(|name| {
+            format!(
+                r#"      {name} = derivation {{
+        name = "{name}";
+        inherit system;
+        builder = "/bin/sh";
+        __structuredAttrs = true;
+        urls = [ "https://example.invalid/{name}" ];
+        outputHashMode = "flat";
+        outputHashAlgo = "sha256";
+        outputHash = builtins.hashString "sha256" "{name}";
+      }};
+"#
+            )
+        })
+        .collect();
+    let text = fs::read_to_string(&path).unwrap();
+    let text = text
+        .replacen("      fail = mk", &format!("{defs}      fail = mk"), 1)
+        .replacen(
+            "inherit hello fail;",
+            &format!("inherit hello fail {};", names.join(" ")),
+            1,
+        );
+    fs::write(&path, text).unwrap();
+    names
+}
+
+/// A cache is only a shortcut for a download, so one that fails is asked once in a
+/// command, and not at all for what is finished.
+#[test]
+fn a_failing_cache_is_asked_once_for_all_downloads() {
+    let fx = Fixture::new();
+    let names = add_downloads(&fx, 3);
+    let ca = fx.base.join("ca.pem");
+    let mut files: BTreeMap<_, _> = names
+        .iter()
+        .map(|name| (format!("/{name}"), name.clone().into_bytes()))
+        .collect();
+    let mut narinfos = Vec::new();
+    for name in &names {
+        let path = fx.eval_raw(&format!(".#{name}.outPath"));
+        narinfos.push(format!("/{}.narinfo", &path["/nix/store/".len()..][..32]));
+        files.insert(narinfos.last().unwrap().clone(), b"status: 503".to_vec());
+    }
+    let hosts = ["example.invalid", "cache.invalid"];
+    let (proxy, requests) = inputs::serve_as(&hosts, files, &ca);
+    for (asked, warnings) in [(1, 1), (0, 0)] {
+        let mut jdix = fx.jdix();
+        jdix.env("SSL_CERT_FILE", &ca)
+            .env("https_proxy", &proxy)
+            .env("NIX_CONFIG", "substituters = https://cache.invalid")
+            .arg("build")
+            .args(names.iter().map(|name| format!(".#{name}")));
+        let out = jdix.output().unwrap();
+        assert_success(&out);
+        for (path, name) in stdout(&out).lines().zip(&names) {
+            assert_eq!(&fs::read_to_string(path).unwrap(), name);
+        }
+        let log = stderr(&out);
+        let warned = log.matches("from the binary cache: https://cache.invalid: HTTP status 503");
+        assert_eq!(warned.count(), warnings, "{log}");
+        let requests = std::mem::take(&mut *requests.lock().unwrap());
+        let found = requests.iter().filter(|path| narinfos.contains(path));
+        assert_eq!(found.count(), asked, "{requests:?}");
+    }
+}
+
+/// If the source fails as well, the caches get their usual attempts.
+#[test]
+fn a_failing_cache_is_asked_again_if_the_source_fails() {
+    for recovers in [true, false] {
+        let fx = Fixture::new();
+        let names = add_downloads(&fx, 1);
+        fx.publish("s0", &Node::File(b"s0".to_vec(), false), &fx.trusted);
+        let path = fx.eval_raw(".#s0.outPath");
+        let narinfo = format!("{}.narinfo", &path["/nix/store/".len()..][..32]);
+        let mut files = BTreeMap::new();
+        for entry in fs::read_dir(fx.cache.join("nar")).unwrap() {
+            let entry = entry.unwrap();
+            let name = format!("/nar/{}", entry.file_name().to_string_lossy());
+            files.insert(name, fs::read(entry.path()).unwrap());
+        }
+        let text = match recovers {
+            true => [b"once: ", &fs::read(fx.cache.join(&narinfo)).unwrap()[..]].concat(),
+            false => b"status: 503".to_vec(),
+        };
+        files.insert(format!("/{narinfo}"), text);
+        let ca = fx.base.join("ca.pem");
+        let hosts = ["example.invalid", "cache.invalid"];
+        let (proxy, requests) = inputs::serve_as(&hosts, files, &ca);
+        let conf = fs::read_to_string(fx.config.join("nix.conf")).unwrap_or_default();
+        let public = support::base64(fx.trusted.verifying_key().as_bytes());
+        let mut jdix = fx.jdix();
+        jdix.env("SSL_CERT_FILE", &ca)
+            .env("https_proxy", &proxy)
+            .env(
+                "NIX_CONFIG",
+                format!(
+                    "{conf}\nsubstituters = https://cache.invalid\ntrusted-public-keys = {}:{public}",
+                    support::KEY_NAME
+                ),
+            )
+            .args(["build", &format!(".#{}", names[0])]);
+        let out = jdix.output().unwrap();
+        let log = stderr(&out);
+        let asked = requests.lock().unwrap();
+        let asked = asked.iter().filter(|path| path.contains(&narinfo)).count();
+        if recovers {
+            assert_success(&out);
+            assert_eq!(fs::read(stdout(&out).trim_end()).unwrap(), b"s0");
+            assert_eq!(asked, 2, "{log}");
+        } else {
+            assert_eq!(out.status.code(), Some(1), "{log}");
+            let error = log.lines().find(|line| line.starts_with("error: "));
+            let error = error.unwrap();
+            assert!(error.contains("https://example.invalid/s0"), "{log}");
+            assert!(
+                error.contains("the binary cache can't be used either: "),
+                "{log}"
+            );
+            assert_eq!(asked, 1 + 5, "{log}");
+        }
+    }
+}
+
+/// The signature makes up for the weak hash, but the contents must match that too.
+#[test]
+fn a_cached_output_must_match_a_weak_hash() {
+    for (algo, hash) in [
+        ("sha1", "da39a3ee5e6b4b0d3255bfef95601890afd80709"),
+        ("md5", "d41d8cd98f00b204e9800998ecf8427e"),
+    ] {
+        for (text, code) in [(&b""[..], 0), (b"other", 1)] {
+            let fx = Fixture::new();
+            more_packages(&fx);
+            let path = fx.flake.join("flake.nix");
+            let flake = fs::read_to_string(&path).unwrap();
+            let flake = flake
+                .replace(
+                    r#"outputHashAlgo = "sha256""#,
+                    &format!(r#"outputHashAlgo = "{algo}""#),
+                )
+                .replace(
+                    "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                    hash,
+                );
+            fs::write(&path, flake).unwrap();
+            fx.publish("src", &Node::File(text.to_vec(), false), &fx.trusted);
+            let out = fx.jdix().args(["build", ".#src"]).output().unwrap();
+            let log = stderr(&out);
+            assert_eq!(out.status.code(), Some(code), "{algo}: {log}");
+            assert_eq!(log.contains("hash mismatch, expected"), code == 1, "{log}");
         }
     }
 }

@@ -12,7 +12,8 @@
 //! see [Session::finished].
 use crate::projects::Usage;
 use crate::realise::{
-    FINISHED, Local, Runtime, Send, Session, Shared, is_fixed_output, narinfo_key,
+    FINISHED, Local, Runtime, Send, Session, Shared, Substituter, and_no_cache, is_fixed_output,
+    narinfo_key,
 };
 use crate::source::Flake;
 use crate::{Error, Result, nix_config};
@@ -100,7 +101,9 @@ impl<'a> Imports<'a> {
             none => none.insert(Runtime::open(&session.root, "import")?),
         };
         let identity = format!("import:{key}");
-        match self.restore(runtime, &identity, &key, producer) {
+        // Not below, where an error means to build again and replace the record.
+        let saved = runtime.usable_for::<Local>(&identity, &*session.report)?;
+        match self.restore(runtime, saved, &key, producer) {
             Ok(Some((work, found))) => {
                 self.note(&work, producer, output);
                 state.used.push(work);
@@ -191,11 +194,11 @@ impl<'a> Imports<'a> {
     fn restore(
         &self,
         runtime: &Runtime,
-        identity: &str,
+        saved: Option<Local>,
         key: &str,
         producer: &FlakeClosure,
     ) -> Result<Option<(PathBuf, (String, SourceSnapshot))>> {
-        let Some(saved) = runtime.read_for::<Local>(identity)? else {
+        let Some(saved) = saved else {
             return Ok(None);
         };
         let work = self.session.root.join("local").join(saved.build()?);
@@ -249,9 +252,10 @@ impl<'a> Imports<'a> {
         let (store, build) = (work.join("store"), work.join("builds"));
         let name = crate::realise::short_name(&producer.drv_path);
         let task = Task::start(format!("planning {name} for evaluation"));
-        let substituter = session.substituter();
         let output = producer.output_name.as_deref().unwrap_or("out");
-        let plan = |hidden: Option<&str>| {
+        let logical = producer.outputs().get(output);
+        let fixed = logical.filter(|_| is_fixed_output(producer, output));
+        let plan = |substituter: &Substituter, hidden: Option<&str>| {
             session.repairing(&runtime.store, || {
                 RecordedPlan::for_source_concurrent(
                     &self.flake.snapshot,
@@ -268,34 +272,82 @@ impl<'a> Imports<'a> {
                 )
             })
         };
-        let mut recorded = plan(None);
+        let done = |substituter: Substituter, planned: bool| {
+            if planned {
+                substituter.keep_narinfos(&*session.report);
+            }
+            substituter.flush_debug(&*session.report);
+        };
+        let mut execute = |mut recorded: RecordedPlan| -> Result<_> {
+            recorded.take_finished(&session.finished.borrow().of(self.flake))?;
+            crate::realise::warn_damaged(&*session.report, recorded.plan());
+            session.allow_evaluation_builds(self.flake, recorded.plan())?;
+            let got = session.announce_reused(recorded.plan());
+            let shared = Shared::new(build_name(work)?, recorded.plan());
+            let mut send = session.sender();
+            let (snapshot, built) = session.asking_for_go_modules(self.flake, |ask| {
+                recorded.execute_source_trusted_choosing(builds, |request| send(request), ask)
+            })?;
+            session.remember_got(got);
+            Ok((snapshot, built, shared))
+        };
+
+        let mut substituter = session.substituter();
+        substituter.shortcut = fixed.and_then(|logical| session.shortcut(logical));
+        let shortcut = substituter.shortcut.clone();
+        let mut recorded = plan(&substituter, None);
+        let failure = shortcut.map(|shortcut| shortcut.failure());
+        let failure = failure.unwrap_or_default();
+        let again = failure.reason.is_some();
+        let mut refused = failure.reason;
         // If the caches fail for a fixed output, its source does as well: the pinned hash
-        // protects the result. So plan as if no cache had it.
+        // protects the result. So plan as if no cache had it, unless that needs something
+        // else that they failed for.
         if let Err(err) = &recorded
-            && is_fixed_output(producer, output)
-            && let Some(logical) = producer.outputs().get(output)
-            && let Some(key) = narinfo_key(logical)
-            && let Ok(found) = plan(Some(&key))
+            && !substituter.others_failed()
+            && let Some(key) = fixed.and_then(|logical| narinfo_key(logical))
+            && let Ok(found) = plan(&substituter, Some(&key))
         {
-            session.warn_refused(logical, &err.to_string());
+            refused = Some(err.to_string());
             recorded = Ok(found);
         }
-        if recorded.is_ok() {
-            substituter.keep_narinfos(&*session.report);
+        done(substituter, recorded.is_ok());
+        if let (Some(logical), Some(reason)) = (fixed, &refused) {
+            session.warn_refused(logical, reason, !again || failure.new);
         }
-        substituter.flush_debug(&*session.report);
-        let mut recorded = recorded?;
-        recorded.take_finished(&session.finished.borrow().of(self.flake))?;
-        task.finish();
-        crate::realise::warn_damaged(&*session.report, recorded.plan());
-        session.allow_evaluation_builds(self.flake, recorded.plan())?;
-        let got = session.announce_reused(recorded.plan());
-        let shared = Shared::new(build_name(work)?, recorded.plan());
-        let mut send = session.sender();
-        let (snapshot, built) = session.asking_for_go_modules(self.flake, |ask| {
-            recorded.execute_source_trusted_choosing(builds, |request| send(request), ask)
-        })?;
-        session.remember_got(got);
+        let result = recorded.and_then(|recorded| {
+            task.finish();
+            execute(recorded)
+        });
+        let (snapshot, built, shared) = match (result, refused) {
+            // Its source failed too. So the caches get their usual attempts, but only once in
+            // a session if they fail.
+            (Err(err), Some(refused)) => {
+                if !again || session.failing.gave_up() {
+                    return Err(and_no_cache(err, &refused));
+                }
+                let substituter = session.substituter();
+                let recorded = plan(&substituter, None);
+                done(substituter, recorded.is_ok());
+                let recorded = match recorded {
+                    Ok(recorded) => recorded,
+                    Err(reason) => {
+                        session.failing.give_up();
+                        return Err(and_no_cache(err, &reason.to_string()));
+                    }
+                };
+                let (fetches, local) = (recorded.plan().fetches(), recorded.plan().builds());
+                if fetches
+                    .iter()
+                    .chain(local)
+                    .any(|drv| *drv == producer.drv_path)
+                {
+                    return Err(err);
+                }
+                execute(recorded)?
+            }
+            (result, _) => result?,
+        };
         let path = built.store_path().to_owned();
         self.finished(&built, work);
         let pin = built.publish(&receipt(work, key))?;
@@ -409,6 +461,15 @@ fn has_output(root: &Path, work: &Path) -> Result<bool> {
         }
     }
     Ok(false)
+}
+
+/// An error if a record of what is finished in `work` can't be read. It may be of a later
+/// version, which can still use the directory.
+pub(crate) fn check_records(root: &Path, work: &Path) -> Result<()> {
+    for key in receipts(work)? {
+        Runtime::read_in::<Local>(root, &format!("import:{key}"))?;
+    }
+    Ok(())
 }
 
 /// The keys of the outputs that are finished in `work`. None if there is no directory.
