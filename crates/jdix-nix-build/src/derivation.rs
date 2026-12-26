@@ -43,7 +43,7 @@ use output_checks::OutputChecks;
 pub use relocated::{RelocatedBuildCache, RelocatedBuildGraph};
 pub use store::{LocalObject, StoreInputs, StoreOutput, StoreOutputs, StorePlan};
 
-const STORE: &str = "/nix/store/";
+pub(crate) const STORE: &str = "/nix/store/";
 
 /// Attributes that start with `__` but that Nix gives no meaning and passes on
 /// like any other. Nix's special attributes start the same way, so every other
