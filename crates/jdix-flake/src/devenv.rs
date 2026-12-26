@@ -1219,13 +1219,12 @@ fn sort_out_downloads(work: &Path, closure: &FlakeClosure) -> io::Result<()> {
     };
     let (builds, earlier) = (work.join("builds"), work.join(EARLIER));
     let is_there = |path: &Path| path.symlink_metadata().is_ok();
-    // A finished package has a receipt, and a shell the empty file.
-    let [receipt, finished] = [RECEIPT, FINISHED].map(|name| work.join(name));
-    let finished = if is_there(&receipt) {
-        receipt
-    } else {
-        finished
-    };
+    // A package's receipt is the same sign. First, so that no later command tries to
+    // restore what is only half there.
+    let (receipt, finished) = (work.join(RECEIPT), work.join(FINISHED));
+    if is_there(&receipt) {
+        fs::rename(&receipt, &finished)?;
+    }
     if is_there(&builds) && is_there(&finished) {
         // It has all that it took from an earlier one.
         remove_tree(&earlier)?;

@@ -621,11 +621,15 @@ fn two_builds_of_a_package_both_get_the_download() {
 #[test]
 fn a_package_without_a_good_receipt_keeps_its_download() {
     type Stop = fn(&Path);
-    let stops: [(&str, Stop); 5] = [
+    let stops: [(&str, Stop); 6] = [
         ("damaged", |work| {
             fs::write(work.join("receipt.json"), "{}").unwrap();
         }),
+        ("renamed the receipt", |work| {
+            fs::rename(work.join("receipt.json"), work.join("finished")).unwrap();
+        }),
         ("moved the builds", |work| {
+            fs::rename(work.join("receipt.json"), work.join("finished")).unwrap();
             fs::rename(work.join("builds"), work.join("earlier")).unwrap();
         }),
         ("moved the sign", |work| {
