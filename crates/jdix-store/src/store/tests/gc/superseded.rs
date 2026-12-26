@@ -19,6 +19,11 @@ impl Fixture {
 
     /// With `bytes` as the archive of each object.
     fn with(bytes: &[u8]) -> Self {
+        Self::referring(bytes, "")
+    }
+
+    /// Whose [DEP] refers to `reference`.
+    fn referring(bytes: &[u8], reference: &str) -> Self {
         let temp = tempfile::tempdir().unwrap();
         let registry = Registry::initialize(&temp.path().join("store")).unwrap();
         let fixture = Self {
@@ -26,7 +31,7 @@ impl Fixture {
             registry,
             caches: vec![
                 (ROOT, Cache::signed(ROOT, DEP, bytes, bytes)),
-                (DEP, Cache::signed(DEP, "", bytes, bytes)),
+                (DEP, Cache::signed(DEP, reference, bytes, bytes)),
                 (LONE, Cache::signed(LONE, "", bytes, bytes)),
             ],
         };
@@ -390,6 +395,52 @@ fn collecting_keeps_an_output_from_before_with_what_it_needs() {
                 .unwrap();
         }
         // What the old proof refers to stays too: it could be an edited file.
+        assert_eq!(f.there(), [ROOT, DEP, LONE]);
+    }
+}
+
+#[test]
+fn collecting_checks_what_a_damaged_object_in_use_needs() {
+    for (how, limit) in [("lease", 1), ("lease", 10), ("grace", 1), ("grace", 10)] {
+        let f = Fixture::new();
+        let grace = if how == "grace" { 10 } else { 0 };
+        let client = &f.caches[0].1.client;
+        let collect = |now| f.registry.collect(client, now, grace, limit, || Ok(vec![]));
+        let entry = |path: &str| f.store().join(&path[PREFIX.len()..]);
+        let root = f.install(ROOT);
+        let mut lease = Some(f.registry.lease(&root).unwrap());
+        // Another output is where the dependency was, and names LONE.
+        fs::remove_file(entry(DEP)).unwrap();
+        f.build_before(DEP, LONE);
+        assert_eq!(collect(100).unwrap().objects, 0);
+        if how == "grace" {
+            // LONE is old enough to go, the others aren't.
+            assert_eq!(collect(105).unwrap().objects, 0);
+            lease = None;
+        }
+        fs::set_permissions(entry(ROOT), fs::Permissions::from_mode(0o644)).unwrap();
+        for now in [111, 112, 113] {
+            let done = collect(now).unwrap();
+            assert!(done.kept.iter().any(|kept| kept.store_path == ROOT));
+            assert_eq!(f.there(), [ROOT, DEP, LONE], "{how} {limit} {now}");
+        }
+        drop(lease);
+    }
+}
+
+#[test]
+fn collecting_checks_a_cycle_that_it_does_not_remove() {
+    let bytes = nar(&["(", "type", "regular", "contents", "data", ")"]);
+    let f = Fixture::referring(&bytes, ROOT);
+    let client = &f.caches[0].1.client;
+    // Another output is where one object of the cycle was, and names LONE.
+    fs::remove_file(f.store().join(&DEP[PREFIX.len()..])).unwrap();
+    f.build_before(DEP, LONE);
+    let preview = f.registry.preview_collect(client, 101, || Ok(vec![]));
+    assert_eq!(preview.unwrap().objects, 0);
+    for limit in [1, 10] {
+        let done = f.registry.collect(client, 101, 0, limit, || Ok(vec![]));
+        assert_eq!(done.unwrap().objects, 0);
         assert_eq!(f.there(), [ROOT, DEP, LONE]);
     }
 }
