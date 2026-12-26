@@ -168,6 +168,21 @@ fn names(data: &mut Data, file: &str, flags: Option<u32>) {
     }
 }
 
+/// A unit of OCaml 5.5, which ends with the addresses of `primitives` and a
+/// zero word.
+fn with_primitives(path: &str, primitives: usize) -> Data {
+    let mut data = Data::default();
+    data.mark("camlConfig.data_begin");
+    data.string(&format!("{path}/bin"));
+    for _ in 0..primitives {
+        data.address();
+    }
+    data.word(0);
+    data.mark("camlConfig.data_end");
+    data.word(0);
+    data
+}
+
 /// A unit in the layout of OCaml 5.1 and later.
 fn unit(path: &str) -> Data {
     let mut data = Data::default();
@@ -313,6 +328,9 @@ fn accepted(case: &str, make: impl Fn(&str) -> Vec<u8>) {
 #[test]
 fn ocaml_archive_changes_strings_in_unit_data() {
     accepted("5.1 and later", |path| library(&unit(path)));
+    for primitives in 1..=3 {
+        accepted("5.5", |path| library(&with_primitives(path, primitives)));
+    }
     accepted("before 5.1", |path| {
         let mut data = Data::default();
         data.unit("Config", "__", path);
@@ -555,6 +573,35 @@ fn ocaml_archive_refuses_other_references_in_frame_tables() {
     ] {
         refused(case, bytes);
     }
+}
+
+#[test]
+fn ocaml_archive_refuses_addresses_that_do_not_end_a_unit() {
+    let good = with_primitives(ROOT, 2);
+    let end = good.bytes.len() - 8;
+    let case = |name: &str, change: &dyn Fn(&mut Data)| {
+        let mut data = good.clone();
+        change(&mut data);
+        refused(name, library(&data));
+    };
+    case("no zero word", &|data| data.symbols[1].1 -= 8);
+    case("a word after them", &|data| data.symbols[1].1 += 8);
+    case("another last word", &|data| data.bytes[end - 8] = 1);
+    case("a last word the linker fills in", &|data| {
+        data.filled.push(end as u64 - 8);
+    });
+    case("an address over other bytes", &|data| {
+        data.bytes[end - 16] = 1;
+    });
+    case("an address across two words", &|data| {
+        data.filled[1] -= 4;
+    });
+    // A reference after the addresses would not be in a string.
+    let mut data = with_primitives("/usr", 1);
+    data.symbols.pop();
+    data.string(ROOT);
+    data.mark("camlConfig.data_end");
+    refused("a string after them", library(&data));
 }
 
 #[test]

@@ -1,6 +1,6 @@
 // Compiled OCaml files, which the compiler and its libraries install next to
 // their object code. The layouts were established by comparing files that
-// released 4.08 to 5.4 compilers wrote, and cover:
+// released 4.08 to 5.5 compilers wrote, and cover:
 //
 // - `Caml1999<kind><version>` files (`.cmt`, `.cmti`, `.cmi`, `.cmx`,
 //   `.cmxa`, `.cmo` and `.cma`): marshalled values after a 12-byte magic.
@@ -18,7 +18,9 @@
 //   ELF one has store references of its own, and is rewritten and checked
 //   like the same program in a file of its own. A Mach-O one, whose signature
 //   covers its bytes, has none and is copied. OxCaml can leave the program
-//   out, and the directory with its end is then the whole file.
+//   out, and the directory with its end is then the whole file. Since OCaml
+//   5.5, the four characters of the runtime's identifier, such as `a104`, take
+//   the place of the directory.
 //
 // Marshalled strings carry their lengths, so an equal-width rewrite keeps a
 // value valid, and a store path can end a string right before a byte that a
@@ -43,6 +45,8 @@ const DIGEST_LEN: usize = 16;
 const VALUE_MAGIC: &[u8] = &[0x84, 0x95, 0xa6, 0xbe];
 const VALUE_HEADER_LEN: usize = 20;
 const LAUNCH_INFO: &[u8] = b"sh\n/";
+/// The length of the runtime's identifier.
+const RUNTIME_ID_LEN: usize = 4;
 const LAUNCH_PROGRAMS: [&[u8]; 2] = [ELF, b"\xcf\xfa\xed\xfe"];
 const ELF: &[u8] = b"\x7fELF";
 
@@ -81,27 +85,38 @@ pub(super) fn format(bytes: &[u8]) -> Option<Format> {
                 .any(|magic| program.starts_with(magic)))
         .then_some(Format::LaunchInfo(end + 2));
     }
+    if let Some((id, program)) = bytes.split_at_checked(RUNTIME_ID_LEN)
+        && id.iter().all(u8::is_ascii_alphanumeric)
+        && program.starts_with(ELF)
+        && !is_relocatable_text(bytes)
+    {
+        return Some(Format::LaunchInfo(RUNTIME_ID_LEN));
+    }
     None
 }
 
-/// Rewrites with `rewrite` each string that holds a store reference, and
-/// returns whether any changed. Refuses, with nothing changed, a file that
+/// Rewrites each string that holds a store reference with `rewrite`, and the
+/// ELF program of a launcher with `rewrite_program`. Returns whether any
+/// changed. Refuses, with nothing changed, a file that
 /// does not parse as a whole or has a reference anywhere else.
 pub(super) fn rewrite(
     bytes: &mut [u8],
     format: Format,
     mut rewrite: impl FnMut(&mut [u8]) -> io::Result<bool>,
+    mut rewrite_program: impl FnMut(&mut [u8]) -> io::Result<bool>,
 ) -> io::Result<bool> {
     let strings = match format {
         Format::Object => object(bytes)?,
         Format::Bytecode => bytecode(bytes)?,
         Format::LaunchInfo(program) => {
-            let directory = LAUNCH_INFO.len() - 1..program - 2;
-            if bytes[program..].starts_with(ELF) {
-                vec![directory, program..bytes.len()]
-            } else {
-                vec![directory]
+            let mut strings = Vec::new();
+            if program > RUNTIME_ID_LEN {
+                strings.push(LAUNCH_INFO.len() - 1..program - 2);
             }
+            if bytes[program..].starts_with(ELF) {
+                strings.push(program..bytes.len());
+            }
+            strings
         }
     };
     let mut offset = 0;
@@ -125,7 +140,12 @@ pub(super) fn rewrite(
                 continue;
             }
             originals.push((string.start, bytes[string.clone()].to_vec()));
-            changed |= rewrite(&mut bytes[string])?;
+            changed |= match format {
+                Format::LaunchInfo(program) if string.start == program => {
+                    rewrite_program(&mut bytes[string])?
+                }
+                _ => rewrite(&mut bytes[string])?,
+            };
         }
         if let (true, Format::LaunchInfo(program)) = (changed, format)
             && bytes[program..].starts_with(ELF)
@@ -255,6 +275,15 @@ fn bytecode(bytes: &[u8]) -> io::Result<Vec<Range<usize>>> {
             b"DLPT" => {
                 let list = walk.take(len)?;
                 walk.strings.push(list);
+            }
+            // Since OCaml 5.5, the directory of the standard library, which
+            // nothing ends but its length.
+            b"OSLD" => {
+                let directory = walk.take(len)?;
+                if bytes[directory.clone()].contains(&0) {
+                    return Err(malformed());
+                }
+                walk.strings.push(directory);
             }
             b"DATA" | b"SYMB" | b"CRCS" => walk.value()?,
             // For each unit, its offset, events and source directories.
