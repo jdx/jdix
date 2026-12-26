@@ -23,6 +23,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
+use tmp_cleaner::Marker;
 
 /// The build directory is this and a digest of the first output's name,
 /// the same in every build of a derivation, in the canonical temporary
@@ -60,6 +61,7 @@ const STORE_CHARS: &[u8] = b"0123456789abcdefghijklmnopqrstuvwxyz";
 
 #[cfg(test)]
 mod tests;
+mod tmp_cleaner;
 
 /// Where the outputs move inside the private store directory once the
 /// builder exits. The sandbox cannot write there, so a process the builder
@@ -164,17 +166,56 @@ pub(super) static FAIL_REMOVE: std::sync::Mutex<bool> = std::sync::Mutex::new(fa
 impl StorePlan {
     pub(super) fn run(&self) -> Result<Built, BuildError> {
         let host_shell = self.host_shell()?;
+        let why = match self.attempt(host_shell)? {
+            Ok(built) => return Ok(built),
+            Err(why) => why,
+        };
+        let text = format!(
+            "building {} again, because its result can be incomplete: {why}",
+            super::log::display_name(self.outputs.values().map(String::as_str))
+        );
+        // Plain output shows a line of a log at once, but a task only after a while, and a
+        // terminal shows a task only while it runs.
+        let task = Task::start("repeating a build");
+        if progress::enabled() {
+            task.logger().log(text);
+        } else if !progress::quiet() {
+            tell(&format!("jdix: {text}"));
+        }
+        let built = self.attempt(host_shell)?.map_err(|why| {
+            Invalid(format!(
+                "the build ran twice, and each time its result can be incomplete: {why}"
+            ))
+        })?;
+        task.finish();
+        Ok(built)
+    }
+
+    /// Build once. The inner error says why neither the outputs nor an error of the build
+    /// mean anything, see [tmp_cleaner]. Nothing is left of such a build.
+    fn attempt(&self, host_shell: bool) -> Result<Result<Built, &'static str>, BuildError> {
         let (store, lock, build) = self.reserve()?;
         let physical = store.canonicalize()?;
         // Builders can leave read-only directories behind. Remove both
         // directories before unlocking, so that a waiting build of the same
         // derivation starts again in new ones.
-        let result = self.build_directory(&physical, build).and_then(|build| {
+        let result = Marker::place(&physical).map_err(BuildError::from);
+        let result = result.and_then(|marker| {
+            let build = self.build_directory(&physical, build)?;
             let result = self.run_in(&store, &physical, &build, host_shell);
+            // Before any error counts: what the job removed can be its reason.
+            let touched = marker.touched();
             let cleanup = remove_tree(&build);
+            if let Some(why) = touched {
+                cleanup?;
+                for name in self.outputs.values() {
+                    remove_tree(&self.directory.join(name))?;
+                }
+                return Ok(Err(why));
+            }
             let built = result?;
             cleanup?;
-            Ok(built)
+            Ok(Ok(built))
         });
         let cleanup = remove_tree(&physical);
         drop(lock);
