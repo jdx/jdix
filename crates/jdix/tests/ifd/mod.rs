@@ -865,6 +865,18 @@ fn a_new_build_leaves_what_another_command_still_needs() {
 #[cfg(debug_assertions)]
 #[test]
 fn a_killed_deletion_leaves_nothing_in_the_way() {
+    killed_deletion(false);
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn a_killed_deletion_beside_another_file_system_does_not_either() {
+    killed_deletion(true);
+}
+
+/// With `crosses`, `local` is on a file system of its own.
+#[cfg(debug_assertions)]
+fn killed_deletion(crosses: bool) {
     let Some(fx) = fixture() else { return };
     let eval = ["eval", "--raw", ".#one.name"];
     assert_success(&run(&fx, &eval));
@@ -879,19 +891,20 @@ fn a_killed_deletion_leaves_nothing_in_the_way() {
         }
     };
     let rests = || {
-        let entries = fs::read_dir(&fx.root).unwrap();
+        let dir = if crosses { "local" } else { "." };
+        let entries = fs::read_dir(fx.root.join(dir)).unwrap();
         let names = entries.map(|entry| entry.unwrap().file_name());
         names
             .filter(|name| name.to_string_lossy().starts_with(".gc-removing-import-"))
             .count()
     };
     forget();
-    let killed = fx
-        .jdix()
-        .args(eval)
-        .env("JDIX_TEST_SHARE_KILL", "detached an import")
-        .output()
-        .unwrap();
+    let mut killed = fx.jdix();
+    killed.env("JDIX_TEST_SHARE_KILL", "detached an import");
+    if crosses {
+        killed.env("JDIX_TEST_CROSS_DEVICES", "1");
+    }
+    let killed = killed.args(eval).output().unwrap();
     assert_eq!(killed.status.code(), None, "{}", stderr(&killed));
     assert_eq!((builds(&fx).len(), rests()), (0, 1));
     assert_success(&run(&fx, &eval));

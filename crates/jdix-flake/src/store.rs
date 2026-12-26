@@ -601,12 +601,12 @@ pub(crate) fn detach_prefix(root: &Path, dir: &Path) -> io::Result<Option<PathBu
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "prefix".to_owned());
-    let detached = detached_name(root, &name);
-    match fs::rename(dir, &detached) {
-        Ok(()) => {}
+    let beside = dir.parent().unwrap_or(root);
+    let detached = match detach_to(&[root, beside], &name, |to| fs::rename(dir, to)) {
+        Ok((detached, ())) => detached,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(err) => return Err(err),
-    }
+    };
     match fs::remove_file(detached.join(MARKER)) {
         Ok(()) => {}
         Err(err) if err.kind() == io::ErrorKind::NotFound => {}
@@ -615,13 +615,49 @@ pub(crate) fn detach_prefix(root: &Path, dir: &Path) -> io::Result<Option<PathBu
     Ok(Some(detached))
 }
 
+/// Rename something called `name` to a [detached_name] in the first of `places` that is on
+/// its file system: somebody can have mounted another one in the root. [sweep_detached] has
+/// to look in all of them.
+pub(crate) fn detach_to<T>(
+    places: &[&Path],
+    name: &str,
+    rename: impl Fn(&Path) -> io::Result<T>,
+) -> io::Result<(PathBuf, T)> {
+    let mut crossed = io::Error::from(io::ErrorKind::CrossesDevices);
+    for (_n, place) in places.iter().enumerate() {
+        // As if only the last place were on the file system.
+        #[cfg(debug_assertions)]
+        if _n + 1 < places.len() && std::env::var_os("JDIX_TEST_CROSS_DEVICES").is_some() {
+            continue;
+        }
+        let to = detached_name(place, name);
+        match rename(&to) {
+            Err(err) if err.kind() == io::ErrorKind::CrossesDevices => crossed = err,
+            renamed => return renamed.map(|value| (to, value)),
+        }
+    }
+    Err(crossed)
+}
+
 /// Remove any detached `.gc-removing-*` directories left behind by a previously
 /// interrupted deletion, skipping any that another process currently locks.
 fn sweep_detached(root: &Path) {
-    let Ok(entries) = fs::read_dir(root) else {
-        return;
-    };
-    for entry in entries.flatten() {
+    // The others only have some if they are on a file system of their own. What is behind
+    // a link belongs to somebody else.
+    let local = Some(root.join("local")).filter(|local| !local.is_symlink());
+    let inputs = crate::shared_inputs::directory(root);
+    let inputs = inputs
+        .iter()
+        .flat_map(|store| crate::shared_inputs::places(root, store));
+    let places: BTreeSet<_> = [root]
+        .into_iter()
+        .chain(local.as_deref())
+        .chain(inputs)
+        .collect();
+    let entries = places
+        .into_iter()
+        .filter_map(|place| fs::read_dir(place).ok());
+    for entry in entries.flatten().flatten() {
         let name = entry.file_name();
         if !name.to_string_lossy().starts_with(DETACHED_PREFIX) {
             continue;
@@ -632,7 +668,7 @@ fn sweep_detached(root: &Path) {
         };
         if rustix::fs::flock(&lock, FlockOperation::NonBlockingLockExclusive).is_ok() {
             let _lock = FileLock::held(lock);
-            if crate::old_builds::finish(root, &name.to_string_lossy()) {
+            if crate::old_builds::finish(root, &path) {
                 let _ = realise::remove_tree(&path);
             }
         }

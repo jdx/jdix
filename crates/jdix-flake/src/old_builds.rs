@@ -258,7 +258,7 @@ fn collect_with(
         &left,
         usize::MAX,
         &mut collected,
-        &find,
+        (&find, &|_| {}),
     )?;
     Ok(Some(collected))
 }
@@ -333,7 +333,31 @@ pub(crate) fn auto_collect(
             None => missing.saturating_sub(freed),
         })
     };
-    let deleted = delete(root, (locks, patience), &left, most, &mut collected, &find);
+    let locks = match missing {
+        None => Some(locks),
+        // What no build needs goes before any build. The search below looks at all again.
+        Some(_) => {
+            drop(locks);
+            delete_inputs(root, patience, &mut collected);
+            lock(root, FlockOperation::NonBlockingLockExclusive, patience)?
+        }
+    };
+    let Some(locks) = locks else {
+        return Ok(collected);
+    };
+    let between = |collected: &mut Collected| {
+        if missing.is_some() {
+            delete_inputs(root, patience, collected);
+        }
+    };
+    let deleted = delete(
+        root,
+        (locks, patience),
+        &left,
+        most,
+        &mut collected,
+        (&find, &between),
+    );
     if deleted.is_ok() {
         delete_inputs(root, patience, &mut collected);
     }
@@ -353,13 +377,14 @@ pub(crate) fn auto_collect(
 /// Delete the shared inputs that no build uses any more, unless another command has the
 /// lock by now. Then the next collection does it.
 fn delete_inputs(root: &Path, patience: Option<&Patience<'_>>, collected: &mut Collected) {
+    let mut errors = Vec::new();
     let detached = match lock(root, FlockOperation::NonBlockingLockExclusive, patience) {
-        Ok(Some(_locks)) => crate::shared_inputs::detach_unused(root, &mut collected.errors),
+        Ok(Some(_locks)) => crate::shared_inputs::detach_unused(root, &mut errors),
         Ok(None) => return,
         Err(err) => Err(err),
     };
     let detached = detached.unwrap_or_else(|err| {
-        collected.errors.push(err);
+        errors.push(err);
         Vec::new()
     });
     for (dir, _lock) in detached {
@@ -367,10 +392,17 @@ fn delete_inputs(root: &Path, patience: Option<&Patience<'_>>, collected: &mut C
         freed.add(&dir);
         match remove_tree(&dir) {
             Ok(()) => collected.freed_bytes += freed.bytes(),
-            Err(err) => collected.errors.push(Error::msg(format!(
+            Err(err) => errors.push(Error::msg(format!(
                 "cannot delete {}: {err}",
                 dir.display()
             ))),
+        }
+    }
+    // With little space this runs more than once, and can fail for the same reason.
+    for err in errors {
+        let said = |old: &Error| old.to_string() == err.to_string();
+        if !collected.errors.iter().any(said) {
+            collected.errors.push(err);
         }
     }
 }
@@ -471,19 +503,21 @@ fn names(builds: &[&Build]) -> Vec<(String, PathBuf)> {
 
 /// The builds there are, the old ones among them, and when that was so.
 type Found = (Vec<Build>, Vec<(String, PathBuf)>, SystemTime);
+type Find<'a> = &'a dyn Fn() -> Result<Found>;
 
 /// Delete the old builds that `find` finds, `most` at most, and note which others are in
 /// use. `left` says how many bytes are still to be freed after so many were, or None
 /// without a limit. An error if the first look fails.
 ///
-/// It gives up `locks` while it deletes a group of builds, and then looks again.
+/// It gives up `locks` while it deletes a group of builds, and then looks again. `between`
+/// can delete more meanwhile.
 fn delete(
     root: &Path,
     (mut locks, patience): (Locks, Option<&Patience<'_>>),
     left: &dyn Fn(u64) -> Option<u64>,
     mut most: usize,
     collected: &mut Collected,
-    find: &dyn Fn() -> Result<Found>,
+    (find, between): (Find<'_>, &dyn Fn(&mut Collected)),
 ) -> Result<()> {
     let mut tried = BTreeSet::new();
     loop {
@@ -510,6 +544,7 @@ fn delete(
         if done == old.len() || most == 0 || left(collected.freed_bytes) == Some(0) {
             return Ok(());
         }
+        between(collected);
         locks = match lock(root, FlockOperation::NonBlockingLockExclusive, patience) {
             Ok(Some(locks)) => locks,
             Ok(None) => {
@@ -700,9 +735,10 @@ fn forget(root: &Path, name: &str) -> Result<bool> {
 }
 
 /// Do what a collection that was killed had left to do for the renamed directory
-/// `file_name`, before that is deleted. False if this has to wait for another command.
+/// at `path`, before that is deleted. False if this has to wait for another command.
 /// [detach] checked it before it got that name, which only jdix uses.
-pub(crate) fn finish(root: &Path, file_name: &str) -> bool {
+pub(crate) fn finish(root: &Path, path: &Path) -> bool {
+    let file_name = path.file_name().unwrap_or_default().to_string_lossy();
     let Some(renamed) = file_name.strip_prefix(store::DETACHED_PREFIX) else {
         return true;
     };
@@ -723,7 +759,7 @@ pub(crate) fn finish(root: &Path, file_name: &str) -> bool {
         // Records of a directory that was made again are still good.
         let gone = root.join("local").join(name).symlink_metadata();
         if gone.is_err_and(|err| err.kind() == io::ErrorKind::NotFound) {
-            let _ = imports::forget(root, name, &root.join(file_name));
+            let _ = imports::forget(root, name, path);
         }
         return true;
     }
@@ -2075,7 +2111,7 @@ mod tests {
             &|_| None,
             usize::MAX,
             &mut collected,
-            &find,
+            (&find, &|_| {}),
         )
         .unwrap();
         assert_eq!(collected.deleted, GROUP);
@@ -2637,6 +2673,52 @@ mod tests {
         assert!(garbage(&root.path, &[]).unwrap().is_none());
         drop(lock);
         root.check(&[&old]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn low_space_takes_inputs_that_nothing_uses_before_more_builds() {
+        let root = Root::new();
+        let store = root.path.join("inputs/store");
+        crate::fs::private_dir(&root.path.join("inputs")).unwrap();
+        crate::fs::private_dir(&store).unwrap();
+        let input = |letter: &str| {
+            let name = format!("{}-source", letter.repeat(32));
+            fs::create_dir(store.join(&name)).unwrap();
+            fs::write(store.join(&name).join("file"), [1; 5000]).unwrap();
+            name
+        };
+        let import = |name: &str, days| {
+            root.unfinished(&format!("import-{}", digest(name)), days, &[("a", days)])
+        };
+        let user = import("user", 90);
+        for n in 0..5 {
+            import(&n.to_string(), 80);
+        }
+        root.looked();
+        let policy = AutoGcPolicy {
+            min_free: 1000,
+            max_free: 2000,
+            ..AutoGcPolicy::default()
+        };
+        // Only the inputs count.
+        let collect = |input: &str| {
+            let gone = || !store.join(input).exists();
+            let available = |_| Some(if gone() { 5000 } else { 0 });
+            let now = root.now + Duration::from_secs(60);
+            let collected = auto_collect(&root.path, &policy, now, &available, None).unwrap();
+            assert!(collected.errors.is_empty(), "{:?}", collected.errors);
+            assert!(gone() && collected.freed_bytes >= 5000);
+            collected.deleted
+        };
+        let (used, unused) = (input("a"), input("b"));
+        root.write(&user.join("inputs"), &format!("/nix/store/{used}\n"), 90);
+        root.date(&user, 90);
+        assert_eq!(collect(&unused), 0);
+        assert!(user.exists() && store.join(&used).exists());
+        // It goes with its user, and before the other builds.
+        assert_eq!(collect(&used), 1);
+        assert!(!user.exists());
     }
 
     /// Whether builds could run each time that a wait was reported.
