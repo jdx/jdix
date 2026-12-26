@@ -192,7 +192,11 @@ impl Inputs {
     /// [Self::get] if that needs no download. None if anything had to be requested, also
     /// if nobody has it. The caller doesn't hold the [Runtime], and only one command at a
     /// time downloads.
-    fn present(&self, session: &Session, flake: &Flake) -> Result<Option<&FetchedSources>> {
+    pub(crate) fn present(
+        &self,
+        session: &Session,
+        flake: &Flake,
+    ) -> Result<Option<&FetchedSources>> {
         if let Some(inputs) = self.fetched() {
             return Ok(Some(inputs));
         }
@@ -1695,7 +1699,11 @@ impl Drop for Prefix {
 
 /// Remove a tree whose directories may be read-only.
 pub fn remove_tree(path: &Path) -> io::Result<()> {
-    jdix_core::tree::remove(path)
+    match jdix_core::tree::remove(path) {
+        // A command that doesn't wait for this one noted a use of the build in it.
+        Err(err) if err.kind() == io::ErrorKind::DirectoryNotEmpty => jdix_core::tree::remove(path),
+        result => result,
+    }
 }
 
 fn selected(report: &Report, logical: &str) -> Result<PathBuf> {
@@ -3679,6 +3687,30 @@ mod tests {
         assert_eq!(mode & 0o7777, 0o555);
         assert_eq!(fs::read_to_string(other.join("file")).unwrap(), "text");
         fs::set_permissions(&other, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// As a command that uses a finished build notes it, beside one that builds.
+    #[test]
+    fn a_tree_that_gets_one_more_file_meanwhile_is_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        for _ in 0..200 {
+            let tree = dir.path().join("tree");
+            fs::create_dir_all(tree.join("in")).unwrap();
+            for name in 0..20 {
+                fs::write(tree.join(format!("in/{name}")), "").unwrap();
+            }
+            let opened = File::open(&tree).unwrap();
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    while fs::read_dir(tree.join("in")).is_ok_and(|names| names.count() == 20) {}
+                    let flags = rustix::fs::OFlags::WRONLY | rustix::fs::OFlags::CREATE;
+                    let mode = rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR;
+                    let _ = rustix::fs::openat(&opened, "used", flags, mode);
+                });
+                remove_tree(&tree).unwrap();
+            });
+            assert!(!tree.exists());
+        }
     }
 
     #[test]

@@ -663,7 +663,8 @@ fn a_development_shell_notes_each_use() {
     runtime.lock().unwrap();
     assert_success(&shell());
     assert_eq!(notes(&work), [&*note]);
-    assert!(!is_old(&note) && work.join("opened").is_file());
+    // That command can have made the directory anew, so nothing says that its shell opened.
+    assert!(!is_old(&note) && !work.join("opened").exists());
     runtime.unlock().unwrap();
 }
 

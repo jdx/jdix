@@ -288,8 +288,9 @@ pub(crate) fn auto_collect(
     let Some(locks) = lock(root, FlockOperation::NonBlockingLockExclusive, patience)? else {
         return Ok(collected);
     };
-    // Another process can have done it meanwhile.
-    let (missing, due) = (low(), due(root, policy, now));
+    // Another process can have done it while this one waited, or note a use meanwhile.
+    let time = || now + start.elapsed();
+    let (missing, due) = (low(), due(root, policy, time()));
     if missing.is_none() && due == Due::NotYet {
         return Ok(collected);
     }
@@ -297,8 +298,7 @@ pub(crate) fn auto_collect(
     let grace = Duration::from_secs(policy.grace_secs);
     let closed = RefCell::new(BTreeMap::new());
     let find = || {
-        // Another process can have noted a use while this one waited for its turn.
-        let now = now + start.elapsed();
+        let now = time();
         let rooted = store::rooted(root)?;
         // The prefixes went first. The build of any that is still there stays.
         let mut builds = list(root, now, |dir| {
@@ -337,7 +337,7 @@ pub(crate) fn auto_collect(
     collected.errors.extend(closed.take().into_values());
     if due != Due::NotYet {
         // Without it, the next command looks again.
-        let _ = stamp(root, now, due);
+        let _ = stamp(root, time(), due);
     }
     match deleted {
         // With little space it looks more often, but says this only once in a while.
@@ -2370,7 +2370,8 @@ mod tests {
         };
         assert!(fails(60));
         assert!(!fails(120) && !fails(DAY));
-        assert!(fails(DAY + 60) && !fails(DAY + 120));
+        // The interval starts when the collection ends, a moment after the time it got.
+        assert!(fails(DAY + 70) && !fails(DAY + 120));
         assert!(old.exists());
     }
 
@@ -2577,6 +2578,34 @@ mod tests {
         other.join().unwrap();
         let patience = Patience::new(Duration::from_secs(20), "", &free);
         assert!(lock(&root.path, wanted, Some(&patience)).unwrap().is_some());
+    }
+
+    #[test]
+    fn a_collection_that_waited_for_another_does_not_look_again() {
+        let root = Root::new();
+        let looked = |ago: Duration| stamp(&root.path, SystemTime::now() - ago, Due::Now).unwrap();
+        let last = || modified(&root.path.join(STAMP)).unwrap().unwrap();
+        looked(Duration::from_secs(5 * DAY));
+        let busy = Runtime::open(&root.path, "x").unwrap();
+        let start = SystemTime::now();
+        let time = std::thread::scope(|scope| {
+            let other = scope.spawn(|| {
+                std::thread::sleep(Duration::from_secs(1));
+                looked(Duration::ZERO);
+                let time = last();
+                drop(busy);
+                time
+            });
+            let patience = Patience::new(Duration::from_secs(20), "", &crate::Quiet);
+            let policy = AutoGcPolicy {
+                min_free: 0,
+                ..AutoGcPolicy::default()
+            };
+            auto_collect(&root.path, &policy, start, &|_| None, Some(&patience)).unwrap();
+            other.join().unwrap()
+        });
+        assert!(time > start);
+        assert_eq!(last(), time);
     }
 
     #[test]
