@@ -12,11 +12,13 @@
 //! compiler can also copy parts of a string or array into instructions. Those
 //! parts are not found and keep the original bytes, as in linked programs.
 //! The one text in constants of 16 bytes that counts is Clang's resource
-//! directory, see [constants].
+//! directory, see [constants]. The one array that counts although code copies
+//! it is the path of OpenSSL in .NET, see [openssl_shim].
 //! Validate the entire archive against the original bytes before mapping a
 //! single path.
 use super::bitcode;
 use super::constants::{self, Text};
+use super::openssl_shim;
 use crate::paths::{NAME_AT, Paths, SHORTEST_REFERENCE, STORE, next_reference};
 use crate::source::Source;
 use crate::unsupported;
@@ -548,6 +550,7 @@ fn object_strings<H: FileHeader<Endian = LE>>(
         references.get(first).is_some_and(|&at| at < range.end)
     };
     let mut ocaml = false;
+    let mut shim = false;
     let mut arrays = None;
     // Sections that share no bytes hold no more text than the object has bytes.
     let mut unread = data.len();
@@ -585,7 +588,13 @@ fn object_strings<H: FileHeader<Endian = LE>>(
                 unread = unread.checked_sub(bytes.len())?;
                 whole_strings(bytes)
             };
-        let strings = if string || unmarked {
+        // Only the first one is compared, as this goes through all relocations.
+        let copied =
+            !shim && !string && is_constants(section) && openssl_shim::names_library(bytes) && {
+                shim = true;
+                openssl_shim::is_path(header, &sections, data, index, bytes).is_some()
+            };
+        let strings = if string || unmarked || copied {
             vec![range.clone()]
         } else if referenced(&range) && is_constants(section) {
             if arrays.is_none() {
