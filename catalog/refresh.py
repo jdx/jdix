@@ -113,19 +113,30 @@ def capture(rows, dest):
                 (dest / name).write_bytes(data)
 
 
-def check_build():
+def check_build(wait=0):
     # Deployment must follow a successful Buildkite run on this exact main commit.
+    # Allow up to `wait` seconds for an unfinished build. A failed one stops at once.
     sha = os.environ["GITHUB_SHA"]
-    if github("git/ref/heads/main")["object"]["sha"] != sha:
-        raise RuntimeError("main advanced; run the workflow again")
-    checks = github(f"commits/{sha}/check-runs?check_name=final&filter=latest")
-    runs = [
-        r
-        for r in checks["check_runs"]
-        if r["head_sha"] == sha and r["app"]["id"] == 805657 and r["name"] == "final"
-    ]
-    if len(runs) != 1 or runs[0]["conclusion"] != "success":
-        raise RuntimeError("main must pass Buildkite final before publishing")
+    deadline = time.monotonic() + wait
+    while True:
+        if github("git/ref/heads/main")["object"]["sha"] != sha:
+            raise RuntimeError("main advanced; run the workflow again")
+        checks = github(f"commits/{sha}/check-runs?check_name=final&filter=latest")
+        conclusions = [
+            r["conclusion"]
+            for r in checks["check_runs"]
+            if r["head_sha"] == sha and r["app"]["id"] == 805657 and r["name"] == "final"
+        ]
+        if conclusions == ["success"]:
+            return
+        # No check yet, or one without a conclusion: the build has not finished.
+        if conclusions not in ([], [None]):
+            raise RuntimeError("main must pass Buildkite final before publishing")
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise RuntimeError("main's Buildkite final check has not finished")
+        print("Waiting for main's Buildkite final check to finish", flush=True)
+        time.sleep(min(30, remaining))
 
 
 def reconcile():

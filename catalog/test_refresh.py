@@ -132,6 +132,60 @@ class JournalTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             refresh.check_build()
 
+    def build_states(self, *states, head="head"):
+        """Run check_build(wait=900) on a fake clock over successive check states."""
+        clock = [0]
+        states = list(states)
+
+        def api(path):
+            if path == "git/ref/heads/main":
+                return {"object": {"sha": head if clock[0] else "head"}}
+            state = states.pop(0) if len(states) > 1 else states[0]
+            if state == "missing":
+                return {"check_runs": []}
+            return {
+                "check_runs": [
+                    {
+                        "app": {"id": 805657},
+                        "name": "final",
+                        "head_sha": "head",
+                        "conclusion": state,
+                    }
+                ]
+            }
+
+        def sleep(seconds):
+            clock[0] += seconds
+
+        with (
+            patch.dict("os.environ", GITHUB_SHA="head"),
+            patch.object(refresh, "github", side_effect=api),
+            patch.object(refresh.time, "monotonic", side_effect=lambda: clock[0]),
+            patch.object(refresh.time, "sleep", side_effect=sleep),
+        ):
+            try:
+                refresh.check_build(wait=900)
+                return "passed", clock[0]
+            except RuntimeError as error:
+                return str(error), clock[0]
+
+    def test_waits_for_an_unfinished_build(self):
+        self.assertEqual(self.build_states("success"), ("passed", 0))
+        self.assertEqual(self.build_states("missing", None, "success"), ("passed", 60))
+
+    def test_failed_build_stops_without_waiting(self):
+        failed = "main must pass Buildkite final before publishing"
+        self.assertEqual(self.build_states("failure"), (failed, 0))
+        self.assertEqual(self.build_states("cancelled"), (failed, 0))
+        self.assertEqual(self.build_states(None, "failure"), (failed, 30))
+
+    def test_wait_is_bounded_and_stops_when_main_advances(self):
+        unfinished = "main's Buildkite final check has not finished"
+        self.assertEqual(self.build_states(None), (unfinished, 900))
+        self.assertEqual(self.build_states("missing"), (unfinished, 900))
+        advanced = "main advanced; run the workflow again"
+        self.assertEqual(self.build_states(None, "success", head="new"), (advanced, 30))
+
 
 class CaptureTests(unittest.TestCase):
     def test_refresh_preserves_preferred_marker_and_captures_all_versions(self):
