@@ -2386,28 +2386,28 @@ int main(int argc, char **argv) {
         }
     }
 
-    /// In a home directory a build finds what it may read, and can't tell whether
+    /// Below `/Users` a build finds what it may read, and can't tell whether
     /// anything else exists. A file that is missing elsewhere still looks missing.
     #[test]
-    fn builds_find_only_their_own_files_in_home_directories() {
-        let home = PathBuf::from(std::env::var_os("HOME").unwrap());
-        let tmp = tempfile::Builder::new()
-            .prefix(".jdix-test-")
-            .tempdir_in(home)
-            .unwrap();
+    fn builds_find_only_their_own_files_below_users() {
+        // Below `/Users` on every Mac, and any user may write there.
+        let tmp = tempfile::tempdir_in("/Users/Shared").unwrap();
         let dir = tmp.path().canonicalize().unwrap();
-        assert!(
-            HIDDEN.iter().any(|hidden| dir.starts_with(hidden)),
-            "{dir:?}"
-        );
         let build = dir.join("build");
         let names = names(&dir, &build);
-        let inputs =
-            ["plain", "0123456789abcdfghijklmnpqrsvwxyz-object"].map(|name| dir.join(name));
-        for path in inputs.iter().chain([&dir.join("hidden")]) {
+        // Two inputs with names like in a store share a rule.
+        let inputs = [
+            "plain",
+            "0123456789abcdfghijklmnpqrsvwxyz-object",
+            "1123456789abcdfghijklmnpqrsvwxyz-other",
+        ]
+        .map(|name| dir.join(name));
+        let hidden =
+            ["hidden", "2123456789abcdfghijklmnpqrsvwxyz-hidden"].map(|name| dir.join(name));
+        for path in inputs.iter().chain(&hidden) {
             fs::write(path, "").unwrap();
         }
-        std::os::unix::fs::symlink(dir.join("hidden"), build.join("link")).unwrap();
+        std::os::unix::fs::symlink(&hidden[0], build.join("link")).unwrap();
         let data = |path: &Path| {
             Path::new("/System/Volumes/Data").join(path.strip_prefix("/").unwrap_or(path))
         };
@@ -2419,10 +2419,12 @@ int main(int argc, char **argv) {
         let cases = [
             (inputs[0].clone(), FOUND),
             (inputs[1].clone(), FOUND),
+            (inputs[2].clone(), FOUND),
             (build.join("names"), FOUND),
             (build.join("missing"), MISSING),
-            (dir.join("hidden"), HIDES),
-            (data(&dir.join("hidden")), HIDES),
+            (hidden[0].clone(), HIDES),
+            (hidden[1].clone(), HIDES),
+            (data(&hidden[0]), HIDES),
             (build.join("link"), HIDES),
             (dir.join("missing"), HIDES_MISSING),
             ("/Users/Shared/jdix-test-missing".into(), HIDES_MISSING),
