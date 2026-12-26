@@ -17,6 +17,11 @@
 //! The compiler can also have put a part of a string into numbers. Those that
 //! are constants of their own are searched for parts of the hash.
 //!
+//! Clang can split the path of a source file in debug information: the folder
+//! `/nix` and the name `store/<hash>-...`, when the build was below `/nix` as
+//! well. The folder is too short for another prefix, so every such name loses
+//! its hash, also that of a package without a whole path in the file.
+//!
 //! A module can hold a hash of its own contents, the key for the cache of
 //! `-flto=thin`. It can't be computed again in place, as its numbers have a
 //! variable width. In a file of its own it becomes zeros, which LLVM reads as
@@ -31,6 +36,34 @@ use std::rc::Rc;
 
 pub(super) const MAGIC: &[u8; 4] = b"BC\xc0\xde";
 
+/// What Clang puts before bitcode for macOS on Apple silicon: a magic number,
+/// version 0, where the bitcode starts, its size, and all ones for an unknown
+/// processor type. For Intel Macs it names the type, which is refused.
+const WRAPPER: usize = 20;
+const WRAPPER_MAGIC: u32 = 0x0b17_c0de;
+/// The wrapped file is filled up with zeros to a multiple of this.
+const WRAPPER_ALIGN: usize = 16;
+
+/// Whether `data` starts with a wrapper around bitcode.
+pub(super) fn is_wrapped(data: &[u8]) -> bool {
+    data.starts_with(&WRAPPER_MAGIC.to_le_bytes())
+}
+
+/// Where the bitcode is in a wrapper like the ones that Clang writes.
+pub(super) fn unwrap(data: &[u8]) -> Option<Range<usize>> {
+    let header = data.first_chunk::<WRAPPER>()?;
+    let word = |i: usize| u32::from_le_bytes(header[i * 4..][..4].try_into().unwrap());
+    let known = [word(0), word(1), word(2), word(4)];
+    (known == [WRAPPER_MAGIC, 0, WRAPPER as u32, u32::MAX]).then_some(())?;
+    let end = WRAPPER.checked_add(word(3).try_into().ok()?)?;
+    let rest = data.get(end..)?;
+    let filled = data.len().is_multiple_of(WRAPPER_ALIGN) && rest.len() < WRAPPER_ALIGN;
+    (filled && rest.iter().all(|byte| *byte == 0)).then_some(())?;
+    data[WRAPPER..end]
+        .starts_with(MAGIC)
+        .then_some(WRAPPER..end)
+}
+
 /// A store path up to the dash after its hash.
 const HEAD: usize = NAME_AT + 1;
 
@@ -44,7 +77,14 @@ pub(super) fn rewrite(data: &mut [u8], paths: &Paths) -> io::Result<bool> {
 /// Rewrite a file of its own like a member of an archive, and clear the hash
 /// of its contents if it changes.
 pub(super) fn rewrite_file(data: &mut [u8], paths: &Paths) -> io::Result<bool> {
-    relocate(data, paths, true)
+    if !is_wrapped(data) {
+        return relocate(data, paths, true);
+    }
+    if scan(data).is_empty() {
+        return Ok(false);
+    }
+    let inner = unwrap(data).ok_or_else(|| unsupported("unsupported wrapper of LLVM bitcode"))?;
+    relocate(&mut data[inner], paths, true)
 }
 
 fn relocate(data: &mut [u8], paths: &Paths, clear: bool) -> io::Result<bool> {
@@ -56,7 +96,9 @@ fn relocate(data: &mut [u8], paths: &Paths, clear: bool) -> io::Result<bool> {
     let mut hashes: Vec<_> = found.iter().map(|path| path.hash).collect();
     hashes.sort_unstable();
     hashes.dedup();
-    let (texts, hash) = Walk::texts(data, &hashes).ok_or_else(refused)?;
+    let Walk {
+        texts, names, hash, ..
+    } = Walk::read(data, &hashes).ok_or_else(refused)?;
     if !clear && hash.is_some() {
         return Err(refused());
     }
@@ -80,8 +122,11 @@ fn relocate(data: &mut [u8], paths: &Paths, clear: bool) -> io::Result<bool> {
             write(data, text.at + i * text.width, text.width, *byte);
         }
     }
+    for name in &names {
+        data[name.clone()].fill(REMOVED);
+    }
     if let Some(hash) = hash
-        && !changed.is_empty()
+        && !(changed.is_empty() && names.is_empty())
     {
         clear_numbers(data, hash);
     }
@@ -289,6 +334,20 @@ struct Text {
     bytes: Vec<u8>,
 }
 
+/// The folder of a split path, and how the name goes on.
+const FOLDER: &[u8] = b"/nix";
+const IN_FOLDER: &[u8] = b"store/";
+/// What nixpkgs puts in place of each character of a hash to remove a
+/// reference. No hash has it.
+const REMOVED: u8 = b'e';
+
+/// Where the hash is in `text`, if that is the name of a split path.
+fn split_hash(text: &[u8]) -> Option<Range<usize>> {
+    let (hash, rest) = text.strip_prefix(IN_FOLDER)?.split_first_chunk::<32>()?;
+    let known = rest.starts_with(b"-") && hash.iter().all(|byte| NIX32.contains(byte));
+    known.then_some(IN_FOLDER.len()..IN_FOLDER.len() + hash.len())
+}
+
 /// One value in the definition of a kind of record.
 #[derive(Clone, Copy)]
 enum Field {
@@ -352,16 +411,23 @@ struct Walk<'a> {
     /// Definitions for all blocks of a kind.
     shapes: BTreeMap<u64, Shapes>,
     texts: Vec<Text>,
+    /// The bytes with the hashes of split paths. Which folder belongs to which
+    /// name is only in the records of source files, which the format's
+    /// description doesn't give. So the folder must be a string of the same
+    /// block, or for a function's block, of the module's.
+    names: Vec<Range<usize>>,
+    /// Whether the module's block has the folder.
+    folder: bool,
     /// The bits of the module's hash.
     hash: Option<Range<usize>>,
 }
 
 impl<'a> Walk<'a> {
-    /// The strings with a store path, by position, and the bits with the
-    /// module's hash of itself. `None` for a file that isn't understood to its
-    /// end, has several such hashes or those of other modules, or has a part
-    /// of one of `hashes` in a number.
-    fn texts(data: &'a [u8], hashes: &[[u8; 32]]) -> Option<(Vec<Text>, Option<Range<usize>>)> {
+    /// Read a whole file, and sort the strings with a store path by position.
+    /// `None` for a file that isn't understood to its end, has several hashes
+    /// of its modules or those of other modules, or has a part of one of
+    /// `hashes` in a number.
+    fn read(data: &'a [u8], hashes: &[[u8; 32]]) -> Option<Self> {
         data.starts_with(MAGIC).then_some(())?;
         let mut pieces: Vec<[u8; 4]> = hashes
             .iter()
@@ -375,6 +441,8 @@ impl<'a> Walk<'a> {
             pieces,
             shapes: BTreeMap::new(),
             texts: Vec::new(),
+            names: Vec::new(),
+            folder: false,
             hash: None,
         };
         while walk.at < data.len() * 8 {
@@ -383,9 +451,10 @@ impl<'a> Walk<'a> {
             walk.block(&mut Vec::new(), data.len() * 8)?;
             // Each module has its own.
             walk.shapes.clear();
+            walk.folder = false;
         }
         walk.texts.sort_unstable_by_key(|text| text.at);
-        Some((walk.texts, walk.hash))
+        Some(walk)
     }
 
     fn fixed(&mut self, width: usize) -> Option<u64> {
@@ -671,6 +740,7 @@ impl<'a> Walk<'a> {
         (Self::is_known(block) && start <= range.end).then_some(())?;
         let after = std::mem::replace(&mut self.at, range.start * 8);
         let mut text = start;
+        let (mut names, mut folder) = (Vec::new(), self.folder);
         for _ in 0..count {
             let len = self.size(6)?;
             (self.at <= start * 8).then_some(())?;
@@ -679,7 +749,13 @@ impl<'a> Walk<'a> {
             if next_reference(bytes, 0).is_some() {
                 self.keep(text * 8, 8, bytes.to_vec());
             }
+            names.extend(split_hash(bytes).map(|hash| text + hash.start..text + hash.end));
+            folder |= bytes == FOLDER;
             text = end;
+        }
+        if folder {
+            self.names.append(&mut names);
+            self.folder |= block == [MODULE, METADATA];
         }
         self.at = after;
         (text == range.end).then_some(())

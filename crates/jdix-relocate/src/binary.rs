@@ -244,7 +244,9 @@ fn relocate(bytes: &mut [u8], paths: &Paths, report: &mut Report) -> io::Result<
         return Ok(Rewritten::changed(changed));
     }
     // It always has zeros. Text in GBK can start with the same bytes.
-    if bytes.starts_with(bitcode::MAGIC) && !is_relocatable_text(bytes) {
+    if (bytes.starts_with(bitcode::MAGIC) || bitcode::is_wrapped(bytes))
+        && !is_relocatable_text(bytes)
+    {
         return bitcode::rewrite_file(bytes, paths).map(Rewritten::changed);
     }
     if archive::is_object(bytes) {

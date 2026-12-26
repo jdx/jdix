@@ -502,7 +502,7 @@ fn each_kind_of_archive_has_its_own_reader() {
     );
     let mut bsd = b"!<arch>\n".to_vec();
     member(&mut bsd, b"a.o", &bitcode::object());
-    refused("bitcode in a BSD archive", bsd);
+    refused("bitcode without a wrapper in a BSD archive", bsd);
 }
 
 #[test]
