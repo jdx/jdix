@@ -191,7 +191,7 @@ If other commands are building, `jdix store gc` waits up to a minute for its tur
 
 `jdix` keeps the directory of each local build in `local`, so that it can open the build again without building it, and take its finished downloads for the next one. Programs don't need it. After it is deleted, going back to that build means building it again, and perhaps downloading.
 
-The same goes for a development shell with inputs that no cache has. They are built in such a directory, too, a new one after each change of the shell. An open shell works without it. A closed one opens without it, also offline, as long as its packages are there: `jdix store gc` can delete those at once, the automatic collection after 7 unused days or when space is low. Then `jdix` sets the shell up again, which can need a download, also of files that only this shell uses and that were downloaded before.
+The same goes for a development shell with inputs that no cache has. They are built in such a directory, too, a new one after each change of the shell. An open shell works without it. A closed one opens without it, also offline, as long as its packages are there: `jdix store gc` can delete those at once, the automatic collection after 7 unused days or when space is low. Then `jdix` sets the shell up again. It takes the finished downloads from that directory, so for a shell of a project on this machine this also works offline if everything else is there. If the setup fails or is stopped, the downloads stay for the next try. A shell of a remote flake has to download them again.
 
 | | `jdix store gc` | Automatic collection |
 | --- | --- | --- |

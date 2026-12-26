@@ -9,7 +9,7 @@
 //!
 //! The empty files `used-<digest>` beside it say when which output of which
 //! project last used the build: see [Usage].
-use crate::realise::OPENED;
+use crate::realise::{EARLIER, OPENED};
 use crate::source::Flake;
 use crate::{Reporter, Result};
 use jdix_nix_build::EarlierBuilds;
@@ -211,15 +211,33 @@ pub(crate) fn earlier(root: &Path, flake: &Flake, read: &[PathBuf]) -> Result<Ea
         for entry in entries.into_iter().flatten() {
             let work = entry?.path();
             if let Ok(Some(modified)) = recorded(&work, &id) {
-                builds.push((modified, work.join("builds")));
+                builds.push((modified, work));
             }
         }
         builds.sort_by(|a, b| b.cmp(a));
         builds.truncate(MAX_BUILDS);
-        let new = builds.into_iter().map(|(_, path)| path);
+        let new = builds.into_iter().map(|(_, work)| work);
+        let new = new.flat_map(|work| [work.join("builds"), work.join(EARLIER)]);
         dirs.extend(new.filter(|path| !read.contains(path)));
     }
     Ok(EarlierBuilds::new(dirs))
+}
+
+/// Whether the build in `work` was recorded for the project of `flake`.
+pub(crate) fn is_for(work: &Path, flake: &Flake) -> bool {
+    id(flake).is_some_and(|id| matches!(recorded(work, &id), Ok(Some(_))))
+}
+
+/// Whether the file `path` in the directory of a build says what that is for or when it was
+/// used, and nothing about what is in it.
+pub(crate) fn is_note(path: &Path) -> bool {
+    let name = path.file_name().and_then(|name| name.to_str());
+    name.is_some_and(|name| name == RECORD || name == SEEN || name.starts_with(USED))
+}
+
+/// Make the build in `work`, which [is_for] a project, its newest one.
+pub(crate) fn renew(work: &Path) -> io::Result<()> {
+    date(CWD, &work.join(RECORD), SystemTime::now())
 }
 
 /// When the build in `work` was recorded, if that was for the project `id`.
