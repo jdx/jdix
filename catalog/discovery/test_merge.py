@@ -302,12 +302,13 @@ else:
             for word in ("secrets.", "environment:", "artifact:", "actions/upload", "actions/download", "gh api",
                          "needs.verify", "needs.collect", "continue-on-error"):
                 self.assertNotIn(word, job)
-            self.assertIn("ref: main\n", job)
+            # Both check the same commit of main, which `merge` compares again.
+            self.assertIn("          ref: ${{ needs.propose.outputs.main }}\n", job)
         self.assertIn("runner: [ubuntu-latest, xcode-27]", self.job("nix-propose.yml", "reinstall"))
         # The values they get come from the job that installs nothing.
         outputs = self.job("nix-propose.yml", "propose").split("outputs:\n")[1].split("    permissions:")[0]
         self.assertEqual(re.findall(r"steps\.(\w+)\.outputs\.(\w+)", outputs),
-                         [("open", "number"), ("open", "head"), ("bundle", "review"), ("select", "release")])
+                         [("open", "number"), ("open", "head"), ("bundle", "review"), ("select", "release"), ("main", "main")])
 
 
 if __name__ == "__main__":

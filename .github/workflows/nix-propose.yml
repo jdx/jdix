@@ -113,6 +113,7 @@ jobs:
       head: ${{ steps.open.outputs.head }}
       review: ${{ steps.bundle.outputs.review }}
       release: ${{ steps.select.outputs.release }}
+      main: ${{ steps.main.outputs.main }}
     permissions:
       actions: read
       checks: read
@@ -191,6 +192,15 @@ jobs:
           PROPOSAL_LISTED: ${{ inputs.tools != '' }}
           PROPOSAL_BODY: ${{ runner.temp }}/body.md
         run: bash catalog/propose.sh
+      - name: Name the commit of main that the new checks start from
+        id: main
+        if: steps.open.outputs.number != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          main=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)
+          [[ $main =~ ^[0-9a-f]{40}$ ]]
+          echo "main=$main" >>"$GITHUB_OUTPUT"
 
   # The jobs below let a listed proposal merge itself. They run only while the
   # repository variable NIX_NEW_TOOLS_MERGE is 'true'. The machines that
@@ -215,7 +225,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # The installer that main has now, not the one this run started with.
-          ref: main
+          # `recheck` uses the same commit, and `merge` compares main with it.
+          ref: ${{ needs.propose.outputs.main }}
           persist-credentials: false
       - name: Install exactly the proposed rows and a sample, without executing them
         env:
@@ -245,7 +256,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: main
+          ref: ${{ needs.propose.outputs.main }}
           persist-credentials: false
       - run: /usr/bin/python3 -c 'import cryptography' || sudo apt-get install -y python3-cryptography
       - name: Work out the proposed rows again, then wait for Buildkite
