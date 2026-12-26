@@ -86,9 +86,12 @@ row). A row that the cache does not deliver only causes a warning on the
 build's page if it was approved before: a 404, or a failure of the network or
 the server. That covers up to 1% of all rows. A new row in a pull request, and
 any failure that can come from jdix itself, such as a wrong signature or a
-refused relocation, still fails the build. Approved Apple Silicon outputs are
-verified in the `verify-macos` job of `nix-index.yml` before every publish (and
-new tools on both platforms in `nix-native.yml`).
+refused relocation, still fails the build. One case can look alike: if a change
+to jdix asks for a wrong address for only a few rows, the cache answers 404 as
+well. So check such a warning on a pull request that changes how jdix
+downloads. Approved Apple Silicon outputs are verified in the `verify-macos`
+job of `nix-index.yml` before every publish (and new tools on both platforms in
+`nix-native.yml`).
 
 A daily PR that only bumps versions merges itself. Every changed tool must
 keep its systems and all its pins, and gain one new preferred version of the same
