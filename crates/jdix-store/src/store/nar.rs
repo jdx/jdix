@@ -113,8 +113,10 @@ pub(crate) fn is_store_root_link(path: &Path) -> io::Result<bool> {
 /// private form starts with `../` instead.
 const SIBLING: &str = "./";
 
-/// Most links that lead from one in an object to a file in a dependency.
-const MAX_HOPS: usize = 16;
+/// Most links that lead from one in an object to a file in a dependency. Links
+/// that are a whole object were always followed 16 times, and then one more to
+/// a file beside it.
+const MAX_HOPS: usize = 17;
 
 /// Whether the signed references of an object, given by name, have a whole
 /// store path. An error if they aren't known.

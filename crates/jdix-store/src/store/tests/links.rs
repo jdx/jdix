@@ -158,7 +158,7 @@ fn a_link_leads_on_only_within_the_references_of_each_dependency() {
 }
 
 #[test]
-fn a_chain_of_links_ends_after_sixteen_and_names_the_one_at_fault() {
+fn a_chain_of_links_ends_after_seventeen_and_names_the_one_at_fault() {
     let chain = |links: usize| {
         let names: Vec<_> = (0..=links).map(|i| format!("l{i}")).collect();
         let entries: Vec<_> = (0..=links)
@@ -169,13 +169,13 @@ fn a_chain_of_links_ends_after_sixteen_and_names_the_one_at_fault() {
             .collect();
         check(&entries, &format!("{A}/l0"))
     };
-    for links in [0, 1, 2, 16] {
+    for links in [0, 1, 2, 17] {
         chain(links).unwrap();
     }
-    let error = chain(17).unwrap_err();
+    let error = chain(18).unwrap_err();
     assert_eq!(
         error.to_string(),
-        format!("more than 16 symlinks in a row, the next at {PREFIX}{A}/l16")
+        format!("more than 17 symlinks in a row, the next at {PREFIX}{A}/l17")
     );
 
     // Links that are a whole object count as well.
@@ -188,12 +188,12 @@ fn a_chain_of_links_ends_after_sixteen_and_names_the_one_at_fault() {
         entries.push((names[links].clone(), ""));
         check(&entries, A)
     };
-    whole(3).unwrap();
+    whole(16).unwrap();
     assert!(
-        whole(16)
+        whole(17)
             .unwrap_err()
             .to_string()
-            .starts_with("more than 16")
+            .starts_with("more than 17")
     );
 
     let to_b = format!("../{B}/y");
@@ -219,6 +219,25 @@ fn a_chain_of_links_ends_after_sixteen_and_names_the_one_at_fault() {
     let entries = [(format!("{A}/x"), &*to_b), (format!("{B}/y"), &*to_a)];
     let error = check(&entries, &format!("{A}/x")).unwrap_err();
     assert!(error.to_string().contains("unverified object"), "{error}");
+}
+
+#[test]
+fn a_record_of_a_replaced_local_output_gives_no_references() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = temp.path().join("store");
+    Registry::initialize(&store).unwrap();
+    let entry = store.join(A);
+    fs::write(&entry, B).unwrap();
+    fs::write(store.join(B), "").unwrap();
+    let hash = format!("sha256:{}", "0".repeat(52));
+    crate::gc::record_local(&store, &format!("{PREFIX}{A}"), (1, &hash), &[]).unwrap();
+    let references = || crate::gc::references(&store, A).unwrap();
+    assert_eq!(references(), Some(vec![format!("{PREFIX}{B}")]));
+
+    let new = temp.path().join("new");
+    fs::write(&new, C).unwrap();
+    fs::rename(new, &entry).unwrap();
+    assert_eq!(references(), None);
 }
 
 const THIRD: &str = "/nix/store/22222222222222222222222222222222-third";

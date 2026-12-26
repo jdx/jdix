@@ -48,13 +48,14 @@ fn sync_directory(dir: &File) -> io::Result<()> {
 }
 
 /// The references of the object `name` as its record has them, whose signature
-/// isn't checked here, or None without a record.
+/// isn't checked here, or None without a record. The record of a local output
+/// that was replaced since doesn't count.
 pub(crate) fn references(store: &Path, name: &str) -> io::Result<Option<Vec<String>>> {
     let registry = store.join(DIRECTORY);
     let path = format!("{}{name}", metadata::PREFIX);
     let object = match inventory::recorded(&registry.join(inventory::DIRECTORY), &path)? {
         Some(object) => Some(object),
-        None => local::recorded(&registry, &path)?,
+        None => local::current(&registry, &path, &store.join(name).symlink_metadata()?)?,
     };
     Ok(object.map(|object| object.references))
 }
