@@ -20,7 +20,7 @@ When a package hits any limit documented below, switch to the [opt-in single-use
 | **ELF relocatable objects (`.o`)** | Standalone `.o` files (such as DMD's `libphobos2.so` companion object) follow the same rules and 512 MiB limit as `ar` archive members. |
 | **Mach-O binaries** | Single-arch and universal binaries (up to 512 MiB), re-signed in-process in Rust and verified with `codesign --verify --strict --all-architectures`. |
 | **GNU/BSD `ar` static archives** | String literals (including native OCaml strings/source file names and DMD strings on Linux, plus named read-only character arrays in ELF objects) in x86-64, AArch64, and i386 ELF or arm64 Mach-O objects. |
-| **CPython `.pyc` bytecode** | Hash-based CPython 3.10 to 3.15 bytecode, updating source hashes automatically. |
+| **CPython `.pyc` bytecode** | CPython 3.10 to 3.15 bytecode, updating source hashes automatically (see [timestamp-based caches](#timestamp-based-cpython-caches)). |
 | **zsh wordcode dumps** | Rewritten in place. |
 | **PHP `.phar` archives** | Updates checksums and valid SHA-1, SHA-256, or SHA-512 signatures; refuses archives that name a store path anywhere outside their stub and uncompressed text files. |
 | **terminfo databases** | Rewritten in place. |
@@ -66,6 +66,13 @@ Compilers sometimes emit a path string as overlapping 16-byte constants.
 - Store paths are rewritten in uncompressed strings of `LitT` (literals), `Line` (file names), `Attr`/`CInf` (attributes and compile info), `Dbgi` (debug info), `Docs`, and Elixir `ExCk`/`Meta` chunks.
 - **Compressed literals (Erlang 24–27):** Compilers in Erlang 24–27 compress module literals, including strings in code. Store paths inside compressed literals **keep pointing at `/nix/store` without an error**, and code using them fails on a machine without `/nix/store`.
 - **Refused cases:** A visible store path in an atom, shared binary data (`StrT`), another chunk, a string containing a NUL byte (which may be binary data with its own checksum), or a character list when the private store path contains non-ASCII characters stops the install. Use `/nix/store` mode for those packages.
+
+### Timestamp-based CPython caches
+
+A `.pyc` file that records its source's modification time and size, instead of a hash, keeps that header. Its store paths are rewritten.
+
+- If relocation copied the source, the copy has a newer modification time. Python then ignores the cache and compiles the module in memory each time it starts.
+- If the source is unchanged and still has the store's modification time, Python loads the relocated cache.
 
 ### Linked CPython caches
 
