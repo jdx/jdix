@@ -147,7 +147,9 @@ You can also change a project and build it again offline, if everything the new 
 
 ## Several commands at once
 
-Only one `jdix` at a time downloads or builds in `~/.jdix`. Another one that needs to do so waits. After a second it says so on stderr, and on Linux also what it waits for:
+Only one `jdix` at a time builds in `~/.jdix` or downloads packages into it from a binary cache. Another one that needs to do so waits. The sources of flakes and their inputs are in a separate cache directory, and getting them never waits for another `jdix`.
+
+After a second of waiting, `jdix` says so on stderr, unless you use `--quiet`. On Linux it also says which of your commands it waits for, if it can tell:
 
 ```text
 waiting for another jdix to finish: jdix build in /home/me/project (process 4242)

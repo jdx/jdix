@@ -56,26 +56,80 @@ fn holder(_: &File) -> Option<String> {
 
 #[cfg(target_os = "linux")]
 fn holder(file: &File) -> Option<String> {
-    use std::os::unix::fs::MetadataExt;
-    let meta = file.metadata().ok()?;
-    let locks = std::fs::read_to_string("/proc/locks").ok()?;
-    let pid = holders(&locks, meta.ino()).find(|pid| {
-        // The device in the list is not always the one of the files. So look whether
-        // the process has this one open.
-        let Ok(open) = std::fs::read_dir(format!("/proc/{pid}/fd")) else {
+    let place = Place::of(file)?;
+    // Reading about another process can take as long as that is stuck. The wait must not
+    // depend on it. The thread has nothing of `file`, so it can't keep a lock.
+    let (send, receive) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .spawn(move || send.send(place.holder()))
+        .ok()?;
+    receive.recv_timeout(SHORT).ok()?
+}
+
+/// Which file is open, as `/proc` tells it for every process alike.
+#[cfg(target_os = "linux")]
+struct Place {
+    inode: u64,
+    mount: String,
+    path: std::path::PathBuf,
+}
+
+#[cfg(target_os = "linux")]
+impl Place {
+    fn of(file: &File) -> Option<Self> {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::MetadataExt;
+        let fd = file.as_raw_fd();
+        let info = std::fs::read_to_string(format!("/proc/self/fdinfo/{fd}")).ok()?;
+        Some(Self {
+            inode: file.metadata().ok()?.ino(),
+            mount: mount(&info)?.to_owned(),
+            path: std::fs::read_link(format!("/proc/self/fd/{fd}")).ok()?,
+        })
+    }
+
+    /// The command that has it locked, if it is one of this user.
+    fn holder(&self) -> Option<String> {
+        let locks = std::fs::read_to_string("/proc/locks").ok()?;
+        let pid = holders(&locks, self.inode).find(|pid| self.is_locked_by(*pid))?;
+        let proc = std::path::PathBuf::from(format!("/proc/{pid}"));
+        let name = command(&std::fs::read(proc.join("cmdline")).ok()?);
+        let dir = std::fs::read_link(proc.join("cwd")).ok();
+        let dir = dir.map(|dir| format!(" in {}", dir.display()));
+        let text = format!("{name}{} (process {pid})", dir.unwrap_or_default());
+        Some(jdix_nix_build::printable_text(&text))
+    }
+
+    /// Whether this process of the same user has it locked, not just another file with
+    /// the same inode number. Opens and follows none of its files, since that can block,
+    /// as on a dead network share.
+    fn is_locked_by(&self, pid: u32) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        let proc = std::path::PathBuf::from(format!("/proc/{pid}"));
+        // Root could read those of others, too.
+        let user = rustix::process::geteuid().as_raw();
+        if !std::fs::metadata(&proc).is_ok_and(|meta| meta.uid() == user) {
+            return false;
+        }
+        let Ok(open) = std::fs::read_dir(proc.join("fdinfo")) else {
             return false;
         };
         open.flatten().any(|entry| {
-            std::fs::metadata(entry.path())
-                .is_ok_and(|other| (other.dev(), other.ino()) == (meta.dev(), meta.ino()))
+            let info = std::fs::read_to_string(entry.path()).unwrap_or_default();
+            let mut locks = info.lines().filter_map(|line| line.strip_prefix("lock:"));
+            locks.any(|lock| holders(lock, self.inode).next().is_some())
+                && mount(&info) == Some(&self.mount)
+                && std::fs::read_link(proc.join("fd").join(entry.file_name()))
+                    .is_ok_and(|path| path == self.path)
         })
-    })?;
-    let proc = std::path::PathBuf::from(format!("/proc/{pid}"));
-    let name = command(&std::fs::read(proc.join("cmdline")).ok()?);
-    let place = std::fs::read_link(proc.join("cwd")).ok();
-    let place = place.map(|dir| format!(" in {}", dir.display()));
-    let text = format!("{name}{} (process {pid})", place.unwrap_or_default());
-    Some(jdix_nix_build::printable_text(&text))
+    }
+}
+
+/// The mount in the text of a file in `/proc/PID/fdinfo`.
+#[cfg(target_os = "linux")]
+fn mount(info: &str) -> Option<&str> {
+    let mut lines = info.lines();
+    lines.find_map(|line| line.strip_prefix("mnt_id:").map(str::trim))
 }
 
 /// The processes that have the file `inode` of some file system locked with `flock`,
@@ -116,14 +170,50 @@ fn command(line: &[u8]) -> String {
         "gpu",
         "mcp",
     ];
+    // Global options, with how many values follow. Values must not count as subcommands.
+    const OPTIONS: [(&str, usize); 22] = [
+        ("--option", 2),
+        ("--override-input", 2),
+        ("--extra-experimental-features", 1),
+        ("--experimental-features", 1),
+        ("--system", 1),
+        ("--max-jobs", 1),
+        ("-j", 1),
+        ("--cores", 1),
+        ("--accept-flake-config", 0),
+        ("--no-accept-flake-config", 0),
+        ("-v", 0),
+        ("--verbose", 0),
+        ("--quiet", 0),
+        ("--debug", 0),
+        ("-L", 0),
+        ("--print-build-logs", 0),
+        ("--offline", 0),
+        ("--refresh", 0),
+        ("--impure", 0),
+        ("--no-warn-dirty", 0),
+        ("-k", 0),
+        ("--keep-going", 0),
+    ];
     let mut args = line.split(|b| *b == 0).map(String::from_utf8_lossy);
     let program = args.next().unwrap_or_default();
     let program = program.rsplit('/').next().unwrap_or_default().to_owned();
-    let mut args = args.take_while(|arg| arg != "--");
-    match args.find(|arg| KNOWN.contains(&&**arg)) {
-        Some(verb) => format!("{program} {verb}"),
-        None => program,
+    while let Some(arg) = args.next() {
+        if KNOWN.contains(&&*arg) {
+            return format!("{program} {arg}");
+        }
+        if arg == "nix" || (arg.starts_with("--") && arg.contains('=')) {
+            continue;
+        }
+        // After anything else it is not certain what the next one is.
+        let Some((_, values)) = OPTIONS.iter().find(|(option, _)| *option == arg) else {
+            break;
+        };
+        for _ in 0..*values {
+            args.next();
+        }
     }
+    program
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -142,12 +232,35 @@ mod tests {
     }
 
     #[test]
+    fn a_file_that_is_only_open_is_not_locked() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = File::open(dir.path()).unwrap();
+        let place = Place::of(&open).unwrap();
+        assert!(!place.is_locked_by(std::process::id()));
+        let held = FileLock::exclusive(open).unwrap();
+        assert!(place.is_locked_by(std::process::id()));
+        let text = place.holder().unwrap();
+        assert!(text.ends_with(&format!("(process {})", std::process::id())));
+        let elsewhere = Place {
+            mount: "0".into(),
+            ..place
+        };
+        assert!(!elsewhere.is_locked_by(std::process::id()));
+        drop(held);
+    }
+
+    #[test]
     fn a_command_is_named_without_its_arguments() {
         let line = |args: &[&str]| command(args.join("\0").as_bytes());
         let secret = ["/usr/bin/jdix", "--option", "access-tokens", "x=y", "build"];
         assert_eq!(line(&secret), "jdix build");
         assert_eq!(line(&["jdix", "run", ".#a", "--", "build"]), "jdix run");
         assert_eq!(line(&["jdix", "secret", "--", "build"]), "jdix");
+        assert_eq!(line(&["jdix", "secret", "build"]), "jdix");
+        assert_eq!(line(&["jdix", "--unknown", "build", "run"]), "jdix");
+        let input = ["jdix", "nix", "--override-input", "build", "./dev", "run"];
+        assert_eq!(line(&input), "jdix run");
+        assert_eq!(line(&["jdix", "-L", "--cores=2", "build"]), "jdix build");
         assert_eq!(line(&[]), "");
     }
 
