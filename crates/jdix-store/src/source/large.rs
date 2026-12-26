@@ -68,12 +68,20 @@ impl<'a> LargeSource<'a> {
     ///
     /// [`TarballLimits::MAX_ENTRIES`]: super::TarballLimits::MAX_ENTRIES
     pub fn verify(nar: &'a [u8], nar_hash: &str) -> io::Result<Self> {
+        Self::verify_with_entries(nar, nar_hash, super::TarballLimits::MAX_ENTRIES)
+    }
+
+    /// As [Self::verify], but stop at the first node after `entries`. The root is a
+    /// node. More than [`TarballLimits::MAX_ENTRIES`] has no effect.
+    ///
+    /// [`TarballLimits::MAX_ENTRIES`]: super::TarballLimits::MAX_ENTRIES
+    pub fn verify_with_entries(nar: &'a [u8], nar_hash: &str, entries: usize) -> io::Result<Self> {
         VerifiedSource::verify_bounded(
             nar,
             nar_hash,
             Self::MAX_NAR,
             MAX_LINK_BYTES,
-            super::TarballLimits::MAX_ENTRIES,
+            entries.min(super::TarballLimits::MAX_ENTRIES),
         )
         .map(Self::untraced)
     }

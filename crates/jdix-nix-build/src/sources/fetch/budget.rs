@@ -7,7 +7,7 @@ use jdix_store::source::{LargeSource, PinnedArchive, TarballLimits};
 const MIN_NAR: usize = 96;
 
 /// From this many entries on, an input is a *large* one as well.
-const ORDINARY_ENTRIES: usize = 400_000;
+pub(super) const ORDINARY_ENTRIES: usize = 400_000;
 
 /// What is left for the inputs that follow.
 ///
@@ -23,6 +23,8 @@ pub(super) struct Budget {
     entries: usize,
     /// The size from which an input is a large one.
     ordinary: usize,
+    /// The most entries of an input that is not a large one.
+    pub(super) ordinary_entries: usize,
     /// What may still be unpacked for large inputs, whether or not they fit.
     large: usize,
     /// How many entries downloads that are large by them may still have, whether or not
@@ -60,6 +62,7 @@ impl Budget {
             nar_bytes,
             entries,
             ordinary,
+            ordinary_entries: ORDINARY_ENTRIES,
             large: nar_bytes,
             large_entries: entries,
             reserved: Work::default(),
@@ -104,7 +107,7 @@ impl Budget {
             (0, _) => 0,
             (_, true) => TarballLimits::MAX_ENTRIES,
             (_, false) => ((self.entries + self.reserved.entries) / copies)
-                .min(self.large_entries.max(ORDINARY_ENTRIES)),
+                .min(self.large_entries.max(self.ordinary_entries)),
         };
         TarballLimits {
             entries: entries.min(TarballLimits::MAX_ENTRIES),
@@ -129,7 +132,7 @@ impl Budget {
     }
 
     pub(super) fn is_large(&self, archive: &PinnedArchive) -> bool {
-        self.is_large_size(archive.nar_size()) || archive.entries() > ORDINARY_ENTRIES
+        self.is_large_size(archive.nar_size()) || archive.entries() > self.ordinary_entries
     }
 
     pub(super) fn is_large_size(&self, nar_size: usize) -> bool {
@@ -163,7 +166,10 @@ impl Budget {
         let most = self.limits(copies);
         let cost = Work {
             bytes: archive.nar_size().min(most.nar_bytes),
-            entries: archive.entries().min(most.entries).min(ORDINARY_ENTRIES),
+            entries: archive
+                .entries()
+                .min(most.entries)
+                .min(self.ordinary_entries),
         };
         self.charge(cost);
         self.reserved.bytes += cost.bytes;
@@ -208,7 +214,7 @@ impl Budget {
         entries: usize,
         copies: usize,
     ) -> bool {
-        if entries <= ORDINARY_ENTRIES {
+        if entries <= self.ordinary_entries {
             return self.keep(archive, entries, copies);
         }
         self.charge(Work {
@@ -263,7 +269,7 @@ impl Budget {
         self.nar_bytes = self.nar_bytes.saturating_sub(work.bytes);
         self.entries = self
             .entries
-            .saturating_sub(work.entries.min(ORDINARY_ENTRIES));
+            .saturating_sub(work.entries.min(self.ordinary_entries));
     }
 }
 

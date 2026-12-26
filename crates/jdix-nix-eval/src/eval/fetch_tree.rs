@@ -30,8 +30,9 @@ const FETCHURL: Error = Error::Unsupported("builtins.fetchurl expects an HTTPS U
 const ZERO_HASH: &str = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
 // One fetched tree per graph node, as for explicit grants.
 const MAX_FETCHED: usize = crate::locked_inputs::MAX_NODES;
-// Most files and directories of a fetched tree, itself included. A flake input may have
-// more, and [LargeSource::verify] accepts those.
+// Most files and directories of a tree that a `builtins.fetchTree` or `fetchTarball` in an
+// expression fetches, itself included. A flake input in the lock file may have more, and
+// [LargeSource::verify] accepts those.
 const MAX_ENTRIES: usize = 400_000;
 
 pub(super) struct GitTree {
@@ -591,10 +592,11 @@ impl<'a> Eval<'a> {
                     LockedFetch::File { .. } | LockedFetch::Url { .. } => {
                         LargeSource::verify_file(fetched.nar, fetched.nar_hash)
                     }
-                    _ => LargeSource::verify(fetched.nar, fetched.nar_hash),
+                    _ => {
+                        LargeSource::verify_with_entries(fetched.nar, fetched.nar_hash, MAX_ENTRIES)
+                    }
                 }
                 .map_err(|err| fail(format!("verifying the unpacked tree: {err}")))?;
-                check_entries(&source, MAX_ENTRIES).map_err(fail)?;
                 if let LockedFetch::Url { ref sha256, .. } = request {
                     let bytes = source
                         .file("")
@@ -764,13 +766,6 @@ fn https_with(url: String, invalid: Error) -> Result<String> {
     Ok(url)
 }
 
-fn check_entries(source: &LargeSource<'_>, most: usize) -> std::result::Result<(), String> {
-    match source.entries().nth(most) {
-        Some(_) => Err("verifying the unpacked tree: NAR exceeds entry limit".into()),
-        None => Ok(()),
-    }
-}
-
 // `baseNameOf` of a URL: its last nonempty path segment.
 fn base_name(url: &str) -> &str {
     let url = url.trim_end_matches('/');
@@ -800,20 +795,4 @@ pub(super) fn valid_name(name: &str) -> bool {
 
 pub(super) fn full_rev(rev: &str) -> bool {
     rev.len() == 40 && rev.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use jdix_store::source::{nar_from_files, nar_hash};
-
-    #[test]
-    fn a_fetched_tree_has_an_entry_limit_of_its_own() {
-        let nar = nar_from_files([("a/b", &b""[..], false)]).unwrap();
-        let hash = nar_hash(&nar);
-        let source = LargeSource::verify(&nar, &hash).unwrap();
-        // The root, a directory and a file.
-        assert_eq!(check_entries(&source, 3), Ok(()));
-        assert!(check_entries(&source, 2).is_err());
-    }
 }

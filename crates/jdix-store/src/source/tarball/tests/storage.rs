@@ -152,6 +152,10 @@ fn only_a_caller_that_asks_gets_more_entries_than_the_default() {
     assert!(total > limits.entries);
     assert_eq!(more.verify_nar(nar.clone(), &pin).unwrap().entries(), total);
     assert!(crate::source::LargeSource::verify(&nar, &pin).is_ok());
+    let verify = |most| crate::source::LargeSource::verify_with_entries(&nar, &pin, most);
+    assert!(verify(total).is_ok());
+    let err = verify(total - 1).err().unwrap();
+    assert_eq!(err.to_string(), "NAR exceeds entry limit");
     // A local source is read through its snapshot.
     let archive = more.verify_nar(nar.clone(), &pin).unwrap();
     let snapshot = crate::source::SourceSnapshot::from_pinned(archive).unwrap();

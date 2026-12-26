@@ -401,6 +401,7 @@ impl FetchedSources {
                 .push(label);
         }
         let mut budget = Budget::with_ordinary(accept.nar_bytes, accept.entries, accept.ordinary);
+        budget.ordinary_entries = accept.ordinary_entries;
         let mut large = Vec::new();
         let mut downloads = 0;
         let mut nars = Vec::with_capacity(unique.len());
@@ -717,7 +718,9 @@ impl FetchedSources {
                     // An unsupported Git feature is not a bad response.
                     let bad = err.is_limit()
                         || (err.is_unsupported() && !matches!(pin.location, Location::Git { .. }));
-                    if bad && answered.get() {
+                    // One that waited is read from the cache now, after a download.
+                    let before = waited.get(shared[0]).is_some_and(|(_, answered)| *answered);
+                    if bad && (answered.get() || before) {
                         unusable.extend(shared.iter().map(|label| (*label).to_owned()));
                     }
                     for label in shared {
@@ -748,9 +751,8 @@ impl FetchedSources {
             } else {
                 input
             };
-            if !archive.is_resident() {
-                files = files.saturating_sub(1);
-            }
+            // An archive that is dropped below closes its file again.
+            let open = usize::from(!archive.is_resident());
             if budget.is_large(&archive) {
                 if !waits && !budget.is_large_size(archive.nar_size()) {
                     if !hit {
@@ -765,6 +767,7 @@ impl FetchedSources {
                     None => (hit, answered.get()),
                 };
                 budget.reserve(&archive, copies);
+                files = files.saturating_sub(open);
                 large.push((archive, shared, hit, answered, (kind, most)));
                 task.advance(1);
                 continue;
@@ -792,6 +795,7 @@ impl FetchedSources {
             for label in shared {
                 labels.insert(label.to_owned(), nars.len());
             }
+            files = files.saturating_sub(open);
             nars.push(archive);
             task.advance(1);
         }
@@ -993,6 +997,8 @@ struct Accept<'a> {
     entries: usize,
     /// The NAR bytes of an input that can be in memory.
     ordinary: usize,
+    /// The entries of an input that is read in order. One with more waits for the others.
+    ordinary_entries: usize,
 }
 
 impl Accept<'_> {
@@ -1003,6 +1009,7 @@ impl Accept<'_> {
         nar_bytes: MAX_NAR_BYTES,
         entries: MAX_ENTRIES,
         ordinary: LargeSource::MAX_NAR,
+        ordinary_entries: budget::ORDINARY_ENTRIES,
     };
     const GIT: Self = Self {
         git: true,
@@ -1011,6 +1018,7 @@ impl Accept<'_> {
         nar_bytes: MAX_NAR_BYTES,
         entries: MAX_ENTRIES,
         ordinary: LargeSource::MAX_NAR,
+        ordinary_entries: budget::ORDINARY_ENTRIES,
     };
     const AVAILABLE: Self = Self {
         git: true,
@@ -1019,6 +1027,7 @@ impl Accept<'_> {
         nar_bytes: MAX_NAR_BYTES,
         entries: MAX_ENTRIES,
         ordinary: LargeSource::MAX_NAR,
+        ordinary_entries: budget::ORDINARY_ENTRIES,
     };
 }
 

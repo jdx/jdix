@@ -836,6 +836,9 @@ fn one_of_two_large_trees_still_fits() {
         missing,
         labels.map(|i| format!("tree{i}")).collect::<Vec<_>>()
     );
+    // Evaluation can read the other one.
+    let kept = found.source(if first { "tree4" } else { "tree0" }).unwrap();
+    assert!(kept.entries().count() > 400_000);
 }
 
 // A tarball that unpacks to [wide] with this many directories.
@@ -859,41 +862,30 @@ fn wide_tar(children: usize) -> Vec<u8> {
 
 #[test]
 fn large_trees_never_take_the_room_of_others_on_any_run() {
-    // Labels per tree, its size, whether the cache has it, and whether it has room. The
-    // large ones come first, and only one fits. What works must work on each run.
+    // The labels per tree, its size, whether the cache has it, and whether it has room.
+    // The large ones come first, and only one fits. What works must work on each run.
     let trees = [
-        (1, 450_000, false, true),
-        (1, 450_001, false, false),
-        (4, 25_000, false, true),
-        (14, 100_000, true, true),
+        ("tree0", 1, 450_000, false, true),
+        ("tree1", 1, 450_001, false, false),
+        ("tree2", 4, 25_000, false, true),
+        ("tree3", 14, 100_000, true, true),
     ];
     let cache = MemoryCache::default();
-    let mut nodes = json!({"root": {"inputs": {}}});
     let (mut lost, mut tars) = (Vec::new(), BTreeMap::new());
-    for (tree, (labels, size, cached, fits)) in trees.into_iter().enumerate() {
+    let locked = trees.map(|(repo, labels, size, cached, fits)| {
         let nar = wide(size - 1);
         let hash = nar_hash(&nar);
-        let repo = format!("tree{tree}");
-        for label in 0..labels {
-            let name = format!("{repo}-{label}");
-            let mut node = json!({"flake": false});
-            node["original"] = json!({"type": "github", "owner": "demo", "repo": repo});
-            node["locked"] = node["original"].clone();
-            node["locked"]["rev"] = json!(REV);
-            node["locked"]["narHash"] = json!(hash);
-            nodes["root"]["inputs"][&name] = json!(name);
-            nodes[&name] = node;
-            if !fits {
-                lost.push(name);
-            }
+        if !fits {
+            lost.extend((0..labels).map(|label| format!("{repo}-{label}")));
         }
         if cached {
-            cache.0.borrow_mut().insert(hash, nar);
+            cache.0.borrow_mut().insert(hash.clone(), nar);
         } else {
             tars.insert(repo, wide_tar(size - 1));
         }
-    }
-    let lock = json!({"version": 7, "root": "root", "nodes": nodes}).to_string();
+        (repo, labels, hash)
+    });
+    let lock = trees_lock(&locked);
     for run in 1..=3 {
         let send = |request: &Request<'_>| -> Response {
             let (_, tar) = tars
@@ -907,6 +899,102 @@ fn large_trees_never_take_the_room_of_others_on_any_run() {
         let missing: Vec<_> = found.unavailable().keys().cloned().collect();
         assert_eq!(missing, lost, "run {run}: {:?}", found.unavailable());
     }
+}
+
+// A lock with this many labels for each tree, which has the name of its repository.
+fn trees_lock(trees: &[(&str, usize, String)]) -> String {
+    let mut nodes = json!({"root": {"inputs": {}}});
+    for (repo, labels, hash) in trees {
+        for label in 0..*labels {
+            let name = format!("{repo}-{label}");
+            let mut node = json!({"flake": false});
+            node["original"] = json!({"type": "github", "owner": "demo", "repo": repo});
+            node["locked"] = node["original"].clone();
+            node["locked"]["rev"] = json!(REV);
+            node["locked"]["narHash"] = json!(hash);
+            nodes["root"]["inputs"][&name] = json!(name);
+            nodes[&name] = node;
+        }
+    }
+    json!({"version": 7, "root": "root", "nodes": nodes}).to_string()
+}
+
+// Limits with zeros left out: a tree with more than 400 entries is a large one.
+const SMALL: Accept<'static> = Accept {
+    entries: 2_000,
+    ordinary_entries: 400,
+    ..Accept::AVAILABLE
+};
+
+#[test]
+fn a_large_tree_works_from_download_to_evaluation() {
+    let mut gone = gone_node();
+    gone["flake"] = json!(false);
+    gone["locked"]["narHash"] = json!(nar_hash(&wide(699)));
+    let lock = lock_with(gone);
+    let tar = wide_tar(699);
+    let cache = MemoryCache::default();
+    let declared = format!("{DECLARED} flake = false;");
+    let name = r#"if builtins.pathExists (inputs.gone + "/000698") then "all" else throw "cut""#;
+    let mut plans = Vec::new();
+    for downloads in [2, 0] {
+        let send = serve(|| Ok(Box::new(io::Cursor::new(tar.clone()))));
+        let inputs =
+            FetchedSources::fetch_inner(&lock, digest(&lock), &cache, SMALL, 0, send).unwrap();
+        assert!(
+            inputs.unavailable().is_empty(),
+            "{:?}",
+            inputs.unavailable()
+        );
+        assert_eq!(inputs.downloads(), downloads);
+        plans.push(evaluate(&inputs, &declared, name).unwrap());
+    }
+    assert_eq!(plans[0], plans[1]);
+}
+
+#[test]
+fn a_large_tree_that_waited_in_vain_has_a_warning() {
+    // The others are downloaded after it and leave nothing.
+    let sizes = [("a", 1, 410), ("b", 5, 82)];
+    let trees = sizes.map(|(repo, labels, size)| (repo, labels, nar_hash(&wide(size - 1))));
+    let lock = trees_lock(&trees);
+    let send = |request: &Request<'_>| -> Response {
+        let size = if request.url.contains("/a/") { 410 } else { 82 };
+        Ok(Box::new(io::Cursor::new(wide_tar(size - 1))))
+    };
+    let accept = Accept {
+        entries: 410,
+        ..SMALL
+    };
+    let cache = MemoryCache::default();
+    let inputs =
+        FetchedSources::fetch_inner(&lock, digest(&lock), &cache, accept, 0, send).unwrap();
+    assert_eq!(inputs.unavailable().keys().collect::<Vec<_>>(), ["a-0"]);
+    assert_eq!(inputs.warnings().into_keys().collect::<Vec<_>>(), ["a-0"]);
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn a_tree_that_is_dropped_gives_its_open_file_back() {
+    // "a" waits for the others and "b" does not fit, so "c" can have the only file. What
+    // "b" cost then leaves too little for "a".
+    let cache = super::FileCache(tempfile::tempdir().unwrap());
+    let trees = [("a", 1, 410), ("b", 2, 300), ("c", 1, 10)].map(|(repo, labels, size)| {
+        let nar = wide(size - 1);
+        let hash = nar_hash(&nar);
+        cache.store(&hash, &nar).unwrap();
+        (repo, labels, hash)
+    });
+    let lock = trees_lock(&trees);
+    let accept = Accept {
+        entries: 500,
+        ..SMALL
+    };
+    let send = serve(|| Err(io::Error::other("the entries are cached")));
+    let inputs =
+        FetchedSources::fetch_inner(&lock, digest(&lock), &cache, accept, 1, send).unwrap();
+    assert_eq!(inputs.labels().collect::<Vec<_>>(), ["c-0"]);
+    assert!(!inputs.nars[inputs.labels["c-0"]].is_resident());
 }
 
 #[test]
