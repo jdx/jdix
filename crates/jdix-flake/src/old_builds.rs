@@ -6,20 +6,26 @@
 //! A build stays as long as the prefix with its output does. Beyond that, [collect]
 //! keeps the last build that each output of a project used, and each one that doesn't
 //! say which project it is for, as it can be the last one. [auto_collect] keeps every
-//! build that was used lately. The directories of development shells always stay.
+//! build that was used lately.
+//!
+//! The directory in which the inputs of a development shell were built counts as a
+//! build of that shell. A shell that was set up doesn't need it, but noting its use
+//! there says which one was used last.
+//!
 //! What an evaluation built to read it, see [crate::imports], is no build of a project:
 //! only [auto_collect] deletes that, and nothing stays because of it.
 //!
 //! Every version of jdix holds the runtime lock while it uses such a directory, so
 //! collection renames one away only under that lock, and deletes it later. A killed
 //! collection leaves a renamed directory, which the next one of any version removes.
-use crate::realise::{Local, MARKER, Marker, RECEIPT, Runtime, remove_tree};
+use crate::realise::{Local, MARKER, Marker, OPENED, RECEIPT, Runtime, remove_tree};
 use crate::store::{self, AutoGcPolicy, Garbage, prefixes, store_lock};
 use crate::{Error, Result, imports, projects};
 use jdix_core::FileLock;
 use jdix_nix_build::{BuildError, LocalBuildReceipt};
 use rustix::fs::{AtFlags, FileType, FlockOperation, Mode, OFlags};
 use rustix::io::Errno;
+use sha2::{Digest, Sha256};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File};
@@ -34,6 +40,9 @@ pub const UNKNOWN_STAYS: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 /// How many builds to delete at once. Each has a file descriptor until it is gone, and
 /// a process can have as few as 256.
 const GROUP: usize = 64;
+/// The start of the name of the directory for a development shell. After it comes the
+/// digest of the path of the shell's derivation.
+pub(crate) const SHELL: &str = "shell-";
 /// In the root: when [auto_collect] last looked. Not empty after [Due::Late].
 const STAMP: &str = "gc.builds";
 
@@ -142,7 +151,7 @@ pub fn garbage(root: &Path, dead: &[Garbage]) -> Result<Option<Plan>> {
     })?;
     let old = old(&builds, now).into_iter().map(|b| b.dir.clone());
     let unrecorded = builds.iter().filter(|b| b.unrecorded && !b.live);
-    let mut unidentified = entries(root, projects::is_digest)?;
+    let mut unidentified = entries(root, is_build)?;
     unidentified.retain(|entry| !entry.made);
     Ok(Some(Plan {
         old: old.collect(),
@@ -507,6 +516,12 @@ pub(crate) fn is_replaceable(dir: &Path) -> bool {
     lock != Err(Errno::WOULDBLOCK) && (has_sign(&opened).unwrap_or(false) || is_empty())
 }
 
+/// The opened directory `dir`, if jdix made it and so may write there.
+pub(crate) fn build(dir: &Path) -> Option<File> {
+    let opened = open(dir).ok().flatten()?;
+    has_sign(&opened).unwrap_or(false).then_some(opened)
+}
+
 /// Whether `path` still leads to the opened directory `dir`.
 fn is_at(dir: &File, path: &Path) -> io::Result<bool> {
     let opened = dir.metadata()?;
@@ -622,7 +637,7 @@ fn list(root: &Path, now: SystemTime, state: impl Fn(&Path) -> (bool, bool)) -> 
             in_use,
         });
     }
-    let entries = entries(root, projects::is_digest)?
+    let entries = entries(root, is_build)?
         .into_iter()
         .filter(|entry| entry.made);
     entries
@@ -750,7 +765,7 @@ fn read(root: &Path, name: &str, dir: PathBuf, kept: &[Kept], now: SystemTime) -
     let (mut live, mut in_use) = (false, false);
     for prefix in kept {
         let marker = prefix.marker.as_ref();
-        let same = marker.is_some_and(|(logical, _)| Some(logical) == output.as_ref());
+        let same = marker.is_some_and(|(logical, _)| made(name, output.as_ref(), logical));
         if same || Some(&prefix.id) == id.as_ref() {
             live |= prefix.stays;
             in_use |= prefix.in_use;
@@ -780,6 +795,20 @@ fn read(root: &Path, name: &str, dir: PathBuf, kept: &[Kept], now: SystemTime) -
     })
 }
 
+/// Whether `name` is that of the directory of a package or development shell.
+fn is_build(name: &str) -> bool {
+    projects::is_digest(name.strip_prefix(SHELL).unwrap_or(name))
+}
+
+/// Whether the prefix of `logical` is from the build `name` with the output `output`. That
+/// of a shell is named after the shell's derivation.
+fn made(name: &str, output: Option<&String>, logical: &str) -> bool {
+    match name.strip_prefix(SHELL) {
+        Some(shell) => hex::encode(Sha256::digest(logical)) == shell,
+        None => output.is_some_and(|output| output == logical),
+    }
+}
+
 /// What the record and the receipt of a build say.
 struct Recorded {
     /// The prefix with its output.
@@ -796,7 +825,10 @@ fn recorded(root: &Path, name: &str, dir: &Path) -> Result<Recorded> {
     let receipt_at = modified(&receipt)?;
     let record = Runtime::read_in::<Local>(root, &format!("local:{name}"))
         .map_err(|err| unreadable(&Runtime::path_in(root, &format!("local:{name}")), err))?;
-    let finished = record.is_some() && receipt_at.is_some();
+    let finished = match name.starts_with(SHELL) {
+        true => modified(&dir.join(OPENED))?.is_some(),
+        false => record.is_some() && receipt_at.is_some(),
+    };
     let (mut output, mut newer) = (None, false);
     if let Some(record) = &record
         && finished
@@ -833,6 +865,7 @@ pub(crate) struct Uses {
 
 #[derive(Debug)]
 struct Output {
+    name: String,
     dir: PathBuf,
     id: Option<String>,
     output: Option<String>,
@@ -843,7 +876,7 @@ struct Output {
 impl Uses {
     pub(crate) fn of(root: &Path) -> Self {
         // If `local` can't be read, no build goes either.
-        let entries = entries(root, projects::is_digest).unwrap_or_default();
+        let entries = entries(root, is_build).unwrap_or_default();
         let entries = entries.into_iter().filter(|entry| entry.made);
         let outputs = entries.map(|Entry { name, dir, .. }| {
             let found = recorded(root, &name, &dir).ok();
@@ -857,6 +890,7 @@ impl Uses {
                 }
             };
             Output {
+                name,
                 dir,
                 id,
                 output,
@@ -892,10 +926,12 @@ impl Uses {
         let id = prefix.file_name().and_then(|id| id.to_str());
         let mut noted = true;
         for build in &self.outputs {
-            let logical = marker.as_ref().map(|marker| &marker.logical);
             let known = build.id.is_some() && build.id.as_deref() == id
-                || logical.is_some() && build.output.as_ref() == logical;
-            if !(known || build.unclear || logical.is_none() && build.output.is_some()) {
+                || (marker.as_ref())
+                    .is_some_and(|m| made(&build.name, build.output.as_ref(), &m.logical));
+            // Without a marker it can be that of any build with an output.
+            let any = build.output.is_some() || build.name.starts_with(SHELL);
+            if !(known || build.unclear || marker.is_none() && any) {
                 continue;
             }
             // As in [detach], it can be another one by now.
@@ -1031,7 +1067,6 @@ impl Freed {
 mod tests {
     use super::*;
     use crate::store;
-    use sha2::{Digest, Sha256};
     use std::fs::File;
     use std::os::unix::fs::{PermissionsExt, symlink};
 
@@ -1081,6 +1116,14 @@ mod tests {
             self.write(&dir.join(RECEIPT), "", days);
             self.date(&dir, days);
             self.record(name, "{\"pin\":\"\"}");
+            dir
+        }
+
+        /// The directory of the finished shell of the derivation `drv`.
+        fn shell(&self, drv: &str, days: u64, notes: &[(&str, u64)]) -> PathBuf {
+            let dir = self.unfinished(&format!("{SHELL}{}", digest(drv)), days, notes);
+            self.write(&dir.join(OPENED), "", days);
+            self.date(&dir, days);
             dir
         }
 
@@ -1436,8 +1479,12 @@ mod tests {
     #[test]
     fn a_directory_that_jdix_did_not_make_stays_as_it_is() {
         let root = Root::new();
-        let foreign = ["plain", "used", "project", "seen"].map(|name| {
-            let dir = root.path.join("local").join(digest(name));
+        let foreign = ["plain", "used", "project", "opened"].map(|name| {
+            let start = if name == "opened" { SHELL } else { "" };
+            let dir = root
+                .path
+                .join("local")
+                .join(format!("{start}{}", digest(name)));
             fs::create_dir_all(dir.join("store")).unwrap();
             root.write(&dir.join("store/file"), "text", 90);
             root.write(&dir.join(name), "text", 90);
@@ -1590,16 +1637,95 @@ mod tests {
     }
 
     #[test]
-    fn the_directories_of_shells_stay() {
+    fn a_shell_goes_as_a_build_does() {
         let root = Root::new();
-        for drv in ["old", "new"] {
-            let shell = root.unfinished(&format!("shell-{}", digest(drv)), 50, &[("s", 50)]);
-            root.write(&shell.join(crate::realise::FINISHED), "", 50);
-            root.date(&shell, 50);
-        }
+        let old = root.shell("old", 50, &[("s", 50)]);
+        let new = root.shell("new", 40, &[("s", 40)]);
+        // Another shell of the project, and one that failed.
+        let other = root.shell("other", 60, &[("t", 60)]);
+        let failed = root.unfinished(&format!("{SHELL}{}", digest("failed")), 45, &[("s", 45)]);
+        // A package is no later version of a shell.
+        root.build("package", 30, &[("p", 30)]);
+        root.check(&[&old]);
+
+        assert_eq!(root.collect().deleted, 1);
+        assert!(!old.exists() && new.exists() && other.exists() && failed.exists());
+        assert_eq!(root.left_over(), 0);
+        // As jdix does that opens a shell.
+        root.write(&failed.join(OPENED), "", 45);
+        root.date(&failed, 45);
+        root.check(&[&failed]);
+    }
+
+    #[test]
+    fn a_shell_stays_while_its_prefix_does() {
+        let root = Root::new();
+        let old = root.shell("/nix/store/old.drv", 50, &[("s", 50)]);
+        root.shell("/nix/store/new.drv", 40, &[("s", 40)]);
+        root.prefix("abc", "/nix/store/other.drv", 50);
+        root.check(&[&old]);
+        let prefix = root.prefix("def", "/nix/store/old.drv", 50);
+        root.link(&prefix);
         root.check(&[]);
         root.looked();
-        assert_eq!(root.auto(1, Some(0)), 0);
+        assert_eq!(root.auto(1, None), 1);
+        assert!(old.exists());
+        assert_eq!(root.auto(2, Some(0)), 0);
+        // Now it is the last one, and goes without its prefix.
+        fs::remove_file(root.path.join("result")).unwrap();
+        fs::remove_dir_all(prefix).unwrap();
+        root.check(&[]);
+        assert_eq!(root.auto(2, Some(0)), 1);
+        assert!(!old.exists());
+    }
+
+    #[test]
+    fn the_use_of_a_shell_is_noted_with_it() {
+        let root = Root::new();
+        let mine = root.shell("/nix/store/mine.drv", 50, &[("s", 50)]);
+        let other = root.shell("/nix/store/other.drv", 40, &[("s", 40)]);
+        let package = root.build("/nix/store/mine.drv", 45, &[("p", 45)]);
+        let prefix = root.prefix("abc", "/nix/store/mine.drv", 5);
+        let used = modified(&prefix.join(MARKER)).unwrap().unwrap();
+        let before = [&other, &package].map(|dir| modified(dir).unwrap());
+        assert!(Uses::of(&root.path).note(&prefix));
+        assert_eq!(modified(&mine).unwrap(), Some(used));
+        assert_eq!([&other, &package].map(|dir| modified(dir).unwrap()), before);
+        fs::remove_dir_all(&prefix).unwrap();
+        // Used 5 days ago, so it is a last one, though its note is older.
+        root.check(&[]);
+        // A failed one that is newer replaces neither.
+        root.unfinished(&format!("{SHELL}{}", digest("failed")), 1, &[("s", 1)]);
+        root.check(&[]);
+    }
+
+    /// As jdix 1.5 and earlier leave them.
+    #[test]
+    fn a_shell_without_a_note_goes_only_by_itself() {
+        let root = Root::new();
+        let old = root.shell("old", 90, &[]);
+        root.shell("new", 1, &[("s", 1)]);
+        let plan = garbage(&root.path, &[]).unwrap().unwrap();
+        assert_eq!(plan.paths().count(), 0);
+        assert_eq!(plan.unrecorded().collect::<Vec<_>>(), [&*old]);
+        root.looked();
+        assert_eq!(root.auto(1, None), 0);
+        assert!(old.join("seen").exists());
+        // The other one has a note, and goes a week after its use.
+        assert_eq!(root.auto(7, None), 1);
+        assert!(old.exists());
+        assert_eq!(root.auto(8, None), 1);
+        assert!(!old.exists());
+        let off = AutoGcPolicy {
+            enabled: false,
+            min_free: 1000,
+            ..AutoGcPolicy::default()
+        };
+        let shell = root.shell("old", 90, &[]);
+        assert_eq!(root.auto_with(&off, 60, Some(0)), 0);
+        assert!(shell.exists());
+        assert_eq!(root.auto(60, Some(0)), 1);
+        assert!(!shell.exists());
     }
 
     #[test]
