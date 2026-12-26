@@ -90,6 +90,10 @@ fn links_that_appear_during_a_check_need_a_record() {
                         mode(0o755).unwrap();
                         fs::write(&file, "BIN").unwrap();
                         mode(0o555).unwrap();
+                        // Only the hash can tell now.
+                        let time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1);
+                        let times = fs::FileTimes::new().set_modified(time);
+                        File::open(&file).unwrap().set_times(times).unwrap();
                     }
                     LooseMode => mode(0o755).unwrap(),
                     _ => {}

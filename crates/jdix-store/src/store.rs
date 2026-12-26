@@ -3077,7 +3077,8 @@ pub(crate) fn verify_inventory_object(store: &Path, object: &Object) -> io::Resu
 
 // Hash one installed tree, given whether a prefix may link its files. Errors
 // of kind InvalidData mean the tree itself no longer matches. The caller holds
-// the store or its registry exclusively, so no link record appears meanwhile.
+// the store or its registry exclusively, and whoever links holds a lease, so no
+// link record appears meanwhile.
 pub(crate) fn verify_inventory_tree(store: &Path, object: &Object, shared: bool) -> io::Result<()> {
     let known = Mutex::new(HashMap::<String, HashSet<String>>::new());
     let references = |name: &str, path: &str| {
