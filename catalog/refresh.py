@@ -15,7 +15,8 @@ import time
 
 from catalog.journal import Journal, checkpoint, github
 from catalog import r2
-from catalog.rows import approved, resolution
+from catalog.rows import approved, cell, resolution
+from catalog.select import left_out
 
 ROOT = Path(__file__).resolve().parents[1]
 TTL = 7 * 86400
@@ -29,7 +30,12 @@ OBJECT = re.compile(
 )
 
 
+class Unavailable(RuntimeError):
+    """The cache does not deliver an object. It says nothing about its bytes."""
+
+
 def fetch(name):
+    failure = None
     for attempt in range(3):
         conn = HTTPSConnection("cache.nixos.org", timeout=20)
         try:
@@ -45,17 +51,23 @@ def fetch(name):
             data = response.read(65537)
             if response.status == 200 and len(data) <= 65536:
                 return data
+            if response.status == 404:
+                raise Unavailable(f"the cache has no {name}")
             if response.status < 500:
                 raise ValueError(
                     f"bad metadata response for {name} ({response.status})"
                 )
-        except OSError:
-            if attempt == 2:
-                raise
+            failure = f"HTTP {response.status}"
+        except OSError as error:
+            failure = str(error)
         finally:
             conn.close()
         time.sleep(2**attempt)
-    raise RuntimeError(f"could not fetch {name}")
+    raise Unavailable(f"could not fetch {name}: {failure}")
+
+
+def _root(row):
+    return row["store_path"].removeprefix("/nix/store/")
 
 
 def _references(name, data):
@@ -69,17 +81,26 @@ def _references(name, data):
     return refs[0].split() if refs else []
 
 
-def capture(rows, dest):
-    """Only discover object names here. Rust verifies the complete signed closure."""
+def capture(rows, dest, check=None):
+    """Only discover object names here. Rust verifies the complete signed closure.
+
+    Returns the rows whose closure the cache does not deliver, each with the
+    reason. `check` gets that list each time it grows and can stop the capture.
+    Without it, the first such object does.
+    """
     dest.mkdir()
     remaining = deque()
     seen = {}
+    users = {}
+    missing = {}
 
-    def enqueue(item):
+    def enqueue(item, user=None):
         match = OBJECT.fullmatch(item)
         if not match:
             raise ValueError("invalid reference")
         name = match[1] + ".narinfo"
+        if user is not None:
+            users.setdefault(name, set()).add(user)
         if name in seen:
             if seen[name] != item:
                 raise ValueError(f"conflicting store paths for {name}")
@@ -89,8 +110,20 @@ def capture(rows, dest):
         seen[name] = item
         remaining.append(name)
 
+    def unusable():
+        reasons = {}
+        for name, reason in missing.items():
+            reach = [name]
+            while reach:
+                name = reach.pop()
+                if name not in reasons:
+                    reasons[name] = reason
+                    reach.extend(users.get(name, ()))
+        roots = [(row, _root(row).split("-", 1)[0] + ".narinfo") for row in rows]
+        return [{"row": row, "reason": reasons[name]} for row, name in roots if name in reasons]
+
     for row in rows:
-        enqueue(row["store_path"].removeprefix("/nix/store/"))
+        enqueue(_root(row))
 
     # Only the coordinator expands the graph and writes files. Count queued
     # names against the limit before issuing any requests for them.
@@ -104,13 +137,22 @@ def capture(rows, dest):
             done, _ = wait(active, return_when=FIRST_COMPLETED)
             for future in done:
                 name = active.pop(future)
-                data = future.result()
+                try:
+                    data = future.result()
+                except Unavailable as error:
+                    if check is None:
+                        raise
+                    missing[name] = str(error)
+                    check(unusable())
+                    continue
                 total += len(data)
                 if total > MAX_METADATA:
                     raise ValueError(f"catalog capture exceeds {MAX_METADATA} metadata bytes")
                 for item in _references(name, data):
-                    enqueue(item)
+                    enqueue(item, name)
                 (dest / name).write_bytes(data)
+    # A missing object can gain users after its own request failed.
+    return unusable()
 
 
 # The GitHub app whose `final` check counts.
@@ -192,8 +234,44 @@ def reconcile():
     return key, Journal(key_id, r2.get_pointer(key_id))
 
 
+def report(out, total):
+    """Name the rows that this index leaves out in the log and the run's summary."""
+    if not out:
+        return
+    lines = [
+        f"### {len(out)} of {total} approved rows left out of the index",
+        "",
+        "| Tool | Version | System | Reason |",
+        "|---|---|---|---|",
+    ]
+    for entry in out:
+        row = entry["row"]
+        # The reason can quote a server's answer. Keep it on one line.
+        fields = [
+            " ".join(text.split())[:300]
+            for text in (row["tool"], row["version"], row["system"], entry["reason"])
+        ]
+        lines.append(f"| {' | '.join(map(cell, fields))} |")
+        print(f"::warning::Left out {' '.join(fields[:3])}: {fields[3]}", flush=True)
+    if summary := os.environ.get("GITHUB_STEP_SUMMARY"):
+        with open(summary, "a") as file:
+            file.write("\n".join(lines) + "\n")
+
+
 def refresh(work, live, executable):
     rows = json.loads(approved(executable))
+    # The install check on macOS names the rows that it could not install.
+    failed = json.loads(os.environ["LEFT_OUT"]) if live else []
+    everything = [resolution(row) for row in rows]
+    staging, serving = work / "staging", work / "serving"
+
+    def unusable(missing):
+        return left_out(everything, failed + missing)
+
+    out = unusable(capture(everything, staging, unusable))
+    report(out, len(rows))
+    dropped = [entry["row"] for entry in out]
+    rows = [row for row in rows if resolution(row) not in dropped]
     resolutions = [resolution(row) for row in rows]
     files = []
     for i, row in enumerate(rows):
@@ -202,8 +280,6 @@ def refresh(work, live, executable):
         files.append(path)
     if not files:
         raise ValueError("empty catalog")
-    staging, serving = work / "staging", work / "serving"
-    capture(resolutions, staging)
     key = work / "trusted.pub"
     stage, mirror = work / "stage", work / "mirror"
     seed = os.urandom(32)

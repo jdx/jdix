@@ -112,7 +112,8 @@ jobs:
 
   verify-bump:
     # Buildkite verifies only the Linux rows of a proposal. A bad Apple
-    # Silicon row on main would stop every publish, so check it before merging.
+    # Silicon row on main would be left out of the index or stop publishing,
+    # so check it before merging.
     # This runs main's code and takes only the review descriptor, the one file
     # a proposal changes, so it never executes code from the PR's branch.
     needs: discover
@@ -184,12 +185,19 @@ jobs:
     timeout-minutes: 25
     permissions:
       contents: read
+    # The rows that publishing leaves out, because they are unavailable or do
+    # not install. More than 1%, or a wrong signature or hash, fails this job.
+    outputs:
+      left-out: ${{ steps.verify.outputs.left-out }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Verify approved Apple Silicon outputs without executing them
-        run: bash catalog/check-platform.sh
+        id: verify
+        run: |
+          bash catalog/check-platform.sh --left-out "$RUNNER_TEMP/left-out.json"
+          printf 'left-out=%s\n' "$(cat "$RUNNER_TEMP/left-out.json")" >>"$GITHUB_OUTPUT"
 
   publish:
     needs: [rehearse, verify-macos]
@@ -219,6 +227,7 @@ jobs:
       - name: Renew reviewed pins and verify R2 before switching the channel
         env:
           GH_TOKEN: ${{ github.token }}
+          LEFT_OUT: ${{ needs.verify-macos.outputs.left-out }}
           INDEX_SIGNING_SEED: ${{ secrets.INDEX_SIGNING_SEED }}
           R2_ACCOUNT_ID: ${{ vars.R2_ACCOUNT_ID }}
           AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}

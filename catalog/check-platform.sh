@@ -1,23 +1,27 @@
 #!/usr/bin/env bash
 # Install the approved host outputs as data. Never run a package or its loader.
-# Usage: check-platform.sh [--since REV] [--shard I/N]
+# Usage: check-platform.sh [--since REV] [--shard I/N] [--left-out FILE]
 # With --since, install only the rows added since REV's catalog/review.json,
 # plus a fixed sample. Without it, install every approved row. --shard I/N
 # keeps the I-th of N contiguous parts of each system's rows, counting from 0.
+# Only publishing passes --left-out: up to 1% of the rows may then fail, if the
+# cache does not deliver them or they do not install. FILE names those rows.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 usage() {
-    echo "usage: $0 [--since REV] [--shard I/N]" >&2
+    echo "usage: $0 [--since REV] [--shard I/N] [--left-out FILE]" >&2
     exit 2
 }
 since=
 shard=0/1
+left_out=
 select=()
 while (($#)); do
     (($# >= 2)) || usage
     case $1 in
         --since) since=$2 ;;
+        --left-out) left_out=$2 ;;
         --shard)
             shard=$2
             select+=(--shard "$2")
@@ -26,6 +30,9 @@ while (($#)); do
     esac
     shift 2
 done
+
+# The limit counts every approved row, so it needs a check of all of them.
+[[ -z $left_out || (-z $since && $shard == 0/1) ]] || usage
 
 cargo test --locked -p jdix-lib -p mise-pkg-cli --example check_platform
 
@@ -63,5 +70,17 @@ if [[ $shard != 0/1 ]]; then
 fi
 
 # Keep the job environment out of the installer. CHECK_JOBS sets its workers.
+status=0
 env -i HOME="$work" TMPDIR="$work" PATH=/usr/bin:/bin ${CHECK_JOBS:+CHECK_JOBS="$CHECK_JOBS"} \
-    "$checker" "$work" <"$work/approved.json"
+    "$checker" "$work" <"$work/approved.json" || status=$?
+if [[ -n $left_out ]]; then
+    # The checker names the failed rows only if every one can be left out.
+    if ((status == 0)); then
+        echo '[]' >"$work/unusable.json"
+    elif [[ ! -e $work/unusable.json ]]; then
+        exit "$status"
+    fi
+    python3 -B -m catalog.select left-out "$work/approved.json" "$work/unusable.json" >"$left_out"
+    exit 0
+fi
+exit "$status"

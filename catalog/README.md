@@ -136,7 +136,7 @@ the numbers of the days before it.
 | Tools in 24 hours | Next step after | Needed first |
 |---|---|---|
 | 25 | 3 days with merged lists | |
-| 100 | 5 days with merged lists | main and `verify-macos` install only changed rows and a sample; an unavailable package no longer stops publishing |
+| 100 | 5 days with merged lists | main and `verify-macos` install only changed rows and a sample |
 | 250 | | a higher limit than 8,192 objects in `refresh.py`; the install jobs split over more machines; more time for the `recheck` job |
 
 The days count only if none of these stop rules was hit:
@@ -203,6 +203,15 @@ objects and 64 MiB of metadata in total, with a 64 KiB limit per file.
 Exceeding a limit or encountering conflicting names for one store
 hash stops renewal before publication. The Rust verifier still checks the
 full signed closure for each row and compares both captures before promotion.
+
+Renewal leaves out a row if the cache does not deliver a part of its closure,
+or if it does not install on Apple Silicon before publishing. The run's summary
+and its warnings name each such row with the reason. All rows of that tool on
+that system go together, so an older version never replaces the newest one.
+The rows stay approved, and the next renewal tries them again. If more than 1%
+of all rows would go, nothing is published. A wrong signature or hash always
+stops publishing. So does a failed Linux install in main's Buildkite build,
+and an object that disappears between the two captures.
 
 Only the `nix-index` environment on the `main` branch holds the base64
 Ed25519 seed and the R2 credentials for `mise-nix-index`. The Rust signer
