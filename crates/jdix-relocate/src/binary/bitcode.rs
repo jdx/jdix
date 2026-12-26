@@ -31,8 +31,9 @@ use std::rc::Rc;
 
 pub(super) const MAGIC: &[u8; 4] = b"BC\xc0\xde";
 
-/// What Clang puts before bitcode for macOS: a magic number, version 0, where
-/// the bitcode starts, its size, and a processor type that says nothing.
+/// What Clang puts before bitcode for macOS on Apple silicon: a magic number,
+/// version 0, where the bitcode starts, its size, and all ones for an unknown
+/// processor type. For Intel Macs it names the type, which is refused.
 const WRAPPER: usize = 20;
 const WRAPPER_MAGIC: u32 = 0x0b17_c0de;
 /// The wrapped file is filled up with zeros to a multiple of this.
