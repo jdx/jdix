@@ -143,7 +143,9 @@ def check_unmoved():
     # GitHub lists at most 300 files.
     if comparison["status"] != "ahead" or len(files) >= 300:
         raise RuntimeError("main moved too far; dispatch the list again")
-    fixed = ("catalog/", "tools/", ".github/", ".cargo/", "Cargo.toml", "Cargo.lock", "rust-toolchain", *cli_crates())
+    # The green build that counts here also depends on Buildkite's own steps.
+    fixed = ("catalog/", "tools/", ".github/", ".buildkite/", "mise.toml", "mise.lock", ".cargo/",
+             "Cargo.toml", "Cargo.lock", "rust-toolchain", *cli_crates())
     for file in files:
         for name in (file["filename"], file.get("previous_filename", "")):
             if name.startswith(fixed):

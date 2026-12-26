@@ -148,7 +148,7 @@ class JournalTests(unittest.TestCase):
         for name in [
             "catalog/review.json", "catalog/discovery/release.py", "tools/native_batches.py",
             ".github/workflows/nix-propose.yml", "Cargo.lock", "Cargo.toml", "rust-toolchain.toml",
-            "crates/jdix-index/src/lib.rs",
+            "crates/jdix-index/src/lib.rs", ".buildkite/run.sh", "mise.toml", "mise.lock",
         ]:
             with self.subTest(name), self.assertRaisesRegex(RuntimeError, "dispatch the list again"):
                 moved("docs/index.md", name)

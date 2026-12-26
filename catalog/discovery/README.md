@@ -462,7 +462,7 @@ and names every such tool. New tools also wait until the pinned nixpkgs commit
 is three days old, so that nixpkgs can revert a bad change first.
 
 Main may move on during the run, unless a commit changes `catalog/`, `tools/`,
-`.github/`, the root Cargo files or a crate that the catalog CLI is built from.
+`.github/`, `.buildkite/`, the mise or root Cargo files or a crate that the catalog CLI is built from.
 Then dispatch the list again. Never rerun the old run.
 
 A tool whose program or package has another name needs an entry first: in
