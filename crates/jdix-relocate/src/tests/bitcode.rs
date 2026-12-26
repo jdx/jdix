@@ -413,6 +413,90 @@ fn wrapped_bitcode_relocates_in_an_archive_of_macos() {
 }
 
 #[test]
+fn a_path_split_after_its_first_folder_loses_its_hash() {
+    let hash = &ROOT[11..43];
+    let name = format!("store/{hash}-test-lib/include/x.h");
+    let removed = name.replace(hash, &"e".repeat(32));
+    let folder = "/nix".to_string();
+    let prefix = private();
+    let paths = Paths::new(prefix.path(), &[source()]).unwrap();
+    let relocate = |module: &Module| {
+        let mut bytes = module.bytes();
+        let result = binary::rewrite(&mut bytes, &paths, &mut Report::default());
+        result.map(|_| bytes).map_err(|error| error.kind())
+    };
+    // In the module's strings, those of a function, or both.
+    for (debug, local) in [
+        (vec![name.clone(), folder.clone(), name.clone()], vec![]),
+        (vec![folder.clone()], vec!["x".into(), name.clone()]),
+        (vec![name.clone()], vec![folder.clone(), name.clone()]),
+    ] {
+        let mut module = Module {
+            debug,
+            local_debug: local,
+            hashes: vec![HASH.to_vec()],
+            ..Module::default()
+        }
+        .visible();
+        let mut expected = module.map(&|text| match text == name.as_bytes() {
+            true => removed.clone().into_bytes(),
+            false => {
+                let mut text = text.to_vec();
+                paths.rewrite(&mut text).unwrap();
+                text
+            }
+        });
+        expected.cleared = true;
+        assert!(relocate(&module) == Ok(expected.bytes()));
+
+        // The same in both kinds of archive.
+        module.hashes.clear();
+        expected.hashes.clear();
+        let old = gnu(&[("a.o", module.bytes())]);
+        let new = rewritten(prefix.path(), &old).unwrap();
+        assert!(new == gnu(&[("a.o", expected.bytes())]));
+        let old = bsd(&[("a.o", &wrap(&module.bytes()))]);
+        let new = rewritten(prefix.path(), &old).unwrap();
+        assert!(new == bsd(&[("a.o", &wrap(&expected.bytes()))]));
+    }
+
+    let debug = |strings: &[&str]| Module {
+        debug: strings.iter().map(|text| text.to_string()).collect(),
+        ..Module::default()
+    };
+    let other = format!("store/{}-other/x.h", &OTHER[11..43]);
+    let cut = |len: usize| debug(&["/nix", &name[..len]]);
+    let constant = |encoding| Module {
+        constants: vec![(encoding, name.clone().into_bytes())],
+        ..debug(&["/nix"])
+    };
+    for (case, module) in [
+        ("a constant", constant(As::Fixed(8))),
+        ("a constant in 7 bits", constant(As::Fixed(7))),
+        ("a constant of one byte each", constant(As::Array(1))),
+        ("no folder", debug(&[&name])),
+        ("another folder", debug(&["/nix/", "/nixos", &name])),
+        ("not at the start", debug(&["/nix", &format!("./{name}")])),
+        ("twice", debug(&["/nix", &format!("{name}:{name}")])),
+        ("a path that isn't visible", debug(&["/nix", &other])),
+    ] {
+        refused_alone(case, &module.visible());
+    }
+    // The last string of its block, cut in the hash or before the dash.
+    for len in [12, 20, 37, 38] {
+        let mut module = cut(len).visible();
+        module.debug.rotate_right(1);
+        refused_alone(&format!("cut to {len}"), &module);
+    }
+    // Without the folder or a visible path, nothing in it is known as one.
+    let module = debug(&[&other]).visible();
+    let new = relocate(&module).unwrap();
+    assert!(holds(&new, &other, 8));
+    let module = debug(&["/nix", &name]);
+    assert!(relocate(&module) == Ok(module.bytes()));
+}
+
+#[test]
 fn any_other_wrapper_is_refused_with_a_path() {
     let bitcode = object();
     let good = wrap(&bitcode);
@@ -893,9 +977,14 @@ proptest! {
         cut in prop::option::weighted(0.2, any::<prop::sample::Index>()),
         alone: bool,
         wrapped: bool,
+        split: bool,
     ) {
         let mut module = Module::string(As::Fixed(7), &format!("{ROOT}:{OTHER}")).visible();
         module.debug.push(OTHER.into());
+        if split {
+            module.debug.push("/nix".into());
+            module.debug.push(ROOT[5..].into());
+        }
         module.local = module.constants.clone();
         module.local_debug = module.debug.clone();
         module.hashes = Vec::from_iter(alone.then(|| HASH.to_vec()));

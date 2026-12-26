@@ -17,6 +17,10 @@
 //! The compiler can also have put a part of a string into numbers. Those that
 //! are constants of their own are searched for parts of the hash.
 //!
+//! Clang can split the path of a source file in debug information: the folder
+//! `/nix` and the name `store/<hash>-...`, when the build was below `/nix` as
+//! well. The folder is too short for another prefix, so [Name] loses its hash.
+//!
 //! A module can hold a hash of its own contents, the key for the cache of
 //! `-flto=thin`. It can't be computed again in place, as its numbers have a
 //! variable width. In a file of its own it becomes zeros, which LLVM reads as
@@ -91,7 +95,13 @@ fn relocate(data: &mut [u8], paths: &Paths, clear: bool) -> io::Result<bool> {
     let mut hashes: Vec<_> = found.iter().map(|path| path.hash).collect();
     hashes.sort_unstable();
     hashes.dedup();
-    let (texts, hash) = Walk::texts(data, &hashes).ok_or_else(refused)?;
+    let Walk {
+        texts,
+        names,
+        folder,
+        hash,
+        ..
+    } = Walk::read(data, &hashes).ok_or_else(refused)?;
     if !clear && hash.is_some() {
         return Err(refused());
     }
@@ -115,8 +125,17 @@ fn relocate(data: &mut [u8], paths: &Paths, clear: bool) -> io::Result<bool> {
             write(data, text.at + i * text.width, text.width, *byte);
         }
     }
+    // Without the folder, a name isn't known to be a path.
+    if folder {
+        for name in &names {
+            if hashes.binary_search(&name.hash).is_err() {
+                return Err(refused());
+            }
+            data[name.at..][..name.hash.len()].fill(REMOVED);
+        }
+    }
     if let Some(hash) = hash
-        && !changed.is_empty()
+        && !(changed.is_empty() && names.is_empty())
     {
         clear_numbers(data, hash);
     }
@@ -324,6 +343,30 @@ struct Text {
     bytes: Vec<u8>,
 }
 
+/// The file name of a split path, by the byte where its hash starts.
+struct Name {
+    at: usize,
+    hash: [u8; 32],
+}
+
+/// The folder of a split path, and how the name goes on.
+const FOLDER: &[u8] = b"/nix";
+const IN_FOLDER: &[u8] = b"store/";
+/// What nixpkgs puts in place of each character of a hash to remove a
+/// reference. No hash has it.
+const REMOVED: u8 = b'e';
+
+impl Name {
+    /// `text` is a whole string of debug information that starts at `at`.
+    fn new(at: usize, text: &[u8]) -> Option<Self> {
+        let (hash, rest) = text.strip_prefix(IN_FOLDER)?.split_first_chunk()?;
+        (rest.starts_with(b"-") && hash.iter().all(|byte| NIX32.contains(byte))).then_some(Self {
+            at: at + IN_FOLDER.len(),
+            hash: *hash,
+        })
+    }
+}
+
 /// One value in the definition of a kind of record.
 #[derive(Clone, Copy)]
 enum Field {
@@ -387,16 +430,21 @@ struct Walk<'a> {
     /// Definitions for all blocks of a kind.
     shapes: BTreeMap<u64, Shapes>,
     texts: Vec<Text>,
+    /// That a string is the folder of one of these is only known from the
+    /// records of source files, which the format's description doesn't give.
+    /// A function's block can use a string of the module's block.
+    names: Vec<Name>,
+    folder: bool,
     /// The bits of the module's hash.
     hash: Option<Range<usize>>,
 }
 
 impl<'a> Walk<'a> {
-    /// The strings with a store path, by position, and the bits with the
-    /// module's hash of itself. `None` for a file that isn't understood to its
-    /// end, has several such hashes or those of other modules, or has a part
-    /// of one of `hashes` in a number.
-    fn texts(data: &'a [u8], hashes: &[[u8; 32]]) -> Option<(Vec<Text>, Option<Range<usize>>)> {
+    /// Read a whole file, and sort the strings with a store path by position.
+    /// `None` for a file that isn't understood to its end, has several hashes
+    /// of its modules or those of other modules, or has a part of one of
+    /// `hashes` in a number.
+    fn read(data: &'a [u8], hashes: &[[u8; 32]]) -> Option<Self> {
         data.starts_with(MAGIC).then_some(())?;
         let mut pieces: Vec<[u8; 4]> = hashes
             .iter()
@@ -410,6 +458,8 @@ impl<'a> Walk<'a> {
             pieces,
             shapes: BTreeMap::new(),
             texts: Vec::new(),
+            names: Vec::new(),
+            folder: false,
             hash: None,
         };
         while walk.at < data.len() * 8 {
@@ -420,7 +470,7 @@ impl<'a> Walk<'a> {
             walk.shapes.clear();
         }
         walk.texts.sort_unstable_by_key(|text| text.at);
-        Some((walk.texts, walk.hash))
+        Some(walk)
     }
 
     fn fixed(&mut self, width: usize) -> Option<u64> {
@@ -714,6 +764,8 @@ impl<'a> Walk<'a> {
             if next_reference(bytes, 0).is_some() {
                 self.keep(text * 8, 8, bytes.to_vec());
             }
+            self.names.extend(Name::new(text, bytes));
+            self.folder |= bytes == FOLDER;
             text = end;
         }
         self.at = after;
