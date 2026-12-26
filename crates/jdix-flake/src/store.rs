@@ -124,10 +124,29 @@ fn hold_with(
         let _ = rustix::fs::flock(&file, FlockOperation::Unlock);
         return checked;
     }
-    HELD.lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .push((dir.to_owned(), file));
+    let mut held = HELD.lock().unwrap_or_else(PoisonError::into_inner);
+    // One lock is enough, and each needs an open file.
+    if (held.iter()).any(|(other, held)| other == dir && is_same(held, &file.metadata())) {
+        let _ = rustix::fs::flock(&file, FlockOperation::Unlock);
+    } else {
+        held.push((dir.to_owned(), file));
+    }
     Ok(())
+}
+
+/// Whether `file` is the one with this metadata.
+fn is_same(file: &File, other: &io::Result<fs::Metadata>) -> bool {
+    let id = |meta: &fs::Metadata| (meta.dev(), meta.ino());
+    matches!((file.metadata(), other), (Ok(file), Ok(other)) if id(&file) == id(other))
+}
+
+/// Close the lock on `dir`, a prefix that this process has deleted unused. A new prefix that
+/// has got the same name since stays held.
+pub(crate) fn forget_deleted(dir: &Path) {
+    let mut held = HELD.lock().unwrap_or_else(PoisonError::into_inner);
+    let now = dir.symlink_metadata();
+    let gone = matches!(&now, Err(err) if err.kind() == io::ErrorKind::NotFound);
+    held.retain(|(held, file)| held != dir || !(gone || now.is_ok() && !is_same(file, &now)));
 }
 
 /// Stop holding `dir`, as if this process had ended.

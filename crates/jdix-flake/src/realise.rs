@@ -1790,8 +1790,9 @@ impl Prefix {
 
 impl Drop for Prefix {
     fn drop(&mut self) {
-        if !self.keep {
-            let _ = remove_tree(&self.dir);
+        if !self.keep && remove_tree(&self.dir).is_ok() {
+            // Nothing is left to protect, and the lock needs an open file.
+            crate::store::forget_deleted(&self.dir);
         }
     }
 }
@@ -3509,6 +3510,48 @@ mod tests {
             result.map_err(|err| err.to_string()),
             log.into_inner().join(" "),
         )
+    }
+
+    #[test]
+    fn a_prefix_needs_one_open_file_while_it_is_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut prefix = Prefix::new(dir.path()).unwrap();
+        prefix.retain("/nix/store/x", &prefix.path()).unwrap();
+        let held = |dir: &Path| {
+            let held = crate::store::held_prefixes();
+            held.iter().filter(|held| *held == dir).count()
+        };
+        for find in [Prefix::existing, Prefix::try_existing] {
+            assert!(find(dir.path(), &prefix.id()).is_some());
+            assert_eq!(held(&prefix.dir), 1);
+        }
+        let is_free = || {
+            let file = File::open(&prefix.dir).unwrap();
+            crate::waiting::try_exclusive(file).unwrap().is_ok()
+        };
+        // Whoever drops it doesn't stop using it.
+        crate::store::forget_deleted(&prefix.dir);
+        assert!(!is_free());
+        crate::store::forget_held(&prefix.dir);
+        assert!(is_free());
+
+        let unused = Prefix::new(dir.path()).unwrap();
+        let path = unused.dir.clone();
+        assert_eq!(held(&path), 1);
+        drop(unused);
+        assert_eq!(held(&path), 0);
+
+        // Another one can get the name before the first one's lock is closed.
+        let first = Prefix::new(dir.path()).unwrap();
+        let path = first.dir.clone();
+        remove_tree(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        crate::store::hold(&path).unwrap();
+        assert_eq!(held(&path), 2);
+        crate::store::forget_deleted(&path);
+        assert_eq!(held(&path), 1);
+        let lock = crate::waiting::try_exclusive(File::open(&path).unwrap());
+        assert!(lock.unwrap().is_err());
     }
 
     #[test]
