@@ -18,14 +18,14 @@ Every project is frozen at an exact commit SHA and evaluated side-by-side agains
 
 ### Latest committed snapshot
 
-These figures come from the committed scoreboards (Linux: 33 projects on `jdix` 1.4.0 and 73 on its immediately preceding commit `f9bd521a9` — identical except for stricter crafted-file relocation checks — vs. Nix 2.36.0; macOS: 20-project subset where Nix evaluates Darwin outputs on Linux). Inspect the live files linked below for per-project breakdowns.
+These figures come from the committed scoreboards (Linux: 33 projects on `jdix` 1.4.0 and 73 on its immediately preceding commit `f9bd521a9` — identical except for stricter crafted-file relocation checks — vs. Nix 2.36.0; macOS: 20-project subset, 7 of them on the code of `jdix` 1.6.0 and the rest on an earlier release candidate, where Nix evaluates Darwin outputs on Linux). Inspect the live files linked below for per-project breakdowns.
 
 | Metric | Linux (`x86_64-linux`, 106 projects) | macOS (`aarch64-darwin`, 20 projects) |
 |---|---|---|
 | Selections evaluating natively / Nix | **432 / 434** (of 465) | **73 / 73** (of 81) |
 | Identical `.drv` closures & output paths | **429 (92%)** | **73 (90%)** |
 | Derivation mismatches | **0** | **0** |
-| Realized selections passing smoke test | **149 / 213** (Nix: 149 / 196 tried) | **23 / 40** (no host Nix on macOS) |
+| Realized selections passing smoke test | **149 / 213** (Nix: 149 / 196 tried) | **28 / 40** (no host Nix on macOS) |
 | Warm offline runs audited (`strace`) | **163 / 163** (0 network, 0 host `nix`) | N/A (no `strace` on macOS) |
 | Checkouts unchanged at final check | **106 / 106** | **20 / 20** |
 
