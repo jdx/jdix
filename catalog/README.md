@@ -219,21 +219,22 @@ Exceeding a limit or encountering conflicting names for one store
 hash stops renewal before publication. The Rust verifier still checks the
 full signed closure for each row and compares both captures before promotion.
 
-Renewal leaves out a row in two cases. The first is metadata of its closure
+Renewal leaves out a row in three cases. The first is metadata of its closure
 that the cache does not deliver: it answers 404, or the network or the server
-fails three times in a row. The second is an Apple Silicon row that
-`verify-macos` cannot download, for the same reasons, or cannot install. The
-run's summary and its warnings name each such row with the reason. All rows of
-that tool on that system go together, so an older version never replaces the
-newest one. The rows stay approved, and the next renewal tries them again.
+fails three times in a row. The second is a Linux row with an archive in its
+closure that the cache does not have, by the same rule. The third is an Apple
+Silicon row that `verify-macos` cannot download, for the same reasons, or
+cannot install. The run's summary and its warnings name each such row with the
+reason. All rows of that tool on that system go together, so an older version
+never replaces the newest one. The rows stay approved, and the next renewal
+tries them again.
 
 Nothing is published if more than 1% of all rows would go. Any other failure
 stops renewal too, such as a wrong signature or hash, another HTTP status like
 403, an archive that jdix cannot unpack, or an object that disappears between
-the two captures. Renewal does not download Linux archives. Main's Buildkite
-build does, and renewal needs that build to have passed. If the cache has a
-Linux package's metadata but not its archive, that build only warns, and the
-row stays in the index.
+the two captures. Renewal only asks whether the Linux archives exist. Main's
+Buildkite build downloads and installs them, and renewal needs that build to
+have passed.
 
 Only the `nix-index` environment on the `main` branch holds the base64
 Ed25519 seed and the R2 credentials for `mise-nix-index`. The Rust signer

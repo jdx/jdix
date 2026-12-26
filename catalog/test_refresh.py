@@ -54,8 +54,9 @@ class JournalTests(unittest.TestCase):
         calls = []
         with (
             TemporaryDirectory() as work,
-            patch.object(refresh, "approved", return_value=b"[{}]"),
+            patch.object(refresh, "approved", return_value=b'[{"system": "aarch64-darwin"}]'),
             patch.dict("os.environ", LEFT_OUT="[]"),
+            patch.object(refresh, "without_archive", return_value=[]),
             patch.object(refresh, "capture", side_effect=lambda *_: calls.append("capture") or []),
             patch.object(refresh, "check_build", side_effect=lambda: calls.append("check")),
             patch.object(refresh, "reconcile", side_effect=RuntimeError("stop before signing")),
@@ -245,8 +246,8 @@ class JournalTests(unittest.TestCase):
 
 class CaptureTests(unittest.TestCase):
     def test_refresh_preserves_preferred_marker_and_captures_all_versions(self):
-        history = {"store_path": "/nix/store/old"}
-        preferred = {"store_path": "/nix/store/new"}
+        history = {"store_path": "/nix/store/old", "system": "aarch64-darwin"}
+        preferred = {"store_path": "/nix/store/new", "system": "aarch64-darwin"}
         rows = [history, {"preferred": preferred}]
 
         def stage(args, **_):
@@ -379,10 +380,10 @@ class CaptureTests(unittest.TestCase):
             self.assertEqual(staged, rows[:3] + rows[4:7] + rows[8:])
             raise RuntimeError("stop before signing fixture")
 
-        def read(name):
+        def read(name, method="GET"):
             if name == f"{7:032d}.narinfo":
                 raise refresh.Unavailable("the cache has no such object")
-            return b"References: \n"
+            return b"URL: nar/a.nar.xz\nReferences: \n"
 
         output = io.StringIO()
         with (
@@ -405,6 +406,42 @@ class CaptureTests(unittest.TestCase):
         self.assertIn("| t7 | 1 | x86\\_64-linux | the cache has no such object |\n", summary)
         self.assertEqual(len(output.getvalue().splitlines()), 2)
         self.assertEqual([call.args[1]["tool"] for call in confirm.call_args_list], ["t3", "t7"])
+
+    def test_leaves_out_rows_without_an_archive(self):
+        # a and b share a library, whose archive is gone. c has its own.
+        rows = [{"tool": n, "store_path": f"/nix/store/{n * 32}-{n}"} for n in "abc"]
+        refs = {"a": "l", "b": "l b", "c": "", "l": ""}
+        asked = []
+
+        def head(url, method):
+            asked.append((url, method))
+            if url == "nar/l.nar.xz":
+                raise refresh.Unavailable("the cache has no nar/l.nar.xz")
+
+        with TemporaryDirectory() as tmp, patch.object(refresh, "fetch", side_effect=head):
+            cache = Path(tmp)
+            for name, needs in refs.items():
+                needs = " ".join(f"{n * 32}-{n}" for n in needs.split())
+                (cache / f"{name * 32}.narinfo").write_text(
+                    f"URL: nar/{name}.nar.xz\nReferences: {needs}\n"
+                )
+            seen = []
+            out = refresh.without_archive(rows, cache, seen.append)
+            self.assertEqual([entry["row"]["tool"] for entry in out], ["a", "b"])
+            self.assertEqual(seen, [out])
+            self.assertEqual(sorted(asked), [(f"nar/{n}.nar.xz", "HEAD") for n in "abcl"])
+            with self.assertRaisesRegex(ValueError, "limit"):
+                refresh.without_archive(rows, cache, Mock(side_effect=ValueError("limit")))
+            # A refusal says something else is wrong.
+            with (
+                patch.object(refresh, "fetch", side_effect=ValueError("403")),
+                self.assertRaisesRegex(ValueError, "403"),
+            ):
+                refresh.without_archive(rows, cache, seen.append)
+            for bad in ("https://example.com/x", "nar/../x", ""):
+                (cache / f"{'c' * 32}.narinfo").write_text(f"URL: {bad}\nReferences: \n")
+                with self.assertRaisesRegex(ValueError, "invalid archive address"):
+                    refresh.without_archive(rows, cache, seen.append)
 
     def test_leaves_out_only_what_a_signed_object_misses(self):
         row = {"tool": "t", "system": "x86_64-linux", "store_path": "/nix/store/" + "0" * 32 + "-t"}
