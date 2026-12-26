@@ -962,7 +962,7 @@ pub(crate) fn import_verbatim<R: Read>(
     let open = || Ok(BufReader::with_capacity(COPY_BUF_LEN, nar));
     // A stale record goes under the name's publication lock, held until
     // the new record is written below.
-    let admit = || crate::gc::clear_local(store, store_path);
+    let admit = || crate::gc::clear_local(store, store_path, expected);
     let publication = install_archive(&path, &links, expected, false, None, admit, open)?;
     if let Publication::Reused = publication {
         crate::gc::check_reuse(store, basename)?;
@@ -3036,6 +3036,14 @@ fn flush_device(dir: &File, _: bool) -> io::Result<()> {
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn flush_device(_: &File, _: bool) -> io::Result<()> {
     Ok(())
+}
+
+// The same as [verify_inventory_object], but an object that is unchanged since
+// its hash last matched isn't hashed again.
+pub(crate) fn verify_unchanged_object(store: &Path, object: &Object) -> io::Result<()> {
+    let path = store.join(&object.store_path[PREFIX.len()..]);
+    let nar = (object.nar_size, object.nar_hash.as_str());
+    fingerprint::verify(store, &path, nar, || verify_inventory_object(store, object))
 }
 
 // The registry validates all paths and matches the exact installed name
