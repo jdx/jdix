@@ -2217,8 +2217,9 @@ enum Cleanup {
 
 /// Build [EMPTY] while each of `runs` happens in turn. Whether `out` still has its empty
 /// directory, and that nothing is stored after an error. Without `launchd`, nobody says
-/// how often the job has run.
+/// how often the job has run. One line says why it builds again.
 fn cleaned(runs: &[Cleanup], fails: bool, launchd: bool) -> Result<bool, BuildError> {
+    use jdix_core::progress::{Event, Recorder};
     use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
 
@@ -2249,10 +2250,10 @@ fn cleaned(runs: &[Cleanup], fails: bool, launchd: bool) -> Result<bool, BuildEr
         })
     };
     *super::tmp_cleaner::STAND_IN.lock().unwrap() = Some((store, Box::new(stand_in)));
-    let result = std::thread::scope(|scope| {
+    let (result, events) = std::thread::scope(|scope| {
         let build = scope.spawn(|| {
             let graph = BuildGraph::from_json(&json, MULTI, &builds, &inputs).unwrap();
-            graph.execute_trusted(&mut BuildCache::default())
+            Recorder::record(|| graph.execute_trusted(&mut BuildCache::default()))
         });
         for run in runs {
             wait_until(|| top.join("ready").exists());
@@ -2276,6 +2277,26 @@ fn cleaned(runs: &[Cleanup], fails: bool, launchd: bool) -> Result<bool, BuildEr
     });
     *super::tmp_cleaner::STAND_IN.lock().unwrap() = None;
     assert!(!marker.lock().unwrap().parent().unwrap().exists() && !top.exists());
+    let again: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            Event::Log { id, line } if line.contains(" again, because ") => Some(*id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(again.len(), runs.len() - 1, "{events:?}");
+    // It is still shown while the second builder runs.
+    let parents: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            Event::Start { parent, label, .. } if label.starts_with("building ") => Some(*parent),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        parents.ends_with(&again.iter().copied().map(Some).collect::<Vec<_>>()),
+        "{events:?}"
+    );
     match result {
         Ok(outputs) => {
             let out = &outputs["out"].object.path;

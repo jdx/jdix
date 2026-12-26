@@ -170,17 +170,25 @@ impl StorePlan {
             Ok(built) => return Ok(built),
             Err(why) => why,
         };
-        let text = format!("building again, because the result can be incomplete: {why}");
+        let text = format!(
+            "building {} again, because its result can be incomplete: {why}",
+            super::log::display_name(self.outputs.values().map(String::as_str))
+        );
+        // Plain output shows a line of a log at once, but a task only after a while, and a
+        // terminal shows a task only while it runs.
+        let task = Task::start("repeating a build");
         if progress::enabled() {
-            Task::start(text).finish();
+            task.logger().log(text);
         } else if !progress::quiet() {
             tell(&format!("jdix: {text}"));
         }
-        self.attempt(host_shell)?.map_err(|why| {
+        let built = self.attempt(host_shell)?.map_err(|why| {
             Invalid(format!(
                 "the build ran twice, and each time its result can be incomplete: {why}"
             ))
-        })
+        })?;
+        task.finish();
+        Ok(built)
     }
 
     /// Build once. The inner error says why neither the outputs nor an error of the build
