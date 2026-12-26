@@ -40,4 +40,7 @@ for stage in enumerate compare nix; do
     save
 done
 # A selection that fails is a result; a stage that fails is not.
-if [[ $failed == 0 && -s /out/compare.json ]]; then echo ok > /out/finished; fi
+if [[ $failed == 0 ]] && cmp -s "$data/scoreboard/compare.json" /out/compare.json \
+    && cmp -s "$data/scoreboard/nix.json" /out/nix.json; then
+    echo ok > /out/finished
+fi

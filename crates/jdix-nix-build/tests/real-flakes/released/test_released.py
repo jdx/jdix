@@ -1,4 +1,5 @@
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -109,6 +110,26 @@ class ReleasedTest(unittest.TestCase):
         self.finish({"eval-01": {"01/shell.-": {"rc": 1}}}, "eval", attempt="1")
         self.finish({"eval-01": {"01/shell.-": {"rc": 0}}}, "eval", attempt="2")
         self.assertEqual(released.results(self.work, "eval"), {"01/shell.-": {"rc": 0}})
+
+    def test_a_task_counts_only_for_its_project_and_after_nix(self):
+        self.finish({"nix-01": {}}, "compare")
+        self.finish({"build-01": {"01/shell.-": {"build": {"rc": 0}}, "02/shell.-": {"build": {"rc": 0}}}}, "build")
+        self.assertEqual(list(released.results(self.work, "build")), ["01/shell.-"])
+        later = (self.work / "done" / "build-01").stat().st_mtime + 10
+        os.utime(self.work / "done" / "nix-01", (later, later))
+        self.assertEqual(released.results(self.work, "build"), {})
+
+    def test_a_declared_program_that_is_missing_is_a_failure(self):
+        logs = self.root / "out" / "logs"
+        logs.mkdir(parents=True)
+        (logs / "package.-.build.out").write_text(f"{self.root}\n")
+        job = {"tag": "package.-", "kind": "package", "fragment": "", "smoke": "--version"}
+        with (mock.patch.object(released, "OUT", self.root / "out"), mock.patch.dict(os.environ, VERSION="9.9.9"),
+              mock.patch.object(released, "execute", return_value=(0, 1.0)),
+              mock.patch.object(released, "error_line", return_value="")):
+            for declared, status in ((None, "no program"), ("one", "error"), (False, "error")):
+                result = released.build_selection(dict(job, program=declared), 1)
+                self.assertEqual(result["run"]["status"], status)
 
     def test_plan_takes_programs_and_derivations_from_nix(self):
         compared = {

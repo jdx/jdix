@@ -45,12 +45,19 @@ def read_cohort(path):
 
 
 def results(work, name):
-    """The rows of every finished task's NAME.json, by selection."""
+    """The rows of every finished task's NAME.json, by selection. A task counts
+    only for its own project, and one of jdix only if it isn't older than the
+    result of Nix that it was planned from, as in run.sh."""
+    part = {"build": "build", "eval": "eval"}.get(name, "nix")
     rows = {}
-    for marker in sorted((work / "done").iterdir()):
+    for marker in sorted((work / "done").glob(f"{part}-*")):
+        pid = marker.name.split("-")[1]
+        nix = work / "done" / f"nix-{pid}"
+        if part != "nix" and nix.exists() and marker.stat().st_mtime_ns < nix.stat().st_mtime_ns:
+            continue
         path = work / marker.read_text().strip() / "out" / f"{name}.json"
         if path.is_file():
-            rows.update(read(path))
+            rows.update({key: row for key, row in read(path).items() if key.split("/")[0] == pid})
     return rows
 
 
@@ -202,8 +209,8 @@ def build_selection(job, limit):
             code, _ = execute(f"{tag}.smoke", confined(program, arguments), SMOKE_TIMEOUT, WORK)
             result["run"] = {"status": "ok" if code == 0 else "error", "rc": code}
         else:
-            # Nix's side counts this as built, too, whether or not one is declared.
-            result["run"] = {"status": "no program"}
+            # As scoreboard.py: a declared program that doesn't exist is a failure.
+            result["run"] = {"status": "no program" if job["program"] is None else "error"}
     return result
 
 
