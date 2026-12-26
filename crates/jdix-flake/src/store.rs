@@ -1305,6 +1305,33 @@ mod tests {
         (dir, root)
     }
 
+    #[test]
+    fn a_place_on_another_file_system_is_passed_over() {
+        let (_dir, root) = private_root();
+        let (from, near) = (root.join("a"), root.join("near"));
+        fs::create_dir(&from).unwrap();
+        fs::create_dir(&near).unwrap();
+        // As the kernel says it: EXDEV.
+        let other = root.join("other");
+        let rename = |to: &Path| match to.starts_with(&other) {
+            true => Err(rustix::io::Errno::XDEV.into()),
+            false => fs::rename(&from, to),
+        };
+        let crossed = detach_to(&[&other], "a", rename).unwrap_err();
+        assert_eq!(crossed.kind(), io::ErrorKind::CrossesDevices);
+        assert!(from.exists());
+        let (to, ()) = detach_to(&[&other, &near], "a", rename).unwrap();
+        assert!(to.starts_with(&near) && to.exists() && !from.exists());
+        // Any other error ends it.
+        let tried = std::cell::Cell::new(0);
+        let failed = detach_to(&[&other, &near], "a", |_| -> io::Result<()> {
+            tried.set(tried.get() + 1);
+            Err(io::ErrorKind::PermissionDenied.into())
+        });
+        assert_eq!(failed.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(tried.get(), 1);
+    }
+
     fn records(root: &Path) -> usize {
         fs::read_dir(root.join("roots")).unwrap().count()
     }

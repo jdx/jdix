@@ -17,7 +17,8 @@
 //!
 //! Every version of jdix holds the runtime lock while it uses such a directory, so
 //! collection renames one away only under that lock, and deletes it later. A killed
-//! collection leaves a renamed directory, which the next one of any version removes.
+//! collection leaves a renamed directory, which the next one of any version removes. If
+//! `local` is on a file system of its own, only 1.7.0 and later find it there.
 use crate::realise::{Local, MARKER, Marker, OPENED, RECEIPT, Runtime, remove_tree};
 use crate::store::{self, AutoGcPolicy, Garbage, prefixes, store_lock};
 use crate::waiting::Patience;
@@ -340,7 +341,14 @@ pub(crate) fn auto_collect(
         Some(_) => {
             drop(locks);
             delete_inputs(root, patience, &mut collected);
-            lock(root, FlockOperation::NonBlockingLockExclusive, patience)?
+            match lock(root, FlockOperation::NonBlockingLockExclusive, patience) {
+                Ok(locks) => locks,
+                // What was freed so far still counts.
+                Err(err) => {
+                    collected.errors.push(err);
+                    None
+                }
+            }
         }
     };
     let Some(locks) = locks else {
@@ -1280,7 +1288,7 @@ impl Freed {
 mod tests {
     use super::*;
     use crate::store;
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use std::fs::File;
     use std::os::unix::fs::{PermissionsExt, symlink};
 
@@ -2723,6 +2731,35 @@ mod tests {
         // It goes with its user, and before the other builds.
         assert_eq!(collect(&used), 1);
         assert!(!user.exists());
+    }
+
+    #[test]
+    fn a_lock_that_fails_after_the_inputs_went_is_reported_with_the_rest() {
+        let root = Root::new();
+        let build = root.unfinished(&format!("import-{}", digest("a")), 90, &[("a", 90)]);
+        root.looked();
+        let policy = AutoGcPolicy {
+            min_free: 1000,
+            max_free: 2000,
+            ..AutoGcPolicy::default()
+        };
+        // The second look at the free space comes with the locks taken. Each one after that
+        // finds a directory in place of the file.
+        let looks = Cell::new(0);
+        let available = |_| {
+            looks.set(looks.get() + 1);
+            if looks.get() == 2 {
+                let file = root.path.join("gc.lock");
+                fs::remove_file(&file).unwrap();
+                fs::create_dir(&file).unwrap();
+            }
+            Some(0)
+        };
+        let now = root.now + Duration::from_secs(60);
+        let collected = auto_collect(&root.path, &policy, now, &available, None).unwrap();
+        assert!(collected.triggered_by_low_space);
+        assert_eq!((collected.deleted, collected.errors.len()), (0, 2));
+        assert!(build.exists());
     }
 
     /// Whether builds could run each time that a wait was reported.
