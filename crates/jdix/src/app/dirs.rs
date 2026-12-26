@@ -60,11 +60,25 @@ pub fn root_from(configured: Option<&Path>) -> Result<PathBuf> {
                 }
                 root
             }
-            _ => home()?.canonicalize()?.join(".jdix"),
+            _ => {
+                let home = home()?;
+                let resolved = home.canonicalize().map_err(|err| {
+                    Error::msg(format!(
+                        "cannot open HOME ({}), where jdix keeps its store in .jdix: {err}. Create that directory, or set HOME or JDIX_ROOT to another one",
+                        home.display()
+                    ))
+                })?;
+                resolved.join(".jdix")
+            }
         }
     };
     private_dir(&root)?;
-    Ok(root.canonicalize()?)
+    root.canonicalize().map_err(|err| {
+        Error::msg(format!(
+            "cannot open the store root {}: {err}",
+            root.display()
+        ))
+    })
 }
 
 pub use jdix_flake::fs::private_dir;

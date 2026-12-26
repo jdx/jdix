@@ -17,7 +17,10 @@ pub fn private_dir(path: &Path) -> Result<()> {
         Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
         Err(err) => return Err(Error::msg(format!("{}: {err}", path.display()))),
     }
-    if !is_private(&path.symlink_metadata()?) {
+    let meta = path
+        .symlink_metadata()
+        .map_err(|err| Error::msg(format!("{}: {err}", path.display())))?;
+    if !is_private(&meta) {
         return Err(Error::msg(format!(
             "expected a private directory owned by the current user at {}",
             path.display()

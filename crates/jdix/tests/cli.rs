@@ -6741,3 +6741,35 @@ fn a_left_out_cache_does_not_replace_the_keys_of_the_others() {
     assert_success(&out);
     assert!(stderr(&out).contains("ignoring a cache"));
 }
+
+/// A home directory that doesn't exist, as in some containers, is named with
+/// what jdix needs it for.
+#[test]
+fn a_missing_home_is_named() {
+    let fx = Fixture::cached();
+    let home = fx.base.join("missing-home");
+    let commands: [&[&str]; 4] = [
+        &["build", ".#hello"],
+        &["dev", "--no-hook", ".", "--", "true"],
+        &["run", ".#hello"],
+        &["env"],
+    ];
+    for args in commands {
+        let out = fx
+            .jdix()
+            .env_remove("JDIX_ROOT")
+            .env("HOME", &home)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{args:?}");
+        let text = stderr(&out);
+        assert!(
+            text.contains(&format!("cannot open HOME ({})", home.display())),
+            "{args:?}: {text}"
+        );
+        assert!(text.contains("store in .jdix"), "{args:?}: {text}");
+        assert!(text.contains("JDIX_ROOT"), "{args:?}: {text}");
+        assert!(!home.exists(), "{args:?}");
+    }
+}
