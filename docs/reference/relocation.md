@@ -121,5 +121,6 @@ ConTeXt locates files via databases under `share/texmf-var/*-cache/context`, nam
 ### Checksummed archives & embedded ZIPs
 
 - Checksummed archives (ZIP, JAR, tar) whose checksums would break under byte rewriting are detected and refused rather than silently corrupted.
+- **NuGet packages** (`.nupkg`, such as the native compiler in .NET's SDK): accepted if the package isn't signed and store paths occur only in texts that are stored uncompressed. `jdix` rewrites those and their checksums, so the package's hash depends on the prefix. A `packages.lock.json` that was written with the original package fails with `NU1403`, and one written with `jdix` only fits the same prefix. Store paths in compressed members are refused if the package also has one that isn't compressed. Otherwise they stay unchanged without a warning.
 - **Script + ZIP** (such as an Erlang escript or Python zipapp): accepted when only the script prefix names store paths. `jdix` inflates ZIP members (one level deep; nested archives are not unpacked) to verify none contains a store path.
 - **ELF + embedded ZIP** (such as MuPDF's hyphenation patterns): accepted under the same condition when the ELF contains at most one ZIP, and refused if there is a second ZIP or if a member is itself an archive/compressed file or embeds a store path in UTF-16.

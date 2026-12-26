@@ -747,3 +747,99 @@ fn an_elf_image_around_a_zip_with_packed_members_is_refused() {
         binary::rewrite(&mut zip.build(), &paths, &mut Report::default()).unwrap();
     }
 }
+
+/// A NuGet package with a path in two stored texts.
+fn package(path: &str) -> Zip {
+    let props = format!("<Project><L>{path}/lib</L><L>{path}/lib64</L></Project>\n");
+    Zip {
+        members: vec![
+            member("Some.Package.nuspec", "<package/>", true),
+            member("build/Some.Package.props", props, false),
+            member("lib/a.dll", vec![0, 1, 2, 3], false),
+            member("build/ünix.targets", format!("{path}\n"), false),
+        ],
+        ..Zip::default()
+    }
+}
+
+#[test]
+fn texts_of_a_nuget_package_are_rewritten_with_their_checksums() {
+    let path = &jq()[0].store_path;
+    for comment in ["", "a comment"] {
+        let mut zip = package(path);
+        zip.comment = comment.into();
+        let paths = &both()[0];
+        let mut data = zip.build();
+        let mut report = Report::default();
+        assert!(!binary::rewrite(&mut data, paths, &mut report).unwrap());
+        assert_eq!(report.text_files_changed, 1);
+        for member in &mut zip.members {
+            if !member.deflated {
+                paths.rewrite(&mut member.contents).unwrap();
+            }
+        }
+        // The same package with the new texts, and so with their CRC-32.
+        assert!(data == zip.build());
+        assert!(crate::paths::next_reference(&data, 0).is_none());
+        // A second time, nothing is left to do.
+        let mut again = data.clone();
+        binary::rewrite(&mut again, paths, &mut Report::default()).unwrap();
+        assert!(again == data);
+    }
+}
+
+#[test]
+fn any_other_package_with_a_path_is_refused() {
+    let path = jq()[0].store_path.clone();
+    let private = &both()[0];
+    let refuse = |what: &str, mut file: Vec<u8>| {
+        let error = binary::rewrite(&mut file, private, &mut Report::default()).expect_err(what);
+        assert_eq!(error.kind(), ErrorKind::Unsupported, "{what}: {error}");
+    };
+    let case = |what: &str, change: &dyn Fn(&mut Zip)| {
+        let mut zip = package(&path);
+        change(&mut zip);
+        refuse(what, zip.build());
+    };
+    for name in [".signature.p7s", "META/.Signature.P7S", "a\\.signature.p7s"] {
+        case(name, &|zip| zip.members.push(member(name, "x", true)));
+    }
+    case("no description", &|zip| drop(zip.members.remove(0)));
+    case("a description in a folder", &|zip| {
+        zip.members[0].name = b"a/Some.Package.nuspec".to_vec();
+    });
+    case("a deflated text", &|zip| {
+        zip.members.push(member("a", path.as_str(), true));
+    });
+    case("data with a NUL", &|zip| {
+        zip.members.push(member("a", format!("{path}\0"), false));
+    });
+    // The next header starts with letters that could belong to the name.
+    case("a path at the end of a text", &|zip| {
+        zip.members.push(member("a", path.as_str(), false));
+    });
+    case("no UTF-8", &|zip| {
+        zip.members[1].contents.push(0xff);
+    });
+    case("a path as a name", &|zip| {
+        zip.members.push(member(&path, "x", false));
+    });
+    case("a path in the comment", &|zip| {
+        zip.comment = path.clone().into_bytes();
+    });
+    case("a path in an extra field", &|zip| {
+        zip.members[2].extra = path.clone().into_bytes();
+    });
+    case("a script before it", &|zip| {
+        zip.script = b"#!/bin/sh\n".to_vec();
+    });
+
+    let file = package(&path).build();
+    let paths = Paths::store(Path::new("/tmp/abcde"), &jq()).unwrap();
+    assert!(binary::rewrite(&mut file.clone(), &paths, &mut Report::default()).is_err());
+    refuse("more data", [&file[..], b"x"].concat());
+    let props = file.windows(9).position(|w| w == b"<Project>").unwrap();
+    let mut damaged = file.clone();
+    damaged[props + 1] ^= 1;
+    refuse("another checksum", damaged);
+}

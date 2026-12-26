@@ -6,6 +6,9 @@
 //! No checksum in the archive covers what is outside it, and a rewrite
 //! keeps the file's length, so every offset stays right whether it counts
 //! from the start of the file or of the archive.
+//!
+//! The one archive that changes itself is an unsigned [nuget] package with
+//! store paths in stored texts.
 
 use crate::{paths, tree::input_limit};
 use flate2::{Crc, Decompress, FlushDecompress, Status};
@@ -47,6 +50,85 @@ pub(super) fn in_elf(bytes: &[u8]) -> Option<Range<usize>> {
     let only = headers(bytes).all(|at| archive.headers.binary_search(&at).is_ok())
         && super::end_records(bytes, 0, 0, nothing).all(|at| at.is_ok_and(|at| at == archive.end));
     (only && archive.is_sound(bytes, Inside::Everything)).then_some(archive.range)
+}
+
+/// A stored text in a [nuget] package, and where its CRC-32 is recorded.
+pub(super) struct Text {
+    data: Range<usize>,
+    sums: [usize; 2],
+}
+
+/// The texts with store references in a NuGet package, such as the one with
+/// the native compiler in .NET's SDK. `None` for any other file, and for a
+/// package with a reference anywhere else, also in a deflated member.
+///
+/// The package must be a whole file in which every byte is accounted for, and
+/// must not be signed, as a signature covers all of it. NuGet records no
+/// other hash of a package before it unpacks one.
+pub(super) fn nuget(bytes: &[u8]) -> Option<Vec<Text>> {
+    if !bytes.starts_with(b"PK\x03\x04") {
+        return None;
+    }
+    let mut reference = paths::next_reference(bytes, 0)?;
+    let archive = Archive::find(bytes)?;
+    // The package's description is in its top folder.
+    let is_package = |member: &Member| {
+        let name = member.name.strip_suffix(b".nuspec");
+        name.is_some_and(|name| !name.contains(&b'/'))
+    };
+    let is_signature = |member: &Member| {
+        let name = member.name.rsplit(|b| b"/\\".contains(b)).next();
+        name.is_some_and(|name| name.eq_ignore_ascii_case(b".signature.p7s"))
+    };
+    let members = &archive.members;
+    if archive.range != (0..bytes.len())
+        || !members.iter().any(is_package)
+        || members.iter().any(is_signature)
+        || !archive.members_are_sound(Inside::References)
+    {
+        return None;
+    }
+    let mut texts: Vec<Text> = Vec::new();
+    loop {
+        let after = members.partition_point(|member| member.start <= reference.start);
+        let member = &members[after.checked_sub(1)?];
+        let data = member.end - member.data.len()..member.end;
+        if member.deflated || reference.start < data.start || reference.end > data.end {
+            return None;
+        }
+        if texts.last().is_none_or(|text| text.data != data) {
+            if member.data.contains(&0) || std::str::from_utf8(member.data).is_err() {
+                return None;
+            }
+            texts.push(Text {
+                data,
+                sums: [member.start + 14, member.header + 16],
+            });
+        }
+        let Some(next) = paths::next_reference(bytes, reference.end) else {
+            return Some(texts);
+        };
+        reference = next;
+    }
+}
+
+/// Rewrite the `texts` of a [nuget] package at the same length, and record
+/// their CRC-32 again.
+pub(super) fn rewrite(
+    bytes: &mut [u8],
+    texts: Vec<Text>,
+    paths: &paths::Paths,
+) -> std::io::Result<bool> {
+    let mut changed = false;
+    for text in texts {
+        changed |= paths.rewrite(&mut bytes[text.data.clone()])?;
+        let mut crc = Crc::new();
+        crc.update(&bytes[text.data]);
+        for at in text.sums {
+            bytes[at..at + 4].copy_from_slice(&crc.sum().to_le_bytes());
+        }
+    }
+    Ok(changed)
 }
 
 /// What a sound archive must not have inside.
@@ -253,6 +335,9 @@ struct Member<'a> {
     /// The member's place in the file, including its local header.
     start: usize,
     end: usize,
+    /// Where its header in the central directory starts.
+    header: usize,
+    name: &'a [u8],
     data: &'a [u8],
     deflated: bool,
     crc: u32,
@@ -278,9 +363,11 @@ impl<'a> Archive<'a> {
     /// descriptors and methods other than stored and deflated are not read.
     fn is_sound(&self, bytes: &[u8], inside: Inside) -> bool {
         // Names, comments, extra fields and stored contents.
-        if inside.is_in(&bytes[self.range.clone()]) {
-            return false;
-        }
+        !inside.is_in(&bytes[self.range.clone()]) && self.members_are_sound(inside)
+    }
+
+    /// The same without a look for references in what isn't inflated.
+    fn members_are_sound(&self, inside: Inside) -> bool {
         // Members that add up to more would take unbounded time to read.
         let mut left = input_limit();
         let mut at = self.range.start;
@@ -343,10 +430,13 @@ impl<'a> Archive<'a> {
             }
             let from = LOCAL + name.len() + short(header, 28);
             let to = from.checked_add(long(fixed, 20)?)?;
-            headers.extend([start, end - records.len()]);
+            let at = end - records.len();
+            headers.extend([start, at]);
             members.push(Member {
                 start,
                 end: start + to,
+                header: at,
+                name,
                 data: local.get(from..to)?,
                 deflated: short(fixed, 10) == 8,
                 crc: word(fixed, 16),
