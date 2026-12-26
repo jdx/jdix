@@ -243,6 +243,9 @@ fn relocate(bytes: &mut [u8], paths: &Paths, report: &mut Report) -> io::Result<
         let changed = fontconfig::rewrite(bytes, |name| paths.rewrite(name))?;
         return Ok(Rewritten::changed(changed));
     }
+    if bytes.starts_with(bitcode::MAGIC) {
+        return bitcode::rewrite_file(bytes, paths).map(Rewritten::changed);
+    }
     if archive::is_object(bytes) {
         let changed = archive::rewrite_object(bytes, paths)?;
         report.elf_files_changed += usize::from(changed);

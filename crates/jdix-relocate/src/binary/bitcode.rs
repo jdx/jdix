@@ -1,5 +1,6 @@
 //! LLVM bitcode, which Clang writes instead of machine code for link-time
-//! optimization, as a member of a static archive.
+//! optimization, as a member of a static archive or a file of its own.
+//! PostgreSQL's just-in-time compiler loads such files.
 //!
 //! A bitcode file is a stream of bits that describes itself: nested blocks of
 //! records, whose values have the widths that the stream defined before them.
@@ -15,11 +16,17 @@
 //!
 //! The compiler can also have put a part of a string into numbers. Those that
 //! are constants of their own are searched for parts of the hash.
+//!
+//! A module can hold a hash of its own contents, the key for the cache of
+//! `-flto=thin`. It can't be computed again in place, as its numbers have a
+//! variable width. In a file of its own it becomes zeros, which LLVM reads as
+//! no hash. An index of modules in another file keeps the old hash.
 use crate::paths::{NAME_AT, NIX32, Paths, STORE, next_reference};
 use crate::unsupported;
 use memchr::memmem;
 use std::collections::BTreeMap;
 use std::io;
+use std::ops::Range;
 use std::rc::Rc;
 
 pub(super) const MAGIC: &[u8; 4] = b"BC\xc0\xde";
@@ -27,10 +34,20 @@ pub(super) const MAGIC: &[u8; 4] = b"BC\xc0\xde";
 /// A store path up to the dash after its hash.
 const HEAD: usize = NAME_AT + 1;
 
-/// Rewrite the store paths of a bitcode file, which can be hidden from a
-/// search for bytes. The file is only changed if there is no error, except by
-/// the last check.
+/// Rewrite the store paths of a member of an archive, which can be hidden
+/// from a search for bytes. It is only changed if there is no error, except by
+/// the last check. One with a hash of itself is refused.
 pub(super) fn rewrite(data: &mut [u8], paths: &Paths) -> io::Result<bool> {
+    relocate(data, paths, false)
+}
+
+/// Rewrite a file of its own like a member of an archive, and clear the hash
+/// of its contents if it changes.
+pub(super) fn rewrite_file(data: &mut [u8], paths: &Paths) -> io::Result<bool> {
+    relocate(data, paths, true)
+}
+
+fn relocate(data: &mut [u8], paths: &Paths, clear: bool) -> io::Result<bool> {
     let found = scan(data);
     if found.is_empty() {
         return Ok(false);
@@ -39,7 +56,10 @@ pub(super) fn rewrite(data: &mut [u8], paths: &Paths) -> io::Result<bool> {
     let mut hashes: Vec<_> = found.iter().map(|path| path.hash).collect();
     hashes.sort_unstable();
     hashes.dedup();
-    let texts = Walk::texts(data, &hashes).ok_or_else(refused)?;
+    let (texts, hash) = Walk::texts(data, &hashes).ok_or_else(refused)?;
+    if !clear && hash.is_some() {
+        return Err(refused());
+    }
     if !found.iter().all(|path| path.within(&texts)) {
         return Err(refused());
     }
@@ -59,6 +79,11 @@ pub(super) fn rewrite(data: &mut [u8], paths: &Paths) -> io::Result<bool> {
         for (i, byte) in text.bytes.iter().enumerate() {
             write(data, text.at + i * text.width, text.width, *byte);
         }
+    }
+    if let Some(hash) = hash
+        && !changed.is_empty()
+    {
+        clear_numbers(data, hash);
     }
     if !scan(data).is_empty() || has_piece(data, &hashes) {
         return Err(refused());
@@ -87,6 +112,14 @@ fn write(data: &mut [u8], at: usize, width: usize, value: u8) {
         } else {
             data[byte] &= !mask;
         }
+    }
+}
+
+/// Set the numbers in groups of six bits at the bits `range` to zero. The
+/// highest bit of a group says whether the number goes on, and stays.
+fn clear_numbers(data: &mut [u8], range: Range<usize>) {
+    for group in range.step_by(6) {
+        write(data, group, 5, 0);
     }
 }
 
@@ -286,8 +319,11 @@ const MODULE: u64 = 8;
 const CONSTANTS: u64 = 11;
 const FUNCTION: u64 = 12;
 const METADATA: u64 = 15;
-/// Records of a [MODULE]. The hash is over the module's bytes.
+/// In an index: the names of modules, and their hashes.
+const MODULE_NAMES: u64 = 19;
+/// A record of a [MODULE]: a SHA-1 of its contents, as numbers of 32 bits.
 const HASH: u64 = 17;
+const HASH_LEN: usize = 5;
 /// Records of [CONSTANTS].
 const INTEGER: u64 = 4;
 const WIDE_INTEGER: u64 = 5;
@@ -316,13 +352,16 @@ struct Walk<'a> {
     /// Definitions for all blocks of a kind.
     shapes: BTreeMap<u64, Shapes>,
     texts: Vec<Text>,
+    /// The bits of the module's hash.
+    hash: Option<Range<usize>>,
 }
 
 impl<'a> Walk<'a> {
-    /// The strings with a store path, by position. `None` for a file that
-    /// isn't understood to its end, has a hash of itself, or has a part of one
-    /// of `hashes` in a number.
-    fn texts(data: &'a [u8], hashes: &[[u8; 32]]) -> Option<Vec<Text>> {
+    /// The strings with a store path, by position, and the bits with the
+    /// module's hash of itself. `None` for a file that isn't understood to its
+    /// end, has several such hashes or those of other modules, or has a part
+    /// of one of `hashes` in a number.
+    fn texts(data: &'a [u8], hashes: &[[u8; 32]]) -> Option<(Vec<Text>, Option<Range<usize>>)> {
         data.starts_with(MAGIC).then_some(())?;
         let mut pieces: Vec<[u8; 4]> = hashes
             .iter()
@@ -336,6 +375,7 @@ impl<'a> Walk<'a> {
             pieces,
             shapes: BTreeMap::new(),
             texts: Vec::new(),
+            hash: None,
         };
         while walk.at < data.len() * 8 {
             // Outside of blocks, codes have two bits.
@@ -343,7 +383,7 @@ impl<'a> Walk<'a> {
             walk.block(&mut Vec::new(), data.len() * 8)?;
         }
         walk.texts.sort_unstable_by_key(|text| text.at);
-        Some(walk.texts)
+        Some((walk.texts, walk.hash))
     }
 
     fn fixed(&mut self, width: usize) -> Option<u64> {
@@ -437,6 +477,7 @@ impl<'a> Walk<'a> {
     fn block(&mut self, parents: &mut Vec<u64>, limit: usize) -> Option<()> {
         (parents.len() < DEPTH).then_some(())?;
         let id = self.variable(8)?;
+        (id != MODULE_NAMES).then_some(())?;
         let width = self.size(4).filter(|width| (2..=32).contains(width))?;
         self.align()?;
         let words = usize::try_from(self.fixed(32)?).ok()?;
@@ -510,6 +551,7 @@ impl<'a> Walk<'a> {
                 self.record(block, code, &values, count, element)
             }
             Last::Bytes => {
+                (block != [MODULE] || code != HASH).then_some(())?;
                 let len = self.size(6)?;
                 self.align()?;
                 let start = self.at / 8;
@@ -542,7 +584,17 @@ impl<'a> Walk<'a> {
         count: usize,
         field: Field,
     ) -> Option<()> {
-        (block != [MODULE] || code != HASH).then_some(())?;
+        if block == [MODULE] && code == HASH {
+            // As LLVM writes it: once, without a definition.
+            let known = values.is_empty() && count == HASH_LEN && self.hash.is_none();
+            (known && matches!(field, Field::Variable(6))).then_some(())?;
+            let start = self.at;
+            for _ in 0..count {
+                u32::try_from(self.value(field)?).ok()?;
+            }
+            self.hash = Some(start..self.at);
+            return Some(());
+        }
         if block.last() != Some(&CONSTANTS) {
             return self.skip(count, field);
         }
@@ -609,7 +661,7 @@ impl<'a> Walk<'a> {
     fn strings(
         &mut self,
         block: &[u64],
-        range: std::ops::Range<usize>,
+        range: Range<usize>,
         count: u64,
         offset: u64,
     ) -> Option<()> {
