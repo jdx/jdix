@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.7.1](https://github.com/jdx/jdix/compare/jdix-trust-v1.7.0...jdix-trust-v1.7.1) - 2026-12-26
+
+### Fixed
+
+- *(trust)* check the directory behind a link, too ([#1137](https://github.com/jdx/jdix/pull/1137))
+- *(trust)* accept links to missing files inside the project ([#1133](https://github.com/jdx/jdix/pull/1133))
+
 ## [1.6.0](https://github.com/jdx/jdix/compare/jdix-trust-v1.5.0...jdix-trust-v1.6.0) - 2026-12-25
 
 ### Fixed

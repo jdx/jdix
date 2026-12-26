@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.7.1](https://github.com/jdx/jdix/compare/jdix-v1.7.0...jdix-v1.7.1) - 2026-12-26
+
+### Fixed
+
+- *(trust)* check the directory behind a link, too ([#1137](https://github.com/jdx/jdix/pull/1137))
+- *(jdix-flake)* keep the downloads of a dev shell that is set up again ([#1135](https://github.com/jdx/jdix/pull/1135))
+- *(trust)* accept links to missing files inside the project ([#1133](https://github.com/jdx/jdix/pull/1133))
+- *(flake)* name jdix lock when flake.lock lacks an input ([#1129](https://github.com/jdx/jdix/pull/1129))
+- keep only the metadata of what is installed ([#1127](https://github.com/jdx/jdix/pull/1127))
+
+### Other
+
+- *(jdix-flake)* check shared inputs once in an evaluation ([#1134](https://github.com/jdx/jdix/pull/1134))
+
 ## [1.7.0](https://github.com/jdx/jdix/compare/jdix-v1.6.0...jdix-v1.7.0) - 2026-12-26
 
 ### Added

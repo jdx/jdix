@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.7.1](https://github.com/jdx/jdix/compare/jdix-http-v1.7.0...jdix-http-v1.7.1) - 2026-12-26
+
+### Fixed
+
+- keep only the metadata of what is installed ([#1127](https://github.com/jdx/jdix/pull/1127))
+
 ## [1.7.0](https://github.com/jdx/jdix/compare/jdix-http-v1.6.0...jdix-http-v1.7.0) - 2026-12-26
 
 ### Fixed
