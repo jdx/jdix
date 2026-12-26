@@ -51,8 +51,9 @@ FLAKE = h.FLAKE
 PHASE_TIMEOUT = int(os.environ.get("SCOREBOARD_PHASE_TIMEOUT", 1800))
 SMOKE_TIMEOUT = 60
 # Matching build parallelism on both sides: the tool asks the library for one
-# job with one core too.
-NIX_BUILD = {"max-jobs": "1", "cores": "1"}
+# job with one core too. released/ measures the jdix command, which uses every
+# core for a build, so it raises Nix's.
+NIX_BUILD = {"max-jobs": "1", "cores": os.environ.get("SCOREBOARD_NIX_CORES", "1")}
 
 
 # --- Selections --------------------------------------------------------------
@@ -1247,6 +1248,9 @@ def native_selection(ctx, selection, row, work_root):
                ctx.system, *selection_args, str(project), str(ctx.data / "git" / f"{pid}.tracked"), rev,
                last_modified]
         env = {"PATH": "/usr/bin:/bin", "HOME": str(work)}
+        if mode == "online":
+            # Never offline, which must reach nothing.
+            env.update(h.proxy_env())
         if row.get("ifd") and not h.DARWIN:
             # Evaluate as compare did: with import from derivation, from the
             # same mirror, in this run's own directories.
@@ -1872,7 +1876,7 @@ def stage_nix(ctx, ids):
 
 def git_env():
     return {"PATH": "/usr/bin:/bin", "HOME": "/nonexistent", "GIT_CONFIG_NOSYSTEM": "1",
-            "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_TERMINAL_PROMPT": "0"}
+            "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_TERMINAL_PROMPT": "0", **h.proxy_env()}
 
 
 def check_project(ctx, pid):

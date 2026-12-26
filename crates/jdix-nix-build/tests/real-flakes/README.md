@@ -167,6 +167,8 @@ Files:
   [SCOREBOARD-darwin.md](SCOREBOARD-darwin.md) (a 20-project
   aarch64-darwin subset) and `regressions.tsv`: the per-selection
   scoreboard; see below.
+- `released/`: the same selections with a released `jdix` command; see
+  [below](#a-released-command).
 
 `prepare.sh` writes `git/<id>` (a shallow clone of exactly the recorded
 commit, checked against it), `git/<id>.tracked` (`git ls-files -s -z --recurse-submodules`),
@@ -200,7 +202,8 @@ compared only. A selection with the same derivation and smoke command as
 one already realized (a `nix run` of the default package, say) is not
 realized again. It writes
 `scoreboard/` in the data directory (`scoreboard-<system>/` for another
-system) and renders [SCOREBOARD.md](SCOREBOARD.md). Its stages:
+system) and renders a `SCOREBOARD.md` there. The committed Linux page comes from
+a [released command](#a-released-command) instead. Its stages:
 
 1. **enumerate**: official Nix lists each project's outputs. It may
    substitute from cache.nixos.org for import from derivation, with the
@@ -328,7 +331,7 @@ python3 -I $tool/scoreboard.py "$data" "$bin" nix --jobs 8
 wait "$native_pid"
 python3 -I $tool/scoreboard.py "$data" "$bin" check
 python3 -I $tool/scoreboard.py "$data" "$bin" report --record \
-  --revision $(git rev-parse --short HEAD) --output $tool/SCOREBOARD.md
+  --revision $(git rev-parse --short HEAD)
 ```
 
 `--only 05 20` limits a stage to some projects. Each realization row
@@ -362,6 +365,54 @@ SCOREBOARD-darwin.md` there with `--system aarch64-darwin` and the same
 cache lacks in the Seatbelt sandbox, and there is no Nix side or strace
 audit. The Nix
 evaluation times in a Darwin report were measured on the Linux host.
+
+### A released command
+
+`released/` measures the `jdix` command of a release instead of the library,
+beside official Nix, on the same selections. The Linux page has been made this
+way since 1.7.0.
+
+- `run.sh VERSION WORK_DIR [ID...]` downloads the release, checks its digest and
+  runs everything. Each project gets one container for Nix (`nix.sh`: the
+  stages `enumerate`, `compare` and `nix` above), one for `jdix eval` of every
+  selection and one or more for building and running with `jdix`. In a stopped run
+  only the unfinished tasks start again. To repeat a task, remove its file in
+  `WORK_DIR/done`.
+- `released.py` measures inside the containers and makes the tables.
+- `hosts.txt` lists the hosts that the projects download from. The containers
+  reach no others.
+- `test_released.py` makes the tables from invented results.
+
+```sh
+export MISE_PKG_TEST_NIX_ARCHIVE=~/Downloads/nix-2.36.0-x86_64-linux.tar.xz
+tool=crates/jdix-nix-build/tests/real-flakes
+bash $tool/released/run.sh 1.7.0 ~/jdix-1.7.0
+python3 -I $tool/released/released.py report ~/jdix-1.7.0 --page $tool/SCOREBOARD.md
+```
+
+The report replaces the two tables of the page. The text around them is
+written by hand, so check it against the new numbers.
+
+The projects are third-party code: run this only where `run-untrusted` gives
+each task a fresh container without credentials, as for the
+[differential tests](../../../jdix/tests/differential/README.md). A complete run
+takes hours and up to 150 GB for each container. `JOBS`, `LARGE_JOBS`, `LIMIT` (seconds for one build)
+and `MIN_FREE_GB` change the defaults. `NIX_RESULTS` names the `nix.json` of an
+earlier run; results of the same derivation and smoke command are kept.
+
+Differences from the stages above:
+
+- "Works" for jdix means that the released command builds the selection and its
+  smoke command succeeds. A shell's runs in `jdix dev`, without a further
+  sandbox. `jdix trust` is not run.
+- Both sides build one derivation at a time with 4 cores. `scoreboard.py` takes
+  Nix's number from `SCOREBOARD_NIX_CORES`.
+- There is no `strace` audit and no time in the report.
+- `REAL_FLAKES_KEEP_PROXY=1` lets the networked steps use the container's HTTP
+  proxy.
+
+The logs and `compare.json` in the work directory hold error messages of both
+tools. The report uses only Nix's verdicts.
 
 ## Other systems and macOS
 
