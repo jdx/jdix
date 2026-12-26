@@ -1,0 +1,79 @@
+system/com.apple.tmp_cleaner = {
+	active count = 0
+	path = /System/Library/LaunchDaemons/com.apple.tmp_cleaner.plist
+	type = LaunchDaemon
+	state = not running
+
+	program = /usr/libexec/tmp_cleaner
+	arguments = {
+		/usr/libexec/tmp_cleaner
+	}
+
+	default environment = {
+		PATH => /usr/bin:/bin:/usr/sbin:/sbin
+	}
+
+	environment = {
+		OSLogRateLimit => 64
+		XPC_SERVICE_NAME => com.apple.tmp_cleaner
+	}
+
+	domain = system
+	minimum runtime = 10
+	base minimum runtime = 10
+	exit timeout = 5
+	nice = 1
+	runs = 16
+	last exit code = 0
+
+	event triggers = {
+		com.apple.tmp_cleaner.268435462 => {
+			keepalive = 0
+			service = com.apple.tmp_cleaner
+			stream = com.apple.launchd.calendarinterval
+			monitor = com.apple.UserEventAgent-System
+			descriptor = {
+				"Hour" => 0
+			}
+		}
+	}
+
+	event channels = {
+		"com.apple.launchd.calendarinterval" = {
+			port = 0xd991f
+			active = 0
+			managed = 1
+			reset = 0
+			hide = 0
+			watching = 1
+		}
+	}
+
+	resource coalition = {
+		ID = 1317
+		type = resource
+		state = active
+		active count = 1
+		name = com.apple.tmp_cleaner
+	}
+
+	jetsam coalition = {
+		ID = 1318
+		type = jetsam
+		state = active
+		active count = 1
+		name = com.apple.tmp_cleaner
+	}
+
+	spawn type = daemon (3)
+	jetsam priority = 40
+	jetsam memory limit (active) = (unlimited)
+	jetsam memory limit (inactive) = (unlimited)
+	jetsamproperties category = daemon
+	jetsam thread limit = 32
+	cpumon = default
+	exponential throttling grace limit = 10
+	sanitizer flags = 0x0
+
+	properties = low priority i/o | inferred program | system service | exponential throttling | tle system
+}
