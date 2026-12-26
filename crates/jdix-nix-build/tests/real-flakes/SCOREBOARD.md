@@ -41,7 +41,7 @@ The method changed, so don't read the difference as progress alone.
 - **No times.** Nix's 149 earlier successes were kept from the run of 2026-12-23 and 24, which built on one core. The others and jdix had 4 CPUs.
 - **No offline audit.** The check that warm runs use neither the network nor a host's Nix was last made with 1.4.0: 163 of 163 passed.
 - **Test container.** It has no `/dev/net/tun`, so 6 selections stopped at a download that needs it. None of them works with Nix in this run. `builds.zigtools.org` was not on the list of allowed hosts, which stopped 2 selections in jdix; they fail with Nix too.
-- Shells of jdix were tested outside a further sandbox, Nix's without network.
+- Shells and apps of jdix were tested outside a further sandbox, Nix's without network.
 - One evaluation (jgm/pandoc `nix develop`) failed once because of a bad download and was right when repeated.
 
 ## Projects

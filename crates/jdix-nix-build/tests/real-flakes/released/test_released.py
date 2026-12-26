@@ -64,9 +64,10 @@ class ReleasedTest(unittest.TestCase):
         for name in ("done", "in"):
             (self.work / name).mkdir(parents=True)
         (self.work / "version").write_text("9.9.9\n")
-        (self.root / "cohort.tsv").write_text(COHORT)
         (self.root / "selections.tsv").write_text(
-            "01\tpackage\t-\t--version\ty\t\n01\tpackage\tdocs\t-\tn\t\n01\tshell\t-\t-\ty\t\n02\tapp\t-\t--help\ty\t\n")
+            "01\tpackage\t-\t--version\ty\t\n01\tpackage\tdocs\t-\tn\t\n01\tshell\t-\t-\ty\t\n02\tapp\t-\t--help\ty\t\n"
+            "02\tpackage\t-\t-\ty\t\n02\tshell\t-\t-\ty\t\n")
+        (self.root / "cohort.tsv").write_text(COHORT + "03\texample/without-selections\tc\n")
         patch = mock.patch.object(released, "HERE", self.root / "released")
         patch.start()
         self.addCleanup(patch.stop)
@@ -78,8 +79,15 @@ class ReleasedTest(unittest.TestCase):
             (out / f"{name}.json").write_text(json.dumps(rows))
             (self.work / "done" / task).write_text(f"out/{task}.{attempt}\n")
 
+    def nix_results(self):
+        """The invented results of Nix, as recorded for the invented comparison."""
+        selections = {s.key: s for chosen in released.read_selections().values() for s in chosen}
+        compared = {key: row for rows in COMPARE.values() for key, row in rows.items()}
+        return {task: {key: dict(row, comparison=scoreboard.comparison_id(selections[key], compared[key], "nix"))
+                       for key, row in rows.items()} for task, rows in NIX.items()}
+
     def test_report_regenerates_the_tables_of_the_page(self):
-        for name, tasks in (("compare", COMPARE), ("nix", NIX), ("build", BUILD), ("eval", EVAL)):
+        for name, tasks in (("compare", COMPARE), ("nix", self.nix_results()), ("build", BUILD), ("eval", EVAL)):
             self.finish(tasks, name)
         page = self.root / "page.md"
         block = "<!-- begin {0}: released.py report -->\n{1}\n<!-- end {0} -->"
@@ -89,6 +97,13 @@ class ReleasedTest(unittest.TestCase):
             released.report(self.work, page)
             self.assertEqual(page.read_text(),
                              text.format(block.format("totals", TOTALS), block.format("projects", PROJECTS)))
+
+    def test_results_of_another_comparison_do_not_count(self):
+        rows = {key: row for part in self.nix_results().values() for key, row in part.items()}
+        compared = {key: row for part in COMPARE.values() for key, row in part.items()}
+        self.assertEqual(released.current(rows, compared), rows)
+        compared["01/shell.-"] = {"nix": {"status": "error"}}
+        self.assertNotIn("01/shell.-", released.current(rows, compared))
 
     def test_only_the_attempt_that_finished_counts(self):
         self.finish({"eval-01": {"01/shell.-": {"rc": 1}}}, "eval", attempt="1")

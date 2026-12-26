@@ -18,19 +18,26 @@ save() {
 }
 trap save EXIT
 binary=$(bash harness/prepare.sh "$data" "$ID" 2> /out/logs/prepare.log) || exit 1
+# Only successes are kept: a failure may come from other limits. The nix stage
+# repeats a row whose derivation or smoke command changed.
 python3 -I - "$ID" nix-reuse.json "$data/scoreboard/nix.json" <<'PY'
 import json, sys
 project, source, target = sys.argv[1:]
 with open(source) as f:
-    rows = {key: row for key, row in json.load(f).items() if key.split("/")[0] == project}
+    rows = {key: row for key, row in json.load(f).items() if key.split("/")[0] == project
+            and all((row.get(part) or {}).get("status") == "ok" for part in ("cold", "warm"))
+            and (row.get("smoke") or {}).get("status") in ("ok", "skipped", "no-program", None)}
 with open(target, "w") as f:
     json.dump(rows, f)
 PY
+failed=0
 for stage in enumerate compare nix; do
     code=0
     python3 -I harness/scoreboard.py "$data" "$binary" "$stage" --jobs 2 --only "$ID" \
         > "/out/logs/$stage.log" 2>&1 || code=$?
     echo "$stage $code" >> /out/logs/stages.log
+    ((code == 0)) || failed=1
     save
 done
-if [[ -s /out/compare.json ]]; then echo ok > /out/finished; fi
+# A selection that fails is a result; a stage that fails is not.
+if [[ $failed == 0 && -s /out/compare.json ]]; then echo ok > /out/finished; fi

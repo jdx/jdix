@@ -27,6 +27,9 @@ disk=150g
 for tool in run-untrusted cargo curl flock python3 sha256sum; do
     command -v "$tool" > /dev/null || { echo "run.sh needs $tool" >&2; exit 2; }
 done
+# Relative paths are the caller's.
+nix_archive=${MISE_PKG_TEST_NIX_ARCHIVE:+$(realpath -- "$MISE_PKG_TEST_NIX_ARCHIVE")}
+nix_results=${NIX_RESULTS:+$(realpath -- "$NIX_RESULTS")}
 cd "$work"
 exec 9> lock
 flock -n 9 || { echo "another run uses $work" >&2; exit 1; }
@@ -47,12 +50,12 @@ if [[ ! -e version ]]; then
     tar -xzf "$unpacked/$archive" -C "$unpacked"
     cp -- "$(find "$unpacked" -type f -name jdix | head -n 1)" in/jdix
     [[ $(in/jdix --version) == "jdix $version "* ]]
-    cp -- "${MISE_PKG_TEST_NIX_ARCHIVE:?expected the Linux x86-64 Nix 2.36.0 archive}" in/nix.tar.xz
+    cp -- "${nix_archive:?expected the Linux x86-64 Nix 2.36.0 archive}" in/nix.tar.xz
     (cd "$harness" && cargo fetch --locked)
     cp -- "$(bash "$harness/build.sh")" in/real-flakes
     cp -- "$here/released.py" "$here/nix.sh" in/
     # An earlier run's Nix results, to keep the ones that still apply.
-    if [[ -n ${NIX_RESULTS:-} ]]; then cp -- "$NIX_RESULTS" in/nix-reuse.json; else echo '{}' > in/nix-reuse.json; fi
+    if [[ -n $nix_results ]]; then cp -- "$nix_results" in/nix-reuse.json; else echo '{}' > in/nix-reuse.json; fi
     tar -C "$harness" --exclude='.probe.*' --exclude=__pycache__ -cf in/harness.tar .
     echo "$version" > version
 fi
@@ -60,10 +63,18 @@ fi
 allow=()
 while read -r host; do allow+=(--allow "$host"); done < "$here/hosts.txt"
 
+# Whether a task has a result. One of jdix counts only if it is newer than the
+# result of Nix that it was planned from.
+finished() {
+    local id
+    id=$(cut -d- -f2 <<< "$1")
+    [[ -e done/$1 && ($1 == nix-* || done/$1 -nt done/nix-$id) ]]
+}
+
 # Run one task: nix-ID, eval-ID, or build-ID with an optional selection.
 task() {
     local name=$1 id input inputs=() command attempt dir
-    [[ -e done/$name ]] && return
+    if finished "$name"; then return; fi
     id=$(cut -d- -f2 <<< "$name")
     case $name in
         nix-*) inputs=(harness.tar real-flakes nix.tar.xz nix.sh nix-reuse.json) command=(bash nix.sh) ;;
@@ -118,7 +129,7 @@ missing=()
 for part in nix jdix; do
     for size in large small; do
         while read -r name; do
-            [[ -e done/$name ]] || missing+=("$name")
+            finished "$name" || missing+=("$name")
         done < <(python3 -I "$here/released.py" tasks "$work" "$part" "$size" "${only[@]}")
     done
 done

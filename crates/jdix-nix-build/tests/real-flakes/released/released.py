@@ -59,8 +59,7 @@ def results(work, name):
 
 def list_tasks(work, part, size, only):
     """Task names in the order to start them."""
-    cohort = read_cohort(HERE.parent / "cohort.tsv")
-    ids = [i for i in cohort if (i in LARGE) == (size == "large") and (not only or i in only)]
+    ids = [i for i in read_selections() if (i in LARGE) == (size == "large") and (not only or i in only)]
     ids.sort(key=lambda i: (LARGE.index(i) if i in LARGE else 0, int(i)))
     if part == "nix":
         return [f"nix-{i}" for i in ids]
@@ -70,6 +69,20 @@ def list_tasks(work, part, size, only):
         names += [name for name in tasks if name.split("-")[1] == i]
         names.append(f"eval-{i}")
     return names
+
+
+def harness():
+    # `python3 -I` leaves the script's directory off the path. Only the host has
+    # the harness beside this file.
+    if str(HERE.parent) not in sys.path:
+        sys.path.insert(0, str(HERE.parent))
+    import scoreboard
+
+    return scoreboard
+
+
+def read_selections():
+    return harness().read_selections(HERE.parent / "selections.tsv")
 
 
 def plan(compared, selections, cohort):
@@ -95,13 +108,7 @@ def plan(compared, selections, cohort):
 
 
 def write_plan(work):
-    # `python3 -I` leaves the script's directory off the path. Only the host has
-    # the harness beside this file.
-    sys.path.insert(0, str(HERE.parent))
-    import scoreboard
-
-    selections = scoreboard.read_selections(HERE.parent / "selections.tsv")
-    tasks, expected = plan(results(work, "compare"), selections, read_cohort(HERE.parent / "cohort.tsv"))
+    tasks, expected = plan(results(work, "compare"), read_selections(), read_cohort(HERE.parent / "cohort.tsv"))
     write(work / "in" / "tasks.json", tasks)
     write(work / "in" / "expected.json", expected)
 
@@ -195,7 +202,8 @@ def build_selection(job, limit):
             code, _ = execute(f"{tag}.smoke", confined(program, arguments), SMOKE_TIMEOUT, WORK)
             result["run"] = {"status": "ok" if code == 0 else "error", "rc": code}
         else:
-            result["run"] = {"status": "no program" if job["program"] is None else "error"}
+            # Nix's side counts this as built, too, whether or not one is declared.
+            result["run"] = {"status": "no program"}
     return result
 
 
@@ -285,6 +293,15 @@ def combine(compared, nix, built, evaluated):
     return rows
 
 
+def current(nix, compared):
+    """Nix's rows that belong to the comparison as it is now, not to an earlier
+    derivation, smoke command or list of selections."""
+    identity = harness().comparison_id
+    return {s.key: nix[s.key] for chosen in read_selections().values() for s in chosen
+            if s.realize and s.key in nix and s.key in compared
+            and nix[s.key].get("comparison") == identity(s, compared[s.key], "nix")}
+
+
 def reason(stop):
     return next((text for needle, text in REASONS if needle in stop), stop.replace("|", "\\|")[:60])
 
@@ -342,7 +359,8 @@ def replace_block(page, name, table):
 
 
 def report(work, page):
-    rows = combine(*(results(work, name) for name in ("compare", "nix", "build", "eval")))
+    compared = results(work, "compare")
+    rows = combine(compared, current(results(work, "nix"), compared), results(work, "build"), results(work, "eval"))
     write(work / "verdicts.json", rows)
     version = (work / "version").read_text().strip()
     totals = totals_table(rows, version)

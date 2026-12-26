@@ -35,7 +35,7 @@ On Linux, each build of 1.7.0 had 3 hours and 4 CPUs, and none reached that limi
 
 ### What the scoreboard verifies
 
-The Linux run of 1.7.0 used the released command and checked the root `.drv` of every selection (for apps, the `program` string) and point 2, with the smoke commands of dev shells outside a further sandbox. The other points describe the library harness, which made the Linux run of 1.4.0 and the macOS subset.
+The Linux run of 1.7.0 used the released command and checked the root `.drv` of every selection (for apps, the `program` string) and point 2, with the smoke commands of dev shells and apps outside a further sandbox. The other points describe the library harness, which made the Linux run of 1.4.0 and the macOS subset.
 
 1. **Exact `.drv` closure equality:** For every selection that evaluates natively, both evaluators must pick the same root `.drv`, produce the exact same set of transitive `.drv` paths, and emit identical v4 derivation JSON for every node (plus identical app `program` strings). Any mismatch is logged as a regression case — **0 mismatches** across all natively evaluated selections.
 2. **End-to-end realization & smoke test:** For selections marked for realization in `selections.tsv`, realizes packages, apps, and dev shells from `cache.nixos.org` + local sandboxed builds and executes each selection's smoke command inside a network-less sandbox.

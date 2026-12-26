@@ -377,7 +377,7 @@ way since 1.7.0.
   stages `enumerate`, `compare` and `nix` above), one for `jdix eval` of every
   selection and one or more for building and running with `jdix`. In a stopped run
   only the unfinished tasks start again. To repeat a task, remove its file in
-  `WORK_DIR/done`.
+  `WORK_DIR/done`. A repeated Nix task repeats the project's jdix tasks, too.
 - `released.py` measures inside the containers and makes the tables.
 - `hosts.txt` lists the hosts that the projects download from. The containers
   reach no others.
@@ -398,18 +398,22 @@ each task a fresh container without credentials, as for the
 [differential tests](../../../jdix/tests/differential/README.md). A complete run
 takes hours and up to 150 GB for each container. `JOBS`, `LARGE_JOBS`, `LIMIT` (seconds for one build)
 and `MIN_FREE_GB` change the defaults. `NIX_RESULTS` names the `nix.json` of an
-earlier run; results of the same derivation and smoke command are kept.
+earlier run; successes of the same derivation and smoke command are kept.
 
 Differences from the stages above:
 
 - "Works" for jdix means that the released command builds the selection and its
-  smoke command succeeds. A shell's runs in `jdix dev`, without a further
-  sandbox. `jdix trust` is not run.
+  smoke command succeeds. A shell's runs in `jdix dev` and an app's in
+  `jdix run`, both without a further sandbox. `jdix trust` is not run.
 - Both sides build one derivation at a time with 4 cores. `scoreboard.py` takes
   Nix's number from `SCOREBOARD_NIX_CORES`.
 - There is no `strace` audit and no time in the report.
 - `REAL_FLAKES_KEEP_PROXY=1` lets the networked steps use the container's HTTP
   proxy.
+
+The container protects the host, not the results: the shells and apps of a
+project run beside the files that record its results. The cohort is pinned and
+picked by hand, so this is accepted.
 
 The logs and `compare.json` in the work directory hold error messages of both
 tools. The report uses only Nix's verdicts.
