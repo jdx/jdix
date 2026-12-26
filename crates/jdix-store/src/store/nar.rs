@@ -130,7 +130,11 @@ pub(super) fn no_references(name: &str, _: &str) -> io::Result<bool> {
 #[derive(Clone)]
 pub(super) struct Links<'a> {
     pub store: &'a Path,
+    /// The objects that the signed references allow links into, by name.
     pub dependencies: HashSet<&'a str>,
+    /// The name of the object itself, whose links into itself by that name lead
+    /// to the staged tree until it is published. Not for a verbatim object.
+    pub own: Option<&'a str>,
     /// Those of a dependency, whose own links may lead into them.
     pub references: &'a References<'a>,
     /// Most entries that an object to extract may have.
@@ -141,10 +145,11 @@ pub(super) struct Links<'a> {
     pub check_root_reference: bool,
     /// The object's fingerprint already matched ([super::fingerprint::matched]).
     pub fingerprinted: bool,
-    /// Collect each path linked inside a dependency, relative to the store,
-    /// instead of looking at it. An object staged beside its dependencies
-    /// cannot see them yet: [Links::check_deferred] must pass once they are
-    /// published and before the object is.
+    /// Collect each path linked inside a dependency or the object itself,
+    /// relative to the store, instead of looking at it. A staged object may
+    /// not be complete, nor its dependencies published:
+    /// [Links::check_deferred] must pass once they are and before the object
+    /// is.
     pub deferred: Option<&'a Mutex<BTreeSet<String>>>,
     /// See [crate::Client::with_tree_check].
     pub tree_check: Option<&'a crate::TreeCheck>,
@@ -167,21 +172,26 @@ impl Links<'_> {
         Ok(target.to_owned())
     }
 
-    /// Check the links an object collected in [Links::deferred].
-    pub(super) fn check_deferred(&self, paths: &BTreeSet<String>) -> io::Result<()> {
+    /// Check the links an object collected in [Links::deferred], which is still
+    /// staged at `tree`.
+    pub(super) fn check_deferred(&self, paths: &BTreeSet<String>, tree: &Path) -> io::Result<()> {
         // Whether each link may name a whole dependency was settled when it
         // was collected.
         paths
             .iter()
-            .try_for_each(|path| self.check_dependency(path, true))
+            .try_for_each(|path| self.check_target(path, true, Some(tree)))
     }
 
     fn check_dependency(&self, path: &str, allow_whole: bool) -> io::Result<()> {
+        self.check_target(path, allow_whole, None)
+    }
+
+    fn check_target(&self, path: &str, allow_whole: bool, staged: Option<&Path>) -> io::Result<()> {
         let (name, suffix) = check_dependency_syntax(path, allow_whole)?;
         if !self.dependencies.contains(name) {
             return Err(invalid("unverified symlink dependency"));
         }
-        if let Some(deferred) = self.deferred {
+        if let (Some(deferred), None) = (self.deferred, staged) {
             let mut deferred = deferred.lock().unwrap_or_else(|e| e.into_inner());
             if !deferred.contains(path) {
                 deferred.insert(path.to_owned());
@@ -192,7 +202,10 @@ impl Links<'_> {
         let mut tail = suffix.map(parts).unwrap_or_default();
         let mut passed = BTreeSet::new();
         loop {
-            let root = self.store.join(&name);
+            let root = match staged {
+                Some(tree) if self.own == Some(&*name) => tree.to_owned(),
+                _ => self.store.join(&name),
+            };
             let mut local = root.clone();
             if !root.symlink_metadata()?.is_symlink() {
                 for component in &tail {
@@ -270,8 +283,12 @@ impl Links<'_> {
         };
         if let Some((path, allow_whole)) = other {
             let (next, suffix) = check_dependency_syntax(path, allow_whole)?;
-            let logical = format!("{PREFIX}{next}");
-            if next != name && !(self.references)(name, &logical)? {
+            let referenced = || match self.own == Some(name) {
+                // Its record can be missing, but its references are known here.
+                true => Ok(self.dependencies.contains(next)),
+                false => (self.references)(name, &format!("{PREFIX}{next}")),
+            };
+            if next != name && !referenced()? {
                 return Err(invalid("symlink of a dependency to an unverified object"));
             }
             return Ok((next.to_owned(), suffix.map(parts).unwrap_or_default()));

@@ -214,6 +214,45 @@ fn a_link_to_a_whole_object_follows_its_new_name() {
     }
 }
 
+/// The .NET SDK names its own package in a link, lvm2 with a relative one that
+/// the private store marks with `./`.
+#[test]
+fn a_link_that_names_its_own_object_follows_its_new_name() {
+    let objects = jq();
+    let source = private();
+    for object in &objects {
+        fs::create_dir(input(source.path(), object)).unwrap();
+    }
+    let root = input(source.path(), &objects[5]);
+    let own = name(&objects[5].store_path);
+    fs::create_dir(root.join("a")).unwrap();
+    fs::write(root.join("a/file"), b"data").unwrap();
+    symlink(format!("../../{own}/a/file"), root.join("a/absolute")).unwrap();
+    symlink(format!("./../../{own}/a/file"), root.join("a/relative")).unwrap();
+    symlink(format!("../../{own}"), root.join("a/whole")).unwrap();
+    let prefix = private_prefix(25);
+    let report = relocate(source.path(), prefix.path(), prefix.path(), &objects).unwrap();
+    let new = report.objects[5].path.canonicalize().unwrap();
+    for (link, target) in [
+        ("absolute", "a/file"),
+        ("relative", "a/file"),
+        ("whole", ""),
+    ] {
+        let link = report.objects[5].path.join("a").join(link);
+        let raw = fs::read_link(&link).unwrap();
+        assert!(!raw.to_str().unwrap().contains(own), "{raw:?}");
+        assert_eq!(
+            link.canonicalize().unwrap(),
+            new.join(target).canonicalize().unwrap()
+        );
+    }
+    #[cfg(target_os = "linux")]
+    assert_eq!(
+        crate::verify_relocated(source.path(), prefix.path(), &objects).unwrap(),
+        report
+    );
+}
+
 #[test]
 fn relative_links_into_another_object_stay_in_the_closure() {
     let objects = jq();

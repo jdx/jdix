@@ -36,6 +36,7 @@ fn check_in(store: &Path, path: &str) -> io::Result<()> {
     nar::Links {
         store,
         dependencies: HashSet::from([A]),
+        own: None,
         references: &references,
         max_nodes: crate::nar::MAX_NODES,
         verbatim: false,
@@ -44,7 +45,7 @@ fn check_in(store: &Path, path: &str) -> io::Result<()> {
         deferred: None,
         tree_check: None,
     }
-    .check_deferred(&BTreeSet::from([path.to_owned()]))
+    .check_deferred(&BTreeSet::from([path.to_owned()]), store)
 }
 
 #[test]
@@ -340,4 +341,156 @@ fn a_link_through_a_dependency_installs_and_later_changes_are_noticed() {
             fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
         }
     }
+}
+
+/// lvm2 and the .NET SDK have links that name their own package. `a` comes
+/// before what it leads to in the archive.
+fn own(target: &str) -> Vec<u8> {
+    let link = |name, target| {
+        ["entry", "(", "name", name, "node", "(", "type", "symlink"]
+            .into_iter()
+            .chain(["target", target, ")", ")"])
+    };
+    let file = ["entry", "(", "name", "x", "node", "(", "type", "regular"];
+    let file = file.into_iter().chain(["contents", "data", ")", ")"]);
+    let folder = ["entry", "(", "name", "lib", "node", "(", "type"];
+    let folder = folder.into_iter().chain(["directory"]);
+    let tokens = ["(", "type", "directory"]
+        .into_iter()
+        .chain(link("a", target))
+        .chain(folder)
+        .chain(link("l", "x"))
+        .chain(file)
+        .chain([")", ")"])
+        .chain([")"]);
+    nar(&tokens.collect::<Vec<_>>())
+}
+
+#[test]
+fn a_link_can_name_its_own_object() {
+    let name = &ROOT[PREFIX.len()..];
+    let accepted = [
+        (format!("{ROOT}/lib/x"), format!("../{name}/lib/x")),
+        (format!("{ROOT}/lib"), format!("../{name}/lib")),
+        // All of it.
+        (ROOT.to_owned(), format!("../{name}")),
+        // On through another link.
+        (format!("{ROOT}/lib/l"), format!("../{name}/lib/l")),
+        // As lvm2 has it.
+        (format!("../{name}/lib/x"), format!("./../{name}/lib/x")),
+    ];
+    for concurrent in [false, true] {
+        for (signed, stored) in &accepted {
+            let temp = tempfile::tempdir().unwrap();
+            let store = temp.path().canonicalize().unwrap().join("store");
+            let registry = Registry::initialize(&store).unwrap();
+            let bytes = own(signed);
+            let install = |reference| {
+                let cache = Cache::signed(ROOT, reference, &bytes, &bytes);
+                let fetch = |key: &str| Ok(cache.fetch(key).to_vec());
+                let fetch = |key: &str| fetch(key).map(io::Cursor::new);
+                match concurrent {
+                    false => registry.install(&cache.client, ROOT, fetch),
+                    true => registry.install_concurrent(&cache.client, ROOT, 4, fetch),
+                }
+                .map(|installed| installed.root().clone())
+            };
+            // Only if the signed references name it.
+            let error = format!("{:?}", install("").unwrap_err());
+            assert!(error.contains("unverified symlink dependency"), "{error}");
+            assert!(!store.join(name).exists());
+            let object = install(ROOT).unwrap();
+            let link = store.join(name).join("a");
+            assert_eq!(fs::read_link(&link).unwrap(), Path::new(stored));
+            assert!(link.exists());
+            // Again, from the store.
+            assert_eq!(install(ROOT).unwrap(), object);
+            crate::store::verify_inventory_object(&store, &object).unwrap();
+        }
+    }
+
+    let refused = [
+        format!("{ROOT}/missing"),
+        format!("{ROOT}/lib/x/y"),
+        format!("{ROOT}/lib/"),
+        format!("{ROOT}/lib/."),
+        format!("{ROOT}//lib/x"),
+        format!("{ROOT}/lib/../lib/x"),
+        format!("{ROOT}/../{name}/lib/x"),
+        format!("../{name}/missing"),
+        format!("../../{name}/lib/x"),
+        // Itself.
+        format!("{ROOT}/a"),
+    ];
+    for target in &refused {
+        let bytes = own(target);
+        let temp = tempfile::tempdir().unwrap();
+        let store = temp.path().canonicalize().unwrap().join("store");
+        let cache = Cache::signed(ROOT, ROOT, &bytes, &bytes);
+        assert!(cache.install(&store).is_err(), "{target}");
+        assert!(!store.join(name).exists());
+    }
+
+    // An object that is only a link to itself.
+    for target in [ROOT.to_owned(), format!("{ROOT}/x")] {
+        let bytes = nar(&["(", "type", "symlink", "target", &target, ")"]);
+        let temp = tempfile::tempdir().unwrap();
+        let store = temp.path().canonicalize().unwrap().join("store");
+        let cache = Cache::signed(ROOT, ROOT, &bytes, &bytes);
+        assert!(cache.install(&store).is_err(), "{target}");
+        assert!(!store.join(name).exists());
+    }
+}
+
+/// While [A] is staged, its own links are followed in the staged tree and into
+/// its references, but nothing else is.
+#[test]
+fn links_of_a_staged_object_lead_through_itself() {
+    let stage = |entries: &[(&str, String)]| {
+        let store = store_of(&[(format!("{B}/y"), ""), (format!("{C}/z"), "")]);
+        let tree = store.path().join("stage");
+        fs::create_dir_all(tree.join("bin")).unwrap();
+        fs::write(tree.join("bin/x"), "data").unwrap();
+        for (path, target) in entries {
+            symlink(target, tree.join(path)).unwrap();
+        }
+        let links = nar::Links {
+            store: store.path(),
+            dependencies: HashSet::from([A, B]),
+            own: Some(A),
+            references: &|name, _| Err(super::super::unrecorded(name)),
+            max_nodes: crate::nar::MAX_NODES,
+            verbatim: false,
+            check_root_reference: true,
+            fingerprinted: false,
+            deferred: None,
+            tree_check: None,
+        };
+        links.check_deferred(&BTreeSet::from([format!("{A}/bin/l")]), &tree)
+    };
+    for good in [
+        "x".into(),
+        format!("../../{A}/bin/x"),
+        format!("../../{B}/y"),
+    ] {
+        stage(&[("bin/l", good)]).unwrap();
+    }
+    stage(&[
+        ("bin/l", format!("../../{A}/bin/m")),
+        ("bin/m", format!("../../{B}/y")),
+    ])
+    .unwrap();
+    for bad in [
+        format!("../../{C}/z"),
+        format!("../../{B}/x"),
+        format!("../../{A}/x"),
+    ] {
+        assert!(stage(&[("bin/l", bad.clone())]).is_err(), "{bad}");
+    }
+    let circle = [
+        ("bin/l", format!("../../{A}/bin/m")),
+        ("bin/m", format!("../../{A}/bin/l")),
+    ];
+    let error = stage(&circle).unwrap_err().to_string();
+    assert!(error.contains("circle"), "{error}");
 }
