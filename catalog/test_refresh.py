@@ -144,11 +144,14 @@ class JournalTests(unittest.TestCase):
 
         api.side_effect = [{"object": {"sha": "head"}}]
         refresh.check_unmoved()
-        moved("docs/index.md", "crates/jdix-indexer/src/lib.rs", "crates/jdix-relocate/src/lib.rs", "src/catalog/x.rs")
+        moved("docs/index.md", "crates/jdix-indexer/src/lib.rs", "crates/jdix-relocate/src/lib.rs", "src/catalog/x.rs",
+              "README.md", "test/propose.bats", {"filename": "docs/new.md", "previous_filename": "docs/old.md"})
         for name in [
             "catalog/review.json", "catalog/discovery/release.py", "tools/native_batches.py",
             ".github/workflows/nix-propose.yml", "Cargo.lock", "Cargo.toml", "rust-toolchain.toml",
             "crates/jdix-index/src/lib.rs", ".buildkite/run.sh", "mise.toml", "mise.lock",
+            ".mise.toml", "mise/config.toml", ".config/mise/config.toml", ".mise-tasks/check", "examples/check_platform.rs",
+            "unknown", "unknown/README.md",
         ]:
             with self.subTest(name), self.assertRaisesRegex(RuntimeError, "dispatch the list again"):
                 moved("docs/index.md", name)

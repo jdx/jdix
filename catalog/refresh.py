@@ -132,7 +132,8 @@ def check_unmoved():
     """Require that main has nothing newer that a list of tools depends on.
 
     A list verifies its tools for longer than main usually stands still.
-    Anything else that lands meanwhile can't change the proposed rows.
+    Documentation, tests and crates that the catalog CLI doesn't use can't
+    change the proposed rows or how main was checked.
     """
     sha = os.environ["GITHUB_SHA"]
     head = github("git/ref/heads/main")["object"]["sha"]
@@ -143,12 +144,12 @@ def check_unmoved():
     # GitHub lists at most 300 files.
     if comparison["status"] != "ahead" or len(files) >= 300:
         raise RuntimeError("main moved too far; dispatch the list again")
-    # The green build that counts here also depends on Buildkite's own steps.
-    fixed = ("catalog/", "tools/", ".github/", ".buildkite/", "mise.toml", "mise.lock", ".cargo/",
-             "Cargo.toml", "Cargo.lock", "rust-toolchain", *cli_crates())
+    # Everything else counts: tool and build settings can have many names.
+    free = re.compile(r"(?:docs|crates|src|test|tests)/.+|[^/]+\.md")
+    fixed = tuple(cli_crates())
     for file in files:
         for name in (file["filename"], file.get("previous_filename", "")):
-            if name.startswith(fixed):
+            if name and (name.startswith(fixed) or not free.fullmatch(name)):
                 raise RuntimeError(f"main changed {name}; dispatch the list again")
 
 

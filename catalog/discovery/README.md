@@ -461,9 +461,9 @@ not built or signed on both platforms, or fails its installation, the run stops
 and names every such tool. New tools also wait until the pinned nixpkgs commit
 is three days old, so that nixpkgs can revert a bad change first.
 
-Main may move on during the run, unless a commit changes `catalog/`, `tools/`,
-`.github/`, `.buildkite/`, the mise or root Cargo files or a crate that the catalog CLI is built from.
-Then dispatch the list again. Never rerun the old run.
+Main may move on during the run if the new commits change only `docs/`, `src/`,
+`test/`, `tests/`, Markdown files at the root and crates that the catalog CLI
+isn't built from. After any other change, dispatch the list again. Never rerun the old run.
 
 A tool whose program or package has another name needs an entry first: in
 `CHECKER_PROGRAMS` in `tools/native_batches.py` and `check_bin` in
