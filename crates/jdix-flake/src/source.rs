@@ -4,7 +4,7 @@
 //! mode: no Git configuration, filters, hooks or `git` executable.
 use crate::flakeref::{FlakeRef, percent_decode};
 use crate::{Error, Reporter, Result};
-use jdix_core::redact;
+use jdix_core::{git_error, redact};
 use jdix_nix_build::LocalFlake;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -740,7 +740,7 @@ fn open_git(
     let repo = open_repository(root)?;
     let index = repo
         .index_or_empty()
-        .map_err(|err| Error::msg(format!("reading Git index at {}: {err}", root.display())))?;
+        .map_err(|err| index_error(root, &repo, &err))?;
     if index.is_sparse() {
         return Err(Error::Unsupported("sparse Git indexes".into()));
     }
@@ -789,9 +789,11 @@ fn open_git(
     )?
     .with_checkout(root.to_owned());
 
-    let mut head = repo
-        .head()
-        .map_err(|err| Error::msg(format!("reading Git HEAD: {err}")))?;
+    let head_error = |err: gix::Error| {
+        let reason = git_error::reason(repo.git_dir(), &err);
+        Error::msg(format!("reading Git HEAD: {reason}"))
+    };
+    let mut head = repo.head().map_err(head_error)?;
     let reference = head.referent_name().map(|name| name.as_bstr().to_string());
     if head.is_unborn() {
         // No commit yet: the tree is necessarily dirty, with no revision.
@@ -808,23 +810,18 @@ fn open_git(
             remote: None,
         });
     }
-    let commit = head
-        .peel_to_commit()
-        .map_err(|err| Error::msg(format!("reading Git HEAD: {err}")))?;
+    let commit = head.peel_to_commit().map_err(head_error)?;
     if commit.id.kind() != gix::hash::Kind::Sha1 {
         return Err(Error::Unsupported("SHA-256 Git repositories".into()));
     }
     let rev = commit.id.to_string();
     let last_modified: u64 = commit
         .time()
-        .map_err(|err| Error::msg(err.to_string()))?
+        .map_err(|err| git(&repo, &err))?
         .seconds
         .try_into()
         .unwrap_or(0);
-    let head_tree = commit
-        .tree_id()
-        .map_err(|e| Error::msg(e.to_string()))?
-        .detach();
+    let head_tree = commit.tree_id().map_err(|err| git(&repo, &err))?.detach();
     let source = snapshot.source()?;
     let clean = crate::worktree::is_clean(report, &repo, root, &index, head_tree, &source)?;
     drop(source);
@@ -887,7 +884,7 @@ pub fn track(root: &Path, path: &str) -> Result<()> {
         .unwrap_or_else(|| gix::bstr::BStr::new("umask").into());
     let permissions = gix::config::tree::Core::SHARED_REPOSITORY
         .try_into_shared_repository(Some::<&gix::bstr::BStr>(shared.as_ref()))
-        .map_err(|err| git(&err))?;
+        .map_err(|_| git(&"core.sharedRepository is invalid"))?;
     // Held from before the index is read, so no other change to it is lost.
     let mut lock = gix::lock::File::acquire(
         repo.index_path(),
@@ -937,15 +934,20 @@ pub fn track(root: &Path, path: &str) -> Result<()> {
 
 fn open_repository(root: &Path) -> Result<gix::Repository> {
     crate::gitconfig::check_own(root)?;
-    gix::open_opts(root, gix::open::Options::isolated())
-        .map_err(|err| Error::msg(format!("opening Git repository {}: {err}", root.display())))
+    gix::open_opts(root, gix::open::Options::isolated()).map_err(|err| {
+        let reason = git_error::open_reason(root, &err);
+        Error::msg(format!(
+            "opening Git repository {}: {reason}",
+            root.display()
+        ))
+    })
 }
 
 fn open_index(root: &Path) -> Result<(gix::Repository, gix::index::File)> {
     let repo = open_repository(root)?;
     let index = repo
         .open_index()
-        .map_err(|err| Error::msg(format!("reading Git index at {}: {err}", root.display())))?;
+        .map_err(|err| index_error(root, &repo, &err))?;
     if index.is_sparse() {
         return Err(Error::Unsupported("sparse Git indexes".into()));
     }
@@ -956,9 +958,9 @@ fn is_ignored(repo: &gix::Repository, index: &gix::index::State, path: &str) -> 
     let source = gix::worktree::stack::state::ignore::Source::WorktreeThenIdMappingIfNotSkipped;
     Ok(repo
         .excludes(index, None, source)
-        .map_err(git)?
+        .map_err(|err| git(repo, &err))?
         .at_path(path, Some(gix::index::entry::Mode::FILE))
-        .map_err(git)?
+        .map_err(|err| git(repo, &err))?
         .is_excluded())
 }
 
@@ -967,17 +969,27 @@ fn has_entry(index: &gix::index::State, path: &str) -> bool {
     index.entry_range(path.into()).is_some()
 }
 
-fn git(err: impl std::fmt::Display) -> Error {
-    Error::msg(format!("reading the Git repository: {err}"))
+fn index_error(
+    root: &Path,
+    repo: &gix::Repository,
+    err: &(dyn std::error::Error + 'static),
+) -> Error {
+    let reason = git_error::reason(repo.git_dir(), err);
+    Error::msg(format!("reading Git index at {}: {reason}", root.display()))
+}
+
+fn git(repo: &gix::Repository, err: &(dyn std::error::Error + 'static)) -> Error {
+    let reason = git_error::reason(repo.git_dir(), err);
+    Error::msg(format!("reading the Git repository: {reason}"))
 }
 
 fn revision_count(repo: &gix::Repository, commit: &gix::Commit<'_>) -> Result<Option<u64>> {
-    if repo.is_shallow().map_err(git)? {
+    if repo.is_shallow().map_err(|err| git(repo, &err))? {
         return Ok(None);
     }
     let mut count = 0u64;
-    for info in commit.ancestors().all().map_err(git)? {
-        info.map_err(git)?;
+    for info in commit.ancestors().all().map_err(|err| git(repo, &err))? {
+        info.map_err(|err| git(repo, &err))?;
         count += 1;
     }
     Ok(Some(count))
@@ -996,6 +1008,37 @@ mod tests {
             path: path.to_owned(),
             git: None,
             params: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn an_error_about_a_git_file_names_the_line_but_not_the_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let flake = FlakeRef::Local {
+            path: root.clone(),
+            git: None,
+            params: Default::default(),
+        };
+        let git_dir = root.join(".git");
+        for (name, text, expected) in [
+            ("packed-refs", "# pack-refs with: \nsecret\n", "line 2 of"),
+            ("HEAD", "secret\n", "line 1 of"),
+            ("commondir", "secret\n", "opening Git repository"),
+            ("index", "secret\n", "reading Git index"),
+        ] {
+            let _ = std::fs::remove_dir_all(&git_dir);
+            std::fs::write(root.join("flake.nix"), "{ outputs = _: { }; }").unwrap();
+            for args in [&["init", "-q"][..], &["add", "flake.nix"]] {
+                let mut git = std::process::Command::new("git");
+                git.current_dir(&root).env_clear();
+                git.env("PATH", std::env::var_os("PATH").unwrap_or_default());
+                assert!(git.args(args).status().unwrap().success());
+            }
+            std::fs::write(git_dir.join(name), text).unwrap();
+            let err = open(&Quiet, false, &flake).err().unwrap().to_string();
+            assert!(err.contains(expected), "{name}: {err}");
+            assert!(!err.contains("secret"), "{name}: {err}");
         }
     }
 

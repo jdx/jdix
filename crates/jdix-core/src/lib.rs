@@ -3,6 +3,9 @@
 mod env_code;
 mod env_steering;
 mod file_lock;
+// Shared by the crates of jdix, no public API.
+#[doc(hidden)]
+pub mod git_error;
 mod links;
 // Shared by the crates of jdix, no public API.
 #[doc(hidden)]
