@@ -577,6 +577,19 @@ pub fn garbage(root: &Path) -> Result<Vec<Garbage>> {
     Ok(garbage)
 }
 
+/// A free name under `root` for what was called `name`. [sweep_detached] deletes what has
+/// such a name, unless it is locked.
+pub(crate) fn detached_name(root: &Path, name: &str) -> PathBuf {
+    let pid = std::process::id();
+    loop {
+        let seq = DETACH_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = root.join(format!("{DETACHED_PREFIX}{name}-{pid}-{seq}"));
+        if candidate.symlink_metadata().is_err() {
+            return candidate;
+        }
+    }
+}
+
 /// Detach `dir` to a unique hidden sibling name under `root`, then unlink its
 /// marker. Must be called while holding the exclusive store lock and an
 /// exclusive lock on `dir`. Because the rename runs before unlinking the marker,
@@ -588,14 +601,7 @@ pub(crate) fn detach_prefix(root: &Path, dir: &Path) -> io::Result<Option<PathBu
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "prefix".to_owned());
-    let pid = std::process::id();
-    let detached = loop {
-        let seq = DETACH_SEQ.fetch_add(1, Ordering::Relaxed);
-        let candidate = root.join(format!("{DETACHED_PREFIX}{name}-{pid}-{seq}"));
-        if candidate.symlink_metadata().is_err() {
-            break candidate;
-        }
-    };
+    let detached = detached_name(root, &name);
     match fs::rename(dir, &detached) {
         Ok(()) => {}
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),

@@ -334,6 +334,9 @@ pub(crate) fn auto_collect(
         })
     };
     let deleted = delete(root, (locks, patience), &left, most, &mut collected, &find);
+    if deleted.is_ok() {
+        delete_inputs(root, patience, &mut collected);
+    }
     collected.errors.extend(closed.take().into_values());
     if due != Due::NotYet {
         // Without it, the next command looks again.
@@ -345,6 +348,31 @@ pub(crate) fn auto_collect(
         deleted => deleted?,
     }
     Ok(collected)
+}
+
+/// Delete the shared inputs that no build uses any more, unless another command has the
+/// lock by now. Then the next collection does it.
+fn delete_inputs(root: &Path, patience: Option<&Patience<'_>>, collected: &mut Collected) {
+    let detached = match lock(root, FlockOperation::NonBlockingLockExclusive, patience) {
+        Ok(Some(_locks)) => crate::shared_inputs::detach_unused(root, &mut collected.errors),
+        Ok(None) => return,
+        Err(err) => Err(err),
+    };
+    let detached = detached.unwrap_or_else(|err| {
+        collected.errors.push(err);
+        Vec::new()
+    });
+    for (dir, _lock) in detached {
+        let mut freed = Freed::default();
+        freed.add(&dir);
+        match remove_tree(&dir) {
+            Ok(()) => collected.freed_bytes += freed.bytes(),
+            Err(err) => collected.errors.push(Error::msg(format!(
+                "cannot delete {}: {err}",
+                dir.display()
+            ))),
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -626,6 +654,30 @@ pub(crate) fn is_replaceable(dir: &Path) -> bool {
     replaceable
 }
 
+/// Delete `dir`, which [is_replaceable], or do nothing if it is not there. It is renamed
+/// first: what is left after a kill is neither in the way nor taken for another program's,
+/// and the next collection deletes it, see [store::detach_prefix]. The caller holds the
+/// runtime lock.
+pub(crate) fn remove(root: &Path, dir: &Path) -> Result<()> {
+    let Some(opened) = open(dir)? else {
+        return Ok(());
+    };
+    // Held until it is deleted, so that no collection does that at the same time. Where
+    // locks don't work, none is needed, as in [is_replaceable].
+    let _lock = match rustix::fs::flock(&opened, FlockOperation::NonBlockingLockExclusive) {
+        Err(Errno::WOULDBLOCK) => {
+            return Err(Error::msg(format!("{} is in use", dir.display())));
+        }
+        // Given up explicitly, whichever program another thread starts now.
+        lock => lock.is_ok().then(|| FileLock::held(opened)),
+    };
+    if let Some(detached) = store::detach_prefix(root, dir)? {
+        crate::share::step("detached an import");
+        remove_tree(&detached)?;
+    }
+    Ok(())
+}
+
 /// The opened directory `dir`, if jdix made it and so may write there.
 pub(crate) fn build(dir: &Path) -> Option<File> {
     let opened = open(dir).ok().flatten()?;
@@ -818,6 +870,19 @@ struct Entry {
     /// Whether jdix certainly made it. A root can be a directory that other programs use,
     /// too, so nothing may change or delete any other.
     made: bool,
+}
+
+/// The directories of what evaluations built, only those that jdix made. An error if one
+/// can't be read, as jdix may have made it.
+pub(crate) fn evaluation_builds(root: &Path) -> Result<Vec<PathBuf>> {
+    let mut builds = Vec::new();
+    for Entry { dir, made, .. } in entries(root, imports::is_import)? {
+        let state = jdix_store::state_directory(&dir.join("store"))?;
+        if made || is_dir(&state).map_err(|err| unreadable(&dir, err))? {
+            builds.push(dir);
+        }
+    }
+    Ok(builds)
 }
 
 /// The sign is the state directory that the store of every build has beside it. All

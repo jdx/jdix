@@ -402,10 +402,10 @@ impl Http {
     pub fn get_within(&self, url: &str, limit: Duration) -> io::Result<Body> {
         self.check(url)?;
         let connect = match self.connect_timeout {
-            0 => limit.as_secs(),
-            seconds => seconds.min(limit.as_secs()),
+            0 => limit,
+            seconds => limit.min(Duration::from_secs(seconds)),
         };
-        let agent = agent_within(connect.max(1), limit, self.proxy.as_ref())?;
+        let agent = agent_within(Some(connect), limit, self.proxy.as_ref())?;
         request(&agent, url, &[], None, Redirects::Any, &mut None)
     }
 
@@ -441,20 +441,25 @@ pub fn read_limited(mut r: impl Read, limit: u64) -> io::Result<Vec<u8>> {
 /// The process's agent for `connect_timeout` and `proxy`, built on first
 /// use.
 fn shared_agent(connect_timeout: u64, proxy: Option<&Proxy>) -> io::Result<Agent> {
-    agent_within(connect_timeout, IO_TIMEOUT, proxy)
+    let connect = (connect_timeout > 0).then(|| Duration::from_secs(connect_timeout));
+    agent_within(connect, IO_TIMEOUT, proxy)
 }
 
 /// [shared_agent] with another limit than [IO_TIMEOUT].
-fn agent_within(connect_timeout: u64, io: Duration, proxy: Option<&Proxy>) -> io::Result<Agent> {
-    type Agents = Vec<((u64, Duration, Option<Proxy>), Agent)>;
+fn agent_within(
+    connect: Option<Duration>,
+    io: Duration,
+    proxy: Option<&Proxy>,
+) -> io::Result<Agent> {
+    type Agents = Vec<((Option<Duration>, Duration, Option<Proxy>), Agent)>;
     static AGENTS: Mutex<Agents> = Mutex::new(Vec::new());
-    let key = (connect_timeout, io, proxy.cloned());
+    let key = (connect, io, proxy.cloned());
     let roots = system_roots()?;
     let mut agents = AGENTS.lock().unwrap_or_else(PoisonError::into_inner);
     if let Some((_, agent)) = agents.iter().find(|(k, _)| *k == key) {
         return Ok(agent.clone());
     }
-    let agent = new_agent(connect_timeout, io, roots, proxy)?;
+    let agent = new_agent(connect, io, roots, proxy)?;
     agents.push((key, agent.clone()));
     Ok(agent)
 }
@@ -497,7 +502,7 @@ fn ring_provider() -> rustls::crypto::CryptoProvider {
 }
 
 fn new_agent(
-    connect_timeout: u64,
+    connect: Option<Duration>,
     io: Duration,
     roots: RootCerts,
     proxy: Option<&Proxy>,
@@ -519,7 +524,7 @@ fn new_agent(
         // Ask for the bytes as stored, even if another crate turns on ureq's
         // decompression features.
         .accept_encoding(AutoHeaderValue::None)
-        .timeout_connect((connect_timeout > 0).then(|| Duration::from_secs(connect_timeout)))
+        .timeout_connect(connect)
         .timeout_per_read(Some(io))
         .timeout_per_write(Some(io))
         .tls_config(tls)

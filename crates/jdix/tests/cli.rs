@@ -1615,6 +1615,71 @@ fn a_cached_output_must_match_a_weak_hash() {
     }
 }
 
+/// However the store keeps the object, a signed entry with the pinned contents is used.
+/// Nothing else has them here.
+#[test]
+fn a_cached_output_is_used_whatever_its_root_is() {
+    let file = |executable| Node::File(b"pinned".to_vec(), executable);
+    let alone = Node::Dir(vec![("file", file(false))]);
+    let cases = [
+        ("flat", file(false), true),
+        ("recursive", file(false), true),
+        ("recursive", file(true), true),
+        ("recursive", alone, true),
+        ("recursive", Node::Dir(vec![]), true),
+        // A flat hash says nothing about these.
+        ("flat", file(true), false),
+        ("flat", Node::Dir(vec![("file", file(false))]), false),
+    ];
+    for (mode, tree, found) in cases {
+        let fx = Fixture::new();
+        more_packages(&fx);
+        let hash = match mode {
+            "flat" => <sha2::Sha256 as sha2::Digest>::digest(b"pinned"),
+            _ => <sha2::Sha256 as sha2::Digest>::digest(support::nar(&tree)),
+        };
+        let path = fx.flake.join("flake.nix");
+        let flake = fs::read_to_string(&path).unwrap();
+        let flake = flake
+            .replacen(r#""flat""#, &format!(r#""{mode}""#), 1)
+            .replacen(
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                &support::nix32(&hash),
+                1,
+            );
+        fs::write(&path, flake).unwrap();
+        fx.publish("src", &tree, &fx.trusted);
+        for run in ["new", "again", "in the store"] {
+            if run == "in the store" {
+                // Without its relocated copy, the signed object is used again.
+                let prefixes = fx.prefixes();
+                assert_eq!(prefixes.is_empty(), !found, "{mode}: {prefixes:?}");
+                for prefix in prefixes {
+                    let mut chmod = std::process::Command::new("chmod");
+                    assert!(
+                        chmod
+                            .args(["-R", "u+w"])
+                            .arg(&prefix)
+                            .status()
+                            .unwrap()
+                            .success()
+                    );
+                    fs::remove_dir_all(&prefix).unwrap();
+                }
+            }
+            let out = fx
+                .jdix()
+                .args(["build", "--offline", ".#src"])
+                .output()
+                .unwrap();
+            let log = stderr(&out);
+            assert_eq!(out.status.success(), found, "{mode} {run}: {log}");
+            let warned = log.contains("-src from the binary cache: ");
+            assert_eq!(warned, !found, "{mode} {run}: {log}");
+        }
+    }
+}
+
 /// One that its own builder downloads, as for npm or pnpm.
 #[test]
 fn a_fixed_output_with_its_own_builder_comes_from_the_cache_first() {

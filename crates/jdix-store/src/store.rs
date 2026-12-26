@@ -553,6 +553,23 @@ pub fn remove_damaged(store: &Path, store_path: &str) -> io::Result<bool> {
     Ok(true)
 }
 
+/// Move the object `store_path` out of a private verbatim `store` to `to`, which must be
+/// on the same file system, and remove its fingerprint. The caller deletes it there,
+/// without keeping installs waiting meanwhile. Returns whether there was an object.
+///
+/// Waits and refuses as [remove_damaged] does, and notices readers as little.
+pub fn detach_object(store: &Path, store_path: &str, to: &Path) -> io::Result<bool> {
+    let (store, _activity) = hold_for_repair(store, store_path)?;
+    let name = &store_path[PREFIX.len()..];
+    if own_object(&store, name)?.is_none() {
+        return Ok(false);
+    }
+    fingerprint::forget_one(&store, name)?;
+    jdix_core::sealed::rename_path_noreplace(&store.join(name), to)?;
+    fsync(File::open(&store)?)?;
+    Ok(true)
+}
+
 /// Lock a private verbatim store for changing the object `store_path`, and
 /// clear abandoned stages. Returns its canonical path.
 fn hold_for_repair(store: &Path, store_path: &str) -> io::Result<(PathBuf, StoreLock)> {
