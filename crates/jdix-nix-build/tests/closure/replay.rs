@@ -237,9 +237,9 @@ fn fresh_process() {
     let cached = dirs.store.join(base(&first.cached[0].store_path));
     // A missing signed object cannot fall back to a build or download.
     let moved = dirs.store.join("moved");
-    fs::rename(&cached, &moved).unwrap();
+    jdix_core::sealed::rename(&cached, &moved).unwrap();
     assert!(replay().is_err());
-    fs::rename(moved, &cached).unwrap();
+    jdix_core::sealed::rename(&moved, &cached).unwrap();
     let local = dirs
         .builds
         .read_dir()

@@ -1507,9 +1507,18 @@ pub(crate) mod tests {
         // The launcher would inherit it.
         rustix::io::fcntl_setfd(&secret, rustix::io::FdFlags::empty()).unwrap();
         let secret = std::os::fd::AsRawFd::as_raw_fd(&secret);
+        // macOS 15 accepts a slash after a link to a file. There, this name is
+        // the build's own input like the one without the slash.
+        let tmp = tempfile::tempdir().unwrap();
+        fs::write(tmp.path().join("file"), "").unwrap();
+        std::os::unix::fs::symlink("file", tmp.path().join("link")).unwrap();
+        let slash = match fs::metadata(tmp.path().join("link/")) {
+            Ok(_) => "",
+            Err(_) => "stdin/",
+        };
         let script = format!(
             r#"
-            for name in stdin/ tty console ptmx disk0 bpf0 stdin.x autofs_nowait; do
+            for name in {slash} tty console ptmx disk0 bpf0 stdin.x autofs_nowait; do
                 test ! -e "/dev/$name" || echo "sees $name"
                 test ! -L "/dev/$name" || echo "sees the link $name"
                 ! cat "/dev/$name" 2>/dev/null || echo "reads $name"

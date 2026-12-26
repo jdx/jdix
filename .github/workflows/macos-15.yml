@@ -1,9 +1,9 @@
 name: macos-15
 # macOS 15 refuses to rename a directory that its owner cannot write, which no
 # later macOS and no Linux does. The other checks run on newer systems, where
-# `mise run test:sealed-renames` imitates that. This runs the store and a real
-# install on macOS 15 itself before each release: a failure keeps
-# auto-merge-release.yml from merging the release PR.
+# `mise run test:sealed-renames` imitates that. This runs the store, the build
+# sandbox and a real install on macOS 15 itself before each release: a failure
+# keeps auto-merge-release.yml from merging the release PR.
 on:
   pull_request:
     branches: [main]
@@ -47,6 +47,9 @@ jobs:
       - name: Test the store
         run: cargo nextest run -p jdix-core -p jdix-store --all-features --locked --no-fail-fast
       - run: cargo build -p jdix --bin jdix --locked
+      # The sandbox of macOS decides what a build may do, and differs per version.
+      - name: Test builds in the sandbox
+        run: cargo nextest run -p jdix-nix-build --all-features --locked --no-fail-fast --lib --test closure --test native
       # In an empty home, without this job's environment. What the package
       # contains runs without network access and can write only to that home.
       - name: Install and run a package
