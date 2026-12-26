@@ -105,6 +105,8 @@ struct Record {
 pub struct RecordedPlan {
     plan: ClosurePlan,
     inputs: Inputs,
+    /// What [Self::take_finished] took.
+    taken: Option<BuildCache>,
 }
 
 /// A package just realized or reverified at its original store paths.
@@ -800,7 +802,32 @@ impl RecordedPlan {
         Ok(RecordedPlan {
             plan,
             inputs: preview.inputs,
+            taken: None,
         })
+    }
+
+    /// Take builds of this plan that `finished` has instead of running them again.
+    /// They are no longer in [ClosurePlan::builds] then. An output that evaluation
+    /// read has to be the same one in the build, and a builder doesn't always make
+    /// the same bytes twice, so do this with the receipts of such outputs.
+    ///
+    /// As in Nix, the same derivation is the same build. What ran may still differ from
+    /// what this plan would run: each plan has the sandbox's `/bin/sh` from the package
+    /// or shell that it is for, and an input that was built for `finished` can come
+    /// signed from a cache here, with other bytes. A build is only taken if all local
+    /// builds that it needs were taken too. Its outputs are copied into this plan's own
+    /// build directory and checked there against the receipt. The new receipt lists
+    /// them like all other builds, with the [LocalBuild::recipe_id] of this plan. What
+    /// can't be taken is built as usual. No builder runs here. Call it once, before
+    /// authorizing the plan.
+    pub fn take_finished(&mut self, finished: &super::FinishedBuilds) -> Result<(), BuildError> {
+        self.taken = Some(self.plan.take_finished(finished)?);
+        Ok(())
+    }
+
+    /// Fresh build state, but for what [Self::take_finished] took.
+    fn state(&mut self) -> BuildCache {
+        self.taken.take().unwrap_or_else(BuildCache::recording)
     }
 
     /// Inspect every builder and input before explicitly authorizing this plan.
@@ -914,13 +941,13 @@ impl RecordedPlan {
     }
 
     fn realize_package_with_fetcher(
-        self,
+        mut self,
         upstream: impl super::execute::IntoFetcher,
     ) -> Result<(LocalPackage, LocalBuildReceipt), BuildError> {
         if !matches!(self.inputs.target, Target::Package(_)) {
             return Err(Invalid("expected a package plan".into()));
         }
-        let mut cache = BuildCache::recording();
+        let mut cache = self.state();
         let result = self.plan.realize_with_fetcher(&mut cache, upstream)?;
         let package = LocalPackage::new(self.plan, result, &self.inputs);
         let receipt = Self::receipt(self.inputs, cache, package.result.fetched.clone());
@@ -976,14 +1003,14 @@ impl RecordedPlan {
     }
 
     fn realize_dev_shell_with_fetcher(
-        self,
+        mut self,
         closure: &FlakeClosure,
         upstream: impl super::execute::IntoFetcher,
     ) -> Result<(DevShellPlan, LocalBuildReceipt), BuildError> {
         if self.inputs.target != Target::DevShell || closure.drv_path != self.inputs.drv {
             return Err(Invalid("expected the planned development shell".into()));
         }
-        let mut cache = BuildCache::recording();
+        let mut cache = self.state();
         let result = self.plan.realize_with_fetcher(&mut cache, upstream)?;
         let shell = DevShellPlan::new(closure, &result.closure)?;
         let shell = shell.with_signed(self.plan.signed_objects());
@@ -1016,6 +1043,20 @@ impl RecordedPlan {
         self.execute_source_with_cache_requests(&mut BuildCache::recording(), send)
     }
 
+    /// Like [Self::execute_source_trusted_with_requests], with a choice of Go
+    /// modules as in [Self::realize_trusted_choosing]. `builds` holds what earlier
+    /// calls with it built in the same [BuildDirs], which this one reuses. The
+    /// receipt still lists every build in this plan's graph.
+    pub fn execute_source_trusted_choosing<R: Read>(
+        self,
+        builds: &mut BuildCache,
+        send: impl FnMut(&crate::Request<'_>) -> io::Result<R>,
+        choose: impl FnMut(&[crate::GoProxyRequest]) -> Result<Option<crate::PublicGoProxy>, BuildError>,
+    ) -> Result<(SourceSnapshot, LocalBuildReceipt), BuildError> {
+        let upstream = super::execute::send_upstream(send);
+        self.execute_source_with_fetcher(builds, super::execute::asking(upstream, choose))
+    }
+
     // As above, reusing the builds of earlier recorded runs in `cache`.
     // The receipt still lists every build in this plan's graph.
     fn execute_source_with_cache<R: Read>(
@@ -1035,13 +1076,14 @@ impl RecordedPlan {
     }
 
     fn execute_source_with_fetcher(
-        self,
+        mut self,
         cache: &mut BuildCache,
         upstream: impl super::execute::IntoFetcher,
     ) -> Result<(SourceSnapshot, LocalBuildReceipt), BuildError> {
         if !matches!(self.inputs.target, Target::Source(_)) {
             return Err(Invalid("expected an evaluation source plan".into()));
         }
+        cache.absorb(self.state());
         cache.recording = Some(Vec::new());
         let result = self.plan.realize_with_fetcher(cache, upstream);
         let built = cache.recording.take().expect("recorded execution");

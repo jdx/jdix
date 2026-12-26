@@ -50,6 +50,14 @@ impl<T: TrustPolicy> TrustPolicy for Trust<T> {
         self.inner.network_builds(flake, derivations)
     }
 
+    fn network_builds_in_evaluation(
+        &self,
+        flake: &Flake,
+        derivations: &[String],
+    ) -> jdix_flake::Result<()> {
+        self.inner.network_builds_in_evaluation(flake, derivations)
+    }
+
     fn go_modules(
         &self,
         flake: &Flake,

@@ -786,3 +786,35 @@ fn a_replaced_input_needs_a_reporter_that_shows_it() {
     // On its turn, although the flake was opened earlier.
     assert_eq!(log, ["0", &format!("replaced {line}"), "1", "2"]);
 }
+
+/// A program that uses the crate has to allow builds during evaluation.
+#[test]
+fn evaluation_reads_no_output_by_default() {
+    let setup = Setup::new();
+    let dir = setup.flake("one", "", false);
+    let path = dir.join("flake.nix");
+    let text = std::fs::read_to_string(&path).unwrap();
+    let text = text.replace(r#"a = mk "one-a";"#, r#"a = mk (import (mk "made"));"#);
+    std::fs::write(&path, text).unwrap();
+    assert!(!setup.session.import_from_derivation);
+    for packages in [
+        &[Setup::package(&dir, "a")][..],
+        &[Setup::package(&dir, "a"), Setup::package(&dir, "a")],
+    ] {
+        let mut errors = Vec::new();
+        let end = setup.session.evaluate_packages(packages, |_, evaluated| {
+            errors.extend(evaluated.unwrap().err());
+            Ok::<(), Error>(())
+        });
+        end.unwrap();
+        assert_eq!(errors.len(), packages.len());
+        for err in errors {
+            let text = err.to_string();
+            assert!(
+                text.contains("'allow-import-from-derivation' is disabled"),
+                "{text}"
+            );
+        }
+    }
+    assert!(!setup.base.join("root/local").exists());
+}

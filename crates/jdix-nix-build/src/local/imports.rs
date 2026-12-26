@@ -3,16 +3,18 @@ use super::{
     BuildError, FetchedSources, Installable, LocalFlake, ResolvedInstallable, SourceSnapshot,
 };
 use crate::DerivationImports;
-use crate::sources::{GitDemands, Narrow, Sources, retry};
+use crate::sources::{GitDemands, Narrow, Sources, realizing, retry};
 use crate::{
     EvaluationStep, FetchTree, LockedFetcher, Request, ShallowGitPolicy, ShallowGitResolution,
     ShallowGitSources,
 };
 use jdix_nix_eval::verified::{
-    AvailableInputs, FlakeClosure, SourceOptions, plan_installable_with_available,
+    AttributeRequest, AvailableInputs, EvaluatedAttribute, FlakeClosure, SourceOptions,
+    plan_installable_with_available,
 };
-use jdix_store::source::LargeSource;
+use jdix_store::source::{LargeSource, SourceTrace};
 use std::cell::Cell;
+use std::collections::BTreeMap;
 use std::io::{self, Read};
 
 type Planner<'a> = dyn Fn(Sources<'_>) -> Result<EvaluationStep, jdix_nix_eval::Error> + 'a;
@@ -123,17 +125,108 @@ impl LocalFlake {
             system,
             installable,
             Some(fetcher),
-            |root, _, fetcher| {
-                self.with_planner_at(root, inputs, system, installable, fetcher, |plan| {
-                    resolve_outputs(installable, &[], plan, |producer| {
-                        imported.set(true);
-                        realize(producer)
-                    })
-                })
+            |root, trace, fetcher| {
+                let realize = |producer: &FlakeClosure| {
+                    imported.set(true);
+                    realize(producer)
+                };
+                self.importing(
+                    (inputs, root, trace),
+                    (system, installable),
+                    (fetcher, None),
+                    realize,
+                )
             },
         )?;
         traced.imported = imported.get();
         Ok(traced)
+    }
+
+    /// Like [Self::resolve_with_imports_trusted_with_fetches], supplying
+    /// variables that `builtins.getEnv` may read, as
+    /// [Self::resolve_installable_with_env] does.
+    pub fn resolve_with_imports_trusted_with_env(
+        &self,
+        inputs: &FetchedSources,
+        system: &str,
+        installable: Installable<'_>,
+        (fetcher, environment): (&dyn LockedFetcher, Option<&BTreeMap<String, String>>),
+        realize: impl FnMut(&FlakeClosure) -> Result<(String, SourceSnapshot), BuildError>,
+    ) -> Result<ResolvedInstallable, BuildError> {
+        let trace = SourceTrace::new();
+        let root = self.explained_source(inputs, &trace)?;
+        self.importing(
+            (inputs, &root, &trace),
+            (system, installable),
+            (Some(fetcher), environment),
+            realize,
+        )
+    }
+
+    /// Like [Self::evaluate_attribute], reading generated sources. `realize`
+    /// supplies or refuses each output that evaluation reads, under the
+    /// conditions and limits of [Self::resolve_with_imports_trusted].
+    pub fn evaluate_attribute_with_imports_trusted(
+        &self,
+        inputs: &FetchedSources,
+        system: &str,
+        request: AttributeRequest<'_>,
+        fetcher: Option<&dyn LockedFetcher>,
+        realize: impl FnMut(&FlakeClosure) -> Result<(String, SourceSnapshot), BuildError>,
+    ) -> Result<EvaluatedAttribute, BuildError> {
+        let trace = SourceTrace::new();
+        let root = self.explained_source(inputs, &trace)?;
+        // Only names the kind of what is evaluated, in an error about an output.
+        realizing(Installable::Package(""), realize, |realizer| {
+            let realizer = Narrow(realizer);
+            inputs
+                .evaluate_attribute_at(
+                    &root,
+                    &self.flake_dir,
+                    system,
+                    request,
+                    SourceOptions {
+                        fetcher,
+                        realizer: Some(&realizer),
+                        ..self.source_options()
+                    },
+                    self.accept_replaced,
+                )
+                .map_err(|err| match err {
+                    BuildError::Eval(err) => BuildError::Eval(self.explain(&trace, err)),
+                    other => other,
+                })
+        })
+    }
+
+    // Resolve as [Self::resolve_installable] does, with the same errors, and
+    // get each output that evaluation reads from `realize`.
+    fn importing(
+        &self,
+        (inputs, root, trace): (&FetchedSources, &LargeSource<'_>, &SourceTrace),
+        (system, installable): (&str, Installable<'_>),
+        (fetcher, environment): (
+            Option<&dyn LockedFetcher>,
+            Option<&BTreeMap<String, String>>,
+        ),
+        realize: impl FnMut(&FlakeClosure) -> Result<(String, SourceSnapshot), BuildError>,
+    ) -> Result<ResolvedInstallable, BuildError> {
+        realizing(installable, realize, |realizer| {
+            let realizer = Narrow(realizer);
+            inputs.resolve_installable_at(
+                (root, &self.flake_dir),
+                system,
+                installable,
+                SourceOptions {
+                    fetcher,
+                    environment,
+                    realizer: Some(&realizer),
+                    ..self.source_options()
+                },
+                self.accept_replaced,
+                |err| self.explain(trace, err),
+            )
+        })
     }
 
     fn resolve_imports(

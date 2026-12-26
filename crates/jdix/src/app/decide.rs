@@ -432,6 +432,24 @@ fn hook_in(store: &TrustStore, captured: &Captured, source: &Source<'_>, who: Wh
     }))
 }
 
+/// What a command is for, as far as builders with network access are concerned.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Builders {
+    /// It builds or runs what the user names, such as `jdix build`.
+    Asked,
+    /// It prints an environment for a shell to load, as on every `cd`.
+    Loaded,
+    /// `jdix trust --show hook` and the like. It builds the inputs of the
+    /// development shell that the user asks about, as jdix 1.5 did, but what
+    /// evaluation reads is for it as for [Self::Looks].
+    Reviews,
+    /// It only looks at a project, such as `jdix eval`. It builds nothing but what
+    /// evaluation reads, which the user may not expect. A new command is one of
+    /// these until somebody decides otherwise.
+    #[default]
+    Looks,
+}
+
 /// Which projects may start builders with network access: fixed outputs that
 /// jdix can't fetch itself. Such a builder can send its inputs, which can be the
 /// project's files, anywhere.
@@ -439,9 +457,12 @@ pub enum Network {
     /// Any project, for a command that builds because somebody asked for it.
     Any,
     /// Only one whose code may run, for what a shell runs when somebody enters
-    /// a directory.
+    /// a directory, and for a command that only looks at the project.
     Trusted {
         who: Who,
+        looks: bool,
+        /// Only for what evaluation reads. The other builders may start.
+        evaluation: bool,
         /// With strict trust, only code that is built already has a yes.
         strict: bool,
     },
@@ -452,25 +473,47 @@ impl Network {
         let in_envrc = std::env::var_os("DIRENV_IN_ENVRC").is_some();
         // `nix print-dev-env` never trusts a project, so typing it is enough.
         let asked = ctx.typed.is_none() && a_person_types();
-        match in_envrc || ctx.loads && !asked {
+        let trusted = match ctx.builders {
+            Builders::Asked => in_envrc,
+            Builders::Loaded => in_envrc || !asked,
+            Builders::Reviews | Builders::Looks => true,
+        };
+        match trusted {
             true => Self::Trusted {
                 who: Who::now(ctx),
+                looks: matches!(ctx.builders, Builders::Reviews | Builders::Looks),
+                evaluation: ctx.builders == Builders::Reviews && !in_envrc,
                 strict: strict::undecided(ctx),
             },
             false => Self::Any,
         }
     }
 
-    /// Fail unless the builders of `derivations` may start for `flake`.
-    pub fn check(&self, flake: &Flake, derivations: &[String]) -> Result<()> {
-        let Self::Trusted { who, strict } = *self else {
+    /// Fail unless the builders of `derivations` may start for `flake`. `read` tells
+    /// whether evaluation reads what they make.
+    pub fn check(&self, flake: &Flake, derivations: &[String], read: bool) -> Result<()> {
+        let Self::Trusted {
+            who,
+            looks,
+            evaluation,
+            strict,
+        } = *self
+        else {
             return Ok(());
         };
+        if evaluation && !read {
+            return Ok(());
+        }
         let why = match Source::new(flake) {
             Some(source) => match trust::store_if_any()? {
                 Some(store) => network_in(&store, &source, who, strict)?,
                 None => network_unrecorded(&source, who, strict)?,
             },
+            // Its imports can be of any attribute, so no other command is sure to
+            // have them.
+            None if looks => Some(
+                "this flake is not a local project, so it can't be trusted. To use it anyway, get a local copy, such as a Git clone, and trust that".into(),
+            ),
             None => Some(
                 "this flake is not a local project, so it can't be trusted. To use it anyway, run 'jdix dev' with it yourself first, or 'jdix build' for a package".into(),
             ),

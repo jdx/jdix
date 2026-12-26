@@ -428,10 +428,7 @@ pub fn show(ctx: &Context, cmd: FlakeShow) -> Result<()> {
     let mut request = AttributeRequest::new(Attribute::Outputs);
     request.apply = Some(&classifier);
     request.environment = session.environment.as_ref();
-    let evaluated = flake
-        .snapshot
-        .evaluate_attribute(&inputs, &session.system(), request, Some(&fetches))
-        .map_err(|err| session.flake_error(&flake, err))?;
+    let evaluated = session.evaluate_attribute(&flake, &inputs, request, &fetches)?;
     session.warn_skipped(&flake, &inputs);
     let tree: Value = serde_json::from_str(
         &evaluated

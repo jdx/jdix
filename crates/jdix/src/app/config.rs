@@ -36,6 +36,9 @@ pub struct Config {
     /// still work, so only a command that has to build something fails. The
     /// flags refuse 0 themselves.
     pub no_local_builds: bool,
+    /// `allow-import-from-derivation`: whether evaluation may read the outputs of
+    /// derivations, which builds them.
+    pub import_from_derivation: bool,
     /// `host[:port]=token` entries from `access-tokens` / `extra-access-tokens`.
     pub access_tokens: Vec<String>,
     /// `offline = true` in jdix's own configuration.
@@ -89,6 +92,7 @@ impl Default for Config {
             cores: None,
             max_jobs: None,
             no_local_builds: false,
+            import_from_derivation: true,
             access_tokens: Vec::new(),
             offline: false,
             root: None,
@@ -299,6 +303,9 @@ impl Config {
                 self.max_jobs = args::parse_max_jobs(value).ok_or_else(|| invalid(name))?;
                 self.no_local_builds = self.max_jobs.is_none();
             }
+            "allow-import-from-derivation" => {
+                self.import_from_derivation = boolean(name, value)?;
+            }
             "min-free" => self.min_free = parse_nix_bytes(name, value, false)?,
             "max-free" => self.max_free = parse_nix_bytes(name, value, true)?,
             "experimental-features" => {}
@@ -321,6 +328,9 @@ pub struct NixCaches {
     pub cores: Option<u32>,
     pub max_jobs: Option<MaxJobs>,
     pub no_local_builds: bool,
+    /// `allow-import-from-derivation`: whether evaluation may read the outputs of
+    /// derivations, which builds them.
+    pub import_from_derivation: bool,
     pub access_tokens: Vec<String>,
     pub min_free: Option<(u64, String)>,
     pub max_free: Option<(u64, String)>,
@@ -337,6 +347,7 @@ impl Default for NixCaches {
             cores: None,
             max_jobs: None,
             no_local_builds: false,
+            import_from_derivation: true,
             access_tokens: Vec::new(),
             min_free: None,
             max_free: None,
@@ -407,6 +418,7 @@ pub fn load_nix_caches() -> Result<NixCaches> {
     out.cores = config.cores;
     out.max_jobs = config.max_jobs;
     out.no_local_builds = config.no_local_builds;
+    out.import_from_derivation = config.import_from_derivation;
     out.access_tokens = config.access_tokens;
     Ok(out)
 }
