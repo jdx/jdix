@@ -19,7 +19,8 @@
 //!
 //! Clang can split the path of a source file in debug information: the folder
 //! `/nix` and the name `store/<hash>-...`, when the build was below `/nix` as
-//! well. The folder is too short for another prefix, so [Name] loses its hash.
+//! well. The folder is too short for another prefix, so every such name loses
+//! its hash, also that of a package without a whole path in the file.
 //!
 //! A module can hold a hash of its own contents, the key for the cache of
 //! `-flto=thin`. It can't be computed again in place, as its numbers have a
@@ -96,11 +97,7 @@ fn relocate(data: &mut [u8], paths: &Paths, clear: bool) -> io::Result<bool> {
     hashes.sort_unstable();
     hashes.dedup();
     let Walk {
-        texts,
-        names,
-        folder,
-        hash,
-        ..
+        texts, names, hash, ..
     } = Walk::read(data, &hashes).ok_or_else(refused)?;
     if !clear && hash.is_some() {
         return Err(refused());
@@ -125,14 +122,8 @@ fn relocate(data: &mut [u8], paths: &Paths, clear: bool) -> io::Result<bool> {
             write(data, text.at + i * text.width, text.width, *byte);
         }
     }
-    // Without the folder, a name isn't known to be a path.
-    if folder {
-        for name in &names {
-            if hashes.binary_search(&name.hash).is_err() {
-                return Err(refused());
-            }
-            data[name.at..][..name.hash.len()].fill(REMOVED);
-        }
+    for name in &names {
+        data[name.clone()].fill(REMOVED);
     }
     if let Some(hash) = hash
         && !(changed.is_empty() && names.is_empty())
@@ -343,12 +334,6 @@ struct Text {
     bytes: Vec<u8>,
 }
 
-/// The file name of a split path, by the byte where its hash starts.
-struct Name {
-    at: usize,
-    hash: [u8; 32],
-}
-
 /// The folder of a split path, and how the name goes on.
 const FOLDER: &[u8] = b"/nix";
 const IN_FOLDER: &[u8] = b"store/";
@@ -356,15 +341,11 @@ const IN_FOLDER: &[u8] = b"store/";
 /// reference. No hash has it.
 const REMOVED: u8 = b'e';
 
-impl Name {
-    /// `text` is a whole string of debug information that starts at `at`.
-    fn new(at: usize, text: &[u8]) -> Option<Self> {
-        let (hash, rest) = text.strip_prefix(IN_FOLDER)?.split_first_chunk()?;
-        (rest.starts_with(b"-") && hash.iter().all(|byte| NIX32.contains(byte))).then_some(Self {
-            at: at + IN_FOLDER.len(),
-            hash: *hash,
-        })
-    }
+/// Where the hash is in `text`, if that is the name of a split path.
+fn split_hash(text: &[u8]) -> Option<Range<usize>> {
+    let (hash, rest) = text.strip_prefix(IN_FOLDER)?.split_first_chunk::<32>()?;
+    let known = rest.starts_with(b"-") && hash.iter().all(|byte| NIX32.contains(byte));
+    known.then_some(IN_FOLDER.len()..IN_FOLDER.len() + hash.len())
 }
 
 /// One value in the definition of a kind of record.
@@ -430,10 +411,12 @@ struct Walk<'a> {
     /// Definitions for all blocks of a kind.
     shapes: BTreeMap<u64, Shapes>,
     texts: Vec<Text>,
-    /// That a string is the folder of one of these is only known from the
-    /// records of source files, which the format's description doesn't give.
-    /// A function's block can use a string of the module's block.
-    names: Vec<Name>,
+    /// The bytes with the hashes of split paths. Which folder belongs to which
+    /// name is only in the records of source files, which the format's
+    /// description doesn't give. So the folder must be a string of the same
+    /// block, or for a function's block, of the module's.
+    names: Vec<Range<usize>>,
+    /// Whether the module's block has the folder.
     folder: bool,
     /// The bits of the module's hash.
     hash: Option<Range<usize>>,
@@ -468,6 +451,7 @@ impl<'a> Walk<'a> {
             walk.block(&mut Vec::new(), data.len() * 8)?;
             // Each module has its own.
             walk.shapes.clear();
+            walk.folder = false;
         }
         walk.texts.sort_unstable_by_key(|text| text.at);
         Some(walk)
@@ -756,6 +740,7 @@ impl<'a> Walk<'a> {
         (Self::is_known(block) && start <= range.end).then_some(())?;
         let after = std::mem::replace(&mut self.at, range.start * 8);
         let mut text = start;
+        let (mut names, mut folder) = (Vec::new(), self.folder);
         for _ in 0..count {
             let len = self.size(6)?;
             (self.at <= start * 8).then_some(())?;
@@ -764,9 +749,13 @@ impl<'a> Walk<'a> {
             if next_reference(bytes, 0).is_some() {
                 self.keep(text * 8, 8, bytes.to_vec());
             }
-            self.names.extend(Name::new(text, bytes));
-            self.folder |= bytes == FOLDER;
+            names.extend(split_hash(bytes).map(|hash| text + hash.start..text + hash.end));
+            folder |= bytes == FOLDER;
             text = end;
+        }
+        if folder {
+            self.names.append(&mut names);
+            self.folder |= block == [MODULE, METADATA];
         }
         self.at = after;
         (text == range.end).then_some(())

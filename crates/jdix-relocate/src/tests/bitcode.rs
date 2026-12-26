@@ -429,7 +429,7 @@ fn a_path_split_after_its_first_folder_loses_its_hash() {
     for (debug, local) in [
         (vec![name.clone(), folder.clone(), name.clone()], vec![]),
         (vec![folder.clone()], vec!["x".into(), name.clone()]),
-        (vec![name.clone()], vec![folder.clone(), name.clone()]),
+        (vec![], vec![folder.clone(), name.clone()]),
     ] {
         let mut module = Module {
             debug,
@@ -478,7 +478,13 @@ fn a_path_split_after_its_first_folder_loses_its_hash() {
         ("another folder", debug(&["/nix/", "/nixos", &name])),
         ("not at the start", debug(&["/nix", &format!("./{name}")])),
         ("twice", debug(&["/nix", &format!("{name}:{name}")])),
-        ("a path that isn't visible", debug(&["/nix", &other])),
+        (
+            "only the folder of a function",
+            Module {
+                local_debug: vec![folder.clone()],
+                ..debug(&[&name])
+            },
+        ),
     ] {
         refused_alone(case, &module.visible());
     }
@@ -488,6 +494,14 @@ fn a_path_split_after_its_first_folder_loses_its_hash() {
         module.debug.rotate_right(1);
         refused_alone(&format!("cut to {len}"), &module);
     }
+    // The hash of a path that isn't visible whole is removed as well.
+    let new = relocate(&debug(&["/nix", &other]).visible()).unwrap();
+    assert!(!holds(&new, &OTHER[11..43], 8));
+    assert!(holds(
+        &new,
+        &format!("store/{}-other/x.h", "e".repeat(32)),
+        8
+    ));
     // Without the folder or a visible path, nothing in it is known as one.
     let module = debug(&[&other]).visible();
     let new = relocate(&module).unwrap();
