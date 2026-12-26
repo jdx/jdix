@@ -962,10 +962,8 @@ fn capture_flake(
     let fetches = session.fetches();
     let selected = Select::DevShell((!attr.is_empty()).then_some(attr));
     let evaluation = session.evaluate_with(flake, selected, &fetches, missing)?;
-    if let Missing::Refuse = missing {
-        // A reused evaluation has not looked for its inputs.
-        evaluation.inputs(session)?;
-    }
+    // A reused evaluation has not looked for its inputs.
+    let strict = matches!(missing, Missing::Refuse);
     let flake = &evaluation.flake;
     let closure = &evaluation.resolved.closure;
     let origin = (!flake.is_remote()).then(|| Origin {
@@ -1001,17 +999,22 @@ fn capture_flake(
     let runtime = match session.free_runtime(&identity)? {
         Some(runtime) => runtime,
         None => {
-            // Another command builds. A finished shell needs nothing of that.
-            if let Some(captured) = finished(&session.root, &identity, &closure.drv_path) {
+            // Another command builds. A finished shell needs nothing of that, unless an
+            // input would have to be downloaded: only one command at a time does that.
+            let ready = !strict || matches!(evaluation.inputs.present(session, flake), Ok(Some(_)));
+            if ready && let Some(captured) = finished(&session.root, &identity, &closure.drv_path) {
                 let work = session.root.join("local").join(shell_build(closure));
                 let usage = shell_usage(flake, closure);
-                usage.note_opened_unlocked(&session.root, &work, &*session.report);
+                usage.note_unlocked(&session.root, &work, &*session.report);
                 session.maybe_auto_gc();
                 return Ok((with_origin(captured), evaluation.flake));
             }
             session.runtime(&identity)?
         }
     };
+    if strict {
+        evaluation.inputs(session)?;
+    }
     let saved = runtime
         .usable::<Kept<Captured>>(&*session.report)?
         .filter(|saved| kept(&session.root, &saved.captured.prefix, &closure.drv_path));
