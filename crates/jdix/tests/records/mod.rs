@@ -249,6 +249,74 @@ fn a_newer_record_of_a_local_build_stays() {
     }
 }
 
+/// The record of what evaluation built and read.
+fn import_record(fx: &Fixture) -> PathBuf {
+    let [dir] = &crate::ifd::builds(fx)[..] else {
+        panic!()
+    };
+    let key = dir.file_name().unwrap().to_str().unwrap();
+    path_of(fx, &key.replacen("import-", "import:", 1))
+}
+
+fn evaluate(fx: &Fixture) -> Command {
+    let mut command = fx.jdix();
+    command.args(["eval", "--raw", ".#one.name"]);
+    command
+}
+
+#[test]
+fn what_evaluation_read_is_built_again() {
+    let Some(fx) = crate::ifd::fixture() else {
+        return;
+    };
+    assert_success(&evaluate(&fx).output().unwrap());
+    repairs(&import_record(&fx), || evaluate(&fx).output().unwrap());
+}
+
+#[test]
+fn a_newer_record_of_what_evaluation_read_stays() {
+    let Some(fx) = crate::ifd::fixture() else {
+        return;
+    };
+    // This also looks for old builds the first time.
+    let collect = || {
+        let out = collecting(&mut command(&fx, "stdenv")).output().unwrap();
+        assert_success(&out);
+        stderr(&out)
+    };
+    collect();
+    for fields in [&["/pin"][..], &["/shared"], &["/shared/objects"]] {
+        assert_success(&evaluate(&fx).output().unwrap());
+        let record = import_record(&fx);
+        let whole = fs::read(&record).unwrap();
+        let [dir] = &crate::ifd::builds(&fx)[..] else {
+            panic!()
+        };
+        let files = || {
+            let entries = fs::read_dir(dir).unwrap();
+            let mut paths: Vec<_> = entries.map(|entry| entry.unwrap().path()).collect();
+            paths.sort();
+            paths
+        };
+        // Old enough to go.
+        for path in files().into_iter().filter(|path| path.is_file()) {
+            let file = fs::File::open(path).unwrap();
+            file.set_modified(std::time::UNIX_EPOCH).unwrap();
+        }
+        let opened = fs::File::open(dir).unwrap();
+        opened.set_modified(std::time::UNIX_EPOCH).unwrap();
+        let before = files();
+        let text = newer(&whole, fields);
+        let mut needing = [evaluate(&fx), command(&fx, "one")];
+        stays(&fx, &record, &text, &mut needing);
+        assert_eq!(files(), before);
+        // With a record that this version knows, it goes.
+        fs::write(&record, &whole).unwrap();
+        let err = collect();
+        assert!(!dir.exists() && !record.exists(), "{err}");
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn newer_records_of_a_development_shell_stay() {

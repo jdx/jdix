@@ -98,7 +98,9 @@ impl<'a> Imports<'a> {
             none => none.insert(Runtime::open(&session.root, "import")?),
         };
         let identity = format!("import:{key}");
-        match self.restore(runtime, &identity, &key, producer) {
+        // Not below, where an error means to build again and replace the record.
+        let saved = runtime.usable_for::<Local>(&identity, &*session.report)?;
+        match self.restore(runtime, saved, &key, producer) {
             Ok(Some((work, found))) => {
                 self.note(&work, producer, output);
                 state.used.push(work);
@@ -189,11 +191,11 @@ impl<'a> Imports<'a> {
     fn restore(
         &self,
         runtime: &Runtime,
-        identity: &str,
+        saved: Option<Local>,
         key: &str,
         producer: &FlakeClosure,
     ) -> Result<Option<(PathBuf, (String, SourceSnapshot))>> {
-        let Some(saved) = runtime.read_for::<Local>(identity)? else {
+        let Some(saved) = saved else {
             return Ok(None);
         };
         let work = self.session.root.join("local").join(saved.build()?);
@@ -387,6 +389,15 @@ fn has_output(root: &Path, work: &Path) -> Result<bool> {
         }
     }
     Ok(false)
+}
+
+/// An error if a record of what is finished in `work` can't be read. It may be of a later
+/// version, which can still use the directory.
+pub(crate) fn check_records(root: &Path, work: &Path) -> Result<()> {
+    for key in receipts(work)? {
+        Runtime::read_in::<Local>(root, &format!("import:{key}"))?;
+    }
+    Ok(())
 }
 
 /// The keys of the outputs that are finished in `work`. None if there is no directory.

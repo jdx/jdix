@@ -760,7 +760,9 @@ fn evaluated(
     let mut found = Vec::new();
     let entries = entries(root, imports::is_import)?.into_iter();
     for Entry { name, dir, .. } in entries.filter(|entry| entry.made) {
-        match evaluation(name, &dir, now) {
+        let build = evaluation(name, &dir, now)
+            .and_then(|build| imports::check_records(root, &dir).map(|()| build));
+        match build {
             Ok(build) => found.push(build),
             Err(err) => {
                 closed.insert(dir, err);
