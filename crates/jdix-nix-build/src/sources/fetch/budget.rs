@@ -14,9 +14,10 @@ const ORDINARY_ENTRIES: usize = 400_000;
 /// An input over [LargeSource::MAX_NAR] stays in a file and is a *large* one. So is
 /// one with more than [ORDINARY_ENTRIES], wherever it is. The
 /// others come first: a project may do without a large input, so that input must not
-/// take what a needed one has to have. A large one therefore costs the others only
-/// what a refused input costs, and has to fit into what they leave
-/// ([Self::reserve], [Self::admit]).
+/// take what a needed one has to have. One that is large by its size therefore costs the
+/// others only what a refused input costs. One that is large by its entries costs them
+/// nothing, so that it makes no difference whether it is in the cache already. Both have
+/// to fit into what the others leave ([Self::reserve], [Self::admit]).
 pub(super) struct Budget {
     nar_bytes: usize,
     entries: usize,
@@ -24,6 +25,9 @@ pub(super) struct Budget {
     ordinary: usize,
     /// What may still be unpacked for large inputs, whether or not they fit.
     large: usize,
+    /// How many entries downloads that are large by them may still have, whether or not
+    /// they fit.
+    large_entries: usize,
     /// What large inputs cost the others until [Self::settle].
     reserved: Work,
 }
@@ -57,6 +61,7 @@ impl Budget {
             entries,
             ordinary,
             large: nar_bytes,
+            large_entries: entries,
             reserved: Work::default(),
         }
     }
@@ -85,18 +90,31 @@ impl Budget {
         self.limits_with(self.nar_bytes + self.reserved.bytes, limits, copies)
     }
 
-    /// The limits to read an input with that has `limits`. Large inputs have only
-    /// reserved a part of the entries, and maybe do not get it, so another large one may
-    /// be read into that part. Its cost still follows from `limits`.
-    pub(super) fn read_limits(&self, limits: TarballLimits, copies: usize) -> TarballLimits {
-        if limits.entries == 0 {
-            return limits;
-        }
-        let entries = (self.entries + self.reserved.entries) / copies;
+    /// The limits to read an input with that has `limits`. A `cached` one may be read
+    /// whatever is left, to see whether it is a large one. For a download, what large
+    /// inputs have only reserved counts as free, because they may not get it. The cost of
+    /// an input that is refused still follows from `limits`.
+    pub(super) fn read_limits(
+        &self,
+        limits: TarballLimits,
+        copies: usize,
+        cached: bool,
+    ) -> TarballLimits {
+        let entries = match (limits.entries, cached) {
+            (0, _) => 0,
+            (_, true) => TarballLimits::MAX_ENTRIES,
+            (_, false) => ((self.entries + self.reserved.entries) / copies)
+                .min(self.large_entries.max(ORDINARY_ENTRIES)),
+        };
         TarballLimits {
             entries: entries.min(TarballLimits::MAX_ENTRIES),
             ..limits
         }
+    }
+
+    /// Count a download that is large by its entries.
+    pub(super) fn downloaded_large(&mut self, entries: usize) {
+        self.large_entries = self.large_entries.saturating_sub(entries);
     }
 
     fn limits_with(&self, left: usize, limits: TarballLimits, copies: usize) -> TarballLimits {
@@ -375,8 +393,8 @@ mod tests {
         budget.reserve(&archive, 1);
         let limits = budget.limits(3);
         assert_eq!(limits.entries, 3);
-        assert_eq!(budget.read_limits(limits, 1).entries, 10);
-        assert_eq!(budget.read_limits(limits, 3).entries, 3);
+        assert_eq!(budget.read_limits(limits, 1, false).entries, 10);
+        assert_eq!(budget.read_limits(limits, 3, false).entries, 3);
         // One that is refused after that costs the others what `limits` allow.
         let work = Work {
             bytes: 0,
@@ -384,10 +402,19 @@ mod tests {
         };
         budget.waste_read(limits, work, 0);
         assert_eq!(budget.entries, 6);
+        // Large downloads have an end of their own.
+        let mut budget = Budget::new(usize::MAX, 2_000_000);
+        let read = |budget: &Budget| budget.read_limits(budget.limits(1), 1, false).entries;
+        for left in [1_000_000, 1_000_000, ORDINARY_ENTRIES, ORDINARY_ENTRIES] {
+            assert_eq!(read(&budget), left);
+            budget.downloaded_large(900_000);
+        }
+        // They cost the others nothing.
+        assert_eq!(budget.limits(1).entries, 1_000_000);
         // With nothing left for the others, no more is read.
         budget.entries = 0;
         let limits = budget.limits(1);
-        assert_eq!(budget.read_limits(limits, 1).entries, 0);
+        assert_eq!(budget.read_limits(limits, 1, true).entries, 0);
     }
 
     #[test]

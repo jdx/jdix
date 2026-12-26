@@ -435,6 +435,11 @@ impl FetchedSources {
             .into_iter()
             .map(|(key, pin, shared, absent, held, _)| (key, pin, shared, absent, held, None))
             .collect();
+        // Inputs with more entries than an ordinary one, by their first label: whether
+        // each was cached, and whether a server answered. That they are large shows only
+        // when they are read. They then take nothing from the others, wait until those
+        // are done, and are read from the cache for what is left.
+        let mut waited = BTreeMap::new();
         // Hashes that this call replaced. Their entries passed all checks here.
         let mut replaced = BTreeSet::new();
         // Bytes of the current group's responses.
@@ -502,8 +507,14 @@ impl FetchedSources {
                 (budget.limits(copies), LargeSource::MAX_NAR)
             };
             // What the input costs the others if it is refused, and what it may read.
-            let share = limits;
-            let limits = budget.read_limits(share, copies);
+            let waits = waited.contains_key(shared[0]);
+            let share = if waits {
+                let entries = budget.cached_limits(copies).entries;
+                TarballLimits { entries, ..limits }
+            } else {
+                limits
+            };
+            let limits = budget.read_limits(share, copies, cached.is_some());
             // Without [SourceCache::open_file] an entry comes as a stream, which
             // is read into memory. One that is too large for that is a miss.
             let stream = in_file && matches!(cached, Some(Ok(cache::Cached::Reader(_))));
@@ -604,6 +615,16 @@ impl FetchedSources {
                 }
                 .map_err(|err| err.naming_limits(kind, most))
             };
+            let found = match found {
+                // It was read into what is only reserved, which large inputs may use.
+                Ok((archive, count)) if !budget.is_large(&archive) && count > share.entries => {
+                    let cached = if hit { "cached " } else { "" };
+                    let label = shared[0];
+                    let text = format!("{cached}source node {label:?}: NAR exceeds entry limit");
+                    Err(Failure::limit(BuildError::Invalid(text)).naming_limits(kind, most))
+                }
+                found => found,
+            };
             let stores = !hit && found.is_ok();
             let found = match found {
                 Ok(input) if stores => {
@@ -676,7 +697,9 @@ impl FetchedSources {
                         Some(reason) if accept.unavailable => reason,
                         _ => return Err(err.into()),
                     };
-                    if let Some(size) = unstored {
+                    if waits {
+                        // Only large inputs are left, and this one takes nothing from them.
+                    } else if let Some(size) = unstored {
                         budget.waste_read(share, size, received.get());
                     } else if err.is_limit() {
                         budget.waste_limits(allowance(share, file), received.get());
@@ -726,8 +749,20 @@ impl FetchedSources {
                 files = files.saturating_sub(1);
             }
             if budget.is_large(&archive) {
+                if !waits && !budget.is_large_size(archive.nar_size()) {
+                    if !hit {
+                        budget.downloaded_large(count);
+                    }
+                    waited.insert(shared[0], (hit, answered.get()));
+                    groups.push_back((key, pin, shared, false, 0, None));
+                    continue;
+                }
+                let (hit, answered) = match waited.get(shared[0]) {
+                    Some(first) => *first,
+                    None => (hit, answered.get()),
+                };
                 budget.reserve(&archive, copies);
-                large.push((archive, shared, hit, answered.get(), (kind, most)));
+                large.push((archive, shared, hit, answered, (kind, most)));
                 task.advance(1);
                 continue;
             }

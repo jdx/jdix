@@ -838,6 +838,77 @@ fn one_of_two_large_trees_still_fits() {
     );
 }
 
+// A tarball that unpacks to [wide] with this many directories.
+fn wide_tar(children: usize) -> Vec<u8> {
+    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    let mut tar = tar::Builder::new(&mut gz);
+    for index in 0..children {
+        let mut header = tar::Header::new_ustar();
+        header.set_entry_type(tar::EntryType::Directory);
+        header.set_mode(0o755);
+        header.set_size(0);
+        header.set_mtime(0);
+        header.set_path(format!("top/{index:06}/")).unwrap();
+        header.set_cksum();
+        tar.append(&header, io::empty()).unwrap();
+    }
+    tar.finish().unwrap();
+    drop(tar);
+    gz.finish().unwrap()
+}
+
+#[test]
+fn large_trees_never_take_the_room_of_others_on_any_run() {
+    // Labels per tree, its size, whether the cache has it, and whether it has room. The
+    // large ones come first, and only one fits. What works must work on each run.
+    let trees = [
+        (1, 450_000, false, true),
+        (1, 450_001, false, false),
+        (4, 25_000, false, true),
+        (14, 100_000, true, true),
+    ];
+    let cache = MemoryCache::default();
+    let mut nodes = json!({"root": {"inputs": {}}});
+    let (mut lost, mut tars) = (Vec::new(), BTreeMap::new());
+    for (tree, (labels, size, cached, fits)) in trees.into_iter().enumerate() {
+        let nar = wide(size - 1);
+        let hash = nar_hash(&nar);
+        let repo = format!("tree{tree}");
+        for label in 0..labels {
+            let name = format!("{repo}-{label}");
+            let mut node = json!({"flake": false});
+            node["original"] = json!({"type": "github", "owner": "demo", "repo": repo});
+            node["locked"] = node["original"].clone();
+            node["locked"]["rev"] = json!(REV);
+            node["locked"]["narHash"] = json!(hash);
+            nodes["root"]["inputs"][&name] = json!(name);
+            nodes[&name] = node;
+            if !fits {
+                lost.push(name);
+            }
+        }
+        if cached {
+            cache.0.borrow_mut().insert(hash, nar);
+        } else {
+            tars.insert(repo, wide_tar(size - 1));
+        }
+    }
+    let lock = json!({"version": 7, "root": "root", "nodes": nodes}).to_string();
+    for run in 1..=3 {
+        let send = |request: &Request<'_>| -> Response {
+            let (_, tar) = tars
+                .iter()
+                .find(|(repo, _)| request.url.contains(&format!("/{repo}/")))
+                .unwrap();
+            Ok(Box::new(io::Cursor::new(tar.clone())))
+        };
+        let found = FetchedSources::fetch_available(&lock, digest(&lock), &cache, send);
+        let found = found.unwrap();
+        let missing: Vec<_> = found.unavailable().keys().cloned().collect();
+        assert_eq!(missing, lost, "run {run}: {:?}", found.unavailable());
+    }
+}
+
 #[test]
 fn a_cached_tree_that_is_wrong_is_not_over_a_limit() {
     // Too many entries do not excuse other bytes than the pinned ones.
