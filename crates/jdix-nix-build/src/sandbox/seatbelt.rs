@@ -17,15 +17,23 @@
 //! store-path build without network access may also list `/private` and `/tmp`,
 //! but not open what is in them, and its own private store directory.
 //!
+//! Inputs that are store objects share rules, which compare their whole names. The
+//! compiled profile has a size limit, so a build with about a thousand inputs or more
+//! can get rules that compare only the start of a name, see [Compare].
+//!
 //! A build may signal the processes in its own sandbox and no others.
 
 use super::{SandboxCheck, SandboxError, SandboxHint, diagnostic, launch_failure};
+use crate::derivation::{STORE, check_name};
 use crate::{BuildError, BuildPlan};
-use std::collections::BTreeSet;
-use std::ffi::OsString;
+use rustix::io::Errno;
+use rustix::process::Signal;
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::{OsStr, OsString};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
-use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::os::unix::process::ExitStatusExt;
+use std::path::{Component, Path, PathBuf};
+use std::process::{Command, Output, Stdio};
 use std::{fs, io};
 
 pub(super) const LAUNCHER: &str = "/usr/bin/sandbox-exec";
@@ -119,14 +127,178 @@ pub(super) fn probe() -> Result<SandboxCheck, SandboxError> {
     }
 }
 
-/// Paths enter the profile only as `-D` parameters, never as profile text.
+/// `sandbox-exec` refuses a profile that is larger than this once compiled.
+const PROFILE_LIMIT: usize = 65_535;
+
+/// A profile fits if its rules for paths take up less than this by our calculation.
+/// The rest is for the fixed rules, which need less. Above it, `sandbox-exec` decides.
+const FITS: usize = 60_000;
+
+/// `sandbox-exec` refuses a longer text in a profile, from about 1,000 characters.
+const TEXT_LIMIT: usize = 900;
+
+const INPUT: &str = "process-exec file-read*";
+
+/// What the rules for store objects among the inputs compare. A build in a private store
+/// that jdix made for it gets the first of these whose profile fits, since nothing else
+/// there starts like the name of an input. Elsewhere only names are compared: others can
+/// put anything beside an object in the system store or a directory of a caller.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Compare {
+    /// The whole name. As many fit as with a rule for each path, but that takes much
+    /// longer with many of them.
+    Names,
+    /// The hash with the `-` after it.
+    Hashes,
+    /// The first 16 characters of the hash. They are 80 bits, so two objects with the
+    /// same ones do not occur by chance.
+    Starts,
+}
+
+impl Compare {
+    const ALL: [Self; 3] = [Self::Names, Self::Hashes, Self::Starts];
+
+    /// The regular expression for `name`, which follows the one for its directory.
+    fn expression(self, name: &str) -> String {
+        match self {
+            Self::Names => plain_text(name),
+            Self::Hashes => name[..33].to_owned(),
+            Self::Starts => name[..16].to_owned(),
+        }
+    }
+
+    /// The regular expression for what follows the name.
+    fn end(self) -> &'static str {
+        match self {
+            Self::Names => "(/|$)",
+            Self::Hashes | Self::Starts => "",
+        }
+    }
+}
+
+/// A regular expression for exactly this text of a store path.
+fn plain_text(text: &str) -> String {
+    let mut result = String::with_capacity(text.len());
+    for c in text.chars() {
+        if matches!(c, '.' | '+' | '?') {
+            result.push('\\');
+        }
+        result.push(c);
+    }
+    result
+}
+
+/// The directory and name of an input that may share a rule with others: a valid name
+/// of a store object, in a directory of plain characters.
+fn store_object(path: &Path) -> Option<(&str, &str)> {
+    let name = path.file_name()?.to_str()?;
+    let parent = path.parent()?;
+    let directory = parent.to_str()?;
+    let plain = |c: u8| c.is_ascii_alphanumeric() || b"/._-".contains(&c);
+    (check_name(name).is_ok()
+        && parent.is_absolute()
+        && parent.parent().is_some()
+        // [plain_text] may need two characters for one.
+        && 2 * (directory.len() + name.len()) <= TEXT_LIMIT
+        && directory.bytes().all(plain)
+        // Neither `..` nor a spelling that the path does not have in the kernel.
+        && !parent.components().any(|part| part == Component::ParentDir)
+        && parent.components().collect::<PathBuf>().as_os_str() == parent.as_os_str())
+    .then_some((directory, name))
+}
+
+/// Paths enter the profile as `-D` parameters. Only what [store_object] accepts
+/// becomes profile text.
 struct Profile {
     text: String,
     params: Vec<OsString>,
+    /// The directories in `size`.
+    directories: BTreeSet<PathBuf>,
+    /// About how many bytes the rules for paths take up once compiled.
+    size: usize,
 }
 
 impl Profile {
+    /// Let a build read and run `inputs`.
+    fn allow_inputs(&mut self, inputs: &[PathBuf], compare: Compare) {
+        let mut objects: BTreeMap<&str, Vec<(&str, &Path)>> = BTreeMap::new();
+        for path in inputs {
+            let Some((directory, name)) = store_object(path) else {
+                self.allow(INPUT, "subpath", path);
+                continue;
+            };
+            objects.entry(directory).or_default().push((name, path));
+        }
+        for (directory, objects) in objects {
+            // One object shares nothing, and its path takes up less.
+            if let [(_, path)] = objects[..] {
+                self.allow(INPUT, "subpath", path);
+                continue;
+            }
+            let expressions: BTreeSet<_> = objects
+                .iter()
+                .map(|(name, _)| compare.expression(name))
+                .collect();
+            self.count_directory(Path::new(directory));
+            let directory = plain_text(directory);
+            let mut group = String::new();
+            for expression in expressions {
+                if directory.len() + group.len() + expression.len() > TEXT_LIMIT {
+                    self.allow_group(&directory, &group, compare);
+                    group.clear();
+                }
+                if !group.is_empty() {
+                    group.push('|');
+                }
+                group.push_str(&expression);
+            }
+            self.allow_group(&directory, &group, compare);
+        }
+    }
+
+    fn allow_group(&mut self, directory: &str, group: &str, compare: Compare) {
+        let end = compare.end();
+        self.text.push_str(&format!(
+            "(allow {INPUT} (regex #\"^{directory}/({group}){end}\"))\n"
+        ));
+        // Measured. The backslashes of [plain_text] are gone once compiled, and each
+        // name has its own copy of the end.
+        self.size += group.bytes().filter(|c| *c != b'\\').count() + 20;
+        if !end.is_empty() {
+            self.size += 8 * (1 + group.matches('|').count());
+        }
+    }
+
+    /// Count the directory of a path, which takes up space only once.
+    fn count_directory(&mut self, directory: &Path) {
+        if !self.directories.contains(directory) {
+            self.size += directory.as_os_str().len() + 8;
+            self.directories.insert(directory.to_owned());
+        }
+    }
+
+    /// Whether `sandbox-exec` takes this profile. It says so before it looks at the
+    /// command.
+    fn check(&self) -> Result<Check, SandboxError> {
+        Check::new(
+            sandbox_command()
+                .args(self.arguments())
+                .arg("/usr/bin/true")
+                .stdin(Stdio::null())
+                .output(),
+        )
+    }
+
+    fn arguments(&self) -> impl Iterator<Item = &OsStr> {
+        let params = self.params.iter().map(OsString::as_os_str);
+        params
+            .flat_map(|param| [OsStr::new("-D"), param])
+            .chain([OsStr::new("-p"), OsStr::new(&self.text)])
+    }
+
     fn allow(&mut self, operations: &str, filter: &str, path: &Path) {
+        self.size += path.file_name().map_or(0, OsStr::len) + 9;
+        self.count_directory(path.parent().unwrap_or(path));
         let name = format!("P{}", self.params.len());
         let mut param = OsString::from(format!("{name}="));
         param.push(path);
@@ -135,6 +307,61 @@ impl Profile {
             "(allow {operations} ({filter} (param \"{name}\")))\n"
         ));
     }
+}
+
+/// What `sandbox-exec` says about the size of a profile.
+#[derive(Debug)]
+enum Check {
+    Fits,
+    /// It is this large once compiled.
+    TooLarge(usize),
+    /// It is too long for the command line, or makes `sandbox-exec` abort, as some do
+    /// that have rules for hundreds of directories.
+    Unusable(SandboxError),
+}
+
+impl Check {
+    /// Only an error that comes from the size of the profile is a [Check]. After any
+    /// other, a build must not get another profile.
+    fn new(output: io::Result<Output>) -> Result<Self, SandboxError> {
+        let output = match output {
+            Ok(output) => output,
+            Err(error) => {
+                let too_long = error.raw_os_error() == Some(Errno::TOOBIG.raw_os_error());
+                let error = SandboxError::Launch(error);
+                return if too_long {
+                    Ok(Self::Unusable(error))
+                } else {
+                    Err(error)
+                };
+            }
+        };
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        // Usually the sandbox does not let it run the command.
+        if output.status.success() || stderr.contains(": execvp() of ") {
+            return Ok(Self::Fits);
+        }
+        let message = diagnostic(&stderr, "sandbox-exec failed");
+        if let Some(size) = compiled_size(&message) {
+            return Ok(Self::TooLarge(size));
+        }
+        let error = SandboxError::Setup {
+            message,
+            hint: SandboxHint::Unknown,
+        };
+        if output.status.signal() == Some(Signal::ABORT.as_raw()) {
+            Ok(Self::Unusable(error))
+        } else {
+            Err(error)
+        }
+    }
+}
+
+/// The size in the message of `sandbox-exec` about a profile that is too large.
+fn compiled_size(stderr: &str) -> Option<usize> {
+    let (_, rest) = stderr.split_once("data object length ")?;
+    let (size, _) = rest.split_once(" exceeds maximum")?;
+    size.parse().ok()
 }
 
 /// The host `/bin/sh` reads `/private/var/select/sh` and runs the shell it
@@ -239,14 +466,41 @@ fn has_pnpm(read: &[PathBuf]) -> bool {
         .any(|(_, name)| name.starts_with("pnpm-"))
 }
 
-fn profile(read: &[PathBuf], write: &[PathBuf]) -> Profile {
+/// The profile for the inputs `read` that `make` makes, with the first of `comparisons`
+/// that fits. An error instead of a build that ends with a status of `sandbox-exec`.
+fn fitting(
+    read: &[PathBuf],
+    comparisons: &[Compare],
+    make: impl Fn(Compare) -> Profile,
+) -> Result<Profile, BuildError> {
+    let mut refused = BuildError::Unsupported("no rules for the inputs".into());
+    for &compare in comparisons {
+        let profile = make(compare);
+        if profile.size <= FITS {
+            return Ok(profile);
+        }
+        refused = match profile.check()? {
+            Check::Fits => return Ok(profile),
+            Check::TooLarge(size) => BuildError::Unsupported(format!(
+                "this build has {} inputs, too many for the macOS sandbox (its profile \
+                 would be {size} bytes, at most {PROFILE_LIMIT})",
+                read.len()
+            )),
+            Check::Unusable(error) => error.into(),
+        };
+    }
+    Err(refused)
+}
+
+/// What a build may write always has a rule for each path.
+fn profile(read: &[PathBuf], write: &[PathBuf], compare: Compare) -> Profile {
     let mut profile = Profile {
         text: format!("{BASE}(allow process-exec file-read* (literal \"{ENV}\"))\n"),
         params: Vec::new(),
+        directories: BTreeSet::new(),
+        size: 0,
     };
-    for path in read {
-        profile.allow("process-exec file-read*", "subpath", path);
-    }
+    profile.allow_inputs(read, compare);
     for path in write {
         profile.allow("process-exec file-read* file-write*", "subpath", path);
     }
@@ -285,7 +539,9 @@ pub(crate) fn isolate_command(
     directory: &Path,
     builder: &Command,
 ) -> Result<Command, BuildError> {
-    let profile = profile(inputs, &[directory.to_owned()]);
+    let write = [directory.to_owned()];
+    let names = [Compare::Names];
+    let profile = fitting(inputs, &names, |compare| profile(inputs, &write, compare))?;
     launch(profile, &directory.join("work"), builder)
 }
 
@@ -308,35 +564,43 @@ pub(crate) fn isolate_store_command(
     grants: StoreGrants,
     builder: &Command,
 ) -> Result<Command, BuildError> {
-    let mut profile = profile(read, write);
-    for path in store.ancestors().skip(1).filter(|p| p.parent().is_some()) {
-        profile.allow("file-read-metadata", "literal", path);
-    }
+    let mut rules = String::new();
     if grants.host_shell {
-        profile.text.push_str(HOST_SHELL);
+        rules.push_str(HOST_SHELL);
     }
     if grants.configd {
-        profile.text.push_str(CONFIGD);
+        rules.push_str(CONFIGD);
     }
     if grants.network {
-        profile.text.push_str(NETWORK);
-        profile.text.push_str(NETWORK_SERVICES);
+        rules.push_str(NETWORK);
+        rules.push_str(NETWORK_SERVICES);
         if has_pnpm(read)
-            && let Some(rules) = pnpm_locks(rustix::process::getuid().as_raw())?
+            && let Some(locks) = pnpm_locks(rustix::process::getuid().as_raw())?
         {
-            profile.text.push_str(&rules);
+            rules.push_str(&locks);
         }
     } else {
-        profile.text.push_str(PARENT_NAMES);
-        profile.allow("file-read-data", "literal", physical);
+        rules.push_str(PARENT_NAMES);
     }
+    let shared = read.iter().any(|path| path.starts_with(STORE));
+    let comparisons = &Compare::ALL[..if shared { 1 } else { 3 }];
+    let profile = fitting(read, comparisons, |compare| {
+        let mut profile = profile(read, write, compare);
+        for path in store.ancestors().skip(1).filter(|p| p.parent().is_some()) {
+            profile.allow("file-read-metadata", "literal", path);
+        }
+        profile.text.push_str(&rules);
+        if !grants.network {
+            profile.allow("file-read-data", "literal", physical);
+        }
+        profile
+    })?;
     launch(profile, cwd, builder)
 }
 
 fn launch(profile: Profile, cwd: &Path, builder: &Command) -> Result<Command, BuildError> {
     let program = builder.get_program();
-    let assignment =
-        |key: &std::ffi::OsStr| key.is_empty() || key.as_encoded_bytes().contains(&b'=');
+    let assignment = |key: &OsStr| key.is_empty() || key.as_encoded_bytes().contains(&b'=');
     // `env` reads leading NAME=VALUE arguments. The program must not look
     // like one, and every name must end at the first `=`.
     if assignment(program) || builder.get_envs().any(|(key, _)| assignment(key)) {
@@ -344,13 +608,11 @@ fn launch(profile: Profile, cwd: &Path, builder: &Command) -> Result<Command, Bu
             "builder path or environment name for sandbox-exec".into(),
         ));
     }
-    let Profile { text, params } = profile;
     let mut sandbox = sandbox_command();
-    sandbox.current_dir(cwd);
-    for param in params {
-        sandbox.arg("-D").arg(param);
-    }
-    sandbox.arg("-p").arg(text).args([ENV, "-i", "--"]);
+    sandbox
+        .current_dir(cwd)
+        .args(profile.arguments())
+        .args([ENV, "-i", "--"]);
     for (key, value) in builder.get_envs() {
         if let Some(value) = value {
             let mut assignment = key.to_owned();
@@ -368,12 +630,11 @@ pub(crate) mod tests {
     use super::*;
     use rustix::net::sockopt::set_socket_broadcast;
     use rustix::net::{AddressFamily, Protocol, SendFlags, SocketType, sendto, socket};
-    use std::ffi::OsStr;
     use std::io::{Read, Write};
     use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV6, TcpListener, TcpStream, UdpSocket};
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::{UnixListener, UnixStream};
-    use std::os::unix::process::ExitStatusExt;
+    use std::process::ExitStatus;
 
     /// A copy of the host's `dash`, which needs only libSystem. macOS kills a
     /// copied platform binary at exec unless it is signed again, and an ad
@@ -493,6 +754,513 @@ pub(crate) mod tests {
         assert!(!symlink && !hard_link && !moved && !other);
         assert!(!directory && !removed && !replaced && !gone);
         assert!(within, "a builder may link its own files");
+    }
+
+    const HASH: &str = "0123456789abcdfghijklmnpqrsvwxyz";
+
+    /// Store objects that do not exist, with hashes spread like real ones.
+    fn objects(directory: &Path, count: usize, name: &str) -> Vec<PathBuf> {
+        let mut state: u64 = 1;
+        let mut digit = |_| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            HASH.as_bytes()[(state >> 59) as usize] as char
+        };
+        let mut hash = || (0..32).map(&mut digit).collect::<String>();
+        (0..count)
+            .map(|_| directory.join(format!("{}-{name}", hash())))
+            .collect()
+    }
+
+    /// Whether `sandbox-exec` starts `args` with these rules.
+    fn allows(profile: &Profile, args: &[&OsStr]) -> bool {
+        let output = Command::new(LAUNCHER)
+            .args(profile.arguments())
+            .args(args)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(setup_failure(false, &stderr), None);
+        output.status.success()
+    }
+
+    /// Everything that a build with many inputs can open in and around a directory with
+    /// store objects.
+    fn opened(compare: Compare) -> Vec<&'static str> {
+        let tmp = tempfile::Builder::new().tempdir_in("/private/tmp").unwrap();
+        // Dots must not match other characters, here and in the names.
+        let store = tmp.path().join("a.b/store");
+        let changed = |at: usize| {
+            let mut hash = HASH.to_owned();
+            hash.replace_range(at..=at, "7");
+            store.join(format!("{hash}-tool+1.0"))
+        };
+        let named = |name: &str| store.join(format!("{HASH}-{name}"));
+        let own = format!("{HASH}-tool+1.0");
+        let mut inputs = objects(&store, 102, "input");
+        // A lock file that a flake uses has such a name, too.
+        let lock = store.join(format!("{}x-yarn.lock", "7".repeat(31)));
+        let undeclared = std::mem::replace(&mut inputs[0], store.join(&own));
+        inputs[1].clone_from(&lock);
+        let drv = std::mem::replace(
+            &mut inputs[2],
+            store.join(format!("{}-a.drv", "8".repeat(32))),
+        );
+        assert_ne!(drv, undeclared);
+        let beside = |path: &Path, end: &str| {
+            let mut name = path.as_os_str().to_owned();
+            name.push(end);
+            PathBuf::from(name)
+        };
+        let entries = [
+            ("the input", store.join(&own)),
+            ("an input named .lock", lock.clone()),
+            ("another first character", changed(0)),
+            ("another 16th character", changed(15)),
+            ("another 17th character", changed(16)),
+            ("another last character", changed(31)),
+            ("the same hash with another name", named("other")),
+            ("the start of the name", named("tool")),
+            ("a longer name", named("tool+1.0x")),
+            ("a name with - after it", named("tool+1.0-dev")),
+            ("another character for the dot", named("tool+1x0")),
+            ("no character for the plus", named("tool1.0")),
+            ("the character before the plus twice", named("tooll1.0")),
+            (".lock", named("tool+1.0.lock")),
+            (".check", named("tool+1.0.check")),
+            (".chroot", named("tool+1.0.chroot")),
+            (".drv.lock", beside(&inputs[2], ".lock")),
+            (".drv.out.lock", beside(&inputs[2], ".out.lock")),
+            (".drv.chroot", beside(&inputs[2], ".chroot")),
+            (".lock of an input named .lock", beside(&lock, ".lock")),
+            ("the hash alone", store.join(HASH)),
+            ("a longer hash", store.join(format!("{HASH}0-tool+1.0"))),
+            ("the first 15 characters", store.join(&HASH[..15])),
+            ("the first 16 characters", store.join(&HASH[..16])),
+            ("characters before the hash", store.join(format!("0{own}"))),
+            ("an undeclared object", undeclared.clone()),
+            ("a name without a hash", store.join("tool+1.0")),
+            ("one level down", store.join("sub").join(&own)),
+            ("in .done", store.join(".done").join(&own)),
+            ("the directory above", tmp.path().join("a.b").join(&own)),
+            ("another directory", tmp.path().join("a.b/other").join(&own)),
+            (
+                "a longer directory",
+                tmp.path().join("a.b/storex").join(&own),
+            ),
+            (
+                "another character in the directory",
+                tmp.path().join("axb/store").join(&own),
+            ),
+        ];
+        for (_, path) in &entries {
+            fs::create_dir_all(path).unwrap();
+            fs::write(path.join("data"), "data\n").unwrap();
+            fs::write(path.join("run"), "#!/usr/bin/true\n").unwrap();
+            fs::set_permissions(path.join("run"), fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let link = store.join(&own).join("link");
+        std::os::unix::fs::symlink(undeclared.join("data"), &link).unwrap();
+        let inside = store.join(&own).join("flake.lock");
+        for file in [&store.join(".alive"), &store.join(".builder"), &inside] {
+            fs::write(file, "data\n").unwrap();
+        }
+        let file = objects(&store, 103, "file").remove(102);
+        fs::write(&file, "data\n").unwrap();
+        inputs.push(file.clone());
+        let mut profile = profile(&inputs, &[], compare);
+        for tool in ["/bin/cat", "/bin/ls", "/usr/bin/true"] {
+            profile.text.push_str(&format!(
+                "(allow process-exec file-read* (literal \"{tool}\"))\n"
+            ));
+        }
+        let [cat, ls] = ["/bin/cat", "/bin/ls"].map(OsStr::new);
+        let mut opened = Vec::new();
+        for (what, path) in &entries {
+            let ways = [
+                allows(&profile, &[cat, path.join("data").as_os_str()]),
+                allows(&profile, &[ls, path.as_os_str()]),
+                allows(&profile, &[path.join("run").as_os_str()]),
+            ];
+            // Reading, listing and running go together.
+            assert!(ways == [ways[0]; 3], "{what}: {ways:?}");
+            if ways[0] {
+                opened.push(*what);
+            }
+        }
+        for (what, args) in [
+            ("an input that is a file", [cat, file.as_os_str()]),
+            ("flake.lock in the input", [cat, inside.as_os_str()]),
+            ("the directory itself", [ls, store.as_os_str()]),
+            (".alive", [cat, store.join(".alive").as_os_str()]),
+            (".builder", [cat, store.join(".builder").as_os_str()]),
+            ("a link out of the input", [cat, link.as_os_str()]),
+            (
+                "..",
+                [cat, store.join(&own).join("../.builder").as_os_str()],
+            ),
+        ] {
+            if allows(&profile, &args) {
+                opened.push(what);
+            }
+        }
+        opened
+    }
+
+    const INPUTS: [&str; 4] = [
+        "the input",
+        "an input named .lock",
+        "an input that is a file",
+        "flake.lock in the input",
+    ];
+
+    /// What `compare` opens besides the inputs.
+    fn opened_besides(compare: Compare) -> Vec<&'static str> {
+        let opened = opened(compare);
+        for input in INPUTS {
+            assert!(opened.contains(&input), "{input}: {opened:?}");
+        }
+        opened
+            .into_iter()
+            .filter(|what| !INPUTS.contains(what))
+            .collect()
+    }
+
+    #[test]
+    fn rules_for_names_open_only_the_inputs() {
+        assert_eq!(opened_besides(Compare::Names), [""; 0]);
+    }
+
+    /// No two store objects have the same hash, and only store objects are beside the
+    /// inputs where these rules are used.
+    #[test]
+    fn rules_for_hashes_open_only_names_with_the_same_hash() {
+        assert_eq!(
+            opened_besides(Compare::Hashes),
+            [
+                "the same hash with another name",
+                "the start of the name",
+                "a longer name",
+                "a name with - after it",
+                "another character for the dot",
+                "no character for the plus",
+                "the character before the plus twice",
+                ".lock",
+                ".check",
+                ".chroot",
+                ".drv.lock",
+                ".drv.out.lock",
+                ".drv.chroot",
+                ".lock of an input named .lock",
+            ]
+        );
+    }
+
+    /// Everything here has the first 16 characters of an input's hash.
+    #[test]
+    fn rules_for_starts_open_only_names_that_start_the_same() {
+        assert_eq!(
+            opened_besides(Compare::Starts),
+            [
+                "another 17th character",
+                "another last character",
+                "the same hash with another name",
+                "the start of the name",
+                "a longer name",
+                "a name with - after it",
+                "another character for the dot",
+                "no character for the plus",
+                "the character before the plus twice",
+                ".lock",
+                ".check",
+                ".chroot",
+                ".drv.lock",
+                ".drv.out.lock",
+                ".drv.chroot",
+                ".lock of an input named .lock",
+                "the hash alone",
+                "a longer hash",
+                "the first 16 characters",
+            ]
+        );
+    }
+
+    #[test]
+    fn only_plain_store_objects_share_a_rule() {
+        let name = format!("{HASH}-tool");
+        for directory in ["/nix/store", "/private/tmp/ab.cd", "/Users/a_b/x-1/inputs"] {
+            let path = Path::new(directory).join(&name);
+            assert_eq!(store_object(&path), Some((directory, &name[..])));
+        }
+        for path in [
+            format!("/{name}"),
+            format!("store/{name}"),
+            format!("/nix/../store/{name}"),
+            format!("/nix/./store/{name}"),
+            format!("/nix//store/{name}"),
+            format!("/a b/{name}"),
+            format!("/a\"b/{name}"),
+            format!("/a\\b/{name}"),
+            format!("/a(b/{name}"),
+            format!("/a)b/{name}"),
+            format!("/a|b/{name}"),
+            format!("/a[b/{name}"),
+            format!("/a*b/{name}"),
+            format!("/a+b/{name}"),
+            format!("/a$b/{name}"),
+            format!("/a\nb/{name}"),
+            format!("/\u{e4}/{name}"),
+            format!("/{}/{name}", "a".repeat(TEXT_LIMIT)),
+            "/nix/store/tool".into(),
+            format!("/nix/store/{HASH}"),
+            format!("/nix/store/{HASH}.tool"),
+            format!("/nix/store/{name}\""),
+            format!("/nix/store/{name}\\"),
+            format!("/nix/store/{name}|x"),
+            format!("/nix/store/{name}(x"),
+            format!("/nix/store/{name} x"),
+            format!("/nix/store/{name}\u{e4}"),
+            // Letters that no hash has.
+            "/nix/store/0123456789abcdefghijklmnpqrsvwxy-tool".into(),
+            "/nix/store/0123456789ABCDFGHIJKLMNPQRSVWXYZ-tool".into(),
+            "/nix/store/0123456789abcdfghijklmnpqrsvwx|z-tool".into(),
+        ] {
+            let path = PathBuf::from(path);
+            assert_eq!(store_object(&path), None, "{path:?}");
+            for compare in Compare::ALL {
+                let profile = profile(std::slice::from_ref(&path), &[], compare);
+                assert!(
+                    profile
+                        .text
+                        .contains("(allow process-exec file-read* (subpath (param \"P0\")))\n")
+                );
+                assert!(!profile.text.contains("(regex #\"^/"));
+                assert!(!profile.text.contains("tool"));
+                let mut param = OsString::from("P0=");
+                param.push(&path);
+                assert_eq!(profile.params[0], param);
+            }
+        }
+        let inputs = ["a+b.c?d=e", "f"].map(|name| format!("/nix/store/{HASH}-{name}").into());
+        let text = profile(&inputs, &[], Compare::Names).text;
+        let rule = format!(
+            "(allow process-exec file-read* (regex #\"^/nix/store/({HASH}-a\\+b\\.c\\?d=e|{HASH}-f)(/|$)\"))\n"
+        );
+        assert!(text.contains(&rule), "{text}");
+        // Outputs do not share one.
+        let output = [Path::new("/nix/store").join(name)];
+        for compare in Compare::ALL {
+            let profile = profile(&[], &output, compare);
+            assert!(!profile.text.contains("(regex #\"^/"));
+            assert!(profile.text.contains(
+                "(allow process-exec file-read* file-write* (subpath (param \"P0\")))\n"
+            ));
+        }
+    }
+
+    /// The first comparison that fits, and no other rules for a build that would
+    /// also fit with a rule for each path.
+    #[test]
+    fn builds_may_have_thousands_of_inputs() {
+        let tmp = tempfile::Builder::new().tempdir_in("/private/tmp").unwrap();
+        let dir = tmp.path();
+        let long = dir.join("d".repeat(150));
+        let build = dir.join("build");
+        fs::create_dir_all(build.join("work")).unwrap();
+        // Every rule that a build can have besides those for its paths.
+        let grants = StoreGrants {
+            host_shell: true,
+            configd: true,
+            network: true,
+        };
+        let write = std::slice::from_ref(&build);
+        let usual = "a-package-with-a-usual-name-1.0";
+        let longest = &"n".repeat(178)[..];
+        for (store, name, count, compare) in [
+            (dir, usual, 1, Some(Compare::Names)),
+            (dir, usual, 700, Some(Compare::Names)),
+            (dir, "x", 1_300, Some(Compare::Names)),
+            (dir, usual, 1_200, Some(Compare::Hashes)),
+            (dir, longest, 250, Some(Compare::Names)),
+            (&long, longest, 250, Some(Compare::Names)),
+            (dir, usual, 1_600, Some(Compare::Hashes)),
+            (dir, usual, 3_300, Some(Compare::Starts)),
+            (dir, usual, 5_000, None),
+        ] {
+            let what = format!("{count} of {} in {}", name.len(), store.as_os_str().len());
+            let mut inputs = objects(store, count, name);
+            let sh = inputs[0].join("sh");
+            fs::create_dir_all(&inputs[0]).unwrap();
+            fs::write(&sh, shell()).unwrap();
+            fs::set_permissions(&sh, fs::Permissions::from_mode(0o755)).unwrap();
+            let mut command = Command::new(&sh);
+            command.env_clear().args(["-c", "echo started"]);
+            inputs.push("/private/tmp/tool".into());
+            let commands = [
+                (
+                    compare,
+                    isolate_store_command(&inputs, write, store, store, &build, grants, &command),
+                ),
+                // Others may use these directories, too.
+                (
+                    compare.filter(|compare| *compare == Compare::Names),
+                    isolate_command(&inputs, &build, &command),
+                ),
+            ];
+            for (compare, command) in commands {
+                let Some(compare) = compare else {
+                    let error = command.unwrap_err().to_string();
+                    let (start, rest) = error.split_once("would be ").unwrap();
+                    assert_eq!(
+                        start,
+                        format!(
+                            "unsupported derivation: this build has {} inputs, too many for \
+                             the macOS sandbox (its profile ",
+                            inputs.len()
+                        )
+                    );
+                    let size = rest.strip_suffix(" bytes, at most 65535)").unwrap();
+                    assert!(size.parse::<usize>().unwrap() > PROFILE_LIMIT, "{error}");
+                    continue;
+                };
+                let expected = profile(&inputs, write, compare);
+                let mut command = command.unwrap();
+                let text = command
+                    .get_args()
+                    .find_map(|arg| arg.to_str().filter(|arg| arg.starts_with("(version 1)")));
+                assert!(
+                    text.unwrap().starts_with(&expected.text),
+                    "{what}: not {compare:?}"
+                );
+                let output = command.output().unwrap();
+                assert_eq!(output.stdout, b"started\n", "{what}: {output:?}");
+            }
+            fs::remove_dir_all(&inputs[0]).unwrap();
+        }
+    }
+
+    /// Others can put files beside the objects in the system store.
+    #[test]
+    fn inputs_in_the_system_store_always_have_rules_for_names() {
+        let tmp = tempfile::Builder::new().tempdir_in("/private/tmp").unwrap();
+        let dir = tmp.path();
+        let write = [dir.to_owned()];
+        let builder = Command::new("/usr/bin/true");
+        let isolate = |inputs: &[PathBuf]| {
+            let grants = StoreGrants::default();
+            isolate_store_command(inputs, &write, dir, dir, dir, grants, &builder)
+        };
+        let name = "a-package-with-a-usual-name-1.0";
+        let mut inputs = objects(Path::new("/nix/store"), 1_200, name);
+        let command = isolate(&inputs[..800]).unwrap();
+        let expected = profile(&inputs[..800], &write, Compare::Names).text;
+        let mut args = command.get_args().filter_map(OsStr::to_str);
+        assert!(args.any(|arg| arg.starts_with(&expected)));
+        let refused = |inputs: &[PathBuf]| {
+            let error = isolate(inputs).unwrap_err().to_string();
+            assert!(error.contains("1200 inputs, too many"), "{error}");
+        };
+        refused(&inputs);
+        // Also if only some of them are there.
+        inputs.truncate(1);
+        inputs.extend(objects(Path::new("/private/tmp/abcde"), 1_199, name));
+        refused(&inputs);
+        assert!(isolate(&inputs[1..]).is_ok());
+    }
+
+    /// Rules for names can be too long for the command line. The dots take up more there.
+    #[test]
+    fn rules_too_long_for_the_command_line_do_not_fit() {
+        let tmp = tempfile::Builder::new().tempdir_in("/private/tmp").unwrap();
+        let dir = tmp.path();
+        // Not `dir`: a rule for all of it would replace those for the inputs.
+        let write = [dir.join("build")];
+        let inputs = objects(dir, 3_300, &format!("a{}", ".".repeat(177)));
+        let names = profile(&inputs, &write, Compare::Names).check().unwrap();
+        assert!(matches!(names, Check::Unusable(_)), "{names:?}");
+        let grants = StoreGrants::default();
+        let builder = Command::new("/usr/bin/true");
+        let command = isolate_store_command(&inputs, &write, dir, dir, dir, grants, &builder);
+        let expected = profile(&inputs, &write, Compare::Starts).text;
+        let command = command.unwrap();
+        let mut args = command.get_args().filter_map(OsStr::to_str);
+        assert!(args.any(|arg| arg.starts_with(&expected)));
+    }
+
+    /// A build that fits with a rule for each path must not get rules that allow more.
+    #[test]
+    fn builds_whose_paths_fit_open_only_the_inputs() {
+        let tmp = tempfile::Builder::new().tempdir_in("/private/tmp").unwrap();
+        let write = [tmp.path().to_owned()];
+        let command = Command::new("/usr/bin/true");
+        let directory = Path::new("/private/tmp/abcde");
+        let usual = "a-package-with-a-usual-name-1.0";
+        // The number is how many inputs share a directory.
+        for (name, together) in [(usual, 2_000), (usual, 1), ("x", 2)] {
+            let mut inputs = objects(directory, 2_000, name);
+            for (i, path) in inputs.iter_mut().enumerate() {
+                let name = path.file_name().unwrap().to_owned();
+                *path = directory.join(format!("p{}", i / together)).join(name);
+            }
+            let names = |count: usize| profile(&inputs[..count], &write, Compare::Names);
+            let paths = |count: usize| {
+                let mut profile = profile(&[], &write, Compare::Names);
+                for path in &inputs[..count] {
+                    profile.allow(INPUT, "subpath", path);
+                }
+                profile
+            };
+            let fits = |profile: Profile| matches!(profile.check().unwrap(), Check::Fits);
+            // The largest number of inputs that fits.
+            let (mut most, mut large) = (1, inputs.len());
+            while large - most > 1 {
+                let middle = usize::midpoint(most, large);
+                if fits(names(middle)) {
+                    most = middle;
+                } else {
+                    large = middle;
+                }
+            }
+            let what = format!(
+                "{most} of {}, {}, {together}",
+                name.len(),
+                directory.display()
+            );
+            println!("{what}");
+            assert!(!fits(paths(most + 1)), "{what}");
+            let command = isolate_command(&inputs[..most], &write[0], &command).unwrap();
+            let expected = names(most).text;
+            assert!(command.get_args().any(|arg| arg == &expected[..]), "{what}");
+        }
+    }
+
+    /// What fits by the calculated size must really fit.
+    #[test]
+    fn the_calculated_size_of_a_profile_is_not_too_small() {
+        let directory = Path::new("/private/tmp/abcde");
+        for compare in Compare::ALL {
+            // How many inputs share a directory.
+            for together in [1, 2, 20, usize::MAX] {
+                // Only a profile that is too large gets its real size reported.
+                let mut count = 1_000;
+                let (calculated, real) = loop {
+                    let mut inputs = objects(directory, count, "a-package-with-a-usual-name-1.0");
+                    for (i, path) in inputs.iter_mut().enumerate() {
+                        let name = path.file_name().unwrap().to_owned();
+                        *path = directory.join(format!("p{}", i / together)).join(name);
+                    }
+                    let profile = profile(&inputs, &[], compare);
+                    if let Check::TooLarge(real) = profile.check().unwrap() {
+                        break (profile.size, real);
+                    }
+                    count *= 2;
+                };
+                let what = format!("{compare:?}, {together}: {calculated}, really {real}");
+                println!("{what}");
+                assert!(real <= calculated + (PROFILE_LIMIT - FITS), "{what}");
+            }
+        }
     }
 
     /// What the build below does with its own files: its tools work.
@@ -674,7 +1442,7 @@ pub(crate) mod tests {
         if !probe.exists() {
             fs::copy(std::env::current_exe().unwrap(), &probe).unwrap();
         }
-        let mut profile = profile(&[], &[dir.to_owned()]);
+        let mut profile = profile(&[], &[dir.to_owned()], Compare::Names);
         profile.text.push_str(rules);
         let mut builder = Command::new(&probe);
         builder
@@ -978,6 +1746,33 @@ pub(crate) mod tests {
         named.env("A=B", "x");
         assert!(plan.isolate(&named).is_err());
         assert!(plan.isolate(&Command::new("/private/a=b")).is_err());
+    }
+
+    /// A passing failure must not give a build rules that allow more.
+    #[test]
+    fn only_the_size_of_a_profile_leads_to_other_rules() {
+        let failed = |error: Errno| Check::new(Err(error.into()));
+        assert!(matches!(failed(Errno::TOOBIG), Ok(Check::Unusable(_))));
+        for error in [Errno::MFILE, Errno::AGAIN, Errno::NOMEM, Errno::NOENT] {
+            assert!(failed(error).is_err(), "{error}");
+        }
+        let ended = |status: i32, stderr: &str| {
+            Check::new(Ok(Output {
+                status: ExitStatus::from_raw(status),
+                stdout: Vec::new(),
+                stderr: stderr.into(),
+            }))
+        };
+        let exit = |code: i32, stderr: &str| ended(code << 8, stderr);
+        assert!(matches!(exit(0, ""), Ok(Check::Fits)));
+        let refused = "sandbox-exec: execvp() of '/usr/bin/true' failed: Operation not permitted\n";
+        assert!(matches!(exit(71, refused), Ok(Check::Fits)));
+        let large = "sandbox-exec: data object length 87938 exceeds maximum (65535)\n";
+        assert!(matches!(exit(65, large), Ok(Check::TooLarge(87_938))));
+        assert!(exit(65, "sandbox-exec: something else\n").is_err());
+        let aborted = ended(6, "Assertion failed\n");
+        assert!(matches!(aborted, Ok(Check::Unusable(_))));
+        assert!(ended(9, "").is_err());
     }
 
     #[test]

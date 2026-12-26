@@ -43,7 +43,7 @@ use output_checks::OutputChecks;
 pub use relocated::{RelocatedBuildCache, RelocatedBuildGraph};
 pub use store::{LocalObject, StoreInputs, StoreOutput, StoreOutputs, StorePlan};
 
-const STORE: &str = "/nix/store/";
+pub(crate) const STORE: &str = "/nix/store/";
 
 /// Attributes that start with `__` but that Nix gives no meaning and passes on
 /// like any other. Nix's special attributes start the same way, so every other
@@ -192,7 +192,7 @@ fn name_byte(c: u8) -> bool {
     c.is_ascii_alphanumeric() || b"+-._?=".contains(&c)
 }
 
-fn check_name(name: &str) -> Result<(), BuildError> {
+pub(crate) fn check_name(name: &str) -> Result<(), BuildError> {
     let bytes = name.as_bytes();
     if bytes.len() < 34
         || !bytes[..32]
