@@ -273,6 +273,16 @@ fn launch_info(path: &str) -> Vec<u8> {
     bytes
 }
 
+/// The file of OCaml 5.5, which starts with the runtime's identifier.
+fn launch_info_with_id(id: &str, path: &str) -> Vec<u8> {
+    let mut bytes = id.as_bytes().to_vec();
+    bytes.extend(support::elf(
+        &format!("{path}/lib/ld.so"),
+        &format!("{path}/lib"),
+    ));
+    bytes
+}
+
 /// `library` is in the signed program.
 fn darwin_launch_info(path: &str, library: &str) -> Vec<u8> {
     let mut bytes = format!("sh\n{path}/bin\0\n").into_bytes();
@@ -331,6 +341,10 @@ fn files(path: &str) -> Vec<(&'static str, Vec<u8>)> {
         ("runtime.byte", chosen_runtime(path)),
         ("stdlib.byte", standard_library(path)),
         ("runtime-launch-info", launch_info(path)),
+        (
+            "with-id/runtime-launch-info",
+            launch_info_with_id("a104", path),
+        ),
         (
             "oxcaml/runtime-launch-info",
             format!("sh\n{path}/bin\0\n").into_bytes(),
@@ -795,12 +809,38 @@ fn relocates_files_with_large_tables() {
 #[test]
 fn relocates_the_program_of_a_launcher_like_a_file_of_its_own() {
     let (store, paths) = fixture();
-    let mut launcher = launch_info(&store.store_path);
-    let start = launcher.windows(4).position(|w| w == b"\x7fELF").unwrap();
-    let mut program = launcher[start..].to_vec();
-    binary::rewrite(&mut launcher, &paths, &mut Report::default()).unwrap();
-    binary::rewrite(&mut program, &paths, &mut Report::default()).unwrap();
-    assert_eq!(launcher[start..], program);
+    for mut launcher in [
+        launch_info(&store.store_path),
+        launch_info_with_id("a104", &store.store_path),
+    ] {
+        let start = launcher.windows(4).position(|w| w == b"\x7fELF").unwrap();
+        let before = launcher[..start].to_vec();
+        let mut program = launcher[start..].to_vec();
+        binary::rewrite(&mut launcher, &paths, &mut Report::default()).unwrap();
+        binary::rewrite(&mut program, &paths, &mut Report::default()).unwrap();
+        assert_eq!(launcher[start..], program);
+        // Only a directory has something to rewrite before the program.
+        assert_eq!(launcher[..start] == before, start == 4);
+    }
+}
+
+#[test]
+fn refuses_programs_after_anything_but_an_identifier() {
+    let (store, paths) = fixture();
+    let refused = |bytes: &[u8]| {
+        binary::rewrite(&mut bytes.to_vec(), &paths, &mut Report::default()).unwrap_err();
+    };
+    for id in ["a", "a10", "a1040", "a10\0", "a10\n", "a1-4", "sh\n/"] {
+        refused(&launch_info_with_id(id, &store.store_path));
+    }
+    // A program that does not load, and another kind of program.
+    let whole = launch_info_with_id("a104", &store.store_path);
+    let mut segments = whole.clone();
+    segments[4 + 56..4 + 58].fill(0);
+    refused(&segments);
+    let mut other = whole.clone();
+    other[4..8].copy_from_slice(b"\xcf\xfa\xed\xfe");
+    refused(&other);
 }
 
 #[test]
@@ -870,7 +910,7 @@ fn relocates_compiled_ocaml_files_in_a_tree_and_verifies_the_report() {
     let objects = std::slice::from_ref(&store);
     let source = private();
     let root = input(source.path(), &store);
-    for dir in ["darwin", "oxcaml"] {
+    for dir in ["darwin", "oxcaml", "with-id"] {
         fs::create_dir_all(root.join(dir)).unwrap();
     }
     let originals = files(&store.store_path);
