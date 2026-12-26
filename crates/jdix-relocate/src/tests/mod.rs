@@ -690,7 +690,12 @@ fn cpython_bytecode_rewrites_whole_strings_and_keeps_its_width() {
         build(magic, flags, code, &short, slice, dict)
     };
     // 3.12, 3.14 and 3.15 with each kind of header, whose flags stay.
-    for (magic, flags, code) in [(3531, 3, 0xe3), (3627, 1, 0xe3), (3666, 1, b'c')] {
+    for (magic, flags, code) in [
+        (3531, 3, 0xe3),
+        (3627, 1, 0xe3),
+        (3627, 0, 0xe3),
+        (3666, 1, b'c'),
+    ] {
         let original = pyc(magic, flags, code);
         let mut data = original.clone();
         let mut report = Report::default();
@@ -719,7 +724,6 @@ fn cpython_bytecode_rewrites_whole_strings_and_keeps_its_width() {
         pyc(3700, 3, 0xe3),
         pyc(62211, 0, 0xe3),
         pyc(3627, 4, 0xe3),
-        pyc(3627, 0, 0xe3),
         pyc(3627, 2, 0xe3),
         pyc(3627, 3, b's'),
         truncated,
@@ -839,21 +843,21 @@ fn cpython_3_10_bytecode_rewrites_its_older_code_objects() {
         data.extend(code(path, &[short(path), none, inner]));
         data
     };
-    for flags in [1, 3] {
+    for flags in [0, 1, 3] {
         let mut data = pyc(3439, flags, path);
         let mut report = Report::default();
         assert!(!binary::rewrite(&mut data, &paths, &mut report).unwrap());
         assert_eq!(data, pyc(3439, flags, &local));
         assert_eq!(report.python_bytecode_changed, 1);
     }
-    // A timestamp-based file, the same code object in a 3.9 or 3.11 file, a
+    // Undefined flags, the same code object in a 3.9 or 3.11 file, a
     // truncated stream and a trailing byte.
     let mut truncated = pyc(3439, 3, path);
     truncated.pop();
     let mut trailing = pyc(3439, 3, path);
     trailing.push(b'N');
     for mut data in [
-        pyc(3439, 0, path),
+        pyc(3439, 2, path),
         pyc(3425, 3, path),
         pyc(3495, 3, path),
         truncated,

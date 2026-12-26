@@ -153,12 +153,15 @@ fn relocate(bytes: &mut [u8], paths: &Paths, report: &mut Report) -> io::Result<
             return Ok(Rewritten::UNCHANGED);
         }
         // The header keeps its flags. The tree records a relocated source's
-        // hash in checked files. A timestamp-based file would compare its
-        // source's original mtime with the copy's, and CPython would rewrite
-        // it, so only hash-based files are relocated.
-        if word(bytes, 4) & 1 == 0 {
+        // hash in checked files. A timestamp-based file keeps the time and
+        // size it records. The copy of a source that relocation changes has a
+        // new time, so CPython compiles that in memory. One that shares its
+        // file with the store keeps its time and its text, and this cache,
+        // whose constants now name the prefix, still belongs to it.
+        // PEP 552 does not define a check of the source without a hash.
+        if word(bytes, 4) == 2 {
             return Err(unsupported(
-                "timestamp-based CPython bytecode with store references",
+                "CPython bytecode with undefined flags and store references",
             ));
         }
         report.python_bytecode_changed += 1;
