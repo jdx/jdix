@@ -1,10 +1,13 @@
 import base64
+import contextlib
+import io
 import json
+import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Barrier
 import unittest
-from unittest.mock import patch
+from unittest.mock import ANY, Mock, patch
 
 from catalog import journal, refresh
 
@@ -52,7 +55,8 @@ class JournalTests(unittest.TestCase):
         with (
             TemporaryDirectory() as work,
             patch.object(refresh, "approved", return_value=b"[{}]"),
-            patch.object(refresh, "capture", side_effect=lambda *_: calls.append("capture")),
+            patch.dict("os.environ", LEFT_OUT="[]"),
+            patch.object(refresh, "capture", side_effect=lambda *_: calls.append("capture") or []),
             patch.object(refresh, "check_build", side_effect=lambda: calls.append("check")),
             patch.object(refresh, "reconcile", side_effect=RuntimeError("stop before signing")),
             self.assertRaisesRegex(RuntimeError, "stop before signing"),
@@ -253,12 +257,12 @@ class CaptureTests(unittest.TestCase):
         with (
             TemporaryDirectory() as tmp,
             patch.object(refresh, "approved", return_value=json.dumps(rows).encode()),
-            patch.object(refresh, "capture") as capture,
+            patch.object(refresh, "capture", return_value=[]) as capture,
             patch.object(refresh.subprocess, "check_output", side_effect=stage),
             self.assertRaisesRegex(RuntimeError, "stop before signing fixture"),
         ):
             refresh.refresh(Path(tmp), False, Path("fixture"))
-        capture.assert_called_once_with([history, preferred], Path(tmp) / "staging")
+        capture.assert_called_once_with([history, preferred], Path(tmp) / "staging", ANY)
 
     def test_large_capture_overlaps_reads_and_deduplicates_shared_references(self):
         rows = [{"store_path": f"/nix/store/{i:032d}-tool"} for i in range(1025)]
@@ -322,6 +326,162 @@ class CaptureTests(unittest.TestCase):
                 refresh.refresh(Path(tmp), False, None)
             self.assertLessEqual(fetch.call_count, refresh.CAPTURE_WORKERS)
             catalog.assert_not_called()
+
+    def test_a_missing_object_names_every_row_that_needs_it(self):
+        # b and c share a library that needs the missing object. a does not.
+        name = {n: d * 32 + "-" + n for n, d in zip(("a", "b", "c", "lib", "gone"), "01234")}
+        refs = {"a": [], "b": ["lib"], "c": ["lib"], "lib": ["gone", "lib"]}
+        keys = {v[:32] + ".narinfo": k for k, v in name.items()}
+        rows = [{"store_path": "/nix/store/" + name[n]} for n in "abc"]
+
+        def read(key):
+            if keys[key] == "gone":
+                raise refresh.Unavailable("the cache has no gone")
+            return f"References: {' '.join(name[r] for r in refs[keys[key]])}\n".encode()
+
+        with patch.object(refresh, "fetch", side_effect=read):
+            with TemporaryDirectory() as tmp:
+                out = refresh.capture(rows, Path(tmp) / "cache", lambda _: None)
+            self.assertEqual([entry["row"] for entry in out], rows[1:])
+            self.assertEqual({entry["reason"] for entry in out}, {"the cache has no gone"})
+            # The second capture has no check, so a missing object stops it.
+            with TemporaryDirectory() as tmp, self.assertRaises(refresh.Unavailable):
+                refresh.capture(rows, Path(tmp) / "cache")
+
+    def test_an_unavailable_cache_stops_at_the_limit(self):
+        rows = [
+            {"tool": f"t{i}", "version": "1", "system": "x86_64-linux",
+             "store_path": f"/nix/store/{i:032d}-tool"}
+            for i in range(300)
+        ]
+        with (
+            TemporaryDirectory() as tmp,
+            patch.object(refresh, "approved", return_value=json.dumps(rows)),
+            patch.object(refresh, "fetch", side_effect=refresh.Unavailable("down")) as fetch,
+            patch.object(refresh.subprocess, "check_output") as catalog,
+            self.assertRaisesRegex(ValueError, "4 of 300 rows are unusable, more than 1%"),
+        ):
+            refresh.refresh(Path(tmp), False, None)
+        self.assertLess(fetch.call_count, 20)
+        catalog.assert_not_called()
+
+    def test_leaves_out_and_names_rows_that_are_missing_or_do_not_install(self):
+        rows = [
+            {"tool": f"t{i}", "version": "1", "system": "x86_64-linux",
+             "store_path": f"/nix/store/{i:032d}-tool"}
+            for i in range(200)
+        ]
+        rows[7] = {"preferred": rows[7]}
+        failed = [{"row": rows[3], "reason": "bad | link\n::error::x"}]
+
+        def stage(args, **_):
+            staged = [json.loads(Path(path).read_bytes()) for path in args[8:]]
+            self.assertEqual(staged, rows[:3] + rows[4:7] + rows[8:])
+            raise RuntimeError("stop before signing fixture")
+
+        def read(name):
+            if name == f"{7:032d}.narinfo":
+                raise refresh.Unavailable("the cache has no such object")
+            return b"References: \n"
+
+        output = io.StringIO()
+        with (
+            TemporaryDirectory() as tmp,
+            patch.dict("os.environ", LEFT_OUT=json.dumps(failed), GITHUB_STEP_SUMMARY=tmp + "/summary",
+                       INDEX_SIGNING_SEED=base64.b64encode(bytes(32)).decode()),
+            patch.object(refresh, "approved", return_value=json.dumps(rows)),
+            patch.object(refresh, "fetch", side_effect=read),
+            patch.object(refresh, "check_build"),
+            patch.object(refresh, "reconcile", return_value=(bytes(32), Mock())),
+            patch.object(refresh.subprocess, "check_output", side_effect=stage),
+            patch.object(refresh, "confirm") as confirm,
+            contextlib.redirect_stdout(output),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "stop before signing fixture"):
+                refresh.refresh(Path(tmp), True, None)
+            summary = Path(tmp, "summary").read_text()
+        self.assertIn("2 of 200 approved rows left out", summary)
+        self.assertIn("| t3 | 1 | x86\\_64-linux | bad \\| link ::error::x |\n", summary)
+        self.assertIn("| t7 | 1 | x86\\_64-linux | the cache has no such object |\n", summary)
+        self.assertEqual(len(output.getvalue().splitlines()), 2)
+        self.assertEqual([call.args[1]["tool"] for call in confirm.call_args_list], ["t3", "t7"])
+
+    def test_leaves_out_only_what_a_signed_object_misses(self):
+        row = {"tool": "t", "system": "x86_64-linux", "store_path": "/nix/store/" + "0" * 32 + "-t"}
+        gone, there = "1" * 32 + ".narinfo", "2" * 32 + ".narinfo"
+        with TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            (work / "staging").mkdir()
+            (work / "staging" / there).touch()
+            (work / "staging" / ("0" * 32 + ".narinfo")).write_text(
+                f"References: {'0' * 32}-t {'1' * 32}-gone {'2' * 32}-there\n"
+            )
+
+            def run(code, error):
+                def verify(*_, **__):
+                    if code == 0:
+                        (work / "left-out").mkdir()
+                    return Mock(returncode=code, stderr=error.encode())
+
+                with patch.object(refresh.subprocess, "run", side_effect=verify) as verifier:
+                    refresh.confirm("cli", row, work / "staging", work)
+                # The row's own object and the delivered one it refers to.
+                self.assertEqual(verifier.call_count, 2)
+
+            run(0, "")
+            run(1, f"cache request {gone} failed: No such file or directory")
+            for error in (
+                f"cache request {there} failed: Permission denied",
+                "/nix/store/x: no valid trusted signature",
+                "",
+            ):
+                with self.subTest(error=error), self.assertRaisesRegex(RuntimeError, "cannot leave out t on"):
+                    run(1, error)
+
+    def test_publishing_needs_the_result_of_the_install_check(self):
+        with (
+            TemporaryDirectory() as tmp,
+            patch.dict("os.environ"),
+            patch.object(refresh, "approved", return_value=b"[{}]"),
+            patch.object(refresh, "capture") as capture,
+        ):
+            os.environ.pop("LEFT_OUT", None)
+            with self.assertRaises(KeyError):
+                refresh.refresh(Path(tmp), True, None)
+            capture.assert_not_called()
+
+    def test_only_an_object_the_cache_does_not_deliver_is_unavailable(self):
+        class Connection:
+            def __init__(self, *_, **__):
+                pass
+
+            def request(self, *_, **__):
+                pass
+
+            def getresponse(self):
+                if isinstance(answer, Exception):
+                    raise answer
+                if isinstance(answer[1], Exception):
+                    return Mock(status=answer[0], read=Mock(side_effect=answer[1]))
+                return Mock(status=answer[0], read=lambda _: answer[1])
+
+            def close(self):
+                pass
+
+        with (
+            patch.object(refresh, "HTTPSConnection", Connection),
+            patch.object(refresh.time, "sleep"),
+        ):
+            for answer in (404, b""), (503, b""), TimeoutError("timed out"):
+                with self.subTest(answer=answer), self.assertRaises(refresh.Unavailable):
+                    refresh.fetch("a.narinfo")
+            answer = refresh.SSLCertVerificationError("wrong certificate")
+            with self.assertRaises(refresh.SSLCertVerificationError):
+                refresh.fetch("a.narinfo")
+            slow = TimeoutError("timed out")
+            for answer in (200, bytes(65537)), (302, b""), (403, b""), (403, slow):
+                with self.subTest(answer=answer), self.assertRaises(ValueError):
+                    refresh.fetch("a.narinfo")
 
     @patch.object(refresh, "fetch")
     def test_recursive_capture_is_bounded_by_cache_object_names(self, fetch):

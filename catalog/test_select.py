@@ -50,6 +50,41 @@ class SelectTest(unittest.TestCase):
         self.assertEqual(chosen, [r for r in head if r in chosen])
 
 
+class LeftOutTest(unittest.TestCase):
+    def test_a_tool_goes_with_all_its_rows_on_that_system(self):
+        rows = [row(f"t{i}") for i in range(200)] + [row("t1", "2"), row("t1", system="aarch64-darwin")]
+        out = select.left_out(rows, [{"row": row("t1", "2"), "reason": "gone"}])
+        self.assertEqual(out, [{"row": row("t1"), "reason": "2 is left out"},
+                               {"row": row("t1", "2"), "reason": "gone"}])
+        self.assertEqual(select.left_out(rows, []), [])
+
+    def test_stops_above_one_percent(self):
+        rows = [row(f"t{i}") for i in range(299)]
+        failed = [{"row": r, "reason": "gone"} for r in rows]
+        self.assertEqual(len(select.left_out(rows, failed[:2] + failed[:1])), 2)
+        with self.assertRaisesRegex(ValueError, "3 of 299 rows are unusable, more than 1%: t0 on"):
+            select.left_out(rows, failed[:3])
+        with self.assertRaises(ValueError):
+            select.left_out(rows[:99], failed[:1])
+
+    def test_refuses_a_row_that_is_not_approved(self):
+        rows = [row(f"t{i}") for i in range(200)]
+        with self.assertRaisesRegex(ValueError, "not an approved row"):
+            select.left_out(rows, [{"row": row("t1", "9"), "reason": "gone"}])
+
+    def test_writes_one_line_for_the_job_output(self):
+        rows = [row(f"t{i}") for i in range(200)]
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = [Path(tmp, name) for name in ("rows", "failed")]
+            paths[0].write_text(json.dumps(rows))
+            paths[1].write_text(json.dumps([{"row": rows[5], "reason": "a\nb\u2028c"}]))
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                select.main(["left-out", *map(str, paths)])
+        self.assertEqual(len(output.getvalue().splitlines()), 1)
+        self.assertEqual(json.loads(output.getvalue()), [{"row": rows[5], "reason": "a\nb\u2028c"}])
+
+
 class ShardTest(unittest.TestCase):
     def test_shards_partition_each_system_into_contiguous_runs(self):
         rows = [row(f"t{i}") for i in range(7)] + [row(f"d{i}", system="aarch64-darwin") for i in range(3)]

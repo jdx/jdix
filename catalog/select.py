@@ -80,9 +80,42 @@ def shard(rows, index, count):
     return [row for position, row in enumerate(rows) if position in keep]
 
 
+def left_out(rows, failed):
+    """The failed rows that a publisher leaves out, each with its reason.
+
+    `failed` lists {"row": ..., "reason": ...}. A tool goes with all of its
+    rows on that system. Otherwise an older version could take the place of
+    the one that readers should get. More than 1% of the rows stops
+    publishing: then something other than a single tool is wrong.
+    """
+    if not failed:
+        return []
+    known = {_key(row) for row in rows}
+    reasons, tools = {}, {}
+    for entry in failed:
+        row, reason = entry["row"], entry["reason"]
+        if _key(row) not in known or not isinstance(reason, str):
+            raise ValueError("a failed row is not an approved row")
+        reasons.setdefault(_key(row), reason)
+        tools.setdefault((row["tool"], row["system"]), f"{row['version']} is left out")
+    out = [
+        {"row": row, "reason": reasons.get(_key(row), tools[row["tool"], row["system"]])}
+        for row in rows if (row["tool"], row["system"]) in tools
+    ]
+    if len(out) * 100 > len(rows):
+        names = ", ".join(sorted({f"{tool} on {system}" for tool, system in tools})[:20])
+        raise ValueError(f"{len(out)} of {len(rows)} rows are unusable, more than 1%: {names}")
+    return out
+
+
 def main(argv):
+    if len(argv) == 3 and argv[0] == "left-out":
+        with open(argv[1]) as rows, open(argv[2]) as failed:
+            # One line of ASCII, so that it can be a job's output.
+            print(json.dumps(left_out(json.load(rows), json.load(failed))))
+        return
     if len(argv) != 2 or argv[0] != "host-rows":
-        sys.exit("usage: python3 -m catalog.select host-rows ROWS")
+        sys.exit("usage: python3 -m catalog.select host-rows ROWS | left-out ROWS FAILED")
     host = host_system()
     # Never report an empty part on a host the check does not support,
     # such as Python running under Rosetta on an Apple Silicon Mac.
