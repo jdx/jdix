@@ -418,7 +418,7 @@ fn fixed_address<const N: usize>(
 }
 
 /// The digest of a `sha256:<base32>` hash.
-fn decode_nix32(hash: &str) -> Option<[u8; 32]> {
+pub(crate) fn decode_nix32(hash: &str) -> Option<[u8; 32]> {
     if !check_nar_hash(hash) {
         return None;
     }

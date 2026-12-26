@@ -111,6 +111,70 @@ impl Cache {
 }
 
 #[test]
+fn a_tree_check_refuses_an_object_before_it_is_published() {
+    let bytes = tree("bin", "bin");
+    let cache = Cache::new(&bytes, &bytes);
+    let refusing = cache.client.clone().with_tree_check(|path, tree| {
+        assert_eq!(path, ROOT);
+        assert!(tree.is_dir(), "{}", tree.display());
+        Err(io::Error::other("refused here"))
+    });
+    let install = |client: &Client, store: &Path, concurrent: bool| {
+        let fetch = |key: &str| Ok(cache.fetch(key));
+        let mut verified = VerifiedObjects::default();
+        let check = |_: &[crate::CachedObject]| Ok::<_, Error>(());
+        match concurrent {
+            true => client.install_verbatim_many_checked_after_concurrent(
+                &[ROOT],
+                store,
+                &mut verified,
+                4,
+                fetch,
+                check,
+            ),
+            false => client.install_verbatim_many_checked_after(
+                &[ROOT],
+                store,
+                &mut verified,
+                fetch,
+                check,
+            ),
+        }
+    };
+    for concurrent in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let store = temp.path().join("store");
+        let error = install(&refusing, &store, concurrent).unwrap_err();
+        assert!(
+            matches!(&error, Error::Store { path, source }
+                if path == ROOT && source.to_string() == "refused here"),
+            "{error}"
+        );
+        assert!(!store.join(&ROOT[PREFIX.len()..]).exists());
+        let stages = fs::read_dir(&store).unwrap();
+        assert_eq!(
+            stages
+                .filter(|e| is_stage_name(&e.as_ref().unwrap().file_name()))
+                .count(),
+            0
+        );
+        // One that is there already is not checked.
+        install(&cache.client, &store, concurrent).unwrap();
+        install(&refusing, &store, concurrent).unwrap();
+        // A replacement is, and the old one stays.
+        let path = store.join(&ROOT[PREFIX.len()..]);
+        let before = path.symlink_metadata().unwrap().ino();
+        let error = refusing.replace_damaged(&store, ROOT, |key| Ok(cache.fetch(key)));
+        assert!(error.unwrap_err().to_string().contains("refused here"));
+        assert_eq!(path.symlink_metadata().unwrap().ino(), before);
+        // A second check doesn't replace the first.
+        let both = refusing.clone().with_tree_check(|_, _| Ok(()));
+        let other = temp.path().join("other");
+        assert!(install(&both, &other, concurrent).is_err());
+    }
+}
+
+#[test]
 fn mixed_cache_install_keeps_each_archive_on_its_signing_origin() {
     const ROOT_INFO: &str = "00000000000000000000000000000000.narinfo";
     const DEP_INFO: &str = "11111111111111111111111111111111.narinfo";
@@ -468,6 +532,7 @@ fn transferred_bytes_count_against_the_closure_budget() {
         check_root_reference: true,
         fingerprinted: false,
         deferred: None,
+        tree_check: None,
     };
     let size = cache.file.len() as u64;
     let mut fetch = |key: &str| Ok(cache.fetch(key));
@@ -697,6 +762,7 @@ fn file_and_directory_stages_match_the_final_path_length() {
                     check_root_reference: true,
                     fingerprinted: false,
                     deferred: None,
+                    tree_check: None,
                 },
                 len,
                 &mut vec![],
@@ -1544,6 +1610,7 @@ fn batched_verbatim_reused_dependent_waits_for_staged_dependency() {
         check_root_reference: true,
         fingerprinted: false,
         deferred: None,
+        tree_check: None,
     };
     let reused_hash = nix_hash(&Sha256::digest(&reused_bytes).into());
     install_archive(
@@ -1637,6 +1704,7 @@ fn dropping_staged_restores_sealed_dirs_before_cleanup() {
         check_root_reference: true,
         fingerprinted: false,
         deferred: None,
+        tree_check: None,
     };
     let hash = nix_hash(&Sha256::digest(&bytes).into());
     let expected = (bytes.len() as u64, hash.as_str());
@@ -2105,6 +2173,7 @@ fn concurrent_staging_enforces_transfer_budget() {
                     check_root_reference: true,
                     fingerprinted: false,
                     deferred: None,
+                    tree_check: None,
                 },
                 needs_fetch: true,
             }
@@ -2285,6 +2354,7 @@ fn staging_continues_while_a_batch_is_published() {
                     check_root_reference: true,
                     fingerprinted: false,
                     deferred: None,
+                    tree_check: None,
                 },
                 needs_fetch: true,
             }
@@ -2364,6 +2434,7 @@ fn staging_verifies_the_extracted_tree() {
         check_root_reference: true,
         fingerprinted: false,
         deferred: None,
+        tree_check: None,
     };
     let bytes = tree("bin", "bin");
     let other = tree("bin", "other");
@@ -2395,6 +2466,7 @@ fn staged_snapshots_share_a_budget() {
         check_root_reference: true,
         fingerprinted: false,
         deferred: None,
+        tree_check: None,
     };
     let bytes = tree("bin", "bin");
     let other = tree("bin", "other");

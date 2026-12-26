@@ -375,6 +375,7 @@ fn publish_verified_nar(
         check_root_reference: true,
         fingerprinted: false,
         deferred: None,
+        tree_check: None,
     };
     let expected = (size as u64, nar_hash.as_str());
     let publication = install_archive(&path, &links, expected, false, None, || Ok(()), || Ok(nar))?;
@@ -485,6 +486,7 @@ fn check_present(
             check_root_reference: true,
             fingerprinted: false,
             deferred: None,
+            tree_check: None,
         };
         verify_existing(&path, &links, nar_size, nar_hash, false)?;
     }
@@ -655,7 +657,7 @@ impl Client {
                 path: store_path.to_owned(),
                 reason,
             })?;
-        replace_object(&store, name, &object, &mut fetch).map_err(local)
+        replace_object(&store, name, &object, self.tree_check(), &mut fetch).map_err(local)
     }
 }
 
@@ -675,6 +677,7 @@ fn replace_object<R: Read>(
     store: &Path,
     name: &str,
     object: &Object,
+    tree_check: Option<&crate::TreeCheck>,
     fetch: &mut impl FnMut(&str) -> io::Result<R>,
 ) -> io::Result<Replaced> {
     let path = store.join(name);
@@ -686,6 +689,7 @@ fn replace_object<R: Read>(
         check_root_reference: true,
         fingerprinted: false,
         deferred: None,
+        tree_check,
     };
     let store_dir = File::open(store)?;
     let batched = batched_sync(&store_dir)?;
@@ -885,6 +889,7 @@ pub(crate) fn import_verbatim<R: Read>(
         check_root_reference: false,
         fingerprinted: false,
         deferred: None,
+        tree_check: None,
     };
     let open = || Ok(BufReader::with_capacity(COPY_BUF_LEN, nar));
     // A stale record goes under the name's publication lock, held until
@@ -1365,6 +1370,7 @@ impl Client {
                     check_root_reference: true,
                     fingerprinted: fingerprinted.contains(object.store_path.as_str()),
                     deferred: None,
+                    tree_check: shared_caches[record.cache_index].client.tree_check(),
                 };
                 let needs_fetch = match path.symlink_metadata() {
                     Err(e) if e.kind() == io::ErrorKind::NotFound => {
@@ -1433,6 +1439,7 @@ impl Client {
                     check_root_reference: true,
                     fingerprinted: fingerprinted.contains(object.store_path.as_str()),
                     deferred: None,
+                    tree_check: caches.client(record.cache_index).tree_check(),
                 };
                 let local = |source| Error::Store {
                     path: object.store_path.clone(),
@@ -1547,13 +1554,20 @@ enum InstallCaches<'s, 'c, R> {
     Concurrent(&'s [SharedCacheSource<'c, R>], usize),
 }
 
-impl<R: Read> InstallCaches<'_, '_, R> {
+impl<'c, R: Read> InstallCaches<'_, 'c, R> {
     fn resolve(&mut self, roots: &[&str]) -> Result<Option<Vec<CachedObject>>, Error> {
         match self {
             Self::Sequential(caches) => resolve_caches(roots, caches),
             Self::Concurrent(caches, max_in_flight) => {
                 resolve_caches_concurrent(roots, caches, *max_in_flight)
             }
+        }
+    }
+
+    fn client(&self, cache_index: usize) -> &'c Client {
+        match self {
+            Self::Sequential(caches) => caches[cache_index].client,
+            Self::Concurrent(caches, _) => caches[cache_index].client,
         }
     }
 
@@ -2700,7 +2714,11 @@ fn verify_staged(
         );
     }
     // Nothing links a tree that has not been published yet.
-    verify_existing(&staged.tree, links, nar_size, nar_hash, false)
+    verify_existing(&staged.tree, links, nar_size, nar_hash, false)?;
+    match links.tree_check {
+        Some(check) => check(&format!("{PREFIX}{basename}"), &staged.tree),
+        None => Ok(()),
+    }
 }
 
 /// Rename a verified tree to its final path, or return false if another
@@ -2974,6 +2992,7 @@ pub(crate) fn verify_inventory_tree(store: &Path, object: &Object, shared: bool)
         check_root_reference: true,
         fingerprinted: false,
         deferred: None,
+        tree_check: None,
     };
     let path = store.join(&object.store_path[PREFIX.len()..]);
     verify_existing(&path, &links, object.nar_size, &object.nar_hash, shared)
