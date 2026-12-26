@@ -43,6 +43,7 @@ impl Test {
             check_root_reference: true,
             fingerprinted: false,
             deferred: None,
+            tree_check: None,
         }
     }
 

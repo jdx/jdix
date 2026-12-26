@@ -1,5 +1,6 @@
 //! Reviewed Go module vendor derivations with explicit host approvals.
 use super::{GoVendorRecord, LocalBuildReceipt, LocalPackage, RecordedPlan, Target};
+use crate::closure::pins::Expected;
 use crate::closure::program::{MAX_VENDOR_ENTRIES, vendor_nar};
 use crate::closure::{CacheTransport, Transport};
 use crate::derivation::store::{private_dir, store_dir, store_name};
@@ -294,16 +295,18 @@ pub(super) fn prepare_go_vendors<R: Read, M: Read>(
     }
     if let Target::Package(name) = target
         && let Some(package_output) = closure.outputs().get(name)
-        && cache.probe(package_output)?
+        && cache.narinfo(package_output)?.is_some()
     {
         // Preserve ordinary signed-cache verification, including errors.
         return Ok(Vec::new());
     }
+    let expected = Expected::new(closure, None);
     let mut active = Vec::new();
     let mut vendored_outputs = BTreeSet::new();
     for (&drv, &vendor) in &by_drv {
         let output = &closure.derivations[drv].outputs["out"];
-        if cache.probe(output)? {
+        let narinfo = cache.narinfo(output)?;
+        if narinfo.is_some_and(|narinfo| expected.refuse(output, &narinfo).is_none()) {
             continue;
         }
         if vendored_outputs.insert(output.clone()) {

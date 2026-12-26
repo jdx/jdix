@@ -301,6 +301,7 @@ impl<'a> Imports<'a> {
             crate::shared_inputs::note(work, recorded.plan().shared_inputs())?;
             recorded.take_finished(&session.finished.borrow().of(self.flake))?;
             crate::realise::warn_damaged(&*session.report, recorded.plan());
+            session.warn_refused_by(recorded.plan(), fixed.map(String::as_str));
             session.allow_evaluation_builds(self.flake, recorded.plan())?;
             let got = session.announce_reused(recorded.plan());
             let shared = Shared::new(build_name(work)?, recorded.plan());
@@ -341,9 +342,15 @@ impl<'a> Imports<'a> {
                 recorded = without;
             }
         }
-        // One cache can fail and another one have it.
-        if recorded.as_ref().is_ok_and(|found| !needs_source(found)) {
-            refused = None;
+        let refused_by = |recorded: &RecordedPlan| {
+            let refused = recorded.plan().refused_from_cache();
+            fixed.and_then(|logical| refused.get(logical).cloned())
+        };
+        match &recorded {
+            // One cache can fail and another one have it.
+            Ok(found) if !needs_source(found) => refused = None,
+            Ok(found) => refused = refused_by(found).or(refused),
+            Err(_) => {}
         }
         done(substituter, recorded.is_ok());
         if let (Some(logical), Some(reason)) = (fixed, &refused) {
@@ -374,7 +381,10 @@ impl<'a> Imports<'a> {
                     }
                 };
                 if needs_source(&recorded) {
-                    return Err(err);
+                    return Err(match refused_by(&recorded) {
+                        Some(refused) => and_no_cache(err, &refused),
+                        None => err,
+                    });
                 }
                 execute(recorded).map_err(|cache| and_no_cache(err, &cache.to_string()))?
             }

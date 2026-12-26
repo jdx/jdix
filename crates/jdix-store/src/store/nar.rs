@@ -120,6 +120,8 @@ pub(super) struct Links<'a> {
     /// cannot see them yet: [Links::check_deferred] must pass once they are
     /// published and before the object is.
     pub deferred: Option<&'a Mutex<BTreeSet<String>>>,
+    /// See [crate::Client::with_tree_check].
+    pub tree_check: Option<&'a crate::TreeCheck>,
 }
 
 impl Links<'_> {

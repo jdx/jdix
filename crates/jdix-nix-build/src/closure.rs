@@ -28,6 +28,7 @@ use std::sync::{Mutex, PoisonError};
 mod develop;
 mod execute;
 mod options;
+pub(crate) mod pins;
 #[cfg(target_os = "linux")]
 mod program;
 mod receipt;
@@ -84,6 +85,7 @@ pub struct ClosurePlan {
     fetches: Vec<String>,
     reused: Vec<String>,
     damaged: Vec<PathBuf>,
+    refused: BTreeMap<String, String>,
     builds: Vec<String>,
     network_builds: Vec<String>,
     graph: Option<BuildGraph>,
@@ -431,9 +433,12 @@ impl ClosurePlan {
                 _ => Known::All,
             },
         };
+        let expected = pins::Expected::new(closure, output);
+        let client = expected.client(closure, client);
         let mut cache = Cache {
-            imported_outputs: closure.imported_outputs.clone(),
-            client,
+            expected,
+            refused: BTreeMap::new(),
+            client: &client,
             store,
             signed_store: signed_store.unwrap_or(store),
             shared: shared_inputs.map(|store| (store, BTreeSet::new())),
@@ -489,7 +494,7 @@ impl ClosurePlan {
             Present::new(recorded, earlier),
         );
         loop {
-            let mut found_paths: Vec<&str> = Vec::new();
+            let mut found_paths: Vec<(&str, &str, &str)> = Vec::new();
             for &drv in derivations.order.iter().rev() {
                 let Some(outputs) = wanted.remove(drv) else {
                     continue;
@@ -507,11 +512,14 @@ impl ClosurePlan {
                 let substitutable = found.len() == paths.len();
                 // A fixed output has only `out`, so a miss is never partial.
                 if !substitutable && !derivations.is_fixed(drv) {
-                    derivations.check_buildable(drv)?;
+                    derivations.check_buildable(drv).map_err(|err| match err {
+                        Unsupported(reason) => Unsupported(cache.explain(reason)),
+                        err => err,
+                    })?;
                 }
                 for (name, path) in found {
                     if seen_cached.insert((drv, name)) {
-                        found_paths.push(path);
+                        found_paths.push((drv, name, path));
                         cached.push(CachedOutput {
                             drv: drv.to_owned(),
                             output: name.to_owned(),
@@ -558,7 +566,28 @@ impl ClosurePlan {
                 }
                 local.push(drv);
             }
-            cache.install_many_or_each(&found_paths)?;
+            loop {
+                let paths: Vec<&str> = found_paths.iter().map(|(_, _, path)| *path).collect();
+                let Err(err) = cache.install_many_or_each(&paths) else {
+                    break;
+                };
+                // What needs a wrong fixed output is built like any other miss.
+                let (refused, rest): (Vec<_>, Vec<_>) = found_paths
+                    .into_iter()
+                    .partition(|(_, _, path)| cache.refused.contains_key(*path));
+                if refused.is_empty() {
+                    return Err(err);
+                }
+                for (drv, name, path) in refused {
+                    seen_cached.remove(&(drv, name));
+                    cached.retain(|output| output.drv != drv || output.store_path != path);
+                    wanted.entry(drv).or_default().insert(name);
+                }
+                found_paths = rest;
+            }
+            if !wanted.is_empty() {
+                continue;
+            }
             // Before anything can use what was asked for.
             if let Some(output) = output
                 && derivations.is_fixed(root)
@@ -707,7 +736,7 @@ impl ClosurePlan {
                     {
                         fetchable.run_builders();
                     }
-                    Some(reason) => return Err(Unsupported(reason)),
+                    Some(reason) => return Err(Unsupported(cache.explain(reason))),
                     None => break,
                 }
             }
@@ -850,6 +879,7 @@ impl ClosurePlan {
                 fetches: Vec::new(),
                 reused: Vec::new(),
                 damaged,
+                refused: cache.refused,
                 builds: Vec::new(),
                 network_builds: Vec::new(),
                 graph: None,
@@ -1061,6 +1091,7 @@ impl ClosurePlan {
             fetches,
             reused,
             damaged,
+            refused: cache.refused,
             builds,
             network_builds,
             graph: Some(graph),
@@ -1105,6 +1136,14 @@ impl ClosurePlan {
     /// report.
     pub fn damaged_downloads(&self) -> &[PathBuf] {
         &self.damaged
+    }
+
+    /// Fixed outputs whose signed metadata in the binary cache is not for what
+    /// their derivation pins, and cached outputs that need such an object, by
+    /// store path, with the reason. The plan gets them as if the cache did not
+    /// have them, and the caller should say so.
+    pub fn refused_from_cache(&self) -> &BTreeMap<String, String> {
+        &self.refused
     }
 
     /// The full `.drv` paths to build in the sandbox, dependencies first and
@@ -1468,10 +1507,7 @@ impl<'a> Derivations<'a> {
 
     /// Whether any output of `drv` is pinned by a hash.
     fn is_fixed(&self, drv: &str) -> bool {
-        let json = &self.closure.derivations[drv].json;
-        json.get("outputs")
-            .and_then(Value::as_object)
-            .is_some_and(|o| o.values().any(|o| o.get("hash").is_some()))
+        is_fixed_json(&self.closure.derivations[drv].json)
     }
 
     /// The fixed-output derivations with the output `path` that the package
@@ -1979,7 +2015,9 @@ pub(crate) fn check_imports(
 
 /// Installs objects through one transport, remembering every narinfo.
 struct Cache<'a, T> {
-    imported_outputs: BTreeMap<String, String>,
+    expected: pins::Expected,
+    /// See [ClosurePlan::refused_from_cache].
+    refused: BTreeMap<String, String>,
     client: &'a Client,
     /// Holds the sources and texts that no cache signed.
     store: &'a Path,
@@ -2155,7 +2193,7 @@ impl<T: CacheTransport> Cache<'_, T> {
                     let installed = self
                         .install_text(path, &text.contents, &refs)
                         .map_err(|e| Invalid(format!("generated text {path}: {e}")))?;
-                    if let Some(expected) = self.imported_outputs.get(path)
+                    if let Some(expected) = self.expected.imported.get(path)
                         && &installed.nar_hash != expected
                     {
                         return Err(Invalid(format!(
@@ -2189,7 +2227,7 @@ impl<T: CacheTransport> Cache<'_, T> {
         installed: InstalledSource,
         local_sources: &mut BTreeSet<String>,
     ) -> Result<(), BuildError> {
-        if let Some(expected) = self.imported_outputs.get(&path)
+        if let Some(expected) = self.expected.imported.get(&path)
             && &installed.nar_hash != expected
         {
             return Err(Invalid(format!(
@@ -2221,7 +2259,27 @@ impl<T: CacheTransport> Cache<'_, T> {
         if self.objects.contains_key(path) {
             return Ok(true);
         }
-        self.transport.probe(path)
+        if self.refused.contains_key(path) {
+            return Ok(false);
+        }
+        let Some(narinfo) = self.transport.narinfo(path)? else {
+            return Ok(false);
+        };
+        if let Some(reason) = self.expected.refuse(path, &narinfo) {
+            self.refused.insert(path.to_owned(), reason);
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    /// Add to `reason`, why something can't be fetched or built, what the cache has.
+    fn explain(&self, mut reason: String) -> String {
+        for (path, refused) in &self.refused {
+            reason.push_str(&format!(
+                "\nnot using {path} from the binary cache: {refused}"
+            ));
+        }
+        reason
     }
 
     /// `pasta`, which gives a fixed-output builder its own network, from the
@@ -2273,8 +2331,15 @@ impl<T: CacheTransport> Cache<'_, T> {
             &pending,
             self.signed_store,
             &mut self.verified,
-            &self.imported_outputs,
-        )?;
+            &self.expected,
+        );
+        let installed = installed.map_err(|refusal| {
+            let error = pins::unwrap_refused(refusal.error);
+            for path in pending.iter().filter(|path| refusal.users.contains(**path)) {
+                self.refused.insert((*path).to_owned(), error.to_string());
+            }
+            error
+        })?;
         for entry in installed {
             let object = local_object(entry);
             self.objects.insert(object.store_path.clone(), object);
@@ -2331,6 +2396,12 @@ pub(crate) fn check_cached_pin(
     })
 }
 
+fn is_fixed_json(json: &Value) -> bool {
+    json.get("outputs")
+        .and_then(Value::as_object)
+        .is_some_and(|o| o.values().any(|o| o.get("hash").is_some()))
+}
+
 fn is_closure_limit(err: &BuildError) -> bool {
     match err {
         BuildError::Cache(jdix_store::Error::Limit) => true,
@@ -2347,15 +2418,23 @@ pub(super) trait CacheTransport {
 
     fn get(&mut self, key: &str) -> io::Result<Body<Self::Body>>;
 
-    fn probe(&mut self, path: &str) -> Result<bool, BuildError> {
+    /// The narinfo for `path`, if there is one. Nothing has checked it.
+    fn narinfo(&mut self, path: &str) -> Result<Option<String>, BuildError> {
         let hash = store_name(path)?
             .split_once('-')
             .map(|(hash, _)| hash)
             .ok_or_else(|| Invalid(format!("expected a store path: {path}")))?;
         let key = format!("{hash}.narinfo");
         match self.get(&key) {
-            Ok(_) => Ok(true),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Ok(body) => {
+                let mut bytes = Vec::new();
+                // The client refuses a longer one.
+                body.take(MAX_NARINFO)
+                    .read_to_end(&mut bytes)
+                    .map_err(|source| BuildError::fetch(&key, source))?;
+                Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(source) => Err(BuildError::fetch(&key, source)),
         }
     }
@@ -2366,8 +2445,8 @@ pub(super) trait CacheTransport {
         roots: &[&str],
         store: &Path,
         verified: &mut VerifiedObjects,
-        imported_outputs: &BTreeMap<String, String>,
-    ) -> Result<Vec<jdix_store::Installed>, BuildError>;
+        expected: &pins::Expected,
+    ) -> Result<Vec<jdix_store::Installed>, pins::Refusal>;
 }
 
 /// The caller's transport, with narinfos and definite misses remembered so
@@ -2450,14 +2529,14 @@ impl<R: Read, F: FnMut(&str) -> io::Result<R>> CacheTransport for &mut Transport
         roots: &[&str],
         store: &Path,
         verified: &mut VerifiedObjects,
-        imported_outputs: &BTreeMap<String, String>,
-    ) -> Result<Vec<jdix_store::Installed>, BuildError> {
+        expected: &pins::Expected,
+    ) -> Result<Vec<jdix_store::Installed>, pins::Refusal> {
         client.install_verbatim_many_checked_after(
             roots,
             store,
             verified,
             |key| Transport::get(self, key),
-            |objects| check_imports(imported_outputs, objects),
+            |objects| expected.check(objects),
         )
     }
 }
@@ -2475,10 +2554,10 @@ impl<R: Read, F: FnMut(&str) -> io::Result<R>> CacheTransport for Transport<F> {
         roots: &[&str],
         store: &Path,
         verified: &mut VerifiedObjects,
-        imported_outputs: &BTreeMap<String, String>,
-    ) -> Result<Vec<jdix_store::Installed>, BuildError> {
+        expected: &pins::Expected,
+    ) -> Result<Vec<jdix_store::Installed>, pins::Refusal> {
         let mut this = self;
-        (&mut this).install_many(client, roots, store, verified, imported_outputs)
+        (&mut this).install_many(client, roots, store, verified, expected)
     }
 }
 
@@ -2581,8 +2660,8 @@ impl<R: Read, F: Fn(&str) -> io::Result<R> + Sync> CacheTransport for &SharedTra
         roots: &[&str],
         store: &Path,
         verified: &mut VerifiedObjects,
-        imported_outputs: &BTreeMap<String, String>,
-    ) -> Result<Vec<jdix_store::Installed>, BuildError> {
+        expected: &pins::Expected,
+    ) -> Result<Vec<jdix_store::Installed>, pins::Refusal> {
         let this: &SharedTransport<F> = self;
         client.install_verbatim_many_checked_after_concurrent(
             roots,
@@ -2590,7 +2669,7 @@ impl<R: Read, F: Fn(&str) -> io::Result<R> + Sync> CacheTransport for &SharedTra
             verified,
             jdix_store::DEFAULT_CONCURRENCY,
             |key| this.get(key),
-            |objects| check_imports(imported_outputs, objects),
+            |objects| expected.check(objects),
         )
     }
 }
@@ -2608,9 +2687,9 @@ impl<R: Read, F: Fn(&str) -> io::Result<R> + Sync> CacheTransport for SharedTran
         roots: &[&str],
         store: &Path,
         verified: &mut VerifiedObjects,
-        imported_outputs: &BTreeMap<String, String>,
-    ) -> Result<Vec<jdix_store::Installed>, BuildError> {
-        (&*self).install_many(client, roots, store, verified, imported_outputs)
+        expected: &pins::Expected,
+    ) -> Result<Vec<jdix_store::Installed>, pins::Refusal> {
+        (&*self).install_many(client, roots, store, verified, expected)
     }
 }
 
@@ -2704,7 +2783,8 @@ mod tests {
                 ))
             }),
             objects: BTreeMap::new(),
-            imported_outputs: BTreeMap::new(),
+            expected: pins::Expected::default(),
+            refused: BTreeMap::new(),
             verified: VerifiedObjects::default(),
         };
         // More than the 4096-path closure resolve limit triggers Error::Limit
@@ -2758,7 +2838,8 @@ mod tests {
                 ))
             }),
             objects: BTreeMap::new(),
-            imported_outputs: BTreeMap::new(),
+            expected: pins::Expected::default(),
+            refused: BTreeMap::new(),
             verified: VerifiedObjects::default(),
         };
         let paths: Vec<String> = (0..4097usize)

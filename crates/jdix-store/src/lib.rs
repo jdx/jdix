@@ -49,6 +49,12 @@ pub use store::{
 use ed25519_dalek::VerifyingKey;
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::io::{self, Read};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use std::panic::{RefUnwindSafe, UnwindSafe};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use std::path::Path;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use std::sync::Arc;
 use std::sync::{Condvar, Mutex};
 
 // Restrict both binary substitutions and source downloads to 64 MiB windows.
@@ -104,7 +110,13 @@ pub enum Compression {
 #[derive(Clone)]
 pub struct Client {
     keys: Vec<(String, VerifyingKey)>,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    tree_check: Option<Arc<TreeCheck>>,
 }
+
+/// See [Client::with_tree_check].
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+type TreeCheck = dyn Fn(&str, &Path) -> io::Result<()> + Send + Sync + UnwindSafe + RefUnwindSafe;
 
 /// One binary cache transport paired with its independently trusted signing key.
 /// The transport receives relative keys for this cache's origin.

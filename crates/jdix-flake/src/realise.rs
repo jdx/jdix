@@ -2111,13 +2111,22 @@ impl Session {
                 true => self.shortcut(&logical),
                 false => None,
             };
-            let result = self.install_signed(closure, name, &runtime, &prefix, shortcut.clone());
+            let mut wrong = false;
+            let result = self.install_signed(
+                closure,
+                name,
+                &runtime,
+                &prefix,
+                shortcut.clone(),
+                &mut wrong,
+            );
             let failure = shortcut.map(|shortcut| shortcut.failure());
             let failure = failure.unwrap_or_default();
             again = failure.reason.is_some();
             refused = failure.reason;
             substituted = match result {
-                Err(err) if fixed => {
+                // Whatever needs a wrong fixed output is built, with the right one.
+                Err(err) if fixed || wrong => {
                     refused = Some(err.to_string());
                     dir = Prefix::new(&self.root)?;
                     None
@@ -2169,6 +2178,7 @@ impl Session {
         runtime: &Runtime,
         prefix: &Path,
         shortcut: Option<Shortcut>,
+        wrong: &mut bool,
     ) -> Result<Option<(Report, SubstitutionReceipt)>> {
         let substituter = Substituter {
             shortcut,
@@ -2184,6 +2194,7 @@ impl Session {
                 prefix,
                 |key| substituter.get(key),
             )
+            .inspect_err(|err| *wrong = matches!(err, BuildError::Fixed { .. }))
         });
         if result.is_ok() {
             substituter.keep_narinfos(&*self.report);
@@ -2227,8 +2238,14 @@ impl Session {
         let ask = || {
             let runtime = self.runtime(&format!("output:{logical}"))?;
             let dir = Prefix::new(&self.root)?;
-            let found =
-                self.install_signed(closure, purpose.output(), &runtime, &dir.path(), None)?;
+            let found = self.install_signed(
+                closure,
+                purpose.output(),
+                &runtime,
+                &dir.path(),
+                None,
+                &mut false,
+            )?;
             found
                 .map(|found| self.keep_signed(purpose, logical, &runtime, dir, found))
                 .transpose()
@@ -2520,6 +2537,7 @@ impl Session {
         self.warn_skipped(flake, inputs);
         task.finish();
         warn_damaged(&*self.report, recorded.plan());
+        self.warn_refused_by(recorded.plan(), None);
         self.allow_builds(flake, recorded.plan())?;
         let got = self.announce_reused(recorded.plan());
         let shared = Shared::new(key, recorded.plan());
@@ -2558,6 +2576,16 @@ impl Session {
         match new {
             true => self.report.warn(&text),
             false => self.report.debug(&text),
+        }
+    }
+
+    /// [Self::warn_refused] for everything that `plan` doesn't take from the caches but
+    /// `except`, whose caller does that.
+    pub(crate) fn warn_refused_by(&self, plan: &ClosurePlan, except: Option<&str>) {
+        for (output, reason) in plan.refused_from_cache() {
+            if Some(output.as_str()) != except {
+                self.warn_refused(output, reason, true);
+            }
         }
     }
 

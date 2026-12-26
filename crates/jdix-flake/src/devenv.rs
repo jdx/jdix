@@ -1244,6 +1244,7 @@ fn local_plan(
     recorded.take_finished(&session.finished.borrow().of(&evaluation.flake))?;
     session.warn_skipped(&evaluation.flake, inputs);
     crate::realise::warn_damaged(&*session.report, recorded.plan());
+    session.warn_refused_by(recorded.plan(), None);
     session.allow_builds(&evaluation.flake, recorded.plan())?;
     let got = session.announce_reused(recorded.plan());
     let shared = Shared::new(build, recorded.plan());
