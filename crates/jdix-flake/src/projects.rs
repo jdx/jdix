@@ -104,27 +104,19 @@ impl Usage {
     }
 
     /// [Self::note] without the runtime lock. This waits for a collection that is just
-    /// looking for old builds. `root` has the store.
+    /// looking for old builds. `root` has the store. A command that builds can have made
+    /// `work` anew meanwhile, so this never says that a shell in it opened ([OPENED]).
     pub(crate) fn note_unlocked(&self, root: &Path, work: &Path, report: &dyn Reporter) {
-        log(self.try_note_unlocked(root, work, false), work, report);
+        log(self.try_note_unlocked(root, work), work, report);
     }
 
-    /// [Self::note_opened] as [Self::note_unlocked].
-    pub(crate) fn note_opened_unlocked(&self, root: &Path, work: &Path, report: &dyn Reporter) {
-        log(self.try_note_unlocked(root, work, true), work, report);
-    }
-
-    fn try_note_unlocked(&self, root: &Path, work: &Path, shell: bool) -> io::Result<()> {
+    fn try_note_unlocked(&self, root: &Path, work: &Path) -> io::Result<()> {
         let _store = crate::store::store_lock(root, FlockOperation::LockShared)?;
-        // Only one that jdix made, and all through one opened directory.
+        // Only one that jdix made.
         let Some(dir) = crate::old_builds::build(work) else {
             return Ok(());
         };
-        let now = SystemTime::now();
-        if shell {
-            date(&dir, Path::new(OPENED), now)?;
-        }
-        date(&dir, Path::new(&self.note), now)
+        date(&dir, Path::new(&self.note), SystemTime::now())
     }
 
     fn try_note(&self, work: &Path) -> io::Result<()> {
@@ -356,6 +348,15 @@ mod tests {
         assert_eq!(fs::read_to_string(work.join(OPENED)).unwrap(), "text");
         assert_eq!(fs::read_dir(&work).unwrap().count(), 1);
         assert!(moved.join(OPENED).is_file() && moved.join("used-x").is_file());
+
+        // Without the runtime lock, nobody knows whose directory it is.
+        let sign = jdix_store::state_directory(&moved.join("store")).unwrap();
+        fs::create_dir(sign).unwrap();
+        fs::remove_file(moved.join(OPENED)).unwrap();
+        fs::remove_file(moved.join("used-x")).unwrap();
+        usage.note_unlocked(dir.path(), &moved, &crate::Quiet);
+        assert!(!moved.join(OPENED).exists() && moved.join("used-x").is_file());
+        usage.note_opened(&opened, &moved, &crate::Quiet);
 
         // No link is followed, and the use is still noted.
         fs::remove_file(moved.join(OPENED)).unwrap();
