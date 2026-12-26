@@ -72,7 +72,7 @@ Compilers sometimes emit a path string as overlapping 16-byte constants.
 Linux can't run or sign Mach-O files, but a project may have some in its sources.
 
 - If none of a file's store paths belongs to the installation, `jdix` redirects them to paths that never exist, as in any other file. The file's signature then no longer matches its contents, so don't copy it to a Mac: macOS checks signatures and can refuse to run it.
-- If a file names an object of the installation, as a package built for macOS does, the install stops.
+- If a file names an object of the installation, as a package built for macOS does, or is cut off, the install stops. (An object that several installations share is relocated on its own: there, only its own dependencies count.)
 
 ### Linked CPython caches
 

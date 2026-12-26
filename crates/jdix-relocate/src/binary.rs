@@ -278,10 +278,11 @@ fn relocate(bytes: &mut [u8], paths: &Paths, report: &mut Report) -> io::Result<
         // here, and they still must not reach the system's store. The image's
         // signature no longer fits. An image that names an object of the
         // closure can be a package for macOS, which must not lose its
-        // signature unnoticed, so signing fails for it.
+        // signature unnoticed, so signing fails for it, as for one that is
+        // cut off.
         return Ok(Rewritten {
             changed: true,
-            sign: !foreign,
+            sign: !foreign || !is_whole(bytes),
             words: false,
             ..Rewritten::UNCHANGED
         });
@@ -1387,6 +1388,38 @@ fn check_slice(bytes: &[u8]) -> io::Result<Slice<'_>> {
         filetype: header.filetype(LittleEndian),
         entitlements,
     })
+}
+
+/// Whether every segment of each image that [check_macho] accepts is in the
+/// file. On macOS, codesign checks this.
+fn is_whole(bytes: &[u8]) -> bool {
+    fn slices<A: FatArch>(bytes: &[u8]) -> bool {
+        MachOFatFile::<A>::parse(bytes).is_ok_and(|fat| {
+            (fat.arches().iter()).all(|arch| arch.data(bytes).is_ok_and(is_whole_slice))
+        })
+    }
+    match magic(bytes) {
+        Some(macho::FAT_MAGIC) => slices::<macho::FatArch32>(bytes),
+        Some(macho::FAT_MAGIC_64) => slices::<macho::FatArch64>(bytes),
+        _ => is_whole_slice(bytes),
+    }
+}
+
+fn is_whole_slice(bytes: &[u8]) -> bool {
+    let whole = || -> object::Result<bool> {
+        let header = macho::MachHeader64::<LittleEndian>::parse(bytes, 0)?;
+        for command in header.load_commands(LittleEndian, bytes, 0)? {
+            if let LoadCommandVariant::Segment64(segment, _) = command?.variant()? {
+                let start = segment.fileoff.get(LittleEndian);
+                let end = start.checked_add(segment.filesize.get(LittleEndian));
+                if end.is_none_or(|end| end > bytes.len() as u64) {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    };
+    whole().unwrap_or(false)
 }
 
 /// Run codesign on `paths`. Bundle executables are signed or verified

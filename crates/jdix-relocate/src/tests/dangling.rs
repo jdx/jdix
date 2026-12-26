@@ -225,6 +225,24 @@ fn a_foreign_macho_needs_a_signature_only_on_macos() {
         }
     }
 
+    // So is an image that is cut off: signing it fails. The segment takes the
+    // place of the first command, and ends where the file does.
+    let mut whole = support::macho(&"x".repeat(47), HELLO);
+    let len = whole.len() as u64;
+    whole[32..36].copy_from_slice(&0x19u32.to_le_bytes()); // LC_SEGMENT_64
+    whole[40..104].fill(0);
+    whole[80..88].copy_from_slice(&len.to_le_bytes()); // filesize
+    assert_eq!(
+        rewrite(&mut whole.clone()).unwrap(),
+        cfg!(target_os = "macos")
+    );
+    for (offset, size) in [(1, len), (0, len + 1), (u64::MAX, 2)] {
+        let mut cut = whole.clone();
+        cut[72..80].copy_from_slice(&offset.to_le_bytes()); // fileoff
+        cut[80..88].copy_from_slice(&size.to_le_bytes());
+        assert!(rewrite(&mut cut).unwrap(), "{offset} {size}");
+    }
+
     // A damaged image is refused, as is a 32-bit one.
     let mut damaged = support::macho(HELLO, SOURCE);
     damaged[36..40].fill(0);
