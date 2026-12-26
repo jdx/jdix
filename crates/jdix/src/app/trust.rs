@@ -2633,7 +2633,6 @@ mod tests {
             r#""$(printf '/src/it\047s\033[2J\1341\041%%d\0122\015\342\200\256é')""#
         );
         assert_eq!(shell_word("/src/a\n"), r#""$(printf '/src/a\012/')""#);
-        #[cfg(target_os = "linux")]
         for shell in ["bash", "zsh", "fish"] {
             // Not every machine has all of them.
             if let Ok(output) = std::process::Command::new(shell)

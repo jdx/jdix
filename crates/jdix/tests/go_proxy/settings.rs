@@ -421,7 +421,6 @@ fn a_private_module_that_is_only_listed_stops_a_download() {
 }
 
 /// A shell is planned on another path than a package.
-#[cfg(target_os = "linux")]
 #[test]
 fn a_development_shell_respects_the_settings() {
     let go = Go::new(&[LIB]);

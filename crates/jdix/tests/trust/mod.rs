@@ -1,11 +1,9 @@
 //! The answer that `jdix trust` records, and who obeys it.
 mod caches;
-#[cfg(target_os = "linux")]
 mod decides;
 pub(crate) mod strict;
 
 use crate::support::{Fixture, assert_success, stderr, stdout};
-#[cfg(target_os = "linux")]
 use jdix_trust::Grant;
 use jdix_trust::{Answer, TrustStore};
 use std::fs;
@@ -160,7 +158,6 @@ fn the_flags_for_an_answer_exclude_each_other() {
 #[test]
 fn nothing_of_an_ignored_project_runs() {
     let fx = Fixture::cached();
-    #[cfg(target_os = "linux")]
     crate::keep_dev_shell(&fx, None);
     done(&fx, &["--ignore"]);
     let root = fx.flake.display();
@@ -174,16 +171,14 @@ fn nothing_of_an_ignored_project_runs() {
         &["nix", "run", ".#hello"],
         &["nix", "shell", ".#hello", "-c", "hello"],
     ];
-    if cfg!(target_os = "linux") {
-        refused.extend([
-            &["dev", "--", "/usr/bin/env"][..],
-            &["dev", "--no-hook", "--", "/usr/bin/env"],
-            &["x", "--hook", "--", "/usr/bin/env"],
-            &["env", "--hook"],
-            &["nix", "develop", "-c", "/usr/bin/env"],
-            &["nix", "print-dev-env"],
-        ]);
-    }
+    refused.extend([
+        &["dev", "--", "/usr/bin/env"][..],
+        &["dev", "--no-hook", "--", "/usr/bin/env"],
+        &["x", "--hook", "--", "/usr/bin/env"],
+        &["env", "--hook"],
+        &["nix", "develop", "-c", "/usr/bin/env"],
+        &["nix", "print-dev-env"],
+    ]);
     for ci in ["", "true"] {
         let run = |args: &[&str]| fx.jdix().env("CI", ci).args(args).output().unwrap();
         for args in &refused {
@@ -330,7 +325,6 @@ fn a_no_works_for_a_directory_that_is_gone() {
 
 /// Every command that uses a grant finds the refusal, also beside grants that
 /// an earlier release recorded after it.
-#[cfg(target_os = "linux")]
 #[test]
 fn a_no_stops_hooks_and_variables_in_every_command() {
     use std::os::unix::fs::PermissionsExt;
@@ -456,7 +450,6 @@ const CHANGES: [&[&str]; 7] = [
 ];
 
 /// Run `case` for the numbers below `count`, eight at a time.
-#[cfg(target_os = "linux")]
 fn in_parallel(count: usize, case: impl Fn(usize) + Sync) {
     let next = std::sync::atomic::AtomicUsize::new(0);
     std::thread::scope(|scope| {
@@ -475,7 +468,8 @@ fn in_parallel(count: usize, case: impl Fn(usize) + Sync) {
 }
 
 /// Each command decides on what is there when it has the lock. While it waits,
-/// another one finishes: the end is as if they had run in that order.
+/// another one finishes: the end is as if they had run in that order. Only Linux
+/// says who waits for a lock.
 #[cfg(target_os = "linux")]
 #[test]
 fn a_command_that_waits_sees_what_another_one_did() {
@@ -566,7 +560,6 @@ fn a_command_that_waits_sees_what_another_one_did() {
 }
 
 /// The same without holding anything up, with as many at once as there are.
-#[cfg(target_os = "linux")]
 #[test]
 fn an_ignored_project_stays_so_whatever_else_runs() {
     let fx = Fixture::new();
