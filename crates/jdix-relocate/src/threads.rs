@@ -10,7 +10,8 @@ use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
 
 /// At most this many threads work for one relocation, and never more than the
-/// machine has cores. With 6, a build on an M4 was not clearly faster.
+/// machine has cores. With 6, a build on an M4 was not clearly faster: the median
+/// of 8 runs was 8.0 s instead of 8.3 s.
 const MOST: usize = 4;
 /// At most this many bytes belong to the jobs of all threads that help. An
 /// 8 GB Mac has room for that beside the build and what else runs.
@@ -65,8 +66,9 @@ pub(crate) fn each<T: Send>(
         lock(&results)[at] = Some(result);
     };
     let cores = thread::available_parallelism().map_or(1, usize::from);
-    let helpers = Helpers::new(most().min(cores).min(jobs.len()).saturating_sub(1));
+    let mut helpers = Helpers::new(most().min(cores).min(jobs.len()).saturating_sub(1));
     thread::scope(|scope| {
+        let mut started = 0;
         for _ in 0..helpers.0 {
             let help = || {
                 while let Some((at, _held)) = waiting.fitting() {
@@ -78,7 +80,9 @@ pub(crate) fn each<T: Send>(
             if thread.spawn_scoped(scope, help).is_err() {
                 break;
             }
+            started += 1;
         }
+        helpers.keep(started);
         // Also when a job panics, so that no helper waits for ever.
         let _done = Done(&waiting);
         while let Some(at) = waiting.next() {
@@ -148,6 +152,13 @@ impl Helpers {
         let count = wanted.min((MOST - 1).saturating_sub(in_use.threads));
         in_use.threads += count;
         Self(count)
+    }
+
+    /// Leave all but `count` to other relocations.
+    fn keep(&mut self, count: usize) {
+        let unused = self.0.saturating_sub(count);
+        self.0 -= unused;
+        lock(&IN_USE).threads -= unused;
     }
 }
 
@@ -284,6 +295,19 @@ mod tests {
             });
             // Each of the four works itself, and two helpers fit.
             assert!(most.into_inner() <= 4 + 2);
+            assert!(unused());
+        });
+    }
+
+    #[test]
+    fn threads_that_did_not_start_are_left_to_others() {
+        with(MOST, || {
+            let mut helpers = Helpers::new(MOST);
+            assert_eq!(helpers.0, MOST - 1);
+            assert_eq!(Helpers::new(MOST).0, 0);
+            helpers.keep(1);
+            assert_eq!(Helpers::new(MOST).0, MOST - 2);
+            drop(helpers);
             assert!(unused());
         });
     }

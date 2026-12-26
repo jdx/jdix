@@ -1659,6 +1659,15 @@ fn cached_source(pyc: &Path) -> Option<(PathBuf, &OsStr)> {
     Some((cache.parent()?.join(source), name))
 }
 
+/// Whether CPython can find a source or its caches at `path`.
+#[cfg(any(target_os = "macos", test))]
+fn is_python_name(path: &Path) -> bool {
+    path.file_name().is_some_and(|name| {
+        let name = name.as_bytes();
+        name == b"__pycache__" || name.ends_with(b".py") || name.ends_with(b".pyc")
+    })
+}
+
 fn python_cache_stem(name: &[u8]) -> Option<&[u8]> {
     let name = name.strip_suffix(b".pyc")?;
     let name = match split_last_dot(name) {
@@ -2203,6 +2212,10 @@ pub(crate) fn digest_within(path: &Path, depth: usize, limit: u64) -> io::Result
 /// [digest_within] of each of `trees`, with their files read on several threads.
 /// The order of the failures is that of reading one after the other.
 pub(crate) fn digests(trees: &[PathBuf], limit: u64) -> io::Result<Vec<io::Result<[u8; 32]>>> {
+    /// The trees are listed in groups of about this many files, so that the lists
+    /// take a few megabytes and not more with every tree.
+    const GROUP: usize = if cfg!(test) { 8 } else { 20_000 };
+
     enum Entry {
         /// By its number.
         File(usize),
@@ -2250,30 +2263,36 @@ pub(crate) fn digests(trees: &[PathBuf], limit: u64) -> io::Result<Vec<io::Resul
         }
     }
 
-    let mut files = Vec::new();
-    let trees: Vec<_> = (trees.iter())
-        .map(|tree| list(tree.clone(), 0, &mut files))
-        .collect();
-    // Read in small pieces, so they need no memory.
-    let jobs: Vec<_> = (files.iter())
-        .map(|(_, _, work)| Job {
-            work: *work,
-            bytes: 0,
-        })
-        .collect();
-    let digests = threads::each(&jobs, |at| {
-        let (path, depth, _) = &files[at];
-        Ok(digest_within(path, *depth, limit))
-    })?;
-    let mut digests: Vec<_> = digests.into_iter().map(Some).collect();
-    Ok((trees.into_iter())
-        .map(|tree| combine(tree, &mut digests))
-        .collect())
+    let mut done = Vec::with_capacity(trees.len());
+    while done.len() < trees.len() {
+        let (mut files, mut group) = (Vec::new(), Vec::new());
+        for tree in &trees[done.len()..] {
+            group.push(list(tree.clone(), 0, &mut files));
+            if files.len() >= GROUP {
+                break;
+            }
+        }
+        // Read in small pieces, so they need no memory.
+        let jobs: Vec<_> = (files.iter())
+            .map(|(_, _, work)| Job {
+                work: *work,
+                bytes: 0,
+            })
+            .collect();
+        let digests = threads::each(&jobs, |at| {
+            let (path, depth, _) = &files[at];
+            Ok(digest_within(path, *depth, limit))
+        })?;
+        let mut digests: Vec<_> = digests.into_iter().map(Some).collect();
+        done.extend(group.into_iter().map(|tree| combine(tree, &mut digests)));
+    }
+    Ok(done)
 }
 
 /// What copying the object at `tree` takes. One that can't be told needs all the
-/// memory there is, and its copy reports the error.
-#[cfg(target_os = "macos")]
+/// memory there is, and its copy reports the error. So does one with a link at which
+/// [Object] can read a whole file of another object, of any size.
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn copying(tree: &Path) -> Job {
     /// Opening a file takes as long as reading this much.
     const OPEN: u64 = 16 << 10;
@@ -2285,7 +2304,10 @@ pub(crate) fn copying(tree: &Path) -> Job {
         let meta = path.symlink_metadata()?;
         if !meta.is_dir() {
             *work = work.saturating_add(meta.len()).saturating_add(OPEN);
-            *largest = meta.len().max(*largest);
+            *largest = match meta.is_symlink() && is_python_name(path) {
+                true => u64::MAX,
+                false => meta.len().max(*largest),
+            };
             return Ok(());
         }
         for name in directory_names(path)? {

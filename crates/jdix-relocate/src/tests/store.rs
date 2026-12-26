@@ -1589,3 +1589,31 @@ fn digests_on_several_threads() {
         assert_eq!(digests, expected);
     }
 }
+
+/// The check of a linked Python file or cache reads files of other objects whole.
+#[test]
+fn an_object_with_linked_python_files_needs_all_memory() {
+    let tmp = tempfile::tempdir().unwrap();
+    let bytes = |name: &str, link: Option<&str>| {
+        let tree = tmp.path().join(name.replace('/', "-"));
+        let path = tree.join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        match link {
+            Some(target) => symlink(target, path).unwrap(),
+            None => fs::write(path, "1234567890").unwrap(),
+        }
+        // Whatever comes later does not hide it.
+        fs::write(tree.join("z"), "123").unwrap();
+        crate::tree::copying(&tree).bytes
+    };
+    let missing = "/nix/store/missing";
+    assert_eq!(bytes("lib/x.py", None), 30);
+    assert_eq!(bytes("lib/x.so", Some(missing)), 3 * missing.len());
+    for name in [
+        "lib/y.py",
+        "lib/__pycache__",
+        "a/__pycache__/x.cpython-314.pyc",
+    ] {
+        assert_eq!(bytes(name, Some(missing)), usize::MAX, "{name}");
+    }
+}
