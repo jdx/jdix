@@ -14,6 +14,7 @@
 //! directory, see [constants].
 //! Validate the entire archive against the original bytes before mapping a
 //! single path.
+use super::bitcode;
 use super::constants::{self, Text};
 use crate::paths::{Paths, SHORTEST_REFERENCE, next_reference};
 use crate::source::Source;
@@ -30,8 +31,41 @@ pub(super) fn rewrite(bytes: &mut [u8], paths: &Paths) -> io::Result<bool> {
     let Some(first) = next_reference(bytes, 0) else {
         return Ok(false);
     };
-    let texts = split_texts(&*bytes, first.start)?;
-    rewrite_texts(bytes, paths, texts)
+    let checked = checked(&*bytes, first.start)?;
+    if checked.bitcode.is_empty() {
+        return rewrite_texts(bytes, paths, checked.texts);
+    }
+    let old = bytes.to_vec();
+    let result = rewrite_around(bytes, paths, &checked);
+    if result.is_err() {
+        bytes.copy_from_slice(&old);
+    }
+    result
+}
+
+/// Rewrite an archive with members of LLVM bitcode, whose strings have no
+/// separator and may be hidden from a search for bytes.
+fn rewrite_around(bytes: &mut [u8], paths: &Paths, checked: &Checked) -> io::Result<bool> {
+    if !checked.texts.is_empty() {
+        return Err(refused());
+    }
+    let mut changed = false;
+    let mut from = 0;
+    for member in &checked.bitcode {
+        changed |= paths.rewrite(&mut bytes[from..member.start])?;
+        changed |= bitcode::rewrite(&mut bytes[member.clone()], paths)?;
+        from = member.end;
+    }
+    changed |= paths.rewrite(&mut bytes[from..])?;
+    // One could only be left where a member ends.
+    if next_reference(bytes, 0).is_some() {
+        return Err(refused());
+    }
+    Ok(changed)
+}
+
+fn refused() -> io::Error {
+    unsupported("unsupported static archive or store reference outside object strings")
 }
 
 /// Rewrite the paths of an archive, and those of its `texts`.
@@ -67,14 +101,20 @@ fn rewrite_texts(bytes: &mut [u8], paths: &Paths, texts: Vec<Text>) -> io::Resul
 /// holds at most one member's bytes at a time, with a record of each of its
 /// sections, and a record of each member.
 pub(super) fn validate(archive: &(impl Source + ?Sized), first: usize) -> io::Result<()> {
-    split_texts(archive, first).map(drop)
+    checked(archive, first).map(drop)
 }
 
-/// [validate], and return the texts of [constants].
-fn split_texts(archive: &(impl Source + ?Sized), first: usize) -> io::Result<Vec<Text>> {
-    check(archive, first).ok_or_else(|| {
-        unsupported("unsupported static archive or store reference outside object strings")
-    })
+/// What [validate] found that needs more than a search for bytes.
+#[derive(Default)]
+struct Checked {
+    /// The texts of [constants].
+    texts: Vec<Text>,
+    /// The members with LLVM bitcode, which [bitcode] checks.
+    bitcode: Vec<Range<usize>>,
+}
+
+fn checked(archive: &(impl Source + ?Sized), first: usize) -> io::Result<Checked> {
+    check(archive, first).ok_or_else(refused)
 }
 
 /// Whether `bytes` is an ELF relocatable object, which has no segments for the
@@ -264,8 +304,8 @@ fn members<S: Source + ?Sized>(archive: &S) -> Option<(Style, Vec<Member>)> {
     Some((style?, members))
 }
 
-fn check<S: Source + ?Sized>(archive: &S, first: usize) -> Option<Vec<Text>> {
-    let mut texts = Vec::new();
+fn check<S: Source + ?Sized>(archive: &S, first: usize) -> Option<Checked> {
+    let mut checked = Checked::default();
     let (style, members) = members(archive)?;
     let objects: Vec<usize> = members
         .iter()
@@ -286,6 +326,13 @@ fn check<S: Source + ?Sized>(archive: &S, first: usize) -> Option<Vec<Text>> {
             (Kind::Symbols64, _) => symbols::<8>(data, &objects)?,
             (Kind::Ranlib, _) => ranlib(data, &objects)?,
             (Kind::Names, _) => {}
+            // Only an archive read whole is rewritten with such members.
+            (Kind::Object, Style::Gnu)
+                if S::SECTIONS == usize::MAX && data.starts_with(bitcode::MAGIC) =>
+            {
+                checked.bitcode.push(member.data.clone());
+                continue;
+            }
             (Kind::Object, Style::Gnu) => elf_object(data).map(drop)?,
             (Kind::Object, Style::Bsd) => macho_object(data).map(drop)?,
         }
@@ -313,10 +360,10 @@ fn check<S: Source + ?Sized>(archive: &S, first: usize) -> Option<Vec<Text>> {
             for (at, _) in &mut text.parts {
                 *at += member.data.start;
             }
-            texts.push(text);
+            checked.texts.push(text);
         }
     }
-    Some(texts)
+    Some(checked)
 }
 
 // Check that each reference in `bytes` that starts before `end`, from `first`

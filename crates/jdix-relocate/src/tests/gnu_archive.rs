@@ -556,7 +556,7 @@ fn gnu_archive_rejects_unsafe_objects_and_sections() {
         refused(i, one(data));
     }
     // Unsupported members fail even without references of their own.
-    for other in [b"BC\xc0\xde".to_vec(), b"plain text\n".to_vec()] {
+    for other in [b"BC\xc0\xdf".to_vec(), b"plain text\n".to_vec()] {
         refused(
             &other,
             gnu(&[("good.o", elf(ROOT, &[0; 8])), ("other.o", other.clone())]),
