@@ -441,6 +441,81 @@ fn nothing_trusts_it(fx: &Fixture, why: &str, always: bool) {
     }
 }
 
+/// A link to a missing file is no reason if the file would be in the project. For
+/// a flake in a part of a repository or in a worktree, that is all of the
+/// repository or the worktree.
+#[test]
+fn a_link_to_a_missing_file_in_the_project_is_no_reason() {
+    use std::os::unix::fs::symlink;
+    let ran = |fx: &Fixture, args: &str, runs: bool, case: &str| {
+        let out = run_in(fx, Ci, args, None).unwrap();
+        assert_eq!(out.code == "0", runs, "{case}: {}", out.err);
+        assert_eq!(
+            out.err.contains("a link leads to nothing"),
+            !runs,
+            "{case}: {}",
+            out.err
+        );
+        assert_eq!(answer(fx), None, "{case}");
+    };
+    // Not in Git: all files are the source.
+    let fx = project();
+    let link = fx.flake.join("link");
+    for (target, runs) in [("gone", true), ("lib/gone", true), ("../gone", false)] {
+        symlink(target, &link).unwrap();
+        ran(&fx, "env --hook", runs, target);
+        ran(&fx, "dev -- /usr/bin/env", runs, target);
+        fs::remove_file(&link).unwrap();
+    }
+    symlink("gone", &link).unwrap();
+    if let Some(out) = run_in(&fx, Typed, "build .#hello", None) {
+        assert_eq!(out.code, "0", "{}", out.err);
+        assert_eq!(answer(&fx), Some(Answer::Trusted));
+    }
+
+    // A part of a repository, and the same in a linked worktree.
+    let fx = project();
+    let git = |args: &[&str]| {
+        let id = ["-c", "user.name=a", "-c", "user.email=a@example.com"];
+        let out = fx.command("git").args(id).args(args).output().unwrap();
+        assert_success(&out);
+    };
+    let sub = fx.flake.join("sub");
+    fs::create_dir(&sub).unwrap();
+    fs::copy(fx.flake.join("flake.nix"), sub.join("flake.nix")).unwrap();
+    git(&["init", "-q"]);
+    let tree = fx.flake.with_file_name("tree");
+    let part = format!("env --hook path:{}", sub.display());
+    let mut trees = vec![part];
+    for (target, inside) in [("../gone", true), ("../../gone", false)] {
+        symlink(target, sub.join("link")).unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-qm", "x"]);
+        if trees.len() == 1 {
+            git(&["worktree", "add", "-q", tree.to_str().unwrap()]);
+            for file in ["flake.nix", "sub/flake.nix"] {
+                mode(&tree.join(file), 0o600);
+            }
+            trees.push(format!("env --hook path:{}/sub", tree.display()));
+            trees.push(format!("env --hook {}?dir=sub", tree.display()));
+        } else {
+            fs::remove_file(tree.join("sub/link")).unwrap();
+            symlink(target, tree.join("sub/link")).unwrap();
+            git(&["-C", tree.to_str().unwrap(), "add", "-A"]);
+        }
+        for args in &trees {
+            ran(&fx, args, inside, &format!("{args} {target}"));
+        }
+        fs::remove_file(sub.join("link")).unwrap();
+    }
+    // From the worktree into the other one.
+    let into = fx.flake.join("gone");
+    fs::remove_file(tree.join("sub/link")).unwrap();
+    symlink(&into, tree.join("sub/link")).unwrap();
+    git(&["-C", tree.to_str().unwrap(), "add", "-A"]);
+    ran(&fx, &trees[1], false, "the main worktree");
+}
+
 fn refuses_git_files(fx: &Fixture, git: &std::path::Path) {
     for name in ["HEAD", "index"] {
         mode(&git.join(name), 0o666);

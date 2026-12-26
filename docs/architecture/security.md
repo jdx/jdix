@@ -90,6 +90,7 @@ If a project — or any file that controls what `jdix` runs from it — is owned
 
 - A `path:` flake inside a Git repository inherits the repository's trust, so all Git-tracked files in the repo count (untracked files are ignored except those of the flake itself). Write access by another account to any tracked file or directory in a trusted project lets them alter what runs — refuse writable subtrees with `jdix trust --ignore path:<DIR>`.
 - Neither typed commands nor `CI` auto-trust a project owned by another account, your home directory, an ancestor of your home directory, or `/` — explicit `jdix trust` or an interactive prompt is required. (Commands that need no yes, such as `jdix build` inside a container with a different checkout UID, continue to work.)
+- A link counts with everything on the way to its target. If the target doesn't exist, the link is fine as long as the target would be inside the project, in a directory that only you can write to. A link to a missing file anywhere else counts as another account's, because somebody else may be able to create that file.
 - On discovery paths where nothing could trust the project anyway, `jdix` inspects only the files it directly reads, so messages may not list the owner.
 
 ### Grant kinds

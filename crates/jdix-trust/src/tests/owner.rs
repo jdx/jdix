@@ -219,7 +219,7 @@ fn a_link_and_all_it_leads_through_must_be_the_users() {
         fs::remove_file(&flake).unwrap();
     }
     // Nothing certain can be said about these.
-    for to in ["nowhere", "flake.nix"] {
+    for to in ["../../nowhere", "flake.nix"] {
         symlink(to, &flake).unwrap();
         let err = p.check().unwrap_err();
         assert!(matches!(err.why, Why::Unknown(_)), "{err}");
@@ -295,19 +295,16 @@ fn a_repository_in_a_shared_directory_is_no_project() {
     assert_eq!(err.path(), tmp);
 }
 
-/// A file that a tool would read, but that isn't there, is no reason. A link
-/// that leads to nothing is.
+/// A file that a tool would read, but that isn't there, is no reason, with or
+/// without a link on the way.
 #[test]
-fn an_absent_file_behind_a_link_is_skipped() {
+fn a_missing_file_in_the_project_is_skipped() {
     let p = Project::new();
     let real = p.root.join("sub/real");
     fs::create_dir(&real).unwrap();
     mode(&real, 0o755);
     symlink("sub/real", p.root.join("settings")).unwrap();
     symlink("settings", p.root.join("again")).unwrap();
-    symlink("sub/gone", p.root.join("dangling")).unwrap();
-    symlink("sub/gone/deep", p.root.join("deep")).unwrap();
-    symlink("settings/gone", p.root.join("through")).unwrap();
     let check = |file: &str| Check::new(p.me, &p.root).run(None, [file]);
     for file in [
         "settings/none.toml",
@@ -316,19 +313,89 @@ fn an_absent_file_behind_a_link_is_skipped() {
     ] {
         assert_eq!(check(file), Ok(()), "{file}");
     }
-    for file in [
-        "dangling",
-        "dangling/x.toml",
-        "deep",
-        "through",
-        "through/x.toml",
+    let name = p.root.file_name().unwrap().to_str().unwrap();
+    for (link, target) in [
+        ("sub/same", "gone".to_owned()),
+        ("sub/dot", "./gone".into()),
+        ("top", "gone".into()),
+        ("sub/up", "../gone".into()),
+        ("other", "sub/real/gone".into()),
+        ("deep", "sub/gone/deep".into()),
+        ("through", "settings/gone".into()),
+        ("second", "through".into()),
+        ("sub/out-and-back", format!("../../{name}/sub/gone")),
+        ("absolute", p.root.join("sub/gone").display().to_string()),
     ] {
-        assert!(
-            matches!(check(file).unwrap_err().why, Why::Unknown(_)),
-            "{file}"
-        );
+        symlink(&target, p.root.join(link)).unwrap();
+        for file in [link.to_owned(), format!("{link}/x.toml")] {
+            assert_eq!(check(&file), Ok(()), "{file} -> {target}");
+        }
     }
-    // What is there is looked at, also when the file isn't.
+    // What is there is looked at, also when the file isn't: each link, and the
+    // directory that the target would be in.
+    let theirs = |path: &str, as_if| {
+        let other = BTreeMap::from([(p.root.join(path), as_if)]);
+        let accounts = Pretend { me: p.me, other };
+        let err = Check::new(accounts, &p.root).run(None, ["second"]);
+        assert_eq!(err.unwrap_err().path(), p.root.join(path));
+    };
+    for link in ["second", "through", "settings"] {
+        theirs(link, (other(), 0, 0o120_777));
+    }
+    for dir in ["sub", "sub/real"] {
+        theirs(dir, (other(), 0, 0o040_755));
+        theirs(dir, (p.me.uid, 0, 0o040_777));
+        theirs(dir, (p.me.uid, 0, 0o041_777));
+    }
     mode(&real, 0o777);
-    assert_eq!(check("again/none.toml").unwrap_err().why, Why::Writable);
+    for file in ["again/none.toml", "other", "through", "second"] {
+        assert_eq!(check(file).unwrap_err().why, Why::Writable, "{file}");
+    }
+}
+
+/// Another account may be able to create what such a link leads to.
+#[test]
+fn a_link_to_a_missing_file_elsewhere_is_refused() {
+    let p = Project::new();
+    mode(&p.base, 0o755);
+    let away = p.base.join("away");
+    fs::create_dir(&away).unwrap();
+    mode(&away, 0o755);
+    symlink(&away, p.root.join("away")).unwrap();
+    // Its name starts like that of the project.
+    fs::create_dir(p.base.join("app2")).unwrap();
+    mode(&p.base.join("app2"), 0o755);
+    fs::write(p.root.join("file"), "").unwrap();
+    mode(&p.root.join("file"), 0o644);
+    let missing = p.base.file_name().unwrap().to_str().unwrap().to_owned() + "-gone";
+    let link = p.root.join("sub/link");
+    for target in [
+        Path::new("/tmp").join(&missing),
+        Path::new("/").join(&missing),
+        away.join("gone"),
+        "../away/gone".into(),
+        "../../gone".into(),
+        "../../app2/gone".into(),
+        "../../app-gone".into(),
+        // Behind the missing name.
+        "gone/../../..".into(),
+        "gone/../../../away/x".into(),
+        "../gone/../away/x".into(),
+        "gone/../real".into(),
+        // No missing name.
+        "../file/gone".into(),
+        "link".into(),
+    ] {
+        symlink(&target, &link).unwrap();
+        for file in ["sub/link", "sub/link/x.toml"] {
+            let err = Check::new(p.me, &p.root).run(None, [file]).unwrap_err();
+            assert!(matches!(err.why, Why::Unknown(_)), "{target:?}: {err}");
+        }
+        fs::remove_file(&link).unwrap();
+    }
+    // Two that lead to each other.
+    symlink("../sub/link", p.root.join("sub/back")).unwrap();
+    symlink("back", &link).unwrap();
+    let err = Check::new(p.me, &p.root).run(None, ["sub/link"]);
+    assert!(matches!(err.unwrap_err().why, Why::Unknown(_)));
 }
