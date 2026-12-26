@@ -1490,7 +1490,9 @@ fn a_flake_from_the_internet_runs_once() {
     assert!(!stdout(&out).contains("hook-ran"));
 }
 
-/// With the real direnv: `cd` neither asks nor trusts, also on a terminal.
+/// With the real direnv: `cd` neither asks nor trusts, also on a terminal. The tests
+/// look for programs in /usr/bin, where macOS has none and lets nobody install it.
+#[cfg(target_os = "linux")]
 #[test]
 fn an_envrc_never_asks_or_trusts() {
     let fx = project();
