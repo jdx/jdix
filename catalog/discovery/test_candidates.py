@@ -17,6 +17,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from catalog.discovery import acquire_updates, candidates, collect, daily_scan, discover, native_pages, native_plan, plan_jobs, scheduled
 from catalog.discovery.capture import digest
+from catalog.discovery.release import package_hint
 from tools import native_batches
 
 
@@ -1050,6 +1051,36 @@ class Replay(unittest.TestCase):
         output = self.root / "collected-candidates"
         candidates.run(destination, output, self.approved, self.approved_hash)
         self.assertEqual(json.loads((output / "metrics.json").read_bytes())["signed_rows"], 2)
+
+
+class PackageHints(unittest.TestCase):
+    @staticmethod
+    def hint(attr, *, pname=None, name=None, program=None, output="out"):
+        name = name or attr
+        stored = f"{name}-1.2" + ("" if output == "out" else f"-{output}")
+        return package_hint(attr, dict(
+            system="x86_64-linux", pname=pname or attr, name=f"{name}-1.2", version="1.2",
+            outputs={"out": None, output: None}, outputName=output, meta=dict(
+                broken=False, insecure=False, unfree=False, unsupported=False, available=True,
+                mainProgram=program or attr, platforms=["x86_64-linux", "aarch64-darwin"], outputsToInstall=[output],
+            ),
+        ), {stored: {"/nix/store/" + "1" * 32 + "-" + stored}})
+
+    def test_a_different_package_name_needs_its_own_entry(self):
+        hint = self.hint("shellcheck", pname="ShellCheck", output="bin")
+        self.assertEqual((hint["name"], hint["output"], hint["program"]), ("shellcheck-1.2", "bin", "shellcheck"))
+        for attr, pname, name in (
+            ("shellcheck", "SHELLCHECK", None), ("shellcheck", "ShellCheck", "ShellCheck"),
+            ("shellcheck", "ShellCheck", "other"), ("other", "Other", None), ("other", "ShellCheck", "shellcheck"),
+        ):
+            with self.subTest(attr=attr, pname=pname, name=name), self.assertRaisesRegex(ValueError, "name_mismatch"):
+                self.hint(attr, pname=pname, name=name)
+
+    def test_the_synthesizer_helm_is_held(self):
+        # Its program is helm too, so every other check would accept it.
+        with self.assertRaisesRegex(ValueError, "held_name"):
+            self.hint("helm")
+        self.assertEqual(self.hint("kubernetes-helm", program="helm")["program"], "helm")
 
 
 if __name__ == "__main__":
