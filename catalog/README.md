@@ -92,9 +92,71 @@ Apple Silicon rows, waits for publishing to end, since a new commit on main
 aborts it, and turns on auto-merge, which waits for Buildkite. The next
 publish signs the new pins. To stop a bump, close its PR or turn off its
 auto-merge. If a check fails, the PR stays open and blocks later proposals
-until someone merges or closes it. All other proposals, including new
-tools, wait for a person: review the source revision, version, output and
-store path before merging.
+until someone merges or closes it.
+
+New tools can also merge without a person reading each one. A maintainer
+[dispatches a list](discovery/README.md#propose-a-list-of-tools), and the run
+opens one PR that merges itself if all of this holds:
+
+- The repository variable `NIX_NEW_TOOLS_MERGE` is `true`. It is unset by
+  default. Delete it to stop later runs from merging. For a run that has
+  already started, also close its PR or cancel the run.
+- After the PR is open, Linux and Apple Silicon install its rows again on new
+  machines, with the installer that main has then. Only the result that GitHub
+  records for these jobs counts, never a file from a job that installed
+  something. No job starts the programs.
+- Another job, which installs nothing, works out every new row again from the
+  live nixpkgs release, Hydra and the binary cache ([`merge.py`](merge.py)). The
+  release must be 3 to 30 days old.
+- The PR adds exactly the listed tools and changes no approved one, and it
+  changes no file but `catalog/review.json`.
+- No more tools enter the index in 24 hours than the maximum below. Tools merged
+  by hand count too, and so do tools that were removed again.
+- Buildkite passes on the PR within 20 minutes.
+
+The run then merges at once. It never leaves an auto-merge armed. It waits for a
+running `nix-index` run to finish first, because publishing aborts when main moves. If a
+check fails or is over an hour old by then, the PR stays open for a person. The
+same goes if anyone closed the PR before, even if it is open again, if it no longer
+targets main, or if main has changed anything but `docs/` since the recheck. The run
+looks at all of this right before it merges. A change in the seconds between the two
+isn't noticed.
+
+The merge uses the workflow's own token, so GitHub starts no Actions workflow
+for that push to main. Buildkite builds such pushes too. `release-plz`, `perf` and
+`link-discussions` run at the next other push, and the daily `nix-index` run
+publishes the rows.
+
+### How many tools a day
+
+The maximum is `MAX_TOOLS` in [`listed.py`](discovery/listed.py). It never goes
+up by itself. Each step up is a small PR that changes this constant and lists
+the numbers of the days before it.
+
+| Tools in 24 hours | Next step after | Needed first |
+|---|---|---|
+| 25 | 3 days with merged lists | |
+| 100 | 5 days with merged lists | main and `verify-macos` install only changed rows and a sample; an unavailable package no longer stops publishing |
+| 250 | | a higher limit than 8,192 objects in `refresh.py`; the install jobs split over more machines; more time for the `recheck` job |
+
+The days count only if none of these stop rules was hit:
+
+- More than 25% of the installs fail, or a tool fails that passed before.
+- Installing new tools takes more than 90 Mac minutes in a day, both installs
+  before the merge together.
+- The index reaches 80% of one of the publisher's limits.
+- Publishing takes more than 15 minutes.
+- A client's lookup gets more than 20% slower.
+
+After a hit, go back one step, find the cause and count the days again from the
+start. Never weaken a check to add tools faster.
+
+250 follows from the Mac minutes: about 10 seconds for each tool, and each one
+is installed twice before the merge, so 250 tools take up to 85 minutes.
+
+These checks show where a package comes from and that it installs. They don't
+show that its authors mean well. All other proposals wait for a person: review
+the source revision, version, output and store path before merging.
 The signing job verifies the rows against the digest on green `main`. Failed
 discovery leaves those approvals in place and does not prevent renewal.
 If main's Buildkite build has not finished when a job needs it, the job waits

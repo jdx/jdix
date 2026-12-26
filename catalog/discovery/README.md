@@ -465,6 +465,9 @@ Main may move on during the run if the new commits change only `docs/`, `src/`,
 `test/`, `tests/`, Markdown files at the root and crates that the catalog CLI
 isn't built from. After any other change, dispatch the list again. Never rerun the old run.
 
+The PR waits for a person until the repository variable `NIX_NEW_TOOLS_MERGE` is
+`true`. Then it can merge itself, as described in the [catalog guide](../README.md).
+
 A tool whose program or package has another name needs an entry first: in
 `CHECKER_PROGRAMS` in `tools/native_batches.py` and `check_bin` in
 `examples/check_platform.rs`, or in `PNAMES` in `release.py`. Add its release

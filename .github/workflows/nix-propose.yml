@@ -107,6 +107,13 @@ jobs:
       # Keep every pending run; never let one replace another's dispatch.
       queue: max
     environment: nix-index
+    # This job installs nothing, so the later jobs can rely on these.
+    outputs:
+      number: ${{ steps.open.outputs.number }}
+      head: ${{ steps.open.outputs.head }}
+      review: ${{ steps.bundle.outputs.review }}
+      release: ${{ steps.select.outputs.release }}
+      main: ${{ steps.main.outputs.main }}
     permissions:
       actions: read
       checks: read
@@ -145,7 +152,10 @@ jobs:
         if: fromJSON(steps.select.outputs.added || '0') > 0
         run: /usr/bin/python3 -B -m catalog.discovery.propose_new budget "$RUNNER_TEMP/proposal/proposed.json"
       - name: Bundle the proposed rows and describe them
+        id: bundle
         if: fromJSON(steps.select.outputs.added || '0') > 0
+        env:
+          PROPOSAL_MERGES: ${{ inputs.tools != '' && vars.NIX_NEW_TOOLS_MERGE == 'true' }}
         run: |
           "$CATALOG_CLI" catalog bundle-rows "$RUNNER_TEMP/candidate" "$RUNNER_TEMP/proposal/proposed.json"
           before=$(jq -er .sha256 catalog/review.json)
@@ -153,6 +163,7 @@ jobs:
           python3 -B -m catalog.discovery.propose_new body "$RUNNER_TEMP/proposal/report.json" "$before" "$after" \
             >"$RUNNER_TEMP/body.md"
           cat "$RUNNER_TEMP/body.md" >>"$GITHUB_STEP_SUMMARY"
+          echo "review=$(jq -c . "$RUNNER_TEMP/candidate/review.json")" >>"$GITHUB_OUTPUT"
       - name: Require green main before exposing the bucket credential
         if: fromJSON(steps.select.outputs.added || '0') > 0
         env:
@@ -170,6 +181,7 @@ jobs:
           python3 -B -m catalog.rows ensure "$CATALOG_CLI"
           python3 -B -m catalog.rows stage "$CATALOG_CLI" "$RUNNER_TEMP/candidate"
       - name: Open one proposal for review
+        id: open
         if: fromJSON(steps.select.outputs.added || '0') > 0
         env:
           # A PR opened with GITHUB_TOKEN would not trigger the normal checks.
@@ -180,3 +192,154 @@ jobs:
           PROPOSAL_LISTED: ${{ inputs.tools != '' }}
           PROPOSAL_BODY: ${{ runner.temp }}/body.md
         run: bash catalog/propose.sh
+      - name: Name the commit of main that the new checks start from
+        id: main
+        if: steps.open.outputs.number != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          main=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)
+          [[ $main =~ ^[0-9a-f]{40}$ ]]
+          echo "main=$main" >>"$GITHUB_OUTPUT"
+
+  # The jobs below let a listed proposal merge itself. They run only while the
+  # repository variable NIX_NEW_TOOLS_MERGE is 'true'. The machines that
+  # installed the packages in `verify` could have been compromised by one, so
+  # nothing from them counts: both platforms install the proposed rows again
+  # on new machines, and only GitHub's own result of each job is used.
+  reinstall:
+    needs: propose
+    if: >-
+      !cancelled() && github.ref == 'refs/heads/main' && inputs.tools != '' &&
+      vars.NIX_NEW_TOOLS_MERGE == 'true' &&
+      needs.propose.result == 'success' && needs.propose.outputs.number != ''
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-latest, xcode-27]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The installer that main has now, not the one this run started with.
+          # `recheck` uses the same commit, and `merge` compares main with it.
+          ref: ${{ needs.propose.outputs.main }}
+          persist-credentials: false
+      - name: Install exactly the proposed rows and a sample, without executing them
+        env:
+          REVIEW: ${{ needs.propose.outputs.review }}
+        run: |
+          printf '%s\n' "$REVIEW" >catalog/review.json
+          bash catalog/check-platform.sh --since HEAD
+
+  recheck:
+    # Installs nothing and reads no artifact. Works out again from public
+    # sources that the rows belong to a current nixpkgs release, and that the
+    # proposal only adds the listed tools within the daily maximum.
+    needs: propose
+    if: >-
+      !cancelled() && github.ref == 'refs/heads/main' && inputs.tools != '' &&
+      vars.NIX_NEW_TOOLS_MERGE == 'true' &&
+      needs.propose.result == 'success' && needs.propose.outputs.number != ''
+    runs-on: ubuntu-latest
+    # Up to 20 of these minutes can go to waiting for Buildkite.
+    timeout-minutes: 45
+    outputs:
+      checked: ${{ steps.recheck.outputs.checked }}
+    permissions:
+      checks: read
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.propose.outputs.main }}
+          persist-credentials: false
+      - run: /usr/bin/python3 -c 'import cryptography' || sudo apt-get install -y python3-cryptography
+      - name: Work out the proposed rows again, then wait for Buildkite
+        id: recheck
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TOOLS: ${{ inputs.tools }}
+          REVIEW: ${{ needs.propose.outputs.review }}
+          RELEASE: ${{ needs.propose.outputs.release }}
+          HEAD: ${{ needs.propose.outputs.head }}
+        run: |
+          cli=$(python3 -B -m catalog.build)
+          /usr/bin/python3 -B -m catalog.merge "$cli"
+
+  merge:
+    needs: [propose, reinstall, recheck]
+    if: >-
+      !cancelled() && github.ref == 'refs/heads/main' && inputs.tools != '' &&
+      vars.NIX_NEW_TOOLS_MERGE == 'true' && needs.propose.result == 'success' &&
+      needs.reinstall.result == 'success' && needs.recheck.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    # Publishing aborts if main advances. In the group of the nix-index
+    # workflow, this waits for a running publish, and none starts meanwhile.
+    concurrency:
+      group: nix-index
+      cancel-in-progress: false
+      queue: max
+    # Main requires Buildkite's `final` and no review, so this token could
+    # write more than this merge. So the job checks out nothing, runs no code
+    # from the repository and holds no secret. The token expires with the job.
+    permissions:
+      actions: read
+      checks: read
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Merge the listed tools now, or leave the pull request open
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NUMBER: ${{ needs.propose.outputs.number }}
+          HEAD: ${{ needs.propose.outputs.head }}
+          CHECKED: ${{ needs.recheck.outputs.checked }}
+          ENABLED: ${{ vars.NIX_NEW_TOOLS_MERGE }}
+        # Never --auto: an armed merge could happen much later, on old checks.
+        # GitHub refuses this merge if the pull request is closed, has another
+        # head or lacks Buildkite's final check.
+        shell: bash
+        run: |
+          stay() { echo "The pull request stays open: $1" >&2; exit 1; }
+          api() { gh api "repos/$GITHUB_REPOSITORY/$1"; }
+          [[ $ENABLED == true ]] || stay "merging new tools is switched off"
+
+          # Every check counts for an hour from the time GitHub recorded for it.
+          jobs=$(api "actions/runs/$GITHUB_RUN_ID/jobs?filter=latest&per_page=100")
+          final=$(api "commits/$HEAD/check-runs?check_name=final&filter=latest")
+          oldest=$(jq -rn --slurpfile jobs <(echo "$jobs") --slurpfile final <(echo "$final") '
+            [$jobs[0].jobs[] | select(.name == "recheck" or (.name | startswith("reinstall (")))] as $own
+            | [$final[0].check_runs[]
+               | select(.app.id == 805657 and .name == "final" and .head_sha == env.HEAD)] as $build
+            | if ($own | length) == 3 and ($build | length) == 1
+                 and all(($own + $build)[]; .conclusion == "success")
+              then [($own + $build)[].completed_at | fromdate] | min else 0 end')
+          fresh() { (($(date +%s) < oldest + 3600)) || stay "a check is missing or over an hour old"; }
+          fresh
+
+          # Whoever closed it meant to stop it, even if it is open again.
+          api "issues/$NUMBER/events?per_page=100" |
+            jq -e 'length < 100 and all(.[]; .event != "closed" and .event != "reopened")' >/dev/null ||
+            stay "someone closed it before"
+
+          # Last, so that as little time as possible is left before the merge:
+          # since the recheck, only documentation may have changed on main.
+          main=$(api git/ref/heads/main | jq -r .object.sha)
+          api "compare/$CHECKED...$main" | jq -e '
+            (.status == "identical" or .status == "ahead") and (.files | length) < 300
+              and all(.files[] | .filename, (.previous_filename // empty); startswith("docs/"))' >/dev/null ||
+            stay "main changed more than docs/ since the recheck"
+          # Rows that were added and removed again leave no difference.
+          rows() { api "commits?sha=$1&path=catalog/review.json&per_page=1" | jq -er '.[0].sha'; }
+          before=$(rows "$CHECKED")
+          after=$(rows "$main")
+          [[ $before == "$after" ]] || stay "main changed the approved rows since the recheck"
+          # The merge goes to whatever branch the pull request targets by now.
+          api "pulls/$NUMBER" | jq -e '.base.ref == "main"' >/dev/null || stay "it no longer targets main"
+          fresh
+          gh pr merge "$NUMBER" --repo "$GITHUB_REPOSITORY" --squash --match-head-commit "$HEAD"

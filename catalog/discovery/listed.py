@@ -24,6 +24,8 @@ from catalog.discovery.discover import SYSTEMS, require
 from catalog.discovery.release import BASE, RELEASE
 
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_+-]{0,63}")
+# The most new tools in one list, and in any 24 hours without a person. When
+# this may go up is in catalog/README.md, "How many tools a day".
 MAX_TOOLS = 25
 # Leave nixpkgs time to notice and revert a bad change before we follow it.
 MIN_AGE = 3 * 86400
@@ -41,12 +43,14 @@ def names(text):
     return sorted(tools)
 
 
-def aged(inputs, now):
-    """Require that the pinned nixpkgs commit is old enough for new tools."""
+def aged(inputs, now, oldest=None):
+    """Require that the pinned nixpkgs commit is old enough for new tools, and not older than `oldest` seconds."""
     commit = decode(read(inputs / "commit.json", 128 << 10))
     made = datetime.fromisoformat(commit["committer"]["date"].replace("Z", "+00:00")).timestamp()
     ready = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(made + MIN_AGE))
     require(made + MIN_AGE <= now, f"the nixpkgs release is less than {MIN_AGE // 86400} days old; try again after {ready}")
+    require(oldest is None or now <= made + oldest, f"the nixpkgs release is {int(now - made) // 86400} days old, and new "
+            f"tools need one of at most {int(oldest or 0) // 86400} days; if there is no newer one, the channel is stuck")
 
 
 def refuse(problems):

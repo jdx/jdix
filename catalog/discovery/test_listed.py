@@ -259,7 +259,7 @@ class Workflow(unittest.TestCase):
         self.native = (ROOT / propose_new.WORKFLOW).read_text()
 
     def test_only_the_proposing_job_has_a_credential(self):
-        self.assertEqual(list(self.jobs), ["collect", "verify", "propose"])
+        self.assertEqual(list(self.jobs), ["collect", "verify", "propose", "reinstall", "recheck", "merge"])
         self.assertIn("\npermissions: {}\n", self.head)
         for name in ("collect", "verify"):
             for word in ("secrets", "environment:", "write"):
