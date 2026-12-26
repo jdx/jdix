@@ -228,6 +228,7 @@ mod native {
     fn check_bin(row: &Resolution, output: &Path, prefix: &Path) -> Result<()> {
         let name = match row.tool.as_str() {
             "miller" => "mlr",
+            "ripgrep" => "rg",
             "yq-go" => "yq",
             tool => tool,
         };
@@ -986,6 +987,27 @@ mod native {
             fs::write(&bin, contents)?;
             fs::set_permissions(&bin, fs::Permissions::from_mode(mode))?;
             Ok(dir)
+        }
+
+        #[test]
+        fn looks_for_the_program_of_the_tool() -> Result<()> {
+            let mut file = elf(false)?;
+            let mut contents = Vec::new();
+            io::Seek::rewind(&mut file)?;
+            file.read_to_end(&mut contents)?;
+            for (tool, program) in [("miller", "mlr"), ("ripgrep", "rg"), ("yq-go", "yq")] {
+                let dir = installed(&contents, 0o555)?;
+                let prefix = dir.path().join("p0").canonicalize()?;
+                let bin = prefix.join("out/bin");
+                let mut row = fixture();
+                row.system = "x86_64-linux".into();
+                row.tool = tool.into();
+                fs::rename(bin.join("demo"), bin.join(tool))?;
+                assert!(check_bin(&row, &prefix.join("out"), &prefix).is_err());
+                fs::rename(bin.join(tool), bin.join(program))?;
+                check_bin(&row, &prefix.join("out"), &prefix)?;
+            }
+            Ok(())
         }
 
         #[test]

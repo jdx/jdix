@@ -237,7 +237,8 @@ class BatchTests(unittest.TestCase):
             miller = dict(record("miller"), program="mlr")
             yq = dict(record("yq-go"), program="yq")
             ripgrep = dict(record("ripgrep"), program="rg")
-            for candidate in (miller, yq, ripgrep):
+            unknown = dict(record("unknown"), program="other")
+            for candidate in (miller, yq, ripgrep, unknown):
                 attr = candidate["resolution"]["attr"]
                 name = f"shards/{SYSTEM}/{sha(attr.encode())[:2]}.json"
                 files[name] = write(name, [dict(row, attr=attr, resolution=candidate["resolution"], program=candidate["program"])])
@@ -246,8 +247,8 @@ class BatchTests(unittest.TestCase):
                 dict(format="mise-pkg-candidates-v1", approved=False, files=files),
             )
             records = sorted(candidates(tree, manifest, SYSTEM), key=lambda record: record["resolution"]["attr"])
-            self.assertEqual(records, [miller, expected, yq])
-            review = dict(resolution=ripgrep["resolution"], program=ripgrep["program"])
+            self.assertEqual(records, [miller, ripgrep, expected, yq])
+            review = dict(resolution=unknown["resolution"], program=unknown["program"])
             with self.assertRaisesRegex(ValueError, "reviewed row does not match a complete candidate"):
                 reviewed_records(records, [review])
             self.assertEqual(list(candidates(tree, manifest, "aarch64-darwin")), [])

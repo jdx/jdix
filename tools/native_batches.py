@@ -13,7 +13,7 @@ from pathlib import Path
 MAX_NARINFO_BYTES = 64 * 1024
 MAX_REVIEW_BYTES = 16 * 1024 * 1024
 # Match check_bin in examples/check_platform.rs.
-CHECKER_PROGRAMS = {"miller": "mlr", "yq-go": "yq"}
+CHECKER_PROGRAMS = {"miller": "mlr", "ripgrep": "rg", "yq-go": "yq"}
 STORE_PATH = re.compile(
     r"/nix/store/([0123456789abcdfghijklmnpqrsvwxyz]{32})-[a-zA-Z0-9+._?=-]{1,211}"
 )
