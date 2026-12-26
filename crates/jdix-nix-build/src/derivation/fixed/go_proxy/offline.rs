@@ -287,7 +287,7 @@ impl crate::LocalFlake {
     pub fn reviewed_go_modules(&self, expected: [u8; 32]) -> Result<Vec<String>, BuildError> {
         use jdix_store::source::{Entry, LargeSource};
 
-        let source = LargeSource::verify(self.read_nar()?, self.nar_hash())?;
+        let source = LargeSource::verify(self.try_nar()?, self.nar_hash())?;
         let Some((_, Entry::Regular { contents, .. })) =
             source.read_dir("")?.find(|(name, _)| *name == b"go.sum")
         else {

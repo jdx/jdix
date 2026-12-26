@@ -19,7 +19,7 @@ fn local_package_uses_only_the_selected_snapshot() {
     fs::write(root.join(".env"), b"excluded").unwrap();
     let snapshot = LocalFlake::snapshot(root, |path| path != Path::new(".env")).unwrap();
     let expected = nar_from_files([("flake.nix", flake.as_slice(), false)]).unwrap();
-    assert_eq!(snapshot.nar(), expected);
+    assert_eq!(snapshot.try_nar().unwrap(), expected);
     assert_eq!(snapshot.nar_hash(), nar_hash(&expected));
     dir.close().unwrap();
     let fresh = LargeSource::verify(&expected, snapshot.nar_hash()).unwrap();
@@ -102,7 +102,7 @@ fn nested_flake_selects_its_lock_and_shares_the_source_root() {
         fs::write(root.join(name), contents).unwrap();
     }
     let snapshot = LocalFlake::snapshot_at(root, "sub", |_| true).unwrap();
-    let verified = LargeSource::verify(snapshot.nar(), snapshot.nar_hash()).unwrap();
+    let verified = LargeSource::verify(snapshot.try_nar().unwrap(), snapshot.nar_hash()).unwrap();
     let root_path = verified.source_path().unwrap();
     dir.close().unwrap();
     let inputs = snapshot.fetch(no_network).unwrap();
@@ -165,7 +165,7 @@ fn nested_flake_selection_requires_the_named_directory() {
 
     let snapshot = LocalFlake::snapshot_at(root, "sub/nested", |_| true).unwrap();
     let inputs = snapshot.fetch(no_network).unwrap();
-    let verified = LargeSource::verify(snapshot.nar(), snapshot.nar_hash()).unwrap();
+    let verified = LargeSource::verify(snapshot.try_nar().unwrap(), snapshot.nar_hash()).unwrap();
     for alias in ["alias/nested", "leaf"] {
         let local = LocalFlake::snapshot_at(root, alias, |_| true);
         let direct = resolve_installable_at(
@@ -326,7 +326,10 @@ fn gitlinks_obey_root_relative_selection_for_nested_flakes() {
         .unwrap()
     };
     let missing = LocalFlake::snapshot_at(root, "app", |_| true).unwrap();
-    assert_eq!(snapshot(true).nar(), missing.nar());
+    assert_eq!(
+        snapshot(true).try_nar().unwrap(),
+        missing.try_nar().unwrap()
+    );
     fs::create_dir(root.join("module")).unwrap();
     let expected = LocalFlake::snapshot_at(root, "app", |_| true).unwrap();
     fs::remove_dir(root.join("module")).unwrap();
@@ -334,15 +337,22 @@ fn gitlinks_obey_root_relative_selection_for_nested_flakes() {
     assert_ne!(
         LocalFlake::snapshot_at(root, "app", |_| true)
             .unwrap()
-            .nar(),
-        expected.nar()
+            .try_nar()
+            .unwrap(),
+        expected.try_nar().unwrap()
     );
-    assert_eq!(snapshot(false).nar(), missing.nar());
-    assert_eq!(snapshot(true).nar(), expected.nar());
+    assert_eq!(
+        snapshot(false).try_nar().unwrap(),
+        missing.try_nar().unwrap()
+    );
+    assert_eq!(
+        snapshot(true).try_nar().unwrap(),
+        expected.try_nar().unwrap()
+    );
     fs::remove_file(root.join("module")).unwrap();
     symlink("app", root.join("module")).unwrap();
     let selected = snapshot(true);
-    assert_eq!(selected.nar(), expected.nar());
+    assert_eq!(selected.try_nar().unwrap(), expected.try_nar().unwrap());
     assert!(LocalFlake::snapshot_at_with_gitlinks(root, "module", |_| true, &gitlinks).is_err());
     selected
         .closure(

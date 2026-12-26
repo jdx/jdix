@@ -745,7 +745,7 @@ fn root_nar(args: &[String]) -> Value {
     };
     match git_snapshot(git) {
         Ok(root) => {
-            fs::write(out, root.nar()).unwrap();
+            fs::write(out, root.try_nar().unwrap()).unwrap();
             json!({"status": "ok", "root_nar_hash": root.nar_hash()})
         }
         Err(err) => error_json("snapshot", &err),

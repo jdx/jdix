@@ -527,7 +527,7 @@ pub fn open(report: &dyn Reporter, warn_dirty: bool, flake: &FlakeRef) -> Result
         if jdix_store::source::canonical_nar_hash(&expected).as_deref() != Some(found) {
             return Err(printable(Error::msg(format!(
                 "NAR hash mismatch in '{}': expected '{expected}', got '{found}'",
-                flake.url()
+                redact::url(&flake.url())
             ))));
         }
     }
