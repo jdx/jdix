@@ -164,6 +164,16 @@ description = "Run the store and build tests as on macOS 15, which refuses to re
 env = { JDIX_TEST_REFUSE_SEALED_RENAMES = "1" }
 run = "cargo nextest run --workspace --all-features --locked -E 'package(jdix-core) + package(jdix-store) + package(jdix-env) + package(jdix-nix-build) + package(jdix-lib)'"
 
+[tasks."test:root"]
+description = "Run the tests that do something only for root, and what checks its setup, after test:cargo"
+# One command per test, as nextest fails if a filter matches nothing.
+run = [
+  "cargo nextest run --workspace --all-features --locked -E 'test(=tests::answer::unix::a_refusal_counts_in_another_accounts_store)'",
+  "cargo nextest run --workspace --all-features --locked -E 'test(=tests::answer::unix::a_refusal_is_not_read_from_a_device)'",
+  "cargo nextest run --workspace --all-features --locked -E 'test(=sandbox::bwrap::nodes::tests::own_devices_work_and_cannot_be_changed)'",
+  "cargo nextest run --workspace --all-features --locked -E 'test(=sandbox::bwrap::tests::a_required_setup_is_complete)'",
+]
+
 [tasks."test:json-order"]
 description = "Check that texts have sorted keys in a program that enables serde_json/preserve_order"
 # mise enables it, and Cargo then uses it for jdix too. The feature is only named

@@ -215,6 +215,15 @@ if [[ $task == lint ]]; then
   fetch_refs '+refs/tags/v*:refs/tags/v*'
 fi
 
+case $(uname -s):$task in
+  # A test that lacks something here fails instead of stopping early.
+  Darwin:test:cargo) export JDIX_TEST_REQUIRE_SETUP=1 ;;
+  Linux:test)
+    echo "+++ The tests that need a build sandbox do nothing here"
+    echo "This container's seccomp filter refuses pivot_root, which Bubblewrap needs. These tests run in .github/workflows/linux-tests.yml."
+    ;;
+esac
+
 status=0
 echo "+++ mise run $task"
 mise run "$task" ${args[@]+"${args[@]}"} || status=$?

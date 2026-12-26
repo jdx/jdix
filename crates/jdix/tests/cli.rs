@@ -677,11 +677,13 @@ fn signed_copy(program: &str) -> Vec<u8> {
 }
 
 fn sandbox_shell() -> Option<Vec<u8>> {
-    if !matches!(
-        jdix_nix_build::check_sandbox(),
-        Ok(jdix_nix_build::SandboxCheck::Verified)
-    ) {
-        support::skipped("no build sandbox");
+    let reason = match jdix_nix_build::check_sandbox() {
+        Ok(jdix_nix_build::SandboxCheck::Verified) => None,
+        Ok(other) => Some(format!("{other:?}")),
+        Err(err) => Some(err.to_string()),
+    };
+    if let Some(reason) = reason {
+        support::skipped(&format!("no build sandbox: {reason}"));
         return None;
     }
     #[cfg(target_os = "macos")]
@@ -2195,8 +2197,11 @@ fn programs_behind_a_system_link_are_not_the_packages() {
             command
         };
         let started = bwrap("/var/lib/cups/hello").output();
-        if !started.is_ok_and(|out| stdout(&out) == "the host\n") {
-            support::skipped("no Bubblewrap");
+        if !started
+            .as_ref()
+            .is_ok_and(|out| stdout(out) == "the host\n")
+        {
+            support::skipped(&format!("no Bubblewrap: {started:?}"));
             return;
         }
         for args in [
