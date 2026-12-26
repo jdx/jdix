@@ -397,6 +397,15 @@ const CONFIGD: &str = r#"(allow mach-lookup (global-name "com.apple.SystemConfig
 const PARENT_NAMES: &str = r#"(allow file-read-data (literal "/private") (literal "/private/tmp"))
 "#;
 
+/// `/etc` is a link to `private/etc`. Without this, a file that is missing below
+/// `/etc` gives "Operation not permitted" instead of "No such file", and
+/// programs that look for an optional file there, such as jj for
+/// `/etc/gitconfig`, stop. Following the link needs only its metadata. Nothing
+/// below it opens, and the folder can't be listed. Which names exist there was
+/// visible before, through `/private/etc`.
+const ETC_LINK: &str = r#"(allow file-read-metadata (literal "/etc"))
+"#;
+
 /// Lets a store-path build follow three links in `/dev`. They lead to
 /// `/dev/fd/0` to `/dev/fd/2`, the build's own descriptors, which [BASE] opens. A
 /// link needs only its metadata for that. The other names in `/dev` stay closed.
@@ -559,7 +568,8 @@ pub(crate) fn isolate_command(
 /// ancestors may be links, such as `/tmp` for `/private/tmp`. Resolving one
 /// needs its metadata. `/dev/stdin` and the like work, see [STREAMS]. With `host_shell`, the host's `/bin/sh` works too,
 /// and with `configd`, the system configuration service. Without `network`,
-/// it may list `/private` and `/tmp`, see [PARENT_NAMES], and `physical`, the
+/// it may follow the link `/etc`, see [ETC_LINK], and list `/private` and
+/// `/tmp`, see [PARENT_NAMES], and `physical`, the
 /// canonical private store directory. That one is made for this build and
 /// holds `read`, the outputs and two files of the executor, which stay closed.
 /// The rule is for the path, so a process that outlives its build could also
@@ -590,6 +600,7 @@ pub(crate) fn isolate_store_command(
         }
     } else {
         rules.push_str(PARENT_NAMES);
+        rules.push_str(ETC_LINK);
     }
     let shared = read.iter().any(|path| path.starts_with(STORE));
     let comparisons = &Compare::ALL[..if shared { 1 } else { 3 }];
@@ -1535,6 +1546,58 @@ pub(crate) mod tests {
             assert!(output.status.success(), "{output:?}");
             // `/dev/null` is open for reading only here.
             assert_eq!(String::from_utf8(output.stdout).unwrap(), "done\n");
+        }
+    }
+
+    #[test]
+    fn builds_miss_absent_files_in_etc_and_read_no_others() {
+        assert_eq!(ETC_LINK, "(allow file-read-metadata (literal \"/etc\"))\n");
+        for name in ["passwd", "hosts", "ssl"] {
+            let path = Path::new("/private/etc").join(name);
+            assert!(path.symlink_metadata().is_ok(), "no {name} on this macOS");
+        }
+        let script = r#"
+            tell() {
+                case "$1" in
+                *"No such file"*) echo "$2: missing" ;;
+                *"not permitted"*) echo "$2: refused" ;;
+                *) echo "$2: works" ;;
+                esac
+            }
+            for path in etc/jdix-test-missing etc/passwd etc/ssl/jdix-test-missing; do
+                for path in "/$path" "/private/$path"; do
+                    tell "$(cat "$path" 2>&1 >/dev/null || :)" "read $path"
+                    tell "$(ls -ld "$path" 2>&1 >/dev/null || :)" "stat $path"
+                done
+            done
+            for path in /etc/ /private/etc /private/etc/ /etc/ssl/; do
+                tell "$(ls "$path" 2>&1 >/dev/null || :)" "list $path"
+            done
+            tell "$(cat /etc/hosts 2>&1 >/dev/null || :)" "read /etc/hosts"
+            tell "$(ls -ld /private/etc 2>&1 >/dev/null || :)" "stat /private/etc"
+            readlink /etc
+        "#;
+        // Only the network rules also open the details of the folder.
+        for (network, more) in [(false, "refused"), (true, "works")] {
+            let output = run_with_streams(network, Stdio::null(), script);
+            assert!(output.status.success(), "{output:?}");
+            let mut expected = String::new();
+            for (path, answer) in [
+                ("etc/jdix-test-missing", "missing"),
+                ("etc/passwd", "refused"),
+                ("etc/ssl/jdix-test-missing", "missing"),
+            ] {
+                for path in [format!("/{path}"), format!("/private/{path}")] {
+                    expected += &format!("read {path}: {answer}\nstat {path}: {answer}\n");
+                }
+            }
+            for path in ["/etc/", "/private/etc", "/private/etc/", "/etc/ssl/"] {
+                expected += &format!("list {path}: refused\n");
+            }
+            expected +=
+                &format!("read /etc/hosts: {more}\nstat /private/etc: {more}\nprivate/etc\n");
+            let stdout = String::from_utf8(output.stdout).unwrap();
+            assert_eq!(stdout, expected, "network: {network}");
         }
     }
 
