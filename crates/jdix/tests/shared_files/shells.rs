@@ -431,7 +431,10 @@ fn env_leaves_a_universal_variable_of_fish_alone() {
         command.output()
     };
     if run("true", None).is_err() {
-        crate::support::skipped("no fish");
+        // The Mac that runs CI has none.
+        if !cfg!(target_os = "macos") {
+            crate::support::skipped("no fish");
+        }
         return;
     }
     let shown = |script: &str, inherited: Option<&str>| {
