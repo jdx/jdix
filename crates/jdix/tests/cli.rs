@@ -1311,7 +1311,7 @@ fn a_failing_substituter_passes_to_the_next() {
 }
 
 /// Add `multi`, with outputs `out` and `dev`, and the fixed-output `src`
-/// to the fixture's flake.
+/// to the fixture's flake. The names are long for the reason given in [support].
 fn more_packages(fx: &Fixture) {
     let path = fx.flake.join("flake.nix");
     let text = fs::read_to_string(&path).unwrap();
@@ -1320,7 +1320,7 @@ fn more_packages(fx: &Fixture) {
             "      fail = mk",
             r#"      multi = mk "multi-${hello.name}" { outputs = [ "out" "dev" ]; };
       src = derivation {
-        name = "src";
+        name = "${hello.name}-src";
         inherit system;
         builder = "/bin/sh";
         __structuredAttrs = true;
@@ -1461,7 +1461,7 @@ fn add_downloads(fx: &Fixture, count: usize) -> Vec<String> {
         .map(|name| {
             format!(
                 r#"      {name} = derivation {{
-        name = "{name}";
+        name = "${{hello.name}}-{name}";
         inherit system;
         builder = "/bin/sh";
         __structuredAttrs = true;

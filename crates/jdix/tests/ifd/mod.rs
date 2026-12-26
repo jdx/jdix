@@ -972,7 +972,7 @@ fn a_source_that_evaluation_reads_comes_from_the_cache_first() {
             &fx,
             "      fail = mk",
             r#"      src = derivation {
-        name = "src";
+        name = "${hello.name}-src";
         inherit system;
         builder = "/bin/sh";
         __structuredAttrs = true;
@@ -1090,7 +1090,7 @@ fn read_built_source(fx: &Fixture) {
         fx,
         "      fail = mk",
         r#"      src = derivation {
-        name = "src";
+        name = "${hello.name}-src";
         inherit system;
         builder = "${hello}/bin/hello";
         outputHashMode = "flat";
