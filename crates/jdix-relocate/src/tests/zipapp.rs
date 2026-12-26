@@ -930,6 +930,8 @@ fn a_link_to_a_changed_package_beside_its_recorded_hash_is_refused() {
         if let Some(other) = other {
             fs::write(folder.join(other), "hash").unwrap();
         }
+        // As in a real store, so that macOS clones a folder that doesn't change.
+        super::clone::seal_as_store(&input(source.path(), &objects[0]));
         relocate(source.path(), output.path(), output.path(), objects).map(drop)
     };
     let changed = package(store(0));
