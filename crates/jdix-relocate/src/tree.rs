@@ -1219,8 +1219,6 @@ fn check_linked_package(
         }
         Err(e) => return Err(e),
     };
-    // Without the `/` that is at the end if the object itself is the package.
-    let package: PathBuf = package.components().collect();
     let meta = package.symlink_metadata()?;
     // The copy of a larger archive refuses to change it.
     if meta.is_file() && meta.len() > input_limit() {
@@ -1672,7 +1670,11 @@ impl<'a> Object<'a> {
             rest.extend(names(&next.path));
             at = PathBuf::new();
         }
-        Ok(Some(root.join(at)))
+        // Joining nothing would end in a `/`, and an object can be a file.
+        Ok(Some(match at.as_os_str().is_empty() {
+            true => root.to_owned(),
+            false => root.join(at),
+        }))
     }
 }
 

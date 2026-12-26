@@ -947,6 +947,36 @@ fn dependency_links_are_relative_and_rehashed_as_signed() {
     }
 }
 
+/// gnat-wrapper has a link that names another package and nothing in it.
+#[test]
+fn a_link_can_name_a_whole_dependency() {
+    let folder = tree("file", ".");
+    let file = nar(&["(", "type", "regular", "contents", "data", ")"]);
+    for (bytes, inside) in [(folder, "file"), (file, "")] {
+        let dep = Cache::signed(DEP, "", &bytes, &bytes);
+        let temp = tempfile::tempdir().unwrap();
+        let store = temp.path().join("store");
+        let install = |target: &str, reference| install_link(&store, &dep, target, reference);
+        for bad in [format!("{DEP}/"), format!("{DEP}/."), PREFIX.to_owned()] {
+            assert!(install(&bad, DEP).is_err(), "{bad}");
+        }
+        assert!(install(DEP, "").is_err());
+        assert!(!store.join(NAME).exists());
+        let installed = install(DEP, DEP).unwrap();
+        let link = installed[0].path.join("link");
+        let expected = PathBuf::from(format!("../{}", &DEP[PREFIX.len()..]));
+        assert_eq!(fs::read_link(&link).unwrap(), expected);
+        let data = match inside {
+            "" => link,
+            inside => link.join(inside),
+        };
+        assert_eq!(fs::read(data).unwrap(), b"data");
+        // Again from the store, where it is encoded as signed.
+        assert_eq!(install(DEP, DEP).unwrap(), installed);
+        assert!(install(DEP, "").is_err());
+    }
+}
+
 #[test]
 fn relative_links_into_a_referenced_object_keep_the_signed_spelling() {
     use std::os::unix::ffi::OsStrExt;

@@ -259,23 +259,22 @@ impl Links<'_> {
     fn follow(&self, name: &str, tail: &[String], raw: &str) -> io::Result<(String, Vec<String>)> {
         let depth = tail.len();
         let unsupported = || invalid("unsupported dependency symlink target");
-        // The two forms that [Links::local] writes for another object.
+        // The two forms that [Links::local] writes for another object. Only
+        // the first can name all of it.
         let other = match raw.strip_prefix(&"../".repeat(depth)) {
-            Some(path) => Some(path),
+            Some(path) => Some((path, true)),
             None => raw.strip_prefix(SIBLING).and_then(|signed| {
                 let offset = nar::sibling(signed.as_bytes(), depth)?;
-                Some(&signed[offset..])
+                Some((&signed[offset..], false))
             }),
         };
-        if let Some(path) = other {
-            let (next, Some(suffix)) = check_dependency_syntax(path, false)? else {
-                return Err(unsupported());
-            };
+        if let Some((path, allow_whole)) = other {
+            let (next, suffix) = check_dependency_syntax(path, allow_whole)?;
             let logical = format!("{PREFIX}{next}");
             if next != name && !(self.references)(name, &logical)? {
                 return Err(invalid("symlink of a dependency to an unverified object"));
             }
-            return Ok((next.to_owned(), parts(suffix)));
+            return Ok((next.to_owned(), suffix.map(parts).unwrap_or_default()));
         }
         nar::check_link(raw.as_bytes(), depth).map_err(|_| unsupported())?;
         if matches!(raw.rsplit('/').next(), Some("." | "..")) {
@@ -313,7 +312,7 @@ impl Links<'_> {
             return Ok(path.into());
         }
         if let Some(path) = target.to_str().and_then(|s| s.strip_prefix(PREFIX)) {
-            self.check_dependency(path, false)?;
+            self.check_dependency(path, true)?;
             return Ok(format!("{}{path}", "../".repeat(depth)).into());
         }
         let raw = target.as_os_str().as_bytes();
@@ -361,7 +360,7 @@ impl Links<'_> {
             .to_str()
             .and_then(|s| s.strip_prefix(&"../".repeat(depth)))
         {
-            self.check_dependency(path, false)?;
+            self.check_dependency(path, true)?;
             return Ok(format!("{PREFIX}{path}").into());
         }
         if let Some(signed) = raw.strip_prefix(SIBLING.as_bytes())

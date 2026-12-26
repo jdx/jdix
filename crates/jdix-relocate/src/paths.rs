@@ -857,10 +857,7 @@ impl Paths {
                 .to_str()
                 .and_then(|s| s.strip_prefix(&"../".repeat(depth)))
         {
-            if !path.contains('/')
-                || path.ends_with("/.")
-                || path.split('/').any(|c| matches!(c, "" | ".."))
-            {
+            if path.ends_with("/.") || path.split('/').any(|c| matches!(c, "" | "..")) {
                 return Err(unsupported("invalid dependency symlink"));
             }
             return self.link(Path::new(&format!("{STORE}{path}")), depth);

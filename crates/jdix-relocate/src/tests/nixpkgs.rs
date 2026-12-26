@@ -171,6 +171,49 @@ fn relative_links_into_another_object_follow_its_new_name() {
     }
 }
 
+/// A link to a whole package, as in gnat-wrapper. The private store spells it
+/// with exactly enough parents to reach the store.
+#[test]
+fn a_link_to_a_whole_object_follows_its_new_name() {
+    for is_file in [false, true] {
+        let objects = jq();
+        let source = private();
+        let (dep, bin) = (&objects[3], &objects[5]);
+        for object in &objects {
+            let at = input(source.path(), object);
+            match is_file && object.store_path == dep.store_path {
+                true => fs::write(at, b"data").unwrap(),
+                false => fs::create_dir(at).unwrap(),
+            }
+        }
+        let root = input(source.path(), bin);
+        fs::create_dir(root.join("a")).unwrap();
+        let up = format!("../../{}", name(&dep.store_path));
+        symlink(&up, root.join("a/whole")).unwrap();
+        let prefix = private_prefix(25);
+        let report = relocate(source.path(), prefix.path(), prefix.path(), &objects).unwrap();
+        let link = report.objects[5].path.join("a/whole");
+        assert_eq!(fs::read_link(&link).unwrap(), report.objects[3].path);
+        assert_eq!(link.metadata().unwrap().is_file(), is_file);
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            crate::verify_relocated(source.path(), prefix.path(), &objects).unwrap(),
+            report
+        );
+        let paths = Paths::new(prefix.path(), &objects).unwrap();
+        for bad in [
+            format!("{up}/"),
+            format!("{up}/."),
+            "../../".into(),
+            "../../.".into(),
+        ] {
+            assert!(paths.link(Path::new(&bad), 2).is_err(), "{bad}");
+        }
+        let other = "../../00000000000000000000000000000000-other";
+        assert!(paths.link(Path::new(other), 2).is_err());
+    }
+}
+
 #[test]
 fn relative_links_into_another_object_stay_in_the_closure() {
     let objects = jq();
