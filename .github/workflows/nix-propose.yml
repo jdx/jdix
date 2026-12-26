@@ -249,6 +249,7 @@ jobs:
           TOOLS: ${{ inputs.tools }}
           REVIEW: ${{ needs.propose.outputs.review }}
           RELEASE: ${{ needs.propose.outputs.release }}
+          HEAD: ${{ needs.propose.outputs.head }}
         run: |
           cli=$(python3 -B -m catalog.build)
           /usr/bin/python3 -B -m catalog.merge "$cli"

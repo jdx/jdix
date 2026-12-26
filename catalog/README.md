@@ -107,7 +107,8 @@ opens one PR that merges itself if all of this holds:
 - Another job, which installs nothing, works out every new row again from the
   live nixpkgs release, Hydra and the binary cache ([`merge.py`](merge.py)). The
   release must be 3 to 30 days old.
-- The PR adds exactly the listed tools and changes no approved one.
+- The PR adds exactly the listed tools and changes no approved one, and it
+  changes no file but `catalog/review.json`.
 - No more tools enter the index in 24 hours than the maximum below, including
   those merged by hand.
 - Buildkite passes on the PR.

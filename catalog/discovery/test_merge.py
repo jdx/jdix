@@ -100,6 +100,26 @@ class Limit(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.limited(wanted, {f"hand{i}" for i in range(6)}, {f"gone{i}" for i in range(9)})
 
+    def test_the_merged_commit_has_only_the_checked_rows(self):
+        head, review = "a" * 40, '{"root": 1}'
+        content = dict(content=base64.b64encode(b'{\n  "root": 1\n}\n').decode())
+        rows_only = dict(filename="catalog/review.json", status="modified")
+
+        def check(files, content=content, head=head):
+            with patch.object(merge, "github", side_effect=[dict(files=files), content]) as api:
+                merge.only_rows(head, review)
+            return [call.args[0] for call in api.call_args_list]
+
+        self.assertEqual(check([rows_only]), [f"compare/main...{head}", f"contents/catalog/review.json?ref={head}"])
+        for files in ([], [rows_only, dict(filename=".buildkite/pipeline.yml", status="modified")],
+                      [dict(rows_only, status="renamed")]):
+            with self.subTest(files), self.assertRaisesRegex(ValueError, "other files"):
+                check(files)
+        with self.assertRaisesRegex(ValueError, "not the ones"):
+            check([rows_only], dict(content=base64.b64encode(b'{"root": 2}').decode()))
+        with self.assertRaisesRegex(ValueError, "invalid proposal commit"):
+            check([rows_only], head="main")
+
     def test_yesterday_comes_from_main(self):
         content = dict(content=base64.b64encode(b"review").decode())
         with patch.object(merge, "github", side_effect=[[dict(sha="a" * 40)], content]) as api:

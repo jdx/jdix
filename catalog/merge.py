@@ -44,6 +44,18 @@ def limited(wanted, now, store):
             f"{len(recent)} new tools in 24 hours exceed the maximum of {listed.MAX_TOOLS}")
 
 
+def only_rows(head, review):
+    """Require that the commit that gets merged changes nothing but these rows.
+
+    So its Buildkite result comes from the steps and the code that main has.
+    """
+    require(re.fullmatch("[0-9a-f]{40}", head), "invalid proposal commit")
+    files = [(file["filename"], file["status"]) for file in github(f"compare/main...{head}")["files"]]
+    require(files == [("catalog/review.json", "modified")], "it changes other files than the approved rows")
+    content = base64.b64decode(github(f"contents/catalog/review.json?ref={head}")["content"])
+    require(json.loads(content) == json.loads(review), "its rows are not the ones that were checked")
+
+
 def rederive(root, release, wanted, now):
     """The pins that a fresh look at the release gives for these tools."""
     require(RELEASE.fullmatch(release), "invalid nixpkgs release")
@@ -86,6 +98,7 @@ def check(cli, bundle, release, wanted, now):
 
 def main(cli):
     wanted = listed.names(os.environ["TOOLS"])
+    only_rows(os.environ["HEAD"], os.environ["REVIEW"])
     with TemporaryDirectory() as temp:
         bundle = Path(temp)
         (bundle / "review.json").write_text(os.environ["REVIEW"])
