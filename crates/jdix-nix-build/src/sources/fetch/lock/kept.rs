@@ -244,6 +244,10 @@ fn key(original: &Attrs) -> Option<String> {
         "git" | "tarball" if is_public(optional(original, "url")?) => {}
         _ => return None,
     }
+    // The branch or the directory can have such a text too.
+    if reference::has_hidden(original) {
+        return None;
+    }
     let mut key = original.clone();
     key.remove("dir");
     key.remove("narHash");

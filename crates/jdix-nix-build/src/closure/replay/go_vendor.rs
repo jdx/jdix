@@ -142,12 +142,12 @@ impl<'a> GoVendorPackage<'a> {
         let go = Path::new(toolchain).join("bin/go");
         let empty = BTreeMap::new();
         let recipe = root.vendor_recipe_with_sources(closure, drv, &go, &empty)?;
-        let source = LargeSource::verify(root.read_nar()?, root.nar_hash())?;
+        let source = LargeSource::verify(root.try_nar()?, root.nar_hash())?;
         if !package.outputs.contains_key(name)
             || package.json["env"]["goModules"].as_str() != Some(recipe.output)
             || package.json["env"]["src"].as_str() != Some(recipe.source)
             || !match recipe.source_nar.bytes() {
-                Some(nar) => nar == root.read_nar()? || is_filtered_root_subset(&source, nar)?,
+                Some(nar) => nar == root.try_nar()? || is_filtered_root_subset(&source, nar)?,
                 None => false,
             }
             || !package.json["inputs"]["drvs"][store_name(drv)?]["outputs"]

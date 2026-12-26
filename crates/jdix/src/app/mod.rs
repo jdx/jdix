@@ -269,6 +269,7 @@ impl Context {
         trust: Box<dyn jdix_flake::TrustPolicy>,
     ) -> Result<realise::Session> {
         let mut session = realise::Session::new(settings, report, trust)?;
+        session.leave_sources_in_files();
         session.no_build = self.config.no_local_builds;
         session.max_jobs = self.config.max_jobs;
         session.import_from_derivation = self.config.import_from_derivation;

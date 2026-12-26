@@ -94,7 +94,7 @@ impl Session {
     /// the names, and for packages the `meta` fields behind
     /// [Output::unavailable]. An entry that does not evaluate is listed.
     pub fn outputs(&self, flake: &FlakeRef, category: Category) -> Result<Vec<Output>> {
-        let (flake, inputs) = self.open_available(flake)?;
+        let (flake, inputs) = self.open_with(flake, crate::realise::Missing::Record)?;
         let listed = match category {
             Category::Checks => self.list(&flake, &inputs, category, NAMES),
             Category::Packages => self

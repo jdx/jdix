@@ -156,19 +156,44 @@ fn a_remote_flake_is_evaluated_again_only_if_it_changed_what_that_saw() {
     assert_eq!(dry_run(&fixed, &proxy, &[]), ("at-one".into(), true));
 }
 
-/// Nothing that came with a password stays in the cache directory.
-#[test]
-fn an_evaluation_from_a_url_with_a_password_is_not_saved() {
-    let fx = Fixture::new();
-    let ca = fx.base.join("ca.pem");
+fn remote_flake() -> Vec<u8> {
     let flake = format!(
         r#"{{ outputs = {{ self }}: {{ packages.{0}.default = derivation {{
             name = "x"; system = "{0}"; builder = "/never";
         }}; }}; }}"#,
         crate::support::system()
     );
-    let archives = [(FIRST, archive(&[("flake.nix", &*flake)]))];
-    let (proxy, _) = serve_as(&["github.com"], forge(FIRST, &archives), &ca);
+    archive(&[("flake.nix", &*flake), ("x;tok=hunter2/flake.nix", &*flake)])
+}
+
+/// Nothing that came with a password stays in the cache directory.
+#[test]
+fn an_evaluation_from_a_url_with_a_password_is_not_saved() {
+    let fx = Fixture::new();
+    let ca = fx.base.join("ca.pem");
+    let archive = remote_flake();
+    let mut files = forge(FIRST, &[(FIRST, archive.clone())]);
+    // Two branches have what can be a parameter in their names.
+    let names = [
+        "HEAD",
+        "refs/heads/x;tok=hunter2",
+        "refs/heads/x&tok=hunter2",
+    ];
+    let refs: String = names
+        .iter()
+        .map(|name| pkt(&format!("{FIRST} {name}")))
+        .collect();
+    files.insert("/o/a.git/git-upload-pack".into(), (refs + "0000").into());
+    let path = format!("github.com/o/a/archive/{FIRST}.tar.gz");
+    let link = path.strip_prefix("github.com").unwrap();
+    for query in [
+        "ref=x;tok=hunter2",
+        "ref=x%3Btok%3Dhunter2",
+        "ref=x%26tok%3Dhunter2",
+    ] {
+        files.insert(format!("{link}?{query}"), archive.clone());
+    }
+    let (proxy, _) = serve_as(&["github.com"], files, &ca);
     let saved = |url: &str| {
         let mut command = fx.jdix();
         command
@@ -179,15 +204,164 @@ fn an_evaluation_from_a_url_with_a_password_is_not_saved() {
         assert!(!stderr(&out).contains("hunter2"), "{}", stderr(&out));
         crate::evaluations::built(&out).1
     };
-    let path = format!("github.com/o/a/archive/{FIRST}.tar.gz");
     for (url, again) in [
         (format!("https://{path}"), true),
+        ("github:o/a".into(), true),
         (format!("https://alice:hunter2@{path}"), false),
         (format!("https://{path}?token=hunter2"), false),
+        (format!("https://{path}?ref=x;tok=hunter2"), false),
+        (format!("https://{path}?ref=x%3Btok=hunter2"), false),
+        (format!("https://{path}?ref=x%26tok=hunter2"), false),
+        ("github:o/a?ref=x;tok=hunter2".into(), false),
+        ("github:o/a?ref=x%26tok=hunter2".into(), false),
+        ("github:o/a/x;tok=hunter2".into(), false),
+        ("github:o/a?dir=x;tok=hunter2".into(), false),
     ] {
         assert!(!saved(&url), "{url}");
         assert_eq!(saved(&url), again, "{url}");
     }
+    let cache = fx.base.join("xdg-cache/jdix");
+    let mut dirs = vec![cache];
+    let mut files = 0;
+    while let Some(dir) = dirs.pop() {
+        for entry in fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+        {
+            if entry.is_dir() {
+                dirs.push(entry);
+                continue;
+            }
+            files += 1;
+            // The flake has a directory with this name.
+            let text = fs::read(&entry).unwrap();
+            let nar = text.windows(16).any(|text| text == b"nix-archive-1\0\0\0");
+            let found = text.windows(7).any(|text| text == b"hunter2");
+            assert!(nar || !found, "{}", entry.display());
+        }
+    }
+    assert!(files > 0);
+}
+
+/// The messages of `jdix lock` name inputs by their attributes, which have no escapes.
+#[test]
+fn a_lock_message_hides_a_parameter_in_a_branch_or_directory() {
+    let fx = Fixture::new();
+    let ca = fx.base.join("ca.pem");
+    let (proxy, _) = serve_as(
+        &["github.com"],
+        forge(FIRST, &[(FIRST, remote_flake())]),
+        &ca,
+    );
+    for (url, code, message) in [
+        ("github:o/a?dir=x;tok=hunter2", 0, "?dir=***&narHash="),
+        ("github:o/a?ref=x;tok=hunter2", 1, "Git revision '***' in"),
+        (
+            "git+https://github.com/o/a?dir=x;tok=hunter2",
+            1,
+            "invalid 'dir' ***",
+        ),
+        ("nixpkgs?ref=x;tok=hunter2", 1, "('flake:nixpkgs/***')"),
+    ] {
+        let flake = format!(r#"{{ inputs.a.url = "{url}"; outputs = _: {{ }}; }}"#);
+        fs::write(fx.flake.join("flake.nix"), flake).unwrap();
+        let _ = fs::remove_file(fx.flake.join("flake.lock"));
+        let mut command = fx.jdix();
+        command
+            .env("SSL_CERT_FILE", &ca)
+            .env("https_proxy", &proxy)
+            .args(["-v", "lock"])
+            .arg(&fx.flake);
+        let out = command.output().unwrap();
+        let log = stderr(&out);
+        assert_eq!(out.status.code(), Some(code), "{url}: {log}");
+        assert!(log.contains(message), "{url}: {log}");
+        assert!(!log.contains("hunter2"), "{url}: {log}");
+    }
+}
+
+/// Damages the kept source once it is in use, which is when this is told of it.
+struct Damages(PathBuf);
+
+impl jdix_flake::Reporter for Damages {
+    fn warn(&self, message: &str) {
+        assert!(message.starts_with("offline: using commit "), "{message}");
+        let size = fs::metadata(&self.0).unwrap().len();
+        let file = fs::OpenOptions::new().write(true).open(&self.0).unwrap();
+        file.set_len(size - 8).unwrap();
+    }
+}
+
+/// What a library gets has all of its source in memory, or is an error.
+#[test]
+fn opening_a_flake_whose_kept_source_changes_is_an_error() {
+    let fx = Fixture::new();
+    let ca = fx.base.join("ca.pem");
+    let archives = [(FIRST, remote_flake())];
+    let (proxy, _) = serve_as(&["github.com"], forge(FIRST, &archives), &ca);
+    let mut command = fx.jdix();
+    command
+        .env("SSL_CERT_FILE", &ca)
+        .env("https_proxy", &proxy)
+        .args(["nix", "flake", "metadata", "github:o/a"]);
+    run(&mut command);
+    let cache = fx.base.join("xdg-cache/jdix");
+    let source = kept_source(&cache);
+    let good = fs::read(&source).unwrap();
+
+    let reference = jdix_flake::flakeref::parse_flake("github:o/a", None).unwrap();
+    let session = |damages: bool| {
+        let mut settings = library_settings(&fx);
+        settings.cache_dir = cache.clone();
+        let reporter: Box<dyn jdix_flake::Reporter> = match damages {
+            true => Box::new(Damages(source.clone())),
+            false => Box::new(Quiet),
+        };
+        Session::new(settings, reporter, Box::new(OwnCache)).unwrap()
+    };
+    type Open = fn(&Session, &jdix_flake::flakeref::FlakeRef) -> jdix_flake::Result<Flake>;
+    let opens: [Open; 3] = [
+        |session, flake| Ok(session.open(flake)?.0),
+        |session, flake| Ok(session.open_available(flake)?.0),
+        |session, flake| session.open_flake(flake),
+    ];
+    for open in opens {
+        fs::write(&source, &good).unwrap();
+        let flake = open(&session(false), &reference).unwrap();
+        fs::write(&source, "").unwrap();
+        assert_eq!(flake.snapshot.nar(), good);
+
+        fs::write(&source, &good).unwrap();
+        let err = open(&session(true), &reference).err().unwrap().to_string();
+        assert!(err.contains("reading the source of 'github:o/a'"), "{err}");
+
+        // On request the source stays in its file, and reading it says what is wrong.
+        fs::write(&source, &good).unwrap();
+        let mut lazy = session(true);
+        lazy.leave_sources_in_files();
+        let flake = open(&lazy, &reference).unwrap();
+        assert!(flake.snapshot.try_nar().is_err());
+    }
+}
+
+/// The only file in the cache that is an archive.
+fn kept_source(cache: &Path) -> PathBuf {
+    let mut dirs = vec![cache.to_owned()];
+    let mut found = Vec::new();
+    while let Some(dir) = dirs.pop() {
+        for path in fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+        {
+            if path.is_dir() {
+                dirs.push(path);
+            } else if fs::read(&path).unwrap()[..].starts_with(b"\x0d\0\0\0\0\0\0\0nix-archive-1") {
+                found.push(path);
+            }
+        }
+    }
+    assert_eq!(found.len(), 1, "{found:?}");
+    found.remove(0)
 }
 
 /// `jdix lock` pins what the server says now, or nothing.

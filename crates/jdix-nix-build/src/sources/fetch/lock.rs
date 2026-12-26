@@ -29,7 +29,7 @@ use jdix_store::source::{
 };
 use origin::{Entry, Origin};
 use own::OwnFlakes;
-use reference::{Attrs, redact_url};
+use reference::Attrs;
 use serde_json::Value;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, btree_map};
@@ -966,7 +966,7 @@ where
                 .map(Some);
         }
         let label = path.join("/");
-        let name = reference::to_url(&wanted.original);
+        let name = reference::shown_url(&wanted.original);
         if let Some(node) = self.current_entry(path)
             && same(&self.olds[0].graph.nodes[node])
         {
@@ -1066,7 +1066,7 @@ where
                 "input '{}' keeps its locked revision, because jdix does not look up '{}' in a \
                  flake registry",
                 path.join("/"),
-                reference::to_url(&reference)
+                reference::shown_url(&reference)
             ))?;
             return self.reuse(path, 0, node, origin, parent_real);
         }
@@ -1528,7 +1528,7 @@ where
         BuildError::Invalid(format!(
             "input '{input}': the local path '{}' comes from {named_by}, and only your own \
              flakes can name local paths; to use it anyway, {instead}",
-            reference::to_url(attrs)
+            reference::shown_url(attrs)
         ))
     }
 
@@ -1758,7 +1758,7 @@ where
             return Err(BuildError::Invalid(format!(
                 "input '{input}': '{}' is not what flake.lock has for it (NAR hash mismatch), so \
                  the inputs below it cannot be locked; update '{input}' itself",
-                reference::to_url(&original)
+                reference::shown_url(&original)
             )));
         }
         Ok(place)
@@ -2057,15 +2057,15 @@ fn refuse_replaced(path: &[String], replaced: &[String], node: &Node) -> BuildEr
          --override-input {replaced} REFERENCE again with this command, or else update \
          '{replaced}' to go back to what is declared",
         path.join("/"),
-        reference::to_url(&node.locked),
-        reference::to_url(&node.original)
+        reference::shown_url(&node.locked),
+        reference::shown_url(&node.original)
     ))
 }
 
 // The user may have named this path with an override on the command line.
 fn refuse_recorded(path: &[String], attrs: &Attrs) -> BuildError {
     let input = path.join("/");
-    let url = reference::to_url(attrs);
+    let url = reference::shown_url(attrs);
     BuildError::Invalid(format!(
         "input '{input}': cannot update the local path '{url}' from flake.lock, which does not \
          record whether you or a downloaded flake named it; to use it, set {} in your flake.nix \
@@ -2126,7 +2126,13 @@ fn check_git_directory(original: &Attrs, label: &str) -> Result<(), BuildError> 
                 .is_some_and(|dir| flake_directory(dir).is_some()) =>
         {
             Err(BuildError::Invalid(format!(
-                "input '{label}': invalid 'dir' {dir}"
+                "input '{label}': invalid 'dir' {}",
+                match dir.as_str() {
+                    Some(name) if !jdix_core::redact::shows_parameter("dir", name) => {
+                        "***".to_owned()
+                    }
+                    _ => dir.to_string(),
+                }
             )))
         }
         _ => Ok(()),
@@ -2214,7 +2220,7 @@ pub fn prefetch_flake<R: Read>(
         nar_bytes: LargeSource::MAX_NAR,
         entries: MAX_ARCHIVE_ENTRIES,
     };
-    let label = printable_text(&redact_url(reference));
+    let label = printable_text(&jdix_core::redact::url(reference));
     let source = resolve_source(&mut send, &original, limits, None, &label)?;
     let store_path = source
         .archive
@@ -2244,7 +2250,7 @@ pub fn fetch_flake<R: Read>(
         nar_bytes: LargeSource::MAX_NAR,
         entries: MAX_ARCHIVE_ENTRIES,
     };
-    let label = printable_text(&redact_url(reference));
+    let label = printable_text(&jdix_core::redact::url(reference));
     let source = resolve_source(&mut send, &original, limits, None, &label)?;
     fetched(source, original, &label, crate::LocalFlake::from_archive)
 }
@@ -2313,7 +2319,13 @@ impl Prefetched {
     pub fn message(&self) -> String {
         format!(
             "Downloaded '{}' to '{}' (hash '{}').",
-            printable_text(&self.locked_url()),
+            printable_text(
+                &self
+                    .locked
+                    .as_object()
+                    .map(reference::shown_url)
+                    .unwrap_or_default()
+            ),
             printable_text(&self.store_path),
             printable_text(&self.nar_hash)
         )
@@ -2606,7 +2618,7 @@ fn resolve_source<R: Read>(
                 "input '{label}': flake registry lookups ('{}'); jdix never fetches the \
                  global registry, so use an explicit URL such as \
                  'github:NixOS/nixpkgs/nixos-unstable'",
-                reference::to_url(original)
+                reference::shown_url(original)
             )));
         }
         other => {
@@ -2682,7 +2694,7 @@ fn resolve_ref<R: Read>(
         if found.id.is_empty() {
             return Err(BuildError::Invalid(format!(
                 "input '{label}': '{}' has no commits",
-                redact_url(base)
+                jdix_core::redact::url(base)
             )));
         }
         let rev = found.peeled.clone().unwrap_or_else(|| found.id.clone());
@@ -2695,8 +2707,8 @@ fn resolve_ref<R: Read>(
     }
     Err(BuildError::Invalid(format!(
         "input '{label}': cannot find Git revision '{}' in '{}'",
-        name.unwrap_or("HEAD"),
-        redact_url(base)
+        reference::shown_name(name.unwrap_or("HEAD")),
+        jdix_core::redact::url(base)
     )))
 }
 
@@ -2760,7 +2772,7 @@ fn git_source<R: Read>(
     } else {
         return Err(BuildError::Unsupported(format!(
             "input '{label}': Git URL '{}'; only https and file URLs are supported",
-            redact_url(url)
+            jdix_core::redact::url(url)
         )));
     };
     if shallow {
@@ -2958,7 +2970,7 @@ fn download<R: Read>(
                 return source.into();
             }
             BuildError::Fetch {
-                url: redact_url(url),
+                url: jdix_core::redact::url(url),
                 source,
             }
         })?;
@@ -2980,7 +2992,7 @@ fn download_file<R: Read>(
     send(&get(url))
         .and_then(|response| response.take(max as u64 + 1).read_to_end(&mut bytes))
         .map_err(|source| BuildError::Fetch {
-            url: redact_url(url),
+            url: jdix_core::redact::url(url),
             source,
         })?;
     if bytes.len() > max {

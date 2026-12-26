@@ -83,7 +83,7 @@ pub fn url(url: &str) -> String {
     } else {
         out.push_str(authority);
     }
-    push_tail(&mut out, tail);
+    push_tail(&mut out, tail, is_forge(&scheme[start..scheme.len() - 3]));
     out
 }
 
@@ -94,6 +94,12 @@ pub fn query(text: &str) -> String {
     let mut out = text[..end].to_owned();
     push_parameters(&mut out, &text[end..]);
     out
+}
+
+/// Whether [url] shows the parameter `key` with this `value`, whose escapes are already
+/// decoded. The attributes of a flake reference have such values.
+pub fn shows_parameter(key: &str, value: &str) -> bool {
+    HARMLESS.contains(&key) && harmless(key, value)
 }
 
 /// `text` for a message if it is a name in a lockfile that can go on with a
@@ -191,6 +197,9 @@ fn push_authority(out: &mut String, authority: &Authority) -> bool {
 fn without_scheme(text: &str) -> String {
     let mut out = String::new();
     let mut rest = text;
+    let forge = text
+        .split_once(':')
+        .is_some_and(|(scheme, _)| is_forge(scheme));
     if let Some((scheme, after)) = text.split_once(':')
         && (is_file(scheme) || is_forge(scheme))
     {
@@ -227,15 +236,19 @@ fn without_scheme(text: &str) -> String {
         out.push('@');
         rest = &text[at + 1..];
     }
-    push_tail(&mut out, rest);
+    push_tail(&mut out, rest, forge);
     out
 }
 
-/// Append a path with what follows it.
-fn push_tail(out: &mut String, tail: &str) {
+/// Append a path with what follows it. The path of a forge can end with a branch.
+fn push_tail(out: &mut String, tail: &str, forge: bool) {
     let end = tail.find(['?', '#']).unwrap_or(tail.len());
     let path = &tail[..end];
-    match nested(path) {
+    match [nested(path), parameters_in(path, forge)]
+        .into_iter()
+        .flatten()
+        .min()
+    {
         Some(at) => {
             out.push_str(&path[..at]);
             out.push_str(HIDDEN);
@@ -411,6 +424,23 @@ fn nested(path: &str) -> Option<usize> {
     Some(path[..found].rfind('/').map_or(0, |slash| slash + 1))
 }
 
+/// What separates parameters, also with its escape escaped again.
+const SEPARATORS: [&str; 6] = [";", "&", "%3b", "%26", "%253b", "%2526"];
+
+/// Where a path has parameters in it, as in `/a;key=value`. The segment that has them is
+/// not shown. In a branch, a separator is enough.
+fn parameters_in(path: &str, forge: bool) -> Option<usize> {
+    let lower = path.to_ascii_lowercase();
+    let found = SEPARATORS
+        .iter()
+        .filter_map(|text| lower.find(text))
+        .min()?;
+    let assigned = ["=", "%3d", "%253d"]
+        .iter()
+        .any(|text| lower[found..].contains(text));
+    (forge || assigned).then(|| path[..found].rfind('/').map_or(0, |slash| slash + 1))
+}
+
 /// Append `tail`, which is empty or begins with `?` or `#`.
 fn push_parameters(out: &mut String, tail: &str) {
     let Some(first) = tail.chars().next() else {
@@ -462,7 +492,8 @@ fn push_parameter(out: &mut String, parameter: &str) {
     }
 }
 
-/// Whether the value of a harmless parameter has no URL or user info in it.
+/// Whether the value of a harmless parameter has no URL, user info or other parameter
+/// in it.
 fn harmless(key: &str, value: &str) -> bool {
     let lower = value.to_ascii_lowercase();
     // A hash can be `sha256:…`.
@@ -470,6 +501,7 @@ fn harmless(key: &str, value: &str) -> bool {
     !user
         && !["@", "%40", "%2540", ":/", "%3a", "%253a", "?", "%3f"]
             .iter()
+            .chain(&SEPARATORS)
             .any(|text| lower.contains(text))
 }
 
@@ -562,6 +594,46 @@ mod tests {
         ] {
             assert_eq!(url(text), shown);
         }
+    }
+
+    /// Some servers separate parameters with a semicolon. A value can have one, or an
+    /// ampersand, that was escaped.
+    #[test]
+    fn a_parameter_after_any_separator_is_hidden() {
+        for base in ["https://h/a", "git+https://h/a", "github:o/r", "nixpkgs"] {
+            for separator in [";", "&"] {
+                assert_eq!(
+                    url(&format!("{base}?ref=x{separator}tok=SECRET")),
+                    format!("{base}?ref=x{separator}tok=***")
+                );
+            }
+            for separator in ["%3b", "%3B", "%26", "%253B", "%2526"] {
+                for key in ["ref", "dir", "narHash"] {
+                    for equals in ["=", "%3D", "%253D"] {
+                        let text = format!("{base}?{key}=x{separator}tok{equals}SECRET&rev=1");
+                        assert_eq!(url(&text), format!("{base}?{key}=***&rev=1"));
+                    }
+                }
+            }
+        }
+        for (text, shown) in [
+            ("github:o/r/x;tok=SECRET?dir=a", "github:o/r/***?dir=a"),
+            ("github:o/r/x%3Btok%3DSECRET", "github:o/r/***"),
+            ("github:o/r/x%26SECRET", "github:o/r/***"),
+            ("flake:nixpkgs/x;tok=SECRET", "flake:nixpkgs/***"),
+            ("https://h/a/x;tok=SECRET/b", "https://h/a/***"),
+            ("https://h/a/x%3Btok%3DSECRET", "https://h/a/***"),
+            ("https://h/a%26b;c.tar.gz", "https://h/a%26b;c.tar.gz"),
+            ("https://h/a=b.tar.gz", "https://h/a=b.tar.gz"),
+        ] {
+            assert_eq!(url(text), shown);
+        }
+        assert!(shows_parameter("ref", "refs/heads/main"));
+        assert!(shows_parameter("narHash", "sha256-+A/b="));
+        for value in ["x;tok=SECRET", "x&tok=SECRET", "x%3Btok", "user:SECRET"] {
+            assert!(!shows_parameter("ref", value), "{value}");
+        }
+        assert!(!shows_parameter("token", "x"));
     }
 
     #[test]

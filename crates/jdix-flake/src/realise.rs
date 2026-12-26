@@ -97,6 +97,8 @@ pub struct Session {
     // Saved evaluations of local flakes, opened on first use. None when the
     // directory cannot be used, which only costs evaluations.
     evaluations: OnceCell<Option<ActivationCache>>,
+    // With [Session::leave_sources_in_files].
+    sources_in_files: bool,
     // With [Session::keep_sources], what this session has read so far.
     kept: Option<Kept>,
     // See [Session::collect_old_builds].
@@ -275,6 +277,7 @@ impl Session {
             finished: RefCell::default(),
             reading: RefCell::default(),
             evaluations: OnceCell::new(),
+            sources_in_files: false,
             kept: None,
             collects_old_builds: false,
             said_waiting: Cell::new(false),
@@ -291,6 +294,15 @@ impl Session {
     /// pinned once, too. The lock pins all other inputs.
     pub fn keep_sources(&mut self) {
         self.kept.get_or_insert_default();
+    }
+
+    /// From now on, let [Session::open], [Session::open_available] and
+    /// [Session::open_flake] leave the source of a remote flake in the file of its
+    /// cache, which needs less memory. [LocalFlake::nar](jdix_nix_build::LocalFlake::nar)
+    /// can then panic for such a flake, so use
+    /// [LocalFlake::try_nar](jdix_nix_build::LocalFlake::try_nar) instead.
+    pub fn leave_sources_in_files(&mut self) {
+        self.sources_in_files = true;
     }
 
     /// From now on, let the automatic collection delete old local builds, too: those
@@ -355,17 +367,37 @@ impl Session {
     /// Snapshot a local flake (or fetch a remote flake) and fetch its locked inputs.
     /// Fails if one of them cannot be had.
     pub fn open(&self, flake: &FlakeRef) -> Result<(Flake, FetchedSources)> {
-        self.open_with(flake, Missing::Refuse)
+        self.in_memory(self.open_with(flake, Missing::Refuse)?)
     }
 
     /// Like [Self::open], but only record an input that cannot be had.
     /// Evaluation fails once it needs that input. A downloaded flake whose lock
     /// has a local path is still an error, whether or not that path exists.
     pub fn open_available(&self, flake: &FlakeRef) -> Result<(Flake, FetchedSources)> {
-        self.open_with(flake, Missing::Record)
+        self.in_memory(self.open_with(flake, Missing::Record)?)
     }
 
-    fn open_with(&self, flake: &FlakeRef, missing: Missing) -> Result<(Flake, FetchedSources)> {
+    /// Read all of the source now, so that a file that cannot be read is an error here.
+    fn in_memory(&self, opened: (Flake, FetchedSources)) -> Result<(Flake, FetchedSources)> {
+        self.load(&opened.0)?;
+        Ok(opened)
+    }
+
+    fn load(&self, flake: &Flake) -> Result<()> {
+        if !self.sources_in_files {
+            flake.snapshot.try_nar().map_err(|err| {
+                let url = printable_text(&redact::url(&flake.url()));
+                Error::msg(format!("reading the source of '{url}': {err}"))
+            })?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn open_with(
+        &self,
+        flake: &FlakeRef,
+        missing: Missing,
+    ) -> Result<(Flake, FetchedSources)> {
         let (mut flake, applied) = self.open_source(flake)?;
         self.override_inputs(&*self.report, &mut flake)?;
         let inputs = self.fetch_inputs(&*self.report, &flake, &applied, missing)?;
@@ -403,7 +435,9 @@ impl Session {
     /// The source of a flake for inspection, without its inputs and any check of its
     /// lock. A remote flake can come from the cache, as in [Self::open].
     pub fn open_flake(&self, flake: &FlakeRef) -> Result<Flake> {
-        self.source(&*self.report, flake)
+        let flake = self.source(&*self.report, flake)?;
+        self.load(&flake)?;
+        Ok(flake)
     }
 
     fn source(&self, report: &dyn Reporter, flake: &FlakeRef) -> Result<Flake> {
@@ -443,7 +477,7 @@ impl Session {
             return;
         }
         let replaced = flake.snapshot.accept_replaced_inputs();
-        for line in jdix_nix_build::replaced_input_warnings(&flake.url(), &replaced) {
+        for line in jdix_nix_build::replaced_input_warnings(&redact::url(&flake.url()), &replaced) {
             report.replaced_input(&line);
         }
     }
@@ -883,7 +917,7 @@ impl Session {
     /// Say where an evaluation came from. `None` is one that was not to be
     /// saved.
     pub(crate) fn report_reuse(&self, flake: &Flake, reuse: Option<&Reuse>) {
-        let url = flake.url();
+        let url = redact::url(&flake.url());
         let message = match (reuse, self.never_saved(flake)) {
             (Some(Reuse::Hit), _) => format!("reusing the saved evaluation of {url}"),
             (Some(other), _) => format!("evaluated {url}: {other:?}"),
@@ -928,11 +962,17 @@ impl Session {
     }
 }
 
-/// Whether the URL of a remote flake has a password or an unknown parameter, which
-/// can be one too. [Flake::url] already hides both.
+/// Whether the reference of a remote flake has a password or an unknown parameter, which
+/// can be one too. Its branch and its directory can have one in their names.
 fn may_have_password(remote: &RemoteInfo) -> bool {
-    let url = remote.resolved["url"].as_str();
-    url.is_some_and(|url| redact::url(url) != url)
+    [&remote.original, &remote.resolved]
+        .into_iter()
+        .any(|attrs| {
+            // The reference has no user info any more.
+            let url = attrs["url"].as_str().unwrap_or_default();
+            let reference = jdix_nix_build::locked_flake_url(attrs);
+            redact::url(url) != url || redact::url(&reference) != reference
+        })
 }
 
 /// What tells the saved evaluations of this flake from those of others: its
@@ -2834,6 +2874,22 @@ mod tests {
             ] {
                 let attrs = serde_json::json!({"type": kind, "url": url});
                 assert_eq!(hidden(attrs), expected, "{kind} {url}");
+            }
+        }
+        // The attributes have no escapes.
+        for (value, expected) in [
+            ("a/b", false),
+            ("x;tok=hunter2", true),
+            ("x&tok=hunter2", true),
+        ] {
+            for key in ["ref", "dir"] {
+                for mut attrs in [
+                    serde_json::json!({"type": "github", "owner": "o", "repo": "a"}),
+                    serde_json::json!({"type": "git", "url": "https://example.org/a"}),
+                ] {
+                    attrs[key] = value.into();
+                    assert_eq!(hidden(attrs.clone()), expected, "{attrs}");
+                }
             }
         }
     }
