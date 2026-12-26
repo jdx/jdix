@@ -1661,9 +1661,12 @@ mod tests {
                     assert!(status.unwrap().success());
                 }
             });
+            let mut checks = 0;
             while !starts.is_finished() {
                 assert!(is_replaceable(dir.path()));
+                checks += 1;
             }
+            assert_ne!(checks, 0);
         });
     }
 
