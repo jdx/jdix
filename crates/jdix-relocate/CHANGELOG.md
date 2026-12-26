@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.7.0](https://github.com/jdx/jdix/compare/jdix-relocate-v1.6.0...jdix-relocate-v1.7.0) - 2026-12-26
+
+### Added
+
+- use finished results without waiting for another build ([#1107](https://github.com/jdx/jdix/pull/1107))
+
+### Fixed
+
+- *(relocate)* relocate foreign Mach-O files on Linux ([#1124](https://github.com/jdx/jdix/pull/1124))
+- *(relocate)* relocate lists of paths in static libraries ([#1123](https://github.com/jdx/jdix/pull/1123))
+- *(relocate)* relocate timestamp-based CPython bytecode ([#1121](https://github.com/jdx/jdix/pull/1121))
+
 ## [1.6.0](https://github.com/jdx/jdix/compare/jdix-relocate-v1.5.0...jdix-relocate-v1.6.0) - 2026-12-25
 
 ### Fixed

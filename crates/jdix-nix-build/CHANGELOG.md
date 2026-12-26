@@ -7,6 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.7.0](https://github.com/jdx/jdix/compare/jdix-nix-build-v1.6.0...jdix-nix-build-v1.7.0) - 2026-12-26
+
+### Added
+
+- *(jdix-flake)* share large inputs between builds during evaluation ([#1114](https://github.com/jdx/jdix/pull/1114))
+- use finished results without waiting for another build ([#1107](https://github.com/jdx/jdix/pull/1107))
+- *(jdix)* build what evaluation reads ([#1105](https://github.com/jdx/jdix/pull/1105))
+- *(flake)* open development shells on macOS ([#1099](https://github.com/jdx/jdix/pull/1099))
+
+### Fixed
+
+- check what a cache has for a fixed output before it is installed ([#1125](https://github.com/jdx/jdix/pull/1125))
+- use the source of a fixed output in more cases when a cache fails ([#1122](https://github.com/jdx/jdix/pull/1122))
+- take a fixed output that is asked for itself from the binary cache ([#1116](https://github.com/jdx/jdix/pull/1116))
+- *(nix-build)* build with thousands of inputs on macOS ([#1106](https://github.com/jdx/jdix/pull/1106))
+- hide more parameters in flake references and return an error for an unreadable source ([#1113](https://github.com/jdx/jdix/pull/1113))
+- *(nix-build)* build again if macOS cleaned /tmp meanwhile ([#1109](https://github.com/jdx/jdix/pull/1109))
+- *(nix-build)* allow a flake input with 1,000,000 files and directories ([#1103](https://github.com/jdx/jdix/pull/1103))
+- *(nix-eval)* allow as many nested calls as Nix ([#1104](https://github.com/jdx/jdix/pull/1104))
+- *(nix-build)* name the missing directory for large project copies ([#1093](https://github.com/jdx/jdix/pull/1093))
+
+### Other
+
+- *(real-flakes)* update the macOS scoreboard ([#1120](https://github.com/jdx/jdix/pull/1120))
+- run the tests that need a build sandbox on GitHub's runner ([#1097](https://github.com/jdx/jdix/pull/1097))
+
 ## [1.6.0](https://github.com/jdx/jdix/compare/jdix-nix-build-v1.5.0...jdix-nix-build-v1.6.0) - 2026-12-25
 
 ### Added

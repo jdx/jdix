@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.7.0](https://github.com/jdx/jdix/compare/jdix-core-v1.6.0...jdix-core-v1.7.0) - 2026-12-26
+
+### Added
+
+- *(flake)* open development shells on macOS ([#1099](https://github.com/jdx/jdix/pull/1099))
+
+### Fixed
+
+- hide more parameters in flake references and return an error for an unreadable source ([#1113](https://github.com/jdx/jdix/pull/1113))
+
 ## [1.6.0](https://github.com/jdx/jdix/compare/jdix-core-v1.5.0...jdix-core-v1.6.0) - 2026-12-25
 
 ### Fixed

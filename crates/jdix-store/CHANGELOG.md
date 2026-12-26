@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.7.0](https://github.com/jdx/jdix/compare/jdix-store-v1.6.0...jdix-store-v1.7.0) - 2026-12-26
+
+### Added
+
+- *(jdix-flake)* share large inputs between builds during evaluation ([#1114](https://github.com/jdx/jdix/pull/1114))
+- use finished results without waiting for another build ([#1107](https://github.com/jdx/jdix/pull/1107))
+
+### Fixed
+
+- check what a cache has for a fixed output before it is installed ([#1125](https://github.com/jdx/jdix/pull/1125))
+- *(nix-build)* allow a flake input with 1,000,000 files and directories ([#1103](https://github.com/jdx/jdix/pull/1103))
+
 ## [1.6.0](https://github.com/jdx/jdix/compare/jdix-store-v1.5.0...jdix-store-v1.6.0) - 2026-12-25
 
 ### Added

@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.7.0](https://github.com/jdx/jdix/compare/jdix-nix-runtime-v1.6.0...jdix-nix-runtime-v1.7.0) - 2026-12-26
+
+### Fixed
+
+- *(nix-runtime)* limit what macOS evaluations can learn about other processes ([#1117](https://github.com/jdx/jdix/pull/1117))
+
 ## [1.5.0](https://github.com/jdx/jdix/compare/jdix-nix-runtime-v1.4.0...jdix-nix-runtime-v1.5.0) - 2026-12-25
 
 ### Fixed
