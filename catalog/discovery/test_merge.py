@@ -52,7 +52,7 @@ class Recheck(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "less than 3 days old"):
             self.rederive(when=datetime(2027, 1, 4, tzinfo=timezone.utc))
         self.rederive(when=datetime(2027, 2, 1, tzinfo=timezone.utc))
-        with self.assertRaisesRegex(ValueError, "too old"):
+        with self.assertRaisesRegex(ValueError, "is 30 days old, and new tools need one of at most 30 days; .* channel is stuck"):
             self.rederive(when=datetime(2027, 2, 1, 0, 1, tzinfo=timezone.utc))
         with self.assertRaisesRegex(ValueError, "not signed on both"):
             self.rederive(results={"new.x86_64-linux": "signed_closure", "new.aarch64-darwin": "unsuccessful_build"})

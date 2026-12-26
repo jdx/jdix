@@ -108,8 +108,36 @@ opens one PR that merges itself if all of this holds:
   live nixpkgs release, Hydra and the binary cache ([`merge.py`](merge.py)). The
   release must be 3 to 30 days old.
 - The PR adds exactly the listed tools and changes no approved one.
-- At most 25 tools enter the index in 24 hours, including those merged by hand.
+- No more tools enter the index in 24 hours than the maximum below, including
+  those merged by hand.
 - Buildkite passes on the PR.
+
+### How many tools a day
+
+The maximum is `MAX_TOOLS` in [`listed.py`](discovery/listed.py). It never goes
+up by itself. Each step up is a small PR that changes this constant and lists
+the numbers of the days before it.
+
+| Tools in 24 hours | Next step after | Needed first |
+|---|---|---|
+| 25 | 3 days with merged lists | |
+| 100 | 5 days with merged lists | main and `verify-macos` install only changed rows and a sample; an unavailable package no longer stops publishing |
+| 250 | | a higher limit than 8,192 objects in `refresh.py`; the install jobs split over more machines |
+
+The days count only if none of these stop rules was hit:
+
+- More than 25% of the installs fail, or a tool fails that passed before.
+- Installing new tools takes more than 90 Mac minutes in a day, both installs
+  before the merge together.
+- The index reaches 80% of one of the publisher's limits.
+- Publishing takes more than 15 minutes.
+- A client's lookup gets more than 20% slower.
+
+After a hit, go back one step, find the cause and count the days again from the
+start. Never weaken a check to add tools faster.
+
+250 follows from the Mac minutes: about 10 seconds for each tool, and each one
+is installed twice before the merge, so 250 tools take up to 85 minutes.
 
 These checks show where a package comes from and that it installs. They don't
 show that its authors mean well. All other proposals wait for a person: review

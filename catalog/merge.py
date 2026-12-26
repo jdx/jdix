@@ -23,8 +23,6 @@ from catalog.discovery.release import RELEASE, package_hint, packages, release_i
 from catalog.journal import github
 from tools.native_batches import CHECKER_PROGRAMS
 
-# New tools that may enter the index in any 24 hours without a person.
-MAX_DAILY = 25
 # An older release can hold versions with holes that are fixed by now.
 MAX_AGE = timedelta(days=30)
 
@@ -42,7 +40,8 @@ def limited(wanted, now, store):
     old = store / "yesterday.json"
     old.write_bytes(before(now))
     recent = (rows.tools(rows.REVIEW, store) | set(wanted)) - rows.tools(old, store)
-    require(len(recent) <= MAX_DAILY, f"{len(recent)} new tools in 24 hours exceed the maximum of {MAX_DAILY}")
+    require(len(recent) <= listed.MAX_TOOLS,
+            f"{len(recent)} new tools in 24 hours exceed the maximum of {listed.MAX_TOOLS}")
 
 
 def rederive(root, release, wanted, now):
@@ -101,4 +100,8 @@ if __name__ == "__main__":
     try:
         main(Path(sys.argv[1]).resolve())
     except ValueError as error:
-        sys.exit(f"This pull request waits for a person: {error}")
+        message = f"This pull request waits for a person: {error}"
+        if summary := os.environ.get("GITHUB_STEP_SUMMARY"):
+            with open(summary, "a") as stream:
+                print(message, file=stream)
+        sys.exit(message)
