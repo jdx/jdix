@@ -19,12 +19,17 @@ mod records;
 mod shared_files;
 mod sharing;
 mod shells;
+#[cfg(target_os = "macos")]
+#[path = "../../jdix-nix-build/tests/support/signed.rs"]
+mod signed;
 mod support;
 mod trust;
 mod untracked;
 mod used;
 mod waiting;
 
+#[cfg(target_os = "macos")]
+use signed::signed_copy;
 use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -689,23 +694,6 @@ fn is_static_elf(bytes: &[u8]) -> bool {
         }
     }
     true
-}
-
-/// A program of the host that also runs from another place.
-#[cfg(target_os = "macos")]
-fn signed_copy(program: &str) -> Vec<u8> {
-    let tmp = tempfile::tempdir().unwrap();
-    let path = tmp.path().join("program");
-    fs::copy(program, &path).unwrap();
-    let status = std::process::Command::new("/usr/bin/codesign")
-        .env_clear()
-        .args(["--force", "--sign", "-", "--timestamp=none"])
-        .arg(&path)
-        .stderr(std::process::Stdio::null())
-        .status()
-        .unwrap();
-    assert!(status.success(), "codesign failed");
-    fs::read(path).unwrap()
 }
 
 fn sandbox_shell() -> Option<Vec<u8>> {
