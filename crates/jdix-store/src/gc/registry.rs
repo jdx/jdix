@@ -5,6 +5,7 @@ use crate::{
     Client, metadata,
     store::{self, StoreLock},
 };
+use faults::Faults;
 use rustix::fs::{CWD, Mode, OFlags, RenameFlags, fsync, open, renameat_with};
 use rustix::io::Errno;
 use sha2::{Digest, Sha256};
@@ -14,6 +15,7 @@ use std::io::{self, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
 
+mod faults;
 mod history;
 mod install;
 mod inventory;
@@ -27,7 +29,7 @@ pub use install::LeasedInstall;
 pub(crate) use links::recorded as linked;
 #[cfg(test)]
 pub(crate) use reclaim::INTERRUPT;
-pub use reclaim::Reclaimed;
+pub use reclaim::{Collected, KeptObject, Reclaimed};
 
 const DIRECTORY: &str = ".mise-pkg-roots-v1";
 const PENDING: &str = ".pending-";
@@ -430,10 +432,10 @@ impl Registry {
         let roots = external_roots()?;
         observation.with_plan(
             client,
-            now,
-            grace,
+            (now, grace),
             &roots,
-            |plan| observation.verify_candidates(candidates(plan)),
+            candidates,
+            &mut Faults::end(),
             |plan| inspect(&plan, plan.candidate_order()),
         )
     }
@@ -451,10 +453,9 @@ impl Registry {
         grace: u64,
     ) -> io::Result<Plan<'a>> {
         let observation = self.observation()?;
-        let (graph, roots) = observation.snapshot(inventory, now)?;
-        let plan = decide(graph, &roots, now, grace).map_err(invalid)?;
-        observation.verify_candidates(candidates(&plan))?;
-        Ok(plan)
+        let faults = &mut Faults::end();
+        let (graph, roots) = observation.snapshot(inventory, now, faults)?;
+        observation.judge(graph, &roots, now, grace, candidates, faults)
     }
 }
 
@@ -463,6 +464,7 @@ impl Observation<'_> {
         &self,
         inventory: &Inventory<'a>,
         now: u64,
+        faults: &mut Faults,
     ) -> io::Result<(Graph<'a>, Vec<Root<'a>>)> {
         if !inventory.complete {
             return Err(invalid(Error::Incomplete));
@@ -570,23 +572,27 @@ impl Observation<'_> {
         // retained object's contents cannot make removing another object
         // unsafe. [Self::superseded] handles the one exception below. Check
         // each published root cheaply here and hash only the objects a
-        // caller may remove: see [Self::verify_candidates].
-        let registry = self.registry.store.join(DIRECTORY);
+        // caller may remove: see [Self::judge].
+        let store = &self.registry.store;
+        let registry = store.join(DIRECTORY);
         for entry in inventory.entries {
             inventory::check_identity(&registry, entry.object)?;
             // Ownership decides before damage. Another user's tree, or one
             // that hides its contents, cannot be trusted or removed by this
             // one. Keep it and what it references rather than fail every
-            // pass. Only a tree wholly this user's fails as damaged. A root
+            // pass. Only a tree wholly this user's counts as damaged. A root
             // that passes is not walked here: nothing retained is checked
             // further, and every candidate is walked below.
             if let Err(error) = store::check_inventory_root(&self.registry.store, entry.object) {
-                let kind = owner_root(&self.registry.store, entry.object)?.ok_or(error)?;
-                roots.push(Root {
-                    kind,
-                    store_path: &entry.object.store_path,
-                    nar_hash: &entry.object.nar_hash,
-                });
+                match owner_root(&self.registry.store, entry.object) {
+                    Ok(Some(kind)) => roots.push(Root {
+                        kind,
+                        store_path: &entry.object.store_path,
+                        nar_hash: &entry.object.nar_hash,
+                    }),
+                    Ok(None) => faults.found(store, &graph, entry.object, error)?,
+                    Err(error) => faults.found(store, &graph, entry.object, error)?,
+                }
             }
         }
         // A recorded object that a prefix still links is in use, and
@@ -598,22 +604,17 @@ impl Observation<'_> {
         let provisional = decide(graph.clone(), &roots, now, 0).map_err(invalid)?;
         for decision in provisional.objects.iter().filter(|d| d.is_candidate()) {
             let object = decision.object;
-            if let Some(kind) = owner_root(&self.registry.store, object)? {
-                roots.push(Root {
+            if faults.contains(object) {
+                continue;
+            }
+            match found_root(&self.registry.store, object) {
+                Ok(Some(kind)) => roots.push(Root {
                     kind,
                     store_path: &object.store_path,
                     nar_hash: &object.nar_hash,
-                });
-                continue;
-            }
-            if links::recorded(&self.registry.store, object)?
-                && links::has_extra_links(&self.registry.store, object)?
-            {
-                roots.push(Root {
-                    kind: RootKind::Linked,
-                    store_path: &object.store_path,
-                    nar_hash: &object.nar_hash,
-                });
+                }),
+                Ok(None) => {}
+                Err(error) => faults.found(store, &graph, object, error)?,
             }
         }
         let named = self.superseded(&graph, &roots, inventory, now)?;
@@ -712,16 +713,62 @@ impl Observation<'_> {
         Ok(named)
     }
 
-    // Rehash the installed trees of these objects against their signed NAR
-    // hashes before exposing or removing them. Damage fails closed.
-    fn verify_candidates<'a>(
+    // Decide, and rehash the installed trees of the candidates that `select`
+    // names against their signed NAR hashes before any is exposed or removed.
+    // Damage ends the pass, or keeps the object with all it may need. The
+    // rest is then decided and selected anew, until all selected are sound.
+    fn judge<'a>(
         &self,
-        objects: impl IntoIterator<Item = &'a Object>,
-    ) -> io::Result<()> {
-        for object in objects {
-            store::verify_inventory_object(&self.registry.store, object)?;
+        graph: Graph<'a>,
+        roots: &[Root<'a>],
+        now: u64,
+        grace: u64,
+        select: impl for<'p> Fn(&Plan<'p>) -> Vec<&'p Object>,
+        faults: &mut Faults,
+    ) -> io::Result<Plan<'a>> {
+        let mut sound = HashSet::new();
+        loop {
+            let mut all = roots.to_vec();
+            all.extend(faults.roots(&graph));
+            let mut plan = decide(graph.clone(), &all, now, grace).map_err(invalid)?;
+            let before = faults.len();
+            let unused = match before {
+                0 => None,
+                _ => Some(decide(graph.clone(), roots, now, grace).map_err(invalid)?),
+            };
+            let mut selected = select(&plan);
+            // What only a fault keeps could be other than recorded as well,
+            // and need more.
+            for (kept, unused) in plan
+                .objects
+                .iter()
+                .zip(unused.iter().flat_map(|p| &p.objects))
+            {
+                if unused.is_candidate() && !kept.is_candidate() && !faults.contains(kept.object) {
+                    selected.push(kept.object);
+                }
+            }
+            for object in selected {
+                if sound.contains(object.store_path.as_str()) {
+                    continue;
+                }
+                match store::verify_inventory_object(&self.registry.store, object) {
+                    Ok(()) => _ = sound.insert(object.store_path.as_str()),
+                    Err(error) => faults.found(&self.registry.store, &graph, object, error)?,
+                }
+            }
+            if faults.len() > before {
+                continue;
+            }
+            if let Some(unused) = unused {
+                // Nothing uses what only a fault keeps. It goes on aging, so
+                // every pass looks at the object again and names it.
+                for (decision, unused) in plan.objects.iter_mut().zip(unused.objects) {
+                    decision.unreferenced_since = unused.unreferenced_since;
+                }
+            }
+            return Ok(plan);
         }
-        Ok(())
     }
 }
 
@@ -807,11 +854,12 @@ impl Registry {
 mod owner;
 pub use owner::{ApplicationLease, ClaimError};
 
-fn candidates<'a>(plan: &'a Plan<'_>) -> impl Iterator<Item = &'a Object> {
+fn candidates<'a>(plan: &Plan<'a>) -> Vec<&'a Object> {
     plan.objects
         .iter()
         .filter(|decision| decision.is_candidate())
         .map(|decision| decision.object)
+        .collect()
 }
 
 fn is_pending(name: &std::ffi::OsStr) -> bool {
@@ -905,6 +953,15 @@ fn read_private_record(path: &Path, limit: u64) -> io::Result<(File, String)> {
         return Err(invalid("oversized registry record"));
     }
     Ok((file, text))
+}
+
+// What keeps an object that no other root does.
+fn found_root(store: &Path, object: &Object) -> io::Result<Option<RootKind>> {
+    if let Some(kind) = owner_root(store, object)? {
+        return Ok(Some(kind));
+    }
+    let linked = links::recorded(store, object)? && links::has_extra_links(store, object)?;
+    Ok(linked.then_some(RootKind::Linked))
 }
 
 /// A registered `kind` of root names other contents or references for `path`

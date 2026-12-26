@@ -19,6 +19,11 @@ impl Fixture {
 
     /// With `bytes` as the archive of each object.
     fn with(bytes: &[u8]) -> Self {
+        Self::referring(bytes, "")
+    }
+
+    /// Whose [DEP] refers to `reference`.
+    fn referring(bytes: &[u8], reference: &str) -> Self {
         let temp = tempfile::tempdir().unwrap();
         let registry = Registry::initialize(&temp.path().join("store")).unwrap();
         let fixture = Self {
@@ -26,7 +31,7 @@ impl Fixture {
             registry,
             caches: vec![
                 (ROOT, Cache::signed(ROOT, DEP, bytes, bytes)),
-                (DEP, Cache::signed(DEP, "", bytes, bytes)),
+                (DEP, Cache::signed(DEP, reference, bytes, bytes)),
                 (LONE, Cache::signed(LONE, "", bytes, bytes)),
             ],
         };
@@ -363,8 +368,132 @@ fn an_object_that_hides_its_files_keeps_everything_and_is_listed() {
     let done = run(101);
     assert_eq!((done.objects, done.unverifiable), (0, vec![ROOT.into()]));
     assert_eq!(f.there(), [ROOT, DEP, LONE, TOP]);
+    let client = &f.caches[0].1.client;
+    let done = f
+        .registry
+        .collect(client, 101, 0, 10, || Ok(vec![]))
+        .unwrap();
+    assert_eq!((done.objects, done.kept.len()), (0, 1));
+    assert_eq!(done.kept[0].store_path, ROOT);
+    assert_eq!(f.there(), [ROOT, DEP, LONE, TOP]);
     fs::set_permissions(&hidden, fs::Permissions::from_mode(0o555)).unwrap();
     let done = run(102);
     assert_eq!((done.objects, done.unverifiable), (2, vec![]));
     assert_eq!(f.there(), [ROOT, DEP]);
+}
+
+#[test]
+fn collecting_keeps_an_output_from_before_with_what_it_needs() {
+    for limit in [1, 10] {
+        let f = Fixture::new();
+        f.remove_root();
+        f.build_before(ROOT, LONE);
+        let client = &f.caches[0].1.client;
+        for now in [101, 102, 103] {
+            f.registry
+                .collect(client, now, 0, limit, || Ok(vec![]))
+                .unwrap();
+        }
+        // What the old proof refers to stays too: it could be an edited file.
+        assert_eq!(f.there(), [ROOT, DEP, LONE]);
+    }
+}
+
+#[test]
+fn collecting_checks_what_a_damaged_object_in_use_needs() {
+    for (how, limit) in [("lease", 1), ("lease", 10), ("grace", 1), ("grace", 10)] {
+        let f = Fixture::new();
+        let grace = if how == "grace" { 10 } else { 0 };
+        let client = &f.caches[0].1.client;
+        let collect = |now| f.registry.collect(client, now, grace, limit, || Ok(vec![]));
+        let entry = |path: &str| f.store().join(&path[PREFIX.len()..]);
+        let root = f.install(ROOT);
+        let mut lease = Some(f.registry.lease(&root).unwrap());
+        if how == "grace" {
+            // LONE is old enough to go afterwards, the others aren't.
+            assert_eq!(collect(100).unwrap().objects, 0);
+            lease = None;
+        }
+        // Another output is where the dependency was, and names LONE.
+        fs::remove_file(entry(DEP)).unwrap();
+        f.build_before(DEP, LONE);
+        fs::set_permissions(entry(ROOT), fs::Permissions::from_mode(0o644)).unwrap();
+        for now in [111, 112, 113] {
+            let done = collect(now).unwrap();
+            assert!(done.kept.iter().any(|kept| kept.store_path == ROOT));
+            assert_eq!(f.there(), [ROOT, DEP, LONE], "{how} {limit} {now}");
+        }
+        drop(lease);
+    }
+}
+
+#[test]
+fn collecting_checks_a_cycle_that_it_does_not_remove() {
+    let bytes = nar(&["(", "type", "regular", "contents", "data", ")"]);
+    let f = Fixture::referring(&bytes, ROOT);
+    let client = &f.caches[0].1.client;
+    // Another output is where one object of the cycle was, and names LONE.
+    fs::remove_file(f.store().join(&DEP[PREFIX.len()..])).unwrap();
+    f.build_before(DEP, LONE);
+    let preview = f.registry.preview_collect(client, 101, || Ok(vec![]));
+    assert_eq!(preview.unwrap().objects, 0);
+    for limit in [1, 10] {
+        let done = f.registry.collect(client, 101, 0, limit, || Ok(vec![]));
+        assert_eq!(done.unwrap().objects, 0);
+        assert_eq!(f.there(), [ROOT, DEP, LONE]);
+    }
+}
+
+#[test]
+fn a_preview_checks_what_collecting_checks() {
+    // Without local builds, only an edit by hand changes the contents. The
+    // cycle isn't removed, so neither looks at it.
+    let bytes = nar(&["(", "type", "regular", "contents", "data", ")"]);
+    let f = Fixture::referring(&bytes, ROOT);
+    let client = &f.caches[0].1.client;
+    let entry = f.store().join(&DEP[PREFIX.len()..]);
+    let meta = fs::metadata(&entry).unwrap();
+    fs::set_permissions(&entry, fs::Permissions::from_mode(0o644)).unwrap();
+    fs::write(&entry, LONE).unwrap();
+    let file = fs::File::open(&entry).unwrap();
+    file.set_modified(meta.modified().unwrap()).unwrap();
+    fs::set_permissions(&entry, meta.permissions()).unwrap();
+    let preview = f.registry.preview_collect(client, 101, || Ok(vec![]));
+    let done = f.registry.collect(client, 101, 0, 10, || Ok(vec![]));
+    let preview = preview.unwrap();
+    assert_eq!(preview, done.unwrap());
+    assert_eq!((preview.objects, preview.kept.len()), (1, 0));
+    assert_eq!(f.there(), [ROOT, DEP]);
+}
+
+#[test]
+fn a_preview_leaves_an_interrupted_removal_to_collecting() {
+    let f = Fixture::new();
+    let client = &f.caches[0].1.client;
+    crate::gc::INTERRUPT.set(|step| match step {
+        "renamed" => Err(io::Error::other("interrupted")),
+        _ => Ok(()),
+    });
+    let done = f.registry.collect(client, 101, 0, 1, || Ok(vec![]));
+    crate::gc::INTERRUPT.set(|_| Ok(()));
+    done.unwrap_err();
+    let preview = f.registry.preview_collect(client, 101, || Ok(vec![]));
+    preview.unwrap_err();
+    let done = f.registry.collect(client, 101, 0, 10, || Ok(vec![]));
+    assert_eq!(done.unwrap().objects, 2);
+    assert!(f.there().is_empty());
+}
+
+#[test]
+fn a_preview_gets_past_what_a_killed_install_left() {
+    let f = Fixture::new();
+    let client = &f.caches[0].1.client;
+    let stage = f.store().join(format!("{STAGE_PREFIX}{}", "a".repeat(24)));
+    fs::create_dir(&stage).unwrap();
+    fs::set_permissions(&stage, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(stage.join("file"), "part").unwrap();
+    let preview = f.registry.preview_collect(client, 101, || Ok(vec![]));
+    assert_eq!(preview.unwrap().objects, 3);
+    assert!(!stage.exists());
+    assert_eq!(f.there(), [ROOT, DEP, LONE]);
 }

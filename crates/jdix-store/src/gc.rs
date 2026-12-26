@@ -26,7 +26,9 @@ pub use auto::{
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod registry;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub use registry::{Lease, LeasedInstall, Reclaimed, Registry, UnrecordedLease};
+pub use registry::{
+    Collected, KeptObject, Lease, LeasedInstall, Reclaimed, Registry, UnrecordedLease,
+};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) use registry::{
     check_reuse, clear_local, linked, lock_publication, lock_registry, lock_reuse, missing_names,

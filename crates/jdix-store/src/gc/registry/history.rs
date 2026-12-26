@@ -1,7 +1,7 @@
 //! Track uninterrupted time without a root, including leases that start and
 //! end between observations. Only the exclusive observer consumes touches.
 use super::{
-    Graph, Inventory, Object, Observation, Plan, Registry, decide, identity, invalid,
+    Faults, Graph, Inventory, Object, Observation, Plan, Registry, identity, invalid,
     pending_record, store, sync_directory,
 };
 use rustix::fs::{Mode, OFlags, open};
@@ -100,23 +100,23 @@ impl Registry {
             ));
         }
         let observation = self.observation()?;
-        observation.observe(inventory, now, grace, |plan| {
-            observation.verify_candidates(super::candidates(plan))
-        })
+        let faults = &mut Faults::end();
+        observation.observe(inventory, now, grace, super::candidates, faults)
     }
 }
 
 impl Observation<'_> {
-    /// `verify` checks the plan's candidates before the checkpoint is saved,
-    /// so a failed check never advances grace history.
+    /// The candidates that `select` names are checked before the checkpoint
+    /// is saved, so a pass that ends there never advances grace history.
     pub(super) fn observe<'a>(
         &self,
         inventory: &Inventory<'a>,
         now: u64,
         grace: u64,
-        verify: impl FnOnce(&Plan<'_>) -> io::Result<()>,
+        select: impl for<'p> Fn(&Plan<'p>) -> Vec<&'p Object>,
+        faults: &mut Faults,
     ) -> io::Result<Plan<'a>> {
-        let (mut graph, roots) = self.snapshot(inventory, now)?;
+        let (mut graph, roots) = self.snapshot(inventory, now, faults)?;
         let registry = self.registry.store.join(super::DIRECTORY);
         let history = registry.join(DIRECTORY);
         if let Err(e) = fs::DirBuilder::new().mode(0o700).create(&history)
@@ -127,8 +127,7 @@ impl Observation<'_> {
         let dir = store::open_private(&history)?;
         sync_directory(&store::open_private(&registry)?)?;
         let touched = restore(&history, &mut graph, now)?;
-        let plan = decide(graph, &roots, now, grace).map_err(invalid)?;
-        verify(&plan)?;
+        let plan = self.judge(graph, &roots, now, grace, select, faults)?;
         save(&history, &plan, now)?;
         // Never consume any marker before the new checkpoint is durable.
         // A crash can then only cause an extra reset on the next observation.

@@ -25,7 +25,7 @@ use super::{
     RootKind, StoreLock, identity, invalid, inventory, is_pending, metadata, pending_record,
     read_private_record, store,
 };
-use crate::{Compression, Object};
+use crate::{Compression, Object, dirs};
 use rustix::fs::{CWD, RenameFlags, renameat_with};
 use rustix::io::Errno;
 use sha2::{Digest, Sha256};
@@ -169,8 +169,14 @@ fn scan(bytes: &[u8], carried: usize, known: &HashSet<Hash>, found: &mut BTreeSe
 }
 
 /// The hashes of `known` that the tree at `path` names in its files or
-/// link targets. Links are read, never followed.
-fn scan_tree(path: &Path, known: &HashSet<Hash>) -> io::Result<BTreeSet<Hash>> {
+/// link targets. Links are read, never followed. With `on`, the mount the
+/// tree is on, a directory or file on another one is an error, and so is
+/// anything that no NAR can hold.
+fn scan_tree(
+    path: &Path,
+    known: &HashSet<Hash>,
+    on: Option<(bool, u64)>,
+) -> io::Result<BTreeSet<Hash>> {
     let mut found = BTreeSet::new();
     let mut pending: Vec<PathBuf> = vec![path.to_owned()];
     let context = |path: &Path, error: io::Error| {
@@ -182,12 +188,21 @@ fn scan_tree(path: &Path, known: &HashSet<Hash>) -> io::Result<BTreeSet<Hash>> {
             ),
         )
     };
+    let same_mount = |path: &Path, file: &File| match on {
+        Some(on) if dirs::mount(file).map_err(|e| context(path, e))? != on => {
+            Err(context(path, invalid("something is mounted there")))
+        }
+        _ => Ok(()),
+    };
     while let Some(path) = pending.pop() {
         let meta = path.symlink_metadata().map_err(|e| context(&path, e))?;
         if meta.is_symlink() {
             let target = fs::read_link(&path).map_err(|e| context(&path, e))?;
             scan(target.as_os_str().as_encoded_bytes(), 0, known, &mut found);
         } else if meta.is_dir() {
+            if on.is_some() {
+                same_mount(&path, &File::open(&path).map_err(|e| context(&path, e))?)?;
+            }
             for entry in fs::read_dir(&path).map_err(|e| context(&path, e))? {
                 let entry = entry.map_err(|e| context(&path, e))?;
                 // Entry names are in the NAR too.
@@ -196,6 +211,7 @@ fn scan_tree(path: &Path, known: &HashSet<Hash>) -> io::Result<BTreeSet<Hash>> {
             }
         } else if meta.is_file() {
             let mut file = File::open(&path).map_err(|e| context(&path, e))?;
+            same_mount(&path, &file)?;
             let mut buffer = vec![0; HASH - 1 + CHUNK];
             let mut carried = 0;
             loop {
@@ -211,6 +227,9 @@ fn scan_tree(path: &Path, known: &HashSet<Hash>) -> io::Result<BTreeSet<Hash>> {
                 buffer.copy_within(filled - keep..filled, 0);
                 carried = keep;
             }
+        } else if on.is_some() {
+            let error = invalid("it is not a file, a directory or a link");
+            return Err(context(&path, error));
         }
     }
     Ok(found)
@@ -218,12 +237,31 @@ fn scan_tree(path: &Path, known: &HashSet<Hash>) -> io::Result<BTreeSet<Hash>> {
 
 /// The objects of `known` that the tree at `path` names.
 pub(super) fn references<'a>(path: &Path, known: &[&'a Object]) -> io::Result<Vec<&'a Object>> {
+    references_on(path, known, None)
+}
+
+/// [references], but an error if anything is mounted in the object `name` of
+/// `store`, or on it.
+pub(super) fn unmounted_references<'a>(
+    store: &Path,
+    name: &str,
+    known: &[&'a Object],
+) -> io::Result<Vec<&'a Object>> {
+    let on = dirs::mount(store::open_private(store)?)?;
+    references_on(&store.join(name), known, Some(on))
+}
+
+fn references_on<'a>(
+    path: &Path,
+    known: &[&'a Object],
+    on: Option<(bool, u64)>,
+) -> io::Result<Vec<&'a Object>> {
     let by_hash: HashMap<Hash, &Object> = known
         .iter()
         .filter_map(|object| Some((hash_of(&object.store_path)?, *object)))
         .collect();
     let hashes = by_hash.keys().copied().collect();
-    Ok(scan_tree(path, &hashes)?
+    Ok(scan_tree(path, &hashes, on)?
         .iter()
         .map(|hash| by_hash[hash])
         .collect())
@@ -425,7 +463,7 @@ pub(crate) fn record(
     let entries = entries(store)?;
     let hashes = entries.keys().copied().collect();
     references.extend(
-        scan_tree(&path, &hashes)?
+        scan_tree(&path, &hashes, None)?
             .iter()
             .map(|hash| entries[hash].clone()),
     );
