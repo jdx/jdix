@@ -88,9 +88,10 @@ impl Client {
             .iter()
             .map(|e| (e.object.store_path.clone(), e.object.references.clone()))
             .collect();
-        let references = |name: &str| match known.get(&format!("{PREFIX}{name}")) {
-            Some(references) => Ok(references.clone()),
-            None => Err(unrecorded(name)),
+        let references = |name: &str, path: &str| {
+            let references = known.get(&format!("{PREFIX}{name}"));
+            let references = references.ok_or_else(|| unrecorded(name))?;
+            Ok(references.iter().any(|reference| reference == path))
         };
         let mut objects = Vec::with_capacity(records.len());
         for record in records {

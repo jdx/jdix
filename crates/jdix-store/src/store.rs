@@ -1342,9 +1342,10 @@ impl Client {
             .iter()
             .map(|record| (record.object.store_path.as_str(), record))
             .collect();
-        let references = |name: &str| match by_path.get(format!("{PREFIX}{name}").as_str()) {
-            Some(record) => Ok(record.object.references.clone()),
-            None => Err(unrecorded(name)),
+        let references = |name: &str, path: &str| {
+            let record = by_path.get(format!("{PREFIX}{name}").as_str());
+            let object = &record.ok_or_else(|| unrecorded(name))?.object;
+            Ok(object.references.iter().any(|reference| reference == path))
         };
         // An object this install's caller verified against the same signed
         // NAR is not checked again while its root and manifest are the ones
@@ -3063,9 +3064,17 @@ pub(crate) fn verify_inventory_object(store: &Path, object: &Object) -> io::Resu
 // Hash one installed tree, given whether a prefix may link its files. Errors
 // of kind InvalidData mean the tree itself no longer matches.
 pub(crate) fn verify_inventory_tree(store: &Path, object: &Object, shared: bool) -> io::Result<()> {
-    let references = |name: &str| match crate::gc::references(store, name)? {
-        Some(references) => Ok(references),
-        None => Err(unrecorded(name)),
+    let known = Mutex::new(HashMap::<String, HashSet<String>>::new());
+    let references = |name: &str, path: &str| {
+        let mut known = known.lock().unwrap_or_else(|e| e.into_inner());
+        if !known.contains_key(name) {
+            // Whatever is wrong with the record, `object` isn't damaged.
+            let references = crate::gc::references(store, name)
+                .map_err(|e| io::Error::other(format!("{}: {e}", unrecorded(name))))?
+                .ok_or_else(|| unrecorded(name))?;
+            known.insert(name.to_owned(), HashSet::from_iter(references));
+        }
+        Ok(known[name].contains(path))
     };
     verify_tree(store, object, shared, &references)
 }

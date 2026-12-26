@@ -116,11 +116,12 @@ const SIBLING: &str = "./";
 /// Most links that lead from one in an object to a file in a dependency.
 const MAX_HOPS: usize = 16;
 
-/// The signed references, as whole store paths, of an object given by name.
-pub(super) type References<'a> = dyn Fn(&str) -> io::Result<Vec<String>> + Sync + 'a;
+/// Whether the signed references of an object, given by name, have a whole
+/// store path. An error if they aren't known.
+pub(super) type References<'a> = dyn Fn(&str, &str) -> io::Result<bool> + Sync + 'a;
 
 /// For links that are kept as signed, or that may not leave their object.
-pub(super) fn no_references(name: &str) -> io::Result<Vec<String>> {
+pub(super) fn no_references(name: &str, _: &str) -> io::Result<bool> {
     Err(super::unrecorded(name))
 }
 
@@ -220,11 +221,21 @@ impl Links<'_> {
             }
             passed.insert(at);
             let target = fs::read_link(&local)?;
-            let raw = target
-                .to_str()
-                .ok_or_else(|| invalid("unsupported dependency symlink target"))?;
+            let Some(raw) = target.to_str() else {
+                // A name in any bytes was always accepted for a file beside it.
+                let beside = target.file_name() == Some(target.as_os_str());
+                if local != root
+                    && beside
+                    && local.with_file_name(&target).symlink_metadata()?.is_file()
+                {
+                    return Ok(());
+                }
+                return Err(invalid("unsupported dependency symlink target"));
+            };
             // A dependency's own root may be a verified store symlink (`<dep>`
             // or `<dep>/<suffix>`), which names the rest of the path in there.
+            // It was compared with the references when that was published. Not
+            // here, as a store without records accepted such links before.
             if local == root {
                 let (next, suffix) = check_dependency_syntax(raw, true)?;
                 if crate::metadata::path_hash(&format!("{PREFIX}{next}")).is_none() {
@@ -259,7 +270,7 @@ impl Links<'_> {
                 return Err(unsupported());
             };
             let logical = format!("{PREFIX}{next}");
-            if next != name && !(self.references)(name)?.contains(&logical) {
+            if next != name && !(self.references)(name, &logical)? {
                 return Err(invalid("symlink of a dependency to an unverified object"));
             }
             return Ok((next.to_owned(), parts(suffix)));

@@ -32,6 +32,8 @@ mise nix store gc             # reclaim unreferenced objects
 
 `mise nix dev` needs a command, and that command runs without network access. For everyday work in your checkout use `mise exec --flake`. `mise nix` has no `info`, `ls`, `check` or `doctor`: use `jdix` for those.
 
+**Two versions of `mise` with one store:** packages such as gcc, clang and docker, which older versions of `mise` can't install, can stop the cleanup of an older version. Once no tool uses such a package, `mise nix store gc` of the older version ends with `unsupported dependency symlink target` and removes nothing. No package is damaged. Update the older `mise`, or run the cleanup with the newer one.
+
 ## Three workflows
 
 ### 1. Flake-only projects

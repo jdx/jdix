@@ -24,14 +24,17 @@ fn store_of(entries: &[(String, &str)]) -> tempfile::TempDir {
 /// Check a link to `path` from an object that only refers to [A], which refers
 /// to [B] and itself. [B] has no references.
 fn check(entries: &[(String, &str)], path: &str) -> io::Result<()> {
-    let store = store_of(entries);
-    let references = |name: &str| match name {
-        A => Ok(vec![format!("{PREFIX}{A}"), format!("{PREFIX}{B}")]),
-        B => Ok(vec![]),
+    check_in(store_of(entries).path(), path)
+}
+
+fn check_in(store: &Path, path: &str) -> io::Result<()> {
+    let references = |name: &str, path: &str| match name {
+        A => Ok([A, B].contains(&&path[PREFIX.len()..])),
+        B => Ok(false),
         _ => Err(super::super::unrecorded(name)),
     };
     nar::Links {
-        store: store.path(),
+        store,
         dependencies: HashSet::from([A]),
         references: &references,
         max_nodes: crate::nar::MAX_NODES,
@@ -118,6 +121,26 @@ fn a_link_leads_on_only_within_the_references_of_each_dependency() {
     let entries = [(format!("{A}/folder"), "bin"), file(&format!("{A}/bin/y"))];
     assert!(check(&entries, &format!("{A}/folder/y")).is_err());
     assert!(check(&entries, &format!("{A}/folder")).is_ok());
+
+    // A file beside the link can have a name in any bytes.
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        for (name, expected) in [
+            (&b"y\xff"[..], true),
+            (b"missing\xff", false),
+            (b"./y\xff", false),
+        ] {
+            let store = store_of(&[file(&format!("{A}/bin/y"))]);
+            let bin = store.path().join(A).join("bin");
+            fs::write(bin.join(std::ffi::OsStr::from_bytes(b"y\xff")), "data").unwrap();
+            symlink(std::ffi::OsStr::from_bytes(name), bin.join("link")).unwrap();
+            assert_eq!(
+                check_in(store.path(), &format!("{A}/bin/link")).is_ok(),
+                expected
+            );
+        }
+    }
 
     // From the second object, only its own references count, not those of the
     // first.
@@ -255,17 +278,26 @@ fn a_link_through_a_dependency_installs_and_later_changes_are_noticed() {
             .join(format!("{}.narinfo", &DEP[PREFIX.len()..][..32]));
         let kept = temp.path().join("kept");
         fs::rename(&record, &kept).unwrap();
-        for error in [
-            verify(root).unwrap_err(),
-            registry.repair(root).unwrap_err(),
+        let text = fs::read_to_string(&kept).unwrap();
+        for damaged in [
+            None,
+            Some("damaged"),
+            Some(""),
+            Some(&text[..text.len() / 2]),
         ] {
-            assert_eq!(error.kind(), io::ErrorKind::Other, "{error}");
-            assert!(error.to_string().contains(DEP), "{error}");
+            if let Some(damaged) = damaged {
+                fs::write(&record, damaged).unwrap();
+                fs::set_permissions(&record, fs::Permissions::from_mode(0o600)).unwrap();
+            }
+            for error in [
+                verify(root).unwrap_err(),
+                registry.repair(root).unwrap_err(),
+            ] {
+                assert_eq!(error.kind(), io::ErrorKind::Other, "{error}");
+                assert!(error.to_string().contains(DEP), "{error}");
+            }
+            assert!(store.join(NAME).join("bin").exists());
         }
-        assert!(store.join(NAME).join("bin").exists());
-        fs::write(&record, "damaged").unwrap();
-        fs::set_permissions(&record, fs::Permissions::from_mode(0o600)).unwrap();
-        assert!(verify(root).is_err());
         fs::rename(&kept, &record).unwrap();
         verify(root).unwrap();
 
