@@ -1792,7 +1792,9 @@ impl Drop for Prefix {
     fn drop(&mut self) {
         if !self.keep && remove_tree(&self.dir).is_ok() {
             // Nothing is left to protect, and the lock needs an open file.
-            crate::store::forget_deleted(&self.dir);
+            if let Some(root) = self.dir.parent() {
+                crate::store::forget_deleted(root, &self.dir);
+            }
         }
     }
 }
@@ -2928,11 +2930,25 @@ pub(crate) fn is_fixed_output(closure: &FlakeClosure, name: &str) -> bool {
 fn require_sandbox() -> Result<()> {
     match check_sandbox() {
         Ok(SandboxCheck::Verified) => Ok(()),
-        Ok(_) => Err(Error::msg("could not verify the build sandbox")),
+        Ok(_) => Err(unverified_sandbox()),
         Err(err) => Err(Error::msg(format!(
             "the build sandbox is unavailable: {err}"
         ))),
     }
+}
+
+/// The check doesn't say why it couldn't start its program. A full table of open files is the
+/// one reason that comes from jdix itself, and that the user can change.
+pub(crate) fn unverified_sandbox() -> Error {
+    // Starting a program opens about as many.
+    let opened: io::Result<Vec<_>> = (0..8).map(|_| fs::File::open("/dev/null")).collect();
+    let why = match opened {
+        Err(err) if err.raw_os_error() == Some(rustix::io::Errno::MFILE.raw_os_error()) => {
+            format!(": {err}")
+        }
+        _ => String::new(),
+    };
+    Error::msg(format!("could not verify the build sandbox{why}"))
 }
 
 fn check_no_build_for_plan(no_build: bool, builds: &[String]) -> Result<()> {
@@ -3530,7 +3546,7 @@ mod tests {
             crate::waiting::try_exclusive(file).unwrap().is_ok()
         };
         // Whoever drops it doesn't stop using it.
-        crate::store::forget_deleted(&prefix.dir);
+        crate::store::forget_deleted(dir.path(), &prefix.dir);
         assert!(!is_free());
         crate::store::forget_held(&prefix.dir);
         assert!(is_free());
@@ -3548,7 +3564,7 @@ mod tests {
         fs::create_dir(&path).unwrap();
         crate::store::hold(&path).unwrap();
         assert_eq!(held(&path), 2);
-        crate::store::forget_deleted(&path);
+        crate::store::forget_deleted(dir.path(), &path);
         assert_eq!(held(&path), 1);
         let lock = crate::waiting::try_exclusive(File::open(&path).unwrap());
         assert!(lock.unwrap().is_err());

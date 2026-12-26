@@ -140,9 +140,15 @@ fn is_same(file: &File, other: &io::Result<fs::Metadata>) -> bool {
     matches!((file.metadata(), other), (Ok(file), Ok(other)) if id(&file) == id(other))
 }
 
-/// Close the lock on `dir`, a prefix that this process has deleted unused. A new prefix that
-/// has got the same name since stays held.
-pub(crate) fn forget_deleted(dir: &Path) {
+/// Close the lock on `dir`, a prefix in `root` that this process has deleted unused. A new
+/// prefix that has got the same name since stays held.
+///
+/// Not while a collection lists the prefixes: it can have opened this one, and with the
+/// lock it would later delete whatever has the name then. The lock stays in that case.
+pub(crate) fn forget_deleted(root: &Path, dir: &Path) {
+    let Ok(_store) = store_lock(root, FlockOperation::NonBlockingLockShared) else {
+        return;
+    };
     let mut held = HELD.lock().unwrap_or_else(PoisonError::into_inner);
     let now = dir.symlink_metadata();
     let gone = matches!(&now, Err(err) if err.kind() == io::ErrorKind::NotFound);
@@ -541,7 +547,7 @@ pub struct Garbage {
     root: PathBuf,
     /// For all that were found together, read only if one is deleted.
     uses: Arc<Mutex<Option<Uses>>>,
-    _lock: FileLock,
+    lock: FileLock,
 }
 
 impl Garbage {
@@ -557,6 +563,8 @@ impl Garbage {
 thread_local! {
     /// Called by [garbage] with each dead prefix that it listed.
     static LISTED: std::cell::Cell<fn(&Path)> = const { std::cell::Cell::new(|_| ()) };
+    /// Then with each that it opened, before it tries to lock it.
+    static OPENED: std::cell::Cell<fn(&Path)> = const { std::cell::Cell::new(|_| ()) };
 }
 
 /// Every prefix no live root points into and no process uses, in order.
@@ -580,6 +588,8 @@ pub fn garbage(root: &Path) -> Result<Vec<Garbage>> {
             Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
             Err(err) => return Err(err.into()),
         };
+        #[cfg(test)]
+        OPENED.get()(&dir);
         match rustix::fs::flock(&lock, FlockOperation::NonBlockingLockExclusive) {
             Ok(()) => {}
             Err(rustix::io::Errno::WOULDBLOCK) => continue,
@@ -590,7 +600,7 @@ pub fn garbage(root: &Path) -> Result<Vec<Garbage>> {
             logical: marker.map(|m| m.logical),
             root: root.to_owned(),
             uses: Arc::clone(&uses),
-            _lock: FileLock::held(lock),
+            lock: FileLock::held(lock),
         });
     }
     Ok(garbage)
@@ -717,6 +727,12 @@ pub fn delete(garbage: &Garbage) -> Result<Option<u64>> {
             none => none.insert(Uses::of(&garbage.root)),
         };
         let _store = store_lock(&garbage.root, FlockOperation::LockExclusive)?;
+        // Another prefix can have the name by now. The lock says nothing about that one.
+        match garbage.dir.symlink_metadata() {
+            Err(err) if err.kind() != io::ErrorKind::NotFound => return Err(err.into()),
+            now if !is_same(garbage.lock.file(), &now) => return Ok(Some(0)),
+            _ => {}
+        }
         if roots(&garbage.root)?.live.contains(&garbage.dir) {
             return Ok(None);
         }
@@ -1424,6 +1440,49 @@ mod tests {
         assert_eq!(found, [root.join("ab"), root.join("ef")]);
     }
 
+    thread_local! {
+        static UNUSED: std::cell::RefCell<Option<realise::Prefix>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// A command drops its unused prefix just when a collection has opened it. Another
+    /// command can get the name before the collection deletes what it has listed.
+    #[test]
+    fn a_prefix_dropped_during_the_listing_is_not_listed() {
+        let (_dir, root) = private_root();
+        let unused = realise::Prefix::new(&root).unwrap();
+        let dir = unused.dir.clone();
+        UNUSED.set(Some(unused));
+        OPENED.set(|_| drop(UNUSED.take()));
+        let found = garbage(&root);
+        OPENED.set(|_| ());
+        assert!(UNUSED.take().is_none() && !dir.exists());
+        assert_eq!(found.unwrap().len(), 0);
+        // Another time, nobody looks, and its lock goes with it.
+        let held = |dir: &Path| held_prefixes().iter().any(|held| held == dir);
+        assert!(held(&dir));
+        let unused = realise::Prefix::new(&root).unwrap();
+        let dir = unused.dir.clone();
+        assert!(held(&dir));
+        drop(unused);
+        assert!(!held(&dir));
+    }
+
+    #[test]
+    fn collection_deletes_only_what_it_has_locked() {
+        let (_dir, root) = private_root();
+        let (dir, program) = (root.join("ab"), root.join("ab/r/program"));
+        fs::create_dir_all(dir.join("r")).unwrap();
+        let dead = garbage(&root).unwrap();
+        assert_eq!(dead.len(), 1);
+        // The one that had it is gone, and the next command uses the name.
+        fs::rename(&dir, root.join("gone")).unwrap();
+        fs::create_dir_all(dir.join("r")).unwrap();
+        fs::write(&program, "in use").unwrap();
+        assert_eq!(delete(&dead[0]).unwrap(), Some(0));
+        assert_eq!(fs::read_to_string(&program).unwrap(), "in use");
+    }
+
     #[test]
     fn an_unreadable_root_stops_collection() {
         if rustix::process::geteuid().is_root() {
@@ -1586,7 +1645,7 @@ mod tests {
         drop(store);
         drop(store_lock(&root, FlockOperation::NonBlockingLockExclusive).unwrap());
         let found = garbage(&root).unwrap().pop().unwrap();
-        let _child_too = found._lock.file().try_clone().unwrap();
+        let _child_too = found.lock.file().try_clone().unwrap();
         drop(found);
         let report = auto_gc_at(&root, &AutoGcPolicy::default(), now, Some(u64::MAX)).unwrap();
         assert_eq!(report.deleted, 1);

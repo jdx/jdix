@@ -44,8 +44,12 @@ fn fixture(count: usize) -> Option<Fixture> {
 
 /// jdix with few open files.
 fn limited(fx: &Fixture) -> Command {
+    limited_to(fx, LIMIT)
+}
+
+fn limited_to(fx: &Fixture, limit: usize) -> Command {
     let mut command = fx.command("/bin/sh");
-    let script = format!("ulimit -Sn {LIMIT}; exec \"$0\" nix \"$@\"");
+    let script = format!("ulimit -Sn {limit}; exec \"$0\" nix \"$@\"");
     command.args(["-c", &script, env!("CARGO_BIN_EXE_jdix")]);
     command
 }
@@ -71,15 +75,31 @@ fn a_finished_package_needs_one_open_file() {
     for _ in 0..2 {
         assert_eq!(build(&fx, limited(&fx), COUNT), paths);
     }
-    // Whatever fails first, the message says what helps.
-    let mut limited = fx.command("/bin/sh");
-    limited.args(["-c", "ulimit -Sn 36; exec \"$0\" nix \"$@\""]);
-    limited.args([env!("CARGO_BIN_EXE_jdix"), "build", "--no-link"]);
-    limited.args((0..COUNT).map(|n| format!(".#p{n}")));
-    let out = limited.output().unwrap();
-    assert_eq!(out.status.code(), Some(1));
-    let err = stderr(&out);
-    assert_eq!(err.matches("run: ulimit -n 4096\n").count(), 1, "{err}");
+}
+
+/// Whatever fails first, the message says what helps, and only then.
+#[test]
+fn an_error_from_the_limit_says_what_helps() {
+    const COUNT: usize = 30;
+    let Some(fx) = fixture(COUNT) else { return };
+    build(&fx, fx.shim(), COUNT);
+    // The last package is new, and its builder fails.
+    let run = |limit: usize| {
+        let mut command = limited_to(&fx, limit);
+        command.args(["build", "--no-link"]);
+        command.args((0..COUNT).map(|n| format!(".#p{n}")));
+        let out = command.arg(".#fail").output().unwrap();
+        assert_eq!(out.status.code(), Some(1));
+        stderr(&out)
+    };
+    let help = "run: ulimit -n 4096\n";
+    for limit in [32, 40, 48, 64] {
+        let err = run(limit);
+        assert_eq!(err.contains(help), err.contains("(os error 24)"), "{err}");
+    }
+    assert!(run(32).contains(help));
+    // Not because there are many packages.
+    assert!(!run(LIMIT).contains(help) && !run(256).contains(help));
 }
 
 #[test]
