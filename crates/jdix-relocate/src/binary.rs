@@ -9,6 +9,7 @@ mod go;
 mod info;
 mod jimage;
 mod ocaml;
+pub(crate) mod openssl_shim;
 pub(crate) mod phar;
 pub(crate) mod python;
 mod shared;
