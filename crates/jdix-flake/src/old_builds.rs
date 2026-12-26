@@ -255,6 +255,9 @@ pub(crate) fn auto_collect(
         })
     };
     let deleted = delete(root, locks, &left, most, &mut collected, &find);
+    if deleted.is_ok() {
+        delete_inputs(root, &mut collected);
+    }
     collected.errors.extend(closed.take().into_values());
     if due != Due::NotYet {
         // Without it, the next command looks again.
@@ -266,6 +269,31 @@ pub(crate) fn auto_collect(
         deleted => deleted?,
     }
     Ok(collected)
+}
+
+/// Delete the shared inputs that no build uses any more, unless another command has the
+/// lock by now. Then the next collection does it.
+fn delete_inputs(root: &Path, collected: &mut Collected) {
+    let detached = match lock(root, FlockOperation::NonBlockingLockExclusive) {
+        Ok(Some(_locks)) => crate::shared_inputs::detach_unused(root, &mut collected.errors),
+        Ok(None) => return,
+        Err(err) => Err(err),
+    };
+    let detached = detached.unwrap_or_else(|err| {
+        collected.errors.push(err);
+        Vec::new()
+    });
+    for dir in detached {
+        let mut freed = Freed::default();
+        freed.add(&dir);
+        match remove_tree(&dir) {
+            Ok(()) => collected.freed_bytes += freed.bytes(),
+            Err(err) => collected.errors.push(Error::msg(format!(
+                "cannot delete {}: {err}",
+                dir.display()
+            ))),
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]

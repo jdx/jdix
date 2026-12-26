@@ -14,13 +14,16 @@ use execute::Realization;
 use jdix_nix_eval::verified::FlakeClosure;
 use jdix_store::{
     Client, InstalledSource, VerifiedObjects, derivation::FixedHash, source::LargeSource,
+    system::is_system_store,
 };
 use serde::Serialize;
 use serde_json::Value;
 use siblings::{MirrorOrigin, PlanState, Present, Siblings};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fs;
 use std::io::{self, Cursor, Read};
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 
@@ -78,6 +81,7 @@ pub struct ClosurePlan {
     store_path: String,
     objects: BTreeMap<String, LocalObject>,
     local_sources: BTreeSet<String>,
+    shared_inputs: BTreeSet<String>,
     cached: Vec<CachedOutput>,
     fetches: Vec<String>,
     reused: Vec<String>,
@@ -132,6 +136,8 @@ pub(crate) struct LocalInputs<'a> {
     pub(crate) recorded: &'a [FetchedOutput],
     /// See [PlanOptions::with_signed_store].
     pub(crate) signed_store: Option<&'a Path>,
+    /// See [PlanOptions::with_shared_inputs].
+    pub(crate) shared_inputs: Option<&'a Path>,
     /// See [PlanOptions::with_earlier_builds].
     pub(crate) earlier: Option<&'a EarlierBuilds>,
 }
@@ -316,6 +322,7 @@ impl ClosurePlan {
                 fixed_builders: options.fixed_builders,
                 recorded: &[],
                 signed_store: None,
+                shared_inputs: None,
                 earlier: None,
             },
             fetch,
@@ -359,6 +366,7 @@ impl ClosurePlan {
             fixed_builders,
             recorded,
             signed_store,
+            shared_inputs,
             earlier,
         } = inputs;
         for path in sources.keys() {
@@ -381,6 +389,9 @@ impl ClosurePlan {
             && (system || store_dir(signed)?)
         {
             return Err(Invalid("the system store holds every object itself".into()));
+        }
+        if shared_inputs.is_some_and(|shared| system || is_system_store(shared)) {
+            return Err(Invalid("the system store holds every input itself".into()));
         }
         let output = match goal {
             Goal::Package(output) => {
@@ -423,6 +434,7 @@ impl ClosurePlan {
             client,
             store,
             signed_store: signed_store.unwrap_or(store),
+            shared: shared_inputs.map(|store| (store, BTreeSet::new())),
             transport,
             objects: BTreeMap::new(),
             verified: VerifiedObjects::default(),
@@ -823,6 +835,7 @@ impl ClosurePlan {
                 store_path,
                 objects: cache.objects,
                 local_sources,
+                shared_inputs: cache.shared.map(|(_, used)| used).unwrap_or_default(),
                 cached,
                 fetches: Vec::new(),
                 reused: Vec::new(),
@@ -1033,6 +1046,7 @@ impl ClosurePlan {
             store_path,
             objects: cache.objects,
             local_sources,
+            shared_inputs: cache.shared.map(|(_, used)| used).unwrap_or_default(),
             cached,
             fetches,
             reused,
@@ -1125,6 +1139,12 @@ impl ClosurePlan {
         self.objects
             .values()
             .filter(|object| !self.local_sources.contains(&object.store_path))
+    }
+
+    /// The store paths of those of [Self::objects] that are in the directory of
+    /// [PlanOptions::with_shared_inputs].
+    pub fn shared_inputs(&self) -> impl Iterator<Item = &str> {
+        self.shared_inputs.iter().map(String::as_str)
     }
 
     /// Whether the plan's store is the user's system store, where every
@@ -1955,6 +1975,8 @@ struct Cache<'a, T> {
     store: &'a Path,
     /// Holds the signed objects. Often the same directory.
     signed_store: &'a Path,
+    /// Where large locked inputs go, if not to `store`, and those that are used.
+    shared: Option<(&'a Path, BTreeSet<String>)>,
     transport: T,
     objects: BTreeMap<String, LocalObject>,
     /// What this plan's installs verified. A later root reuses these
@@ -2016,9 +2038,14 @@ impl<T: CacheTransport> Cache<'_, T> {
         // satisfy a probe for /bin/sh, a derivation output or a cache reference.
         let mut local_sources = BTreeSet::new();
         for path in required_sources {
-            let installed = sources[&path]
-                .install(self.store, &path)
-                .map_err(|e| Invalid(format!("local source {path}: {e}")))?;
+            let installed = match (sources[&path], &mut self.shared) {
+                (source @ SourceNar::Input(_), Some((shared, used))) => {
+                    used.insert(path.clone());
+                    install_shared(source, shared, &path)
+                }
+                (source, _) => source.install(self.store, &path),
+            };
+            let installed = installed.map_err(|e| Invalid(format!("local source {path}: {e}")))?;
             self.add_local_source(path, installed, &mut local_sources)?;
         }
         Ok(local_sources)
@@ -2251,6 +2278,19 @@ impl<T: CacheTransport> Cache<'_, T> {
             Err(err) => Err(err),
         }
     }
+}
+
+/// Unpack the input at `path` into the store that plans share, or use it there. One that
+/// changed is unpacked again.
+fn install_shared(source: SourceNar<'_>, store: &Path, path: &str) -> io::Result<InstalledSource> {
+    let mut dirs = fs::DirBuilder::new();
+    dirs.recursive(true).mode(0o700).create(store)?;
+    source
+        .install(store, path)
+        .or_else(|err| match jdix_store::remove_damaged(store, path)? {
+            true => source.install(store, path),
+            false => Err(err),
+        })
 }
 
 fn is_closure_limit(err: &BuildError) -> bool {
@@ -2616,6 +2656,7 @@ mod tests {
             client: &client,
             store: store.path(),
             signed_store: store.path(),
+            shared: None,
             transport: Transport::new(|key: &str| {
                 fetched.push(key.to_owned());
                 Err::<Cursor<Vec<u8>>, _>(io::Error::new(
@@ -2665,6 +2706,7 @@ mod tests {
             client: &client,
             store: store.path(),
             signed_store: store.path(),
+            shared: None,
             transport: SharedTransport::new(|key: &str| {
                 fetched
                     .lock()

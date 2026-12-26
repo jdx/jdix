@@ -19,6 +19,9 @@ pub(crate) enum SourceNar<'a> {
     /// checks each block again when it is read. Without an expected hash, that
     /// hash is only computed; the install requires it to give the store path.
     Archive(&'a PinnedArchive),
+    /// A locked flake input that is large enough to be shared, in memory or not. See
+    /// [crate::PlanOptions::with_shared_inputs].
+    Input(&'a PinnedArchive),
 }
 
 impl<'a> From<&'a [u8]> for SourceNar<'a> {
@@ -36,7 +39,21 @@ impl<'a> From<&'a PinnedArchive> for SourceNar<'a> {
     }
 }
 
+/// From this size on an input can be shared. Unpacking less takes about 0.2 seconds, so
+/// that a project without large inputs has one directory less to care for.
+const SHARED_BYTES: usize = 16 << 20;
+/// The same for its files and directories.
+const SHARED_ENTRIES: usize = 5_000;
+
 impl<'a> SourceNar<'a> {
+    /// The locked flake input `archive`.
+    pub(crate) fn input(archive: &'a PinnedArchive) -> Self {
+        match archive.nar_size() >= SHARED_BYTES || archive.entries() >= SHARED_ENTRIES {
+            true => Self::Input(archive),
+            false => archive.into(),
+        }
+    }
+
     pub(crate) fn all(nars: &BTreeMap<String, &'a [u8]>) -> BTreeMap<String, Self> {
         nars.iter()
             .map(|(path, nar)| (path.clone(), Self::from(*nar)))
@@ -47,6 +64,7 @@ impl<'a> SourceNar<'a> {
     pub(crate) fn bytes(self) -> Option<&'a [u8]> {
         match self {
             Self::Bytes(nar) => Some(nar),
+            Self::Input(archive) => archive.resident_nar(),
             Self::Archive(_) => None,
         }
     }
@@ -55,7 +73,9 @@ impl<'a> SourceNar<'a> {
     pub(crate) fn install(self, store: &Path, path: &str) -> io::Result<InstalledSource> {
         match self {
             Self::Bytes(nar) => install_source_verbatim(store, path, nar),
-            Self::Archive(archive) => install_pinned_source_verbatim(store, path, archive),
+            Self::Archive(archive) | Self::Input(archive) => {
+                install_pinned_source_verbatim(store, path, archive)
+            }
         }
     }
 
@@ -63,7 +83,7 @@ impl<'a> SourceNar<'a> {
     pub(crate) fn is(self, other: &[u8]) -> bool {
         match self {
             Self::Bytes(nar) => nar == other,
-            Self::Archive(archive) => archive.nar_hash() == nar_hash(other),
+            Self::Archive(archive) | Self::Input(archive) => archive.nar_hash() == nar_hash(other),
         }
     }
 
@@ -72,7 +92,9 @@ impl<'a> SourceNar<'a> {
     pub(crate) fn store_path(self, name: &str) -> Result<String, BuildError> {
         match self {
             Self::Bytes(nar) => Ok(identity::nar(name, Sha256::digest(nar).into(), &[])?),
-            Self::Archive(archive) => Ok(archive.index()?.named_source_path(name)?),
+            Self::Archive(archive) | Self::Input(archive) => {
+                Ok(archive.index()?.named_source_path(name)?)
+            }
         }
     }
 
@@ -81,7 +103,7 @@ impl<'a> SourceNar<'a> {
     pub(crate) fn index(self) -> io::Result<LargeSource<'a>> {
         match self {
             Self::Bytes(nar) => LargeSource::verify(nar, &nar_hash(nar)),
-            Self::Archive(archive) => archive.index(),
+            Self::Archive(archive) | Self::Input(archive) => archive.index(),
         }
     }
 }

@@ -53,6 +53,7 @@ impl LocalFlake {
                 fixed_builders: options.fixed_builders,
                 recorded: &[],
                 signed_store: options.signed_store,
+                shared_inputs: options.shared_inputs,
                 earlier: options.earlier,
             },
             fetch,

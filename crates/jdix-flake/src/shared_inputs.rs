@@ -1,0 +1,98 @@
+//! One unpacked copy of each large locked input for all that evaluations build, in
+//! `<root>/inputs/store`, see [PlanOptions::with_shared_inputs]. Without it each
+//! `<root>/local/import-*` would have its own, and an edit of the project makes a new one.
+//!
+//! Such a directory lists the inputs that its builds used. What none lists goes with the
+//! next collection of old builds. Everything here happens under the runtime lock.
+//!
+//! [PlanOptions::with_shared_inputs]: jdix_nix_build::PlanOptions::with_shared_inputs
+use crate::{Error, Result, imports, store};
+use std::collections::BTreeSet;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+const STORE: &str = "/nix/store/";
+/// The list, in the directory of a build: one store path per line.
+const LIST: &str = "inputs";
+
+/// Where they are. Only Linux builders get each input at its store path from anywhere.
+pub(crate) fn directory(root: &Path) -> Option<PathBuf> {
+    cfg!(target_os = "linux").then(|| root.join("inputs").join("store"))
+}
+
+/// Note that the builds in `work` use `inputs`, besides those noted there before.
+pub(crate) fn note<'a>(work: &Path, inputs: impl Iterator<Item = &'a str>) -> Result<()> {
+    let inputs: Vec<_> = inputs.map(str::to_owned).collect();
+    if inputs.is_empty() {
+        return Ok(());
+    }
+    let mut all = noted(work)?;
+    let before = all.len();
+    all.extend(inputs);
+    if all.len() > before {
+        let mut text = Vec::from_iter(all).join("\n");
+        text.push('\n');
+        let mut file = tempfile::NamedTempFile::new_in(work)?;
+        io::Write::write_all(&mut file, text.as_bytes())?;
+        file.persist(work.join(LIST)).map_err(|err| err.error)?;
+    }
+    Ok(())
+}
+
+fn noted(work: &Path) -> io::Result<BTreeSet<String>> {
+    match fs::read_to_string(work.join(LIST)) {
+        Ok(text) => Ok(text.lines().map(str::to_owned).collect()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(BTreeSet::new()),
+        Err(err) => Err(err),
+    }
+}
+
+/// Move the inputs that no build in `root` lists out of the way, and return where they
+/// are now, to delete without the lock. An error if a list can't be read: then all stay.
+/// One that can't be moved stays too, and `errors` says why.
+/// A killed collection leaves some, which the next one of any version removes.
+pub(crate) fn detach_unused(root: &Path, errors: &mut Vec<Error>) -> Result<Vec<PathBuf>> {
+    let Some(inputs) = directory(root) else {
+        return Ok(Vec::new());
+    };
+    let entries = match fs::read_dir(&inputs) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        entries => entries?,
+    };
+    let mut used = BTreeSet::new();
+    for entry in fs::read_dir(root.join("local"))? {
+        let entry = entry?;
+        if imports::is_import(&entry.file_name().to_string_lossy()) {
+            let work = entry.path();
+            let noted = noted(&work).map_err(|err| {
+                Error::msg(format!("cannot read what {} uses: {err}", work.display()))
+            })?;
+            used.extend(noted);
+        }
+    }
+    let mut detached = Vec::new();
+    for entry in entries {
+        let name = entry?.file_name();
+        let Some(name) = name.to_str().filter(|name| !name.starts_with('.')) else {
+            continue;
+        };
+        let path = format!("{STORE}{name}");
+        if used.contains(&path) {
+            continue;
+        }
+        let to = store::detached_name(root, name);
+        match jdix_store::detach_object(&inputs, &path, &to) {
+            Ok(true) => {
+                crate::share::step("detached an input");
+                detached.push(to);
+            }
+            Ok(false) => {}
+            Err(err) => errors.push(Error::msg(format!(
+                "cannot delete {}: {err}",
+                inputs.join(name).display()
+            ))),
+        }
+    }
+    Ok(detached)
+}

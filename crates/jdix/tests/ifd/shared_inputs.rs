@@ -1,0 +1,209 @@
+//! Builds during evaluation share one unpacked copy of a large locked input.
+use super::*;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::time::SystemTime;
+
+/// From this many files and directories on an input is shared.
+const LARGE: usize = 5_000;
+
+/// The flake of [super::fixture] with an input of so many entries. `one` and `two` are
+/// named after files of it that two derivations read.
+fn fixture(entries: usize) -> Option<Fixture> {
+    let fx = super::fixture()?;
+    let big = fx.base.join("big");
+    fs::create_dir(&big).unwrap();
+    // The directory itself counts.
+    for file in 1..entries {
+        fs::write(big.join(format!("f{file}")), "").unwrap();
+    }
+    for name in ["one", "two"] {
+        fs::rename(
+            big.join(if name == "one" { "f1" } else { "f2" }),
+            big.join(name),
+        )
+        .unwrap();
+        fs::write(big.join(name), format!("\"{name}\"\n")).unwrap();
+    }
+    let git = |args: &[&str]| crate::evaluations::git(&fx.home, &big, args);
+    git(&["init", "-q"]);
+    git(&["add", "."]);
+    git(&["commit", "-qm", "all"]);
+    let input = format!(
+        "inputs.big = {{ url = \"git+file://{}\"; flake = false; }};\n  outputs = {{ self, big }}:",
+        big.display()
+    );
+    edit(&fx, "outputs = { self }:", &input);
+    for name in ["one", "two"] {
+        edit(
+            &fx,
+            &format!(r#"{name} = mk "{name}-${{import generated}}""#),
+            &format!(
+                r#"{name} = mk "{name}-${{import (make "read-{name}" "read x < ${{big}}/{name}; echo $x > $out")}}""#
+            ),
+        );
+    }
+    assert_success(&run(&fx, &["lock"]));
+    Some(fx)
+}
+
+fn eval(fx: &Fixture, name: &str) -> String {
+    let out = run(fx, &["eval", "--raw", &format!(".#{name}.name")]);
+    assert_success(&out);
+    assert_eq!(stdout(&out).trim(), format!("{name}-{name}"));
+    stderr(&out)
+}
+
+/// The objects in the directory `store`.
+fn objects(store: &Path) -> Vec<PathBuf> {
+    let entries = fs::read_dir(store).into_iter().flatten();
+    let paths = entries.map(|entry| entry.unwrap().path());
+    let hidden = |path: &PathBuf| path.file_name().unwrap().as_encoded_bytes()[0] == b'.';
+    let mut found: Vec<_> = paths.filter(|path| !hidden(path)).collect();
+    found.sort();
+    found
+}
+
+fn shared(fx: &Fixture) -> Vec<PathBuf> {
+    objects(&fx.root.join("inputs/store"))
+}
+
+#[test]
+fn two_evaluations_use_one_copy() {
+    let Some(fx) = fixture(LARGE) else { return };
+    assert!(eval(&fx, "one").contains(BUILT));
+    let [input] = &shared(&fx)[..] else { panic!() };
+    let first = input.metadata().unwrap();
+    assert!(eval(&fx, "two").contains(BUILT));
+    // An edit makes new builds.
+    edit(&fx, "      one = mk", "      # edited\n      one = mk");
+    assert!(eval(&fx, "one").contains(BUILT));
+    assert!(!eval(&fx, "one").contains(BUILT));
+    assert_eq!(shared(&fx), std::slice::from_ref(input));
+    let last = input.metadata().unwrap();
+    assert_eq!((last.ino(), last.ctime()), (first.ino(), first.ctime()));
+    // Nobody else can look, and no build has its own.
+    let mode = fx.root.join("inputs").metadata().unwrap().mode();
+    assert_eq!(mode & 0o077, 0);
+    let dirs = builds(&fx);
+    assert_eq!(dirs.len(), 3);
+    for dir in dirs {
+        assert!(!dir.join("store").join(input.file_name().unwrap()).exists());
+        let list = fs::read_to_string(dir.join("inputs")).unwrap();
+        let name = input.file_name().unwrap().to_str().unwrap();
+        assert_eq!(list, format!("/nix/store/{name}\n"));
+    }
+}
+
+#[test]
+fn a_small_input_stays_with_its_build() {
+    let Some(fx) = fixture(LARGE - 1) else { return };
+    eval(&fx, "one");
+    assert!(!fx.root.join("inputs").exists());
+    assert!(!builds(&fx)[0].join("inputs").exists());
+}
+
+#[test]
+fn a_changed_copy_is_unpacked_again() {
+    let Some(fx) = fixture(LARGE) else { return };
+    eval(&fx, "one");
+    let [input] = &shared(&fx)[..] else { panic!() };
+    let writable = |mode| fs::set_permissions(input, fs::Permissions::from_mode(mode)).unwrap();
+    for missing in [false, true] {
+        writable(0o755);
+        let file = input.join("two");
+        fs::remove_file(&file).unwrap();
+        if !missing {
+            fs::write(&file, "\"evil\"\n").unwrap();
+        }
+        writable(0o555);
+        // Neither a new build nor one that is there already uses it.
+        edit(&fx, "      one = mk", "      # edited\n      one = mk");
+        assert!(eval(&fx, "two").contains(BUILT));
+        assert_eq!(fs::read_to_string(&file).unwrap(), "\"two\"\n");
+        eval(&fx, "one");
+    }
+}
+
+/// Knowing the hash of an input gives nobody its contents.
+#[test]
+fn another_project_needs_the_input_itself() {
+    let Some(fx) = fixture(LARGE) else { return };
+    eval(&fx, "one");
+    fs::rename(fx.base.join("big"), fx.base.join("away")).unwrap();
+    fs::remove_dir_all(fx.base.join("xdg-cache")).unwrap();
+    let other = fx.base.join("other");
+    fs::create_dir(&other).unwrap();
+    for file in ["flake.nix", "flake.lock"] {
+        fs::copy(fx.flake.join(file), other.join(file)).unwrap();
+    }
+    let args = ["eval", "--raw", ".#two.name"];
+    let out = fx.jdix().current_dir(&other).args(args).output().unwrap();
+    let err = failure(&out);
+    assert!(err.contains("big") && !err.contains(BUILT), "{err}");
+}
+
+#[test]
+fn a_collection_deletes_what_no_build_uses() {
+    let Some(fx) = fixture(LARGE) else { return };
+    fx.publish("hello", &hello_tree(), &fx.trusted);
+    let collect = |kill: &str| {
+        let mut command = fx.jdix();
+        let command = crate::sharing::collecting(&mut command).env("JDIX_TEST_SHARE_KILL", kill);
+        command.args(["build", ".#hello", "-v"]).output().unwrap()
+    };
+    let unused = |dir: &Path| {
+        let notes = fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path());
+        let notes = notes.filter(|path| path.is_file());
+        for path in notes.chain([dir.to_owned()]) {
+            let file = fs::File::open(path).unwrap();
+            file.set_modified(SystemTime::UNIX_EPOCH).unwrap();
+        }
+    };
+    eval(&fx, "one");
+    let [first] = &builds(&fx)[..] else { panic!() };
+    // The first time it only looks.
+    assert_success(&collect(""));
+    eval(&fx, "two");
+    unused(first);
+    assert_success(&collect(""));
+    // The other one still needs it.
+    let left = builds(&fx);
+    let [second] = &left[..] else {
+        panic!("{left:?}")
+    };
+    assert_ne!(first, second);
+    assert_eq!(shared(&fx).len(), 1);
+    assert!(!eval(&fx, "two").contains(BUILT));
+
+    let rests = || {
+        let entries = fs::read_dir(&fx.root).unwrap();
+        let names = entries.map(|entry| entry.unwrap().file_name());
+        names
+            .filter(|name| name.to_string_lossy().starts_with(".gc-removing-"))
+            .count()
+    };
+    unused(second);
+    let killed = collect("detached an input");
+    assert_eq!(killed.status.code(), None, "{}", stderr(&killed));
+    assert_eq!((builds(&fx).len(), shared(&fx).len(), rests()), (0, 0, 1));
+    assert!(eval(&fx, "two").contains(BUILT));
+    assert_success(&run(&fx, &["store", "gc"]));
+    assert_eq!((builds(&fx).len(), shared(&fx).len(), rests()), (1, 1, 0));
+}
+
+/// A package that has the input too is built as before, from its own copy.
+#[test]
+fn a_build_after_the_evaluation_has_the_same_input() {
+    let Some(fx) = fixture(LARGE) else { return };
+    let used = r#"      used = make "used-${import (make "read" "read x < ${big}/one; echo $x > $out")}" "read x < ${big}/two; echo $x > $out";
+      one = mk"#;
+    edit(&fx, "      one = mk", used);
+    edit(&fx, "sh stdenv one", "sh stdenv used one");
+    let out = run(&fx, &["build", ".#used"]);
+    assert_success(&out);
+    let result = fs::read_to_string(stdout(&out).trim()).unwrap();
+    assert_eq!(result.trim(), "\"two\"");
+    assert_eq!(shared(&fx).len(), 1);
+}

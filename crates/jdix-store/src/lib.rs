@@ -40,7 +40,7 @@ mod store;
 pub mod system;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use store::{
-    Installed, InstalledSource, MAX_TEXT, Replaced, VerifiedGroup, VerifiedObjects,
+    Installed, InstalledSource, MAX_TEXT, Replaced, VerifiedGroup, VerifiedObjects, detach_object,
     forget_verbatim_fingerprints, install_fixed_nar, install_fixed_nar_verbatim,
     install_pinned_source_verbatim, install_source, install_source_verbatim, install_text,
     remove_damaged, state_directory,

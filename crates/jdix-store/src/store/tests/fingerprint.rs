@@ -1219,6 +1219,27 @@ fn a_damaged_object_is_removed_with_its_fingerprint() {
     assert!(fixture.object().exists());
 }
 
+/// It is somewhere else then, whole, and the store has nothing of it.
+#[test]
+fn an_object_can_be_detached_from_its_store() {
+    let fixture = Fixture::new();
+    let root = format!("{PREFIX}{NAME}");
+    let to = fixture.store.parent().unwrap().join("detached");
+    assert!(detach_object(&fixture.store, "/nix/store/x", &to).is_err());
+    fs::create_dir(&to).unwrap();
+    // Nothing is overwritten.
+    assert!(detach_object(&fixture.store, &root, &to).is_err());
+    assert!(fixture.object().exists());
+    fs::remove_dir(&to).unwrap();
+    assert!(detach_object(&fixture.store, &root, &to).unwrap());
+    assert!(!fixture.object().exists() && !fixture.manifest().exists());
+    assert_eq!(fs::read(to.join("bin")).unwrap(), b"data");
+    make_writable(&to, 0).unwrap();
+    fs::remove_dir_all(&to).unwrap();
+    assert!(!detach_object(&fixture.store, &root, &to).unwrap());
+    assert_eq!(fixture.reuse().unwrap(), 0);
+}
+
 type Fetch<'a> = &'a dyn Fn(&str) -> io::Result<io::Cursor<Vec<u8>>>;
 
 /// Whatever goes wrong, the damaged object stays until its replacement is

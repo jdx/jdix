@@ -5,6 +5,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Output;
 
+#[cfg(target_os = "linux")]
+mod shared_inputs;
+
 const DISABLED: &str =
     "during evaluation because the option 'allow-import-from-derivation' is disabled";
 

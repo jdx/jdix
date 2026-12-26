@@ -44,6 +44,8 @@ pub(crate) struct Imports<'a> {
     fetches: &'a LockedFetches<'a, Send>,
     state: RefCell<State>,
     refused: RefCell<Option<Error>>,
+    /// Where large locked inputs are, see [crate::shared_inputs].
+    shared: Option<PathBuf>,
 }
 
 /// From the first output on. The evaluator reads other objects of an output's
@@ -74,6 +76,7 @@ impl<'a> Imports<'a> {
             fetches,
             state: RefCell::default(),
             refused: RefCell::default(),
+            shared: crate::shared_inputs::directory(&session.root),
         })
     }
 
@@ -175,6 +178,9 @@ impl<'a> Imports<'a> {
             .with_inputs(self.inputs)
             .with_fetches(self.fetches)
             .with_signed_store(&runtime.store);
+        if let Some(shared) = &self.shared {
+            options = options.with_shared_inputs(shared);
+        }
         if let Some(cores) = self.session.settings.cores {
             options = options.with_cores(cores);
         }
@@ -263,6 +269,7 @@ impl<'a> Imports<'a> {
         }
         substituter.flush_debug(&*session.report);
         let mut recorded = recorded?;
+        crate::shared_inputs::note(work, recorded.plan().shared_inputs())?;
         recorded.take_finished(&session.finished.borrow().of(self.flake))?;
         task.finish();
         crate::realise::warn_damaged(&*session.report, recorded.plan());
