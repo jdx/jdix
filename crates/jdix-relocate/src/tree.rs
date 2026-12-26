@@ -1,6 +1,7 @@
 use crate::{
     Report, binary, invalid,
     paths::{self, Paths},
+    threads::{self, Job},
     unsupported,
 };
 use jdix_core::tree::{identity, reopen_parent};
@@ -2196,6 +2197,110 @@ pub(crate) fn digest_within(path: &Path, depth: usize, limit: u64) -> io::Result
         Ok(hash.finalize().into())
     } else {
         Err(invalid("unexpected file in relocated tree"))
+    }
+}
+
+/// [digest_within] of each of `trees`, with their files read on several threads.
+/// The order of the failures is that of reading one after the other.
+pub(crate) fn digests(trees: &[PathBuf], limit: u64) -> io::Result<Vec<io::Result<[u8; 32]>>> {
+    enum Entry {
+        /// By its number.
+        File(usize),
+        Directory(Vec<(OsString, Entry)>),
+        Known(io::Result<[u8; 32]>),
+    }
+
+    fn list(path: PathBuf, depth: usize, files: &mut Vec<(PathBuf, usize, u64)>) -> Entry {
+        let entry = || -> io::Result<Entry> {
+            if depth > 256 {
+                return Err(unsupported("tree is too deep"));
+            }
+            let meta = path.symlink_metadata()?;
+            if meta.is_dir() {
+                let names = directory_names(&path)?.into_iter();
+                let entries = names.map(|name| {
+                    let entry = list(path.join(&name), depth + 1, files);
+                    (name, entry)
+                });
+                return Ok(Entry::Directory(entries.collect()));
+            }
+            if meta.is_file() {
+                files.push((path, depth, meta.len()));
+                return Ok(Entry::File(files.len() - 1));
+            }
+            // A link, or something that is refused.
+            Ok(Entry::Known(digest_within(&path, depth, 0)))
+        };
+        entry().unwrap_or_else(|error| Entry::Known(Err(error)))
+    }
+
+    fn combine(entry: Entry, files: &mut [Option<io::Result<[u8; 32]>>]) -> io::Result<[u8; 32]> {
+        match entry {
+            Entry::File(at) => {
+                (files[at].take()).unwrap_or_else(|| Err(io::Error::other("a file was not read")))
+            }
+            Entry::Directory(entries) => {
+                let mut hash = DirectoryDigest::new();
+                for (name, entry) in entries {
+                    hash.add(&name, combine(entry, files)?);
+                }
+                Ok(hash.finish())
+            }
+            Entry::Known(digest) => digest,
+        }
+    }
+
+    let mut files = Vec::new();
+    let trees: Vec<_> = (trees.iter())
+        .map(|tree| list(tree.clone(), 0, &mut files))
+        .collect();
+    // Read in small pieces, so they need no memory.
+    let jobs: Vec<_> = (files.iter())
+        .map(|(_, _, work)| Job {
+            work: *work,
+            bytes: 0,
+        })
+        .collect();
+    let digests = threads::each(&jobs, |at| {
+        let (path, depth, _) = &files[at];
+        Ok(digest_within(path, *depth, limit))
+    })?;
+    let mut digests: Vec<_> = digests.into_iter().map(Some).collect();
+    Ok((trees.into_iter())
+        .map(|tree| combine(tree, &mut digests))
+        .collect())
+}
+
+/// What copying the object at `tree` takes. One that can't be told needs all the
+/// memory there is, and its copy reports the error.
+#[cfg(target_os = "macos")]
+pub(crate) fn copying(tree: &Path) -> Job {
+    /// Opening a file takes as long as reading this much.
+    const OPEN: u64 = 16 << 10;
+
+    fn add(path: &Path, depth: usize, work: &mut u64, largest: &mut u64) -> io::Result<()> {
+        if depth > 256 {
+            return Err(unsupported("tree is too deep"));
+        }
+        let meta = path.symlink_metadata()?;
+        if !meta.is_dir() {
+            *work = work.saturating_add(meta.len()).saturating_add(OPEN);
+            *largest = meta.len().max(*largest);
+            return Ok(());
+        }
+        for name in directory_names(path)? {
+            add(&path.join(name), depth + 1, work, largest)?;
+        }
+        Ok(())
+    }
+
+    let (mut work, mut largest) = (0, 0);
+    let told = add(tree, 0, &mut work, &mut largest).is_ok();
+    // A file, its relocated bytes and those of its copy can be in memory together.
+    let bytes = usize::try_from(largest).map_or(usize::MAX, |size| size.saturating_mul(3));
+    Job {
+        work,
+        bytes: if told { bytes } else { usize::MAX },
     }
 }
 
