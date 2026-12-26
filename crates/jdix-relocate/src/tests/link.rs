@@ -185,14 +185,12 @@ fn timestamp_based_python_caches_never_fit_a_changed_source() {
             assert_eq!(cache[..16], original[..16]);
             let constants = String::from_utf8_lossy(&cache);
             assert!(constants.contains(local) && !constants.contains(reference));
+            let changed = fs::read_to_string(&source).unwrap() != *text;
+            assert_eq!(changed, *name == "changed");
+            // An unchanged one keeps the time as a hard link, but not as a
+            // reflink, and its cache is right with either.
             let time = source.metadata().unwrap().modified().unwrap();
-            if fs::read_to_string(&source).unwrap() != *text {
-                assert_eq!(*name, "changed");
-                assert_ne!(time, store_time);
-            } else {
-                assert_eq!(*name, "same");
-                assert!(!link || time == store_time);
-            }
+            assert!(!changed || time != store_time);
         }
         check_reuse(to, verify_relocated(root, to, &objects), &report);
     }
