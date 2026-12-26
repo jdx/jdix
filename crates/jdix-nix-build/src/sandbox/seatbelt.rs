@@ -58,8 +58,12 @@ const ENV: &str = "/usr/bin/env";
 /// The process group can also include the launcher. Each launch is a sandbox
 /// of its own, even when the profiles are identical. Signalling any other
 /// process fails with `EPERM`, which still tells it from a missing one.
+///
+/// The system calls `fsgetpath_ext` (217) and `fsgetpath` (427) give the path of any
+/// file on the volume by its number, and `deny default` does not cover them.
 const BASE: &str = r#"(version 1)
 (deny default)
+(deny syscall-unix (syscall-number 217) (syscall-number 427))
 (allow process-fork)
 (deny process-info*)
 (allow process-info* (target same-sandbox))
@@ -2251,6 +2255,100 @@ int main(int argc, char **argv) {
                     .args(["-9", &pid.to_string()])
                     .status();
             }
+        }
+    }
+
+    /// Prints which call tells the name of the file with the number `argv[2]`, and which
+    /// others about the directory `argv[1]` do not work.
+    const NAMES: &str = r#"
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/attr.h>
+#include <sys/fsgetpath.h>
+#include <sys/mount.h>
+#include <unistd.h>
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+
+static char text[2 * PATH_MAX];
+
+static void look(char *what, long result) {
+  for (size_t i = 0; result >= 0 && i + 11 <= sizeof text; i++)
+    if (!memcmp(text + i, "jdix-hidden", 11)) printf("%s tells the name\n", what);
+  memset(text, 0, sizeof text);
+}
+
+static void works(char *what, int result) {
+  if (!result) printf("%s: %s\n", what, strerror(errno));
+}
+
+int main(int argc, char **argv) {
+  struct statfs volume;
+  char path[PATH_MAX];
+  if (statfs(argv[1], &volume)) return 1;
+  unsigned long long number = strtoull(argv[2], 0, 10);
+  look("fsgetpath", fsgetpath(text, sizeof text, &volume.f_fsid, number));
+  for (int option = 0; option < 4; option++)
+    look("fsgetpath_ext", syscall(217, text, sizeof text, &volume.f_fsid, number, option));
+  struct attrlist list = {.bitmapcount = ATTR_BIT_MAP_COUNT, .commonattr = ATTR_CMN_FULLPATH};
+
+  works("access", !access(argv[1], F_OK) && !access(argv[1], W_OK));
+  works("getcwd", getcwd(path, sizeof path) != 0);
+  works("realpath", realpath(argv[1], path) != 0);
+  works("getattrlist", !getattrlist(argv[1], &list, text, sizeof text, 0));
+  works("F_GETPATH", !fcntl(open(argv[1], O_RDONLY), F_GETPATH, path));
+  works("/dev/null", !access("/dev/null", F_OK));
+  puts("done");
+  return 0;
+}
+"#;
+
+    /// Neither call works in a build, and what programs do more often still does.
+    #[test]
+    fn builds_get_no_paths_from_file_numbers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().canonicalize().unwrap();
+        let build = dir.join("build");
+        fs::create_dir_all(build.join("work")).unwrap();
+        let (source, names) = (dir.join("names.c"), build.join("names"));
+        fs::write(&source, NAMES).unwrap();
+        let compiled = Command::new("/usr/bin/cc")
+            .arg(&source)
+            .arg("-o")
+            .arg(&names)
+            .status();
+        assert!(compiled.unwrap().success());
+        let hidden = dir.join("jdix-hidden");
+        fs::write(&hidden, "").unwrap();
+        let number = fs::metadata(&hidden).unwrap().ino().to_string();
+        let mut builder = Command::new(&names);
+        builder.env_clear().arg(&build).arg(number);
+        let run = |mut command: Command| {
+            let output = command.output().unwrap();
+            assert!(output.status.success(), "{output:?}");
+            String::from_utf8(output.stdout).unwrap()
+        };
+        // Without a sandbox the program does find the name.
+        let mut free = Command::new(&names);
+        free.args(builder.get_args()).current_dir(&build);
+        let free = run(free);
+        assert!(free.starts_with("fsgetpath tells the name\nfsgetpath_ext tells"));
+        assert_eq!(
+            run(isolate_command(&[], &build, &builder).unwrap()),
+            "done\n"
+        );
+        for (network, configd) in [(false, false), (false, true), (true, true)] {
+            let grants = StoreGrants {
+                host_shell: true,
+                configd,
+                network,
+            };
+            let write = std::slice::from_ref(&build);
+            let command = isolate_store_command(&[], write, &build, &dir, &build, grants, &builder);
+            assert_eq!(run(command.unwrap()), "done\n", "{network} {configd}");
         }
     }
 
