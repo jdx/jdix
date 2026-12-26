@@ -489,7 +489,7 @@ fn a_path_split_after_its_first_folder_loses_its_hash() {
         refused_alone(case, &module.visible());
     }
     // The last string of its block, cut in the hash or before the dash.
-    for len in [12, 20, 37, 38] {
+    for len in [14, 20, 37, 38] {
         let mut module = cut(len).visible();
         module.debug.rotate_right(1);
         refused_alone(&format!("cut to {len}"), &module);
@@ -508,6 +508,176 @@ fn a_path_split_after_its_first_folder_loses_its_hash() {
     assert!(holds(&new, &other, 8));
     let module = debug(&["/nix", &name]);
     assert!(relocate(&module) == Ok(module.bytes()));
+}
+
+#[test]
+fn no_member_keeps_a_part_of_a_path_that_another_one_shows() {
+    let prefix = private();
+    let both = |a: &Module, b: &Module| {
+        [
+            gnu(&[("a.o", a.bytes()), ("b.o", b.bytes())]),
+            gnu(&[("b.o", b.bytes()), ("a.o", a.bytes())]),
+            bsd(&[("a.o", &wrap(&a.bytes())), ("b.o", &wrap(&b.bytes()))]),
+        ]
+    };
+    let visible = Module::default().visible();
+    let hidden = Module::string(As::Fixed(7), ROOT);
+    let numbers = [
+        As::Integers(8),
+        As::Integers(4),
+        As::Array(1),
+        As::Array(2),
+        As::Array(4),
+        As::Array(8),
+    ];
+    for encoding in numbers {
+        for text in [ROOT, &ROOT[11..], &ROOT[16..32]] {
+            let part = Module::string(encoding, text);
+            for (i, bytes) in both(&visible, &part).into_iter().enumerate() {
+                refused(format!("{encoding:?} {text} {i}"), bytes);
+            }
+            // The hash is only visible in code, or only in 7 bits.
+            refused(
+                "code",
+                gnu(&[("a.o", elf(ROOT, b"")), ("b.o", part.bytes())]),
+            );
+            let mut other = hidden.clone();
+            other.debug = vec![format!("{OTHER}/x.h")];
+            refused("7 bits", both(&other, &part)[0].clone());
+        }
+        // Not a part of any path that is visible. The scan reads single bytes.
+        let other = Module::string(encoding, &OTHER[11..]);
+        for bytes in both(&visible, &other) {
+            rewritten(prefix.path(), &bytes).unwrap();
+        }
+    }
+
+    // Fewer than eight characters of a hash occur by chance, as in the tables
+    // of PostgreSQL, but not in many places.
+    let hash = &OTHER[11..43];
+    let mut shown = visible.clone();
+    shown.debug.push(format!("{OTHER}/x.h"));
+    let parts = |encoding, parts: &[&str]| Module {
+        constants: Vec::from_iter(
+            parts
+                .iter()
+                .map(|text| (encoding, text.as_bytes().to_vec())),
+        ),
+        ..Module::default()
+    };
+    let four = As::Integers(4);
+    for (case, module, accepted) in [
+        ("4 in a table", parts(As::Array(1), &[&hash[..4]]), true),
+        ("7 in a table", parts(As::Array(1), &[&hash[9..16]]), true),
+        (
+            "the same again",
+            parts(four, &[&hash[..4], &hash[..4]]),
+            true,
+        ),
+        ("8 in a table", parts(As::Array(1), &[&hash[9..17]]), false),
+        (
+            "in two numbers",
+            parts(four, &[&hash[1..5], &hash[21..25]]),
+            true,
+        ),
+        (
+            "in three numbers",
+            parts(four, &[&hash[1..5], &hash[21..25], &hash[9..13]]),
+            false,
+        ),
+        (
+            "8 in one number",
+            parts(As::Integers(8), &[&hash[5..13]]),
+            false,
+        ),
+        ("7 in text", parts(As::Fixed(8), &[&hash[9..16]]), true),
+        ("8 in text", parts(As::Fixed(8), &[&hash[9..17]]), false),
+        ("8 in 7 bits", parts(As::Fixed(7), &[&hash[9..17]]), false),
+    ] {
+        for (i, bytes) in both(&shown, &module).into_iter().enumerate() {
+            let result = rewritten(prefix.path(), &bytes);
+            assert_eq!(result.is_ok(), accepted, "{case} {i}");
+        }
+    }
+
+    // A whole path in numbers, wherever they start in it and in both orders of
+    // their bytes. LLVM keeps constants once each, so not in the order of the
+    // text.
+    let text = format!("{OTHER}/share/x.h");
+    for size in [4, 8] {
+        for start in 0..size {
+            for reversed in [false, true] {
+                let mut numbers: Vec<Vec<u8>> = text.as_bytes()[start..]
+                    .chunks_exact(size)
+                    .map(|bytes| match reversed {
+                        true => bytes.iter().rev().copied().collect(),
+                        false => bytes.to_vec(),
+                    })
+                    .collect();
+                let array = |size| Module {
+                    constants: vec![(As::Array(size), numbers.concat())],
+                    ..Module::default()
+                };
+                refused(
+                    format!("array of {size} from {start}, {reversed}"),
+                    both(&shown, &array(size))[0].clone(),
+                );
+                numbers.sort();
+                let single = Module {
+                    constants: Vec::from_iter(
+                        numbers.iter().map(|n| (As::Integers(size), n.clone())),
+                    ),
+                    ..Module::default()
+                };
+                refused(
+                    format!("numbers of {size} from {start}, {reversed}"),
+                    both(&shown, &single)[0].clone(),
+                );
+            }
+        }
+    }
+    let swapped: Vec<u8> = text
+        .as_bytes()
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .flat_map(|[a, b]| [*b, *a])
+        .collect();
+    for (size, bytes) in [
+        (1, text.clone().into_bytes()),
+        (2, text.clone().into_bytes()),
+        (2, swapped),
+    ] {
+        let module = Module {
+            constants: vec![(As::Array(size), bytes)],
+            ..Module::default()
+        };
+        refused(format!("array of {size}"), both(&shown, &module)[0].clone());
+    }
+
+    // The name of a split path, in a member without a whole one.
+    let split = |name: &str| Module {
+        debug: vec!["/nix".into(), name.into()],
+        ..Module::default()
+    };
+    let removed = split(&ROOT[5..].replace(&ROOT[11..43], &"e".repeat(32)));
+    let old = gnu(&[("a.o", visible.bytes()), ("b.o", split(&ROOT[5..]).bytes())]);
+    let new = rewritten(prefix.path(), &old).unwrap();
+    let shown = visible.map(&|bytes| {
+        let mut bytes = bytes.to_vec();
+        let paths = Paths::new(prefix.path(), &[source()]).unwrap();
+        paths.rewrite(&mut bytes).unwrap();
+        bytes
+    });
+    assert!(new == gnu(&[("a.o", shown.bytes()), ("b.o", removed.bytes())]));
+
+    // What nobody can read whole can't be searched.
+    let mut unknown = Module::default().bytes();
+    unknown.extend_from_slice(&[0xff; 4]);
+    refused(
+        "unknown",
+        gnu(&[("a.o", visible.bytes()), ("b.o", unknown)]),
+    );
 }
 
 #[test]
@@ -792,17 +962,14 @@ fn bitcode_refuses_a_path_in_any_other_place() {
 fn bitcode_refuses_what_it_cannot_read() {
     let good = Module::string(As::Fixed(7), ROOT).visible().bytes();
     let refused = |case: &str, bytes: Vec<u8>| refused(case, gnu(&[("a.o", bytes)]));
-    for len in (4..good.len()).step_by(4) {
-        // Long enough for the visible path of the other member to count.
-        let bytes = gnu(&[("a.o", good[..len].to_vec()), ("b.o", elf(ROOT, b""))]);
-        let whole = [7, 8]
-            .iter()
-            .any(|width| holds(&good[..len], &ROOT[..44], *width));
-        let result = rewritten(private().path(), &bytes);
-        // Without the last block, the rest is a file that ends after a module.
-        let complete = len == good.len() - 16;
-        assert_eq!(result.is_err(), whole && !complete, "cut at {len}");
-    }
+    let accepted = (4..good.len()).step_by(4).filter(|len| {
+        // The visible path of the other member counts.
+        let bytes = gnu(&[("a.o", good[..*len].to_vec()), ("b.o", elf(ROOT, b""))]);
+        rewritten(private().path(), &bytes).is_ok()
+    });
+    // Nothing, only the block that names the compiler, or no names of symbols.
+    let first = 4 + 8 + 4 * u32::from_le_bytes(good[8..12].try_into().unwrap()) as usize;
+    assert_eq!(Vec::from_iter(accepted), [4, first, good.len() - 16]);
     refused("more", [&good[..], &[0; 4]].concat());
     // The wrapper that names where the bitcode is.
     let size = good.len() as u32;
@@ -962,14 +1129,14 @@ fn an_archive_with_bitcode_too_large_to_read_whole_is_refused() {
 const OTHER: &str = "/nix/store/829wdfzh7bhnay6g998pwq915dkfdlgb-other/lib";
 
 /// Whether `bytes` have `path` up to the dash after its hash, and whether they
-/// have any six characters of that hash, at any bit.
+/// have any eight characters of that hash, at any bit.
 fn whole_and_piece(bytes: &[u8], path: &str) -> (bool, bool) {
     let bits = bits_of(bytes, 8);
     let has = |text: &[u8]| {
         let mut widths = [7, 8].iter();
         widths.any(|width| memchr::memmem::find(&bits, &bits_of(text, *width)).is_some())
     };
-    let mut pieces = path.as_bytes()[11..43].windows(6);
+    let mut pieces = path.as_bytes()[11..43].windows(8);
     (has(&path.as_bytes()[..44]), pieces.any(has))
 }
 
@@ -1035,7 +1202,7 @@ proptest! {
             }
             let at = memchr::memmem::find(&archive, &bytes).unwrap();
             let member = &new[at..at + bytes.len()];
-            never_kept(&bytes, member)?;
+            never_kept(&archive, member)?;
         }
     }
 }
