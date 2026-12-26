@@ -54,7 +54,7 @@ impl MoreFiles {
 
 impl Drop for MoreFiles {
     fn drop(&mut self) {
-        let _ = setrlimit(Resource::Nofile, self.0.clone());
+        let _ = setrlimit(Resource::Nofile, self.0);
     }
 }
 

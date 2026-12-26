@@ -71,6 +71,15 @@ fn a_finished_package_needs_one_open_file() {
     for _ in 0..2 {
         assert_eq!(build(&fx, limited(&fx), COUNT), paths);
     }
+    // Whatever fails first, the message says what helps.
+    let mut limited = fx.command("/bin/sh");
+    limited.args(["-c", "ulimit -Sn 36; exec \"$0\" nix \"$@\""]);
+    limited.args([env!("CARGO_BIN_EXE_jdix"), "build", "--no-link"]);
+    limited.args((0..COUNT).map(|n| format!(".#p{n}")));
+    let out = limited.output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let err = stderr(&out);
+    assert_eq!(err.matches("run: ulimit -n 4096\n").count(), 1, "{err}");
 }
 
 #[test]
