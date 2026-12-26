@@ -96,12 +96,11 @@ impl Client {
         let mut objects = Vec::with_capacity(records.len());
         for record in records {
             let object = record.object;
-            crate::gc::linked(store, &object)
-                .and_then(|shared| verify_tree(store, &object, shared, &references))
-                .map_err(|source| Error::Store {
-                    path: object.store_path.clone(),
-                    source,
-                })?;
+            let linked = || crate::gc::linked(store, &object);
+            verify_tree(store, &object, &linked, &references).map_err(|source| Error::Store {
+                path: object.store_path.clone(),
+                source,
+            })?;
             objects.push(Installed {
                 path: store.join(&object.store_path[PREFIX.len()..]),
                 object,

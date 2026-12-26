@@ -1501,6 +1501,9 @@ thread_local! {
     pub(super) static SYNC_LOG: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
     /// Leave a published tree writable, as if sealing it again had failed.
     pub(super) static FAIL_RESEAL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// What another process does after the next check of a published object
+    /// asked whether prefixes may link it.
+    pub(super) static DURING_CHECK: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
 }
 
 // A batched installation may leave a rename to a later sync, so reusing a
@@ -1714,7 +1717,7 @@ fn batched_verbatim_reused_dependent_waits_for_staged_dependency() {
         &store.join(reused_name),
         &links,
         (reused_bytes.len() as u64, reused_hash.as_str()),
-        false,
+        &never_linked,
         None,
         || Ok(()),
         || Ok(reused_bytes.as_slice()),

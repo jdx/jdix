@@ -430,7 +430,15 @@ fn publish_verified_nar(
         deferred: None,
         tree_check: None,
     };
-    let publication = install_archive(&path, &links, expected, false, None, || Ok(()), || Ok(nar))?;
+    let publication = install_archive(
+        &path,
+        &links,
+        expected,
+        &never_linked,
+        None,
+        || Ok(()),
+        || Ok(nar),
+    )?;
     if let Publication::Reused = publication {
         crate::gc::check_reuse(store, basename)?;
         // A batched installation may have left this rename to a later sync.
@@ -897,7 +905,7 @@ fn move_aside(
         path,
         links,
         expected,
-        false,
+        &never_linked,
         (store_dir, false),
         admit,
     );
@@ -967,7 +975,7 @@ pub(crate) fn import_verbatim<R: Read>(
     // A stale record goes under the name's publication lock, held until
     // the new record is written below.
     let admit = || crate::gc::clear_local(store, store_path, expected);
-    let publication = install_archive(&path, &links, expected, false, None, admit, open)?;
+    let publication = install_archive(&path, &links, expected, &never_linked, None, admit, open)?;
     if let Publication::Reused = publication {
         crate::gc::check_reuse(store, basename)?;
         // An earlier or concurrent publication may not have synced its
@@ -1527,7 +1535,7 @@ impl Client {
                     source,
                 };
                 if batch_stage {
-                    match check_existing(object, &path, &links, false).map_err(local)? {
+                    match check_existing(object, &path, &links, &never_linked).map_err(local)? {
                         Some(publication) => {
                             // Publish earlier staged dependencies before finishing a
                             // reused dependent, preserving postorder durability.
@@ -1917,13 +1925,12 @@ fn flush_staged_batch<'a, E: From<Error>>(
                 path: object.store_path.clone(),
                 source,
             };
-            let shared = shared(ctx, object).map_err(local)?;
             let publication = publish_staged(
                 staged,
                 &path,
                 &links,
                 (object.nar_size, object.nar_hash.as_str()),
-                shared,
+                &|| shared(ctx, object),
                 (store_dir, true),
                 || check(InstallEvent::Publishing(&[object])),
             )
@@ -1968,11 +1975,8 @@ fn flush_staged_batch<'a, E: From<Error>>(
         };
         // Another installer won publication. Verify its tree before anything
         // that links into it is published.
-        shared(ctx, object)
-            .and_then(|shared| {
-                verify_existing(&path, &links, object.nar_size, &object.nar_hash, shared)
-            })
-            .map_err(local)?;
+        let expected = (object.nar_size, object.nar_hash.as_str());
+        verify_linkable(&path, &links, expected, &|| shared(ctx, object)).map_err(local)?;
         let publication = (Publication::Reused, true);
         finish_one(object, ctx, publication, trusted, unsynced, verified, check)?;
     }
@@ -2169,13 +2173,12 @@ impl<'a> CommitState<'a, '_, '_> {
             source,
         };
         flush_device(self.store_dir, false).map_err(local)?;
-        let shared = shared(self.ctx, object).map_err(local)?;
         let publication = publish_staged(
             staged,
             &item.path,
             &item.links,
             (object.nar_size, object.nar_hash.as_str()),
-            shared,
+            &|| shared(self.ctx, object),
             (self.store_dir, true),
             || (self.check)(InstallEvent::Publishing(&[object])),
         )
@@ -2230,8 +2233,8 @@ fn commit_item_sequential<'a, R: Read, E: From<Error>>(
         source,
     };
     commit.settle_dependencies(item)?;
-    let shared = shared(commit.ctx, object).map_err(local)?;
-    match check_existing(object, &item.path, &item.links, shared).map_err(local)? {
+    let linked = || shared(commit.ctx, object);
+    match check_existing(object, &item.path, &item.links, &linked).map_err(local)? {
         Some(publication) => {
             commit.finish_reused(object, publication)?;
         }
@@ -2691,7 +2694,7 @@ fn check_existing(
     object: &Object,
     path: &Path,
     links: &nar::Links,
-    shared: bool,
+    linked: &Linked,
 ) -> io::Result<Option<Publication>> {
     let basename = path
         .file_name()
@@ -2701,7 +2704,9 @@ fn check_existing(
     // caller's store lock keeps claims from changing until this returns.
     claim::refuse_claimed(links.store, basename)?;
     let (nar_size, nar_hash) = (object.nar_size, object.nar_hash.as_str());
-    let verify = |tree: &Path| verify_existing(tree, links, nar_size, nar_hash, shared);
+    let verify = |tree: &Path| verify_linkable(tree, links, (nar_size, nar_hash), linked);
+    // Refuse a link record for other contents even if there is no tree yet.
+    linked()?;
     match path.symlink_metadata() {
         // Prefixes never link a verbatim object, so its fingerprint covers
         // every link to its files. One that matched before the walk is
@@ -2711,9 +2716,7 @@ fn check_existing(
             fingerprint::verify(links.store, path, (nar_size, nar_hash), || verify(path))
                 .map(|()| Some(Publication::Reused))
         }
-        Ok(_) => verify(path)
-            .map(|()| Some(Publication::Reused))
-            .map_err(|e| damaged(path, shared, e)),
+        Ok(_) => verify(path).map(|()| Some(Publication::Reused)),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
     }
@@ -2857,8 +2860,8 @@ fn publish_staged(
     mut staged: Staged,
     path: &Path,
     links: &nar::Links,
-    (nar_size, nar_hash): (u64, &str),
-    shared: bool,
+    expected: (u64, &str),
+    linked: &Linked,
     (store_dir, defer): (&File, bool),
     admit: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<Publication> {
@@ -2866,14 +2869,15 @@ fn publish_staged(
         .file_name()
         .and_then(|name| name.to_str())
         .ok_or_else(|| invalid("invalid store name"))?;
+    // A link record for other contents may have appeared since the download.
+    linked()?;
     let publication = crate::gc::lock_publication(links.store, basename)?;
     admit()?;
     if !rename_staged(&mut staged, path, links)? {
         drop(publication);
         drop(staged);
         // A concurrent installer won publication. Verify its tree too.
-        return verify_existing(path, links, nar_size, nar_hash, shared)
-            .map(|()| Publication::Reused);
+        return verify_linkable(path, links, expected, linked).map(|()| Publication::Reused);
     }
     // A batched rename can be left to the caller's next sync. A registry
     // lock is held through the caller's report, so it cannot wait for the
@@ -2900,9 +2904,9 @@ fn install_one<R: Read>(
 ) -> io::Result<Publication> {
     let open = || open_verified(object, links.store, fetch, budget);
     // Only a regular store records objects that managed prefixes link.
-    let shared = !links.verbatim && crate::gc::linked(links.store, object)?;
+    let linked = || Ok(!links.verbatim && crate::gc::linked(links.store, object)?);
     let expected = (object.nar_size, object.nar_hash.as_str());
-    install_archive(path, links, expected, shared, store_dir, admit, open)
+    install_archive(path, links, expected, &linked, store_dir, admit, open)
 }
 
 /// Verify the object at `path`, or extract, verify and publish it.
@@ -2913,7 +2917,7 @@ fn install_archive<R: Read>(
     path: &Path,
     links: &nar::Links,
     (nar_size, nar_hash): (u64, &str),
-    shared: bool,
+    linked: &Linked,
     store_dir: Option<&File>,
     admit: impl FnOnce() -> io::Result<()>,
     open: impl FnOnce() -> io::Result<R>,
@@ -2925,7 +2929,9 @@ fn install_archive<R: Read>(
     // A build writing this name in place owns whatever is there. The
     // caller's store lock keeps claims from changing until this returns.
     claim::refuse_claimed(links.store, basename)?;
-    let verify = |tree: &Path| verify_existing(tree, links, nar_size, nar_hash, shared);
+    let verify = |tree: &Path| verify_linkable(tree, links, (nar_size, nar_hash), linked);
+    // Refuse a link record for other contents even if there is no tree yet.
+    linked()?;
     match path.symlink_metadata() {
         // Prefixes never link a verbatim object, so its fingerprint covers
         // every link to its files. One that matched before the walk is
@@ -2936,9 +2942,7 @@ fn install_archive<R: Read>(
                 .map(|()| Publication::Reused);
         }
         Ok(_) => {
-            return verify(path)
-                .map(|()| Publication::Reused)
-                .map_err(|e| damaged(path, shared, e));
+            return verify(path).map(|()| Publication::Reused);
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(e),
@@ -2963,7 +2967,7 @@ fn install_archive<R: Read>(
         path,
         links,
         (nar_size, nar_hash),
-        shared,
+        linked,
         (store_dir, defer),
         admit,
     )
@@ -3072,7 +3076,9 @@ pub(crate) fn verify_inventory_object(store: &Path, object: &Object) -> io::Resu
 }
 
 // Hash one installed tree, given whether a prefix may link its files. Errors
-// of kind InvalidData mean the tree itself no longer matches.
+// of kind InvalidData mean the tree itself no longer matches. The caller holds
+// the store or its registry exclusively, and whoever links holds a lease, so no
+// link record appears meanwhile.
 pub(crate) fn verify_inventory_tree(store: &Path, object: &Object, shared: bool) -> io::Result<()> {
     let known = Mutex::new(HashMap::<String, HashSet<String>>::new());
     let references = |name: &str, path: &str| {
@@ -3086,13 +3092,13 @@ pub(crate) fn verify_inventory_tree(store: &Path, object: &Object, shared: bool)
         }
         Ok(known[name].contains(path))
     };
-    verify_tree(store, object, shared, &references)
+    verify_tree(store, object, &|| Ok(shared), &references)
 }
 
 fn verify_tree(
     store: &Path,
     object: &Object,
-    shared: bool,
+    linked: &Linked,
     references: &nar::References,
 ) -> io::Result<()> {
     let links = nar::Links {
@@ -3112,8 +3118,42 @@ fn verify_tree(
         tree_check: None,
     };
     let path = store.join(&object.store_path[PREFIX.len()..]);
-    verify_existing(&path, &links, object.nar_size, &object.nar_hash, shared)
-        .map_err(|e| damaged(&path, shared, e))
+    verify_linkable(&path, &links, (object.nar_size, &object.nar_hash), linked)
+}
+
+/// Whether managed prefixes may hard-link the files of an object now, by its
+/// link record.
+type Linked<'a> = dyn Fn() -> io::Result<bool> + 'a;
+
+fn never_linked() -> io::Result<bool> {
+    Ok(false)
+}
+
+/// [verify_existing] for a published object, whose files prefixes may link.
+///
+/// The link record is written before the first link, but by another installer
+/// that can be at work now: the store's lock is shared between them. So a
+/// check that started without the record can come upon a link. If there is a
+/// record by then, the whole tree is checked again, once.
+fn verify_linkable(
+    path: &Path,
+    links: &nar::Links,
+    (nar_size, nar_hash): (u64, &str),
+    linked: &Linked,
+) -> io::Result<()> {
+    let verify = |shared| {
+        verify_existing(path, links, nar_size, nar_hash, shared)
+            .map_err(|e| damaged(path, shared, e))
+    };
+    let shared = linked()?;
+    #[cfg(test)]
+    if let Some(meanwhile) = tests::DURING_CHECK.take() {
+        meanwhile();
+    }
+    match verify(shared) {
+        Err(e) if !shared && e.kind() == io::ErrorKind::InvalidData && linked()? => verify(true),
+        result => result,
+    }
 }
 
 // Name the repair for an object that prefixes may have edited through a link.
