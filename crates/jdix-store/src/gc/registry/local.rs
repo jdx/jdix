@@ -16,6 +16,11 @@
 //! references is itself kept that way. Such an entry is scanned for what
 //! it names on every pass. A scan can only keep more objects, never make
 //! removing another one unsafe.
+//!
+//! A signed proof outlives its object. A local output with other contents
+//! at the same path removes it, so that its own record counts. Up to 1.7.0
+//! the proof stayed and the output got no record. GC finds those by their
+//! contents and also keeps what they name.
 use super::{
     RootKind, StoreLock, identity, invalid, inventory, is_pending, metadata, pending_record,
     read_private_record, store,
@@ -223,6 +228,23 @@ pub(super) fn references<'a>(path: &Path, known: &[&'a Object]) -> io::Result<Ve
         .collect())
 }
 
+/// Whether `store` may hold local outputs. Only the system store does, and a
+/// store with records of them.
+pub(super) fn possible(store: &Path) -> io::Result<bool> {
+    if crate::system::is_system_store(store) {
+        return Ok(true);
+    }
+    match store
+        .join(super::DIRECTORY)
+        .join(DIRECTORY)
+        .symlink_metadata()
+    {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
 /// The full store paths of every entry in `store`, by hash part.
 fn entries(store: &Path) -> io::Result<HashMap<Hash, String>> {
     let mut entries = HashMap::new();
@@ -356,16 +378,17 @@ pub(super) fn resolve(signed: &[Object], mut locals: Vec<Object>) -> (Vec<Object
 
 /// Record the local output just published or found at `store_path` in
 /// `store`, with NAR `(nar_size, nar_hash)`, if the store has a registry
-/// and the path has no signed proof. Its references are `references`, the
-/// complete set the caller authenticated, with every store entry its files
-/// name too. One not in the store yet keeps the output as if unrecorded
-/// until it is, so the order of imports never matters. A record already
-/// current for the entry stays when it lists every reference declared now,
-/// so a warm import never changes what roots registered against it.
-/// Otherwise it is rewritten with them all: a root registered against the
-/// old record then fails closed rather than let GC remove a reference. The caller holds the store's shared lock, so no
-/// GC pass runs until the record is in place. A crash before that leaves
-/// the output unrecorded, so kept.
+/// and the path has no signed proof of these contents. Its references are
+/// `references`, the complete set the caller authenticated, with every
+/// store entry its files name too. One not in the store yet keeps the
+/// output as if unrecorded until it is, so the order of imports never
+/// matters. A record already current for the entry stays when it lists
+/// every reference declared now, so a warm import never changes what roots
+/// registered against it. Otherwise it is rewritten with them all: a root
+/// registered against the old record then fails closed rather than let GC
+/// remove a reference. The caller holds the store's shared lock, so no GC
+/// pass runs until the record is in place. A crash before that leaves the
+/// output unrecorded, so kept.
 pub(crate) fn record(
     store: &Path,
     store_path: &str,
@@ -379,7 +402,7 @@ pub(crate) fn record(
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e),
     }
-    if inventory::has_record(&registry, store_path)? {
+    if inventory::supersede(&registry, store_path, (nar_size, nar_hash))? {
         return Ok(());
     }
     let name = store_path
@@ -467,10 +490,12 @@ pub(super) fn forget(
 /// Before publishing a local output at `store_path` in `store`, drop a
 /// record left for an entry that is gone, so that a crash before the new
 /// record is written leaves the output unrecorded, so kept, rather than
-/// described by a record for another tree at a reused inode. The caller
-/// holds the name's publication lock, through writing the new record, so
-/// no concurrent import's record is dropped.
-pub(crate) fn clear(store: &Path, store_path: &str) -> io::Result<()> {
+/// described by a record for another tree at a reused inode. The same goes
+/// for the signed proof of an object that was there before, unless it has
+/// the NAR size and hash `nar` of the output. The caller holds the name's
+/// publication lock, through writing the new record, so no concurrent
+/// import's record is dropped.
+pub(crate) fn clear(store: &Path, store_path: &str, nar: (u64, &str)) -> io::Result<()> {
     let registry = store.join(super::DIRECTORY);
     let name = store_path
         .strip_prefix(metadata::PREFIX)
@@ -480,6 +505,7 @@ pub(crate) fn clear(store: &Path, store_path: &str) -> io::Result<()> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(e),
     }
+    inventory::supersede(&registry, store_path, nar)?;
     let directory = registry.join(DIRECTORY);
     match fs::remove_file(directory.join(key(store_path)?)) {
         Ok(()) => super::sync_directory(&store::open_private(&directory)?),

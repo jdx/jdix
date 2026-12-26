@@ -14,6 +14,7 @@ mod keep;
 mod links;
 mod locked;
 mod reclaim;
+mod superseded;
 
 fn fixture() -> Cache {
     let bytes = nar(&["(", "type", "regular", "contents", "data", ")"]);

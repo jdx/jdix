@@ -557,8 +557,9 @@ impl Observation<'_> {
         }
         // Signed proofs, not installed bytes, supply every reference, so a
         // retained object's contents cannot make removing another object
-        // unsafe. Check each published root cheaply here and hash only the
-        // objects a caller may remove: see [Self::judge].
+        // unsafe. [Self::superseded] handles the one exception below. Check
+        // each published root cheaply here and hash only the objects a
+        // caller may remove: see [Self::judge].
         let store = &self.registry.store;
         let registry = store.join(DIRECTORY);
         for entry in inventory.entries {
@@ -603,7 +604,73 @@ impl Observation<'_> {
                 Err(error) => faults.found(store, &graph, object, error)?,
             }
         }
+        let named = self.superseded(&graph, &roots, inventory, now)?;
+        roots.extend(named);
         Ok((graph, roots))
+    }
+
+    /// Roots for what is named by local outputs that an earlier version
+    /// published where the proof of another object was left. That proof knows
+    /// nothing of their references, and they have no record of their own.
+    ///
+    /// Only the contents tell such an output from the signed object, so every
+    /// signed object is checked, but only if something would be removed, in a
+    /// store that may hold local outputs, and without hashing it again if it
+    /// is unchanged since it last matched. An edited signed object can't be
+    /// told from an output, so what it names is kept too. The entry itself is
+    /// left as it is: if nothing keeps it, it fails its check as a candidate.
+    fn superseded<'a>(
+        &self,
+        graph: &Graph<'a>,
+        roots: &[Root<'a>],
+        inventory: &Inventory<'a>,
+        now: u64,
+    ) -> io::Result<Vec<Root<'a>>> {
+        let store = &self.registry.store;
+        let mut named = Vec::new();
+        if !local::possible(store)? {
+            return Ok(named);
+        }
+        let plan = decide(graph.clone(), roots, now, 0).map_err(invalid)?;
+        let removable: Vec<_> = plan
+            .objects
+            .iter()
+            .filter(|decision| decision.is_candidate())
+            .map(|decision| decision.object)
+            .collect();
+        if removable.is_empty() {
+            return Ok(named);
+        }
+        let registry = store.join(DIRECTORY);
+        for entry in inventory.entries {
+            let object = entry.object;
+            if !inventory::has_record(&registry, &object.store_path)? {
+                continue;
+            }
+            let Err(error) = store::verify_unchanged_object(store, object) else {
+                continue;
+            };
+            let path = store.join(&object.store_path[metadata::PREFIX.len()..]);
+            let references = match local::references(&path, &removable) {
+                Ok(references) if error.kind() == io::ErrorKind::InvalidData => references,
+                // Another user's tree, or one that hides its contents, is
+                // kept with its recorded references, as above.
+                Ok(references) if owner_root(store, object)?.is_some() => references,
+                Err(_) if owner_root(store, object)?.is_some() => continue,
+                Ok(_) => return Err(error),
+                Err(error) => return Err(error),
+            };
+            for reference in references {
+                if reference.store_path != object.store_path {
+                    named.push(Root {
+                        kind: RootKind::Local,
+                        store_path: &reference.store_path,
+                        nar_hash: &reference.nar_hash,
+                    });
+                }
+            }
+        }
+        Ok(named)
     }
 
     // Decide, and rehash the installed trees of the candidates that `select`

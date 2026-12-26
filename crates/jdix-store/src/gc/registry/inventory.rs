@@ -89,6 +89,33 @@ pub(super) fn has_record(registry: &Path, path: &str) -> io::Result<bool> {
     }
 }
 
+/// Remove the proof for `path` if it signs other contents than `nar`, the NAR
+/// size and hash of the local output published there, whose references it
+/// doesn't know. Returns whether a proof is left. The caller holds the
+/// registry's exclusive lock.
+pub(super) fn supersede(registry: &Path, path: &str, nar: (u64, &str)) -> io::Result<bool> {
+    let directory = registry.join(DIRECTORY);
+    match recorded(&directory, path) {
+        Ok(None) => return Ok(false),
+        Ok(Some(object)) if (object.nar_size, object.nar_hash.as_str()) == nar => return Ok(true),
+        Ok(Some(_)) => {}
+        // GC refuses a damaged proof, which only a repair may replace.
+        Err(e) if e.kind() == io::ErrorKind::InvalidData => return Ok(true),
+        Err(e) => return Err(e),
+    }
+    // The journal of an interrupted removal may need the proof to finish.
+    // GC notices that the entry has other contents: see
+    // [Observation::superseded].
+    match registry.join(super::reclaim::DIRECTORY).symlink_metadata() {
+        Ok(_) => return Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    fs::remove_file(directory.join(key(path)?))?;
+    sync_directory(&store::open_private(&directory)?)?;
+    Ok(false)
+}
+
 /// Remove proofs an interrupted install left under their temporary names,
 /// which nothing reads. The caller holds the store's exclusive lock, so no
 /// install is still writing one.
@@ -162,11 +189,13 @@ impl Registry {
     /// accounting separately for all external roots. That step rechecks the
     /// store membership, reference graph and live registry, and the root
     /// metadata of every installed tree. It hashes the full contents only of
-    /// objects nothing retains, the ones a caller may remove. A retained
-    /// tree is hashed when a durable root is registered for it and on warm
-    /// reuse, so damage inside it never blocks unrelated reclamation. A warm
-    /// [Self::install] checks one retained tree. [Self::pin] checks it too,
-    /// but then retains it and its dependencies permanently.
+    /// objects nothing retains, the ones a caller may remove, and in a store
+    /// with local outputs also those of signed objects that changed since they
+    /// were last hashed. A retained tree is hashed when a durable root is
+    /// registered for it and on warm reuse, so damage inside it never blocks
+    /// unrelated reclamation. A warm [Self::install] checks one retained tree.
+    /// [Self::pin] checks it too, but then retains it and its dependencies
+    /// permanently.
     /// This list alone does not authorize use or deletion.
     ///
     /// Returns WouldBlock during publication. A local output, such as one

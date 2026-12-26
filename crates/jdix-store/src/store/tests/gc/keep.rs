@@ -215,11 +215,15 @@ fn nothing_goes_when_the_references_of_an_object_are_unknown() {
     assert_eq!(fixture.there(), [ROOT, LONE]);
 }
 
-/// Put a local output at `path` that names `needs`.
+/// Put a local output at `path` that names `needs`, as up to 1.7.0: with the
+/// proof of the object that was there, and without a record.
 fn build_at(store: &Path, path: &str, needs: &str) {
     let bytes = nar(&["(", "type", "regular", "contents", needs, ")"]);
     let hash = nix_hash(&Sha256::digest(&bytes).into());
     let size = (bytes.len() as u64, hash.as_str());
+    let name = &path[PREFIX.len()..][..32];
+    let proof = store.join(PROOFS).join(format!("{name}.narinfo"));
+    let signed = fs::read(&proof).unwrap();
     import_verbatim(
         store,
         || Ok(()),
@@ -229,6 +233,9 @@ fn build_at(store: &Path, path: &str, needs: &str) {
         &bytes[..],
     )
     .unwrap();
+    fs::write(&proof, signed).unwrap();
+    fs::set_permissions(&proof, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::remove_dir_all(store.join(".mise-pkg-roots-v1/local-v1")).unwrap();
 }
 
 #[test]
