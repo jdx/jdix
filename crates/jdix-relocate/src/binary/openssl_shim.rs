@@ -114,8 +114,8 @@ pub(super) fn is_path<H: FileHeader<Endian = LE>>(
             _ => continue,
         }
         let target = section.sh_info(LE) as usize;
-        // Nothing writes to it.
-        (target != index).then_some(())?;
+        // Nothing writes to it, and the symbols read here are the ones meant.
+        (target != index && section.sh_link(LE) as usize == symbols.section().0).then_some(())?;
         for entry in rela::<H>(section, data, &mut unread)? {
             let at = SymbolIndex(entry.r_sym(LE, false) as usize);
             if at.0 == 0 {
@@ -182,7 +182,7 @@ fn is_function<H: FileHeader<Endian = LE>>(
             if let Some((_, called)) = CALLS.iter().find(|(at, _)| *at == field) {
                 let symbol = SymbolIndex(entry.r_sym(LE, false) as usize);
                 let name = symbols.symbol(symbol).ok()?.name(LE, symbols.strings());
-                (name.ok()? == *called).then_some(())?;
+                (name.ok()? == *called && entry.r_addend(LE).into() == -4).then_some(())?;
             }
         }
     }

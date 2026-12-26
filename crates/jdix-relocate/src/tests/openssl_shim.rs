@@ -30,6 +30,8 @@ struct Object {
     relocations: Vec<(u64, u64, u64, i64)>,
     /// The type of the table with them, and the section it is for.
     table: (u64, u64),
+    /// The section with the symbols that it uses.
+    link: u64,
     /// Name, binding, section and value.
     symbols: Vec<(&'static str, u8, u16, u64)>,
 }
@@ -66,6 +68,7 @@ fn shim(path: &str, versions: usize) -> Object {
         code_flags: 6,
         relocations,
         table: (4, CODE.into()),
+        link: 4,
         symbols: vec![
             ("", LOCAL, ARRAY, 0),
             ("other", GLOBAL, 0, 0),
@@ -101,7 +104,14 @@ impl Object {
         for (kind, flags, content, link, info, entry) in [
             (1, self.code_flags, &self.code, 0, 0, 0),
             (1, 2, &self.array, 0, 0, 0),
-            (self.table.0, 0x40, &relocations, 4, self.table.1, 24),
+            (
+                self.table.0,
+                0x40,
+                &relocations,
+                self.link,
+                self.table.1,
+                24,
+            ),
             (2, 0, &symbols, 5, 2, 24),
             (3, 0, &names, 0, 0, 0),
         ] {
@@ -258,6 +268,13 @@ fn an_array_that_something_else_could_use_is_refused() {
     case("AArch64", |o| o.machine = 183);
     case("no addends", |o| o.table.0 = 9);
     case("relocations for the array", |o| o.table.1 = ARRAY.into());
+    case("symbols of another section", |o| o.link = 5);
+    for call in [STRCAT, DLOPEN] {
+        let mut other = object.clone();
+        let mut calls = other.relocations.iter_mut();
+        calls.find(|r| r.2 == call).unwrap().3 = -5;
+        refused(("not the start of a call", call), other.library());
+    }
     case("fewer NULs", |o| {
         o.array.pop();
     });
