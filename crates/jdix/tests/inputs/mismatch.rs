@@ -162,6 +162,59 @@ fn a_command_repairs_the_lock_of_an_input_of_the_root() {
     );
 }
 
+/// Most flakes name their inputs as the arguments of `outputs`, which a lock without
+/// them can't fill either.
+#[test]
+fn a_command_repairs_a_lock_that_lacks_arguments() {
+    let project = Project::new();
+    let write = |inputs: &str, arguments: &str, value: &str| {
+        let text = flake(inputs, "\"\"").replace("= inputs:", &format!("= {{ {arguments} }}:"));
+        let text = text.replace("v = \"\"", &format!("v = {value}.v"));
+        fs::write(project.fx.flake.join("flake.nix"), text).unwrap();
+    };
+    let (leaf, more) = (input("leaf", "a"), input("more", "b"));
+    let missing = r#"flake.nix has "HOST/a.tar.gz", but flake.lock does not have it"#;
+
+    // No lock at all.
+    write(&leaf, "self, leaf", "leaf");
+    for args in [
+        &["build"][..],
+        &["run"],
+        &["env"],
+        &["dev"],
+        &["ls"],
+        &["nix", "build"],
+    ] {
+        let error = stderr(&project.jdix(&project.fx.flake, args));
+        assert!(error.contains(", run: jdix lock\n"), "{args:?}: {error}");
+    }
+    project.repaired(missing, "lock", "a");
+    fs::remove_file(project.fx.flake.join("flake.lock")).unwrap();
+    write(&leaf, "leaf, ...", "leaf");
+    project.repaired(missing, "lock", "a");
+
+    // An input that is new, and then one that is gone.
+    let both = leaf.clone() + &more;
+    write(&both, "self, leaf, more", "more");
+    project.repaired(
+        r#"flake.nix has "HOST/b.tar.gz", but flake.lock does not have it"#,
+        "lock",
+        "b",
+    );
+    write(&leaf, "self, leaf", "leaf");
+    project.repaired(
+        r#"flake.nix does not declare it, but flake.lock has "HOST/b.tar.gz""#,
+        "lock",
+        "a",
+    );
+
+    // A new lock does not help with a name that needs a registry.
+    write(&leaf, "self, leaf, other", "leaf");
+    let error = project.error();
+    assert!(error.contains("implicit flake inputs"), "{error}");
+    assert!(!error.contains("jdix lock"), "{error}");
+}
+
 /// Nix 2.36.0 evaluates all of these with what the lock has.
 #[test]
 fn a_command_repairs_the_lock_of_an_input_of_an_input() {
