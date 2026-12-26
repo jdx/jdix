@@ -243,6 +243,28 @@ fn a_foreign_macho_needs_a_signature_only_on_macos() {
         assert!(rewrite(&mut cut).unwrap(), "{offset} {size}");
     }
 
+    // Symbols, then strings, as an object file has them after its segment.
+    let symbols = |symbols: [u64; 4]| {
+        let mut image = whole.clone();
+        image[32..36].copy_from_slice(&2u32.to_le_bytes()); // LC_SYMTAB
+        image[36..40].copy_from_slice(&24u32.to_le_bytes());
+        for (field, value) in image[40..56].chunks_mut(4).zip(symbols) {
+            field.copy_from_slice(&(value as u32).to_le_bytes());
+        }
+        // An empty command up to the next one.
+        image[56..60].copy_from_slice(&0x1bu32.to_le_bytes()); // LC_UUID
+        image[60..64].copy_from_slice(&48u32.to_le_bytes());
+        image[16] = 3;
+        image
+    };
+    assert_eq!(
+        rewrite(&mut symbols([len - 24, 1, len - 8, 8])).unwrap(),
+        cfg!(target_os = "macos")
+    );
+    for cut in [[len - 24, 2, 0, 0], [len - 24, 1, len - 8, 9]] {
+        assert!(rewrite(&mut symbols(cut)).unwrap(), "{cut:?}");
+    }
+
     // A damaged image is refused, as is a 32-bit one.
     let mut damaged = support::macho(HELLO, SOURCE);
     damaged[36..40].fill(0);

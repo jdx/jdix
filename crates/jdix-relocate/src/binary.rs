@@ -1390,8 +1390,8 @@ fn check_slice(bytes: &[u8]) -> io::Result<Slice<'_>> {
     })
 }
 
-/// Whether every segment of each image that [check_macho] accepts is in the
-/// file. On macOS, codesign checks this.
+/// Whether every segment and the symbol table of each image that [check_macho]
+/// accepts are in the file. On macOS, codesign checks this.
 fn is_whole(bytes: &[u8]) -> bool {
     fn slices<A: FatArch>(bytes: &[u8]) -> bool {
         MachOFatFile::<A>::parse(bytes).is_ok_and(|fat| {
@@ -1409,12 +1409,27 @@ fn is_whole_slice(bytes: &[u8]) -> bool {
     let whole = || -> object::Result<bool> {
         let header = macho::MachHeader64::<LittleEndian>::parse(bytes, 0)?;
         for command in header.load_commands(LittleEndian, bytes, 0)? {
-            if let LoadCommandVariant::Segment64(segment, _) = command?.variant()? {
-                let start = segment.fileoff.get(LittleEndian);
-                let end = start.checked_add(segment.filesize.get(LittleEndian));
-                if end.is_none_or(|end| end > bytes.len() as u64) {
-                    return Ok(false);
-                }
+            let field = |field: object::U32<LittleEndian>| u64::from(field.get(LittleEndian));
+            let ranges = match command?.variant()? {
+                LoadCommandVariant::Segment64(segment, _) => [
+                    (
+                        segment.fileoff.get(LittleEndian),
+                        segment.filesize.get(LittleEndian),
+                    ),
+                    (0, 0),
+                ],
+                // No segment of an object file has these, and they come last.
+                LoadCommandVariant::Symtab(table) => [
+                    (field(table.symoff), 16 * field(table.nsyms)),
+                    (field(table.stroff), field(table.strsize)),
+                ],
+                _ => continue,
+            };
+            let inside = |&(start, len): &(u64, u64)| {
+                (start.checked_add(len)).is_some_and(|end| end <= bytes.len() as u64)
+            };
+            if !ranges.iter().all(inside) {
+                return Ok(false);
             }
         }
         Ok(true)
