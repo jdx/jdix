@@ -14,6 +14,7 @@ mod source;
 mod terminfo;
 #[cfg(test)]
 mod tests;
+mod threads;
 mod tree;
 
 use jdix_core::progress::Task;
@@ -202,8 +203,8 @@ pub struct Report {
 }
 
 impl Report {
-    /// Add the counts of `other`, the report of one file.
-    #[cfg(target_os = "linux")]
+    /// Add the counts of `other`, the report of one file or object.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn add(&mut self, other: &Self) {
         // Names every field, so that a new one is not forgotten.
         let Self {
@@ -699,23 +700,101 @@ pub fn relocate_store(objects: &[(StoreObject, PathBuf)], store: &Path) -> io::R
         check_overlap(&tree, &physical, &physical)?;
         sources.push((source, tree));
     }
-    #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
-    let mut state = tree::CopyState::default();
     #[cfg(target_os = "macos")]
-    {
-        state.scratch = true;
-    }
-    let report = copy_all(&sources, &paths, &physical, state)?;
-    for object in &report.objects {
-        let path = physical.join(object.path.file_name().unwrap());
-        // Renaming streams files of any size.
-        if tree::digest_within(&path, 0, u64::MAX)? != object.tree_sha256 {
+    let report = copy_apart(&sources, &paths, &physical)?;
+    #[cfg(not(target_os = "macos"))]
+    let report = copy_all(&sources, &paths, &physical, tree::CopyState::default())?;
+    let copies: Vec<_> = (report.objects.iter())
+        .map(|object| physical.join(object.path.file_name().unwrap()))
+        .collect();
+    #[cfg(test)]
+    COPIED.with_borrow_mut(|then| then.iter_mut().for_each(|then| then(&copies)));
+    // Renaming streams files of any size.
+    let digests = tree::digests(&copies, u64::MAX)?;
+    for (object, digest) in report.objects.iter().zip(digests) {
+        if digest? != object.tree_sha256 {
             return Err(invalid(format!(
                 "relocation mismatch for {}",
                 object.source.store_path
             )));
         }
     }
+    Ok(report)
+}
+
+#[cfg(test)]
+type Copied = Box<dyn FnMut(&[PathBuf])>;
+
+#[cfg(test)]
+thread_local! {
+    /// Runs in [relocate_store] before it reads the copies again.
+    static COPIED: std::cell::RefCell<Option<Copied>> = const { std::cell::RefCell::new(None) };
+}
+
+/// [copy_all] into the store directory of one build, several objects at a
+/// time. Of several failures the one of the first object is reported.
+#[cfg(target_os = "macos")]
+fn copy_apart(
+    sources: &[(&StoreObject, PathBuf)],
+    paths: &paths::Paths,
+    output: &Path,
+) -> io::Result<Report> {
+    let roots: std::sync::Arc<std::collections::BTreeMap<_, _>> = (sources.iter())
+        .map(|(source, input)| (source.store_path.clone(), input.clone()))
+        .collect::<std::collections::BTreeMap<_, _>>()
+        .into();
+    // Nothing created in the private output inherits an ACL from it.
+    tree::clear_acl(output)?;
+    let none = vec![threads::Job::default(); sources.len()];
+    let jobs = threads::each(&none, |at| Ok(tree::copying(&sources[at].1)))?;
+    let task = Task::counted("relocating store paths", sources.len() as u64);
+    let copied = threads::each(&jobs, |at| {
+        let (source, input) = &sources[at];
+        task.message(source.store_path.clone());
+        let path = &paths.by_source[&source.store_path];
+        let name = path.file_name().unwrap();
+        // Dangling references point into this namespace. Never create it.
+        if paths::is_reserved(name.as_encoded_bytes()) {
+            return Err(invalid(format!("reserved name for {}", source.store_path)));
+        }
+        let mut state = tree::CopyState::default();
+        state.scratch = true;
+        state.stage = output.to_owned();
+        state.roots = roots.clone();
+        let target = output.join(name);
+        let object = tree::copy(input, &target, paths, &source.store_path, &mut state)
+            .and_then(tree::Copied::digest)
+            .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", input.display())))?;
+        let font_caches = std::mem::take(&mut state.font_caches);
+        // Its signatures, before anything seals the files.
+        let counts = state.finish(output, |_| Ok(()))?;
+        task.advance(1);
+        Ok((object, counts, font_caches))
+    })?;
+    let mut report = Report {
+        transform_version: TRANSFORM_VERSION,
+        dangling: paths.dangling(),
+        ..Report::default()
+    };
+    let mut font_caches = tree::CopyState::default().font_caches;
+    for ((source, _), (tree_sha256, counts, links)) in sources.iter().zip(copied) {
+        report.add(&counts);
+        font_caches.append(links);
+        report.objects.push(RelocatedObject {
+            source: (*source).clone(),
+            path: paths.by_source[&source.store_path].clone(),
+            tree_sha256,
+        });
+    }
+    // A link can lead to a cache in any of the objects.
+    font_caches.check()?;
+    let copy = |at: usize| output.join(report.objects[at].path.file_name().unwrap());
+    if font_caches.has_caches() {
+        let time = tree::directory_time(paths);
+        threads::each(&none, |at| tree::set_times(&copy(at), time))?;
+    }
+    threads::each(&none, |at| tree::seal(&copy(at)))?;
+    task.finish();
     Ok(report)
 }
 

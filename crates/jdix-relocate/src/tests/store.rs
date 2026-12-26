@@ -1428,3 +1428,192 @@ fn store_relocation_and_restore_handle_symlink_root_objects() {
         );
     }
 }
+
+/// Objects of very different sizes that refer to each other.
+fn many(root: &Path) -> Vec<(StoreObject, PathBuf)> {
+    let path = |n: usize| format!("/nix/store/{n:032}-p{n}");
+    #[cfg(target_os = "macos")]
+    let signed = {
+        let rpath = format!("-Wl,-rpath,{}/lib", path(1));
+        super::sign::build(&root.join("signed"), "image", &[&rpath])
+    };
+    let one = |n: usize| {
+        let tree = root.join(n.to_string());
+        let next = path((n + 1) % 12);
+        fs::create_dir_all(tree.join("bin")).unwrap();
+        fs::create_dir_all(tree.join("share/unchanged")).unwrap();
+        for file in 0..n * 3 {
+            fs::write(tree.join(format!("share/unchanged/{file}")), [7; 100]).unwrap();
+            let text = format!("{next}/{file}\n").repeat(n * 100);
+            fs::write(tree.join(format!("share/{file}")), text).unwrap();
+        }
+        let elf = support::elf(&format!("{next}/ld.so"), &format!("{next}/lib"));
+        fs::write(tree.join("bin/elf"), elf).unwrap();
+        #[cfg(target_os = "macos")]
+        for image in 0..3 {
+            fs::copy(&signed, tree.join(format!("bin/image{image}"))).unwrap();
+        }
+        symlink(format!("{next}/bin"), tree.join("next")).unwrap();
+        (object(&path(n)), tree)
+    };
+    (0..12).map(one).collect()
+}
+
+/// The same relocation on one thread and on several, at the same path.
+fn on_threads(
+    trees: &[(StoreObject, PathBuf)],
+) -> [(std::io::Result<crate::Report>, super::Temp); 2] {
+    let first = store_dir();
+    let path = first.path().to_owned();
+    let one = relocate_store(trees, &path);
+    let kept = path.with_extension("1");
+    fs::rename(&path, &kept).unwrap();
+    fs::DirBuilder::new().create(&path).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+    let several = crate::threads::with(4, || relocate_store(trees, &path));
+    let other = store_dir();
+    fs::remove_dir(other.path()).unwrap();
+    fs::rename(&kept, other.path()).unwrap();
+    [(one, other), (several, first)]
+}
+
+#[test]
+fn store_relocation_on_several_threads_makes_the_same_copies() {
+    let source = tempfile::tempdir().unwrap();
+    let trees = many(source.path());
+    let [(one, first), (several, second)] = on_threads(&trees);
+    let (one, several) = (one.unwrap(), several.unwrap());
+    assert_eq!(one, several);
+    assert_eq!(several.elf_files_changed, 12);
+    #[cfg(target_os = "macos")]
+    assert_eq!(several.macho_files_signed, 36);
+    for (object, (expected, _)) in several.objects.iter().zip(&trees) {
+        assert_eq!(&object.source, expected);
+        let name = object.path.file_name().unwrap();
+        for store in [&first, &second] {
+            let copy = store.path().join(name);
+            assert_eq!(crate::tree::digest(&copy, 0).unwrap(), object.tree_sha256);
+            let modes = ["", "bin", "bin/elf", "share"]
+                .map(|path| fs::metadata(copy.join(path)).unwrap().permissions().mode() & 0o777);
+            // Sealed, whichever thread wrote them.
+            assert_eq!(modes, [0o555, 0o555, 0o444, 0o555]);
+        }
+    }
+}
+
+#[test]
+fn store_relocation_on_several_threads_reports_the_same_failure() {
+    let source = tempfile::tempdir().unwrap();
+    let trees = many(source.path());
+    // Refused, in objects of any size. The first is among the smallest.
+    let mut tar = tar_header(true);
+    let link = format!("{LIB}/lib");
+    tar[157..157 + link.len()].copy_from_slice(link.as_bytes());
+    tar_checksum(&mut tar, false);
+    for at in [11, 7, 2] {
+        fs::write(trees[at].1.join("refused.tar"), &tar).unwrap();
+        for _ in 0..5 {
+            let [(one, _first), (several, _second)] = on_threads(&trees);
+            let [one, several] = [one, several].map(|result| result.unwrap_err());
+            assert_eq!(one.to_string(), several.to_string());
+            assert_eq!(one.kind(), several.kind());
+            let named = format!("{}: ", trees[at].1.canonicalize().unwrap().display());
+            assert!(one.to_string().starts_with(&named), "{one}");
+        }
+    }
+}
+
+/// Every copy is read again, whichever thread wrote it.
+#[test]
+fn store_relocation_finds_changed_copies() {
+    let source = tempfile::tempdir().unwrap();
+    let trees = many(source.path());
+    let changed = |at: usize, file: &str, change: fn(&Path)| {
+        let file = file.to_owned();
+        crate::COPIED.set(Some(Box::new(move |copies| {
+            // The last object too: the first of the two is reported.
+            for at in [at, 11] {
+                let file = copies[at].join(&file);
+                let parent = file.parent().unwrap();
+                fs::set_permissions(parent, fs::Permissions::from_mode(0o755)).unwrap();
+                change(&file);
+                fs::set_permissions(parent, fs::Permissions::from_mode(0o555)).unwrap();
+            }
+        })));
+        let results = on_threads(&trees);
+        crate::COPIED.set(None);
+        for (result, _store) in results {
+            let error = result.unwrap_err().to_string();
+            let path = &trees[at].0.store_path;
+            assert_eq!(error, format!("relocation mismatch for {path}"));
+        }
+    };
+    changed(3, "share/unchanged/1", |file| {
+        fs::set_permissions(file, fs::Permissions::from_mode(0o644)).unwrap();
+        fs::write(file, [8; 100]).unwrap();
+    });
+    changed(2, "bin/elf", |file| {
+        fs::set_permissions(file, fs::Permissions::from_mode(0o555)).unwrap();
+    });
+    changed(1, "share/0", |file| fs::remove_file(file).unwrap());
+    changed(4, "bin/new", |file| fs::write(file, "").unwrap());
+    changed(5, "next", |file| {
+        fs::remove_file(file).unwrap();
+        symlink("elsewhere", file).unwrap();
+    });
+}
+
+/// Reading the files on several threads finds what [crate::tree::digest] finds,
+/// failures included.
+#[test]
+fn digests_on_several_threads() {
+    let source = tempfile::tempdir().unwrap();
+    let mut trees: Vec<_> = (many(source.path()).into_iter())
+        .map(|(_, tree)| tree)
+        .collect();
+    trees.push(trees[3].join("bin/elf"));
+    trees.push(trees[3].join("next"));
+    trees.push(source.path().join("missing"));
+    // Sparse, and longer than the limit.
+    let long = trees[5].join("share/long");
+    fs::File::create(long).unwrap().set_len(1 << 33).unwrap();
+    let limit = 1 << 20;
+    let text = |digest: std::io::Result<[u8; 32]>| digest.map_err(|error| error.to_string());
+    let expected: Vec<_> = (trees.iter())
+        .map(|tree| text(crate::tree::digest_within(tree, 0, limit)))
+        .collect();
+    assert_eq!(expected.iter().filter(|digest| digest.is_err()).count(), 2);
+    for threads in [1, 4] {
+        let digests = crate::threads::with(threads, || crate::tree::digests(&trees, limit));
+        let digests: Vec<_> = digests.unwrap().into_iter().map(text).collect();
+        assert_eq!(digests, expected);
+    }
+}
+
+/// The check of a linked Python file or cache reads files of other objects whole.
+#[test]
+fn an_object_with_linked_python_files_needs_all_memory() {
+    let tmp = tempfile::tempdir().unwrap();
+    let bytes = |name: &str, link: Option<&str>| {
+        let tree = tmp.path().join(name.replace('/', "-"));
+        let path = tree.join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        match link {
+            Some(target) => symlink(target, path).unwrap(),
+            None => fs::write(path, "1234567890").unwrap(),
+        }
+        // Whatever comes later does not hide it.
+        fs::write(tree.join("z"), "123").unwrap();
+        crate::tree::copying(&tree).bytes
+    };
+    let missing = "/nix/store/missing";
+    assert_eq!(bytes("lib/x.py", None), 30);
+    assert_eq!(bytes("lib/x.so", Some(missing)), 3 * missing.len());
+    for name in [
+        "lib/y.py",
+        "lib/__pycache__",
+        "a/__pycache__/x.cpython-314.pyc",
+    ] {
+        assert_eq!(bytes(name, Some(missing)), usize::MAX, "{name}");
+    }
+}

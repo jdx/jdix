@@ -16,7 +16,7 @@ fn relocated() -> String {
 }
 
 /// Compile a program printing MARKER into `dir/name`, with `cc` arguments.
-fn build(dir: &Path, name: &str, args: &[&str]) -> PathBuf {
+pub(super) fn build(dir: &Path, name: &str, args: &[&str]) -> PathBuf {
     fs::create_dir_all(dir).unwrap();
     let source = dir.join("main.c");
     fs::write(

@@ -81,6 +81,13 @@ impl Links {
         self.renamed.extend(renames.keys().cloned());
     }
 
+    /// Add those of another object.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn append(&mut self, mut other: Self) {
+        self.renamed.append(&mut other.renamed);
+        self.kept.append(&mut other.kept);
+    }
+
     /// For a link `input` to `target` that [link] has no new target for.
     pub(super) fn kept(&mut self, input: &Path, target: &Path) {
         if let Some(name) = cache_name(target) {
