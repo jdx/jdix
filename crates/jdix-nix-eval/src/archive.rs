@@ -649,7 +649,8 @@ mod tests {
     #[test]
     fn a_stack_that_cannot_be_reserved_is_named() {
         let mut limits = ArchiveProfile::Nixpkgs.limits();
-        limits.stack_bytes = usize::MAX / 8;
+        // More than any address space has left, on 32-bit targets too.
+        limits.stack_bytes = usize::MAX / 2;
         let err = Nix2_36
             .print_within(&Expression::new("1"), &limits)
             .unwrap_err();
