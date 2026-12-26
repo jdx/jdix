@@ -196,8 +196,9 @@ impl Registry {
     /// or such a file cannot be read, something is mounted among those files
     /// (without mount IDs, as before Linux 5.8, a mount of the same filesystem
     /// goes unnoticed), one of them is a pipe, a socket or a device, or an
-    /// object that a proof or record refers to is missing, nobody can tell
-    /// what is still needed: this then fails and removes nothing.
+    /// object that a proof refers to is missing, nobody can tell what is still
+    /// needed: this then fails and removes nothing. A local output can be
+    /// recorded before what it refers to is there. It is kept with what is.
     pub fn collect<'a>(
         &self,
         client: &Client,
