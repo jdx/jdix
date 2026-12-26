@@ -187,7 +187,10 @@ impl FetchedSources {
     /// Each transfer is limited to its NAR limit plus a quarter and 1 MiB for
     /// archive overhead. Across all labels the limits are 4 GiB of NAR bytes
     /// (1 GiB on 32-bit targets) and 2,000,000 entries. An input over
-    /// `LargeSource::MAX_NAR` or 400,000 entries is counted after all others.
+    /// `LargeSource::MAX_NAR` or 400,000 entries is counted after all others. One with
+    /// more than 400,000 entries is then read again from the cache. This method has none:
+    /// it downloads such an input twice, and can refuse one that would fit. Use
+    /// [Self::fetch_with] for those.
     /// [super::FlakeSources::verify] accepts only 64 MiB in total. Gzip, xz and uncompressed tar archives
     /// are accepted. Linux and macOS also support zstd.
     pub fn fetch<R: Read>(
