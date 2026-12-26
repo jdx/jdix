@@ -383,3 +383,178 @@ fn a_build_does_not_need_the_one_it_took_from() {
     edit(&fx, "third");
     assert_eq!(text(&build(&fx)), "done third\n");
 }
+
+/// The fixture's shell is no Bash, so what comes after its inputs fails.
+fn shell(fx: &Fixture, options: &[&str]) -> Command {
+    let mut command = fx.shim();
+    command.args(options);
+    command.args(["develop", ".#local", "-c", "true"]);
+    command
+}
+
+/// Set up the only shell again without the network.
+fn again(fx: &Fixture) -> String {
+    refused(&shell(fx, &["--offline"]).output().unwrap())
+}
+
+#[test]
+fn a_shell_that_is_set_up_again_keeps_its_download() {
+    for collect in [false, true] {
+        let Some(fx) = fixture() else { return };
+        refused(&serving(&fx, shell(&fx, &[])));
+        for text in ["first", "first", "second", "second", "first"] {
+            edit(&fx, text);
+            let err = again(&fx);
+            assert!(!err.contains("cannot download"), "{collect} {text}: {err}");
+            // What it was taken from is no longer needed.
+            let work = files(&fx, Some("finished")).remove(0);
+            assert!(!work.with_file_name("earlier").exists());
+            if collect {
+                assert_success(&fx.shim().args(["store", "gc"]).output().unwrap());
+                assert_eq!(files(&fx, None).len(), 1);
+            }
+        }
+    }
+}
+
+#[test]
+fn two_setups_of_a_shell_both_get_the_download() {
+    let Some(fx) = fixture() else { return };
+    refused(&serving(&fx, shell(&fx, &[])));
+    std::thread::scope(|scope| {
+        let setups = [(); 3].map(|()| scope.spawn(|| again(&fx)));
+        for setup in setups {
+            let err = setup.join().unwrap();
+            assert!(!err.contains("cannot download"), "{err}");
+        }
+    });
+}
+
+/// Each step of a setup can be the last one, and a collection can come next.
+#[test]
+fn a_stopped_setup_keeps_the_download() {
+    type Stop = fn(&Path);
+    let stops: [(&str, Stop); 5] = [
+        ("moved the builds", |work| {
+            fs::rename(work.join("builds"), work.join("earlier")).unwrap();
+        }),
+        ("moved the sign", |work| {
+            fs::rename(work.join("builds"), work.join("earlier")).unwrap();
+            fs::rename(work.join("finished"), work.join("earlier/finished")).unwrap();
+        }),
+        ("removed the store", |work| {
+            fs::rename(work.join("builds"), work.join("earlier")).unwrap();
+            fs::rename(work.join("finished"), work.join("earlier/finished")).unwrap();
+            remove(&work.join("store"));
+        }),
+        ("started to build", |work| {
+            fs::rename(work.join("builds"), work.join("earlier")).unwrap();
+            fs::rename(work.join("finished"), work.join("earlier/finished")).unwrap();
+            fs::create_dir_all(work.join("builds/half")).unwrap();
+        }),
+        ("finished", |work| {
+            fs::create_dir_all(work.join("earlier/half")).unwrap();
+        }),
+    ];
+    for (step, stop) in stops {
+        for collect in [false, true] {
+            let Some(fx) = fixture() else { return };
+            refused(&serving(&fx, shell(&fx, &[])));
+            stop(files(&fx, Some("finished"))[0].parent().unwrap());
+            if collect {
+                assert_success(&fx.shim().args(["store", "gc"]).output().unwrap());
+            }
+            // Also for the next change of the project, which has another directory.
+            if step.starts_with("moved") {
+                edit(&fx, "second");
+            }
+            for _ in 0..2 {
+                let err = again(&fx);
+                assert!(!err.contains("cannot download"), "{step} {collect}: {err}");
+            }
+        }
+    }
+}
+
+/// Nobody waits with the next try until one has built everything.
+#[test]
+fn each_failed_setup_adds_its_downloads() {
+    let Some(fx) = fixture() else { return };
+    let flake = fx.flake.join("flake.nix");
+    let text = fs::read_to_string(&flake).unwrap();
+    let from = "inherit stdenv deps;\n        src";
+    let fail = r#"inherit stdenv deps;
+        fail = mk "fail" { inherit stdenv deps; builder = "${sh}/bin/sh"; args = [ "-c" "exit 1" ]; };
+        src"#;
+    assert_eq!(text.matches(from).count(), 1);
+    fs::write(&flake, text.replace(from, fail)).unwrap();
+    // The first one stops before it downloads anything.
+    assert!(again(&fx).contains("cannot download"));
+    let failed = |command: &mut Command| {
+        let err = refused(&command.output().unwrap());
+        assert!(!err.contains("cannot download"), "{err}");
+    };
+    refused(&serving(&fx, shell(&fx, &[])));
+    for _ in 0..4 {
+        failed(&mut shell(&fx, &["--offline"]));
+    }
+    let work = files(&fx, None)[0].ancestors().nth(3).unwrap().to_owned();
+    let kept = || fs::read_dir(work.join("earlier")).unwrap().count();
+    assert_eq!(kept(), 2);
+    // The last one can be half there, and the first one, too.
+    for half in [work.join("builds"), work.join("earlier")] {
+        let build = fs::read_dir(&half).unwrap().map(|build| build.unwrap());
+        let mut builds: Vec<_> = build.map(|build| build.path()).collect();
+        builds.sort();
+        let is_download = |path: &PathBuf| path.to_str().unwrap().contains("-deps-");
+        let outputs = |build: &PathBuf| {
+            let outputs = fs::read_dir(build).unwrap();
+            outputs.map(|path| path.unwrap().path()).find(is_download)
+        };
+        let path = builds.iter().find_map(outputs).unwrap();
+        remove(&path);
+        fs::write(&path, "do").unwrap();
+        failed(&mut shell(&fx, &["--offline"]));
+    }
+    fs::write(&flake, &text).unwrap();
+    failed(&mut shell(&fx, &["--offline"]));
+}
+
+#[test]
+fn a_shell_does_not_take_its_own_damaged_download() {
+    let Some(fx) = fixture() else { return };
+    refused(&serving(&fx, shell(&fx, &[])));
+    let path = files(&fx, None).remove(0);
+    remove(&path);
+    fs::write(&path, "evil\n").unwrap();
+    for _ in 0..2 {
+        let err = again(&fx);
+        assert!(err.contains("it is incomplete or damaged"), "{err}");
+        assert!(err.contains("cannot download"), "{err}");
+    }
+    refused(&serving(&fx, shell(&fx, &[])));
+    assert!(!again(&fx).contains("cannot download"));
+    // Without its builds, it starts anew.
+    remove(files(&fx, None)[0].ancestors().nth(2).unwrap());
+    assert!(again(&fx).contains("cannot download"));
+    refused(&serving(&fx, shell(&fx, &[])));
+    assert_eq!(fs::read(&files(&fx, None)[0]).unwrap(), b"done\n");
+}
+
+/// A copy of a project has the same shell in the same directory, but is another project.
+#[test]
+fn a_shell_of_another_project_does_not_get_it() {
+    let Some(fx) = fixture() else { return };
+    refused(&serving(&fx, shell(&fx, &[])));
+    let other = fx.base.join("other");
+    fs::create_dir(&other).unwrap();
+    for entry in fs::read_dir(&fx.flake).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_file() {
+            fs::copy(&path, other.join(path.file_name().unwrap())).unwrap();
+        }
+    }
+    let mut command = shell(&fx, &["--offline"]);
+    let err = refused(&command.current_dir(&other).output().unwrap());
+    assert!(err.contains("cannot download"), "{err}");
+}

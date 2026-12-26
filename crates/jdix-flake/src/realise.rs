@@ -3146,6 +3146,10 @@ pub(crate) const RECEIPT: &str = "receipt.json";
 /// An empty file in the directory of a development shell whose inputs are built. A shell
 /// has no receipt there.
 pub(crate) const FINISHED: &str = "finished";
+/// In the directory of a development shell: the builds of the setup before this one, for
+/// their downloads, until this one has finished.
+pub(crate) const EARLIER: &str = "earlier";
+
 /// An empty file in the directory of a development shell that was opened, so its setup
 /// didn't fail.
 pub(crate) const OPENED: &str = "opened";
@@ -3167,12 +3171,16 @@ pub(crate) fn warn_damaged(report: &dyn Reporter, plan: &ClosurePlan) {
 }
 
 /// Whether the build that left `path`, which is
-/// `<root>/local/<build>/builds/<derivation>/<output>`, may have finished.
+/// `<root>/local/<build>/builds/<derivation>/<output>`, may have finished. In [EARLIER],
+/// which is there instead of `builds`, that has the sign itself.
 fn may_have_finished(path: &Path) -> bool {
-    path.ancestors().nth(3).is_none_or(|work| {
-        let has = |name| work.join(name).symlink_metadata().is_ok();
-        has(RECEIPT) || has(FINISHED)
-    })
+    let has = |dir: &Path, name| dir.join(name).symlink_metadata().is_ok();
+    match path.ancestors().nth(2) {
+        Some(builds) if builds.ends_with(EARLIER) => has(builds, FINISHED),
+        builds => builds
+            .and_then(Path::parent)
+            .is_none_or(|work| has(work, RECEIPT) || has(work, FINISHED)),
+    }
 }
 
 /// One line about the downloads `names` from earlier builds, if there are any.
