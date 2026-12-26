@@ -1,7 +1,7 @@
 //! The packages that Go 1.16 to 1.19 come with, compiled into archives. Later
 //! versions leave them out, so this format no longer changes. nixpkgs compiles
 //! a few store paths into `internal/buildcfg`, `mime`, `net`, `runtime/cgo`
-//! and `time`, and only those are accepted.
+//! and `time`. A path is accepted by its form, whichever package holds it.
 //!
 //! The layout is the one that `cmd/internal/goobj` describes in Go's own
 //! source: tables at the offsets in a header, whose entries name strings by
@@ -11,7 +11,8 @@
 //!
 //! The compiler can also copy parts of a constant into instructions. In these
 //! packages it does not: a path is accepted only if one relocation, to its
-//! first byte, is all that uses it and nothing else holds a piece of its hash.
+//! first byte, is all that uses it and nothing else in the archive holds a
+//! piece of its hash.
 //!
 //! A package that jdix built itself keeps the hashes of its private store's
 //! paths, so it is refused.
@@ -21,6 +22,7 @@ use crate::unsupported;
 use memchr::memmem;
 use sha1::Sha1;
 use sha2::{Digest, Sha256};
+use std::collections::BTreeSet;
 use std::io;
 use std::ops::Range;
 
@@ -104,6 +106,7 @@ struct Text {
 /// Check every member, and return the string constants to hash again.
 fn check(bytes: &[u8]) -> Option<Vec<Text>> {
     let mut texts = Vec::new();
+    let mut allowed = Vec::new();
     let mut at = 8;
     let mut index = 0;
     while at < bytes.len() {
@@ -122,16 +125,16 @@ fn check(bytes: &[u8]) -> Option<Vec<Text>> {
         }
         if let Some(first) = next_reference(member, 0) {
             if index == 1 {
-                let found = code(member)?;
-                texts.extend(found.into_iter().map(|text| Text {
-                    data: start + text.data.start..start + text.data.end,
-                    hash: start + text.hash.start..start + text.hash.end,
-                    ..text
-                }));
+                texts = code(member, start, &mut allowed)?;
             } else {
                 // From the C compiler.
                 (index > 1).then_some(())?;
-                archive::check_object(member, first)?;
+                archive::check_object(member, first.clone())?;
+                let mut next = Some(first);
+                while let Some(path) = next {
+                    next = next_reference(member, path.end);
+                    allowed.push(start + path.start..start + path.end);
+                }
             }
         }
         at = end;
@@ -142,15 +145,15 @@ fn check(bytes: &[u8]) -> Option<Vec<Text>> {
         index += 1;
     }
     // No reference may cross into the next member, whose header has no slash.
-    (at == bytes.len() && index > 1).then_some(texts)
+    (at == bytes.len() && index > 1 && only_in(bytes, &allowed)).then_some(texts)
 }
 
-/// Check the member with the Go code: lines of text, then the object.
-fn code(member: &[u8]) -> Option<Vec<Text>> {
+/// Check the member with the Go code: lines of text, then the object. It
+/// starts at `base` in the archive. Add where it holds a path to `allowed`.
+fn code(member: &[u8], base: usize, allowed: &mut Vec<Range<usize>>) -> Option<Vec<Text>> {
     member.starts_with(b"go object ").then_some(())?;
     let start = memmem::find(member, b"\n!\n")? + 3;
     let (text, object) = member.split_at(start);
-    let mut allowed = Vec::new();
     let mut from = 0;
     while let Some(path) = next_reference(text, from) {
         // One of the directives for the linker, which are JSON.
@@ -159,11 +162,12 @@ fn code(member: &[u8]) -> Option<Vec<Text>> {
         let rest = &text[path.end..];
         let end = path.end + memchr::memchr(b'"', rest)?;
         (is_loader(&text[path.end..end]) && text[end..].starts_with(b"\"]")).then_some(())?;
-        allowed.push(path.start..end);
+        allowed.push(base + path.start..base + end);
         from = end;
     }
     let texts = Object::parse(object)?.texts()?;
-    let texts: Vec<_> = texts
+    let start = base + start;
+    let texts = texts
         .into_iter()
         .map(|(name, text)| {
             let data = start + text.data.start..start + text.data.end;
@@ -177,7 +181,7 @@ fn code(member: &[u8]) -> Option<Vec<Text>> {
         })
         .collect();
     allowed.sort_unstable_by_key(|range| range.start);
-    only_in(member, &allowed).then_some(texts)
+    Some(texts)
 }
 
 /// Whether `rest`, after a store object's name, leads to the loader of a C
@@ -200,24 +204,27 @@ fn is_known(text: &[u8]) -> bool {
 }
 
 /// Whether the `allowed` ranges, sorted by start, hold every store reference
-/// of `member` and nothing outside them holds a piece of one's hash.
-fn only_in(member: &[u8], allowed: &[Range<usize>]) -> bool {
+/// of the archive and nothing outside them holds a piece of one's hash.
+fn only_in(bytes: &[u8], allowed: &[Range<usize>]) -> bool {
     /// Four bytes occur by chance in these packages, five don't.
     const PIECE: usize = 5;
-    let mut pieces: Vec<&[u8]> = allowed
-        .iter()
-        .filter_map(|range| next_reference(&member[range.clone()], 0).map(|path| (range, path)))
-        .flat_map(|(range, path)| {
+    let mut hashes = BTreeSet::new();
+    for range in allowed {
+        if let Some(path) = next_reference(&bytes[range.clone()], 0) {
             let start = range.start + path.start;
-            member[start + STORE.len()..start + NAME_AT].windows(PIECE)
-        })
-        .collect();
+            hashes.insert(&bytes[start + STORE.len()..start + NAME_AT]);
+            if hashes.len() > MOST_HASHES {
+                return false;
+            }
+        }
+    }
+    let mut pieces: Vec<&[u8]> = hashes.iter().flat_map(|hash| hash.windows(PIECE)).collect();
     pieces.sort_unstable();
     pieces.dedup();
     let mut at = 0;
-    let end = member.len()..member.len();
+    let end = bytes.len()..bytes.len();
     allowed.iter().chain([&end]).all(|range| {
-        let Some(between) = member.get(at..range.start) else {
+        let Some(between) = bytes.get(at..range.start) else {
             return false; // They overlap.
         };
         at = range.end;
@@ -257,6 +264,9 @@ const HASHED: u32 = i32::MAX as u32 - 2;
 /// much more memory than its text. The real packages have at most two
 /// constants and one directive.
 const MOST: usize = 8;
+/// The most different hashes of store paths in an archive. The pieces of each
+/// take much more memory than its text.
+const MOST_HASHES: usize = 64;
 /// The type of a symbol with read-only data.
 const READ_ONLY: u8 = 2;
 

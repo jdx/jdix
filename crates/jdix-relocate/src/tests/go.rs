@@ -356,6 +356,18 @@ fn go_packages_refuse_any_other_use_of_a_path() {
                 p.symbols[SYMBOLS][0].data = piece.into();
             });
         }
+        // Another member can hold a piece, before and after the Go code.
+        for piece in [&ROOT[11..43], &ROOT[11..16]] {
+            case("a piece in the exports", &|p| {
+                p.exports.extend(piece.bytes())
+            });
+            case("a piece in another member", &|p| {
+                p.members = vec![("notes.o", piece.into())];
+            });
+            case("a piece in a C object", &|p| {
+                p.members = vec![("_x001.o", elf(ROOT, piece.as_bytes()))];
+            });
+        }
         case("a name inside the constant's", &|p| {
             let object = p.object();
             let name = &p.symbols[CONSTANTS][1].name;
@@ -383,6 +395,10 @@ fn go_packages_refuse_any_other_use_of_a_path() {
 
         case("many directives", &|p| {
             p.directives = directives(&format!("{ROOT}/lib/ld-linux.so.2")).repeat(9);
+        });
+        case("many hashes", &|p| {
+            let paths: Vec<_> = (0..65).map(|i| format!("/nix/store/{i:032}-x")).collect();
+            p.members = vec![("_x001.o", elf(&paths.join(":"), b""))];
         });
         case("many constants", &|p| {
             let texts = vec![format!("{ROOT}/etc/mime.types"); 9];
