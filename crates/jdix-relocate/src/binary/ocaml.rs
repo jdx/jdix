@@ -88,6 +88,7 @@ pub(super) fn format(bytes: &[u8]) -> Option<Format> {
     if let Some((id, program)) = bytes.split_at_checked(RUNTIME_ID_LEN)
         && id.iter().all(u8::is_ascii_alphanumeric)
         && program.starts_with(ELF)
+        && !is_relocatable_text(bytes)
     {
         return Some(Format::LaunchInfo(RUNTIME_ID_LEN));
     }

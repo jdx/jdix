@@ -897,11 +897,13 @@ fn refuses_every_truncated_compiled_ocaml_file() {
 #[test]
 fn relocates_text_that_starts_like_a_compiled_ocaml_file() {
     let (store, paths) = fixture();
-    let mut bytes = format!("Caml1999T034 {}/lib\n", store.store_path).into_bytes();
-    let mut report = Report::default();
-    binary::rewrite(&mut bytes, &paths, &mut report).unwrap();
-    assert_eq!(report.text_files_changed, 1);
-    assert_eq!(report.ocaml_files_changed, 0);
+    for start in ["Caml1999T034", "a104\x7fELF"] {
+        let mut bytes = format!("{start} {}/lib\n", store.store_path).into_bytes();
+        let mut report = Report::default();
+        binary::rewrite(&mut bytes, &paths, &mut report).unwrap();
+        assert_eq!(report.text_files_changed, 1);
+        assert_eq!(report.ocaml_files_changed, 0);
+    }
 }
 
 #[test]
