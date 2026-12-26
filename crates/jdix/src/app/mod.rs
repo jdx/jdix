@@ -16,6 +16,7 @@ mod decide;
 mod dirs;
 mod doctor;
 mod eval;
+mod files;
 mod flake;
 mod gc;
 mod go_proxy;
@@ -404,7 +405,8 @@ pub fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(Error::Exit(code)) => ExitCode::from(code),
         Err(err) => {
-            match go_proxy::explain(&err.to_string()) {
+            let text = err.to_string();
+            match go_proxy::explain(&text).or_else(|| files::explain(&err)) {
                 Some(why) => print_error(&Error::msg(format!("{err}\n{why}"))),
                 None => print_error(&err),
             }

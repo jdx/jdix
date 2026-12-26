@@ -1287,7 +1287,7 @@ fn local_plan(
     }
     match check_sandbox() {
         Ok(jdix_nix_build::SandboxCheck::Verified) => {}
-        Ok(_) => return Err(Error::msg("could not verify the build sandbox")),
+        Ok(_) => return Err(crate::realise::unverified_sandbox()),
         Err(err) => {
             return Err(Error::msg(format!(
                 "the build sandbox is unavailable: {err}"
