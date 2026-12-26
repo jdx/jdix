@@ -93,6 +93,7 @@ fn an_edited_object_stays_with_its_references_and_the_rest_goes() {
             (vec![ROOT], vec![ROOT, DEP]),
             (vec![DEP], vec![DEP]),
             (vec![LONE], vec![LONE]),
+            (vec![ROOT, DEP], vec![ROOT, DEP]),
             (vec![ROOT, LONE], vec![ROOT, DEP, LONE]),
         ] {
             let fixture = installed();
@@ -212,6 +213,58 @@ fn nothing_goes_when_the_references_of_an_object_are_unknown() {
     let error = fixture.collect(1, 0, 10).unwrap_err().to_string();
     assert!(error.contains(DEP), "{error}");
     assert_eq!(fixture.there(), [ROOT, LONE]);
+}
+
+/// Put a local output at `path` that names `needs`.
+fn build_at(store: &Path, path: &str, needs: &str) {
+    let bytes = nar(&["(", "type", "regular", "contents", needs, ")"]);
+    let hash = nix_hash(&Sha256::digest(&bytes).into());
+    let size = (bytes.len() as u64, hash.as_str());
+    import_verbatim(
+        store,
+        || Ok(()),
+        path,
+        size,
+        &[needs.to_owned()],
+        &bytes[..],
+    )
+    .unwrap();
+}
+
+#[test]
+fn what_other_contents_at_the_path_of_a_removed_object_need_stays() {
+    // The proof of the object outlives it, and then describes another tree.
+    let fixture = installed();
+    assert_eq!(fixture.collect(1, 0, 1).unwrap().objects, 1);
+    assert_eq!(fixture.there(), [DEP, LONE]);
+    build_at(&fixture.temp.path().join("store"), ROOT, LONE);
+    let done = fixture.collect(2, 0, 10).unwrap();
+    assert_eq!((done.objects, kept(&done)), (0, vec![ROOT]));
+    assert_eq!(fixture.there(), [ROOT, DEP, LONE]);
+
+    // The same in what only a failing object keeps.
+    let fixture = installed();
+    fixture.edit(ROOT, true);
+    fs::remove_file(fixture.path(DEP)).unwrap();
+    build_at(&fixture.temp.path().join("store"), DEP, LONE);
+    let done = fixture.collect(1, 0, 10).unwrap();
+    assert_eq!((done.objects, kept(&done)), (0, vec![ROOT, DEP]));
+    assert_eq!(fixture.there(), [ROOT, DEP, LONE]);
+}
+
+#[test]
+fn nothing_goes_when_the_files_of_a_failing_object_cannot_be_read() {
+    if rustix::process::geteuid().is_root() {
+        return;
+    }
+    let fixture = installed();
+    let file = fixture.path(ROOT);
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o000)).unwrap();
+    for result in [fixture.collect(1, 0, 10), fixture.preview()] {
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains(ROOT), "{error}");
+    }
+    assert_eq!(fixture.there(), [ROOT, DEP, LONE]);
 }
 
 #[test]

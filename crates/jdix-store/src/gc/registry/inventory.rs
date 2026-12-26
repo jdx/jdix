@@ -198,8 +198,7 @@ impl Observation<'_> {
     pub(super) fn with_plan<T>(
         &self,
         client: &Client,
-        now: u64,
-        grace: u64,
+        (now, grace): (u64, u64),
         roots: &[Root<'_>],
         select: impl for<'p> Fn(&Plan<'p>) -> Vec<&'p Object>,
         faults: &mut Faults,

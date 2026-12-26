@@ -182,8 +182,10 @@ impl Registry {
     ///
     /// Only objects this pass could otherwise remove, or whose root fails its
     /// check, are found. What a kept object refers to comes from its signed
-    /// proof or its local record. If one of those cannot be read, or names an
-    /// object that is missing, nobody can tell what is still needed: this then
+    /// proof or its local record. If it fails its check, what its files and
+    /// links name is kept as well, as they can be other than recorded. If a
+    /// proof, a record or such a file cannot be read, or an object that one
+    /// refers to is missing, nobody can tell what is still needed: this then
     /// fails and removes nothing.
     pub fn collect<'a>(
         &self,
@@ -229,7 +231,6 @@ impl Registry {
         let (graph, roots) = observation.snapshot(&inventory, now, &mut faults)?;
         let plan = observation.judge(graph, &roots, now, 0, candidates, &mut faults)?;
         let removed = plan.candidate_order().ordered;
-        // Faults are among these too, and already have a reason.
         let owned = [RootKind::Foreign, RootKind::Unverifiable].map(|kind| kept(&plan, kind));
         Ok(Collected {
             objects: removed.len(),
@@ -293,7 +294,7 @@ impl Registry {
         // limit rather than the size of the store. They are hashed before
         // the grace checkpoint is saved.
         let batch = batch(limit);
-        observation.with_plan(client, now, grace, &roots, &batch, faults, |mut plan| {
+        observation.with_plan(client, (now, grace), &roots, &batch, faults, |mut plan| {
             let mut result = Reclaimed {
                 foreign: kept(&plan, RootKind::Foreign),
                 unverifiable: kept(&plan, RootKind::Unverifiable),

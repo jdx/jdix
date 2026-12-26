@@ -419,8 +419,7 @@ impl Registry {
         let roots = external_roots()?;
         observation.with_plan(
             client,
-            now,
-            grace,
+            (now, grace),
             &roots,
             candidates,
             &mut Faults::end(),
@@ -560,7 +559,8 @@ impl Observation<'_> {
         // retained object's contents cannot make removing another object
         // unsafe. Check each published root cheaply here and hash only the
         // objects a caller may remove: see [Self::judge].
-        let registry = self.registry.store.join(DIRECTORY);
+        let store = &self.registry.store;
+        let registry = store.join(DIRECTORY);
         for entry in inventory.entries {
             inventory::check_identity(&registry, entry.object)?;
             // Ownership decides before damage. Another user's tree, or one
@@ -576,8 +576,8 @@ impl Observation<'_> {
                         store_path: &entry.object.store_path,
                         nar_hash: &entry.object.nar_hash,
                     }),
-                    Ok(None) => faults.found(entry.object, error)?,
-                    Err(error) => faults.found(entry.object, error)?,
+                    Ok(None) => faults.found(store, &graph, entry.object, error)?,
+                    Err(error) => faults.found(store, &graph, entry.object, error)?,
                 }
             }
         }
@@ -600,7 +600,7 @@ impl Observation<'_> {
                     nar_hash: &object.nar_hash,
                 }),
                 Ok(None) => {}
-                Err(error) => faults.found(object, error)?,
+                Err(error) => faults.found(store, &graph, object, error)?,
             }
         }
         Ok((graph, roots))
@@ -608,7 +608,7 @@ impl Observation<'_> {
 
     // Decide, and rehash the installed trees of the candidates that `select`
     // names against their signed NAR hashes before any is exposed or removed.
-    // Damage ends the pass, or keeps the object with what it refers to. The
+    // Damage ends the pass, or keeps the object with all it may need. The
     // rest is then decided and selected anew, until all selected are sound.
     fn judge<'a>(
         &self,
@@ -625,22 +625,37 @@ impl Observation<'_> {
             all.extend(faults.roots(&graph));
             let mut plan = decide(graph.clone(), &all, now, grace).map_err(invalid)?;
             let before = faults.len();
-            for object in select(&plan) {
+            let unused = match before {
+                0 => None,
+                _ => Some(decide(graph.clone(), roots, now, grace).map_err(invalid)?),
+            };
+            let mut selected = select(&plan);
+            // What only a fault keeps could be other than recorded as well,
+            // and need more.
+            for (kept, unused) in plan
+                .objects
+                .iter()
+                .zip(unused.iter().flat_map(|p| &p.objects))
+            {
+                if unused.is_candidate() && !kept.is_candidate() && !faults.contains(kept.object) {
+                    selected.push(kept.object);
+                }
+            }
+            for object in selected {
                 if sound.contains(object.store_path.as_str()) {
                     continue;
                 }
                 match store::verify_inventory_object(&self.registry.store, object) {
                     Ok(()) => _ = sound.insert(object.store_path.as_str()),
-                    Err(error) => faults.found(object, error)?,
+                    Err(error) => faults.found(&self.registry.store, &graph, object, error)?,
                 }
             }
             if faults.len() > before {
                 continue;
             }
-            if before > 0 {
+            if let Some(unused) = unused {
                 // Nothing uses what only a fault keeps. It goes on aging, so
                 // every pass looks at the object again and names it.
-                let unused = decide(graph, roots, now, grace).map_err(invalid)?;
                 for (decision, unused) in plan.objects.iter_mut().zip(unused.objects) {
                     decision.unreferenced_since = unused.unreferenced_since;
                 }
@@ -828,8 +843,6 @@ fn read_private_record(path: &Path, limit: u64) -> io::Result<(File, String)> {
     Ok((file, text))
 }
 
-// The root that keeps an installed object this user does not wholly own,
-// decided by the owner walk alone.
 // What keeps an object that no other root does.
 fn found_root(store: &Path, object: &Object) -> io::Result<Option<RootKind>> {
     if let Some(kind) = owner_root(store, object)? {
@@ -839,6 +852,8 @@ fn found_root(store: &Path, object: &Object) -> io::Result<Option<RootKind>> {
     Ok(linked.then_some(RootKind::Linked))
 }
 
+// The root that keeps an installed object this user does not wholly own,
+// decided by the owner walk alone.
 fn owner_root(store: &Path, object: &Object) -> io::Result<Option<RootKind>> {
     Ok(match store::ownership(store, object, false)? {
         store::Ownership::Own => None,
