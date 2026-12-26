@@ -1158,6 +1158,9 @@ impl FileCopy<'_> {
                     .transpose()
             })
             .and_then(|rewritten| {
+                if rewritten.package {
+                    check_package_folder(input)?;
+                }
                 Object::new(input, depth, paths, source, &state.roots)?.check_cache(&data)?;
                 Ok(rewritten)
             })
@@ -1165,6 +1168,22 @@ impl FileCopy<'_> {
         .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", input.display())))?;
         state.finish_file(input, output, data, executable, rewritten)
     }
+}
+
+/// Refuse the changed NuGet package at `input` in a folder that NuGet unpacked
+/// it to. The files there with the hash of the package would no longer fit.
+fn check_package_folder(input: &Path) -> io::Result<()> {
+    let folder = input.parent().ok_or_else(|| invalid("invalid path"))?;
+    for entry in fs::read_dir(folder)? {
+        let mut name = entry?.file_name().into_encoded_bytes();
+        name.make_ascii_lowercase();
+        if name.ends_with(b".nupkg.sha512") || name == b".nupkg.metadata" {
+            return Err(crate::unsupported(
+                "store reference in an unpacked NuGet package with a recorded hash",
+            ));
+        }
+    }
+    Ok(())
 }
 
 const MAX_PYTHON_CACHE_LINKS: usize = 16;

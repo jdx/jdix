@@ -76,7 +76,10 @@ pub(crate) fn rewrite_file(
     {
         let changed = zipapp::rewrite(bytes, texts, paths)?;
         report.text_files_changed += usize::from(changed);
-        return Ok(Rewritten::changed(changed));
+        return Ok(Rewritten {
+            package: changed,
+            ..Rewritten::changed(changed)
+        });
     }
     // The archive must stay as it is, byte for byte.
     let embedded = if archive == Some("ZIP") && paths::next_reference(bytes, 0).is_some() {
@@ -130,6 +133,8 @@ pub(crate) struct Rewritten {
     /// The file is a shell script with renamed words, to be written with the
     /// modification time [RENAMED_MTIME].
     pub(crate) words: bool,
+    /// The file is a changed [NuGet package](zipapp::nuget).
+    pub(crate) package: bool,
     /// The snapshot checksums that were recorded again.
     pub(crate) checksums: Vec<snapshot::Replaced>,
 }
@@ -139,6 +144,7 @@ impl Rewritten {
         changed: false,
         sign: false,
         words: false,
+        package: false,
         checksums: Vec::new(),
     };
 

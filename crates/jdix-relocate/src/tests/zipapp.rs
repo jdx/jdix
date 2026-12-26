@@ -844,6 +844,10 @@ fn any_other_package_with_a_path_is_refused() {
         let wide: Vec<u8> = path.encode_utf16().flat_map(u16::to_le_bytes).collect();
         zip.members.push(member("b.dll", wide, false));
     });
+    case("a deflated path in UTF-16", &|zip| {
+        let wide: Vec<u8> = path.encode_utf16().flat_map(u16::to_be_bytes).collect();
+        zip.members.push(member("b.dll", wide, true));
+    });
     case("a path as a name", &|zip| {
         zip.members.push(member(&path, "x", false));
     });
@@ -865,4 +869,27 @@ fn any_other_package_with_a_path_is_refused() {
     let mut damaged = file.clone();
     damaged[props + 1] ^= 1;
     refuse("another checksum", damaged);
+}
+
+#[test]
+fn a_package_in_the_folder_that_nuget_unpacked_it_to_is_refused() {
+    let objects = &jq()[..1];
+    let relocated = |other: &str, package: &Zip| {
+        let (source, output) = (private(), private());
+        let root = input(source.path(), &objects[0]);
+        let folder = root.join("some.package/1.0.0");
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("some.package.1.0.0.nupkg"), package.build()).unwrap();
+        fs::write(folder.join(other), "hash").unwrap();
+        relocate(source.path(), output.path(), output.path(), objects).map(drop)
+    };
+    let changed = package(&objects[0].store_path);
+    relocated("some.package.nuspec", &changed).unwrap();
+    for other in ["some.package.1.0.0.nupkg.sha512", ".nupkg.metadata"] {
+        let error = relocated(other, &changed).unwrap_err().to_string();
+        assert!(error.contains("some.package.1.0.0.nupkg"), "{error}");
+        assert!(error.contains("unpacked NuGet package"), "{error}");
+        // The hash of a package without a path still fits.
+        relocated(other, &package("/usr")).unwrap();
+    }
 }

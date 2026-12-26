@@ -60,8 +60,7 @@ pub(super) struct Text {
 
 /// The texts with store references in a NuGet package, such as the one with
 /// the native compiler in .NET's SDK. `None` for any other file, and for a
-/// package with a reference anywhere else, also in a deflated member or, unless
-/// it is deflated, in UTF-16.
+/// package with a reference anywhere else, also in a deflated member or in UTF-16.
 ///
 /// The package must be a whole file in which every byte is accounted for, and
 /// must not be signed, as a signature covers all of it. NuGet records no
@@ -85,7 +84,7 @@ pub(super) fn nuget(bytes: &[u8]) -> Option<Vec<Text>> {
     if archive.range != (0..bytes.len())
         || !members.iter().any(is_package)
         || members.iter().any(is_signature)
-        || !archive.members_are_sound(Inside::References)
+        || !archive.members_are_sound(Inside::WideReferences)
         || has_wide_reference(bytes)
     {
         return None;
@@ -138,15 +137,17 @@ pub(super) fn rewrite(
 enum Inside {
     /// Store references in plain text, also in inflated members.
     References,
-    /// Also none in UTF-16, and no member that is an archive or compressed
-    /// itself, where a reference would go unseen.
+    /// Also none in UTF-16.
+    WideReferences,
+    /// Also no member that is an archive or compressed itself, where a
+    /// reference would go unseen.
     Everything,
 }
 
 impl Inside {
     fn is_in(self, bytes: &[u8]) -> bool {
         paths::next_reference(bytes, 0).is_some()
-            || self == Self::Everything && has_wide_reference(bytes)
+            || self != Self::References && has_wide_reference(bytes)
     }
 }
 
