@@ -1670,11 +1670,14 @@ impl<'a> Object<'a> {
             rest.extend(names(&next.path));
             at = PathBuf::new();
         }
-        // Joining nothing would end in a `/`, and an object can be a file.
-        Ok(Some(match at.as_os_str().is_empty() {
-            true => root.to_owned(),
-            false => root.join(at),
-        }))
+        if !at.as_os_str().is_empty() {
+            return Ok(Some(root.join(at)));
+        }
+        // The last link names a whole object, which can be a file.
+        if directory && !root.symlink_metadata()?.is_dir() {
+            return Err(unsupported("a link to a file as if it were a directory"));
+        }
+        Ok(Some(root.to_owned()))
     }
 }
 

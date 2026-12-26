@@ -923,7 +923,7 @@ fn a_link_to_a_changed_package_beside_its_recorded_hash_is_refused() {
         fs::write(own.join(name), package.build()).unwrap();
         let target = match target.as_bytes()[0] {
             b'1' => format!("{}{}", store(1), &target[1..]),
-            b'2' => store(2).clone(),
+            b'2' => format!("{}{}", store(2), &target[1..]),
             _ => target.to_owned(),
         };
         symlink(target, folder.join(name)).unwrap();
@@ -950,6 +950,16 @@ fn a_link_to_a_changed_package_beside_its_recorded_hash_is_refused() {
             // The hash of a package without a path still fits.
             relocated(Some(other), &package("/usr"), &target).unwrap();
         }
+    }
+    // Even an unchanged package can't be reached as a folder, and a folder is
+    // no package, whether the link asks for one or not.
+    for target in ["2/", "2/.", "1", "1/", "1/."] {
+        let error = relocated(Some(".nupkg.metadata"), &package("/usr"), target).unwrap_err();
+        let error = error.to_string();
+        assert!(
+            error.contains("unpacked NuGet package"),
+            "{target}: {error}"
+        );
     }
     for target in [
         "1/missing",
