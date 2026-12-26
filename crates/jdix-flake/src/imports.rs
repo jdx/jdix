@@ -364,13 +364,17 @@ impl<'a> Imports<'a> {
             // Its source failed too. So the caches get their usual attempts, but only once in
             // a session if they fail.
             (Err(err), refused) if here || refused.is_some() => {
-                if !again || session.failing.gave_up() {
+                if !here && (!again || session.failing.gave_up()) {
                     return Err(match refused {
                         Some(refused) => and_no_cache(err, &refused),
                         None => err,
                     });
                 }
-                let substituter = session.substituter();
+                let mut substituter = session.substituter();
+                if here {
+                    substituter.shortcut = fixed.and_then(|logical| session.last_attempt(logical));
+                }
+                let shortcut = substituter.shortcut.clone();
                 let recorded = plan(&substituter, None);
                 done(substituter, &recorded);
                 let recorded = match recorded {
@@ -381,7 +385,8 @@ impl<'a> Imports<'a> {
                     }
                 };
                 if needs_source(&recorded) {
-                    return Err(match refused_by(&recorded) {
+                    let failure = || shortcut?.failure().reason;
+                    return Err(match refused_by(&recorded).or_else(failure) {
                         Some(refused) => and_no_cache(err, &refused),
                         None => err,
                     });

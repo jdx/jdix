@@ -5,6 +5,8 @@ use crate::BuildError;
 use crate::derivation::{check_signed, decode_nix32};
 use base64::prelude::*;
 use jdix_nix_eval::verified::FlakeClosure;
+#[cfg(target_os = "linux")]
+use jdix_store::CacheSource;
 use jdix_store::{CachedObject, Client};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
@@ -171,6 +173,20 @@ impl Expected {
         // Without a hash, the installer refuses it.
         let nar_hash = lines.find_map(|line| line.strip_prefix("NarHash: "))?;
         (!pin.accepts(nar_hash)).then(|| pin.refused(nar_hash).to_string())
+    }
+
+    /// Whether what the cache has for `path` needs a wrong fixed output, so that the plan
+    /// builds it. Any other problem is left to the plan.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn refuse_closure<R: io::Read>(
+        &self,
+        client: &Client,
+        path: &str,
+        mut fetch: impl FnMut(&str) -> io::Result<R>,
+    ) -> bool {
+        let caches = &mut [CacheSource::new(client, &mut fetch)];
+        Client::resolve_from_caches(path, caches)
+            .is_ok_and(|closure| matches!(self.check(&closure), Err(r) if !r.users.is_empty()))
     }
 
     /// A client that checks the output that was asked for before it is in the store, if

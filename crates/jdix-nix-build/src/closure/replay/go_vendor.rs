@@ -293,14 +293,15 @@ pub(super) fn prepare_go_vendors<R: Read, M: Read>(
     for vendor in by_drv.values() {
         vendor.validate_for(root, closure, fetched)?;
     }
+    let expected = Expected::new(closure, None);
     if let Target::Package(name) = target
         && let Some(package_output) = closure.outputs().get(name)
         && cache.narinfo(package_output)?.is_some()
+        && !expected.refuse_closure(client, package_output, |key| cache.get(key))
     {
         // Preserve ordinary signed-cache verification, including errors.
         return Ok(Vec::new());
     }
-    let expected = Expected::new(closure, None);
     let mut active = Vec::new();
     let mut vendored_outputs = BTreeSet::new();
     for (&drv, &vendor) in &by_drv {

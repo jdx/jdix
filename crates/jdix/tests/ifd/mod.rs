@@ -1103,7 +1103,7 @@ fn a_source_that_evaluation_reads_comes_from_the_cache_first() {
 }
 
 /// The files of the fixture's cache by the path in a URL, for [crate::inputs::serve_as].
-fn cache_files(fx: &Fixture) -> std::collections::BTreeMap<String, Vec<u8>> {
+pub(crate) fn cache_files(fx: &Fixture) -> std::collections::BTreeMap<String, Vec<u8>> {
     let mut files = std::collections::BTreeMap::new();
     for dir in ["", "nar/"] {
         for entry in fs::read_dir(fx.cache.join(dir)).unwrap() {
