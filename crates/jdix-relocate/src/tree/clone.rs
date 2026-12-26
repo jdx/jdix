@@ -24,8 +24,8 @@
 //! goes through the per-file copy, which reports any error itself.
 
 use super::{
-    DirectoryDigest, Object, Paths, cache_source, check_linked_python_cache, directory_names,
-    file_digest, input_limit, link_digest, read_file, sealed_mode,
+    DirectoryDigest, Object, Paths, cache_source, check_linked_package, check_linked_python_cache,
+    directory_names, file_digest, input_limit, link_digest, read_file, sealed_mode,
 };
 use crate::{Report, binary};
 use jdix_core::tree::Identity;
@@ -133,6 +133,7 @@ fn node(input: &Path, depth: usize, ctx: &ScanContext<'_>, found: &mut Unchanged
     }
     if meta.is_symlink() {
         check_linked_python_cache(input, depth, ctx.paths, ctx.source, ctx.roots).ok()?;
+        check_linked_package(input, depth, ctx.paths, ctx.source, ctx.roots).ok()?;
         let target = fs::read_link(input).ok()?;
         super::context::check_link(&target, ctx.paths, ctx.roots).ok()?;
         // The copy decides about it once it knows every cache.

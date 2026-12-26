@@ -1207,46 +1207,27 @@ fn check_linked_package(
     let Err(refused) = check_package_folder(link) else {
         return Ok(());
     };
-    let root = link.ancestors().nth(depth);
-    let at = root.and_then(|root| link.strip_prefix(root).ok());
-    let mut at = at.ok_or_else(|| invalid("invalid path"))?.to_owned();
-    let mut source = source;
-    for _ in 0..MAX_PACKAGE_LINKS {
-        let Some(root) = roots.get(source) else {
-            return Err(refused);
-        };
-        let Some(next) = paths.resolve_link(source, &at, &fs::read_link(root.join(&at))?) else {
-            return Err(refused);
-        };
-        let Some(root) = roots.get(next.source) else {
-            return Err(refused);
-        };
-        let path = match next.path.as_os_str().is_empty() {
-            true => root.clone(),
-            false => root.join(&next.path),
-        };
-        let meta = match next.path.as_os_str().is_empty() {
-            true => path.symlink_metadata()?,
-            // Behind a linked directory it isn't known.
-            false => match unlinked_metadata(root, &next.path) {
-                Ok(Some(meta)) => meta,
-                Ok(None) => return Ok(()),
-                Err(_) => return Err(refused),
-            },
-        };
-        if meta.is_symlink() && !next.path.as_os_str().is_empty() {
-            (source, at) = (next.source, next.path);
-            continue;
+    let object = Object::new(link, depth, paths, source, roots)?;
+    let package = match object.follow(object.at) {
+        Ok(Some(package)) => package,
+        Ok(None) => return Ok(()),
+        // Nothing outside the store changes. Anywhere else it isn't known.
+        Err(e) if e.kind() == ErrorKind::Unsupported => {
+            let target = fs::read_link(link)?;
+            let outside = target.is_absolute() && !target.starts_with("/nix/store");
+            return if outside { Ok(()) } else { Err(refused) };
         }
-        if meta.is_file() && !paths.rewrite(&mut read_file(&path, input_limit())?)? {
-            return Ok(());
-        }
-        return Err(refused);
+        Err(e) => return Err(e),
+    };
+    // Without the `/` that is at the end if the object itself is the package.
+    let package: PathBuf = package.components().collect();
+    let meta = package.symlink_metadata()?;
+    if meta.is_file() && !paths.rewrite(&mut read_file(&package, input_limit())?)? {
+        return Ok(());
     }
     Err(refused)
 }
 
-const MAX_PACKAGE_LINKS: usize = 16;
 const MAX_PYTHON_CACHE_LINKS: usize = 16;
 
 // CPython reaches a cache through a link at its name or a linked

@@ -903,8 +903,10 @@ fn a_package_in_the_folder_that_nuget_unpacked_it_to_is_refused() {
 
 #[test]
 fn a_link_to_a_changed_package_beside_its_recorded_hash_is_refused() {
-    let objects = &jq()[..2];
+    let objects = &jq()[..3];
     let name = "some.package.1.0.0.nupkg";
+    let store = |i: usize| &objects[i].store_path;
+    // `target` can start with a number for the object.
     let relocated = |other: Option<&str>, package: &Zip, target: &str| {
         let (source, output) = (private(), private());
         let folder = input(source.path(), &objects[0]).join("some.package/1.0.0");
@@ -914,29 +916,40 @@ fn a_link_to_a_changed_package_beside_its_recorded_hash_is_refused() {
         fs::write(dep.join("real").join(name), package.build()).unwrap();
         symlink(format!("real/{name}"), dep.join(name)).unwrap();
         symlink("real", dep.join("dir")).unwrap();
-        symlink(
-            format!("{}/{target}", objects[1].store_path),
-            folder.join(name),
-        )
-        .unwrap();
+        fs::write(input(source.path(), &objects[2]), package.build()).unwrap();
+        // Nothing in this folder changes.
+        let own = folder.parent().unwrap().join("own");
+        fs::create_dir(&own).unwrap();
+        fs::write(own.join(name), package.build()).unwrap();
+        let target = match target.as_bytes()[0] {
+            b'1' => format!("{}{}", store(1), &target[1..]),
+            b'2' => store(2).clone(),
+            _ => target.to_owned(),
+        };
+        symlink(target, folder.join(name)).unwrap();
         if let Some(other) = other {
             fs::write(folder.join(other), "hash").unwrap();
         }
         relocate(source.path(), output.path(), output.path(), objects).map(drop)
     };
-    let changed = package(&objects[0].store_path);
-    for target in [name.to_owned(), format!("real/{name}")] {
+    let changed = package(store(0));
+    for target in [
+        format!("1/{name}"),
+        format!("1/real/{name}"),
+        format!("1/dir/{name}"),
+        "2".to_owned(),
+        format!("../own/{name}"),
+    ] {
         relocated(None, &changed, &target).unwrap();
         for other in ["some.package.1.0.0.nupkg.sha512", ".nupkg.metadata"] {
-            let error = relocated(Some(other), &changed, &target)
-                .unwrap_err()
-                .to_string();
+            let error = relocated(Some(other), &changed, &target).unwrap_err();
+            let error = error.to_string();
             assert!(error.contains("unpacked NuGet package"), "{error}");
             // The hash of a package without a path still fits.
             relocated(Some(other), &package("/usr"), &target).unwrap();
         }
     }
-    // Behind a linked directory.
-    let target = format!("dir/{name}");
-    relocated(Some(".nupkg.metadata"), &changed, &target).unwrap_err();
+    for target in ["1/missing", "missing", "/etc/some.nupkg"] {
+        relocated(Some(".nupkg.metadata"), &changed, target).unwrap();
+    }
 }
