@@ -109,6 +109,8 @@ impl Bits {
 enum As {
     /// Eight or seven bits a character.
     Fixed(u64),
+    /// Seven bits a character, by a definition of the block itself.
+    Own,
     /// In a record without a definition.
     Groups,
     /// In numbers of this many bytes, each on its own or as an array.
@@ -159,6 +161,12 @@ impl Module {
                         bits.fixed(width as usize, (*byte).into());
                     }
                 }
+                As::Own => {
+                    bits.define(9, &[(3, None), (1, Some(7))]);
+                    bits.fixed(4, 6);
+                    bits.variable(6, text.len() as u64);
+                    text.iter().for_each(|byte| bits.fixed(7, (*byte).into()));
+                }
                 As::Groups => {
                     let text: Vec<_> = text.iter().map(|byte| (*byte).into()).collect();
                     bits.record(9, &text);
@@ -177,9 +185,26 @@ impl Module {
     }
 
     fn bytes(&self) -> Vec<u8> {
+        Self::file(&[self])
+    }
+
+    /// Clang puts two modules in a file to split what a link must see whole.
+    fn file(modules: &[&Self]) -> Vec<u8> {
         let mut bits = Bits::default();
         bits.fixed(32, 0xdec0_4342);
         bits.block(2, 13, |bits| bits.record(1, &[76, 76, 86, 77]));
+        for module in modules {
+            module.block(&mut bits);
+        }
+        bits.block(2, 23, |bits| {
+            bits.define(1, &[(5, None)]);
+            bits.fixed(4, 4);
+            bits.bytes(modules[0].names.as_bytes());
+        });
+        bits.bytes
+    }
+
+    fn block(&self, bits: &mut Bits) {
         bits.block(2, 8, |bits| {
             bits.record(1, &[2]);
             bits.block(4, 0, |bits| {
@@ -209,12 +234,6 @@ impl Module {
                 }
             }
         });
-        bits.block(2, 23, |bits| {
-            bits.define(1, &[(5, None)]);
-            bits.fixed(4, 4);
-            bits.bytes(self.names.as_bytes());
-        });
-        bits.bytes
     }
 
     /// With a store path that a search for bytes finds.
@@ -353,6 +372,50 @@ fn a_bitcode_file_relocates_and_loses_its_hash() {
         module.hashes = vec![vec![0; 5]];
         accepted_alone(&module);
     }
+}
+
+#[test]
+fn a_bitcode_file_with_two_modules_relocates() {
+    let prefix = private();
+    let paths = Paths::new(prefix.path(), &[source()]).unwrap();
+    let new = |bytes: &[u8]| {
+        let mut bytes = bytes.to_vec();
+        paths.rewrite(&mut bytes).unwrap();
+        bytes
+    };
+    let first = Module::string(As::Fixed(7), ROOT).visible();
+    let mut second = Module::string(As::Own, ROOT).visible();
+    second.hashes = vec![HASH.to_vec()];
+    let mut cleared = second.map(&new);
+    cleared.cleared = true;
+    let mut bytes = Module::file(&[&first, &second]);
+    binary::rewrite(&mut bytes, &paths, &mut Report::default()).unwrap();
+    assert!(bytes == Module::file(&[&first.map(&new), &cleared]));
+
+    // With a hash each, or one inside the other, it is refused.
+    let mut inside = Bits::default();
+    inside.fixed(32, 0xdec0_4342);
+    inside.block(2, 8, |bits| {
+        bits.block(4, 15, |bits| bits.strings(&[ROOT.into()]));
+        bits.block(4, 8, |bits| bits.record(17, &HASH));
+    });
+    for mut bytes in [Module::file(&[&second, &second]), inside.bytes] {
+        let result = binary::rewrite(&mut bytes, &paths, &mut Report::default());
+        assert_eq!(result.map_err(|e| e.kind()), Err(ErrorKind::Unsupported));
+    }
+}
+
+#[test]
+fn a_text_that_starts_like_bitcode_is_text() {
+    let prefix = private();
+    let paths = Paths::new(prefix.path(), &[source()]).unwrap();
+    let text = |root: &[u8]| [b"BC\xc0\xde = GBK\nprefix=", root, b"/lib\n"].concat();
+    let mut expected = ROOT.as_bytes().to_vec();
+    paths.rewrite(&mut expected).unwrap();
+    let mut bytes = text(ROOT.as_bytes());
+    let mut report = Report::default();
+    binary::rewrite(&mut bytes, &paths, &mut report).unwrap();
+    assert!(bytes == text(&expected));
 }
 
 #[test]
