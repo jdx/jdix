@@ -284,14 +284,21 @@ mod tests {
         if crate::check_sandbox().is_err() {
             return;
         }
-        let Ok(parent) = tempfile::tempdir_in("/dev") else {
-            // Only root can make files there.
-            return;
+        let required = std::env::var_os("JDIX_TEST_REQUIRE_SETUP").is_some();
+        let parent = match tempfile::tempdir_in("/dev") {
+            Ok(parent) => parent,
+            Err(err) => {
+                // Only root can make files there.
+                let root = rustix::process::geteuid().is_root();
+                assert!(!(required && root), "root cannot write to /dev: {err}");
+                return;
+            }
         };
         let directory = parent.path().join("own");
         if prepare(&directory).is_err() {
             // Not every root may make devices, and a failure leaves nothing.
             assert_eq!(fs::read_dir(parent.path()).unwrap().count(), 0);
+            assert!(!required, "root may not make devices here");
             return;
         }
         // They are found again.

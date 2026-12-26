@@ -1,7 +1,7 @@
 //! Store-object metadata from the signed narinfos a substitution verified
 //! and kept, as `path-info` reports it.
 use crate::Result;
-use crate::realise::{Runtime, Session};
+use crate::realise::Session;
 use base64::Engine as _;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -120,7 +120,7 @@ pub fn parse_narinfo(text: &str, registration: u64) -> Option<(String, Info)> {
 
 /// The verified metadata jdix kept for a substituted output's closure.
 pub fn closure_infos(session: &Session, logical: &str) -> Result<Option<BTreeMap<String, Info>>> {
-    let runtime = Runtime::open(&session.root, &format!("output:{logical}"))?;
+    let runtime = session.runtime(&format!("output:{logical}"))?;
     let Some(record) = runtime.read::<Value>()? else {
         return Ok(None);
     };

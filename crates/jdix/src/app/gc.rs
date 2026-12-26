@@ -9,7 +9,8 @@ use std::path::Path;
 
 pub fn forget_receipt(ctx: &Context, cmd: StoreForgetReceipt) -> Result<()> {
     let root = dirs::root_from(ctx.config.root.as_deref())?;
-    let removed = jdix_flake::realise::forget_receipt(&root, &cmd.selection)?;
+    let removed =
+        jdix_flake::realise::forget_receipt_reporting(&root, &cmd.selection, &ctx.report())?;
     if removed {
         println!("forgot receipt for {}", cmd.selection);
     } else {

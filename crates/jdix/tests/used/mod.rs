@@ -589,7 +589,6 @@ fn old_builds_go_without_a_command_for_it() {
 }
 
 /// A project with a development shell that has an input that no cache has.
-#[cfg(target_os = "linux")]
 fn shell_fixture() -> Option<Fixture> {
     let fx = fixture(COPY)?;
     let flake = fx.flake.join("flake.nix");
@@ -605,7 +604,6 @@ fn shell_fixture() -> Option<Fixture> {
 }
 
 /// Run `args` in the shell.
-#[cfg(target_os = "linux")]
 fn in_shell(fx: &Fixture, options: &[&str], args: &[&str]) -> std::process::Command {
     let mut command = fx.shim();
     command.args(options).args(["develop", ".#dev", "-c"]);
@@ -615,7 +613,6 @@ fn in_shell(fx: &Fixture, options: &[&str], args: &[&str]) -> std::process::Comm
 
 /// Build the inputs of the shell. The fixture's shell is no Bash, so what comes after
 /// them fails, and this does the rest. The directory in which they were built.
-#[cfg(target_os = "linux")]
 fn shell_inputs(fx: &Fixture) -> PathBuf {
     let work = added(fx, || {
         let out = in_shell(fx, &[], &["/usr/bin/env"]).output().unwrap();
@@ -627,7 +624,6 @@ fn shell_inputs(fx: &Fixture) -> PathBuf {
 }
 
 /// Keep the shell as if it had been set up.
-#[cfg(target_os = "linux")]
 fn set_up(fx: &Fixture) {
     let drv = fx.eval_raw(".#dev.drvPath");
     let path = serde_json::json!({ "PATH": { "type": "exported", "value": "/s/bin" } });
@@ -636,7 +632,6 @@ fn set_up(fx: &Fixture) {
 
 /// Whether its inputs are built or, as here the second time, only its
 /// environment is opened again.
-#[cfg(target_os = "linux")]
 #[test]
 fn a_development_shell_notes_each_use() {
     let Some(fx) = shell_fixture() else { return };

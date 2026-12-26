@@ -374,7 +374,6 @@ fn a_reused_evaluation_fetches_its_inputs_from_its_own_caches() {
     assert_eq!(*session.substituters.borrow(), granted);
 }
 
-#[cfg(target_os = "linux")]
 #[test]
 fn a_strict_capture_of_a_saved_evaluation_still_needs_every_input() {
     use jdix_flake::devenv::{Captured, capture_dir, capture_dir_available};
@@ -679,11 +678,9 @@ fn a_local_path_in_a_downloaded_lock_stops_every_command() {
             vec!["nix", "flake", "show", &url],
             vec!["nix", "path-info", &one],
         ];
-        if cfg!(target_os = "linux") {
-            commands.push(vec!["env", &one]);
-            commands.push(vec!["dev", &one, "--", "true"]);
-            commands.push(vec!["x", &one, "--", "true"]);
-        }
+        commands.push(vec!["env", &one]);
+        commands.push(vec!["dev", &one, "--", "true"]);
+        commands.push(vec!["x", &one, "--", "true"]);
         for args in commands {
             let out = jdix(&args);
             assert_eq!(out.status.code(), Some(1), "{args:?}");

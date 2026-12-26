@@ -1527,6 +1527,61 @@ impl StorePlan {
 mod tests {
     use super::*;
 
+    /// Many tests of this workspace stop early on a host that lacks something.
+    /// With `JDIX_TEST_REQUIRE_SETUP` set, for a host that has everything, this
+    /// one fails there.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_required_setup_is_complete() {
+        if std::env::var_os("JDIX_TEST_REQUIRE_SETUP").is_none() {
+            return;
+        }
+        let path = std::env::var_os("PATH").unwrap();
+        let mut missing: Vec<_> = ["bwrap", "cc", "cmake", "pkg-config", "script", "strace"]
+            .into_iter()
+            .filter(|program| !std::env::split_paths(&path).any(|dir| dir.join(program).exists()))
+            .collect();
+        missing.extend(
+            [
+                "/bin/bash",
+                "/usr/bin/flock",
+                "/usr/bin/prlimit",
+                "/usr/bin/python3",
+                "/usr/bin/setsid",
+            ]
+            .into_iter()
+            .filter(|program| !Path::new(program).exists()),
+        );
+        assert!(missing.is_empty(), "this host lacks {missing:?}");
+        assert_eq!(crate::check_sandbox().unwrap(), SandboxCheck::Verified);
+        view::check_programs().unwrap();
+        assert!(
+            network::ip().is_some(),
+            "this host lacks the ip of iproute2"
+        );
+        assert!(filter::chosen(), "no filter for system calls");
+        assert!(umask::own_umask());
+        let temp = tempfile::tempdir().unwrap();
+        assert!(crate::test_support::terminal::compile_probe(
+            &temp.path().join("probe")
+        ));
+        // Being there is not enough: a host can refuse to let it trace.
+        let traces = temp.path().join("traces");
+        std::fs::create_dir(&traces).unwrap();
+        let output = crate::test_support::trace::file_calls(&traces.join("trace"))
+            .arg("/bin/true")
+            .output()
+            .unwrap();
+        let traced = std::fs::read_dir(&traces)
+            .unwrap()
+            .any(|file| file.unwrap().metadata().unwrap().len() > 0);
+        assert!(
+            output.status.success() && traced,
+            "strace cannot trace here: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn vendor_output_fits_the_requested_byte_limit() {

@@ -9,6 +9,8 @@
 #     --no-run --message-format=json-render-diagnostics
 # Some tests kill jdix at a step that only builds with debug assertions stop at.
 # This leaves them out, because a released jdix has no such steps.
+# It replaces the jdix that Cargo compiled and leaves the given one there, so use
+# a target directory of its own. Only for files that we built ourselves.
 set -euo pipefail
 jdix=$(realpath "$1")
 cargo_json=$(realpath "$2")

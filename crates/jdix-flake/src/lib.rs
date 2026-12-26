@@ -29,6 +29,7 @@ mod remotes;
 pub mod share;
 pub mod source;
 pub mod store;
+mod waiting;
 
 use jdix_core::redact;
 use std::fmt;
