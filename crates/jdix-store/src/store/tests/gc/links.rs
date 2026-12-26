@@ -3,6 +3,7 @@
 //! through a prefix is detected and can be repaired.
 use super::*;
 use crate::gc::INTERRUPT;
+use std::os::unix::fs::PermissionsExt;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 // A directory object with an executable file and a symlink.
@@ -53,6 +54,73 @@ fn reasons(registry: &Registry, cache: &Cache, object: &Object, now: u64) -> Vec
             },
         )
         .unwrap()
+}
+
+// Two installs share a package: one checks it, while the other records that
+// its files may be linked and links one.
+#[test]
+fn links_that_appear_during_a_check_need_a_record() {
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Meanwhile {
+        Linked,
+        Unrecorded,
+        Edited,
+        LooseMode,
+    }
+    use Meanwhile::*;
+    let cache = package();
+    for replay in [false, true] {
+        for meanwhile in [Linked, Unrecorded, Edited, LooseMode] {
+            let temp = tempfile::tempdir().unwrap();
+            let store = temp.path().canonicalize().unwrap().join("store");
+            let registry = Registry::initialize(&store).unwrap();
+            registry.enable_links().unwrap();
+            let object = install(&registry, &cache);
+            let prefix = temp.path().join("prefix");
+            let (other, linking) = (Registry::open(&store).unwrap(), object.clone());
+            let shared = store.clone();
+            let action = move || {
+                if meanwhile != Unrecorded {
+                    assert_eq!(other.record_links(&[&linking]).unwrap(), [true]);
+                }
+                let file = link(&shared, &prefix).unwrap();
+                let mode = |mode| fs::set_permissions(&file, fs::Permissions::from_mode(mode));
+                match meanwhile {
+                    Edited => {
+                        mode(0o755).unwrap();
+                        fs::write(&file, "BIN").unwrap();
+                        mode(0o555).unwrap();
+                    }
+                    LooseMode => mode(0o755).unwrap(),
+                    _ => {}
+                }
+            };
+            crate::store::tests::DURING_CHECK.set(Some(Box::new(action)));
+            let checked = if replay {
+                let infos = [(format!("{}.narinfo", &NAME[..32]), cache.info.clone())];
+                let roots = [ROOT];
+                let group = cache.client.replay_group(&roots, &store, infos.into());
+                group.map(drop).map_err(|e| format!("{e:?}"))
+            } else {
+                let fetch = |key: &str| Ok(cache.fetch(key));
+                let guard = registry.install(&cache.client, ROOT, fetch);
+                guard.map(drop).map_err(|e| format!("{e:?}"))
+            };
+            assert!(crate::store::tests::DURING_CHECK.take().is_none());
+            match meanwhile {
+                Linked => checked.unwrap(),
+                Unrecorded => {
+                    let error = checked.unwrap_err();
+                    assert!(error.contains("link count or permissions"), "{error}");
+                }
+                // The second check is a full one, and names the repair.
+                Edited | LooseMode => {
+                    let error = checked.unwrap_err();
+                    assert!(error.contains("Registry::repair"), "{meanwhile:?}: {error}");
+                }
+            }
+        }
+    }
 }
 
 /// systemd's relative link to `/etc/environment` leads to another file from a
