@@ -2705,6 +2705,8 @@ fn check_existing(
     claim::refuse_claimed(links.store, basename)?;
     let (nar_size, nar_hash) = (object.nar_size, object.nar_hash.as_str());
     let verify = |tree: &Path| verify_linkable(tree, links, (nar_size, nar_hash), linked);
+    // Refuse a link record for other contents even if there is no tree yet.
+    linked()?;
     match path.symlink_metadata() {
         // Prefixes never link a verbatim object, so its fingerprint covers
         // every link to its files. One that matched before the walk is
@@ -2867,6 +2869,8 @@ fn publish_staged(
         .file_name()
         .and_then(|name| name.to_str())
         .ok_or_else(|| invalid("invalid store name"))?;
+    // A link record for other contents may have appeared since the download.
+    linked()?;
     let publication = crate::gc::lock_publication(links.store, basename)?;
     admit()?;
     if !rename_staged(&mut staged, path, links)? {
@@ -2926,6 +2930,8 @@ fn install_archive<R: Read>(
     // caller's store lock keeps claims from changing until this returns.
     claim::refuse_claimed(links.store, basename)?;
     let verify = |tree: &Path| verify_linkable(tree, links, (nar_size, nar_hash), linked);
+    // Refuse a link record for other contents even if there is no tree yet.
+    linked()?;
     match path.symlink_metadata() {
         // Prefixes never link a verbatim object, so its fingerprint covers
         // every link to its files. One that matched before the walk is
@@ -3071,7 +3077,7 @@ pub(crate) fn verify_inventory_object(store: &Path, object: &Object) -> io::Resu
 
 // Hash one installed tree, given whether a prefix may link its files. Errors
 // of kind InvalidData mean the tree itself no longer matches. The caller holds
-// the store or its registry exclusively, so that can't change meanwhile.
+// the store or its registry exclusively, so no link record appears meanwhile.
 pub(crate) fn verify_inventory_tree(store: &Path, object: &Object, shared: bool) -> io::Result<()> {
     let known = Mutex::new(HashMap::<String, HashSet<String>>::new());
     let references = |name: &str, path: &str| {

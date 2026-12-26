@@ -123,6 +123,39 @@ fn links_that_appear_during_a_check_need_a_record() {
     }
 }
 
+// A link record for other contents of a name refuses an install, whether it is
+// there from the start or appears during the download.
+#[test]
+fn a_link_record_for_other_contents_stops_an_install() {
+    let cache = package();
+    for late in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let store = temp.path().canonicalize().unwrap().join("store");
+        let registry = Registry::initialize(&store).unwrap();
+        registry.enable_links().unwrap();
+        let record = store.join(".mise-pkg-roots-v1/links-v1").join(NAME);
+        let conflict = || {
+            fs::write(&record, format!("{}\n", "a".repeat(64))).unwrap();
+            fs::set_permissions(&record, fs::Permissions::from_mode(0o600)).unwrap();
+        };
+        if !late {
+            conflict();
+        }
+        let mut downloaded = false;
+        let installed = cache.client.install(ROOT, &store, |key| {
+            if key.contains("nar/") {
+                downloaded = true;
+                conflict();
+            }
+            Ok(cache.fetch(key))
+        });
+        let error = format!("{:?}", installed.map(drop).unwrap_err());
+        assert!(error.contains("conflicting link record"), "{error}");
+        assert_eq!(downloaded, late);
+        assert!(!store.join(NAME).exists());
+    }
+}
+
 /// systemd's relative link to `/etc/environment` leads to another file from a
 /// private store, which collecting the package neither reads nor changes.
 #[test]
