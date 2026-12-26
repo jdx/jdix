@@ -1000,8 +1000,9 @@ fn live_runtime_store_roots(root: &Path, runtime_dir: &Path) -> io::Result<BTree
             if live.map_err(|err| io::Error::other(err.to_string()))? {
                 live_roots.extend(shared.objects);
             } else if shared.build.starts_with(crate::old_builds::SHELL) {
-                // The name of this record isn't known when the directory is deleted.
-                stale_devshell_receipts.push(path);
+                // The name of this record isn't known when the directory is deleted. If it
+                // stays, it keeps no object, and the next collection tries again.
+                let _ = fs::remove_file(&path);
             }
         } else if obj.contains_key("env") && obj.contains_key("prefix") || obj.contains_key("pin") {
             // Captured devenv metadata, or a local build with a store of its
@@ -1926,7 +1927,19 @@ mod tests {
             interval_secs: 0,
             ..AutoGcPolicy::default()
         };
-        assert_eq!(auto_gc_store(&root, &policy, true).unwrap().deleted, 1);
+        // A record that can't be deleted doesn't stop the collection.
+        let mode = |mode| {
+            fs::set_permissions(
+                &runtime_dir,
+                std::os::unix::fs::PermissionsExt::from_mode(mode),
+            )
+        };
+        mode(0o500).unwrap();
+        let report = auto_gc_store(&root, &policy, true);
+        mode(0o700).unwrap();
+        assert_eq!(report.unwrap().deleted, 1);
+        assert!(!gone[0].exists());
+        auto_gc_store(&root, &policy, true).unwrap();
         assert!(gone.iter().all(|path| !path.exists()));
         assert!(there.iter().all(|path| path.exists()));
     }

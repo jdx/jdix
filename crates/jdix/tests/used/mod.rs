@@ -739,6 +739,48 @@ fn a_shell_that_fails_does_not_replace_one_that_opened() {
     assert!(good.exists() && !failed[0].exists() && failed[1].exists());
 }
 
+/// It opens as an earlier jdix made it, but its directory is new and has nothing that
+/// was set up.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_shell_that_cannot_be_captured_again_does_not_replace_one_that_opened() {
+    use jdix_flake::realise::Runtime;
+    let Some(fx) = shell_fixture() else { return };
+    let open = || {
+        let out = in_shell(&fx, &[], &["/usr/bin/env"]).output().unwrap();
+        assert_success(&out);
+        stderr(&out)
+    };
+    let good = shell_inputs(&fx);
+    set_up(&fx);
+    open();
+    assert!(good.join("opened").exists());
+
+    edit(&fx, "second");
+    let second = shell_inputs(&fx);
+    set_up(&fx);
+    let drv = fx.eval_raw(".#dev.drvPath");
+    let runtime = Runtime::open(&fx.root, &format!("devenv-v2:{drv}")).unwrap();
+    let mut kept: serde_json::Value = runtime.read().unwrap().unwrap();
+    kept.as_object_mut().unwrap().remove("transform_version");
+    runtime.publish(&kept).unwrap();
+    drop(runtime);
+    let old = second.join("old");
+    fs::write(&old, "").unwrap();
+    for warning in ["could not relocate", "within the last hour"] {
+        let err = open();
+        assert!(err.contains(warning), "{err}");
+        assert!(!old.exists() && !second.join("opened").exists());
+    }
+    for path in list(&fx.root) {
+        if path.join("marker.json").exists() {
+            fs::remove_dir_all(path).unwrap();
+        }
+    }
+    gc(&fx, &[]);
+    assert!(good.exists() && second.exists());
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn replaced_development_shells_go() {

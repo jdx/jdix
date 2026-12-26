@@ -993,10 +993,14 @@ fn capture_flake(
     let failed = |saved: &Kept<Captured>| {
         (saved.failed).is_some_and(|at| (at..at.saturating_add(RETRY_SECS)).contains(&now))
     };
+    // Whether it opens as an earlier jdix made it. Then its directory can be a new one
+    // whose setup failed.
+    let mut earlier = false;
     let captured = match saved {
         Some(saved) if current => saved.captured,
         Some(saved) if failed(&saved) => {
             session.report.warn("an earlier jdix made this development shell, and some of its programs can show wrong text; it could not be relocated again within the last hour");
+            earlier = true;
             saved.captured
         }
         saved => {
@@ -1016,6 +1020,7 @@ fn capture_flake(
                     session.report.warn(&format!(
                         "could not relocate this development shell again, so it stays as an earlier jdix made it, and some of its programs can show wrong text: {err}"
                     ));
+                    earlier = true;
                     saved.captured
                 }
                 (Err(err), None) => return Err(err),
@@ -1024,7 +1029,7 @@ fn capture_flake(
     };
     // Its inputs were built here, unless a cache had them all.
     let work = session.root.join("local").join(shell_build(closure));
-    if let Some(opened) = crate::old_builds::build(&work) {
+    if !earlier && let Some(opened) = crate::old_builds::build(&work) {
         shell_usage(flake, closure).note_opened(&opened, &work, &*session.report);
     }
     drop(runtime);
