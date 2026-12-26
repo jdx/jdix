@@ -616,7 +616,14 @@ pub(crate) fn is_replaceable(dir: &Path) -> bool {
     };
     // Where locks don't work, no command has one.
     let lock = rustix::fs::flock(&opened, FlockOperation::NonBlockingLockExclusive);
-    lock != Err(Errno::WOULDBLOCK) && (has_sign(&opened).unwrap_or(false) || is_empty())
+    let free = lock != Err(Errno::WOULDBLOCK);
+    let replaceable = free && (has_sign(&opened).unwrap_or(false) || is_empty());
+    if lock.is_ok() {
+        // Closing it is not enough: a process that another thread is just starting can
+        // still have it, and the next check would take the directory for one in use.
+        drop(FileLock::held(opened));
+    }
+    replaceable
 }
 
 /// The opened directory `dir`, if jdix made it and so may write there.
@@ -1566,8 +1573,7 @@ mod tests {
         assert!(!is_replaceable(&dir));
         fs::create_dir(jdix_store::state_directory(&dir.join("store")).unwrap()).unwrap();
         assert!(is_replaceable(&dir));
-        let lock = File::open(&dir).unwrap();
-        lock.lock_shared().unwrap();
+        let lock = FileLock::shared(File::open(&dir).unwrap()).unwrap();
         assert!(!is_replaceable(&dir));
         drop(lock);
         assert!(is_replaceable(&dir));
@@ -1578,6 +1584,22 @@ mod tests {
         let file = root.path().join("file");
         fs::write(&file, "").unwrap();
         assert!(!is_replaceable(&file));
+    }
+
+    #[test]
+    fn a_process_that_just_starts_does_not_make_a_directory_look_used() {
+        let dir = tempfile::tempdir().unwrap();
+        std::thread::scope(|scope| {
+            let starts = scope.spawn(|| {
+                for _ in 0..300 {
+                    let status = std::process::Command::new("true").status();
+                    assert!(status.unwrap().success());
+                }
+            });
+            while !starts.is_finished() {
+                assert!(is_replaceable(dir.path()));
+            }
+        });
     }
 
     /// Also if its files have the names of those that jdix writes.
@@ -2584,18 +2606,18 @@ mod tests {
     #[test]
     fn a_collection_that_waited_for_another_does_not_look_again() {
         let root = Root::new();
-        let looked = |ago: Duration| stamp(&root.path, SystemTime::now() - ago, Due::Now).unwrap();
-        let last = || modified(&root.path.join(STAMP)).unwrap().unwrap();
-        looked(Duration::from_secs(5 * DAY));
+        // All times count from this one. The collection adds how long it waited, which is
+        // far more than the moment after which the other one looked.
+        let start = root.now;
+        let time = start + Duration::from_millis(1);
+        let looked = |at: SystemTime| stamp(&root.path, at, Due::Now).unwrap();
+        looked(start - Duration::from_secs(5 * DAY));
         let busy = Runtime::open(&root.path, "x").unwrap();
-        let start = SystemTime::now();
-        let time = std::thread::scope(|scope| {
-            let other = scope.spawn(|| {
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
                 std::thread::sleep(Duration::from_secs(1));
-                looked(Duration::ZERO);
-                let time = last();
+                looked(time);
                 drop(busy);
-                time
             });
             let patience = Patience::new(Duration::from_secs(20), "", &crate::Quiet);
             let policy = AutoGcPolicy {
@@ -2603,10 +2625,9 @@ mod tests {
                 ..AutoGcPolicy::default()
             };
             auto_collect(&root.path, &policy, start, &|_| None, Some(&patience)).unwrap();
-            other.join().unwrap()
         });
-        assert!(time > start);
-        assert_eq!(last(), time);
+        let last = modified(&root.path.join(STAMP)).unwrap().unwrap();
+        assert_eq!(last, time);
     }
 
     #[test]

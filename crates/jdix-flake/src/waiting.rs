@@ -143,8 +143,13 @@ impl Place {
 
     /// The command that has it locked, if it is one of this user.
     fn holder(&self) -> Option<String> {
-        let locks = std::fs::read_to_string("/proc/locks").ok()?;
-        let pid = holders(&locks, self.inode).find(|pid| self.is_locked_by(*pid))?;
+        // It comes in parts, so a line can be missing if other locks end meanwhile.
+        self.holder_in(&std::fs::read_to_string("/proc/locks").ok()?)
+    }
+
+    /// [Self::holder] from the text of `/proc/locks`.
+    fn holder_in(&self, locks: &str) -> Option<String> {
+        let pid = holders(locks, self.inode).find(|pid| self.is_locked_by(*pid))?;
         let proc = std::path::PathBuf::from(format!("/proc/{pid}"));
         let name = command(&std::fs::read(proc.join("cmdline")).ok()?);
         let dir = std::fs::read_link(proc.join("cwd")).ok();
@@ -304,8 +309,18 @@ mod tests {
         assert!(!place.is_locked_by(std::process::id()));
         let held = FileLock::exclusive(open).unwrap();
         assert!(place.is_locked_by(std::process::id()));
-        let text = place.holder().unwrap();
-        assert!(text.ends_with(&format!("(process {})", std::process::id())));
+        let own = std::process::id();
+        let line = |pid| {
+            format!(
+                "1: FLOCK  ADVISORY  WRITE {pid} 08:02:{} 0 EOF\n",
+                place.inode
+            )
+        };
+        // The first process is there, but doesn't have the file.
+        let locks = format!("{}{}", line(1), line(own));
+        let text = place.holder_in(&locks).unwrap();
+        assert!(text.ends_with(&format!("(process {own})")), "{text}");
+        assert_eq!(place.holder_in(&line(1)), None);
         let elsewhere = Place {
             mount: "0".into(),
             ..place
@@ -388,7 +403,12 @@ mod tests {
             panic!("{lines:?}")
         };
         let own = format!("(process {})", std::process::id());
-        assert!(line.starts_with("waiting for another jdix to finish: "));
-        assert!(line.ends_with(&own), "{line}");
+        let said = line.strip_prefix("waiting for another jdix to finish");
+        // The system doesn't always tell who it is, see [Place::holder].
+        let who = said.unwrap_or_else(|| panic!("{line}"));
+        assert!(
+            who.is_empty() || who.starts_with(": ") && who.ends_with(&own),
+            "{line}"
+        );
     }
 }

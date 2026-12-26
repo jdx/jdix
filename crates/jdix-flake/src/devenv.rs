@@ -999,8 +999,9 @@ fn capture_flake(
     let runtime = match session.free_runtime(&identity)? {
         Some(runtime) => runtime,
         None => {
-            // Another command builds. A finished shell needs nothing of that, unless an
-            // input would have to be downloaded: only one command at a time does that.
+            // Another command builds. A finished shell needs nothing of that. After a
+            // saved evaluation, a missing input is only downloaded with the lock. A new
+            // evaluation has already downloaded what it needs, without the lock.
             let ready = !strict || matches!(evaluation.inputs.present(session, flake), Ok(Some(_)));
             if ready && let Some(captured) = finished(&session.root, &identity, &closure.drv_path) {
                 let work = session.root.join("local").join(shell_build(closure));
