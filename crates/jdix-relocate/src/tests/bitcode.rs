@@ -240,16 +240,18 @@ pub(super) fn object() -> Vec<u8> {
     Module::string(As::Fixed(7), ROOT).visible().bytes()
 }
 
+/// The bits of `bytes`, each with `width`.
+fn bits_of(bytes: &[u8], width: usize) -> Vec<u8> {
+    let bits = bytes
+        .iter()
+        .flat_map(|b| (0..width).map(move |i| b >> i & 1));
+    bits.collect()
+}
+
 /// Whether `text` is at any bit of `bytes`, with `width` bits a character.
 pub(super) fn holds(bytes: &[u8], text: &str, width: usize) -> bool {
-    let digits = |bytes: &[u8], width: usize| -> Vec<u8> {
-        let bits = bytes
-            .iter()
-            .flat_map(|b| (0..width).map(move |i| b >> i & 1));
-        bits.collect()
-    };
-    let (all, text) = (digits(bytes, 8), digits(text.as_bytes(), width));
-    memchr::memmem::find(&all, &text).is_some()
+    let text = bits_of(text.as_bytes(), width);
+    memchr::memmem::find(&bits_of(bytes, 8), &text).is_some()
 }
 
 fn rewritten(prefix: &Path, bytes: &[u8]) -> std::io::Result<Vec<u8>> {
@@ -673,6 +675,32 @@ fn an_archive_with_bitcode_too_large_to_read_whole_is_refused() {
     assert_eq!(streamed.unwrap_err().kind(), ErrorKind::Unsupported);
 }
 
+/// A path outside the closure, whose hash has no piece twice.
+const OTHER: &str = "/nix/store/829wdfzh7bhnay6g998pwq915dkfdlgb-other/lib";
+
+/// Whether `bytes` have `path` up to the dash after its hash, and whether they
+/// have any six characters of that hash, at any bit.
+fn whole_and_piece(bytes: &[u8], path: &str) -> (bool, bool) {
+    let bits = bits_of(bytes, 8);
+    let has = |text: &[u8]| {
+        let mut widths = [7, 8].iter();
+        widths.any(|width| memchr::memmem::find(&bits, &bits_of(text, *width)).is_some())
+    };
+    let mut pieces = path.as_bytes()[11..43].windows(6);
+    (has(&path.as_bytes()[..44]), pieces.any(has))
+}
+
+/// The documented limit: where the damage hit every whole path with a hash, a
+/// piece of that hash isn't noticed.
+fn never_kept(old: &[u8], new: &[u8]) -> Result<(), TestCaseError> {
+    for path in [ROOT, OTHER] {
+        let (whole, _) = whole_and_piece(old, path);
+        let (_, piece) = whole_and_piece(new, path);
+        prop_assert!(!(whole && piece), "a piece of {path}");
+    }
+    Ok(())
+}
+
 proptest! {
     #[test]
     fn damaged_bitcode_never_keeps_a_path(
@@ -680,7 +708,8 @@ proptest! {
         cut in prop::option::weighted(0.2, any::<prop::sample::Index>()),
         alone: bool,
     ) {
-        let mut module = Module::string(As::Fixed(7), ROOT).visible();
+        let mut module = Module::string(As::Fixed(7), &format!("{ROOT}:{OTHER}")).visible();
+        module.debug.push(OTHER.into());
         module.local = module.constants.clone();
         module.local_debug = module.debug.clone();
         module.hashes = Vec::from_iter(alone.then(|| HASH.to_vec()));
@@ -695,22 +724,23 @@ proptest! {
         if alone {
             let prefix = private();
             let paths = Paths::new(prefix.path(), &[source()]).unwrap();
-            let visible = memchr::memmem::find(&bytes, &ROOT.as_bytes()[..45]).is_some();
-            let result = binary::rewrite(&mut bytes, &paths, &mut Report::default());
-            if result.is_ok() && visible {
-                for width in [7, 8] {
-                    prop_assert!(!holds(&bytes, ROOT, width));
-                }
+            let mut new = bytes.clone();
+            let mut report = Report::default();
+            if binary::rewrite(&mut new, &paths, &mut report).is_ok() && new != bytes {
+                never_kept(&bytes, &new)?;
             }
             return Ok(());
         }
         // Another member keeps a path that a search for bytes finds.
-        let archive = gnu(&[("a.o", bytes), ("b.o", elf(ROOT, b""))]);
+        let archive = gnu(&[("a.o", bytes.clone()), ("b.o", elf(ROOT, b""))]);
         if let Ok(new) = rewritten(private().path(), &archive) {
             prop_assert_eq!(new.len(), archive.len());
             for width in [7, 8] {
                 prop_assert!(!holds(&new, ROOT, width));
             }
+            let at = memchr::memmem::find(&archive, &bytes).unwrap();
+            let member = &new[at..at + bytes.len()];
+            never_kept(&bytes, member)?;
         }
     }
 }

@@ -62,7 +62,7 @@ A relocated path keeps the name of its package, such as `gcc-16.2.0`, because a 
 - An archive with bitcode, or a loose file, over 512 MiB with a visible store path is refused.
 - **Loose files:** a changed file loses the hash of its contents: jdix writes zeros, which LLVM takes as no hash. An index beside it (`*.index.bc`) keeps the old hash. PostgreSQL doesn't check it, but a ThinLTO link that uses such an index together with a cache isn't supported. A file with several hashes, or with one in another form, is refused.
 - Bitcode in a BSD archive (macOS) is refused if a store path is visible in it.
-- **Known limit:** Store paths that are all stored in 7 bits aren't noticed, in an archive, a loose file or an ELF section. The file keeps the `/nix/store` paths, and so does a program that you link from it. In an archive with visible paths, a lone piece of a path's hash is only noticed in a member that also has a whole path.
+- **Known limit:** Store paths that are all stored in 7 bits aren't noticed, in an archive, a loose file or an ELF section. The file keeps the `/nix/store` paths, and so does a program that you link from it. In an archive with visible paths, a lone piece of a path's hash is only noticed in a member that also has a whole path with that hash.
 
 ### Split constants in ELF binaries
 
