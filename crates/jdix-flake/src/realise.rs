@@ -27,7 +27,7 @@ use jdix_store::Client;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
-use std::cell::{OnceCell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
@@ -101,6 +101,8 @@ pub struct Session {
     kept: Option<Kept>,
     // See [Session::collect_old_builds].
     collects_old_builds: bool,
+    // Whether the user knows that this session waits for others.
+    said_waiting: Cell<bool>,
 }
 
 /// What a session reads only once.
@@ -275,6 +277,7 @@ impl Session {
             evaluations: OnceCell::new(),
             kept: None,
             collects_old_builds: false,
+            said_waiting: Cell::new(false),
             settings,
             report,
             trust,
@@ -1256,12 +1259,31 @@ pub struct Runtime {
 impl Runtime {
     pub fn open(root: &Path, identity: &str) -> Result<Self> {
         let dir = root.join("runtime");
-        crate::fs::private_dir(&dir)?;
-        let guard = File::options()
+        let guard = FileLock::exclusive(Self::directory(&dir)?)?;
+        Self::with_guard(&dir, identity, guard)
+    }
+
+    /// [Self::open], telling `report` if this waits for another process, unless `said`.
+    pub(crate) fn open_saying(
+        root: &Path,
+        identity: &str,
+        report: &dyn Reporter,
+        said: &Cell<bool>,
+    ) -> Result<Self> {
+        let dir = root.join("runtime");
+        let guard = crate::waiting::exclusive(Self::directory(&dir)?, report, said)?;
+        Self::with_guard(&dir, identity, guard)
+    }
+
+    fn directory(dir: &Path) -> Result<File> {
+        crate::fs::private_dir(dir)?;
+        Ok(File::options()
             .read(true)
             .custom_flags(rustix::fs::OFlags::DIRECTORY.bits() as i32)
-            .open(&dir)?;
-        let guard = FileLock::exclusive(guard)?;
+            .open(dir)?)
+    }
+
+    fn with_guard(dir: &Path, identity: &str, guard: FileLock) -> Result<Self> {
         let store = dir.join("store");
         crate::fs::private_dir(&store)?;
         let key = hex::encode(Sha256::digest(identity));
@@ -1441,11 +1463,20 @@ fn receipt_identity(selection: &str) -> Result<String> {
 /// Returns `true` if a receipt or cached capture was removed, `false` if none
 /// was recorded.
 pub fn forget_receipt(root: &Path, selection: &str) -> Result<bool> {
+    forget_receipt_reporting(root, selection, &crate::Quiet)
+}
+
+/// [forget_receipt], telling `report` if this has to wait for another jdix.
+pub fn forget_receipt_reporting(
+    root: &Path,
+    selection: &str,
+    report: &dyn Reporter,
+) -> Result<bool> {
     let identity = receipt_identity(selection)?;
     if !root.join("runtime").is_dir() {
         return Ok(false);
     }
-    let runtime = Runtime::open(root, &identity)?;
+    let runtime = Runtime::open_saying(root, &identity, report, &Cell::new(false))?;
     let mut removed = runtime.remove()?;
     if let Some(drv) = identity.strip_prefix("devshell:") {
         removed |= runtime.remove_for(&format!("devenv-v2:{drv}"))?;
@@ -1726,7 +1757,7 @@ impl Session {
                 closure.drv_path
             ))
         })?;
-        let runtime = Runtime::open(&self.root, &format!("output:{logical}"))?;
+        let runtime = self.runtime(&format!("output:{logical}"))?;
         let saved = runtime.read::<Signed>()?;
 
         // A kept build prefix that still verifies is reused as it is.
@@ -1931,6 +1962,11 @@ impl Session {
         self.seen.borrow_mut().extend(drvs);
     }
 
+    /// [Runtime::open] for this session, which says so if it has to wait.
+    pub(crate) fn runtime(&self, identity: &str) -> Result<Runtime> {
+        Runtime::open_saying(&self.root, identity, &*self.report, &self.said_waiting)
+    }
+
     /// Whether a build can use `logical` without a cache or a builder:
     /// it is realised, or a recorded substitution can replay it. The
     /// record is not verified here.
@@ -1938,7 +1974,7 @@ impl Session {
         if crate::store::find_realised(&self.root, logical)?.is_some() {
             return Ok(true);
         }
-        let runtime = Runtime::open(&self.root, &format!("output:{logical}"))?;
+        let runtime = self.runtime(&format!("output:{logical}"))?;
         Ok(runtime.read::<Signed>()?.is_some())
     }
 
@@ -1976,7 +2012,7 @@ impl Session {
             name,
             logical,
         ))?));
-        let runtime = Runtime::open(&self.root, &format!("local:{key}"))?;
+        let runtime = self.runtime(&format!("local:{key}"))?;
         let work = self.root.join("local").join(&key);
         let (store, builds) = (work.join("store"), work.join("builds"));
         let receipt_path = work.join(RECEIPT);

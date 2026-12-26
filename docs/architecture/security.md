@@ -322,6 +322,14 @@ Every local build runs under `/usr/bin/sandbox-exec` with:
 
 ::: info Known macOS single-user boundary
 Because macOS builds run as your user UID without a daemon, a malicious builder process that deliberately detaches from its process group and closes inherited descriptors cannot be distinguished from your own processes by the kernel. Moving outputs to `.done` protects output integrity; treat untrusted local builds with the same caution you would apply to `cargo build` or `npm install`.
+
+The same goes for the recorded setup of a development shell, which `jdix env` runs before you trust the project, as on Linux. On Linux every process of the setup ends with its sandbox. On macOS a setup can leave a process running. It stays in the Seatbelt sandbox: no network, no access to your files or the project, and nowhere to write once `jdix` has removed the setup's directory. `jdix` does not wait for it. If you stop `jdix` with Ctrl-C or a kill, a setup that ignores the signal runs on and keeps its directory until `jdix store gc`.
+
+On macOS, `DEVELOPER_DIR`, `SDKROOT`, `TOOLCHAINS`, `COMPILER_PATH`, `CCC_OVERRIDE_OPTIONS` and `CFFIXED_USER_HOME` are not passed on before you trust the project.
+
+A builder or a setup can put file flags or access control lists on its files. `jdix` takes them off when it removes its own directory, without following links.
+
+The hook, and anything else outside of the sandbox, still needs your yes.
 :::
 
 ## Signed binary caches & catalog

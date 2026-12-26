@@ -8,6 +8,11 @@ use crate::{Error, Result};
 use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 
+/// How deeply a printed value can be nested. The caller renders and drops it
+/// recursively, on a stack that isn't ours, so more depth for the evaluation
+/// must not mean more here.
+pub(crate) const MAX_NESTING: usize = 8192;
+
 #[derive(Default)]
 pub(super) struct Seen<'a> {
     // Container address to its number. Keep each value alive while printing
@@ -58,7 +63,7 @@ impl<'a> Eval<'a> {
         depth: usize,
         output: Output,
     ) -> Result<Printed> {
-        if depth >= self.depth_limit {
+        if depth >= self.depth_limit.min(MAX_NESTING) {
             return Err(Error::Limit);
         }
         self.charge(128)?;
@@ -186,7 +191,7 @@ impl<'a> Eval<'a> {
     // forcing anything more: a value not computed yet is `«thunk»`, except a
     // literal number or string, which cannot fail.
     fn unforced(&mut self, value: Head<'a>, seen: &mut Seen<'a>, depth: usize) -> Result<Printed> {
-        if depth >= self.depth_limit {
+        if depth >= self.depth_limit.min(MAX_NESTING) {
             return Err(Error::Limit);
         }
         self.charge(128)?;

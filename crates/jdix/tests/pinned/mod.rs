@@ -197,7 +197,6 @@ fn an_unfinished_build_is_no_reason_to_warn() {
 }
 
 /// The same for the inputs of a development shell, which has no receipt.
-#[cfg(target_os = "linux")]
 #[test]
 fn a_shell_says_that_it_finished() {
     let Some(fx) = fixture() else { return };

@@ -48,18 +48,26 @@ pub(crate) struct Limits {
 }
 
 // The depth limit is what keeps a runaway recursion from overflowing the
-// worker stack. Measured on x86_64 Linux, one depth unit takes at most
-// about 16 KiB of stack in a debug build and 1.3 KiB in a release build,
-// so 8,192 units leave half the 256 MiB debug stack and most of the
-// 64 MiB release stack free. nixpkgs needs the depth: pub2nix builds each
-// Flutter app's dependency list as a chain of `previous ++ [ name ]`
-// thunks, two units per package, and real flake closures can recurse past
-// 2,048 units.
-const NIXPKGS_DEPTH: usize = 8192;
+// worker stack. It allows as many nested calls as Nix documents for its
+// max-call-depth, 10,000. A plain recursive call takes two units here: the
+// call, and the operation that waits for its result. nixpkgs needs the depth
+// too: pub2nix builds each Flutter app's dependency list as a chain of
+// `previous ++ [ name ]` thunks, two units per package.
+const NIXPKGS_DEPTH: usize = 20_480;
+// Measured on x86_64 Linux over 281 kinds of deep nesting: one unit takes up to
+// 28 KiB of stack in a debug build, 2.2 KiB in a release build and 4.2 KiB in
+// one with opt-level "z", which a caller of this library may choose. The whole
+// depth so needs 560, 44 and 84 MiB. Keep a margin of 1.5 above each. A test
+// checks the margin of the profile that it is built with. A build without
+// optimization and without debug assertions is not covered. Only the part that
+// an evaluation uses takes memory.
 const NIXPKGS_STACK: usize = if cfg!(debug_assertions) {
-    256 << 20
+    1280 << 20
+} else if cfg!(target_pointer_width = "32") {
+    // Address space is scarce there, and a pointer is half as large.
+    80 << 20
 } else {
-    64 << 20
+    160 << 20
 };
 
 impl Limits {
@@ -82,7 +90,7 @@ impl Limits {
             tokens: 1 << 20,
             json_bytes: STANDARD_JSON_BYTES,
             stack_bytes: 64 << 20,
-            depth: 512,
+            depth: 1024,
             ..ArchiveProfile::Nixpkgs.limits()
         }
     }
@@ -98,10 +106,11 @@ pub enum ClosureProfile {
     Standard,
     /// For large nixpkgs workloads, allow 8,192 files, 9,216 lookup paths,
     /// 2 MiB and 524,288 tokens per TOML document, 64 MiB of ordinary
-    /// source, 6,291,456 tokens, depth 8,192, 8 MiB per ordinary JSON
+    /// source, 6,291,456 tokens, depth 20,480, 8 MiB per ordinary JSON
     /// document and 3,072 times the basic work budget (capped at
-    /// `usize::MAX`). The scoped worker has a 64 MiB stack in release
-    /// builds (256 MiB with debug assertions). Large
+    /// `usize::MAX`). The depth is enough for the 10,000 nested calls that Nix
+    /// allows. The scoped worker reserves a stack of 160 MiB (1.25 GiB with
+    /// debug assertions), which takes memory only as far as it is used. Large
     /// evaluations can use over 2 GiB of memory. Bound concurrent evaluations
     /// independently. A directory import caches the directory and its
     /// default.nix file as separate paths. The Proxmox system at 42f17a57
@@ -181,9 +190,9 @@ pub struct ArchiveDerivation {
 
 impl CompatibilityTarget {
     /// Evaluate as in [Self::evaluate_archive] with an explicit resource profile.
-    /// [ArchiveProfile::Nixpkgs] reserves a 64 MiB worker stack per call in
-    /// release builds (256 MiB with debug assertions) and
-    /// allows depth 8,192, 6 MiB of aggregate input, 589,824 tokens and 144 times
+    /// [ArchiveProfile::Nixpkgs] reserves a 160 MiB worker stack per call in
+    /// release builds (1.25 GiB with debug assertions) and
+    /// allows depth 20,480, 6 MiB of aggregate input, 589,824 tokens and 144 times
     /// the usual work budget. The expression is limited to 1 MiB and each
     /// imported module to 2 MiB. Up to 512 files (including the expression) and
     /// 1,024 lookup paths can be cached. Bound concurrent
@@ -230,7 +239,7 @@ impl ArchiveProfile {
                 toml_bytes: eval::DEFAULT_TOML_BYTES,
                 json_bytes: parse::MAX_SOURCE,
                 stack_bytes: 16 << 20,
-                depth: 192,
+                depth: 384,
                 files: bundle::MAX_FILES,
                 paths: 2 * bundle::MAX_FILES,
                 bytes: parse::MAX_SOURCE,
@@ -310,7 +319,7 @@ pub(crate) fn on_worker_with<T: Send>(
                 crate::eval::closure::TEST_EXPORT.set(export);
                 jdix_core::progress::enter(progress.as_ref(), run)
             })
-            .map_err(|_| Error::Limit)?;
+            .map_err(|err| Error::worker(limits.stack_bytes, &err))?;
         serve();
         worker
             .join()
@@ -321,6 +330,8 @@ pub(crate) fn on_worker_with<T: Send>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::CompatibilityTarget::Nix2_36;
+    use crate::Expression;
 
     #[test]
     fn archive_token_budget_is_shared_across_modules_and_stops_at_the_boundary() {
@@ -362,7 +373,7 @@ mod tests {
     #[test]
     fn only_the_nixpkgs_profiles_expand_json_and_depth_budgets() {
         for (limits, json_bytes, depth) in [
-            (ArchiveProfile::Standard.limits(), parse::MAX_SOURCE, 192),
+            (ArchiveProfile::Standard.limits(), parse::MAX_SOURCE, 384),
             (
                 ArchiveProfile::Nixpkgs.limits(),
                 parse::MAX_SOURCE,
@@ -373,7 +384,7 @@ mod tests {
                 MAX_MANIFEST,
                 NIXPKGS_DEPTH,
             ),
-            (ClosureProfile::Standard.limits(), 3 << 20, 512),
+            (ClosureProfile::Standard.limits(), 3 << 20, 1024),
             (
                 ClosureProfile::Nixpkgs.limits(),
                 MAX_MANIFEST,
@@ -383,5 +394,267 @@ mod tests {
             assert_eq!(limits.json_bytes, json_bytes);
             assert_eq!(limits.depth, depth);
         }
+    }
+
+    // Every way found to call a function again before it returns.
+    const ENDLESS: &[(&str, &str)] = &[
+        ("call", "let f = x: 1 + f (x + 1); in f 0"),
+        ("tail", "let f = x: f (x + 1); in f 0"),
+        ("let", "let f = x: let y = f (x + 1); in y + 1; in f 0"),
+        ("if", "let f = x: if f (x + 1) == 0 then 1 else 2; in f 0"),
+        ("assert", "let f = x: assert f (x + 1) == 0; 1; in f 0"),
+        ("with", "let f = x: with f (x + 1); a; in f 0"),
+        ("select", "let f = x: { a = f (x + 1); }.a.b; in f 0"),
+        ("default", "let f = { x ? f { } + 1 }: x; in f { }"),
+        ("or", "let f = x: (f (x + 1)).a or 1; in f 0"),
+        ("has", "let f = x: if (f (x + 1)) ? a then 1 else 2; in f 0"),
+        ("update", "let f = x: (f (x + 1)) // { a = 1; }; in f 0"),
+        ("append", "let f = x: (f (x + 1)) ++ [ 1 ]; in f 0"),
+        ("and", "let f = x: f (x + 1) && true; in f 0"),
+        ("less", "let f = x: f (x + 1) < 1; in f 0"),
+        (
+            "equal",
+            "let f = x: [ (f (x + 1)) ] == [ (f (x + 2)) ]; in f 0",
+        ),
+        (
+            "equal sets",
+            "let f = x: { a = f (x + 1); } == { a = f (x + 2); }; in f 0",
+        ),
+        ("string", "let f = x: \"a${f (x + 1)}\"; in f 0"),
+        ("path", "let f = x: /a/${f (x + 1)}; in f 0"),
+        (
+            "functor",
+            "let s = { __functor = self: x: 1 + self (x + 1); }; in s 0",
+        ),
+        (
+            "toString",
+            "let s = x: { __toString = _: toString (s (x + 1)); }; in toString (s 0)",
+        ),
+        (
+            "toString list",
+            "let f = x: toString [ (f (x + 1)) ]; in f 0",
+        ),
+        (
+            "outPath",
+            "let f = x: { outPath = \"${f (x + 1)}\"; }; in \"${f 0}\"",
+        ),
+        (
+            "map",
+            "let f = x: builtins.head (map f [ (x + 1) ]) + 1; in f 0",
+        ),
+        (
+            "genList",
+            "let f = x: builtins.concatStringsSep \"\" (builtins.genList (i: f (x + 1)) 3); in f 0",
+        ),
+        (
+            "filter",
+            "let f = x: builtins.length (builtins.filter (y: f y == 0) [ (x + 1) ]); in f 0",
+        ),
+        ("any", "let f = x: builtins.any f [ (x + 1) ]; in f 0"),
+        ("all", "let f = x: builtins.all f [ (x + 1) ]; in f 0"),
+        (
+            "partition",
+            "let f = x: builtins.length (builtins.partition (y: f y == 0) [ (x + 1) ]).right; in f 0",
+        ),
+        (
+            "groupBy",
+            "let f = x: builtins.head (builtins.attrNames (builtins.groupBy f [ (x + 1) ])); in f 0",
+        ),
+        (
+            "concatMap",
+            "let f = x: builtins.concatMap f [ (x + 1) ]; in f 0",
+        ),
+        (
+            "foldl'",
+            "let f = x: builtins.foldl' (a: b: a + f (x + 1)) 0 [ 1 ]; in f 0",
+        ),
+        (
+            "sort",
+            "let f = x: builtins.head (builtins.sort (a: b: f (x + 1) < 1) [ 1 2 ]); in f 0",
+        ),
+        (
+            "mapAttrs",
+            "let f = x: builtins.attrValues (builtins.mapAttrs (n: v: builtins.head (f (x + 1))) { a = 1; }); in builtins.head (f 0)",
+        ),
+        (
+            "zipAttrsWith",
+            "let f = x: (builtins.zipAttrsWith (n: v: f (x + 1) + 1) [ { a = 1; } ]).a; in f 0",
+        ),
+        (
+            "listToAttrs",
+            "let f = x: (builtins.listToAttrs [ { name = f (x + 1); value = 1; } ]).a; in f 0",
+        ),
+        (
+            "genericClosure",
+            "let f = x: builtins.length (builtins.genericClosure { startSet = [ { key = 1; } ]; operator = _: f (x + 1); }); in f 0",
+        ),
+        ("seq", "let f = x: builtins.seq (f (x + 1)) 1; in f 0"),
+        (
+            "deepSeq",
+            "let f = x: builtins.deepSeq [ (f (x + 1)) ] 1; in f 0",
+        ),
+        (
+            "tryEval",
+            "let f = x: (builtins.tryEval (f (x + 1))).value + 1; in f 0",
+        ),
+        (
+            "addErrorContext",
+            "let f = x: 1 + builtins.addErrorContext \"a\" (f (x + 1)); in f 0",
+        ),
+        (
+            "toJSON",
+            "let f = x: builtins.toJSON { a = f (x + 1); }; in f 0",
+        ),
+        (
+            "toXML",
+            "let f = x: builtins.toXML { a = f (x + 1); }; in f 0",
+        ),
+        (
+            "fromJSON",
+            "let f = x: builtins.fromJSON (f (x + 1)); in f 0",
+        ),
+        (
+            "match",
+            "let f = x: builtins.head (builtins.match \"(.*)\" (f (x + 1))); in f 0",
+        ),
+        (
+            "split",
+            "let f = x: builtins.head (builtins.split \"a\" (f (x + 1))); in f 0",
+        ),
+        (
+            "replaceStrings",
+            "let f = x: builtins.replaceStrings [ \"a\" ] [ (f (x + 1)) ] \"a\"; in f 0",
+        ),
+        (
+            "hashString",
+            "let f = x: builtins.hashString \"sha256\" (f (x + 1)); in f 0",
+        ),
+        (
+            "toFile",
+            "let f = x: builtins.toFile \"a\" (f (x + 1)); in f 0",
+        ),
+        (
+            "derivation",
+            "let f = x: (derivation { name = \"x\"; system = \"x\"; builder = \"x\"; y = f (x + 1); }).drvPath; in f 0",
+        ),
+        (
+            "structured",
+            "let f = x: (derivation { name = \"x\"; system = \"x\"; builder = \"x\"; __structuredAttrs = true; y.a = [ (f (x + 1)) ]; }).drvPath; in f 0",
+        ),
+        (
+            "overlay",
+            "let f = x: let s = rec { a = b; b = f (x + 1); }; in s.a + 1; in f 0",
+        ),
+        (
+            "inherit",
+            "let f = x: let inherit (f (x + 1)) a; in { inherit a; }; in (f 0).a",
+        ),
+    ];
+
+    // Members that each need the one before them, without a call for each: an
+    // operation on `v`, and what the first `v` is. Replaced operators are here
+    // because they take more stack than others for the same depth.
+    const CHAINS: &[(&str, &str)] = &[
+        ("1 + v", "0"),
+        ("{ a = v.a; }", "{ a = 1; }"),
+        ("builtins.head (builtins.split \"a\" v)", "\"x\""),
+        ("builtins.head (builtins.match \"(.*)\" v)", "\"x\""),
+        ("builtins.replaceStrings [ \"a\" ] [ \"b\" ] v", "\"x\""),
+        ("builtins.toFile \"a\" v", "\"x\""),
+        ("builtins.toJSON v", "1"),
+        (
+            "builtins.head (builtins.attrNames (builtins.groupBy (_: v) [ 1 ]))",
+            "\"x\"",
+        ),
+        ("toString [ [ [ [ [ [ v ] ] ] ] ] ]", "\"x\""),
+        ("toString { outPath.outPath.outPath.outPath = v; }", "\"x\""),
+        ("{ __functor = _: _: v; } 1", "1"),
+        (
+            "(derivation { name = \"x\"; system = \"x\"; builder = \"x\"; y = v; }).drvPath",
+            "\"x\"",
+        ),
+        ("let __sub = a: b: a + b; in v - 1", "1"),
+        ("let __sub = builtins.seq; in v - 1", "1"),
+        ("let __sub = builtins.deepSeq; in v - 1", "1"),
+        ("let __sub = builtins.trace; in \"a\" - v", "1"),
+        ("let __sub = builtins.elem; in 1 - v", "[ 1 ]"),
+        (
+            "let __sub = builtins.getAttr; in { a = \"a\" - v; }",
+            "{ a = 1; }",
+        ),
+        (
+            "let __sub = builtins.split; in builtins.head (\"a\" - v)",
+            "\"x\"",
+        ),
+        (
+            "let __sub = builtins.replaceStrings [ \"a\" ]; in [ \"b\" ] - v",
+            "\"x\"",
+        ),
+        (
+            "let __sub = builtins.hashString; in \"sha256\" - v",
+            "\"x\"",
+        ),
+        ("let __lessThan = builtins.seq; in v < 1", "1"),
+        ("let __nixPath = v; __findFile = builtins.seq; in <a>", "1"),
+    ];
+
+    fn chain((operation, first): (&str, &str)) -> String {
+        format!(
+            "(builtins.foldl' ({{ v }}: _: {{ v = {operation}; }}) {{ v = {first}; }}
+              (builtins.genList (x: x) 30000)).v"
+        )
+    }
+
+    #[test]
+    fn endless_recursion_stops_with_stack_to_spare() {
+        // The same share of the depth and of two thirds of the stack. That
+        // shows a margin of 1.5 without touching the whole stack of a debug
+        // build. An overflow aborts the test process.
+        let mut limits = ClosureProfile::Nixpkgs.limits();
+        limits.depth /= 8;
+        limits.stack_bytes = limits.stack_bytes / 8 * 2 / 3;
+        let endless = ENDLESS.iter().map(|(_, source)| source.to_string());
+        for source in endless.chain(CHAINS.iter().map(|&kind| chain(kind))) {
+            let result = Nix2_36.print_within(&Expression::new(&source), &limits);
+            assert_eq!(result.unwrap_err().root(), &Error::Limit, "{source}");
+        }
+    }
+
+    #[test]
+    fn nested_calls_reach_the_documented_limit_of_nix() {
+        // Nix has max-call-depth 10,000. A caller's own small stack is no limit.
+        let eval = |source: &str| {
+            let mut expression = Expression::new(source);
+            expression.profile = ArchiveProfile::Nixpkgs;
+            Nix2_36.evaluate_printed(&expression).map(|_| ())
+        };
+        std::thread::scope(|scope| {
+            let small = std::thread::Builder::new().stack_size(128 * 1024);
+            let caller = small.spawn_scoped(scope, || {
+                for operators in [
+                    "",
+                    "__sub = a: b: builtins.sub a b;",
+                    "__sub = builtins.sub;",
+                ] {
+                    let nested = "f = n: if n == 0 then 0 else 1 + f (n - 1); in f 9999";
+                    assert_eq!(eval(&format!("let {operators} {nested}")), Ok(()));
+                }
+                let endless = eval("let f = x: 1 + f (x + 1); in f 0");
+                assert_eq!(endless.unwrap_err().root(), &Error::Limit);
+            });
+            caller.unwrap().join().unwrap();
+        });
+    }
+
+    #[test]
+    fn a_stack_that_cannot_be_reserved_is_named() {
+        let mut limits = ArchiveProfile::Nixpkgs.limits();
+        // More than any address space has left, on 32-bit targets too.
+        limits.stack_bytes = usize::MAX / 2;
+        let err = Nix2_36
+            .print_within(&Expression::new("1"), &limits)
+            .unwrap_err();
+        assert!(matches!(err, Error::Worker { .. }), "{err:?}");
+        assert!(err.to_string().contains("MiB"), "{err}");
     }
 }
