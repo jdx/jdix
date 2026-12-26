@@ -112,7 +112,8 @@ pub(crate) fn detach_unused(
         match moved {
             Ok((to, true)) => {
                 crate::share::step("detached an input");
-                // Before the caller gives up the store lock, so that no sweep deletes it, too.
+                // So that a sweep leaves it alone. One that comes before this deletes it, too,
+                // which does no harm.
                 let lock = fs::File::open(&to).and_then(FileLock::try_exclusive);
                 detached.push((to, lock.ok()));
             }

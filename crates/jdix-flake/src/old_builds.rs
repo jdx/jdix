@@ -309,7 +309,8 @@ pub(crate) fn auto_collect(
         let mut old: Vec<_> = (builds.iter().filter(|build| !build.live))
             .filter(|build| {
                 let sane = matches!(due, Due::NotYet | Due::Now);
-                match missing.is_some() {
+                // Deleting it elsewhere gives no space where it is measured.
+                match missing.is_some() && store::is_beside(root, &build.dir) {
                     true if !build.doubtful => true,
                     false if !build.unknown() => due == Due::Now && build.unused_for(grace, now),
                     _ => sane && build.unused_for(grace.max(UNKNOWN_STAYS), now),

@@ -860,6 +860,27 @@ fn a_new_build_leaves_what_another_command_still_needs() {
     assert!(!marker.exists());
 }
 
+/// Free space is measured in the root. What is elsewhere goes only by its age.
+#[cfg(debug_assertions)]
+#[test]
+fn low_space_deletes_only_builds_on_the_same_file_system() {
+    let Some(fx) = fixture() else { return };
+    fx.publish("hello", &hello_tree(), &fx.trusted);
+    let mut hello = fx.jdix();
+    let hello = crate::sharing::collecting(&mut hello).args(["build", ".#hello"]);
+    let config = hello.get_envs().find(|(name, _)| *name == "NIX_CONFIG");
+    let config = config.unwrap().1.unwrap().to_str().unwrap();
+    let config = format!("{config}\nmin-free = {}\n", 1_u64 << 60);
+    assert_success(&hello.env("NIX_CONFIG", config).output().unwrap());
+    assert_success(&run(&fx, &["eval", "--raw", ".#one.name"]));
+    hello.env("JDIX_TEST_CROSS_DEVICES", "1");
+    assert_success(&hello.output().unwrap());
+    assert_eq!(builds(&fx).len(), 1);
+    hello.env_remove("JDIX_TEST_CROSS_DEVICES");
+    assert_success(&hello.output().unwrap());
+    assert_eq!(builds(&fx).len(), 0);
+}
+
 /// A command that is killed while it deletes an old directory leaves nothing in the way,
 /// and a collection deletes the rest.
 #[cfg(debug_assertions)]

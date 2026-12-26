@@ -615,6 +615,17 @@ pub(crate) fn detach_prefix(root: &Path, dir: &Path) -> io::Result<Option<PathBu
     Ok(Some(detached))
 }
 
+/// Whether `dir` is on the file system of `root`, whose free space a collection measures.
+pub(crate) fn is_beside(root: &Path, dir: &Path) -> bool {
+    let device = |path: &Path| path.symlink_metadata().map(|meta| meta.dev()).ok();
+    !test_crosses_devices() && device(root) == device(dir)
+}
+
+/// Whether a test wants the directories in a root to be on other file systems.
+fn test_crosses_devices() -> bool {
+    cfg!(debug_assertions) && std::env::var_os("JDIX_TEST_CROSS_DEVICES").is_some()
+}
+
 /// Rename something called `name` to a [detached_name] in the first of `places` that is on
 /// its file system: somebody can have mounted another one in the root. [sweep_detached] has
 /// to look in all of them.
@@ -624,10 +635,9 @@ pub(crate) fn detach_to<T>(
     rename: impl Fn(&Path) -> io::Result<T>,
 ) -> io::Result<(PathBuf, T)> {
     let mut crossed = io::Error::from(io::ErrorKind::CrossesDevices);
-    for (_n, place) in places.iter().enumerate() {
+    for (n, place) in places.iter().enumerate() {
         // As if only the last place were on the file system.
-        #[cfg(debug_assertions)]
-        if _n + 1 < places.len() && std::env::var_os("JDIX_TEST_CROSS_DEVICES").is_some() {
+        if n + 1 < places.len() && test_crosses_devices() {
             continue;
         }
         let to = detached_name(place, name);
