@@ -1432,10 +1432,12 @@ fn is_whole_slice(bytes: &[u8]) -> bool {
                     let sections = segment.sections(LittleEndian, sections)?;
                     inside(segment_range)
                         && sections.iter().all(|section| {
-                            // None if it has no bytes in the file.
-                            (section.file_size(LittleEndian)).is_none_or(|size| {
-                                inside((section.offset(LittleEndian).into(), size))
-                            }) && inside(table(section.reloff, section.nreloc, 8))
+                            // A dSYM file keeps the size of a section whose
+                            // bytes it leaves out, with offset 0.
+                            let offset = u64::from(section.offset(LittleEndian));
+                            let size = section.file_size(LittleEndian);
+                            (offset == 0 || size.is_none_or(|size| inside((offset, size))))
+                                && inside(table(section.reloff, section.nreloc, 8))
                         })
                 }
                 LoadCommandVariant::Symtab(symbols) => {

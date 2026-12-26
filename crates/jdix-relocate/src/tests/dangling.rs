@@ -248,6 +248,32 @@ fn a_foreign_macho_needs_a_signature_only_on_macos() {
     sections[96] = 1; // nsects
     assert!(rewrite(&mut sections).unwrap());
 
+    // With room for it: its size, offset, and relocations.
+    let section = |size: u64, offset: u64, relocations: [u64; 2]| {
+        let mut image = support::macho(&"x".repeat(127), HELLO);
+        image[32..36].copy_from_slice(&0x19u32.to_le_bytes());
+        image[40..184].fill(0);
+        image[96] = 1;
+        image[144..152].copy_from_slice(&size.to_le_bytes());
+        let fields = [offset, 0, relocations[0], relocations[1]];
+        for (field, value) in image[152..168].chunks_mut(4).zip(fields) {
+            field.copy_from_slice(&(value as u32).to_le_bytes());
+        }
+        rewrite(&mut image).unwrap()
+    };
+    let end = support::macho(&"x".repeat(127), HELLO).len() as u64 - 8;
+    // A dSYM file has offset 0 for the sections that it leaves out.
+    for (size, offset, relocations) in [(8, end, [0, 0]), (1 << 40, 0, [0, 0]), (0, 0, [end, 1])] {
+        assert_eq!(
+            section(size, offset, relocations),
+            cfg!(target_os = "macos"),
+            "{size} {offset}"
+        );
+    }
+    for (size, offset, relocations) in [(9, end, [0, 0]), (0, 0, [end, 2])] {
+        assert!(section(size, offset, relocations), "{size} {offset}");
+    }
+
     // Other commands in the place of the first, with their fields, and an
     // empty one up to the next.
     let with = |command: u32, fields: &[u64]| {
