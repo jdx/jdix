@@ -238,15 +238,23 @@ fn only_restores_reuse_what_an_earlier_one_checked() {
     assert!(restore(sharing).is_err());
     repair();
 
-    restore(sharing).unwrap();
-    edit();
-    restore(sharing).unwrap();
     // A build looks itself. So do others, and those that don't rely on a lock.
-    assert!(plan(sharing).is_err());
+    let looks: [&dyn Fn() -> bool; 4] = [
+        &|| plan(sharing).is_err(),
+        &|| restore(sharing.with_present_sources()).is_err(),
+        &|| restore(options.with_checked_objects(&another)).is_err(),
+        &|| restore(options).is_err(),
+    ];
+    for (case, notices) in looks.iter().enumerate() {
+        restore(sharing).unwrap();
+        edit();
+        restore(sharing).unwrap();
+        assert!(notices(), "{case}");
+        repair();
+    }
+    restore(sharing).unwrap();
     edit();
-    assert!(restore(sharing.with_present_sources()).is_err());
-    assert!(restore(options.with_checked_objects(&another)).is_err());
-    assert!(restore(options).is_err());
+    assert!(plan(sharing).is_err());
     // What failed is not known afterwards, and a new object has to be checked.
     for _ in 0..2 {
         assert!(restore(sharing).is_err());
