@@ -1,8 +1,8 @@
 //! Explicit reclamation under one exclusive activity lock. The same-parent
 //! rename commits a single removal. Never replay a list of intended removals.
 use super::{
-    Client, Faults, Inventory, Object, Registry, Root, candidates, history, invalid, inventory,
-    metadata, store, sync_directory,
+    Client, Faults, Inventory, Object, Registry, Root, history, invalid, inventory, metadata,
+    store, sync_directory,
 };
 use crate::gc::{Entry, Plan, Reason, RootKind};
 use journal::Journal;
@@ -213,7 +213,9 @@ impl Registry {
     }
 
     /// What [Self::collect] would remove without a grace period or a limit.
-    /// Removes nothing and leaves the grace history as it is.
+    /// Removes no object and leaves the grace history as it is. It doesn't
+    /// finish an interrupted cleanup as [Self::collect] does first, and fails
+    /// if that left an object detached.
     pub fn preview_collect<'a>(
         &self,
         client: &Client,
@@ -237,8 +239,10 @@ impl Registry {
         };
         let mut faults = Faults::keep();
         let (graph, roots) = observation.snapshot(&inventory, now, &mut faults)?;
-        let plan = observation.judge(graph, &roots, now, 0, candidates, &mut faults)?;
-        let removed = plan.candidate_order().ordered;
+        // Select as [Self::collect] does, so that both check the same objects.
+        let batch = batch(usize::MAX);
+        let plan = observation.judge(graph, &roots, now, 0, &batch, &mut faults)?;
+        let removed = batch(&plan);
         let owned = [RootKind::Foreign, RootKind::Unverifiable].map(|kind| kept(&plan, kind));
         Ok(Collected {
             objects: removed.len(),
