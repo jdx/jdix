@@ -292,6 +292,26 @@ fn names_of_objects_that_are_not_there_change_nothing() {
     assert_eq!(fixture.there(), [ROOT, DEP]);
 }
 
+#[test]
+fn nothing_goes_when_a_failing_object_holds_a_pipe() {
+    let fixture = installed_with(&["(", "type", "directory", ")"]);
+    let object = fixture.path(ROOT);
+    fs::set_permissions(&object, fs::Permissions::from_mode(0o755)).unwrap();
+    let made = std::process::Command::new("mkfifo")
+        .arg(object.join("pipe"))
+        .status();
+    assert!(made.unwrap().success());
+    fs::set_permissions(&object, fs::Permissions::from_mode(0o555)).unwrap();
+    for result in [fixture.collect(1, 0, 10), fixture.preview()] {
+        let error = result.unwrap_err().to_string();
+        assert!(
+            error.contains("pipe") && error.contains("it is not a file"),
+            "{error}"
+        );
+    }
+    assert_eq!(fixture.there(), [ROOT, DEP, LONE]);
+}
+
 const MOUNTED: &str = "TEST_STORE_MOUNTED_OBJECT";
 
 // Runs inside the mount namespace that bwrap sets up.

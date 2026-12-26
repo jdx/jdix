@@ -170,7 +170,8 @@ fn scan(bytes: &[u8], carried: usize, known: &HashSet<Hash>, found: &mut BTreeSe
 
 /// The hashes of `known` that the tree at `path` names in its files or
 /// link targets. Links are read, never followed. With `on`, the mount the
-/// tree is on, a directory or file on another one is an error.
+/// tree is on, a directory or file on another one is an error, and so is
+/// anything that no NAR can hold.
 fn scan_tree(
     path: &Path,
     known: &HashSet<Hash>,
@@ -226,6 +227,9 @@ fn scan_tree(
                 buffer.copy_within(filled - keep..filled, 0);
                 carried = keep;
             }
+        } else if on.is_some() {
+            let error = invalid("it is not a file, a directory or a link");
+            return Err(context(&path, error));
         }
     }
     Ok(found)
