@@ -31,6 +31,33 @@ use std::rc::Rc;
 
 pub(super) const MAGIC: &[u8; 4] = b"BC\xc0\xde";
 
+/// What Clang puts before bitcode for macOS: a magic number, version 0, where
+/// the bitcode starts, its size, and a processor type that says nothing.
+const WRAPPER: usize = 20;
+const WRAPPER_MAGIC: u32 = 0x0b17_c0de;
+/// The wrapped file is filled up with zeros to a multiple of this.
+const WRAPPER_ALIGN: usize = 16;
+
+/// Whether `data` starts with a wrapper around bitcode.
+pub(super) fn is_wrapped(data: &[u8]) -> bool {
+    data.starts_with(&WRAPPER_MAGIC.to_le_bytes())
+}
+
+/// Where the bitcode is in a wrapper like the ones that Clang writes.
+pub(super) fn unwrap(data: &[u8]) -> Option<Range<usize>> {
+    let header = data.first_chunk::<WRAPPER>()?;
+    let word = |i: usize| u32::from_le_bytes(header[i * 4..][..4].try_into().unwrap());
+    let known = [word(0), word(1), word(2), word(4)];
+    (known == [WRAPPER_MAGIC, 0, WRAPPER as u32, u32::MAX]).then_some(())?;
+    let end = WRAPPER.checked_add(word(3).try_into().ok()?)?;
+    let rest = data.get(end..)?;
+    let filled = data.len().is_multiple_of(WRAPPER_ALIGN) && rest.len() < WRAPPER_ALIGN;
+    (filled && rest.iter().all(|byte| *byte == 0)).then_some(())?;
+    data[WRAPPER..end]
+        .starts_with(MAGIC)
+        .then_some(WRAPPER..end)
+}
+
 /// A store path up to the dash after its hash.
 const HEAD: usize = NAME_AT + 1;
 
@@ -44,7 +71,14 @@ pub(super) fn rewrite(data: &mut [u8], paths: &Paths) -> io::Result<bool> {
 /// Rewrite a file of its own like a member of an archive, and clear the hash
 /// of its contents if it changes.
 pub(super) fn rewrite_file(data: &mut [u8], paths: &Paths) -> io::Result<bool> {
-    relocate(data, paths, true)
+    if !is_wrapped(data) {
+        return relocate(data, paths, true);
+    }
+    if scan(data).is_empty() {
+        return Ok(false);
+    }
+    let inner = unwrap(data).ok_or_else(|| unsupported("unsupported wrapper of LLVM bitcode"))?;
+    relocate(&mut data[inner], paths, true)
 }
 
 fn relocate(data: &mut [u8], paths: &Paths, clear: bool) -> io::Result<bool> {

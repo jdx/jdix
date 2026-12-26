@@ -1,5 +1,6 @@
 //! Static libraries: GNU archives of ELF relocatable objects, and BSD
-//! archives of arm64 Mach-O objects as produced by Apple's toolchain.
+//! archives of arm64 Mach-O objects as produced by Apple's toolchain. Both can
+//! hold [bitcode], which has a wrapper in the second kind.
 //! Nothing moves. A path is only rewritten in place, at the same width, in an
 //! object's string literals, so member sizes, header fields, symbol table
 //! offsets and each object's own offsets and relocation records stay valid.
@@ -336,6 +337,14 @@ fn check<S: Source + ?Sized>(archive: &S, first: usize) -> Option<Checked> {
                 if S::SECTIONS == usize::MAX && data.starts_with(bitcode::MAGIC) =>
             {
                 checked.bitcode.push(member.data.clone());
+                continue;
+            }
+            (Kind::Object, Style::Bsd)
+                if S::SECTIONS == usize::MAX && bitcode::is_wrapped(data) =>
+            {
+                let inner = bitcode::unwrap(data)?;
+                let start = member.data.start;
+                checked.bitcode.push(start + inner.start..start + inner.end);
                 continue;
             }
             (Kind::Object, Style::Gnu) => elf_object(data).map(drop)?,

@@ -1,6 +1,6 @@
 //! LLVM bitcode in static archives, written from the published description of
 //! the format, with no compiler output.
-use super::archive::{ROOT, source};
+use super::archive::{ROOT, member, object as macho, source};
 use super::gnu_archive::{elf, gnu, refused};
 use super::large::{object_with, relocated};
 use super::{Paths, Report, Temp, binary, private, private_prefix};
@@ -240,6 +240,25 @@ pub(super) fn object() -> Vec<u8> {
     Module::string(As::Fixed(7), ROOT).visible().bytes()
 }
 
+/// `bitcode` as Clang writes it for macOS.
+pub(super) fn wrap(bitcode: &[u8]) -> Vec<u8> {
+    let header = [0x0b17_c0de, 0, 20, bitcode.len() as u32, u32::MAX];
+    let mut bytes = header.map(u32::to_le_bytes).concat();
+    bytes.extend_from_slice(bitcode);
+    bytes.resize(bytes.len().next_multiple_of(16), 0);
+    bytes
+}
+
+/// An archive as on macOS.
+pub(super) fn bsd(members: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut bytes = b"!<arch>\n".to_vec();
+    member(&mut bytes, b"__.SYMDEF SORTED", &[0; 8]);
+    for (name, data) in members {
+        member(&mut bytes, name.as_bytes(), data);
+    }
+    bytes
+}
+
 /// The bits of `bytes`, each with `width`.
 fn bits_of(bytes: &[u8], width: usize) -> Vec<u8> {
     let bits = bytes
@@ -339,6 +358,108 @@ fn bitcode_strings_relocate_at_every_bit() {
         local_debug: debug.to_vec(),
         ..Module::default()
     });
+}
+
+#[test]
+fn wrapped_bitcode_relocates_in_an_archive_of_macos() {
+    let prefix = private();
+    let paths = Paths::new(prefix.path(), &[source()]).unwrap();
+    let new = |bytes: &[u8]| {
+        let mut bytes = bytes.to_vec();
+        paths.rewrite(&mut bytes).unwrap();
+        bytes
+    };
+    let mut fills = std::collections::BTreeSet::new();
+    for before in 0..32 {
+        let mut module = Module::string(As::Fixed(7), ROOT).visible();
+        module.constants[0].1 = vec![b'x'; before];
+        let [old, expected] = [module.bytes(), module.map(&new).bytes()].map(|b| wrap(&b));
+        fills.insert(old.len() - 20 - module.bytes().len());
+        let none = wrap(&Module::string(As::Fixed(8), "none").bytes());
+        let archive = |bitcode: &[u8], code: &[u8]| {
+            bsd(&[("a.o", bitcode), ("none.o", &none), ("code.o", code)])
+        };
+        let changed = rewritten(prefix.path(), &archive(&old, &macho(ROOT))).unwrap();
+        assert!(changed == archive(&expected, &new(&macho(ROOT))));
+
+        // A file of its own as well, which loses its hash.
+        module.hashes = vec![HASH.to_vec()];
+        let mut expected = module.map(&new);
+        expected.cleared = true;
+        let mut bytes = wrap(&module.bytes());
+        binary::rewrite(&mut bytes, &paths, &mut Report::default()).unwrap();
+        assert!(bytes == wrap(&expected.bytes()));
+    }
+    assert_eq!(Vec::from_iter(fills), [0, 4, 8, 12]);
+}
+
+#[test]
+fn any_other_wrapper_is_refused_with_a_path() {
+    let bitcode = object();
+    let good = wrap(&bitcode);
+    let word = |at: usize, value: u32| {
+        let mut bytes = good.clone();
+        bytes[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        bytes
+    };
+    let size = bitcode.len() as u32;
+    let mut long = good.clone();
+    long.extend_from_slice(&[0; 16]);
+    // Room for a tail that isn't zeros.
+    let padded = (0..4)
+        .map(|n| [&bitcode[..], &vec![0; n * 4]].concat())
+        .find(|bytes| wrap(bytes).len() > 20 + bytes.len())
+        .unwrap();
+    let mut tail = wrap(&padded);
+    *tail.last_mut().unwrap() = 1;
+    let mut inner = good.clone();
+    inner[20] = b'X';
+    let cases = [
+        ("version", word(4, 1)),
+        ("offset", word(8, 24)),
+        ("offset before the header's end", word(8, 0)),
+        ("size too small", word(12, size - 16)),
+        ("size one word short", word(12, size - 4)),
+        ("size past the end", word(12, size + 16)),
+        ("largest size", word(12, u32::MAX)),
+        ("no size", word(12, 0)),
+        ("processor type", word(16, 0x0100_000c)),
+        ("longer tail", long),
+        ("tail", tail),
+        ("no bitcode", inner),
+        ("two wrappers", wrap(&good)),
+        ("cut", good[..good.len() - 4].to_vec()),
+    ];
+    let prefix = private();
+    let paths = Paths::new(prefix.path(), &[source()]).unwrap();
+    let relocate = |bytes: &[u8]| {
+        let mut new = bytes.to_vec();
+        let result = binary::rewrite(&mut new, &paths, &mut Report::default());
+        result.map(|_| new).map_err(|error| error.kind())
+    };
+    assert!(relocate(&good).is_ok());
+    for (case, bytes) in cases {
+        assert_eq!(relocate(&bytes), Err(ErrorKind::Unsupported), "{case}");
+        refused(case, bsd(&[("a.o", &bytes)]));
+    }
+
+    // Without a path, nothing in it matters.
+    let none = Module::string(As::Fixed(8), "none").bytes();
+    let mut other = wrap(&none);
+    other[4] = 1;
+    for bytes in [wrap(&none), other, good[..8].to_vec()] {
+        assert_eq!(relocate(&bytes), Ok(bytes.clone()));
+    }
+
+    // Each kind of archive has its own form, and none has a hash.
+    refused("bitcode without a wrapper", bsd(&[("a.o", &bitcode)]));
+    refused("a wrapper in a GNU archive", gnu(&[("a.o", good.clone())]));
+    let module = Module {
+        hashes: vec![HASH.to_vec()],
+        ..Module::default()
+    };
+    let hash = wrap(&module.visible().bytes());
+    refused("a hash", bsd(&[("a.o", &hash)]));
 }
 
 #[test]
@@ -707,6 +828,7 @@ proptest! {
         edits in prop::collection::vec((any::<prop::sample::Index>(), any::<u8>()), 0..4),
         cut in prop::option::weighted(0.2, any::<prop::sample::Index>()),
         alone: bool,
+        wrapped: bool,
     ) {
         let mut module = Module::string(As::Fixed(7), &format!("{ROOT}:{OTHER}")).visible();
         module.debug.push(OTHER.into());
@@ -714,6 +836,9 @@ proptest! {
         module.local_debug = module.debug.clone();
         module.hashes = Vec::from_iter(alone.then(|| HASH.to_vec()));
         let mut bytes = module.bytes();
+        if wrapped {
+            bytes = wrap(&bytes);
+        }
         for (at, bit) in edits {
             let at = at.index(bytes.len());
             bytes[at] ^= 1 << (bit % 8);
@@ -732,7 +857,10 @@ proptest! {
             return Ok(());
         }
         // Another member keeps a path that a search for bytes finds.
-        let archive = gnu(&[("a.o", bytes.clone()), ("b.o", elf(ROOT, b""))]);
+        let archive = match wrapped {
+            true => bsd(&[("a.o", &bytes), ("b.o", &macho(ROOT))]),
+            false => gnu(&[("a.o", bytes.clone()), ("b.o", elf(ROOT, b""))]),
+        };
         if let Ok(new) = rewritten(private().path(), &archive) {
             prop_assert_eq!(new.len(), archive.len());
             for width in [7, 8] {
