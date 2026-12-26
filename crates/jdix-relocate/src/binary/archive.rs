@@ -573,6 +573,13 @@ fn is_text(bytes: &[u8]) -> bool {
         .is_ok_and(|text| text.chars().all(|c| c.is_whitespace() || !c.is_control()))
 }
 
+/// Whether bytes are absolute paths with a NUL between them, as glibc's
+/// loader has its default directories in one array. A table beside it has
+/// their lengths, which a rewrite keeps.
+fn is_path_list(bytes: &[u8]) -> bool {
+    (bytes.split(|&b| b == 0)).all(|path| path.starts_with(b"/") && is_text(path))
+}
+
 /// Whether a section holds read-only constants of any type and size.
 fn is_constants<S: SectionHeader<Endian = LE>>(section: &S) -> bool {
     section.sh_type(LE) == elf::SHT_PROGBITS
@@ -597,7 +604,8 @@ pub(super) fn written(machine: elf::Machine, kind: elf::RelocationType) -> usize
 
 // The character arrays with a store reference in the sections of constants, by
 // section and sorted by start. The array is all the bytes of an object symbol:
-// text that may end in NULs, but need not. No other symbol may share some of
+// text that may end in NULs, but need not, or a list of absolute paths that
+// each end in NUL. No other symbol may share some of
 // its bytes, and no relocation may write to them. The names Clang gives to the
 // first value of a local array are refused, because code only ever copies such
 // an array, often in parts that hold some of its text themselves. This reads the symbols and
@@ -700,7 +708,8 @@ fn text_arrays<H: FileHeader<Endian = LE>>(
         let bytes = data.get(start..end)?;
         *unread = unread.checked_sub(bytes.len())?;
         let last = bytes.iter().rposition(|&b| b != 0)?;
-        is_text(&bytes[..=last]).then_some(())?;
+        let text = &bytes[..=last];
+        (is_text(text) || last + 1 < bytes.len() && is_path_list(text)).then_some(())?;
         found.entry(index).or_default().push(start..end);
     }
     Some(found)

@@ -167,6 +167,9 @@ fn archive_arrays_are_rewritten_in_place() {
     accepted("padded with NULs", |path| {
         Object::new(&format!("{path}\0\0\0\0\0\0\0\0"))
     });
+    accepted("a list of paths", |path| {
+        Object::new(&format!("{path}/lib/\0/usr/lib/\0{path}/libgcc/\0"))
+    });
     accepted("32-bit", |path| Object {
         wide: false,
         ..Object::new(&format!("{path}/share\0"))
@@ -301,6 +304,17 @@ fn archive_arrays_with_anything_else_are_refused() {
         o.add(ROOT.as_bytes());
         o.symbols.pop();
     });
+
+    for list in [
+        format!("{ROOT}/lib\0lib\0"),
+        format!("lib\0{ROOT}/lib\0"),
+        format!("{ROOT}/lib\0\0/usr/lib\0"),
+        format!("{ROOT}/lib\0/usr/lib"),
+        format!("{ROOT}/lib\0/\x01\0"),
+        format!("{ROOT}/lib\0/usr/lib\0\x08\0"),
+    ] {
+        refused("not a list of paths", Object::new(&list).library());
+    }
 
     // The next array continues a name that has no final NUL.
     let mut object = Object::new(ROOT);
