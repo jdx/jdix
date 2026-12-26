@@ -949,7 +949,20 @@ fn a_link_to_a_changed_package_beside_its_recorded_hash_is_refused() {
             relocated(Some(other), &package("/usr"), &target).unwrap();
         }
     }
-    for target in ["1/missing", "missing", "/etc/some.nupkg"] {
+    for target in [
+        "1/missing",
+        "missing",
+        "/etc/some.nupkg",
+        "../../../../../etc/some.nupkg",
+    ] {
         relocated(Some(".nupkg.metadata"), &changed, target).unwrap();
     }
+    // A package that is too large to read whole never changes.
+    let large = |package: &Zip| {
+        crate::tree::with_input_limit(package.build().len() as u64 - 1, || {
+            relocated(Some(".nupkg.metadata"), package, &format!("1/{name}"))
+        })
+    };
+    large(&package("/usr")).unwrap();
+    large(&changed).unwrap_err();
 }

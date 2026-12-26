@@ -1201,7 +1201,8 @@ fn check_linked_package(
         path.extension()
             .is_some_and(|extension| extension.eq_ignore_ascii_case("nupkg"))
     };
-    if depth == 0 || !is_package(link) {
+    // Renaming the store refuses to change a package.
+    if depth == 0 || paths.renames_store() || !is_package(link) {
         return Ok(());
     }
     let Err(refused) = check_package_folder(link) else {
@@ -1213,8 +1214,7 @@ fn check_linked_package(
         Ok(None) => return Ok(()),
         // Nothing outside the store changes. Anywhere else it isn't known.
         Err(e) if e.kind() == ErrorKind::Unsupported => {
-            let target = fs::read_link(link)?;
-            let outside = target.is_absolute() && !target.starts_with("/nix/store");
+            let outside = paths.leaves_store(&fs::read_link(link)?, depth);
             return if outside { Ok(()) } else { Err(refused) };
         }
         Err(e) => return Err(e),
@@ -1222,6 +1222,10 @@ fn check_linked_package(
     // Without the `/` that is at the end if the object itself is the package.
     let package: PathBuf = package.components().collect();
     let meta = package.symlink_metadata()?;
+    // The copy of a larger archive refuses to change it.
+    if meta.is_file() && meta.len() > input_limit() {
+        return Ok(());
+    }
     if meta.is_file() && !paths.rewrite(&mut read_file(&package, input_limit())?)? {
         return Ok(());
     }

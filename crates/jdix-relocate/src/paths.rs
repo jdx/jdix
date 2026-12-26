@@ -944,6 +944,13 @@ impl Paths {
         Ok(target.into())
     }
 
+    /// Whether [Self::link] accepts `target` as one outside the store.
+    pub(super) fn leaves_store(&self, target: &Path, depth: usize) -> bool {
+        self.link(target, depth).is_ok()
+            && (resolve_climbing(target, depth).is_some()
+                || target.is_absolute() && !target.starts_with(STORE))
+    }
+
     /// A relative link that climbs to the store directory and continues into
     /// another object, as signed, with the object's name at `offset`. It
     /// stays relative: relocated objects are siblings too, so only the name
