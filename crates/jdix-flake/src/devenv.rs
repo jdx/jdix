@@ -993,7 +993,20 @@ fn capture_flake(
     };
 
     let identity = format!("devenv-v2:{}", closure.drv_path);
-    let runtime = session.runtime(&identity)?;
+    let runtime = match session.free_runtime(&identity)? {
+        Some(runtime) => runtime,
+        None => {
+            // Another command builds. A finished shell needs nothing of that.
+            if let Some(captured) = finished(&session.root, &identity, &closure.drv_path) {
+                let work = session.root.join("local").join(shell_build(closure));
+                let usage = shell_usage(flake, closure);
+                usage.note_opened_unlocked(&session.root, &work, &*session.report);
+                session.maybe_auto_gc();
+                return Ok((with_origin(captured), evaluation.flake));
+            }
+            session.runtime(&identity)?
+        }
+    };
     let saved = runtime
         .read::<Kept<Captured>>()?
         .filter(|saved| kept(&session.root, &saved.captured.prefix, &closure.drv_path));
@@ -1050,13 +1063,27 @@ fn capture_flake(
     Ok((captured, evaluation.flake))
 }
 
+/// The recorded capture of `drv_path`, if it is current and all there. The caller has
+/// no lock on the records, so this holds the prefix first, and only then reads which
+/// one it is: from there on, no collection removes it or what it shares.
+fn finished(root: &Path, identity: &str, drv_path: &str) -> Option<Captured> {
+    let read = || Runtime::read_in::<Kept<Captured>>(root, identity).ok()?;
+    let prefix = Prefix::try_existing(root, &read()?.captured.prefix)?;
+    let saved = read()?;
+    let current = saved.captured.prefix == prefix.id()
+        && saved.transform_version == jdix_relocate::TRANSFORM_VERSION
+        && holds(root, &prefix, drv_path);
+    current.then_some(saved.captured)
+}
+
 /// Whether kept prefix `id` still holds the capture of `drv_path`, and what it
 /// shares is in its place. After `store gc` removes a prefix, a later one can
 /// reuse its id.
 fn kept(root: &Path, id: &str, drv_path: &str) -> bool {
-    let Some(prefix) = Prefix::existing(root, id) else {
-        return false;
-    };
+    Prefix::existing(root, id).is_some_and(|prefix| holds(root, &prefix, drv_path))
+}
+
+fn holds(root: &Path, prefix: &Prefix, drv_path: &str) -> bool {
     fs::read(prefix.dir.join(MARKER))
         .ok()
         .and_then(|bytes| serde_json::from_slice::<Marker>(&bytes).ok())

@@ -89,16 +89,58 @@ pub(crate) fn hold(dir: &Path) -> io::Result<()> {
     hold_opened(dir, File::open(dir)?)
 }
 
+/// [hold] if the prefix is `usable` once it is locked. Otherwise it is NotFound and not
+/// held. With `try_only`, it is an error if `store gc` has it now.
+pub(crate) fn hold_if(dir: &Path, try_only: bool, usable: impl Fn() -> bool) -> io::Result<()> {
+    let operation = match try_only {
+        true => FlockOperation::NonBlockingLockShared,
+        false => FlockOperation::LockShared,
+    };
+    hold_with(dir, File::open(dir)?, operation, usable)
+}
+
 fn hold_opened(dir: &Path, file: File) -> io::Result<()> {
-    rustix::fs::flock(&file, FlockOperation::LockShared)?;
-    let (held, now) = (file.metadata()?, dir.symlink_metadata()?);
-    if (held.dev(), held.ino()) != (now.dev(), now.ino()) {
-        return Err(io::ErrorKind::NotFound.into());
+    hold_with(dir, file, FlockOperation::LockShared, || true)
+}
+
+fn hold_with(
+    dir: &Path,
+    file: File,
+    operation: FlockOperation,
+    usable: impl Fn() -> bool,
+) -> io::Result<()> {
+    rustix::fs::flock(&file, operation)?;
+    let same = || -> io::Result<bool> {
+        let (held, now) = (file.metadata()?, dir.symlink_metadata()?);
+        Ok((held.dev(), held.ino()) == (now.dev(), now.ino()))
+    };
+    let checked = match same() {
+        Ok(true) if usable() => Ok(()),
+        Ok(_) => Err(io::ErrorKind::NotFound.into()),
+        Err(err) => Err(err),
+    };
+    if checked.is_err() {
+        // Closing it is not enough, see [store_lock].
+        let _ = rustix::fs::flock(&file, FlockOperation::Unlock);
+        return checked;
     }
     HELD.lock()
         .unwrap_or_else(PoisonError::into_inner)
         .push((dir.to_owned(), file));
     Ok(())
+}
+
+/// Stop holding `dir`, as if this process had ended.
+#[cfg(test)]
+pub(crate) fn forget_held(dir: &Path) {
+    let mut held = HELD.lock().unwrap_or_else(PoisonError::into_inner);
+    held.retain(|(held, file)| {
+        let other = held != dir;
+        if !other {
+            rustix::fs::flock(file, FlockOperation::Unlock).unwrap();
+        }
+        other
+    });
 }
 
 /// The prefixes this process holds. Before it execs a program, a CLI can
@@ -136,15 +178,20 @@ pub fn hold_prefixes(dirs: &[PathBuf]) -> io::Result<()> {
 /// child would keep it for a moment, and the next collection step, which
 /// never waits, would take the store or the prefix for busy.
 pub(crate) fn store_lock(root: &Path, operation: FlockOperation) -> io::Result<FileLock> {
-    let file = File::options()
+    let file = store_lock_file(root)?;
+    rustix::fs::flock(&file, operation)?;
+    Ok(FileLock::held(file))
+}
+
+/// The file of [store_lock], not locked yet.
+pub(crate) fn store_lock_file(root: &Path) -> io::Result<File> {
+    File::options()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
         .mode(0o600)
-        .open(root.join("gc.lock"))?;
-    rustix::fs::flock(&file, operation)?;
-    Ok(FileLock::held(file))
+        .open(root.join("gc.lock"))
 }
 
 fn roots_dir(root: &Path) -> Result<PathBuf> {
@@ -1054,7 +1101,7 @@ pub fn auto_gc_store(
     policy: &AutoGcPolicy,
     force_interval: bool,
 ) -> Result<jdix_store::gc::AutoGcReport> {
-    auto_gc_store_with(root, policy, force_interval, |_| {})
+    auto_gc_store_with(root, policy, force_interval, |_| {}, None)
 }
 
 /// [auto_gc_store], which tells `left` why it could not remove the metadata of
@@ -1064,6 +1111,7 @@ pub(crate) fn auto_gc_store_with(
     policy: &AutoGcPolicy,
     force_interval: bool,
     left: impl FnOnce(&Error),
+    patience: Option<&crate::waiting::Patience<'_>>,
 ) -> Result<jdix_store::gc::AutoGcReport> {
     if !policy.enabled {
         return Ok(jdix_store::gc::AutoGcReport {
@@ -1076,27 +1124,17 @@ pub(crate) fn auto_gc_store_with(
     if !runtime_store.is_dir() {
         return Ok(jdix_store::gc::AutoGcReport::default());
     }
-    let runtime_lock = match File::options()
-        .read(true)
-        .custom_flags((rustix::fs::OFlags::DIRECTORY | rustix::fs::OFlags::NOFOLLOW).bits() as i32)
-        .open(&runtime_dir)
-    {
-        Ok(file) => file,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+    let runtime = match crate::realise::Runtime::lock_within(root, patience) {
+        Err(_) if !runtime_dir.is_dir() => {
             return Ok(jdix_store::gc::AutoGcReport::default());
         }
-        Err(err) => return Err(err.into()),
+        runtime => runtime?,
     };
-    let _runtime = match rustix::fs::flock(&runtime_lock, FlockOperation::NonBlockingLockExclusive)
-    {
-        Ok(()) => FileLock::held(runtime_lock),
-        Err(rustix::io::Errno::WOULDBLOCK) => {
-            return Ok(jdix_store::gc::AutoGcReport {
-                skipped_busy: true,
-                ..jdix_store::gc::AutoGcReport::default()
-            });
-        }
-        Err(err) => return Err(io::Error::from(err).into()),
+    let Some(_runtime) = runtime else {
+        return Ok(jdix_store::gc::AutoGcReport {
+            skipped_busy: true,
+            ..jdix_store::gc::AutoGcReport::default()
+        });
     };
 
     let store_policy = jdix_store::gc::AutoGcPolicy {

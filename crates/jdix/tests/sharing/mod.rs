@@ -45,7 +45,15 @@ pub(crate) fn fixture(script: &str) -> Option<Fixture> {
     fs::write(fx.flake.join("script"), script).unwrap();
     // By that name, busybox also runs its other programs.
     let busybox = Node::File(shell.clone(), true);
-    let bin = Node::Dir(vec![("busybox", busybox), ("sh", Node::File(shell, true))]);
+    #[cfg_attr(target_os = "linux", expect(unused_mut))]
+    let mut bin = vec![("busybox", busybox), ("sh", Node::File(shell, true))];
+    // There it is only a shell.
+    #[cfg(target_os = "macos")]
+    for name in ["mkdir", "chmod"] {
+        let program = crate::signed_copy(&format!("/bin/{name}"));
+        bin.insert(1, (name, Node::File(program, true)));
+    }
+    let bin = Node::Dir(bin);
     let data = Node::File(b"data\n".to_vec(), false);
     fx.publish(
         "sh",
@@ -435,7 +443,7 @@ fn a_record_without_shared_objects_uses_none() {
 }
 
 /// The record of the one local build.
-fn record(fx: &Fixture) -> PathBuf {
+pub(crate) fn record(fx: &Fixture) -> PathBuf {
     let entries = fs::read_dir(fx.root.join("runtime")).unwrap();
     let mut paths = entries.map(|entry| entry.unwrap().path());
     paths

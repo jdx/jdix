@@ -98,6 +98,17 @@ fn checkouts_with_the_same_files_have_a_note_each() {
     assert_eq!(works(&fx), [&*work]);
     assert_eq!(notes(&work).len(), 2);
     assert!(is_old(&first));
+
+    // Also while another command builds, which holds this.
+    let second = notes(&work).into_iter().find(|note| *note != first);
+    fs::remove_file(second.unwrap()).unwrap();
+    let runtime = fs::File::open(fx.root.join("runtime")).unwrap();
+    runtime.lock().unwrap();
+    let out = command(&fx, "local").current_dir(&other).output().unwrap();
+    assert_eq!(text(&out), "first\n");
+    assert_eq!(notes(&work).len(), 2);
+    assert!(is_old(&first));
+    runtime.unlock().unwrap();
 }
 
 /// As jdix 1.5 and earlier leave a build.
@@ -644,6 +655,16 @@ fn a_development_shell_notes_each_use() {
     assert_eq!(works(&fx), [&*work]);
     assert_eq!(notes(&work), [&*note]);
     assert!(!is_old(&note));
+
+    // Also while another command builds, which holds this.
+    age(&note);
+    fs::remove_file(work.join("opened")).unwrap();
+    let runtime = fs::File::open(fx.root.join("runtime")).unwrap();
+    runtime.lock().unwrap();
+    assert_success(&shell());
+    assert_eq!(notes(&work), [&*note]);
+    assert!(!is_old(&note) && work.join("opened").is_file());
+    runtime.unlock().unwrap();
 }
 
 #[cfg(target_os = "linux")]
@@ -785,12 +806,17 @@ fn replaced_development_shells_go() {
         edit(&fx, text);
         shell_inputs(&fx)
     });
-    // A shell that is being set up holds this from the start to the end.
-    let runtime = fs::File::open(fx.root.join("runtime")).unwrap();
-    runtime.lock().unwrap();
-    gc(&fx, &[]);
-    assert!(shells.iter().all(|shell| shell.exists()));
-    runtime.unlock().unwrap();
+    // A shell that is being set up holds this from the start to the end. The collection
+    // leaves the shells alone once it has waited long enough, here not at all.
+    #[cfg(debug_assertions)]
+    {
+        let runtime = fs::File::open(fx.root.join("runtime")).unwrap();
+        runtime.lock().unwrap();
+        let mut command = fx.jdix();
+        let command = command.args(["store", "gc"]);
+        assert_success(&command.env("JDIX_TEST_GC_WAITS", "0").output().unwrap());
+        assert!(shells.iter().all(|shell| shell.exists()));
+    }
 
     let (_, dry) = gc(&fx, &["--dry-run", "-v"]);
     for (n, shell) in shells.iter().enumerate() {

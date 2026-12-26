@@ -2478,8 +2478,16 @@ fn a_publication_keeps_to_the_entry_limit_it_is_given() {
     let digest: [u8; 32] = Sha256::digest(&bytes).into();
     let name = format!("{}-demo-src", "0".repeat(32));
     // The root, a directory and a file.
-    let publish =
-        |most| publish_verified_nar(&store, &name, &*bytes, (bytes.len(), digest), true, most);
+    let publish = |most| {
+        publish_verified_nar(
+            &store,
+            &name,
+            &*bytes,
+            (bytes.len(), digest),
+            Keep::Verbatim,
+            most,
+        )
+    };
     assert!(publish(2).unwrap_err().to_string().contains("entry limit"));
     assert!(!store.join(&name).exists());
     publish(3).unwrap();

@@ -1088,6 +1088,17 @@ later ends the protection, as killing a jdix that holds its own locks would. Cre
 shared; collection holds it exclusively while it picks, and skips any prefix it cannot
 lock exclusively without waiting.
 
+Builds, downloads and relocations take an exclusive `flock` on `<root>/runtime`, one at a
+time. A command that finds it taken first looks for a finished result without it. It
+takes the shared lock on the prefix, reads the record that names the prefix after that,
+and makes every check that it would make with the lock. It writes nothing but the date of
+the prefix. The prefix lock keeps the prefix, and with it the list of the shared files that
+it uses, so collection keeps those too. The signed objects and the directory of a local
+build are only needed for the check. If one is removed or replaced meanwhile, or
+anything else is missing or different, the command waits for the lock and starts
+again. As it leaves no note of its use in the directory of a local build, collection
+can keep one build too many until the next command leaves one.
+
 ## `nix.conf`
 
 jdix reads, in order (later wins, as upstream), and never writes:
