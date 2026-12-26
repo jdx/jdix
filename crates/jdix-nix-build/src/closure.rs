@@ -2048,9 +2048,9 @@ impl<T: CacheTransport> Cache<'_, T> {
             return Ok(());
         }
         if !self.probe(path)? {
-            return Err(Unsupported(format!(
+            return Err(Unsupported(self.explain(format!(
                 "source {path} of {drv} is not in the binary cache"
-            )));
+            ))));
         }
         if !self.objects.contains_key(path) {
             cached.push(path.to_owned());
@@ -2068,9 +2068,9 @@ impl<T: CacheTransport> Cache<'_, T> {
         if let Some(shell) = shell {
             let shell_object = format!("{STORE}{}", object_name(shell)?);
             if !self.probe(&shell_object)? {
-                return Err(Unsupported(format!(
+                return Err(Unsupported(self.explain(format!(
                     "sandbox /bin/sh: {shell} is not in the binary cache"
-                )));
+                ))));
             }
             cached_sources.push(shell_object);
         }
@@ -2314,6 +2314,15 @@ impl<T: CacheTransport> Cache<'_, T> {
             return Ok(());
         }
         self.install_many(&[path])
+    }
+
+    /// [Self::install], but false if that needs a wrong fixed output. Then the cache is
+    /// treated as if it didn't have `path`.
+    fn install_unless_refused(&mut self, path: &str) -> Result<bool, BuildError> {
+        match self.install(path) {
+            Err(_) if self.refused.contains_key(path) => Ok(false),
+            result => result.map(|()| true),
+        }
     }
 
     fn install_many(&mut self, paths: &[&str]) -> Result<(), BuildError> {

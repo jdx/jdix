@@ -10,7 +10,7 @@
 //!
 //! jdix 1.5 and earlier don't look at this directory.
 use crate::Result;
-use jdix_store::{Client, MAX_NARINFO_SIZE};
+use jdix_store::{Client, MAX_NARINFO_SIZE, Present};
 use std::collections::BTreeSet;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
@@ -85,13 +85,16 @@ impl Narinfos {
     }
 
     /// Keep those of `narinfos` that `client` trusts and whose objects are in
-    /// the store. The caller holds the lock of the runtime directory.
+    /// the store with the contents they sign. Caches can have several builds of one
+    /// path, and the narinfo of another one would be of no use offline, but replace
+    /// the right one. The caller holds the lock of the runtime directory.
     pub(crate) fn keep<'a>(
         &self,
         client: &Client,
         narinfos: impl IntoIterator<Item = (&'a str, &'a [u8])>,
     ) -> Result<()> {
         let mut new = Vec::new();
+        let mut store = None;
         for (key, bytes) in narinfos {
             let Some(text) = std::str::from_utf8(bytes).ok().and_then(known_fields) else {
                 continue;
@@ -105,9 +108,12 @@ impl Narinfos {
             if kept.is_some_and(|kept| same_lines(&kept, wanted)) {
                 continue;
             }
+            if store.is_none() {
+                store = Some(self.store.canonicalize()?);
+            }
+            let present = Present::new(store.as_deref().unwrap_or(&self.store));
             // Its own signatures have to do, whatever the kept ones say.
-            let object = client.check_narinfo(key, &text).ok().flatten();
-            if object.is_some_and(|object| self.has(&object)) {
+            if present.narinfo(client, key, &text).is_ok() {
                 let both =
                     both.filter(|both| matches!(client.check_narinfo(key, both), Ok(Some(_))));
                 new.push((key, both.unwrap_or(text)));
@@ -353,6 +359,29 @@ mod tests {
         assert!(narinfos.dir.is_symlink());
     }
 
+    /// The SHA-256 and the size of the NAR of an empty directory.
+    const EMPTY: (&str, u64) = ("0sjjj9z1dhilhpc8pq4154czrb79z9cm044jvn75kxcjv6v5l2m5", 96);
+    const EMPTY_HEX: &str = "a50a5ab6d992f5598edd92105059fae9acfc192981e08bd88534c2167e92526a";
+
+    /// Give the directory `object` the mode and time that installed ones have.
+    fn seal(object: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+        let time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1);
+        File::open(object).unwrap().set_modified(time).unwrap();
+        fs::set_permissions(object, fs::Permissions::from_mode(0o555)).unwrap();
+    }
+
+    /// Put an empty directory at the path that [signed] has for `hash`.
+    fn install(narinfos: &Narinfos, hash: &str) -> PathBuf {
+        for dir in [narinfos.store.parent().unwrap(), &narinfos.store] {
+            crate::fs::private_dir(dir).unwrap();
+        }
+        let object = narinfos.store.join(format!("{hash}-new"));
+        fs::create_dir(&object).unwrap();
+        seal(&object);
+        object
+    }
+
     /// A client, and a narinfo that it trusts for each of `hashes`, by key.
     fn signed(hashes: &[&str]) -> (Client, Vec<(String, String)>) {
         signed_by(7, hashes)
@@ -366,13 +395,13 @@ mod tests {
         let secret = SigningKey::from_bytes(&[secret; 32]);
         let public = BASE64_STANDARD.encode(secret.verifying_key().as_bytes());
         let client = Client::with_keys(&[&format!("{name}:{public}")]).unwrap();
-        let nar = "0".repeat(52);
+        let (nar, size) = EMPTY;
         let narinfo = |hash: &&str| {
             let path = format!("/nix/store/{hash}-new");
-            let signature = secret.sign(format!("1;{path};sha256:{nar};1;").as_bytes());
+            let signature = secret.sign(format!("1;{path};sha256:{nar};{size};").as_bytes());
             let text = format!(
                 "StorePath: {path}\nURL: nar/{nar}.nar\nCompression: none\nFileHash: sha256:{nar}\nFileSize: 1\n\
-                 NarHash: sha256:{nar}\nNarSize: 1\nReferences: \nSig: {name}:{}\n",
+                 NarHash: sha256:{nar}\nNarSize: {size}\nReferences: \nSig: {name}:{}\n",
                 BASE64_STANDARD.encode(signature.to_bytes())
             );
             (format!("{hash}.narinfo"), text)
@@ -391,8 +420,8 @@ mod tests {
         let (hash, big) = ("0".repeat(32), "1".repeat(32));
         let (client, all) = signed(&[&hash]);
         let (key, text) = all[0].clone();
-        fs::create_dir_all(narinfos.store.join(format!("{hash}-new"))).unwrap();
-        fs::create_dir_all(narinfos.store.join(format!("{big}-big"))).unwrap();
+        install(&narinfos, &hash);
+        fs::create_dir(narinfos.store.join(format!("{big}-big"))).unwrap();
         crate::fs::private_dir(&narinfos.dir).unwrap();
         let big = narinfos.dir.join(format!("{big}.narinfo"));
         File::create(&big).unwrap().set_len(MAX_TOTAL).unwrap();
@@ -414,7 +443,7 @@ mod tests {
         let hashes = ["0", "1", "2"].map(|digit| digit.repeat(32));
         let (client, all) = signed(&hashes.each_ref().map(|hash| &**hash));
         for hash in &hashes {
-            fs::create_dir_all(narinfos.store.join(format!("{hash}-new"))).unwrap();
+            install(&narinfos, hash);
         }
         narinfos.keep(&client, bytes(&all[1..])).unwrap();
         let read = |at: usize| narinfos.read(&client, &all[at].0);
@@ -436,7 +465,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let narinfos = Narinfos::new(root.path());
         let hash = "0".repeat(32);
-        fs::create_dir_all(narinfos.store.join(format!("{hash}-new"))).unwrap();
+        install(&narinfos, &hash);
         let (first, one) = signed_by(7, &[&hash]);
         let (second, two) = signed_by(8, &[&hash]);
         let key = &one[0].0;
@@ -452,8 +481,8 @@ mod tests {
         narinfos.keep(&second, bytes(&two)).unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), before);
         // Another spelling of the same fields doesn't matter.
-        let zeros = |digits| format!("NarHash: sha256:{}", "0".repeat(digits));
-        let hex = two[0].1.replace(&zeros(52), &zeros(64));
+        let nar_hash = |hash| format!("NarHash: sha256:{hash}");
+        let hex = two[0].1.replace(&nar_hash(EMPTY.0), &nar_hash(EMPTY_HEX));
         assert_ne!(hex, two[0].1);
         for (kept, client, new) in [(&one[0].1, &second, &hex), (&hex, &first, &one[0].1)] {
             fs::write(&path, kept).unwrap();
@@ -469,7 +498,7 @@ mod tests {
         assert_eq!(fs::read_to_string(&path).unwrap(), before);
         // Other contents have other signatures, and one that somebody put there
         // counts for nobody.
-        let other = one[0].1.replace("NarSize: 1", "NarSize: 2");
+        let other = one[0].1.replace("NarSize: ", "NarSize: 2");
         fs::write(&path, &other).unwrap();
         narinfos.keep(&second, bytes(&two)).unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), two[0].1);
@@ -489,6 +518,37 @@ mod tests {
         assert_eq!(
             fs::read_to_string(&path).unwrap().matches("Sig: ").count(),
             16
+        );
+    }
+
+    /// What the store has decides, not which narinfo came last.
+    #[test]
+    fn the_metadata_of_another_build_is_not_kept() {
+        let root = tempfile::tempdir().unwrap();
+        let narinfos = Narinfos::new(root.path());
+        let hash = "0".repeat(32);
+        let (client, all) = signed(&[&hash]);
+        let key = &all[0].0;
+        let object = install(&narinfos, &hash);
+        fs::remove_dir(&object).unwrap();
+        fs::create_dir(&object).unwrap();
+        fs::create_dir(object.join("other")).unwrap();
+        seal(&object.join("other"));
+        seal(&object);
+        narinfos.keep(&client, bytes(&all)).unwrap();
+        assert!(!narinfos.dir.join(key).exists());
+        // One for the object that is there stays.
+        crate::fs::private_dir(&narinfos.dir).unwrap();
+        fs::write(narinfos.dir.join(key), "right").unwrap();
+        narinfos.keep(&client, bytes(&all)).unwrap();
+        assert_eq!(fs::read(narinfos.dir.join(key)).unwrap(), b"right");
+        fs::set_permissions(&object, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        fs::remove_dir(object.join("other")).unwrap();
+        seal(&object);
+        narinfos.keep(&client, bytes(&all)).unwrap();
+        assert_eq!(
+            narinfos.read(&client, key).unwrap().as_ref(),
+            Some(&all[0].1)
         );
     }
 

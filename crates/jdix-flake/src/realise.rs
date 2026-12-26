@@ -2095,7 +2095,7 @@ impl Session {
         let fixed = is_fixed_output(closure, name);
         let mut refused = None;
         // Whether to ask the caches again if its source fails.
-        let mut again = false;
+        let mut again = Again::No;
         // What was built or downloaded here comes before any cache.
         let finished = fixed && substituted.is_none() && {
             let key = self.local_key(flake, closure, name)?;
@@ -2104,7 +2104,7 @@ impl Session {
                 || self.earlier(flake)?.may_have(&logical)
         };
         if finished {
-            again = true;
+            again = Again::First;
         } else if substituted.is_none() {
             let task = Task::start(format!("substituting {}", short_name(&logical)));
             let shortcut = match fixed {
@@ -2122,7 +2122,9 @@ impl Session {
             );
             let failure = shortcut.map(|shortcut| shortcut.failure());
             let failure = failure.unwrap_or_default();
-            again = failure.reason.is_some();
+            if failure.reason.is_some() {
+                again = Again::Second;
+            }
             refused = failure.reason;
             substituted = match result {
                 // Whatever needs a wrong fixed output is built, with the right one.
@@ -2135,7 +2137,7 @@ impl Session {
             };
             fresh = substituted.is_some();
             if let Some(reason) = refused.as_ref().filter(|_| !fresh) {
-                self.warn_refused(&logical, reason, !again || failure.new);
+                self.warn_refused(&logical, reason, again == Again::No || failure.new);
             }
             // A miss is not a failure: the build below takes over.
             task.finish();
@@ -2221,20 +2223,22 @@ impl Session {
         Ok(path)
     }
 
-    /// The source of the fixed output `logical` failed. If `again`, give the caches their
-    /// usual attempts, but only once in a session if they fail. The error is why they
+    /// The source of the fixed output `logical` failed. If `again` says so, give the caches
+    /// their usual attempts, but only once in a session if they fail. The error is why they
     /// can't be used, at first `refused`. None if they just don't have it.
     fn substitute_after_all(
         &self,
         closure: &FlakeClosure,
         purpose: Purpose<'_>,
         logical: &str,
-        again: bool,
+        again: Again,
         refused: Option<String>,
     ) -> std::result::Result<Option<PathBuf>, String> {
-        if !again || self.failing.gave_up() {
-            return refused.map_or(Ok(None), Err);
-        }
+        let shortcut = match again {
+            Again::Second if !self.failing.gave_up() => None,
+            Again::First => self.last_attempt(logical),
+            _ => return refused.map_or(Ok(None), Err),
+        };
         let ask = || {
             let runtime = self.runtime(&format!("output:{logical}"))?;
             let dir = Prefix::new(&self.root)?;
@@ -2243,17 +2247,31 @@ impl Session {
                 purpose.output(),
                 &runtime,
                 &dir.path(),
-                None,
+                shortcut.clone(),
                 &mut false,
             )?;
             found
                 .map(|found| self.keep_signed(purpose, logical, &runtime, dir, found))
                 .transpose()
         };
-        ask().map_err(|err| {
+        let found = ask().map_err(|err| {
             self.failing.give_up();
             err.to_string()
-        })
+        })?;
+        match shortcut.and_then(|shortcut| shortcut.failure().reason) {
+            Some(reason) if found.is_none() => Err(reason),
+            _ => Ok(found),
+        }
+    }
+
+    /// How to ask the caches for `logical` if they were not asked for it yet and its source
+    /// failed. None for the usual attempts. Once those failed in this session, each cache
+    /// that didn't fail gets one request.
+    pub(crate) fn last_attempt(&self, logical: &str) -> Option<Shortcut> {
+        self.failing
+            .gave_up()
+            .then(|| self.shortcut(logical))
+            .flatten()
     }
 
     /// How to ask the caches for a fixed output that was asked for itself.
@@ -2871,6 +2889,17 @@ impl Session {
 }
 
 /// `err` of the source of a fixed output, with why no cache could be used instead.
+/// Whether the caches can be asked for a fixed output whose source failed.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Again {
+    /// They don't have it.
+    No,
+    /// They were not asked, as an earlier build seemed to have it.
+    First,
+    /// They failed.
+    Second,
+}
+
 pub(crate) fn and_no_cache(err: Error, reason: &str) -> Error {
     let reason = printable_text(reason);
     let and = |text: String| match text.contains('\n') {

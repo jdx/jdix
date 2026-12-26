@@ -452,6 +452,20 @@ impl<'a> Present<'a> {
         install_text_as(self.0, store_path, contents, references, keep)
     }
 
+    /// Check that the store has the object of a narinfo, with the contents that it
+    /// signs, and return its path. `client` checks the narinfo as
+    /// [Client::check_narinfo] does with `key`, but one that other keys signed is an
+    /// error here. The object is one that a verbatim install of a [Client] left. If it
+    /// changed since it was last hashed, or never was, this reads all of it.
+    pub fn narinfo(self, client: &Client, key: &str, text: &str) -> io::Result<PathBuf> {
+        let signed = client.check_narinfo(key, text).map_err(io::Error::other)?;
+        let path = signed.ok_or_else(|| invalid("no trusted key signed the narinfo"))?;
+        let object = client.parse(&path, text).map_err(invalid)?;
+        let basename = &path[PREFIX.len()..];
+        let expected = (object.nar_size, object.nar_hash.as_str());
+        check_present(self.0, basename, expected, true, crate::nar::MAX_NODES)
+    }
+
     const VERBATIM: Keep = Keep::Present { verbatim: true };
 }
 

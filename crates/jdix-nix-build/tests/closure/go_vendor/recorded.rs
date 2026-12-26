@@ -114,6 +114,42 @@ fn only_a_definite_miss_requests_go_and_signed_vendor_hits_skip_the_proxy() {
     assert!(recorded.plan().fetches().is_empty());
 }
 
+/// A cached package that needs a wrong vendor directory is built, so its modules are
+/// prepared like for one that no cache has.
+#[test]
+fn a_cached_package_that_needs_a_wrong_vendor_directory_is_not_a_hit() {
+    let (root, closure, go, nar) = select("package", &approved_sum());
+    let policy = approved();
+    let drv = vendor(&closure);
+    let request = GoVendorPackage::new(&root, (&closure, "out"), drv, &go, &policy).unwrap();
+    let path = &closure.derivations[drv].outputs["out"];
+    let package = &closure.outputs()["out"];
+    for right in [true, false] {
+        let dirs = Dirs::new();
+        let mut cache = package_cache(&closure, b"not run");
+        match right {
+            true => cache.add_nar(path, nar.clone(), &[]),
+            false => cache.add(path, Node::Dir(vec![]), &[]),
+        }
+        cache.add(package, Node::Dir(vec![]), &[path]);
+        let result = request.plan_trusted(
+            &cache.client(),
+            (&dirs.store, &dirs.builds),
+            Default::default(),
+            |key| cache.fetch(key),
+            |_| -> io::Result<io::Empty> { panic!("no module requests") },
+        );
+        // The toolchain comes first, and this cache has none.
+        assert_eq!(cache.requested(&go), !right);
+        let error = result.err().unwrap().to_string();
+        let expected = match right {
+            true => "fully cached packages use substitution receipts",
+            false => "Go toolchain missing",
+        };
+        assert!(error.contains(expected), "{error}");
+    }
+}
+
 #[test]
 fn refusing_a_module_or_returning_bad_bytes_stops_before_execution() {
     let (root, closure, go, _) = select("package", &approved_sum());

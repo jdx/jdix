@@ -88,6 +88,82 @@ fn mirror_urls_need_the_mirrors_list_from_the_cache() {
     assert_eq!(upstream.requested(), ["https://mirror.invalid/pub/src.txt"]);
 }
 
+/// Add a fixed output to `closure`, of which `cache` has other contents, and return its path.
+fn wrong_pin(closure: &mut FlakeClosure, cache: &mut FakeCache) -> String {
+    const DRV: &str = "/nix/store/gggggggggggggggggggggggggggggggg-pinned.drv";
+    let node = |text: &[u8]| Node::File(text.to_vec(), false);
+    let mut nar = Vec::new();
+    token(&mut nar, b"nix-archive-1");
+    encode(&mut nar, &node(b"right\n"));
+    let digest: [u8; 32] = Sha256::digest(&nar).into();
+    let output = FixedOutput::from_hash("pinned", FixedHash::Nar(digest)).unwrap();
+    let mut json = fetchurl();
+    json["name"] = json!("pinned");
+    json["outputs"]["out"] = json!({
+        "hash": format!("sha256-{}", BASE64_STANDARD.encode(digest)),
+        "method": "nar",
+    });
+    let outputs = BTreeMap::from([("out".to_owned(), output.path.clone())]);
+    let pinned = ClosureDerivation { outputs, json };
+    closure.derivations.insert(DRV.to_owned(), pinned);
+    cache.add(&output.path, node(b"wrong\n"), &[]);
+    output.path
+}
+
+/// A cached mirrors list that needs a wrong output counts as missing, like a package.
+#[test]
+fn a_mirrors_list_that_needs_a_wrong_output_is_not_used() {
+    let list = b"declare -a _mirror_demo=(https://mirror.invalid/pub/)\n";
+    for sibling in [true, false] {
+        let mut closure = match sibling {
+            true => with_second_source(),
+            false => closure(),
+        };
+        let drv = &mut closure.derivations.get_mut(SRC_DRV).unwrap().json;
+        drv["inputs"]["srcs"] = json!([base(MIRRORS)]);
+        drv["structuredAttrs"]["urls"] = json!(["mirror://demo/src.txt"]);
+        drv["structuredAttrs"]["mirrorsListFile"] = json!(MIRRORS);
+        let mut cache = FakeCache::new();
+        populate(&mut cache, b"", &[BUSYBOX, BUILDER, STDENV, TOOL]);
+        let wrong = wrong_pin(&mut closure, &mut cache);
+        cache.add(MIRRORS, Node::File(list.to_vec(), false), &[&wrong]);
+        let plan = Dirs::new().plan_closure(&closure, &cache);
+        if sibling {
+            let plan = plan.unwrap();
+            assert_eq!(plan.fetches(), [SRC2_DRV]);
+            assert!(plan.refused_from_cache().contains_key(MIRRORS));
+            assert!(!plan.objects().any(|o| o.store_path == MIRRORS));
+            continue;
+        }
+        let error = plan.err().unwrap();
+        let missing = format!("mirrors list {MIRRORS} of {SRC_DRV} is not in the binary cache");
+        let why = format!("not using {MIRRORS} from the binary cache: ");
+        assert!(
+            matches!(&error, BuildError::Unsupported(m) if m.contains(&missing)
+                && m.contains(&why) && m.contains("but its metadata has sha256-")),
+            "{error}"
+        );
+    }
+}
+
+/// Without a shell for the sandbox, the error says why the cached one isn't used.
+#[test]
+fn a_shell_that_needs_a_wrong_output_is_named_with_the_reason() {
+    let mut closure = closure();
+    let mut cache = FakeCache::new();
+    populate(&mut cache, b"", &[BUILDER, BOOT, STDENV, TOOL, src()]);
+    let wrong = wrong_pin(&mut closure, &mut cache);
+    cache.add(BUSYBOX, Node::Dir(vec![]), &[&wrong]);
+    let error = Dirs::new().plan_closure(&closure, &cache).err().unwrap();
+    let missing = format!("sandbox /bin/sh: {BUSYBOX}/bin/sh is not in the binary cache");
+    let why = format!("not using {BUSYBOX} from the binary cache: ");
+    assert!(
+        matches!(&error, BuildError::Unsupported(m) if m.contains(&missing)
+            && m.contains(&why) && m.contains("but its metadata has sha256-")),
+        "{error}"
+    );
+}
+
 const MIRRORS_DRV: &str = "/nix/store/gggggggggggggggggggggggggggggggg-mirrors-list.drv";
 
 #[test]
