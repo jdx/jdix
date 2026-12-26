@@ -218,8 +218,13 @@ impl Module {
     }
 }
 
+/// Bitcode with one path that a search for bytes finds and one it doesn't.
+pub(super) fn object() -> Vec<u8> {
+    Module::string(As::Fixed(7), ROOT).visible().bytes()
+}
+
 /// Whether `text` is at any bit of `bytes`, with `width` bits a character.
-fn holds(bytes: &[u8], text: &str, width: usize) -> bool {
+pub(super) fn holds(bytes: &[u8], text: &str, width: usize) -> bool {
     let digits = |bytes: &[u8], width: usize| -> Vec<u8> {
         let bits = bytes
             .iter()

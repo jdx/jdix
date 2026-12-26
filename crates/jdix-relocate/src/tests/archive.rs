@@ -47,7 +47,7 @@ pub(super) fn object(path: &str) -> Vec<u8> {
     data
 }
 
-fn member(bytes: &mut Vec<u8>, name: &[u8], payload: &[u8]) {
+pub(super) fn member(bytes: &mut Vec<u8>, name: &[u8], payload: &[u8]) {
     let n = (60 + name.len()).next_multiple_of(8) - 60;
     let size = n + payload.len().next_multiple_of(8);
     let extended = format!("#1/{n}");

@@ -11,6 +11,7 @@ mod go_proxy;
 mod gpu;
 mod ifd;
 mod inputs;
+mod many;
 mod offline;
 mod pinned;
 mod rebuilds;

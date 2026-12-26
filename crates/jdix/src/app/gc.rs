@@ -5,6 +5,7 @@ use jdix_flake::old_builds::{self, Plan, Turn};
 use jdix_flake::store::Garbage;
 use jdix_flake::{Reporter, share};
 use jdix_ui::progress::Status;
+use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
 use std::path::Path;
 use std::time::Duration;
 
@@ -31,7 +32,36 @@ pub fn forget_receipt(ctx: &Context, cmd: StoreForgetReceipt) -> Result<()> {
     Ok(())
 }
 
+/// Lets this process open more files until it is dropped.
+struct MoreFiles(Rlimit);
+
+impl MoreFiles {
+    /// macOS allows no more, and starts most programs with 256.
+    const MOST: u64 = 10_240;
+
+    fn allow() -> Option<Self> {
+        let old = getrlimit(Resource::Nofile);
+        let most = old.maximum.map_or(Self::MOST, |hard| hard.min(Self::MOST));
+        let more = old.current.is_some_and(|soft| soft < most);
+        let new = Rlimit {
+            current: Some(most),
+            maximum: old.maximum,
+        };
+        // Without it, a few hundred unused prefixes are still no problem.
+        (more && setrlimit(Resource::Nofile, new).is_ok()).then_some(Self(old))
+    }
+}
+
+impl Drop for MoreFiles {
+    fn drop(&mut self) {
+        let _ = setrlimit(Resource::Nofile, self.0);
+    }
+}
+
 pub fn gc(ctx: &Context, cmd: StoreGc) -> Result<()> {
+    // Each unused prefix stays locked, which needs an open file, until all are listed. No
+    // builder and no program of a user starts here, which would get this limit too.
+    let _files = MoreFiles::allow();
     let max = match &cmd.max {
         Some(text) => Some(
             text.parse::<u64>()

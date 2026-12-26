@@ -81,7 +81,10 @@ changes inventory order only.
 
 - `inventory.json` records the package name, version, executable name hint,
   homepage, source position and platform declarations from the channel.
-  `excluded.json` records why other attributes were skipped. The channel's
+  `excluded.json` records why other attributes were skipped. Attributes in
+  `HELD` in `release.py` are always skipped, because people know another
+  project by that name: `helm` is a synthesizer, and Helm for Kubernetes is
+  `kubernetes-helm`. The channel's
   package metadata is evaluated on Linux, so the Apple Silicon platform
   declarations and program names are hints until checked on that host.
 - Each candidate's recorded Hydra build must be successful, name the exact

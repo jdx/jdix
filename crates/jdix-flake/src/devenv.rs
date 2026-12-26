@@ -8,7 +8,8 @@
 use crate::flakeref::{FlakeRef, Installable};
 use crate::projects::Usage;
 use crate::realise::{
-    EARLIER, Evaluation, FINISHED, Local, MARKER, Marker, Missing, Prefix, Runtime, Session, Shared,
+    EARLIER, Evaluation, FINISHED, Local, MARKER, Marker, Missing, Prefix, RECEIPT, Runtime,
+    Session, Shared,
 };
 use crate::source::Flake;
 use crate::{Error, Result, store};
@@ -1171,14 +1172,14 @@ fn shell_usage(flake: &Flake, closure: &FlakeClosure) -> Usage {
     Usage::new(flake, &closure.attribute, None)
 }
 
-/// Clear `work`, where earlier setups of the same shell built, for a new one. Their
-/// downloads stay in [EARLIER] until a setup has built everything, also if one fails or
-/// is killed: [crate::projects::earlier] finds them there. False if nothing stays, as it
-/// was for another project, is not there or can't be sorted out.
+/// Clear `work`, where earlier setups of the same shell or builds of the same package
+/// were, for a new one. Their downloads stay in [EARLIER] until one has built everything,
+/// also if one fails or is killed: [crate::projects::earlier] finds them there. False if
+/// nothing stays, as it was for another project, is not there or can't be sorted out.
 ///
 /// The caller holds the runtime lock, without which no other command uses or deletes
 /// `work`.
-fn keep_downloads(
+pub(crate) fn keep_downloads(
     work: &Path,
     flake: &Flake,
     closure: &FlakeClosure,
@@ -1217,8 +1218,13 @@ fn sort_out_downloads(work: &Path, closure: &FlakeClosure) -> io::Result<()> {
         Ok((outputs.iter()).any(|output| downloads.contains(&*output.file_name())))
     };
     let (builds, earlier) = (work.join("builds"), work.join(EARLIER));
-    let finished = work.join(FINISHED);
     let is_there = |path: &Path| path.symlink_metadata().is_ok();
+    // A package's receipt is the same sign. First, so that no later command tries to
+    // restore what is only half there.
+    let (receipt, finished) = (work.join(RECEIPT), work.join(FINISHED));
+    if is_there(&receipt) {
+        fs::rename(&receipt, &finished)?;
+    }
     if is_there(&builds) && is_there(&finished) {
         // It has all that it took from an earlier one.
         remove_tree(&earlier)?;
@@ -1281,7 +1287,7 @@ fn local_plan(
     }
     match check_sandbox() {
         Ok(jdix_nix_build::SandboxCheck::Verified) => {}
-        Ok(_) => return Err(Error::msg("could not verify the build sandbox")),
+        Ok(_) => return Err(crate::realise::unverified_sandbox()),
         Err(err) => {
             return Err(Error::msg(format!(
                 "the build sandbox is unavailable: {err}"

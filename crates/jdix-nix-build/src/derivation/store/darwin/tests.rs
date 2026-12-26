@@ -785,6 +785,15 @@ fn the_configd_profile_grants_only_that_service() {
 #[test]
 fn a_builder_in_seatbelt_gets_no_terminal() {
     use crate::test_support::terminal;
+    // Every name must open, and the input must be empty.
+    const BY_NAME: &str = r#"
+        exec 3< /dev/stdin 4> /dev/stdout 5> /dev/stderr
+        for fd in 3 4 5; do
+            if test -t $fd; then echo "terminal at $fd" >&2; fi
+        done
+        if read -r line < /dev/stdin; then echo "input: $line" >&2; fi
+        echo opened by name > /dev/stderr
+    "#;
     let _serial = serial();
     let Some(shown) = terminal::rerun() else {
         let _placed = Placed::claim();
@@ -793,7 +802,7 @@ fn a_builder_in_seatbelt_gets_no_terminal() {
         let mut doc = document("");
         doc["derivations"].as_object_mut().unwrap().remove(ATTRS);
         doc["derivations"][MULTI]["args"][2] = json!(format!(
-            "{}\necho > \"$out\"; echo > \"$dev\"",
+            "{}\n{BY_NAME}\necho > \"$out\"; echo > \"$dev\"",
             terminal::PROBE
         ));
         let json = serde_json::to_vec(&doc).unwrap();
@@ -804,6 +813,7 @@ fn a_builder_in_seatbelt_gets_no_terminal() {
         return;
     };
     terminal::check(&shown, 1);
+    assert_eq!(shown.matches("opened by name\n").count(), 1, "{shown}");
 }
 
 #[test]

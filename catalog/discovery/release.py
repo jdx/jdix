@@ -15,6 +15,12 @@ BASE = "https://releases.nixos.org/nixpkgs/"
 RELEASE = re.compile(r"nixpkgs-[0-9.]+pre[0-9]+\.[a-f0-9]{12}")
 TOKEN = re.compile(r"[A-Za-z0-9][A-Za-z0-9_+.-]{0,127}")
 RELEASE_FILES = {"git-revision": 40, "packages.json.br": 32 << 20, "store-paths.xz": 32 << 20}
+# Reviewed attributes whose package name differs from the derivation name
+# only as listed here. Every other attribute must match exactly.
+PNAMES = {"shellcheck": "ShellCheck"}
+# Attributes that never become candidates, because people know another
+# project by the same name. The installation check can't see that.
+HELD = {"helm": "a synthesizer, while Helm for Kubernetes is kubernetes-helm"}
 HINT_METADATA = {
     "available", "badPlatforms", "broken", "changelog", "homepage", "insecure", "mainProgram",
     "outputsToInstall", "platforms", "position", "unfree", "unsupported",
@@ -148,6 +154,7 @@ def store_paths(blob):
 
 def package_hint(attr, package, paths):
     require(TOKEN.fullmatch(attr) and "." not in attr, "not_simple_top_level")
+    require(attr not in HELD, "held_name")
     meta = package["meta"]
     require(package["system"] == "x86_64-linux", "unexpected_system")
     for key in ("broken", "insecure", "unfree", "unsupported"):
@@ -166,7 +173,10 @@ def package_hint(attr, package, paths):
     )
     require(output == "bin" or "bin" not in package["outputs"], "review_bin")
     name = package["name"]
-    require(name == package.get("pname", "") + "-" + version, "name_mismatch")
+    pname = package.get("pname", "")
+    if attr in PNAMES and pname == PNAMES[attr]:
+        pname = attr
+    require(name == pname + "-" + version, "name_mismatch")
     matches = paths.get(name if output == "out" else name + "-bin")
     require(matches, "no_release_path")
     systems = [s for s in sorted(SYSTEMS) if s in meta.get("platforms", []) and s not in meta.get("badPlatforms", [])]
