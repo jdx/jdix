@@ -35,13 +35,13 @@ class Recheck(unittest.TestCase):
     def rederive(self, when=NOW, committed="2027-01-02T00:00:00Z", results=None, wanted=("new",)):
         pins = [pin("new", system, self.revision, self.new) for system in sorted(listed.SYSTEMS)]
 
-        def initialize(root, name):
-            self.assertEqual(name, self.release)
+        def initialize(root, name, token):
+            self.assertEqual((name, token), (self.release, "test-token"))
             (root / "inputs").mkdir()
             (root / "inputs" / "commit.json").write_bytes(encode(dict(committer=dict(date=committed))))
 
         hint = dict(program="new")
-        with (patch.object(merge.collect, "initialize", side_effect=initialize),
+        with (patch.dict(os.environ, GH_TOKEN="test-token"), patch.object(merge.collect, "initialize", side_effect=initialize),
               patch.object(merge.collect, "collect", side_effect=lambda root, jobs, budget: results or dict.fromkeys(jobs, "signed_closure")),
               patch.object(merge, "release_inputs", return_value=(dict(evaluation=8), {91}, {"packages.json.br": b"", "store-paths.xz": b""}, "")),
               patch.object(merge, "packages", return_value={"new": {}}), patch.object(merge, "store_paths", return_value={}),

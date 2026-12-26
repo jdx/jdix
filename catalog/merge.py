@@ -91,7 +91,8 @@ def rederive(root, release, wanted, now):
     """The pins that a fresh look at the release gives for these tools."""
     require(RELEASE.fullmatch(release), "invalid nixpkgs release")
     with collect.private_capture(root):
-        collect.initialize(root, release)
+        # Runners share addresses, and GitHub often refuses them anonymously.
+        collect.initialize(root, release, os.environ["GH_TOKEN"])
         inputs = root / "inputs"
         listed.aged(inputs, now.timestamp(), oldest=MAX_AGE.total_seconds())
         pins = []

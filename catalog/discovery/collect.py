@@ -64,8 +64,10 @@ def update_observation(path, query):
 
 
 class Transport:
-    def __init__(self, budget):
+    def __init__(self, budget, token=None):
+        """All requests are anonymous, except that GitHub gets `token` if there is one."""
         self.budget = Counter(budget)
+        self.token = token
         self.next_request = {}
         self.stop = time.monotonic() + 600
 
@@ -91,10 +93,13 @@ class Transport:
         conn = http.client.HTTPSConnection(host, timeout=20)
         try:
             path = target.path + ("?" + target.query if target.query else "")
-            conn.request("GET", path, headers={
+            headers = {
                 "User-Agent": "mise-pkg-candidate-metadata",
                 "Accept": "application/json" if host in (HYDRA, GITHUB) else "*/*",
-            })
+            }
+            if host == GITHUB and self.token:
+                headers["Authorization"] = "Bearer " + self.token
+            conn.request("GET", path, headers=headers)
             with conn.getresponse() as response:
                 status = response.status
                 if status in (403, 429) or status >= 500:
@@ -253,9 +258,9 @@ def private_capture(root):
         os.close(fd)
 
 
-def initialize(root, name):
+def initialize(root, name, token=None):
     require(RELEASE.fullmatch(name), "expected an immutable nixpkgs release name")
-    transport = Transport({RELEASE_HOST: 4, HYDRA: 1, GITHUB: 1})
+    transport = Transport({RELEASE_HOST: 4, HYDRA: 1, GITHUB: 1}, token)
     capture = Recorder(root / "inputs", transport)
     url = BASE + name
     with capture.transaction():
