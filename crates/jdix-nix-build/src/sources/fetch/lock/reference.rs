@@ -41,7 +41,7 @@ fn shown(reference: &str) -> String {
     if reference.contains(':') {
         jdix_core::redact::url(reference)
     } else {
-        reference.to_owned()
+        jdix_core::redact::query(reference)
     }
 }
 
@@ -578,7 +578,7 @@ fn check_names(reference: &str, attrs: &Attrs) -> Result<(), BuildError> {
 /// A branch or tag name for a message. One with these characters can be a URL's
 /// user info that was put there by mistake.
 pub(in crate::sources::fetch) fn shown_name(name: &str) -> &str {
-    if name.contains(['@', ':', '%']) {
+    if name.contains('%') || !jdix_core::redact::shows_parameter("ref", name) {
         "***"
     } else {
         name
@@ -839,6 +839,16 @@ pub(super) fn to_url(attrs: &Attrs) -> String {
         let separator = if base.contains('?') { '&' } else { '?' };
         format!("{base}{separator}{}", query.join("&"))
     }
+}
+
+/// [to_url] for a message, without a value that may be a secret.
+pub(super) fn shown_url(attrs: &Attrs) -> String {
+    let url = to_url(attrs);
+    // A path has no user info or parameters, whatever is in its name.
+    if attrs.get("type").and_then(Value::as_str) == Some("path") {
+        return url;
+    }
+    jdix_core::redact::url(&url)
 }
 
 #[cfg(test)]

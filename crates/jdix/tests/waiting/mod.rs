@@ -62,7 +62,10 @@ fn a_command_says_once_that_it_waits() {
     }
     if cfg!(target_os = "linux") {
         let own = format!("(process {})", std::process::id());
-        assert!(seen.last().unwrap().ends_with(&own), "{seen:?}");
+        let line = seen.last().unwrap();
+        // The system doesn't always tell who it is.
+        let unknown = line == "waiting for another jdix to finish";
+        assert!(unknown || line.ends_with(&own), "{seen:?}");
     }
     drop(held);
     while let Ok(line) = waiting.1.recv_timeout(LONG) {

@@ -513,7 +513,7 @@ impl Session {
             return;
         }
         let replaced = flake.snapshot.accept_replaced_inputs();
-        for line in jdix_nix_build::replaced_input_warnings(&flake.url(), &replaced) {
+        for line in jdix_nix_build::replaced_input_warnings(&redact::url(&flake.url()), &replaced) {
             report.replaced_input(&line);
         }
     }
@@ -967,7 +967,7 @@ impl Session {
     /// Say where an evaluation came from. `None` is one that was not to be
     /// saved.
     pub(crate) fn report_reuse(&self, flake: &Flake, reuse: Option<&Reuse>) {
-        let url = flake.url();
+        let url = redact::url(&flake.url());
         let message = match (reuse, self.never_saved(flake)) {
             (Some(Reuse::Hit), _) => format!("reusing the saved evaluation of {url}"),
             (Some(other), _) => format!("evaluated {url}: {other:?}"),
@@ -1012,11 +1012,19 @@ impl Session {
     }
 }
 
-/// Whether the URL of a remote flake has a password or an unknown parameter, which
-/// can be one too. [Flake::url] already hides both.
+/// Whether the reference of a remote flake has a password or an unknown parameter, which
+/// can be one too. Its branch and its directory can have one in their names.
 fn may_have_password(remote: &RemoteInfo) -> bool {
-    let url = remote.resolved["url"].as_str();
-    url.is_some_and(|url| redact::url(url) != url)
+    let attrs = [&remote.original, &remote.resolved];
+    let mut attrs = attrs.into_iter().filter_map(|attrs| attrs.as_object());
+    attrs.any(|attrs| {
+        attrs.iter().any(|(name, value)| {
+            value.as_str().is_some_and(|value| match &**name {
+                "url" => redact::url_has_secret(value),
+                _ => redact::name_has_secret(value),
+            })
+        })
+    })
 }
 
 /// What tells the saved evaluations of this flake from those of others: its
@@ -3345,6 +3353,27 @@ mod tests {
             ] {
                 let attrs = serde_json::json!({"type": kind, "url": url});
                 assert_eq!(hidden(attrs), expected, "{kind} {url}");
+            }
+        }
+        // The attributes have no escapes.
+        for (value, expected) in [
+            ("a/b", false),
+            ("packages/@scope/x", false),
+            ("@scope/pkg@1.2.3", false),
+            ("a:b", false),
+            ("a&b;c", false),
+            ("a=b", false),
+            ("x;tok=hunter2", true),
+            ("x&tok=hunter2", true),
+        ] {
+            for key in ["ref", "dir"] {
+                for mut attrs in [
+                    serde_json::json!({"type": "github", "owner": "o", "repo": "a"}),
+                    serde_json::json!({"type": "git", "url": "https://example.org/a"}),
+                ] {
+                    attrs[key] = value.into();
+                    assert_eq!(hidden(attrs.clone()), expected, "{attrs}");
+                }
             }
         }
     }

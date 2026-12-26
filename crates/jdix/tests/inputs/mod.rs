@@ -329,9 +329,9 @@ impl TrustPolicy for OwnCache {
     }
 }
 
-fn library_session(fx: &Fixture) -> Session {
+fn library_settings(fx: &Fixture) -> Settings {
     let public = base64(fx.trusted.verifying_key().as_bytes());
-    let settings = Settings {
+    Settings {
         root: fx.root.clone(),
         cache_dir: fx.base.join("cache-dir"),
         substituters: Vec::new(),
@@ -345,8 +345,11 @@ fn library_session(fx: &Fixture) -> Session {
         cores: None,
         access_tokens: Vec::new(),
         auto_gc: AutoGcPolicy::default(),
-    };
-    Session::new(settings, Box::new(Quiet), Box::new(OwnCache)).unwrap()
+    }
+}
+
+fn library_session(fx: &Fixture) -> Session {
+    Session::new(library_settings(fx), Box::new(Quiet), Box::new(OwnCache)).unwrap()
 }
 
 /// Lock a store path that only the cache beside the flake has. Return the

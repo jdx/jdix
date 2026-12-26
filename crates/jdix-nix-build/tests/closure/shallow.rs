@@ -84,7 +84,10 @@ fn stage_only_requested_git_trees_alongside_local_and_generated_sources() {
         assert_eq!(sources.get(path), Some(&nar.as_slice()), "missing {path}");
     }
     assert_eq!(sources.len(), 5);
-    assert_eq!(sources[env["root"].as_str().unwrap()], snapshot.nar());
+    assert_eq!(
+        sources[env["root"].as_str().unwrap()],
+        snapshot.try_nar().unwrap()
+    );
     let file = env["file"].as_str().unwrap();
     assert_eq!(sources[file], closure.generated_sources[file]);
 
