@@ -29,7 +29,8 @@ jobs:
       github.repository == 'jdx/jdix' && github.ref == 'refs/heads/main' &&
       (github.event_name == 'workflow_dispatch' || vars.NIX_PROPOSE_ENABLED == 'true')
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    # Includes waiting up to 15 minutes for main's Buildkite run.
+    timeout-minutes: 50
     environment: nix-index
     permissions:
       actions: read

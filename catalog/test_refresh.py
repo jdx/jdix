@@ -126,10 +126,44 @@ class JournalTests(unittest.TestCase):
             {"conclusion": None},
         ]:
             api.side_effect = [main, {"check_runs": [check | difference]}]
-            with self.assertRaises(RuntimeError):
+            with (
+                patch.object(refresh, "BUILD_WAIT", 0),
+                self.assertRaisesRegex(RuntimeError, "in time"),
+            ):
+                refresh.check_build()
+        for runs in [[check | {"conclusion": "failure"}], [check, check]]:
+            api.side_effect = [main, {"check_runs": runs}]
+            with self.assertRaisesRegex(RuntimeError, "must pass"):
                 refresh.check_build()
         api.side_effect = [{"object": {"sha": "new"}}]
         with self.assertRaises(RuntimeError):
+            refresh.check_build()
+
+    @patch.dict("os.environ", GITHUB_SHA="head")
+    @patch.object(refresh.time, "sleep")
+    @patch.object(refresh, "github")
+    def test_waits_for_a_build_in_progress_on_main(self, api, sleep):
+        main = {"object": {"sha": "head"}}
+
+        def final(conclusion):
+            run = {
+                "app": {"id": 805657},
+                "name": "final",
+                "head_sha": "head",
+                "conclusion": conclusion,
+            }
+            return {"check_runs": [run]}
+
+        waiting = [main, {"check_runs": []}, main, final(None)]
+        api.side_effect = [*waiting, main, final("success")]
+        refresh.check_build()
+        self.assertEqual(sleep.call_count, 2)
+        api.side_effect = [*waiting, main, final("failure")]
+        with self.assertRaisesRegex(RuntimeError, "must pass"):
+            refresh.check_build()
+        # A merge during the wait still stops the run.
+        api.side_effect = [*waiting, {"object": {"sha": "new"}}]
+        with self.assertRaisesRegex(RuntimeError, "main advanced"):
             refresh.check_build()
 
 

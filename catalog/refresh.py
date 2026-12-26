@@ -24,6 +24,10 @@ TTL = 7 * 86400
 MAX_OBJECTS = 8192
 MAX_METADATA = 64 << 20
 CAPTURE_WORKERS = 4
+# Main's Buildkite run takes about 10 minutes. The workflows' job timeouts
+# leave room for one full wait.
+BUILD_WAIT = 15 * 60
+BUILD_POLL = 30
 OBJECT = re.compile(
     r"([0123456789abcdfghijklmnpqrsvwxyz]{32})-[a-zA-Z0-9+._?=-]{1,211}"
 )
@@ -115,17 +119,29 @@ def capture(rows, dest):
 
 def check_build():
     # Deployment must follow a successful Buildkite run on this exact main commit.
+    # A run can start minutes after a merge, so wait for a build in progress.
     sha = os.environ["GITHUB_SHA"]
-    if github("git/ref/heads/main")["object"]["sha"] != sha:
-        raise RuntimeError("main advanced; run the workflow again")
-    checks = github(f"commits/{sha}/check-runs?check_name=final&filter=latest")
-    runs = [
-        r
-        for r in checks["check_runs"]
-        if r["head_sha"] == sha and r["app"]["id"] == 805657 and r["name"] == "final"
-    ]
-    if len(runs) != 1 or runs[0]["conclusion"] != "success":
-        raise RuntimeError("main must pass Buildkite final before publishing")
+    deadline = time.monotonic() + BUILD_WAIT
+    while True:
+        if github("git/ref/heads/main")["object"]["sha"] != sha:
+            raise RuntimeError("main advanced; run the workflow again")
+        checks = github(f"commits/{sha}/check-runs?check_name=final&filter=latest")
+        runs = [
+            r
+            for r in checks["check_runs"]
+            if r["head_sha"] == sha
+            and r["app"]["id"] == 805657
+            and r["name"] == "final"
+        ]
+        if len(runs) == 1 and runs[0]["conclusion"] == "success":
+            return
+        # No check yet, or one without a conclusion, means Buildkite is not done.
+        if len(runs) > 1 or (runs and runs[0]["conclusion"] is not None):
+            raise RuntimeError("main must pass Buildkite final before publishing")
+        if time.monotonic() >= deadline:
+            raise RuntimeError("Buildkite final did not finish on main in time")
+        print("Waiting for Buildkite final on main", flush=True)
+        time.sleep(BUILD_POLL)
 
 
 def reconcile():
