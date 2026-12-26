@@ -25,7 +25,8 @@ jobs:
   discover:
     if: github.repository == 'jdx/jdix' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    # Up to 15 of these minutes can go to waiting for main's Buildkite build.
+    timeout-minutes: 30
     # Serializes proposal opening with nix-propose.yml. The publish job is
     # not in this group, so a proposal never displaces a pending publish.
     concurrency:
@@ -61,7 +62,7 @@ jobs:
         if: steps.rows.outputs.staged == 'false'
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python3 -B -c 'from catalog.refresh import check_build; check_build()'
+        run: python3 -B -c 'from catalog.refresh import check_build; check_build(wait=900)'
       - name: Stage the reviewed rows
         if: steps.rows.outputs.staged == 'false'
         env:
@@ -89,7 +90,7 @@ jobs:
         if: inputs.propose || (github.event_name == 'schedule' && vars.NIX_INDEX_ENABLED == 'true')
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python3 -B -c 'from catalog.refresh import check_build; check_build()'
+        run: python3 -B -c 'from catalog.refresh import check_build; check_build(wait=900)'
       - name: Stage immutable candidate rows for review
         if: inputs.propose || (github.event_name == 'schedule' && vars.NIX_INDEX_ENABLED == 'true')
         env:
@@ -196,7 +197,8 @@ jobs:
       github.repository == 'jdx/jdix' && github.ref == 'refs/heads/main' &&
       vars.NIX_INDEX_ENABLED == 'true' && (github.event_name == 'schedule' || inputs.publish)
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    # Up to 15 of these minutes can go to waiting for main's Buildkite build.
+    timeout-minutes: 35
     environment: nix-index
     permissions:
       checks: read
@@ -208,6 +210,12 @@ jobs:
       - run: |
           cli=$(python3 -B -m catalog.build)
           echo "CATALOG_CLI=$cli" >>"$GITHUB_ENV"
+      # The publisher checks again, without waiting, before it signs and
+      # before it switches the channel.
+      - name: Require green main before exposing the publishing credentials
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B -c 'from catalog.refresh import check_build; check_build(wait=900)'
       - name: Renew reviewed pins and verify R2 before switching the channel
         env:
           GH_TOKEN: ${{ github.token }}

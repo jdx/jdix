@@ -97,6 +97,8 @@ tools, wait for a person: review the source revision, version, output and
 store path before merging.
 The signing job verifies the rows against the digest on green `main`. Failed
 discovery leaves those approvals in place and does not prevent renewal.
+If main's Buildkite build has not finished when a job needs it, the job waits
+up to 15 minutes. A failed build or a new commit on main stops the job at once.
 
 ## Stage a manual pin change
 
