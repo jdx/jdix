@@ -218,7 +218,21 @@ fn record(root: &Path, link: &Path) -> Result<()> {
 }
 
 fn read_marker(dir: &Path) -> Option<Marker> {
-    serde_json::from_slice(&fs::read(dir.join(MARKER)).ok()?).ok()
+    let mut marker: Marker = serde_json::from_slice(&fs::read(dir.join(MARKER)).ok()?).ok()?;
+    // jdix 1.6.0 and earlier wrote the program that `run` started.
+    marker.path = output_of(dir, marker.path);
+    Some(marker)
+}
+
+/// The output in the prefix `dir` that `path` is or is in. A development shell is the
+/// whole prefix.
+pub(crate) fn output_of(dir: &Path, path: PathBuf) -> PathBuf {
+    let outputs = dir.join("r");
+    let name = path.strip_prefix(&outputs).ok();
+    match name.and_then(|path| path.iter().next()) {
+        Some(name) => outputs.join(name),
+        None => path,
+    }
 }
 
 /// Whether this version relocated what is in the kept prefix `dir`.

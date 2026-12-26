@@ -1543,7 +1543,8 @@ impl Prefix {
     }
 
     /// Keep the prefix, so that other commands can use it. They find it by
-    /// its marker, which appears complete or not at all.
+    /// its marker, which appears complete or not at all. `path` is the output of `logical`,
+    /// or a program in it.
     pub fn retain(&mut self, logical: &str, path: &Path) -> Result<()> {
         self.retain_with(logical, path, false)
     }
@@ -1556,7 +1557,7 @@ impl Prefix {
             &KeptMarker {
                 marker: Marker {
                     logical: logical.to_owned(),
-                    path: path.to_owned(),
+                    path: crate::store::output_of(&self.dir, path.to_owned()),
                 },
                 transform_version: jdix_relocate::TRANSFORM_VERSION,
                 shared,
