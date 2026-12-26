@@ -288,18 +288,24 @@ def collect(root, jobs, narinfos, *, expected_source=None):
     require(expected_source is None or source == expected_source, "update report does not match release capture")
     names = packages(blobs["packages.json.br"])
     paths = store_paths(blobs["store-paths.xz"])
-    batch = []
+    batch, results = [], {}
     for job in jobs:
         attr, _, system = job.rpartition(".")
         require(system in SYSTEMS and attr in names, f"unknown release job: {job}")
-        hint = package_hint(attr, names[attr], paths)
-        require(system in hint["systems"], f"job is outside declared platforms: {job}")
+        # A saved batch can name a job that a newer rule no longer allows.
+        # Drop it with its reason, or every resumed run stops at it again.
+        try:
+            hint = package_hint(attr, names[attr], paths)
+            require(system in hint["systems"], "no_target_platform")
+        except (KeyError, TypeError, ValueError) as error:
+            results[job] = str(error)
+            print(json.dumps(dict(job=job, result=results[job], dropped=True), sort_keys=True))
+            continue
         batch.append((job, system, hint))
 
-    transport = Transport({HYDRA: 2 * len(jobs), CACHE: narinfos})
+    transport = Transport({HYDRA: 2 * len(batch), CACHE: narinfos})
     builds = Recorder(root / "hydra", transport)
     cache = Closures(Recorder(root / "evidence", transport))
-    results = {}
     for job, system, hint in batch:
         try:
             with builds.transaction():

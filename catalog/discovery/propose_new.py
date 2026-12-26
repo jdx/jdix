@@ -172,8 +172,10 @@ def passes(evidence, now):
     return found, origins.pop()
 
 
-def gather(evidence, now):
+def gather(evidence, now, without=()):
     """Current passes across runs, the most recently checked per tool and platform, with their origin run.
+
+    Passes planned from an origin in `without` never count.
 
     Every receipt expires a fixed time after its check, so the latest expiry
     is the latest check, whatever order the runs were numbered or finished in.
@@ -182,6 +184,8 @@ def gather(evidence, now):
     for directory in runs(evidence):
         require(decode((directory / "run.json").read_bytes())["run"] == int(directory.name), "run directory mismatch")
         jobs, (origin, _) = passes(directory, now)
+        if origin in without:
+            continue
         for key, job in jobs.items():
             if key not in found or job["checked_until"] > found[key]["checked_until"]:
                 found[key], origins[key] = job, origin
@@ -209,6 +213,10 @@ def select(found, approved):
     return added, skipped
 
 
+class ReplayChanged(ValueError):
+    """Current rules make other candidates from this checkpoint than its own run did."""
+
+
 def inventory(discovery):
     """Replay the discovery checkpoint and return its package inventory by attribute."""
     checkpoint = decode((discovery / "checkpoint.json").read_bytes())
@@ -221,7 +229,8 @@ def inventory(discovery):
         tree = Path(temp) / "candidates"
         candidates.run(workspace / release / "capture", tree, workspace / "baselines" / f"{approval}.json", approval)
         raw = read(tree / "manifest.json", 16 << 20)
-        require(digest(raw) == result["candidate_manifest_sha256"], "discovery replay differs from checkpoint")
+        if digest(raw) != result["candidate_manifest_sha256"]:
+            raise ReplayChanged("discovery replay differs from checkpoint")
         packages = decode(read(tree / "inventory.json", 64 << 20))
     return {package["attr"]: package for package in packages}, result["source"]
 
@@ -244,12 +253,11 @@ def propose(evidence, discovery, approved_path, output, now, fetch_discovery=fet
     """Write the proposal. Fetches only the discovery checkpoints of added tools.
 
     A tool whose discovery checkpoint has expired is skipped with that
-    reason; the other tools are still proposed.
+    reason; the other tools are still proposed. Checkpoints that current rules
+    replay differently lose all their passes, and the report names them.
     """
     approved = json.loads(approved_path.read_bytes())
-    found, origins = gather(evidence, now)
-    added, skipped = select(found, approved)
-    inventories = {}
+    inventories, changed = {}, set()
 
     def origins_of(jobs):
         # Each platform's pass may come from a different checkpoint; any of
@@ -264,8 +272,25 @@ def propose(evidence, discovery, approved_path, output, now, fetch_discovery=fet
                 inventories[origin] = None
                 return None
             require(decode((checkout / "origin.json").read_bytes())["run"] == origin, "discovery run mismatch")
-            inventories[origin] = inventory(checkout)
+            try:
+                inventories[origin] = inventory(checkout)
+            except ReplayChanged:
+                print(f"Leaving out discovery run {origin}: current rules replay it differently", file=sys.stderr)
+                changed.add(origin)
+                inventories[origin] = None
         return inventories[origin]
+
+    # Without a changed checkpoint, older passes can count again. Their
+    # checkpoints need the same check, so repeat until nothing more drops out.
+    while True:
+        known = len(changed)
+        found, origins = gather(evidence, now, changed)
+        added, skipped = select(found, approved)
+        for jobs in added:
+            for origin in origins_of(jobs):
+                load(origin)
+        if len(changed) == known:
+            break
 
     kept, chosen = [], {}
     for jobs in added:
@@ -293,7 +318,7 @@ def propose(evidence, discovery, approved_path, output, now, fetch_discovery=fet
     (output / "proposed.json").write_text(json.dumps(proposed, indent=2, sort_keys=True) + "\n")
     report = dict(
         verification_runs=[int(p.name) for p in runs(evidence)], approved_rows=len(approved),
-        proposed_rows=len(proposed), added=[describe(jobs) for jobs in added], skipped=skipped,
+        proposed_rows=len(proposed), changed_origins=sorted(changed), added=[describe(jobs) for jobs in added], skipped=skipped,
     )
     scheduled.daily_scan.document(output / "report.json", report)
     return report
@@ -345,6 +370,10 @@ def body(report, before, after):
         lines += ["", "<details><summary>Passed but not proposed</summary>", ""]
         lines += [f"- {link(tool, None)}: {why}" for tool, why in sorted(report["skipped"].items())]
         lines += ["", "</details>"]
+    if report.get("changed_origins"):
+        names = ", ".join(f"[{int(origin)}]({repo}/actions/runs/{int(origin)})" for origin in report["changed_origins"])
+        lines += ["", f"Not counted, because current rules replay their metadata differently: discovery {names}. "
+                  "The next runs collect and verify those tools again."]
     lines += [
         "",
         "## Before approving",

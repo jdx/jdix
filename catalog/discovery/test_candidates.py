@@ -15,7 +15,7 @@ from unittest.mock import patch
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
-from catalog.discovery import acquire_updates, candidates, collect, daily_scan, discover, native_pages, native_plan, plan_jobs, scheduled
+from catalog.discovery import acquire_updates, candidates, collect, daily_scan, discover, native_pages, native_plan, plan_jobs, release, scheduled
 from catalog.discovery.capture import digest
 from catalog.discovery.release import package_hint
 from tools import native_batches
@@ -699,6 +699,24 @@ class Replay(unittest.TestCase):
         self.assertEqual(plan["reused_passing_receipts"], 1)
         with self.assertRaisesRegex(ValueError, "digest mismatch"):
             self.advance_daily("unverified", receipts={self.system: [(passing, "0" * 64)]})
+
+    def test_a_saved_job_that_became_ineligible_is_dropped_alone(self):
+        darwin, linux = "new.aarch64-darwin", "new.x86_64-linux"
+        with patch.object(daily_scan, "collect", side_effect=OSError("interrupted")), self.assertRaises(OSError):
+            self.advance_daily("interrupted")
+        journal = self.root / "daily-progress" / "state.json"
+        self.assertEqual(candidates.decode(journal.read_bytes())["pending"]["jobs"], [darwin, linux])
+        with (patch.dict(release.HELD, new="another project"),
+              patch.object(collect.Transport, "get", side_effect=candidates.Missing("http_404")) as fetch):
+            # The rest of the batch still gets its turn.
+            results = collect.collect(self.capture, [linux, "demo.aarch64-darwin"], 2)
+            self.assertEqual(results, {linux: "held_name", "demo.aarch64-darwin": "http_404"})
+            fetch.assert_called_once()
+            summary = self.advance_daily("resumed")
+            fetch.assert_called_once()
+            self.assertEqual(summary["attempted"], {darwin: "held_name", linux: "held_name"})
+            self.assertEqual((summary["pending_jobs"], summary["held"], summary["complete"]), ([], 2, True))
+            self.assertFalse(self.advance_daily("later")["attempted"])
 
     def test_daily_retry_budget_preserves_unattempted_jobs(self):
         darwin, linux = "new.aarch64-darwin", "new.x86_64-linux"

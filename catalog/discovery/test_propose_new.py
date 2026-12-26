@@ -197,6 +197,38 @@ class Propose(unittest.TestCase):
         self.assertEqual([(item["tool"], item["discovery_run"]) for item in report["added"]], [("new", 6)])
         self.assertEqual(report["skipped"], {})
 
+    def test_a_checkpoint_that_replays_differently_never_counts(self):
+        # Checkpoint 6 comes from before a rule change. It has the newest pass
+        # of "mixed" on Linux; its passes from checkpoint 7 count again.
+        both = ("x86_64-linux", "aarch64-darwin")
+        self.verification(41, *((system, [("new", "1.0", True), ("mixed", "1.0", True)], 7) for system in both))
+        directory = self.root / "evidence" / "42"
+        directory.mkdir()
+        (directory / "run.json").write_text(json.dumps(dict(run=42)))
+        worker(directory, "x86_64-linux", [("stale", "1.0", True), ("mixed", "2.0", True)], origin=6, expires=NOW + 50)
+        worker(directory, "aarch64-darwin", [("stale", "1.0", True)], origin=6, expires=NOW + 50)
+        (self.root / "approved.json").write_text(json.dumps([]))
+        for origin in (6, 7):
+            (self.root / "discovery" / str(origin)).mkdir(parents=True)
+            (self.root / "discovery" / str(origin) / "origin.json").write_text(json.dumps(dict(run=origin)))
+
+        def inventory(checkout):
+            if checkout.name == "6":
+                raise propose.ReplayChanged("discovery replay differs from checkpoint")
+            return {}, {}
+
+        with patch.object(propose, "inventory", side_effect=inventory):
+            report = propose.propose(self.root / "evidence", self.root / "discovery", self.root / "approved.json",
+                                     self.root / "out", NOW)
+        self.assertEqual({item["tool"]: item["discovery_run"] for item in report["added"]}, {"new": 7, "mixed": 7})
+        self.assertEqual({item["version"] for item in report["added"]}, {"1.0"})
+        self.assertEqual(report["changed_origins"], [6])
+        self.assertIn("replay their metadata differently: discovery [6]", propose.body(report, "c" * 64, "d" * 64))
+        # Any other problem with a checkpoint still stops the proposal.
+        with patch.object(propose, "inventory", side_effect=ValueError("digest")), self.assertRaisesRegex(ValueError, "digest"):
+            propose.propose(self.root / "evidence", self.root / "discovery", self.root / "approved.json",
+                            self.root / "again", NOW)
+
     def test_only_an_expired_or_missing_checkpoint_is_skipped(self):
         def listed(**item):
             return dict(artifacts=[dict(name="discovery-6", expired=False) | item])
