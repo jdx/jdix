@@ -231,6 +231,37 @@ fn tarballs_fetch_by_any_sha256_encoding_into_one_tree() {
 }
 
 #[test]
+fn a_tree_that_an_expression_fetches_keeps_to_400_000_entries() {
+    fn pack(nar: &mut Vec<u8>, tokens: &[&str]) {
+        for token in tokens {
+            nar.extend((token.len() as u64).to_le_bytes());
+            nar.extend(token.as_bytes());
+            nar.resize(nar.len().next_multiple_of(8), 0);
+        }
+    }
+    // The root is an entry too.
+    let mut nar = Vec::new();
+    pack(&mut nar, &["nix-archive-1", "(", "type", "directory"]);
+    for index in 0..400_000 {
+        let name = format!("{index:06}");
+        pack(&mut nar, &["entry", "(", "name", &name, "node"]);
+        pack(&mut nar, &["(", "type", "directory", ")", ")"]);
+    }
+    pack(&mut nar, &[")"]);
+    let mut fetcher = Fetcher::new();
+    fetcher.hash = jdix_store::source::nar_hash(&nar);
+    fetcher.nar = nar;
+    // The lock file may have it as an input.
+    assert!(LargeSource::verify(&fetcher.nar, &fetcher.hash).is_ok());
+    let value = format!(
+        r#"builtins.fetchTree {{ type = "tarball"; url = "{URL}"; narHash = "{}"; }}"#,
+        fetcher.hash
+    );
+    let err = evaluate(Some(&fetcher), &value).unwrap_err().to_string();
+    assert!(err.contains("NAR exceeds entry limit"), "{err}");
+}
+
+#[test]
 fn unlocked_requests_fail_with_nix_pure_mode_errors_before_fetching() {
     let fetcher = Fetcher::new();
     for (value, message) in [

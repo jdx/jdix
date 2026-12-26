@@ -106,3 +106,63 @@ fn accepts_more_than_100k_entries_under_raised_limits() {
     let err = tight.verify_nar(nar.clone(), &sri(&nar)).unwrap_err();
     assert_eq!(err.to_string(), "source archive exceeds entry limit");
 }
+
+#[test]
+fn only_a_caller_that_asks_gets_more_entries_than_the_default() {
+    let limits = TarballLimits::default();
+    assert_eq!(limits.entries, 400_000);
+    let suffix = "d/".repeat(MAX_DEPTH - 3);
+    let files: Vec<_> = (0..200).map(|index| format!("{index}/{suffix}f")).collect();
+    let part = nar_from_files(files.iter().map(|path| (path.as_str(), &b""[..], false))).unwrap();
+    // The directories of `part`, repeated under more names.
+    let entries = 200 * (MAX_DEPTH - 1) + 1;
+    let header = part.windows(5).position(|bytes| bytes == b"entry").unwrap() - 8;
+    let children = &part[header..part.len() - 16];
+    let copies = limits.entries / entries + 1;
+    let mut nar = Vec::new();
+    for token in ["nix-archive-1", "(", "type", "directory"] {
+        write_string(&mut nar, token.as_bytes()).unwrap();
+    }
+    for copy in 0..copies {
+        for token in [
+            "entry",
+            "(",
+            "name",
+            &format!("{copy:03}"),
+            "node",
+            "(",
+            "type",
+            "directory",
+        ] {
+            write_string(&mut nar, token.as_bytes()).unwrap();
+        }
+        // One level less deep than the limit.
+        nar.extend_from_slice(children);
+        for _ in 0..2 {
+            write_string(&mut nar, b")").unwrap();
+        }
+    }
+    write_string(&mut nar, b")").unwrap();
+    let pin = sri(&nar);
+    let more = TarballLimits {
+        entries: usize::MAX,
+        ..limits
+    };
+    let total = copies * entries + 1;
+    assert!(total > limits.entries);
+    assert_eq!(more.verify_nar(nar.clone(), &pin).unwrap().entries(), total);
+    assert!(crate::source::LargeSource::verify(&nar, &pin).is_ok());
+    let verify = |most| crate::source::LargeSource::verify_with_entries(&nar, &pin, most);
+    assert!(verify(total).is_ok());
+    let err = verify(total - 1).err().unwrap();
+    assert_eq!(err.to_string(), "NAR exceeds entry limit");
+    // A local source is read through its snapshot.
+    let archive = more.verify_nar(nar.clone(), &pin).unwrap();
+    let snapshot = crate::source::SourceSnapshot::from_pinned(archive).unwrap();
+    assert_eq!(snapshot.index().unwrap().entries().count(), total);
+    let err = limits.verify_nar(nar.clone(), &pin).unwrap_err();
+    assert_eq!(err.to_string(), "NAR exceeds entry limit");
+    // Too many entries don't excuse a wrong hash.
+    let err = limits.verify_nar(nar, &sri(b"other")).unwrap_err();
+    assert!(err.to_string().contains("mismatch"), "{err}");
+}

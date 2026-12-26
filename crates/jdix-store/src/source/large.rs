@@ -62,11 +62,28 @@ impl<'a> LargeSource<'a> {
     pub const MAX_FILE_NAR: usize = Self::MAX_NAR;
 
     /// Require a caller-trusted SHA-256 SRI of the entire canonical archive.
-    /// The node, depth, name and indexed path limits of [`VerifiedSource::verify`]
-    /// still apply. Copied link targets have a separate 8 MiB aggregate limit.
+    /// It may have [`TarballLimits::MAX_ENTRIES`] nodes. The depth, name and
+    /// indexed path limits of [`VerifiedSource::verify`] still apply. Copied link
+    /// targets have a separate 8 MiB aggregate limit.
+    ///
+    /// [`TarballLimits::MAX_ENTRIES`]: super::TarballLimits::MAX_ENTRIES
     pub fn verify(nar: &'a [u8], nar_hash: &str) -> io::Result<Self> {
-        VerifiedSource::verify_bounded(nar, nar_hash, Self::MAX_NAR, MAX_LINK_BYTES)
-            .map(Self::untraced)
+        Self::verify_with_entries(nar, nar_hash, super::TarballLimits::MAX_ENTRIES)
+    }
+
+    /// As [Self::verify], but stop at the first node after `entries`. The root is a
+    /// node. More than [`TarballLimits::MAX_ENTRIES`] has no effect.
+    ///
+    /// [`TarballLimits::MAX_ENTRIES`]: super::TarballLimits::MAX_ENTRIES
+    pub fn verify_with_entries(nar: &'a [u8], nar_hash: &str, entries: usize) -> io::Result<Self> {
+        VerifiedSource::verify_bounded(
+            nar,
+            nar_hash,
+            Self::MAX_NAR,
+            MAX_LINK_BYTES,
+            entries.min(super::TarballLimits::MAX_ENTRIES),
+        )
+        .map(Self::untraced)
     }
 
     /// Verify a NAR whose root is one non-executable regular file, as

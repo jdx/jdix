@@ -177,7 +177,15 @@ fn install_pinned(
     if crate::identity::nar(name, digest, &[]).map_err(|_| bad_path())? != store_path {
         return Err(invalid("source NAR does not match its store path"));
     }
-    publish_verified_nar(store, basename, archive.reader(), (size, digest), keep)
+    let most = crate::nar::MAX_SOURCE_NODES;
+    publish_verified_nar(
+        store,
+        basename,
+        archive.reader(),
+        (size, digest),
+        keep,
+        most,
+    )
 }
 
 /// Materialize an uncompressed, reference-free recursive fixed output.
@@ -259,7 +267,8 @@ fn install_text_as(
         crate::nar::write_string(&mut nar, token)?;
     }
     let digest: [u8; 32] = Sha256::digest(&nar).into();
-    publish_verified_nar(store, basename, &*nar, (nar.len(), digest), keep)
+    let most = crate::nar::MAX_NODES;
+    publish_verified_nar(store, basename, &*nar, (nar.len(), digest), keep, most)
 }
 
 fn install_recursive_nar(
@@ -277,6 +286,11 @@ fn install_recursive_nar(
     let basename = &store_path[PREFIX.len()..];
     let (_, name) = basename.split_once('-').ok_or_else(bad_path)?;
     let digest: [u8; 32] = Sha256::digest(nar).into();
+    // Only a source, such as a flake input, may have more.
+    let most = match fixed {
+        Some(_) => crate::nar::MAX_NODES,
+        None => crate::nar::MAX_SOURCE_NODES,
+    };
     let hash = match fixed {
         Some(FixedHash::Nar(expected)) if expected == digest => FixedHash::Nar(expected),
         Some(FixedHash::NarSha512(expected))
@@ -320,23 +334,24 @@ fn install_recursive_nar(
             return Err(invalid("source NAR does not match its store path"));
         }
     }
-    publish_verified_nar(store, basename, nar, (nar.len(), digest), keep)
+    publish_verified_nar(store, basename, nar, (nar.len(), digest), keep, most)
 }
 
-// `nar` has `size` bytes with the SHA-256 `digest`.
+// `nar` has `size` bytes with the SHA-256 `digest`, and may have `most` entries.
 fn publish_verified_nar(
     store: &Path,
     basename: &str,
     nar: impl io::Read,
     (size, digest): (usize, [u8; 32]),
     keep: Keep,
+    most: usize,
 ) -> io::Result<InstalledSource> {
     let verbatim = match keep {
         Keep::Checked => false,
         Keep::Verbatim => true,
         Keep::Present { verbatim } => {
             let nar_hash = nix_hash(&digest);
-            let path = check_present(store, basename, (size as u64, &nar_hash), verbatim)?;
+            let path = check_present(store, basename, (size as u64, &nar_hash), verbatim, most)?;
             return Ok(InstalledSource { path, nar_hash });
         }
     };
@@ -351,6 +366,10 @@ fn publish_verified_nar(
     let nar_hash = nix_hash(&digest);
     let links = nar::Links {
         store,
+        max_nodes: match system {
+            true => crate::nar::MAX_NODES,
+            false => most,
+        },
         dependencies: HashSet::new(),
         verbatim,
         check_root_reference: true,
@@ -440,6 +459,7 @@ fn check_present(
     basename: &str,
     (nar_size, nar_hash): (u64, &str),
     verbatim: bool,
+    most: usize,
 ) -> io::Result<PathBuf> {
     if crate::system::guard(store)? {
         return Err(io::Error::new(
@@ -459,6 +479,7 @@ fn check_present(
     if !(verbatim && fingerprint::matched(store, &object) == [true]) {
         let links = nar::Links {
             store,
+            max_nodes: most,
             dependencies: HashSet::new(),
             verbatim,
             check_root_reference: true,
@@ -642,6 +663,7 @@ fn replace_object<R: Read>(
     let path = store.join(name);
     let links = nar::Links {
         store,
+        max_nodes: crate::nar::MAX_NODES,
         dependencies: HashSet::new(),
         verbatim: true,
         check_root_reference: true,
@@ -838,6 +860,9 @@ pub(crate) fn import_verbatim<R: Read>(
     let path = store.join(basename);
     let links = nar::Links {
         store,
+        // Even for a source in the closure. Collecting garbage, in released versions
+        // too, fails for the whole store if one object has more.
+        max_nodes: crate::nar::MAX_NODES,
         dependencies: HashSet::new(),
         verbatim: true,
         check_root_reference: false,
@@ -1312,6 +1337,7 @@ impl Client {
                 let path = store.join(name);
                 let links = nar::Links {
                     store: &store,
+                    max_nodes: crate::nar::MAX_NODES,
                     dependencies: object
                         .references
                         .iter()
@@ -1377,6 +1403,7 @@ impl Client {
                 let path = store.join(name);
                 let links = nar::Links {
                     store: &store,
+                    max_nodes: crate::nar::MAX_NODES,
                     dependencies: object
                         .references
                         .iter()
@@ -2919,6 +2946,7 @@ pub(crate) fn verify_inventory_object(store: &Path, object: &Object) -> io::Resu
 pub(crate) fn verify_inventory_tree(store: &Path, object: &Object, shared: bool) -> io::Result<()> {
     let links = nar::Links {
         store,
+        max_nodes: crate::nar::MAX_NODES,
         dependencies: object
             .references
             .iter()

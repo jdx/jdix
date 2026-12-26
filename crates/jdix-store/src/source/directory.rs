@@ -1,5 +1,5 @@
 use super::{LargeSource, Limited, MAX_PATH, MAX_PATH_BYTES, invalid};
-use crate::nar::{MAGIC, MAX_DEPTH, MAX_NODES, padding, write_string};
+use crate::nar::{MAGIC, MAX_DEPTH, MAX_NODES, MAX_SOURCE_NODES, padding, write_string};
 use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, open, openat, readlinkat, statat};
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
@@ -36,7 +36,13 @@ pub fn nar_from_directory_with_empty_dirs(
     include: impl FnMut(&Path) -> bool,
     empty_dirs: &BTreeSet<PathBuf>,
 ) -> io::Result<Vec<u8>> {
-    capture(root, include, empty_dirs, super::large::MAX_LINK_BYTES)
+    capture(
+        root,
+        include,
+        empty_dirs,
+        super::large::MAX_LINK_BYTES,
+        MAX_SOURCE_NODES,
+    )
 }
 
 fn capture(
@@ -44,9 +50,10 @@ fn capture(
     mut include: impl FnMut(&Path) -> bool,
     empty_dirs: &BTreeSet<PathBuf>,
     link_bytes: usize,
+    max_nodes: usize,
 ) -> io::Result<Vec<u8>> {
     let mut dir = File::from(open(root, READ | OFlags::DIRECTORY, Mode::empty())?);
-    let mut snapshot = Snapshot::new(empty_dirs, link_bytes)?;
+    let mut snapshot = Snapshot::new(empty_dirs, link_bytes, max_nodes)?;
     snapshot.directory(&mut dir, Path::new(""), 0, &mut include)?;
     Ok(snapshot.out.bytes)
 }
@@ -58,7 +65,13 @@ pub(super) fn output_nar(root: &Path) -> io::Result<Vec<u8>> {
     if kind.is_dir() {
         // The index of a captured output borrows its link targets from the
         // archive, so the archive's size limit bounds them too.
-        return capture(root, |_| true, &BTreeSet::new(), LargeSource::MAX_NAR);
+        return capture(
+            root,
+            |_| true,
+            &BTreeSet::new(),
+            LargeSource::MAX_NAR,
+            MAX_NODES,
+        );
     }
     if !kind.is_file() {
         return Err(invalid("expected a directory or regular output file"));
@@ -69,20 +82,24 @@ pub(super) fn output_nar(root: &Path) -> io::Result<Vec<u8>> {
         Mode::empty(),
     )?);
     let empty = BTreeSet::new();
-    let mut snapshot = Snapshot::new(&empty, 0)?;
+    let mut snapshot = Snapshot::new(&empty, 0, MAX_NODES)?;
     snapshot.regular(file)?;
     Ok(snapshot.out.bytes)
 }
 
 impl<'a> Snapshot<'a> {
-    fn new(empty_dirs: &'a BTreeSet<PathBuf>, link_bytes: usize) -> io::Result<Self> {
+    fn new(
+        empty_dirs: &'a BTreeSet<PathBuf>,
+        link_bytes: usize,
+        max_nodes: usize,
+    ) -> io::Result<Self> {
         let mut snapshot = Self {
             empty_dirs,
             out: Limited {
                 bytes: Vec::new(),
                 max: LargeSource::MAX_NAR,
             },
-            entries: MAX_NODES - 1,
+            entries: max_nodes - 1,
             paths: MAX_PATH_BYTES,
             link_bytes,
         };
@@ -227,10 +244,19 @@ mod tests {
         std::fs::create_dir(root.join("sub")).unwrap();
         symlink("one", root.join("a")).unwrap();
         symlink("two", root.join("sub/b")).unwrap();
-        let all = |limit| capture(root, |_| true, &BTreeSet::new(), limit);
+        let all = |limit| capture(root, |_| true, &BTreeSet::new(), limit, MAX_NODES);
         assert!(all(6).is_ok());
         assert!(all(5).unwrap_err().to_string().contains("link targets"));
-        assert!(capture(root, |path| path != Path::new("a"), &BTreeSet::new(), 3).is_ok());
+        assert!(
+            capture(
+                root,
+                |path| path != Path::new("a"),
+                &BTreeSet::new(),
+                3,
+                MAX_NODES
+            )
+            .is_ok()
+        );
     }
 
     // A NAR allows 64 levels. Fewer descriptors than levels still suffice.

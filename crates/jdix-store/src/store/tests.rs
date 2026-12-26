@@ -461,6 +461,7 @@ fn transferred_bytes_count_against_the_closure_budget() {
         .clone();
     let path = store.join(&object.store_path[PREFIX.len()..]);
     let links = nar::Links {
+        max_nodes: crate::nar::MAX_NODES,
         store,
         dependencies: HashSet::new(),
         verbatim: true,
@@ -689,6 +690,7 @@ fn file_and_directory_stages_match_the_final_path_length() {
             let (_stage, tree) = nar::extract(
                 bytes.as_slice(),
                 &nar::Links {
+                    max_nodes: crate::nar::MAX_NODES,
                     store: store.path(),
                     dependencies: dependencies.clone(),
                     verbatim: false,
@@ -1535,6 +1537,7 @@ fn batched_verbatim_reused_dependent_waits_for_staged_dependency() {
     // `reused` takes the existing-object path between them.
     let _activity = private_dir(&store).unwrap();
     let links = nar::Links {
+        max_nodes: crate::nar::MAX_NODES,
         store: &store,
         dependencies: HashSet::new(),
         verbatim: true,
@@ -1627,6 +1630,7 @@ fn dropping_staged_restores_sealed_dirs_before_cleanup() {
         ")",
     ]);
     let links = nar::Links {
+        max_nodes: crate::nar::MAX_NODES,
         store: &store,
         dependencies: HashSet::new(),
         verbatim: true,
@@ -2094,6 +2098,7 @@ fn concurrent_staging_enforces_transfer_budget() {
                 name,
                 path: store.join(name),
                 links: nar::Links {
+                    max_nodes: crate::nar::MAX_NODES,
                     store: &store,
                     dependencies: HashSet::new(),
                     verbatim: true,
@@ -2273,6 +2278,7 @@ fn staging_continues_while_a_batch_is_published() {
                 name,
                 path: store.join(name),
                 links: nar::Links {
+                    max_nodes: crate::nar::MAX_NODES,
                     store: &store,
                     dependencies: HashSet::new(),
                     verbatim: true,
@@ -2351,6 +2357,7 @@ fn staging_verifies_the_extracted_tree() {
     let store = temp.path().join("store");
     let _activity = install_lock(&store, false).unwrap();
     let links = nar::Links {
+        max_nodes: crate::nar::MAX_NODES,
         store: &store,
         dependencies: HashSet::new(),
         verbatim: true,
@@ -2381,6 +2388,7 @@ fn staged_snapshots_share_a_budget() {
     let store = temp.path().join("store");
     let _activity = install_lock(&store, false).unwrap();
     let links = nar::Links {
+        max_nodes: crate::nar::MAX_NODES,
         store: &store,
         dependencies: HashSet::new(),
         verbatim: true,
@@ -2459,6 +2467,30 @@ fn install_source_verbatim_preserves_interior_links_and_rejects_root_links() {
         install_fixed_nar_verbatim(&store, &fixed.path, FixedHash::Nar(digest), &root_link)
             .is_err()
     );
+}
+
+#[test]
+fn a_publication_keeps_to_the_entry_limit_it_is_given() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = temp.path().canonicalize().unwrap().join("store");
+    fs::DirBuilder::new().mode(0o700).create(&store).unwrap();
+    let bytes = crate::source::nar_from_files([("a/b", &b""[..], false)]).unwrap();
+    let digest: [u8; 32] = Sha256::digest(&bytes).into();
+    let name = format!("{}-demo-src", "0".repeat(32));
+    // The root, a directory and a file.
+    let publish = |most| {
+        publish_verified_nar(
+            &store,
+            &name,
+            &*bytes,
+            (bytes.len(), digest),
+            Keep::Verbatim,
+            most,
+        )
+    };
+    assert!(publish(2).unwrap_err().to_string().contains("entry limit"));
+    assert!(!store.join(&name).exists());
+    publish(3).unwrap();
 }
 
 #[test]

@@ -30,6 +30,10 @@ const FETCHURL: Error = Error::Unsupported("builtins.fetchurl expects an HTTPS U
 const ZERO_HASH: &str = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
 // One fetched tree per graph node, as for explicit grants.
 const MAX_FETCHED: usize = crate::locked_inputs::MAX_NODES;
+// Most files and directories of a tree that a `builtins.fetchTree` or `fetchTarball` in an
+// expression fetches, itself included. A flake input in the lock file may have more, and
+// [LargeSource::verify] accepts those.
+const MAX_ENTRIES: usize = 400_000;
 
 pub(super) struct GitTree {
     url: String,
@@ -588,7 +592,9 @@ impl<'a> Eval<'a> {
                     LockedFetch::File { .. } | LockedFetch::Url { .. } => {
                         LargeSource::verify_file(fetched.nar, fetched.nar_hash)
                     }
-                    _ => LargeSource::verify(fetched.nar, fetched.nar_hash),
+                    _ => {
+                        LargeSource::verify_with_entries(fetched.nar, fetched.nar_hash, MAX_ENTRIES)
+                    }
                 }
                 .map_err(|err| fail(format!("verifying the unpacked tree: {err}")))?;
                 if let LockedFetch::Url { ref sha256, .. } = request {

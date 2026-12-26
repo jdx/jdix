@@ -1042,7 +1042,7 @@ fn accepts_multiple_large_inputs_exceeding_400k_aggregate_entries() {
     const OLD_MAX_ENTRIES: usize = 400_000;
     const { assert!(MAX_ENTRIES > OLD_MAX_ENTRIES) };
 
-    // Each input has 3,500 * 60 + 1 = 210,001 entries (under the 400k
+    // Each input has 3,500 * 60 + 1 = 210,001 entries (under the
     // per-archive limit, but two distinct inputs + a shared alias exceed the
     // old 400k aggregate budget and old copies-divided budget).
     let suffix = "d/".repeat(58);
@@ -1115,14 +1115,15 @@ fn accepts_multiple_large_inputs_exceeding_400k_aggregate_entries() {
 
 #[test]
 fn input_limits_cap_each_archive_while_allowing_aggregate_budget() {
-    let per_archive = TarballLimits::default();
-    assert_eq!(per_archive.nar_bytes, LargeSource::MAX_NAR);
-    assert_eq!(per_archive.entries, 400_000);
+    let per_archive = TarballLimits {
+        nar_bytes: LargeSource::MAX_NAR,
+        entries: 1_000_000,
+    };
     const { assert!(MAX_ENTRIES == 2_000_000) };
 
     // First input from the full aggregate budget is still clamped to the
     // per-archive cap (so git pack parsing and tree serialization cannot
-    // exceed 400,000 entries for a single input).
+    // exceed 1,000,000 entries for a single input).
     assert_eq!(
         Budget::new(MAX_NAR_BYTES, MAX_ENTRIES).limits(1),
         per_archive

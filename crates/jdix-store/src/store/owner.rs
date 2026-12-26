@@ -89,7 +89,7 @@ fn ownership_with(
         vec![(name.to_owned(), path.to_owned())],
     )];
     let mut hidden = None;
-    let mut remaining = crate::nar::MAX_NODES;
+    let mut remaining = crate::nar::MAX_SOURCE_NODES;
     while let Some((_, pending)) = levels.last_mut() {
         let Some((entry, path)) = pending.pop() else {
             levels.pop();

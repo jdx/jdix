@@ -19,6 +19,25 @@ use std::process::{Child, Command};
 use std::thread;
 use std::time::{Duration, Instant};
 
+/// Most files and directories of a vendor directory, itself included.
+pub(in crate::closure) const MAX_ENTRIES: usize = 400_000;
+
+/// Encode a vendor directory of up to `most` files and directories.
+pub(in crate::closure) fn vendor_nar(vendor: &Path, most: usize) -> io::Result<Vec<u8>> {
+    let mut entries = 1;
+    let nar = nar_from_directory(vendor, |_| {
+        entries += 1;
+        entries <= most
+    })?;
+    if entries > most {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("Go vendor directory has more than {most} files and directories"),
+        ));
+    }
+    Ok(nar)
+}
+
 /// Hard resource limits for an isolated Go vendoring operation.
 #[derive(Clone, Copy, Debug)]
 pub struct GoVendorLimits {
@@ -169,7 +188,7 @@ impl LocalFlake {
         if !fs::symlink_metadata(&vendor)?.is_dir() {
             return Err(BuildError::Output(vendor));
         }
-        let nar = nar_from_directory(&vendor, |_| true)?;
+        let nar = vendor_nar(&vendor, MAX_ENTRIES)?;
         install_fixed_nar_verbatim(store, output, pin, &nar)?;
         Ok(GoVendorOutput {
             store_path: output.to_owned(),
@@ -442,4 +461,23 @@ fn timeout_before_release_does_not_start_the_vendor_command() {
     assert!(matches!(result, Err(BuildError::Io(err)) if err.kind() == io::ErrorKind::TimedOut));
     let message = io::read_to_string(stderr).unwrap();
     assert!(!message.contains("missing-go"), "{message}");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_vendor_directory_with_too_many_entries_is_refused() {
+        let vendor = crate::test_support::temp_dir();
+        fs::create_dir(vendor.path().join("m")).unwrap();
+        fs::write(vendor.path().join("m/a.go"), "package m").unwrap();
+        fs::write(vendor.path().join("modules.txt"), "").unwrap();
+        let all = nar_from_directory(vendor.path(), |_| true).unwrap();
+        assert_eq!(vendor_nar(vendor.path(), 4).unwrap(), all);
+        for most in [1, 3] {
+            let error = vendor_nar(vendor.path(), most).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{error}");
+        }
+    }
 }

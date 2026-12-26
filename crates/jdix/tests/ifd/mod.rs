@@ -188,6 +188,68 @@ fn a_changed_output_is_not_read() {
     assert_success(&again);
     assert_eq!(stdout(&again), stdout(&name));
     assert!(stderr(&again).contains(BUILT));
+    // The new build took the place of the old one.
+    assert_eq!(builds(&fx).len(), 1);
+}
+
+/// An evaluation can read several outputs. If one can't be used, a command that may not
+/// build, or whose build fails, takes none of the others away.
+#[test]
+fn a_refused_build_deletes_no_finished_output() {
+    let Some(fx) = fixture() else { return };
+    let made = r#"      first = make "first" "echo '\"1st\"' > $out";
+      second = make "second" "echo '\"2nd\"' > $out";
+      both = mk "both-${import first}-${import second}" { };
+      later = mk "later-${import second}" { };
+      one = mk"#;
+    edit(&fx, "      one = mk", made);
+    edit(&fx, "sh stdenv one", "sh stdenv both later one");
+    let both = ["eval", "--raw", ".#both.name"];
+    let later = ["eval", "--raw", ".#later.name"];
+    let refusing = |args: &[&str]| {
+        let conf = fx.config.join("nix.conf");
+        let before = fs::read(&conf).ok();
+        fs::write(&conf, "max-jobs = 0\n").unwrap();
+        let out = run(&fx, args);
+        match before {
+            Some(before) => fs::write(&conf, before).unwrap(),
+            None => fs::remove_file(&conf).unwrap(),
+        }
+        out
+    };
+    let out = run(&fx, &both);
+    assert_success(&out);
+    assert_eq!(stdout(&out).trim(), "both-1st-2nd");
+    let [dir] = &builds(&fx)[..] else { panic!() };
+    assert_success(&refusing(&later));
+
+    // The directory is named after the first output.
+    let key = dir.file_name().unwrap().to_string_lossy();
+    let key = key.strip_prefix("import-").unwrap();
+    let receipt = dir.join(format!("receipt-{key}.json"));
+    let kept = fs::read(&receipt).unwrap();
+    fs::write(&receipt, "{}").unwrap();
+    for _ in 0..2 {
+        let err = failure(&refusing(&both));
+        assert!(err.contains("refusing to build"), "{err}");
+        assert_success(&refusing(&later));
+    }
+    // Not even the one that could not be used, as that can pass.
+    fs::write(&receipt, kept).unwrap();
+    let out = refusing(&both);
+    assert_success(&out);
+
+    // A new build of the first one leaves the second one where it is.
+    fs::write(&receipt, "{}").unwrap();
+    let out = run(&fx, &both);
+    assert_success(&out);
+    let err = stderr(&out);
+    assert!(
+        err.contains("-first.drv") && !err.contains("-second.drv"),
+        "{err}"
+    );
+    assert!(dir.exists());
+    assert_success(&refusing(&later));
 }
 
 #[test]
