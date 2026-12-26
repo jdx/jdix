@@ -113,7 +113,7 @@ use flake . --impure
 In Nix-compatibility mode (`argv[0] == "nix"` or `jdix nix`), `jdix` implements the exact `nix print-dev-env`, `nix flake metadata`, and `nix profile wipe-history --profile <path>` stdout, stderr, `--json`, and exit-code contract expected by `direnv`, `nix-direnv`, and `devenv`. See [Nix compatibility & migration](/guides/nix-compatibility) for full shim details.
 
 ::: warning `direnv allow` is your answer for the project
-`use flake` loads the whole environment, as with Nix: it runs the `shellHook` and applies every variable and function, also without `jdix trust`. `direnv` asks again when the `.envrc` changes, not when `flake.nix` does. So run `direnv allow` only for a project that you trust. After `jdix trust --ignore`, `use flake` fails. With [strict trust](/architecture/security#strict-trust), it fails until you approve the shell.
+`use flake` loads the whole environment, as with Nix: it runs the `shellHook` and applies every variable, also without `jdix trust`. `direnv` asks again when the `.envrc` changes, not when `flake.nix` does. So run `direnv allow` only for a project that you trust. After `jdix trust --ignore`, `use flake` fails. With [strict trust](/architecture/security#strict-trust), it fails until you approve the shell.
 :::
 
 ::: tip Note on network builders in `.envrc`
