@@ -1,0 +1,104 @@
+"""Check again, from public sources only, that a listed proposal may merge itself.
+
+The jobs that installed the listed packages could be compromised by one of
+them, so nothing they wrote counts here. This job installs nothing. It reads
+the proposed rows by digest, and works out from the live nixpkgs release,
+Hydra and the binary cache that every new row is what they say today. Any "no"
+fails the job, and then nothing merges: the pull request waits for a person.
+"""
+
+import base64
+from datetime import datetime, timedelta, timezone
+import json
+import os
+from pathlib import Path
+import re
+import sys
+from tempfile import TemporaryDirectory
+
+from catalog import rows
+from catalog.discovery import candidates, collect, listed
+from catalog.discovery.discover import SYSTEMS, require
+from catalog.discovery.release import RELEASE, package_hint, packages, release_inputs, store_paths
+from catalog.journal import github
+from tools.native_batches import CHECKER_PROGRAMS
+
+# New tools that may enter the index in any 24 hours without a person.
+MAX_DAILY = 25
+# An older release can hold versions with holes that are fixed by now.
+MAX_AGE = timedelta(days=30)
+
+
+def before(now):
+    """The review descriptor that main had a day ago."""
+    since = (now - timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    commits = github(f"commits?sha=main&path=catalog/review.json&until={since}&per_page=1")
+    require(len(commits) == 1 and re.fullmatch("[0-9a-f]{40}", commits[0]["sha"]), "cannot find yesterday's catalog")
+    return base64.b64decode(github(f"contents/catalog/review.json?ref={commits[0]['sha']}")["content"])
+
+
+def limited(wanted, now, store):
+    """Require that the daily maximum has room. Tools merged by hand count too."""
+    old = store / "yesterday.json"
+    old.write_bytes(before(now))
+    recent = (rows.tools(rows.REVIEW, store) | set(wanted)) - rows.tools(old, store)
+    require(len(recent) <= MAX_DAILY, f"{len(recent)} new tools in 24 hours exceed the maximum of {MAX_DAILY}")
+
+
+def rederive(root, release, wanted, now):
+    """The pins that a fresh look at the release gives for these tools."""
+    require(RELEASE.fullmatch(release), "invalid nixpkgs release")
+    with collect.private_capture(root):
+        collect.initialize(root, release)
+        inputs = root / "inputs"
+        listed.aged(inputs, now.timestamp(), oldest=MAX_AGE.total_seconds())
+        pins = []
+        for tool in wanted:
+            jobs = [f"{tool}.{system}" for system in sorted(SYSTEMS)]
+            results = collect.collect(root, jobs, collect.MAX_NARINFO)
+            require(set(results.values()) == {"signed_closure"}, f"{tool} is not signed on both platforms: {results}")
+        source, members, blobs, _ = release_inputs(inputs)
+        names, paths = packages(blobs["packages.json.br"]), store_paths(blobs["store-paths.xz"])
+        builds = collect.Capture(root / "hydra")
+        for tool in wanted:
+            hint = package_hint(tool, names[tool], paths)
+            require(hint["program"] == CHECKER_PROGRAMS.get(tool, tool), f"{tool} has a program with another name")
+            for system in sorted(SYSTEMS):
+                build, _ = candidates.build_evidence(builds, f"{tool}.{system}", source["evaluation"])
+                pins.append(candidates.resolve(hint, system, build, source, members))
+    return pins
+
+
+def check(cli, bundle, release, wanted, now):
+    # Rust verifies the whole proposed tree. Its objects then stay in `bundle`.
+    proposed = json.loads(rows.approved(cli, bundle / "review.json", bundle))
+    with TemporaryDirectory() as temp:
+        store = Path(temp)
+        require(rows.additions(rows.REVIEW, bundle, store, wanted), "it changes more than the listed new tools")
+        limited(wanted, now, store)
+        fresh = rederive(store / "capture", release, wanted, now)
+    new = [rows.resolution(row) for row in proposed if rows.resolution(row)["tool"] in wanted]
+
+    def order(row):
+        return row["tool"], row["system"]
+
+    require(sorted(new, key=order) == sorted(fresh, key=order), "a proposed row differs from the nixpkgs release")
+
+
+def main(cli):
+    wanted = listed.names(os.environ["TOOLS"])
+    with TemporaryDirectory() as temp:
+        bundle = Path(temp)
+        (bundle / "review.json").write_text(os.environ["REVIEW"])
+        check(cli, bundle, os.environ["RELEASE"], wanted, datetime.now(timezone.utc))
+    print("These rows may merge once both fresh installations and Buildkite pass:", " ".join(wanted))
+
+
+if __name__ == "__main__":
+    if len(sys.argv) != 2:
+        sys.exit("usage: python3 -m catalog.merge CLI")
+    os.umask(0o077)
+    try:
+        main(Path(sys.argv[1]).resolve())
+    except ValueError as error:
+        sys.exit(f"This pull request waits for a person: {error}")

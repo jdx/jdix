@@ -92,9 +92,28 @@ Apple Silicon rows, waits for publishing to end, since a new commit on main
 aborts it, and turns on auto-merge, which waits for Buildkite. The next
 publish signs the new pins. To stop a bump, close its PR or turn off its
 auto-merge. If a check fails, the PR stays open and blocks later proposals
-until someone merges or closes it. All other proposals, including new
-tools, wait for a person: review the source revision, version, output and
-store path before merging.
+until someone merges or closes it.
+
+New tools can also merge without a person reading each one. A maintainer
+[dispatches a list](discovery/README.md#propose-a-list-of-tools), and the run
+opens one PR that merges itself if all of this holds:
+
+- The repository variable `NIX_NEW_TOOLS_MERGE` is `true`. It is unset by
+  default. Delete it to stop all further merges of this kind.
+- After the PR is open, Linux and Apple Silicon install its rows again on new
+  machines, with the installer that main has then. Only the result that GitHub
+  records for these jobs counts, never a file from a job that installed
+  something. No job starts the programs.
+- Another job, which installs nothing, works out every new row again from the
+  live nixpkgs release, Hydra and the binary cache ([`merge.py`](merge.py)). The
+  release must be 3 to 30 days old.
+- The PR adds exactly the listed tools and changes no approved one.
+- At most 25 tools enter the index in 24 hours, including those merged by hand.
+- Buildkite passes on the PR.
+
+These checks show where a package comes from and that it installs. They don't
+show that its authors mean well. All other proposals wait for a person: review
+the source revision, version, output and store path before merging.
 The signing job verifies the rows against the digest on green `main`. Failed
 discovery leaves those approvals in place and does not prevent renewal.
 If main's Buildkite build has not finished when a job needs it, the job waits

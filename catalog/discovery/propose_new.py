@@ -394,7 +394,7 @@ def propose(evidence, discovery, approved_path, output, now, fetch_discovery=fet
         extra = {} if wanted is None else dict(sheet=sheet(jobs, package, package["facts"]))
         return dict(**extra, tool=pin["tool"], version=pin["version"], attr=pin["attr"], program=jobs[0]["program"],
                     homepage=package.get("homepage"), position=package.get("position"), discovery_run=origin,
-                    evaluation=source.get("evaluation"), revision=source.get("revision", ""),
+                    release=source.get("release"), evaluation=source.get("evaluation"), revision=source.get("revision", ""),
                     store_paths={job["resolution"]["system"]: job["resolution"]["store_path"] for job in jobs})
 
     proposed = approved + [job["resolution"] for jobs in added for job in jobs]
@@ -486,6 +486,20 @@ def body(report, before, after):
         lines += ["", "<details><summary>Passed but not proposed</summary>", ""]
         lines += [f"- {code(tool)}: {why}" for tool, why in sorted(report["skipped"].items())]
         lines += ["", "</details>"]
+    if os.environ.get("PROPOSAL_MERGES") == "true":
+        lines += [
+            "",
+            "## This merges itself",
+            "",
+            "- A maintainer listed these tools. No job runs the packages.",
+            "- Both platforms install the rows again on new machines. Another job works them out again from the "
+            "nixpkgs release. If all of that and Buildkite pass, GitHub merges this. Otherwise it waits for a person.",
+            "- To stop it, close this pull request or turn off its auto-merge.",
+            "- The next scheduled publish installs the Apple Silicon rows once more and signs all of them.",
+            "",
+            "*Opened automatically by the Nix proposal workflow.*",
+        ]
+        return "\n".join(lines) + "\n"
     if report.get("changed_origins"):
         names = ", ".join(f"[{int(origin)}]({repo}/actions/runs/{int(origin)})" for origin in report["changed_origins"])
         lines += ["", f"Not counted, because current rules replay their metadata differently: discovery {names}. "
@@ -532,6 +546,9 @@ if __name__ == "__main__":
                 print(f"added={len(report['added'])}", file=stream)
                 if wanted is not None:
                     print(f"title={title(wanted)}", file=stream)
+                    release = report["added"][0]["release"].removeprefix(BASE)
+                    require(RELEASE.fullmatch(release), "invalid discovery release")
+                    print(f"release={release}", file=stream)
     elif command == "budget" and len(args) == 1:
         print(f"the proposed catalog captures {budget(Path(args[0]))} objects within the publisher's budget")
     elif command == "body" and len(args) == 3:

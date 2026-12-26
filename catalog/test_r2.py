@@ -537,6 +537,49 @@ class RowsTest(unittest.TestCase):
         self.served = {}
         self.assertFalse(routine("unreadable", bumped))
 
+    def test_only_listed_new_tools_are_additions(self):
+        def pin(tool, system="x86_64-linux", **changes):
+            return {"tool": tool, "attr": tool, "output": "out", "system": system, "version": "1",
+                    "store_path": f"/nix/store/{tool}-{system}", "flake": {}, **changes}
+
+        def pair(tool, **changes):
+            return compact([pin(tool, "aarch64-darwin", **changes), pin(tool, **changes)])
+
+        base = self.review("base-add", self.tools)
+        self.served = dict(self.objects)
+
+        def additions(name, head, wanted=("new",)):
+            bundle = self.review(name, head).parent
+            for key, data in self.objects.items():
+                (bundle / key).parent.mkdir(parents=True, exist_ok=True)
+                (bundle / key).write_bytes(data)
+            store = self.dir / f"{name}-store"
+            with patch.object(r2, "_public", side_effect=self.public), contextlib.redirect_stderr(io.StringIO()):
+                if name in ("one", "two"):
+                    # What only adds tools is never a routine version update.
+                    self.assertFalse(rows.routine(base, bundle, store))
+                return rows.additions(base, bundle, store, list(wanted))
+
+        some = next(iter(self.tools))
+        self.assertTrue(additions("one", {**self.tools, "new": pair("new")}))
+        self.assertTrue(additions("two", {**self.tools, "new": pair("new"), "more": pair("more")}, ("more", "new")))
+        for name, head, wanted in (
+            ("nothing", self.tools, ()),
+            ("missing", {**self.tools, "new": pair("new")}, ("new", "more")),
+            ("extra", {**self.tools, "new": pair("new"), "more": pair("more")}, ("new",)),
+            ("changed", {**self.tools, "new": pair("new"), some: pair(some)}, ("new",)),
+            ("listed change", {**self.tools, some: pair(some)}, (some,)),
+            ("removed", {"new": pair("new"), **{k: v for k, v in self.tools.items() if k != some}}, ("new",)),
+            ("listed removal", {k: v for k, v in self.tools.items() if k != some}, (some,)),
+            ("one system", {**self.tools, "new": compact([pin("new")])}, ("new",)),
+            ("two pins", {**self.tools, "new": compact([pin("new"), pin("new", version="2"), pin("new", "aarch64-darwin")])}, ("new",)),
+            ("other attribute", {**self.tools, "new": pair("new", attr="other")}, ("new",)),
+        ):
+            with self.subTest(name):
+                self.assertFalse(additions(name.replace(" ", "-"), head, wanted))
+        self.served = {}
+        self.assertFalse(additions("unreadable", {**self.tools, "new": pair("new")}))
+
     def test_stage_uploads_only_changed_objects_and_the_root_last(self):
         bundle = self.bundle(self.changed())
         uploads = []

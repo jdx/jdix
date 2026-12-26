@@ -290,6 +290,37 @@ def routine(base: Path, bundle: Path, store: Path) -> bool:
     )
 
 
+def additions(base: Path, bundle: Path, store: Path, wanted: list[str]) -> bool:
+    """Whether a proposal only adds the wanted tools, each with exactly one
+    pin per system. Every approved tool must stay as it is.
+
+    With an unreadable base every tool counts as added. That can't match the
+    wanted list, because the bundle holds the approved tools too.
+    """
+    entries = [entry for _, tools in diff(base, bundle, store) for entry in tools]
+    if not wanted or sorted(tool for tool, _, _ in entries) != sorted(wanted):
+        return False
+    for tool, old, new in entries:
+        if old is not None or new is None:
+            return False
+        rows = json.loads(_required(bundle, "tools", new))
+        # A single pin needs no preferred mark, so its keys are the pin's own.
+        if sorted(row.get("system", "") for row in rows) != ["aarch64-darwin", "x86_64-linux"]:
+            return False
+        if any((row["tool"], row["attr"]) != (tool, tool) for row in rows):
+            return False
+    return True
+
+
+def tools(review: Path, store: Path) -> set[str]:
+    """Every tool below a published root, from its checked buckets."""
+    root = r2.review_digest(review)
+    buckets = _children("roots", _object(store, "roots", root))
+    with ThreadPoolExecutor(max_workers=WORKERS) as pool:
+        listed = pool.map(lambda digest: _tools(_object(store, "buckets", digest)), buckets)
+        return {tool for bucket in listed for tool in bucket}
+
+
 def _cell(text: str) -> str:
     return re.sub(r"([\\`*_\[\]<>|])", r"\\\1", text)
 

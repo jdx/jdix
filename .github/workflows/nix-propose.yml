@@ -107,6 +107,12 @@ jobs:
       # Keep every pending run; never let one replace another's dispatch.
       queue: max
     environment: nix-index
+    # This job installs nothing, so the later jobs can rely on these.
+    outputs:
+      number: ${{ steps.open.outputs.number }}
+      head: ${{ steps.open.outputs.head }}
+      review: ${{ steps.bundle.outputs.review }}
+      release: ${{ steps.select.outputs.release }}
     permissions:
       actions: read
       checks: read
@@ -145,7 +151,10 @@ jobs:
         if: fromJSON(steps.select.outputs.added || '0') > 0
         run: /usr/bin/python3 -B -m catalog.discovery.propose_new budget "$RUNNER_TEMP/proposal/proposed.json"
       - name: Bundle the proposed rows and describe them
+        id: bundle
         if: fromJSON(steps.select.outputs.added || '0') > 0
+        env:
+          PROPOSAL_MERGES: ${{ inputs.tools != '' && vars.NIX_NEW_TOOLS_MERGE == 'true' }}
         run: |
           "$CATALOG_CLI" catalog bundle-rows "$RUNNER_TEMP/candidate" "$RUNNER_TEMP/proposal/proposed.json"
           before=$(jq -er .sha256 catalog/review.json)
@@ -153,6 +162,7 @@ jobs:
           python3 -B -m catalog.discovery.propose_new body "$RUNNER_TEMP/proposal/report.json" "$before" "$after" \
             >"$RUNNER_TEMP/body.md"
           cat "$RUNNER_TEMP/body.md" >>"$GITHUB_STEP_SUMMARY"
+          echo "review=$(jq -c . "$RUNNER_TEMP/candidate/review.json")" >>"$GITHUB_OUTPUT"
       - name: Require green main before exposing the bucket credential
         if: fromJSON(steps.select.outputs.added || '0') > 0
         env:
@@ -170,6 +180,7 @@ jobs:
           python3 -B -m catalog.rows ensure "$CATALOG_CLI"
           python3 -B -m catalog.rows stage "$CATALOG_CLI" "$RUNNER_TEMP/candidate"
       - name: Open one proposal for review
+        id: open
         if: fromJSON(steps.select.outputs.added || '0') > 0
         env:
           # A PR opened with GITHUB_TOKEN would not trigger the normal checks.
@@ -180,3 +191,86 @@ jobs:
           PROPOSAL_LISTED: ${{ inputs.tools != '' }}
           PROPOSAL_BODY: ${{ runner.temp }}/body.md
         run: bash catalog/propose.sh
+
+  # The jobs below let a listed proposal merge itself. They run only while the
+  # repository variable NIX_NEW_TOOLS_MERGE is 'true'. The machines that
+  # installed the packages in `verify` could have been compromised by one, so
+  # nothing from them counts: both platforms install the proposed rows again
+  # on new machines, and only GitHub's own result of each job is used.
+  reinstall:
+    needs: propose
+    if: >-
+      !cancelled() && github.ref == 'refs/heads/main' && inputs.tools != '' &&
+      vars.NIX_NEW_TOOLS_MERGE == 'true' &&
+      needs.propose.result == 'success' && needs.propose.outputs.number != ''
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-latest, xcode-27]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The installer that main has now, not the one this run started with.
+          ref: main
+          persist-credentials: false
+      - name: Install exactly the proposed rows and a sample, without executing them
+        env:
+          REVIEW: ${{ needs.propose.outputs.review }}
+        run: |
+          printf '%s\n' "$REVIEW" >catalog/review.json
+          bash catalog/check-platform.sh --since HEAD
+
+  recheck:
+    # Installs nothing and reads no artifact. Works out again from public
+    # sources that the rows belong to a current nixpkgs release, and that the
+    # proposal only adds the listed tools within the daily maximum.
+    needs: propose
+    if: >-
+      !cancelled() && github.ref == 'refs/heads/main' && inputs.tools != '' &&
+      vars.NIX_NEW_TOOLS_MERGE == 'true' &&
+      needs.propose.result == 'success' && needs.propose.outputs.number != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          persist-credentials: false
+      - run: /usr/bin/python3 -c 'import cryptography' || sudo apt-get install -y python3-cryptography
+      - name: Work out the proposed rows again
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TOOLS: ${{ inputs.tools }}
+          REVIEW: ${{ needs.propose.outputs.review }}
+          RELEASE: ${{ needs.propose.outputs.release }}
+        run: |
+          cli=$(python3 -B -m catalog.build)
+          /usr/bin/python3 -B -m catalog.merge "$cli"
+
+  merge:
+    needs: [propose, reinstall, recheck]
+    if: >-
+      !cancelled() && github.ref == 'refs/heads/main' && inputs.tools != '' &&
+      vars.NIX_NEW_TOOLS_MERGE == 'true' && needs.propose.result == 'success' &&
+      needs.reinstall.result == 'success' && needs.recheck.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    # This job checks out nothing and holds no secret. Its token expires with
+    # the job, reaches only this repository and can't change workflows.
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Merge the listed tools once Buildkite passes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NUMBER: ${{ needs.propose.outputs.number }}
+          HEAD: ${{ needs.propose.outputs.head }}
+        # Main requires Buildkite's final check, and --auto waits for it.
+        run: gh pr merge "$NUMBER" --repo "$GITHUB_REPOSITORY" --auto --squash --match-head-commit "$HEAD"

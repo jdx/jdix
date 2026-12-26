@@ -41,12 +41,13 @@ def names(text):
     return sorted(tools)
 
 
-def aged(inputs, now):
-    """Require that the pinned nixpkgs commit is old enough for new tools."""
+def aged(inputs, now, oldest=None):
+    """Require that the pinned nixpkgs commit is old enough for new tools, and not older than `oldest` seconds."""
     commit = decode(read(inputs / "commit.json", 128 << 10))
     made = datetime.fromisoformat(commit["committer"]["date"].replace("Z", "+00:00")).timestamp()
     ready = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(made + MIN_AGE))
     require(made + MIN_AGE <= now, f"the nixpkgs release is less than {MIN_AGE // 86400} days old; try again after {ready}")
+    require(oldest is None or now <= made + oldest, "the nixpkgs release is too old")
 
 
 def refuse(problems):
