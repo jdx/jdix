@@ -5,7 +5,7 @@
 use jdix_nix_eval::verified::{
     Attribute, AttributeRequest, EvaluatedAttribute, SourceOptions, evaluate_attribute,
 };
-use jdix_nix_eval::{CompatibilityTarget, Error, Expression, Output, Printed};
+use jdix_nix_eval::{ArchiveProfile, CompatibilityTarget, Error, Expression, Output, Printed};
 use jdix_store::source::{LargeSource, nar_from_files, nar_hash};
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -811,4 +811,82 @@ fn printing_asks_for_the_outputs_it_reads() {
             );
         }
     }
+}
+
+/// With the limits of the command line.
+fn deep(source: &str, output: Output) -> Result<Printed, Error> {
+    let mut expression = Expression::new(source);
+    expression.output = output;
+    expression.profile = ArchiveProfile::Nixpkgs;
+    CompatibilityTarget::Nix2_36.evaluate_printed(&expression)
+}
+
+/// Run `check` as a caller with a small stack of its own.
+fn on_small_stack(check: impl FnOnce() + Send) {
+    // Without optimization a frame is several times as large.
+    let mib = if cfg!(debug_assertions) { 24 } else { 4 };
+    std::thread::scope(|scope| {
+        let caller = std::thread::Builder::new().stack_size(mib << 20);
+        let caller = caller.spawn_scoped(scope, check).unwrap();
+        caller.join().unwrap();
+    });
+}
+
+#[test]
+fn a_printed_value_is_no_deeper_than_its_caller_can_render() {
+    on_small_stack(|| {
+        for (open, close) in [("[ ", " ]"), ("{ a = ", "; }")] {
+            let nested = |levels: usize| {
+                format!(
+                    "let v = builtins.foldl' (a: _: {open}a{close}) 7
+                       (builtins.genList (x: x) {levels}); in builtins.deepSeq v v"
+                )
+            };
+            for output in [Output::Display, Output::Json, Output::Raw] {
+                let value = deep(&nested(8191), output).unwrap();
+                let text = format!("{}7{}", open.repeat(8191), close.repeat(8191));
+                assert!(value.to_string() == text, "{output:?}");
+                let json = text.replace("a = ", "\"a\":").replace([' ', ';'], "");
+                assert!(value.to_json().unwrap() == json, "{output:?}");
+                let raw = value.to_raw().unwrap_err().to_string();
+                assert!(raw.ends_with(&text), "{output:?}");
+                drop(value);
+                let err = deep(&nested(8192), output).unwrap_err();
+                assert_eq!(err.root(), &Error::Limit, "{output:?}");
+            }
+        }
+    });
+}
+
+/// Each value holds the one before it, which is only a mark where it is used
+/// again. Together they are deeper than any of them.
+#[test]
+fn repeated_values_take_no_stack_to_render() {
+    on_small_stack(|| {
+        for (open, close) in [("[", "]"), ("{ outPath = ", "; }")] {
+            let source = format!(
+                "let nest = v: builtins.foldl' (a: _: {open}a{close}) v (builtins.genList (x: x) 100);
+                     more = l: _: l ++ [ (nest (builtins.elemAt l (builtins.length l - 1))) ];
+                 in builtins.foldl' more [ \"x\" ] (builtins.genList (x: x) 200)"
+            );
+            let value = deep(&source, Output::Display).unwrap();
+            let json = value.to_json().unwrap();
+            let last = if open == "[" {
+                format!("{}\"x\"{}]", "[".repeat(20_000), "]".repeat(20_000))
+            } else {
+                "\"x\",\"x\"]".to_owned()
+            };
+            assert!(json.ends_with(&last));
+            let Printed::List(items) = value else {
+                panic!("a list");
+            };
+            assert_eq!(items.len(), 201);
+        }
+        let cycle = "let a = { outPath = b; }; b = { outPath = a; }; in a";
+        let value = expr(cycle).unwrap();
+        for err in [value.to_json(), value.to_raw()] {
+            let err = err.unwrap_err().to_string();
+            assert_eq!(err, "infinite recursion encountered");
+        }
+    });
 }

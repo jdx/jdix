@@ -229,7 +229,7 @@ fn git_retry_does_not_reset_the_import_budget() {
 fn local_profile_survives_git_and_generated_source_retries() {
     let root = nested(
         true,
-        "let go = n: if n == 0 then true else go (n - 1); in assert go 560; import producer",
+        "let go = n: if n == 0 then true else go (n - 1); in assert go 1100; import producer",
     );
     let inputs = root
         .fetch::<io::Empty>(|_| panic!("unexpected fetch"))

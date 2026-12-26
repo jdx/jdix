@@ -221,6 +221,10 @@ struct Eval<'a> {
     // How many thunks the arena can hold.
     thunks: usize,
     depth_limit: usize,
+    /// What the call of a builtin adds to the depth. It takes about as much stack as
+    /// the operation that calls it. Plain expressions are evaluated on the caller's
+    /// stack with a small limit, which leaves room for that without counting it.
+    builtin_depth: usize,
     toml_bytes: usize,
     json_bytes: usize,
     #[cfg(feature = "verified-sources")]
@@ -404,6 +408,7 @@ impl<'a> Eval<'a> {
         let (mut eval, globals) = Self::new(expr, bundle.order(), true, Some(bundle))?;
         eval.target = Some(target);
         eval.depth_limit = limits.depth;
+        eval.builtin_depth = 1;
         eval.budget = limits.work;
         eval.bulk = limits.bulk;
         eval.thunks = limits.thunks;
@@ -430,6 +435,7 @@ impl<'a> Eval<'a> {
             bulk: usize::MAX,
             thunks: usize::MAX,
             depth_limit: 96,
+            builtin_depth: 0,
             toml_bytes: DEFAULT_TOML_BYTES,
             json_bytes: crate::parse::MAX_SOURCE,
             #[cfg(feature = "verified-sources")]

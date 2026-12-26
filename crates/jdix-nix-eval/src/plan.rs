@@ -140,7 +140,7 @@ fn on_stack<T: Send>(run: impl FnOnce() -> Result<T> + Send) -> Result<T> {
         std::thread::Builder::new()
             .stack_size(PLAN_STACK_BYTES)
             .spawn_scoped(scope, || jdix_core::progress::enter(progress.as_ref(), run))
-            .map_err(|_| Error::Limit)?
+            .map_err(|err| Error::worker(PLAN_STACK_BYTES, &err))?
             .join()
             .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
     })

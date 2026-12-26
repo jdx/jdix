@@ -1139,6 +1139,59 @@ fn every_command_evaluates_deep_recursion() {
     assert!(stderr(&out).contains(LIMIT), "{}", stderr(&out));
 }
 
+/// Several evaluations at once need several stacks. Where a limit on address
+/// space has no room for them, they run one after another.
+#[cfg(all(target_os = "linux", debug_assertions))]
+#[test]
+fn evaluations_that_do_not_fit_at_once_take_turns() {
+    let fx = Fixture::new();
+    let flake = r#"{ outputs = { self }: { packages.@SYSTEM@ = builtins.listToAttrs (map (n: {
+        name = "p${toString n}";
+        value = derivation {
+            name = "p${toString n}";
+            system = "@SYSTEM@";
+            builder = "/bin/sh";
+            sum = builtins.foldl' (a: b: a + b) n (builtins.genList (x: x) 20000);
+        };
+    }) (builtins.genList (n: n) 8)); }; }"#;
+    let flake = flake.replace("@SYSTEM@", &support::system());
+    fs::write(fx.flake.join("flake.nix"), flake).unwrap();
+    // Two stacks of 1,280 MiB, and the program.
+    let limit = format!("ulimit -v {} && exec \"$@\"", 3600 << 10);
+    let out = fx
+        .command("/bin/sh")
+        .args(["-c", &limit, "sh", env!("CARGO_BIN_EXE_jdix")])
+        .args(["build", "--dry-run"])
+        .args((0..8).map(|n| format!(".#p{n}")))
+        .output()
+        .unwrap();
+    assert_success(&out);
+    assert!(stderr(&out).contains("-p7.drv"), "{}", stderr(&out));
+}
+
+/// Evaluation reserves a large stack. A host can refuse that.
+#[cfg(target_os = "linux")]
+#[test]
+fn too_little_address_space_for_evaluation_is_named() {
+    let fx = Fixture::new();
+    // Enough for the program, but not for the stack beside it.
+    let stack_mib = if cfg!(debug_assertions) { 1280 } else { 160 };
+    let out = fx
+        .command("/bin/sh")
+        .arg("-c")
+        .arg(format!("ulimit -v {} && exec \"$@\"", stack_mib << 10))
+        .args(["sh", env!("CARGO_BIN_EXE_jdix"), "eval", "--expr", "1"])
+        .output()
+        .unwrap();
+    let err = stderr(&out);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(
+        err.contains("cannot start a thread for evaluation"),
+        "{err}"
+    );
+    assert!(err.contains("ulimit -v"), "{err}");
+}
+
 #[test]
 fn empty_key_and_substituter_lists() {
     let fx = Fixture::cached();
