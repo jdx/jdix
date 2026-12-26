@@ -657,7 +657,17 @@ impl Observation<'_> {
                 Ok(references) if owner_root(store, object)?.is_some() => references,
                 Err(_) if owner_root(store, object)?.is_some() => continue,
                 Ok(_) => return Err(error),
-                Err(error) => return Err(error),
+                Err(error) => {
+                    return Err(io::Error::new(
+                        error.kind(),
+                        format!(
+                            "{error}. Nothing was removed, because the file could name \
+                             something that is still needed. Make it readable for its owner, \
+                             or delete {} and install the package again",
+                            path.display()
+                        ),
+                    ));
+                }
             };
             for reference in references {
                 if reference.store_path != object.store_path {
@@ -751,7 +761,12 @@ impl Registry {
             };
             let (expected_name, expected) = encode(kind, object)?;
             if (!owned && name != expected_name.as_str()) || record != expected {
-                return Err(invalid("registered root disagrees with signed metadata"));
+                let kind = match kind {
+                    RootKind::Lease => "lease",
+                    RootKind::Pin => "pin",
+                    _ => "receipt",
+                };
+                return Err(other_contents(&self.store, kind, path));
             }
         }
         local::check_leases(&self.store.join(DIRECTORY), &mut lookup)?;
@@ -860,6 +875,24 @@ fn read_private_record(path: &Path, limit: u64) -> io::Result<(File, String)> {
         return Err(invalid("oversized registry record"));
     }
     Ok((file, text))
+}
+
+/// A registered `kind` of root names other contents or references for `path`
+/// than the object that `store` has or gets there.
+fn other_contents(store: &Path, kind: &str, path: &str) -> io::Error {
+    let entry = store.join(path.strip_prefix(metadata::PREFIX).unwrap_or(path));
+    let fix = match kind {
+        "lease" => "End the program that holds the lease and try again".to_owned(),
+        _ => format!(
+            "If the package it was made for was deleted by hand, delete {} and install that \
+             package again",
+            entry.display()
+        ),
+    };
+    invalid(format!(
+        "registered root disagrees with signed metadata: a {kind} holds {path} with other \
+         contents or references. {fix}"
+    ))
 }
 
 // The root that keeps an installed object this user does not wholly own,

@@ -14,16 +14,20 @@ struct Fixture {
 impl Fixture {
     /// [ROOT] refers to [DEP], and nothing to [LONE].
     fn new() -> Self {
-        let bytes = nar(&["(", "type", "regular", "contents", "data", ")"]);
+        Self::with(&nar(&["(", "type", "regular", "contents", "data", ")"]))
+    }
+
+    /// With `bytes` as the archive of each object.
+    fn with(bytes: &[u8]) -> Self {
         let temp = tempfile::tempdir().unwrap();
         let registry = Registry::initialize(&temp.path().join("store")).unwrap();
         let fixture = Self {
             temp,
             registry,
             caches: vec![
-                (ROOT, Cache::signed(ROOT, DEP, &bytes, &bytes)),
-                (DEP, Cache::signed(DEP, "", &bytes, &bytes)),
-                (LONE, Cache::signed(LONE, "", &bytes, &bytes)),
+                (ROOT, Cache::signed(ROOT, DEP, bytes, bytes)),
+                (DEP, Cache::signed(DEP, "", bytes, bytes)),
+                (LONE, Cache::signed(LONE, "", bytes, bytes)),
             ],
         };
         fixture.install(ROOT);
@@ -212,4 +216,69 @@ fn only_stores_with_local_outputs_check_what_is_kept_and_only_once() {
     assert_eq!(FULL.get(), 3);
     assert_eq!(f.reclaim(3, 10, 10).unwrap(), 0);
     assert_eq!(FULL.get(), 3);
+}
+
+#[test]
+fn a_root_for_the_old_contents_is_named() {
+    let f = Fixture::new();
+    let signed = f.install(ROOT);
+    f.remove_root();
+    let lease = f.registry.lease(&signed).err();
+    assert_eq!(lease.map(|e| e.kind()), Some(io::ErrorKind::NotFound));
+
+    // A lease that started while the old proof was still there.
+    let f = Fixture::new();
+    f.remove_root();
+    f.build_before(ROOT, LONE);
+    let lease = f.registry.lease(&signed).unwrap();
+    f.build(ROOT, LONE);
+    let error = f.reclaim(101, 0, 10).unwrap_err().to_string();
+    assert!(error.contains(&format!("a lease holds {ROOT} ")), "{error}");
+    assert!(error.contains("End the program"), "{error}");
+    println!("{error}");
+    assert_eq!(f.there(), [ROOT, DEP, LONE]);
+    drop(lease);
+    assert_eq!(f.reclaim(102, 0, 10).unwrap(), 3);
+
+    // A pinned object that was deleted by hand.
+    let f = Fixture::new();
+    f.registry.pin(&signed).unwrap();
+    let entry = f.store().join(NAME);
+    fs::remove_file(&entry).unwrap();
+    f.build(ROOT, LONE);
+    let error = f.reclaim(101, 0, 10).unwrap_err().to_string();
+    assert!(error.contains(&format!("a pin holds {ROOT} ")), "{error}");
+    let fix = format!("delete {} and install", entry.display());
+    assert!(error.contains(&fix), "{error}");
+    println!("{error}");
+    assert_eq!(f.there(), [ROOT, DEP, LONE]);
+    // What it says helps.
+    fs::remove_file(&entry).unwrap();
+    f.install(ROOT);
+    assert_eq!(f.reclaim(102, 0, 10).unwrap(), 1);
+    assert_eq!(f.there(), [ROOT, DEP]);
+}
+
+#[test]
+fn a_kept_file_that_cannot_be_read_is_named() {
+    if rustix::process::geteuid().is_root() {
+        return;
+    }
+    let f = Fixture::with(&tree("bin", "bin"));
+    f.build(TOP, "top");
+    let _lease = f.registry.lease(&f.install(ROOT)).unwrap();
+    let mut file = f.store().join(NAME);
+    while file.is_dir() {
+        file = fs::read_dir(&file).unwrap().next().unwrap().unwrap().path();
+    }
+    let mode = fs::metadata(&file).unwrap().permissions();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o000)).unwrap();
+    let error = f.reclaim(101, 0, 10).unwrap_err().to_string();
+    assert!(error.contains(&file.display().to_string()), "{error}");
+    assert!(error.contains("Make it readable"), "{error}");
+    println!("{error}");
+    assert_eq!(f.there(), [ROOT, DEP, LONE, TOP]);
+    fs::set_permissions(&file, mode).unwrap();
+    assert_eq!(f.reclaim(102, 0, 10).unwrap(), 2);
+    assert_eq!(f.there(), [ROOT, DEP]);
 }

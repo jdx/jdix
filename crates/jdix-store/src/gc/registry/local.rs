@@ -126,7 +126,8 @@ pub(super) fn check_leases<'a>(
         if let Some(object) = lookup(path, RootKind::Lease)?
             && object.nar_hash != hash
         {
-            return Err(invalid("registered root disagrees with signed metadata"));
+            let store = registry.parent().unwrap_or(registry);
+            return Err(super::other_contents(store, "lease", path));
         }
     }
     Ok(())
@@ -176,7 +177,7 @@ fn scan_tree(path: &Path, known: &HashSet<Hash>) -> io::Result<BTreeSet<Hash>> {
         io::Error::new(
             error.kind(),
             format!(
-                "cannot scan local output {} for references: {error}",
+                "cannot read {} to find its references: {error}",
                 path.display()
             ),
         )
