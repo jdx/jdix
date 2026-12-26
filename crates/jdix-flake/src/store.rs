@@ -966,27 +966,88 @@ fn read_runtime_json(path: &Path) -> io::Result<serde_json::Value> {
         .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
 }
 
-fn collect_narinfo_store_paths(
-    narinfos: &serde_json::Map<String, serde_json::Value>,
-    out: &mut BTreeSet<String>,
-) {
-    for body in narinfos.values() {
-        let Some(text) = body.as_str() else {
-            continue;
-        };
-        for line in text.lines() {
-            if let Some(store_path) = line.strip_prefix("StorePath:") {
-                let store_path = store_path.trim();
-                if !store_path.is_empty() {
-                    out.insert(store_path.to_owned());
-                }
-                break;
-            }
-        }
+/// What a record needs from `<root>/runtime/store`, by full store path.
+enum Needs {
+    /// Captured devenv metadata, or a local build with a store of its own.
+    Nothing,
+    /// A substituted package.
+    Package {
+        root: String,
+        prefix: Option<String>,
+        objects: BTreeSet<String>,
+    },
+    /// The receipt of a development shell.
+    Shell {
+        drv_path: String,
+        objects: BTreeSet<String>,
+    },
+    /// A local build that uses signed objects of the shared store.
+    Local(realise::Shared),
+}
+
+fn unknown_form() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        "unrecognized runtime receipt format",
+    )
+}
+
+/// The text of a field that can be missing, but has no other form.
+fn text(record: &serde_json::Value, field: &str) -> io::Result<Option<String>> {
+    match record.get(field) {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(value) => Ok(Some(value.as_str().ok_or_else(unknown_form)?.to_owned())),
     }
 }
 
-fn live_runtime_store_roots(root: &Path, runtime_dir: &Path) -> io::Result<BTreeSet<String>> {
+/// [Needs] of a record. [io::ErrorKind::InvalidData] if nobody can tell, because it is
+/// damaged or of an unknown form.
+fn read_needs(path: &Path) -> io::Result<Needs> {
+    let record = read_runtime_json(path)?;
+    let has = |field| record.get(field).is_some();
+    if has("root") && has("narinfos") {
+        return Ok(Needs::Package {
+            root: text(&record, "root")?.ok_or_else(unknown_form)?,
+            prefix: text(&record, "prefix")?,
+            objects: narinfo_store_paths(&record["narinfos"])?,
+        });
+    }
+    if let Some(receipt) = record.get("receipt") {
+        return Ok(Needs::Shell {
+            drv_path: text(receipt, "drv_path")?.ok_or_else(unknown_form)?,
+            objects: narinfo_store_paths(receipt.get("narinfos").ok_or_else(unknown_form)?)?,
+        });
+    }
+    if has("pin") {
+        let record: realise::Local = serde_json::from_value(record)?;
+        return Ok(record.shared.map_or(Needs::Nothing, Needs::Local));
+    }
+    match crate::devenv::is_capture(record) {
+        true => Ok(Needs::Nothing),
+        false => Err(unknown_form()),
+    }
+}
+
+fn narinfo_store_paths(narinfos: &serde_json::Value) -> io::Result<BTreeSet<String>> {
+    let mut paths = BTreeSet::new();
+    for body in narinfos.as_object().ok_or_else(unknown_form)?.values() {
+        let mut lines = body.as_str().ok_or_else(unknown_form)?.lines();
+        if let Some(path) = lines.find_map(|line| line.strip_prefix("StorePath:")) {
+            paths.insert(path.trim().to_owned());
+        }
+    }
+    paths.remove("");
+    Ok(paths)
+}
+
+/// The objects in `<root>/runtime/store` that the records of live prefixes name. Nobody
+/// knows which ones a record names that is damaged or of an unknown form, so with one
+/// these are all objects, and `unclear` says which record it is.
+fn live_runtime_store_roots(
+    root: &Path,
+    runtime_dir: &Path,
+    unclear: &mut Option<String>,
+) -> io::Result<BTreeSet<String>> {
     // Acquire the prefix-store lock non-blockingly so holding `<root>/runtime`
     // exclusively never stalls behind a concurrent `store gc` or prefix lock.
     let _store = store_lock(root, FlockOperation::NonBlockingLockShared)?;
@@ -1001,83 +1062,83 @@ fn live_runtime_store_roots(root: &Path, runtime_dir: &Path) -> io::Result<BTree
         }
     }
 
-    let mut live_roots = BTreeSet::new();
-    let mut stale_devshell_receipts: Vec<PathBuf> = Vec::new();
+    let mut records = Vec::new();
     for entry in fs::read_dir(runtime_dir)? {
         let entry = entry?;
         let path = entry.path();
         if path.extension().and_then(|e| e.to_str()) != Some("json") {
             continue;
         }
-        let value = read_runtime_json(&path)?;
-        let Some(obj) = value.as_object() else {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "unexpected runtime receipt JSON",
-            ));
-        };
-        if let (Some(root_path), Some(narinfos)) = (
-            obj.get("root").and_then(|v| v.as_str()),
-            obj.get("narinfos").and_then(|v| v.as_object()),
-        ) {
-            let is_live = match obj.get("prefix").and_then(|v| v.as_str()) {
-                Some(id) => live_prefix_ids.contains(id),
-                None => live_logical_paths.contains(root_path),
-            };
-            if is_live {
-                collect_narinfo_store_paths(narinfos, &mut live_roots);
+        match read_needs(&path) {
+            Ok(needs) => records.push((path, needs)),
+            Err(err) if err.kind() == io::ErrorKind::InvalidData => {
+                *unclear = Some(format!("{}: {err}", path.display()));
             }
-        } else if let Some(receipt) = obj.get("receipt").and_then(|v| v.as_object())
-            && let (Some(drv_path), Some(narinfos)) = (
-                receipt.get("drv_path").and_then(|v| v.as_str()),
-                receipt.get("narinfos").and_then(|v| v.as_object()),
-            )
-        {
-            let capture_key = hex::encode(Sha256::digest(format!("devenv-v2:{drv_path}")));
-            let capture_path = runtime_dir.join(format!("{capture_key}.json"));
-            let is_live = match read_runtime_json(&capture_path) {
-                Ok(captured) => captured
-                    .get("prefix")
-                    .and_then(|v| v.as_str())
-                    .is_some_and(|id| live_prefix_ids.contains(id)),
-                Err(err) if err.kind() == io::ErrorKind::NotFound => false,
-                Err(err) => return Err(err),
-            };
-            if is_live {
-                collect_narinfo_store_paths(narinfos, &mut live_roots);
-            } else {
-                // `dev_shell_plan` fails closed if a saved `DevShellReceipt`
-                // references objects missing from `runtime/store`, so retire
-                // the orphaned receipt (and its stale capture record) once its
-                // capture prefix is gone so the next shell entry substitutes
-                // cleanly instead of failing.
-                stale_devshell_receipts.push(path);
-                stale_devshell_receipts.push(capture_path);
-            }
-        } else if let Some(shared) = obj.get("shared").filter(|_| obj.contains_key("pin")) {
-            // A local build that uses signed objects of the shared store.
-            let shared: realise::Shared = serde_json::from_value(shared.clone())?;
-            let live = shared.is_live(root);
-            if live.map_err(|err| io::Error::other(err.to_string()))? {
-                live_roots.extend(shared.objects);
-            } else if shared.build.starts_with(crate::old_builds::SHELL) {
-                // The name of this record isn't known when the directory is deleted. If it
-                // stays, it keeps no object, and the next collection tries again.
-                let _ = fs::remove_file(&path);
-            }
-        } else if obj.contains_key("env") && obj.contains_key("prefix") || obj.contains_key("pin") {
-            // Captured devenv metadata, or a local build with a store of its
-            // own; does not own objects in runtime/store directly.
-        } else {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "unrecognized runtime receipt format",
-            ));
+            Err(err) => return Err(err),
         }
     }
 
-    // Only retire orphaned devshell receipts after every receipt in
-    // `runtime_dir` validated cleanly.
+    if unclear.is_some() {
+        let names = fs::read_dir(runtime_dir.join("store"))?;
+        return names
+            .map(|entry| Ok(entry?.file_name().to_string_lossy().into_owned()))
+            .collect();
+    }
+
+    let mut live_roots = BTreeSet::new();
+    let mut stale_devshell_receipts: Vec<PathBuf> = Vec::new();
+    for (path, needs) in records {
+        match needs {
+            Needs::Nothing => {}
+            Needs::Package {
+                root,
+                prefix,
+                objects,
+            } => {
+                let is_live = match prefix {
+                    Some(id) => live_prefix_ids.contains(&id),
+                    None => live_logical_paths.contains(&root),
+                };
+                if is_live {
+                    live_roots.extend(objects);
+                }
+            }
+            Needs::Shell { drv_path, objects } => {
+                let capture_key = hex::encode(Sha256::digest(format!("devenv-v2:{drv_path}")));
+                let capture_path = runtime_dir.join(format!("{capture_key}.json"));
+                let is_live = match read_runtime_json(&capture_path) {
+                    Ok(captured) => {
+                        text(&captured, "prefix")?.is_some_and(|id| live_prefix_ids.contains(&id))
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => false,
+                    Err(err) => return Err(err),
+                };
+                if is_live {
+                    live_roots.extend(objects);
+                } else {
+                    // `dev_shell_plan` fails closed if a saved `DevShellReceipt`
+                    // references objects missing from `runtime/store`, so retire
+                    // the orphaned receipt (and its stale capture record) once its
+                    // capture prefix is gone so the next shell entry substitutes
+                    // cleanly instead of failing.
+                    stale_devshell_receipts.push(path);
+                    stale_devshell_receipts.push(capture_path);
+                }
+            }
+            Needs::Local(shared) => {
+                let live = shared.is_live(root);
+                if live.map_err(|err| io::Error::other(err.to_string()))? {
+                    live_roots.extend(shared.objects);
+                } else if shared.build.starts_with(crate::old_builds::SHELL) {
+                    // The name of this record isn't known when the directory is deleted. If
+                    // it stays, it keeps no object, and the next collection tries again.
+                    let _ = fs::remove_file(&path);
+                }
+            }
+        }
+    }
+
+    // Every record in `runtime_dir` is known here.
     for stale in stale_devshell_receipts {
         match fs::remove_file(&stale) {
             Ok(()) => {}
@@ -1104,13 +1165,13 @@ pub fn auto_gc_store(
     auto_gc_store_with(root, policy, force_interval, |_| {}, None)
 }
 
-/// [auto_gc_store], which tells `left` why it could not remove the metadata of
-/// the objects that are gone.
+/// [auto_gc_store], which tells `warn` why it could not remove the metadata of
+/// the objects that are gone, or why it keeps all objects.
 pub(crate) fn auto_gc_store_with(
     root: &Path,
     policy: &AutoGcPolicy,
     force_interval: bool,
-    left: impl FnOnce(&Error),
+    warn: impl Fn(&str),
     patience: Option<&crate::waiting::Patience<'_>>,
 ) -> Result<jdix_store::gc::AutoGcReport> {
     if !policy.enabled {
@@ -1152,14 +1213,22 @@ pub(crate) fn auto_gc_store_with(
         max_free: policy.max_free,
         max_deletions: policy.max_deletions,
     };
+    let mut unclear = None;
     let report = jdix_store::gc::auto_collect_garbage(&runtime_store, &store_policy, || {
-        live_runtime_store_roots(root, &runtime_dir)
+        live_runtime_store_roots(root, &runtime_dir, &mut unclear)
     })?;
+    if let Some(unclear) = unclear {
+        warn(&format!(
+            "not deleting unused store objects, as nobody can tell which ones a record needs that is damaged or from a newer jdix. It can be deleted, which only costs checking or building again: {unclear}"
+        ));
+    }
     if !report.skipped_throttled && !report.skipped_busy {
         // These files are small. One that can't be removed must not keep the
         // collection from freeing anything next time.
         if let Err(err) = crate::narinfos::Narinfos::new(root).prune() {
-            left(&err);
+            warn(&format!(
+                "could not remove the signed metadata of deleted store objects: {err}"
+            ));
         }
     }
     Ok(report)
@@ -1940,6 +2009,21 @@ mod tests {
             max_free: 0,
             max_deletions: 64,
         };
+        // A damaged record can be about any object or capture.
+        for (name, text) in [("unknown", ""), (dead_name, "{\"receipt\"")] {
+            let damaged = runtime_dir.join(format!("{name}.json"));
+            fs::write(&damaged, text).unwrap();
+            let warned = std::cell::RefCell::new(Vec::new());
+            let warn = |message: &str| warned.borrow_mut().push(message.to_owned());
+            let report = auto_gc_store_with(&root, &policy, true, warn, None).unwrap();
+            assert_eq!(report.deleted, 0);
+            assert!(dead_obj.exists() && dead_receipt.exists() && dead_capture.exists());
+            let warned = warned.into_inner();
+            assert_eq!(warned.len(), 1);
+            assert!(warned[0].contains(&*damaged.to_string_lossy()));
+            fs::remove_file(&damaged).unwrap();
+        }
+
         let report = auto_gc_store(&root, &policy, true).unwrap();
         assert_eq!(report.deleted, 1);
         assert!(!dead_obj.exists());

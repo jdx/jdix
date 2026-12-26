@@ -14,6 +14,7 @@ mod inputs;
 mod offline;
 mod pinned;
 mod rebuilds;
+mod records;
 mod shared_files;
 mod sharing;
 mod shells;
