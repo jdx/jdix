@@ -17,7 +17,7 @@
 //! single path.
 use super::bitcode;
 use super::constants::{self, Text};
-use crate::paths::{Paths, SHORTEST_REFERENCE, next_reference};
+use crate::paths::{NAME_AT, Paths, SHORTEST_REFERENCE, STORE, next_reference};
 use crate::source::Source;
 use crate::unsupported;
 use object::read::elf::{FileHeader, Rel, Rela, SectionHeader, SectionTable, Sym};
@@ -50,11 +50,23 @@ fn rewrite_around(bytes: &mut [u8], paths: &Paths, checked: &Checked) -> io::Res
     if !checked.texts.is_empty() {
         return Err(refused());
     }
+    // A member can hold a part of a path that is only visible in another one.
+    let mut hashes = Vec::new();
+    let mut from = 0;
+    while let Some(found) = next_reference(bytes, from) {
+        hashes.push(bytes[found.start + STORE.len()..][..32].try_into().unwrap());
+        from = found.start + NAME_AT;
+    }
+    for member in &checked.bitcode {
+        hashes.extend(bitcode::hashes(&bytes[member.clone()]));
+    }
+    hashes.sort_unstable();
+    hashes.dedup();
     let mut changed = false;
     let mut from = 0;
     for member in &checked.bitcode {
         changed |= paths.rewrite(&mut bytes[from..member.start])?;
-        changed |= bitcode::rewrite(&mut bytes[member.clone()], paths)?;
+        changed |= bitcode::rewrite(&mut bytes[member.clone()], paths, &hashes)?;
         from = member.end;
     }
     changed |= paths.rewrite(&mut bytes[from..])?;
