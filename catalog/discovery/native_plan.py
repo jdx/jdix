@@ -3,6 +3,7 @@
 import json
 import os
 from pathlib import Path
+import re
 import sys
 from tempfile import TemporaryDirectory
 
@@ -16,6 +17,18 @@ from catalog.r2 import approval_digest
 
 
 def fetch(run_id, destination):
+    if scheduled.is_own(run_id):
+        # Any job of a run can replace an artifact of that run, also one that
+        # has installed packages. So a dispatched list takes only the artifact
+        # that the collecting job named in its outputs before that.
+        run = scheduled.own_run()
+        number, sha256 = os.environ["LISTED_ARTIFACT"], os.environ["LISTED_DIGEST"]
+        require(re.fullmatch("[1-9][0-9]{0,19}", number) and re.fullmatch("[0-9a-f]{64}", sha256),
+                "the collecting job named no metadata")
+        item = scheduled.api(f"artifacts/{number}")
+        require(item["id"] == int(number), "wrong artifact")
+        download(run, dict(total_count=1, artifacts=[dict(item, digest="sha256:" + sha256)]), destination)
+        return
     run = scheduled.api(f"runs/{run_id}")
     require(
         run["id"] == run_id and run["path"] == scheduled.WORKFLOW
@@ -24,15 +37,20 @@ def fetch(run_id, destination):
         and run["run_attempt"] == 1 and run["conclusion"] == "success",
         "expected a successful first-attempt main discovery run",
     )
-    item = scheduled.checkpoint(run, scheduled.api(f"runs/{run_id}/artifacts"))
+    download(run, scheduled.api(f"runs/{run_id}/artifacts"), destination)
+
+
+def download(run, items, destination):
+    item = scheduled.checkpoint(run, items)
     destination.mkdir(mode=0o700)
     scheduled.download(item, destination)
     scheduled.daily_scan.document(destination / "origin.json", dict(
-        run=run_id, commit=run["head_sha"], artifact=item["id"], digest=item["digest"],
+        run=run["id"], commit=run["head_sha"], artifact=item["id"], digest=item["digest"],
     ))
 
 
-def prepare(root, output, page, *, all_rows=False, retry_job=""):
+def prepare(root, output, page, *, all_rows=False, retry_job="", listed=False):
+    require(not listed or (page is None and not all_rows and not retry_job), "a list takes no other selection")
     require(not retry_job or page is not None, "retry requires a manual page")
     require(page is None or page >= 0, "expected a nonnegative verification page")
     paired = retry_job.endswith(".both")
@@ -42,6 +60,7 @@ def prepare(root, output, page, *, all_rows=False, retry_job=""):
     checkpoint = decode((root / "checkpoint.json").read_bytes())
     result = checkpoint["result"]
     require(result["approved"] is False, "expected an unapproved discovery checkpoint")
+    require(result.get("listed", False) is listed, "a list and its checkpoint belong together")
     if result.get("prepared"):
         require(not retry_job, "no candidates on a seed run")
         return []
@@ -58,7 +77,7 @@ def prepare(root, output, page, *, all_rows=False, retry_job=""):
     capture = workspace / release / "capture"
     manifest = result["candidate_manifest_sha256"]
     origin = decode((root / "origin.json").read_bytes())
-    matrix = []
+    matrix, planned = [], set()
     with TemporaryDirectory() as temp:
         tree = Path(temp) / "candidates"
         candidates.run(capture, tree, workspace / "baselines" / f"{approval}.json", approval)
@@ -74,6 +93,8 @@ def prepare(root, output, page, *, all_rows=False, retry_job=""):
             require(queued == dict(source=result["source"], jobs=sorted(deferred)), "native queue differs from replay")
         for system, eligible, groups, limits in plans:
             pages = range(min(native_pages.AUTO_PAGES, len(groups))) if page is None else [page]
+            if listed:
+                pages = range(len(groups))
             if paired:
                 # The same attribute can be on different pages across hosts.
                 # Preserve both original page numbers in the new attempt.
@@ -95,6 +116,7 @@ def prepare(root, output, page, *, all_rows=False, retry_job=""):
                     jobs = [j for j in jobs if f"{j['resolution']['attr']}.{suffix}" == retry_job]
                     if not jobs:
                         continue
+                planned.update(f"{j['resolution']['attr']}.{system}" for j in jobs)
                 metadata = {}
                 for job in jobs:
                     for store, obj in job["closure"].items():
@@ -110,6 +132,8 @@ def prepare(root, output, page, *, all_rows=False, retry_job=""):
                 scheduled.daily_scan.document(path, work)
                 matrix.append(dict(system=system, page=index, runner="ubuntu-latest" if system == "x86_64-linux" else "xcode-27",
                                    digest=digest(path.read_bytes())))
+    if listed:
+        require(planned == selected, f"no installation check for {', '.join(sorted(selected - planned))}")
     if paired:
         require(len(matrix) == 2 and len({job["system"] for job in matrix}) == 2,
                 "paired retry requires an eligible job on both platforms")
@@ -123,7 +147,8 @@ if __name__ == "__main__":
     if sys.argv[1] == "fetch":
         fetch(int(os.environ["DISCOVERY_RUN"]), Path(sys.argv[2]))
     elif sys.argv[1] == "prepare":
-        jobs = prepare(Path(sys.argv[2]), Path(sys.argv[3]), None if os.environ["PAGE"] == "auto" else int(os.environ["PAGE"]),
+        page = os.environ["PAGE"]
+        jobs = prepare(Path(sys.argv[2]), Path(sys.argv[3]), None if page in {"auto", "list"} else int(page), listed=page == "list",
                        all_rows=os.environ["ALL_ROWS"] == "true", retry_job=os.environ.get("RETRY_JOB", ""))
         with open(os.environ["GITHUB_OUTPUT"], "a") as output:
             print("workers=" + json.dumps(jobs), file=output)

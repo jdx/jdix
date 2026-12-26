@@ -206,3 +206,25 @@ proposal_ref() {
   run ! "${propose[@]}"
   [ -z "$(proposal_ref)" ]
 }
+
+@test "a list continues on a newer main only after its own check, and never skips quietly" {
+  export PROPOSAL_LISTED=true PROPOSAL_PREFIX=codex/nix-catalog-new
+  export PROPOSAL_TITLE="feat(catalog): add uv" PROPOSAL_BODY="$RUNNER_TEMP/sheet.md"
+  echo sheet > "$PROPOSAL_BODY"
+  # The real check has its own tests. Keep the stand-in out of the commits.
+  printf 'import os\ndef check_unmoved():\n    if "MOVED" in os.environ:\n        raise SystemExit("main changed catalog/")\n' \
+    > catalog/refresh.py
+  git commit --quiet --no-gpg-sign --allow-empty -m 'Newer main'
+  run ! env -u PROPOSAL_LISTED "${propose[@]}"
+  run -1 env MOVED=1 "${propose[@]}"
+  [ ! -f "$RUNNER_TEMP/commits" ]
+
+  run -0 "${propose[@]}"
+  ref=$(git for-each-ref --format='%(refname)' 'refs/heads/codex/nix-catalog-new-*')
+  [ "$(git rev-parse "$ref^")" = "$GITHUB_SHA" ]
+  [ "$(git log -1 --format=%s "$ref")" = "$PROPOSAL_TITLE" ]
+  [ "$(cat "$RUNNER_TEMP/body")" = sheet ]
+
+  run -1 "${propose[@]}"
+  [ "$output" = 'A catalog proposal is already open: #2' ]
+}

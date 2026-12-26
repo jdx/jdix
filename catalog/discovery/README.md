@@ -429,8 +429,47 @@ concurrency group with the `nix-index` discover job, so release updates and
 new tools never open proposals at the same time.
 
 Receipts only choose candidates here. The approval is the PR itself:
-Buildkite reinstalls every proposed row on both platforms, a reviewer checks
-identity and recipe, and the publisher signs only after the merge.
+Buildkite reinstalls every proposed Linux row, a reviewer checks identity and
+recipe, and the publisher signs only after the merge. `nix-index.yml` installs
+every Apple Silicon row again before it publishes.
+
+### Propose a list of tools
+
+To add chosen tools without waiting for the sweep, dispatch the same workflow
+on main with their nixpkgs attributes:
+
+```sh
+gh workflow run nix-propose.yml --ref main -f tools="uv pnpm"
+```
+
+A list has at most 25 plain attribute names. One run does everything:
+
+1. `collect` refuses a bad list, an open proposal and a main without a green
+   build. Then [`listed.py`](listed.py) copies the newest discovery checkpoint
+   and collects the signed metadata of exactly these tools. The sweep never
+   reads the result.
+2. `verify` calls `nix-native.yml`, which installs the tools on both platforms.
+   The two jobs have only a read-only token.
+3. `propose` replays the metadata itself, stages the rows and opens one PR. It
+   takes only the artifact whose ID and digest `collect` passed on before
+   anything was installed. An installing job can choose among those pins with
+   its receipts, but can't supply a pin or any text for the PR. Its review sheet names each project,
+   licence, build, size and unusual point.
+
+The list succeeds as a whole. If a tool is unknown, held, already in the index,
+not built or signed on both platforms, or fails its installation, the run stops
+and names every such tool. New tools also wait until the pinned nixpkgs commit
+is three days old, so that nixpkgs can revert a bad change first.
+
+Main may move on during the run, unless a commit changes `catalog/`, `tools/`,
+`.github/`, the root Cargo files or a crate that the catalog CLI is built from.
+Then dispatch the list again. Never rerun the old run.
+
+A tool whose program or package has another name needs an entry first: in
+`CHECKER_PROGRAMS` in `tools/native_batches.py` and `check_bin` in
+`examples/check_platform.rs`, or in `PNAMES` in `release.py`. Add its release
+repository to `PROJECTS` in `discover.py` for daily updates. The workflow
+doesn't write code.
 
 ## Compare pinned releases for updates
 

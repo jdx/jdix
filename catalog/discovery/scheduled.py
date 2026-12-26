@@ -20,6 +20,7 @@ from catalog.discovery.release import BASE, RELEASE
 
 REPO = "jdx/jdix"
 WORKFLOW = ".github/workflows/nix-discovery.yml"
+LIST_WORKFLOW = ".github/workflows/nix-propose.yml"
 MAX_ARCHIVE = 2 << 30
 MAX_STATE = 1 << 30
 PAGES = 12
@@ -87,6 +88,25 @@ def previous(run_id, run_number, *, recover=None, restart=False):
             return None
         raise ValueError("no successful checkpoint; dispatch with recover_run or restart to initialize")
     return checkpoint(run, items)
+
+
+def own_run():
+    """This run, if it is the first attempt of a dispatch of a list of tools on main."""
+    run_id = int(os.environ["GITHUB_RUN_ID"])
+    require(os.environ["GITHUB_RUN_ATTEMPT"] == "1", "dispatch the list again instead of rerunning it")
+    run = api(f"runs/{run_id}")
+    require(
+        run["id"] == run_id and run["path"] == LIST_WORKFLOW
+        and run["repository"]["full_name"] == run["head_repository"]["full_name"] == REPO
+        and run["head_branch"] == "main" and run["event"] == "workflow_dispatch"
+        and run["run_attempt"] == 1 and run["head_sha"] == os.environ["GITHUB_SHA"],
+        "expected the first attempt of a list dispatched on main",
+    )
+    return run
+
+
+def is_own(run_id):
+    return str(run_id) == os.environ.get("GITHUB_RUN_ID")
 
 
 def checkpoint(run, items):

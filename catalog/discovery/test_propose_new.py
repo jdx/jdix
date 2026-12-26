@@ -107,9 +107,9 @@ class Propose(unittest.TestCase):
         self.assertEqual((report["approved_rows"], report["proposed_rows"]), (2, 4))
         self.assertEqual((report["verification_runs"], report["added"][0]["discovery_run"]), ([42], 7))
         text = propose.body(report, "c" * 64, "d" * 64)
-        self.assertIn("[new](https://github.com/NixOS/nixpkgs/blob/" + "b" * 40 + "/pkgs/by-name/ne/new/package.nix#L3)", text)
-        self.assertIn("[https://example.org/new](https://example.org/new)", text)
-        self.assertIn("Hydra evaluation 5, nixpkgs `bbbbbbbbbbbb`", text)
+        self.assertIn("[`new`](https://github.com/NixOS/nixpkgs/blob/" + "b" * 40 + "/pkgs/by-name/ne/new/package.nix#L3)", text)
+        self.assertIn("[`https://example.org/new`](https://example.org/new)", text)
+        self.assertIn("Hydra evaluation `5`, nixpkgs `bbbbbbbbbbbb`", text)
         self.assertIn("Adds **1 tools**", text)
         (discovery / "7" / "origin.json").write_text(json.dumps(dict(run=8)))
         with self.assertRaisesRegex(ValueError, "discovery run mismatch"):
@@ -262,7 +262,7 @@ class Propose(unittest.TestCase):
                       added=[dict(tool="x|y", version="1", attr="x", homepage="javascript:alert(1)", position="../x",
                                   discovery_run=2, evaluation=None, revision="")])
         text = propose.body(report, "c" * 64, "d" * 64)
-        self.assertIn("| x\\|y | 1 | x | javascript:alert(1) |", text)
+        self.assertIn("| `x¦y` | `1` | `x` | `javascript:alert(1)` |", text)
         self.assertNotIn("](javascript", text)
 
     def test_only_recent_trusted_first_attempts_on_main_are_used(self):

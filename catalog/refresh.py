@@ -113,13 +113,52 @@ def capture(rows, dest):
                 (dest / name).write_bytes(data)
 
 
-def check_build(wait=0):
+def cli_crates():
+    """Directories of the workspace crates that the catalog CLI is built from."""
+    output = subprocess.check_output(
+        ["cargo", "tree", "--locked", "-p", "mise-pkg-cli", "-e", "normal,build", "--prefix", "none"],
+        cwd=ROOT, timeout=300, text=True,
+        env={k: os.environ[k] for k in ("PATH", "HOME", "CARGO_HOME", "RUSTUP_HOME") if k in os.environ},
+    )
+    crates = set()
+    for path in re.findall(r"\((/[^()]+)\)", output):
+        crates.add(Path(path).resolve().relative_to(ROOT).as_posix() + "/")
+    if not any(crate.endswith("/mise-pkg-cli/") for crate in crates):
+        raise RuntimeError("cannot tell what the catalog CLI is built from")
+    return crates
+
+
+def check_unmoved():
+    """Require that main has nothing newer that a list of tools depends on.
+
+    A list verifies its tools for longer than main usually stands still.
+    Anything else that lands meanwhile can't change the proposed rows.
+    """
+    sha = os.environ["GITHUB_SHA"]
+    head = github("git/ref/heads/main")["object"]["sha"]
+    if head == sha:
+        return
+    comparison = github(f"compare/{sha}...{head}")
+    files = comparison["files"]
+    # GitHub lists at most 300 files.
+    if comparison["status"] != "ahead" or len(files) >= 300:
+        raise RuntimeError("main moved too far; dispatch the list again")
+    fixed = ("catalog/", "tools/", ".github/", ".cargo/", "Cargo.toml", "Cargo.lock", "rust-toolchain", *cli_crates())
+    for file in files:
+        for name in (file["filename"], file.get("previous_filename", "")):
+            if name.startswith(fixed):
+                raise RuntimeError(f"main changed {name}; dispatch the list again")
+
+
+def check_build(wait=0, listed=False):
     # Deployment must follow a successful Buildkite run on this exact main commit.
     # Allow up to `wait` seconds for an unfinished build. A failed one stops at once.
     sha = os.environ["GITHUB_SHA"]
     deadline = time.monotonic() + wait
     while True:
-        if github("git/ref/heads/main")["object"]["sha"] != sha:
+        if listed:
+            check_unmoved()
+        elif github("git/ref/heads/main")["object"]["sha"] != sha:
             raise RuntimeError("main advanced; run the workflow again")
         checks = github(f"commits/{sha}/check-runs?check_name=final&filter=latest")
         conclusions = [
