@@ -36,13 +36,13 @@ class Unavailable(RuntimeError):
     """The cache does not deliver an object. It says nothing about its bytes."""
 
 
-def fetch(name):
+def fetch(name, method="GET"):
     failure = None
     for attempt in range(3):
         conn = HTTPSConnection("cache.nixos.org", timeout=20)
         try:
             conn.request(
-                "GET",
+                method,
                 "/" + name,
                 headers={
                     "User-Agent": "mise-pkg-index/1",
@@ -59,7 +59,7 @@ def fetch(name):
                 data = response.read(65537) if response.status == 200 else b""
                 if response.status != 200 or len(data) > 65536:
                     raise ValueError(
-                        f"bad metadata response for {name} ({response.status})"
+                        f"bad response for {name} ({response.status})"
                     )
                 return data
         except SSLCertVerificationError:
@@ -159,6 +159,49 @@ def capture(rows, dest, check=None):
                 (dest / name).write_bytes(data)
     # A missing object can gain users after its own request failed.
     return unusable()
+
+
+def without_archive(rows, cache, check):
+    """The rows whose closure names an archive that the cache does not deliver.
+
+    `cache` holds the captured metadata. Only ask whether each archive exists:
+    main's Buildkite build and the macOS check download and verify them.
+    `check` gets the list each time it grows, as in `capture`.
+    """
+    users = {}
+    for i, row in enumerate(rows):
+        todo, seen = [_root(row)], set()
+        while todo:
+            item = todo.pop()
+            file = cache / (item[:32] + ".narinfo")
+            # Rows with missing metadata are left out already.
+            if item in seen or not file.exists():
+                continue
+            seen.add(item)
+            data = file.read_bytes()
+            todo.extend(_references(file.name, data))
+            url = re.findall(rb"^URL: (nar/[0-9A-Za-z._+-]+)$", data, re.MULTILINE)
+            if len(url) != 1:
+                raise ValueError(f"invalid archive address in {file.name}")
+            users.setdefault(url[0].decode(), set()).add(i)
+
+    def absent(url):
+        try:
+            fetch(url, "HEAD")
+        except Unavailable as error:
+            return str(error)
+
+    reasons = {}
+    with ThreadPoolExecutor(max_workers=CAPTURE_WORKERS) as pool:
+        try:
+            for url, reason in zip(users, pool.map(absent, users)):
+                if reason:
+                    reasons.update(dict.fromkeys(users[url], reason))
+                    check([{"row": rows[i], "reason": reasons[i]} for i in reasons])
+        except BaseException:
+            pool.shutdown(cancel_futures=True)
+            raise
+    return [{"row": rows[i], "reason": reasons[i]} for i in reasons]
 
 
 # The GitHub app whose `final` check counts.
@@ -299,7 +342,10 @@ def refresh(work, live, executable):
     def unusable(missing):
         return left_out(everything, failed + missing)
 
-    out = unusable(capture(everything, staging, unusable))
+    missing = capture(everything, staging, unusable)
+    linux = [row for row in everything if row["system"] == "x86_64-linux"]
+    missing += without_archive(linux, staging, lambda more: unusable(missing + more))
+    out = unusable(missing)
     dropped = [entry["row"] for entry in out]
     for row in dropped:
         confirm(executable, row, staging, work)
