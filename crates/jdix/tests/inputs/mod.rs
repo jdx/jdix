@@ -76,7 +76,9 @@ pub fn serve(files: BTreeMap<&'static str, Vec<u8>>, ca: &std::path::Path) -> St
 pub type Requests = Arc<Mutex<Vec<String>>>;
 
 /// Like [serve] for any `hosts`, also returning what was asked for. A file that
-/// starts with `location: ` is a redirect.
+/// starts with `location: ` is a redirect. One that starts with `status: ` is an error
+/// with this status, which can be tried again at once. After `once: `, only the first
+/// answer is a 503, and the others have the rest.
 ///
 /// The URL has a password of its own. A `jdix` that outlives its test can still
 /// ask the port of its old proxy, which another test may have by then. So a
@@ -175,8 +177,19 @@ fn answer(
         &mut std::io::sink(),
     )?;
     let path = head.split([' ', '?']).nth(1).unwrap_or_default();
-    log.lock().unwrap().push(path.to_owned());
-    let (status, body) = match files.get(path) {
+    let first = {
+        let mut log = log.lock().unwrap();
+        log.push(path.to_owned());
+        log.iter().filter(|asked| *asked == path).count() == 1
+    };
+    let file = files
+        .get(path)
+        .map(|body| match body.strip_prefix(b"once: ") {
+            Some(_) if first => &b"status: 503"[..],
+            Some(rest) => rest,
+            None => body,
+        });
+    let (status, body) = match file {
         Some(body) if body.starts_with(b"location: ") => {
             let line = String::from_utf8_lossy(body);
             write!(
@@ -186,7 +199,16 @@ fn answer(
             stream.conn.send_close_notify();
             return stream.flush();
         }
-        Some(body) => (200, body.as_slice()),
+        Some(body) if body.starts_with(b"status: ") => {
+            let status = String::from_utf8_lossy(&body[8..]);
+            write!(
+                stream,
+                "HTTP/1.1 {status} X\r\nretry-after: 0\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+            )?;
+            stream.conn.send_close_notify();
+            return stream.flush();
+        }
+        Some(body) => (200, body),
         None => (404, &b""[..]),
     };
     let length = body.len();

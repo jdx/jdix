@@ -24,6 +24,7 @@ mod untracked;
 mod used;
 mod waiting;
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use support::{
@@ -1310,7 +1311,7 @@ fn a_failing_substituter_passes_to_the_next() {
 }
 
 /// Add `multi`, with outputs `out` and `dev`, and the fixed-output `src`
-/// to the fixture's flake.
+/// to the fixture's flake. The names are long for the reason given in [support].
 fn more_packages(fx: &Fixture) {
     let path = fx.flake.join("flake.nix");
     let text = fs::read_to_string(&path).unwrap();
@@ -1319,7 +1320,7 @@ fn more_packages(fx: &Fixture) {
             "      fail = mk",
             r#"      multi = mk "multi-${hello.name}" { outputs = [ "out" "dev" ]; };
       src = derivation {
-        name = "src";
+        name = "${hello.name}-src";
         inherit system;
         builder = "/bin/sh";
         __structuredAttrs = true;
@@ -1360,12 +1361,382 @@ fn links_are_named_by_output() {
 }
 
 #[test]
-fn a_fixed_output_root_is_fetched_rather_than_substituted() {
+fn a_fixed_output_root_comes_from_the_cache_first() {
+    let build = |fx: &Fixture, args: &[&str]| {
+        let mut jdix = fx.jdix();
+        jdix.args(["build", ".#src"]).args(args).output().unwrap()
+    };
+    let file = |text: &[u8]| Node::File(text.to_vec(), false);
+    for args in [&["--no-build"][..], &["--offline"], &[]] {
+        let fx = Fixture::new();
+        more_packages(&fx);
+        fx.publish("src", &file(b""), &fx.trusted);
+        // The second build finds what the first one left.
+        for _ in 0..2 {
+            let out = build(&fx, args);
+            assert_success(&out);
+            let path = stdout(&out);
+            assert_eq!(fs::read(path.trim_end()).unwrap(), b"", "{path}");
+            assert!(
+                !stderr(&out).contains("will be fetched"),
+                "{}",
+                stderr(&out)
+            );
+        }
+    }
+}
+
+/// Nothing that is wrong with a cache stops a fixed output that its source has. The pinned
+/// hash protects the result.
+#[test]
+fn a_fixed_output_root_is_fetched_if_its_cache_entry_cannot_be_used() {
+    let untrusted = ed25519_dalek::SigningKey::from_bytes(&UNTRUSTED);
+    let other = |fx: &Fixture| fx.publish("src", &Node::File(b"other".into(), false), &fx.trusted);
+    let unsigned = |fx: &Fixture| fx.publish("src", &Node::File(vec![], false), &untrusted);
+    // The entry is there, but its archive is not.
+    let incomplete = |fx: &Fixture| {
+        fx.publish("src", &Node::File(vec![], false), &fx.trusted);
+        fs::remove_dir_all(fx.cache.join("nar")).unwrap();
+    };
+    let unreachable = |_: &Fixture| {};
+    type Publish<'a> = &'a dyn Fn(&Fixture);
+    let cases: [(Publish, &str, Option<&str>); 4] = [
+        (&other, "hash mismatch, expected sha256-", None),
+        (&unsigned, "signature", None),
+        (&incomplete, "", None),
+        (&unreachable, "", Some("https://cache.invalid")),
+    ];
+    for (publish, reason, cache) in cases {
+        for (source, no_build, code) in [
+            (&b""[..], false, 0),
+            // This is a download and no build.
+            (b"", true, 0),
+            (b"wrong", false, 1),
+        ] {
+            let fx = Fixture::new();
+            more_packages(&fx);
+            publish(&fx);
+            let ca = fx.base.join("ca.pem");
+            let files = [("/src".to_owned(), source.to_vec())];
+            let (proxy, _) = inputs::serve_as(&["example.invalid"], files.into(), &ca);
+            for run in 0..2 {
+                let mut jdix = fx.jdix();
+                jdix.env("SSL_CERT_FILE", &ca).env("https_proxy", &proxy);
+                if let Some(cache) = cache {
+                    jdix.env("NIX_CONFIG", format!("substituters = {cache}"));
+                }
+                jdix.args(["build", ".#src"]);
+                if no_build {
+                    jdix.arg("--no-build");
+                }
+                let out = jdix.output().unwrap();
+                let log = stderr(&out);
+                assert_eq!(out.status.code(), Some(code), "{log}");
+                let warnings: Vec<_> = log
+                    .lines()
+                    .filter(|line| line.contains("-src from the binary cache: "))
+                    .collect();
+                // What the first run got comes before any cache.
+                if run == 1 && code == 0 {
+                    assert!(warnings.is_empty(), "{log}");
+                } else {
+                    assert_eq!(warnings.len(), 1, "{log}");
+                    assert!(warnings[0].contains(reason), "{log}");
+                }
+                if code == 0 {
+                    let path = stdout(&out);
+                    assert_eq!(fs::read(path.trim_end()).unwrap(), b"", "{path}");
+                }
+            }
+        }
+    }
+}
+
+/// `count` more downloads, `s0` and so on, whose contents are their own names.
+fn add_downloads(fx: &Fixture, count: usize) -> Vec<String> {
+    let names: Vec<_> = (0..count).map(|i| format!("s{i}")).collect();
+    let path = fx.flake.join("flake.nix");
+    let defs: String = names
+        .iter()
+        .map(|name| {
+            format!(
+                r#"      {name} = derivation {{
+        name = "${{hello.name}}-{name}";
+        inherit system;
+        builder = "/bin/sh";
+        __structuredAttrs = true;
+        urls = [ "https://example.invalid/{name}" ];
+        outputHashMode = "flat";
+        outputHashAlgo = "sha256";
+        outputHash = builtins.hashString "sha256" "{name}";
+      }};
+"#
+            )
+        })
+        .collect();
+    let text = fs::read_to_string(&path).unwrap();
+    let text = text
+        .replacen("      fail = mk", &format!("{defs}      fail = mk"), 1)
+        .replacen(
+            "inherit hello fail;",
+            &format!("inherit hello fail {};", names.join(" ")),
+            1,
+        );
+    fs::write(&path, text).unwrap();
+    names
+}
+
+/// A cache is only a shortcut for a download, so one that fails is asked once in a
+/// command, and not at all for what is finished.
+#[test]
+fn a_failing_cache_is_asked_once_for_all_downloads() {
+    let fx = Fixture::new();
+    let names = add_downloads(&fx, 3);
+    let ca = fx.base.join("ca.pem");
+    let mut files: BTreeMap<_, _> = names
+        .iter()
+        .map(|name| (format!("/{name}"), name.clone().into_bytes()))
+        .collect();
+    let mut narinfos = Vec::new();
+    for name in &names {
+        let path = fx.eval_raw(&format!(".#{name}.outPath"));
+        narinfos.push(format!("/{}.narinfo", &path["/nix/store/".len()..][..32]));
+        files.insert(narinfos.last().unwrap().clone(), b"status: 503".to_vec());
+    }
+    let hosts = ["example.invalid", "cache.invalid"];
+    let (proxy, requests) = inputs::serve_as(&hosts, files, &ca);
+    for (asked, warnings) in [(1, 1), (0, 0)] {
+        let mut jdix = fx.jdix();
+        jdix.env("SSL_CERT_FILE", &ca)
+            .env("https_proxy", &proxy)
+            .env("NIX_CONFIG", "substituters = https://cache.invalid")
+            .arg("build")
+            .args(names.iter().map(|name| format!(".#{name}")));
+        let out = jdix.output().unwrap();
+        assert_success(&out);
+        for (path, name) in stdout(&out).lines().zip(&names) {
+            assert_eq!(&fs::read_to_string(path).unwrap(), name);
+        }
+        let log = stderr(&out);
+        let warned = log.matches("from the binary cache: https://cache.invalid: HTTP status 503");
+        assert_eq!(warned.count(), warnings, "{log}");
+        let requests = std::mem::take(&mut *requests.lock().unwrap());
+        let found = requests.iter().filter(|path| narinfos.contains(path));
+        assert_eq!(found.count(), asked, "{requests:?}");
+    }
+}
+
+/// If the source fails as well, the caches get their usual attempts.
+#[test]
+fn a_failing_cache_is_asked_again_if_the_source_fails() {
+    for recovers in [true, false] {
+        let fx = Fixture::new();
+        let names = add_downloads(&fx, 1);
+        fx.publish("s0", &Node::File(b"s0".to_vec(), false), &fx.trusted);
+        let path = fx.eval_raw(".#s0.outPath");
+        let narinfo = format!("{}.narinfo", &path["/nix/store/".len()..][..32]);
+        let mut files = BTreeMap::new();
+        for entry in fs::read_dir(fx.cache.join("nar")).unwrap() {
+            let entry = entry.unwrap();
+            let name = format!("/nar/{}", entry.file_name().to_string_lossy());
+            files.insert(name, fs::read(entry.path()).unwrap());
+        }
+        let text = match recovers {
+            true => [b"once: ", &fs::read(fx.cache.join(&narinfo)).unwrap()[..]].concat(),
+            false => b"status: 503".to_vec(),
+        };
+        files.insert(format!("/{narinfo}"), text);
+        let ca = fx.base.join("ca.pem");
+        let hosts = ["example.invalid", "cache.invalid"];
+        let (proxy, requests) = inputs::serve_as(&hosts, files, &ca);
+        let conf = fs::read_to_string(fx.config.join("nix.conf")).unwrap_or_default();
+        let public = support::base64(fx.trusted.verifying_key().as_bytes());
+        let mut jdix = fx.jdix();
+        jdix.env("SSL_CERT_FILE", &ca)
+            .env("https_proxy", &proxy)
+            .env(
+                "NIX_CONFIG",
+                format!(
+                    "{conf}\nsubstituters = https://cache.invalid\ntrusted-public-keys = {}:{public}",
+                    support::KEY_NAME
+                ),
+            )
+            .args(["build", &format!(".#{}", names[0])]);
+        let out = jdix.output().unwrap();
+        let log = stderr(&out);
+        let asked = requests.lock().unwrap();
+        let asked = asked.iter().filter(|path| path.contains(&narinfo)).count();
+        if recovers {
+            assert_success(&out);
+            assert_eq!(fs::read(stdout(&out).trim_end()).unwrap(), b"s0");
+            assert_eq!(asked, 2, "{log}");
+        } else {
+            assert_eq!(out.status.code(), Some(1), "{log}");
+            let error = log.lines().find(|line| line.starts_with("error: "));
+            let error = error.unwrap();
+            assert!(error.contains("https://example.invalid/s0"), "{log}");
+            assert!(
+                error.contains("the binary cache can't be used either: "),
+                "{log}"
+            );
+            assert_eq!(asked, 1 + 5, "{log}");
+        }
+    }
+}
+
+/// The signature makes up for the weak hash, but the contents must match that too.
+#[test]
+fn a_cached_output_must_match_a_weak_hash() {
+    for (algo, hash) in [
+        ("sha1", "da39a3ee5e6b4b0d3255bfef95601890afd80709"),
+        ("md5", "d41d8cd98f00b204e9800998ecf8427e"),
+    ] {
+        for (text, code) in [(&b""[..], 0), (b"other", 1)] {
+            let fx = Fixture::new();
+            more_packages(&fx);
+            let path = fx.flake.join("flake.nix");
+            let flake = fs::read_to_string(&path).unwrap();
+            let flake = flake
+                .replace(
+                    r#"outputHashAlgo = "sha256""#,
+                    &format!(r#"outputHashAlgo = "{algo}""#),
+                )
+                .replace(
+                    "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                    hash,
+                );
+            fs::write(&path, flake).unwrap();
+            fx.publish("src", &Node::File(text.to_vec(), false), &fx.trusted);
+            let out = fx.jdix().args(["build", ".#src"]).output().unwrap();
+            let log = stderr(&out);
+            assert_eq!(out.status.code(), Some(code), "{algo}: {log}");
+            assert_eq!(log.contains("hash mismatch, expected"), code == 1, "{log}");
+        }
+    }
+}
+
+/// However the store keeps the object, a signed entry with the pinned contents is used.
+/// Nothing else has them here.
+#[test]
+fn a_cached_output_is_used_whatever_its_root_is() {
+    let file = |executable| Node::File(b"pinned".to_vec(), executable);
+    let alone = Node::Dir(vec![("file", file(false))]);
+    let cases = [
+        ("flat", file(false), true),
+        ("recursive", file(false), true),
+        ("recursive", file(true), true),
+        ("recursive", alone, true),
+        ("recursive", Node::Dir(vec![]), true),
+        // A flat hash says nothing about these.
+        ("flat", file(true), false),
+        ("flat", Node::Dir(vec![("file", file(false))]), false),
+    ];
+    for (mode, tree, found) in cases {
+        let fx = Fixture::new();
+        more_packages(&fx);
+        let hash = match mode {
+            "flat" => <sha2::Sha256 as sha2::Digest>::digest(b"pinned"),
+            _ => <sha2::Sha256 as sha2::Digest>::digest(support::nar(&tree)),
+        };
+        let path = fx.flake.join("flake.nix");
+        let flake = fs::read_to_string(&path).unwrap();
+        let flake = flake
+            .replacen(r#""flat""#, &format!(r#""{mode}""#), 1)
+            .replacen(
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                &support::nix32(&hash),
+                1,
+            );
+        fs::write(&path, flake).unwrap();
+        fx.publish("src", &tree, &fx.trusted);
+        for run in ["new", "again", "in the store"] {
+            if run == "in the store" {
+                // Without its relocated copy, the signed object is used again.
+                let prefixes = fx.prefixes();
+                assert_eq!(prefixes.is_empty(), !found, "{mode}: {prefixes:?}");
+                for prefix in prefixes {
+                    let mut chmod = std::process::Command::new("chmod");
+                    assert!(
+                        chmod
+                            .args(["-R", "u+w"])
+                            .arg(&prefix)
+                            .status()
+                            .unwrap()
+                            .success()
+                    );
+                    fs::remove_dir_all(&prefix).unwrap();
+                }
+            }
+            let out = fx
+                .jdix()
+                .args(["build", "--offline", ".#src"])
+                .output()
+                .unwrap();
+            let log = stderr(&out);
+            assert_eq!(out.status.success(), found, "{mode} {run}: {log}");
+            let warned = log.contains("-src from the binary cache: ");
+            assert_eq!(warned, !found, "{mode} {run}: {log}");
+        }
+    }
+}
+
+/// One that its own builder downloads, as for npm or pnpm.
+#[test]
+fn a_fixed_output_with_its_own_builder_comes_from_the_cache_first() {
+    let tree = |text: &str| Node::Dir(vec![("a", Node::File(text.into(), false))]);
+    let hash = support::nix32(&<sha2::Sha256 as sha2::Digest>::digest(support::nar(
+        &tree("pinned"),
+    )));
+    for (text, found) in [("pinned", true), ("other", false)] {
+        let fx = Fixture::new();
+        more_packages(&fx);
+        let path = fx.flake.join("flake.nix");
+        let flake = fs::read_to_string(&path).unwrap();
+        let flake = flake
+            .replacen(
+                r#"        __structuredAttrs = true;
+        urls = [ "https://example.invalid/src" ];
+"#,
+                "",
+                1,
+            )
+            .replacen(
+                r#"outputHashMode = "flat""#,
+                r#"outputHashMode = "recursive""#,
+                1,
+            )
+            .replacen(
+                "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                &hash,
+                1,
+            );
+        assert!(
+            flake.contains("recursive") && flake.contains(&hash),
+            "{flake}"
+        );
+        fs::write(&path, flake).unwrap();
+        fx.publish("src", &tree(text), &fx.trusted);
+        let out = fx
+            .jdix()
+            .args(["build", "--no-build", ".#src"])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.success(), found, "{}", stderr(&out));
+        if !found {
+            let log = stderr(&out);
+            let error = log.lines().find(|line| line.starts_with("error: "));
+            let named = error.is_some_and(|line| line.contains("hash mismatch, expected sha256-"));
+            assert!(named, "{log}");
+        }
+    }
+}
+
+#[test]
+fn a_fixed_output_root_that_no_cache_has_is_fetched() {
     let fx = Fixture::new();
     more_packages(&fx);
     let drv = fx.eval_raw(".#src.drvPath");
-    // Substitution refuses a fixed-output root, so this reaches the local
-    // fetcher, which offline refuses naming the missing URL.
+    // Offline, the local fetcher refuses, naming the missing URL.
     let out = fx
         .shim()
         .args(["build", ".#src", "--no-link", "--offline"])

@@ -961,3 +961,230 @@ fn what_evaluation_read_goes_when_nobody_needs_it() {
     assert_eq!(stdout(&again), stdout(&first));
     assert!(stderr(&again).contains(BUILT), "{}", stderr(&again));
 }
+
+/// Evaluation reads a fetched source from the cache too, also if its URL is gone.
+#[test]
+fn a_source_that_evaluation_reads_comes_from_the_cache_first() {
+    for no_build in [true, false] {
+        let fx = Fixture::new();
+        // The hash of `"read"` and a newline.
+        edit(
+            &fx,
+            "      fail = mk",
+            r#"      src = derivation {
+        name = "${hello.name}-src";
+        inherit system;
+        builder = "/bin/sh";
+        __structuredAttrs = true;
+        urls = [ "https://example.invalid/src" ];
+        outputHashMode = "flat";
+        outputHashAlgo = "sha256";
+        outputHash = builtins.hashString "sha256" "\"read\"\n";
+      };
+      named = mk "named-${import src}" { };
+      fail = mk"#,
+        );
+        edit(&fx, "inherit hello fail;", "inherit hello fail src named;");
+        fx.publish(
+            "src",
+            &Node::File(b"\"read\"\n".to_vec(), false),
+            &fx.trusted,
+        );
+        let mut jdix = fx.jdix();
+        jdix.args(["eval", "--raw", ".#named.name"]);
+        if no_build {
+            fs::write(fx.config.join("nix.conf"), "max-jobs = 0\n").unwrap();
+        }
+        let out = jdix.output().unwrap();
+        assert_success(&out);
+        assert_eq!(stdout(&out).trim_end(), "named-read");
+
+        // A cache that fails is asked once, and again only if the source fails too.
+        let path = fx.eval_raw(".#src.outPath");
+        let narinfo = format!("/{}.narinfo", &path["/nix/store/".len()..][..32]);
+        let ca = fx.base.join("ca.pem");
+        let text = fs::read(fx.cache.join(&narinfo[1..])).unwrap();
+        for (source, asked) in [(true, 1), (false, 2)] {
+            fs::remove_dir_all(&fx.root).unwrap();
+            let mut files: std::collections::BTreeMap<_, _> = fs::read_dir(fx.cache.join("nar"))
+                .unwrap()
+                .map(|entry| entry.unwrap())
+                .map(|entry| {
+                    let name = entry.file_name().into_string().unwrap();
+                    (format!("/nar/{name}"), fs::read(entry.path()).unwrap())
+                })
+                .collect();
+            files.insert(narinfo.clone(), [b"once: ", &text[..]].concat());
+            if source {
+                files.insert("/src".to_owned(), b"\"read\"\n".to_vec());
+            }
+            let hosts = ["example.invalid", "cache.invalid"];
+            let (proxy, requests) = crate::inputs::serve_as(&hosts, files, &ca);
+            let public = crate::support::base64(fx.trusted.verifying_key().as_bytes());
+            let mut jdix = fx.jdix();
+            jdix.env("SSL_CERT_FILE", &ca)
+                .env("https_proxy", &proxy)
+                .env(
+                    "NIX_CONFIG",
+                    format!(
+                        "substituters = https://cache.invalid\ntrusted-public-keys = {}:{public}",
+                        crate::support::KEY_NAME
+                    ),
+                );
+            let out = jdix
+                .args(["eval", "--raw", ".#named.name"])
+                .output()
+                .unwrap();
+            assert_success(&out);
+            assert_eq!(stdout(&out).trim_end(), "named-read");
+            let requests = requests.lock().unwrap();
+            let found = requests.iter().filter(|path| **path == narinfo).count();
+            assert_eq!(found, asked, "{requests:?}");
+        }
+
+        // An entry with other contents than the pinned ones, or without a trusted
+        // signature, is not read. The source has to match, too.
+        let right = &b"\"read\"\n"[..];
+        let untrusted = ed25519_dalek::SigningKey::from_bytes(&crate::UNTRUSTED);
+        for (entry, key, source, code) in [
+            (&b"1"[..], &fx.trusted, right, 0),
+            (b"1", &fx.trusted, b"1", 1),
+            (right, &untrusted, right, 0),
+        ] {
+            fx.publish("src", &Node::File(entry.to_vec(), false), key);
+            fs::remove_dir_all(&fx.root).unwrap();
+            let files = [("/src".to_owned(), source.to_vec())];
+            let (proxy, _) = crate::inputs::serve_as(&["example.invalid"], files.into(), &ca);
+            let mut jdix = fx.jdix();
+            jdix.env("SSL_CERT_FILE", &ca).env("https_proxy", &proxy);
+            let out = jdix
+                .args(["eval", "--raw", ".#named.name"])
+                .output()
+                .unwrap();
+            let log = stderr(&out);
+            assert_eq!(out.status.code(), Some(code), "{log}");
+            assert!(log.contains("-src from the binary cache: "), "{log}");
+            assert_eq!(stdout(&out).trim_end(), ["named-read", ""][code as usize]);
+        }
+    }
+}
+
+/// The files of the fixture's cache by the path in a URL, for [crate::inputs::serve_as].
+fn cache_files(fx: &Fixture) -> std::collections::BTreeMap<String, Vec<u8>> {
+    let mut files = std::collections::BTreeMap::new();
+    for dir in ["", "nar/"] {
+        for entry in fs::read_dir(fx.cache.join(dir)).unwrap() {
+            let entry = entry.unwrap();
+            if entry.path().is_file() {
+                let name = entry.file_name().into_string().unwrap();
+                files.insert(format!("/{dir}{name}"), fs::read(entry.path()).unwrap());
+            }
+        }
+    }
+    files
+}
+
+/// A fixed output `src` with its own builder, a path in `hello`, that evaluation reads.
+fn read_built_source(fx: &Fixture) {
+    edit(
+        fx,
+        "      fail = mk",
+        r#"      src = derivation {
+        name = "${hello.name}-src";
+        inherit system;
+        builder = "${hello}/bin/hello";
+        outputHashMode = "flat";
+        outputHashAlgo = "sha256";
+        outputHash = builtins.hashString "sha256" "\"read\"\n";
+      };
+      named = mk "named-${import src}" { };
+      fail = mk"#,
+    );
+    edit(fx, "inherit hello fail;", "inherit hello fail src named;");
+}
+
+/// `jdix eval` of what [read_built_source] adds, with caches that `files` answers for.
+fn eval_with_caches(
+    fx: &Fixture,
+    files: std::collections::BTreeMap<String, Vec<u8>>,
+    caches: &str,
+) -> std::process::Output {
+    let ca = fx.base.join("ca.pem");
+    let (proxy, _) = crate::inputs::serve_as(&["cache.invalid"], files, &ca);
+    let public = crate::support::base64(fx.trusted.verifying_key().as_bytes());
+    let name = crate::support::KEY_NAME;
+    let config = format!("substituters = {caches}\ntrusted-public-keys = {name}:{public}");
+    let mut jdix = fx.jdix();
+    jdix.env("SSL_CERT_FILE", &ca)
+        .env("https_proxy", &proxy)
+        .env("NIX_CONFIG", config);
+    let out = jdix.args(["eval", "--raw", ".#named.name"]).output();
+    out.unwrap()
+}
+
+/// If one cache fails and the next one has a fixed output, there is nothing to warn about.
+#[test]
+fn a_source_that_another_cache_has_gives_no_warning() {
+    let fx = Fixture::new();
+    read_built_source(&fx);
+    let tree = Node::File(b"\"read\"\n".to_vec(), false);
+    fx.publish("src", &tree, &fx.trusted);
+    let mut files = cache_files(&fx);
+    let path = fx.eval_raw(".#src.outPath");
+    let narinfo = format!("/{}.narinfo", &path["/nix/store/".len()..][..32]);
+    files.insert(narinfo, b"status: 503".to_vec());
+    let caches = format!("https://cache.invalid file://{}", fx.cache.display());
+    let out = eval_with_caches(&fx, files, &caches);
+    assert_success(&out);
+    assert_eq!(stdout(&out).trim_end(), "named-read");
+    let log = stderr(&out);
+    assert!(!log.contains("from the binary cache: "), "{log}");
+}
+
+/// If its entry can't be used and its source can't be planned either, the error says both.
+#[test]
+fn a_source_that_cannot_be_planned_either_names_both_reasons() {
+    let fx = Fixture::new();
+    read_built_source(&fx);
+    fx.publish("hello", &hello_tree(), &fx.trusted);
+    let tree = Node::File(b"\"read\"\n".to_vec(), false);
+    let untrusted = ed25519_dalek::SigningKey::from_bytes(&crate::UNTRUSTED);
+    fx.publish("src", &tree, &untrusted);
+    let mut files = cache_files(&fx);
+    let path = fx.eval_raw(".#hello.outPath");
+    let narinfo = format!("/{}.narinfo", &path["/nix/store/".len()..][..32]);
+    files.insert(narinfo, b"status: 503".to_vec());
+    let out = eval_with_caches(&fx, files, "https://cache.invalid");
+    let log = stderr(&out);
+    assert_eq!(out.status.code(), Some(1), "{log}");
+    let warned = log.matches("-src from the binary cache: ").count();
+    assert_eq!(warned, 1, "{log}");
+    let (source, cache) = log
+        .split_once("the binary cache can't be used either: ")
+        .unwrap_or_else(|| panic!("{log}"));
+    assert!(source.contains("503"), "{log}");
+    assert!(cache.contains("signature"), "{log}");
+}
+
+/// As for a build, whatever the root of the output is. Nothing else has it here.
+#[test]
+fn a_cached_source_is_read_whatever_its_root_is() {
+    let file = |executable| Node::File(b"\"read\"\n".to_vec(), executable);
+    let directory = || Node::Dir(vec![("default.nix", file(false))]);
+    for tree in [file(false), file(true), directory()] {
+        let fx = Fixture::new();
+        read_built_source(&fx);
+        let nar = crate::support::nar(&tree);
+        let hash = crate::support::nix32(&<sha2::Sha256 as sha2::Digest>::digest(nar));
+        edit(&fx, r#""flat""#, r#""recursive""#);
+        let flat = r#"builtins.hashString "sha256" "\"read\"\n""#;
+        edit(&fx, flat, &format!("\"{hash}\""));
+        fx.publish("src", &tree, &fx.trusted);
+        for _ in 0..2 {
+            let out = run(&fx, &["eval", "--offline", "--raw", ".#named.name"]);
+            assert_success(&out);
+            assert_eq!(stdout(&out).trim_end(), "named-read");
+            assert!(!stderr(&out).contains("from the binary cache: "));
+        }
+    }
+}

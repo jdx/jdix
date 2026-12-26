@@ -428,7 +428,7 @@ fn encode(out: &mut Vec<u8>, node: &Node) {
 
 /// Nix's base-32: the digest read as a little-endian number, most
 /// significant 5-bit group first.
-fn nix32(bytes: &[u8]) -> String {
+pub fn nix32(bytes: &[u8]) -> String {
     const DIGITS: &[u8; 32] = b"0123456789abcdfghijklmnpqrsvwxyz";
     let groups = (bytes.len() * 8).div_ceil(5);
     (0..groups)

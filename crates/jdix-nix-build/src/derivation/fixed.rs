@@ -13,8 +13,10 @@ use jdix_store::Client;
 use jdix_store::derivation::FixedHash;
 use jdix_store::identity::FixedOutput;
 use jdix_store::source::{Fetchzip, LargeSource, TarballLimits};
+use md5::Md5;
 use serde::Deserialize;
 use serde_json::{Map, Value};
+use sha1::Sha1;
 use sha2::{Digest, Sha256, Sha512};
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -474,15 +476,22 @@ impl Pin {
 
     /// Whether a local tree has the pinned output hash.
     fn matches(&self, path: &Path) -> Result<bool, BuildError> {
+        if matches!(self.hash, Hash::Sha1(_) | Hash::Md5(_)) {
+            return Err(Unsupported(format!(
+                "fixed-output derivation {}: unsupported local verification for legacy output hash",
+                self.drv
+            )));
+        }
+        self.matches_any(path)
+    }
+
+    /// [Self::matches] for SHA-1 and MD5 too. They vouch for nothing alone.
+    fn matches_any(&self, path: &Path) -> Result<bool, BuildError> {
         Ok(match (self.method, self.hash) {
             (Method::Nar, Hash::Sha256(h)) => nar_digest::<Sha256>(path)?[..] == h,
             (Method::Nar, Hash::Sha512(h)) => nar_digest::<Sha512>(path)?[..] == h,
-            (_, Hash::Sha1(_) | Hash::Md5(_)) => {
-                return Err(Unsupported(format!(
-                    "fixed-output derivation {}: unsupported local verification for legacy output hash",
-                    self.drv
-                )));
-            }
+            (Method::Nar, Hash::Sha1(h)) => nar_digest::<Sha1>(path)?[..] == h,
+            (Method::Nar, Hash::Md5(h)) => nar_digest::<Md5>(path)?[..] == h,
             (Method::Flat, hash) => {
                 let meta = path.symlink_metadata()?;
                 if !meta.is_file() || executable(&meta) {
@@ -492,7 +501,8 @@ impl Pin {
                 match hash {
                     Hash::Sha256(h) => file_digest::<Sha256>(&mut file)?[..] == h,
                     Hash::Sha512(h) => file_digest::<Sha512>(&mut file)?[..] == h,
-                    Hash::Sha1(_) | Hash::Md5(_) => unreachable!(),
+                    Hash::Sha1(h) => file_digest::<Sha1>(&mut file)?[..] == h,
+                    Hash::Md5(h) => file_digest::<Md5>(&mut file)?[..] == h,
                 }
             }
         })
@@ -662,6 +672,22 @@ pub(crate) fn matches_pin(
         return Err(Unverified::Unsupported);
     }
     fixed.verify(path).map_err(|_| Unverified::Damaged)
+}
+
+/// Check a signed cache object at `path` against its pin. The signature makes up for a
+/// weak SHA-1 or MD5, but the contents must match that too.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) fn check_signed(
+    drv: &str,
+    json: &str,
+    declared: &str,
+    path: &Path,
+) -> Result<(), BuildError> {
+    let fixed = planned_fixed(drv, json, declared, &BTreeMap::new())?;
+    match fixed.pin().matches_any(path)? {
+        true => Ok(()),
+        false => Err(fixed.mismatch()),
+    }
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]

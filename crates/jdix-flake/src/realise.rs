@@ -10,6 +10,7 @@ use crate::imports::{Import, Imports};
 use crate::narinfos::Narinfos;
 use crate::nix_config;
 use crate::remotes::Remotes;
+use crate::shortcut::{Failing, Shortcut};
 use crate::source::{self, Flake, RemoteInfo};
 use crate::waiting::Patience;
 use crate::{Error, Reporter, Result, Settings, TrustPolicy};
@@ -36,6 +37,7 @@ use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
@@ -106,6 +108,8 @@ pub struct Session {
     collects_old_builds: bool,
     // Whether the user knows that this session waits for others.
     said_waiting: Cell<bool>,
+    // Caches that failed for a fixed output that was asked for itself.
+    pub(crate) failing: Failing,
 }
 
 /// What a session reads only once.
@@ -343,6 +347,7 @@ impl Session {
             kept: None,
             collects_old_builds: false,
             said_waiting: Cell::new(false),
+            failing: Failing::default(),
             settings,
             report,
             trust,
@@ -737,6 +742,8 @@ impl Session {
             client: self.client.borrow().clone(),
             narinfos: Narinfos::new(&self.root),
             seen: Mutex::default(),
+            shortcut: None,
+            others_failed: AtomicBool::new(false),
         }
     }
 
@@ -1118,7 +1125,7 @@ pub(crate) fn evaluate(
     Ok((found.resolved, Some(found.reuse)))
 }
 
-fn is_missing(err: &io::Error) -> bool {
+pub(crate) fn is_missing(err: &io::Error) -> bool {
     http::is_not_found(err) || (err.kind() == io::ErrorKind::NotFound && err.get_ref().is_none())
 }
 
@@ -1134,7 +1141,7 @@ fn cache_error(key: &str, err: io::Error) -> io::Error {
     err
 }
 
-fn local_cache_file(dir: &Path, key: &str) -> io::Result<File> {
+pub(crate) fn local_cache_file(dir: &Path, key: &str) -> io::Result<File> {
     if key
         .split('/')
         .any(|part| part.is_empty() || part == "." || part == "..")
@@ -2083,39 +2090,48 @@ impl Session {
                 }
             }
         }
-        // A fixed output is never substituted as a root. The local planner
-        // fetches it by its pinned hash.
+        // A fixed output that no cache has is fetched below. Its pinned hash is
+        // checked either way.
         let fixed = is_fixed_output(closure, name);
-        if substituted.is_none() && !fixed {
+        let mut refused = None;
+        // Whether to ask the caches again if its source fails.
+        let mut again = false;
+        // What was built or downloaded here comes before any cache.
+        let finished = fixed && substituted.is_none() && {
+            let key = self.local_key(flake, closure, name)?;
+            Runtime::read_in::<Local>(&self.root, &format!("local:{key}"))
+                .is_ok_and(|saved| saved.is_some())
+        };
+        if finished {
+            again = true;
+        } else if substituted.is_none() {
             let task = Task::start(format!("substituting {}", short_name(&logical)));
-            let substituter = self.substituter();
-            let result = self.repairing(&runtime.store, || {
-                ClosurePlan::substitute_recorded_concurrent(
-                    closure,
-                    name,
-                    &self.client.borrow(),
-                    &runtime.store,
-                    &prefix,
-                    &prefix,
-                    |key| substituter.get(key),
-                )
-            });
-            if result.is_ok() {
-                substituter.keep_narinfos(&*self.report);
-            }
-            substituter.flush_debug(&*self.report);
-            substituted = result?;
+            let shortcut = match fixed {
+                true => self.shortcut(&logical),
+                false => None,
+            };
+            let result = self.install_signed(closure, name, &runtime, &prefix, shortcut.clone());
+            let failure = shortcut.map(|shortcut| shortcut.failure());
+            let failure = failure.unwrap_or_default();
+            again = failure.reason.is_some();
+            refused = failure.reason;
+            substituted = match result {
+                Err(err) if fixed => {
+                    refused = Some(err.to_string());
+                    dir = Prefix::new(&self.root)?;
+                    None
+                }
+                result => result?,
+            };
             fresh = substituted.is_some();
+            if let Some(reason) = refused.as_ref().filter(|_| !fresh) {
+                self.warn_refused(&logical, reason, !again || failure.new);
+            }
             // A miss is not a failure: the build below takes over.
             task.finish();
         }
-        if let Some((report, receipt)) = substituted {
-            let path = located(purpose, &report, None, &logical, &prefix)?;
-            dir.retain(&logical, &path)?;
-            runtime.publish(&Signed {
-                receipt,
-                prefix: Some(dir.id()),
-            })?;
+        if let Some(substituted) = substituted {
+            let path = self.keep_signed(purpose, &logical, &runtime, dir, substituted)?;
             drop(runtime);
             self.auto_gc(fresh && matches!(purpose, Purpose::Build(_)));
             return Ok(Realised { path });
@@ -2128,10 +2144,103 @@ impl Session {
                 closure.drv_path
             )));
         }
-        let (path, built) =
-            self.build_locally(flake, inputs.get(self)?, resolved, purpose, fetches, dir)?;
+        let built = (inputs.get(self))
+            .and_then(|inputs| self.build_locally(flake, inputs, resolved, purpose, fetches, dir));
+        let (path, built) = match built {
+            Err(err) if fixed => {
+                match self.substitute_after_all(closure, purpose, &logical, again, refused) {
+                    Ok(Some(path)) => (path, true),
+                    Ok(None) => return Err(err),
+                    Err(reason) => return Err(and_no_cache(err, &reason)),
+                }
+            }
+            built => built?,
+        };
         self.auto_gc(built && matches!(purpose, Purpose::Build(_)));
         Ok(Realised { path })
+    }
+
+    /// Install a package from the caches. None if they don't have it.
+    fn install_signed(
+        &self,
+        closure: &FlakeClosure,
+        name: &str,
+        runtime: &Runtime,
+        prefix: &Path,
+        shortcut: Option<Shortcut>,
+    ) -> Result<Option<(Report, SubstitutionReceipt)>> {
+        let substituter = Substituter {
+            shortcut,
+            ..self.substituter()
+        };
+        let result = self.repairing(&runtime.store, || {
+            ClosurePlan::substitute_recorded_concurrent(
+                closure,
+                name,
+                &self.client.borrow(),
+                &runtime.store,
+                prefix,
+                prefix,
+                |key| substituter.get(key),
+            )
+        });
+        if result.is_ok() {
+            substituter.keep_narinfos(&*self.report);
+        }
+        substituter.flush_debug(&*self.report);
+        result
+    }
+
+    /// Keep what [Self::install_signed] installed in `dir`, and return its path.
+    fn keep_signed(
+        &self,
+        purpose: Purpose<'_>,
+        logical: &str,
+        runtime: &Runtime,
+        mut dir: Prefix,
+        (report, receipt): (Report, SubstitutionReceipt),
+    ) -> Result<PathBuf> {
+        let path = located(purpose, &report, None, logical, &dir.path())?;
+        dir.retain(logical, &path)?;
+        runtime.publish(&Signed {
+            receipt,
+            prefix: Some(dir.id()),
+        })?;
+        Ok(path)
+    }
+
+    /// The source of the fixed output `logical` failed. If `again`, give the caches their
+    /// usual attempts, but only once in a session if they fail. The error is why they
+    /// can't be used, at first `refused`. None if they just don't have it.
+    fn substitute_after_all(
+        &self,
+        closure: &FlakeClosure,
+        purpose: Purpose<'_>,
+        logical: &str,
+        again: bool,
+        refused: Option<String>,
+    ) -> std::result::Result<Option<PathBuf>, String> {
+        if !again || self.failing.gave_up() {
+            return refused.map_or(Ok(None), Err);
+        }
+        let ask = || {
+            let runtime = self.runtime(&format!("output:{logical}"))?;
+            let dir = Prefix::new(&self.root)?;
+            let found =
+                self.install_signed(closure, purpose.output(), &runtime, &dir.path(), None)?;
+            found
+                .map(|found| self.keep_signed(purpose, logical, &runtime, dir, found))
+                .transpose()
+        };
+        ask().map_err(|err| {
+            self.failing.give_up();
+            err.to_string()
+        })
+    }
+
+    /// How to ask the caches for a fixed output that was asked for itself.
+    pub(crate) fn shortcut(&self, logical: &str) -> Option<Shortcut> {
+        narinfo_key(logical).map(|key| Shortcut::new(key, self.failing.clone()))
     }
 
     /// Ask the [TrustPolicy] about Go modules during `run`, and prefer its own
@@ -2436,6 +2545,17 @@ impl Session {
         Ok((path?, true))
     }
 
+    /// Say why the caches are not used for a fixed output, if that is `new`.
+    pub(crate) fn warn_refused(&self, output: &str, reason: &str, new: bool) {
+        let text = printable_text(&format!(
+            "not using {output} from the binary cache: {reason}"
+        ));
+        match new {
+            true => self.report.warn(&text),
+            false => self.report.debug(&text),
+        }
+    }
+
     /// Run `install`, which installs signed objects into the shared `store`. If
     /// it refuses one there because it is damaged, replace that one and run it
     /// again. The caller holds the [Runtime], which keeps
@@ -2717,7 +2837,17 @@ impl Session {
     }
 }
 
-fn is_fixed_output(closure: &FlakeClosure, name: &str) -> bool {
+/// `err` of the source of a fixed output, with why no cache could be used instead.
+pub(crate) fn and_no_cache(err: Error, reason: &str) -> Error {
+    let reason = printable_text(reason);
+    let and = |text: String| format!("{text}; the binary cache can't be used either: {reason}");
+    match err {
+        Error::Msg(text) => Error::Msg(and(text)),
+        Error::Unsupported(text) => Error::Unsupported(and(text)),
+    }
+}
+
+pub(crate) fn is_fixed_output(closure: &FlakeClosure, name: &str) -> bool {
     closure
         .derivations
         .get(&closure.drv_path)
@@ -2772,16 +2902,31 @@ pub(crate) struct Substituter {
     narinfos: Narinfos,
     /// The narinfos that caches sent, by key, for [Self::keep_narinfos].
     seen: Mutex<BTreeMap<String, Vec<u8>>>,
+    /// Of a fixed output that was asked for itself. Only its own keys are asked for so.
+    pub(crate) shortcut: Option<Shortcut>,
+    /// Whether the caches failed for anything else, after the usual attempts.
+    others_failed: AtomicBool,
 }
 
 impl Substituter {
     pub(crate) fn get(&self, key: &str) -> io::Result<Box<dyn Read>> {
-        let result = substitute_from(&self.substituters, &self.http, key, |msg| {
+        let debug = |msg| {
             self.debug
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .push(msg);
-        });
+        };
+        let shortcut = self.shortcut.as_ref();
+        let result = match shortcut.filter(|shortcut| shortcut.is_for(key)) {
+            Some(shortcut) => shortcut.ask(&self.substituters, &self.http, key, debug),
+            None => {
+                let result = substitute_from(&self.substituters, &self.http, key, debug);
+                if result.as_ref().is_err_and(|err| !is_missing(err)) {
+                    self.others_failed.store(true, Ordering::Relaxed);
+                }
+                result
+            }
+        };
         if !key.ends_with(".narinfo") {
             return result;
         }
@@ -2804,6 +2949,10 @@ impl Substituter {
             }
             result => result,
         }
+    }
+
+    pub(crate) fn others_failed(&self) -> bool {
+        self.others_failed.load(Ordering::Relaxed)
     }
 
     /// Keep the narinfos of the objects that were installed, for offline use.
