@@ -1273,6 +1273,14 @@ impl Runtime {
         root: &Path,
         identity: &str,
     ) -> Result<Option<T>> {
+        Ok(Self::read_dated(root, identity)?.map(|(value, _)| value))
+    }
+
+    /// [Self::read_in], and when that very record was published, as [Self::modified].
+    pub(crate) fn read_dated<T: for<'de> Deserialize<'de>>(
+        root: &Path,
+        identity: &str,
+    ) -> Result<Option<(T, Option<u64>)>> {
         Self::read_path(&Self::path_in(root, identity))
     }
 
@@ -1287,11 +1295,6 @@ impl Runtime {
         Self::remove_path(&Self::path_in(root, identity))
     }
 
-    /// [Self::modified] of a record in `root`.
-    pub(crate) fn modified_in(root: &Path, identity: &str) -> Option<u64> {
-        Self::modified_at(&Self::path_in(root, identity))
-    }
-
     fn record(&self, identity: &str) -> PathBuf {
         let key = hex::encode(Sha256::digest(identity));
         self.metadata.with_file_name(format!("{key}.json"))
@@ -1299,13 +1302,12 @@ impl Runtime {
 
     /// When the record was last published, in seconds since the epoch.
     pub fn modified(&self) -> Option<u64> {
-        Self::modified_at(&self.metadata)
+        Self::modified_at(&self.metadata.metadata().ok()?)
     }
 
-    fn modified_at(path: &Path) -> Option<u64> {
-        let modified = path.metadata().ok()?.modified().ok()?;
+    fn modified_at(meta: &fs::Metadata) -> Option<u64> {
         Some(
-            modified
+            (meta.modified().ok()?)
                 .duration_since(std::time::UNIX_EPOCH)
                 .ok()?
                 .as_secs(),
@@ -1313,12 +1315,12 @@ impl Runtime {
     }
 
     pub fn read<T: for<'de> Deserialize<'de>>(&self) -> Result<Option<T>> {
-        Self::read_path(&self.metadata)
+        Ok(Self::read_path(&self.metadata)?.map(|(value, _)| value))
     }
 
     /// Read another identity's record under the same lock.
     pub fn read_for<T: for<'de> Deserialize<'de>>(&self, identity: &str) -> Result<Option<T>> {
-        Self::read_path(&self.record(identity))
+        Ok(Self::read_path(&self.record(identity))?.map(|(value, _)| value))
     }
 
     /// Publish another identity's record under the same lock.
@@ -1326,7 +1328,8 @@ impl Runtime {
         Self::publish_path(&self.record(identity), value)
     }
 
-    fn read_path<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<Option<T>> {
+    /// The record and its date, both from one opened file.
+    fn read_path<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<Option<(T, Option<u64>)>> {
         let file = match File::options()
             .read(true)
             .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
@@ -1340,7 +1343,8 @@ impl Runtime {
         if !meta.is_file() || meta.len() > MAX_RECEIPT {
             return Err(Error::msg("invalid jdix receipt"));
         }
-        Ok(Some(serde_json::from_reader(file.take(MAX_RECEIPT))?))
+        let value = serde_json::from_reader(file.take(MAX_RECEIPT))?;
+        Ok(Some((value, Self::modified_at(&meta))))
     }
 
     pub fn publish(&self, value: &impl Serialize) -> Result<()> {
@@ -2316,9 +2320,13 @@ impl Session {
     /// with the [Runtime], which another process has. None or an error means: wait for
     /// that and do it the usual way.
     ///
-    /// Nothing is written but the date of the prefix, which counts as its use. The prefix
-    /// is held for the rest of this process before the record is read that names it. From
-    /// there on no collection removes it, nor the shared objects in its list.
+    /// Nothing of the result is written but the date of the prefix, which counts as its use.
+    /// Checking signed objects does what every install into their store does first: it
+    /// makes the store if it is missing, removes abandoned stages, and notes what it
+    /// hashed. Many can do that at once, as the store has locks of its own.
+    ///
+    /// The prefix is held for the rest of this process before the record is read that
+    /// names it. From there on no collection removes it, nor the shared objects in its list.
     /// Everything else, the signed objects and the directory of the local build, is only
     /// needed to check the prefix. If any of it is removed or replaced meanwhile, the check
     /// fails, or it has read the right bytes before.
@@ -3425,6 +3433,24 @@ mod tests {
         let big = "a".repeat(MAX_RECEIPT as usize);
         assert!(runtime.publish(&big).is_err());
         assert_eq!(runtime.read::<String>().unwrap().as_deref(), Some("small"));
+    }
+
+    #[test]
+    fn a_record_is_read_with_its_own_date() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        let read = || Runtime::read_dated::<String>(&root, "output:x").unwrap();
+        let runtime = Runtime::open(&root, "output:x").unwrap();
+        assert_eq!(read(), None);
+        runtime.publish(&"old").unwrap();
+        let file = File::open(Runtime::path_in(&root, "output:x")).unwrap();
+        let date = std::time::UNIX_EPOCH + Duration::from_secs(1000);
+        file.set_modified(date).unwrap();
+        assert_eq!(read(), Some(("old".to_owned(), Some(1000))));
+        assert_eq!(runtime.modified(), Some(1000));
+        runtime.publish(&"new").unwrap();
+        assert!(matches!(read(), Some((new, Some(date))) if new == "new" && date > 1000));
     }
 
     /// Some file systems report a full quota only when a file is synced. The

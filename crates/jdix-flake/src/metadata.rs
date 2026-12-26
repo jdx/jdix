@@ -122,10 +122,10 @@ pub fn parse_narinfo(text: &str, registration: u64) -> Option<(String, Info)> {
 pub fn closure_infos(session: &Session, logical: &str) -> Result<Option<BTreeMap<String, Info>>> {
     // One record, which is only ever replaced as a whole. It needs no lock.
     let identity = format!("output:{logical}");
-    let Some(record) = Runtime::read_in::<Value>(&session.root, &identity)? else {
+    let Some((record, date)) = Runtime::read_dated::<Value>(&session.root, &identity)? else {
         return Ok(None);
     };
-    let registration = Runtime::modified_in(&session.root, &identity).unwrap_or(0);
+    let registration = date.unwrap_or(0);
     let mut infos = BTreeMap::new();
     if let Some(narinfos) = record["narinfos"].as_object() {
         for text in narinfos.values().filter_map(Value::as_str) {
