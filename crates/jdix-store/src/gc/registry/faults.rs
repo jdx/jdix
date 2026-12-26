@@ -5,7 +5,8 @@
 //! check may also mean that these describe something else: a proof stays when
 //! its object is removed, and other contents built here can take its place. So
 //! what its files and links name is kept too, as for a local output without a
-//! record. If they cannot be read, nobody can tell what it needs, and the pass
+//! record. If they cannot be read, or something is mounted among them, nobody
+//! can tell what it needs, and the pass
 //! ends. So does one with a proof or record that cannot be read, before it
 //! gets here.
 use super::{Graph, Object, Root, RootKind, local, metadata};
@@ -48,7 +49,7 @@ impl Faults {
         };
         let path = &object.store_path;
         let known: Vec<_> = graph.values().map(|decision| decision.object).collect();
-        let named = local::references(&store.join(&path[metadata::PREFIX.len()..]), &known)
+        let named = local::unmounted_references(store, &path[metadata::PREFIX.len()..], &known)
             .map_err(|unread| {
                 let text = format!("{path} fails its check ({error}), and {unread}");
                 io::Error::new(unread.kind(), text)

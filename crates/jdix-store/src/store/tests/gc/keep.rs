@@ -15,9 +15,15 @@ struct Fixture {
 
 /// [ROOT] refers to [DEP], and nothing to [LONE].
 fn installed() -> Fixture {
+    installed_with(&["(", "type", "regular", "contents", "data", ")"])
+}
+
+/// [installed] with these contents in [ROOT].
+fn installed_with(root: &[&str]) -> Fixture {
+    let root = nar(root);
     let bytes = nar(&["(", "type", "regular", "contents", "data", ")"]);
     let caches = [
-        (ROOT, Cache::signed(ROOT, DEP, &bytes, &bytes)),
+        (ROOT, Cache::signed(ROOT, DEP, &root, &root)),
         (DEP, Cache::signed(DEP, "", &bytes, &bytes)),
         (LONE, Cache::signed(LONE, "", &bytes, &bytes)),
     ];
@@ -26,9 +32,10 @@ fn installed() -> Fixture {
     registry.enable_links().unwrap();
     let client = caches[0].1.client.clone();
     let fetch = |key: &str| {
-        let info = |path: &str| key.starts_with(&path[PREFIX.len()..][..32]);
-        let found = caches.iter().find(|(path, _)| info(path));
-        Ok(found.unwrap_or(&caches[0]).1.fetch(key))
+        let asked = |(path, cache): &&(&str, Cache)| {
+            key.starts_with(&path[PREFIX.len()..][..32]) || cache.info.contains(key)
+        };
+        Ok(caches.iter().find(asked).unwrap().1.fetch(key))
     };
     let mut objects = Vec::new();
     for path in [ROOT, LONE] {
@@ -272,6 +279,88 @@ fn nothing_goes_when_the_files_of_a_failing_object_cannot_be_read() {
         assert!(error.contains(ROOT), "{error}");
     }
     assert_eq!(fixture.there(), [ROOT, DEP, LONE]);
+}
+
+#[test]
+fn names_of_objects_that_are_not_there_change_nothing() {
+    let fixture = installed();
+    let path = fixture.path(ROOT);
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+    fs::write(&path, format!("{PREFIX}{}-gone", "3".repeat(32))).unwrap();
+    let done = fixture.collect(1, 0, 10).unwrap();
+    assert_eq!((done.objects, kept(&done)), (1, vec![ROOT]));
+    assert_eq!(fixture.there(), [ROOT, DEP]);
+}
+
+const MOUNTED: &str = "TEST_STORE_MOUNTED_OBJECT";
+
+// Runs inside the mount namespace that bwrap sets up.
+#[test]
+#[ignore = "run by nothing_goes_when_something_is_mounted_in_a_failing_object"]
+fn mounted_object_child() {
+    let store = std::path::PathBuf::from(std::env::var_os(MOUNTED).unwrap());
+    let registry = Registry::open(&store).unwrap();
+    let bytes = nar(&["(", "type", "regular", "contents", "data", ")"]);
+    let client = Cache::signed(LONE, "", &bytes, &bytes).client;
+    for result in [
+        registry.collect(&client, 1, 0, 10, || Ok(vec![])),
+        registry.preview_collect(&client, 1, || Ok(vec![])),
+    ] {
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("something is mounted there"), "{error}");
+        assert!(error.contains(ROOT), "{error}");
+    }
+}
+
+// Needs bwrap and user namespaces, and skips without them.
+#[test]
+fn nothing_goes_when_something_is_mounted_in_a_failing_object() {
+    use std::process::Command;
+    let directory = ["(", "type", "directory", ")"];
+    let file = ["(", "type", "regular", "contents", "data", ")"];
+    for (node, on_file) in [(&directory[..], false), (&file[..], true)] {
+        let mut tokens = vec!["(", "type", "directory", "entry", "(", "name", "d", "node"];
+        tokens.extend(node);
+        tokens.extend([")", ")"]);
+        let fixture = installed_with(&tokens);
+        let store = fixture.temp.path().join("store");
+        let mounted = fixture.temp.path().join("mounted");
+        if on_file {
+            fs::write(&mounted, "other").unwrap();
+        } else {
+            fs::create_dir(&mounted).unwrap();
+            fs::write(mounted.join("file"), "other").unwrap();
+        }
+        let bwrap = |args: &[&std::ffi::OsStr]| {
+            Command::new("bwrap")
+                .args(["--dev-bind", "/", "/"])
+                .args(args)
+                .env(MOUNTED, &store)
+                .status()
+        };
+        if !bwrap(&["--".as_ref(), "true".as_ref()]).is_ok_and(|status| status.success()) {
+            eprintln!("skipped: bwrap cannot create a mount namespace here");
+            return;
+        }
+        let exe = std::env::current_exe().unwrap();
+        let test = module_path!().split_once("::").unwrap().1;
+        let status = bwrap(&[
+            "--bind".as_ref(),
+            mounted.as_os_str(),
+            fixture.path(ROOT).join("d").as_os_str(),
+            "--".as_ref(),
+            exe.as_os_str(),
+            "--exact".as_ref(),
+            format!("{test}::mounted_object_child").as_ref(),
+            "--ignored".as_ref(),
+            "--quiet".as_ref(),
+        ]);
+        assert!(status.unwrap().success(), "{on_file}");
+        assert_eq!(fixture.there(), [ROOT, DEP, LONE]);
+        // Without the mount, all of it goes.
+        let done = fixture.collect(1, 0, 10).unwrap();
+        assert_eq!((done.objects, kept(&done)), (3, vec![]));
+    }
 }
 
 #[test]

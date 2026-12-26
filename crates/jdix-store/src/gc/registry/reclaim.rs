@@ -191,10 +191,11 @@ impl Registry {
     /// Only objects this pass could otherwise remove, or whose root fails its
     /// check, are found. What a kept object refers to comes from its signed
     /// proof or its local record. If it fails its check, what its files and
-    /// links name is kept as well, as they can be other than recorded. If a
-    /// proof, a record or such a file cannot be read, or an object that one
-    /// refers to is missing, nobody can tell what is still needed: this then
-    /// fails and removes nothing.
+    /// links name is kept as well, as they can be other than recorded. What
+    /// they name but the store doesn't have is ignored. If a proof, a record
+    /// or such a file cannot be read, something is mounted among those files,
+    /// or an object that a proof or record refers to is missing, nobody can
+    /// tell what is still needed: this then fails and removes nothing.
     pub fn collect<'a>(
         &self,
         client: &Client,
