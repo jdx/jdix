@@ -79,6 +79,71 @@ step 'echo "# dirty" >> /work/sx/flake.nix'
 case_ dirty-metadata-json /work/sx 'nix flake metadata --json'
 step 'cd /work/sx && git checkout -q flake.nix'
 
+# Is a checkout clean? Each case makes a new repository in /tmp/eol whose file f
+# is stored with LF, and gives Git an attribute line and a configuration.
+# touched: the index's file times don't match. newer: the index is newer than f.
+eol() { # attributes, key=value or -, touched or newer, [contents of f instead of Git's]
+  rm -rf /tmp/eol && mkdir /tmp/eol && cd /tmp/eol && git init -q -b main || return
+  printf '%s\n' "$*" > case # Nix remembers the hash of a revision, so no two cases share one.
+  echo '{ outputs = { self }: { x = [ (self.rev or "none") (self.dirtyRev or "none") self.narHash ]; }; }' > flake.nix
+  printf '%s\n' "$1" > .gitattributes; printf 'one\n$Id$\n' > f
+  git add -A && git commit -qm one || return
+  [ "$2" = - ] || git config "${2%%=*}" "${2#*=}"
+  rm f flake.nix .gitattributes case .git/index && git reset -q --hard
+  [ -z "${4:-}" ] || printf "$4" > f
+  if [ "$3" = newer ]; then touch -d '1 minute' .git/index; else touch -d 2026-01-01 f; fi
+  nix eval --json .#x
+}
+case_ eol-none /tmp 'eol "" - touched'
+case_ eol-crlf /tmp 'eol "f text eol=crlf" - touched'
+case_ eol-crlf-without-text /tmp 'eol "f eol=crlf" - touched'
+case_ eol-auto /tmp 'eol "* text=auto eol=crlf" - touched'
+case_ eol-autocrlf /tmp 'eol "" core.autocrlf=true touched'
+case_ eol-config /tmp 'eol "* text=auto" core.eol=crlf touched'
+case_ eol-no-text /tmp 'eol "f -text" core.autocrlf=true touched'
+case_ eol-changed /tmp 'eol "f text eol=crlf" - touched "one\r\n\$Id\$\n"'
+case_ eol-lf-in-tree /tmp 'eol "f text eol=crlf" - touched "one\n\$Id\$\n"'
+case_ eol-ident /tmp 'eol "f ident" - touched'
+case_ eol-filter-touched /tmp 'eol "f filter=up" "filter.up.smudge=tr a-z A-Z" touched'
+case_ eol-filter-newer /tmp 'eol "f filter=up" "filter.up.smudge=tr a-z A-Z" newer'
+case_ eol-encoding-touched /tmp 'eol "f text working-tree-encoding=UTF-16LE" - touched'
+step 'git config --global core.autocrlf true'
+case_ eol-user-config /tmp 'eol "# user" - touched'
+step 'git config --global --unset core.autocrlf'
+case_ eol-user-config-gone /tmp 'eol "# gone" - touched "one\r\n\$Id\$\r\n"'
+case_ staged-then-reverted /tmp 'eol "" - touched >/dev/null 2>&1; cp /tmp/eol/f /tmp/f; echo z > /tmp/eol/f; cd /tmp/eol; git add f; cp /tmp/f f; nix eval --json .#x'
+
+# Which configuration counts? f is stored with LF and has CRLF, and the index has no sizes.
+config() { # shell command to set core.autocrlf=true somewhere; /tmp/on has it
+  rm -rf /tmp/eol /tmp/xdg && mkdir -p /tmp/eol /tmp/xdg/git && cd /tmp/eol && git init -q -b main || return
+  printf '[core]\n\tautocrlf = true\n' > /tmp/on
+  echo '{ outputs = { self }: { x = [ (self.rev or "none") (self.dirtyRev or "none") ]; }; }' > flake.nix
+  printf 'one\n' > f; git add -A && git commit -qm one || return
+  printf 'one\r\n' > f; rm .git/index; git read-tree HEAD
+  cp /root/.gitconfig /tmp/user
+  eval "$1"
+  nix eval --json .#x 2>/dev/null; echo "rc=$?"
+  cp /tmp/user /root/.gitconfig; rm -f /etc/gitconfig /etc/gitattributes
+}
+case_ config-none /tmp 'config :'
+case_ config-global-variable /tmp 'config "export GIT_CONFIG_GLOBAL=/tmp/on"'
+case_ config-global-variable-hides /tmp 'config "git config --global core.autocrlf true; export GIT_CONFIG_GLOBAL=/dev/null"'
+case_ config-system-variable /tmp 'config "export GIT_CONFIG_SYSTEM=/tmp/on"'
+case_ config-count-variable /tmp 'config "export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.autocrlf GIT_CONFIG_VALUE_0=true"'
+case_ config-system /tmp 'config "cp /tmp/on /etc/gitconfig"'
+case_ config-system-off /tmp 'config "cp /tmp/on /etc/gitconfig; export GIT_CONFIG_NOSYSTEM=1"'
+case_ config-system-attributes /tmp 'config "echo f text > /etc/gitattributes"'
+case_ config-xdg /tmp 'config "cp /tmp/on /tmp/xdg/git/config; export XDG_CONFIG_HOME=/tmp/xdg"'
+case_ config-xdg-attributes /tmp 'config "echo f text > /tmp/xdg/git/attributes; export XDG_CONFIG_HOME=/tmp/xdg"'
+case_ config-include /tmp 'config "git config include.path /tmp/on"'
+case_ config-include-missing /tmp 'config "git config include.path /tmp/missing"'
+case_ config-include-broken /tmp 'config "echo [core > /tmp/on; git config include.path /tmp/on"'
+case_ config-include-loop /tmp 'config "git config include.path config"'
+case_ config-include-if /tmp 'config "git config includeIf.onbranch:main.path /tmp/on"'
+case_ config-broken-user /tmp 'config "echo [core > /root/.gitconfig"'
+case_ config-broken-system /tmp 'config "echo [core > /etc/gitconfig"'
+case_ config-broken-repository /tmp 'config "echo [core >> .git/config"'
+
 # path-info
 case_ path-info /work/sx 'nix path-info .#hello'
 # Upstream built sx itself, so only the fields before registrationTime agree.

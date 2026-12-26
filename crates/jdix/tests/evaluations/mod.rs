@@ -229,6 +229,55 @@ fn git_state_that_an_evaluation_can_see_evaluates_again() {
     }
 }
 
+// Git converts files as its attributes and the user's configuration say, and
+// Nix 2.36 calls the result clean.
+#[test]
+fn a_checkout_with_converted_line_endings_has_its_revision() {
+    let project = Project::new();
+    let run = || project.jdix(&["-v", "build", "--dry-run", "--json", ".#revision"]);
+    let git = |args: &[&str]| git(&project.fx.base, &project.dir, args);
+    let readme = project.dir.join("README");
+    project.write("README", "one\n");
+    project.write(".gitattributes", "README text eol=crlf\n");
+    project.commit();
+    fs::remove_file(&readme).unwrap();
+    git(&["checkout", "README"]);
+    assert_eq!(fs::read(&readme).unwrap(), b"one\r\n");
+    let (clean, _) = built(&run());
+    assert!(clean != "rev-dirty", "{clean}");
+
+    // Here only the user's setting explains the file.
+    project.write(".gitattributes", "");
+    project.write("README", "one\n");
+    project.commit();
+    fs::remove_file(&readme).unwrap();
+    git(&["-c", "core.autocrlf=true", "checkout", "README"]);
+    assert_eq!(fs::read(&readme).unwrap(), b"one\r\n");
+    fs::File::options()
+        .append(true)
+        .open(&readme)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH)
+        .unwrap();
+    assert_eq!(built(&run()).0, "rev-dirty");
+    let config = project.fx.home.join(".gitconfig");
+    fs::write(&config, "[core]\n\tautocrlf = true\n").unwrap();
+    assert!(built(&run()).0 != "rev-dirty");
+
+    // Neither clean nor dirty: Git and Nix stop here, too. The error doesn't
+    // quote the file, which can hold passwords.
+    fs::write(&config, "[core]\n[url \"https://user:secret@host/\n").unwrap();
+    let out = run();
+    assert!(!out.status.success());
+    let place = format!("line 2 of {} is invalid", config.display());
+    assert!(stderr(&out).contains(&place), "{}", stderr(&out));
+    assert!(!stderr(&out).contains("secret"), "{}", stderr(&out));
+    // A flake that isn't read from Git doesn't need it.
+    let path = format!("path:{}#revision", project.dir.display());
+    let out = project.jdix(&["-v", "build", "--dry-run", "--json", &path]);
+    assert_eq!(built(&out).0, "rev-dirty");
+}
+
 #[test]
 fn settings_and_grants_have_their_own_evaluations() {
     let project = Project::new();
