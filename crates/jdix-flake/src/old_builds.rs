@@ -153,8 +153,16 @@ impl Turn {
             return Ok(None);
         }
         let patience = Patience::new(limit, "", report);
-        let runtime = Runtime::lock_within(root, Some(&patience))?;
-        Ok(runtime.map(|runtime| Self { _runtime: runtime }))
+        // Also the store lock, which [store::garbage] waits for next. Another collection
+        // that has it should be done before builds have to wait for this one.
+        let locks = lock(
+            root,
+            FlockOperation::NonBlockingLockExclusive,
+            Some(&patience),
+        )?;
+        Ok(locks.map(|locks| Self {
+            _runtime: locks._runtime,
+        }))
     }
 
     /// [garbage], which finds nobody running now.
@@ -382,27 +390,33 @@ struct Locks {
     _runtime: FileLock,
 }
 
-/// Both locks. With `patience`, wait for them. Nobody has the second one for long.
+/// Both locks, `store` being one that does not wait. With `patience`, wait for them, but
+/// never for the second one with the first one taken: builds would wait, too.
 fn lock(
     root: &Path,
     store: FlockOperation,
     patience: Option<&Patience<'_>>,
 ) -> Result<Option<Locks>> {
-    let Some(runtime) = Runtime::lock_within(root, patience)? else {
-        return Ok(None);
-    };
-    let store = match store {
-        FlockOperation::NonBlockingLockExclusive if patience.is_some() => {
-            FlockOperation::LockExclusive
+    loop {
+        let Some(runtime) = Runtime::lock_within(root, patience)? else {
+            return Ok(None);
+        };
+        match store_lock(root, store) {
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => drop(runtime),
+            store => {
+                return Ok(Some(Locks {
+                    _store: store?,
+                    _runtime: runtime,
+                }));
+            }
         }
-        store => store,
-    };
-    match store_lock(root, store) {
-        Err(err) if err.kind() == io::ErrorKind::WouldBlock => Ok(None),
-        store => Ok(Some(Locks {
-            _store: store?,
-            _runtime: runtime,
-        })),
+        let Some(patience) = patience else {
+            return Ok(None);
+        };
+        // Only until it is free. Builds take the other one first.
+        if (patience.exclusive(store::store_lock_file(root)?)?).is_none() {
+            return Ok(None);
+        }
     }
 }
 
@@ -1021,6 +1035,7 @@ mod tests {
     use super::*;
     use crate::store;
     use sha2::{Digest, Sha256};
+    use std::cell::RefCell;
     use std::fs::File;
     use std::os::unix::fs::{PermissionsExt, symlink};
 
@@ -2071,6 +2086,35 @@ mod tests {
         assert!(garbage(&root.path, &[]).unwrap().is_none());
         drop(lock);
         root.check(&[&old]);
+    }
+
+    /// Whether builds could run each time that a wait was reported.
+    struct Free(PathBuf, RefCell<Vec<bool>>);
+
+    impl Reporter for Free {
+        fn progress(&self, _: &str) {
+            let free = Runtime::try_lock(&self.0).unwrap().is_some();
+            self.1.borrow_mut().push(free);
+        }
+    }
+
+    #[test]
+    fn builds_do_not_wait_while_a_collection_waits_for_another() {
+        let root = Root::new();
+        let free = Free(root.path.clone(), RefCell::default());
+        let busy = store_lock(&root.path, FlockOperation::LockExclusive).unwrap();
+        // A lock that has no limit would get it then.
+        let other = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(4));
+            drop(busy);
+        });
+        let patience = Patience::new(Duration::from_secs(2), "", &free);
+        let wanted = FlockOperation::NonBlockingLockExclusive;
+        assert!(lock(&root.path, wanted, Some(&patience)).unwrap().is_none());
+        assert_eq!(*free.1.borrow(), [true]);
+        other.join().unwrap();
+        let patience = Patience::new(Duration::from_secs(20), "", &free);
+        assert!(lock(&root.path, wanted, Some(&patience)).unwrap().is_some());
     }
 
     #[test]

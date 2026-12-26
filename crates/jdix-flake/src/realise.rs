@@ -1484,28 +1484,25 @@ impl Prefix {
 
     /// A kept prefix, now held by this process, if it is still there.
     pub fn existing(root: &Path, id: &str) -> Option<Self> {
-        Self::existing_by(root, id, crate::store::hold)
+        Self::existing_by(root, id, false)
     }
 
     /// [Self::existing], or None if `store gc` has it locked.
     pub(crate) fn try_existing(root: &Path, id: &str) -> Option<Self> {
-        Self::existing_by(root, id, crate::store::try_hold)
+        Self::existing_by(root, id, true)
     }
 
-    fn existing_by(root: &Path, id: &str, hold: fn(&Path) -> io::Result<()>) -> Option<Self> {
+    fn existing_by(root: &Path, id: &str, try_only: bool) -> Option<Self> {
         if id.len() != ID_LEN || !id.bytes().all(|b| b.is_ascii_alphanumeric()) {
             return None;
         }
         let dir = root.join(id);
-        hold(&dir).ok()?;
         // Without a marker it is another command's, which removes it if it
         // fails.
-        if dir.join("r").is_dir() && dir.join(MARKER).is_file() {
-            crate::store::touch_prefix(&dir);
-            Some(Self { dir, keep: true })
-        } else {
-            None
-        }
+        let usable = || dir.join("r").is_dir() && dir.join(MARKER).is_file();
+        crate::store::hold_if(&dir, try_only, usable).ok()?;
+        crate::store::touch_prefix(&dir);
+        Some(Self { dir, keep: true })
     }
 
     pub fn path(&self) -> PathBuf {
@@ -1622,8 +1619,6 @@ impl Session {
     /// others have kept local builds from being collected for a day more than they should, it
     /// waits a moment for its turn.
     fn auto_gc(&self, patient: bool) {
-        let patience = Patience::new(AUTO_GC_WAITS, "cleaning up: ", &*self.report);
-        let patience = patient.then_some(&patience);
         // Whether objects in the runtime store can have become unused.
         let mut evicted = false;
         let warn = |err: &Error| self.report.warn(&err.to_string());
@@ -1647,6 +1642,9 @@ impl Session {
             }
         }
         let mut waited = false;
+        // From here on, so that the prefixes above use up none of it.
+        let patience = Patience::new(AUTO_GC_WAITS, "cleaning up: ", &*self.report);
+        let patience = patient.then_some(&patience);
         if self.collects_old_builds {
             let (policy, now) = (&self.settings.auto_gc, std::time::SystemTime::now());
             let available = |_| crate::store::available_bytes(&self.root);
@@ -2987,6 +2985,13 @@ mod tests {
         drop(collecting);
         assert!(Prefix::try_existing(dir.path(), &id).is_some());
         assert!(lock().is_err());
+        // One that can't be used is not held, however it is looked for.
+        crate::store::forget_held(&prefix.dir);
+        fs::remove_file(prefix.dir.join(MARKER)).unwrap();
+        for find in [Prefix::existing, Prefix::try_existing] {
+            assert!(find(dir.path(), &id).is_none());
+            assert!(lock().is_ok());
+        }
     }
 
     #[test]

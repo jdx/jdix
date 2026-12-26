@@ -89,20 +89,40 @@ pub(crate) fn hold(dir: &Path) -> io::Result<()> {
     hold_opened(dir, File::open(dir)?)
 }
 
-/// [hold], or an error if `store gc` has the prefix now.
-pub(crate) fn try_hold(dir: &Path) -> io::Result<()> {
-    hold_with(dir, File::open(dir)?, FlockOperation::NonBlockingLockShared)
+/// [hold] if the prefix is `usable` once it is locked. Otherwise it is NotFound and not
+/// held. With `try_only`, it is an error if `store gc` has it now.
+pub(crate) fn hold_if(dir: &Path, try_only: bool, usable: impl Fn() -> bool) -> io::Result<()> {
+    let operation = match try_only {
+        true => FlockOperation::NonBlockingLockShared,
+        false => FlockOperation::LockShared,
+    };
+    hold_with(dir, File::open(dir)?, operation, usable)
 }
 
 fn hold_opened(dir: &Path, file: File) -> io::Result<()> {
-    hold_with(dir, file, FlockOperation::LockShared)
+    hold_with(dir, file, FlockOperation::LockShared, || true)
 }
 
-fn hold_with(dir: &Path, file: File, operation: FlockOperation) -> io::Result<()> {
+fn hold_with(
+    dir: &Path,
+    file: File,
+    operation: FlockOperation,
+    usable: impl Fn() -> bool,
+) -> io::Result<()> {
     rustix::fs::flock(&file, operation)?;
-    let (held, now) = (file.metadata()?, dir.symlink_metadata()?);
-    if (held.dev(), held.ino()) != (now.dev(), now.ino()) {
-        return Err(io::ErrorKind::NotFound.into());
+    let same = || -> io::Result<bool> {
+        let (held, now) = (file.metadata()?, dir.symlink_metadata()?);
+        Ok((held.dev(), held.ino()) == (now.dev(), now.ino()))
+    };
+    let checked = match same() {
+        Ok(true) if usable() => Ok(()),
+        Ok(_) => Err(io::ErrorKind::NotFound.into()),
+        Err(err) => Err(err),
+    };
+    if checked.is_err() {
+        // Closing it is not enough, see [store_lock].
+        let _ = rustix::fs::flock(&file, FlockOperation::Unlock);
+        return checked;
     }
     HELD.lock()
         .unwrap_or_else(PoisonError::into_inner)
@@ -158,15 +178,20 @@ pub fn hold_prefixes(dirs: &[PathBuf]) -> io::Result<()> {
 /// child would keep it for a moment, and the next collection step, which
 /// never waits, would take the store or the prefix for busy.
 pub(crate) fn store_lock(root: &Path, operation: FlockOperation) -> io::Result<FileLock> {
-    let file = File::options()
+    let file = store_lock_file(root)?;
+    rustix::fs::flock(&file, operation)?;
+    Ok(FileLock::held(file))
+}
+
+/// The file of [store_lock], not locked yet.
+pub(crate) fn store_lock_file(root: &Path) -> io::Result<File> {
+    File::options()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
         .mode(0o600)
-        .open(root.join("gc.lock"))?;
-    rustix::fs::flock(&file, operation)?;
-    Ok(FileLock::held(file))
+        .open(root.join("gc.lock"))
 }
 
 fn roots_dir(root: &Path) -> Result<PathBuf> {
