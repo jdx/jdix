@@ -210,7 +210,7 @@ and its warnings name each such row with the reason. All rows of that tool on
 that system go together, so an older version never replaces the newest one.
 The rows stay approved, and the next renewal tries them again. If more than 1%
 of all rows would go, nothing is published. A wrong signature or hash always
-stops publishing. So does a failed Linux install in main's Buildkite build,
+stops publishing, and so does an archive that jdix cannot unpack. So does a failed Linux install in main's Buildkite build,
 and an object that disappears between the two captures.
 
 Only the `nix-index` environment on the `main` branch holds the base64

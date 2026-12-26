@@ -71,11 +71,11 @@ mod native {
             .arg(format!("https://cache.nixos.org/{key}"))
             .output()?;
         if !response.status.success() || response.stdout != b"200" {
-            return Err(io::Error::other(format!(
+            return Err(io::Error::other(NotDelivered(format!(
                 "cache request failed (HTTP {}): {}",
                 String::from_utf8_lossy(&response.stdout),
                 String::from_utf8_lossy(&response.stderr).trim()
-            )));
+            ))));
         }
         Ok(file)
     }
@@ -306,6 +306,11 @@ mod native {
         }
     }
 
+    /// The cache did not deliver an object. Says nothing about its bytes.
+    #[derive(Debug, thiserror::Error)]
+    #[error("{0}")]
+    struct NotDelivered(String);
+
     /// A failure that concerns one row alone: the cache does not deliver it,
     /// or it cannot be installed here. A publisher can leave such a row out.
     /// Everything else, such as a wrong signature or hash, has no such mark.
@@ -314,11 +319,21 @@ mod native {
     struct Unusable(String);
 
     fn installation(error: InstallError) -> Box<dyn std::error::Error> {
-        match error {
-            InstallError::Cache(jdix_store::Error::Fetch { .. }) | InstallError::Local(_) => {
-                Unusable(error.to_string()).into()
-            }
-            error => error.into(),
+        use jdix_store::Error::{Fetch, Store};
+
+        let unusable = match &error {
+            // A failed archive download is a Store error, as is a wrong hash.
+            // Only the type of the source tells them apart.
+            InstallError::Cache(Fetch { source, .. } | Store { source, .. }) => source
+                .get_ref()
+                .is_some_and(|source| source.is::<NotDelivered>()),
+            InstallError::Cache(_) => false,
+            InstallError::Local(_) => true,
+        };
+        if unusable {
+            Unusable(error.to_string()).into()
+        } else {
+            error.into()
         }
     }
 
@@ -878,6 +893,7 @@ mod native {
                 |row: &Resolution, store: &Path, prefix: &Path, _: &mut String| {
                     install(&client, &row.store_path, store, prefix, |key| {
                         File::open(cache.join(key))
+                            .map_err(|_| io::Error::other(NotDelivered(format!("no {key}"))))
                     })
                     .map_err(installation)?;
                     Ok(())
@@ -898,6 +914,25 @@ mod native {
             let error = missing.error.unwrap();
             assert!(error.starts_with("cache request"), "{error}");
             assert!(missing.unusable);
+            // The fixture holds the signed metadata but none of the archives.
+            let missing = install_from(|_| {});
+            let error = missing.error.unwrap();
+            assert!(error.contains(": no nar/"), "{error}");
+            assert!(missing.unusable);
+            let damaged = install_from(|cache| {
+                fs::create_dir(cache.join("nar")).unwrap();
+                for file in fs::read_dir(cache).unwrap() {
+                    let path = file.unwrap().path();
+                    if path.is_file() {
+                        let text = fs::read_to_string(path).unwrap();
+                        let url = text.lines().find_map(|line| line.strip_prefix("URL: "));
+                        fs::write(cache.join(url.unwrap()), b"damaged").unwrap();
+                    }
+                }
+            });
+            let error = damaged.error.unwrap();
+            assert!(!error.contains("no nar/"), "{error}");
+            assert!(!damaged.unusable, "{error}");
             let forged = install_from(|cache| {
                 let path = cache.join(&root);
                 let text = fs::read_to_string(&path).unwrap();
