@@ -92,7 +92,7 @@ fn an_error_from_the_limit_says_what_helps() {
         assert_eq!(out.status.code(), Some(1));
         stderr(&out)
     };
-    let help = "run: ulimit -n 4096\n";
+    let help = "run: ulimit -Sn 4096\n";
     for limit in [32, 40, 48, 64] {
         let err = run(limit);
         assert_eq!(err.contains(help), err.contains("(os error 24)"), "{err}");
