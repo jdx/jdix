@@ -10,6 +10,7 @@ mod concurrent;
 mod foreign;
 mod history;
 mod install;
+mod keep;
 mod links;
 mod locked;
 mod reclaim;

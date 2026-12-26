@@ -1,7 +1,10 @@
 //! Explicit reclamation under one exclusive activity lock. The same-parent
 //! rename commits a single removal. Never replay a list of intended removals.
-use super::{Client, Registry, Root, history, invalid, inventory, metadata, store, sync_directory};
-use crate::gc::{Plan, Reason, RootKind};
+use super::{
+    Client, Faults, Inventory, Object, Registry, Root, candidates, history, invalid, inventory,
+    metadata, store, sync_directory,
+};
+use crate::gc::{Entry, Plan, Reason, RootKind};
 use journal::Journal;
 use std::collections::HashSet;
 use std::fs::{self, File};
@@ -36,6 +39,37 @@ pub struct Reclaimed {
     pub unverifiable: Vec<String>,
 }
 
+/// What [Registry::collect] did, or [Registry::preview_collect] would do.
+#[derive(Default, Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Collected {
+    /// Objects detached and cleaned by this call, as in [Reclaimed::objects].
+    pub objects: usize,
+    /// The sum of their signed NAR sizes.
+    pub nar_bytes: u64,
+    /// Objects found that could not be checked, so they were kept with
+    /// everything they refer to, by store path.
+    pub kept: Vec<KeptObject>,
+}
+
+/// An object that [Registry::collect] could not check.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct KeptObject {
+    pub store_path: String,
+    /// Why, for a person to read.
+    pub reason: String,
+}
+
+// The objects a pass removes, dependents first.
+fn batch(limit: usize) -> impl for<'p> Fn(&Plan<'p>) -> Vec<&'p Object> {
+    move |plan| {
+        let mut batch = plan.candidate_order().ordered;
+        batch.truncate(limit);
+        batch
+    }
+}
+
 // The objects kept by a root of this kind on themselves.
 fn kept(plan: &Plan<'_>, kind: RootKind) -> Vec<String> {
     let found = plan.objects.iter().filter(|decision| {
@@ -58,6 +92,8 @@ fn check_directory(directory: &File, path: &Path) -> io::Result<()> {
 
 impl Registry {
     /// Reclaim at most `limit` objects from one dedicated regular signed store.
+    /// One damaged object ends the pass: see [Self::collect] for one that
+    /// keeps it and goes on.
     /// A local output that [crate::system::SystemStore::import_nar] recorded
     /// is removed like any other object once nothing keeps it. One without a
     /// current record is never removed, and keeps every object it names: see
@@ -134,6 +170,102 @@ impl Registry {
         limit: usize,
         external_roots: impl FnOnce() -> io::Result<Vec<Root<'a>>>,
     ) -> io::Result<Reclaimed> {
+        let faults = &mut Faults::end();
+        self.reclaim_with(client, now, grace, limit, external_roots, faults)
+    }
+
+    /// [Self::reclaim], but an object that cannot be checked, such as one
+    /// that was edited, doesn't end the pass. It is kept with everything it
+    /// refers to, and listed with the reason in [Collected::kept], as is one
+    /// that [Reclaimed::foreign] or [Reclaimed::unverifiable] would list. The
+    /// rest is removed as usual.
+    ///
+    /// Only objects this pass could otherwise remove, or whose root fails its
+    /// check, are found. What a kept object refers to comes from its signed
+    /// proof or its local record. If one of those cannot be read, or names an
+    /// object that is missing, nobody can tell what is still needed: this then
+    /// fails and removes nothing.
+    pub fn collect<'a>(
+        &self,
+        client: &Client,
+        now: u64,
+        grace: u64,
+        limit: usize,
+        external_roots: impl FnOnce() -> io::Result<Vec<Root<'a>>>,
+    ) -> io::Result<Collected> {
+        let mut faults = Faults::keep();
+        let done = self.reclaim_with(client, now, grace, limit, external_roots, &mut faults)?;
+        Ok(Collected {
+            objects: done.objects,
+            nar_bytes: done.nar_bytes,
+            kept: self.kept(faults, done.foreign.into_iter().chain(done.unverifiable)),
+        })
+    }
+
+    /// What [Self::collect] would remove without a grace period or a limit.
+    /// Removes nothing and leaves the grace history as it is.
+    pub fn preview_collect<'a>(
+        &self,
+        client: &Client,
+        now: u64,
+        external_roots: impl FnOnce() -> io::Result<Vec<Root<'a>>>,
+    ) -> io::Result<Collected> {
+        let observation = self.observation()?;
+        let roots = external_roots()?;
+        let objects = observation.objects(client)?;
+        let entries: Vec<_> = objects
+            .iter()
+            .map(|object| Entry {
+                object,
+                unreferenced_since: None,
+            })
+            .collect();
+        let inventory = Inventory {
+            complete: true,
+            entries: &entries,
+            roots: &roots,
+        };
+        let mut faults = Faults::keep();
+        let (graph, roots) = observation.snapshot(&inventory, now, &mut faults)?;
+        let plan = observation.judge(graph, &roots, now, 0, candidates, &mut faults)?;
+        let removed = plan.candidate_order().ordered;
+        // Faults are among these too, and already have a reason.
+        let owned = [RootKind::Foreign, RootKind::Unverifiable].map(|kind| kept(&plan, kind));
+        Ok(Collected {
+            objects: removed.len(),
+            nar_bytes: removed.iter().map(|object| object.nar_size).sum(),
+            kept: self.kept(faults, owned.into_iter().flatten()),
+        })
+    }
+
+    // Name the faults, and the objects kept for their owner or modes.
+    fn kept(&self, faults: Faults, owned: impl Iterator<Item = String>) -> Vec<KeptObject> {
+        let mut reasons = faults.into_reasons();
+        for path in owned {
+            reasons.entry(path).or_insert_with_key(|path| {
+                let tree = self.store.join(&path[metadata::PREFIX.len()..]);
+                let owned =
+                    store::tree_ownership(&tree, false).and_then(|owner| owner.require_own());
+                owned.err().map_or_else(
+                    || "its owner or its modes just changed".into(),
+                    |error| error.to_string(),
+                )
+            });
+        }
+        (reasons.into_iter())
+            .map(|(store_path, reason)| KeptObject { store_path, reason })
+            .collect()
+    }
+
+    fn reclaim_with<'a>(
+        &self,
+        client: &Client,
+        now: u64,
+        grace: u64,
+        limit: usize,
+        external_roots: impl FnOnce() -> io::Result<Vec<Root<'a>>>,
+        faults: &mut Faults,
+    ) -> io::Result<Reclaimed> {
         let observation = self.observation()?;
         // The store may have become one that a fresh open refuses. Finishing a
         // committed removal writes too, so its journal then stays until the
@@ -160,19 +292,14 @@ impl Registry {
         // Only the selected objects are hashed, so the cost follows the
         // limit rather than the size of the store. They are hashed before
         // the grace checkpoint is saved.
-        let verify = |plan: &Plan<'_>| {
-            let mut batch = plan.candidate_order().ordered;
-            batch.truncate(limit);
-            observation.verify_candidates(batch)
-        };
-        observation.with_plan(client, now, grace, &roots, verify, |mut plan| {
+        let batch = batch(limit);
+        observation.with_plan(client, now, grace, &roots, &batch, faults, |mut plan| {
             let mut result = Reclaimed {
                 foreign: kept(&plan, RootKind::Foreign),
                 unverifiable: kept(&plan, RootKind::Unverifiable),
                 ..Reclaimed::default()
             };
-            let mut batch = plan.candidate_order().ordered;
-            batch.truncate(limit);
+            let batch = batch(&plan);
             if batch.is_empty() {
                 return Ok(result);
             }

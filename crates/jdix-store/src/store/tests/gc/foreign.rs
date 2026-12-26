@@ -172,6 +172,15 @@ fn check(store: &Path, case: Case) -> io::Result<()> {
                 _ => (vec![], vec![ROOT.to_owned()]),
             };
             assert_eq!((result.objects, listed), (0, expected), "{case:?}");
+            let collected = registry.collect(&cache.client, 1000, 0, 10, || Ok(vec![]))?;
+            assert_eq!((collected.objects, collected.kept.len()), (0, 1));
+            let kept = &collected.kept[0];
+            assert_eq!(kept.store_path, ROOT);
+            let why = match kind {
+                RootKind::Foreign => "owned by another user",
+                _ => "cannot be searched",
+            };
+            assert!(kept.reason.contains(why), "{case:?}: {}", kept.reason);
             registry.with_candidates(
                 &cache.client,
                 1000,

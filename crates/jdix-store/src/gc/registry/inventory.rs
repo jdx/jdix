@@ -1,7 +1,7 @@
 //! Retain authenticated object metadata independently of prefix ownership.
 //! The store directory determines membership. A narinfo is never a live root.
 use super::{
-    Observation, Registry, StoreLock, identity, invalid, metadata, pending_record,
+    Faults, Observation, Registry, StoreLock, identity, invalid, metadata, pending_record,
     read_private_record, store, sync_directory,
 };
 use crate::gc::{Entry, Inventory, Plan, Root};
@@ -186,6 +186,14 @@ impl Registry {
     }
 }
 
+// Which object's references nobody can tell, so that nothing can be removed.
+fn unread(path: &str, error: io::Error) -> io::Error {
+    io::Error::new(
+        error.kind(),
+        format!("cannot read the record of {path}: {error}"),
+    )
+}
+
 impl Observation<'_> {
     pub(super) fn with_plan<T>(
         &self,
@@ -193,7 +201,8 @@ impl Observation<'_> {
         now: u64,
         grace: u64,
         roots: &[Root<'_>],
-        verify: impl FnOnce(&Plan<'_>) -> io::Result<()>,
+        select: impl for<'p> Fn(&Plan<'p>) -> Vec<&'p Object>,
+        faults: &mut Faults,
         inspect: impl FnOnce(Plan<'_>) -> io::Result<T>,
     ) -> io::Result<T> {
         let objects = self.objects(client)?;
@@ -209,7 +218,7 @@ impl Observation<'_> {
             entries: &entries,
             roots,
         };
-        let plan = self.observe(&inventory, now, grace, verify)?;
+        let plan = self.observe(&inventory, now, grace, select, faults)?;
         inspect(plan)
     }
 
@@ -256,13 +265,14 @@ impl Observation<'_> {
                         continue;
                     }
                     Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                    Err(e) => return Err(e),
+                    Err(e) => return Err(unread(&path, e)),
                 }
             }
             // A local output. One without a current record is left out, and
             // the snapshot keeps it and what it names. See [super::local].
             if let Some(local) =
-                super::local::current(&registry, &path, &entry.path().symlink_metadata()?)?
+                super::local::current(&registry, &path, &entry.path().symlink_metadata()?)
+                    .map_err(|e| unread(&path, e))?
             {
                 if kind.is_symlink() && !store::is_store_root_link(&entry.path())? {
                     return Err(invalid("unexpected store object type"));

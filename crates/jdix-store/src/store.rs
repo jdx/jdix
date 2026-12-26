@@ -3084,7 +3084,7 @@ fn damaged(path: &Path, shared: bool, error: io::Error) -> io::Error {
 }
 
 pub(crate) use nar::{is_local_root_link, is_store_root_link};
-pub(crate) use owner::{Ownership, set_directory_mode};
+pub(crate) use owner::{Ownership, ownership as tree_ownership, set_directory_mode};
 
 // Who owns this installed object's tree, by metadata alone. See
 // [owner::ownership] for `restore`.
