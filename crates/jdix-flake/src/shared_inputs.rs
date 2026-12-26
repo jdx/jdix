@@ -30,6 +30,11 @@ pub(crate) fn directory(root: &Path) -> Option<PathBuf> {
     (cfg!(target_os = "linux") && !linked).then_some(store)
 }
 
+/// Where inputs in `store` go to be deleted: the first one that is on their file system.
+pub(crate) fn places<'a>(root: &'a Path, store: &'a Path) -> [&'a Path; 3] {
+    [root, store.parent().unwrap_or(root), store]
+}
+
 /// Note that the builds in `work` use `inputs`, besides those noted there before.
 pub(crate) fn note<'a>(work: &Path, inputs: impl Iterator<Item = &'a str>) -> Result<()> {
     let inputs: Vec<_> = inputs.map(str::to_owned).collect();
@@ -101,15 +106,18 @@ pub(crate) fn detach_unused(
         }
         // A longer name would be too long. The hash is enough.
         let hash = name.split('-').next().unwrap_or(name);
-        let to = store::detached_name(root, &format!("input-{hash}"));
-        match jdix_store::detach_object(&inputs, &path, &to) {
-            Ok(true) => {
+        let moved = store::detach_to(&places(root, &inputs), &format!("input-{hash}"), |to| {
+            jdix_store::detach_object(&inputs, &path, to)
+        });
+        match moved {
+            Ok((to, true)) => {
                 crate::share::step("detached an input");
-                // Before the caller gives up the store lock, so that no sweep deletes it, too.
+                // So that a sweep leaves it alone. One that comes before this deletes it, too,
+                // which does no harm.
                 let lock = fs::File::open(&to).and_then(FileLock::try_exclusive);
                 detached.push((to, lock.ok()));
             }
-            Ok(false) => {}
+            Ok((_, false)) => {}
             Err(err) => errors.push(Error::msg(format!(
                 "cannot delete {}: {err}",
                 inputs.join(name).display()

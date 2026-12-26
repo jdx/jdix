@@ -158,11 +158,26 @@ fn another_project_needs_the_input_itself() {
 #[cfg(debug_assertions)]
 #[test]
 fn a_collection_deletes_what_no_build_uses() {
+    collection(false);
+}
+
+#[cfg(debug_assertions)]
+#[test]
+fn a_collection_beside_other_file_systems_deletes_it_too() {
+    collection(true);
+}
+
+/// With `crosses`, `local` and `inputs/store` are on file systems of their own.
+#[cfg(debug_assertions)]
+fn collection(crosses: bool) {
     let Some(fx) = fixture(LARGE) else { return };
     fx.publish("hello", &hello_tree(), &fx.trusted);
     let collect = |kill: &str| {
         let mut command = fx.jdix();
         let command = crate::sharing::collecting(&mut command).env("JDIX_TEST_SHARE_KILL", kill);
+        if crosses {
+            command.env("JDIX_TEST_CROSS_DEVICES", "1");
+        }
         command.args(["build", ".#hello", "-v"]).output().unwrap()
     };
     let unused = |dir: &Path| {
@@ -193,7 +208,8 @@ fn a_collection_deletes_what_no_build_uses() {
     assert!(!eval(&fx, "two").contains(BUILT));
 
     let rests = || {
-        let entries = fs::read_dir(&fx.root).unwrap();
+        let dir = if crosses { "inputs/store" } else { "." };
+        let entries = fs::read_dir(fx.root.join(dir)).unwrap();
         let names = entries.map(|entry| entry.unwrap().file_name());
         names
             .filter(|name| name.to_string_lossy().starts_with(".gc-removing-"))
