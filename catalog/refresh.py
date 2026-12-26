@@ -117,6 +117,12 @@ def capture(rows, dest):
 BUILDKITE = 805657
 
 
+# What main may change during a run for a list, except the crates that the
+# catalog CLI is built from. Everything else counts, because tool and build
+# settings can have many names.
+FREE = r"(?:docs|crates|src|test|tests)/.+|[^/]+\.md"
+
+
 def cli_crates():
     """Directories of the workspace crates that the catalog CLI is built from."""
     output = subprocess.check_output(
@@ -148,12 +154,10 @@ def check_unmoved():
     # GitHub lists at most 300 files.
     if comparison["status"] != "ahead" or len(files) >= 300:
         raise RuntimeError("main moved too far; dispatch the list again")
-    # Everything else counts: tool and build settings can have many names.
-    free = re.compile(r"(?:docs|crates|src|test|tests)/.+|[^/]+\.md")
     fixed = tuple(cli_crates())
     for file in files:
         for name in (file["filename"], file.get("previous_filename", "")):
-            if name and (name.startswith(fixed) or not free.fullmatch(name)):
+            if name and (name.startswith(fixed) or not re.fullmatch(FREE, name)):
                 raise RuntimeError(f"main changed {name}; dispatch the list again")
 
 

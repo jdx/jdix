@@ -110,14 +110,16 @@ opens one PR that merges itself if all of this holds:
   release must be 3 to 30 days old.
 - The PR adds exactly the listed tools and changes no approved one, and it
   changes no file but `catalog/review.json`.
-- No more tools enter the index in 24 hours than the maximum below, including
-  those merged by hand.
+- No more tools enter the index in 24 hours than the maximum below. Tools merged
+  by hand count too, and so do tools that were removed again.
 - Buildkite passes on the PR within 20 minutes.
 
 The run then merges at once. It never leaves an auto-merge armed. It waits for a
 running `nix-index` run to finish first, because publishing aborts when main moves. If a
-check fails, or the checks are over an hour old by then, the PR stays open for a
-person.
+check fails or is over an hour old by then, the PR stays open for a person. The
+same goes if main has changed anything since the recheck that would also stop
+the list run, such as a hold on a tool. The run looks at main right before it
+merges. A change that lands in the seconds between the two isn't noticed.
 
 The merge uses the workflow's own token, so GitHub starts no Actions workflow
 for that push to main. Buildkite builds such pushes too. `release-plz`, `perf` and

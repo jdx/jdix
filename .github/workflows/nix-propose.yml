@@ -237,7 +237,8 @@ jobs:
     # Up to 20 of these minutes can go to waiting for Buildkite.
     timeout-minutes: 45
     outputs:
-      until: ${{ steps.recheck.outputs.until }}
+      checked: ${{ steps.recheck.outputs.checked }}
+      unrelated: ${{ steps.recheck.outputs.unrelated }}
     permissions:
       checks: read
       contents: read
@@ -277,6 +278,8 @@ jobs:
     # write more than this merge. So the job checks out nothing, runs no code
     # from the repository and holds no secret. The token expires with the job.
     permissions:
+      actions: read
+      checks: read
       contents: write
       pull-requests: write
     steps:
@@ -285,18 +288,38 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           NUMBER: ${{ needs.propose.outputs.number }}
           HEAD: ${{ needs.propose.outputs.head }}
-          UNTIL: ${{ needs.recheck.outputs.until }}
+          CHECKED: ${{ needs.recheck.outputs.checked }}
+          UNRELATED: ${{ needs.recheck.outputs.unrelated }}
           ENABLED: ${{ vars.NIX_NEW_TOOLS_MERGE }}
         # Never --auto: an armed merge could happen much later, on old checks.
         # GitHub refuses this merge if the pull request is closed, has another
         # head or lacks Buildkite's final check.
+        shell: bash
         run: |
-          if [[ $ENABLED != true ]]; then
-            echo "Merging new tools is switched off: the pull request stays open" >&2
-            exit 1
-          fi
-          if (($(date +%s) >= UNTIL)); then
-            echo "The checks are over an hour old: the pull request stays open" >&2
-            exit 1
-          fi
+          stay() { echo "The pull request stays open: $1" >&2; exit 1; }
+          api() { gh api "repos/$GITHUB_REPOSITORY/$1"; }
+          [[ $ENABLED == true ]] || stay "merging new tools is switched off"
+
+          # Every check counts for an hour from the time GitHub recorded for it.
+          jobs=$(api "actions/runs/$GITHUB_RUN_ID/jobs?filter=latest&per_page=100")
+          final=$(api "commits/$HEAD/check-runs?check_name=final&filter=latest")
+          oldest=$(jq -rn --slurpfile jobs <(echo "$jobs") --slurpfile final <(echo "$final") '
+            [$jobs[0].jobs[] | select(.name == "recheck" or (.name | startswith("reinstall (")))] as $own
+            | [$final[0].check_runs[]
+               | select(.app.id == 805657 and .name == "final" and .head_sha == env.HEAD)] as $build
+            | if ($own | length) == 3 and ($build | length) == 1
+                 and all(($own + $build)[]; .conclusion == "success")
+              then [($own + $build)[].completed_at | fromdate] | min else 0 end')
+          (($(date +%s) < oldest + 3600)) || stay "a check is missing or over an hour old"
+
+          # Last, so that as little time as possible is left before the merge:
+          # main must have nothing newer that the checks depend on.
+          main=$(api git/ref/heads/main | jq -r .object.sha)
+          api "compare/$CHECKED...$main" | jq -e '
+            (env.UNRELATED | fromjson) as $u
+            | (.status == "identical" or .status == "ahead") and (.files | length) < 300
+              and all(.files[] | .filename, (.previous_filename // empty); . as $name
+                | ($name | test("\\A(?:" + $u.free + ")\\z"))
+                  and all($u.fixed[]; . as $crate | $name | startswith($crate) | not))' >/dev/null ||
+            stay "main changed something that the checks depend on"
           gh pr merge "$NUMBER" --repo "$GITHUB_REPOSITORY" --squash --match-head-commit "$HEAD"

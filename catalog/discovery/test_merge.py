@@ -3,6 +3,7 @@
 import base64
 from datetime import datetime, timezone
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -11,7 +12,7 @@ import time
 import unittest
 from unittest.mock import patch
 
-from catalog import merge, rows
+from catalog import merge, refresh, rows
 from catalog.discovery import listed, test_candidates
 from catalog.discovery.test_candidates import encode, pin
 
@@ -69,7 +70,7 @@ class Recheck(unittest.TestCase):
             with (patch.object(rows, "approved", return_value=json.dumps([old, *new]).encode()),
                   patch.object(rows, "additions", return_value=additions), patch.object(merge, "limited"),
                   patch.object(merge, "rederive", return_value=good[::-1])):
-                merge.check(Path("cli"), self.root, self.release, ["new"], NOW)
+                merge.check(Path("cli"), self.root, self.release, ["new"], NOW, "a" * 40)
 
         check(good)
         for change in (dict(store_path="/nix/store/" + "5" * 32 + "-new-1.0"), dict(version="1.0"),
@@ -83,24 +84,28 @@ class Recheck(unittest.TestCase):
 
 
 class Limit(unittest.TestCase):
-    def limited(self, wanted, today, yesterday):
-        def tools(review, store):
-            return set(yesterday if review.name == "yesterday.json" else today)
-
-        with TemporaryDirectory() as temp, patch.object(rows, "tools", side_effect=tools), \
-                patch.object(merge, "before", return_value=b"{}"):
-            merge.limited(wanted, NOW, Path(temp))
+    def limited(self, wanted, *revisions):
+        """`revisions` are the tools that main had, oldest first."""
+        reviews = [json.dumps(sorted(tools)).encode() for tools in revisions]
+        with TemporaryDirectory() as temp, patch.object(merge, "history", return_value=reviews), \
+                patch.object(rows, "tools", side_effect=lambda review, _: set(json.loads(review.read_bytes()))):
+            merge.limited(wanted, NOW, "a" * 40, Path(temp))
 
     def test_the_daily_maximum_counts_every_new_tool(self):
         old = {"jq"}
         wanted = [f"new{i}" for i in range(20)]
-        self.limited(wanted, old, old)
-        self.limited(wanted, old | {f"hand{i}" for i in range(5)}, old)
+        hand = [f"hand{i}" for i in range(6)]
+        self.limited(wanted, old)
+        self.limited(wanted, old, old | set(hand[:5]))
         with self.assertRaisesRegex(ValueError, "26 new tools in 24 hours exceed the maximum of 25"):
-            self.limited(wanted, old | {f"hand{i}" for i in range(6)}, old)
-        # Tools that left the index meanwhile make no room.
-        with self.assertRaises(ValueError):
-            self.limited(wanted, {f"hand{i}" for i in range(6)}, {f"gone{i}" for i in range(9)})
+            self.limited(wanted, old, old | set(hand))
+        # Tools that left again still count, and other removals make no room.
+        for revisions in ((old, old | set(hand), old), ({"gone"} | old, set(hand)),
+                          (old, old | set(hand[:3]), old, old | set(hand[3:]))):
+            with self.subTest(revisions), self.assertRaisesRegex(ValueError, "26 new tools"):
+                self.limited(wanted, *revisions)
+        # The same tool twice is one tool.
+        self.limited(wanted, old, old | set(hand[:5]), old, old | set(hand[:5]))
 
     def test_buildkite_must_pass_on_this_commit_in_time(self):
         head = "a" * 40
@@ -112,6 +117,12 @@ class Limit(unittest.TestCase):
             with patch.object(merge, "github", side_effect=[dict(check_runs=[]), run(None), run("success")]):
                 merge.passed(head)
             self.assertEqual(sleep.call_count, 2)
+            # A success that is seen only after the deadline comes too late.
+            with patch.object(merge.time, "monotonic", side_effect=[0, 1195, 1201]), \
+                    patch.object(merge, "github", side_effect=[run(None), run("success")]), \
+                    self.assertRaisesRegex(ValueError, "in time"):
+                merge.passed(head)
+            self.assertEqual(sleep.call_args.args, (5,))
             for bad in ("failure", "cancelled", "skipped"):
                 with patch.object(merge, "github", return_value=run(bad)), self.assertRaisesRegex(ValueError, "did not pass"):
                     merge.passed(head)
@@ -139,16 +150,29 @@ class Limit(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "invalid proposal commit"):
             check([rows_only], head="main")
 
-    def test_yesterday_comes_from_main(self):
-        content = dict(content=base64.b64encode(b"review").decode())
-        with patch.object(merge, "github", side_effect=[[dict(sha="a" * 40)], content]) as api:
-            self.assertEqual(merge.before(NOW), b"review")
-        self.assertEqual([call.args[0] for call in api.call_args_list], [
-            "commits?sha=main&path=catalog/review.json&until=2027-01-11T12:00:00Z&per_page=1",
-            "contents/catalog/review.json?ref=" + "a" * 40])
-        for commits in ([], [dict(sha="main")]):
-            with patch.object(merge, "github", return_value=commits), self.assertRaises(ValueError):
-                merge.before(NOW)
+    def test_the_history_must_be_complete(self):
+        main, shas = "f" * 40, [c * 40 for c in "abc"]
+        current = rows.REVIEW.read_bytes()
+        contents = dict(zip(shas, [current, b"middle", b"yesterday"]))
+
+        def history(recent, old, contents=contents):
+            def api(path):
+                if path.startswith("contents/"):
+                    return dict(content=base64.b64encode(contents[path.rpartition("=")[2]]).decode())
+                self.assertTrue(path.startswith(f"commits?sha={main}&path=catalog/review.json&"), path)
+                self.assertIn("=2027-01-11T12:00:00Z&", path)
+                return [dict(sha=sha) for sha in (old if "&until=" in path else recent)]
+
+            with patch.object(merge, "github", side_effect=api):
+                return merge.history(NOW, main)
+
+        self.assertEqual(history(shas[:2], shas[2:]), [b"yesterday", b"middle", current])
+        self.assertEqual(history([], shas[:1]), [current])
+        for recent, old in ((shas[:2], []), (["main"], shas[2:]), ([shas[0]] * 100, shas[2:])):
+            with self.subTest(recent=len(recent)), self.assertRaisesRegex(ValueError, "cannot read"):
+                history(recent, old)
+        with self.assertRaisesRegex(ValueError, "incomplete"):
+            history(shas[1:2], shas[2:])
 
 
 class Jobs(unittest.TestCase):
@@ -178,7 +202,7 @@ class Jobs(unittest.TestCase):
                      "needs.reinstall.result == 'success'", "needs.recheck.result == 'success'"):
             self.assertIn(part, condition)
         self.assertNotIn("||", condition)
-        self.assertIn("permissions:\n      contents: write\n      pull-requests: write\n    steps:", job)
+        self.assertIn("permissions:\n      actions: read\n      checks: read\n      contents: write\n      pull-requests: write\n    steps:", job)
         for word in ("secrets.", "environment:", "uses:", "outputs.release", "verify", " --auto", "--admin"):
             self.assertNotIn(word, job.replace("Never --auto", ""))
         self.assertIn('--squash --match-head-commit "$HEAD"', job)
@@ -187,26 +211,67 @@ class Jobs(unittest.TestCase):
         self.assertIn(lock.format("    "), job)
         self.assertIn("\n" + lock.format(""), (ROOT / ".github/workflows/nix-index.yml").read_text())
 
-    def test_the_merge_step_stops_when_switched_off_or_late(self):
+    def test_the_merge_step_decides_on_fresh_checks_and_the_same_main(self):
         job = self.job("nix-propose.yml", "merge")
         script = "\n".join(line[10:] for line in job.split("        run: |\n")[1].splitlines())
-        with TemporaryDirectory() as temp:
-            gh = Path(temp, "gh")
-            gh.write_text('#!/bin/sh\necho "$@" >"$(dirname "$0")/called"\n')
-            gh.chmod(0o700)
+        head, checked, main = "a" * 40, "b" * 40, "c" * 40
+        now = int(time.time())
 
-            def run(enabled, until):
-                Path(temp, "called").unlink(missing_ok=True)
-                result = subprocess.run(["bash", "-e", "-c", script], capture_output=True, text=True, env=dict(
-                    PATH=f"{temp}:/usr/bin:/bin", ENABLED=enabled, UNTIL=until, NUMBER="7", HEAD="a" * 40, GITHUB_REPOSITORY="o/r"))
+        def at(age):
+            return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - age))
+
+        def step(ages=(60, 60, 60, 60), enabled="true", conclusion="success", jobs=3, build=None, files=(), status="ahead"):
+            names = ["reinstall (ubuntu-latest)", "reinstall (xcode-27)", "recheck"][:jobs]
+            check = dict(name="final", app=dict(id=805657), head_sha=head, conclusion="success", completed_at=at(ages[3]))
+            answers = {
+                "actions/runs/42/jobs?filter=latest&per_page=100": dict(jobs=[
+                    dict(name="propose", conclusion="success", completed_at=at(9000)),
+                    *(dict(name=n, conclusion=conclusion, completed_at=at(a)) for n, a in zip(names, ages))]),
+                f"commits/{head}/check-runs?check_name=final&filter=latest": dict(check_runs=[check | (build or {})]),
+                "git/ref/heads/main": dict(object=dict(sha=main)),
+                f"compare/{checked}...{main}": dict(status=status, files=[
+                    f if isinstance(f, dict) else dict(filename=f) for f in files]),
+            }
+            with TemporaryDirectory() as temp:
+                Path(temp, "answers").write_text(json.dumps({f"repos/o/r/{k}": v for k, v in answers.items()}))
+                gh = Path(temp, "gh")
+                gh.write_text(f"""#!/usr/bin/python3 -I
+import json, sys
+if sys.argv[1] == "api":
+    print(json.dumps(json.load(open("{temp}/answers"))[sys.argv[2]]))
+else:
+    open("{temp}/called", "w").write(" ".join(sys.argv[1:]))
+""")
+                gh.chmod(0o700)
+                result = subprocess.run(["bash", "-eo", "pipefail", "-c", script], capture_output=True, text=True, env=dict(
+                    PATH=f"{temp}:" + os.environ["PATH"], HOME=os.environ["HOME"], ENABLED=enabled, NUMBER="7", HEAD=head,
+                    CHECKED=checked, GITHUB_REPOSITORY="o/r", GITHUB_RUN_ID="42",
+                    UNRELATED=json.dumps(dict(free=refresh.FREE, fixed=["crates/jdix-index/"]))))
                 called = Path(temp, "called")
-                return result.returncode, called.read_text().strip() if called.exists() else None
+                merged = called.read_text() if called.exists() else None
+            self.assertEqual(result.returncode == 0, merged is not None, result.stderr)
+            return merged or result.stderr.splitlines()[-1]
 
-            later = str(int(time.time()) + 100)
-            self.assertEqual(run("true", later), (0, "pr merge 7 --repo o/r --squash --match-head-commit " + "a" * 40))
-            for enabled, until in (("", later), ("false", later), ("true", "1"), ("true", "")):
-                with self.subTest(enabled=enabled, until=until):
-                    self.assertEqual(run(enabled, until), (1, None))
+        done = f"pr merge 7 --repo o/r --squash --match-head-commit {head}"
+        self.assertEqual(step(), done)
+        self.assertEqual(step(status="identical"), done)
+        self.assertEqual(step(files=["docs/a.md", "README.md", "crates/jdix-indexer/src/lib.rs", "src/a.rs"]), done)
+        self.assertIn("switched off", step(enabled=""))
+        self.assertIn("switched off", step(enabled="false"))
+        for old in range(4):
+            with self.subTest(old=old):
+                self.assertIn("over an hour old", step(ages=[3601 if i == old else 60 for i in range(4)]))
+        for change in (dict(jobs=2), dict(conclusion="failure"), dict(build=dict(conclusion="failure")),
+                       dict(build=dict(conclusion=None, completed_at=None)), dict(build=dict(app=dict(id=1))),
+                       dict(build=dict(head_sha=main))):
+            with self.subTest(change):
+                self.assertIn("a check is missing", step(**change))
+        for files in (["catalog/discovery/release.py"], ["docs/a.md", "mise.toml"], ["crates/jdix-index/src/lib.rs"],
+                      [dict(filename="docs/a.md", previous_filename="catalog/a.md")], ["x\ndocs/a.md"],
+                      [f"docs/{i}.md" for i in range(300)]):
+            with self.subTest(files[-1]):
+                self.assertIn("main changed", step(files=files))
+        self.assertIn("main changed", step(status="diverged"))
 
     def test_nothing_from_an_installing_job_reaches_the_decision(self):
         for name in ("reinstall", "recheck"):

@@ -13,6 +13,7 @@ import json
 import os
 from pathlib import Path
 import re
+import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import time
@@ -22,31 +23,41 @@ from catalog.discovery import candidates, collect, listed
 from catalog.discovery.discover import SYSTEMS, require
 from catalog.discovery.release import RELEASE, package_hint, packages, release_inputs, store_paths
 from catalog.journal import github
-from catalog.refresh import BUILDKITE
+from catalog.refresh import BUILDKITE, FREE, cli_crates
 from tools.native_batches import CHECKER_PROGRAMS
 
 # An older release can hold versions with holes that are fixed by now.
 MAX_AGE = timedelta(days=30)
-# How long to wait for Buildkite, and how long the finished checks count.
+# How long to wait for Buildkite.
 WAIT = 20 * 60
-VALID = 60 * 60
 
 
-def before(now):
-    """The review descriptor that main had a day ago."""
+def history(now, main):
+    """The review descriptors that main had in the last day, oldest first,
+    starting with the one from before that."""
     since = (now - timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
-    commits = github(f"commits?sha=main&path=catalog/review.json&until={since}&per_page=1")
-    require(len(commits) == 1 and re.fullmatch("[0-9a-f]{40}", commits[0]["sha"]), "cannot find yesterday's catalog")
-    return base64.b64decode(github(f"contents/catalog/review.json?ref={commits[0]['sha']}")["content"])
+    path = f"commits?sha={main}&path=catalog/review.json"
+    old, recent = github(f"{path}&until={since}&per_page=1"), github(f"{path}&since={since}&per_page=100")
+    commits = [commit["sha"] for commit in recent + old]
+    require(len(old) == 1 and len(recent) < 100 and all(re.fullmatch("[0-9a-f]{40}", sha) for sha in commits),
+            "cannot read the catalog's history of the last day")
+    reviews = [base64.b64decode(github(f"contents/catalog/review.json?ref={sha}")["content"]) for sha in commits]
+    require(reviews[0] == rows.REVIEW.read_bytes(), "the catalog's history is incomplete")
+    return reviews[::-1]
 
 
-def limited(wanted, now, store):
-    """Require that the daily maximum has room. Tools merged by hand count too."""
-    old = store / "yesterday.json"
-    old.write_bytes(before(now))
-    recent = (rows.tools(rows.REVIEW, store) | set(wanted)) - rows.tools(old, store)
-    require(len(recent) <= listed.MAX_TOOLS,
-            f"{len(recent)} new tools in 24 hours exceed the maximum of {listed.MAX_TOOLS}")
+def limited(wanted, now, main, store):
+    """Require that the daily maximum has room. Every tool counts that came in
+    during the last day, also by hand, and also if it left again."""
+    came, before = set(wanted), None
+    review = store / "review.json"
+    for content in history(now, main):
+        review.write_bytes(content)
+        after = rows.tools(review, store)
+        came |= after - (after if before is None else before)
+        before = after
+    require(len(came) <= listed.MAX_TOOLS,
+            f"{len(came)} new tools in 24 hours exceed the maximum of {listed.MAX_TOOLS}")
 
 
 def only_rows(head, review):
@@ -68,11 +79,12 @@ def passed(head, wait=WAIT):
         runs = github(f"commits/{head}/check-runs?check_name=final&filter=latest")["check_runs"]
         conclusions = [run["conclusion"] for run in runs
                        if run["head_sha"] == head and run["app"]["id"] == BUILDKITE and run["name"] == "final"]
+        require(conclusions in (["success"], [], [None]), "Buildkite did not pass")
+        remaining = deadline - time.monotonic()
+        require(remaining > 0, "Buildkite did not finish in time")
         if conclusions == ["success"]:
             return
-        require(conclusions in ([], [None]), "Buildkite did not pass")
-        require(time.monotonic() < deadline, "Buildkite did not finish in time")
-        time.sleep(30)
+        time.sleep(min(30, remaining))
 
 
 def rederive(root, release, wanted, now):
@@ -99,13 +111,13 @@ def rederive(root, release, wanted, now):
     return pins
 
 
-def check(cli, bundle, release, wanted, now):
+def check(cli, bundle, release, wanted, now, main):
     # Rust verifies the whole proposed tree. Its objects then stay in `bundle`.
     proposed = json.loads(rows.approved(cli, bundle / "review.json", bundle))
     with TemporaryDirectory() as temp:
         store = Path(temp)
         require(rows.additions(rows.REVIEW, bundle, store, wanted), "it changes more than the listed new tools")
-        limited(wanted, now, store)
+        limited(wanted, now, main, store)
         fresh = rederive(store / "capture", release, wanted, now)
     new = [rows.resolution(row) for row in proposed if rows.resolution(row)["tool"] in wanted]
 
@@ -118,13 +130,16 @@ def check(cli, bundle, release, wanted, now):
 def main(cli):
     wanted = listed.names(os.environ["TOOLS"])
     only_rows(os.environ["HEAD"], os.environ["REVIEW"])
+    main = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=rows.ROOT, text=True).strip()
     with TemporaryDirectory() as temp:
         bundle = Path(temp)
         (bundle / "review.json").write_text(os.environ["REVIEW"])
-        check(cli, bundle, os.environ["RELEASE"], wanted, datetime.now(timezone.utc))
+        check(cli, bundle, os.environ["RELEASE"], wanted, datetime.now(timezone.utc), main)
     passed(os.environ["HEAD"])
     with open(os.environ["GITHUB_OUTPUT"], "a") as stream:
-        print(f"until={int(time.time()) + VALID}", file=stream)
+        # The merge job has no checkout. It compares main with this commit again.
+        print(f"checked={main}", file=stream)
+        print("unrelated=" + json.dumps(dict(free=FREE, fixed=sorted(cli_crates()))), file=stream)
     print("These rows may merge once both fresh installations pass:", " ".join(wanted))
 
 
