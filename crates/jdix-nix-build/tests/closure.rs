@@ -64,6 +64,8 @@ mod yarn_classic;
 
 #[path = "support/child.rs"]
 mod child;
+#[path = "support/signed.rs"]
+mod signed;
 
 use base64::prelude::*;
 use ed25519_dalek::{Signer, SigningKey};
@@ -1535,7 +1537,7 @@ fn applet_node(name: &str) -> Node {
     }
     static TOOLS: LazyLock<BTreeMap<&str, Vec<u8>>> = LazyLock::new(|| {
         ["mkdir", "chmod"]
-            .map(|name| (name, signed_copy(&format!("/bin/{name}"))))
+            .map(|name| (name, signed::signed_copy(&format!("/bin/{name}"))))
             .into()
     });
     Node::File(TOOLS[name].clone(), true)
@@ -1547,24 +1549,7 @@ fn build_shell() -> Vec<u8> {
     if cfg!(target_os = "linux") {
         return fs::read(std::env::var_os("MISE_PKG_TEST_STATIC_SH").unwrap()).unwrap();
     }
-    signed_copy("/bin/dash")
-}
-
-/// Copy a host program and sign it ad hoc. macOS kills a copied platform
-/// binary at exec unless it is signed again.
-fn signed_copy(source: &str) -> Vec<u8> {
-    let tmp = tempfile::tempdir().unwrap();
-    let path = tmp.path().join("tool");
-    fs::write(&path, fs::read(source).unwrap()).unwrap();
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
-    let signed = std::process::Command::new("/usr/bin/codesign")
-        .env_clear()
-        .args(["--force", "--sign", "-", "--timestamp=none"])
-        .arg(&path)
-        .status()
-        .unwrap();
-    assert!(signed.success());
-    fs::read(path).unwrap()
+    signed::signed_copy("/bin/dash")
 }
 
 #[test]

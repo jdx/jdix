@@ -660,31 +660,11 @@ pub(crate) mod tests {
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::process::ExitStatus;
 
-    /// A copy of the host's `dash`, which needs only libSystem. macOS kills a
-    /// copied platform binary at exec unless it is signed again, and an ad
-    /// hoc signature is part of the bytes, so the copy can move anywhere.
+    use crate::sandbox::signed_copy;
+
+    /// A copy of the host's `dash`, which needs only libSystem.
     pub(crate) fn shell() -> Vec<u8> {
         signed_copy("/bin/dash")
-    }
-
-    pub(crate) fn signed_copy(source: &str) -> Vec<u8> {
-        let tmp = tempfile::tempdir().unwrap();
-        let path = tmp.path().join("sh");
-        // Only the bytes belong in the fixture. Do not copy the host's
-        // extended attributes or permissions into the signing input.
-        fs::write(&path, fs::read(source).unwrap()).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
-        let output = Command::new("/usr/bin/codesign")
-            .env_clear()
-            .args(["--force", "--sign", "-", "--timestamp=none"])
-            .arg(&path)
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "codesign {source} failed: {output:?}"
-        );
-        fs::read(path).unwrap()
     }
 
     /// The rules of [BASE] about other processes.
