@@ -1417,20 +1417,37 @@ fn capture_environment(
 }
 
 /// Seatbelt can't show the inputs at another path, so setup already runs over
-/// the ones in the prefix, and the values need no change.
+/// the ones that the shell uses, and the values need no change.
 #[cfg(target_os = "macos")]
 fn capture_environment(
     session: &Session,
     plan: &DevShellPlan,
-    _runtime: &Runtime,
+    runtime: &Runtime,
 ) -> Result<(DevEnvironment, Prefix, bool)> {
     let prefix = Prefix::new(&session.root)?;
+    let shell = ("development shell", plan as &dyn crate::share::Sharing);
+    let (root, report) = (&session.root, &*session.report);
+    let shared = crate::share::try_relocate(runtime, root, report, shell, &prefix.dir, false)?;
     // In the prefix, so that `store gc` takes both if this process is killed.
     let scratch = prefix.dir.join("b");
     crate::fs::private_dir(&scratch)?;
-    let env = plan.environment_reused_trusted(&prefix.path(), &scratch)?;
+    let env = match &shared {
+        Some((shared, own)) => {
+            let mut env = plan.environment_beside_trusted(shared, own, root, &scratch)?;
+            // Programs must not take the root for the store directory. jdix 1.7
+            // knows only a prefix as such a value, so the capture says so itself.
+            if let Some(var) = env.variables.get_mut("NIX_STORE")
+                && let ShellVariable::Exported(value) = var
+                && Path::new(value) == root
+            {
+                *var = ShellVariable::Var(std::mem::take(value));
+            }
+            env
+        }
+        None => plan.environment_reused_trusted(&prefix.path(), &scratch)?,
+    };
     crate::realise::remove_tree(&scratch)?;
-    Ok((env, prefix, false))
+    Ok((env, prefix, shared.is_some()))
 }
 
 /// The directory setup ran in, which holds the shell's outputs: always

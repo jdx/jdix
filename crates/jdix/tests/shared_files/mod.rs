@@ -8,7 +8,6 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
-#[cfg(target_os = "linux")]
 mod shells;
 
 /// A root as short as a user's, so that there is room for digests in the names.

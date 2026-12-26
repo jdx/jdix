@@ -167,7 +167,8 @@ waiting for another jdix to finish: jdix build in /home/me/project (process 4242
 - **Grace period (LRU):** Keeps unrooted outputs for 7 days since last use (`gc-grace-days`) so recently reused `jdix run`, `jdix x`, and `jdix dev` closures stay warm.
 - **Disk-space thresholds:** Honors `min-free` and `max-free` (from `config.toml` or `nix.conf`), evicting oldest unrooted outputs when free space drops below `min-free`.
 - **Local builds:** Keeps the signed objects that a local build used as long as the build's directory in `local` exists, so that the next edit needs no download. An earlier jdix (1.5 or older) that uses the same directory doesn't know about them and may remove them. They are then downloaded again. Every build after an edit adds such a directory, with its own sources, downloads and outputs. See [old local builds](#old-local-builds) for when they go.
-- **Shared files:** Deletes a signed dependency in `~/.jdix/jdixs` once no remaining build uses it. If the list of what a build uses (`shared.json`) can't be read, it deletes nothing there and `jdix store gc` says why.
+- **Shared files:** Deletes a signed dependency in `~/.jdix/jdixs` once no remaining build or development shell uses it. If the list of what one uses (`shared.json`) can't be read, it deletes nothing there and `jdix store gc` says why.
+- **Development shells of `jdix` 1.7 or older on macOS:** Each has its own copy of all its packages. A newer version goes on using it until the shell changes. The space comes back with the next `jdix store gc` once no terminal has the shell open, or with the automatic collection after 7 unused days. A copy that a profile keeps stays.
 - **Opt-out:** For all of this, set `auto-gc = false` in `$XDG_CONFIG_HOME/jdix/config.toml` or export `JDIX_AUTO_GC=false`.
 
 You can also run collection manually at any time:
