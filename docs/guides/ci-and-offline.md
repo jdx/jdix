@@ -200,6 +200,7 @@ The same goes for a development shell with inputs that no cache has. They are bu
 | Older builds | go at once | go after 7 unused days |
 | Builds of remote flakes | go after 7 unused days | go after 7 unused days |
 | Builds of `jdix` 1.5 or older that no newer version has used | stay | go after 7 unused days, counted from when a newer version first saw them |
+| What evaluation built to read it ([import from derivation](/architecture/security#builds-during-evaluation)), unless a command uses it now | stays | goes after 7 unused days, and is built again if it is needed |
 
 - The last build is the one used last, not the one made last. After you go back to an older commit and build it or open its development shell, `jdix store gc` keeps that one and deletes the one made later.
 - A build that failed, or a shell whose setup failed, doesn't replace one that works. For a shell of `jdix` 1.6.0, that holds only once a newer version has opened it. Until then, `jdix store gc` can delete it after a newer one failed, and its inputs may have to be built again.

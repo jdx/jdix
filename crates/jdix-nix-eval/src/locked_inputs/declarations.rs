@@ -122,7 +122,7 @@ use std::collections::{BTreeMap, BTreeSet};
 ///
 /// Literal strings or lists of strings under `nixConfig.extra-substituters` and
 /// `nixConfig.extra-trusted-public-keys` are ignored, as are a literal
-/// `commit-lock-file-summary` string and `allow-import-from-derivation = false`.
+/// `commit-lock-file-summary` string and a literal `allow-import-from-derivation`.
 /// Flakes cannot enable imports from derivations, change the caller's cache
 /// configuration or grant trust to a signing key.
 /// The root may otherwise declare only `description`, `inputs` and `outputs`.
@@ -823,7 +823,8 @@ fn cache_hint(expr: &Expr) -> bool {
 // what a flake evaluates to, so a literal value passes through unread, and the
 // caller may report it as ignored. No other name is ever reported.
 const INERT_SETTINGS: [&str; 24] = [
-    // Native evaluation never builds a derivation to import it.
+    // Evaluation never builds by itself. Whoever supplies the outputs that it
+    // reads decides, and a flake that turns this on grants itself nothing.
     "allow-import-from-derivation",
     "bash-prompt",
     "bash-prompt-prefix",
@@ -880,7 +881,9 @@ fn inert_setting(name: &str, value: &Expr) -> Option<&'static str> {
         | "bash-prompt-prefix"
         | "bash-prompt-suffix"
         | "commit-lock-file-summary" => matches!(value, Expr::String(_)),
-        "allow-import-from-derivation" => matches!(value, Expr::Var(flag, _) if flag == "false"),
+        "allow-import-from-derivation" => {
+            matches!(value, Expr::Var(flag, _) if flag == "true" || flag == "false")
+        }
         _ => literal_scalar(value),
     };
     literal.then_some(name)

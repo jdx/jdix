@@ -155,9 +155,8 @@ pub struct Context {
     /// The command of jdix itself that can trust a project when a person types
     /// it. None for the Nix-compatible commands and all others.
     pub typed: Option<&'static str>,
-    /// Whether the command prints an environment for a shell to load, as on
-    /// every `cd`.
-    pub loads: bool,
+    /// What the command is for, which decides about builders with network access.
+    pub builders: decide::Builders,
     /// The warnings of jdix-flake that the command has passed on. It can open one
     /// flake more than once, also in other sessions.
     pub said: Rc<RefCell<BTreeSet<String>>>,
@@ -199,7 +198,8 @@ impl Context {
     }
 
     fn evaluating(&self, mut session: realise::Session) -> Result<realise::Session> {
-        session.no_build |= self.globals.no_build;
+        // The tools for agents only read, and evaluation can start a build.
+        session.no_build |= self.globals.no_build || mcp::mark().is_some();
         session.self_contained = self.globals.self_contained;
         session.overrides = self.globals.overrides.clone();
         if self.globals.impure {
@@ -271,6 +271,7 @@ impl Context {
         let mut session = realise::Session::new(settings, report, trust)?;
         session.no_build = self.config.no_local_builds;
         session.max_jobs = self.config.max_jobs;
+        session.import_from_derivation = self.config.import_from_derivation;
         session.collect_old_builds();
         // A NixOS system needs more than the standard limits. Limits are not
         // reservations, so an evaluation that fits the standard ones costs
@@ -519,7 +520,13 @@ fn run(program: Program, argv: &[OsString]) -> Result<()> {
         globals: split.globals,
         config,
         typed: None,
-        loads: matches!(cli.command, Command::PrintDevEnv(_)),
+        builders: match cli.command {
+            Command::Build(_) | Command::Run(_) | Command::Shell(_) | Command::Develop(_) => {
+                decide::Builders::Asked
+            }
+            Command::PrintDevEnv(_) => decide::Builders::Loaded,
+            _ => decide::Builders::Looks,
+        },
         said: Default::default(),
     };
     strict::tell(&ctx);

@@ -1007,6 +1007,124 @@ fn a_build_cannot_choose_another_realization_of_an_import() {
 
 #[test]
 #[ignore = "requires Linux Bubblewrap and MISE_PKG_TEST_STATIC_SH pointing to a trusted static BusyBox"]
+fn a_plan_takes_only_the_unchanged_build_that_evaluation_read() {
+    use jdix_nix_build::{FinishedBuilds, RecordedPlan};
+
+    let shell = fs::read(std::env::var_os("MISE_PKG_TEST_STATIC_SH").unwrap()).unwrap();
+    let system = format!("{}-linux", std::env::consts::ARCH);
+    let flake = r#"{
+      outputs = { self }: let
+        system = "SYSTEM";
+        boot = derivation { name = "boot"; inherit system; builder = "/never"; };
+        shell = "${boot}/bin/sh";
+        stdenv = derivation { name = "stdenv"; inherit system shell; builder = shell; };
+        generated = derivation {
+          name = "generated";
+          inherit system stdenv;
+          builder = shell;
+          args = [ "-ec" ''echo '"answer"' > "$out"'' ];
+        };
+      in {
+        packages.SYSTEM.default = derivation {
+          name = import generated;
+          src = generated;
+          inherit system stdenv;
+          builder = shell;
+          args = [ "-ec" ''read -r line < "$src"; echo "$line" > "$out"'' ];
+        };
+      };
+    }"#
+    .replace("SYSTEM", &system);
+    let tmp = tempfile::tempdir().unwrap();
+    fs::write(tmp.path().join("flake.nix"), flake).unwrap();
+    let snapshot = LocalFlake::snapshot(tmp.path(), |_| true).unwrap();
+    let sources = snapshot
+        .fetch::<io::Empty>(|_| panic!("no inputs"))
+        .unwrap();
+    let producer = producer(&snapshot, &sources, &system);
+    let generated_out = producer.outputs()["out"].clone();
+    let env = &producer.derivations[&producer.drv_path].json["env"];
+    let boot = env["builder"]
+        .as_str()
+        .unwrap()
+        .strip_suffix("/bin/sh")
+        .unwrap();
+    let mut cache = FakeCache::new();
+    cache.add(
+        boot,
+        Node::Dir(vec![(
+            "bin",
+            Node::Dir(vec![("sh", Node::File(shell, true))]),
+        )]),
+        &[],
+    );
+    cache.add(
+        env["stdenv"].as_str().unwrap(),
+        Node::Dir(vec![("setup", Node::File(b"exit 1".to_vec(), false))]),
+        &[boot],
+    );
+    let client = cache.client();
+
+    let eval_dirs = Dirs::new();
+    let mut finished = FinishedBuilds::default();
+    let fetch = |key: &str| cache.fetch(key);
+    let resolved = snapshot
+        .resolve_with_imports_trusted_with_env(
+            &sources,
+            &system,
+            DEFAULT,
+            (&Nothing, None),
+            |producer| {
+                let (dirs, options) = (eval_dirs.build_dirs(), PlanOptions::new());
+                let plan =
+                    RecordedPlan::for_source(&snapshot, producer, &client, dirs, options, fetch)?;
+                let (output, receipt) = plan.execute_source_trusted()?;
+                finished.add(&receipt, &eval_dirs.builds);
+                Ok((receipt.store_path().to_owned(), output))
+            },
+        )
+        .unwrap();
+    let builds = |finished: &FinishedBuilds| {
+        let dirs = Dirs::new();
+        let options = PlanOptions::new();
+        let mut plan = snapshot
+            .plan_recorded(
+                &resolved.closure,
+                "out",
+                &client,
+                dirs.build_dirs(),
+                options,
+                fetch,
+            )
+            .unwrap();
+        assert_eq!(plan.plan().builds().len(), 2);
+        plan.take_finished(finished).unwrap();
+        let left = plan.plan().builds().to_vec();
+        let (report, receipt) = plan.execute_trusted(&dirs.prefix, &dirs.prefix).unwrap();
+        let text = fs::read_to_string(&report.relocation.objects[0].path).unwrap();
+        assert_eq!(text, "\"answer\"\n");
+        // The receipt lists every build of the graph, also one that was taken.
+        assert_eq!(receipt.built().len(), 2);
+        left
+    };
+    let package = resolved.closure.drv_path.clone();
+    let both = [producer.drv_path.clone(), package.clone()];
+    assert_eq!(builds(&FinishedBuilds::default()), both);
+    assert_eq!(builds(&finished), [package]);
+
+    // Another content under the same name is not taken.
+    let output = fs::read_dir(&eval_dirs.builds).unwrap().next().unwrap();
+    let output = output
+        .unwrap()
+        .path()
+        .join(generated_out.rsplit('/').next().unwrap());
+    fs::remove_file(&output).unwrap();
+    fs::write(&output, "\"other\"\n").unwrap();
+    assert_eq!(builds(&finished), both);
+}
+
+#[test]
+#[ignore = "requires Linux Bubblewrap and MISE_PKG_TEST_STATIC_SH pointing to a trusted static BusyBox"]
 fn a_local_build_reuses_an_imported_output_and_rejects_a_different_realization() {
     use super::node_nar_hash;
     use jdix_nix_build::BuildError;
@@ -1146,4 +1264,124 @@ fn a_local_build_reuses_an_imported_output_and_rejects_a_different_realization()
     );
     // Only the producer's build directory was created; the consumer never ran.
     assert_eq!(mismatch_dirs.builds.read_dir().unwrap().count(), 1);
+}
+
+/// Attributes and `--impure` evaluations read outputs too, only from the callback.
+/// Its refusal is the error, also inside `tryEval`.
+#[test]
+fn attributes_and_impure_evaluations_read_supplied_outputs() {
+    use jdix_nix_build::{BuildDirs, BuildError, RecordedPlan};
+    use jdix_nix_eval::{Printed, verified::Attribute, verified::AttributeRequest};
+    let read = r#"import generated + builtins.getEnv "TAG""#;
+    let (root, sources, system) = substituted(read);
+    let producer = producer(&root, &sources, &system);
+    let mut cache = FakeCache::new();
+    let answer = Node::File(br#""answer""#.to_vec(), false);
+    cache.add(&producer.outputs()["out"], answer, &[]);
+    let (dirs, client) = (Dirs::new(), cache.client());
+    let mut builds = BuildCache::default();
+    let mut realize = |producer: &FlakeClosure| {
+        let dirs = BuildDirs::new(&dirs.store, &dirs.builds);
+        let options = PlanOptions::new();
+        let fetch = |key: &str| cache.fetch(key);
+        let plan = RecordedPlan::for_source(&root, producer, &client, dirs, options, fetch)?;
+        let (snapshot, receipt) = plan.execute_source_trusted_choosing(
+            &mut builds,
+            |_| -> io::Result<io::Empty> { panic!("no downloads") },
+            |_| panic!("no Go modules"),
+        )?;
+        Ok((receipt.store_path().to_owned(), snapshot))
+    };
+    let path = format!("packages.{system}.default.name");
+    let mut request = AttributeRequest::new(Attribute::Fragment(&path));
+    let value = root
+        .evaluate_attribute_with_imports_trusted(&sources, &system, request, None, &mut realize)
+        .unwrap();
+    assert_eq!(value.value, Printed::String("answer".into()));
+
+    let environment = [("TAG".to_owned(), "-x".to_owned())].into();
+    let resolved = root
+        .resolve_with_imports_trusted_with_env(
+            &sources,
+            &system,
+            DEFAULT,
+            (&Nothing, Some(&environment)),
+            &mut realize,
+        )
+        .unwrap();
+    assert!(resolved.closure.drv_path.ends_with("-answer-x.drv"));
+
+    request = AttributeRequest::new(Attribute::Fragment(&path));
+    request.apply = Some("x: (builtins.tryEval x).success");
+    let error = root
+        .evaluate_attribute_with_imports_trusted(&sources, &system, request, None, |_| {
+            Err(BuildError::Invalid("not today".into()))
+        })
+        .unwrap_err();
+    assert!(error.to_string().contains("not today"), "{error}");
+}
+
+/// A fixed output that only its own builder makes: refused, unless the caller
+/// allows such builders, which have network access.
+#[test]
+fn producers_get_no_network_unless_the_caller_allows_it() {
+    let system = format!("{}-linux", std::env::consts::ARCH);
+    let (root, sources) = {
+        let dir = tempfile::tempdir().unwrap();
+        let flake = r#"{
+          outputs = { self }: let
+            system = "SYSTEM";
+            mk = name: attrs: derivation ({ inherit name system; builder = "/never"; } // attrs);
+            sh = mk "sh" { };
+            stdenv = mk "stdenv" { shell = "${sh}/bin/sh"; };
+            fetched = mk "fetched" {
+              inherit stdenv;
+              builder = "${sh}/bin/sh";
+              outputHashMode = "flat";
+              outputHashAlgo = "sha256";
+              outputHash = "HASH";
+            };
+          in { packages.SYSTEM = { default = mk (import fetched) { }; inherit sh stdenv; }; };
+        }"#
+        .replace("SYSTEM", &system)
+        .replace("HASH", &"0".repeat(64));
+        fs::write(dir.path().join("flake.nix"), flake).unwrap();
+        let root = LocalFlake::snapshot(dir.path(), |_| true).unwrap();
+        let sources = root.fetch::<io::Empty>(|_| panic!("no inputs")).unwrap();
+        (root, sources)
+    };
+    let mut cache = FakeCache::new();
+    for name in ["sh", "stdenv"] {
+        let closure = root.closure(&sources, &system, name).unwrap();
+        // Never a program: no builder of this test can start.
+        cache.add(&closure.outputs()["out"], Node::Dir(vec![]), &[]);
+    }
+    let client = cache.client();
+    let error = |allow: bool| {
+        let dirs = Dirs::new();
+        let directories = (dirs.store.as_path(), dirs.builds.as_path());
+        let fetch = |key: &str| cache.fetch(key);
+        let mut imports = DerivationImports::realize(&client, directories, fetch, no_upstream);
+        if allow {
+            imports = imports.with_fixed_builders();
+        }
+        root.resolve_with_derivation_imports(&sources, &system, DEFAULT, &mut imports)
+            .unwrap_err()
+            .to_string()
+    };
+    let (refused, allowed) = (error(false), error(true));
+    let unsupported = "unsupported fetcher";
+    assert!(refused.contains(unsupported), "{refused}");
+    assert!(!allowed.contains(unsupported), "{allowed}");
+}
+
+/// For evaluations that fetch nothing.
+struct Nothing;
+impl jdix_nix_build::LockedFetcher for Nothing {
+    fn fetch(
+        &self,
+        _: &jdix_nix_build::LockedFetch,
+    ) -> Result<jdix_nix_build::FetchedArchive<'_>, String> {
+        panic!("no fetches")
+    }
 }

@@ -33,7 +33,8 @@ pub struct Built {
 }
 
 pub fn build(ctx: &Context, cmd: Build) -> Result<()> {
-    let session = ctx.session()?;
+    let mut session = ctx.session()?;
+    session.no_build |= cmd.dry_run;
     let wanted = references(&cmd)
         .into_iter()
         .map(|text| Wanted {
@@ -46,7 +47,9 @@ pub fn build(ctx: &Context, cmd: Build) -> Result<()> {
 
 /// `jdix build --all`: every package of each flake for this system.
 pub fn build_all(ctx: &Context, cmd: Build) -> Result<()> {
-    let session = ctx.session_once()?;
+    let mut session = ctx.session_once()?;
+    // Not even what evaluation reads.
+    session.no_build |= cmd.dry_run;
     let system = session.system();
     let mut wanted = Vec::new();
     let mut failed = false;

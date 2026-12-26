@@ -854,7 +854,11 @@ fn settings_of_inputs_are_ignored_whatever_they_are() {
         "nixConfig = 1;",
     ] {
         for all in [["", settings, ""], ["", "", settings]] {
-            assert_eq!(resolve(all).unwrap(), plain, "{settings}");
+            let mut resolved = resolve(all).unwrap();
+            // The one known name in this list may be reported, but not applied.
+            let known = "allow-import-from-derivation";
+            resolved.ignored_nix_config.retain(|name| *name != known);
+            assert_eq!(resolved, plain, "{settings}");
         }
         // Those of the flake itself could apply.
         let error = resolve([settings, "", ""]).unwrap_err();

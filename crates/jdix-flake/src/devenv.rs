@@ -1168,7 +1168,7 @@ fn local_plan(
     let closure = &evaluation.resolved.closure;
     if session.no_build {
         return Err(Error::msg(format!(
-            "refusing to build '{}' locally (--no-build or max-jobs = 0) and no binary cache substituted it",
+            "refusing to build '{}' locally (--no-build, --dry-run or max-jobs = 0) and no binary cache substituted it",
             closure.drv_path
         )));
     }
@@ -1191,7 +1191,11 @@ fn local_plan(
     crate::fs::private_dir(&builds)?;
     crate::projects::record(&work, &evaluation.flake)?;
     shell_usage(&evaluation.flake, closure).note(&work, &*session.report);
-    let earlier = crate::projects::earlier(&session.root, &evaluation.flake)?;
+    let earlier = crate::projects::earlier(
+        &session.root,
+        &evaluation.flake,
+        &session.finished.borrow().dirs(&evaluation.flake),
+    )?;
     let inputs = evaluation.inputs(session)?;
     let go_proxy = jdix_nix_build::PublicGoProxy::undecided();
     let mut options = jdix_nix_build::PlanOptions::new()
@@ -1221,12 +1225,11 @@ fn local_plan(
         substituter.keep_narinfos(&*session.report);
     }
     substituter.flush_debug(&*session.report);
-    let recorded = recorded?;
+    let mut recorded = recorded?;
+    recorded.take_finished(&session.finished.borrow().of(&evaluation.flake))?;
     session.warn_skipped(&evaluation.flake, inputs);
     crate::realise::warn_damaged(&*session.report, recorded.plan());
-    crate::realise::check_offline_for_plan(session.settings.offline, recorded.plan())?;
-    session.check_network_trust(&evaluation.flake, recorded.plan())?;
-    crate::realise::announce(&*session.report, recorded.plan());
+    session.allow_builds(&evaluation.flake, recorded.plan())?;
     let got = session.announce_reused(recorded.plan());
     let shared = Shared::new(build, recorded.plan());
     let mut send = session.sender();

@@ -9,6 +9,7 @@ mod evaluations;
 mod go_proxy;
 #[cfg(target_os = "linux")]
 mod gpu;
+mod ifd;
 mod inputs;
 mod offline;
 mod pinned;

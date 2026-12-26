@@ -4,7 +4,7 @@
 use super::args::{self, Globals};
 use super::settings::{self, ProjectCaches};
 use super::shell::{self, DevShell, Enter, Hook};
-use super::{Context, Error, Result, eval, flake, gc, gpu, path_info, settings_cli};
+use super::{Context, Error, Result, decide, eval, flake, gc, gpu, path_info, settings_cli};
 use std::ffi::OsString;
 use std::io::IsTerminal;
 use std::path::PathBuf;
@@ -722,7 +722,7 @@ pub fn run(argv: &[OsString]) -> Result<()> {
                         globals: Globals::default(),
                         config: super::config::Config::default(),
                         typed: None,
-                        loads: false,
+                        builders: Default::default(),
                         said: Default::default(),
                     };
                     super::trust::trust(&ctx, cmd)
@@ -753,7 +753,16 @@ pub fn run(argv: &[OsString]) -> Result<()> {
         globals,
         config,
         typed: None,
-        loads: matches!(cli.command, Verb::Env(_)),
+        builders: match &cli.command {
+            Verb::Build(_) | Verb::Run(_) | Verb::X(_) | Verb::Dev(_) | Verb::Check(_) => {
+                decide::Builders::Asked
+            }
+            // With strict trust, a yes builds what it records.
+            Verb::Trust(trust) if trust.is_yes() => decide::Builders::Asked,
+            Verb::Trust(_) => decide::Builders::Reviews,
+            Verb::Env(_) => decide::Builders::Loaded,
+            _ => decide::Builders::Looks,
+        },
         said: Default::default(),
     };
     super::strict::tell(&ctx);
