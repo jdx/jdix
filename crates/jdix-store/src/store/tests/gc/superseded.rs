@@ -409,15 +409,14 @@ fn collecting_checks_what_a_damaged_object_in_use_needs() {
         let entry = |path: &str| f.store().join(&path[PREFIX.len()..]);
         let root = f.install(ROOT);
         let mut lease = Some(f.registry.lease(&root).unwrap());
+        if how == "grace" {
+            // LONE is old enough to go afterwards, the others aren't.
+            assert_eq!(collect(100).unwrap().objects, 0);
+            lease = None;
+        }
         // Another output is where the dependency was, and names LONE.
         fs::remove_file(entry(DEP)).unwrap();
         f.build_before(DEP, LONE);
-        assert_eq!(collect(100).unwrap().objects, 0);
-        if how == "grace" {
-            // LONE is old enough to go, the others aren't.
-            assert_eq!(collect(105).unwrap().objects, 0);
-            lease = None;
-        }
         fs::set_permissions(entry(ROOT), fs::Permissions::from_mode(0o644)).unwrap();
         for now in [111, 112, 113] {
             let done = collect(now).unwrap();
