@@ -541,6 +541,20 @@ fn a_shell_does_not_take_its_own_damaged_download() {
     assert_eq!(fs::read(&files(&fx, None)[0]).unwrap(), b"done\n");
 }
 
+#[test]
+fn a_directory_that_cannot_be_read_does_not_stop_a_shell() {
+    use std::os::unix::fs::PermissionsExt;
+    let Some(fx) = fixture() else { return };
+    refused(&serving(&fx, shell(&fx, &[])));
+    let path = files(&fx, None).remove(0);
+    let closed = fs::Permissions::from_mode(0o000);
+    fs::set_permissions(path.parent().unwrap(), closed).unwrap();
+    let err = refused(&serving(&fx, shell(&fx, &[])));
+    assert!(!err.contains("ermission denied"), "{err}");
+    assert_eq!(fs::read(&files(&fx, None)[0]).unwrap(), b"done\n");
+    assert!(!again(&fx).contains("cannot download"));
+}
+
 /// A copy of a project has the same shell in the same directory, but is another project.
 #[test]
 fn a_shell_of_another_project_does_not_get_it() {
