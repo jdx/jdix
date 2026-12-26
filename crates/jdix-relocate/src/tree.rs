@@ -1158,7 +1158,8 @@ impl FileCopy<'_> {
                     .transpose()
             })
             .and_then(|rewritten| {
-                if rewritten.package {
+                // The folder of a package that is an object itself is the store.
+                if rewritten.package && depth > 0 {
                     check_package_folder(input)?;
                 }
                 Object::new(input, depth, paths, source, &state.roots)?.check_cache(&data)?;

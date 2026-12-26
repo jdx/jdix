@@ -892,4 +892,10 @@ fn a_package_in_the_folder_that_nuget_unpacked_it_to_is_refused() {
         // The hash of a package without a path still fits.
         relocated(other, &package("/usr")).unwrap();
     }
+
+    // Beside a package that is an object itself are other objects.
+    let (source, output) = (private(), private());
+    fs::write(input(source.path(), &objects[0]), changed.build()).unwrap();
+    fs::write(source.path().join("other.nupkg.sha512"), "hash").unwrap();
+    relocate(source.path(), output.path(), output.path(), objects).unwrap();
 }
