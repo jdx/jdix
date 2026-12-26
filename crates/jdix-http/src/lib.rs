@@ -20,6 +20,7 @@ use jdix_core::progress::Task;
 use jdix_core::redact;
 use std::fmt;
 use std::io::{self, Read};
+use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
@@ -608,10 +609,7 @@ fn send_once(
     max_redirects: u32,
     max_redirects_will_error: bool,
 ) -> io::Result<ureq::http::Response<ureq::Body>> {
-    if needs_thread(agent, url, max_redirects) {
-        check_thread(url)?;
-    }
-    match body {
+    let send = || match body {
         Some(body) => {
             let mut req = agent
                 .post(url)
@@ -636,8 +634,15 @@ fn send_once(
             }
             req.call()
         }
-    }
-    .map_err(|err| download_error(url, err))
+    };
+    let result = match needs_thread(agent, url, max_redirects) {
+        true => {
+            check_thread(url)?;
+            catch_no_thread(url, send)?
+        }
+        false => send(),
+    };
+    result.map_err(|err| download_error(url, err))
 }
 
 /// Whether ureq may look up the name of a host or a proxy on a new thread. It does so if
@@ -662,14 +667,33 @@ fn check_thread(url: &str) -> io::Result<()> {
             let _ = thread.join();
             Ok(())
         }
-        Err(err) => Err(io::Error::new(
-            err.kind(),
-            format!(
-                "unable to download '{}': the system allows no further thread: {err}",
-                redact_url(url)
-            ),
-        )),
+        Err(err) => Err(no_thread(url, err.kind(), &err.to_string())),
     }
+}
+
+fn no_thread(url: &str, kind: io::ErrorKind, reason: &str) -> io::Error {
+    io::Error::new(
+        kind,
+        format!(
+            "unable to download '{}': the system allows no further thread: {reason}",
+            redact_url(url)
+        ),
+    )
+}
+
+/// Run `send`, for which ureq may start a thread. The system can still refuse that one after
+/// [check_thread], and then the panic of [std::thread::spawn] is an error here.
+fn catch_no_thread<T>(url: &str, send: impl FnOnce() -> T) -> io::Result<T> {
+    // Nothing that `send` borrows is used again but the agent, which has no lock then.
+    std::panic::catch_unwind(AssertUnwindSafe(send)).or_else(|panic| {
+        let reason = panic
+            .downcast_ref::<String>()
+            .and_then(|text| text.strip_prefix("failed to spawn thread: "));
+        match reason {
+            Some(reason) => Err(no_thread(url, io::ErrorKind::WouldBlock, reason)),
+            None => std::panic::resume_unwind(panic),
+        }
+    })
 }
 
 fn request_retrying(
@@ -1555,6 +1579,26 @@ mod tests {
         let agent = new_agent(limits, RootCerts::WebPki, None).unwrap();
         assert_eq!(agent.config().timeouts().resolve, CONNECT);
         assert!(needs_thread(&agent, direct, 0));
+    }
+
+    #[test]
+    fn a_thread_that_is_refused_late_is_an_error() {
+        // What [std::thread::spawn] does then.
+        let spawn = |reason: &str| -> io::Result<u8> { Err(io::Error::other(reason.to_owned())) };
+        let refused = || spawn("no more").expect("failed to spawn thread");
+        let err = catch_no_thread("https://me:secret@a.example/a", refused).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+        let text = err.to_string();
+        assert!(text.contains("allows no further thread: "), "{text}");
+        assert!(
+            text.contains("no more") && !text.contains("secret"),
+            "{text}"
+        );
+        assert_eq!(catch_no_thread("https://a.example/a", || 1).unwrap(), 1);
+        // Any other panic is a bug, and goes on.
+        let other = || catch_no_thread("https://a.example/a", || -> u8 { panic!("a bug") });
+        let panic = std::panic::catch_unwind(other).unwrap_err();
+        assert_eq!(panic.downcast_ref(), Some(&"a bug"));
     }
 
     #[test]

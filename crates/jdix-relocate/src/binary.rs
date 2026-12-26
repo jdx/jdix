@@ -264,6 +264,7 @@ fn relocate(bytes: &mut [u8], paths: &Paths, report: &mut Report) -> io::Result<
     let text = !bytes.starts_with(b"\x7fELF")
         && !is_macho(bytes)
         && (is_relocatable_text(bytes) || is_nul_list(bytes) || info::is_info(bytes));
+    let foreign = cfg!(not(target_os = "macos")) && is_macho(bytes) && only_foreign(bytes, paths);
     let changed = if bytes.starts_with(b"\x7fELF") {
         rewrite_program(bytes, paths)?
     } else {
@@ -281,9 +282,16 @@ fn relocate(bytes: &mut [u8], paths: &Paths, report: &mut Report) -> io::Result<
         report.elf_files_changed += 1;
     } else if is_macho(bytes) {
         check_macho(bytes)?;
+        // Only macOS runs or signs an image. A project can have one in its
+        // sources, built on another machine. Its paths then lead to no object
+        // here, and they still must not reach the system's store. The image's
+        // signature no longer fits. An image that names an object of the
+        // closure can be a package for macOS, which must not lose its
+        // signature unnoticed, so signing fails for it, as for one that is
+        // cut off.
         return Ok(Rewritten {
             changed: true,
-            sign: true,
+            sign: !foreign || !is_whole(bytes),
             words: false,
             ..Rewritten::UNCHANGED
         });
@@ -303,6 +311,21 @@ fn rewrite_program(bytes: &mut [u8], paths: &Paths) -> io::Result<bool> {
     shared::check(&*bytes, paths)?;
     let split = split::rewrite(bytes, paths);
     Ok(paths.rewrite(bytes)? || split)
+}
+
+/// Whether no store reference in `bytes` has the hash part of an object of the
+/// closure, by which Nix counts references.
+fn only_foreign(bytes: &[u8], paths: &Paths) -> bool {
+    let mut offset = 0;
+    while let Some(range) = paths::next_reference(bytes, offset) {
+        offset = range.end;
+        if std::str::from_utf8(&bytes[range])
+            .map_or(true, |key| paths.with_hash_of(key).next().is_some())
+        {
+            return false;
+        }
+    }
+    true
 }
 
 /// Whether `bytes` is a list of strings with a NUL after each, as
@@ -1382,6 +1405,85 @@ fn check_slice(bytes: &[u8]) -> io::Result<Slice<'_>> {
         filetype: header.filetype(LittleEndian),
         entitlements,
     })
+}
+
+/// Whether everything that the load commands of each image that [check_macho]
+/// accepts place in the file is there. On macOS, codesign checks the image.
+fn is_whole(bytes: &[u8]) -> bool {
+    fn slices<A: FatArch>(bytes: &[u8]) -> bool {
+        MachOFatFile::<A>::parse(bytes).is_ok_and(|fat| {
+            (fat.arches().iter()).all(|arch| arch.data(bytes).is_ok_and(is_whole_slice))
+        })
+    }
+    match magic(bytes) {
+        Some(macho::FAT_MAGIC) => slices::<macho::FatArch32>(bytes),
+        Some(macho::FAT_MAGIC_64) => slices::<macho::FatArch64>(bytes),
+        _ => is_whole_slice(bytes),
+    }
+}
+
+fn is_whole_slice(bytes: &[u8]) -> bool {
+    use object::read::macho::{Section as _, Segment as _};
+    type Field = object::U32<LittleEndian>;
+    // A table of `count` entries of `size` bytes.
+    let table = |offset: Field, count: Field, size: u64| {
+        let start = u64::from(offset.get(LittleEndian));
+        (start, size * u64::from(count.get(LittleEndian)))
+    };
+    let inside = |(start, len): (u64, u64)| {
+        (start.checked_add(len)).is_some_and(|end| end <= bytes.len() as u64)
+    };
+    let whole = || -> object::Result<bool> {
+        let header = macho::MachHeader64::<LittleEndian>::parse(bytes, 0)?;
+        for command in header.load_commands(LittleEndian, bytes, 0)? {
+            let whole = match command?.variant()? {
+                LoadCommandVariant::Segment64(segment, sections) => {
+                    let segment_range = (
+                        segment.fileoff.get(LittleEndian),
+                        segment.filesize.get(LittleEndian),
+                    );
+                    // This refuses more sections than the command has.
+                    let sections = segment.sections(LittleEndian, sections)?;
+                    inside(segment_range)
+                        && sections.iter().all(|section| {
+                            // A dSYM file keeps the size of a section whose
+                            // bytes it leaves out, with offset 0.
+                            let offset = u64::from(section.offset(LittleEndian));
+                            let size = section.file_size(LittleEndian);
+                            (offset == 0 || size.is_none_or(|size| inside((offset, size))))
+                                && inside(table(section.reloff, section.nreloc, 8))
+                        })
+                }
+                LoadCommandVariant::Symtab(symbols) => {
+                    inside(table(symbols.symoff, symbols.nsyms, 16))
+                        && inside(table(symbols.stroff, symbols.strsize, 1))
+                }
+                LoadCommandVariant::Dysymtab(symbols) => {
+                    inside(table(symbols.indirectsymoff, symbols.nindirectsyms, 4))
+                        && inside(table(symbols.extreloff, symbols.nextrel, 8))
+                        && inside(table(symbols.locreloff, symbols.nlocrel, 8))
+                }
+                LoadCommandVariant::LinkeditData(data) => {
+                    inside(table(data.dataoff, data.datasize, 1))
+                }
+                LoadCommandVariant::DyldInfo(info) => [
+                    (info.rebase_off, info.rebase_size),
+                    (info.bind_off, info.bind_size),
+                    (info.weak_bind_off, info.weak_bind_size),
+                    (info.lazy_bind_off, info.lazy_bind_size),
+                    (info.export_off, info.export_size),
+                ]
+                .into_iter()
+                .all(|(offset, size)| inside(table(offset, size, 1))),
+                _ => true,
+            };
+            if !whole {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    };
+    whole().unwrap_or(false)
 }
 
 /// Run codesign on `paths`. Bundle executables are signed or verified

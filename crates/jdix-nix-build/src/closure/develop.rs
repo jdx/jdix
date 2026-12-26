@@ -256,7 +256,8 @@ pub(super) fn stage_with_transport<'a, T: CacheTransport>(
     super::validate_imported_outputs(&closure.imported_outputs)?;
 
     let mut cache = Cache {
-        imported_outputs: closure.imported_outputs.clone(),
+        expected: super::pins::Expected::new(closure, None),
+        refused: BTreeMap::new(),
         client,
         store,
         signed_store: store,

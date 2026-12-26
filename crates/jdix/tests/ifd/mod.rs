@@ -1103,7 +1103,7 @@ fn a_source_that_evaluation_reads_comes_from_the_cache_first() {
 }
 
 /// The files of the fixture's cache by the path in a URL, for [crate::inputs::serve_as].
-fn cache_files(fx: &Fixture) -> std::collections::BTreeMap<String, Vec<u8>> {
+pub(crate) fn cache_files(fx: &Fixture) -> std::collections::BTreeMap<String, Vec<u8>> {
     let mut files = std::collections::BTreeMap::new();
     for dir in ["", "nar/"] {
         for entry in fs::read_dir(fx.cache.join(dir)).unwrap() {
@@ -1286,6 +1286,46 @@ fn a_cache_that_fails_after_the_source_does_not_hide_it() {
         let (source, cache) = parts.unwrap_or_else(|| panic!("{log}"));
         assert!(source.contains("https://example.invalid/src"), "{log}");
         assert_eq!(cache.contains("hash mismatch"), complete, "{log}");
+    }
+}
+
+/// If the metadata already shows that the cache has something else, its archive is not asked
+/// for. The warning and the error are the same as for one that was downloaded.
+#[test]
+fn a_source_with_another_archive_in_the_cache_is_downloaded() {
+    for source in [true, false] {
+        let fx = Fixture::new();
+        read_downloaded_source(&fx);
+        let tree = |body: &[u8]| Node::File(body.to_vec(), true);
+        let nar = crate::support::nar(&tree(READ));
+        let hash = crate::support::nix32(&<sha2::Sha256 as sha2::Digest>::digest(nar));
+        edit(&fx, r#""flat""#, r#""recursive"; executable = true"#);
+        let flat = r#"builtins.hashString "sha256" "\"read\"\n""#;
+        edit(&fx, flat, &format!("\"{hash}\""));
+        fx.publish("src", &tree(b"1"), &fx.trusted);
+        let mut files = cache_files(&fx);
+        if source {
+            files.insert("/src".to_owned(), READ.to_vec());
+        }
+        let (out, requests) = eval_with_caches(&fx, files, "https://cache.invalid");
+        let log = stderr(&out);
+        assert_eq!(out.status.code(), Some(i32::from(!source)), "{log}");
+        assert_eq!(stdout(&out).trim_end(), ["", "named-read"][source as usize]);
+        let warned = log.matches("-src from the binary cache: ").count();
+        assert_eq!(warned, 1, "{log}");
+        assert!(log.contains("but its metadata has sha256-"), "{log}");
+        assert!(
+            !requests.iter().any(|path| path.starts_with("/nar/")),
+            "{requests:?}"
+        );
+        let error = log.split_once("error: ").map(|(_, error)| error);
+        assert_eq!(error.is_some(), !source, "{log}");
+        if let Some(error) = error {
+            let parts = error.split_once("the binary cache can't be used either: ");
+            let (source, cache) = parts.unwrap_or_else(|| panic!("{log}"));
+            assert!(source.contains("https://example.invalid/src"), "{log}");
+            assert!(cache.contains("but its metadata has sha256-"), "{log}");
+        }
     }
 }
 

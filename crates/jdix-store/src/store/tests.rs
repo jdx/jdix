@@ -5,7 +5,7 @@ use super::*;
 use base64::prelude::*;
 use ed25519_dalek::{Signer, SigningKey};
 use std::os::unix::fs::symlink;
-use std::sync::Barrier;
+use std::sync::{Arc, Barrier};
 
 mod compression;
 mod fingerprint;
@@ -107,6 +107,163 @@ impl Cache {
 
     fn install(&self, store: &Path) -> Result<Vec<Installed>, Error> {
         self.client.install(ROOT, store, |key| Ok(self.fetch(key)))
+    }
+}
+
+#[test]
+fn a_tree_check_refuses_an_object_before_it_is_published() {
+    let bytes = tree("bin", "bin");
+    let cache = Cache::new(&bytes, &bytes);
+    let refusing = cache.client.clone().with_tree_check(|path, tree| {
+        assert_eq!(path, ROOT);
+        assert!(tree.is_dir(), "{}", tree.display());
+        Err(io::Error::other("refused here"))
+    });
+    let install = |client: &Client, store: &Path, concurrent: bool| {
+        let fetch = |key: &str| Ok(cache.fetch(key));
+        let mut verified = VerifiedObjects::default();
+        let check = |_: &[crate::CachedObject]| Ok::<_, Error>(());
+        match concurrent {
+            true => client.install_verbatim_many_checked_after_concurrent(
+                &[ROOT],
+                store,
+                &mut verified,
+                4,
+                fetch,
+                check,
+            ),
+            false => client.install_verbatim_many_checked_after(
+                &[ROOT],
+                store,
+                &mut verified,
+                fetch,
+                check,
+            ),
+        }
+    };
+    for concurrent in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let store = temp.path().join("store");
+        let error = install(&refusing, &store, concurrent).unwrap_err();
+        assert!(
+            matches!(&error, Error::Store { path, source }
+                if path == ROOT && source.to_string() == "refused here"),
+            "{error}"
+        );
+        assert!(!store.join(&ROOT[PREFIX.len()..]).exists());
+        let stages = fs::read_dir(&store).unwrap();
+        assert_eq!(
+            stages
+                .filter(|e| is_stage_name(&e.as_ref().unwrap().file_name()))
+                .count(),
+            0
+        );
+        // One that is there already is not checked.
+        install(&cache.client, &store, concurrent).unwrap();
+        install(&refusing, &store, concurrent).unwrap();
+        // A replacement is, and the old one stays.
+        let path = store.join(&ROOT[PREFIX.len()..]);
+        let before = path.symlink_metadata().unwrap().ino();
+        let error = refusing.replace_damaged(&store, ROOT, |key| Ok(cache.fetch(key)));
+        assert!(error.unwrap_err().to_string().contains("refused here"));
+        assert_eq!(path.symlink_metadata().unwrap().ino(), before);
+        // A second check doesn't replace the first.
+        let both = refusing.clone().with_tree_check(|_, _| Ok(()));
+        let other = temp.path().join("other");
+        assert!(install(&both, &other, concurrent).is_err());
+    }
+}
+
+/// Concurrent installs check each object, with its own path and tree, before any object
+/// that needs it is published.
+#[test]
+fn a_tree_check_sees_every_object_of_a_concurrent_install() {
+    const DEP: &str = "/nix/store/11111111111111111111111111111111-dependency";
+    let root = tree("bin", "bin");
+    let dep = nar(&["(", "type", "regular", "contents", "dependency", ")"]);
+    let root = Cache::signed(ROOT, DEP, &root, &root);
+    let dep = Cache::signed(DEP, "", &dep, &dep);
+    let fetch = |key: &str| {
+        let is_root = root.info.contains(&format!("URL: {key}\n")) || key.starts_with("000");
+        Ok(if is_root { &root } else { &dep }.fetch(key))
+    };
+    for refused in [None, Some(ROOT), Some(DEP)] {
+        let temp = tempfile::tempdir().unwrap();
+        let store = temp.path().join("store");
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        // Both are checked at the same time, unless the second waits in vain.
+        let (log, both) = (seen.clone(), Arc::new(Barrier::new(2)));
+        let client = root.client.clone().with_tree_check(move |path, tree| {
+            both.wait();
+            let right = match path {
+                ROOT => fs::read(tree.join("bin"))? == b"data",
+                _ => fs::read(tree)? == b"dependency",
+            };
+            assert!(right, "{path}");
+            let thread = std::thread::current().id();
+            log.lock().unwrap().push((path.to_owned(), thread));
+            match refused == Some(path) {
+                true => Err(io::Error::other("refused here")),
+                false => Ok(()),
+            }
+        });
+        let result = client.install_verbatim_many_checked_after_concurrent(
+            &[ROOT],
+            &store,
+            &mut VerifiedObjects::default(),
+            4,
+            fetch,
+            |_| Ok::<_, Error>(()),
+        );
+        let mut seen = std::mem::take(&mut *seen.lock().unwrap());
+        seen.sort_by(|a, b| a.0.cmp(&b.0));
+        let paths: Vec<_> = seen.iter().map(|(path, _)| path.as_str()).collect();
+        assert_eq!(paths, [ROOT, DEP]);
+        assert_ne!(seen[0].1, seen[1].1);
+        let there = |path: &str| store.join(&path[PREFIX.len()..]).exists();
+        match refused {
+            None => {
+                assert_eq!(result.unwrap().len(), 2);
+                assert!(there(ROOT) && there(DEP));
+            }
+            Some(refused) => {
+                let error = result.unwrap_err();
+                assert!(
+                    matches!(&error, Error::Store { path, source }
+                        if path == refused && source.to_string() == "refused here"),
+                    "{error}"
+                );
+                assert!(!there(ROOT) && !there(refused));
+            }
+        }
+    }
+}
+
+#[test]
+fn a_narinfo_is_compared_with_the_object_that_is_there() {
+    const KEY: &str = "00000000000000000000000000000000.narinfo";
+    let (bytes, other) = (tree("bin", "bin"), tree("bin", "other"));
+    let cache = Cache::new(&bytes, &bytes);
+    let another = Cache::new(&other, &other);
+    let stranger = Cache::signed_by(ROOT, "", &bytes, &bytes, 8);
+    let temp = tempfile::tempdir().unwrap();
+    let store = temp.path().canonicalize().unwrap().join("store");
+    fs::DirBuilder::new().mode(0o700).create(&store).unwrap();
+    let check = |cache: &Cache, client: &Client| Present(&store).narinfo(client, KEY, &cache.info);
+    let missing = check(&cache, &cache.client).unwrap_err();
+    assert_eq!(missing.kind(), io::ErrorKind::NotFound);
+    let fetch = |key: &str| Ok(cache.fetch(key));
+    cache.client.install_verbatim(ROOT, &store, fetch).unwrap();
+    let path = store.join(NAME);
+    // With what the install recorded, and without.
+    for forget in [false, true] {
+        if forget {
+            forget_verbatim_fingerprints(&store).unwrap();
+        }
+        assert_eq!(check(&cache, &cache.client).unwrap(), path);
+        assert!(check(&another, &cache.client).is_err());
+        assert!(check(&stranger, &cache.client).is_err());
+        assert!(check(&stranger, &stranger.client).is_ok());
     }
 }
 
@@ -468,6 +625,7 @@ fn transferred_bytes_count_against_the_closure_budget() {
         check_root_reference: true,
         fingerprinted: false,
         deferred: None,
+        tree_check: None,
     };
     let size = cache.file.len() as u64;
     let mut fetch = |key: &str| Ok(cache.fetch(key));
@@ -697,6 +855,7 @@ fn file_and_directory_stages_match_the_final_path_length() {
                     check_root_reference: true,
                     fingerprinted: false,
                     deferred: None,
+                    tree_check: None,
                 },
                 len,
                 &mut vec![],
@@ -1544,6 +1703,7 @@ fn batched_verbatim_reused_dependent_waits_for_staged_dependency() {
         check_root_reference: true,
         fingerprinted: false,
         deferred: None,
+        tree_check: None,
     };
     let reused_hash = nix_hash(&Sha256::digest(&reused_bytes).into());
     install_archive(
@@ -1637,6 +1797,7 @@ fn dropping_staged_restores_sealed_dirs_before_cleanup() {
         check_root_reference: true,
         fingerprinted: false,
         deferred: None,
+        tree_check: None,
     };
     let hash = nix_hash(&Sha256::digest(&bytes).into());
     let expected = (bytes.len() as u64, hash.as_str());
@@ -2105,6 +2266,7 @@ fn concurrent_staging_enforces_transfer_budget() {
                     check_root_reference: true,
                     fingerprinted: false,
                     deferred: None,
+                    tree_check: None,
                 },
                 needs_fetch: true,
             }
@@ -2285,6 +2447,7 @@ fn staging_continues_while_a_batch_is_published() {
                     check_root_reference: true,
                     fingerprinted: false,
                     deferred: None,
+                    tree_check: None,
                 },
                 needs_fetch: true,
             }
@@ -2364,6 +2527,7 @@ fn staging_verifies_the_extracted_tree() {
         check_root_reference: true,
         fingerprinted: false,
         deferred: None,
+        tree_check: None,
     };
     let bytes = tree("bin", "bin");
     let other = tree("bin", "other");
@@ -2395,6 +2559,7 @@ fn staged_snapshots_share_a_budget() {
         check_root_reference: true,
         fingerprinted: false,
         deferred: None,
+        tree_check: None,
     };
     let bytes = tree("bin", "bin");
     let other = tree("bin", "other");

@@ -561,8 +561,7 @@ impl<'a, 's> Siblings<'a, 's> {
                 }
                 _ => return Ok(Err(unsupported())),
             }
-        } else if cache.probe(&path)? {
-            cache.install(&path)?;
+        } else if cache.probe(&path)? && cache.install_unless_refused(&path)? {
             match read_list(&cache.objects[&path].path) {
                 Ok(text) => (text, MirrorOrigin::Cached),
                 Err(_) => return Ok(Err(unsupported())),

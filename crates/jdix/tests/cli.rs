@@ -26,6 +26,7 @@ mod waiting;
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use support::{
     Fixture, HELLO, Node, UNTRUSTED, assert_failure, assert_success, fail_tree, hello_tree, stderr,
@@ -1447,8 +1448,267 @@ fn a_fixed_output_root_is_fetched_if_its_cache_entry_cannot_be_used() {
                     let path = stdout(&out);
                     assert_eq!(fs::read(path.trim_end()).unwrap(), b"", "{path}");
                 }
+                // The entry leaves nothing behind.
+                assert!(signed_objects(&fx, "-src").is_empty(), "{log}");
             }
         }
+    }
+}
+
+/// What the shared store and the metadata kept for offline use have of the store paths that
+/// end with `name`.
+fn signed_objects(fx: &Fixture, name: &str) -> Vec<PathBuf> {
+    let runtime = fx.root.join("runtime");
+    let entries = |dir: &str| fs::read_dir(runtime.join(dir)).into_iter().flatten();
+    let stored = entries("store").filter(|entry| {
+        let entry = entry.as_ref().unwrap().file_name();
+        entry.to_str().unwrap().ends_with(name)
+    });
+    let kept = entries("narinfos").filter(|entry| {
+        let text = fs::read_to_string(entry.as_ref().unwrap().path()).unwrap();
+        text.lines().next().unwrap().ends_with(name)
+    });
+    stored
+        .chain(kept)
+        .map(|entry| entry.unwrap().path())
+        .collect()
+}
+
+/// Packages `local`, which needs the download `src`, and `outer`, which needs `local`. The
+/// cache has `entry` for `src`.
+fn add_dependency(fx: &Fixture, shell: &[u8], entry: &[u8]) {
+    let tree = |body: &[u8]| Node::File(body.to_vec(), true);
+    let hash = support::nix32(&<sha2::Sha256 as sha2::Digest>::digest(support::nar(
+        &tree(b"right\n"),
+    )));
+    let directory = |name, node| Node::Dir(vec![(name, node)]);
+    let path = fx.flake.join("flake.nix");
+    let text = fs::read_to_string(&path).unwrap();
+    let packages = format!(
+        r#"      sh = mk "sh-${{hello.name}}" {{ }};
+      stdenv = mk "stdenv-${{hello.name}}" {{ shell = "${{sh}}/bin/sh"; }};
+      src = derivation {{
+        name = "${{hello.name}}-src";
+        inherit system;
+        builder = "/bin/sh";
+        __structuredAttrs = true;
+        urls = [ "https://example.invalid/src" ];
+        executable = true;
+        outputHashMode = "recursive";
+        outputHashAlgo = "sha256";
+        outputHash = "{hash}";
+      }};
+      local = derivation {{
+        name = "local-${{hello.name}}";
+        inherit system stdenv;
+        builder = "${{sh}}/bin/sh";
+        args = [ "-c" "IFS= read -r line < \"$1\"; printf '%s\\n' \"$line\" > \"$out\"" "_" "${{src}}" ];
+      }};
+      outer = derivation {{
+        name = "outer-${{hello.name}}";
+        inherit system stdenv;
+        builder = "${{sh}}/bin/sh";
+        args = [ "-c" "IFS= read -r line < \"$1\"; printf '%s\\n' \"$line\" > \"$out\"" "_" "${{local}}" ];
+      }};
+      fail = mk"#
+    );
+    let text = text.replacen("      fail = mk", &packages, 1).replacen(
+        "inherit hello fail;",
+        "inherit hello fail sh stdenv src local outer;",
+        1,
+    );
+    fs::write(&path, text).unwrap();
+    let program = directory("bin", directory("sh", tree(shell)));
+    fx.publish("sh", &program, &fx.trusted);
+    fx.publish("stdenv", &Node::Dir(vec![]), &fx.trusted);
+    fx.publish("src", &tree(entry), &fx.trusted);
+}
+
+/// The pin of an archive can be compared with the signed metadata. So a wrong entry for
+/// something that a build needs is not downloaded either, and its source is.
+#[test]
+fn a_dependency_is_fetched_if_its_cache_entry_is_not_what_it_pins() {
+    let Some(shell) = sandbox_shell() else {
+        return;
+    };
+    // The caches can also have a package that refers to the entry. It is built then, whether
+    // it is what the command asks for or something else needs it.
+    let users = [(false, "local"), (true, "local"), (true, "outer")];
+    for (entry, warnings) in [(&b"right\n"[..], 0), (b"wrong\n", 1)] {
+        for (source, (user, target)) in [true, false]
+            .into_iter()
+            .flat_map(|source| users.map(|user| (source, user)))
+        {
+            let fx = Fixture::new();
+            add_dependency(&fx, &shell, entry);
+            if user {
+                let paths = ["local", "src"].map(|name| fx.eval_raw(&format!(".#{name}.outPath")));
+                let local = Node::File(format!("{}\n", paths[1]).into_bytes(), false);
+                let references = [paths[1].as_str()];
+                let name = support::KEY_NAME;
+                support::publish_with(&fx.cache, &paths[0], &references, &local, &fx.trusted, name);
+            }
+            let ca = fx.base.join("ca.pem");
+            let files = source.then(|| ("/src".to_owned(), b"right\n".to_vec()));
+            let (proxy, requests) =
+                inputs::serve_as(&["example.invalid"], files.into_iter().collect(), &ca);
+            let mut jdix = fx.jdix();
+            jdix.env("SSL_CERT_FILE", &ca).env("https_proxy", &proxy);
+            let out = jdix
+                .args(["build", &format!(".#{target}")])
+                .output()
+                .unwrap();
+            let log = stderr(&out);
+            let built = warnings == 0 || source;
+            assert_eq!(out.status.code(), Some(i32::from(!built)), "{log}");
+            let warned = log.matches("-src from the binary cache: ").count();
+            assert_eq!(warned, warnings, "{log}");
+            let refused = log.matches("-directories from the binary cache: ").count();
+            assert_eq!(refused, usize::from(user) * warnings, "{log}");
+            assert_eq!(requests.lock().unwrap().is_empty(), warnings == 0, "{log}");
+            if warnings == 1 {
+                assert!(log.contains("but its metadata has sha256-"), "{log}");
+                assert!(signed_objects(&fx, "-src").is_empty(), "{log}");
+            }
+            if built {
+                let got = fs::read_to_string(stdout(&out).trim_end()).unwrap();
+                // Relocation gives a path another root.
+                let cached = user && warnings == 0;
+                assert_eq!(got == "right\n", !cached, "{got}");
+            }
+        }
+    }
+}
+
+/// The store can have the right output from before. A wrong entry leaves it and its metadata
+/// alone, so that it can still be used offline.
+#[test]
+fn a_wrong_cache_entry_does_not_replace_the_metadata_of_the_right_one() {
+    let Some(shell) = sandbox_shell() else {
+        return;
+    };
+    let fx = Fixture::new();
+    add_dependency(&fx, &shell, b"right\n");
+    let src = fx.eval_raw(".#src.outPath");
+    let build = |source: bool| {
+        // Another derivation of `local`, with the same `src`.
+        let path = fx.flake.join("flake.nix");
+        let text = fs::read_to_string(&path).unwrap();
+        fs::write(&path, text.replacen("\"local-", "\"local-a", 1)).unwrap();
+        let ca = fx.base.join("ca.pem");
+        let files = source.then(|| ("/src".to_owned(), b"right\n".to_vec()));
+        let files = files.into_iter().collect();
+        let (proxy, _) = inputs::serve_as(&["example.invalid"], files, &ca);
+        let mut jdix = fx.jdix();
+        jdix.env("SSL_CERT_FILE", &ca).env("https_proxy", &proxy);
+        let out = jdix.args(["build", ".#local"]).output().unwrap();
+        assert_success(&out);
+        assert_eq!(fs::read(stdout(&out).trim_end()).unwrap(), b"right\n");
+        stderr(&out)
+    };
+    build(false);
+    let kept = signed_objects(&fx, "-src");
+    assert_eq!(kept.len(), 2, "{kept:?}");
+    let narinfo = || {
+        let name = format!("{}.narinfo", &src["/nix/store/".len()..][..32]);
+        fs::read(fx.root.join("runtime/narinfos").join(name)).unwrap()
+    };
+    let right = narinfo();
+    fx.publish("src", &Node::File(b"wrong\n".to_vec(), true), &fx.trusted);
+    let log = build(true);
+    assert!(log.contains("-src from the binary cache: "), "{log}");
+    assert_eq!(narinfo(), right);
+}
+
+/// The same for another package that only the refused one refers to, of which the cache has
+/// another build by now. Nothing about that one is wrong but that it isn't installed.
+#[test]
+fn the_metadata_of_a_package_that_is_not_installed_is_not_kept() {
+    let Some(shell) = sandbox_shell() else {
+        return;
+    };
+    let fx = Fixture::new();
+    add_dependency(&fx, &shell, b"wrong\n");
+    let build = |target: &str| {
+        let ca = fx.base.join("ca.pem");
+        let files = [("/src".to_owned(), b"right\n".to_vec())];
+        let (proxy, _) = inputs::serve_as(&["example.invalid"], files.into(), &ca);
+        let mut jdix = fx.jdix();
+        jdix.env("SSL_CERT_FILE", &ca).env("https_proxy", &proxy);
+        let out = jdix.args(["build", target]).output().unwrap();
+        assert_success(&out);
+        stderr(&out)
+    };
+    let [other, src, local] = ["hello", "src", "local"].map(|name| fx.out_path(name));
+    fx.publish(
+        "hello",
+        &Node::File(b"one build\n".to_vec(), false),
+        &fx.trusted,
+    );
+    build(".#hello");
+    let name = format!("{}.narinfo", &other["/nix/store/".len()..][..32]);
+    let kept = fx.root.join("runtime/narinfos").join(name);
+    let right = fs::read(&kept).unwrap();
+
+    let file = |text: &str| Node::File(text.as_bytes().to_vec(), false);
+    let publish = |path: &str, references: &[&str], tree: &Node| {
+        support::publish_with(
+            &fx.cache,
+            path,
+            references,
+            tree,
+            &fx.trusted,
+            support::KEY_NAME,
+        );
+    };
+    publish(&other, &[], &file("another build\n"));
+    let mut references = [other.as_str(), src.as_str()];
+    references.sort_unstable();
+    publish(&local, &references, &file(&references.join("\n")));
+    let log = build(".#outer");
+    assert!(
+        log.contains("-directories from the binary cache: "),
+        "{log}"
+    );
+    assert!(fs::read(&kept).unwrap() == right);
+}
+
+/// Over the network, too, the archive of a refused dependency is not asked for.
+#[test]
+fn the_archive_of_a_refused_dependency_is_not_requested() {
+    let Some(shell) = sandbox_shell() else {
+        return;
+    };
+    for (entry, requested) in [(&b"right\n"[..], true), (b"wrong\n", false)] {
+        let fx = Fixture::new();
+        add_dependency(&fx, &shell, entry);
+        let src = fx.out_path("src");
+        let narinfo = format!("{}.narinfo", &src["/nix/store/".len()..][..32]);
+        let text = fs::read_to_string(fx.cache.join(&narinfo)).unwrap();
+        let archive = text.lines().find_map(|line| line.strip_prefix("URL: "));
+        let archive = format!("/{}", archive.unwrap());
+        let mut files = ifd::cache_files(&fx);
+        files.insert("/src".to_owned(), b"right\n".to_vec());
+        let ca = fx.base.join("ca.pem");
+        let hosts = ["example.invalid", "cache.invalid"];
+        let (proxy, requests) = inputs::serve_as(&hosts, files, &ca);
+        let public = support::base64(fx.trusted.verifying_key().as_bytes());
+        let config = format!(
+            "substituters = https://cache.invalid\ntrusted-public-keys = {}:{public}",
+            support::KEY_NAME
+        );
+        let mut jdix = fx.jdix();
+        jdix.env("SSL_CERT_FILE", &ca)
+            .env("https_proxy", &proxy)
+            .env("NIX_CONFIG", config);
+        let out = jdix.args(["build", ".#local"]).output().unwrap();
+        assert_success(&out);
+        assert_eq!(fs::read(stdout(&out).trim_end()).unwrap(), b"right\n");
+        let requests = requests.lock().unwrap();
+        let asked = |path: &str| requests.iter().any(|request| request == path);
+        assert!(asked(&format!("/{narinfo}")), "{requests:?}");
+        assert_eq!(asked(&archive), requested, "{requests:?}");
+        assert_eq!(asked("/src"), !requested, "{requests:?}");
     }
 }
 
@@ -1588,6 +1848,87 @@ fn a_failing_cache_is_asked_again_if_the_source_fails() {
             );
             assert_eq!(asked, 1 + 5, "{log}");
         }
+    }
+}
+
+/// Change every file below `dir` that has the contents `was`, and count them.
+fn damage_download(dir: &Path, was: &[u8]) -> usize {
+    let mut found = 0;
+    for entry in fs::read_dir(dir).unwrap() {
+        let entry = entry.unwrap();
+        let kind = entry.file_type().unwrap();
+        if kind.is_dir() {
+            found += damage_download(&entry.path(), was);
+        } else if kind.is_file() && fs::read(entry.path()).unwrap() == was {
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
+            fs::remove_file(entry.path()).unwrap();
+            fs::write(entry.path(), "damaged").unwrap();
+            found += 1;
+        }
+    }
+    found
+}
+
+/// The caches are given up if they fail for one download. Another one that they were not
+/// asked for yet, as there was an earlier download of it, still gets a request.
+#[test]
+fn a_damaged_download_can_come_from_a_cache_after_another_one_failed() {
+    for reads in [false, true] {
+        let fx = Fixture::new();
+        add_downloads(&fx, 2);
+        let flake = fx.flake.join("flake.nix");
+        let text = fs::read_to_string(&flake).unwrap();
+        let text = text
+            .replacen(
+                "      fail = mk",
+                "      user = mk \"user-${hello.name}-${builtins.readFile s1}\" { };\n      fail = mk",
+                1,
+            )
+            .replacen("inherit hello fail ", "inherit hello user fail ", 1);
+        fs::write(&flake, text).unwrap();
+        let ca = fx.base.join("ca.pem");
+        let mut files = BTreeMap::from([("/s1".to_owned(), b"s1".to_vec())]);
+        let hosts = ["example.invalid", "cache.invalid"];
+        let target = if reads { ".#user" } else { ".#s1" };
+        let first = if reads { "eval" } else { "build" };
+        let (proxy, _) = inputs::serve_as(&hosts, files.clone(), &ca);
+        let mut jdix = fx.jdix();
+        jdix.env("SSL_CERT_FILE", &ca).env("https_proxy", &proxy);
+        let attr = if reads { ".#user.outPath" } else { ".#s1" };
+        assert_success(&jdix.args([first, attr]).output().unwrap());
+        if reads {
+            fx.publish("user", &Node::File(b"user".to_vec(), false), &fx.trusted);
+        }
+        fx.publish("s1", &Node::File(b"s1".to_vec(), false), &fx.trusted);
+        let s0 = fx.out_path("s0");
+        assert!(damage_download(&fx.root.join("local"), b"s1") > 0);
+
+        let narinfo = format!("/{}.narinfo", &s0["/nix/store/".len()..][..32]);
+        files.clear();
+        files.insert(narinfo, b"status: 503".to_vec());
+        let (proxy, _) = inputs::serve_as(&hosts, files, &ca);
+        let public = support::base64(fx.trusted.verifying_key().as_bytes());
+        let config = format!(
+            "substituters = https://cache.invalid file://{}\ntrusted-public-keys = {}:{public}",
+            fx.cache.display(),
+            support::KEY_NAME
+        );
+        let mut jdix = fx.jdix();
+        jdix.env("SSL_CERT_FILE", &ca)
+            .env("https_proxy", &proxy)
+            .env("NIX_CONFIG", config);
+        let out = jdix
+            .args(["build", "--keep-going", ".#s0", target])
+            .output()
+            .unwrap();
+        let log = stderr(&out);
+        // The first one has no source and no cache.
+        assert_eq!(out.status.code(), Some(1), "{log}");
+        assert!(log.contains("https://example.invalid/s0"), "{log}");
+        let path = stdout(&out);
+        assert_eq!(path.lines().count(), 1, "{log}");
+        let got = fs::read_to_string(path.trim_end()).unwrap();
+        assert_eq!(got, if reads { "user" } else { "s1" });
     }
 }
 

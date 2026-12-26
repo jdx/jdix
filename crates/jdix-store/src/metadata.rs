@@ -2,6 +2,13 @@ use crate::{Client, Compression, Error, Object};
 use base64::prelude::*;
 use ed25519_dalek::{Signature, VerifyingKey};
 use std::collections::HashMap;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use std::{
+    io,
+    panic::{RefUnwindSafe, UnwindSafe},
+    path::Path,
+    sync::Arc,
+};
 
 pub(crate) const PREFIX: &str = "/nix/store/";
 pub(crate) const ALPHABET: &[u8; 32] = b"0123456789abcdfghijklmnpqrsvwxyz";
@@ -90,7 +97,48 @@ impl Client {
             .iter()
             .map(|public_key| parse_key(public_key))
             .collect::<Result<_, _>>()?;
-        Ok(Self { keys })
+        Ok(Self::from_keys(keys))
+    }
+
+    fn from_keys(keys: Vec<(String, VerifyingKey)>) -> Self {
+        Self {
+            keys,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            tree_check: None,
+        }
+    }
+
+    /// Also pass the store path and the tree of each object that an install
+    /// downloads to `check`, after the tree matched its signed NAR and before
+    /// anything is published. If it returns an error, the object is not
+    /// installed, and [Error::Store] has that error as its source. Objects
+    /// that are in the store already are not checked. Installs can run `check`
+    /// on several threads. The same goes for the download of
+    /// `Client::replace_damaged`. A client that has a check already runs that
+    /// first, and then this one.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub fn with_tree_check(
+        mut self,
+        check: impl Fn(&str, &Path) -> io::Result<()>
+        + Send
+        + Sync
+        + UnwindSafe
+        + RefUnwindSafe
+        + 'static,
+    ) -> Self {
+        self.tree_check = Some(match self.tree_check.take() {
+            Some(first) => Arc::new(move |path: &str, tree: &Path| {
+                first(path, tree)?;
+                check(path, tree)
+            }),
+            None => Arc::new(check),
+        });
+        self
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) fn tree_check(&self) -> Option<&crate::TreeCheck> {
+        self.tree_check.as_deref()
     }
 
     fn verifies(&self, fingerprint: &str, sig: &str) -> bool {
@@ -151,7 +199,7 @@ impl Client {
     /// store recorded after it was authenticated, and only to register a
     /// root against: a root retains an object and authorizes nothing.
     pub(crate) fn parse_recorded(path: &str, text: &str) -> Result<Object, &'static str> {
-        Self { keys: Vec::new() }.parse_with(path, text, false)
+        Self::from_keys(Vec::new()).parse_with(path, text, false)
     }
 
     fn parse_with(&self, path: &str, text: &str, verify: bool) -> Result<Object, &'static str> {

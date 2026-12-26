@@ -285,9 +285,9 @@ impl<'a> Imports<'a> {
                 )
             })
         };
-        let done = |substituter: Substituter, planned: bool| {
-            if planned {
-                substituter.keep_narinfos(&*session.report);
+        let done = |substituter: Substituter, recorded: &Result<RecordedPlan>| {
+            if let Ok(recorded) = recorded {
+                substituter.keep_narinfos_of(recorded.plan(), &*session.report);
             }
             substituter.flush_debug(&*session.report);
         };
@@ -301,6 +301,7 @@ impl<'a> Imports<'a> {
             crate::shared_inputs::note(work, recorded.plan().shared_inputs())?;
             recorded.take_finished(&session.finished.borrow().of(self.flake))?;
             crate::realise::warn_damaged(&*session.report, recorded.plan());
+            session.warn_refused_by(recorded.plan(), fixed.map(String::as_str));
             session.allow_evaluation_builds(self.flake, recorded.plan())?;
             let got = session.announce_reused(recorded.plan());
             let shared = Shared::new(build_name(work)?, recorded.plan());
@@ -341,11 +342,17 @@ impl<'a> Imports<'a> {
                 recorded = without;
             }
         }
-        // One cache can fail and another one have it.
-        if recorded.as_ref().is_ok_and(|found| !needs_source(found)) {
-            refused = None;
+        let refused_by = |recorded: &RecordedPlan| {
+            let refused = recorded.plan().refused_from_cache();
+            fixed.and_then(|logical| refused.get(logical).cloned())
+        };
+        match &recorded {
+            // One cache can fail and another one have it.
+            Ok(found) if !needs_source(found) => refused = None,
+            Ok(found) => refused = refused_by(found).or(refused),
+            Err(_) => {}
         }
-        done(substituter, recorded.is_ok());
+        done(substituter, &recorded);
         if let (Some(logical), Some(reason)) = (fixed, &refused) {
             session.warn_refused(logical, reason, !again || failure.new);
         }
@@ -357,15 +364,19 @@ impl<'a> Imports<'a> {
             // Its source failed too. So the caches get their usual attempts, but only once in
             // a session if they fail.
             (Err(err), refused) if here || refused.is_some() => {
-                if !again || session.failing.gave_up() {
+                if !here && (!again || session.failing.gave_up()) {
                     return Err(match refused {
                         Some(refused) => and_no_cache(err, &refused),
                         None => err,
                     });
                 }
-                let substituter = session.substituter();
+                let mut substituter = session.substituter();
+                if here {
+                    substituter.shortcut = fixed.and_then(|logical| session.last_attempt(logical));
+                }
+                let shortcut = substituter.shortcut.clone();
                 let recorded = plan(&substituter, None);
-                done(substituter, recorded.is_ok());
+                done(substituter, &recorded);
                 let recorded = match recorded {
                     Ok(recorded) => recorded,
                     Err(reason) => {
@@ -374,7 +385,11 @@ impl<'a> Imports<'a> {
                     }
                 };
                 if needs_source(&recorded) {
-                    return Err(err);
+                    let failure = || shortcut?.failure().reason;
+                    return Err(match refused_by(&recorded).or_else(failure) {
+                        Some(refused) => and_no_cache(err, &refused),
+                        None => err,
+                    });
                 }
                 execute(recorded).map_err(|cache| and_no_cache(err, &cache.to_string()))?
             }

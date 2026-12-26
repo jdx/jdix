@@ -2095,7 +2095,7 @@ impl Session {
         let fixed = is_fixed_output(closure, name);
         let mut refused = None;
         // Whether to ask the caches again if its source fails.
-        let mut again = false;
+        let mut again = Again::No;
         // What was built or downloaded here comes before any cache.
         let finished = fixed && substituted.is_none() && {
             let key = self.local_key(flake, closure, name)?;
@@ -2104,20 +2104,31 @@ impl Session {
                 || self.earlier(flake)?.may_have(&logical)
         };
         if finished {
-            again = true;
+            again = Again::First;
         } else if substituted.is_none() {
             let task = Task::start(format!("substituting {}", short_name(&logical)));
             let shortcut = match fixed {
                 true => self.shortcut(&logical),
                 false => None,
             };
-            let result = self.install_signed(closure, name, &runtime, &prefix, shortcut.clone());
+            let mut wrong = false;
+            let result = self.install_signed(
+                closure,
+                name,
+                &runtime,
+                &prefix,
+                shortcut.clone(),
+                &mut wrong,
+            );
             let failure = shortcut.map(|shortcut| shortcut.failure());
             let failure = failure.unwrap_or_default();
-            again = failure.reason.is_some();
+            if failure.reason.is_some() {
+                again = Again::Second;
+            }
             refused = failure.reason;
             substituted = match result {
-                Err(err) if fixed => {
+                // Whatever needs a wrong fixed output is built, with the right one.
+                Err(err) if fixed || wrong => {
                     refused = Some(err.to_string());
                     dir = Prefix::new(&self.root)?;
                     None
@@ -2126,7 +2137,7 @@ impl Session {
             };
             fresh = substituted.is_some();
             if let Some(reason) = refused.as_ref().filter(|_| !fresh) {
-                self.warn_refused(&logical, reason, !again || failure.new);
+                self.warn_refused(&logical, reason, again == Again::No || failure.new);
             }
             // A miss is not a failure: the build below takes over.
             task.finish();
@@ -2169,6 +2180,7 @@ impl Session {
         runtime: &Runtime,
         prefix: &Path,
         shortcut: Option<Shortcut>,
+        wrong: &mut bool,
     ) -> Result<Option<(Report, SubstitutionReceipt)>> {
         let substituter = Substituter {
             shortcut,
@@ -2184,6 +2196,7 @@ impl Session {
                 prefix,
                 |key| substituter.get(key),
             )
+            .inspect_err(|err| *wrong = matches!(err, BuildError::Fixed { .. }))
         });
         if result.is_ok() {
             substituter.keep_narinfos(&*self.report);
@@ -2210,33 +2223,55 @@ impl Session {
         Ok(path)
     }
 
-    /// The source of the fixed output `logical` failed. If `again`, give the caches their
-    /// usual attempts, but only once in a session if they fail. The error is why they
+    /// The source of the fixed output `logical` failed. If `again` says so, give the caches
+    /// their usual attempts, but only once in a session if they fail. The error is why they
     /// can't be used, at first `refused`. None if they just don't have it.
     fn substitute_after_all(
         &self,
         closure: &FlakeClosure,
         purpose: Purpose<'_>,
         logical: &str,
-        again: bool,
+        again: Again,
         refused: Option<String>,
     ) -> std::result::Result<Option<PathBuf>, String> {
-        if !again || self.failing.gave_up() {
-            return refused.map_or(Ok(None), Err);
-        }
+        let shortcut = match again {
+            Again::Second if !self.failing.gave_up() => None,
+            Again::First => self.last_attempt(logical),
+            _ => return refused.map_or(Ok(None), Err),
+        };
         let ask = || {
             let runtime = self.runtime(&format!("output:{logical}"))?;
             let dir = Prefix::new(&self.root)?;
-            let found =
-                self.install_signed(closure, purpose.output(), &runtime, &dir.path(), None)?;
+            let found = self.install_signed(
+                closure,
+                purpose.output(),
+                &runtime,
+                &dir.path(),
+                shortcut.clone(),
+                &mut false,
+            )?;
             found
                 .map(|found| self.keep_signed(purpose, logical, &runtime, dir, found))
                 .transpose()
         };
-        ask().map_err(|err| {
+        let found = ask().map_err(|err| {
             self.failing.give_up();
             err.to_string()
-        })
+        })?;
+        match shortcut.and_then(|shortcut| shortcut.failure().reason) {
+            Some(reason) if found.is_none() => Err(reason),
+            _ => Ok(found),
+        }
+    }
+
+    /// How to ask the caches for `logical` if they were not asked for it yet and its source
+    /// failed. None for the usual attempts. Once those failed in this session, each cache
+    /// that didn't fail gets one request.
+    pub(crate) fn last_attempt(&self, logical: &str) -> Option<Shortcut> {
+        self.failing
+            .gave_up()
+            .then(|| self.shortcut(logical))
+            .flatten()
     }
 
     /// How to ask the caches for a fixed output that was asked for itself.
@@ -2511,8 +2546,8 @@ impl Session {
                 },
             )
         });
-        if recorded.is_ok() {
-            substituter.keep_narinfos(&*self.report);
+        if let Ok(recorded) = &recorded {
+            substituter.keep_narinfos_of(recorded.plan(), &*self.report);
         }
         substituter.flush_debug(&*self.report);
         let mut recorded = recorded?;
@@ -2520,6 +2555,7 @@ impl Session {
         self.warn_skipped(flake, inputs);
         task.finish();
         warn_damaged(&*self.report, recorded.plan());
+        self.warn_refused_by(recorded.plan(), None);
         self.allow_builds(flake, recorded.plan())?;
         let got = self.announce_reused(recorded.plan());
         let shared = Shared::new(key, recorded.plan());
@@ -2558,6 +2594,16 @@ impl Session {
         match new {
             true => self.report.warn(&text),
             false => self.report.debug(&text),
+        }
+    }
+
+    /// [Self::warn_refused] for everything that `plan` doesn't take from the caches but
+    /// `except`, whose caller does that.
+    pub(crate) fn warn_refused_by(&self, plan: &ClosurePlan, except: Option<&str>) {
+        for (output, reason) in plan.refused_from_cache() {
+            if Some(output.as_str()) != except {
+                self.warn_refused(output, reason, true);
+            }
         }
     }
 
@@ -2843,6 +2889,17 @@ impl Session {
 }
 
 /// `err` of the source of a fixed output, with why no cache could be used instead.
+/// Whether the caches can be asked for a fixed output whose source failed.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Again {
+    /// They don't have it.
+    No,
+    /// They were not asked, as an earlier build seemed to have it.
+    First,
+    /// They failed.
+    Second,
+}
+
 pub(crate) fn and_no_cache(err: Error, reason: &str) -> Error {
     let reason = printable_text(reason);
     let and = |text: String| match text.contains('\n') {
@@ -2967,7 +3024,21 @@ impl Substituter {
     /// Keep the narinfos of the objects that were installed, for offline use.
     /// The caller holds the [Runtime]. A failure costs only that.
     pub(crate) fn keep_narinfos(&self, report: &dyn Reporter) {
-        let seen = std::mem::take(&mut *self.seen.lock().unwrap_or_else(PoisonError::into_inner));
+        self.keep_narinfos_but(&BTreeMap::new(), report);
+    }
+
+    /// [Self::keep_narinfos] after `plan`. What it refused stays out: the store can have
+    /// the right object from before, and the kept narinfo is for that one.
+    pub(crate) fn keep_narinfos_of(&self, plan: &ClosurePlan, report: &dyn Reporter) {
+        self.keep_narinfos_but(plan.refused_from_cache(), report);
+    }
+
+    fn keep_narinfos_but(&self, refused: &BTreeMap<String, String>, report: &dyn Reporter) {
+        let mut seen =
+            std::mem::take(&mut *self.seen.lock().unwrap_or_else(PoisonError::into_inner));
+        for key in refused.keys().filter_map(|path| narinfo_key(path)) {
+            seen.remove(&key);
+        }
         let seen = seen.iter().map(|(key, bytes)| (&**key, &**bytes));
         report_kept(self.narinfos.keep(&self.client, seen), report);
     }

@@ -40,6 +40,8 @@ pub use graph::{BuildCache, BuildGraph, MaxJobs};
 pub use native::AppProgram;
 pub use native::{LockedFlake, LockedFlakeBundle, StagedBuilder};
 use output_checks::OutputChecks;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) use references::decode_nix32;
 pub use relocated::{RelocatedBuildCache, RelocatedBuildGraph};
 pub use store::{LocalObject, StoreInputs, StoreOutput, StoreOutputs, StorePlan};
 

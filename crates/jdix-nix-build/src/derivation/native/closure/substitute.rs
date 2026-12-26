@@ -1,4 +1,5 @@
 use super::{STORE, lookup, output};
+use crate::closure::pins::{Expected, unwrap_refused};
 use crate::derivation::{check_name, store::private_dir};
 use crate::{BuildError, ClosurePlan};
 use BuildError::Invalid;
@@ -36,17 +37,23 @@ impl ClosurePlan {
         prefix: &Path,
         mut fetch: impl FnMut(&str) -> io::Result<R>,
     ) -> Result<Option<Report>, BuildError> {
+        let expected = Expected::new(closure, Some(name));
+        let client = expected.client(closure, client);
         Self::substitute_from_caches(
             closure,
             name,
             store,
             destination,
             prefix,
-            &mut [CacheSource::new(client, &mut fetch)],
+            &mut [CacheSource::new(&client, &mut fetch)],
         )
+        .map_err(unwrap_refused)
     }
 
     /// Like [Self::substitute], using explicitly trusted cache sources in order.
+    /// A pin of the output that the signed metadata can't show, such as the hash of
+    /// a single file, is checked only once the output is in the store, unlike with
+    /// [Self::substitute]. The caller can add [Client::with_tree_check].
     /// Only a definite narinfo miss advances to the next cache. The archive
     /// for each authenticated narinfo stays on that cache's transport.
     /// A conflict with an existing store object fails verification. Use a
@@ -79,14 +86,17 @@ impl ClosurePlan {
         prefix: &Path,
         fetch: impl Fn(&str) -> io::Result<R> + Sync,
     ) -> Result<Option<Report>, BuildError> {
+        let expected = Expected::new(closure, Some(name));
+        let client = expected.client(closure, client);
         Self::substitute_from_caches_concurrent(
             closure,
             name,
             store,
             destination,
             prefix,
-            &[SharedCacheSource::new(client, &fetch)],
+            &[SharedCacheSource::new(&client, &fetch)],
         )
+        .map_err(unwrap_refused)
     }
 
     /// Like [Self::substitute_from_caches], but fetches and verifies reachable
@@ -121,9 +131,10 @@ impl ClosurePlan {
         caches: &mut [CacheSource<'_, R>],
     ) -> Result<Option<Vec<StoreObject>>, BuildError> {
         let path = Self::prepare_substitution(closure, name, store, targets)?;
+        let expected = Expected::new(closure, Some(name));
         let Some(installed) =
             Client::install_verbatim_from_caches_checked(&path, store, caches, |objects| {
-                crate::closure::check_imports(&closure.imported_outputs, objects)
+                expected.check(objects)
             })?
         else {
             return Ok(None);
@@ -139,12 +150,13 @@ impl ClosurePlan {
         caches: &[SharedCacheSource<'_, R>],
     ) -> Result<Option<Vec<StoreObject>>, BuildError> {
         let path = Self::prepare_substitution(closure, name, store, targets)?;
+        let expected = Expected::new(closure, Some(name));
         let Some(installed) = Client::install_verbatim_from_caches_checked_concurrent(
             &path,
             store,
             caches,
             DEFAULT_CONCURRENCY,
-            |objects| crate::closure::check_imports(&closure.imported_outputs, objects),
+            |objects| expected.check(objects),
         )?
         else {
             return Ok(None);
