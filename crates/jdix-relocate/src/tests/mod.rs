@@ -34,6 +34,7 @@ mod nixpkgs;
 mod nul_list;
 mod ocaml;
 mod ocaml_archive;
+mod openssl_shim;
 mod phar;
 mod sealed;
 mod shared;

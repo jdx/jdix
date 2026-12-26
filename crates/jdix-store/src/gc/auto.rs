@@ -232,6 +232,9 @@ impl Registry {
     /// All registered roots (receipts, pins, active leases, applications,
     /// hard-linked prefixes, foreign/unverifiable trees, and unrecorded local
     /// outputs) plus any caller-supplied `external_roots` are preserved.
+    ///
+    /// In a store that may hold local outputs, the first run that has something
+    /// to remove takes longer: see [Self::reclaim].
     pub fn auto_reclaim<'a>(
         &self,
         client: &Client,

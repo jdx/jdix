@@ -1,7 +1,7 @@
 //! Read-only, bounded replay of an installed group from signed metadata.
 use super::{
     CacheSource, Client, Error, Installed, PREFIX, StoreLock, open_private, require_root,
-    resolve_caches, verify_inventory_object,
+    resolve_caches, unrecorded, verify_tree,
 };
 use std::{collections::BTreeMap, io, path::Path};
 
@@ -84,13 +84,24 @@ impl Client {
                 "missing installed library object",
             )));
         }
+        let known: BTreeMap<_, _> = records
+            .iter()
+            .map(|e| (e.object.store_path.clone(), e.object.references.clone()))
+            .collect();
+        let references = |name: &str, path: &str| {
+            let references = known.get(&format!("{PREFIX}{name}"));
+            let references = references.ok_or_else(|| unrecorded(name))?;
+            Ok(references.iter().any(|reference| reference == path))
+        };
         let mut objects = Vec::with_capacity(records.len());
         for record in records {
             let object = record.object;
-            verify_inventory_object(store, &object).map_err(|source| Error::Store {
-                path: object.store_path.clone(),
-                source,
-            })?;
+            crate::gc::linked(store, &object)
+                .and_then(|shared| verify_tree(store, &object, shared, &references))
+                .map_err(|source| Error::Store {
+                    path: object.store_path.clone(),
+                    source,
+                })?;
             objects.push(Installed {
                 path: store.join(&object.store_path[PREFIX.len()..]),
                 object,

@@ -34,8 +34,9 @@ evaluation's member list and interleaves cache walks across eligible roots.
 Only proposals with complete verified closures advance. Discovery fails
 if all candidates at either check fail. Pins from other flakes stay unchanged.
 Rehearsal and renewal verify every approved version, including history.
-If an old closure becomes unavailable or the catalog exceeds publication
-limits, renewal fails. Review the affected locks before explicitly removing
+If the cache no longer delivers an old closure, renewal leaves that tool out
+and [names it](#publish-or-pause). If the catalog exceeds publication limits,
+renewal fails. Review the affected locks before explicitly removing
 a version and rehearsing the revised set. Additional tools, outputs and historical
 pins stay in the proposed array for review. A new build of the same version
 needs manual review. Approved rows live in R2 as a content-addressed tree:
@@ -136,7 +137,7 @@ the numbers of the days before it.
 | Tools in 24 hours | Next step after | Needed first |
 |---|---|---|
 | 25 | 3 days with merged lists | |
-| 100 | 5 days with merged lists | main and `verify-macos` install only changed rows and a sample; an unavailable package no longer stops publishing |
+| 100 | 5 days with merged lists | main and `verify-macos` install only changed rows and a sample |
 | 250 | | a higher limit than 8,192 objects in `refresh.py`; the install jobs split over more machines; more time for the `recheck` job |
 
 The days count only if none of these stop rules was hit:
@@ -203,6 +204,20 @@ objects and 64 MiB of metadata in total, with a 64 KiB limit per file.
 Exceeding a limit or encountering conflicting names for one store
 hash stops renewal before publication. The Rust verifier still checks the
 full signed closure for each row and compares both captures before promotion.
+
+Renewal leaves out a row in two cases. The first is metadata of its closure
+that the cache does not deliver: it answers 404, or the network or the server
+fails three times in a row. The second is an Apple Silicon row that
+`verify-macos` cannot download, for the same reasons, or cannot install. The
+run's summary and its warnings name each such row with the reason. All rows of
+that tool on that system go together, so an older version never replaces the
+newest one. The rows stay approved, and the next renewal tries them again.
+
+Nothing is published if more than 1% of all rows would go. Any other failure
+stops renewal too, such as a wrong signature or hash, another HTTP status like
+403, an archive that jdix cannot unpack, or an object that disappears between
+the two captures. Renewal does not download Linux archives. Main's Buildkite
+build installs them, and renewal needs that build to have passed.
 
 Only the `nix-index` environment on the `main` branch holds the base64
 Ed25519 seed and the R2 credentials for `mise-nix-index`. The Rust signer

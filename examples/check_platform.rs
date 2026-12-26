@@ -13,7 +13,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod native {
     use jdix_index::Resolution;
-    use jdix_lib::nix::{Client, install};
+    use jdix_lib::nix::{Client, InstallError, install};
     use std::collections::VecDeque;
     use std::env;
     use std::fs::{self, File};
@@ -61,6 +61,8 @@ mod native {
                 "10",
                 "--max-time",
                 "120",
+                "--retry",
+                "2",
             ])
             .arg("--max-filesize")
             .arg(limit.to_string())
@@ -69,13 +71,32 @@ mod native {
             .arg(format!("https://cache.nixos.org/{key}"))
             .output()?;
         if !response.status.success() || response.stdout != b"200" {
-            return Err(io::Error::other(format!(
+            let error = format!(
                 "cache request failed (HTTP {}): {}",
                 String::from_utf8_lossy(&response.stdout),
                 String::from_utf8_lossy(&response.stderr).trim()
-            )));
+            );
+            return Err(if not_delivered(response.status.code(), &response.stdout) {
+                io::Error::other(NotDelivered(error))
+            } else {
+                io::Error::other(error)
+            });
         }
         Ok(file)
+    }
+
+    /// Whether curl's exit code and the HTTP status mean that the object is
+    /// absent or the network or server failed. An answer that refuses the
+    /// request, a file over the limit or a local error does not count.
+    fn not_delivered(exit: Option<i32>, http: &[u8]) -> bool {
+        match exit {
+            // No address, connection or TLS session, a partial file, a
+            // timeout, an empty answer, or a failed transfer.
+            Some(6 | 7 | 18 | 28 | 35 | 52 | 55 | 56 | 92) => true,
+            // --fail reports statuses from 400 on.
+            Some(22) => http == b"404" || http.first() == Some(&b'5'),
+            _ => false,
+        }
     }
 
     // Reuse only transport bytes, never a verification result. install still
@@ -274,7 +295,8 @@ mod native {
                 .env_clear()
                 .args(["--verify", "--strict", "--all-architectures"])
                 .arg(&bin)
-                .status()?
+                .status()
+                .map_err(|error| CannotCheck(format!("cannot run codesign: {error}")))?
                 .success()
         {
             return Err("invalid installed Mach-O signature".into());
@@ -304,11 +326,69 @@ mod native {
         }
     }
 
+    /// The cache did not deliver an object. Says nothing about its bytes.
+    #[derive(Debug, thiserror::Error)]
+    #[error("{0}")]
+    struct NotDelivered(String);
+
+    /// A failure that concerns one row alone: the cache does not deliver it,
+    /// or it cannot be installed here. A publisher can leave such a row out.
+    /// Everything else, such as a wrong signature or hash, has no such mark.
+    #[derive(Debug, thiserror::Error)]
+    #[error("{0}")]
+    struct Unusable(String);
+
+    /// The check itself could not run, which says nothing about the package.
+    #[derive(Debug, thiserror::Error)]
+    #[error("{0}")]
+    struct CannotCheck(String);
+
+    fn refused(error: Box<dyn std::error::Error>) -> Box<dyn std::error::Error> {
+        if error.is::<CannotCheck>() {
+            error
+        } else {
+            Unusable(error.to_string()).into()
+        }
+    }
+
+    fn installation(error: InstallError) -> Box<dyn std::error::Error> {
+        use jdix_store::Error::{Fetch, Store};
+
+        let unusable = match &error {
+            // A failed archive download is a Store error, as is a wrong hash.
+            // Only the type of the source tells them apart.
+            InstallError::Cache(Fetch { source, .. } | Store { source, .. }) => source
+                .get_ref()
+                .is_some_and(|source| source.is::<NotDelivered>()),
+            InstallError::Cache(_) => false,
+            InstallError::Local(_) => true,
+        };
+        if unusable {
+            Unusable(error.to_string()).into()
+        } else {
+            error.into()
+        }
+    }
+
     /// What checking one row printed, and why it failed if it did.
     #[derive(Debug)]
     struct Outcome {
         log: String,
         error: Option<String>,
+        /// The error is [Unusable].
+        unusable: bool,
+    }
+
+    /// Name the failed rows for a publisher, only if it can leave out each one.
+    fn write_unusable(path: &Path, failed: &[(Resolution, String, bool)]) -> Result<()> {
+        if failed.iter().any(|(_, _, unusable)| !unusable) {
+            return Ok(());
+        }
+        let rows: Vec<_> = failed
+            .iter()
+            .map(|(row, reason, _)| serde_json::json!({"row": row, "reason": reason}))
+            .collect();
+        Ok(fs::write(path, serde_json::to_vec(&rows)?)?)
     }
 
     /// Keep batches at STORE_BATCH on large runs for store reuse, and shrink
@@ -446,9 +526,9 @@ mod native {
                 let mut log = String::new();
                 // install leaves verified upstream objects reusable on error,
                 // so the batch's later rows still share this store.
-                let error = verify(row, &store, &prefix, &mut log)
-                    .err()
-                    .map(|error| error.to_string());
+                let error = verify(row, &store, &prefix, &mut log).err();
+                let unusable = error.as_ref().is_some_and(|error| error.is::<Unusable>());
+                let error = error.map(|error| error.to_string());
                 // Relocation seals each object tree read-only. remove_tree
                 // restores access only to directories inside the prefix and
                 // unlinks package symlinks without following them. It accepts
@@ -456,7 +536,12 @@ mod native {
                 fs::symlink_metadata(&prefix).map_err(fatal)?;
                 jdix_relocate::remove_tree(&prefix).map_err(fatal)?;
                 // The receiver only goes away once every worker has returned.
-                let _ = send.send((batch * queue.stride + offset, Outcome { log, error }));
+                let outcome = Outcome {
+                    log,
+                    error,
+                    unusable,
+                };
+                let _ = send.send((batch * queue.stride + offset, outcome));
             }
             remove_store(&store).map_err(fatal)?;
         }
@@ -535,14 +620,15 @@ mod native {
                 let report = install(&client, &row.store_path, store, prefix, |key| match cache {
                     Some(dir) => File::open(dir.join(key)),
                     None => downloads.fetch(key, || download(work, key)),
-                })?;
+                })
+                .map_err(installation)?;
                 let root = report.objects.first().ok_or("missing installed output")?;
                 // check_bin requires the executable to be relocated or to need
                 // no relocation at all, so other files may stay unchanged.
                 if root.source.store_path != row.store_path || root.path.parent() != Some(prefix) {
                     return Err("expected the pinned output".into());
                 }
-                check_bin(row, &root.path, prefix)?;
+                check_bin(row, &root.path, prefix).map_err(refused)?;
                 writeln!(
                     log,
                     "{} verified objects, {} ELF changed, {} Mach-O signed",
@@ -560,18 +646,21 @@ mod native {
             print!("{}", outcome.log);
             if let Some(error) = outcome.error {
                 println!("FAILED: {error}");
-                failed.push(format!(
-                    "{system} {}@{} ({}): {error}",
-                    row.tool, row.version, row.store_path
-                ));
+                failed.push((row.clone(), error, outcome.unusable));
             }
         });
         // List every failing row, even when a worker could not continue.
-        for failure in &failed {
-            eprintln!("FAILED {failure}");
+        for (row, error, _) in &failed {
+            eprintln!(
+                "FAILED {system} {}@{} ({}): {error}",
+                row.tool, row.version, row.store_path
+            );
         }
         result?;
         if !failed.is_empty() {
+            if checked == rows.len() {
+                write_unusable(&work.join("unusable.json"), &failed)?;
+            }
             return Err(format!("{} of {checked} approved outputs failed", failed.len()).into());
         }
         if checked != rows.len() {
@@ -812,6 +901,124 @@ mod native {
                 .collect();
             assert_eq!(failures, expected);
             assert!(work.path().read_dir()?.next().is_none());
+            Ok(())
+        }
+
+        // The install fixture is a fresh copy of a signed cache each time.
+        fn install_from(change: impl Fn(&Path)) -> Outcome {
+            // The installer needs a private, canonical parent.
+            let temp = tempfile::Builder::new()
+                .permissions(fs::Permissions::from_mode(0o700))
+                .tempdir()
+                .unwrap();
+            let work = temp.path().canonicalize().unwrap();
+            let cache = work.join("cache");
+            fs::create_dir(&cache).unwrap();
+            for file in fs::read_dir("tests/fixtures/jq-1.8.2/cache").unwrap() {
+                let file = file.unwrap();
+                if file.file_type().unwrap().is_file() {
+                    fs::copy(file.path(), cache.join(file.file_name())).unwrap();
+                }
+            }
+            change(&cache);
+            let client = Client::default();
+            let worker = || {
+                |row: &Resolution, store: &Path, prefix: &Path, _: &mut String| {
+                    install(&client, &row.store_path, store, prefix, |key| {
+                        File::open(cache.join(key))
+                            .map_err(|_| io::Error::other(NotDelivered(format!("no {key}"))))
+                    })
+                    .map_err(installation)?;
+                    Ok(())
+                }
+            };
+            let mut seen = None;
+            check_rows(&work, &[fixture()], 1, worker, |_, outcome| {
+                seen = Some(outcome);
+            })
+            .unwrap();
+            seen.unwrap()
+        }
+
+        #[test]
+        fn only_a_wrong_signature_or_hash_cannot_be_left_out() {
+            let root = fixture().store_path["/nix/store/".len()..][..32].to_owned() + ".narinfo";
+            let missing = install_from(|cache| fs::remove_file(cache.join(&root)).unwrap());
+            let error = missing.error.unwrap();
+            assert!(error.starts_with("cache request"), "{error}");
+            assert!(missing.unusable);
+            // The fixture holds the signed metadata but none of the archives.
+            let missing = install_from(|_| {});
+            let error = missing.error.unwrap();
+            assert!(error.contains(": no nar/"), "{error}");
+            assert!(missing.unusable);
+            let damaged = install_from(|cache| {
+                fs::create_dir(cache.join("nar")).unwrap();
+                for file in fs::read_dir(cache).unwrap() {
+                    let path = file.unwrap().path();
+                    if path.is_file() {
+                        let text = fs::read_to_string(path).unwrap();
+                        let url = text.lines().find_map(|line| line.strip_prefix("URL: "));
+                        fs::write(cache.join(url.unwrap()), b"damaged").unwrap();
+                    }
+                }
+            });
+            let error = damaged.error.unwrap();
+            assert!(!error.contains("no nar/"), "{error}");
+            assert!(!damaged.unusable, "{error}");
+            let forged = install_from(|cache| {
+                let path = cache.join(&root);
+                let text = fs::read_to_string(&path).unwrap();
+                fs::write(&path, text.replace("NarSize: ", "NarSize: 1")).unwrap();
+            });
+            let error = forged.error.unwrap();
+            assert!(error.contains("no valid trusted signature"), "{error}");
+            assert!(!forged.unusable);
+        }
+
+        #[test]
+        fn only_absence_and_transfer_failures_count_as_not_delivered() {
+            for (exit, http) in [(22, "404"), (22, "503"), (6, "000"), (28, "200")] {
+                assert!(not_delivered(Some(exit), http.as_bytes()), "{exit} {http}");
+            }
+            // Refused, redirected, too large, not written, wrong certificate.
+            for (exit, http) in [
+                (22, "403"),
+                (22, "429"),
+                (0, "302"),
+                (63, "200"),
+                (23, "200"),
+                (60, "000"),
+            ] {
+                assert!(!not_delivered(Some(exit), http.as_bytes()), "{exit} {http}");
+            }
+            assert!(!not_delivered(None, b"000"));
+        }
+
+        #[test]
+        fn a_wrong_hash_stops_and_a_refused_relocation_does_not() {
+            let store = |reason| jdix_store::Error::Store {
+                path: "/nix/store/x".into(),
+                source: io::Error::new(io::ErrorKind::InvalidData, reason),
+            };
+            assert!(!installation(store("SHA-256 mismatch").into()).is::<Unusable>());
+            assert!(!installation(jdix_store::Error::Limit.into()).is::<Unusable>());
+            assert!(!refused(CannotCheck("no codesign".into()).into()).is::<Unusable>());
+            assert!(refused("a script".into()).is::<Unusable>());
+            assert!(installation(io::Error::other("refused").into()).is::<Unusable>());
+        }
+
+        #[test]
+        fn names_the_failed_rows_only_if_each_can_be_left_out() -> Result<()> {
+            let work = tempfile::tempdir()?;
+            let file = work.path().join("unusable.json");
+            let row = fixture();
+            let failed = |unusable| (row.clone(), "why".to_owned(), unusable);
+            write_unusable(&file, &[failed(true), failed(false)])?;
+            assert!(!file.exists());
+            write_unusable(&file, &[failed(true)])?;
+            let written: serde_json::Value = serde_json::from_slice(&fs::read(&file)?)?;
+            assert_eq!(written, json!([{"row": row, "reason": "why"}]));
             Ok(())
         }
 

@@ -49,6 +49,19 @@ fn sync_directory(dir: &File) -> io::Result<()> {
     Ok(())
 }
 
+/// The references of the object `name` as its record has them, whose signature
+/// isn't checked here, or None without a record. The record of a local output
+/// that was replaced since doesn't count.
+pub(crate) fn references(store: &Path, name: &str) -> io::Result<Option<Vec<String>>> {
+    let registry = store.join(DIRECTORY);
+    let path = format!("{}{name}", metadata::PREFIX);
+    let object = match inventory::recorded(&registry.join(inventory::DIRECTORY), &path)? {
+        Some(object) => Some(object),
+        None => local::current(&registry, &path, &store.join(name).symlink_metadata()?)?,
+    };
+    Ok(object.map(|object| object.references))
+}
+
 // A cache key can identify only one name in a complete inventory. Compare
 // directory entries byte-for-byte even on case-insensitive filesystems.
 // Return absent names so callers can recognize later publication races.
@@ -617,7 +630,8 @@ impl Observation<'_> {
     /// signed object is checked, but only if something would be removed, in a
     /// store that may hold local outputs, and without hashing it again if it
     /// is unchanged since it last matched. An edited signed object can't be
-    /// told from an output, so what it names is kept too. The entry itself is
+    /// told from an output, so what it names is kept too, and everything if
+    /// that can't be read in another user's tree. The entry itself is
     /// left as it is: if nothing keeps it, it fails its check as a candidate.
     fn superseded<'a>(
         &self,
@@ -642,23 +656,49 @@ impl Observation<'_> {
             return Ok(named);
         }
         let registry = store.join(DIRECTORY);
+        // Only a store that is still admitted gets new fingerprints.
+        let admitted = crate::system::guard(store).is_ok();
         for entry in inventory.entries {
             let object = entry.object;
             if !inventory::has_record(&registry, &object.store_path)? {
                 continue;
             }
-            let Err(error) = store::verify_unchanged_object(store, object) else {
+            let checked = if admitted {
+                store::verify_unchanged_object(store, object)
+            } else {
+                store::verify_inventory_object(store, object)
+            };
+            let Err(error) = checked else {
                 continue;
             };
+            // Ownership decides before the contents, as above.
+            let unowned = owner_root(store, object)?;
             let path = store.join(&object.store_path[metadata::PREFIX.len()..]);
-            let references = match local::references(&path, &removable) {
-                Ok(references) if error.kind() == io::ErrorKind::InvalidData => references,
-                // Another user's tree, or one that hides its contents, is
-                // kept with its recorded references, as above.
-                Ok(references) if owner_root(store, object)?.is_some() => references,
-                Err(_) if owner_root(store, object)?.is_some() => continue,
-                Ok(_) => return Err(error),
-                Err(error) => return Err(error),
+            let references = match (local::references(&path, &removable), unowned) {
+                (Ok(references), Some(_)) => references,
+                (Ok(references), None) if error.kind() == io::ErrorKind::InvalidData => references,
+                (Ok(_), None) => return Err(error),
+                // Another user's tree, or one that hides its contents, must not
+                // fail every pass. But nobody knows what it needs.
+                (Err(_), Some(kind)) => {
+                    named.push(Root {
+                        kind,
+                        store_path: &object.store_path,
+                        nar_hash: &object.nar_hash,
+                    });
+                    removable.clone()
+                }
+                (Err(error), None) => {
+                    return Err(io::Error::new(
+                        error.kind(),
+                        format!(
+                            "{error}. Nothing was removed, because the file could name \
+                             something that is still needed. Make it readable for its owner, \
+                             or delete {} and install the package again",
+                            path.display()
+                        ),
+                    ));
+                }
             };
             for reference in references {
                 if reference.store_path != object.store_path {
@@ -798,7 +838,12 @@ impl Registry {
             };
             let (expected_name, expected) = encode(kind, object)?;
             if (!owned && name != expected_name.as_str()) || record != expected {
-                return Err(invalid("registered root disagrees with signed metadata"));
+                let kind = match kind {
+                    RootKind::Lease => "lease",
+                    RootKind::Pin => "pin",
+                    _ => "receipt",
+                };
+                return Err(other_contents(&self.store, kind, path));
             }
         }
         local::check_leases(&self.store.join(DIRECTORY), &mut lookup)?;
@@ -917,6 +962,24 @@ fn found_root(store: &Path, object: &Object) -> io::Result<Option<RootKind>> {
     }
     let linked = links::recorded(store, object)? && links::has_extra_links(store, object)?;
     Ok(linked.then_some(RootKind::Linked))
+}
+
+/// A registered `kind` of root names other contents or references for `path`
+/// than the object that `store` has or gets there.
+fn other_contents(store: &Path, kind: &str, path: &str) -> io::Error {
+    let entry = store.join(path.strip_prefix(metadata::PREFIX).unwrap_or(path));
+    let fix = match kind {
+        "lease" => "End the program that holds the lease and try again".to_owned(),
+        _ => format!(
+            "Only if somebody deleted the package it was made for by hand: delete {} and \
+             install that package again. Otherwise leave it as it is",
+            entry.display()
+        ),
+    };
+    invalid(format!(
+        "registered root disagrees with signed metadata: a {kind} holds {path} with other \
+         contents or references. {fix}"
+    ))
 }
 
 // The root that keeps an installed object this user does not wholly own,

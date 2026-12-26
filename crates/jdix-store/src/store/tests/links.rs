@@ -1,0 +1,338 @@
+//! Links into a dependency that lead to links there.
+use super::*;
+use crate::gc::Registry;
+use std::collections::BTreeSet;
+
+const A: &str = "11111111111111111111111111111111-a";
+const B: &str = "22222222222222222222222222222222-b";
+const C: &str = "33333333333333333333333333333333-c";
+
+/// Files and links, and links that are a whole object, in a store.
+fn store_of(entries: &[(String, &str)]) -> tempfile::TempDir {
+    let store = tempfile::tempdir().unwrap();
+    for (path, target) in entries {
+        let path = store.path().join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        match *target {
+            "" => fs::write(path, "data").unwrap(),
+            target => symlink(target, path).unwrap(),
+        }
+    }
+    store
+}
+
+/// Check a link to `path` from an object that only refers to [A], which refers
+/// to [B] and itself. [B] has no references.
+fn check(entries: &[(String, &str)], path: &str) -> io::Result<()> {
+    check_in(store_of(entries).path(), path)
+}
+
+fn check_in(store: &Path, path: &str) -> io::Result<()> {
+    let references = |name: &str, path: &str| match name {
+        A => Ok([A, B].contains(&&path[PREFIX.len()..])),
+        B => Ok(false),
+        _ => Err(super::super::unrecorded(name)),
+    };
+    nar::Links {
+        store,
+        dependencies: HashSet::from([A]),
+        references: &references,
+        max_nodes: crate::nar::MAX_NODES,
+        verbatim: false,
+        check_root_reference: true,
+        fingerprinted: false,
+        deferred: None,
+        tree_check: None,
+    }
+    .check_deferred(&BTreeSet::from([path.to_owned()]))
+}
+
+#[test]
+fn a_link_leads_on_only_within_the_references_of_each_dependency() {
+    let file = |path: &str| (path.to_owned(), "");
+    let up = format!("../../{B}");
+    let accepted = [
+        // As an absolute link is written, and as a relative one is.
+        format!("{up}/bin/x"),
+        format!("./{up}/bin/x"),
+        format!("{up}/./bin/./x"),
+        // A folder.
+        format!("{up}/bin"),
+        // Its own references name it.
+        format!("../../{A}/lib/y"),
+        "../lib/y".into(),
+        "./../lib/y".into(),
+        "y".into(),
+        "./y".into(),
+        "sub/z".into(),
+    ];
+    let refused = [
+        // Not among the references of the dependency.
+        format!("../../{C}/x"),
+        format!("./../../{C}/x"),
+        // Out of the object or the store, or not in the form of a store link.
+        "../..".into(),
+        "..".into(),
+        ".".into(),
+        "../lib/..".into(),
+        "../lib/.".into(),
+        "../../../x".into(),
+        "../../x".into(),
+        format!("../../../store/{B}/bin/x"),
+        format!("/nix/store/{B}/bin/x"),
+        "/etc/passwd".into(),
+        "/dev/null".into(),
+        "/etc/environment".into(),
+        "../../../../etc/environment".into(),
+        // `..` after a name, which could be a link.
+        "sub/../y".into(),
+        format!("{up}/bin/../bin/x"),
+        format!("{up}/../{B}/bin/x"),
+        // Odd spellings.
+        "y/".into(),
+        "sub//z".into(),
+        up.clone(),
+        format!("{up}/bin/."),
+        // Nothing there, a file as a folder, and a link as a folder.
+        "missing".into(),
+        format!("{up}/bin/missing"),
+        "y/z".into(),
+        "folder/z".into(),
+        format!("{up}/folder/x"),
+    ];
+    let targets = accepted.iter().map(|t| (t, true));
+    for (target, expected) in targets.chain(refused.iter().map(|t| (t, false))) {
+        let entries = [
+            (format!("{A}/bin/link"), target.as_str()),
+            file(&format!("{A}/bin/y")),
+            file(&format!("{A}/bin/sub/z")),
+            (format!("{A}/bin/folder"), "sub"),
+            file(&format!("{A}/lib/y")),
+            file(&format!("{B}/bin/x")),
+            (format!("{B}/folder"), "bin"),
+            file(&format!("{C}/x")),
+            file("x"),
+        ];
+        let result = check(&entries, &format!("{A}/bin/link"));
+        assert_eq!(result.is_ok(), expected, "{target}: {result:?}");
+    }
+
+    // A link as a folder on the way of the first path stays refused too.
+    let entries = [(format!("{A}/folder"), "bin"), file(&format!("{A}/bin/y"))];
+    assert!(check(&entries, &format!("{A}/folder/y")).is_err());
+    assert!(check(&entries, &format!("{A}/folder")).is_ok());
+
+    // A file beside the link can have a name in any bytes.
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        for (name, expected) in [
+            (&b"y\xff"[..], true),
+            (b"missing\xff", false),
+            (b"./y\xff", false),
+        ] {
+            let store = store_of(&[file(&format!("{A}/bin/y"))]);
+            let bin = store.path().join(A).join("bin");
+            fs::write(bin.join(std::ffi::OsStr::from_bytes(b"y\xff")), "data").unwrap();
+            symlink(std::ffi::OsStr::from_bytes(name), bin.join("link")).unwrap();
+            assert_eq!(
+                check_in(store.path(), &format!("{A}/bin/link")).is_ok(),
+                expected
+            );
+        }
+    }
+
+    // From the second object, only its own references count, not those of the
+    // first.
+    for (target, expected) in [("y", true), (&*format!("../../{A}/bin/y"), false)] {
+        let to_b = format!("../../{B}/bin/link");
+        let entries = [
+            (format!("{A}/bin/link"), to_b.as_str()),
+            file(&format!("{A}/bin/y")),
+            (format!("{B}/bin/link"), target),
+            file(&format!("{B}/bin/y")),
+        ];
+        let result = check(&entries, &format!("{A}/bin/link"));
+        assert_eq!(result.is_ok(), expected, "{target}: {result:?}");
+    }
+}
+
+#[test]
+fn a_chain_of_links_ends_after_seventeen_and_names_the_one_at_fault() {
+    let chain = |links: usize| {
+        let names: Vec<_> = (0..=links).map(|i| format!("l{i}")).collect();
+        let entries: Vec<_> = (0..=links)
+            .map(|i| {
+                let target = names.get(i + 1).map_or("", String::as_str);
+                (format!("{A}/{}", names[i]), target)
+            })
+            .collect();
+        check(&entries, &format!("{A}/l0"))
+    };
+    for links in [0, 1, 2, 17] {
+        chain(links).unwrap();
+    }
+    let error = chain(18).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        format!("more than 17 symlinks in a row, the next at {PREFIX}{A}/l17")
+    );
+
+    // Links that are a whole object count as well.
+    let whole = |links: usize| {
+        let names: Vec<_> = (0..=links).map(|i| format!("{i:0>32}-o")).collect();
+        let mut entries = vec![(A.to_owned(), names[0].as_str())];
+        for i in 0..links {
+            entries.push((names[i].clone(), names[i + 1].as_str()));
+        }
+        entries.push((names[links].clone(), ""));
+        check(&entries, A)
+    };
+    whole(16).unwrap();
+    assert!(
+        whole(17)
+            .unwrap_err()
+            .to_string()
+            .starts_with("more than 17")
+    );
+
+    let to_b = format!("../{B}/y");
+    let to_a = format!("../{A}/x");
+    for (case, entries, at) in [
+        ("itself", vec![(format!("{A}/x"), "x")], format!("{A}/x")),
+        (
+            "two in an object",
+            vec![(format!("{A}/x"), "y"), (format!("{A}/y"), "x")],
+            format!("{A}/x"),
+        ),
+        (
+            "whole objects",
+            vec![(A.to_owned(), B), (B.to_owned(), A)],
+            format!("{A}/x"),
+        ),
+    ] {
+        let error = check(&entries, &format!("{A}/x")).unwrap_err().to_string();
+        let expected = format!("symlinks go in a circle at {PREFIX}{at}");
+        assert_eq!(error, expected, "{case}");
+    }
+    // Two objects can't refer to each other.
+    let entries = [(format!("{A}/x"), &*to_b), (format!("{B}/y"), &*to_a)];
+    let error = check(&entries, &format!("{A}/x")).unwrap_err();
+    assert!(error.to_string().contains("unverified object"), "{error}");
+}
+
+#[test]
+fn a_record_of_a_replaced_local_output_gives_no_references() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = temp.path().join("store");
+    Registry::initialize(&store).unwrap();
+    let entry = store.join(A);
+    fs::write(&entry, B).unwrap();
+    fs::write(store.join(B), "").unwrap();
+    let hash = format!("sha256:{}", "0".repeat(52));
+    crate::gc::record_local(&store, &format!("{PREFIX}{A}"), (1, &hash), &[]).unwrap();
+    let references = || crate::gc::references(&store, A).unwrap();
+    assert_eq!(references(), Some(vec![format!("{PREFIX}{B}")]));
+
+    let new = temp.path().join("new");
+    fs::write(&new, C).unwrap();
+    fs::rename(new, &entry).unwrap();
+    assert_eq!(references(), None);
+}
+
+const THIRD: &str = "/nix/store/22222222222222222222222222222222-third";
+
+/// [ROOT] links into [DEP], and that link leads on into [THIRD], which only
+/// [DEP] refers to.
+fn chained(registry: &Registry, concurrent: bool) -> Vec<Object> {
+    let third = tree("file", ".");
+    let dep = tree("file", &format!("{THIRD}/file"));
+    let root = tree("bin", &format!("{DEP}/link"));
+    let caches = [
+        Cache::signed(ROOT, DEP, &root, &root),
+        Cache::signed(DEP, THIRD, &dep, &dep),
+        Cache::signed(THIRD, "", &third, &third),
+    ];
+    let fetch = |key: &str| {
+        let mut all = caches.iter();
+        let found = all.find(|cache| {
+            let name = cache.info.lines().next().unwrap();
+            name.contains(&format!("/{}", key.trim_end_matches(".narinfo")))
+                || cache.info.contains(&format!("URL: {key}\n"))
+        });
+        Ok(found.unwrap().fetch(key))
+    };
+    let client = &caches[0].client;
+    let installed = match concurrent {
+        false => registry.install(client, ROOT, fetch),
+        true => registry.install_concurrent(client, ROOT, 4, fetch),
+    };
+    let installed = installed.unwrap();
+    let objects = installed.objects().iter();
+    objects.map(|installed| installed.object.clone()).collect()
+}
+
+#[test]
+fn a_link_through_a_dependency_installs_and_later_changes_are_noticed() {
+    for concurrent in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let store = temp.path().join("store");
+        let registry = Registry::initialize(&store).unwrap();
+        registry.enable_links().unwrap();
+        let objects = chained(&registry, concurrent);
+        assert_eq!(fs::read(store.join(NAME).join("link")).unwrap(), b"data");
+        // Again, from the store.
+        assert_eq!(chained(&registry, concurrent), objects);
+        let find = |path: &str| objects.iter().find(|o| o.store_path == path).unwrap();
+        let (root, dep) = (find(ROOT), find(DEP));
+        let verify = |object| crate::store::verify_inventory_object(&store, object);
+        for object in &objects {
+            verify(object).unwrap();
+        }
+
+        // Without a record, which references the dependency has isn't known.
+        // The object that needs them isn't damaged, so repair keeps it.
+        let record = store
+            .join(".mise-pkg-roots-v1/narinfo-v1")
+            .join(format!("{}.narinfo", &DEP[PREFIX.len()..][..32]));
+        let kept = temp.path().join("kept");
+        fs::rename(&record, &kept).unwrap();
+        let text = fs::read_to_string(&kept).unwrap();
+        for damaged in [
+            None,
+            Some("damaged"),
+            Some(""),
+            Some(&text[..text.len() / 2]),
+        ] {
+            if let Some(damaged) = damaged {
+                fs::write(&record, damaged).unwrap();
+                fs::set_permissions(&record, fs::Permissions::from_mode(0o600)).unwrap();
+            }
+            for error in [
+                verify(root).unwrap_err(),
+                registry.repair(root).unwrap_err(),
+            ] {
+                assert_eq!(error.kind(), io::ErrorKind::Other, "{error}");
+                assert!(error.to_string().contains(DEP), "{error}");
+            }
+            assert!(store.join(NAME).join("bin").exists());
+        }
+        fs::rename(&kept, &record).unwrap();
+        verify(root).unwrap();
+
+        // The link in the middle now leads to another file that is there.
+        let folder = store.join(&DEP[PREFIX.len()..]);
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::remove_file(folder.join("link")).unwrap();
+        symlink("file", folder.join("link")).unwrap();
+        nar::normalize_mtime(&folder.join("link")).unwrap();
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o555)).unwrap();
+        nar::normalize_mtime(&folder).unwrap();
+        let error = verify(dep).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{error}");
+        for object in &objects {
+            let path = store.join(&object.store_path[PREFIX.len()..]);
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+    }
+}

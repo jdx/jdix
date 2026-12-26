@@ -321,7 +321,7 @@ def tools(review: Path, store: Path) -> set[str]:
         return {tool for bucket in listed for tool in bucket}
 
 
-def _cell(text: str) -> str:
+def cell(text: str) -> str:
     return re.sub(r"([\\`*_\[\]<>|])", r"\\\1", text)
 
 
@@ -340,7 +340,7 @@ def describe(changed) -> str:
         "| Tool | Before | After |",
         "|---|---|---|",
     ]
-    lines += [f"| {_cell(tool)} | {_link(old)} | {_link(new)} |" for tool, old, new in entries[:LISTED]]
+    lines += [f"| {cell(tool)} | {_link(old)} | {_link(new)} |" for tool, old, new in entries[:LISTED]]
     if len(entries) > LISTED:
         lines += ["", f"…and {len(entries) - LISTED} more tools."]
     return "\n".join(lines) + "\n"

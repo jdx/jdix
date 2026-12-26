@@ -126,7 +126,8 @@ pub(super) fn check_leases<'a>(
         if let Some(object) = lookup(path, RootKind::Lease)?
             && object.nar_hash != hash
         {
-            return Err(invalid("registered root disagrees with signed metadata"));
+            let store = registry.parent().unwrap_or(registry);
+            return Err(super::other_contents(store, "lease", path));
         }
     }
     Ok(())
@@ -176,7 +177,7 @@ fn scan_tree(path: &Path, known: &HashSet<Hash>) -> io::Result<BTreeSet<Hash>> {
         io::Error::new(
             error.kind(),
             format!(
-                "cannot scan local output {} for references: {error}",
+                "cannot read {} to find its references: {error}",
                 path.display()
             ),
         )
@@ -625,5 +626,14 @@ mod tests {
         assert_eq!(references(temp.path(), &[&object]).unwrap(), [&object]);
         fs::remove_file(temp.path().join("link")).unwrap();
         assert!(references(temp.path(), &[&object]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn only_the_system_store_can_hold_outputs_without_any_record() {
+        assert!(possible(Path::new("/nix/store")).unwrap());
+        let temp = tempfile::tempdir().unwrap();
+        assert!(!possible(temp.path()).unwrap());
+        fs::create_dir_all(temp.path().join(super::super::DIRECTORY).join(DIRECTORY)).unwrap();
+        assert!(possible(temp.path()).unwrap());
     }
 }
