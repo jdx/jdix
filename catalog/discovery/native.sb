@@ -25,3 +25,9 @@
     (subpath (param "WORK"))
     (literal "/dev/null"))
 (allow sysctl-read)
+; The rules of builds about other processes.
+(deny process-info*)
+(allow process-info* (target same-sandbox))
+(deny sysctl-read (sysctl-name-prefix "kern.proc"))
+(deny sysctl-read (sysctl-name-regex #"^net\..*pcb"))
+(deny iokit-get-properties (iokit-property "IOUserClientCreator"))

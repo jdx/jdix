@@ -66,13 +66,21 @@ pub(super) fn evaluate(
         .arg(format!("WORK={}", work.display()))
         .arg("-p")
         .arg(
-            r#"
+            r##"
             (version 1)
             (allow default)
             (deny network*)
             (deny file-write*)
             (allow file-write* (subpath (param "WORK")) (literal "/dev/null"))
-        "#,
+            ; The rules of builds about other processes.
+            (deny process-info* signal mach-priv-task-port system-sched)
+            (allow process-info* signal mach-priv-task-port system-sched
+                (target same-sandbox))
+            (deny mach-lookup (global-name "com.apple.sysmond"))
+            (deny sysctl-read (sysctl-name-prefix "kern.proc"))
+            (deny sysctl-read (sysctl-name-regex #"^net\..*pcb"))
+            (deny iokit-get-properties (iokit-property "IOUserClientCreator"))
+        "##,
         )
         .arg(&runtime.executable);
     let result = crate::run_nix(command, work, system, package, recursive);

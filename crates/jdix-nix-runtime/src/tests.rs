@@ -216,6 +216,45 @@ fn macos_sandbox_protects_source_and_allows_private_state() {
     assert!(!source.path().join("blocked").exists());
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_sandbox_shows_only_its_own_processes() {
+    use std::io::Read;
+
+    let source = tempfile::tempdir().unwrap();
+    for name in ["flake.nix", "flake.lock"] {
+        fs::write(source.path().join(name), "{}").unwrap();
+    }
+    let program = source.path().join("processes");
+    let compiled = Command::new("/usr/bin/cc")
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/processes.c"
+        ))
+        .arg("-o")
+        .arg(&program)
+        .status();
+    assert!(compiled.unwrap().success());
+    let mut outside = Command::new(&program)
+        .args(["wait", "jdix-test-word"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut ready = [0; 6];
+    let read = outside.stdout.as_mut().unwrap().read_exact(&mut ready);
+    fs::write(source.path().join("outside"), outside.id().to_string()).unwrap();
+    // In place of Nix. The error shows what it prints.
+    let runtime = NixRuntime::new(&program).unwrap();
+    let error = runtime.plan(source.path(), SYSTEM, "demo").unwrap_err();
+    outside.kill().unwrap();
+    outside.wait().unwrap();
+    read.unwrap();
+    let error = error.to_string();
+    let (_, shown) = error.split_once("): ").unwrap();
+    assert_eq!(shown, "child: arguments\nchild: path\nchild: details\ndone");
+}
+
 #[test]
 fn accepts_only_concrete_fixed_outputs_for_builtin_builders() {
     let mut doc = document();

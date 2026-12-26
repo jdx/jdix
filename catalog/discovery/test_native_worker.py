@@ -3,6 +3,7 @@
 import json
 from pathlib import Path
 import subprocess
+import sys
 import time
 from tempfile import TemporaryDirectory
 import unittest
@@ -323,6 +324,24 @@ class NativeWorker(unittest.TestCase):
         command = worker.sandbox("x86_64-linux", "checker", "cache", "work")
         self.assertIn("--unshare-all", command)
         self.assertIn("--clearenv", command)
+
+    @unittest.skipUnless(sys.platform == "darwin", "needs sandbox-exec")
+    def test_macos_sandbox_shows_only_its_own_processes(self):
+        root = self.root.resolve()
+        source = Path(worker.__file__).parents[2] / "crates/jdix-nix-runtime/tests/fixtures/processes.c"
+        work, checker = root / "work", root / "checker"
+        work.mkdir()
+        subprocess.run(["/usr/bin/cc", source, "-o", checker], check=True)
+        with subprocess.Popen([checker, "wait", "jdix-test-word"],
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE) as outside:
+            try:
+                self.assertEqual(outside.stdout.readline(), b"ready\n")
+                (work / "outside").write_text(str(outside.pid))
+                command = worker.sandbox("aarch64-darwin", checker, root, work)
+                shown = subprocess.run(command, cwd=work, env={}, capture_output=True, timeout=60).stderr
+            finally:
+                outside.kill()
+        self.assertEqual(shown, b"child: arguments\nchild: path\nchild: details\ndone\n")
 
     @patch.object(worker.platform, "system", return_value="Darwin")
     @patch.object(worker.platform, "machine", return_value="arm64")
