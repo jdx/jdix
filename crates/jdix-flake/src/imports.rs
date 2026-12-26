@@ -157,7 +157,7 @@ impl<'a> Imports<'a> {
             let first = local.join(format!("{PREFIX}{key}"));
             Error::msg(format!("{} and its copies are in use", first.display()))
         })?;
-        crate::realise::remove_tree(&work)?;
+        crate::old_builds::remove(root, &work)?;
         crate::fs::private_dir(&work)?;
         // As for a package: this shows that jdix made it.
         let store = work.join("store");
@@ -301,7 +301,7 @@ impl<'a> Imports<'a> {
             && crate::old_builds::is_replaceable(&dir)
             && !has_output(root, &dir)?
         {
-            crate::realise::remove_tree(&dir)?;
+            crate::old_builds::remove(root, &dir)?;
         }
         Ok(())
     }

@@ -516,6 +516,28 @@ pub(crate) fn is_replaceable(dir: &Path) -> bool {
     lock != Err(Errno::WOULDBLOCK) && (has_sign(&opened).unwrap_or(false) || is_empty())
 }
 
+/// Delete `dir`, which [is_replaceable], or do nothing if it is not there. It is renamed
+/// first: what is left after a kill is neither in the way nor taken for another program's,
+/// and the next collection deletes it, see [store::detach_prefix]. The caller holds the
+/// runtime lock.
+pub(crate) fn remove(root: &Path, dir: &Path) -> Result<()> {
+    let Some(opened) = open(dir)? else {
+        return Ok(());
+    };
+    // Held until it is deleted, so that no collection does that at the same time. Where
+    // locks don't work, none is needed, as in [is_replaceable].
+    if rustix::fs::flock(&opened, FlockOperation::NonBlockingLockExclusive)
+        == Err(Errno::WOULDBLOCK)
+    {
+        return Err(Error::msg(format!("{} is in use", dir.display())));
+    }
+    if let Some(detached) = store::detach_prefix(root, dir)? {
+        crate::share::step("detached an import");
+        remove_tree(&detached)?;
+    }
+    Ok(())
+}
+
 /// The opened directory `dir`, if jdix made it and so may write there.
 pub(crate) fn build(dir: &Path) -> Option<File> {
     let opened = open(dir).ok().flatten()?;
