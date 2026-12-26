@@ -8,7 +8,24 @@ mod mounts;
 /// Bytes available now, or `None` when the system does not say.
 #[cfg(target_os = "linux")]
 pub fn available() -> Option<u64> {
-    cgroup::available(meminfo(&std::fs::read_to_string("/proc/meminfo").ok()?)?)
+    let free = cgroup::available(meminfo(&std::fs::read_to_string("/proc/meminfo").ok()?)?)?;
+    Some(address_space().map_or(free, |left| free.min(left)))
+}
+
+/// What a limit such as `ulimit -v` leaves this process, or `None` without one.
+/// Each evaluation reserves much more address space than it uses.
+#[cfg(target_os = "linux")]
+fn address_space() -> Option<u64> {
+    let limit = rustix::process::getrlimit(rustix::process::Resource::As).current?;
+    let pages = statm(&std::fs::read_to_string("/proc/self/statm").ok()?)?;
+    let used = pages.saturating_mul(rustix::param::page_size() as u64);
+    Some(limit.saturating_sub(used))
+}
+
+/// The pages of address space that a process has.
+#[cfg(any(target_os = "linux", test))]
+fn statm(text: &str) -> Option<u64> {
+    text.split_ascii_whitespace().next()?.parse().ok()
 }
 
 /// Bytes available now, or `None` when the system does not say.
@@ -68,6 +85,12 @@ mod tests {
         let text = "MemTotal:  100 kB\nMemFree:  10 kB\nMemAvailable:   50 kB\n";
         assert_eq!(meminfo(text), Some(50 * 1024));
         assert_eq!(meminfo("MemTotal: 100 kB\n"), None);
+    }
+
+    #[test]
+    fn statm_starts_with_the_address_space() {
+        assert_eq!(statm("5421 830 512 7 0 901 0\n"), Some(5421));
+        assert_eq!(statm(""), None);
     }
 
     #[test]

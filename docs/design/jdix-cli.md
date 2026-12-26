@@ -1245,9 +1245,10 @@ only, and settings that cannot change evaluation (`warn-dirty`, `max-jobs`, `cor
 `keep-going`, `keep-outputs`, `keep-derivations`, timeouts, `fallback`, `log-lines` and
 the like) with a literal string, integer or boolean value. Those reach jdix's
 `ignores the flake configuration setting` warning without being evaluated. Settings that
-could change evaluation (`pure-eval`, `allow-import-from-derivation = true`,
-`allow-unsafe-native-code-during-evaluation` and any name not on the list) still fail
-it. This is about the flake that a command names. The `nixConfig` of its locked inputs is
+could change evaluation (`pure-eval`, `allow-unsafe-native-code-during-evaluation`
+and any name not on the list) still fail it. `allow-import-from-derivation` takes a
+literal `true` or `false`: jdix obeys a `false` without asking, because it only takes
+something away, and a `true` changes nothing. This is about the flake that a command names. The `nixConfig` of its locked inputs is
 ignored whatever it has, without a question or a warning, as in Nix 2.36.0. So is that of
 a flake that `builtins.getFlake` loads, but its values must be literals.
 
@@ -1329,8 +1330,9 @@ Measured with the differential suite and the recorded cases. Each one is listed 
 - `print-dev-env`: `LINENO` differs, `NIX_CFLAGS_COMPILE` keeps `-frandom-seed=out`
   where upstream has the output hash prefix, `dontAddDisableDepTrack` is missing and
   `noBrokenSymlinksHookInstalled` is extra. None of these changes the shell.
-- Dev shells are Linux-only in phase 1. On macOS, `print-dev-env` and `develop` report
-  an unsupported environment capture.
+- `NIX_STORE` of a dev shell is the directory with its inputs or, on Linux, jdix's root. It
+  is not exported, since Nix would use it as its store directory. On macOS, dev
+  shells with structured attributes, `passAsFile` or a reference graph are refused there.
 - A downloaded flake cannot name an absolute local path as an input, as
   [`flake lock` and `flake update`](#flake-lock-and-flake-update) describes. An absolute
   `path:` input of the user's own flake can be locked but not evaluated yet. Remote inputs

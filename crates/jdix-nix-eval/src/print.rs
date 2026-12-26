@@ -140,7 +140,7 @@ impl Printed {
     pub fn to_json(&self) -> Result<String, RenderError> {
         let containers = self.containers();
         let mut out = String::new();
-        self.json(&containers, &mut Vec::new(), &mut out)?;
+        self.json(&containers, &mut out)?;
         Ok(out)
     }
 
@@ -150,37 +150,47 @@ impl Printed {
     /// `cannot coerce an integer to a string: 42`. A path fails because
     /// Nix would copy it to the store.
     pub fn to_raw(&self) -> Result<String, RenderError> {
-        self.raw(&self.containers(), &mut Vec::new())
+        self.raw(&self.containers())
     }
 
-    fn raw<'p>(
-        &'p self,
-        containers: &[&'p Self],
-        open: &mut Vec<*const Self>,
-    ) -> Result<String, RenderError> {
-        match self {
-            Self::String(text) => Ok(text.clone()),
-            Self::Derivation {
-                out_path: Some(path),
-                ..
-            } => Ok(path.clone()),
-            Self::Repeated(index) => Self::target(*index, containers, open)?.raw(containers, open),
-            Self::Attrs(attrs) if attrs.contains_key("__toString") => Err(unsupported_hook()),
-            Self::Attrs(attrs) if attrs.contains_key("outPath") => {
-                open.push(self);
-                let raw = attrs["outPath"].raw(containers, open);
-                open.pop();
-                raw
-            }
-            Self::Path(_) => Err(RenderError(
-                "printing a path as raw output would copy it to the store, which is unsupported"
-                    .into(),
-            )),
-            Self::Error(message) => Err(RenderError(message.clone())),
-            other => Err(RenderError(format!(
-                "cannot coerce {} to a string: {other}",
-                other.type_name()
-            ))),
+    // Neither this nor [Self::json] recurses: what a repeated value names can
+    // hold another one, so together they go deeper than the value is nested.
+    fn raw<'p>(&'p self, containers: &[&'p Self]) -> Result<String, RenderError> {
+        let mut value = self;
+        let mut open = Vec::new();
+        loop {
+            value = match value {
+                Self::String(text) => return Ok(text.clone()),
+                Self::Derivation {
+                    out_path: Some(path),
+                    ..
+                } => return Ok(path.clone()),
+                Self::Repeated(index) => {
+                    let target = Self::target(*index, containers)?;
+                    not_open(target, open.iter().copied())?;
+                    target
+                }
+                Self::Attrs(attrs) if attrs.contains_key("__toString") => {
+                    return Err(unsupported_hook());
+                }
+                Self::Attrs(attrs) if attrs.contains_key("outPath") => {
+                    open.push(value);
+                    &attrs["outPath"]
+                }
+                Self::Path(_) => {
+                    return Err(RenderError(
+                        "printing a path as raw output would copy it to the store, which is unsupported"
+                            .into(),
+                    ));
+                }
+                Self::Error(message) => return Err(RenderError(message.clone())),
+                other => {
+                    return Err(RenderError(format!(
+                        "cannot coerce {} to a string: {other}",
+                        other.type_name()
+                    )));
+                }
+            };
         }
     }
 
@@ -222,91 +232,136 @@ impl Printed {
         out
     }
 
-    // The container a Repeated marker names. A cycle back to an enclosing
-    // value has no finite conversion.
-    fn target<'p>(
-        index: usize,
-        containers: &[&'p Self],
-        open: &[*const Self],
-    ) -> Result<&'p Self, RenderError> {
-        let target = *containers
-            .get(index)
-            .ok_or_else(|| RenderError("invalid repeated value".into()))?;
-        if open.contains(&std::ptr::from_ref(target)) {
-            return Err(RenderError("infinite recursion encountered".into()));
-        }
-        Ok(target)
+    // The container a Repeated marker names.
+    fn target<'p>(index: usize, containers: &[&'p Self]) -> Result<&'p Self, RenderError> {
+        let target = containers.get(index).copied();
+        target.ok_or_else(|| RenderError("invalid repeated value".into()))
     }
 
-    fn json<'p>(
-        &'p self,
-        containers: &[&'p Self],
-        open: &mut Vec<*const Self>,
-        out: &mut String,
-    ) -> Result<(), RenderError> {
-        match self {
-            Self::Null => out.push_str("null"),
-            Self::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
-            Self::Int(n) => out.push_str(&n.to_string()),
-            Self::Float(n) => out.push_str(&json_float(*n)),
-            Self::String(text) => json_string(out, text),
-            Self::Path(_) => {
-                return Err(RenderError(
-                    "converting a path to JSON would copy it to the store, which is unsupported"
-                        .into(),
-                ));
-            }
-            Self::Derivation {
-                out_path: Some(path),
-                ..
-            } => json_string(out, path),
-            Self::Derivation { out_path: None, .. } => {
-                return Err(RenderError("derivation without an outPath".into()));
-            }
-            Self::Lambda { .. } | Self::PrimOp => {
-                return Err(RenderError("cannot convert a function to JSON".into()));
-            }
-            Self::Thunk => return Err(RenderError("cannot convert a thunk to JSON".into())),
-            Self::Error(message) => return Err(RenderError(message.clone())),
-            Self::Repeated(index) => {
-                return Self::target(*index, containers, open)?.json(containers, open, out);
-            }
-            Self::Attrs(attrs) => {
-                if attrs.contains_key("__toString") {
-                    return Err(unsupported_hook());
+    fn json<'p>(&'p self, containers: &[&'p Self], out: &mut String) -> Result<(), RenderError> {
+        let mut open: Vec<Open<'p>> = Vec::new();
+        let mut value = self;
+        loop {
+            // A container opens here, and its members follow below.
+            match value {
+                Self::Null => out.push_str("null"),
+                Self::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+                Self::Int(n) => out.push_str(&n.to_string()),
+                Self::Float(n) => out.push_str(&json_float(*n)),
+                Self::String(text) => json_string(out, text),
+                Self::Path(_) => {
+                    return Err(RenderError(
+                        "converting a path to JSON would copy it to the store, which is unsupported"
+                            .into(),
+                    ));
                 }
-                open.push(self);
-                if let Some(path) = attrs.get("outPath") {
-                    path.json(containers, open, out)?;
-                } else {
-                    out.push('{');
-                    for (i, (name, value)) in attrs.iter().enumerate() {
-                        if i > 0 {
-                            out.push(',');
-                        }
-                        json_string(out, name);
-                        out.push(':');
-                        value.json(containers, open, out)?;
+                Self::Derivation {
+                    out_path: Some(path),
+                    ..
+                } => json_string(out, path),
+                Self::Derivation { out_path: None, .. } => {
+                    return Err(RenderError("derivation without an outPath".into()));
+                }
+                Self::Lambda { .. } | Self::PrimOp => {
+                    return Err(RenderError("cannot convert a function to JSON".into()));
+                }
+                Self::Thunk => return Err(RenderError("cannot convert a thunk to JSON".into())),
+                Self::Error(message) => return Err(RenderError(message.clone())),
+                Self::Repeated(index) => {
+                    let target = Self::target(*index, containers)?;
+                    not_open(target, open.iter().map(|open| open.value))?;
+                    value = target;
+                    continue;
+                }
+                Self::Attrs(attrs) => {
+                    if attrs.contains_key("__toString") {
+                        return Err(unsupported_hook());
                     }
+                    let rest = if let Some(path) = attrs.get("outPath") {
+                        Rest::Path(Some(path))
+                    } else {
+                        out.push('{');
+                        Rest::Attrs(attrs.iter())
+                    };
+                    let first = true;
+                    open.push(Open { value, rest, first });
+                }
+                Self::List(items) => {
+                    out.push('[');
+                    let rest = Rest::List(items.iter());
+                    let first = true;
+                    open.push(Open { value, rest, first });
+                }
+            }
+            // The next member of the innermost container that has one left.
+            value = loop {
+                let Some(last) = open.last_mut() else {
+                    return Ok(());
+                };
+                if let Some(next) = last.next(out) {
+                    break next;
+                }
+                open.pop();
+            };
+        }
+    }
+}
+
+/// A set or list that JSON is being written for.
+struct Open<'p> {
+    value: &'p Printed,
+    rest: Rest<'p>,
+    first: bool,
+}
+
+enum Rest<'p> {
+    /// The `outPath` that stands for the whole set.
+    Path(Option<&'p Printed>),
+    Attrs(std::collections::btree_map::Iter<'p, String, Printed>),
+    List(std::slice::Iter<'p, Printed>),
+}
+
+impl<'p> Open<'p> {
+    /// The next member, after what comes before it, or `None` after the end.
+    fn next(&mut self, out: &mut String) -> Option<&'p Printed> {
+        let comma = if std::mem::take(&mut self.first) {
+            ""
+        } else {
+            ","
+        };
+        match &mut self.rest {
+            Rest::Path(path) => path.take(),
+            Rest::Attrs(attrs) => {
+                let Some((name, value)) = attrs.next() else {
                     out.push('}');
-                }
-                open.pop();
+                    return None;
+                };
+                out.push_str(comma);
+                json_string(out, name);
+                out.push(':');
+                Some(value)
             }
-            Self::List(items) => {
-                open.push(self);
-                out.push('[');
-                for (i, item) in items.iter().enumerate() {
-                    if i > 0 {
-                        out.push(',');
-                    }
-                    item.json(containers, open, out)?;
-                }
-                out.push(']');
-                open.pop();
+            Rest::List(items) => {
+                let Some(item) = items.next() else {
+                    out.push(']');
+                    return None;
+                };
+                out.push_str(comma);
+                Some(item)
             }
         }
-        Ok(())
     }
+}
+
+// A cycle back to an enclosing value has no finite conversion.
+fn not_open<'p>(
+    target: &Printed,
+    mut open: impl Iterator<Item = &'p Printed>,
+) -> Result<(), RenderError> {
+    if open.any(|value| std::ptr::eq(value, target)) {
+        return Err(RenderError("infinite recursion encountered".into()));
+    }
+    Ok(())
 }
 
 fn unsupported_hook() -> RenderError {

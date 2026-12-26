@@ -53,11 +53,20 @@ fn scalar_cache_hints_and_paths_in_outputs_are_inert() {
 }
 
 #[test]
+fn a_flake_may_ask_for_the_default_of_import_from_derivation() {
+    for value in ["true", "false"] {
+        let flake = format!(
+            "{{ nixConfig.allow-import-from-derivation = {value}; outputs = {{ self }}: {{}}; }}"
+        );
+        assert_eq!(reconcile(&flake, LOCK).unwrap(), resolve(LOCK).unwrap());
+    }
+}
+
+#[test]
 fn config_cannot_evaluate_values_or_set_other_options() {
     for value in [
         r#"{ commit-lock-file-summary = ["text"]; }"#,
         r#"{ commit-lock-file-summary = "${throw "do not evaluate"}"; }"#,
-        r#"{ allow-import-from-derivation = true; }"#,
         r#"{ allow-import-from-derivation = "false"; }"#,
         r#"{ allow-import-from-derivation = !true; }"#,
         r#"{ warn-dirty = !false; }"#,

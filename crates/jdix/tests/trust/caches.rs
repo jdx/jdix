@@ -216,7 +216,6 @@ fn the_warning_names_no_values_that_would_be_refused() {
 
 /// A flake from the internet can't get a grant. Also when none of its caches can
 /// be used, it is told.
-#[cfg(target_os = "linux")]
 #[test]
 fn a_flake_from_the_internet_leaves_no_cache_out_silently() {
     let fx = Fixture::new();
@@ -311,7 +310,6 @@ fn the_variables_are_the_users_own() {
     assert_eq!(warning(&out), "");
 }
 
-#[cfg(target_os = "linux")]
 #[test]
 fn a_terminal_asks_only_about_what_the_user_does_not_have() {
     const QUESTION: &str = "Allow them for this project?";
@@ -348,7 +346,6 @@ fn a_terminal_asks_only_about_what_the_user_does_not_have() {
 
 /// `timeout` in a script gives its command a process group of its own. That one
 /// can't read from the terminal, so a question would stop it for good.
-#[cfg(target_os = "linux")]
 #[test]
 fn a_background_process_asks_nothing() {
     let fx = Fixture::new();

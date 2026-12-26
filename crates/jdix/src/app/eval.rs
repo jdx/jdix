@@ -88,10 +88,7 @@ fn attribute(
     request.apply = cmd.apply.as_deref();
     request.environment = environment;
     request.output = output(cmd);
-    let evaluated = flake
-        .snapshot
-        .evaluate_attribute(&inputs, &session.system(), request, Some(&fetches))
-        .map_err(|err| session.flake_error(&flake, err))?;
+    let evaluated = session.evaluate_attribute(&flake, &inputs, request, &fetches)?;
     session.warn_skipped(&flake, &inputs);
     Ok(evaluated.value)
 }

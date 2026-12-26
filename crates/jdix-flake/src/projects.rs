@@ -9,6 +9,7 @@
 //!
 //! The empty files `used-<digest>` beside it say when which output of which
 //! project last used the build: see [Usage].
+use crate::realise::OPENED;
 use crate::source::Flake;
 use crate::{Error, Reporter, Result};
 use jdix_nix_build::EarlierBuilds;
@@ -90,11 +91,15 @@ impl Usage {
     /// Note that the build in `work` is used now, if it is there. A failure,
     /// such as on a full disk, costs only the note.
     pub(crate) fn note(&self, work: &Path, report: &dyn Reporter) {
-        match self.try_note(work) {
-            Err(err) if err.kind() != io::ErrorKind::NotFound => {
-                report.debug(&format!("noting the use of {}: {err}", work.display()));
-            }
-            _ => {}
+        log(self.try_note(work), work, report);
+    }
+
+    /// Note that the development shell in the opened directory `dir`, at `work`, opened
+    /// now. Without [OPENED], a later shell doesn't replace an earlier one.
+    pub(crate) fn note_opened(&self, dir: &File, work: &Path, report: &dyn Reporter) {
+        let now = SystemTime::now();
+        for note in [OPENED, &self.note] {
+            log(date(dir, Path::new(note), now), work, report);
         }
     }
 
@@ -103,8 +108,19 @@ impl Usage {
     }
 }
 
-/// Note in the opened directory `work` that a collection found it in use at `now`, or found it then for the
-/// first time without a note of its use, as jdix 1.5 and earlier leave it.
+/// Say if noting the use of the build in `work` failed, unless it isn't there.
+fn log(noted: io::Result<()>, work: &Path, report: &dyn Reporter) {
+    match noted {
+        Err(err) if err.kind() != io::ErrorKind::NotFound => {
+            report.debug(&format!("noting the use of {}: {err}", work.display()));
+        }
+        _ => {}
+    }
+}
+
+/// Note in the opened directory `work` that a collection found it in use at `now`, or
+/// found it then for the first time without a note of its use, as jdix 1.5 and earlier
+/// leave it.
 pub(crate) fn see(work: &File, now: SystemTime) -> io::Result<()> {
     date(work, Path::new(SEEN), now)
 }
@@ -165,21 +181,25 @@ pub(crate) fn is_digest(text: &str) -> bool {
 }
 
 /// What the builds in `<root>/local` for the project of `flake` left, the
-/// newest first. The caller holds the runtime lock, as every build does.
-pub(crate) fn earlier(root: &Path, flake: &Flake) -> Result<EarlierBuilds> {
-    let Some(id) = id(flake) else {
-        return Ok(EarlierBuilds::default());
-    };
-    let mut builds: Vec<(SystemTime, PathBuf)> = Vec::new();
-    for entry in fs::read_dir(root.join("local")).map_err(Error::from)? {
-        let work = entry?.path();
-        if let Ok(Some(modified)) = recorded(&work, &id) {
-            builds.push((modified, work.join("builds")));
+/// newest first. `read` are the build directories of what this session's evaluations of
+/// it read. They come before, and are all there is for a remote flake. The caller holds
+/// the runtime lock, as every build does.
+pub(crate) fn earlier(root: &Path, flake: &Flake, read: &[PathBuf]) -> Result<EarlierBuilds> {
+    let mut dirs = read.to_vec();
+    if let Some(id) = id(flake) {
+        let mut builds: Vec<(SystemTime, PathBuf)> = Vec::new();
+        for entry in fs::read_dir(root.join("local")).map_err(Error::from)? {
+            let work = entry?.path();
+            if let Ok(Some(modified)) = recorded(&work, &id) {
+                builds.push((modified, work.join("builds")));
+            }
         }
+        builds.sort_by(|a, b| b.cmp(a));
+        builds.truncate(MAX_BUILDS);
+        let new = builds.into_iter().map(|(_, path)| path);
+        dirs.extend(new.filter(|path| !read.contains(path)));
     }
-    builds.sort_by(|a, b| b.cmp(a));
-    builds.truncate(MAX_BUILDS);
-    Ok(EarlierBuilds::new(builds.into_iter().map(|(_, path)| path)))
+    Ok(EarlierBuilds::new(dirs))
 }
 
 /// When the build in `work` was recorded, if that was for the project `id`.
@@ -291,5 +311,34 @@ mod tests {
         assert_eq!(meta.len(), 0);
         assert!(meta.modified().unwrap() > old);
         assert_eq!(fs::read_dir(&work).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn a_shell_is_noted_only_in_the_directory_that_was_checked() {
+        let dir = tempfile::tempdir().unwrap();
+        let usage = Usage {
+            note: "used-x".into(),
+        };
+        let work = dir.path().join("work");
+        let moved = dir.path().join("moved");
+        fs::create_dir(&work).unwrap();
+        let opened = File::open(&work).unwrap();
+
+        // Another program puts its own directory there after the check.
+        fs::rename(&work, &moved).unwrap();
+        fs::create_dir(&work).unwrap();
+        fs::write(work.join(OPENED), "text").unwrap();
+        usage.note_opened(&opened, &work, &crate::Quiet);
+        assert_eq!(fs::read_to_string(work.join(OPENED)).unwrap(), "text");
+        assert_eq!(fs::read_dir(&work).unwrap().count(), 1);
+        assert!(moved.join(OPENED).is_file() && moved.join("used-x").is_file());
+
+        // No link is followed, and the use is still noted.
+        fs::remove_file(moved.join(OPENED)).unwrap();
+        fs::remove_file(moved.join("used-x")).unwrap();
+        symlink(work.join(OPENED), moved.join(OPENED)).unwrap();
+        usage.note_opened(&opened, &moved, &crate::Quiet);
+        assert_eq!(fs::read_to_string(work.join(OPENED)).unwrap(), "text");
+        assert!(moved.join("used-x").is_file());
     }
 }

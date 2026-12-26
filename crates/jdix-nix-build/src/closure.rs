@@ -35,7 +35,7 @@ mod siblings;
 mod system;
 pub use develop::{DevShellInputs, dev_shell_inputs};
 mod earlier_builds;
-pub use earlier_builds::EarlierBuilds;
+pub use earlier_builds::{EarlierBuilds, FinishedBuilds};
 use options::FixedBuilders;
 pub use options::{BuildDirs, ClosureOptions, PlanOptions};
 #[cfg(target_os = "linux")]
@@ -1087,6 +1087,22 @@ impl ClosurePlan {
     /// the package last. Empty when the package itself is cached.
     pub fn builds(&self) -> &[String] {
         &self.builds
+    }
+
+    /// Take over what `finished` has of [Self::builds]. See
+    /// [RecordedPlan::take_finished].
+    fn take_finished(
+        &mut self,
+        finished: &FinishedBuilds,
+    ) -> Result<crate::BuildCache, BuildError> {
+        let mut cache = crate::BuildCache::recording();
+        if let Some(graph) = self.graph.as_ref().filter(|_| self.sandboxed) {
+            let taken = graph.take_finished(finished, &mut cache)?;
+            let left = |drv: &String| !taken.contains(base(drv));
+            self.builds.retain(left);
+            self.network_builds.retain(left);
+        }
+        Ok(cache)
     }
 
     /// Those of [Self::builds] whose builders have network access: fixed

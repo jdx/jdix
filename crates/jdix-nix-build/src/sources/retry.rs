@@ -105,6 +105,37 @@ fn retry_within<R: Read>(
     }
 }
 
+/// Evaluate once with `evaluate`, whose realizer gets each output from
+/// `realize`, under the limits of [retry]. Nothing here fetches Git trees.
+pub(crate) fn realizing<T>(
+    installable: Installable<'_>,
+    mut realize: impl FnMut(&FlakeClosure) -> Result<(String, SourceSnapshot), BuildError>,
+    evaluate: impl for<'r> FnOnce(&'r dyn OutputRealizer<'r>) -> Result<T, BuildError>,
+) -> Result<T, BuildError> {
+    let outputs = [const { OnceCell::new() }; MAX_IMPORTED_OUTPUTS];
+    let indexes = [const { OnceCell::new() }; MAX_IMPORTED_OUTPUTS];
+    let git = GitDemands::default();
+    let budget = RefCell::new(Budget {
+        seen: BTreeSet::new(),
+        remaining: LargeSource::MAX_NAR,
+        realize: |producer: &FlakeClosure, _: &ShallowGitSources<'_>| realize(producer),
+    });
+    let realizer = Realizer {
+        installable,
+        outputs: &outputs,
+        indexes: &indexes,
+        git: &git,
+        budget: &budget,
+        failure: RefCell::new(None),
+    };
+    let result = evaluate(&realizer);
+    // The evaluator's own error only says that the output was refused.
+    match realizer.failure.take() {
+        Some(failure) => Err(failure),
+        None => result,
+    }
+}
+
 type Output = (ImportRequest, SourceSnapshot);
 
 struct Budget<F> {

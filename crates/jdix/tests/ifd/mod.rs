@@ -1,0 +1,853 @@
+//! Evaluation that reads what a derivation builds, as Nix does by default. Every
+//! such build follows the rules of the other local builds.
+use crate::support::*;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Output;
+
+const DISABLED: &str =
+    "during evaluation because the option 'allow-import-from-derivation' is disabled";
+
+/// `one` and `two` are named after what `generated` has, which is built here. Both
+/// are in the cache, and so is what builds `generated`. None without a sandbox.
+fn fixture() -> Option<Fixture> {
+    let shell = crate::sandbox_shell()?;
+    let fx = Fixture::new();
+    edit(
+        &fx,
+        "      fail = mk",
+        r#"      sh = mk "sh-${hello.name}" { };
+      stdenv = mk "stdenv-${hello.name}" { shell = "${sh}/bin/sh"; };
+      make = name: script: derivation {
+        inherit name system stdenv;
+        builder = "${sh}/bin/sh";
+        args = [ "-c" script ];
+      };
+      generated = make "generated-1" "echo '\"first-${hello.name}\"' > $out";
+      one = mk "one-${import generated}" { };
+      two = mk "two-${import generated}" { };
+      fail = mk"#,
+    );
+    edit(
+        &fx,
+        "inherit hello fail;",
+        "inherit hello fail sh stdenv one two;",
+    );
+    let sh = Node::Dir(vec![("sh", Node::File(shell, true))]);
+    fx.publish("sh", &Node::Dir(vec![("bin", sh)]), &fx.trusted);
+    fx.publish("stdenv", &Node::Dir(vec![]), &fx.trusted);
+    Some(fx)
+}
+
+fn edit(fx: &Fixture, from: &str, to: &str) {
+    let path = fx.flake.join("flake.nix");
+    let text = fs::read_to_string(&path).unwrap();
+    assert!(text.contains(from), "{text}");
+    fs::write(&path, text.replacen(from, to, 1)).unwrap();
+}
+
+fn run(fx: &Fixture, args: &[&str]) -> Output {
+    fx.jdix().args(args).output().unwrap()
+}
+
+fn failure(out: &Output) -> String {
+    assert_eq!(out.status.code(), Some(1), "{}", stdout(out));
+    stderr(out)
+}
+
+/// The directories of what evaluation built.
+fn builds(fx: &Fixture) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(fx.root.join("local")) else {
+        return Vec::new();
+    };
+    let mut found: Vec<_> = entries
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            let name = path.file_name().unwrap().to_string_lossy();
+            name.starts_with("import-")
+        })
+        .collect();
+    found.sort();
+    found
+}
+
+/// Nothing in the directory of saved evaluations mentions what was read.
+fn nothing_saved(fx: &Fixture) {
+    let mut dirs = vec![fx.base.join("xdg-cache")];
+    let mut evaluations = 0;
+    while let Some(dir) = dirs.pop() {
+        for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                dirs.push(path);
+            } else if path.parent().unwrap().ends_with("evaluations") {
+                evaluations += fs::metadata(&path).unwrap().len();
+            }
+        }
+    }
+    assert_eq!(evaluations, 0);
+}
+
+const BUILT: &str = "this derivation will be built:";
+
+#[test]
+fn every_command_that_evaluates_builds_once_and_announces_it() {
+    let Some(fx) = fixture() else { return };
+    let out = run(&fx, &["eval", "--raw", ".#one.name"]);
+    assert_success(&out);
+    assert!(
+        stdout(&out).starts_with("one-first-hello-"),
+        "{}",
+        stdout(&out)
+    );
+    let said = stderr(&out);
+    assert!(
+        said.contains(BUILT) && said.contains("-generated-1.drv"),
+        "{said}"
+    );
+    let first = builds(&fx);
+    assert_eq!(first.len(), 1);
+
+    // What was built is verified and read again, also by other commands.
+    fx.publish("one", &hello_tree(), &fx.trusted);
+    fx.publish("two", &hello_tree(), &fx.trusted);
+    for args in [
+        &["eval", "--raw", ".#two.name"][..],
+        &["eval", "--impure", "--raw", ".#one.name"],
+        &["build", ".#one"],
+        &["build", ".#one", ".#two"],
+        &["build", "--impure", ".#two"],
+        &["build", "--dry-run", ".#one", ".#two"],
+        &["build", "--no-build", ".#one"],
+        &["ls"],
+        &["x", ".#one", "--", "hello"],
+        &["store", "gc"],
+        &["eval", "--raw", ".#one.name"],
+        // For path-info. The collection only keeps it while `x` still holds it.
+        &["build", ".#one"],
+    ] {
+        let out = run(&fx, args);
+        assert_success(&out);
+        assert!(!stderr(&out).contains(BUILT), "{args:?}: {}", stderr(&out));
+    }
+    let mut info = fx.shim();
+    let out = info.args(["path-info", ".#one"]).output().unwrap();
+    assert_success(&out);
+    assert!(!stderr(&out).contains(BUILT), "{}", stderr(&out));
+    assert_eq!(builds(&fx), first);
+    nothing_saved(&fx);
+}
+
+#[test]
+fn an_edit_is_seen_at_once() {
+    let Some(fx) = fixture() else { return };
+    for name in ["first", "second", "first"] {
+        let path = fx.flake.join("flake.nix");
+        let text = fs::read_to_string(&path).unwrap();
+        let text = text.replace("\\\"first-", &format!("\\\"{name}-"));
+        fs::write(&path, text.replace("\\\"second-", &format!("\\\"{name}-"))).unwrap();
+        let out = run(&fx, &["eval", "--raw", ".#one.name"]);
+        assert_success(&out);
+        assert!(
+            stdout(&out).starts_with(&format!("one-{name}-")),
+            "{}",
+            stdout(&out)
+        );
+    }
+    assert_eq!(builds(&fx).len(), 2);
+    nothing_saved(&fx);
+}
+
+/// The kept output is checked before it is read. One that was changed is made
+/// again.
+#[test]
+fn a_changed_output_is_not_read() {
+    let Some(fx) = fixture() else { return };
+    let name = run(&fx, &["eval", "--raw", ".#one.name"]);
+    assert_success(&name);
+    let mut dirs = builds(&fx);
+    let mut changed = 0;
+    while let Some(dir) = dirs.pop() {
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                dirs.push(path);
+            } else if fs::read_to_string(&path).is_ok_and(|text| text.starts_with("\"first-")) {
+                let _ = fs::remove_file(&path);
+                use std::os::unix::fs::PermissionsExt;
+                let parent = path.parent().unwrap();
+                fs::set_permissions(parent, fs::Permissions::from_mode(0o700)).unwrap();
+                let _ = fs::remove_file(&path);
+                fs::write(&path, "\"evil\"\n").unwrap();
+                changed += 1;
+            }
+        }
+    }
+    assert!(changed > 0);
+    let again = run(&fx, &["eval", "--raw", ".#one.name"]);
+    assert_success(&again);
+    assert_eq!(stdout(&again), stdout(&name));
+    assert!(stderr(&again).contains(BUILT));
+}
+
+#[test]
+fn nothing_is_built_when_builds_are_off() {
+    let Some(fx) = fixture() else { return };
+    fs::write(fx.config.join("nix.conf"), "").unwrap();
+    for args in [
+        &["build", "--dry-run", ".#one"][..],
+        &["build", "--no-build", ".#one"],
+        &["build", "--dry-run", "--all"],
+    ] {
+        let err = failure(&run(&fx, args));
+        assert!(err.contains("refusing to build '"), "{args:?}: {err}");
+        assert!(err.contains("which evaluation reads"), "{args:?}: {err}");
+        assert!(!err.contains(BUILT), "{args:?}: {err}");
+    }
+    fs::write(fx.config.join("nix.conf"), "max-jobs = 0\n").unwrap();
+    for args in [&["eval", ".#one.name"][..], &["ls"]] {
+        let out = run(&fx, args);
+        assert!(!stderr(&out).contains(BUILT), "{args:?}: {}", stderr(&out));
+    }
+}
+
+/// With Nix's message, whoever turns it off. A flake can't turn it on again.
+#[test]
+fn the_option_turns_it_off() {
+    let Some(fx) = fixture() else { return };
+    let off = ["--option", "allow-import-from-derivation", "false"];
+    for args in [
+        &["eval", ".#one.name"][..],
+        &["build", ".#one"],
+        &["build", ".#one", ".#two"],
+    ] {
+        let out = fx.shim().args(off).args(args).output().unwrap();
+        let err = failure(&out);
+        assert!(err.contains(DISABLED), "{args:?}: {err}");
+    }
+    let conf = fx.config.join("nix.conf");
+    for value in ["true", "false"] {
+        let to = format!("{{\n  nixConfig.allow-import-from-derivation = {value};\n  outputs");
+        let text = fs::read_to_string(fx.flake.join("flake.nix")).unwrap();
+        edit(&fx, "{\n  outputs", &to);
+        for config in ["true", "false"] {
+            fs::write(&conf, format!("allow-import-from-derivation = {config}\n")).unwrap();
+            let out = run(&fx, &["eval", ".#one.name"]);
+            if (value, config) == ("true", "true") {
+                assert_success(&out);
+                assert!(!stderr(&out).contains("ignor"), "{}", stderr(&out));
+            } else {
+                assert!(failure(&out).contains(DISABLED), "{value} {config}");
+            }
+        }
+        fs::write(fx.flake.join("flake.nix"), text).unwrap();
+    }
+}
+
+#[test]
+fn a_builder_that_fails_runs_once_and_no_code_can_hide_it() {
+    let Some(fx) = fixture() else { return };
+    let bad = "one two;\n        bad = mk \"bad-${import (make \"broken-1\" \"exit 1\")}\" { };";
+    edit(&fx, "one two;", bad);
+    let err = failure(&run(&fx, &["build", ".#bad", ".#one"]));
+    assert!(err.contains("which evaluation reads"), "{err}");
+    let apply = "x: (builtins.tryEval x).success";
+    let err = failure(&run(&fx, &["eval", ".#bad.name", "--apply", apply]));
+    assert!(err.contains("-broken-1.drv"), "{err}");
+    // Listing packages evaluates again after an error.
+    let err = failure(&run(&fx, &["build", "--all"]));
+    assert_eq!(err.matches(BUILT).count(), 1, "{err}");
+}
+
+/// Without a sandbox nothing is built, whoever asks.
+#[cfg(target_os = "linux")]
+#[test]
+fn no_sandbox_means_no_build() {
+    let Some(fx) = fixture() else { return };
+    for args in [
+        &["eval", ".#one.name"][..],
+        &["build", ".#one"],
+        &["env", "--json", ".#one"],
+    ] {
+        let mut command = fx.command("/usr/bin/bwrap");
+        command
+            .args([
+                "--dev-bind",
+                "/",
+                "/",
+                "--ro-bind",
+                "/dev/null",
+                "/usr/bin/bwrap",
+            ])
+            .arg(env!("CARGO_BIN_EXE_jdix"))
+            .args(args);
+        let err = failure(&command.output().unwrap());
+        assert!(
+            err.contains("the build sandbox is unavailable"),
+            "{args:?}: {err}"
+        );
+        assert!(!err.contains(BUILT), "{args:?}: {err}");
+    }
+}
+
+/// A shell whose name is read from what is built, and a stand-in for its Bash.
+fn shell(fx: &Fixture) {
+    edit(
+        fx,
+        "      fail = mk",
+        r#"      bash = mk "bash-${hello.name}" { inherit sh; };
+      bashenv = mk "bashenv-${hello.name}" { shell = "${bash}/bin/bash"; };
+      shellOf = generated: derivation {
+        name = "dev-${import generated}";
+        inherit system;
+        stdenv = bashenv;
+        builder = "${bash}/bin/bash";
+      };
+      dev = shellOf generated;
+      netdev = shellOf fetched;
+      fetched = derivation {
+        name = "fetched-1";
+        inherit system stdenv;
+        builder = "${sh}/bin/sh";
+        args = [ "-c" "echo '\"net\"' > $out" ];
+        outputHashMode = "flat";
+        outputHash = "@HASH@";
+      };
+      fail = mk"#,
+    );
+    edit(fx, "@HASH@", &crate::inputs::sri(b"\"net\"\n"));
+    edit(
+        fx,
+        "inherit hello fail ",
+        "inherit hello fail bash bashenv dev netdev ",
+    );
+    let (sh, bash) = (fx.out_path("sh"), fx.out_path("bash"));
+    let script = format!(
+        "#!{sh}/bin/sh\nprintf 'mise-dev-env-v1\\0x\\0NAME\\0%s\\0x\\0NIX_STORE\\0/nix/store\\0end\\0' \"$name\"\n"
+    );
+    let bin = Node::Dir(vec![("bash", Node::File(script.into_bytes(), true))]);
+    let tree = Node::Dir(vec![("bin", bin)]);
+    publish_with(&fx.cache, &bash, &[&sh], &tree, &fx.trusted, KEY_NAME);
+    fx.publish("bashenv", &Node::Dir(vec![]), &fx.trusted);
+}
+
+/// `jdix env` and an `.envrc` may build before the project is trusted, as for any
+/// other input of the shell. A builder with network access waits for the trust.
+#[cfg(target_os = "linux")]
+#[test]
+fn before_trust_only_builders_without_network_start() {
+    const REFUSAL: &str = "not starting builders that need network access:";
+    let Some(fx) = fixture() else { return };
+    shell(&fx);
+    let env = |attr: &str, envrc: bool| -> std::process::Command {
+        let mut command = fx.jdix();
+        if envrc {
+            command.env("DIRENV_IN_ENVRC", "1");
+        }
+        command.args(["env", "--json", attr]);
+        command
+    };
+    for envrc in [false, true] {
+        let err = failure(&env(".#netdev", envrc).output().unwrap());
+        assert!(
+            err.contains(REFUSAL) && err.contains("-fetched-1.drv"),
+            "{err}"
+        );
+        assert!(!err.contains("(with network access)"), "{err}");
+        assert!(builds(&fx).iter().all(|dir| !dir.join("finished").exists()));
+    }
+    for (envrc, first) in [(true, true), (false, false)] {
+        let out = env(".#dev", envrc).output().unwrap();
+        assert_success(&out);
+        assert!(
+            stdout(&out).contains("dev-first-hello-"),
+            "{}",
+            stdout(&out)
+        );
+        assert_eq!(
+            stderr(&out).contains("-generated-1.drv"),
+            first,
+            "{}",
+            stderr(&out)
+        );
+    }
+    // The same rule as for a package that is built in an .envrc.
+    let build = |attr: &str| {
+        let mut command = fx.jdix();
+        command.env("DIRENV_IN_ENVRC", "1").args(["build", attr]);
+        failure(&command.output().unwrap())
+    };
+    assert!(build(".#netdev").contains(REFUSAL));
+
+    // With the trust it starts, unless this host lacks what it needs.
+    assert_success(&run(&fx, &["trust"]));
+    let out = env(".#netdev", true).output().unwrap();
+    let err = stderr(&out);
+    assert!(!err.contains(REFUSAL), "{err}");
+    if !err.contains("jdix needs") {
+        assert_success(&out);
+        assert!(stdout(&out).contains("dev-net"), "{}", stdout(&out));
+    }
+
+    // Ignored: as its ordinary builds, which `env` and `build` still do.
+    let fx = fixture().unwrap();
+    shell(&fx);
+    assert_success(&run(&fx, &["trust", "--ignore"]));
+    let env = |attr| run(&fx, &["env", "--json", attr]);
+    assert_success(&env(".#dev"));
+    let err = failure(&env(".#netdev"));
+    assert!(err.contains(REFUSAL), "{err}");
+}
+
+/// Sets `id` to something else each time that it runs. It is long, so that the names it
+/// is in leave room for the prefix of a test.
+#[cfg(target_os = "linux")]
+const NEW_ID: &str = "read -r id < /proc/sys/kernel/random/uuid";
+#[cfg(target_os = "macos")]
+const NEW_ID: &str = "id=$$-0123456789abcdef0123456789abcdef";
+
+/// `a` and `b` are named after `random`, whose builder never makes the same bytes
+/// twice, and have it as an input too. `more` are attributes of `random`.
+fn unreproducible(fx: &Fixture, more: &str) {
+    let text = r#"      random = derivation {
+        name = "random-1";
+        inherit system stdenv;
+        builder = "${sh}/bin/sh";
+        args = [ "-c" "@NEW_ID@; echo \"\\\"$id\\\"\" > $out" ];
+        @MORE@
+      };
+      uses = name: derivation {
+        name = "uses-${name}-${import random}";
+        inherit system stdenv random;
+        builder = "${sh}/bin/sh";
+        args = [ "-c" "read -r id < $random; echo $id > $out" ];
+      };
+      a = uses "a";
+      b = uses "b";
+      one = mk"#;
+    let text = text.replace("@NEW_ID@", NEW_ID).replace("@MORE@", more);
+    edit(fx, "      one = mk", &text);
+    edit(fx, "sh stdenv one", "sh stdenv a b one");
+}
+
+/// The build uses the very output that evaluation read, also in another process:
+/// a second run of this builder makes other bytes.
+#[test]
+fn a_build_uses_the_output_that_evaluation_read() {
+    let Some(fx) = fixture() else { return };
+    unreproducible(&fx, "");
+    let mut read = Vec::new();
+    // Built for evaluation in the same process, and then in an earlier one.
+    for name in ["a", "b"] {
+        let out = run(&fx, &["build", &format!(".#{name}")]);
+        assert_success(&out);
+        let err = stderr(&out);
+        let made = if name == "a" { 1 } else { 0 };
+        assert_eq!(err.matches("-random-1.drv").count(), made, "{err}");
+        let id = fs::read_to_string(stdout(&out).trim()).unwrap();
+        let eval = run(&fx, &["eval", "--raw", &format!(".#{name}.name")]);
+        assert_success(&eval);
+        let id = id.trim().replace('"', "");
+        assert_eq!(stdout(&eval).trim(), format!("uses-{name}-{id}"));
+        read.push(id);
+    }
+    assert_eq!(read[0], read[1]);
+    // Its receipt restores without the directory of the evaluation.
+    let out = run(&fx, &["build", ".#b"]);
+    assert_success(&out);
+    assert!(!stderr(&out).contains("will be built"), "{}", stderr(&out));
+}
+
+/// So does one of a remote flake, for which no earlier builds are known, also if
+/// that output needs a download. It is downloaded once.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_build_of_a_remote_flake_uses_the_output_that_evaluation_read() {
+    let Some(fx) = fixture() else { return };
+    let download = r#"dl = derivation {
+          name = "dl-1";
+          inherit system;
+          builder = "/bin/sh";
+          __structuredAttrs = true;
+          urls = [ "https://src.example/dl" ];
+          outputHashMode = "flat";
+          outputHash = "@HASH@";
+        };"#;
+    unreproducible(&fx, &download.replace("@HASH@", &crate::inputs::sri(b"dl")));
+    let flake = fs::read_to_string(fx.flake.join("flake.nix")).unwrap();
+    let archive = crate::inputs::archive(&[("flake.nix", &flake)]);
+    let ca = fx.base.join("ca.pem");
+    let hosts = ["flakes.example", "src.example"];
+    let files = [
+        ("/f.tar.gz".to_owned(), archive),
+        ("/dl".to_owned(), b"dl".to_vec()),
+    ];
+    let (proxy, requests) = crate::inputs::serve_as(&hosts, files.into(), &ca);
+    for name in ["a", "b"] {
+        let mut jdix = fx.jdix();
+        jdix.env("SSL_CERT_FILE", &ca).env("https_proxy", &proxy);
+        let url = format!("https://flakes.example/f.tar.gz#{name}");
+        assert_success(&jdix.args(["build", &url]).output().unwrap());
+    }
+    nothing_saved(&fx);
+    let requests = requests.lock().unwrap();
+    let downloads = requests.iter().filter(|url| url.ends_with("/dl"));
+    assert_eq!(downloads.count(), 1, "{requests:?}");
+}
+
+/// A development shell has the output that evaluation read, too.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_shell_uses_the_output_that_evaluation_read() {
+    let Some(fx) = fixture() else { return };
+    shell(&fx);
+    edit(
+        &fx,
+        "      dev = shellOf generated;",
+        r#"      random = make "random-1" "read -r id < /proc/sys/kernel/random/uuid; echo \"\\\"$id\\\"\" > $out";
+      dev = shellOf random;"#,
+    );
+    edit(
+        &fx,
+        "        stdenv = bashenv;",
+        "        stdenv = bashenv;\n        inherit random;",
+    );
+    let out = run(&fx, &["env", "--json", ".#dev"]);
+    assert_success(&out);
+    let err = stderr(&out);
+    assert_eq!(err.matches("-random-1.drv").count(), 1, "{err}");
+    let name = run(&fx, &["eval", "--raw", ".#dev.name"]);
+    assert_success(&name);
+    assert!(stdout(&out).contains(&stdout(&name)), "{}", stdout(&out));
+}
+
+/// Commands that only look at a project start builders without network access at
+/// once. One with network access, and what it needs, waits for the trust.
+#[test]
+fn commands_that_only_look_need_trust_for_network_access() {
+    const REFUSAL: &str = "not starting builders that need network access:";
+    // As flake.nix has it, by the name of the output that evaluation reads.
+    let project = |read: &str| {
+        let fx = fixture().unwrap();
+        shell(&fx);
+        // `jdix ls` evaluates all that is listed.
+        edit(&fx, "bash bashenv dev netdev ", "");
+        // Its input is built here too, and must not be before the answer.
+        edit(
+            &fx,
+            "args = [ \"-c\" \"echo '\\\"net\\\"' > $out\" ];",
+            "args = [ \"-c\" \"echo '\\\"net\\\"' > $out\" ];\n        input = make \"input-1\" \"echo > $out\";",
+        );
+        let name = match read {
+            "fetched" => "looked-net",
+            _ => "looked-first-${hello.name}",
+        };
+        // The same derivation, whose path takes no build to find out.
+        let looked = format!(
+            "      looked = mk \"looked-${{import {read}}}\" {{ }};\n      expected = mk \"{name}\" {{ }};\n      one = mk"
+        );
+        edit(&fx, "      one = mk", &looked);
+        edit(&fx, "sh stdenv one", "sh stdenv looked expected one");
+        let checks = "      checks.${system}.looked = looked;\n      number = 42;";
+        edit(&fx, "      number = 42;", checks);
+        fx.publish("expected", &hello_tree(), &fx.trusted);
+        fx
+    };
+    if crate::sandbox_shell().is_none() {
+        return;
+    }
+    // Whether it is a Nix-compatible command, and its arguments.
+    let commands: [(bool, &[&str]); 8] = [
+        (false, &["eval", "--raw", ".#looked.name"]),
+        (false, &["eval", ".#looked", "--apply", "x: x.name"]),
+        (false, &["ls"]),
+        (false, &["ls", "--json"]),
+        (false, &["store", "info", ".#looked"]),
+        (true, &["eval", "--raw", ".#looked.name"]),
+        (true, &["flake", "show"]),
+        (true, &["path-info", ".#looked"]),
+    ];
+    let start = |fx: &Fixture, (nix, args): (bool, &[&str])| {
+        let mut command = if nix { fx.shim() } else { fx.jdix() };
+        command.args(args).output().unwrap()
+    };
+    // Path information is only there for what is in the store, which comes after
+    // the evaluation.
+    let evaluated = |command: (bool, &[&str]), out: &Output| {
+        if !stderr(out).contains("-looked-") || !stderr(out).contains("is not valid") {
+            assert_success(out);
+        }
+        // One derivation or several.
+        let said = stderr(out);
+        assert!(said.contains(" will be built:"), "{command:?}: {said}");
+    };
+    for command in commands {
+        // Without network access.
+        let fx = project("generated");
+        evaluated(command, &start(&fx, command));
+
+        let fx = project("fetched");
+        let root = fx.flake.canonicalize().unwrap();
+        let refused = |out: &Output, how: &str| {
+            let err = failure(out);
+            assert!(
+                err.contains(REFUSAL) && err.contains("-fetched-1.drv") && err.contains(how),
+                "{command:?}: {err}"
+            );
+            assert!(!err.contains(" will be built:"), "{command:?}: {err}");
+            for dir in builds(&fx) {
+                let started = fs::read_dir(dir.join("builds")).unwrap().count();
+                assert_eq!(started, 0, "{command:?}");
+            }
+        };
+        let out = start(&fx, command);
+        let trust = format!("jdix trust {}", root.display());
+        refused(&out, &trust);
+        assert_success(&run(&fx, &["trust", "--ignore"]));
+        refused(&start(&fx, command), "ignore");
+
+        assert_success(&run(&fx, &["trust"]));
+        let out = start(&fx, command);
+        let err = stderr(&out);
+        assert!(!err.contains(REFUSAL), "{command:?}: {err}");
+        if !err.contains("jdix needs") {
+            evaluated(command, &out);
+            assert!(err.contains("(with network access)"), "{command:?}: {err}");
+        }
+    }
+    // A command that builds or runs what it names needs no answer, as before.
+    for args in [
+        &["build", ".#looked"][..],
+        &["x", ".#looked", "--", "hello"],
+        &["run", ".#looked"],
+        &["check"],
+    ] {
+        let fx = project("fetched");
+        let err = stderr(&run(&fx, args));
+        assert!(!err.contains(REFUSAL), "{args:?}: {err}");
+    }
+}
+
+/// `jdix trust --show hook` and `--allow hook` build the inputs of the shell without
+/// the trust, as jdix 1.5 did. What evaluation reads needs it.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_review_of_a_hook_needs_trust_only_for_what_evaluation_reads() {
+    const REFUSAL: &str = "not starting builders that need network access:";
+    if crate::sandbox_shell().is_none() {
+        return;
+    }
+    let project = |default: &str| {
+        let fx = fixture().unwrap();
+        shell(&fx);
+        let shells =
+            format!("      devShells.${{system}}.default = {default};\n      number = 42;");
+        edit(&fx, "      number = 42;", &shells);
+        // The same shell, but it has the output as an input only.
+        edit(
+            &fx,
+            "      netdev = ",
+            r#"      plain = derivation {
+        name = "dev-plain";
+        inherit system fetched;
+        stdenv = bashenv;
+        builder = "${bash}/bin/bash";
+      };
+      netdev = "#,
+        );
+        fx
+    };
+    let pinned = format!(
+        "hook:.#devShells.{}.default=sha256:{}",
+        system(),
+        "a".repeat(64)
+    );
+    // Without a terminal, a grant needs the hash. That it is wrong comes later.
+    for (kind, hook) in [("--show", "hook"), ("--allow", &pinned)] {
+        let review = |fx: &Fixture| stderr(&run(fx, &["trust", kind, hook]));
+        let err = review(&project("plain"));
+        assert!(!err.contains(REFUSAL), "{kind}: {err}");
+        if !err.contains("jdix needs") {
+            assert!(err.contains("(with network access)"), "{kind}: {err}");
+        }
+        let fx = project("netdev");
+        let err = review(&fx);
+        assert!(err.contains(REFUSAL), "{kind}: {err}");
+        assert!(!err.contains(BUILT), "{kind}: {err}");
+        assert_success(&run(&fx, &["trust"]));
+        let err = review(&fx);
+        assert!(!err.contains(REFUSAL), "{kind}: {err}");
+    }
+}
+
+/// Every reference to a local project names a command that trusts it. A flake from
+/// elsewhere can't be trusted, so its message promises no such thing.
+#[test]
+fn only_a_local_project_is_told_to_trust_itself() {
+    const REFUSAL: &str = "not starting builders that need network access:";
+    if crate::sandbox_shell().is_none() {
+        return;
+    }
+    let project = || {
+        let fx = fixture().unwrap();
+        shell(&fx);
+        fx
+    };
+    // Each has its own project: what was built once is read again without a builder.
+    for (git, scheme) in [
+        (false, "path:"),
+        (false, ""),
+        (true, "path:"),
+        (true, ""),
+        (true, "git+file://"),
+    ] {
+        let fx = project();
+        if git {
+            for args in [["init", "-q"], ["add", "."]] {
+                let mut command = fx.command("git");
+                let out = command.arg("-C").arg(&fx.flake).args(args).output();
+                assert_success(&out.unwrap());
+            }
+        }
+        let dir = fx.flake.canonicalize().unwrap();
+        let reference = format!("{scheme}{}", dir.display());
+        // It gets as far as a builder that this host may have no network for.
+        let started = || {
+            let mut command = fx.jdix();
+            command.current_dir(&fx.base);
+            let args = ["eval", "--raw", &format!("{reference}#netdev.name")];
+            let out = command.args(args).output().unwrap();
+            (!stderr(&out).contains(REFUSAL), stderr(&out))
+        };
+        let (starts, err) = started();
+        assert!(!starts, "{git}, {reference}: {err}");
+        let mut lines = err.lines().map(str::trim);
+        let line = lines.find(|line| line.starts_with("jdix trust "));
+        let line = line.unwrap_or_else(|| panic!("{git}, {reference}: {err}"));
+        assert_success(&crate::trust::strict::printed(
+            &|program| fx.command(program),
+            line,
+        ));
+        let (starts, err) = started();
+        assert!(starts, "{git}, {reference}: {err}");
+    }
+
+    let fx = project();
+    let flake = fs::read_to_string(fx.flake.join("flake.nix")).unwrap();
+    // The proxy here has a password, which no builder may get.
+    let own = "outputHashMode = \"flat\";\n        https_proxy = \"\";";
+    let flake = flake.replace("outputHashMode = \"flat\";", own);
+    let archive = crate::inputs::archive(&[("flake.nix", &flake)]);
+    let ca = fx.base.join("ca.pem");
+    let files = [("/f.tar.gz".to_owned(), archive)];
+    let (proxy, _requests) = crate::inputs::serve_as(&["flakes.example"], files.into(), &ca);
+    let mut jdix = fx.jdix();
+    jdix.env("SSL_CERT_FILE", &ca).env("https_proxy", &proxy);
+    let url = "https://flakes.example/f.tar.gz#netdev.name";
+    let err = failure(&jdix.args(["eval", "--raw", url]).output().unwrap());
+    let copy = "it can't be trusted. To use it anyway, get a local copy";
+    assert!(err.contains(REFUSAL) && err.contains(copy), "{err}");
+    assert!(!err.contains("If you trust its code"), "{err}");
+}
+
+/// A command that evaluated and is still going to build has a shared lock on what
+/// evaluation read. Another one that can't use that builds beside it.
+#[test]
+fn a_new_build_leaves_what_another_command_still_needs() {
+    let Some(fx) = fixture() else { return };
+    let eval = || {
+        let out = run(&fx, &["eval", "--raw", ".#one.name"]);
+        assert_success(&out);
+        assert!(stderr(&out).contains(BUILT), "{}", stderr(&out));
+    };
+    eval();
+    let [dir] = &builds(&fx)[..] else { panic!() };
+    let forget = |dir: &Path| {
+        let entries = fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path());
+        let name = |path: &PathBuf| path.file_name().unwrap().to_string_lossy().into_owned();
+        let receipts: Vec<_> = entries
+            .filter(|path| name(path).starts_with("receipt-"))
+            .collect();
+        assert!(!receipts.is_empty());
+        for path in receipts {
+            fs::remove_file(path).unwrap();
+        }
+    };
+    forget(dir);
+    let marker = dir.join("marker");
+    fs::write(&marker, "").unwrap();
+    let lock = fs::File::open(dir).unwrap();
+    lock.lock_shared().unwrap();
+    eval();
+    assert!(marker.exists());
+    let both = builds(&fx);
+    assert_eq!(both.len(), 2, "{both:?}");
+    // What the second one built is found again.
+    let out = run(&fx, &["eval", "--raw", ".#one.name"]);
+    assert_success(&out);
+    assert!(!stderr(&out).contains(BUILT), "{}", stderr(&out));
+
+    drop(lock);
+    forget(both.iter().find(|path| *path != dir).unwrap());
+    eval();
+    assert!(!marker.exists());
+}
+
+/// What evaluation read goes after 7 unused days, without `store gc`. If it is needed
+/// again, it is built again.
+#[test]
+fn what_evaluation_read_goes_when_nobody_needs_it() {
+    let Some(fx) = fixture() else { return };
+    fx.publish("hello", &hello_tree(), &fx.trusted);
+    // This also looks for old builds the first time.
+    let eval = |auto: &str| {
+        let mut command = fx.jdix();
+        let command = crate::sharing::collecting(&mut command).env("JDIX_AUTO_GC", auto);
+        let out = command.args(["build", ".#hello", "-v"]).output().unwrap();
+        assert_success(&out);
+        stderr(&out)
+    };
+    eval("true");
+    let first = run(&fx, &["eval", "--raw", ".#one.name"]);
+    assert_success(&first);
+    let [dir] = &builds(&fx)[..] else { panic!() };
+    let sign = jdix_store::state_directory(&dir.join("store")).unwrap();
+    assert!(sign.is_dir());
+    let unused = || {
+        let long_ago = std::time::SystemTime::UNIX_EPOCH;
+        let notes = fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path());
+        let notes = notes.filter(|path| path.is_file());
+        for path in notes.chain([dir.clone()]) {
+            fs::File::open(path)
+                .unwrap()
+                .set_modified(long_ago)
+                .unwrap();
+        }
+    };
+    unused();
+    for options in [&["--dry-run"][..], &[]] {
+        let out = fx.jdix().args(["store", "gc"]).args(options).output();
+        let out = out.unwrap();
+        assert_success(&out);
+        assert!(!stderr(&out).contains("local build"), "{}", stderr(&out));
+    }
+    eval("false");
+    assert!(dir.exists());
+    // A use counts.
+    assert_success(&run(&fx, &["eval", "--raw", ".#one.name"]));
+    eval("true");
+    assert!(dir.exists());
+    unused();
+    let err = eval("true");
+    let said = "auto-gc: deleted 1 old local build, ";
+    assert!(err.contains(said) && !dir.exists(), "{err}");
+
+    let again = run(&fx, &["eval", "--raw", ".#one.name"]);
+    assert_success(&again);
+    assert_eq!(stdout(&again), stdout(&first));
+    assert!(stderr(&again).contains(BUILT), "{}", stderr(&again));
+}

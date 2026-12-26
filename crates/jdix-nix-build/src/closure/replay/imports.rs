@@ -118,7 +118,7 @@ pub struct DerivationImports<'a> {
     mode: Mode<'a>,
     fetches: Option<&'a dyn Fetched>,
     receipts: Vec<LocalBuildReceipt>,
-    /// The parallelism of producers' builds.
+    /// The parallelism of producers' builds, and which builders may run.
     limits: PlanOptions<'a>,
 }
 
@@ -223,6 +223,16 @@ impl<'a> DerivationImports<'a> {
     #[must_use]
     pub fn with_max_jobs(mut self, max_jobs: MaxJobs) -> Self {
         self.limits = self.limits.with_max_jobs(max_jobs);
+        self
+    }
+
+    /// Run the builder of a producer's uncached fixed output that no native
+    /// fetcher supports, as [PlanOptions::with_fixed_builders] does. Such a
+    /// builder has network access. By default the producer is refused. Pass
+    /// this to [Self::replay] too for receipts that have such an output.
+    #[must_use]
+    pub fn with_fixed_builders(mut self) -> Self {
+        self.limits = self.limits.with_fixed_builders();
         self
     }
 

@@ -6,18 +6,27 @@
 //! A build stays as long as the prefix with its output does. Beyond that, [collect]
 //! keeps the last build that each output of a project used, and each one that doesn't
 //! say which project it is for, as it can be the last one. [auto_collect] keeps every
-//! build that was used lately. The directories of development shells always stay.
+//! build that was used lately.
+//!
+//! The directory in which the inputs of a development shell were built counts as a
+//! build of that shell. A shell that was set up doesn't need it, but noting its use
+//! there says which one was used last.
+//!
+//! What an evaluation built to read it, see [crate::imports], is no build of a project:
+//! only [auto_collect] deletes that, and nothing stays because of it.
 //!
 //! Every version of jdix holds the runtime lock while it uses such a directory, so
 //! collection renames one away only under that lock, and deletes it later. A killed
 //! collection leaves a renamed directory, which the next one of any version removes.
-use crate::realise::{Local, MARKER, Marker, RECEIPT, Runtime, remove_tree};
+use crate::realise::{Local, MARKER, Marker, OPENED, RECEIPT, Runtime, remove_tree};
 use crate::store::{self, AutoGcPolicy, Garbage, prefixes, store_lock};
-use crate::{Error, Result, projects};
+use crate::{Error, Result, imports, projects};
 use jdix_core::FileLock;
 use jdix_nix_build::{BuildError, LocalBuildReceipt};
 use rustix::fs::{AtFlags, FileType, FlockOperation, Mode, OFlags};
 use rustix::io::Errno;
+use sha2::{Digest, Sha256};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File};
 use std::io;
@@ -31,6 +40,9 @@ pub const UNKNOWN_STAYS: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 /// How many builds to delete at once. Each has a file descriptor until it is gone, and
 /// a process can have as few as 256.
 const GROUP: usize = 64;
+/// The start of the name of the directory for a development shell. After it comes the
+/// digest of the path of the shell's derivation.
+pub(crate) const SHELL: &str = "shell-";
 /// In the root: when [auto_collect] last looked. Not empty after [Due::Late].
 const STAMP: &str = "gc.builds";
 
@@ -139,7 +151,7 @@ pub fn garbage(root: &Path, dead: &[Garbage]) -> Result<Option<Plan>> {
     })?;
     let old = old(&builds, now).into_iter().map(|b| b.dir.clone());
     let unrecorded = builds.iter().filter(|b| b.unrecorded && !b.live);
-    let mut unidentified = entries(root)?;
+    let mut unidentified = entries(root, is_build)?;
     unidentified.retain(|entry| !entry.made);
     Ok(Some(Plan {
         old: old.collect(),
@@ -204,14 +216,16 @@ pub(crate) fn auto_collect(
     }
     collected.triggered_by_low_space = missing.is_some();
     let grace = Duration::from_secs(policy.grace_secs);
+    let closed = RefCell::new(BTreeMap::new());
     let find = || {
         // Another process can have noted a use while this one waited for its turn.
         let now = now + start.elapsed();
         let rooted = store::rooted(root)?;
         // The prefixes went first. The build of any that is still there stays.
-        let builds = list(root, now, |dir| {
+        let mut builds = list(root, now, |dir| {
             (true, rooted.iter().any(|rooted| rooted == dir))
         })?;
+        builds.extend(evaluated(root, now, &mut closed.borrow_mut())?);
         let last = Last::of(&builds);
         let mut old: Vec<_> = (builds.iter().filter(|build| !build.live))
             .filter(|build| {
@@ -241,6 +255,7 @@ pub(crate) fn auto_collect(
         })
     };
     let deleted = delete(root, locks, &left, most, &mut collected, &find);
+    collected.errors.extend(closed.take().into_values());
     if due != Due::NotYet {
         // Without it, the next command looks again.
         let _ = stamp(root, now, due);
@@ -451,7 +466,10 @@ fn detach(root: &Path, name: &str, dir: &Path) -> Result<Option<(PathBuf, FileLo
     };
     crate::share::step("detached a build");
     // Without its directory, the record only takes space.
-    let _ = forget(root, name);
+    let _ = match imports::is_import(name) {
+        true => imports::forget(root, name, &detached),
+        false => forget(root, name).map(drop),
+    };
     crate::share::step("forgot a build");
     Ok(Some((detached, lock)))
 }
@@ -477,6 +495,33 @@ fn has_sign(dir: &File) -> io::Result<bool> {
     }
 }
 
+/// Whether a new build can take the path `dir`: there is nothing, or a directory of
+/// jdix that no command needs. The caller holds the runtime lock, without which none
+/// starts to need it.
+pub(crate) fn is_replaceable(dir: &Path) -> bool {
+    let opened = match open(dir) {
+        Ok(Some(opened)) => opened,
+        // Also false for a file or a link, and for what can't be read.
+        _ => {
+            return matches!(dir.symlink_metadata(), Err(err) if err.kind() == io::ErrorKind::NotFound);
+        }
+    };
+    // One that was killed at the start has no sign yet, but nothing else either.
+    let is_empty = || {
+        dir.read_dir()
+            .is_ok_and(|mut entries| entries.next().is_none())
+    };
+    // Where locks don't work, no command has one.
+    let lock = rustix::fs::flock(&opened, FlockOperation::NonBlockingLockExclusive);
+    lock != Err(Errno::WOULDBLOCK) && (has_sign(&opened).unwrap_or(false) || is_empty())
+}
+
+/// The opened directory `dir`, if jdix made it and so may write there.
+pub(crate) fn build(dir: &Path) -> Option<File> {
+    let opened = open(dir).ok().flatten()?;
+    has_sign(&opened).unwrap_or(false).then_some(opened)
+}
+
 /// Whether `path` still leads to the opened directory `dir`.
 fn is_at(dir: &File, path: &Path) -> io::Result<bool> {
     let opened = dir.metadata()?;
@@ -496,9 +541,14 @@ fn forget(root: &Path, name: &str) -> Result<bool> {
 /// `file_name`, before that is deleted. False if this has to wait for another command.
 /// [detach] checked it before it got that name, which only jdix uses.
 pub(crate) fn finish(root: &Path, file_name: &str) -> bool {
-    let name = file_name.strip_prefix(store::DETACHED_PREFIX);
-    let name = name.and_then(|name| name.split('-').next());
-    let Some(name) = name.filter(|name| projects::is_digest(name)) else {
+    let Some(renamed) = file_name.strip_prefix(store::DETACHED_PREFIX) else {
+        return true;
+    };
+    // Without the process and the number that [store::detach_prefix] added.
+    let import = (renamed.rsplitn(3, '-').nth(2)).filter(|name| imports::is_import(name));
+    let build = renamed.split('-').next();
+    let build = build.filter(|name| projects::is_digest(name));
+    let Some(name) = import.or(build) else {
         return true;
     };
     let _runtime = match Runtime::try_lock(root) {
@@ -507,6 +557,14 @@ pub(crate) fn finish(root: &Path, file_name: &str) -> bool {
         // Then there is no record either.
         Err(_) => return true,
     };
+    if import.is_some() {
+        // Records of a directory that was made again are still good.
+        let gone = root.join("local").join(name).symlink_metadata();
+        if gone.is_err_and(|err| err.kind() == io::ErrorKind::NotFound) {
+            let _ = imports::forget(root, name, &root.join(file_name));
+        }
+        return true;
+    }
     // It can have been built again.
     let gone = root.join("local").join(name).symlink_metadata();
     if gone.is_err_and(|err| err.kind() == io::ErrorKind::NotFound) {
@@ -579,10 +637,66 @@ fn list(root: &Path, now: SystemTime, state: impl Fn(&Path) -> (bool, bool)) -> 
             in_use,
         });
     }
-    let entries = entries(root)?.into_iter().filter(|entry| entry.made);
+    let entries = entries(root, is_build)?
+        .into_iter()
+        .filter(|entry| entry.made);
     entries
         .map(|Entry { name, dir, .. }| read(root, &name, dir, &kept, now))
         .collect()
+}
+
+/// What evaluations built in `root`. The last use is all that counts for it.
+///
+/// One that can't be read stays, and says nothing about the others. It is added to
+/// `closed` with the reason.
+fn evaluated(
+    root: &Path,
+    now: SystemTime,
+    closed: &mut BTreeMap<PathBuf, Error>,
+) -> Result<Vec<Build>> {
+    let mut found = Vec::new();
+    let entries = entries(root, imports::is_import)?.into_iter();
+    for Entry { name, dir, .. } in entries.filter(|entry| entry.made) {
+        match evaluation(name, &dir, now) {
+            Ok(build) => found.push(build),
+            Err(err) => {
+                closed.insert(dir, err);
+            }
+        }
+    }
+    Ok(found)
+}
+
+fn evaluation(name: String, dir: &Path, now: SystemTime) -> Result<Build> {
+    let modified = modified(dir)?;
+    let notes = projects::notes(dir).map_err(|err| unreadable(dir, err))?;
+    let mut times: Vec<_> = notes.used.iter().map(|(_, time)| *time).collect();
+    // One that was killed before it had a note.
+    let unrecorded = times.is_empty();
+    times.extend(modified);
+    let ahead = times.iter().any(|time| *time > now);
+    times.retain(|time| *time <= now);
+    // A command that has read it can still build with it.
+    let lock = File::open(dir).map_err(|err| unreadable(dir, err))?;
+    let read = rustix::fs::flock(&lock, FlockOperation::NonBlockingLockExclusive).is_err();
+    if !read {
+        // Given up explicitly, whichever program another thread starts now.
+        drop(FileLock::held(lock));
+    }
+    Ok(Build {
+        name,
+        dir: dir.to_owned(),
+        finished: false,
+        live: read,
+        in_use: read,
+        unrecorded,
+        doubtful: ahead,
+        ahead,
+        notes: BTreeMap::new(),
+        used: times.into_iter().max().unwrap_or(SystemTime::UNIX_EPOCH),
+        modified: modified.unwrap_or(SystemTime::UNIX_EPOCH),
+        seen: notes.seen.filter(|seen| *seen <= now),
+    })
 }
 
 /// A directory in `local` that looks like that of a build.
@@ -597,12 +711,13 @@ struct Entry {
 /// The sign is the state directory that the store of every build has beside it. All
 /// versions since 1.0 make it with the first object, so also most builds that failed or
 /// were killed have it. Later ones make it before the store and anything else.
-fn entries(root: &Path) -> Result<Vec<Entry>> {
+/// `is_name` says which names count.
+fn entries(root: &Path, is_name: fn(&str) -> bool) -> Result<Vec<Entry>> {
     let mut entries = Vec::new();
     for entry in fs::read_dir(root.join("local"))? {
         let entry = entry?;
         let (name, dir) = (entry.file_name(), entry.path());
-        let Some(name) = name.to_str().filter(|name| projects::is_digest(name)) else {
+        let Some(name) = name.to_str().filter(|name| is_name(name)) else {
             continue;
         };
         let store = dir.join("store");
@@ -650,7 +765,7 @@ fn read(root: &Path, name: &str, dir: PathBuf, kept: &[Kept], now: SystemTime) -
     let (mut live, mut in_use) = (false, false);
     for prefix in kept {
         let marker = prefix.marker.as_ref();
-        let same = marker.is_some_and(|(logical, _)| Some(logical) == output.as_ref());
+        let same = marker.is_some_and(|(logical, _)| made(name, output.as_ref(), logical));
         if same || Some(&prefix.id) == id.as_ref() {
             live |= prefix.stays;
             in_use |= prefix.in_use;
@@ -680,6 +795,20 @@ fn read(root: &Path, name: &str, dir: PathBuf, kept: &[Kept], now: SystemTime) -
     })
 }
 
+/// Whether `name` is that of the directory of a package or development shell.
+fn is_build(name: &str) -> bool {
+    projects::is_digest(name.strip_prefix(SHELL).unwrap_or(name))
+}
+
+/// Whether the prefix of `logical` is from the build `name` with the output `output`. That
+/// of a shell is named after the shell's derivation.
+fn made(name: &str, output: Option<&String>, logical: &str) -> bool {
+    match name.strip_prefix(SHELL) {
+        Some(shell) => hex::encode(Sha256::digest(logical)) == shell,
+        None => output.is_some_and(|output| output == logical),
+    }
+}
+
 /// What the record and the receipt of a build say.
 struct Recorded {
     /// The prefix with its output.
@@ -696,7 +825,10 @@ fn recorded(root: &Path, name: &str, dir: &Path) -> Result<Recorded> {
     let receipt_at = modified(&receipt)?;
     let record = Runtime::read_in::<Local>(root, &format!("local:{name}"))
         .map_err(|err| unreadable(&Runtime::path_in(root, &format!("local:{name}")), err))?;
-    let finished = record.is_some() && receipt_at.is_some();
+    let finished = match name.starts_with(SHELL) {
+        true => modified(&dir.join(OPENED))?.is_some(),
+        false => record.is_some() && receipt_at.is_some(),
+    };
     let (mut output, mut newer) = (None, false);
     if let Some(record) = &record
         && finished
@@ -733,6 +865,7 @@ pub(crate) struct Uses {
 
 #[derive(Debug)]
 struct Output {
+    name: String,
     dir: PathBuf,
     id: Option<String>,
     output: Option<String>,
@@ -743,8 +876,8 @@ struct Output {
 impl Uses {
     pub(crate) fn of(root: &Path) -> Self {
         // If `local` can't be read, no build goes either.
-        let entries = entries(root).unwrap_or_default().into_iter();
-        let entries = entries.filter(|entry| entry.made);
+        let entries = entries(root, is_build).unwrap_or_default();
+        let entries = entries.into_iter().filter(|entry| entry.made);
         let outputs = entries.map(|Entry { name, dir, .. }| {
             let found = recorded(root, &name, &dir).ok();
             let unclear = found.as_ref().is_none_or(|found| found.newer);
@@ -757,6 +890,7 @@ impl Uses {
                 }
             };
             Output {
+                name,
                 dir,
                 id,
                 output,
@@ -792,10 +926,12 @@ impl Uses {
         let id = prefix.file_name().and_then(|id| id.to_str());
         let mut noted = true;
         for build in &self.outputs {
-            let logical = marker.as_ref().map(|marker| &marker.logical);
             let known = build.id.is_some() && build.id.as_deref() == id
-                || logical.is_some() && build.output.as_ref() == logical;
-            if !(known || build.unclear || logical.is_none() && build.output.is_some()) {
+                || (marker.as_ref())
+                    .is_some_and(|m| made(&build.name, build.output.as_ref(), &m.logical));
+            // Without a marker it can be that of any build with an output.
+            let any = build.output.is_some() || build.name.starts_with(SHELL);
+            if !(known || build.unclear || marker.is_none() && any) {
                 continue;
             }
             // As in [detach], it can be another one by now.
@@ -931,7 +1067,6 @@ impl Freed {
 mod tests {
     use super::*;
     use crate::store;
-    use sha2::{Digest, Sha256};
     use std::fs::File;
     use std::os::unix::fs::{PermissionsExt, symlink};
 
@@ -981,6 +1116,14 @@ mod tests {
             self.write(&dir.join(RECEIPT), "", days);
             self.date(&dir, days);
             self.record(name, "{\"pin\":\"\"}");
+            dir
+        }
+
+        /// The directory of the finished shell of the derivation `drv`.
+        fn shell(&self, drv: &str, days: u64, notes: &[(&str, u64)]) -> PathBuf {
+            let dir = self.unfinished(&format!("{SHELL}{}", digest(drv)), days, notes);
+            self.write(&dir.join(OPENED), "", days);
+            self.date(&dir, days);
             dir
         }
 
@@ -1307,12 +1450,41 @@ mod tests {
         assert_eq!(state(), before);
     }
 
+    #[test]
+    fn a_new_build_only_takes_the_place_of_an_unused_one() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("import");
+        assert!(is_replaceable(&dir));
+        fs::create_dir(&dir).unwrap();
+        assert!(is_replaceable(&dir));
+        fs::write(dir.join("notes"), "").unwrap();
+        assert!(!is_replaceable(&dir));
+        fs::create_dir(jdix_store::state_directory(&dir.join("store")).unwrap()).unwrap();
+        assert!(is_replaceable(&dir));
+        let lock = File::open(&dir).unwrap();
+        lock.lock_shared().unwrap();
+        assert!(!is_replaceable(&dir));
+        drop(lock);
+        assert!(is_replaceable(&dir));
+
+        let link = root.path().join("link");
+        std::os::unix::fs::symlink(&dir, &link).unwrap();
+        assert!(!is_replaceable(&link));
+        let file = root.path().join("file");
+        fs::write(&file, "").unwrap();
+        assert!(!is_replaceable(&file));
+    }
+
     /// Also if its files have the names of those that jdix writes.
     #[test]
     fn a_directory_that_jdix_did_not_make_stays_as_it_is() {
         let root = Root::new();
-        let foreign = ["plain", "used", "project", "seen"].map(|name| {
-            let dir = root.path.join("local").join(digest(name));
+        let foreign = ["plain", "used", "project", "opened"].map(|name| {
+            let start = if name == "opened" { SHELL } else { "" };
+            let dir = root
+                .path
+                .join("local")
+                .join(format!("{start}{}", digest(name)));
             fs::create_dir_all(dir.join("store")).unwrap();
             root.write(&dir.join("store/file"), "text", 90);
             root.write(&dir.join(name), "text", 90);
@@ -1465,16 +1637,95 @@ mod tests {
     }
 
     #[test]
-    fn the_directories_of_shells_stay() {
+    fn a_shell_goes_as_a_build_does() {
         let root = Root::new();
-        for drv in ["old", "new"] {
-            let shell = root.unfinished(&format!("shell-{}", digest(drv)), 50, &[("s", 50)]);
-            root.write(&shell.join(crate::realise::FINISHED), "", 50);
-            root.date(&shell, 50);
-        }
+        let old = root.shell("old", 50, &[("s", 50)]);
+        let new = root.shell("new", 40, &[("s", 40)]);
+        // Another shell of the project, and one that failed.
+        let other = root.shell("other", 60, &[("t", 60)]);
+        let failed = root.unfinished(&format!("{SHELL}{}", digest("failed")), 45, &[("s", 45)]);
+        // A package is no later version of a shell.
+        root.build("package", 30, &[("p", 30)]);
+        root.check(&[&old]);
+
+        assert_eq!(root.collect().deleted, 1);
+        assert!(!old.exists() && new.exists() && other.exists() && failed.exists());
+        assert_eq!(root.left_over(), 0);
+        // As jdix does that opens a shell.
+        root.write(&failed.join(OPENED), "", 45);
+        root.date(&failed, 45);
+        root.check(&[&failed]);
+    }
+
+    #[test]
+    fn a_shell_stays_while_its_prefix_does() {
+        let root = Root::new();
+        let old = root.shell("/nix/store/old.drv", 50, &[("s", 50)]);
+        root.shell("/nix/store/new.drv", 40, &[("s", 40)]);
+        root.prefix("abc", "/nix/store/other.drv", 50);
+        root.check(&[&old]);
+        let prefix = root.prefix("def", "/nix/store/old.drv", 50);
+        root.link(&prefix);
         root.check(&[]);
         root.looked();
-        assert_eq!(root.auto(1, Some(0)), 0);
+        assert_eq!(root.auto(1, None), 1);
+        assert!(old.exists());
+        assert_eq!(root.auto(2, Some(0)), 0);
+        // Now it is the last one, and goes without its prefix.
+        fs::remove_file(root.path.join("result")).unwrap();
+        fs::remove_dir_all(prefix).unwrap();
+        root.check(&[]);
+        assert_eq!(root.auto(2, Some(0)), 1);
+        assert!(!old.exists());
+    }
+
+    #[test]
+    fn the_use_of_a_shell_is_noted_with_it() {
+        let root = Root::new();
+        let mine = root.shell("/nix/store/mine.drv", 50, &[("s", 50)]);
+        let other = root.shell("/nix/store/other.drv", 40, &[("s", 40)]);
+        let package = root.build("/nix/store/mine.drv", 45, &[("p", 45)]);
+        let prefix = root.prefix("abc", "/nix/store/mine.drv", 5);
+        let used = modified(&prefix.join(MARKER)).unwrap().unwrap();
+        let before = [&other, &package].map(|dir| modified(dir).unwrap());
+        assert!(Uses::of(&root.path).note(&prefix));
+        assert_eq!(modified(&mine).unwrap(), Some(used));
+        assert_eq!([&other, &package].map(|dir| modified(dir).unwrap()), before);
+        fs::remove_dir_all(&prefix).unwrap();
+        // Used 5 days ago, so it is a last one, though its note is older.
+        root.check(&[]);
+        // A failed one that is newer replaces neither.
+        root.unfinished(&format!("{SHELL}{}", digest("failed")), 1, &[("s", 1)]);
+        root.check(&[]);
+    }
+
+    /// As jdix 1.5 and earlier leave them.
+    #[test]
+    fn a_shell_without_a_note_goes_only_by_itself() {
+        let root = Root::new();
+        let old = root.shell("old", 90, &[]);
+        root.shell("new", 1, &[("s", 1)]);
+        let plan = garbage(&root.path, &[]).unwrap().unwrap();
+        assert_eq!(plan.paths().count(), 0);
+        assert_eq!(plan.unrecorded().collect::<Vec<_>>(), [&*old]);
+        root.looked();
+        assert_eq!(root.auto(1, None), 0);
+        assert!(old.join("seen").exists());
+        // The other one has a note, and goes a week after its use.
+        assert_eq!(root.auto(7, None), 1);
+        assert!(old.exists());
+        assert_eq!(root.auto(8, None), 1);
+        assert!(!old.exists());
+        let off = AutoGcPolicy {
+            enabled: false,
+            min_free: 1000,
+            ..AutoGcPolicy::default()
+        };
+        let shell = root.shell("old", 90, &[]);
+        assert_eq!(root.auto_with(&off, 60, Some(0)), 0);
+        assert!(shell.exists());
+        assert_eq!(root.auto(60, Some(0)), 1);
+        assert!(!shell.exists());
     }
 
     #[test]
@@ -1749,6 +2000,217 @@ mod tests {
         assert_eq!(root.left_over(), 0);
         assert!(!root.has_record("one") && root.has_record("two"));
         assert!(local.join(digest("two")).exists());
+    }
+
+    impl Root {
+        /// What an evaluation built, and read last so many days ago, with a record.
+        fn import(&self, key: &str, days: u64) -> PathBuf {
+            let key = digest(key);
+            let name = format!("import-{key}");
+            let dir = self.unfinished(&name, days, &[("a", days)]);
+            self.write(&dir.join(format!("receipt-{key}.json")), "", days);
+            self.date(&dir, days);
+            self.import_record(&key, &name);
+            dir
+        }
+
+        fn import_path(&self, key: &str) -> PathBuf {
+            Runtime::path_in(&self.path, &format!("import:{key}"))
+        }
+
+        /// As [Local::imported] writes it.
+        fn import_record(&self, key: &str, name: &str) {
+            let shared = serde_json::json!({ "build": name, "objects": ["/nix/store/x"] });
+            let text = serde_json::json!({ "pin": "00".repeat(32), "shared": shared });
+            fs::write(self.import_path(key), text.to_string()).unwrap();
+        }
+
+        fn has_import_record(&self, key: &str) -> bool {
+            self.import_path(&digest(key)).exists()
+        }
+    }
+
+    #[test]
+    fn what_evaluation_read_goes_after_a_week() {
+        let root = Root::new();
+        let old = root.import("old", 7);
+        let new = root.import("new", 5);
+        // It doesn't count as a build of the project, whichever is later.
+        let last = root.build("last", 6, &[("a", 6)]);
+        // `store gc` leaves all of it alone, and doesn't count it.
+        let plan = garbage(&root.path, &[]).unwrap().unwrap();
+        assert_eq!((plan.paths().count(), plan.unrecorded().count()), (0, 0));
+        let done = collect(&root.path, &plan, None).unwrap().unwrap();
+        assert_eq!(done.deleted, 0);
+
+        root.looked();
+        let off = AutoGcPolicy {
+            enabled: false,
+            ..AutoGcPolicy::default()
+        };
+        assert_eq!(root.auto_with(&off, 0, None), 0);
+        assert_eq!(root.auto(0, None), 1);
+        assert!(!old.exists() && new.exists() && last.exists());
+        assert!(!root.has_import_record("old") && root.has_import_record("new"));
+        assert_eq!(root.left_over(), 0);
+    }
+
+    #[test]
+    fn with_little_space_the_oldest_that_nobody_reads_goes() {
+        let root = Root::new();
+        let read = root.import("read", 3);
+        let old = root.import("old", 2);
+        let last = root.build("last", 4, &[("a", 4)]);
+        fs::write(old.join("store/file"), "x".repeat(100_000)).unwrap();
+        root.date(&old, 2);
+        root.looked();
+        // As a session has it that evaluated and builds next.
+        let session = File::open(&read).unwrap();
+        rustix::fs::flock(&session, FlockOperation::NonBlockingLockShared).unwrap();
+        let session = FileLock::held(session);
+        assert_eq!(root.auto(0, Some(0)), 1);
+        assert!(read.exists() && !old.exists() && last.exists());
+        // An evaluation holds the runtime lock while it reads.
+        drop(session);
+        let evaluation = Runtime::open(&root.path, "import").unwrap();
+        assert_eq!(root.auto(0, Some(0)), 0);
+        drop(evaluation);
+        assert!(root.auto(0, Some(0)) > 0);
+        assert!(!read.exists());
+    }
+
+    /// A record can be of another directory by now, which stays. One that lost its
+    /// directory stops no collection.
+    #[test]
+    fn a_killed_collection_of_what_evaluation_read_is_finished() {
+        let root = Root::new();
+        let (one, two) = (digest("one"), digest("two"));
+        let dir = root.import("one", 9);
+        root.write(&dir.join(format!("receipt-{two}.json")), "", 9);
+        let other = root.import("two", 0);
+        let second = format!("import-{one}-2");
+        let left = |dir: &Path, name: &str| {
+            let to = format!("{}{name}-99999-0", store::DETACHED_PREFIX);
+            fs::rename(dir, root.path.join(to)).unwrap();
+        };
+        left(&dir, &format!("import-{one}"));
+        store::forget_stale_roots(&root.path).unwrap();
+        assert_eq!(root.left_over(), 0);
+        assert!(!root.has_import_record("one") && root.has_import_record("two"));
+        assert!(other.exists());
+
+        // The second directory of one name.
+        let dir = root.unfinished(&second, 9, &[]);
+        root.write(&dir.join(format!("receipt-{one}.json")), "", 9);
+        root.import_record(&one, &second);
+        left(&dir, &second);
+        store::forget_stale_roots(&root.path).unwrap();
+        assert!(!root.has_import_record("one"));
+    }
+
+    /// Another program can use the root, too, and any name in it.
+    #[test]
+    fn only_what_jdix_certainly_made_for_an_evaluation_goes() {
+        let root = Root::new();
+        let made = root.import("made", 50);
+        let other = root.import("other", 50);
+        let sign = jdix_store::state_directory(&other.join("store")).unwrap();
+        remove_tree(&sign).unwrap();
+        root.date(&other, 50);
+        root.looked();
+        assert_eq!(root.auto(0, None), 1);
+        assert_eq!(root.auto(1, Some(0)), 0);
+        assert!(!made.exists() && other.exists());
+        // Not even a note is left there.
+        assert!(!other.join("seen").exists());
+        assert!(root.has_import_record("other"));
+    }
+
+    /// Another program can also do that after the collection looked.
+    #[test]
+    fn a_directory_that_took_the_place_of_an_evaluation_stays_as_it_is() {
+        let root = Root::new();
+        let old = root.import("old", 50);
+        let mut closed = BTreeMap::new();
+        let mut builds = evaluated(&root.path, root.now, &mut closed).unwrap();
+        let mut build = builds.pop().unwrap();
+        assert!(build.dir == old && builds.is_empty() && closed.is_empty());
+        let state = replace(&old);
+        let before = state();
+        let file = old.join("file");
+
+        // Neither a time nor a note.
+        for in_use in [false, true] {
+            build.in_use = in_use;
+            build.used = root.now;
+            keep(&build, root.now).unwrap();
+            assert_eq!(state(), before);
+        }
+
+        // Neither renamed nor deleted, and the record stays.
+        let Some(locks) = lock(&root.path, FlockOperation::NonBlockingLockExclusive).unwrap()
+        else {
+            panic!("the root is in use");
+        };
+        let group = [(build.name.clone(), old.clone())];
+        let mut collected = Collected::default();
+        delete_group(&root.path, locks, &group, None, &mut collected);
+        assert_eq!((collected.deleted, collected.errors.len()), (0, 0));
+        assert_eq!(state(), before);
+        assert_eq!(fs::read_to_string(file).unwrap(), "text");
+        assert_eq!(root.left_over(), 0);
+        assert!(root.has_import_record("old"));
+
+        // The same steps do delete the one that jdix made.
+        let made = root.import("made", 50);
+        let name = made.file_name().unwrap().to_str().unwrap().to_owned();
+        assert!(detach(&root.path, &name, &made).unwrap().is_some());
+        assert!(!made.exists() && !root.has_import_record("made"));
+    }
+
+    #[test]
+    fn an_evaluation_that_can_not_be_read_is_named_and_keeps_no_other() {
+        let root = Root::new();
+        let closed = root.import("closed", 50);
+        let old = root.import("old", 50);
+        let build = root.build("build", 50, &[("a", 50)]);
+        fs::set_permissions(&closed, fs::Permissions::from_mode(0o300)).unwrap();
+        // Nothing is closed to root.
+        if fs::read_dir(&closed).is_ok() {
+            return;
+        }
+        root.looked();
+        let policy = AutoGcPolicy::default();
+        let now = root.now + Duration::from_secs(60);
+        let collected = auto_collect(&root.path, &policy, now, &|_| None).unwrap();
+        assert_eq!((collected.deleted, collected.errors.len()), (2, 1));
+        let said = format!("cannot read {}: ", closed.display());
+        assert!(collected.errors[0].to_string().starts_with(&said));
+        assert!(closed.exists() && !old.exists() && !build.exists());
+        fs::set_permissions(&closed, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    #[test]
+    fn an_evaluation_that_was_killed_before_it_had_a_store_goes() {
+        let root = Root::new();
+        let dir = root.import("killed", 50);
+        fs::remove_dir_all(dir.join("store")).unwrap();
+        root.date(&dir, 50);
+        root.looked();
+        assert_eq!(root.auto(0, None), 1);
+        assert!(!dir.exists());
+    }
+
+    #[test]
+    fn only_directories_of_evaluations_count_as_such() {
+        let key = digest("x");
+        for name in [format!("import-{key}"), format!("import-{key}-2")] {
+            assert!(imports::is_import(&name), "{name}");
+        }
+        let short = format!("import-{}", &key[1..]);
+        for name in [&key, "import-", "import-x", &short, &format!("shell-{key}")] {
+            assert!(!imports::is_import(name), "{name}");
+        }
     }
 
     #[test]

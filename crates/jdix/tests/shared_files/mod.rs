@@ -12,7 +12,7 @@ use std::process::{Command, Output, Stdio};
 mod shells;
 
 /// A root as short as a user's, so that there is room for digests in the names.
-struct Shared {
+pub(crate) struct Shared {
     fx: Fixture,
     short: Option<tempfile::TempDir>,
 }
@@ -38,7 +38,7 @@ impl Drop for Shared {
 
 /// `one` and `two` are built here. Both name `tool`, which names `lib`. Only
 /// `two` names `more`.
-fn fixture() -> Option<Shared> {
+pub(crate) fn fixture() -> Option<Shared> {
     let shell = crate::sandbox_shell()?;
     let mut fx = Fixture::new();
     // The usual temporary directory has a long name on macOS.
@@ -118,7 +118,7 @@ fn self_contained(fx: &Fixture, package: &str) -> PathBuf {
     )
 }
 
-fn gc(fx: &Fixture, options: &[&str]) -> Output {
+pub(crate) fn gc(fx: &Fixture, options: &[&str]) -> Output {
     let out = fx
         .shim()
         .args(["store", "gc"])

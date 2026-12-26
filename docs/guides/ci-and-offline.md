@@ -145,6 +145,16 @@ jdix run --offline .#app -- --version
 
 You can also change a project and build it again offline, if everything the new build needs is on this machine. For that, `jdix` keeps the signed metadata (narinfo) of each object that it installs from a binary cache. It uses this only with `--offline`, and checks the signature against your trusted keys every time. If such a file is damaged, `jdix` names it and stops. Run the same command once without `--offline` to get it again. Downloads that an earlier build of the same project finished are [used again](/architecture/security#finished-downloads). A new one, such as npm packages after a change of the lock file, still needs the network.
 
+## Several commands at once
+
+Only one `jdix` at a time builds in `~/.jdix` or downloads packages into it from a binary cache. Another one that needs to do so waits. The sources of flakes and their inputs are in a separate cache directory, and getting them never waits for another `jdix`.
+
+After a second of waiting, `jdix` says so on stderr, unless you use `--quiet`. On Linux it also says which of your commands it waits for, if it can tell:
+
+```text
+waiting for another jdix to finish: jdix build in /home/me/project (process 4242)
+```
+
 ## Garbage collection & live roots
 
 `jdix` tracks every active prefix, build result, and running shell/app with **shared leases and live roots**, so garbage collection never deletes objects in use by another terminal or background build.
@@ -177,16 +187,19 @@ jdix store info .#default
 
 `jdix` keeps the directory of each local build in `local`, so that it can open the build again without building it, and take its finished downloads for the next one. Programs don't need it. After it is deleted, going back to that build means building it again, and perhaps downloading.
 
+The same goes for a development shell with inputs that no cache has. They are built in such a directory, too, a new one after each change of the shell. An open shell works without it. A closed one opens without it, also offline, as long as its packages are there: `jdix store gc` can delete those at once, the automatic collection after 7 unused days or when space is low. Then `jdix` sets the shell up again, which can need a download, also of files that only this shell uses and that were downloaded before.
+
 | | `jdix store gc` | Automatic collection |
 | --- | --- | --- |
-| A build whose output a `result` link, a profile or a running program uses | stays | stays |
-| The last build of each output of a project | stays | goes after 7 unused days (`gc-grace-days`) |
+| A build whose output a `result` link, a profile, a running program or an open shell uses | stays | stays |
+| The last build of each output and each development shell of a project | stays | goes after 7 unused days (`gc-grace-days`) |
 | Older builds | go at once | go after 7 unused days |
 | Builds of remote flakes | go after 7 unused days | go after 7 unused days |
 | Builds of `jdix` 1.5 or older that no newer version has used | stay | go after 7 unused days, counted from when a newer version first saw them |
-| Builds for a development shell | stay | stay |
+| What evaluation built to read it ([import from derivation](/architecture/security#builds-during-evaluation)), unless a command uses it now | stays | goes after 7 unused days, and is built again if it is needed |
 
-- The last build is the one used last, not the one made last. After you go back to an older commit and build it, `jdix store gc` keeps that build and deletes the one made later.
+- The last build is the one used last, not the one made last. After you go back to an older commit and build it or open its development shell, `jdix store gc` keeps that one and deletes the one made later.
+- A build that failed, or a shell whose setup failed, doesn't replace one that works. For a shell of `jdix` 1.6.0, that holds only once a newer version has opened it. Until then, `jdix store gc` can delete it after a newer one failed, and its inputs may have to be built again.
 - In two rare cases `jdix store gc` can take the wrong build for the last one: the clock was behind when the newest one was made or used, or `jdix` 1.5 or older was the last to use it. At worst, that build has to be built again.
 - When free space drops below `min-free`, the automatic collection doesn't wait: it deletes the oldest builds first, and the last one of each output only after all others. Builds of `jdix` 1.5 or older count as last ones.
 - Builds of `jdix` 1.5 or older don't say which project they are for, so `jdix store gc` can't tell which one is the last. It keeps them and says how many there are and how much space they take. With `auto-gc = false` nothing deletes them: remove their directories in `local` yourself while no `jdix` runs, if you need the space.

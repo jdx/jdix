@@ -7,9 +7,13 @@
 //! caller's thread. Only the evaluations overlap. They share a flake's
 //! verified sources, which are read-only, and never an evaluator's heap.
 //!
+//! An evaluation that reads the output of a derivation stops, as that can start a
+//! build. It is done again on its package's turn, on the caller's thread.
+//!
 //! A package whose saved evaluation still holds is not evaluated. A flake's
 //! inputs are fetched for the first of its packages that is.
 use crate::flakeref::FlakeRef;
+use crate::imports::{self, Import, Imports, Later};
 use crate::nix_config;
 use crate::realise::{Evaluation, Found, InputError, Inputs, Missing, Send, Session, evaluate};
 use crate::source::Flake;
@@ -207,6 +211,7 @@ impl Session {
 
         let system = self.system();
         let environment = self.environment.as_ref();
+        let import = self.import_from_derivation;
         let downloads = Downloads::default();
         let mut jobs = VecDeque::new();
         let mut waiting = Vec::new();
@@ -229,15 +234,17 @@ impl Session {
             memory::available().is_some_and(|bytes| fits(bytes, held))
         });
         // Run the next evaluation, unless none is left.
-        let step = || {
+        let step = |imports: Option<&dyn Import>| {
             let Some((flake, inputs, attr, fetches, saving, send)) = queue.next() else {
                 return false;
             };
+            let later = Later::default();
+            let refusing = import && imports::enabled_for(flake);
+            let imports = imports.or_else(|| refusing.then_some(&later as _));
             // Reported on its turn, like any other result.
             let result = catch_unwind(AssertUnwindSafe(|| {
                 evaluate(
-                    flake,
-                    inputs,
+                    (flake, inputs),
                     &system,
                     Installable::Package(attr),
                     &Shared {
@@ -246,14 +253,15 @@ impl Session {
                     },
                     environment,
                     saving,
+                    imports,
                 )
             }));
-            let _ = send.send(result);
+            let _ = send.send((result, later.wanted()));
             drop(fetches);
             queue.done();
             true
         };
-        let work = || while step() {};
+        let work = || while step(None) {};
         let progress = progress::context();
         thread::scope(|scope| {
             // However this ends, no further evaluation starts.
@@ -268,16 +276,24 @@ impl Session {
                 .count();
             for (offset, (index, attr, fetches, turn)) in waiting.into_iter().enumerate() {
                 let (flake, opened) = &opened[index];
-                let (answer, fetched) = match turn {
-                    Turn::Saved(resolved) => (Ok(Ok((*resolved, Some(Reuse::Hit)))), None),
+                let mut imports = None;
+                let ((answer, wanted), fetched) = match turn {
+                    Turn::Saved(resolved) => ((Ok(Ok((*resolved, Some(Reuse::Hit)))), false), None),
                     Turn::Job(receive) => {
+                        let fetched = opened.inputs.fetched();
                         // Without workers each evaluation runs on its turn. Nothing
                         // is held then, so it never waits for this thread.
                         if started == 0 {
-                            step();
+                            // The first flake is open with its own settings.
+                            if offset == 0
+                                && let Some(inputs) = fetched
+                            {
+                                imports = Imports::new(self, &opened.flake, inputs, &fetches);
+                            }
+                            step(imports.as_ref().map(|imports| imports as _));
                         }
                         let answer = receive.recv().expect("a worker answers every job");
-                        (answer, opened.inputs.fetched())
+                        (answer, fetched)
                     }
                 };
                 // Only a job holds a place in the queue.
@@ -301,10 +317,20 @@ impl Session {
                 } else {
                     self.reopen(opened, fetched.is_some())
                 };
-                let result = ready.and_then(|()| match answer {
-                    Ok(resolved) => resolved.map_err(|err| self.flake_error(&opened.flake, err)),
-                    Err(panic) => resume_unwind(panic),
+                let result = ready.and_then(|()| match (answer, fetched) {
+                    (Ok(Err(_)), Some(inputs)) if wanted => {
+                        // It may build now, as in `finish`.
+                        queue.pause();
+                        let package = Installable::Package(attr);
+                        let resolved = self.resolve(&opened.flake, inputs, package, &fetches)?;
+                        Ok((resolved, None))
+                    }
+                    (Ok(resolved), _) => resolved
+                        .map_err(|err| self.evaluation_error(&opened.flake, err, imports.take())),
+                    (Err(panic), _) => resume_unwind(panic),
                 });
+                // It locks the runtime, which `finish` needs.
+                drop(imports);
                 let evaluated = result.map(|(resolved, reuse)| {
                     if let Some(inputs) = fetched {
                         self.warn_skipped(&opened.flake, inputs);
@@ -445,7 +471,9 @@ impl Session {
 /// How a package gets its evaluation.
 enum Turn {
     Saved(Box<ResolvedInstallable>),
-    Job(mpsc::Receiver<thread::Result<Answer>>),
+    /// The answer, and whether the evaluation wanted an output that only the
+    /// session's own thread gets.
+    Job(mpsc::Receiver<(thread::Result<Answer>, bool)>),
 }
 
 type Answer = std::result::Result<(ResolvedInstallable, Option<Reuse>), jdix_nix_build::BuildError>;

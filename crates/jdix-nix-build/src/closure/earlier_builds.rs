@@ -1,7 +1,9 @@
-//! Fixed outputs that earlier builds left in their private directories.
+//! Outputs that earlier builds left in their private directories.
 use crate::derivation::{Unverified, matches_pin, store::private_dir};
+use crate::{LocalBuild, LocalBuildReceipt};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// The outputs in the build directories of earlier plans, for
 /// [crate::PlanOptions::with_earlier_builds].
@@ -58,6 +60,58 @@ impl EarlierBuilds {
                 }
             }
         })
+    }
+}
+
+/// Finished local builds that receipts vouch for, for
+/// [crate::RecordedPlan::take_finished].
+#[derive(Clone, Debug, Default)]
+pub struct FinishedBuilds {
+    /// By [LocalBuild::drv], in the order they were added.
+    builds: BTreeMap<String, Vec<Finished>>,
+}
+
+/// One build: what the receipt says about each output, by name, and where its
+/// graph was built.
+#[derive(Clone, Debug)]
+pub(crate) struct Finished {
+    pub(crate) outputs: BTreeMap<String, LocalBuild>,
+    places: Arc<EarlierBuilds>,
+}
+
+impl Finished {
+    /// Where an output with this base name in the store may be.
+    pub(crate) fn places(&self, name: &str) -> &[PathBuf] {
+        self.places.outputs.get(name).map_or(&[], Vec::as_slice)
+    }
+}
+
+impl FinishedBuilds {
+    /// Add every build that `receipt` lists. `builds` was the
+    /// [crate::BuildDirs::builds] of its plan. The receipt must come from
+    /// [LocalBuildReceipt::open] with a pin that the caller kept, or from the run
+    /// itself, and its builds must have run in the sandbox. Nothing in `builds` is
+    /// trusted.
+    pub fn add(&mut self, receipt: &LocalBuildReceipt, builds: &Path) {
+        let places = Arc::new(EarlierBuilds::new([builds]));
+        let mut found: BTreeMap<&str, BTreeMap<String, LocalBuild>> = BTreeMap::new();
+        for build in receipt.built() {
+            let outputs = found.entry(&build.drv).or_default();
+            outputs.insert(build.output.clone(), build.clone());
+        }
+        for (drv, outputs) in found {
+            let places = Arc::clone(&places);
+            let builds = self.builds.entry(drv.to_owned()).or_default();
+            builds.push(Finished { outputs, places });
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.builds.is_empty()
+    }
+
+    pub(crate) fn get(&self, drv: &str) -> &[Finished] {
+        self.builds.get(drv).map_or(&[], Vec::as_slice)
     }
 }
 

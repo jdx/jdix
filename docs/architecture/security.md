@@ -267,6 +267,28 @@ Every local build runs under `/usr/bin/bwrap` with:
 - Matching permissions for `/`, `/nix`, `/nix/store`, `/build`, `/tmp`, `/etc`, and `/dev/shm` and umask `022` to match Nix's sandbox (Bubblewrap < 0.5.0 can only set a subset of modes)
 - Matching Nix's syscall-filter errors for `chmod` setuid/setgid bits and extended attributes where the kernel supports seccomp filtering (for output parity; no output retains setuid/setgid bits regardless)
 
+### Builds during evaluation
+
+A flake can read the output of a derivation while it is evaluated, for example to import a generated Nix file (import from derivation). As Nix does by default, `jdix` then gets that output from a binary cache or builds it, and goes on. So **every command that evaluates a flake can start its builders**: not only `jdix build`, but also `jdix eval`, `jdix ls`, `jdix nix flake show`, `jdix check` and `jdix nix path-info`.
+
+The rules are those for all other local builds: always in the sandbox above, and no build without a sandbox. The difference before you trust a project is what a builder [with network access](#fixed-outputs-with-network-access) may do, because it can send its inputs, which can be the project's files, anywhere:
+
+| Command | Builders without network access | Builders with network access |
+| --- | --- | --- |
+| Builds or runs what you name: `jdix build`, `run`, `x`, `dev`, `check`, and `jdix nix build`, `run`, `shell`, `develop` | start at once | start at once |
+| Prints an environment: `jdix env`, `jdix nix print-dev-env` | start at once | only for a trusted project. Typing the command is enough, see [below](#fixed-outputs-with-network-access) |
+| Only looks at a project: `jdix eval`, `ls`, `store info`, and `jdix nix eval`, `flake show`, `path-info` | start at once | only for a trusted project. Typing the command does not trust it |
+| Reviews a dev shell: `jdix trust --show hook`, `--allow hook` | start at once | the shell's own inputs: at once. What evaluation reads: only for a trusted project |
+| Any command in an `.envrc` | start at once | only for a trusted project |
+
+- **Without the trust:** the command stops before that builder or anything it needs starts, and prints the `jdix trust` command for the project. Builds without network access that the same evaluation needed earlier are done by then. After `jdix trust --ignore` the table is the same as before trust. In CI, your own project counts as trusted.
+- **Flakes from elsewhere:** a flake that you name with a remote reference, such as `github:` or a tarball URL, can't be trusted. To let `jdix eval` and the like start its builders with network access, get a local copy and trust that.
+- **Announced:** each is listed under "will be built" before it starts.
+- **What is read:** only the output that the derivation declares, with the bytes that were built or signed, and other store objects only if they are in its closure. The code in it has the limits of any other file of the flake. One evaluation reads at most 64 outputs and 1 GiB of them (512 MiB on a 32-bit system).
+- **One build for both:** a builder doesn't always make the same bytes twice. A package or shell that needs the same derivation takes a copy of what evaluation read, checked against the hash from that build, instead of building it again.
+- **Turned off:** `allow-import-from-derivation = false` in `nix.conf`, with `--option`, or in the flake's `nixConfig` makes such a read an error. A flake can't turn it on again. `--no-build`, `--dry-run`, `max-jobs = 0` and the tools of `jdix mcp` allow only what a cache or an earlier build has.
+- **Rust API:** off by default, see `Session::import_from_derivation` and `DerivationImports`.
+
 ### Fixed outputs with network access
 
 `jdix` downloads most fixed-output derivations (FODs) itself. For fetchers it does not reimplement natively (such as npm, pnpm, Yarn Berry, or Composer builders), it runs the derivation's own builder inside the sandbox with network access, as Nix does. Such a builder can reach the internet or local network and transmit its declared inputs (which may include project files).
@@ -300,6 +322,14 @@ Every local build runs under `/usr/bin/sandbox-exec` with:
 
 ::: info Known macOS single-user boundary
 Because macOS builds run as your user UID without a daemon, a malicious builder process that deliberately detaches from its process group and closes inherited descriptors cannot be distinguished from your own processes by the kernel. Moving outputs to `.done` protects output integrity; treat untrusted local builds with the same caution you would apply to `cargo build` or `npm install`.
+
+The same goes for the recorded setup of a development shell, which `jdix env` runs before you trust the project, as on Linux. On Linux every process of the setup ends with its sandbox. On macOS a setup can leave a process running. It stays in the Seatbelt sandbox: no network, no access to your files or the project, and nowhere to write once `jdix` has removed the setup's directory. `jdix` does not wait for it. If you stop `jdix` with Ctrl-C or a kill, a setup that ignores the signal runs on and keeps its directory until `jdix store gc`.
+
+On macOS, `DEVELOPER_DIR`, `SDKROOT`, `TOOLCHAINS`, `COMPILER_PATH`, `CCC_OVERRIDE_OPTIONS` and `CFFIXED_USER_HOME` are not passed on before you trust the project.
+
+A builder or a setup can put file flags or access control lists on its files. `jdix` takes them off when it removes its own directory, without following links.
+
+The hook, and anything else outside of the sandbox, still needs your yes.
 :::
 
 ## Signed binary caches & catalog

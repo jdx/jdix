@@ -90,13 +90,27 @@ fn is_variable_name(name: &str) -> bool {
         && name.bytes().next().is_some_and(|b| !b.is_ascii_digit())
 }
 
+/// Not passed on before trust on macOS. nixpkgs sets the first two in every shell. Its
+/// compiler has defaults.
+const APPLE_TOOLS: [&str; 6] = [
+    "DEVELOPER_DIR",
+    "SDKROOT",
+    "TOOLCHAINS",
+    "COMPILER_PATH",
+    "CCC_OVERRIDE_OPTIONS",
+    "CFFIXED_USER_HOME",
+];
+
 /// Whether a captured variable makes a shell or another program run code
-/// its value chooses (see [jdix_core::is_code_bearing]). One that is not
+/// its value chooses (see [jdix_core::is_code_bearing] and [APPLE_TOOLS]). One that is not
 /// exported still counts: it can set a prompt, and it replaces the value of
 /// a variable the caller already exports. There only the exact uppercase
 /// name does anything, so stdenv's own `env` array is not `ENV`, except for
 /// the lowercase names that hooks and prompt tools read in the shell itself.
 fn code_bearing(name: &str, var: &Value) -> bool {
+    if cfg!(target_os = "macos") && APPLE_TOOLS.contains(&name) {
+        return true;
+    }
     var["value"]
         .as_str()
         .map_or(jdix_core::is_code_bearing(name), |value| {
@@ -540,12 +554,20 @@ impl Captured {
         let named = named.and_then(|path| Path::new(path).ancestors().find(same));
         let (named, root) = (named.unwrap_or(root).to_owned(), root);
         let var = self.env.pointer_mut("/variables/NIX_STORE");
-        if let Some(var) = var
-            && var["type"] == "exported"
-            && var["value"] == LOGICAL_STORE
-        {
+        let Some(var) = var.filter(|var| var["type"] == "exported") else {
+            return;
+        };
+        if var["value"] == LOGICAL_STORE {
             *var = json!({ "type": "var", "value": named.display().to_string() });
         } else {
+            // A capture on macOS names its prefix. Programs there refer to each
+            // library by its path, so they need no search path.
+            let value = var["value"].as_str();
+            let below = value.and_then(|value| Path::new(value).strip_prefix(&named).ok());
+            // `<prefix>/r`. Any other path is one that the project chose.
+            if below.is_some_and(|below| below.components().count() == 2 && below.ends_with("r")) {
+                var["type"] = "var".into();
+            }
             return;
         }
         let Some(vars) = self.env["variables"].as_object_mut() else {
@@ -905,18 +927,11 @@ pub fn capture_flake_available(
     flake: &FlakeRef,
     attr: &str,
 ) -> Result<Captured> {
-    if cfg!(not(target_os = "linux")) {
-        return Err(unsupported());
-    }
     Ok(capture_flake(session, flake, attr, Missing::Record)?.0)
 }
 
 // The flake and attribute that `text` selects.
 fn shell(session: &Session, text: Option<&str>) -> Result<(FlakeRef, String)> {
-    // Before anything is fetched or built for it.
-    if cfg!(not(target_os = "linux")) {
-        return Err(unsupported());
-    }
     match session.installable(text.unwrap_or("."))? {
         Installable::Flake { flake, attr, .. } => Ok((flake, attr)),
         _ => Err(Error::Unsupported(
@@ -926,9 +941,6 @@ fn shell(session: &Session, text: Option<&str>) -> Result<(FlakeRef, String)> {
 }
 
 fn flake_in(dir: &Path) -> Result<FlakeRef> {
-    if cfg!(not(target_os = "linux")) {
-        return Err(unsupported());
-    }
     Ok(FlakeRef::Local {
         path: dir.to_owned(),
         git: None,
@@ -981,7 +993,7 @@ fn capture_flake(
     };
 
     let identity = format!("devenv-v2:{}", closure.drv_path);
-    let runtime = Runtime::open(&session.root, &identity)?;
+    let runtime = session.runtime(&identity)?;
     let saved = runtime
         .read::<Kept<Captured>>()?
         .filter(|saved| kept(&session.root, &saved.captured.prefix, &closure.drv_path));
@@ -993,10 +1005,14 @@ fn capture_flake(
     let failed = |saved: &Kept<Captured>| {
         (saved.failed).is_some_and(|at| (at..at.saturating_add(RETRY_SECS)).contains(&now))
     };
+    // Whether it opens as an earlier jdix made it. Then its directory can be a new one
+    // whose setup failed.
+    let mut earlier = false;
     let captured = match saved {
         Some(saved) if current => saved.captured,
         Some(saved) if failed(&saved) => {
             session.report.warn("an earlier jdix made this development shell, and some of its programs can show wrong text; it could not be relocated again within the last hour");
+            earlier = true;
             saved.captured
         }
         saved => {
@@ -1016,6 +1032,7 @@ fn capture_flake(
                     session.report.warn(&format!(
                         "could not relocate this development shell again, so it stays as an earlier jdix made it, and some of its programs can show wrong text: {err}"
                     ));
+                    earlier = true;
                     saved.captured
                 }
                 (Err(err), None) => return Err(err),
@@ -1023,10 +1040,10 @@ fn capture_flake(
         }
     };
     // Its inputs were built here, unless a cache had them all.
-    shell_usage(flake, closure).note(
-        &session.root.join("local").join(shell_build(closure)),
-        &*session.report,
-    );
+    let work = session.root.join("local").join(shell_build(closure));
+    if !earlier && let Some(opened) = crate::old_builds::build(&work) {
+        shell_usage(flake, closure).note_opened(&opened, &work, &*session.report);
+    }
     drop(runtime);
     session.maybe_auto_gc();
     let captured = with_origin(captured);
@@ -1056,10 +1073,6 @@ fn keepable(captured: &Captured) -> Result<()> {
         )));
     }
     Ok(())
-}
-
-fn unsupported() -> Error {
-    Error::Unsupported("development environments on macOS yet".into())
 }
 
 fn dev_shell_plan(
@@ -1114,7 +1127,7 @@ fn dev_shell_plan(
 /// development shell are built.
 fn shell_build(closure: &FlakeClosure) -> String {
     let key = hex::encode(Sha256::digest(closure.drv_path.as_bytes()));
-    format!("shell-{key}")
+    format!("{}{key}", crate::old_builds::SHELL)
 }
 
 fn shell_usage(flake: &Flake, closure: &FlakeClosure) -> Usage {
@@ -1131,7 +1144,7 @@ fn local_plan(
     let closure = &evaluation.resolved.closure;
     if session.no_build {
         return Err(Error::msg(format!(
-            "refusing to build '{}' locally (--no-build or max-jobs = 0) and no binary cache substituted it",
+            "refusing to build '{}' locally (--no-build, --dry-run or max-jobs = 0) and no binary cache substituted it",
             closure.drv_path
         )));
     }
@@ -1154,7 +1167,11 @@ fn local_plan(
     crate::fs::private_dir(&builds)?;
     crate::projects::record(&work, &evaluation.flake)?;
     shell_usage(&evaluation.flake, closure).note(&work, &*session.report);
-    let earlier = crate::projects::earlier(&session.root, &evaluation.flake)?;
+    let earlier = crate::projects::earlier(
+        &session.root,
+        &evaluation.flake,
+        &session.finished.borrow().dirs(&evaluation.flake),
+    )?;
     let inputs = evaluation.inputs(session)?;
     let go_proxy = jdix_nix_build::PublicGoProxy::undecided();
     let mut options = jdix_nix_build::PlanOptions::new()
@@ -1184,12 +1201,11 @@ fn local_plan(
         substituter.keep_narinfos(&*session.report);
     }
     substituter.flush_debug(&*session.report);
-    let recorded = recorded?;
+    let mut recorded = recorded?;
+    recorded.take_finished(&session.finished.borrow().of(&evaluation.flake))?;
     session.warn_skipped(&evaluation.flake, inputs);
     crate::realise::warn_damaged(&*session.report, recorded.plan());
-    crate::realise::check_offline_for_plan(session.settings.offline, recorded.plan())?;
-    session.check_network_trust(&evaluation.flake, recorded.plan())?;
-    crate::realise::announce(&*session.report, recorded.plan());
+    session.allow_builds(&evaluation.flake, recorded.plan())?;
     let got = session.announce_reused(recorded.plan());
     let shared = Shared::new(build, recorded.plan());
     let mut send = session.sender();
@@ -1257,13 +1273,21 @@ fn capture_environment(
     Ok((env, prefix, shared.is_some()))
 }
 
-#[cfg(not(target_os = "linux"))]
+/// Seatbelt can't show the inputs at another path, so setup already runs over
+/// the ones in the prefix, and the values need no change.
+#[cfg(target_os = "macos")]
 fn capture_environment(
-    _session: &Session,
-    _plan: &DevShellPlan,
+    session: &Session,
+    plan: &DevShellPlan,
     _runtime: &Runtime,
 ) -> Result<(DevEnvironment, Prefix, bool)> {
-    Err(unsupported())
+    let prefix = Prefix::new(&session.root)?;
+    // In the prefix, so that `store gc` takes both if this process is killed.
+    let scratch = prefix.dir.join("b");
+    crate::fs::private_dir(&scratch)?;
+    let env = plan.environment_reused_trusted(&prefix.path(), &scratch)?;
+    crate::realise::remove_tree(&scratch)?;
+    Ok((env, prefix, false))
 }
 
 /// The directory setup ran in, which holds the shell's outputs: always
@@ -2052,6 +2076,24 @@ eval \"${shellHook:-}\"
     }
 
     #[test]
+    fn a_prefix_as_the_store_stays_in_the_shell() {
+        let mut shell = captured();
+        shell.env["variables"]["NIX_STORE"] = json!({ "type": "exported", "value": "/root/ab/r" });
+        shell.env["variables"]["NIX_LDFLAGS"] =
+            json!({ "type": "exported", "value": "-L/root/ab/r/x/lib" });
+        shell.place_store(Path::new("/root"));
+        assert_eq!(stores(&shell, false, Some("/mine")), "/root/ab/r");
+        let flags = &shell.env["variables"]["NIX_LDFLAGS"]["value"];
+        assert_eq!(flags, "-L/root/ab/r/x/lib");
+
+        // The project's own one, as deep below the root.
+        let own = json!({ "type": "exported", "value": "/root/custom/store" });
+        shell.env["variables"]["NIX_STORE"] = own.clone();
+        shell.place_store(Path::new("/root"));
+        assert_eq!(shell.env["variables"]["NIX_STORE"], own);
+    }
+
+    #[test]
     fn a_moved_root_keeps_its_name_in_an_earlier_capture() {
         let dir = tempfile::tempdir().unwrap();
         let base = dir.path().canonicalize().unwrap();
@@ -2081,10 +2123,13 @@ eval \"${shellHook:-}\"
         let mut shell = captured();
         shell.place_store(Path::new("/root"));
         assert!(!shell.hides_store());
-        shell.env["variables"]["NIX_STORE"] = json!({ "type": "exported", "value": "/own" });
-        shell.place_store(Path::new("/root"));
-        assert!(!shell.hides_store());
-        assert_eq!(stores(&shell, false, Some("/mine")), "/own NIX_STORE=/own");
+        for own in ["/root/ab/r/x/store", "/own"] {
+            shell.env["variables"]["NIX_STORE"] = json!({ "type": "exported", "value": own });
+            shell.place_store(Path::new("/root"));
+            assert!(!shell.hides_store());
+            let expected = format!("{own} NIX_STORE={own}");
+            assert_eq!(stores(&shell, false, Some("/mine")), expected);
+        }
         let caller = [("NIX_STORE".into(), "/mine".into())];
         let env = shell.environment(Path::new("/work"), caller, Path::new("/t"));
         assert_eq!(env[OsStr::new("NIX_STORE")], "/own");

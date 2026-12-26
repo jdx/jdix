@@ -15,6 +15,7 @@ pub mod cache;
 pub mod devenv;
 pub mod flakeref;
 pub mod fs;
+mod imports;
 pub use jdix_http as http;
 mod memory;
 pub use jdix_nix_build::MaxJobs;
@@ -29,6 +30,7 @@ mod remotes;
 pub mod share;
 pub mod source;
 pub mod store;
+mod waiting;
 
 use jdix_core::redact;
 use std::fmt;
@@ -209,6 +211,16 @@ pub trait TrustPolicy {
             "these builders need network access, which the program that uses jdix does not allow:\n  {}",
             derivations.join("\n  ")
         )))
+    }
+
+    /// Like [Self::network_builds], for `derivations` that evaluation reads. The
+    /// user may not expect a command to build these.
+    fn network_builds_in_evaluation(
+        &self,
+        flake: &source::Flake,
+        derivations: &[String],
+    ) -> Result<()> {
+        self.network_builds(flake, derivations)
     }
 
     /// Which modules of `requests` a build of `flake` may ask the public Go proxy

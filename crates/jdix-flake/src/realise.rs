@@ -6,6 +6,7 @@ use crate::batch::Evaluated;
 use crate::cache::Cache;
 use crate::flakeref::FlakeRef;
 use crate::http::{self, Http};
+use crate::imports::{Import, Imports};
 use crate::narinfos::Narinfos;
 use crate::nix_config;
 use crate::remotes::Remotes;
@@ -26,7 +27,7 @@ use jdix_store::Client;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
-use std::cell::{OnceCell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
@@ -63,6 +64,12 @@ pub struct Session {
     /// without the rest of [Self::root]. By default builds share the files of their signed
     /// dependencies.
     pub self_contained: bool,
+    /// Let evaluation read the outputs of derivations, as Nix does unless
+    /// `allow-import-from-derivation` is off: jdix then gets each such output from
+    /// a cache, or builds it under the rules of any other local build. A flake
+    /// whose own `nixConfig` turns the setting off never gets one. By default this
+    /// is off, and evaluation fails with Nix's error.
+    pub import_from_derivation: bool,
     /// How many derivations build at the same time. `None` chooses a number
     /// from the CPUs and [Settings::cores](crate::Settings::cores).
     pub max_jobs: Option<crate::MaxJobs>,
@@ -77,6 +84,16 @@ pub struct Session {
     skipped: RefCell<BTreeSet<(String, String)>>,
     // Derivations that this session fetched, built or took from earlier builds.
     seen: RefCell<BTreeSet<String>>,
+    // Why an output that evaluation read could not be had, by the key of
+    // [crate::imports], so that no builder fails twice in one session.
+    pub(crate) failed_imports: RefCell<BTreeMap<String, String>>,
+    // The local builds behind the outputs that evaluation read. A package or
+    // shell that needs one too takes it from here, as a second run of the
+    // builder can make other bytes.
+    pub(crate) finished: RefCell<crate::imports::Finished>,
+    // The directories of those, each with a shared lock, so that no collection
+    // takes one away before a build has its copy.
+    pub(crate) reading: RefCell<BTreeMap<PathBuf, jdix_core::FileLock>>,
     // Saved evaluations of local flakes, opened on first use. None when the
     // directory cannot be used, which only costs evaluations.
     evaluations: OnceCell<Option<ActivationCache>>,
@@ -84,6 +101,8 @@ pub struct Session {
     kept: Option<Kept>,
     // See [Session::collect_old_builds].
     collects_old_builds: bool,
+    // Whether the user knows that this session waits for others.
+    said_waiting: Cell<bool>,
 }
 
 /// What a session reads only once.
@@ -246,14 +265,19 @@ impl Session {
             environment: None,
             no_build: false,
             self_contained: false,
+            import_from_derivation: false,
             max_jobs: None,
             overrides: Vec::new(),
             profile: ClosureProfile::default(),
             skipped: RefCell::default(),
             seen: RefCell::default(),
+            failed_imports: RefCell::default(),
+            finished: RefCell::default(),
+            reading: RefCell::default(),
             evaluations: OnceCell::new(),
             kept: None,
             collects_old_builds: false,
+            said_waiting: Cell::new(false),
             settings,
             report,
             trust,
@@ -718,16 +742,17 @@ impl Session {
         installable: Installable<'_>,
         fetches: &LockedFetches<'_, Send>,
     ) -> Result<ResolvedInstallable> {
+        let imports = Imports::new(self, flake, inputs, fetches);
         let resolved = evaluate(
-            flake,
-            inputs,
+            (flake, inputs),
             &self.system(),
             installable,
             fetches,
             self.environment.as_ref(),
             None,
+            imports.as_ref().map(|imports| imports as _),
         )
-        .map_err(|err| self.flake_error(flake, err))?;
+        .map_err(|err| self.evaluation_error(flake, err, imports))?;
         self.warn_skipped(flake, inputs);
         Ok(resolved.0)
     }
@@ -791,16 +816,17 @@ impl Session {
             Found::Saved(resolved) => (*resolved, Some(Reuse::Hit)),
             Found::Evaluate(saving) => {
                 let fetched = inputs.fetch(self, &*self.report, &mut flake)?;
+                let imports = Imports::new(self, &flake, fetched, fetches);
                 let evaluated = evaluate(
-                    &flake,
-                    fetched,
+                    (&flake, fetched),
                     &self.system(),
                     installable,
                     fetches,
                     self.environment.as_ref(),
                     saving,
+                    imports.as_ref().map(|imports| imports as _),
                 )
-                .map_err(|err| self.flake_error(&flake, err))?;
+                .map_err(|err| self.evaluation_error(&flake, err, imports))?;
                 self.warn_skipped(&flake, fetched);
                 evaluated
             }
@@ -963,31 +989,46 @@ impl From<InputError> for Error {
 }
 
 /// Evaluate an installable of an open flake, and save the result if a lookup
-/// left somewhere to. Any thread can.
+/// left somewhere to. Any thread can, without `imports`. An evaluation that
+/// read an output from there is never saved.
 pub(crate) fn evaluate(
-    flake: &Flake,
-    inputs: &FetchedSources,
+    (flake, inputs): (&Flake, &FetchedSources),
     system: &str,
     installable: Installable<'_>,
     fetcher: &dyn LockedFetcher,
     environment: Option<&BTreeMap<String, String>>,
     saving: Option<Saving<'_>>,
+    imports: Option<&dyn Import>,
 ) -> std::result::Result<(ResolvedInstallable, Option<Reuse>), BuildError> {
     let snapshot = &flake.snapshot;
     let Some(Saving { cache, salt, miss }) = saving else {
-        let resolved = snapshot.resolve_installable_with_env(
-            inputs,
-            system,
-            installable,
-            fetcher,
-            environment,
-        )?;
+        let resolved = match imports {
+            Some(imports) => snapshot.resolve_with_imports_trusted_with_env(
+                inputs,
+                system,
+                installable,
+                (fetcher, environment),
+                |producer| imports.import(producer),
+            ),
+            None => snapshot.resolve_installable_with_env(
+                inputs,
+                system,
+                installable,
+                fetcher,
+                environment,
+            ),
+        }?;
         return Ok((resolved, None));
     };
     let root = saved_root(flake);
     let key = snapshot.activation_key(&root, system, installable, &salt);
-    let found = cache.resolve_missed_with_fetches(&key, snapshot, miss, || {
-        snapshot.resolve_installable_traced(inputs, system, installable, Some(fetcher))
+    let found = cache.resolve_missed_with_fetches(&key, snapshot, miss, || match imports {
+        Some(imports) => {
+            snapshot.resolve_with_imports_traced(inputs, system, installable, fetcher, |producer| {
+                imports.import(producer)
+            })
+        }
+        None => snapshot.resolve_installable_traced(inputs, system, installable, Some(fetcher)),
     })?;
     Ok((found.resolved, Some(found.reuse)))
 }
@@ -1117,6 +1158,23 @@ impl Local {
             shared: Some(shared),
         }
     }
+
+    /// The record of outputs that an evaluation read, whose receipt has `pin`.
+    pub(crate) fn imported(pin: [u8; 32], shared: Shared) -> Self {
+        Self {
+            pin: hex::encode(pin),
+            prefix: None,
+            shared: Some(shared),
+        }
+    }
+
+    /// The name of the directory in `<root>/local` of an [Self::imported] one.
+    pub(crate) fn build(&self) -> Result<&str> {
+        let shared = self.shared.as_ref();
+        let shared = shared.ok_or_else(|| Error::msg("invalid jdix receipt"))?;
+        shared.check_name()?;
+        Ok(&shared.build)
+    }
 }
 
 /// Signed objects in [Runtime::store] that a local build uses. The automatic
@@ -1138,8 +1196,8 @@ impl Shared {
         }
     }
 
-    /// Whether the build is still there, in `root`.
-    pub(crate) fn is_live(&self, root: &Path) -> Result<bool> {
+    /// Fail unless the name can only be that of a directory in `<root>/local`.
+    fn check_name(&self) -> Result<()> {
         if self.build.is_empty()
             || !self
                 .build
@@ -1148,6 +1206,12 @@ impl Shared {
         {
             return Err(Error::msg("invalid build name in a jdix receipt"));
         }
+        Ok(())
+    }
+
+    /// Whether the build is still there, in `root`.
+    pub(crate) fn is_live(&self, root: &Path) -> Result<bool> {
+        self.check_name()?;
         match root.join("local").join(&self.build).symlink_metadata() {
             Ok(meta) => Ok(meta.is_dir()),
             Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
@@ -1195,12 +1259,31 @@ pub struct Runtime {
 impl Runtime {
     pub fn open(root: &Path, identity: &str) -> Result<Self> {
         let dir = root.join("runtime");
-        crate::fs::private_dir(&dir)?;
-        let guard = File::options()
+        let guard = FileLock::exclusive(Self::directory(&dir)?)?;
+        Self::with_guard(&dir, identity, guard)
+    }
+
+    /// [Self::open], telling `report` if this waits for another process, unless `said`.
+    pub(crate) fn open_saying(
+        root: &Path,
+        identity: &str,
+        report: &dyn Reporter,
+        said: &Cell<bool>,
+    ) -> Result<Self> {
+        let dir = root.join("runtime");
+        let guard = crate::waiting::exclusive(Self::directory(&dir)?, report, said)?;
+        Self::with_guard(&dir, identity, guard)
+    }
+
+    fn directory(dir: &Path) -> Result<File> {
+        crate::fs::private_dir(dir)?;
+        Ok(File::options()
             .read(true)
             .custom_flags(rustix::fs::OFlags::DIRECTORY.bits() as i32)
-            .open(&dir)?;
-        let guard = FileLock::exclusive(guard)?;
+            .open(dir)?)
+    }
+
+    fn with_guard(dir: &Path, identity: &str, guard: FileLock) -> Result<Self> {
         let store = dir.join("store");
         crate::fs::private_dir(&store)?;
         let key = hex::encode(Sha256::digest(identity));
@@ -1380,11 +1463,20 @@ fn receipt_identity(selection: &str) -> Result<String> {
 /// Returns `true` if a receipt or cached capture was removed, `false` if none
 /// was recorded.
 pub fn forget_receipt(root: &Path, selection: &str) -> Result<bool> {
+    forget_receipt_reporting(root, selection, &crate::Quiet)
+}
+
+/// [forget_receipt], telling `report` if this has to wait for another jdix.
+pub fn forget_receipt_reporting(
+    root: &Path,
+    selection: &str,
+    report: &dyn Reporter,
+) -> Result<bool> {
     let identity = receipt_identity(selection)?;
     if !root.join("runtime").is_dir() {
         return Ok(false);
     }
-    let runtime = Runtime::open(root, &identity)?;
+    let runtime = Runtime::open_saying(root, &identity, report, &Cell::new(false))?;
     let mut removed = runtime.remove()?;
     if let Some(drv) = identity.strip_prefix("devshell:") {
         removed |= runtime.remove_for(&format!("devenv-v2:{drv}"))?;
@@ -1665,7 +1757,7 @@ impl Session {
                 closure.drv_path
             ))
         })?;
-        let runtime = Runtime::open(&self.root, &format!("output:{logical}"))?;
+        let runtime = self.runtime(&format!("output:{logical}"))?;
         let saved = runtime.read::<Signed>()?;
 
         // A kept build prefix that still verifies is reused as it is.
@@ -1777,7 +1869,7 @@ impl Session {
         // Fixed-output derivations are fetched by pinned hash rather than built locally.
         if self.no_build && !fixed {
             return Err(Error::msg(format!(
-                "refusing to build '{}' locally (--no-build or max-jobs = 0) and no binary cache substituted it",
+                "refusing to build '{}' locally (--no-build, --dry-run or max-jobs = 0) and no binary cache substituted it",
                 closure.drv_path
             )));
         }
@@ -1811,13 +1903,36 @@ impl Session {
         }
     }
 
-    /// Ask the [TrustPolicy] about the builders in `plan` that have network
-    /// access, before any of its builds starts.
-    pub(crate) fn check_network_trust(&self, flake: &Flake, plan: &ClosurePlan) -> Result<()> {
-        match plan.network_builds() {
-            [] => Ok(()),
-            derivations => self.trust.network_builds(flake, derivations),
+    /// Decide whether the builds in `plan` may start for `flake`, and announce
+    /// them. This and [Self::allow_evaluation_builds] are the one place with the
+    /// rules for every local build: of a package, of a development shell's inputs,
+    /// and during evaluation. Nothing of `plan` has started, and nothing may
+    /// without this.
+    pub(crate) fn allow_builds(&self, flake: &Flake, plan: &ClosurePlan) -> Result<()> {
+        self.allow(plan, |derivations| {
+            self.trust.network_builds(flake, derivations)
+        })
+    }
+
+    /// [Self::allow_builds] for what evaluation reads. Only the question about
+    /// builders with network access differs.
+    pub(crate) fn allow_evaluation_builds(&self, flake: &Flake, plan: &ClosurePlan) -> Result<()> {
+        self.allow(plan, |derivations| {
+            self.trust.network_builds_in_evaluation(flake, derivations)
+        })
+    }
+
+    /// `network` asks the [TrustPolicy] about the builders that have network
+    /// access.
+    fn allow(&self, plan: &ClosurePlan, network: impl Fn(&[String]) -> Result<()>) -> Result<()> {
+        check_no_build_for_plan(self.no_build, plan.builds())?;
+        check_offline_for_plan(self.settings.offline, plan)?;
+        if !plan.network_builds().is_empty() {
+            network(plan.network_builds())?;
         }
+        check_sandbox_for_plan(plan.builds(), require_sandbox)?;
+        announce(&*self.report, plan);
+        Ok(())
     }
 
     /// Say which finished downloads `plan` takes from earlier builds, as the
@@ -1847,6 +1962,11 @@ impl Session {
         self.seen.borrow_mut().extend(drvs);
     }
 
+    /// [Runtime::open] for this session, which says so if it has to wait.
+    pub(crate) fn runtime(&self, identity: &str) -> Result<Runtime> {
+        Runtime::open_saying(&self.root, identity, &*self.report, &self.said_waiting)
+    }
+
     /// Whether a build can use `logical` without a cache or a builder:
     /// it is realised, or a recorded substitution can replay it. The
     /// record is not verified here.
@@ -1854,7 +1974,7 @@ impl Session {
         if crate::store::find_realised(&self.root, logical)?.is_some() {
             return Ok(true);
         }
-        let runtime = Runtime::open(&self.root, &format!("output:{logical}"))?;
+        let runtime = self.runtime(&format!("output:{logical}"))?;
         Ok(runtime.read::<Signed>()?.is_some())
     }
 
@@ -1892,7 +2012,7 @@ impl Session {
             name,
             logical,
         ))?));
-        let runtime = Runtime::open(&self.root, &format!("local:{key}"))?;
+        let runtime = self.runtime(&format!("local:{key}"))?;
         let work = self.root.join("local").join(&key);
         let (store, builds) = (work.join("store"), work.join("builds"));
         let receipt_path = work.join(RECEIPT);
@@ -2009,7 +2129,8 @@ impl Session {
         crate::fs::private_dir(&builds)?;
         crate::projects::record(&work, flake)?;
         usage.note(&work, &*self.report);
-        let earlier = crate::projects::earlier(&self.root, flake)?;
+        let earlier =
+            crate::projects::earlier(&self.root, flake, &self.finished.borrow().dirs(flake))?;
         let missing = narinfo_key(logical).ok_or_else(|| Error::msg("invalid output path"))?;
         let task = Task::start(format!("planning the build of {}", short_name(logical)));
         let mut options = jdix_nix_build::PlanOptions::new()
@@ -2045,15 +2166,12 @@ impl Session {
             substituter.keep_narinfos(&*self.report);
         }
         substituter.flush_debug(&*self.report);
-        let recorded = recorded?;
+        let mut recorded = recorded?;
+        recorded.take_finished(&self.finished.borrow().of(flake))?;
         self.warn_skipped(flake, inputs);
         task.finish();
         warn_damaged(&*self.report, recorded.plan());
-        check_no_build_for_plan(self.no_build, recorded.plan().builds())?;
-        check_offline_for_plan(self.settings.offline, recorded.plan())?;
-        self.check_network_trust(flake, recorded.plan())?;
-        check_sandbox_for_plan(recorded.plan().builds(), require_sandbox)?;
-        announce(&*self.report, recorded.plan());
+        self.allow_builds(flake, recorded.plan())?;
         let got = self.announce_reused(recorded.plan());
         let shared = Shared::new(key, recorded.plan());
         let mut send = self.sender();
@@ -2249,7 +2367,7 @@ fn require_sandbox() -> Result<()> {
 fn check_no_build_for_plan(no_build: bool, builds: &[String]) -> Result<()> {
     if no_build && let Some(drv) = builds.first() {
         return Err(Error::msg(format!(
-            "refusing to build '{drv}' locally (--no-build or max-jobs = 0) and no binary cache substituted it"
+            "refusing to build '{drv}' locally (--no-build, --dry-run or max-jobs = 0) and no binary cache substituted it"
         )));
     }
     Ok(())
@@ -2426,9 +2544,12 @@ fn ask_each<T>(
 
 /// The receipt of a finished package build, in its directory.
 pub(crate) const RECEIPT: &str = "receipt.json";
-/// An empty file in the directory of a finished development shell, which has no
-/// receipt there.
+/// An empty file in the directory of a development shell whose inputs are built. A shell
+/// has no receipt there.
 pub(crate) const FINISHED: &str = "finished";
+/// An empty file in the directory of a development shell that was opened, so its setup
+/// didn't fail.
+pub(crate) const OPENED: &str = "opened";
 
 /// Name the downloads of earlier builds without their pinned contents. A build
 /// that never finished can have half of one, which is no reason to warn.
