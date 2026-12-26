@@ -374,6 +374,32 @@ fn shells_and_builds_and_collections_at_the_same_time() {
     }
 }
 
+/// Both find no shared file yet, and one of them opens the same shell twice.
+#[test]
+fn shells_opened_at_the_same_moment_share_their_inputs() {
+    let Some(fx) = fixture() else { return };
+    for round in 0..3 {
+        if round > 0 {
+            collect_all(&fx);
+        }
+        edit(&fx, &round.to_string());
+        let running = ["dev", "own", "dev"].map(|shell| {
+            let mut command = env_command(&fx, shell);
+            command.stdout(Stdio::piped()).stderr(Stdio::piped());
+            command.spawn().unwrap()
+        });
+        let opened = running.map(|child| env_of(&child.wait_with_output().unwrap()));
+        for shell in &opened {
+            assert_eq!(shell.edit, round.to_string());
+            assert_eq!(shell.tool, opened[0].tool);
+            check_tool(&fx, &shell.tool);
+        }
+        assert_eq!(names(&fx), SIGNED);
+        assert_eq!(fx.prefixes().len(), 2, "round {round}");
+        check_clean(&fx);
+    }
+}
+
 #[test]
 fn a_shell_in_a_long_root_has_its_own_copy() {
     let Some(mut fx) = fixture() else { return };
@@ -405,7 +431,10 @@ fn env_leaves_a_universal_variable_of_fish_alone() {
         command.output()
     };
     if run("true", None).is_err() {
-        crate::support::skipped("no fish");
+        // The Mac that runs CI has none.
+        if !cfg!(target_os = "macos") {
+            crate::support::skipped("no fish");
+        }
         return;
     }
     let shown = |script: &str, inherited: Option<&str>| {
