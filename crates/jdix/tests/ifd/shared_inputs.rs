@@ -249,6 +249,86 @@ fn a_record_of_a_newer_version_keeps_every_input() {
     assert_eq!(shared(&fx).len(), 0);
 }
 
+/// Only the root that has the inputs knows what uses them.
+#[test]
+fn a_link_to_another_root_is_not_followed() {
+    let Some(fx) = fixture(LARGE) else { return };
+    fx.publish("hello", &hello_tree(), &fx.trusted);
+    eval(&fx, "one");
+    let [input] = &shared(&fx)[..] else { panic!() };
+    let signed = || objects(&fx.root.join("runtime/store"));
+    let before = (shared(&fx), signed());
+    assert!(!before.1.is_empty());
+    let other = fx.base.join("other");
+    let run = |args: &[&str]| {
+        let mut command = fx.jdix();
+        let command = crate::sharing::collecting(&mut command).env("JDIX_ROOT", &other);
+        let out = command.args(args).output().unwrap();
+        assert_success(&out);
+        assert!(!stderr(&out).contains("warning"), "{}", stderr(&out));
+    };
+    let private = |name: &str| {
+        let dir = other.join(name);
+        fs::create_dir_all(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    };
+    run(&["build", ".#hello"]);
+    private("local");
+    // It is damaged, but another root's to repair.
+    let writable = |mode| fs::set_permissions(input, fs::Permissions::from_mode(mode)).unwrap();
+    writable(0o755);
+    fs::remove_file(input.join("two")).unwrap();
+    writable(0o555);
+    let link = other.join("inputs");
+    let targets = ["inputs", "runtime/store", "nowhere"];
+    for (target, name) in targets.into_iter().zip(["one", "two", "one"]) {
+        let to = fx.root.join(target);
+        match target {
+            "inputs" => std::os::unix::fs::symlink(to, &link).unwrap(),
+            _ => {
+                private("inputs");
+                std::os::unix::fs::symlink(to, link.join("store")).unwrap();
+            }
+        }
+        run(&["build", ".#hello"]);
+        run(&["eval", "--raw", &format!(".#{name}.name")]);
+        run(&["build", ".#hello"]);
+        assert_eq!((shared(&fx), signed()), before, "{target}");
+        assert!(!input.join("two").exists());
+        match target {
+            "inputs" => fs::remove_file(&link).unwrap(),
+            _ => fs::remove_dir_all(&link).unwrap(),
+        }
+    }
+}
+
+/// Somebody keeps `~/.local/share` on another disk. The root itself can't be a link.
+#[test]
+fn a_root_below_a_link_shares_and_cleans_up() {
+    let Some(mut fx) = fixture(LARGE) else { return };
+    fx.publish("hello", &hello_tree(), &fx.trusted);
+    let real = fx.base.join("disk");
+    fs::create_dir(&real).unwrap();
+    fs::set_permissions(&real, fs::Permissions::from_mode(0o700)).unwrap();
+    let link = fx.base.join("link");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    fx.root = link.join("root");
+    let shared = || objects(&real.join("root/inputs/store"));
+    assert!(eval(&fx, "one").contains(BUILT));
+    assert!(eval(&fx, "two").contains(BUILT));
+    assert!(!eval(&fx, "one").contains(BUILT));
+    assert_eq!(shared().len(), 1);
+    for dir in builds(&fx) {
+        fs::remove_file(dir.join("inputs")).unwrap();
+    }
+    for _ in 0..2 {
+        let mut command = fx.jdix();
+        let command = crate::sharing::collecting(&mut command).args(["build", ".#hello"]);
+        assert_success(&command.output().unwrap());
+    }
+    assert_eq!(shared().len(), 0);
+}
+
 /// A package that has the input too is built as before, from its own copy.
 #[test]
 fn a_build_after_the_evaluation_has_the_same_input() {

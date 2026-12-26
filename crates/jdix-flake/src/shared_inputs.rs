@@ -17,9 +17,17 @@ const STORE: &str = "/nix/store/";
 /// The list, in the directory of a build: one store path per line.
 const LIST: &str = "inputs";
 
-/// Where they are. Only Linux builders get each input at its store path from anywhere.
+/// Where they are, if builds can share there. Only Linux builders get each input at its store
+/// path from anywhere.
+///
+/// Nothing is unpacked, repaired or deleted behind a link in `root`: it can lead to the
+/// directory of another root, whose locks and builds nobody has looked at. A link
+/// further up changes nothing.
 pub(crate) fn directory(root: &Path) -> Option<PathBuf> {
-    cfg!(target_os = "linux").then(|| root.join("inputs").join("store"))
+    let inputs = root.join("inputs");
+    let store = inputs.join("store");
+    let linked = inputs.is_symlink() || store.is_symlink();
+    (cfg!(target_os = "linux") && !linked).then_some(store)
 }
 
 /// Note that the builds in `work` use `inputs`, besides those noted there before.
@@ -55,9 +63,9 @@ fn noted(work: &Path) -> io::Result<BTreeSet<String>> {
 }
 
 /// Move the inputs that no build in `root` lists out of the way, and return where they
-/// are now, to delete without the lock, each with a lock of its own. An error if a list can't be read: then all stay.
-/// One that can't be moved stays too, and `errors` says why.
-/// A killed collection leaves some, which the next one of any version removes.
+/// are now, each with a lock of its own, to delete without the lock on the root. An error
+/// if a list can't be read: then all stay. One that can't be moved stays too, and `errors`
+/// says why. A killed collection leaves some, which the next one of any version removes.
 pub(crate) fn detach_unused(
     root: &Path,
     errors: &mut Vec<Error>,
