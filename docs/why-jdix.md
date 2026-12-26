@@ -48,7 +48,7 @@ Because `mise` embeds the `jdix` engine with its automatic garbage collector, yo
 
 - **Warm shells in milliseconds:** An unchanged local flake is not evaluated again, and file-fingerprint reuse avoids re-hashing gigabytes of store objects on every command.
 - **Fail closed everywhere:** Bad signatures, corrupted NARs, network errors, lock mismatches, or missing sandboxes stop immediately rather than silently degrading trust.
-- **No surprise execution:** Entering a directory never runs `shellHook` or code-bearing environment variables (`BASH_ENV`, `LD_PRELOAD`, `DYLD_INSERT_LIBRARIES`) without explicit trust.
+- **Trust before a project's hook:** `jdix` has no shell hook of its own, and `jdix env` starts nothing of a project outside of the sandbox before you trust it. Once the environment is applied, [programs started by name can be the project's](/architecture/security#programs-of-a-project-you-do-not-trust).
 
 ## How jdix differs from Nix, Lix, Tvix, and Snix
 

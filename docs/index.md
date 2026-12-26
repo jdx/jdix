@@ -39,7 +39,7 @@ features:
     link: /guides/mise-integration
     linkText: mise integration
   - title: Sandboxed builds & fail-closed trust
-    details: Substitutes from Ed25519-signed binary caches and builds cache misses in Bubblewrap (Linux) or Seatbelt (macOS). Never runs package code or shell hooks merely by entering a directory.
+    details: Substitutes from Ed25519-signed binary caches and builds cache misses in Bubblewrap (Linux) or Seatbelt (macOS).
     link: /architecture/security
     linkText: Security model
   - title: MIT-licensed Rust

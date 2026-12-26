@@ -243,7 +243,12 @@ fn relocate(bytes: &mut [u8], paths: &Paths, report: &mut Report) -> io::Result<
         return Ok(Rewritten::changed(changed));
     }
     if let Some(format) = ocaml::format(bytes) {
-        let changed = ocaml::rewrite(bytes, format, |string| paths.rewrite(string))?;
+        let changed = ocaml::rewrite(
+            bytes,
+            format,
+            |string| paths.rewrite(string),
+            |program| rewrite_program(program, paths),
+        )?;
         report.ocaml_files_changed += usize::from(changed);
         return Ok(Rewritten::changed(changed));
     }
@@ -259,12 +264,13 @@ fn relocate(bytes: &mut [u8], paths: &Paths, report: &mut Report) -> io::Result<
     let text = !bytes.starts_with(b"\x7fELF")
         && !is_macho(bytes)
         && (is_relocatable_text(bytes) || is_nul_list(bytes) || info::is_info(bytes));
-    if bytes.starts_with(b"\x7fELF") {
-        shared::check(&*bytes, paths)?;
-    }
-    let split = bytes.starts_with(b"\x7fELF") && split::rewrite(bytes, paths);
     let foreign = cfg!(not(target_os = "macos")) && is_macho(bytes) && only_foreign(bytes, paths);
-    if !paths.rewrite(bytes)? && !split {
+    let changed = if bytes.starts_with(b"\x7fELF") {
+        rewrite_program(bytes, paths)?
+    } else {
+        paths.rewrite(bytes)?
+    };
+    if !changed {
         return Ok(Rewritten::UNCHANGED);
     }
     if bytes.starts_with(b"\x7fELF") {
@@ -297,6 +303,14 @@ fn relocate(bytes: &mut [u8], paths: &Paths, report: &mut Report) -> io::Result<
         ));
     }
     Ok(Rewritten::changed(true))
+}
+
+/// Rewrites an ELF program, and returns whether it changed. The caller checks
+/// its tables afterwards.
+fn rewrite_program(bytes: &mut [u8], paths: &Paths) -> io::Result<bool> {
+    shared::check(&*bytes, paths)?;
+    let split = split::rewrite(bytes, paths);
+    Ok(paths.rewrite(bytes)? || split)
 }
 
 /// Whether no store reference in `bytes` has the hash part of an object of the

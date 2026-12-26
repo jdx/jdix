@@ -442,7 +442,7 @@ fn follows_override_uses_only_the_fetched_pins() {
     let without_override = flake.replace(r#"inputs.consumer.inputs.dep.follows = "lib";"#, "");
     let error = evaluate(&without_override).unwrap_err();
     assert!(
-        matches!(&error, BuildError::Invalid(message) if message.contains("/dep\" does not match")),
+        matches!(&error, BuildError::Eval(err) if err.to_string().contains("/dep\" does not match")),
         "{error}"
     );
 }

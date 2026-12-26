@@ -732,7 +732,8 @@ const STRING: u64 = 252;
 // after it and is a sequence of blocks: a header word holding the number of
 // words that follow and a tag, then those words. One table of addresses that
 // ends with a zero word may stand between two blocks, under a symbol of its
-// own. A string's last byte counts the zero bytes before it that pad the text
+// own. Since OCaml 5.5, the addresses of C primitives and a zero word can end
+// the data. A string's last byte counts the zero bytes before it that pad the text
 // to a whole word. Only units with a store reference are read, and each of
 // them must read as a whole. A unit's frame table follows its data. For arm64,
 // OxCaml gives the addresses of code in that table as 32-bit distances from the
@@ -895,6 +896,17 @@ fn ocaml_strings<H: FileHeader<Endian = LE>>(
                 }
                 (bytes.get(at..at + 8)? == [0; 8] && !written(at..at + 8)).then_some(())?;
                 at += 8;
+                continue;
+            }
+            if filled.binary_search(&at).is_ok() {
+                // Only the primitives of the unit, which end it.
+                while filled.binary_search(&at).is_ok() {
+                    (bytes.get(at..at + 8)? == [0; 8]).then_some(())?;
+                    at += 8;
+                }
+                (bytes.get(at..at + 8)? == [0; 8] && !written(at..at + 8)).then_some(())?;
+                at += 8;
+                (at == end).then_some(())?;
                 continue;
             }
             let word = u64::from_le_bytes(bytes.get(at..at + 8)?.try_into().ok()?);

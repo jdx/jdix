@@ -70,7 +70,8 @@ fn noted(work: &Path) -> io::Result<BTreeSet<String>> {
 /// Move the inputs that no build in `root` lists out of the way, and return where they
 /// are now, each with a lock of its own, to delete without the lock on the root. An error
 /// if a list can't be read: then all stay. One that can't be moved stays too, and `errors`
-/// says why. A killed collection leaves some, which the next one of any version removes.
+/// says why. A killed collection leaves some, which the next one removes. Versions before
+/// 1.7.0 don't look for those on a file system of their own, where they only take space.
 pub(crate) fn detach_unused(
     root: &Path,
     errors: &mut Vec<Error>,

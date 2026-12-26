@@ -8,7 +8,7 @@
 use crate::flakeref::{FlakeRef, Installable};
 use crate::projects::Usage;
 use crate::realise::{
-    Evaluation, Local, MARKER, Marker, Missing, Prefix, Runtime, Session, Shared,
+    EARLIER, Evaluation, FINISHED, Local, MARKER, Marker, Missing, Prefix, Runtime, Session, Shared,
 };
 use crate::source::Flake;
 use crate::{Error, Result, store};
@@ -24,6 +24,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::fs;
+use std::io;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -1170,6 +1171,100 @@ fn shell_usage(flake: &Flake, closure: &FlakeClosure) -> Usage {
     Usage::new(flake, &closure.attribute, None)
 }
 
+/// Clear `work`, where earlier setups of the same shell built, for a new one. Their
+/// downloads stay in [EARLIER] until a setup has built everything, also if one fails or
+/// is killed: [crate::projects::earlier] finds them there. False if nothing stays, as it
+/// was for another project, is not there or can't be sorted out.
+///
+/// The caller holds the runtime lock, without which no other command uses or deletes
+/// `work`.
+fn keep_downloads(
+    work: &Path,
+    flake: &Flake,
+    closure: &FlakeClosure,
+    report: &dyn crate::Reporter,
+) -> Result<bool> {
+    if crate::projects::is_for(work, flake) {
+        match sort_out_downloads(work, closure) {
+            Ok(()) => return Ok(true),
+            // They only save a download, so this doesn't stop the setup.
+            Err(err) => report.debug(&format!("clearing {}: {err}", work.display())),
+        }
+    }
+    crate::realise::remove_tree(work)?;
+    Ok(false)
+}
+
+/// Each step leaves what the next call understands.
+fn sort_out_downloads(work: &Path, closure: &FlakeClosure) -> io::Result<()> {
+    use crate::realise::remove_tree;
+    // All at once, as what is in there is moved and deleted. None if it is no directory.
+    let entries = |dir: &Path| match fs::read_dir(dir) {
+        Ok(entries) => entries.collect::<io::Result<Vec<_>>>(),
+        Err(err) => match err.kind() {
+            io::ErrorKind::NotFound | io::ErrorKind::NotADirectory => Ok(Vec::new()),
+            _ => Err(err),
+        },
+    };
+    // Only these can be taken again. The others would only need space.
+    let downloads: BTreeSet<&OsStr> = (closure.derivations.values())
+        .flat_map(|drv| drv.outputs.iter().map(move |output| (drv, output)))
+        .filter(|(drv, (name, _))| drv.json["outputs"][name].get("hash").is_some())
+        .filter_map(|(_, (_, path))| Path::new(path).file_name())
+        .collect();
+    let has_download = |build: &Path| -> io::Result<bool> {
+        let outputs = entries(build)?;
+        Ok((outputs.iter()).any(|output| downloads.contains(&*output.file_name())))
+    };
+    let (builds, earlier) = (work.join("builds"), work.join(EARLIER));
+    let finished = work.join(FINISHED);
+    let is_there = |path: &Path| path.symlink_metadata().is_ok();
+    if is_there(&builds) && is_there(&finished) {
+        // It has all that it took from an earlier one.
+        remove_tree(&earlier)?;
+    }
+    if is_there(&builds) && !is_there(&earlier) {
+        fs::rename(&builds, &earlier)?;
+    }
+    if is_there(&finished) && is_there(&earlier) {
+        fs::rename(&finished, earlier.join(FINISHED))?;
+    }
+    for build in entries(&earlier)? {
+        if build.file_name() != FINISHED && !has_download(&build.path())? {
+            remove_tree(&build.path())?;
+        }
+    }
+    // Of one that stopped. Each download can be damaged or only half there, so the first
+    // and the last one stay.
+    for build in entries(&builds)? {
+        if !has_download(&build.path())? {
+            continue;
+        }
+        let mut to = earlier.join(build.file_name());
+        if is_there(&to) {
+            to.as_mut_os_string().push("-last");
+            remove_tree(&to)?;
+        }
+        fs::rename(build.path(), to)?;
+        // It doesn't speak for this one.
+        remove_tree(&earlier.join(FINISHED))?;
+    }
+    let state = jdix_store::state_directory(&work.join("store"))?;
+    for entry in entries(work)?.iter().map(fs::DirEntry::path) {
+        if entry == state {
+            // Not the directory itself, which shows that jdix made this.
+            for entry in entries(&state)? {
+                remove_tree(&entry.path())?;
+            }
+        } else if entry != earlier && !crate::projects::is_note(&entry) {
+            remove_tree(&entry)?;
+        }
+    }
+    // Without it, 64 newer builds of the project hide this one.
+    let _ = crate::projects::renew(work);
+    Ok(())
+}
+
 fn local_plan(
     session: &Session,
     evaluation: &Evaluation,
@@ -1198,13 +1293,15 @@ fn local_plan(
     runtime.usable_for::<Local>(&identity, &*session.report)?;
     let build = shell_build(closure);
     let work = session.root.join("local").join(&build);
-    crate::realise::remove_tree(&work)?;
+    let kept = keep_downloads(&work, &evaluation.flake, closure, &*session.report)?;
     let (store, builds) = (work.join("store"), work.join("builds"));
     // As for a package.
     crate::fs::private_dir(&jdix_store::state_directory(&store)?)?;
     crate::fs::private_dir(&store)?;
     crate::fs::private_dir(&builds)?;
-    crate::projects::record(&work, &evaluation.flake)?;
+    if !kept {
+        crate::projects::record(&work, &evaluation.flake)?;
+    }
     shell_usage(&evaluation.flake, closure).note(&work, &*session.report);
     let earlier = crate::projects::earlier(
         &session.root,
@@ -1253,8 +1350,11 @@ fn local_plan(
         recorded.realize_dev_shell_trusted_choosing(closure, |request| send(request), ask)
     })?;
     session.remember_got(got);
-    // Only a warning about a damaged download depends on it.
-    let _ = std::fs::write(work.join(crate::realise::FINISHED), "");
+    // Only a warning about a damaged download and the next [keep_downloads] depend on it.
+    if std::fs::write(work.join(FINISHED), "").is_ok() {
+        // The new build has what it took from there.
+        let _ = crate::realise::remove_tree(&work.join(EARLIER));
+    }
     // The next change of the project most likely needs the same objects.
     runtime.publish_for(&identity, &Local::shell(shared))?;
     Ok(plan)

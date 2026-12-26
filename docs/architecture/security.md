@@ -5,12 +5,12 @@ description: How jdix isolates builds, authenticates binary caches and the signe
 
 # Security & trust model
 
-`jdix` is built around **fail-closed verification**, **one unified persistent trust model**, and **zero ambient side effects**.
+`jdix` is built around **fail-closed verification** and **one unified persistent trust model**.
 
 ## Core invariants
 
 1. **Fail closed everywhere:** Any signature failure, NAR hash mismatch, unexpected network failure, sandbox initialization error, or lock mismatch aborts immediately rather than falling back to unverified bytes or unsandboxed execution.
-2. **Never execute code during discovery or activation:** Entering a directory, running `mise activate`, or calling `jdix info` / `jdix ls` never executes package code or `shellHook`, and never trusts a project. Code-bearing environment variables apply there only for a project that you trust.
+2. **Entering a directory gives no trust:** `jdix` has no shell hook of its own. If your shell loads a project's environment with `jdix env` there, `jdix` starts nothing of the project outside of the sandbox before you trust it, and doesn't trust it by itself. The same goes for `jdix info` and `jdix ls`. [What you or your tools start in that environment](#programs-of-a-project-you-do-not-trust) can still be the project's. With `use flake` in an `.envrc`, your `direnv allow` [counts instead](/guides/dev-shells#direnv-use-flake-devenv).
 3. **Immutable upstream identities:** Lockfiles (`flake.lock` and `mise.lock`) record only immutable upstream identities and full cryptographic hashes — never credentials, tokens, or machine-local paths.
 4. **Zero `unsafe` & audited dependencies:** `unsafe_code = "forbid"` is enforced across the entire Rust workspace; `cargo-deny` enforces bans, licenses, and sources on every CI run and checks RustSec advisories on a daily schedule (plus manual dispatch).
 
@@ -41,7 +41,7 @@ Without a recorded yes, behavior depends on who runs the command:
 #### Key rules
 
 - **Entering a directory never asks to run code and never trusts:** `jdix env` for a shell, or anything in an `.envrc`, uses only an existing answer (also with strict trust). The exception is CI without strict trust, where the CI row applies in `.envrc` for that run. A prompt for a binary cache can still appear in `.envrc`. After you type `jdix dev` or run `jdix trust`, the project's variables apply when you enter it.
-- **`--no-hook` and `jdix nix`:** `jdix dev --no-hook` runs without an answer and records none, unless the project is ignored. Commands under `jdix nix` run hooks as Nix does without prompting for trust, except on an ignored project.
+- **`--no-hook` and `jdix nix`:** `jdix dev --no-hook` runs without an answer and records none, unless the project is ignored. Commands under `jdix nix` run hooks as Nix does without prompting for trust, except on an ignored project. The script that `jdix nix print-dev-env` prints runs the hook too, when `direnv` or another tool loads it.
 - **CI detection:** `CI` is treated as active whenever it is set to anything other than empty, `0`, or `false`. `jdix` prints a line when trusting a project for CI and writes nothing to the trust store.
 - **Remote flakes:** A flake from the internet (such as `github:owner/repo`) runs once when named on the command line and records nothing. `jdix env` leaves its code-bearing variables out and starts no [builder with network access](#fixed-outputs-with-network-access) for it.
 - **Code trust is separate from caches:** Trusting a project does not cover [caches and their keys](#caches-of-a-project), which have their own prompt and grant. [Public Go modules](#go-modules) need no trust grant.
@@ -90,6 +90,7 @@ If a project — or any file that controls what `jdix` runs from it — is owned
 
 - A `path:` flake inside a Git repository inherits the repository's trust, so all Git-tracked files in the repo count (untracked files are ignored except those of the flake itself). Write access by another account to any tracked file or directory in a trusted project lets them alter what runs — refuse writable subtrees with `jdix trust --ignore path:<DIR>`.
 - Neither typed commands nor `CI` auto-trust a project owned by another account, your home directory, an ancestor of your home directory, or `/` — explicit `jdix trust` or an interactive prompt is required. (Commands that need no yes, such as `jdix build` inside a container with a different checkout UID, continue to work.)
+- A link counts with everything on the way to its target. If the target doesn't exist, the link is fine as long as the target would be inside the project, in a directory that only you can write to, and the way there never leaves the project. Any other link to a missing file counts as another account's, because somebody else may be able to create that file.
 - On discovery paths where nothing could trust the project anyway, `jdix` inspects only the files it directly reads, so messages may not list the owner.
 
 ### Grant kinds
@@ -183,6 +184,12 @@ On data-only paths (`jdix env`, and `jdix x` without `--hook`), code-bearing var
 - **Shell numeric evaluation:** Bash and zsh evaluate arithmetic expressions in integer variables (`SECONDS`, `COLUMNS`, `TMOUT`, etc.), so these are treated as code-bearing unless they hold a plain integer like `80`. Shell variables you marked integer keep their value; associative arrays require Bash 4+. Consumers turning `jdix env --json` into Bash/zsh code must skip variables declared as integers in the target shell.
 - **Full environment commands:** `jdix dev`, `jdix nix develop`, and `jdix nix print-dev-env` apply or emit the complete environment including functions, as Nix scripts expect.
 
+### Programs of a project you do not trust
+
+Leaving variables out limits what a project can change. It doesn't make its environment safe to work in. Once the environment is applied, a program that is started by name can be the project's, also one that your prompt, your editor or another tool starts. It runs as your user, outside of the build sandbox.
+
+If you don't trust a project, don't work in its shell, and don't run builds there either. `jdix build` itself builds in the [sandbox](#build-sandboxing).
+
 ### Steering variables
 
 `jdix env` and `jdix x` also strip variables that steer `jdix`, `mise`, Nix, or Go themselves, under the same rules (applied in every format, restored by project trust, an approved `shellHook`, or a legacy `env:<VAR>` grant):
@@ -231,6 +238,8 @@ A normal user can't set a file's change time, so an edit shows even if it restor
 - corruption on the disk itself (bit rot), where no file is written
 - a change by root, or by writing to the disk directly, that keeps or restores the change time
 
+Within one plan, and between the outputs that one evaluation [reads from earlier builds](#builds-during-evaluation), jdix checks the files of each object only once. For the next uses it compares only the signature or hash, the object's own directory and the record of the check. **What that misses:** if another program of the same user changes a file deep inside an object in the seconds between two such uses, this plan or evaluation doesn't notice. The next command does. No other `jdix` can delete or replace an object in that time, because the evaluation holds the lock. A build during an evaluation checks everything it reads itself.
+
 A builder can't reach the store or the record of these checks. On Linux it sees only its own inputs, mounted read-only. On macOS it gets copies of them, and its profile allows no access to the store.
 
 For `--offline`, `jdix` also keeps the signed metadata (narinfo) of these objects in `runtime/narinfos`:
@@ -243,7 +252,7 @@ If the contents of an object are wrong, jdix says so and downloads it again befo
 
 ### Finished downloads
 
-After an edit, a download with a pinned hash (such as the packages of an npm lock file) often has another derivation but the same hash and name. A new local build then takes it from an earlier build of the same project. Neither the download nor its builder starts, so it needs no yes for builders with network access. It needs no network either, with one exception: if `jdix` has its own fetcher for it, planning still wants what that fetcher would read, such as nixpkgs' list of mirrors for a `mirror://` URL. If that is not on the machine, it comes from a binary cache, or it is downloaded or built under the same rules as any other input.
+After an edit, a download with a pinned hash (such as the packages of an npm lock file) often has another derivation but the same hash and name. A new local build then takes it from an earlier build of the same project. A development shell that has to be set up again takes it from its own earlier setup, too. Neither the download nor its builder starts, so it needs no yes for builders with network access. It needs no network either, with one exception: if `jdix` has its own fetcher for it, planning still wants what that fetcher would read, such as nixpkgs' list of mirrors for a `mirror://` URL. If that is not on the machine, it comes from a binary cache, or it is downloaded or built under the same rules as any other input.
 
 - **Checked twice:** `jdix` looks for one only if the build may need it and no binary cache has it. It hashes the whole contents against the pinned hash (SHA-256 or SHA-512) before it uses them, then makes a copy for the new build and hashes that too. It leaves incomplete or damaged ones alone and downloads them again, with a warning if the earlier build had finished.
 - **Same project only:** Whoever knows a hash could otherwise get contents that are private. So only builds of the same canonical directory count, the one that [trust](#one-answer-for-each-project) goes by. Two checkouts are two projects, and a remote flake is none. `jdix` writes a digest of that directory beside each new build, where no builder can change it. An empty file beside it, with a digest of the directory and the output in its name, has the time of the last use. The path is all that counts: a project that is later put at the same path gets the finished downloads of the earlier one if it names their hashes. This matters on CI machines that keep jdix's directory and check out different projects at one path. If those must not share downloads, give each project its own path or its own `JDIX_ROOT`.
@@ -286,7 +295,7 @@ The rules are those for all other local builds: always in the sandbox above, and
 - **Announced:** each is listed under "will be built" before it starts.
 - **What is read:** only the output that the derivation declares, with the bytes that were built or signed, and other store objects only if they are in its closure. The code in it has the limits of any other file of the flake. One evaluation reads at most 64 outputs and 1 GiB of them (512 MiB on a 32-bit system).
 - **One build for both:** a builder doesn't always make the same bytes twice. A package or shell that needs the same derivation takes a copy of what evaluation read, checked against the hash from that build, instead of building it again.
-- **Shared inputs:** on Linux, `jdix` unpacks a large locked input (from 16 MiB or 5,000 files and directories on) only once for all such builds, into `inputs` in its private root. A project gets that copy only after `jdix` has read and checked the input for this project, so knowing an input's hash is not enough. Builders can only read it, and see only the inputs of their own derivation. Before each use `jdix` checks that no file of it changed, by size, times, mode, owner and inode, and unpacks a changed one again.
+- **Shared inputs:** on Linux, `jdix` unpacks a large locked input (from 16 MiB or 5,000 files and directories on) only once for all such builds, into `inputs` in its private root. A project gets that copy only after `jdix` has read and checked the input for this project, so knowing an input's hash is not enough. Builders can only read it, and see only the inputs of their own derivation. Before each build, and once in each evaluation that reads earlier builds, `jdix` checks that no file of it changed, by size, times, mode, owner and inode, and unpacks a changed one again.
 - **Turned off:** `allow-import-from-derivation = false` in `nix.conf`, with `--option`, or in the flake's `nixConfig` makes such a read an error. A flake can't turn it on again. `--no-build`, `--dry-run`, `max-jobs = 0` and the tools of `jdix mcp` allow only what a cache or an earlier build has.
 - **Rust API:** off by default, see `Session::import_from_derivation` and `DerivationImports`.
 

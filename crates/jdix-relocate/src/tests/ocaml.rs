@@ -249,8 +249,33 @@ fn chosen_runtime(path: &str) -> Vec<u8> {
     )
 }
 
+/// A program of OCaml 5.5, which names the standard library's directory in a
+/// section without a NUL. The next section starts with a letter, which a scan
+/// of the whole file would take as part of the path.
+fn standard_library(path: &str) -> Vec<u8> {
+    bytecode(
+        &format!("#!{path}/bin/ocamlrun\n"),
+        &[
+            (b"CODE", vec![0x54, 0, 0, 0]),
+            (b"DATA", tree(path).marshal()),
+            (b"OSLD", path.as_bytes().to_vec()),
+            (b"PRIM", b"caml_abs_float\0".to_vec()),
+        ],
+    )
+}
+
 fn launch_info(path: &str) -> Vec<u8> {
     let mut bytes = format!("sh\n{path}/bin\0\n").into_bytes();
+    bytes.extend(support::elf(
+        &format!("{path}/lib/ld.so"),
+        &format!("{path}/lib"),
+    ));
+    bytes
+}
+
+/// The file of OCaml 5.5, which starts with the runtime's identifier.
+fn launch_info_with_id(id: &str, path: &str) -> Vec<u8> {
+    let mut bytes = id.as_bytes().to_vec();
     bytes.extend(support::elf(
         &format!("{path}/lib/ld.so"),
         &format!("{path}/lib"),
@@ -314,7 +339,12 @@ fn files(path: &str) -> Vec<(&'static str, Vec<u8>)> {
         ("a.cma", library(b'A', &units, path)),
         ("a.byte", program(path)),
         ("runtime.byte", chosen_runtime(path)),
+        ("stdlib.byte", standard_library(path)),
         ("runtime-launch-info", launch_info(path)),
+        (
+            "with-id/runtime-launch-info",
+            launch_info_with_id("a104", path),
+        ),
         (
             "oxcaml/runtime-launch-info",
             format!("sh\n{path}/bin\0\n").into_bytes(),
@@ -598,6 +628,13 @@ fn refuses_compiled_ocaml_files_of_another_layout() {
             bytecode("#!", &[(b"RNTM", format!("{path}\0\x01\n").into_bytes())]),
         ),
         (
+            "binary directory of the standard library",
+            bytecode(
+                "#!/bin/ocamlrun\n",
+                &[(b"OSLD", format!("{path}\0\x01").into_bytes())],
+            ),
+        ),
+        (
             "binary header",
             bytecode("#!/bin/ocamlrun\n\0\n", &[(b"DATA", value())]),
         ),
@@ -772,12 +809,84 @@ fn relocates_files_with_large_tables() {
 #[test]
 fn relocates_the_program_of_a_launcher_like_a_file_of_its_own() {
     let (store, paths) = fixture();
-    let mut launcher = launch_info(&store.store_path);
-    let start = launcher.windows(4).position(|w| w == b"\x7fELF").unwrap();
-    let mut program = launcher[start..].to_vec();
-    binary::rewrite(&mut launcher, &paths, &mut Report::default()).unwrap();
-    binary::rewrite(&mut program, &paths, &mut Report::default()).unwrap();
-    assert_eq!(launcher[start..], program);
+    for mut launcher in [
+        launch_info(&store.store_path),
+        launch_info_with_id("a104", &store.store_path),
+    ] {
+        let start = launcher.windows(4).position(|w| w == b"\x7fELF").unwrap();
+        let before = launcher[..start].to_vec();
+        let mut program = launcher[start..].to_vec();
+        binary::rewrite(&mut launcher, &paths, &mut Report::default()).unwrap();
+        binary::rewrite(&mut program, &paths, &mut Report::default()).unwrap();
+        assert_eq!(launcher[start..], program);
+        // Only a directory has something to rewrite before the program.
+        assert_eq!(launcher[..start] == before, start == 4);
+    }
+}
+
+#[test]
+fn a_launcher_gets_the_rules_for_strings_in_programs() {
+    let (store, short) = fixture();
+    let path = &store.store_path;
+    // No room for the start of the object's name.
+    let long = format!("/tmp/{}", "p".repeat(38));
+    let long = Paths::new(Path::new(&long), std::slice::from_ref(&store)).unwrap();
+    let program = |text: &str| {
+        let mut bytes = support::elf("/lib/ld.so", "");
+        let at = bytes.len();
+        bytes.extend(text.as_bytes());
+        let size = (bytes.len() as u64).to_le_bytes();
+        bytes[96..104].copy_from_slice(&size);
+        bytes[104..112].copy_from_slice(&size);
+        (bytes, at)
+    };
+    let rewrite = |mut bytes: Vec<u8>, paths: &Paths| {
+        binary::rewrite(&mut bytes, paths, &mut Report::default())
+            .map(|_| bytes)
+            .map_err(|error| error.to_string())
+    };
+    // A path in two constants of 16 bytes, the second of which overlaps.
+    let whole = format!("{path}/lib");
+    let (split, at) = program(&format!("{}{}", &whole[..48], &whole[whole.len() - 16..]));
+    let new = rewrite(split.clone(), &short).unwrap();
+    let local = short.object(path).unwrap().1;
+    assert_eq!(&new[at..at + 48], &local[..48]);
+    // `lea rdi, [rip + ...]` of the name's start in the path.
+    let (mut shared, at) = program(&format!("{path}\0"));
+    shared[0x240..0x243].copy_from_slice(&[0x48, 0x8d, 0x3d]);
+    let distance = (at + 43 - (0x240 + 7)) as u32;
+    shared[0x243..0x247].copy_from_slice(&distance.to_le_bytes());
+    let error = rewrite(shared.clone(), &long).unwrap_err();
+    assert!(error.contains("shares the end of"), "{error}");
+
+    for start in [b"a104".to_vec(), format!("sh\n{path}/bin\0\n").into_bytes()] {
+        for program in [&split, &shared] {
+            for paths in [&short, &long] {
+                let launcher = [start.as_slice(), program].concat();
+                let new = rewrite(launcher, paths).map(|new| new[start.len()..].to_vec());
+                assert_eq!(new, rewrite(program.clone(), paths));
+            }
+        }
+    }
+}
+
+#[test]
+fn refuses_programs_after_anything_but_an_identifier() {
+    let (store, paths) = fixture();
+    let refused = |bytes: &[u8]| {
+        binary::rewrite(&mut bytes.to_vec(), &paths, &mut Report::default()).unwrap_err();
+    };
+    for id in ["a", "a10", "a1040", "a10\0", "a10\n", "a1-4", "sh\n/"] {
+        refused(&launch_info_with_id(id, &store.store_path));
+    }
+    // A program that does not load, and another kind of program.
+    let whole = launch_info_with_id("a104", &store.store_path);
+    let mut segments = whole.clone();
+    segments[4 + 56..4 + 58].fill(0);
+    refused(&segments);
+    let mut other = whole.clone();
+    other[4..8].copy_from_slice(b"\xcf\xfa\xed\xfe");
+    refused(&other);
 }
 
 #[test]
@@ -834,11 +943,13 @@ fn refuses_every_truncated_compiled_ocaml_file() {
 #[test]
 fn relocates_text_that_starts_like_a_compiled_ocaml_file() {
     let (store, paths) = fixture();
-    let mut bytes = format!("Caml1999T034 {}/lib\n", store.store_path).into_bytes();
-    let mut report = Report::default();
-    binary::rewrite(&mut bytes, &paths, &mut report).unwrap();
-    assert_eq!(report.text_files_changed, 1);
-    assert_eq!(report.ocaml_files_changed, 0);
+    for start in ["Caml1999T034", "a104\x7fELF"] {
+        let mut bytes = format!("{start} {}/lib\n", store.store_path).into_bytes();
+        let mut report = Report::default();
+        binary::rewrite(&mut bytes, &paths, &mut report).unwrap();
+        assert_eq!(report.text_files_changed, 1);
+        assert_eq!(report.ocaml_files_changed, 0);
+    }
 }
 
 #[test]
@@ -847,7 +958,7 @@ fn relocates_compiled_ocaml_files_in_a_tree_and_verifies_the_report() {
     let objects = std::slice::from_ref(&store);
     let source = private();
     let root = input(source.path(), &store);
-    for dir in ["darwin", "oxcaml"] {
+    for dir in ["darwin", "oxcaml", "with-id"] {
         fs::create_dir_all(root.join(dir)).unwrap();
     }
     let originals = files(&store.store_path);
@@ -889,11 +1000,12 @@ fn renaming_the_store_changes_compiled_ocaml_files() {
 proptest! {
     #[test]
     fn fuzz_damaged_compiled_ocaml_files_never_panic_or_resize(
-        file in 0..18usize,
+        file in any::<prop::sample::Index>(),
         damage in proptest::collection::vec((any::<prop::sample::Index>(), any::<u8>()), 1..6),
     ) {
         let (store, paths) = fixture();
-        let (_, mut bytes) = files(&store.store_path).swap_remove(file);
+        let mut files = files(&store.store_path);
+        let (_, mut bytes) = files.swap_remove(file.index(files.len()));
         for (at, byte) in damage {
             let at = at.index(bytes.len());
             bytes[at] = byte;
