@@ -1341,9 +1341,10 @@ Measured with the differential suite and the recorded cases. Each one is listed 
 - `print-dev-env`: `LINENO` differs, `NIX_CFLAGS_COMPILE` keeps `-frandom-seed=out`
   where upstream has the output hash prefix, `dontAddDisableDepTrack` is missing and
   `noBrokenSymlinksHookInstalled` is extra. None of these changes the shell.
-- `NIX_STORE` of a dev shell is the directory with its inputs or, on Linux, jdix's root. It
-  is not exported, since Nix would use it as its store directory. On macOS, dev
-  shells with structured attributes, `passAsFile` or a reference graph are refused there.
+- `NIX_STORE` of a dev shell is jdix's root, or the directory with its inputs if the shell
+  has its own copy of them. It is not exported, since Nix would use it as its store
+  directory. On macOS, dev shells with structured attributes, `passAsFile` or a reference
+  graph are refused there.
 - A downloaded flake cannot name an absolute local path as an input, as
   [`flake lock` and `flake update`](#flake-lock-and-flake-update) describes. An absolute
   `path:` input of the user's own flake can be locked but not evaluated yet. Remote inputs
