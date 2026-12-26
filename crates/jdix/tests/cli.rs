@@ -386,6 +386,31 @@ fn build_links_result_and_prints_json() {
     assert_eq!(fs::read_link(&other).unwrap(), target);
 }
 
+/// `run` keeps the whole package, not only the program that it starts.
+#[test]
+fn a_store_path_is_the_package_after_run() {
+    let fx = Fixture::cached();
+    assert_success(&fx.jdix().args(["run", ".#hello"]).output().unwrap());
+    let logical = fx.out_path("hello");
+    let find = || {
+        let shell = fx.shim().args(["shell", &logical, "-c", "hello"]).output();
+        assert_eq!(stdout(&shell.unwrap()).trim(), HELLO);
+        let built = fx.jdix().args(["build", &logical]).output().unwrap();
+        let path = PathBuf::from(stdout(&built).trim());
+        assert!(path.join("bin/hello").is_file(), "{}", path.display());
+        path
+    };
+    let path = find();
+    // As jdix 1.6.0 and earlier wrote it.
+    let marker = path.ancestors().nth(2).unwrap().join("marker.json");
+    let text = fs::read_to_string(&marker).unwrap();
+    let mut old: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(old["path"], path.to_str().unwrap());
+    old["path"] = path.join("bin/hello").to_str().unwrap().into();
+    fs::write(&marker, old.to_string()).unwrap();
+    assert_eq!(find(), path);
+}
+
 #[test]
 fn run_passes_arguments_and_exit_status() {
     let fx = Fixture::cached();
