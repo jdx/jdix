@@ -243,6 +243,10 @@ fn relocate(bytes: &mut [u8], paths: &Paths, report: &mut Report) -> io::Result<
         let changed = fontconfig::rewrite(bytes, |name| paths.rewrite(name))?;
         return Ok(Rewritten::changed(changed));
     }
+    // It always has zeros. Text in GBK can start with the same bytes.
+    if bytes.starts_with(bitcode::MAGIC) && !is_relocatable_text(bytes) {
+        return bitcode::rewrite_file(bytes, paths).map(Rewritten::changed);
+    }
     if archive::is_object(bytes) {
         let changed = archive::rewrite_object(bytes, paths)?;
         report.elf_files_changed += usize::from(changed);

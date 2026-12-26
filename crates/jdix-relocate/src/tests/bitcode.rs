@@ -109,6 +109,8 @@ impl Bits {
 enum As {
     /// Eight or seven bits a character.
     Fixed(u64),
+    /// Seven bits a character, by a definition of the block itself.
+    Own,
     /// In a record without a definition.
     Groups,
     /// In numbers of this many bytes, each on its own or as an array.
@@ -127,7 +129,13 @@ struct Module {
     /// Records of the module: code and text.
     records: Vec<(u64, String)>,
     names: String,
+    /// Of the module's contents, and whether they are zeros of that width.
+    hashes: Vec<Vec<u64>>,
+    cleared: bool,
 }
+
+/// As LLVM writes it. The numbers take four to seven groups of bits.
+const HASH: [u64; 5] = [0x6a10_ea68, 0x4d42, 0xffff_ffff, 0x004f_b4a2, 0x8000_0000];
 
 impl Module {
     fn string(encoding: As, text: &str) -> Self {
@@ -153,6 +161,12 @@ impl Module {
                         bits.fixed(width as usize, (*byte).into());
                     }
                 }
+                As::Own => {
+                    bits.define(9, &[(3, None), (1, Some(7))]);
+                    bits.fixed(4, 6);
+                    bits.variable(6, text.len() as u64);
+                    text.iter().for_each(|byte| bits.fixed(7, (*byte).into()));
+                }
                 As::Groups => {
                     let text: Vec<_> = text.iter().map(|byte| (*byte).into()).collect();
                     bits.record(9, &text);
@@ -171,9 +185,26 @@ impl Module {
     }
 
     fn bytes(&self) -> Vec<u8> {
+        Self::file(&[self])
+    }
+
+    /// Clang puts two modules in a file to split what a link must see whole.
+    fn file(modules: &[&Self]) -> Vec<u8> {
         let mut bits = Bits::default();
         bits.fixed(32, 0xdec0_4342);
         bits.block(2, 13, |bits| bits.record(1, &[76, 76, 86, 77]));
+        for module in modules {
+            module.block(&mut bits);
+        }
+        bits.block(2, 23, |bits| {
+            bits.define(1, &[(5, None)]);
+            bits.fixed(4, 4);
+            bits.bytes(modules[0].names.as_bytes());
+        });
+        bits.bytes
+    }
+
+    fn block(&self, bits: &mut Bits) {
         bits.block(2, 8, |bits| {
             bits.record(1, &[2]);
             bits.block(4, 0, |bits| {
@@ -191,13 +222,18 @@ impl Module {
                 bits.block(4, 11, |bits| Self::constants(bits, &self.local));
                 bits.block(4, 15, |bits| bits.strings(&self.local_debug));
             });
+            for hash in &self.hashes {
+                bits.record(17, hash);
+                // Each of the last groups has five bits of a number.
+                let groups = |value: &u64| (u64::BITS - value.leading_zeros()).div_ceil(5).max(1);
+                let len = hash.iter().map(groups).sum::<u32>() as usize * 6;
+                if self.cleared {
+                    for bit in (bits.len - len..bits.len).filter(|bit| (bits.len - bit) % 6 != 1) {
+                        bits.bytes[bit / 8] &= !(1 << (bit % 8));
+                    }
+                }
+            }
         });
-        bits.block(2, 23, |bits| {
-            bits.define(1, &[(5, None)]);
-            bits.fixed(4, 4);
-            bits.bytes(self.names.as_bytes());
-        });
-        bits.bytes
     }
 
     /// With a store path that a search for bytes finds.
@@ -250,6 +286,32 @@ fn rewritten(prefix: &Path, bytes: &[u8]) -> std::io::Result<Vec<u8>> {
     Ok(new)
 }
 
+/// Relocate a file of `module`, and expect it with the new paths and no hash.
+fn accepted_alone(module: &Module) {
+    let prefix = private();
+    let paths = Paths::new(prefix.path(), &[source()]).unwrap();
+    let mut expected = module.map(&|bytes: &[u8]| {
+        let mut bytes = bytes.to_vec();
+        paths.rewrite(&mut bytes).unwrap();
+        bytes
+    });
+    expected.cleared = true;
+    let mut bytes = module.bytes();
+    binary::rewrite(&mut bytes, &paths, &mut Report::default()).unwrap();
+    assert!(bytes == expected.bytes(), "{module:?}");
+}
+
+fn refused_alone(case: &str, module: &Module) {
+    let prefix = private();
+    let paths = Paths::new(prefix.path(), &[source()]).unwrap();
+    let result = binary::rewrite(&mut module.bytes(), &paths, &mut Report::default());
+    assert_eq!(
+        result.map_err(|e| e.kind()),
+        Err(ErrorKind::Unsupported),
+        "{case}"
+    );
+}
+
 /// Relocate archives of `module`, and expect it with the new paths.
 fn accepted(module: &Module) {
     accepted_in(&private(), module);
@@ -296,6 +358,155 @@ fn bitcode_strings_relocate_at_every_bit() {
         local_debug: debug.to_vec(),
         ..Module::default()
     });
+}
+
+#[test]
+fn a_bitcode_file_relocates_and_loses_its_hash() {
+    for before in 0..8 {
+        let mut module = Module::string(As::Fixed(7), &format!("{ROOT}/lib:{ROOT}")).visible();
+        module.constants[0].1 = vec![b'x'; before];
+        module.local_debug = vec![ROOT.into(), "x".into()];
+        accepted_alone(&module);
+        module.hashes = vec![HASH.to_vec()];
+        accepted_alone(&module);
+        module.hashes = vec![vec![0; 5]];
+        accepted_alone(&module);
+    }
+}
+
+#[test]
+fn a_bitcode_file_with_two_modules_relocates() {
+    let prefix = private();
+    let paths = Paths::new(prefix.path(), &[source()]).unwrap();
+    let new = |bytes: &[u8]| {
+        let mut bytes = bytes.to_vec();
+        paths.rewrite(&mut bytes).unwrap();
+        bytes
+    };
+    let first = Module::string(As::Fixed(7), ROOT).visible();
+    let mut second = Module::string(As::Own, ROOT).visible();
+    second.hashes = vec![HASH.to_vec()];
+    let mut cleared = second.map(&new);
+    cleared.cleared = true;
+    let mut bytes = Module::file(&[&first, &second]);
+    binary::rewrite(&mut bytes, &paths, &mut Report::default()).unwrap();
+    assert!(bytes == Module::file(&[&first.map(&new), &cleared]));
+
+    // With a hash each, or one inside the other, it is refused.
+    let mut inside = Bits::default();
+    inside.fixed(32, 0xdec0_4342);
+    inside.block(2, 8, |bits| {
+        bits.block(4, 15, |bits| bits.strings(&[ROOT.into()]));
+        bits.block(4, 8, |bits| bits.record(17, &HASH));
+    });
+    for mut bytes in [Module::file(&[&second, &second]), inside.bytes] {
+        let result = binary::rewrite(&mut bytes, &paths, &mut Report::default());
+        assert_eq!(result.map_err(|e| e.kind()), Err(ErrorKind::Unsupported));
+    }
+}
+
+#[test]
+fn a_text_that_starts_like_bitcode_is_text() {
+    let prefix = private();
+    let paths = Paths::new(prefix.path(), &[source()]).unwrap();
+    let text = |root: &[u8]| [b"BC\xc0\xde = GBK\nprefix=", root, b"/lib\n"].concat();
+    let mut expected = ROOT.as_bytes().to_vec();
+    paths.rewrite(&mut expected).unwrap();
+    let mut bytes = text(ROOT.as_bytes());
+    let mut report = Report::default();
+    binary::rewrite(&mut bytes, &paths, &mut report).unwrap();
+    assert!(bytes == text(&expected));
+}
+
+#[test]
+fn a_bitcode_file_without_a_visible_path_keeps_its_hash() {
+    let module = |text: &str| Module {
+        hashes: vec![HASH.to_vec()],
+        ..Module::string(As::Fixed(7), text)
+    };
+    // The second one is hidden, which isn't noticed.
+    for text in [
+        "none",
+        ROOT,
+        "/nix/store/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee-x/a.h",
+    ] {
+        let mut module = module(text);
+        module.debug = vec![format!("/nix/store/{}-x/b.h", "e".repeat(32))];
+        let prefix = private();
+        let paths = Paths::new(prefix.path(), &[source()]).unwrap();
+        let mut bytes = module.bytes();
+        binary::rewrite(&mut bytes, &paths, &mut Report::default()).unwrap();
+        assert!(bytes == module.bytes());
+    }
+}
+
+#[test]
+fn a_bitcode_file_with_an_unclear_hash_is_refused() {
+    let hash = HASH.to_vec();
+    let long = [&hash[..4], &[1 << 32]].concat();
+    for hashes in [
+        vec![hash.clone(), hash.clone()],
+        vec![hash[..4].to_vec()],
+        vec![[&hash[..], &[1]].concat()],
+        vec![vec![]],
+        vec![long],
+    ] {
+        let case = format!("{hashes:?}");
+        let module = Module {
+            hashes,
+            ..Module::default()
+        };
+        refused_alone(&case, &module.visible());
+    }
+    let module = Module {
+        hashes: vec![hash],
+        ..Module::default()
+    }
+    .visible();
+    refused("a hash in an archive", gnu(&[("a.o", module.bytes())]));
+
+    // Its numbers with a definition, as bytes, or of the modules of an index.
+    let file = |fill: &dyn Fn(&mut Bits)| {
+        let mut bits = Bits::default();
+        bits.fixed(32, 0xdec0_4342);
+        bits.block(2, 8, |bits| {
+            bits.block(4, 15, |bits| bits.strings(&[format!("{ROOT}/a")]));
+            fill(bits);
+        });
+        bits.bytes
+    };
+    let numbers = |bits: &mut Bits| {
+        bits.define(17, &[(3, None), (1, Some(32))]);
+        bits.fixed(4, 4);
+        bits.variable(6, 5);
+        HASH.iter().for_each(|number| bits.fixed(32, *number));
+    };
+    let raw = |bits: &mut Bits| {
+        bits.define(17, &[(5, None)]);
+        bits.fixed(4, 4);
+        bits.bytes(&[7; 20]);
+    };
+    let names = |bits: &mut Bits| bits.block(4, 19, |bits| bits.record(2, &HASH));
+    let check = |case: &str, bytes: Vec<u8>, works: bool| {
+        let prefix = private();
+        let paths = Paths::new(prefix.path(), &[source()]).unwrap();
+        let result = binary::rewrite(&mut bytes.clone(), &paths, &mut Report::default());
+        assert_eq!(result.is_ok(), works, "{case}");
+    };
+    check("no hash", file(&|_| ()), true);
+    check("numbers with a definition", file(&numbers), false);
+    check("bytes", file(&raw), false);
+    check("an index", file(&names), false);
+}
+
+#[test]
+fn a_bitcode_file_too_large_to_read_whole_is_refused() {
+    let bytes = Module::default().visible().bytes();
+    let dir = private();
+    let trees = object_with(dir.path(), "lib/bitcode/a.bc", &bytes);
+    let prefix = private();
+    relocated(tree::INPUT_LIMIT, &trees, prefix.path()).unwrap();
+    assert!(relocated(bytes.len() as u64 - 1, &trees, prefix.path()).is_err());
 }
 
 #[test]
@@ -542,16 +753,29 @@ fn whole_and_piece(bytes: &[u8], path: &str) -> (bool, bool) {
     (has(&path.as_bytes()[..44]), pieces.any(has))
 }
 
+/// The documented limit: where the damage hit every whole path with a hash, a
+/// piece of that hash isn't noticed.
+fn never_kept(old: &[u8], new: &[u8]) -> Result<(), TestCaseError> {
+    for path in [ROOT, OTHER] {
+        let (whole, _) = whole_and_piece(old, path);
+        let (_, piece) = whole_and_piece(new, path);
+        prop_assert!(!(whole && piece), "a piece of {path}");
+    }
+    Ok(())
+}
+
 proptest! {
     #[test]
     fn damaged_bitcode_never_keeps_a_path(
         edits in prop::collection::vec((any::<prop::sample::Index>(), any::<u8>()), 0..4),
         cut in prop::option::weighted(0.2, any::<prop::sample::Index>()),
+        alone: bool,
     ) {
         let mut module = Module::string(As::Fixed(7), &format!("{ROOT}:{OTHER}")).visible();
         module.debug.push(OTHER.into());
         module.local = module.constants.clone();
         module.local_debug = module.debug.clone();
+        module.hashes = Vec::from_iter(alone.then(|| HASH.to_vec()));
         let mut bytes = module.bytes();
         for (at, bit) in edits {
             let at = at.index(bytes.len());
@@ -559,6 +783,16 @@ proptest! {
         }
         if let Some(cut) = cut {
             bytes.truncate(cut.index(bytes.len()));
+        }
+        if alone {
+            let prefix = private();
+            let paths = Paths::new(prefix.path(), &[source()]).unwrap();
+            let mut new = bytes.clone();
+            let mut report = Report::default();
+            if binary::rewrite(&mut new, &paths, &mut report).is_ok() && new != bytes {
+                never_kept(&bytes, &new)?;
+            }
+            return Ok(());
         }
         // Another member keeps a path that a search for bytes finds.
         let archive = gnu(&[("a.o", bytes.clone()), ("b.o", elf(ROOT, b""))]);
@@ -569,13 +803,7 @@ proptest! {
             }
             let at = memchr::memmem::find(&archive, &bytes).unwrap();
             let member = &new[at..at + bytes.len()];
-            for path in [ROOT, OTHER] {
-                let (whole, _) = whole_and_piece(&bytes, path);
-                let (_, piece) = whole_and_piece(member, path);
-                // The documented limit: where the damage hit every whole path
-                // with a hash, a piece of that hash isn't noticed.
-                prop_assert!(!(whole && piece), "a piece of {path}");
-            }
+            never_kept(&bytes, member)?;
         }
     }
 }
