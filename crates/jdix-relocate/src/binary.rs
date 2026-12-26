@@ -1393,8 +1393,8 @@ fn check_slice(bytes: &[u8]) -> io::Result<Slice<'_>> {
     })
 }
 
-/// Whether every segment and the symbol table of each image that [check_macho]
-/// accepts are in the file. On macOS, codesign checks this.
+/// Whether everything that the load commands of each image that [check_macho]
+/// accepts place in the file is there. On macOS, codesign checks the image.
 fn is_whole(bytes: &[u8]) -> bool {
     fn slices<A: FatArch>(bytes: &[u8]) -> bool {
         MachOFatFile::<A>::parse(bytes).is_ok_and(|fat| {
@@ -1409,29 +1409,59 @@ fn is_whole(bytes: &[u8]) -> bool {
 }
 
 fn is_whole_slice(bytes: &[u8]) -> bool {
+    use object::read::macho::{Section as _, Segment as _};
+    type Field = object::U32<LittleEndian>;
+    // A table of `count` entries of `size` bytes.
+    let table = |offset: Field, count: Field, size: u64| {
+        let start = u64::from(offset.get(LittleEndian));
+        (start, size * u64::from(count.get(LittleEndian)))
+    };
+    let inside = |(start, len): (u64, u64)| {
+        (start.checked_add(len)).is_some_and(|end| end <= bytes.len() as u64)
+    };
     let whole = || -> object::Result<bool> {
         let header = macho::MachHeader64::<LittleEndian>::parse(bytes, 0)?;
         for command in header.load_commands(LittleEndian, bytes, 0)? {
-            let field = |field: object::U32<LittleEndian>| u64::from(field.get(LittleEndian));
-            let ranges = match command?.variant()? {
-                LoadCommandVariant::Segment64(segment, _) => [
-                    (
+            let whole = match command?.variant()? {
+                LoadCommandVariant::Segment64(segment, sections) => {
+                    let segment_range = (
                         segment.fileoff.get(LittleEndian),
                         segment.filesize.get(LittleEndian),
-                    ),
-                    (0, 0),
-                ],
-                // No segment of an object file has these, and they come last.
-                LoadCommandVariant::Symtab(table) => [
-                    (field(table.symoff), 16 * field(table.nsyms)),
-                    (field(table.stroff), field(table.strsize)),
-                ],
-                _ => continue,
+                    );
+                    // This refuses more sections than the command has.
+                    let sections = segment.sections(LittleEndian, sections)?;
+                    inside(segment_range)
+                        && sections.iter().all(|section| {
+                            // None if it has no bytes in the file.
+                            (section.file_size(LittleEndian)).is_none_or(|size| {
+                                inside((section.offset(LittleEndian).into(), size))
+                            }) && inside(table(section.reloff, section.nreloc, 8))
+                        })
+                }
+                LoadCommandVariant::Symtab(symbols) => {
+                    inside(table(symbols.symoff, symbols.nsyms, 16))
+                        && inside(table(symbols.stroff, symbols.strsize, 1))
+                }
+                LoadCommandVariant::Dysymtab(symbols) => {
+                    inside(table(symbols.indirectsymoff, symbols.nindirectsyms, 4))
+                        && inside(table(symbols.extreloff, symbols.nextrel, 8))
+                        && inside(table(symbols.locreloff, symbols.nlocrel, 8))
+                }
+                LoadCommandVariant::LinkeditData(data) => {
+                    inside(table(data.dataoff, data.datasize, 1))
+                }
+                LoadCommandVariant::DyldInfo(info) => [
+                    (info.rebase_off, info.rebase_size),
+                    (info.bind_off, info.bind_size),
+                    (info.weak_bind_off, info.weak_bind_size),
+                    (info.lazy_bind_off, info.lazy_bind_size),
+                    (info.export_off, info.export_size),
+                ]
+                .into_iter()
+                .all(|(offset, size)| inside(table(offset, size, 1))),
+                _ => true,
             };
-            let inside = |&(start, len): &(u64, u64)| {
-                (start.checked_add(len)).is_some_and(|end| end <= bytes.len() as u64)
-            };
-            if !ranges.iter().all(inside) {
+            if !whole {
                 return Ok(false);
             }
         }

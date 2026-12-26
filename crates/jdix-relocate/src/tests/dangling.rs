@@ -243,26 +243,46 @@ fn a_foreign_macho_needs_a_signature_only_on_macos() {
         assert!(rewrite(&mut cut).unwrap(), "{offset} {size}");
     }
 
-    // Symbols, then strings, as an object file has them after its segment.
-    let symbols = |symbols: [u64; 4]| {
+    // One section in the command, which has no room for it.
+    let mut sections = whole.clone();
+    sections[96] = 1; // nsects
+    assert!(rewrite(&mut sections).unwrap());
+
+    // Other commands in the place of the first, with their fields, and an
+    // empty one up to the next.
+    let with = |command: u32, fields: &[u64]| {
         let mut image = whole.clone();
-        image[32..36].copy_from_slice(&2u32.to_le_bytes()); // LC_SYMTAB
-        image[36..40].copy_from_slice(&24u32.to_le_bytes());
-        for (field, value) in image[40..56].chunks_mut(4).zip(symbols) {
+        let size = 8 + 4 * fields.len();
+        image[32..36].copy_from_slice(&command.to_le_bytes());
+        image[36..40].copy_from_slice(&(size as u32).to_le_bytes());
+        for (field, &value) in image[40..].chunks_mut(4).zip(fields) {
             field.copy_from_slice(&(value as u32).to_le_bytes());
         }
-        // An empty command up to the next one.
-        image[56..60].copy_from_slice(&0x1bu32.to_le_bytes()); // LC_UUID
-        image[60..64].copy_from_slice(&48u32.to_le_bytes());
-        image[16] = 3;
+        let rest = 32 + size;
+        image[rest..rest + 4].copy_from_slice(&0x7fu32.to_le_bytes()); // unknown
+        image[rest + 4..rest + 8].copy_from_slice(&(72 - size as u32).to_le_bytes());
+        image[16] = 3; // ncmds
         image
     };
-    assert_eq!(
-        rewrite(&mut symbols([len - 24, 1, len - 8, 8])).unwrap(),
-        cfg!(target_os = "macos")
-    );
-    for cut in [[len - 24, 2, 0, 0], [len - 24, 1, len - 8, 9]] {
-        assert!(rewrite(&mut symbols(cut)).unwrap(), "{cut:?}");
+    let mut dyld = [0; 10];
+    (dyld[8], dyld[9]) = (len - 8, 8);
+    let mut cut_dyld = dyld;
+    cut_dyld[9] = 9;
+    for (command, fits, cut) in [
+        // LC_SYMTAB: symbols, then strings, which an object file ends with.
+        (
+            0x2,
+            &[len - 24, 1, len - 8, 8][..],
+            &[len - 24, 2, 0, 0][..],
+        ),
+        (0x2, &[0, 0, len, 0], &[len - 24, 1, len - 8, 9]),
+        (0x29, &[len - 8, 8], &[len, 8]), // LC_DATA_IN_CODE
+        (0x22, &dyld, &cut_dyld),         // LC_DYLD_INFO
+    ] {
+        let mut image = with(command, fits);
+        assert_eq!(rewrite(&mut image).unwrap(), cfg!(target_os = "macos"));
+        let mut image = with(command, cut);
+        assert!(rewrite(&mut image).unwrap(), "{command:#x} {cut:?}");
     }
 
     // A damaged image is refused, as is a 32-bit one.
