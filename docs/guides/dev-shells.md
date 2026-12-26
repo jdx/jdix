@@ -78,7 +78,7 @@ On macOS, `DEVELOPER_DIR`, `SDKROOT`, `TOOLCHAINS`, `COMPILER_PATH`, `CCC_OVERRI
 :::
 
 ::: warning Projects you don't trust
-Once a project's environment is applied, a program that is started by name can be the project's, also one that your prompt or another tool starts. If you don't trust a project, don't build it or work in its shell.
+Once a project's environment is applied, a program that is started by name can be the project's, also one that your prompt or another tool starts. If you don't trust a project, don't work in its shell, and don't run builds there either.
 :::
 
 ## `direnv` (`use flake`) & `devenv`

@@ -187,7 +187,7 @@ On data-only paths (`jdix env`, and `jdix x` without `--hook`), code-bearing var
 
 Leaving variables out limits what a project can change. It doesn't make its environment safe to work in. Once the environment is applied, a program that is started by name can be the project's, also one that your prompt, your editor or another tool starts. It runs as your user, outside of the build sandbox.
 
-If you don't trust a project, don't build it or work in its shell.
+If you don't trust a project, don't work in its shell, and don't run builds there either. `jdix build` itself builds in the [sandbox](#build-sandboxing).
 
 ### Steering variables
 
