@@ -60,10 +60,18 @@ const ENV: &str = "/usr/bin/env";
 /// process fails with `EPERM`, which still tells it from a missing one.
 ///
 /// The system calls `fsgetpath_ext` (217) and `fsgetpath` (427) give the path of any
-/// file on the volume by its number, and `deny default` does not cover them.
+/// file on the volume by its number, and `deny default` does not cover them. Nor does
+/// it cover `file-test-existence`. Home directories and other volumes are of no use to
+/// a build, so it may ask there only for what it can read, see [HIDDEN]. Elsewhere a
+/// refusal would hide that a file is missing, which programs look for in `/etc`.
 const BASE: &str = r#"(version 1)
 (deny default)
 (deny syscall-unix (syscall-number 217) (syscall-number 427))
+(deny file-test-existence
+  (subpath "/Users")
+  (subpath "/Volumes")
+  (subpath "/System/Volumes/Data/Users")
+  (subpath "/System/Volumes/Data/Volumes"))
 (allow process-fork)
 (deny process-info*)
 (allow process-info* (target same-sandbox))
@@ -85,6 +93,22 @@ const BASE: &str = r#"(version 1)
   (literal "/dev/zero")
   (subpath "/dev/fd"))
 "#;
+
+/// Where [BASE] refuses `file-test-existence`. Paths in here need a rule that allows it.
+const HIDDEN: [&str; 4] = [
+    "/Users",
+    "/Volumes",
+    "/System/Volumes/Data/Users",
+    "/System/Volumes/Data/Volumes",
+];
+
+/// What a rule for `path` has to allow beside its other operations.
+fn existence(path: &Path) -> &'static str {
+    match HIDDEN.iter().any(|hidden| path.starts_with(hidden)) {
+        true => " file-test-existence",
+        false => "",
+    }
+}
 
 /// `sandbox-exec` prefixes its own diagnostics with its name. A failed
 /// `execvp` means the sandbox was applied and only the command could not run.
@@ -244,11 +268,12 @@ impl Profile {
                 .map(|(name, _)| compare.expression(name))
                 .collect();
             self.count_directory(Path::new(directory));
+            let existence = existence(Path::new(directory));
             let directory = plain_text(directory);
             let mut group = String::new();
             for expression in expressions {
                 if directory.len() + group.len() + expression.len() > TEXT_LIMIT {
-                    self.allow_group(&directory, &group, compare);
+                    self.allow_group(&directory, &group, compare, existence);
                     group.clear();
                 }
                 if !group.is_empty() {
@@ -256,14 +281,14 @@ impl Profile {
                 }
                 group.push_str(&expression);
             }
-            self.allow_group(&directory, &group, compare);
+            self.allow_group(&directory, &group, compare, existence);
         }
     }
 
-    fn allow_group(&mut self, directory: &str, group: &str, compare: Compare) {
+    fn allow_group(&mut self, directory: &str, group: &str, compare: Compare, existence: &str) {
         let end = compare.end();
         self.text.push_str(&format!(
-            "(allow {INPUT} (regex #\"^{directory}/({group}){end}\"))\n"
+            "(allow {INPUT}{existence} (regex #\"^{directory}/({group}){end}\"))\n"
         ));
         // Measured. The backslashes of [plain_text] are gone once compiled, and each
         // name has its own copy of the end.
@@ -301,6 +326,7 @@ impl Profile {
     }
 
     fn allow(&mut self, operations: &str, filter: &str, path: &Path) {
+        let existence = existence(path);
         self.size += path.file_name().map_or(0, OsStr::len) + 9;
         self.count_directory(path.parent().unwrap_or(path));
         let name = format!("P{}", self.params.len());
@@ -308,7 +334,7 @@ impl Profile {
         param.push(path);
         self.params.push(param);
         self.text.push_str(&format!(
-            "(allow {operations} ({filter} (param \"{name}\")))\n"
+            "(allow {operations}{existence} ({filter} (param \"{name}\")))\n"
         ));
     }
 }
@@ -2290,17 +2316,15 @@ int main(int argc, char **argv) {
   works("getattrlist", !getattrlist(argv[1], &list, text, sizeof text, 0));
   works("F_GETPATH", !fcntl(open(argv[1], O_RDONLY), F_GETPATH, path));
   works("/dev/null", !access("/dev/null", F_OK));
+  for (int i = 3; i < argc; i++)
+    puts(access(argv[i], F_OK) ? strerror(errno) : "exists");
   puts("done");
   return 0;
 }
 "#;
 
-    /// Neither call works in a build, and what programs do more often still does.
-    #[test]
-    fn builds_get_no_paths_from_file_numbers() {
-        let tmp = tempfile::tempdir().unwrap();
-        let dir = tmp.path().canonicalize().unwrap();
-        let build = dir.join("build");
+    /// Compiles [NAMES] into the new directory `build` of a build.
+    fn names(dir: &Path, build: &Path) -> PathBuf {
         fs::create_dir_all(build.join("work")).unwrap();
         let (source, names) = (dir.join("names.c"), build.join("names"));
         fs::write(&source, NAMES).unwrap();
@@ -2310,6 +2334,16 @@ int main(int argc, char **argv) {
             .arg(&names)
             .status();
         assert!(compiled.unwrap().success());
+        names
+    }
+
+    /// Neither call works in a build, and what programs do more often still does.
+    #[test]
+    fn builds_get_no_paths_from_file_numbers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().canonicalize().unwrap();
+        let build = dir.join("build");
+        let names = names(&dir, &build);
         let hidden = dir.join("jdix-hidden");
         fs::write(&hidden, "").unwrap();
         let number = fs::metadata(&hidden).unwrap().ino().to_string();
@@ -2338,6 +2372,91 @@ int main(int argc, char **argv) {
             let write = std::slice::from_ref(&build);
             let command = isolate_store_command(&[], write, &build, &dir, &build, grants, &builder);
             assert_eq!(run(command.unwrap()), "done\n", "{network} {configd}");
+        }
+    }
+
+    /// Below `/Users` a build finds what it may read, and can't tell whether
+    /// anything else exists. A file that is missing elsewhere still looks missing.
+    #[test]
+    fn builds_find_only_their_own_files_below_users() {
+        // Below `/Users` on every Mac, and any user may write there.
+        let tmp = tempfile::tempdir_in("/Users/Shared").unwrap();
+        let dir = tmp.path().canonicalize().unwrap();
+        let build = dir.join("build");
+        let names = names(&dir, &build);
+        // Two inputs with names like in a store share a rule.
+        let inputs = [
+            "plain",
+            "0123456789abcdfghijklmnpqrsvwxyz-object",
+            "1123456789abcdfghijklmnpqrsvwxyz-other",
+        ]
+        .map(|name| dir.join(name));
+        let hidden =
+            ["hidden", "2123456789abcdfghijklmnpqrsvwxyz-hidden"].map(|name| dir.join(name));
+        for path in inputs.iter().chain(&hidden) {
+            fs::write(path, "").unwrap();
+        }
+        std::os::unix::fs::symlink(&hidden[0], build.join("link")).unwrap();
+        let data = |path: &Path| {
+            Path::new("/System/Volumes/Data").join(path.strip_prefix("/").unwrap_or(path))
+        };
+        // The answer without and with a sandbox.
+        const FOUND: [&str; 2] = ["exists"; 2];
+        const HIDES: [&str; 2] = ["exists", "Operation not permitted"];
+        const HIDES_MISSING: [&str; 2] = ["No such file or directory", "Operation not permitted"];
+        const MISSING: [&str; 2] = ["No such file or directory"; 2];
+        let cases = [
+            (inputs[0].clone(), FOUND),
+            (inputs[1].clone(), FOUND),
+            (inputs[2].clone(), FOUND),
+            (build.join("names"), FOUND),
+            (build.join("missing"), MISSING),
+            (hidden[0].clone(), HIDES),
+            (hidden[1].clone(), HIDES),
+            (data(&hidden[0]), HIDES),
+            (build.join("link"), HIDES),
+            (dir.join("missing"), HIDES_MISSING),
+            ("/Users/Shared/jdix-test-missing".into(), HIDES_MISSING),
+            ("/Volumes/jdix-test-missing".into(), HIDES_MISSING),
+            ("/private/etc/jdix-test-missing".into(), MISSING),
+            ("/jdix-test-missing".into(), MISSING),
+        ];
+        let mut builder = Command::new(&names);
+        builder
+            .env_clear()
+            .args([build.as_os_str(), OsStr::new("1")])
+            .args(cases.iter().map(|(path, _)| path));
+        let check = |mut command: Command, side: usize, what: &str| {
+            let output = command.output().unwrap();
+            assert!(output.status.success(), "{what}: {output:?}");
+            let stdout = String::from_utf8(output.stdout).unwrap();
+            let answers: Vec<_> = stdout.lines().collect();
+            let paths: Vec<_> = cases.iter().map(|(path, _)| path).collect();
+            let expected: Vec<_> = cases.iter().map(|(_, answers)| answers[side]).collect();
+            assert_eq!(
+                answers,
+                [&expected[..], &["done"]].concat(),
+                "{what}: {paths:?}"
+            );
+        };
+        let mut free = Command::new(&names);
+        free.args(builder.get_args()).current_dir(&build);
+        check(free, 0, "no sandbox");
+        check(
+            isolate_command(&inputs, &build, &builder).unwrap(),
+            1,
+            "private",
+        );
+        for (network, configd) in [(false, false), (false, true), (true, true)] {
+            let grants = StoreGrants {
+                host_shell: true,
+                configd,
+                network,
+            };
+            let write = std::slice::from_ref(&build);
+            let command =
+                isolate_store_command(&inputs, write, &build, &dir, &build, grants, &builder);
+            check(command.unwrap(), 1, &format!("{network} {configd}"));
         }
     }
 
