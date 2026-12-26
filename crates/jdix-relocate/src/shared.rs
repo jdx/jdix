@@ -159,6 +159,38 @@ impl SharedObjects {
         )
     }
 
+    /// [Self::check] of every byte, which leaves no fingerprint, for a process that
+    /// must not write while another one does.
+    pub fn check_only(&self) -> io::Result<BTreeMap<String, io::Error>> {
+        let existing = tree::Existing::within(&self.dir)?;
+        self.no_reserved_name()?;
+        let mut different = BTreeMap::new();
+        let mut unread = Vec::new();
+        for shared in self.objects.values() {
+            // Nothing is read from the manifest, or written to it.
+            let alone = self.alone(&shared.object, Path::new(""));
+            match alone.path.symlink_metadata() {
+                Ok(_) => unread.push(alone),
+                Err(error) => {
+                    different.insert(shared.object.store_path.clone(), error);
+                }
+            }
+        }
+        different.extend(self.compare(&existing, &unread)?);
+        existing.finish()?;
+        Ok(different)
+    }
+
+    fn no_reserved_name(&self) -> io::Result<()> {
+        for entry in std::fs::read_dir(&self.dir)? {
+            // Dangling references point there.
+            if paths::is_reserved(entry?.file_name().as_encoded_bytes()) {
+                return Err(invalid("reserved name in the shared directory"));
+            }
+        }
+        Ok(())
+    }
+
     /// [Self::check] of the `wanted` objects only, by store path.
     pub fn check_some(
         &self,
@@ -167,12 +199,7 @@ impl SharedObjects {
         every_byte: bool,
     ) -> io::Result<BTreeMap<String, io::Error>> {
         let existing = tree::Existing::within(&self.dir)?;
-        for entry in std::fs::read_dir(&self.dir)? {
-            // Dangling references point there.
-            if paths::is_reserved(entry?.file_name().as_encoded_bytes()) {
-                return Err(invalid("reserved name in the shared directory"));
-            }
-        }
+        self.no_reserved_name()?;
         let mut different = BTreeMap::new();
         let mut unread = Vec::new();
         for (object, _) in self.sources(&wanted)? {

@@ -5,12 +5,15 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Output;
 
+#[cfg(target_os = "linux")]
+mod shared_inputs;
+
 const DISABLED: &str =
     "during evaluation because the option 'allow-import-from-derivation' is disabled";
 
 /// `one` and `two` are named after what `generated` has, which is built here. Both
 /// are in the cache, and so is what builds `generated`. None without a sandbox.
-fn fixture() -> Option<Fixture> {
+pub(crate) fn fixture() -> Option<Fixture> {
     let shell = crate::sandbox_shell()?;
     let fx = Fixture::new();
     edit(
@@ -56,7 +59,7 @@ fn failure(out: &Output) -> String {
 }
 
 /// The directories of what evaluation built.
-fn builds(fx: &Fixture) -> Vec<PathBuf> {
+pub(crate) fn builds(fx: &Fixture) -> Vec<PathBuf> {
     let Ok(entries) = fs::read_dir(fx.root.join("local")) else {
         return Vec::new();
     };
@@ -855,6 +858,51 @@ fn a_new_build_leaves_what_another_command_still_needs() {
     forget(both.iter().find(|path| *path != dir).unwrap());
     eval();
     assert!(!marker.exists());
+}
+
+/// A command that is killed while it deletes an old directory leaves nothing in the way,
+/// and a collection deletes the rest.
+#[cfg(debug_assertions)]
+#[test]
+fn a_killed_deletion_leaves_nothing_in_the_way() {
+    let Some(fx) = fixture() else { return };
+    let eval = ["eval", "--raw", ".#one.name"];
+    assert_success(&run(&fx, &eval));
+    let [dir] = &builds(&fx)[..] else { panic!() };
+    let forget = || {
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.file_name().unwrap().to_string_lossy();
+            if name.starts_with("receipt-") {
+                fs::remove_file(path).unwrap();
+            }
+        }
+    };
+    let rests = || {
+        let entries = fs::read_dir(&fx.root).unwrap();
+        let names = entries.map(|entry| entry.unwrap().file_name());
+        names
+            .filter(|name| name.to_string_lossy().starts_with(".gc-removing-import-"))
+            .count()
+    };
+    forget();
+    let killed = fx
+        .jdix()
+        .args(eval)
+        .env("JDIX_TEST_SHARE_KILL", "detached an import")
+        .output()
+        .unwrap();
+    assert_eq!(killed.status.code(), None, "{}", stderr(&killed));
+    assert_eq!((builds(&fx).len(), rests()), (0, 1));
+    assert_success(&run(&fx, &eval));
+    assert_eq!(builds(&fx), std::slice::from_ref(dir));
+
+    assert_success(&run(&fx, &["store", "gc"]));
+    assert_eq!(rests(), 0);
+    // The new one has the same name and stays.
+    let out = run(&fx, &eval);
+    assert_success(&out);
+    assert!(!stderr(&out).contains(BUILT), "{}", stderr(&out));
 }
 
 /// What evaluation read goes after 7 unused days, without `store gc`. If it is needed

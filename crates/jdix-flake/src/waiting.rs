@@ -37,15 +37,68 @@ pub(crate) fn exclusive(
         };
         if start.elapsed() >= SHORT {
             said.set(true);
-            report.progress(&match holder(&file) {
-                Some(holder) => format!("waiting for another jdix to finish: {holder}"),
-                None => "waiting for another jdix to finish".to_owned(),
-            });
+            report.progress(&waiting_for(&file));
         } else {
             std::thread::sleep(Duration::from_millis(20));
         }
     }
     FileLock::exclusive(file)
+}
+
+fn waiting_for(file: &File) -> String {
+    match holder(file) {
+        Some(holder) => format!("waiting for another jdix to finish: {holder}"),
+        None => "waiting for another jdix to finish".to_owned(),
+    }
+}
+
+/// How long a collection waits for its turn.
+pub(crate) struct Patience<'a> {
+    until: Instant,
+    /// What for, in front of the message.
+    what: &'a str,
+    report: &'a dyn Reporter,
+    said: Cell<bool>,
+}
+
+impl<'a> Patience<'a> {
+    pub(crate) fn new(limit: Duration, what: &'a str, report: &'a dyn Reporter) -> Self {
+        Self {
+            until: Instant::now() + limit,
+            what,
+            report,
+            said: Cell::new(false),
+        }
+    }
+
+    /// Lock `file` exclusively, or None if that takes too long.
+    ///
+    /// Asking again and again would never get a turn beside commands that wait for the
+    /// lock themselves. So a thread queues with them. If it gets the lock after
+    /// this gave up, it unlocks it at once.
+    pub(crate) fn exclusive(&self, file: File) -> io::Result<Option<FileLock>> {
+        let file = match try_exclusive(file)? {
+            Ok(lock) => return Ok(Some(lock)),
+            Err(file) => file,
+        };
+        let same = file.try_clone()?;
+        let (send, receive) = std::sync::mpsc::channel();
+        std::thread::Builder::new().spawn(move || {
+            let _ = send.send(FileLock::exclusive(file));
+        })?;
+        let left = || self.until.saturating_duration_since(Instant::now());
+        if !self.said.get() {
+            match receive.recv_timeout(SHORT.min(left())) {
+                Ok(lock) => return lock.map(Some),
+                Err(_) if left().is_zero() => return Ok(None),
+                Err(_) => {}
+            }
+            self.said.set(true);
+            let text = waiting_for(&same);
+            self.report.progress(&format!("{}{text}", self.what));
+        }
+        receive.recv_timeout(left()).ok().transpose()
+    }
 }
 
 /// Who has `file` locked, as far as the system tells.
@@ -90,8 +143,13 @@ impl Place {
 
     /// The command that has it locked, if it is one of this user.
     fn holder(&self) -> Option<String> {
-        let locks = std::fs::read_to_string("/proc/locks").ok()?;
-        let pid = holders(&locks, self.inode).find(|pid| self.is_locked_by(*pid))?;
+        // It comes in parts, so a line can be missing if other locks end meanwhile.
+        self.holder_in(&std::fs::read_to_string("/proc/locks").ok()?)
+    }
+
+    /// [Self::holder] from the text of `/proc/locks`.
+    fn holder_in(&self, locks: &str) -> Option<String> {
+        let pid = holders(locks, self.inode).find(|pid| self.is_locked_by(*pid))?;
         let proc = std::path::PathBuf::from(format!("/proc/{pid}"));
         let name = command(&std::fs::read(proc.join("cmdline")).ok()?);
         let dir = std::fs::read_link(proc.join("cwd")).ok();
@@ -152,7 +210,7 @@ fn holders(locks: &str, inode: u64) -> impl Iterator<Item = u32> + '_ {
 /// read this output and an argument can be a secret.
 #[cfg(target_os = "linux")]
 fn command(line: &[u8]) -> String {
-    const KNOWN: [&str; 16] = [
+    const KNOWN: [&str; 23] = [
         "build",
         "run",
         "dev",
@@ -169,9 +227,16 @@ fn command(line: &[u8]) -> String {
         "path-info",
         "gpu",
         "mcp",
+        "eval",
+        "info",
+        "ls",
+        "lock",
+        "update",
+        "prefetch",
+        "doctor",
     ];
     // Global options, with how many values follow. Values must not count as subcommands.
-    const OPTIONS: [(&str, usize); 22] = [
+    const OPTIONS: [(&str, usize); 21] = [
         ("--option", 2),
         ("--override-input", 2),
         ("--extra-experimental-features", 1),
@@ -182,7 +247,6 @@ fn command(line: &[u8]) -> String {
         ("--cores", 1),
         ("--accept-flake-config", 0),
         ("--no-accept-flake-config", 0),
-        ("-v", 0),
         ("--verbose", 0),
         ("--quiet", 0),
         ("--debug", 0),
@@ -202,7 +266,13 @@ fn command(line: &[u8]) -> String {
         if KNOWN.contains(&&*arg) {
             return format!("{program} {arg}");
         }
-        if arg == "nix" || (arg.starts_with("--") && arg.contains('=')) {
+        // Also repeated and together, such as `-vv` and `-qv`.
+        let detail = arg.strip_prefix('-').is_some_and(|letters| {
+            !letters.is_empty() && letters.bytes().all(|letter| matches!(letter, b'v' | b'q'))
+        });
+        // The second one is the word before a command that `jdix mcp` starts.
+        let prefix = arg == "nix" || arg == "__jdix-mcp-tool";
+        if detail || prefix || (arg.starts_with("--") && arg.contains('=')) {
             continue;
         }
         // After anything else it is not certain what the next one is.
@@ -239,8 +309,18 @@ mod tests {
         assert!(!place.is_locked_by(std::process::id()));
         let held = FileLock::exclusive(open).unwrap();
         assert!(place.is_locked_by(std::process::id()));
-        let text = place.holder().unwrap();
-        assert!(text.ends_with(&format!("(process {})", std::process::id())));
+        let own = std::process::id();
+        let line = |pid| {
+            format!(
+                "1: FLOCK  ADVISORY  WRITE {pid} 08:02:{} 0 EOF\n",
+                place.inode
+            )
+        };
+        // The first process is there, but doesn't have the file.
+        let locks = format!("{}{}", line(1), line(own));
+        let text = place.holder_in(&locks).unwrap();
+        assert!(text.ends_with(&format!("(process {own})")), "{text}");
+        assert_eq!(place.holder_in(&line(1)), None);
         let elsewhere = Place {
             mount: "0".into(),
             ..place
@@ -261,6 +341,12 @@ mod tests {
         let input = ["jdix", "nix", "--override-input", "build", "./dev", "run"];
         assert_eq!(line(&input), "jdix run");
         assert_eq!(line(&["jdix", "-L", "--cores=2", "build"]), "jdix build");
+        assert_eq!(line(&["jdix", "-q", "-vv", "-qv", "dev"]), "jdix dev");
+        assert_eq!(line(&["jdix", "-", "build"]), "jdix");
+        assert_eq!(
+            line(&["jdix", "__jdix-mcp-tool", "-q", "build"]),
+            "jdix build"
+        );
         assert_eq!(line(&[]), "");
     }
 
@@ -270,6 +356,27 @@ mod tests {
         fn progress(&self, message: &str) {
             self.0.borrow_mut().push(message.to_owned());
         }
+    }
+
+    #[test]
+    fn patience_ends_and_leaves_nothing_locked() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = || File::open(dir.path()).unwrap();
+        let lines = Lines(Vec::new().into());
+        let held = FileLock::exclusive(open()).unwrap();
+        let start = Instant::now();
+        let patience = Patience::new(SHORT * 2, "cleaning up: ", &lines);
+        assert!(patience.exclusive(open()).unwrap().is_none());
+        assert!((SHORT * 2..SHORT * 20).contains(&start.elapsed()));
+        // Nothing is left, so this does not wait.
+        assert!(patience.exclusive(open()).unwrap().is_none());
+        drop(held);
+        // The threads that gave up are still there. They let go.
+        let patience = Patience::new(SHORT * 20, "", &lines);
+        assert!(patience.exclusive(open()).unwrap().is_some());
+        let lines = lines.0.into_inner();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].starts_with("cleaning up: waiting for another jdix"));
     }
 
     #[test]
@@ -296,7 +403,12 @@ mod tests {
             panic!("{lines:?}")
         };
         let own = format!("(process {})", std::process::id());
-        assert!(line.starts_with("waiting for another jdix to finish: "));
-        assert!(line.ends_with(&own), "{line}");
+        let said = line.strip_prefix("waiting for another jdix to finish");
+        // The system doesn't always tell who it is, see [Place::holder].
+        let who = said.unwrap_or_else(|| panic!("{line}"));
+        assert!(
+            who.is_empty() || who.starts_with(": ") && who.ends_with(&own),
+            "{line}"
+        );
     }
 }

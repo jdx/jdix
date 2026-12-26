@@ -934,7 +934,7 @@ impl FetchedSources {
             let name = &crate::derivation::store::store_name(path)?[33..];
             for &(index, ref source) in &unique {
                 if source.named_source_path(name)? == *path {
-                    sources.insert(path.clone(), (&self.nars[index]).into());
+                    sources.insert(path.clone(), super::SourceNar::input(&self.nars[index]));
                     break;
                 }
             }

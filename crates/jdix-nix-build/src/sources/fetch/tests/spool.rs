@@ -164,7 +164,7 @@ fn a_lock_is_the_same_with_and_without_temporary_files() {
 #[test]
 fn a_plan_reads_a_large_input_from_its_file() {
     use crate::sources::SourceNar;
-    use std::os::unix::fs::DirBuilderExt;
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 
     let flake = big_flake();
     let tarball = github_tarball(&flake);
@@ -213,11 +213,46 @@ fn a_plan_reads_a_large_input_from_its_file() {
     let install = |name: &str, nar: SourceNar<'_>| {
         let store = base.join(name);
         fs::DirBuilder::new().mode(0o700).create(&store).unwrap();
-        nar.install(&store, path).unwrap()
+        nar.install(&store, path, false).unwrap()
     };
     let (streamed, expected) = (install("streamed", *nar), install("bytes", loaded));
     assert_eq!(streamed.nar_hash, expected.nar_hash);
     assert!(fs::read(streamed.path.join("flake.nix")).unwrap() == flake);
+
+    // One that plans share. Without the lock on it, they only look.
+    let SourceNar::Archive(archive) = *nar else {
+        panic!("expected an archive")
+    };
+    let store = base.join("shared").join("store");
+    let share = |present| SourceNar::Input(archive).install_shared(&store, path, present);
+    assert_eq!(share(true).unwrap_err().kind(), io::ErrorKind::NotFound);
+    assert!(!base.join("shared").exists());
+    let object = share(false).unwrap().path;
+    let entries = || fs::read_dir(base.join("shared")).unwrap().count();
+    let before = entries();
+    assert_eq!(share(true).unwrap().nar_hash, expected.nar_hash);
+    // A bad name of the directory damages nothing in it.
+    let other = base.join("shared").join("..").join("shared").join("store");
+    assert!(
+        SourceNar::Input(archive)
+            .install_shared(&other, path, false)
+            .is_err()
+    );
+    let file = object.join("flake.nix");
+    assert!(file.exists());
+    let writable = |mode| fs::set_permissions(&object, fs::Permissions::from_mode(mode)).unwrap();
+    writable(0o755);
+    fs::remove_file(&file).unwrap();
+    writable(0o555);
+    assert!(share(true).is_err());
+    assert!(object.exists() && !file.exists() && entries() == before);
+    share(false).unwrap();
+    assert!(fs::read(&file).unwrap() == flake);
+    // Moving a directory changes its `..`.
+    writable(0o755);
+    fs::rename(&object, base.join("away")).unwrap();
+    assert_eq!(share(true).unwrap_err().kind(), io::ErrorKind::NotFound);
+    assert!(!object.exists());
 }
 
 #[test]

@@ -88,7 +88,7 @@ impl LocalFlake {
     }
 
     /// Like [Self::from_archive], but leave a large archive in its file, which has to
-    /// stay as it is. Only [Self::read_nar] loads all of it.
+    /// stay as it is. Only [Self::try_nar] loads all of it.
     pub(crate) fn from_verified(
         archive: PinnedArchive,
         flake_dir: &str,
@@ -353,13 +353,21 @@ impl LocalFlake {
     ///
     /// # Panics
     ///
-    /// The source of a flake from [fetch_flake_with](crate::fetch_flake_with) can still be
-    /// in the file of its [ReferenceCache](crate::ReferenceCache). The first call then
-    /// reads all of it, and panics if the file cannot be read or was changed. Use
-    /// [Self::source] to read such a flake.
+    /// The source of a remote flake can still be in the file of its
+    /// [ReferenceCache](crate::ReferenceCache), also if `Session` in `jdix-flake` opened
+    /// it. The first call then reads all of it, and panics if the file cannot be read or
+    /// was changed. Prefer [Self::try_nar], which returns that as an error.
     pub fn nar(&self) -> &[u8] {
-        self.read_nar()
+        self.try_nar()
             .expect("the file of a flake's source stays readable and unchanged")
+    }
+
+    /// Exact bytes for replay or source materialization. The source of a remote flake can
+    /// still be in a file of the cache. The first call then reads all of it into memory,
+    /// and it is an error if the file cannot be read or was changed. To read only some of
+    /// its files, use [Self::source].
+    pub fn try_nar(&self) -> io::Result<&[u8]> {
+        self.snapshot.nar()
     }
 
     pub(crate) fn nar_digest(&self) -> Result<[u8; 32], BuildError> {
@@ -370,11 +378,6 @@ impl LocalFlake {
     /// its files.
     pub(crate) fn is_detached(&self) -> bool {
         self.snapshot.is_archive()
-    }
-
-    /// [Self::nar], with the error of a source that is still in a file.
-    pub(crate) fn read_nar(&self) -> io::Result<&[u8]> {
-        self.snapshot.nar()
     }
 
     /// Read the same snapshot to compare Git trees without reading worktree

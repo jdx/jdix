@@ -53,6 +53,8 @@ impl LocalFlake {
                 fixed_builders: options.fixed_builders,
                 recorded: &[],
                 signed_store: options.signed_store,
+                shared_inputs: options.shared_inputs,
+                present: options.present,
                 earlier: options.earlier,
             },
             fetch,
@@ -113,7 +115,7 @@ impl LocalFlake {
         for path in missing {
             let name = &crate::derivation::store::store_name(path)?[33..];
             if identity::nar(name, digest, &[])? == *path {
-                sources.insert(path.clone(), self.read_nar()?);
+                sources.insert(path.clone(), self.try_nar()?);
             }
         }
         Ok(sources)

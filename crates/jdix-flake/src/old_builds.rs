@@ -20,7 +20,8 @@
 //! collection leaves a renamed directory, which the next one of any version removes.
 use crate::realise::{Local, MARKER, Marker, OPENED, RECEIPT, Runtime, remove_tree};
 use crate::store::{self, AutoGcPolicy, Garbage, prefixes, store_lock};
-use crate::{Error, Result, imports, projects};
+use crate::waiting::Patience;
+use crate::{Error, Reporter, Result, imports, projects};
 use jdix_core::FileLock;
 use jdix_nix_build::{BuildError, LocalBuildReceipt};
 use rustix::fs::{AtFlags, FileType, FlockOperation, Mode, OFlags};
@@ -131,6 +132,8 @@ pub struct Collected {
     pub triggered_by_low_space: bool,
     /// Why something could not be deleted. The next collection tries again.
     pub errors: Vec<Error>,
+    /// Whether an automatic one should have been a day ago.
+    pub(crate) late: bool,
 }
 
 /// The old local builds in `root`, once the prefixes in `dead` are gone. None if
@@ -140,9 +143,52 @@ pub fn garbage(root: &Path, dead: &[Garbage]) -> Result<Option<Plan>> {
     if !is_there(root)? {
         return Ok(Some(Plan::default()));
     }
-    let Some(_locks) = lock(root, FlockOperation::NonBlockingLockShared)? else {
+    let Some(_locks) = lock(root, FlockOperation::NonBlockingLockShared, None)? else {
         return Ok(None);
     };
+    plan(root, dead).map(Some)
+}
+
+/// A turn at the local builds: nobody else builds while this is there.
+#[derive(Debug)]
+pub struct Turn {
+    _runtime: FileLock,
+}
+
+impl Turn {
+    /// Wait up to `limit` for the builds and collections that are running, and tell
+    /// `report` if that takes longer than a moment. None if it was too long, or without
+    /// local builds. Take it before [store::garbage], which locks prefixes that a build
+    /// can be waiting for.
+    pub fn wait(root: &Path, limit: Duration, report: &dyn Reporter) -> Result<Option<Self>> {
+        if !is_there(root)? || !root.join("runtime").is_dir() {
+            return Ok(None);
+        }
+        let patience = Patience::new(limit, "", report);
+        // Also the store lock, which [store::garbage] waits for next. Another collection
+        // that has it should be done before builds have to wait for this one.
+        let locks = lock(
+            root,
+            FlockOperation::NonBlockingLockExclusive,
+            Some(&patience),
+        )?;
+        Ok(locks.map(|locks| Self {
+            _runtime: locks._runtime,
+        }))
+    }
+
+    /// [garbage], which finds nobody running now.
+    pub fn garbage(&self, root: &Path, dead: &[Garbage]) -> Result<Plan> {
+        if !is_there(root)? {
+            return Ok(Plan::default());
+        }
+        let _store = store_lock(root, FlockOperation::LockShared)?;
+        plan(root, dead)
+    }
+}
+
+/// The caller has the locks.
+fn plan(root: &Path, dead: &[Garbage]) -> Result<Plan> {
     let now = SystemTime::now();
     let dead = |dir: &Path| dead.iter().any(|garbage| garbage.dir == dir);
     let builds = list(root, now, |dir| {
@@ -153,11 +199,11 @@ pub fn garbage(root: &Path, dead: &[Garbage]) -> Result<Option<Plan>> {
     let unrecorded = builds.iter().filter(|b| b.unrecorded && !b.live);
     let mut unidentified = entries(root, is_build)?;
     unidentified.retain(|entry| !entry.made);
-    Ok(Some(Plan {
+    Ok(Plan {
         old: old.collect(),
         unrecorded: unrecorded.map(|b| b.dir.clone()).collect(),
         unidentified: unidentified.into_iter().map(|entry| entry.dir).collect(),
-    }))
+    })
 }
 
 /// Delete the builds in `plan` that are still old, until `max` bytes are freed, and
@@ -168,10 +214,33 @@ pub fn garbage(root: &Path, dead: &[Garbage]) -> Result<Option<Plan>> {
 /// Nothing else in this crate deletes local builds unless
 /// [Session::collect_old_builds](crate::realise::Session::collect_old_builds) asks for it.
 pub fn collect(root: &Path, plan: &Plan, max: Option<u64>) -> Result<Option<Collected>> {
+    collect_with(root, plan, max, None)
+}
+
+/// [collect], waiting up to `limit` in all for builds and collections that are running, and
+/// telling `report` if that takes longer than a moment. The caller must not have a
+/// [Turn] or the [Garbage] of prefixes any more.
+pub fn collect_within(
+    root: &Path,
+    plan: &Plan,
+    max: Option<u64>,
+    limit: Duration,
+    report: &dyn Reporter,
+) -> Result<Option<Collected>> {
+    let patience = Patience::new(limit, "", report);
+    collect_with(root, plan, max, Some(&patience))
+}
+
+fn collect_with(
+    root: &Path,
+    plan: &Plan,
+    max: Option<u64>,
+    patience: Option<&Patience<'_>>,
+) -> Result<Option<Collected>> {
     if !is_there(root)? {
         return Ok(Some(Collected::default()));
     }
-    let Some(locks) = lock(root, FlockOperation::NonBlockingLockExclusive)? else {
+    let Some(locks) = lock(root, FlockOperation::NonBlockingLockExclusive, patience)? else {
         return Ok(None);
     };
     let mut collected = Collected::default();
@@ -183,19 +252,27 @@ pub fn collect(root: &Path, plan: &Plan, max: Option<u64>) -> Result<Option<Coll
         Ok((builds, old, now))
     };
     let left = |freed| max.map(|max| max.saturating_sub(freed));
-    delete(root, locks, &left, usize::MAX, &mut collected, &find)?;
+    delete(
+        root,
+        (locks, patience),
+        &left,
+        usize::MAX,
+        &mut collected,
+        &find,
+    )?;
     Ok(Some(collected))
 }
 
 /// Delete the builds that nothing used for the time that `policy` says, if it is time
 /// to look again, or the oldest ones while there is little free space. Does nothing
 /// while a build or a collection is running. `available` measures the free space, after
-/// so many bytes were freed.
+/// so many bytes were freed. It has `patience` only if it should have looked a day ago.
 pub(crate) fn auto_collect(
     root: &Path,
     policy: &AutoGcPolicy,
     now: SystemTime,
     available: &dyn Fn(u64) -> Option<u64>,
+    patience: Option<&Patience<'_>>,
 ) -> Result<Collected> {
     let mut collected = Collected::default();
     let start = Instant::now();
@@ -206,11 +283,14 @@ pub(crate) fn auto_collect(
     if (low().is_none() && due(root, policy, now) == Due::NotYet) || !is_there(root)? {
         return Ok(collected);
     }
-    let Some(locks) = lock(root, FlockOperation::NonBlockingLockExclusive)? else {
+    collected.late = is_late(root, policy, now);
+    let patience = patience.filter(|_| collected.late);
+    let Some(locks) = lock(root, FlockOperation::NonBlockingLockExclusive, patience)? else {
         return Ok(collected);
     };
-    // Another process can have done it meanwhile.
-    let (missing, due) = (low(), due(root, policy, now));
+    // Another process can have done it while this one waited, or note a use meanwhile.
+    let time = || now + start.elapsed();
+    let (missing, due) = (low(), due(root, policy, time()));
     if missing.is_none() && due == Due::NotYet {
         return Ok(collected);
     }
@@ -218,8 +298,7 @@ pub(crate) fn auto_collect(
     let grace = Duration::from_secs(policy.grace_secs);
     let closed = RefCell::new(BTreeMap::new());
     let find = || {
-        // Another process can have noted a use while this one waited for its turn.
-        let now = now + start.elapsed();
+        let now = time();
         let rooted = store::rooted(root)?;
         // The prefixes went first. The build of any that is still there stays.
         let mut builds = list(root, now, |dir| {
@@ -254,11 +333,14 @@ pub(crate) fn auto_collect(
             None => missing.saturating_sub(freed),
         })
     };
-    let deleted = delete(root, locks, &left, most, &mut collected, &find);
+    let deleted = delete(root, (locks, patience), &left, most, &mut collected, &find);
+    if deleted.is_ok() {
+        delete_inputs(root, patience, &mut collected);
+    }
     collected.errors.extend(closed.take().into_values());
     if due != Due::NotYet {
         // Without it, the next command looks again.
-        let _ = stamp(root, now, due);
+        let _ = stamp(root, time(), due);
     }
     match deleted {
         // With little space it looks more often, but says this only once in a while.
@@ -266,6 +348,31 @@ pub(crate) fn auto_collect(
         deleted => deleted?,
     }
     Ok(collected)
+}
+
+/// Delete the shared inputs that no build uses any more, unless another command has the
+/// lock by now. Then the next collection does it.
+fn delete_inputs(root: &Path, patience: Option<&Patience<'_>>, collected: &mut Collected) {
+    let detached = match lock(root, FlockOperation::NonBlockingLockExclusive, patience) {
+        Ok(Some(_locks)) => crate::shared_inputs::detach_unused(root, &mut collected.errors),
+        Ok(None) => return,
+        Err(err) => Err(err),
+    };
+    let detached = detached.unwrap_or_else(|err| {
+        collected.errors.push(err);
+        Vec::new()
+    });
+    for (dir, _lock) in detached {
+        let mut freed = Freed::default();
+        freed.add(&dir);
+        match remove_tree(&dir) {
+            Ok(()) => collected.freed_bytes += freed.bytes(),
+            Err(err) => collected.errors.push(Error::msg(format!(
+                "cannot delete {}: {err}",
+                dir.display()
+            ))),
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -296,6 +403,13 @@ fn due(root: &Path, policy: &AutoGcPolicy, now: SystemTime) -> Due {
     }
 }
 
+/// Whether the last look was a day longer ago than it should be.
+fn is_late(root: &Path, policy: &AutoGcPolicy, now: SystemTime) -> bool {
+    let last = || root.join(STAMP).symlink_metadata().ok()?.modified().ok();
+    let passed = last().and_then(|last| now.duration_since(last).ok());
+    passed.is_some_and(|passed| passed.as_secs() >= policy.interval_secs.saturating_add(86_400))
+}
+
 fn stamp(root: &Path, now: SystemTime, due: Due) -> io::Result<()> {
     let flags = rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK;
     let file = File::options()
@@ -319,16 +433,33 @@ struct Locks {
     _runtime: FileLock,
 }
 
-fn lock(root: &Path, store: FlockOperation) -> Result<Option<Locks>> {
-    let Some(runtime) = Runtime::try_lock(root)? else {
-        return Ok(None);
-    };
-    match store_lock(root, store) {
-        Err(err) if err.kind() == io::ErrorKind::WouldBlock => Ok(None),
-        store => Ok(Some(Locks {
-            _store: store?,
-            _runtime: runtime,
-        })),
+/// Both locks, `store` being one that does not wait. With `patience`, wait for them, but
+/// never for the second one with the first one taken: builds would wait, too.
+fn lock(
+    root: &Path,
+    store: FlockOperation,
+    patience: Option<&Patience<'_>>,
+) -> Result<Option<Locks>> {
+    loop {
+        let Some(runtime) = Runtime::lock_within(root, patience)? else {
+            return Ok(None);
+        };
+        match store_lock(root, store) {
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => drop(runtime),
+            store => {
+                return Ok(Some(Locks {
+                    _store: store?,
+                    _runtime: runtime,
+                }));
+            }
+        }
+        let Some(patience) = patience else {
+            return Ok(None);
+        };
+        // Only until it is free. Builds take the other one first.
+        if (patience.exclusive(store::store_lock_file(root)?)?).is_none() {
+            return Ok(None);
+        }
     }
 }
 
@@ -348,7 +479,7 @@ type Found = (Vec<Build>, Vec<(String, PathBuf)>, SystemTime);
 /// It gives up `locks` while it deletes a group of builds, and then looks again.
 fn delete(
     root: &Path,
-    mut locks: Locks,
+    (mut locks, patience): (Locks, Option<&Patience<'_>>),
     left: &dyn Fn(u64) -> Option<u64>,
     mut most: usize,
     collected: &mut Collected,
@@ -379,7 +510,7 @@ fn delete(
         if done == old.len() || most == 0 || left(collected.freed_bytes) == Some(0) {
             return Ok(());
         }
-        locks = match lock(root, FlockOperation::NonBlockingLockExclusive) {
+        locks = match lock(root, FlockOperation::NonBlockingLockExclusive, patience) {
             Ok(Some(locks)) => locks,
             Ok(None) => {
                 let left = old.len() - done;
@@ -513,7 +644,38 @@ pub(crate) fn is_replaceable(dir: &Path) -> bool {
     };
     // Where locks don't work, no command has one.
     let lock = rustix::fs::flock(&opened, FlockOperation::NonBlockingLockExclusive);
-    lock != Err(Errno::WOULDBLOCK) && (has_sign(&opened).unwrap_or(false) || is_empty())
+    let free = lock != Err(Errno::WOULDBLOCK);
+    let replaceable = free && (has_sign(&opened).unwrap_or(false) || is_empty());
+    if lock.is_ok() {
+        // Closing it is not enough: a process that another thread is just starting can
+        // still have it, and the next check would take the directory for one in use.
+        drop(FileLock::held(opened));
+    }
+    replaceable
+}
+
+/// Delete `dir`, which [is_replaceable], or do nothing if it is not there. It is renamed
+/// first: what is left after a kill is neither in the way nor taken for another program's,
+/// and the next collection deletes it, see [store::detach_prefix]. The caller holds the
+/// runtime lock.
+pub(crate) fn remove(root: &Path, dir: &Path) -> Result<()> {
+    let Some(opened) = open(dir)? else {
+        return Ok(());
+    };
+    // Held until it is deleted, so that no collection does that at the same time. Where
+    // locks don't work, none is needed, as in [is_replaceable].
+    let _lock = match rustix::fs::flock(&opened, FlockOperation::NonBlockingLockExclusive) {
+        Err(Errno::WOULDBLOCK) => {
+            return Err(Error::msg(format!("{} is in use", dir.display())));
+        }
+        // Given up explicitly, whichever program another thread starts now.
+        lock => lock.is_ok().then(|| FileLock::held(opened)),
+    };
+    if let Some(detached) = store::detach_prefix(root, dir)? {
+        crate::share::step("detached an import");
+        remove_tree(&detached)?;
+    }
+    Ok(())
 }
 
 /// The opened directory `dir`, if jdix made it and so may write there.
@@ -657,7 +819,9 @@ fn evaluated(
     let mut found = Vec::new();
     let entries = entries(root, imports::is_import)?.into_iter();
     for Entry { name, dir, .. } in entries.filter(|entry| entry.made) {
-        match evaluation(name, &dir, now) {
+        let build = evaluation(name, &dir, now)
+            .and_then(|build| imports::check_records(root, &dir).map(|()| build));
+        match build {
             Ok(build) => found.push(build),
             Err(err) => {
                 closed.insert(dir, err);
@@ -706,6 +870,19 @@ struct Entry {
     /// Whether jdix certainly made it. A root can be a directory that other programs use,
     /// too, so nothing may change or delete any other.
     made: bool,
+}
+
+/// The directories of what evaluations built, only those that jdix made. An error if one
+/// can't be read, as jdix may have made it.
+pub(crate) fn evaluation_builds(root: &Path) -> Result<Vec<PathBuf>> {
+    let mut builds = Vec::new();
+    for Entry { dir, made, .. } in entries(root, imports::is_import)? {
+        let state = jdix_store::state_directory(&dir.join("store"))?;
+        if made || is_dir(&state).map_err(|err| unreadable(&dir, err))? {
+            builds.push(dir);
+        }
+    }
+    Ok(builds)
 }
 
 /// The sign is the state directory that the store of every build has beside it. All
@@ -823,8 +1000,7 @@ struct Recorded {
 fn recorded(root: &Path, name: &str, dir: &Path) -> Result<Recorded> {
     let receipt = dir.join(RECEIPT);
     let receipt_at = modified(&receipt)?;
-    let record = Runtime::read_in::<Local>(root, &format!("local:{name}"))
-        .map_err(|err| unreadable(&Runtime::path_in(root, &format!("local:{name}")), err))?;
+    let record = Runtime::read_in::<Local>(root, &format!("local:{name}"))?;
     let finished = match name.starts_with(SHELL) {
         true => modified(&dir.join(OPENED))?.is_some(),
         false => record.is_some() && receipt_at.is_some(),
@@ -1067,6 +1243,7 @@ impl Freed {
 mod tests {
     use super::*;
     use crate::store;
+    use std::cell::RefCell;
     use std::fs::File;
     use std::os::unix::fs::{PermissionsExt, symlink};
 
@@ -1197,7 +1374,7 @@ mod tests {
             // bit more each day, as time passes in the collection, too.
             let now = self.now + Duration::from_secs(days * (DAY + 1) + 60);
             let available = |freed| Some(available? + freed);
-            let collected = auto_collect(&self.path, policy, now, &available).unwrap();
+            let collected = auto_collect(&self.path, policy, now, &available, None).unwrap();
             assert!(collected.errors.is_empty(), "{:?}", collected.errors);
             collected.deleted
         }
@@ -1461,8 +1638,7 @@ mod tests {
         assert!(!is_replaceable(&dir));
         fs::create_dir(jdix_store::state_directory(&dir.join("store")).unwrap()).unwrap();
         assert!(is_replaceable(&dir));
-        let lock = File::open(&dir).unwrap();
-        lock.lock_shared().unwrap();
+        let lock = FileLock::shared(File::open(&dir).unwrap()).unwrap();
         assert!(!is_replaceable(&dir));
         drop(lock);
         assert!(is_replaceable(&dir));
@@ -1473,6 +1649,22 @@ mod tests {
         let file = root.path().join("file");
         fs::write(&file, "").unwrap();
         assert!(!is_replaceable(&file));
+    }
+
+    #[test]
+    fn a_process_that_just_starts_does_not_make_a_directory_look_used() {
+        let dir = tempfile::tempdir().unwrap();
+        std::thread::scope(|scope| {
+            let starts = scope.spawn(|| {
+                for _ in 0..300 {
+                    let status = std::process::Command::new("true").status();
+                    assert!(status.unwrap().success());
+                }
+            });
+            while !starts.is_finished() {
+                assert!(is_replaceable(dir.path()));
+            }
+        });
     }
 
     /// Also if its files have the names of those that jdix writes.
@@ -1543,7 +1735,7 @@ mod tests {
             };
             let available = |freed| Some(if freed == 0 { 999 } else { 999 + frees });
             let now = root.now + Duration::from_secs(60);
-            let collected = auto_collect(&root.path, &policy, now, &available).unwrap();
+            let collected = auto_collect(&root.path, &policy, now, &available, None).unwrap();
             assert_eq!(collected.deleted, deleted);
         }
     }
@@ -1825,7 +2017,8 @@ mod tests {
         };
         let past = SystemTime::UNIX_EPOCH + Duration::from_secs(DAY);
         for available in [1000, 0] {
-            let collected = auto_collect(&root.path, &policy, past, &|_| Some(available)).unwrap();
+            let collected =
+                auto_collect(&root.path, &policy, past, &|_| Some(available), None).unwrap();
             assert_eq!(collected.deleted, 0);
         }
         assert!(!old.join("seen").exists());
@@ -1846,7 +2039,7 @@ mod tests {
         assert_eq!(plan.paths().count(), count);
         let mut freed = Freed::default();
         plan.paths().for_each(|path| freed.add(path));
-        let locks = || lock(&root.path, FlockOperation::NonBlockingLockExclusive);
+        let locks = || lock(&root.path, FlockOperation::NonBlockingLockExclusive, None);
         // A limit in a later group.
         let first = collect(&root.path, &plan, Some(freed.bytes() * 2 / 3)).unwrap();
         let first = first.unwrap();
@@ -1878,7 +2071,7 @@ mod tests {
         };
         delete(
             &root.path,
-            locks().unwrap().unwrap(),
+            (locks().unwrap().unwrap(), None),
             &|_| None,
             usize::MAX,
             &mut collected,
@@ -2148,7 +2341,7 @@ mod tests {
         }
 
         // Neither renamed nor deleted, and the record stays.
-        let Some(locks) = lock(&root.path, FlockOperation::NonBlockingLockExclusive).unwrap()
+        let Some(locks) = lock(&root.path, FlockOperation::NonBlockingLockExclusive, None).unwrap()
         else {
             panic!("the root is in use");
         };
@@ -2182,7 +2375,7 @@ mod tests {
         root.looked();
         let policy = AutoGcPolicy::default();
         let now = root.now + Duration::from_secs(60);
-        let collected = auto_collect(&root.path, &policy, now, &|_| None).unwrap();
+        let collected = auto_collect(&root.path, &policy, now, &|_| None, None).unwrap();
         assert_eq!((collected.deleted, collected.errors.len()), (2, 1));
         let said = format!("cannot read {}: ", closed.display());
         assert!(collected.errors[0].to_string().starts_with(&said));
@@ -2255,7 +2448,7 @@ mod tests {
         };
         let fails = |seconds| {
             let now = root.now + Duration::from_secs(seconds);
-            match auto_collect(&root.path, &policy, now, &|_| Some(0)) {
+            match auto_collect(&root.path, &policy, now, &|_| Some(0), None) {
                 Ok(collected) => {
                     assert_eq!(collected.deleted, 0);
                     false
@@ -2265,7 +2458,8 @@ mod tests {
         };
         assert!(fails(60));
         assert!(!fails(120) && !fails(DAY));
-        assert!(fails(DAY + 60) && !fails(DAY + 120));
+        // The interval starts when the collection ends, a moment after the time it got.
+        assert!(fails(DAY + 70) && !fails(DAY + 120));
         assert!(old.exists());
     }
 
@@ -2443,6 +2637,62 @@ mod tests {
         assert!(garbage(&root.path, &[]).unwrap().is_none());
         drop(lock);
         root.check(&[&old]);
+    }
+
+    /// Whether builds could run each time that a wait was reported.
+    struct Free(PathBuf, RefCell<Vec<bool>>);
+
+    impl Reporter for Free {
+        fn progress(&self, _: &str) {
+            let free = Runtime::try_lock(&self.0).unwrap().is_some();
+            self.1.borrow_mut().push(free);
+        }
+    }
+
+    #[test]
+    fn builds_do_not_wait_while_a_collection_waits_for_another() {
+        let root = Root::new();
+        let free = Free(root.path.clone(), RefCell::default());
+        let busy = store_lock(&root.path, FlockOperation::LockExclusive).unwrap();
+        // A lock that has no limit would get it then.
+        let other = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(4));
+            drop(busy);
+        });
+        let patience = Patience::new(Duration::from_secs(2), "", &free);
+        let wanted = FlockOperation::NonBlockingLockExclusive;
+        assert!(lock(&root.path, wanted, Some(&patience)).unwrap().is_none());
+        assert_eq!(*free.1.borrow(), [true]);
+        other.join().unwrap();
+        let patience = Patience::new(Duration::from_secs(20), "", &free);
+        assert!(lock(&root.path, wanted, Some(&patience)).unwrap().is_some());
+    }
+
+    #[test]
+    fn a_collection_that_waited_for_another_does_not_look_again() {
+        let root = Root::new();
+        // All times count from this one. The collection adds how long it waited, which is
+        // far more than the moment after which the other one looked.
+        let start = root.now;
+        let time = start + Duration::from_millis(1);
+        let looked = |at: SystemTime| stamp(&root.path, at, Due::Now).unwrap();
+        looked(start - Duration::from_secs(5 * DAY));
+        let busy = Runtime::open(&root.path, "x").unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_secs(1));
+                looked(time);
+                drop(busy);
+            });
+            let patience = Patience::new(Duration::from_secs(20), "", &crate::Quiet);
+            let policy = AutoGcPolicy {
+                min_free: 0,
+                ..AutoGcPolicy::default()
+            };
+            auto_collect(&root.path, &policy, start, &|_| None, Some(&patience)).unwrap();
+        });
+        let last = modified(&root.path.join(STAMP)).unwrap().unwrap();
+        assert_eq!(last, time);
     }
 
     #[test]

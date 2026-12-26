@@ -11,6 +11,7 @@ use crate::narinfos::Narinfos;
 use crate::nix_config;
 use crate::remotes::Remotes;
 use crate::source::{self, Flake, RemoteInfo};
+use crate::waiting::Patience;
 use crate::{Error, Reporter, Result, Settings, TrustPolicy};
 use jdix_core::FileLock;
 use jdix_core::progress::Task;
@@ -19,9 +20,11 @@ use jdix_http::Retry;
 use jdix_nix_build::activation::{ActivationCache, Miss, Reuse};
 use jdix_nix_build::{
     AppProgram, BuildError, ClosurePlan, ClosureProfile, FetchedSources, GoProxyRequest,
-    Installable, LocalBuildReceipt, LockedFetchPolicy, LockedFetcher, LockedFetches, PublicGoProxy,
-    Request, ResolvedInstallable, SandboxCheck, SubstitutionReceipt, check_sandbox, printable_text,
+    Installable, LocalBuildReceipt, LockedFetchPolicy, LockedFetcher, LockedFetches, PlanOptions,
+    PublicGoProxy, Request, ResolvedInstallable, SandboxCheck, SubstitutionReceipt, check_sandbox,
+    printable_text,
 };
+use jdix_nix_eval::verified::FlakeClosure;
 use jdix_relocate::{Report, SharedObjects};
 use jdix_store::Client;
 use serde::{Deserialize, Serialize};
@@ -184,6 +187,68 @@ impl Inputs {
             ));
         }
         Ok(self.fetched.get_or_init(|| inputs))
+    }
+
+    /// [Self::get] if that needs no download. None if anything had to be requested, also
+    /// if nobody has it. The caller doesn't hold the [Runtime], and only one command at a
+    /// time downloads.
+    pub(crate) fn present(
+        &self,
+        session: &Session,
+        flake: &Flake,
+    ) -> Result<Option<&FetchedSources>> {
+        if let Some(inputs) = self.fetched() {
+            return Ok(Some(inputs));
+        }
+        let cache = &session.cache;
+        cache.show_damaged();
+        let asked = Cell::new(false);
+        let ask = || {
+            asked.set(true);
+            io::Error::new(io::ErrorKind::NotFound, "another jdix is building")
+        };
+        let caches = session.caches(&self.applied)?;
+        let inputs = session.fetch_inputs_with(
+            &crate::Quiet,
+            flake,
+            (&caches.1, self.missing),
+            |_| Err::<io::Empty, _>(ask()),
+            |_| Err::<io::Empty, _>(ask()),
+        );
+        // Who downloads an entry again also says that it was damaged.
+        let damaged = !cache.hidden_damaged().is_empty();
+        if damaged || asked.get() {
+            cache.show_damaged();
+            cache.take_damaged();
+            return Ok(None);
+        }
+        let inputs = inputs?;
+        Ok(Some(self.fetched.get_or_init(|| inputs)))
+    }
+}
+
+/// Where a build gets the locked inputs of its flake.
+#[derive(Clone, Copy)]
+enum InputsOf<'a> {
+    Fetched(&'a FetchedSources),
+    /// Fetched when needed.
+    Flake(&'a Inputs, &'a Flake),
+}
+
+impl<'a> InputsOf<'a> {
+    fn get(self, session: &Session) -> Result<&'a FetchedSources> {
+        match self {
+            Self::Fetched(inputs) => Ok(inputs),
+            Self::Flake(inputs, flake) => inputs.get(session, flake),
+        }
+    }
+
+    /// See [Inputs::present].
+    fn present(self, session: &Session) -> Result<Option<&'a FetchedSources>> {
+        match self {
+            Self::Fetched(inputs) => Ok(Some(inputs)),
+            Self::Flake(inputs, flake) => inputs.present(session, flake),
+        }
     }
 }
 
@@ -443,7 +508,7 @@ impl Session {
             return;
         }
         let replaced = flake.snapshot.accept_replaced_inputs();
-        for line in jdix_nix_build::replaced_input_warnings(&flake.url(), &replaced) {
+        for line in jdix_nix_build::replaced_input_warnings(&redact::url(&flake.url()), &replaced) {
             report.replaced_input(&line);
         }
     }
@@ -559,15 +624,27 @@ impl Session {
         applied: &nix_config::Applied,
         missing: Missing,
     ) -> std::result::Result<FetchedSources, InputError> {
-        let snapshot = &flake.snapshot;
         let (substituters, client) = self.caches(applied)?;
         let substitute = |key: &str| self.substitute_reporting(report, &substituters, key);
+        self.fetch_inputs_with(report, flake, (&client, missing), substitute, self.sender())
+    }
+
+    /// Get the inputs that are not in the cache with `substitute` and `send`.
+    fn fetch_inputs_with<S: Read, R: Read>(
+        &self,
+        report: &dyn Reporter,
+        flake: &Flake,
+        (client, missing): (&Client, Missing),
+        substitute: impl FnMut(&str) -> io::Result<S>,
+        send: impl FnMut(&Request<'_>) -> io::Result<R>,
+    ) -> std::result::Result<FetchedSources, InputError> {
+        let snapshot = &flake.snapshot;
         if let Missing::Refuse = missing {
-            snapshot.substitute_paths(&self.cache, &client, substitute)?;
-            return Ok(snapshot.fetch_with(&self.cache, self.sender())?);
+            snapshot.substitute_paths(&self.cache, client, substitute)?;
+            return Ok(snapshot.fetch_with(&self.cache, send)?);
         }
-        let absent = snapshot.substitute_available(&self.cache, &client, substitute)?;
-        let mut inputs = snapshot.fetch_available(&self.cache, self.sender())?;
+        let absent = snapshot.substitute_available(&self.cache, client, substitute)?;
+        let mut inputs = snapshot.fetch_available(&self.cache, send)?;
         inputs.explain(absent);
         let warned = inputs.warnings();
         for (input, reason) in inputs.unavailable() {
@@ -883,7 +960,7 @@ impl Session {
     /// Say where an evaluation came from. `None` is one that was not to be
     /// saved.
     pub(crate) fn report_reuse(&self, flake: &Flake, reuse: Option<&Reuse>) {
-        let url = flake.url();
+        let url = redact::url(&flake.url());
         let message = match (reuse, self.never_saved(flake)) {
             (Some(Reuse::Hit), _) => format!("reusing the saved evaluation of {url}"),
             (Some(other), _) => format!("evaluated {url}: {other:?}"),
@@ -928,11 +1005,19 @@ impl Session {
     }
 }
 
-/// Whether the URL of a remote flake has a password or an unknown parameter, which
-/// can be one too. [Flake::url] already hides both.
+/// Whether the reference of a remote flake has a password or an unknown parameter, which
+/// can be one too. Its branch and its directory can have one in their names.
 fn may_have_password(remote: &RemoteInfo) -> bool {
-    let url = remote.resolved["url"].as_str();
-    url.is_some_and(|url| redact::url(url) != url)
+    let attrs = [&remote.original, &remote.resolved];
+    let mut attrs = attrs.into_iter().filter_map(|attrs| attrs.as_object());
+    attrs.any(|attrs| {
+        attrs.iter().any(|(name, value)| {
+            value.as_str().is_some_and(|value| match &**name {
+                "url" => redact::url_has_secret(value),
+                _ => redact::name_has_secret(value),
+            })
+        })
+    })
 }
 
 /// What tells the saved evaluations of this flake from those of others: its
@@ -1128,7 +1213,7 @@ struct Signed {
     prefix: Option<String>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Local {
     /// Of the receipt. Empty for a development shell, which keeps none.
     pin: String,
@@ -1139,7 +1224,7 @@ pub(crate) struct Local {
     /// What the build uses from [Runtime::store]. Without this, as for every
     /// build of jdix 1.5 and earlier, its own store has all its objects.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    shared: Option<Shared>,
+    pub(crate) shared: Option<Shared>,
 }
 
 impl Local {
@@ -1179,7 +1264,7 @@ impl Local {
 
 /// Signed objects in [Runtime::store] that a local build uses. The automatic
 /// collection keeps them while the build's directory exists.
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Shared {
     /// The name of the build's directory in `<root>/local`.
     pub(crate) build: String,
@@ -1256,6 +1341,9 @@ pub struct Runtime {
     metadata: PathBuf,
 }
 
+/// A record, and when it was published, as [Runtime::modified].
+type Dated<T> = (T, Option<u64>);
+
 impl Runtime {
     pub fn open(root: &Path, identity: &str) -> Result<Self> {
         let dir = root.join("runtime");
@@ -1294,26 +1382,51 @@ impl Runtime {
         })
     }
 
+    /// [Self::open], or None if another process has it now.
+    fn open_free(root: &Path, identity: &str) -> Result<Option<Self>> {
+        let dir = root.join("runtime");
+        match crate::waiting::try_exclusive(Self::directory(&dir)?)? {
+            Ok(guard) => Self::with_guard(&dir, identity, guard).map(Some),
+            Err(_) => Ok(None),
+        }
+    }
+
     /// The lock of [Self::open], or None if another process has it. Nothing is
     /// created: without the directory, nobody uses it.
     pub(crate) fn try_lock(root: &Path) -> Result<Option<FileLock>> {
+        Self::lock_within(root, None)
+    }
+
+    /// [Self::try_lock], waiting for as long as `patience` says.
+    pub(crate) fn lock_within(
+        root: &Path,
+        patience: Option<&Patience<'_>>,
+    ) -> Result<Option<FileLock>> {
         let flags = rustix::fs::OFlags::DIRECTORY | rustix::fs::OFlags::NOFOLLOW;
         let dir = File::options()
             .read(true)
             .custom_flags(flags.bits() as i32)
             .open(root.join("runtime"))?;
-        match rustix::fs::flock(&dir, rustix::fs::FlockOperation::NonBlockingLockExclusive) {
-            Ok(()) => Ok(Some(FileLock::held(dir))),
-            Err(rustix::io::Errno::WOULDBLOCK) => Ok(None),
-            Err(err) => Err(io::Error::from(err).into()),
-        }
+        Ok(match patience {
+            Some(patience) => patience.exclusive(dir)?,
+            None => crate::waiting::try_exclusive(dir)?.ok(),
+        })
     }
 
-    /// Read a record in `root`. The caller has the lock.
+    /// Read a record in `root`. It is only ever replaced as a whole. But without the
+    /// lock, another process can replace it, and remove what it names, at any time.
     pub(crate) fn read_in<T: for<'de> Deserialize<'de>>(
         root: &Path,
         identity: &str,
     ) -> Result<Option<T>> {
+        Ok(Self::read_dated(root, identity)?.map(|(value, _)| value))
+    }
+
+    /// [Self::read_in], and when that very record was published, as [Self::modified].
+    pub(crate) fn read_dated<T: for<'de> Deserialize<'de>>(
+        root: &Path,
+        identity: &str,
+    ) -> Result<Option<Dated<T>>> {
         Self::read_path(&Self::path_in(root, identity))
     }
 
@@ -1335,9 +1448,12 @@ impl Runtime {
 
     /// When the record was last published, in seconds since the epoch.
     pub fn modified(&self) -> Option<u64> {
-        let modified = self.metadata.metadata().ok()?.modified().ok()?;
+        Self::modified_at(&self.metadata.metadata().ok()?)
+    }
+
+    fn modified_at(meta: &fs::Metadata) -> Option<u64> {
         Some(
-            modified
+            (meta.modified().ok()?)
                 .duration_since(std::time::UNIX_EPOCH)
                 .ok()?
                 .as_secs(),
@@ -1345,12 +1461,12 @@ impl Runtime {
     }
 
     pub fn read<T: for<'de> Deserialize<'de>>(&self) -> Result<Option<T>> {
-        Self::read_path(&self.metadata)
+        Ok(Self::read_path(&self.metadata)?.map(|(value, _)| value))
     }
 
     /// Read another identity's record under the same lock.
     pub fn read_for<T: for<'de> Deserialize<'de>>(&self, identity: &str) -> Result<Option<T>> {
-        Self::read_path(&self.record(identity))
+        Ok(Self::read_path(&self.record(identity))?.map(|(value, _)| value))
     }
 
     /// Publish another identity's record under the same lock.
@@ -1358,7 +1474,76 @@ impl Runtime {
         Self::publish_path(&self.record(identity), value)
     }
 
-    fn read_path<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<Option<T>> {
+    /// [Self::read], but a damaged record counts as none, and `report` hears of it. What
+    /// it was about is then verified or built as if for the first time. The file stays
+    /// until a new record replaces it.
+    ///
+    /// Only for a caller that makes the thing again. Whoever deletes because there is no
+    /// record needs [Self::read_in].
+    pub(crate) fn usable<T: for<'de> Deserialize<'de>>(
+        &self,
+        report: &dyn Reporter,
+    ) -> Result<Option<T>> {
+        Ok(Self::usable_at(&self.metadata, report)?.map(|(value, _)| value))
+    }
+
+    /// [Self::usable] for another identity under the same lock.
+    pub(crate) fn usable_for<T: for<'de> Deserialize<'de>>(
+        &self,
+        identity: &str,
+        report: &dyn Reporter,
+    ) -> Result<Option<T>> {
+        Ok(Self::usable_at(&self.record(identity), report)?.map(|(value, _)| value))
+    }
+
+    /// [Self::usable] for a record in `root`, without the lock.
+    pub(crate) fn usable_in<T: for<'de> Deserialize<'de>>(
+        root: &Path,
+        identity: &str,
+        report: &dyn Reporter,
+    ) -> Result<Option<T>> {
+        Ok(Self::usable_dated(root, identity, report)?.map(|(value, _)| value))
+    }
+
+    /// [Self::usable_in] with the date, as [Self::read_dated].
+    pub(crate) fn usable_dated<T: for<'de> Deserialize<'de>>(
+        root: &Path,
+        identity: &str,
+        report: &dyn Reporter,
+    ) -> Result<Option<Dated<T>>> {
+        Self::usable_at(&Self::path_in(root, identity), report)
+    }
+
+    fn usable_at<T: for<'de> Deserialize<'de>>(
+        path: &Path,
+        report: &dyn Reporter,
+    ) -> Result<Option<Dated<T>>> {
+        Ok(match Self::look_at(path)? {
+            Some(Err(damage)) => {
+                let path = path.display();
+                report.warn(&format!("ignoring the damaged record {path}: {damage}"));
+                None
+            }
+            Some(Ok(record)) => Some(record),
+            None => None,
+        })
+    }
+
+    /// The record and its date, both from one opened file.
+    fn read_path<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<Option<Dated<T>>> {
+        let record = Self::look_at(path)?.transpose();
+        record.map_err(|damage| Error::msg(format!("cannot read {}: {damage}", path.display())))
+    }
+
+    /// A record, or why its text is damaged. An error, which names the file, if it can't
+    /// be read at all, or if it is whole but not of a form that this version knows: then
+    /// it may be of a newer one, and nothing may replace it.
+    fn look_at<T: for<'de> Deserialize<'de>>(
+        path: &Path,
+    ) -> Result<Option<std::result::Result<Dated<T>, String>>> {
+        let unreadable = |err: &dyn std::fmt::Display| {
+            Error::msg(format!("cannot read {}: {err}", path.display()))
+        };
         let file = match File::options()
             .read(true)
             .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
@@ -1366,13 +1551,27 @@ impl Runtime {
         {
             Ok(file) => file,
             Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(err) => return Err(err.into()),
+            Err(err) => return Err(unreadable(&err)),
         };
-        let meta = file.metadata()?;
+        let meta = file.metadata().map_err(|err| unreadable(&err))?;
         if !meta.is_file() || meta.len() > MAX_RECEIPT {
-            return Err(Error::msg("invalid jdix receipt"));
+            return Err(unreadable(&"invalid jdix receipt"));
         }
-        Ok(Some(serde_json::from_reader(file.take(MAX_RECEIPT))?))
+        let mut bytes = Vec::new();
+        (file.take(MAX_RECEIPT).read_to_end(&mut bytes)).map_err(|err| unreadable(&err))?;
+        let err = match serde_json::from_slice(&bytes) {
+            Ok(record) => return Ok(Some(Ok((record, Self::modified_at(&meta))))),
+            Err(err) => err,
+        };
+        // A field that doesn't fit can come before the place where the text is cut off.
+        match serde_json::from_slice::<serde_json::Value>(&bytes) {
+            Err(broken) => Ok(Some(Err(broken.to_string()))),
+            Ok(_) => Err(Error::msg(format!(
+                "cannot use {}: {err}. A newer jdix may have written it. It can be deleted, \
+                 which only costs checking or building again",
+                path.display()
+            ))),
+        }
     }
 
     pub fn publish(&self, value: &impl Serialize) -> Result<()> {
@@ -1516,19 +1715,25 @@ impl Prefix {
 
     /// A kept prefix, now held by this process, if it is still there.
     pub fn existing(root: &Path, id: &str) -> Option<Self> {
+        Self::existing_by(root, id, false)
+    }
+
+    /// [Self::existing], or None if `store gc` has it locked.
+    pub(crate) fn try_existing(root: &Path, id: &str) -> Option<Self> {
+        Self::existing_by(root, id, true)
+    }
+
+    fn existing_by(root: &Path, id: &str, try_only: bool) -> Option<Self> {
         if id.len() != ID_LEN || !id.bytes().all(|b| b.is_ascii_alphanumeric()) {
             return None;
         }
         let dir = root.join(id);
-        crate::store::hold(&dir).ok()?;
         // Without a marker it is another command's, which removes it if it
         // fails.
-        if dir.join("r").is_dir() && dir.join(MARKER).is_file() {
-            crate::store::touch_prefix(&dir);
-            Some(Self { dir, keep: true })
-        } else {
-            None
-        }
+        let usable = || dir.join("r").is_dir() && dir.join(MARKER).is_file();
+        crate::store::hold_if(&dir, try_only, usable).ok()?;
+        crate::store::touch_prefix(&dir);
+        Some(Self { dir, keep: true })
     }
 
     pub fn path(&self) -> PathBuf {
@@ -1543,7 +1748,8 @@ impl Prefix {
     }
 
     /// Keep the prefix, so that other commands can use it. They find it by
-    /// its marker, which appears complete or not at all.
+    /// its marker, which appears complete or not at all. `path` is the output of `logical`,
+    /// or a program in it.
     pub fn retain(&mut self, logical: &str, path: &Path) -> Result<()> {
         self.retain_with(logical, path, false)
     }
@@ -1556,7 +1762,7 @@ impl Prefix {
             &KeptMarker {
                 marker: Marker {
                     logical: logical.to_owned(),
-                    path: path.to_owned(),
+                    path: crate::store::output_of(&self.dir, path.to_owned()),
                 },
                 transform_version: jdix_relocate::TRANSFORM_VERSION,
                 shared,
@@ -1585,7 +1791,11 @@ impl Drop for Prefix {
 
 /// Remove a tree whose directories may be read-only.
 pub fn remove_tree(path: &Path) -> io::Result<()> {
-    jdix_core::tree::remove(path)
+    match jdix_core::tree::remove(path) {
+        // A command that doesn't wait for this one noted a use of the build in it.
+        Err(err) if err.kind() == io::ErrorKind::DirectoryNotEmpty => jdix_core::tree::remove(path),
+        result => result,
+    }
 }
 
 fn selected(report: &Report, logical: &str) -> Result<PathBuf> {
@@ -1597,6 +1807,24 @@ fn selected(report: &Report, logical: &str) -> Result<PathBuf> {
         .ok_or_else(|| Error::msg("unexpected Nix package output"))
 }
 
+/// Where `purpose` finds what it wants in the relocated prefix.
+fn located(
+    purpose: Purpose<'_>,
+    report: &Report,
+    shared: Option<&SharedObjects>,
+    logical: &str,
+    prefix: &Path,
+) -> Result<PathBuf> {
+    match (purpose, shared) {
+        (Purpose::Run(app), Some(shared)) => Ok(app.path_beside(report, shared, prefix)?),
+        (Purpose::Run(app), None) => Ok(app.path(report, prefix)?),
+        (Purpose::Build(_), _) => selected(report, logical),
+    }
+}
+
+/// How long a command waits for the overdue collection of local builds.
+const AUTO_GC_WAITS: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// What the realised path is for.
 #[derive(Clone, Copy)]
 pub enum Purpose<'a> {
@@ -1606,11 +1834,27 @@ pub enum Purpose<'a> {
     Run(&'a AppProgram<'a>),
 }
 
+impl<'a> Purpose<'a> {
+    fn output(self) -> &'a str {
+        match self {
+            Self::Build(name) => name,
+            Self::Run(app) => app.output(),
+        }
+    }
+}
+
 impl Session {
     /// Run opportunistic automatic garbage collection according to
     /// `self.settings.auto_gc`. Errors are reported via debug logging and never
     /// fail the caller's command.
     pub fn maybe_auto_gc(&self) {
+        self.auto_gc(false);
+    }
+
+    /// [Self::maybe_auto_gc]. After a command that took its time, it can be `patient`: if
+    /// others have kept local builds from being collected for a day more than they should, it
+    /// waits a moment for its turn.
+    fn auto_gc(&self, patient: bool) {
         // Whether objects in the runtime store can have become unused.
         let mut evicted = false;
         let warn = |err: &Error| self.report.warn(&err.to_string());
@@ -1633,11 +1877,16 @@ impl Session {
                 self.report.debug(&format!("auto-gc skipped: {err}"));
             }
         }
+        let mut waited = false;
+        // From here on, so that the prefixes above use up none of it.
+        let patience = Patience::new(AUTO_GC_WAITS, "cleaning up: ", &*self.report);
+        let patience = patient.then_some(&patience);
         if self.collects_old_builds {
             let (policy, now) = (&self.settings.auto_gc, std::time::SystemTime::now());
             let available = |_| crate::store::available_bytes(&self.root);
-            match crate::old_builds::auto_collect(&self.root, policy, now, &available) {
+            match crate::old_builds::auto_collect(&self.root, policy, now, &available, patience) {
                 Ok(collected) => {
+                    waited = collected.late;
                     if collected.deleted > 0 {
                         evicted = true;
                         let reason = match collected.triggered_by_low_space {
@@ -1659,13 +1908,11 @@ impl Session {
                 }
             }
         }
-        let left = |err: &Error| {
-            self.report.warn(&format!(
-                "could not remove the signed metadata of deleted store objects: {err}"
-            ));
-        };
+        let warn = |message: &str| self.report.warn(message);
         let policy = &self.settings.auto_gc;
-        match crate::store::auto_gc_store_with(&self.root, policy, evicted, left) {
+        // Without new garbage the next command can do it.
+        let patience = patience.filter(|_| waited && evicted);
+        match crate::store::auto_gc_store_with(&self.root, policy, evicted, warn, patience) {
             Ok(report) if report.deleted > 0 => {
                 let reason = if report.triggered_by_low_space {
                     " (low free space)"
@@ -1694,7 +1941,7 @@ impl Session {
         purpose: Purpose<'_>,
         fetches: &LockedFetches<'_, Send>,
     ) -> Result<Realised> {
-        self.realise_with(flake, &|| Ok(inputs), resolved, purpose, fetches)
+        self.realise_with(flake, InputsOf::Fetched(inputs), resolved, purpose, fetches)
     }
 
     /// [Self::realise] for an [Evaluation]. It fetches the flake's inputs
@@ -1707,7 +1954,7 @@ impl Session {
     ) -> Result<Realised> {
         self.realise_with(
             &evaluation.flake,
-            &|| evaluation.inputs(self),
+            InputsOf::Flake(&evaluation.inputs, &evaluation.flake),
             &evaluation.resolved,
             purpose,
             fetches,
@@ -1723,7 +1970,7 @@ impl Session {
     ) -> Result<Realised> {
         self.realise_with(
             package.flake,
-            &|| package.inputs(self),
+            InputsOf::Flake(package.inputs, package.flake),
             &package.resolved,
             purpose,
             package.fetches,
@@ -1738,36 +1985,48 @@ impl Session {
         report_kept(kept, &*self.report);
     }
 
-    fn realise_with<'a>(
+    fn realise_with(
         &self,
         flake: &Flake,
-        inputs: &dyn Fn() -> Result<&'a FetchedSources>,
+        inputs: InputsOf<'_>,
         resolved: &ResolvedInstallable,
         purpose: Purpose<'_>,
         fetches: &LockedFetches<'_, Send>,
     ) -> Result<Realised> {
         let closure = &resolved.closure;
-        let name = match purpose {
-            Purpose::Build(name) => name,
-            Purpose::Run(app) => app.output(),
-        };
+        let name = purpose.output();
         let logical = closure.outputs().get(name).cloned().ok_or_else(|| {
             Error::msg(format!(
                 "derivation '{}' does not have wanted outputs '{name}'",
                 closure.drv_path
             ))
         })?;
-        let runtime = self.runtime(&format!("output:{logical}"))?;
-        let saved = runtime.read::<Signed>()?;
+        let identity = format!("output:{logical}");
+        let runtime = match self.free_runtime(&identity)? {
+            Some(runtime) => runtime,
+            None => {
+                // Another command builds. A finished result needs nothing of that.
+                match self.finished(flake, inputs, resolved, purpose, fetches) {
+                    Ok(Some(path)) => {
+                        self.maybe_auto_gc();
+                        return Ok(Realised { path });
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        let said = format!("not using {logical} beside another jdix: {err}");
+                        self.report.debug(&said);
+                    }
+                }
+                self.runtime(&identity)?
+            }
+        };
+        let saved = runtime.usable::<Signed>(&*self.report)?;
 
-        // A kept build prefix that still verifies is reused as it is.
-        if let (
-            Purpose::Build(_),
-            Some(Signed {
-                receipt,
-                prefix: Some(id),
-            }),
-        ) = (purpose, &saved)
+        // A kept prefix that still verifies is reused as it is.
+        if let Some(Signed {
+            receipt,
+            prefix: Some(id),
+        }) = &saved
             && let Some(dir) = Prefix::existing(&self.root, id)
         {
             let task = Task::start(format!("verifying {}", short_name(&logical)));
@@ -1781,7 +2040,7 @@ impl Session {
                 Ok(report) => {
                     task.finish();
                     self.keep_replayed(receipt.narinfos());
-                    let path = selected(&report, &logical)?;
+                    let path = located(purpose, &report, None, &logical, &dir.path())?;
                     drop(runtime);
                     self.maybe_auto_gc();
                     return Ok(Realised { path });
@@ -1796,8 +2055,9 @@ impl Session {
         let mut dir = Prefix::new(&self.root)?;
         let mut prefix = dir.path();
         let mut substituted = None;
+        let mut fresh = false;
         // A replay records this version's relocation in the receipt, which
-        // the publish below keeps for a build.
+        // the publish below keeps.
         if let Some(mut saved) = saved {
             let task = Task::start(format!("restoring {}", short_name(&logical)));
             match saved.receipt.replay(
@@ -1811,7 +2071,7 @@ impl Session {
                 Ok(report) => {
                     task.finish();
                     self.keep_replayed(saved.receipt.narinfos());
-                    substituted = Some((report, saved.receipt, false));
+                    substituted = Some((report, saved.receipt));
                 }
                 // A stale or unverifiable receipt vouches for nothing.
                 // Substitute afresh, or build, in a new prefix.
@@ -1844,25 +2104,20 @@ impl Session {
                 substituter.keep_narinfos(&*self.report);
             }
             substituter.flush_debug(&*self.report);
-            substituted = result?.map(|(report, receipt)| (report, receipt, true));
+            substituted = result?;
+            fresh = substituted.is_some();
             // A miss is not a failure: the build below takes over.
             task.finish();
         }
-        if let Some((report, receipt, fresh)) = substituted {
-            let path = match purpose {
-                Purpose::Run(app) => app.path(&report, &prefix)?,
-                Purpose::Build(_) => selected(&report, &logical)?,
-            };
-            let keep = matches!(purpose, Purpose::Build(_));
+        if let Some((report, receipt)) = substituted {
+            let path = located(purpose, &report, None, &logical, &prefix)?;
             dir.retain(&logical, &path)?;
-            if fresh || keep {
-                runtime.publish(&Signed {
-                    receipt,
-                    prefix: keep.then(|| dir.id()),
-                })?;
-            }
+            runtime.publish(&Signed {
+                receipt,
+                prefix: Some(dir.id()),
+            })?;
             drop(runtime);
-            self.maybe_auto_gc();
+            self.auto_gc(fresh && matches!(purpose, Purpose::Build(_)));
             return Ok(Realised { path });
         }
         drop(runtime);
@@ -1873,8 +2128,9 @@ impl Session {
                 closure.drv_path
             )));
         }
-        let path = self.build_locally(flake, inputs()?, resolved, purpose, fetches, dir)?;
-        self.maybe_auto_gc();
+        let (path, built) =
+            self.build_locally(flake, inputs.get(self)?, resolved, purpose, fetches, dir)?;
+        self.auto_gc(built && matches!(purpose, Purpose::Build(_)));
         Ok(Realised { path })
     }
 
@@ -1967,6 +2223,11 @@ impl Session {
         Runtime::open_saying(&self.root, identity, &*self.report, &self.said_waiting)
     }
 
+    /// [Self::runtime], or None if this would have to wait.
+    pub(crate) fn free_runtime(&self, identity: &str) -> Result<Option<Runtime>> {
+        Runtime::open_free(&self.root, identity)
+    }
+
     /// Whether a build can use `logical` without a cache or a builder:
     /// it is realised, or a recorded substitution can replay it. The
     /// record is not verified here.
@@ -1974,10 +2235,12 @@ impl Session {
         if crate::store::find_realised(&self.root, logical)?.is_some() {
             return Ok(true);
         }
-        let runtime = self.runtime(&format!("output:{logical}"))?;
-        Ok(runtime.read::<Signed>()?.is_some())
+        let identity = format!("output:{logical}");
+        let record = Runtime::usable_in::<Signed>(&self.root, &identity, &*self.report)?;
+        Ok(record.is_some())
     }
 
+    /// Returns whether it had to build, too.
     fn build_locally(
         &self,
         flake: &Flake,
@@ -1986,32 +2249,16 @@ impl Session {
         purpose: Purpose<'_>,
         fetches: &LockedFetches<'_, Send>,
         mut dir: Prefix,
-    ) -> Result<PathBuf> {
+    ) -> Result<(PathBuf, bool)> {
         let closure = &resolved.closure;
-        let name = match purpose {
-            Purpose::Build(name) => name,
-            Purpose::Run(app) => app.output(),
-        };
+        let name = purpose.output();
         let logical = &closure.outputs()[name];
         let prefix = dir.path();
         // Where a finished build is in its prefix.
         let locate = |(report, shared): &(Report, Option<SharedObjects>)| -> Result<PathBuf> {
-            match (purpose, shared) {
-                (Purpose::Run(app), Some(shared)) => Ok(app.path_beside(report, shared, &prefix)?),
-                (Purpose::Run(app), None) => Ok(app.path(report, &prefix)?),
-                (Purpose::Build(_), _) => selected(report, logical),
-            }
+            located(purpose, report, shared.as_ref(), logical, &prefix)
         };
-        let keep = matches!(purpose, Purpose::Build(_));
-        let key = hex::encode(Sha256::digest(serde_json::to_vec(&(
-            "jdix-local-v1",
-            self.root.as_os_str().as_encoded_bytes(),
-            flake.snapshot.nar_hash(),
-            &closure.attribute,
-            &closure.drv_path,
-            name,
-            logical,
-        ))?));
+        let key = self.local_key(flake, closure, name)?;
         let runtime = self.runtime(&format!("local:{key}"))?;
         let work = self.root.join("local").join(&key);
         let (store, builds) = (work.join("store"), work.join("builds"));
@@ -2033,17 +2280,19 @@ impl Session {
             Ok(relocated)
         };
         let go_proxy = PublicGoProxy::undecided();
+        // Not below, where an error means to build again and replace the record.
+        let saved = runtime.usable::<Local>(&*self.report)?;
         // A record that no longer restores vouches for nothing: build afresh.
         let mut damage = None;
         let mut replaced = BTreeSet::new();
         let mut restore = |again: &mut bool| {
-            let Some(saved) = runtime.read::<Local>()? else {
+            let Some(saved) = saved.clone() else {
                 return Ok(None);
             };
             let pin = (saved.pin()).ok_or_else(|| Error::msg("invalid jdix receipt"))?;
             let receipt = LocalBuildReceipt::open(&receipt_path, pin)?;
             // Restoring sends nothing, so it needs no decision about Go modules.
-            let mut options = jdix_nix_build::PlanOptions::new()
+            let mut options = PlanOptions::new()
                 .with_public_go_proxy(&go_proxy)
                 .with_fixed_builders()
                 .with_inputs(inputs)
@@ -2051,12 +2300,7 @@ impl Session {
             if saved.shared.is_some() {
                 options = options.with_signed_store(&runtime.store);
             }
-            if let Some(cores) = self.settings.cores {
-                options = options.with_cores(cores);
-            }
-            if let Some(max_jobs) = self.max_jobs {
-                options = options.with_max_jobs(max_jobs);
-            }
+            let options = self.limited(options);
             let package = receipt.restore_package(
                 &flake.snapshot,
                 closure,
@@ -2088,24 +2332,25 @@ impl Session {
             Ok(Some((package, mut saved))) => {
                 usage.note(&work, &*self.report);
                 self.warn_skipped(flake, inputs);
-                if keep && let Some(path) = self.kept_local(&runtime, &package, &saved, logical) {
-                    return Ok(path);
+                if let Some((dir, (report, shared))) =
+                    self.kept_local(Some(&runtime), &package, &saved, logical)
+                {
+                    let path = located(purpose, &report, shared.as_ref(), logical, &dir.path())?;
+                    return Ok((path, false));
                 }
                 let relocated = relocate(package, true)?;
                 let path = locate(&relocated)?;
                 dir.retain_with(logical, &path, relocated.1.is_some())?;
-                if keep {
-                    let reusable = self.reusable_prefix(&dir);
-                    if saved.prefix != reusable {
-                        saved.prefix = reusable;
-                        // The new copy is complete. Without the record, the
-                        // next build only relocates again.
-                        if let Err(err) = runtime.publish(&saved) {
-                            self.report.debug(&format!("recording {logical}: {err}"));
-                        }
+                let reusable = self.reusable_prefix(&dir);
+                if saved.prefix != reusable {
+                    saved.prefix = reusable;
+                    // The new copy is complete. Without the record, the
+                    // next build only relocates again.
+                    if let Err(err) = runtime.publish(&saved) {
+                        self.report.debug(&format!("recording {logical}: {err}"));
                     }
                 }
-                return Ok(path);
+                return Ok((path, false));
             }
             Ok(None) => {}
             Err(err) => {
@@ -2133,19 +2378,14 @@ impl Session {
             crate::projects::earlier(&self.root, flake, &self.finished.borrow().dirs(flake))?;
         let missing = narinfo_key(logical).ok_or_else(|| Error::msg("invalid output path"))?;
         let task = Task::start(format!("planning the build of {}", short_name(logical)));
-        let mut options = jdix_nix_build::PlanOptions::new()
+        let options = PlanOptions::new()
             .with_public_go_proxy(&go_proxy)
             .with_fixed_builders()
             .with_inputs(inputs)
             .with_fetches(fetches)
             .with_signed_store(&runtime.store)
             .with_earlier_builds(&earlier);
-        if let Some(cores) = self.settings.cores {
-            options = options.with_cores(cores);
-        }
-        if let Some(max_jobs) = self.max_jobs {
-            options = options.with_max_jobs(max_jobs);
-        }
+        let options = self.limited(options);
         let substituter = self.substituter();
         let recorded = self.repairing(&runtime.store, || {
             flake.snapshot.plan_recorded_concurrent(
@@ -2190,12 +2430,10 @@ impl Session {
         });
         runtime.publish(&Local {
             pin: hex::encode(pin),
-            prefix: (keep && path.is_ok())
-                .then(|| self.reusable_prefix(&dir))
-                .flatten(),
+            prefix: (path.is_ok()).then(|| self.reusable_prefix(&dir)).flatten(),
             shared: Some(shared),
         })?;
-        path
+        Ok((path?, true))
     }
 
     /// Run `install`, which installs signed objects into the shared `store`. If
@@ -2307,16 +2545,143 @@ impl Session {
         crate::share::try_relocate(runtime, &self.root, &*self.report, package, dir, every_byte)
     }
 
-    /// The path of `logical` in the prefix that `saved` names, if that is
-    /// still what this version would relocate `package` to, byte for byte.
+    /// The name of the directory in `<root>/local` for a build.
+    fn local_key(&self, flake: &Flake, closure: &FlakeClosure, name: &str) -> Result<String> {
+        Ok(hex::encode(Sha256::digest(serde_json::to_vec(&(
+            "jdix-local-v1",
+            self.root.as_os_str().as_encoded_bytes(),
+            flake.snapshot.nar_hash(),
+            &closure.attribute,
+            &closure.drv_path,
+            name,
+            &closure.outputs()[name],
+        ))?)))
+    }
+
+    fn limited<'a>(&self, mut options: PlanOptions<'a>) -> PlanOptions<'a> {
+        if let Some(cores) = self.settings.cores {
+            options = options.with_cores(cores);
+        }
+        if let Some(max_jobs) = self.max_jobs {
+            options = options.with_max_jobs(max_jobs);
+        }
+        options
+    }
+
+    /// What `purpose` wants, if it is finished and passes every check that it would
+    /// with the [Runtime], which another process has. None or an error means: wait for
+    /// that and do it the usual way.
+    ///
+    /// Nothing of the result is written but the date of the prefix, which counts as its use,
+    /// and the note about it in the directory of a local build. Nothing is downloaded.
+    /// Checking signed objects does what every install into their store does first: it
+    /// makes the store if it is missing, removes abandoned stages, and notes what it
+    /// hashed. Many can do that at once, as the store has locks of its own.
+    ///
+    /// The prefix is held for the rest of this process before the record is read that
+    /// names it. From there on no collection removes it, nor the shared objects in its list.
+    /// Everything else, the signed objects and the directory of the local build, is only
+    /// needed to check the prefix. If any of it is removed or replaced meanwhile, the check
+    /// fails, or it has read the right bytes before.
+    fn finished(
+        &self,
+        flake: &Flake,
+        inputs: InputsOf<'_>,
+        resolved: &ResolvedInstallable,
+        purpose: Purpose<'_>,
+        fetches: &LockedFetches<'_, Send>,
+    ) -> Result<Option<PathBuf>> {
+        let closure = &resolved.closure;
+        let name = purpose.output();
+        let logical = &closure.outputs()[name];
+        let store = self.root.join("runtime").join("store");
+        let identity = format!("output:{logical}");
+        let read = || Runtime::read_in::<Signed>(&self.root, &identity);
+        if let Some(saved) = read()? {
+            let held = |id: String| Prefix::try_existing(&self.root, &id);
+            let (Some(dir), Some(saved)) = (saved.prefix.and_then(held), read()?) else {
+                return Ok(None);
+            };
+            if saved.prefix != Some(dir.id()) {
+                return Ok(None);
+            }
+            let task = Task::start(format!("verifying {}", short_name(logical)));
+            let client = self.client.borrow();
+            let report =
+                (saved.receipt).verify_relocated(closure, name, &client, &store, &dir.path());
+            match report.is_ok() {
+                true => task.finish(),
+                false => task.fail(),
+            }
+            return located(purpose, &report?, None, logical, &dir.path()).map(Some);
+        }
+
+        if self.no_build && !is_fixed_output(closure, name) {
+            return Ok(None);
+        }
+        let key = self.local_key(flake, closure, name)?;
+        let identity = format!("local:{key}");
+        let read = || Runtime::read_in::<Local>(&self.root, &identity);
+        let Some(saved) = read()? else {
+            return Ok(None);
+        };
+        // Its signed objects are in its own store, where checking them would write.
+        if saved.shared.is_none() {
+            return Err(Error::msg("jdix 1.5 or earlier built it"));
+        }
+        let Some(pin) = saved.pin() else {
+            return Ok(None);
+        };
+        let work = self.root.join("local").join(&key);
+        let receipt = LocalBuildReceipt::open(&work.join(RECEIPT), pin)?;
+        let Some(inputs) = inputs.present(self)? else {
+            return Err(Error::msg("an input of its flake has to be downloaded"));
+        };
+        let go_proxy = PublicGoProxy::undecided();
+        let options = PlanOptions::new()
+            .with_public_go_proxy(&go_proxy)
+            .with_fixed_builders()
+            .with_inputs(inputs)
+            .with_fetches(fetches)
+            .with_signed_store(&store)
+            .with_present_sources();
+        let package = receipt.restore_package(
+            &flake.snapshot,
+            closure,
+            name,
+            &self.client.borrow(),
+            jdix_nix_build::BuildDirs::new(&work.join("store"), &work.join("builds")),
+            self.limited(options),
+        )?;
+        let Some((dir, (report, shared))) = self.kept_local(None, &package, &saved, logical) else {
+            return Ok(None);
+        };
+        // The prefix is held now. Is it still the one of this build?
+        if read()?.is_none_or(|now| now.prefix != Some(dir.id()) || now.pin != saved.pin) {
+            return Ok(None);
+        }
+        let path = located(purpose, &report, shared.as_ref(), logical, &dir.path())?;
+        let usage = crate::projects::Usage::new(flake, &closure.attribute, Some(name));
+        usage.note_unlocked(&self.root, &work, &*self.report);
+        self.warn_skipped(flake, inputs);
+        Ok(Some(path))
+    }
+
+    /// The prefix that `saved` names, if that is still what this version would
+    /// relocate `package` to, byte for byte. Without the `runtime`, only look: change
+    /// nothing, and don't wait for a collection.
     fn kept_local(
         &self,
-        runtime: &Runtime,
+        runtime: Option<&Runtime>,
         package: &jdix_nix_build::LocalPackage,
         saved: &Local,
         logical: &str,
-    ) -> Option<PathBuf> {
-        let dir = Prefix::existing(&self.root, saved.prefix.as_deref()?)?;
+    ) -> Option<(Prefix, (Report, Option<SharedObjects>))> {
+        let id = saved.prefix.as_deref()?;
+        let dir = match runtime {
+            Some(_) => Prefix::existing(&self.root, id)?,
+            None => Prefix::try_existing(&self.root, id)?,
+        };
         let task = Task::start(format!("verifying {}", short_name(logical)));
         let shared = crate::share::uses(&dir.dir);
         let report = if !crate::store::is_current(&dir.dir) {
@@ -2324,16 +2689,21 @@ impl Session {
         } else if shared && self.self_contained {
             Err(Error::msg("it refers to shared files"))
         } else if shared {
-            crate::share::verify(runtime, &self.root, package, &dir.dir)
+            let verified = match runtime {
+                Some(runtime) => crate::share::verify(runtime, &self.root, package, &dir.dir),
+                None => crate::share::verify_only(&self.root, package, &dir.dir),
+            };
+            (verified.map(|(shared, report)| (report, Some(shared))))
                 .map_err(|err| Error::msg(err.to_string()))
         } else {
-            (package.verify_relocated(&dir.path())).map_err(Error::from)
+            let report = package.verify_relocated(&dir.path());
+            report.map(|report| (report, None)).map_err(Error::from)
         };
-        let verified = report.and_then(|report| selected(&report, logical));
+        let verified = report.and_then(|kept| selected(&kept.0, logical).map(|_| kept));
         match verified {
-            Ok(path) => {
+            Ok(kept) => {
                 task.finish();
-                Some(path)
+                Some((dir, kept))
             }
             Err(err) => {
                 task.fail();
@@ -2347,7 +2717,7 @@ impl Session {
     }
 }
 
-fn is_fixed_output(closure: &jdix_nix_eval::verified::FlakeClosure, name: &str) -> bool {
+fn is_fixed_output(closure: &FlakeClosure, name: &str) -> bool {
     closure
         .derivations
         .get(&closure.drv_path)
@@ -2836,6 +3206,27 @@ mod tests {
                 assert_eq!(hidden(attrs), expected, "{kind} {url}");
             }
         }
+        // The attributes have no escapes.
+        for (value, expected) in [
+            ("a/b", false),
+            ("packages/@scope/x", false),
+            ("@scope/pkg@1.2.3", false),
+            ("a:b", false),
+            ("a&b;c", false),
+            ("a=b", false),
+            ("x;tok=hunter2", true),
+            ("x&tok=hunter2", true),
+        ] {
+            for key in ["ref", "dir"] {
+                for mut attrs in [
+                    serde_json::json!({"type": "github", "owner": "o", "repo": "a"}),
+                    serde_json::json!({"type": "git", "url": "https://example.org/a"}),
+                ] {
+                    attrs[key] = value.into();
+                    assert_eq!(hidden(attrs.clone()), expected, "{attrs}");
+                }
+            }
+        }
     }
 
     /// Ask caches `a` and `b`, which answer their nth request with
@@ -2864,6 +3255,32 @@ mod tests {
             result.map_err(|err| err.to_string()),
             log.into_inner().join(" "),
         )
+    }
+
+    #[test]
+    fn a_prefix_found_without_the_lock_is_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut prefix = Prefix::new(dir.path()).unwrap();
+        prefix.retain("/nix/store/x", &prefix.path()).unwrap();
+        let id = prefix.id();
+        let lock = || {
+            let file = File::open(&prefix.dir).unwrap();
+            crate::waiting::try_exclusive(file).unwrap()
+        };
+        // As another process would find it.
+        crate::store::forget_held(&prefix.dir);
+        let collecting = lock().unwrap();
+        assert!(Prefix::try_existing(dir.path(), &id).is_none());
+        drop(collecting);
+        assert!(Prefix::try_existing(dir.path(), &id).is_some());
+        assert!(lock().is_err());
+        // One that can't be used is not held, however it is looked for.
+        crate::store::forget_held(&prefix.dir);
+        fs::remove_file(prefix.dir.join(MARKER)).unwrap();
+        for find in [Prefix::existing, Prefix::try_existing] {
+            assert!(find(dir.path(), &id).is_none());
+            assert!(lock().is_ok());
+        }
     }
 
     #[test]
@@ -3222,10 +3639,23 @@ mod tests {
             // With both, one command repairs both.
             publish(gone);
             spoil(available);
-            session.open_with(&reference, missing).unwrap();
+            let (flake, _) = session.open_with(&reference, missing).unwrap();
             for n in [0, 1] {
                 assert_eq!(fs::read(entry(n)).unwrap(), trees[n].1);
             }
+            // While another command downloads, only what is there and intact counts.
+            let inputs = || Inputs::new(nix_config::Applied::default(), missing);
+            assert!(inputs().present(&session, &flake).unwrap().is_some());
+            let lost = inputs();
+            fs::remove_file(entry(0)).unwrap();
+            assert!(lost.present(&session, &flake).unwrap().is_none());
+            assert!(!entry(0).exists() && lost.fetched().is_none());
+            spoil(0);
+            assert!(lost.present(&session, &flake).unwrap().is_none());
+            assert_eq!(fs::read(entry(0)).unwrap(), b"damaged");
+            assert!(session.cache.take_damaged().is_empty());
+            lost.get(&session, &flake).unwrap();
+            assert_eq!(fs::read(entry(0)).unwrap(), trees[0].1);
         }
     }
 
@@ -3299,6 +3729,24 @@ mod tests {
         assert_eq!(runtime.read::<String>().unwrap().as_deref(), Some("small"));
     }
 
+    #[test]
+    fn a_record_is_read_with_its_own_date() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        let read = || Runtime::read_dated::<String>(&root, "output:x").unwrap();
+        let runtime = Runtime::open(&root, "output:x").unwrap();
+        assert_eq!(read(), None);
+        runtime.publish(&"old").unwrap();
+        let file = File::open(Runtime::path_in(&root, "output:x")).unwrap();
+        let date = std::time::UNIX_EPOCH + Duration::from_secs(1000);
+        file.set_modified(date).unwrap();
+        assert_eq!(read(), Some(("old".to_owned(), Some(1000))));
+        assert_eq!(runtime.modified(), Some(1000));
+        runtime.publish(&"new").unwrap();
+        assert!(matches!(read(), Some((new, Some(date))) if new == "new" && date > 1000));
+    }
+
     /// Some file systems report a full quota only when a file is synced. The
     /// command then removes its prefix, which no other may use yet.
     #[test]
@@ -3351,6 +3799,30 @@ mod tests {
         assert_eq!(mode & 0o7777, 0o555);
         assert_eq!(fs::read_to_string(other.join("file")).unwrap(), "text");
         fs::set_permissions(&other, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// As a command that uses a finished build notes it, beside one that builds.
+    #[test]
+    fn a_tree_that_gets_one_more_file_meanwhile_is_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        for _ in 0..200 {
+            let tree = dir.path().join("tree");
+            fs::create_dir_all(tree.join("in")).unwrap();
+            for name in 0..20 {
+                fs::write(tree.join(format!("in/{name}")), "").unwrap();
+            }
+            let opened = File::open(&tree).unwrap();
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    while fs::read_dir(tree.join("in")).is_ok_and(|names| names.count() == 20) {}
+                    let flags = rustix::fs::OFlags::WRONLY | rustix::fs::OFlags::CREATE;
+                    let mode = rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR;
+                    let _ = rustix::fs::openat(&opened, "used", flags, mode);
+                });
+                remove_tree(&tree).unwrap();
+            });
+            assert!(!tree.exists());
+        }
     }
 
     #[test]

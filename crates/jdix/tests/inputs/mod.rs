@@ -307,9 +307,9 @@ impl TrustPolicy for OwnCache {
     }
 }
 
-fn library_session(fx: &Fixture) -> Session {
+fn library_settings(fx: &Fixture) -> Settings {
     let public = base64(fx.trusted.verifying_key().as_bytes());
-    let settings = Settings {
+    Settings {
         root: fx.root.clone(),
         cache_dir: fx.base.join("cache-dir"),
         substituters: Vec::new(),
@@ -323,8 +323,11 @@ fn library_session(fx: &Fixture) -> Session {
         cores: None,
         access_tokens: Vec::new(),
         auto_gc: AutoGcPolicy::default(),
-    };
-    Session::new(settings, Box::new(Quiet), Box::new(OwnCache)).unwrap()
+    }
+}
+
+fn library_session(fx: &Fixture) -> Session {
+    Session::new(library_settings(fx), Box::new(Quiet), Box::new(OwnCache)).unwrap()
 }
 
 /// Lock a store path that only the cache beside the flake has. Return the
@@ -397,6 +400,50 @@ fn a_strict_capture_of_a_saved_evaluation_still_needs_every_input() {
     assert!(err.contains(missing), "{err}");
     let err = capture(capture_dir_available);
     assert!(!err.contains(missing), "{err}");
+}
+
+/// It has a finished shell without waiting only if no input has to be downloaded.
+#[test]
+fn a_strict_capture_downloads_no_input_beside_another_command() {
+    use jdix_flake::devenv::capture_dir;
+
+    let fx = Fixture::new();
+    let inputs = store_path_input(&fx);
+    let evaluation = {
+        let session = library_session(&fx);
+        let flake = jdix_flake::flakeref::parse_flake(fx.flake.to_str().unwrap(), None).unwrap();
+        let fetches = session.fetches();
+        let shell = session.evaluate(&flake, Installable::DevShell(Some("one")), &fetches);
+        shell.unwrap()
+    };
+    let value = serde_json::json!({ "TAG": { "type": "exported", "value": "mine" } });
+    crate::keep_capture(&fx, &evaluation.resolved.closure.drv_path, value);
+    let fetched = || fs::read_dir(&inputs).map_or(0, |entries| entries.count());
+    assert_ne!(fetched(), 0);
+    let hold = || {
+        let runtime = fs::File::open(fx.root.join("runtime")).unwrap();
+        jdix_core::FileLock::exclusive(runtime).unwrap()
+    };
+    let capture = || {
+        capture_dir(&library_session(&fx), &fx.flake, "one")
+            .map(|_| ())
+            .unwrap()
+    };
+    let held = hold();
+    capture();
+    drop(held);
+
+    fs::remove_dir_all(&inputs).unwrap();
+    let held = hold();
+    std::thread::scope(|scope| {
+        let waiting = scope.spawn(capture);
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        let seen = (waiting.is_finished(), fetched());
+        drop(held);
+        waiting.join().unwrap();
+        assert_eq!(seen, (false, 0));
+    });
+    assert_ne!(fetched(), 0);
 }
 
 #[test]

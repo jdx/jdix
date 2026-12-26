@@ -44,6 +44,8 @@ pub(crate) struct Imports<'a> {
     fetches: &'a LockedFetches<'a, Send>,
     state: RefCell<State>,
     refused: RefCell<Option<Error>>,
+    /// Where large locked inputs are, see [crate::shared_inputs].
+    shared: Option<PathBuf>,
 }
 
 /// From the first output on. The evaluator reads other objects of an output's
@@ -74,6 +76,7 @@ impl<'a> Imports<'a> {
             fetches,
             state: RefCell::default(),
             refused: RefCell::default(),
+            shared: crate::shared_inputs::directory(&session.root),
         })
     }
 
@@ -98,7 +101,9 @@ impl<'a> Imports<'a> {
             none => none.insert(Runtime::open(&session.root, "import")?),
         };
         let identity = format!("import:{key}");
-        match self.restore(runtime, &identity, &key, producer) {
+        // Not below, where an error means to build again and replace the record.
+        let saved = runtime.usable_for::<Local>(&identity, &*session.report)?;
+        match self.restore(runtime, saved, &key, producer) {
             Ok(Some((work, found))) => {
                 self.note(&work, producer, output);
                 state.used.push(work);
@@ -157,7 +162,7 @@ impl<'a> Imports<'a> {
             let first = local.join(format!("{PREFIX}{key}"));
             Error::msg(format!("{} and its copies are in use", first.display()))
         })?;
-        crate::realise::remove_tree(&work)?;
+        crate::old_builds::remove(root, &work)?;
         crate::fs::private_dir(&work)?;
         // As for a package: this shows that jdix made it.
         let store = work.join("store");
@@ -168,13 +173,22 @@ impl<'a> Imports<'a> {
         Ok(work)
     }
 
-    fn options<'o>(&'o self, runtime: &'o Runtime, go_proxy: &'o PublicGoProxy) -> PlanOptions<'o> {
+    /// With `shared` the large locked inputs are there, otherwise in the build's own store.
+    fn options<'o>(
+        &'o self,
+        runtime: &'o Runtime,
+        go_proxy: &'o PublicGoProxy,
+        shared: Option<&'o Path>,
+    ) -> PlanOptions<'o> {
         let mut options = PlanOptions::new()
             .with_public_go_proxy(go_proxy)
             .with_fixed_builders()
             .with_inputs(self.inputs)
             .with_fetches(self.fetches)
             .with_signed_store(&runtime.store);
+        if let Some(shared) = shared {
+            options = options.with_shared_inputs(shared);
+        }
         if let Some(cores) = self.session.settings.cores {
             options = options.with_cores(cores);
         }
@@ -189,23 +203,27 @@ impl<'a> Imports<'a> {
     fn restore(
         &self,
         runtime: &Runtime,
-        identity: &str,
+        saved: Option<Local>,
         key: &str,
         producer: &FlakeClosure,
     ) -> Result<Option<(PathBuf, (String, SourceSnapshot))>> {
-        let Some(saved) = runtime.read_for::<Local>(identity)? else {
+        let Some(saved) = saved else {
             return Ok(None);
         };
         let work = self.session.root.join("local").join(saved.build()?);
         let pin = (saved.pin()).ok_or_else(|| Error::msg("invalid jdix receipt"))?;
         let receipt = LocalBuildReceipt::open(&receipt(&work, key), pin)?;
         let go_proxy = PublicGoProxy::undecided();
+        // An earlier version left large inputs with the build, and no list that would keep
+        // shared ones.
+        let shared = self.shared.as_deref();
+        let shared = shared.filter(|_| crate::shared_inputs::are_noted(&work));
         let snapshot = receipt.replay_source(
             &self.flake.snapshot,
             producer,
             &self.session.client.borrow(),
             BuildDirs::new(&work.join("store"), &work.join("builds")),
-            self.options(runtime, &go_proxy),
+            self.options(runtime, &go_proxy, shared),
         )?;
         self.finished(&receipt, &work);
         Ok(Some((work, (receipt.store_path().to_owned(), snapshot))))
@@ -242,7 +260,7 @@ impl<'a> Imports<'a> {
         )?;
         let go_proxy = PublicGoProxy::undecided();
         let options = self
-            .options(runtime, &go_proxy)
+            .options(runtime, &go_proxy, self.shared.as_deref())
             .with_earlier_builds(&earlier);
         let (store, build) = (work.join("store"), work.join("builds"));
         let name = crate::realise::short_name(&producer.drv_path);
@@ -263,6 +281,7 @@ impl<'a> Imports<'a> {
         }
         substituter.flush_debug(&*session.report);
         let mut recorded = recorded?;
+        crate::shared_inputs::note(work, recorded.plan().shared_inputs())?;
         recorded.take_finished(&session.finished.borrow().of(self.flake))?;
         task.finish();
         crate::realise::warn_damaged(&*session.report, recorded.plan());
@@ -301,7 +320,7 @@ impl<'a> Imports<'a> {
             && crate::old_builds::is_replaceable(&dir)
             && !has_output(root, &dir)?
         {
-            crate::realise::remove_tree(&dir)?;
+            crate::old_builds::remove(root, &dir)?;
         }
         Ok(())
     }
@@ -387,6 +406,15 @@ fn has_output(root: &Path, work: &Path) -> Result<bool> {
         }
     }
     Ok(false)
+}
+
+/// An error if a record of what is finished in `work` can't be read. It may be of a later
+/// version, which can still use the directory.
+pub(crate) fn check_records(root: &Path, work: &Path) -> Result<()> {
+    for key in receipts(work)? {
+        Runtime::read_in::<Local>(root, &format!("import:{key}"))?;
+    }
+    Ok(())
 }
 
 /// The keys of the outputs that are finished in `work`. None if there is no directory.

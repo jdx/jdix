@@ -244,6 +244,11 @@ fn key(original: &Attrs) -> Option<String> {
         "git" | "tarball" if is_public(optional(original, "url")?) => {}
         _ => return None,
     }
+    // The branch or the directory can have a password in its name too.
+    let mut names = original.iter().filter(|(name, _)| *name != "url");
+    if names.any(|(_, value)| value.as_str().is_some_and(redact::name_has_secret)) {
+        return None;
+    }
     let mut key = original.clone();
     key.remove("dir");
     key.remove("narHash");
@@ -270,7 +275,7 @@ fn is_public(url: &str) -> bool {
     let known = !query.contains(';')
         && reference::parameters(url, query)
             .is_ok_and(|all| all.iter().all(|param| KNOWN.contains(&&*param.name)));
-    known && url.starts_with("https://") && redact::url(url) == url
+    known && url.starts_with("https://") && !redact::url_has_secret(url)
 }
 
 // The part of the locked attributes that the reference itself has.

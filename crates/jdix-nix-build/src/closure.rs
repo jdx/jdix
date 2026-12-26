@@ -14,6 +14,7 @@ use execute::Realization;
 use jdix_nix_eval::verified::FlakeClosure;
 use jdix_store::{
     Client, InstalledSource, VerifiedObjects, derivation::FixedHash, source::LargeSource,
+    system::is_system_store,
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -78,6 +79,7 @@ pub struct ClosurePlan {
     store_path: String,
     objects: BTreeMap<String, LocalObject>,
     local_sources: BTreeSet<String>,
+    shared_inputs: BTreeSet<String>,
     cached: Vec<CachedOutput>,
     fetches: Vec<String>,
     reused: Vec<String>,
@@ -132,6 +134,10 @@ pub(crate) struct LocalInputs<'a> {
     pub(crate) recorded: &'a [FetchedOutput],
     /// See [PlanOptions::with_signed_store].
     pub(crate) signed_store: Option<&'a Path>,
+    /// See [PlanOptions::with_shared_inputs].
+    pub(crate) shared_inputs: Option<&'a Path>,
+    /// See [PlanOptions::with_present_sources].
+    pub(crate) present: bool,
     /// See [PlanOptions::with_earlier_builds].
     pub(crate) earlier: Option<&'a EarlierBuilds>,
 }
@@ -316,6 +322,8 @@ impl ClosurePlan {
                 fixed_builders: options.fixed_builders,
                 recorded: &[],
                 signed_store: None,
+                shared_inputs: None,
+                present: false,
                 earlier: None,
             },
             fetch,
@@ -359,6 +367,8 @@ impl ClosurePlan {
             fixed_builders,
             recorded,
             signed_store,
+            shared_inputs,
+            present,
             earlier,
         } = inputs;
         for path in sources.keys() {
@@ -381,6 +391,9 @@ impl ClosurePlan {
             && (system || store_dir(signed)?)
         {
             return Err(Invalid("the system store holds every object itself".into()));
+        }
+        if shared_inputs.is_some_and(|shared| system || is_system_store(shared)) {
+            return Err(Invalid("the system store holds every input itself".into()));
         }
         let output = match goal {
             Goal::Package(output) => {
@@ -423,6 +436,8 @@ impl ClosurePlan {
             client,
             store,
             signed_store: signed_store.unwrap_or(store),
+            shared: shared_inputs.map(|store| (store, BTreeSet::new())),
+            present,
             transport,
             objects: BTreeMap::new(),
             verified: VerifiedObjects::default(),
@@ -823,6 +838,7 @@ impl ClosurePlan {
                 store_path,
                 objects: cache.objects,
                 local_sources,
+                shared_inputs: cache.shared.map(|(_, used)| used).unwrap_or_default(),
                 cached,
                 fetches: Vec::new(),
                 reused: Vec::new(),
@@ -1033,6 +1049,7 @@ impl ClosurePlan {
             store_path,
             objects: cache.objects,
             local_sources,
+            shared_inputs: cache.shared.map(|(_, used)| used).unwrap_or_default(),
             cached,
             fetches,
             reused,
@@ -1125,6 +1142,12 @@ impl ClosurePlan {
         self.objects
             .values()
             .filter(|object| !self.local_sources.contains(&object.store_path))
+    }
+
+    /// The store paths of those of [Self::objects] that are in the directory of
+    /// [PlanOptions::with_shared_inputs].
+    pub fn shared_inputs(&self) -> impl Iterator<Item = &str> {
+        self.shared_inputs.iter().map(String::as_str)
     }
 
     /// Whether the plan's store is the user's system store, where every
@@ -1955,6 +1978,10 @@ struct Cache<'a, T> {
     store: &'a Path,
     /// Holds the signed objects. Often the same directory.
     signed_store: &'a Path,
+    /// Where large locked inputs go, if not to `store`, and those that are used.
+    shared: Option<(&'a Path, BTreeSet<String>)>,
+    /// Only check what `store` has, and add nothing.
+    present: bool,
     transport: T,
     objects: BTreeMap<String, LocalObject>,
     /// What this plan's installs verified. A later root reuses these
@@ -2016,9 +2043,14 @@ impl<T: CacheTransport> Cache<'_, T> {
         // satisfy a probe for /bin/sh, a derivation output or a cache reference.
         let mut local_sources = BTreeSet::new();
         for path in required_sources {
-            let installed = sources[&path]
-                .install(self.store, &path)
-                .map_err(|e| Invalid(format!("local source {path}: {e}")))?;
+            let installed = match (sources[&path], &mut self.shared) {
+                (source @ SourceNar::Input(_), Some((shared, used))) => {
+                    used.insert(path.clone());
+                    source.install_shared(shared, &path, self.present)
+                }
+                (source, _) => source.install(self.store, &path, self.present),
+            };
+            let installed = installed.map_err(|e| Invalid(format!("local source {path}: {e}")))?;
             self.add_local_source(path, installed, &mut local_sources)?;
         }
         Ok(local_sources)
@@ -2030,11 +2062,27 @@ impl<T: CacheTransport> Cache<'_, T> {
         local_sources: &mut BTreeSet<String>,
     ) -> Result<(), BuildError> {
         for (path, (hash, nar)) in supplied {
-            let installed = jdix_store::install_fixed_nar_verbatim(self.store, path, hash, nar)
-                .map_err(|e| Invalid(format!("supplied fixed output NAR {path}: {e}")))?;
+            let installed = match self.present {
+                true => jdix_store::Present::new(self.store).fixed_nar_verbatim(path, hash, nar),
+                false => jdix_store::install_fixed_nar_verbatim(self.store, path, hash, nar),
+            };
+            let installed =
+                installed.map_err(|e| Invalid(format!("supplied fixed output NAR {path}: {e}")))?;
             self.add_local_source(path.to_owned(), installed, local_sources)?;
         }
         Ok(())
+    }
+
+    fn install_text(
+        &self,
+        path: &str,
+        contents: &[u8],
+        references: &[&str],
+    ) -> io::Result<jdix_store::InstalledSource> {
+        match self.present {
+            true => jdix_store::Present::new(self.store).text(path, contents, references),
+            false => jdix_store::install_text(self.store, path, contents, references),
+        }
     }
 
     fn install_source_texts(
@@ -2066,9 +2114,9 @@ impl<T: CacheTransport> Cache<'_, T> {
                         }
                     }
                     let refs: Vec<&str> = references.iter().map(String::as_str).collect();
-                    let installed =
-                        jdix_store::install_text(self.store, drv, aterm.as_bytes(), &refs)
-                            .map_err(|e| Invalid(format!("source derivation {drv}: {e}")))?;
+                    let installed = self
+                        .install_text(drv, aterm.as_bytes(), &refs)
+                        .map_err(|e| Invalid(format!("source derivation {drv}: {e}")))?;
                     let object = LocalObject {
                         store_path: drv.to_owned(),
                         nar_hash: installed.nar_hash,
@@ -2097,9 +2145,9 @@ impl<T: CacheTransport> Cache<'_, T> {
                         }
                     }
                     let refs: Vec<&str> = text.references.iter().map(String::as_str).collect();
-                    let installed =
-                        jdix_store::install_text(self.store, path, &text.contents, &refs)
-                            .map_err(|e| Invalid(format!("generated text {path}: {e}")))?;
+                    let installed = self
+                        .install_text(path, &text.contents, &refs)
+                        .map_err(|e| Invalid(format!("generated text {path}: {e}")))?;
                     if let Some(expected) = self.imported_outputs.get(path)
                         && &installed.nar_hash != expected
                     {
@@ -2616,6 +2664,8 @@ mod tests {
             client: &client,
             store: store.path(),
             signed_store: store.path(),
+            shared: None,
+            present: false,
             transport: Transport::new(|key: &str| {
                 fetched.push(key.to_owned());
                 Err::<Cursor<Vec<u8>>, _>(io::Error::new(
@@ -2665,6 +2715,8 @@ mod tests {
             client: &client,
             store: store.path(),
             signed_store: store.path(),
+            shared: None,
+            present: false,
             transport: SharedTransport::new(|key: &str| {
                 fetched
                     .lock()

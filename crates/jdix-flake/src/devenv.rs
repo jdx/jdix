@@ -177,6 +177,11 @@ struct Kept<C> {
     failed: Option<u64>,
 }
 
+/// Whether this version can use the kept `record` as a capture.
+pub(crate) fn is_capture(record: Value) -> bool {
+    serde_json::from_value::<Kept<Captured>>(record).is_ok()
+}
+
 /// How long an outdated capture is used before the next attempt to replace it,
 /// which can take a build.
 const RETRY_SECS: u64 = 3600;
@@ -957,10 +962,8 @@ fn capture_flake(
     let fetches = session.fetches();
     let selected = Select::DevShell((!attr.is_empty()).then_some(attr));
     let evaluation = session.evaluate_with(flake, selected, &fetches, missing)?;
-    if let Missing::Refuse = missing {
-        // A reused evaluation has not looked for its inputs.
-        evaluation.inputs(session)?;
-    }
+    // A reused evaluation has not looked for its inputs.
+    let strict = matches!(missing, Missing::Refuse);
     let flake = &evaluation.flake;
     let closure = &evaluation.resolved.closure;
     let origin = (!flake.is_remote()).then(|| Origin {
@@ -993,9 +996,28 @@ fn capture_flake(
     };
 
     let identity = format!("devenv-v2:{}", closure.drv_path);
-    let runtime = session.runtime(&identity)?;
+    let runtime = match session.free_runtime(&identity)? {
+        Some(runtime) => runtime,
+        None => {
+            // Another command builds. A finished shell needs nothing of that. After a
+            // saved evaluation, a missing input is only downloaded with the lock. A new
+            // evaluation has already downloaded what it needs, without the lock.
+            let ready = !strict || matches!(evaluation.inputs.present(session, flake), Ok(Some(_)));
+            if ready && let Some(captured) = finished(&session.root, &identity, &closure.drv_path) {
+                let work = session.root.join("local").join(shell_build(closure));
+                let usage = shell_usage(flake, closure);
+                usage.note_unlocked(&session.root, &work, &*session.report);
+                session.maybe_auto_gc();
+                return Ok((with_origin(captured), evaluation.flake));
+            }
+            session.runtime(&identity)?
+        }
+    };
+    if strict {
+        evaluation.inputs(session)?;
+    }
     let saved = runtime
-        .read::<Kept<Captured>>()?
+        .usable::<Kept<Captured>>(&*session.report)?
         .filter(|saved| kept(&session.root, &saved.captured.prefix, &closure.drv_path));
     let current = saved
         .as_ref()
@@ -1050,13 +1072,27 @@ fn capture_flake(
     Ok((captured, evaluation.flake))
 }
 
+/// The recorded capture of `drv_path`, if it is current and all there. The caller has
+/// no lock on the records, so this holds the prefix first, and only then reads which
+/// one it is: from there on, no collection removes it or what it shares.
+fn finished(root: &Path, identity: &str, drv_path: &str) -> Option<Captured> {
+    let read = || Runtime::read_in::<Kept<Captured>>(root, identity).ok()?;
+    let prefix = Prefix::try_existing(root, &read()?.captured.prefix)?;
+    let saved = read()?;
+    let current = saved.captured.prefix == prefix.id()
+        && saved.transform_version == jdix_relocate::TRANSFORM_VERSION
+        && holds(root, &prefix, drv_path);
+    current.then_some(saved.captured)
+}
+
 /// Whether kept prefix `id` still holds the capture of `drv_path`, and what it
 /// shares is in its place. After `store gc` removes a prefix, a later one can
 /// reuse its id.
 fn kept(root: &Path, id: &str, drv_path: &str) -> bool {
-    let Some(prefix) = Prefix::existing(root, id) else {
-        return false;
-    };
+    Prefix::existing(root, id).is_some_and(|prefix| holds(root, &prefix, drv_path))
+}
+
+fn holds(root: &Path, prefix: &Prefix, drv_path: &str) -> bool {
     fs::read(prefix.dir.join(MARKER))
         .ok()
         .and_then(|bytes| serde_json::from_slice::<Marker>(&bytes).ok())
@@ -1088,7 +1124,7 @@ fn dev_shell_plan(
         receipt: DevShellReceipt,
     }
     let identity = format!("devshell:{}", closure.drv_path);
-    if let Some(saved) = runtime.read_for::<Saved>(&identity)? {
+    if let Some(saved) = runtime.usable_for::<Saved>(&identity, &*session.report)? {
         let plan = saved
             .receipt
             .replay(snapshot, closure, &session.client.borrow(), &runtime.store)
@@ -1157,6 +1193,9 @@ fn local_plan(
             )));
         }
     }
+    // Nothing here needs the old record, but one of a newer jdix has to stay, with its build.
+    let identity = format!("shell-objects:{}", closure.drv_path);
+    runtime.usable_for::<Local>(&identity, &*session.report)?;
     let build = shell_build(closure);
     let work = session.root.join("local").join(&build);
     crate::realise::remove_tree(&work)?;
@@ -1216,10 +1255,7 @@ fn local_plan(
     // Only a warning about a damaged download depends on it.
     let _ = std::fs::write(work.join(crate::realise::FINISHED), "");
     // The next change of the project most likely needs the same objects.
-    runtime.publish_for(
-        &format!("shell-objects:{}", closure.drv_path),
-        &Local::shell(shared),
-    )?;
+    runtime.publish_for(&identity, &Local::shell(shared))?;
     Ok(plan)
 }
 
@@ -1458,9 +1494,10 @@ pub fn write_profile(root: &Path, profile: &Path, captured: &Captured) -> Result
     let json = captured.json();
     let digest = hex::encode(&Sha256::digest(json.as_bytes())[..16]);
     let target = captured.dir(root).join(format!("env-{digest}.json"));
-    if !target.exists() {
-        let temp = tempfile::NamedTempFile::new_in(captured.dir(root))?;
-        fs::write(temp.path(), &json)?;
+    if !fs::read(&target).is_ok_and(|kept| kept == json.as_bytes()) {
+        let mut temp = tempfile::NamedTempFile::new_in(captured.dir(root))?;
+        std::io::Write::write_all(&mut temp, json.as_bytes())?;
+        temp.as_file().sync_all()?;
         temp.persist(&target).map_err(|e| e.error)?;
     }
     let profile = std::path::absolute(profile)?;
@@ -2522,6 +2559,14 @@ eval \"${shellHook:-}\"
         );
         // As upstream, no lock file is left beside the profile.
         assert!(!dir.path().join("flake-profile.lock").exists());
+        assert_eq!(generations(dir.path(), "flake-profile").unwrap().len(), 2);
+        // A file that was cut off is written again, for the same generation.
+        let whole = fs::read(&profile).unwrap();
+        for damaged in [&whole[..whole.len() / 2], b""] {
+            fs::write(fs::canonicalize(&profile).unwrap(), damaged).unwrap();
+            write_profile(&root, &profile, &c).unwrap();
+            assert_eq!(fs::read(&profile).unwrap(), whole);
+        }
         assert_eq!(generations(dir.path(), "flake-profile").unwrap().len(), 2);
     }
 

@@ -275,18 +275,18 @@ fn a_kept_source_that_changes_while_it_is_in_use_is_an_error() {
         found.fetched.flake
     };
     let loaded = open();
-    assert_eq!(loaded.read_nar().unwrap(), good);
+    assert_eq!(loaded.try_nar().unwrap(), good);
     assert_eq!(loaded.nar_digest().unwrap()[..], sha2_digest(&good));
 
     let unread = open();
     let mut flipped = good.clone();
     *flipped.last_mut().unwrap() ^= 1;
     std::fs::write(&path, flipped).unwrap();
-    let err = unread.read_nar().unwrap_err();
+    let err = unread.try_nar().unwrap_err();
     assert_eq!(err.kind(), io::ErrorKind::InvalidData);
-    assert!(unread.clone().read_nar().is_err());
+    assert!(unread.clone().try_nar().is_err());
     // This one has it all in memory.
-    assert_eq!(loaded.clone().nar(), good);
+    assert_eq!(loaded.clone().try_nar().unwrap(), good);
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]

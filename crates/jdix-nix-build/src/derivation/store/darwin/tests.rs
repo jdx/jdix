@@ -31,7 +31,7 @@ const MULTI_STORE: &str = "/tmp/88888";
 
 /// Builds of one derivation wait for each other, but a test that places
 /// its own directory there must not race the others.
-fn serial() -> MutexGuard<'static, ()> {
+pub(super) fn serial() -> MutexGuard<'static, ()> {
     static SERIAL: Mutex<()> = Mutex::new(());
     SERIAL.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -2188,5 +2188,159 @@ fn builds_and_stages_symlink_root_outputs() {
             plan.execute_trusted(&mut BuildCache::default()).is_err(),
             "{bad}"
         );
+    }
+}
+
+/// Makes an empty directory in `out`, waits until the test has done its part, and fails
+/// if the directory is gone and `EXTRA` says so.
+const EMPTY: &str = r#"
+"$probe/bin/probe" -mkdir "$out"
+"$probe/bin/probe" -mkdir "$out/empty"
+echo x > "$out/file"
+echo x > "$dev"
+echo x > "$BUILD_TOP/ready"
+"$probe/bin/probe" -wait "$BUILD_TOP/go" 60
+[ -z "$EXTRA" ] || [ -d "$out/empty" ] || exit 7
+"#;
+
+/// What macOS's cleanup of `/tmp` does in one run of the builder. See [cleaned].
+#[derive(Clone, Copy, PartialEq)]
+enum Cleanup {
+    None,
+    /// It takes the empty directory and the marker.
+    Both,
+    /// It takes the empty directory, and the marker only after the builder has ended.
+    MarkerLate,
+    /// It takes the empty directory and is stopped before it gets to the marker.
+    Stopped,
+}
+
+/// Build [EMPTY] while each of `runs` happens in turn. Whether `out` still has its empty
+/// directory, and that nothing is stored after an error. Without `launchd`, nobody says
+/// how often the job has run. One line says why it builds again.
+fn cleaned(runs: &[Cleanup], fails: bool, launchd: bool) -> Result<bool, BuildError> {
+    use jdix_core::progress::{Event, Recorder};
+    use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    let mut doc: Value = serde_json::from_slice(&multi(Some(EMPTY))).unwrap();
+    doc["derivations"][MULTI]["env"]["EXTRA"] = json!(if fails { "fail" } else { "" });
+    let json = serde_json::to_vec(&doc).unwrap();
+    let tmp = temp_dir();
+    let (builds, inputs) = fixture(&tmp.path().canonicalize().unwrap());
+    let store = Path::new("/tmp").canonicalize().unwrap().join("88888");
+    let empty = store.join(&OUT[11..]).join("empty");
+    let top = PathBuf::from(build_top());
+
+    // How often the job is still seen before it has taken the marker, and its runs.
+    let late = Arc::new(AtomicU32::new(0));
+    let ran = Arc::new(AtomicU64::new(0));
+    let marker = Arc::new(Mutex::new(PathBuf::new()));
+    let (left, count, found) = (late.clone(), ran.clone(), marker.clone());
+    let stand_in = move |marker: &Path| {
+        *found.lock().unwrap() = marker.to_owned();
+        let running = left.load(Ordering::SeqCst);
+        if running == 1 {
+            fs::remove_dir(marker)?;
+        }
+        left.store(running.saturating_sub(1), Ordering::SeqCst);
+        Ok(super::tmp_cleaner::Job {
+            running: running > 0,
+            runs: launchd.then(|| count.load(Ordering::SeqCst)),
+        })
+    };
+    *super::tmp_cleaner::STAND_IN.lock().unwrap() = Some((store, Box::new(stand_in)));
+    let (result, events) = std::thread::scope(|scope| {
+        let build = scope.spawn(|| {
+            let graph = BuildGraph::from_json(&json, MULTI, &builds, &inputs).unwrap();
+            Recorder::record(|| graph.execute_trusted(&mut BuildCache::default()))
+        });
+        for run in runs {
+            wait_until(|| top.join("ready").exists());
+            let marker = marker.lock().unwrap().clone();
+            assert_eq!(marker.metadata().unwrap().mtime(), 1);
+            if *run != Cleanup::None {
+                fs::remove_dir(&empty).unwrap();
+            }
+            if *run != Cleanup::None {
+                ran.fetch_add(1, Ordering::SeqCst);
+            }
+            match run {
+                Cleanup::None | Cleanup::Stopped => (),
+                Cleanup::Both => fs::remove_dir(&marker).unwrap(),
+                Cleanup::MarkerLate => late.store(3, Ordering::SeqCst),
+            }
+            fs::remove_file(top.join("ready")).unwrap();
+            fs::write(top.join("go"), "").unwrap();
+        }
+        build.join().unwrap()
+    });
+    *super::tmp_cleaner::STAND_IN.lock().unwrap() = None;
+    assert!(!marker.lock().unwrap().parent().unwrap().exists() && !top.exists());
+    let again: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            Event::Log { id, line } if line.contains(" again, because ") => Some(*id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(again.len(), runs.len() - 1, "{events:?}");
+    // It is still shown while the second builder runs.
+    let parents: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            Event::Start { parent, label, .. } if label.starts_with("building ") => Some(*parent),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        parents.ends_with(&again.iter().copied().map(Some).collect::<Vec<_>>()),
+        "{events:?}"
+    );
+    match result {
+        Ok(outputs) => {
+            let out = &outputs["out"].object.path;
+            assert!(out.join("file").exists());
+            Ok(out.join("empty").exists())
+        }
+        Err(e) => {
+            assert_eq!(fs::read_dir(&builds).unwrap().count(), 0);
+            Err(e)
+        }
+    }
+}
+
+#[test]
+fn a_build_that_the_cleanup_of_tmp_touched_runs_again() {
+    let _serial = serial();
+    let _placed = Placed::claim();
+    use Cleanup::{Both, MarkerLate, None, Stopped};
+    for launchd in [true, false] {
+        assert!(cleaned(&[None], false, launchd).unwrap());
+    }
+    // Also if the builder fails because of it.
+    for (run, fails, launchd) in [
+        (Both, false, true),
+        (Both, true, false),
+        (MarkerLate, false, false),
+        (MarkerLate, true, true),
+        (Stopped, false, true),
+    ] {
+        assert!(cleaned(&[run, None], fails, launchd).unwrap());
+    }
+}
+
+#[test]
+fn a_build_that_the_cleanup_of_tmp_touched_twice_is_not_stored() {
+    let _serial = serial();
+    let _placed = Placed::claim();
+    use Cleanup::{Both, MarkerLate, Stopped};
+    for (runs, fails, launchd) in [
+        ([Both, Both], true, true),
+        ([MarkerLate, MarkerLate], false, false),
+        ([Stopped, Stopped], false, true),
+    ] {
+        let err = cleaned(&runs, fails, launchd).unwrap_err().to_string();
+        assert!(err.contains("ran twice"), "{err}");
     }
 }

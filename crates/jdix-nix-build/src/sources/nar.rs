@@ -2,13 +2,18 @@
 #[cfg(target_os = "linux")]
 use crate::BuildError;
 use jdix_store::source::{PinnedArchive, nar_hash};
-use jdix_store::{InstalledSource, install_pinned_source_verbatim, install_source_verbatim};
+use jdix_store::{
+    InstalledSource, Present, install_pinned_source_verbatim, install_source_verbatim,
+    remove_damaged,
+};
 #[cfg(target_os = "linux")]
 use jdix_store::{identity, source::LargeSource};
 #[cfg(target_os = "linux")]
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
+use std::fs;
 use std::io;
+use std::os::unix::fs::DirBuilderExt;
 use std::path::Path;
 
 /// A source NAR. Installing it checks its identity.
@@ -19,6 +24,9 @@ pub(crate) enum SourceNar<'a> {
     /// checks each block again when it is read. Without an expected hash, that
     /// hash is only computed; the install requires it to give the store path.
     Archive(&'a PinnedArchive),
+    /// A locked flake input that is large enough to be shared, in memory or not. See
+    /// [crate::PlanOptions::with_shared_inputs].
+    Input(&'a PinnedArchive),
 }
 
 impl<'a> From<&'a [u8]> for SourceNar<'a> {
@@ -36,7 +44,21 @@ impl<'a> From<&'a PinnedArchive> for SourceNar<'a> {
     }
 }
 
+/// From this size on an input can be shared. Unpacking less takes about 0.2 seconds, so
+/// that a project without large inputs has one directory less to care for.
+const SHARED_BYTES: usize = 16 << 20;
+/// The same for its files and directories.
+const SHARED_ENTRIES: usize = 5_000;
+
 impl<'a> SourceNar<'a> {
+    /// The locked flake input `archive`.
+    pub(crate) fn input(archive: &'a PinnedArchive) -> Self {
+        match archive.nar_size() >= SHARED_BYTES || archive.entries() >= SHARED_ENTRIES {
+            true => Self::Input(archive),
+            false => archive.into(),
+        }
+    }
+
     pub(crate) fn all(nars: &BTreeMap<String, &'a [u8]>) -> BTreeMap<String, Self> {
         nars.iter()
             .map(|(path, nar)| (path.clone(), Self::from(*nar)))
@@ -47,15 +69,53 @@ impl<'a> SourceNar<'a> {
     pub(crate) fn bytes(self) -> Option<&'a [u8]> {
         match self {
             Self::Bytes(nar) => Some(nar),
+            Self::Input(archive) => archive.resident_nar(),
             Self::Archive(_) => None,
         }
     }
 
-    /// Materialize the source at `path` of a private store.
-    pub(crate) fn install(self, store: &Path, path: &str) -> io::Result<InstalledSource> {
+    /// Materialize the source at `path` of a private store, or only check it if it
+    /// has to be `present`.
+    pub(crate) fn install(
+        self,
+        store: &Path,
+        path: &str,
+        present: bool,
+    ) -> io::Result<InstalledSource> {
+        let there = Present::new(store);
         match self {
+            Self::Bytes(nar) if present => there.source_verbatim(path, nar),
+            Self::Archive(archive) | Self::Input(archive) if present => {
+                there.pinned_source_verbatim(path, archive)
+            }
             Self::Bytes(nar) => install_source_verbatim(store, path, nar),
-            Self::Archive(archive) => install_pinned_source_verbatim(store, path, archive),
+            Self::Archive(archive) | Self::Input(archive) => {
+                install_pinned_source_verbatim(store, path, archive)
+            }
+        }
+    }
+
+    /// As [Self::install], for the store that plans share: it is made if it is not there, and
+    /// an input that changed is unpacked again. If it has to be `present`, others can use the
+    /// store meanwhile. So then it is only checked, too.
+    pub(crate) fn install_shared(
+        self,
+        store: &Path,
+        path: &str,
+        present: bool,
+    ) -> io::Result<InstalledSource> {
+        if !present {
+            let mut dirs = fs::DirBuilder::new();
+            dirs.recursive(true).mode(0o700).create(store)?;
+            // Every install refuses it, and nothing in it is damaged because of that.
+            if store.canonicalize()?.as_os_str() != store.as_os_str() {
+                let message = "expected a canonical directory for shared inputs";
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, message));
+            }
+        }
+        match self.install(store, path, present) {
+            Err(_) if !present && remove_damaged(store, path)? => self.install(store, path, false),
+            installed => installed,
         }
     }
 
@@ -63,7 +123,7 @@ impl<'a> SourceNar<'a> {
     pub(crate) fn is(self, other: &[u8]) -> bool {
         match self {
             Self::Bytes(nar) => nar == other,
-            Self::Archive(archive) => archive.nar_hash() == nar_hash(other),
+            Self::Archive(archive) | Self::Input(archive) => archive.nar_hash() == nar_hash(other),
         }
     }
 
@@ -72,7 +132,9 @@ impl<'a> SourceNar<'a> {
     pub(crate) fn store_path(self, name: &str) -> Result<String, BuildError> {
         match self {
             Self::Bytes(nar) => Ok(identity::nar(name, Sha256::digest(nar).into(), &[])?),
-            Self::Archive(archive) => Ok(archive.index()?.named_source_path(name)?),
+            Self::Archive(archive) | Self::Input(archive) => {
+                Ok(archive.index()?.named_source_path(name)?)
+            }
         }
     }
 
@@ -81,7 +143,7 @@ impl<'a> SourceNar<'a> {
     pub(crate) fn index(self) -> io::Result<LargeSource<'a>> {
         match self {
             Self::Bytes(nar) => LargeSource::verify(nar, &nar_hash(nar)),
-            Self::Archive(archive) => archive.index(),
+            Self::Archive(archive) | Self::Input(archive) => archive.index(),
         }
     }
 }

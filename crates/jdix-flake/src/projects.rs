@@ -13,7 +13,7 @@ use crate::realise::OPENED;
 use crate::source::Flake;
 use crate::{Error, Reporter, Result};
 use jdix_nix_build::EarlierBuilds;
-use rustix::fs::{CWD, Mode, OFlags, openat};
+use rustix::fs::{CWD, FlockOperation, Mode, OFlags, openat};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
@@ -54,9 +54,9 @@ pub(crate) fn record(work: &Path, flake: &Flake) -> Result<()> {
 /// share a build, so each leaves a note of its own in its directory: an empty
 /// file whose name has only a digest, and whose modification time is that of
 /// the last use. Making and dating it are single steps, so the note itself needs
-/// no lock and is never half written. But whoever deletes the directory must hold
-/// the runtime lock, as every build does while it makes a note. jdix 1.5 and
-/// earlier ignore notes.
+/// no lock and is never half written. But the directory must stay meanwhile. Builds
+/// hold the runtime lock, and collections that and the store lock, so whoever makes a
+/// note needs one of the two. jdix 1.5 and earlier ignore notes.
 pub(crate) struct Usage {
     note: String,
 }
@@ -101,6 +101,22 @@ impl Usage {
         for note in [OPENED, &self.note] {
             log(date(dir, Path::new(note), now), work, report);
         }
+    }
+
+    /// [Self::note] without the runtime lock. This waits for a collection that is just
+    /// looking for old builds. `root` has the store. A command that builds can have made
+    /// `work` anew meanwhile, so this never says that a shell in it opened ([OPENED]).
+    pub(crate) fn note_unlocked(&self, root: &Path, work: &Path, report: &dyn Reporter) {
+        log(self.try_note_unlocked(root, work), work, report);
+    }
+
+    fn try_note_unlocked(&self, root: &Path, work: &Path) -> io::Result<()> {
+        let _store = crate::store::store_lock(root, FlockOperation::LockShared)?;
+        // Only one that jdix made.
+        let Some(dir) = crate::old_builds::build(work) else {
+            return Ok(());
+        };
+        date(&dir, Path::new(&self.note), SystemTime::now())
     }
 
     fn try_note(&self, work: &Path) -> io::Result<()> {
@@ -332,6 +348,15 @@ mod tests {
         assert_eq!(fs::read_to_string(work.join(OPENED)).unwrap(), "text");
         assert_eq!(fs::read_dir(&work).unwrap().count(), 1);
         assert!(moved.join(OPENED).is_file() && moved.join("used-x").is_file());
+
+        // Without the runtime lock, nobody knows whose directory it is.
+        let sign = jdix_store::state_directory(&moved.join("store")).unwrap();
+        fs::create_dir(sign).unwrap();
+        fs::remove_file(moved.join(OPENED)).unwrap();
+        fs::remove_file(moved.join("used-x")).unwrap();
+        usage.note_unlocked(dir.path(), &moved, &crate::Quiet);
+        assert!(!moved.join(OPENED).exists() && moved.join("used-x").is_file());
+        usage.note_opened(&opened, &moved, &crate::Quiet);
 
         // No link is followed, and the use is still noted.
         fs::remove_file(moved.join(OPENED)).unwrap();

@@ -89,16 +89,58 @@ pub(crate) fn hold(dir: &Path) -> io::Result<()> {
     hold_opened(dir, File::open(dir)?)
 }
 
+/// [hold] if the prefix is `usable` once it is locked. Otherwise it is NotFound and not
+/// held. With `try_only`, it is an error if `store gc` has it now.
+pub(crate) fn hold_if(dir: &Path, try_only: bool, usable: impl Fn() -> bool) -> io::Result<()> {
+    let operation = match try_only {
+        true => FlockOperation::NonBlockingLockShared,
+        false => FlockOperation::LockShared,
+    };
+    hold_with(dir, File::open(dir)?, operation, usable)
+}
+
 fn hold_opened(dir: &Path, file: File) -> io::Result<()> {
-    rustix::fs::flock(&file, FlockOperation::LockShared)?;
-    let (held, now) = (file.metadata()?, dir.symlink_metadata()?);
-    if (held.dev(), held.ino()) != (now.dev(), now.ino()) {
-        return Err(io::ErrorKind::NotFound.into());
+    hold_with(dir, file, FlockOperation::LockShared, || true)
+}
+
+fn hold_with(
+    dir: &Path,
+    file: File,
+    operation: FlockOperation,
+    usable: impl Fn() -> bool,
+) -> io::Result<()> {
+    rustix::fs::flock(&file, operation)?;
+    let same = || -> io::Result<bool> {
+        let (held, now) = (file.metadata()?, dir.symlink_metadata()?);
+        Ok((held.dev(), held.ino()) == (now.dev(), now.ino()))
+    };
+    let checked = match same() {
+        Ok(true) if usable() => Ok(()),
+        Ok(_) => Err(io::ErrorKind::NotFound.into()),
+        Err(err) => Err(err),
+    };
+    if checked.is_err() {
+        // Closing it is not enough, see [store_lock].
+        let _ = rustix::fs::flock(&file, FlockOperation::Unlock);
+        return checked;
     }
     HELD.lock()
         .unwrap_or_else(PoisonError::into_inner)
         .push((dir.to_owned(), file));
     Ok(())
+}
+
+/// Stop holding `dir`, as if this process had ended.
+#[cfg(test)]
+pub(crate) fn forget_held(dir: &Path) {
+    let mut held = HELD.lock().unwrap_or_else(PoisonError::into_inner);
+    held.retain(|(held, file)| {
+        let other = held != dir;
+        if !other {
+            rustix::fs::flock(file, FlockOperation::Unlock).unwrap();
+        }
+        other
+    });
 }
 
 /// The prefixes this process holds. Before it execs a program, a CLI can
@@ -136,15 +178,20 @@ pub fn hold_prefixes(dirs: &[PathBuf]) -> io::Result<()> {
 /// child would keep it for a moment, and the next collection step, which
 /// never waits, would take the store or the prefix for busy.
 pub(crate) fn store_lock(root: &Path, operation: FlockOperation) -> io::Result<FileLock> {
-    let file = File::options()
+    let file = store_lock_file(root)?;
+    rustix::fs::flock(&file, operation)?;
+    Ok(FileLock::held(file))
+}
+
+/// The file of [store_lock], not locked yet.
+pub(crate) fn store_lock_file(root: &Path) -> io::Result<File> {
+    File::options()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
         .mode(0o600)
-        .open(root.join("gc.lock"))?;
-    rustix::fs::flock(&file, operation)?;
-    Ok(FileLock::held(file))
+        .open(root.join("gc.lock"))
 }
 
 fn roots_dir(root: &Path) -> Result<PathBuf> {
@@ -218,7 +265,21 @@ fn record(root: &Path, link: &Path) -> Result<()> {
 }
 
 fn read_marker(dir: &Path) -> Option<Marker> {
-    serde_json::from_slice(&fs::read(dir.join(MARKER)).ok()?).ok()
+    let mut marker: Marker = serde_json::from_slice(&fs::read(dir.join(MARKER)).ok()?).ok()?;
+    // jdix 1.6.0 and earlier wrote the program that `run` started.
+    marker.path = output_of(dir, marker.path);
+    Some(marker)
+}
+
+/// The output in the prefix `dir` that `path` is or is in. A development shell is the
+/// whole prefix.
+pub(crate) fn output_of(dir: &Path, path: PathBuf) -> PathBuf {
+    let outputs = dir.join("r");
+    let name = path.strip_prefix(&outputs).ok();
+    match name.and_then(|path| path.iter().next()) {
+        Some(name) => outputs.join(name),
+        None => path,
+    }
 }
 
 /// Whether this version relocated what is in the kept prefix `dir`.
@@ -516,6 +577,19 @@ pub fn garbage(root: &Path) -> Result<Vec<Garbage>> {
     Ok(garbage)
 }
 
+/// A free name under `root` for what was called `name`. [sweep_detached] deletes what has
+/// such a name, unless it is locked.
+pub(crate) fn detached_name(root: &Path, name: &str) -> PathBuf {
+    let pid = std::process::id();
+    loop {
+        let seq = DETACH_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = root.join(format!("{DETACHED_PREFIX}{name}-{pid}-{seq}"));
+        if candidate.symlink_metadata().is_err() {
+            return candidate;
+        }
+    }
+}
+
 /// Detach `dir` to a unique hidden sibling name under `root`, then unlink its
 /// marker. Must be called while holding the exclusive store lock and an
 /// exclusive lock on `dir`. Because the rename runs before unlinking the marker,
@@ -527,14 +601,7 @@ pub(crate) fn detach_prefix(root: &Path, dir: &Path) -> io::Result<Option<PathBu
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "prefix".to_owned());
-    let pid = std::process::id();
-    let detached = loop {
-        let seq = DETACH_SEQ.fetch_add(1, Ordering::Relaxed);
-        let candidate = root.join(format!("{DETACHED_PREFIX}{name}-{pid}-{seq}"));
-        if candidate.symlink_metadata().is_err() {
-            break candidate;
-        }
-    };
+    let detached = detached_name(root, &name);
     match fs::rename(dir, &detached) {
         Ok(()) => {}
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -905,27 +972,88 @@ fn read_runtime_json(path: &Path) -> io::Result<serde_json::Value> {
         .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
 }
 
-fn collect_narinfo_store_paths(
-    narinfos: &serde_json::Map<String, serde_json::Value>,
-    out: &mut BTreeSet<String>,
-) {
-    for body in narinfos.values() {
-        let Some(text) = body.as_str() else {
-            continue;
-        };
-        for line in text.lines() {
-            if let Some(store_path) = line.strip_prefix("StorePath:") {
-                let store_path = store_path.trim();
-                if !store_path.is_empty() {
-                    out.insert(store_path.to_owned());
-                }
-                break;
-            }
-        }
+/// What a record needs from `<root>/runtime/store`, by full store path.
+enum Needs {
+    /// Captured devenv metadata, or a local build with a store of its own.
+    Nothing,
+    /// A substituted package.
+    Package {
+        root: String,
+        prefix: Option<String>,
+        objects: BTreeSet<String>,
+    },
+    /// The receipt of a development shell.
+    Shell {
+        drv_path: String,
+        objects: BTreeSet<String>,
+    },
+    /// A local build that uses signed objects of the shared store.
+    Local(realise::Shared),
+}
+
+fn unknown_form() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        "unrecognized runtime receipt format",
+    )
+}
+
+/// The text of a field that can be missing, but has no other form.
+fn text(record: &serde_json::Value, field: &str) -> io::Result<Option<String>> {
+    match record.get(field) {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(value) => Ok(Some(value.as_str().ok_or_else(unknown_form)?.to_owned())),
     }
 }
 
-fn live_runtime_store_roots(root: &Path, runtime_dir: &Path) -> io::Result<BTreeSet<String>> {
+/// [Needs] of a record. [io::ErrorKind::InvalidData] if nobody can tell, because it is
+/// damaged or of an unknown form.
+fn read_needs(path: &Path) -> io::Result<Needs> {
+    let record = read_runtime_json(path)?;
+    let has = |field| record.get(field).is_some();
+    if has("root") && has("narinfos") {
+        return Ok(Needs::Package {
+            root: text(&record, "root")?.ok_or_else(unknown_form)?,
+            prefix: text(&record, "prefix")?,
+            objects: narinfo_store_paths(&record["narinfos"])?,
+        });
+    }
+    if let Some(receipt) = record.get("receipt") {
+        return Ok(Needs::Shell {
+            drv_path: text(receipt, "drv_path")?.ok_or_else(unknown_form)?,
+            objects: narinfo_store_paths(receipt.get("narinfos").ok_or_else(unknown_form)?)?,
+        });
+    }
+    if has("pin") {
+        let record: realise::Local = serde_json::from_value(record)?;
+        return Ok(record.shared.map_or(Needs::Nothing, Needs::Local));
+    }
+    match crate::devenv::is_capture(record) {
+        true => Ok(Needs::Nothing),
+        false => Err(unknown_form()),
+    }
+}
+
+fn narinfo_store_paths(narinfos: &serde_json::Value) -> io::Result<BTreeSet<String>> {
+    let mut paths = BTreeSet::new();
+    for body in narinfos.as_object().ok_or_else(unknown_form)?.values() {
+        let mut lines = body.as_str().ok_or_else(unknown_form)?.lines();
+        if let Some(path) = lines.find_map(|line| line.strip_prefix("StorePath:")) {
+            paths.insert(path.trim().to_owned());
+        }
+    }
+    paths.remove("");
+    Ok(paths)
+}
+
+/// The objects in `<root>/runtime/store` that the records of live prefixes name. Nobody
+/// knows which ones a record names that is damaged or of an unknown form, so with one
+/// these are all objects, and `unclear` says which record it is.
+fn live_runtime_store_roots(
+    root: &Path,
+    runtime_dir: &Path,
+    unclear: &mut Option<String>,
+) -> io::Result<BTreeSet<String>> {
     // Acquire the prefix-store lock non-blockingly so holding `<root>/runtime`
     // exclusively never stalls behind a concurrent `store gc` or prefix lock.
     let _store = store_lock(root, FlockOperation::NonBlockingLockShared)?;
@@ -940,83 +1068,83 @@ fn live_runtime_store_roots(root: &Path, runtime_dir: &Path) -> io::Result<BTree
         }
     }
 
-    let mut live_roots = BTreeSet::new();
-    let mut stale_devshell_receipts: Vec<PathBuf> = Vec::new();
+    let mut records = Vec::new();
     for entry in fs::read_dir(runtime_dir)? {
         let entry = entry?;
         let path = entry.path();
         if path.extension().and_then(|e| e.to_str()) != Some("json") {
             continue;
         }
-        let value = read_runtime_json(&path)?;
-        let Some(obj) = value.as_object() else {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "unexpected runtime receipt JSON",
-            ));
-        };
-        if let (Some(root_path), Some(narinfos)) = (
-            obj.get("root").and_then(|v| v.as_str()),
-            obj.get("narinfos").and_then(|v| v.as_object()),
-        ) {
-            let is_live = match obj.get("prefix").and_then(|v| v.as_str()) {
-                Some(id) => live_prefix_ids.contains(id),
-                None => live_logical_paths.contains(root_path),
-            };
-            if is_live {
-                collect_narinfo_store_paths(narinfos, &mut live_roots);
+        match read_needs(&path) {
+            Ok(needs) => records.push((path, needs)),
+            Err(err) if err.kind() == io::ErrorKind::InvalidData => {
+                *unclear = Some(format!("{}: {err}", path.display()));
             }
-        } else if let Some(receipt) = obj.get("receipt").and_then(|v| v.as_object())
-            && let (Some(drv_path), Some(narinfos)) = (
-                receipt.get("drv_path").and_then(|v| v.as_str()),
-                receipt.get("narinfos").and_then(|v| v.as_object()),
-            )
-        {
-            let capture_key = hex::encode(Sha256::digest(format!("devenv-v2:{drv_path}")));
-            let capture_path = runtime_dir.join(format!("{capture_key}.json"));
-            let is_live = match read_runtime_json(&capture_path) {
-                Ok(captured) => captured
-                    .get("prefix")
-                    .and_then(|v| v.as_str())
-                    .is_some_and(|id| live_prefix_ids.contains(id)),
-                Err(err) if err.kind() == io::ErrorKind::NotFound => false,
-                Err(err) => return Err(err),
-            };
-            if is_live {
-                collect_narinfo_store_paths(narinfos, &mut live_roots);
-            } else {
-                // `dev_shell_plan` fails closed if a saved `DevShellReceipt`
-                // references objects missing from `runtime/store`, so retire
-                // the orphaned receipt (and its stale capture record) once its
-                // capture prefix is gone so the next shell entry substitutes
-                // cleanly instead of failing.
-                stale_devshell_receipts.push(path);
-                stale_devshell_receipts.push(capture_path);
-            }
-        } else if let Some(shared) = obj.get("shared").filter(|_| obj.contains_key("pin")) {
-            // A local build that uses signed objects of the shared store.
-            let shared: realise::Shared = serde_json::from_value(shared.clone())?;
-            let live = shared.is_live(root);
-            if live.map_err(|err| io::Error::other(err.to_string()))? {
-                live_roots.extend(shared.objects);
-            } else if shared.build.starts_with(crate::old_builds::SHELL) {
-                // The name of this record isn't known when the directory is deleted. If it
-                // stays, it keeps no object, and the next collection tries again.
-                let _ = fs::remove_file(&path);
-            }
-        } else if obj.contains_key("env") && obj.contains_key("prefix") || obj.contains_key("pin") {
-            // Captured devenv metadata, or a local build with a store of its
-            // own; does not own objects in runtime/store directly.
-        } else {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "unrecognized runtime receipt format",
-            ));
+            Err(err) => return Err(err),
         }
     }
 
-    // Only retire orphaned devshell receipts after every receipt in
-    // `runtime_dir` validated cleanly.
+    if unclear.is_some() {
+        let names = fs::read_dir(runtime_dir.join("store"))?;
+        return names
+            .map(|entry| Ok(entry?.file_name().to_string_lossy().into_owned()))
+            .collect();
+    }
+
+    let mut live_roots = BTreeSet::new();
+    let mut stale_devshell_receipts: Vec<PathBuf> = Vec::new();
+    for (path, needs) in records {
+        match needs {
+            Needs::Nothing => {}
+            Needs::Package {
+                root,
+                prefix,
+                objects,
+            } => {
+                let is_live = match prefix {
+                    Some(id) => live_prefix_ids.contains(&id),
+                    None => live_logical_paths.contains(&root),
+                };
+                if is_live {
+                    live_roots.extend(objects);
+                }
+            }
+            Needs::Shell { drv_path, objects } => {
+                let capture_key = hex::encode(Sha256::digest(format!("devenv-v2:{drv_path}")));
+                let capture_path = runtime_dir.join(format!("{capture_key}.json"));
+                let is_live = match read_runtime_json(&capture_path) {
+                    Ok(captured) => {
+                        text(&captured, "prefix")?.is_some_and(|id| live_prefix_ids.contains(&id))
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => false,
+                    Err(err) => return Err(err),
+                };
+                if is_live {
+                    live_roots.extend(objects);
+                } else {
+                    // `dev_shell_plan` fails closed if a saved `DevShellReceipt`
+                    // references objects missing from `runtime/store`, so retire
+                    // the orphaned receipt (and its stale capture record) once its
+                    // capture prefix is gone so the next shell entry substitutes
+                    // cleanly instead of failing.
+                    stale_devshell_receipts.push(path);
+                    stale_devshell_receipts.push(capture_path);
+                }
+            }
+            Needs::Local(shared) => {
+                let live = shared.is_live(root);
+                if live.map_err(|err| io::Error::other(err.to_string()))? {
+                    live_roots.extend(shared.objects);
+                } else if shared.build.starts_with(crate::old_builds::SHELL) {
+                    // The name of this record isn't known when the directory is deleted. If
+                    // it stays, it keeps no object, and the next collection tries again.
+                    let _ = fs::remove_file(&path);
+                }
+            }
+        }
+    }
+
+    // Every record in `runtime_dir` is known here.
     for stale in stale_devshell_receipts {
         match fs::remove_file(&stale) {
             Ok(()) => {}
@@ -1040,16 +1168,17 @@ pub fn auto_gc_store(
     policy: &AutoGcPolicy,
     force_interval: bool,
 ) -> Result<jdix_store::gc::AutoGcReport> {
-    auto_gc_store_with(root, policy, force_interval, |_| {})
+    auto_gc_store_with(root, policy, force_interval, |_| {}, None)
 }
 
-/// [auto_gc_store], which tells `left` why it could not remove the metadata of
-/// the objects that are gone.
+/// [auto_gc_store], which tells `warn` why it could not remove the metadata of
+/// the objects that are gone, or why it keeps all objects.
 pub(crate) fn auto_gc_store_with(
     root: &Path,
     policy: &AutoGcPolicy,
     force_interval: bool,
-    left: impl FnOnce(&Error),
+    warn: impl Fn(&str),
+    patience: Option<&crate::waiting::Patience<'_>>,
 ) -> Result<jdix_store::gc::AutoGcReport> {
     if !policy.enabled {
         return Ok(jdix_store::gc::AutoGcReport {
@@ -1062,27 +1191,17 @@ pub(crate) fn auto_gc_store_with(
     if !runtime_store.is_dir() {
         return Ok(jdix_store::gc::AutoGcReport::default());
     }
-    let runtime_lock = match File::options()
-        .read(true)
-        .custom_flags((rustix::fs::OFlags::DIRECTORY | rustix::fs::OFlags::NOFOLLOW).bits() as i32)
-        .open(&runtime_dir)
-    {
-        Ok(file) => file,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+    let runtime = match crate::realise::Runtime::lock_within(root, patience) {
+        Err(_) if !runtime_dir.is_dir() => {
             return Ok(jdix_store::gc::AutoGcReport::default());
         }
-        Err(err) => return Err(err.into()),
+        runtime => runtime?,
     };
-    let _runtime = match rustix::fs::flock(&runtime_lock, FlockOperation::NonBlockingLockExclusive)
-    {
-        Ok(()) => FileLock::held(runtime_lock),
-        Err(rustix::io::Errno::WOULDBLOCK) => {
-            return Ok(jdix_store::gc::AutoGcReport {
-                skipped_busy: true,
-                ..jdix_store::gc::AutoGcReport::default()
-            });
-        }
-        Err(err) => return Err(io::Error::from(err).into()),
+    let Some(_runtime) = runtime else {
+        return Ok(jdix_store::gc::AutoGcReport {
+            skipped_busy: true,
+            ..jdix_store::gc::AutoGcReport::default()
+        });
     };
 
     let store_policy = jdix_store::gc::AutoGcPolicy {
@@ -1100,14 +1219,22 @@ pub(crate) fn auto_gc_store_with(
         max_free: policy.max_free,
         max_deletions: policy.max_deletions,
     };
+    let mut unclear = None;
     let report = jdix_store::gc::auto_collect_garbage(&runtime_store, &store_policy, || {
-        live_runtime_store_roots(root, &runtime_dir)
+        live_runtime_store_roots(root, &runtime_dir, &mut unclear)
     })?;
+    if let Some(unclear) = unclear {
+        warn(&format!(
+            "not deleting unused store objects, as nobody can tell which ones a record needs that is damaged or from a newer jdix. It can be deleted, which only costs checking or building again: {unclear}"
+        ));
+    }
     if !report.skipped_throttled && !report.skipped_busy {
         // These files are small. One that can't be removed must not keep the
         // collection from freeing anything next time.
         if let Err(err) = crate::narinfos::Narinfos::new(root).prune() {
-            left(&err);
+            warn(&format!(
+                "could not remove the signed metadata of deleted store objects: {err}"
+            ));
         }
     }
     Ok(report)
@@ -1888,6 +2015,21 @@ mod tests {
             max_free: 0,
             max_deletions: 64,
         };
+        // A damaged record can be about any object or capture.
+        for (name, text) in [("unknown", ""), (dead_name, "{\"receipt\"")] {
+            let damaged = runtime_dir.join(format!("{name}.json"));
+            fs::write(&damaged, text).unwrap();
+            let warned = std::cell::RefCell::new(Vec::new());
+            let warn = |message: &str| warned.borrow_mut().push(message.to_owned());
+            let report = auto_gc_store_with(&root, &policy, true, warn, None).unwrap();
+            assert_eq!(report.deleted, 0);
+            assert!(dead_obj.exists() && dead_receipt.exists() && dead_capture.exists());
+            let warned = warned.into_inner();
+            assert_eq!(warned.len(), 1);
+            assert!(warned[0].contains(&*damaged.to_string_lossy()));
+            fs::remove_file(&damaged).unwrap();
+        }
+
         let report = auto_gc_store(&root, &policy, true).unwrap();
         assert_eq!(report.deleted, 1);
         assert!(!dead_obj.exists());
