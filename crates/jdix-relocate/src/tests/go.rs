@@ -1,7 +1,8 @@
 //! The compiled packages of Go 1.16 to 1.19, built from the layout of their
 //! object files, with no compiler output.
-use super::archive::{ROOT, source};
-use super::gnu_archive::{elf, refused};
+use super::archive::{ROOT, member, source};
+use super::bitcode;
+use super::gnu_archive::{elf, gnu, refused};
 use super::large::{object_with, relocated};
 use super::{Paths, Report, binary, private};
 use crate::tree;
@@ -469,6 +470,39 @@ fn an_empty_go_name_can_start_anywhere() {
         package.ranges = vec![(u32::MAX as usize, 0)];
         accepted(&package);
     }
+}
+
+#[test]
+fn each_kind_of_archive_has_its_own_reader() {
+    let package = Package::mime(19);
+    accepted(&package);
+    let prefix = private();
+    let paths = Paths::new(prefix.path(), &[source()]).unwrap();
+    let mut library = gnu(&[("a.o", bitcode::object()), ("b.o", elf(ROOT, b"code"))]);
+    let mut report = Report::default();
+    binary::rewrite(&mut library, &paths, &mut report).unwrap();
+    assert_eq!(report.archives_changed, 1);
+    for width in [7, 8] {
+        assert!(!bitcode::holds(&library, &ROOT[11..], width));
+    }
+
+    // Neither reader takes what belongs to the other one.
+    let mut mixed = package.clone();
+    mixed.members = vec![("_x001.o", bitcode::object())];
+    refused("bitcode in a Go package", mixed.bytes());
+    refused(
+        "a Go package in a library",
+        gnu(&[("a.o", bitcode::object()), ("mime.o", package.bytes())]),
+    );
+    let go = package.bytes();
+    let start = go.windows(10).rposition(|w| w == b"go object ").unwrap();
+    refused(
+        "a Go object in a library",
+        gnu(&[("a.o", bitcode::object()), ("_go_.o", go[start..].to_vec())]),
+    );
+    let mut bsd = b"!<arch>\n".to_vec();
+    member(&mut bsd, b"a.o", &bitcode::object());
+    refused("bitcode in a BSD archive", bsd);
 }
 
 #[test]

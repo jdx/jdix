@@ -1,0 +1,581 @@
+//! LLVM bitcode in static archives, written from the published description of
+//! the format, with no compiler output.
+use super::archive::{ROOT, source};
+use super::gnu_archive::{elf, gnu, refused};
+use super::large::{object_with, relocated};
+use super::{Paths, Report, Temp, binary, private, private_prefix};
+use crate::tree;
+use proptest::prelude::*;
+use std::io::ErrorKind;
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+
+#[derive(Default)]
+struct Bits {
+    bytes: Vec<u8>,
+    len: usize,
+}
+
+impl Bits {
+    fn fixed(&mut self, width: usize, value: u64) {
+        for bit in 0..width {
+            if self.len.is_multiple_of(8) {
+                self.bytes.push(0);
+            }
+            *self.bytes.last_mut().unwrap() |= ((value >> bit & 1) as u8) << (self.len % 8);
+            self.len += 1;
+        }
+    }
+
+    fn variable(&mut self, width: usize, mut value: u64) {
+        let more = 1 << (width - 1);
+        while value >= more {
+            self.fixed(width, value & (more - 1) | more);
+            value >>= width - 1;
+        }
+        self.fixed(width, value);
+    }
+
+    fn align(&mut self) {
+        self.fixed(self.len.next_multiple_of(32) - self.len, 0);
+    }
+
+    /// A block inside one whose codes have `outer` bits. Its own have four.
+    fn block(&mut self, outer: usize, id: u64, fill: impl FnOnce(&mut Self)) {
+        self.fixed(outer, 1);
+        self.variable(8, id);
+        self.variable(4, 4);
+        self.align();
+        let start = self.bytes.len();
+        self.fixed(32, 0);
+        fill(self);
+        self.fixed(4, 0);
+        self.align();
+        let words = (self.bytes.len() - start - 4) as u32 / 4;
+        self.bytes[start..start + 4].copy_from_slice(&words.to_le_bytes());
+    }
+
+    /// A record without a definition.
+    fn record(&mut self, code: u64, values: &[u64]) {
+        self.fixed(4, 3);
+        self.variable(6, code);
+        self.variable(6, values.len() as u64);
+        for value in values {
+            self.variable(6, *value);
+        }
+    }
+
+    /// Define a record: its code and fields as (kind, width).
+    fn define(&mut self, code: u64, fields: &[(u64, Option<u64>)]) {
+        self.fixed(4, 2);
+        self.variable(5, 1 + fields.len() as u64);
+        self.fixed(1, 1);
+        self.variable(8, code);
+        for (kind, width) in fields {
+            self.fixed(1, 0);
+            self.fixed(3, *kind);
+            if let Some(width) = width {
+                self.variable(5, *width);
+            }
+        }
+    }
+
+    fn bytes(&mut self, bytes: &[u8]) {
+        self.variable(6, bytes.len() as u64);
+        self.align();
+        for byte in bytes {
+            self.fixed(8, (*byte).into());
+        }
+        self.align();
+    }
+
+    /// The strings of debug information, with definition 4.
+    fn strings(&mut self, strings: &[String]) {
+        self.define(35, &[(2, Some(6)), (2, Some(6)), (5, None)]);
+        let mut sizes = Self::default();
+        for string in strings {
+            sizes.variable(6, string.len() as u64);
+        }
+        sizes.align();
+        self.fixed(4, 4);
+        self.variable(6, strings.len() as u64);
+        self.variable(6, sizes.bytes.len() as u64);
+        self.bytes(&[&sizes.bytes, strings.concat().as_bytes()].concat());
+    }
+}
+
+/// How a string is stored.
+#[derive(Clone, Copy, Debug)]
+enum As {
+    /// Eight or seven bits a character.
+    Fixed(u64),
+    /// In a record without a definition.
+    Groups,
+    /// In numbers of this many bytes, each on its own or as an array.
+    Integers(usize),
+    Array(usize),
+}
+
+#[derive(Clone, Debug, Default)]
+struct Module {
+    constants: Vec<(As, Vec<u8>)>,
+    /// Constants of a function.
+    local: Vec<(As, Vec<u8>)>,
+    debug: Vec<String>,
+    /// Debug information of a function.
+    local_debug: Vec<String>,
+    /// Records of the module: code and text.
+    records: Vec<(u64, String)>,
+    names: String,
+}
+
+impl Module {
+    fn string(encoding: As, text: &str) -> Self {
+        Self {
+            constants: vec![(As::Fixed(7), b"x".to_vec()), (encoding, text.into())],
+            ..Self::default()
+        }
+    }
+
+    fn constants(bits: &mut Bits, constants: &[(As, Vec<u8>)]) {
+        for (encoding, text) in constants {
+            let number = |bytes: &[u8]| {
+                let mut number = [0; 8];
+                number[..bytes.len()].copy_from_slice(bytes);
+                u64::from_le_bytes(number)
+            };
+            match *encoding {
+                As::Fixed(width) => {
+                    // Definition 4 has eight bits, and 5 has seven.
+                    bits.fixed(4, 12 - width);
+                    bits.variable(6, text.len() as u64);
+                    for byte in text {
+                        bits.fixed(width as usize, (*byte).into());
+                    }
+                }
+                As::Groups => {
+                    let text: Vec<_> = text.iter().map(|byte| (*byte).into()).collect();
+                    bits.record(9, &text);
+                }
+                As::Integers(size) => {
+                    for part in text.chunks(size) {
+                        bits.record(4, &[number(part) << 1]);
+                    }
+                }
+                As::Array(size) => {
+                    let parts: Vec<_> = text.chunks(size).map(number).collect();
+                    bits.record(22, &parts);
+                }
+            }
+        }
+    }
+
+    fn bytes(&self) -> Vec<u8> {
+        let mut bits = Bits::default();
+        bits.fixed(32, 0xdec0_4342);
+        bits.block(2, 13, |bits| bits.record(1, &[76, 76, 86, 77]));
+        bits.block(2, 8, |bits| {
+            bits.record(1, &[2]);
+            bits.block(4, 0, |bits| {
+                bits.record(1, &[11]);
+                bits.define(8, &[(3, None), (1, Some(8))]);
+                bits.define(9, &[(3, None), (1, Some(7))]);
+            });
+            for (code, text) in &self.records {
+                let text: Vec<_> = text.bytes().map(u64::from).collect();
+                bits.record(*code, &text);
+            }
+            bits.block(4, 11, |bits| Self::constants(bits, &self.constants));
+            bits.block(4, 15, |bits| bits.strings(&self.debug));
+            bits.block(4, 12, |bits| {
+                bits.block(4, 11, |bits| Self::constants(bits, &self.local));
+                bits.block(4, 15, |bits| bits.strings(&self.local_debug));
+            });
+        });
+        bits.block(2, 23, |bits| {
+            bits.define(1, &[(5, None)]);
+            bits.fixed(4, 4);
+            bits.bytes(self.names.as_bytes());
+        });
+        bits.bytes
+    }
+
+    /// With a store path that a search for bytes finds.
+    fn visible(mut self) -> Self {
+        self.debug.push(format!("{ROOT}/include/a.h"));
+        self
+    }
+
+    fn map(&self, new: &dyn Fn(&[u8]) -> Vec<u8>) -> Self {
+        let mut module = self.clone();
+        for (_, text) in module.constants.iter_mut().chain(&mut module.local) {
+            *text = new(text);
+        }
+        for text in module.debug.iter_mut().chain(&mut module.local_debug) {
+            *text = String::from_utf8(new(text.as_bytes())).unwrap();
+        }
+        module
+    }
+}
+
+/// Bitcode with one path that a search for bytes finds and one it doesn't.
+pub(super) fn object() -> Vec<u8> {
+    Module::string(As::Fixed(7), ROOT).visible().bytes()
+}
+
+/// The bits of `bytes`, each with `width`.
+fn bits_of(bytes: &[u8], width: usize) -> Vec<u8> {
+    let bits = bytes
+        .iter()
+        .flat_map(|b| (0..width).map(move |i| b >> i & 1));
+    bits.collect()
+}
+
+/// Whether `text` is at any bit of `bytes`, with `width` bits a character.
+pub(super) fn holds(bytes: &[u8], text: &str, width: usize) -> bool {
+    let text = bits_of(text.as_bytes(), width);
+    memchr::memmem::find(&bits_of(bytes, 8), &text).is_some()
+}
+
+fn rewritten(prefix: &Path, bytes: &[u8]) -> std::io::Result<Vec<u8>> {
+    let paths = Paths::new(prefix, &[source()]).unwrap();
+    let mut new = bytes.to_vec();
+    let mut report = Report::default();
+    let result = binary::rewrite(&mut new, &paths, &mut report);
+    if result.is_err() {
+        assert!(new == bytes, "a refused archive changed");
+    }
+    result?;
+    assert_eq!(report.archives_changed, 1);
+    Ok(new)
+}
+
+/// Relocate archives of `module`, and expect it with the new paths.
+fn accepted(module: &Module) {
+    accepted_in(&private(), module);
+}
+
+fn accepted_in(prefix: &Temp, module: &Module) {
+    let paths = Paths::new(prefix.path(), &[source()]).unwrap();
+    let new = |bytes: &[u8]| {
+        let mut bytes = bytes.to_vec();
+        paths.rewrite(&mut bytes).unwrap();
+        bytes
+    };
+    let (old, expected) = (module.bytes(), module.map(&new).bytes());
+    let code = elf(ROOT, b"code");
+    let archive = |module: Vec<u8>, code: Vec<u8>| {
+        // LLVM pads nothing, and a member can start at any even byte.
+        let other = Module::string(As::Fixed(8), "none").bytes();
+        gnu(&[("a.o", module), ("other.o", other), ("code.o", code)])
+    };
+    let changed = rewritten(prefix.path(), &archive(old, code.clone())).unwrap();
+    assert!(changed == archive(expected, new(&code)), "{module:?}");
+    for width in [7, 8] {
+        assert!(!holds(&changed, &ROOT[11..], width));
+    }
+}
+
+#[test]
+fn bitcode_strings_relocate_at_every_bit() {
+    let text = format!("'--prefix={ROOT}' '--libdir={ROOT}/lib:{ROOT}'");
+    for encoding in [As::Fixed(7), As::Fixed(8)] {
+        for before in 0..8 {
+            let mut module = Module::string(encoding, &text);
+            module.constants[0].1 = vec![b'x'; before];
+            accepted(&module);
+            accepted(&module.clone().visible());
+            module.local = std::mem::take(&mut module.constants);
+            accepted(&module);
+        }
+    }
+    // The strings of debug information have nothing between them.
+    let debug = [ROOT, "x", "", ROOT, "/include/b.h"].map(String::from);
+    accepted(&Module {
+        debug: debug.to_vec(),
+        local_debug: debug.to_vec(),
+        ..Module::default()
+    });
+}
+
+#[test]
+fn bitcode_names_a_path_outside_the_closure_like_other_files() {
+    let gone = "/nix/store/11111111111111111111111111111111-gone/lib";
+    let module = Module::string(As::Fixed(7), gone).visible();
+    let prefix = private();
+    let new = rewritten(prefix.path(), &gnu(&[("a.o", module.bytes())])).unwrap();
+    for width in [7, 8] {
+        assert!(!holds(&new, &gone[..43], width));
+    }
+}
+
+#[test]
+fn bitcode_refuses_a_path_in_any_other_place() {
+    let refused = |case: &str, module: &Module| {
+        refused(case, gnu(&[("a.o", module.clone().visible().bytes())]));
+    };
+    let hash = &ROOT[11..43];
+    let part = "829wdfzh7bhnay6g998pwq915dkfdlgb";
+    let other = format!("/nix/store/{part}-x");
+    for (encoding, text) in [
+        (As::Groups, ROOT),
+        // Without the directory, no search finds these.
+        (As::Fixed(7), hash),
+        (As::Fixed(8), hash),
+        (As::Groups, hash),
+    ] {
+        let case = format!("{encoding:?} {text}");
+        refused(&case, &Module::string(encoding, text));
+    }
+    // Parts that the compiler copied.
+    for size in [4, 8] {
+        for start in 0..8 {
+            for encoding in [As::Integers(size), As::Array(size), As::Array(1)] {
+                let mut module = Module::string(As::Fixed(7), &other);
+                module
+                    .constants
+                    .push((encoding, part[start..start + 12].into()));
+                refused(&format!("{encoding:?} from {start}"), &module);
+                module.local.push(module.constants.pop().unwrap());
+                refused(&format!("local {encoding:?} from {start}"), &module);
+            }
+        }
+    }
+    // The triple, the assembly, a section and the name of the source.
+    for code in [2, 4, 5, 16] {
+        let mut module = Module::default();
+        module.records.push((code, ROOT.into()));
+        refused(&format!("record {code}"), &module);
+    }
+    let mut module = Module::default();
+    module.records.push((17, "hash".into()));
+    refused("a hash of the module", &module);
+    let module = Module {
+        names: format!("main{ROOT}"),
+        ..Module::default()
+    };
+    refused("a symbol's name", &module);
+}
+
+#[test]
+fn bitcode_refuses_what_it_cannot_read() {
+    let good = Module::string(As::Fixed(7), ROOT).visible().bytes();
+    let refused = |case: &str, bytes: Vec<u8>| refused(case, gnu(&[("a.o", bytes)]));
+    for len in (4..good.len()).step_by(4) {
+        // Long enough for the visible path of the other member to count.
+        let bytes = gnu(&[("a.o", good[..len].to_vec()), ("b.o", elf(ROOT, b""))]);
+        let whole = [7, 8]
+            .iter()
+            .any(|width| holds(&good[..len], &ROOT[..44], *width));
+        let result = rewritten(private().path(), &bytes);
+        // Without the last block, the rest is a file that ends after a module.
+        let complete = len == good.len() - 16;
+        assert_eq!(result.is_err(), whole && !complete, "cut at {len}");
+    }
+    refused("more", [&good[..], &[0; 4]].concat());
+    // The wrapper that names where the bitcode is.
+    let size = good.len() as u32;
+    let wrapper = [0x0b17_c0de, 0, 20, size, 7].map(u32::to_le_bytes).concat();
+    refused("wrapped", [&wrapper[..], &good].concat());
+
+    // Definitions that say more than their bits can hold.
+    let block = |fill: &dyn Fn(&mut Bits)| {
+        let mut bits = Bits::default();
+        bits.fixed(32, 0xdec0_4342);
+        bits.block(2, 8, |bits| {
+            bits.block(4, 15, |bits| bits.strings(&[format!("{ROOT}/a")]));
+            fill(bits);
+        });
+        bits.bytes
+    };
+    let huge = u64::from(u32::MAX);
+    refused(
+        "elements without bits",
+        block(&|bits| {
+            bits.define(9, &[(3, None), (1, Some(0))]);
+            bits.fixed(4, 4);
+            bits.variable(6, huge);
+        }),
+    );
+    refused(
+        "a long array",
+        block(&|bits| {
+            bits.define(9, &[(3, None), (1, Some(7))]);
+            bits.fixed(4, 4);
+            bits.variable(6, u64::MAX);
+        }),
+    );
+    refused(
+        "long bytes",
+        block(&|bits| {
+            bits.define(9, &[(5, None)]);
+            bits.fixed(4, 4);
+            bits.variable(6, u64::MAX);
+        }),
+    );
+    refused(
+        "many values",
+        block(&|bits| {
+            bits.fixed(4, 3);
+            bits.variable(6, 1);
+            bits.variable(6, u64::MAX);
+        }),
+    );
+    refused(
+        "many fields",
+        block(&|bits| bits.define(9, &[(4, None); 64])),
+    );
+    refused(
+        "a wide field",
+        block(&|bits| bits.define(9, &[(1, Some(65))])),
+    );
+    refused(
+        "a narrow field",
+        block(&|bits| bits.define(9, &[(2, Some(1))])),
+    );
+    refused(
+        "an unknown field",
+        block(&|bits| bits.define(9, &[(6, None)])),
+    );
+    refused("no definition", block(&|bits| bits.fixed(4, 9)));
+    refused(
+        "many definitions",
+        block(&|bits| {
+            bits.block(4, 0, |bits| {
+                bits.record(1, &[15]);
+                (0..257).for_each(|_| bits.define(9, &[(4, None)]));
+            });
+        }),
+    );
+    refused(
+        "many definitions in a block",
+        block(&|bits| (0..257).for_each(|_| bits.define(9, &[(4, None)]))),
+    );
+    refused(
+        "definitions for many kinds of blocks",
+        block(&|bits| {
+            bits.block(4, 0, |bits| {
+                for kind in 0..258 {
+                    bits.record(1, &[1000 + kind]);
+                    bits.define(9, &[(4, None)]);
+                }
+            });
+        }),
+    );
+    refused(
+        "a definition for no block",
+        block(&|bits| {
+            bits.block(4, 0, |bits| bits.define(9, &[(4, None)]));
+        }),
+    );
+    refused(
+        "deep",
+        block(&|bits| {
+            fn nest(bits: &mut Bits, depth: usize) {
+                if depth != 0 {
+                    bits.block(4, 12, |bits| nest(bits, depth - 1));
+                }
+            }
+            nest(bits, 40);
+        }),
+    );
+}
+
+#[test]
+fn bitcode_takes_a_prefix_as_long_as_other_files_do() {
+    let longest = crate::paths::MAX_PREFIX_LEN;
+    for len in [20, 40, 41, longest] {
+        accepted_in(
+            &private_prefix(len),
+            &Module::string(As::Fixed(7), ROOT).visible(),
+        );
+    }
+}
+
+#[test]
+fn bitcode_with_seven_bits_needs_an_ascii_prefix() {
+    let parent = private();
+    let prefix = parent.path().join("ö");
+    std::fs::create_dir(&prefix).unwrap();
+    std::fs::set_permissions(&prefix, std::fs::Permissions::from_mode(0o700)).unwrap();
+    for (width, works) in [(7, false), (8, true)] {
+        let module = Module::string(As::Fixed(width), ROOT).visible();
+        let dir = private();
+        let bytes = gnu(&[("a.o", module.bytes())]);
+        let trees = object_with(dir.path(), "lib/libpgcommon.a", &bytes);
+        match relocated(tree::INPUT_LIMIT, &trees, &prefix) {
+            Ok(_) => assert!(works),
+            Err(error) => {
+                assert!(!works);
+                assert_eq!(error.kind(), ErrorKind::Unsupported, "{error}");
+                let error = error.to_string();
+                assert!(error.contains("lib/libpgcommon.a: "), "{error}");
+                assert!(error.contains("outside ASCII"), "{error}");
+            }
+        }
+    }
+}
+
+#[test]
+fn an_archive_with_bitcode_too_large_to_read_whole_is_refused() {
+    let bytes = gnu(&[("a.o", Module::default().visible().bytes())]);
+    let dir = private();
+    let trees = object_with(dir.path(), "lib/liba.a", &bytes);
+    let prefix = private();
+    relocated(tree::INPUT_LIMIT, &trees, prefix.path()).unwrap();
+    let streamed = relocated(bytes.len() as u64 - 1, &trees, prefix.path());
+    assert_eq!(streamed.unwrap_err().kind(), ErrorKind::Unsupported);
+}
+
+/// A path outside the closure, whose hash has no piece twice.
+const OTHER: &str = "/nix/store/829wdfzh7bhnay6g998pwq915dkfdlgb-other/lib";
+
+/// Whether `bytes` have `path` up to the dash after its hash, and whether they
+/// have any six characters of that hash, at any bit.
+fn whole_and_piece(bytes: &[u8], path: &str) -> (bool, bool) {
+    let bits = bits_of(bytes, 8);
+    let has = |text: &[u8]| {
+        let mut widths = [7, 8].iter();
+        widths.any(|width| memchr::memmem::find(&bits, &bits_of(text, *width)).is_some())
+    };
+    let mut pieces = path.as_bytes()[11..43].windows(6);
+    (has(&path.as_bytes()[..44]), pieces.any(has))
+}
+
+proptest! {
+    #[test]
+    fn damaged_bitcode_never_keeps_a_path(
+        edits in prop::collection::vec((any::<prop::sample::Index>(), any::<u8>()), 0..4),
+        cut in prop::option::weighted(0.2, any::<prop::sample::Index>()),
+    ) {
+        let mut module = Module::string(As::Fixed(7), &format!("{ROOT}:{OTHER}")).visible();
+        module.debug.push(OTHER.into());
+        module.local = module.constants.clone();
+        module.local_debug = module.debug.clone();
+        let mut bytes = module.bytes();
+        for (at, bit) in edits {
+            let at = at.index(bytes.len());
+            bytes[at] ^= 1 << (bit % 8);
+        }
+        if let Some(cut) = cut {
+            bytes.truncate(cut.index(bytes.len()));
+        }
+        // Another member keeps a path that a search for bytes finds.
+        let archive = gnu(&[("a.o", bytes.clone()), ("b.o", elf(ROOT, b""))]);
+        if let Ok(new) = rewritten(private().path(), &archive) {
+            prop_assert_eq!(new.len(), archive.len());
+            for width in [7, 8] {
+                prop_assert!(!holds(&new, ROOT, width));
+            }
+            let at = memchr::memmem::find(&archive, &bytes).unwrap();
+            let member = &new[at..at + bytes.len()];
+            for path in [ROOT, OTHER] {
+                let (whole, _) = whole_and_piece(&bytes, path);
+                let (_, piece) = whole_and_piece(member, path);
+                // The documented limit: where the damage hit every whole path
+                // with a hash, a piece of that hash isn't noticed.
+                prop_assert!(!(whole && piece), "a piece of {path}");
+            }
+        }
+    }
+}

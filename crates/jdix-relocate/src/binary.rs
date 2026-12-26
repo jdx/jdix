@@ -2,6 +2,7 @@
 pub(crate) mod adhoc;
 mod archive;
 mod beam;
+mod bitcode;
 mod constants;
 pub(crate) mod fontconfig;
 mod go;

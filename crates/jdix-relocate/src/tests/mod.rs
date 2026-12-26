@@ -5,6 +5,7 @@ mod beam;
 #[cfg(target_os = "linux")]
 mod beside;
 mod big_endian;
+mod bitcode;
 mod clone;
 mod compact;
 mod context;

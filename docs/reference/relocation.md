@@ -20,6 +20,7 @@ When a package hits any limit documented below, switch to the [opt-in single-use
 | **ELF relocatable objects (`.o`)** | Standalone `.o` files (such as DMD's `libphobos2.so` companion object) follow the same rules and 512 MiB limit as `ar` archive members. |
 | **Mach-O binaries** | Single-arch and universal binaries (up to 512 MiB), re-signed in-process in Rust and verified with `codesign --verify --strict --all-architectures`. On Linux, only files that name no object of the installation (see [Mach-O files on Linux](#mach-o-files-on-linux)). |
 | **GNU/BSD `ar` static archives** | String literals (including native OCaml strings/source file names and DMD strings on Linux, plus named read-only character arrays in ELF objects) in x86-64, AArch64, and i386 ELF or arm64 Mach-O objects. |
+| **LLVM bitcode in GNU static archives** | String constants and the strings of debug information, stored in 7 or 8 bits a character (`clang -flto`, such as PostgreSQL's `libpgcommon.a`). |
 | **Compiled packages of Go 1.16 to 1.19** | The store paths that nixpkgs compiles into `mime`, `net`, `time`, `internal/buildcfg` and `runtime/cgo`, with the hashes Go records for them. |
 | **CPython `.pyc` bytecode** | CPython 3.10 to 3.15 bytecode, updating source hashes automatically (see [timestamp-based caches](#timestamp-based-cpython-caches)). |
 | **zsh wordcode dumps** | Rewritten in place. |
@@ -53,6 +54,14 @@ A relocated path keeps the name of its package, such as `gcc-16.2.0`, because a 
 
 - Compressed sections (such as GCC's LTO bytecode) are not read in either standalone `.o` files or static archive members: store paths inside them stay unchanged, and linking with that bytecode compiles the original `/nix/store` paths in. Use `/nix/store` mode for packages that depend on such paths.
 - A signed Linux kernel module that names a store path is refused.
+
+### LLVM bitcode
+
+- An archive is read bit by bit once a store path is visible in it. A path in any other place than a string is refused: symbol names, the name of the source file, inline assembly, or numbers that hold a part of it. A C string with a character outside ASCII is also stored in another form, so one with a store path is refused. So is bitcode with a hash of itself (`-flto=thin`) and bitcode in a wrapper.
+- Strings in 7 bits a character need a prefix with only ASCII characters. With another one, the archive is refused with an error that says so.
+- An archive over 512 MiB with a visible store path is refused.
+- Bitcode outside of a GNU static archive is refused if a store path is visible in it: BSD archives (macOS), and loose `.bc` files such as those of PostgreSQL extensions like PostGIS.
+- **Known limit:** Store paths that are all stored in 7 bits aren't noticed, in an archive, a loose file or an ELF section. The file keeps the `/nix/store` paths, and so does a program that you link from it. In an archive with visible paths, a lone piece of a path's hash is only noticed in a member that also has a whole path with that hash.
 
 ### Split constants in ELF binaries
 
