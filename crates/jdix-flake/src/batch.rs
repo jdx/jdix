@@ -66,7 +66,7 @@ pub struct Evaluated<'a> {
     pub flake: &'a Flake,
     pub fetches: &'a LockedFetches<'a, Send>,
     pub resolved: ResolvedInstallable,
-    inputs: &'a Inputs,
+    pub(crate) inputs: &'a Inputs,
 }
 
 impl<'a> Evaluated<'a> {

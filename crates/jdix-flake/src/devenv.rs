@@ -998,6 +998,9 @@ fn capture_flake(
         None => {
             // Another command builds. A finished shell needs nothing of that.
             if let Some(captured) = finished(&session.root, &identity, &closure.drv_path) {
+                let work = session.root.join("local").join(shell_build(closure));
+                let usage = shell_usage(flake, closure);
+                usage.note_opened_unlocked(&session.root, &work, &*session.report);
                 session.maybe_auto_gc();
                 return Ok((with_origin(captured), evaluation.flake));
             }

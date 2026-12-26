@@ -13,7 +13,7 @@ use crate::realise::OPENED;
 use crate::source::Flake;
 use crate::{Error, Reporter, Result};
 use jdix_nix_build::EarlierBuilds;
-use rustix::fs::{CWD, Mode, OFlags, openat};
+use rustix::fs::{CWD, FlockOperation, Mode, OFlags, openat};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
@@ -54,9 +54,9 @@ pub(crate) fn record(work: &Path, flake: &Flake) -> Result<()> {
 /// share a build, so each leaves a note of its own in its directory: an empty
 /// file whose name has only a digest, and whose modification time is that of
 /// the last use. Making and dating it are single steps, so the note itself needs
-/// no lock and is never half written. But whoever deletes the directory must hold
-/// the runtime lock, as every build does while it makes a note. jdix 1.5 and
-/// earlier ignore notes.
+/// no lock and is never half written. But the directory must stay meanwhile. Builds
+/// hold the runtime lock, and collections that and the store lock, so whoever makes a
+/// note needs one of the two. jdix 1.5 and earlier ignore notes.
 pub(crate) struct Usage {
     note: String,
 }
@@ -101,6 +101,30 @@ impl Usage {
         for note in [OPENED, &self.note] {
             log(date(dir, Path::new(note), now), work, report);
         }
+    }
+
+    /// [Self::note] without the runtime lock. This waits for a collection that is just
+    /// looking for old builds. `root` has the store.
+    pub(crate) fn note_unlocked(&self, root: &Path, work: &Path, report: &dyn Reporter) {
+        log(self.try_note_unlocked(root, work, false), work, report);
+    }
+
+    /// [Self::note_opened] as [Self::note_unlocked].
+    pub(crate) fn note_opened_unlocked(&self, root: &Path, work: &Path, report: &dyn Reporter) {
+        log(self.try_note_unlocked(root, work, true), work, report);
+    }
+
+    fn try_note_unlocked(&self, root: &Path, work: &Path, shell: bool) -> io::Result<()> {
+        let _store = crate::store::store_lock(root, FlockOperation::LockShared)?;
+        // Only one that jdix made, and all through one opened directory.
+        let Some(dir) = crate::old_builds::build(work) else {
+            return Ok(());
+        };
+        let now = SystemTime::now();
+        if shell {
+            date(&dir, Path::new(OPENED), now)?;
+        }
+        date(&dir, Path::new(&self.note), now)
     }
 
     fn try_note(&self, work: &Path) -> io::Result<()> {

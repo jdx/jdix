@@ -188,6 +188,64 @@ impl Inputs {
         }
         Ok(self.fetched.get_or_init(|| inputs))
     }
+
+    /// [Self::get] if that needs no download. None if anything had to be requested, also
+    /// if nobody has it. The caller doesn't hold the [Runtime], and only one command at a
+    /// time downloads.
+    fn present(&self, session: &Session, flake: &Flake) -> Result<Option<&FetchedSources>> {
+        if let Some(inputs) = self.fetched() {
+            return Ok(Some(inputs));
+        }
+        let cache = &session.cache;
+        cache.show_damaged();
+        let asked = Cell::new(false);
+        let ask = || {
+            asked.set(true);
+            io::Error::new(io::ErrorKind::NotFound, "another jdix is building")
+        };
+        let caches = session.caches(&self.applied)?;
+        let inputs = session.fetch_inputs_with(
+            &crate::Quiet,
+            flake,
+            (&caches.1, self.missing),
+            |_| Err::<io::Empty, _>(ask()),
+            |_| Err::<io::Empty, _>(ask()),
+        );
+        // Who downloads an entry again also says that it was damaged.
+        let damaged = !cache.hidden_damaged().is_empty();
+        if damaged || asked.get() {
+            cache.show_damaged();
+            cache.take_damaged();
+            return Ok(None);
+        }
+        let inputs = inputs?;
+        Ok(Some(self.fetched.get_or_init(|| inputs)))
+    }
+}
+
+/// Where a build gets the locked inputs of its flake.
+#[derive(Clone, Copy)]
+enum InputsOf<'a> {
+    Fetched(&'a FetchedSources),
+    /// Fetched when needed.
+    Flake(&'a Inputs, &'a Flake),
+}
+
+impl<'a> InputsOf<'a> {
+    fn get(self, session: &Session) -> Result<&'a FetchedSources> {
+        match self {
+            Self::Fetched(inputs) => Ok(inputs),
+            Self::Flake(inputs, flake) => inputs.get(session, flake),
+        }
+    }
+
+    /// See [Inputs::present].
+    fn present(self, session: &Session) -> Result<Option<&'a FetchedSources>> {
+        match self {
+            Self::Fetched(inputs) => Ok(Some(inputs)),
+            Self::Flake(inputs, flake) => inputs.present(session, flake),
+        }
+    }
 }
 
 impl Evaluation {
@@ -562,15 +620,27 @@ impl Session {
         applied: &nix_config::Applied,
         missing: Missing,
     ) -> std::result::Result<FetchedSources, InputError> {
-        let snapshot = &flake.snapshot;
         let (substituters, client) = self.caches(applied)?;
         let substitute = |key: &str| self.substitute_reporting(report, &substituters, key);
+        self.fetch_inputs_with(report, flake, (&client, missing), substitute, self.sender())
+    }
+
+    /// Get the inputs that are not in the cache with `substitute` and `send`.
+    fn fetch_inputs_with<S: Read, R: Read>(
+        &self,
+        report: &dyn Reporter,
+        flake: &Flake,
+        (client, missing): (&Client, Missing),
+        substitute: impl FnMut(&str) -> io::Result<S>,
+        send: impl FnMut(&Request<'_>) -> io::Result<R>,
+    ) -> std::result::Result<FetchedSources, InputError> {
+        let snapshot = &flake.snapshot;
         if let Missing::Refuse = missing {
-            snapshot.substitute_paths(&self.cache, &client, substitute)?;
-            return Ok(snapshot.fetch_with(&self.cache, self.sender())?);
+            snapshot.substitute_paths(&self.cache, client, substitute)?;
+            return Ok(snapshot.fetch_with(&self.cache, send)?);
         }
-        let absent = snapshot.substitute_available(&self.cache, &client, substitute)?;
-        let mut inputs = snapshot.fetch_available(&self.cache, self.sender())?;
+        let absent = snapshot.substitute_available(&self.cache, client, substitute)?;
+        let mut inputs = snapshot.fetch_available(&self.cache, send)?;
         inputs.explain(absent);
         let warned = inputs.warnings();
         for (input, reason) in inputs.unavailable() {
@@ -1774,7 +1844,7 @@ impl Session {
         purpose: Purpose<'_>,
         fetches: &LockedFetches<'_, Send>,
     ) -> Result<Realised> {
-        self.realise_with(flake, &|| Ok(inputs), resolved, purpose, fetches)
+        self.realise_with(flake, InputsOf::Fetched(inputs), resolved, purpose, fetches)
     }
 
     /// [Self::realise] for an [Evaluation]. It fetches the flake's inputs
@@ -1787,7 +1857,7 @@ impl Session {
     ) -> Result<Realised> {
         self.realise_with(
             &evaluation.flake,
-            &|| evaluation.inputs(self),
+            InputsOf::Flake(&evaluation.inputs, &evaluation.flake),
             &evaluation.resolved,
             purpose,
             fetches,
@@ -1803,7 +1873,7 @@ impl Session {
     ) -> Result<Realised> {
         self.realise_with(
             package.flake,
-            &|| package.inputs(self),
+            InputsOf::Flake(package.inputs, package.flake),
             &package.resolved,
             purpose,
             package.fetches,
@@ -1818,10 +1888,10 @@ impl Session {
         report_kept(kept, &*self.report);
     }
 
-    fn realise_with<'a>(
+    fn realise_with(
         &self,
         flake: &Flake,
-        inputs: &dyn Fn() -> Result<&'a FetchedSources>,
+        inputs: InputsOf<'_>,
         resolved: &ResolvedInstallable,
         purpose: Purpose<'_>,
         fetches: &LockedFetches<'_, Send>,
@@ -1962,7 +2032,7 @@ impl Session {
             )));
         }
         let (path, built) =
-            self.build_locally(flake, inputs()?, resolved, purpose, fetches, dir)?;
+            self.build_locally(flake, inputs.get(self)?, resolved, purpose, fetches, dir)?;
         self.auto_gc(built && matches!(purpose, Purpose::Build(_)));
         Ok(Realised { path })
     }
@@ -2402,7 +2472,8 @@ impl Session {
     /// with the [Runtime], which another process has. None or an error means: wait for
     /// that and do it the usual way.
     ///
-    /// Nothing of the result is written but the date of the prefix, which counts as its use.
+    /// Nothing of the result is written but the date of the prefix, which counts as its use,
+    /// and the note about it in the directory of a local build. Nothing is downloaded.
     /// Checking signed objects does what every install into their store does first: it
     /// makes the store if it is missing, removes abandoned stages, and notes what it
     /// hashed. Many can do that at once, as the store has locks of its own.
@@ -2412,10 +2483,10 @@ impl Session {
     /// Everything else, the signed objects and the directory of the local build, is only
     /// needed to check the prefix. If any of it is removed or replaced meanwhile, the check
     /// fails, or it has read the right bytes before.
-    fn finished<'a>(
+    fn finished(
         &self,
         flake: &Flake,
-        inputs: &dyn Fn() -> Result<&'a FetchedSources>,
+        inputs: InputsOf<'_>,
         resolved: &ResolvedInstallable,
         purpose: Purpose<'_>,
         fetches: &LockedFetches<'_, Send>,
@@ -2463,7 +2534,9 @@ impl Session {
         };
         let work = self.root.join("local").join(&key);
         let receipt = LocalBuildReceipt::open(&work.join(RECEIPT), pin)?;
-        let inputs = inputs()?;
+        let Some(inputs) = inputs.present(self)? else {
+            return Err(Error::msg("an input of its flake has to be downloaded"));
+        };
         let go_proxy = PublicGoProxy::undecided();
         let options = PlanOptions::new()
             .with_public_go_proxy(&go_proxy)
@@ -2488,6 +2561,8 @@ impl Session {
             return Ok(None);
         }
         let path = located(purpose, &report, shared.as_ref(), logical, &dir.path())?;
+        let usage = crate::projects::Usage::new(flake, &closure.attribute, Some(name));
+        usage.note_unlocked(&self.root, &work, &*self.report);
         self.warn_skipped(flake, inputs);
         Ok(Some(path))
     }
@@ -3443,10 +3518,23 @@ mod tests {
             // With both, one command repairs both.
             publish(gone);
             spoil(available);
-            session.open_with(&reference, missing).unwrap();
+            let (flake, _) = session.open_with(&reference, missing).unwrap();
             for n in [0, 1] {
                 assert_eq!(fs::read(entry(n)).unwrap(), trees[n].1);
             }
+            // While another command downloads, only what is there and intact counts.
+            let inputs = || Inputs::new(nix_config::Applied::default(), missing);
+            assert!(inputs().present(&session, &flake).unwrap().is_some());
+            let lost = inputs();
+            fs::remove_file(entry(0)).unwrap();
+            assert!(lost.present(&session, &flake).unwrap().is_none());
+            assert!(!entry(0).exists() && lost.fetched().is_none());
+            spoil(0);
+            assert!(lost.present(&session, &flake).unwrap().is_none());
+            assert_eq!(fs::read(entry(0)).unwrap(), b"damaged");
+            assert!(session.cache.take_damaged().is_empty());
+            lost.get(&session, &flake).unwrap();
+            assert_eq!(fs::read(entry(0)).unwrap(), trees[0].1);
         }
     }
 

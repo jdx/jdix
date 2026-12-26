@@ -98,6 +98,17 @@ fn checkouts_with_the_same_files_have_a_note_each() {
     assert_eq!(works(&fx), [&*work]);
     assert_eq!(notes(&work).len(), 2);
     assert!(is_old(&first));
+
+    // Also while another command builds, which holds this.
+    let second = notes(&work).into_iter().find(|note| *note != first);
+    fs::remove_file(second.unwrap()).unwrap();
+    let runtime = fs::File::open(fx.root.join("runtime")).unwrap();
+    runtime.lock().unwrap();
+    let out = command(&fx, "local").current_dir(&other).output().unwrap();
+    assert_eq!(text(&out), "first\n");
+    assert_eq!(notes(&work).len(), 2);
+    assert!(is_old(&first));
+    runtime.unlock().unwrap();
 }
 
 /// As jdix 1.5 and earlier leave a build.
@@ -541,14 +552,6 @@ fn builds_and_collections_of_builds_do_not_disturb_each_other() {
             }
         });
     }
-    // One that was finished while the other checkout built has left no note that it is
-    // used. The next command does.
-    for dir in &checkouts {
-        let mut command = fx.shim();
-        command.current_dir(dir).args(["build", ".#local", "-o"]);
-        let out = command.arg(dir.with_extension("link")).output().unwrap();
-        assert_success(&out);
-    }
     gc(&fx, &[]);
     assert_eq!(left_over(&fx), 0);
     assert!(works(&fx).len() <= 2, "{:?}", works(&fx));
@@ -652,6 +655,16 @@ fn a_development_shell_notes_each_use() {
     assert_eq!(works(&fx), [&*work]);
     assert_eq!(notes(&work), [&*note]);
     assert!(!is_old(&note));
+
+    // Also while another command builds, which holds this.
+    age(&note);
+    fs::remove_file(work.join("opened")).unwrap();
+    let runtime = fs::File::open(fx.root.join("runtime")).unwrap();
+    runtime.lock().unwrap();
+    assert_success(&shell());
+    assert_eq!(notes(&work), [&*note]);
+    assert!(!is_old(&note) && work.join("opened").is_file());
+    runtime.unlock().unwrap();
 }
 
 #[cfg(target_os = "linux")]

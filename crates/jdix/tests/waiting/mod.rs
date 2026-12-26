@@ -210,17 +210,28 @@ fn a_finished_package_needs_no_lock() {
 }
 
 #[test]
-fn a_finished_build_needs_no_lock_and_writes_nothing() {
+fn a_finished_build_needs_no_lock_and_only_notes_its_use() {
     let Some(fx) = program() else { return };
     assert_eq!(stdout(&run(&fx, "local").output().unwrap()), "first data\n");
     let built = stdout(&build(&fx));
     assert_eq!(prefixes(&fx), 1);
     let kept = ["local", "runtime", "jdixs"].map(|dir| fx.root.join(dir));
-    let before = kept.each_ref().map(|dir| listing(dir));
+    let is_note = |path: &Path| {
+        let name = path.file_name().unwrap().to_string_lossy();
+        name.starts_with("used-")
+    };
+    let state = || {
+        let mut all = kept.each_ref().map(|dir| listing(dir));
+        for found in &mut all {
+            found.retain(|path, _| !is_note(path));
+        }
+        all
+    };
+    let before = state();
     let _held = hold(&fx);
     assert_eq!(start(build_command(&fx)).finish(), built);
     assert_eq!(start(run(&fx, "local")).finish(), "first data\n");
-    assert_eq!(kept.each_ref().map(|dir| listing(dir)), before);
+    assert_eq!(state(), before);
 }
 
 fn build_command(fx: &Fixture) -> Command {
