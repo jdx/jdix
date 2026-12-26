@@ -231,6 +231,8 @@ A normal user can't set a file's change time, so an edit shows even if it restor
 - corruption on the disk itself (bit rot), where no file is written
 - a change by root, or by writing to the disk directly, that keeps or restores the change time
 
+Within one plan, and between the outputs that one evaluation [reads from earlier builds](#builds-during-evaluation), jdix checks the files of each object only once. For the next uses it compares only the signature or hash, the object's own directory and the record of the check. **What that misses:** if another program of the same user changes a file deep inside an object in the seconds between two such uses, this plan or evaluation doesn't notice. The next command does. No other `jdix` can delete or replace an object in that time, because the evaluation holds the lock. A build during an evaluation checks everything it reads itself.
+
 A builder can't reach the store or the record of these checks. On Linux it sees only its own inputs, mounted read-only. On macOS it gets copies of them, and its profile allows no access to the store.
 
 For `--offline`, `jdix` also keeps the signed metadata (narinfo) of these objects in `runtime/narinfos`:
@@ -286,7 +288,7 @@ The rules are those for all other local builds: always in the sandbox above, and
 - **Announced:** each is listed under "will be built" before it starts.
 - **What is read:** only the output that the derivation declares, with the bytes that were built or signed, and other store objects only if they are in its closure. The code in it has the limits of any other file of the flake. One evaluation reads at most 64 outputs and 1 GiB of them (512 MiB on a 32-bit system).
 - **One build for both:** a builder doesn't always make the same bytes twice. A package or shell that needs the same derivation takes a copy of what evaluation read, checked against the hash from that build, instead of building it again.
-- **Shared inputs:** on Linux, `jdix` unpacks a large locked input (from 16 MiB or 5,000 files and directories on) only once for all such builds, into `inputs` in its private root. A project gets that copy only after `jdix` has read and checked the input for this project, so knowing an input's hash is not enough. Builders can only read it, and see only the inputs of their own derivation. Before each use `jdix` checks that no file of it changed, by size, times, mode, owner and inode, and unpacks a changed one again.
+- **Shared inputs:** on Linux, `jdix` unpacks a large locked input (from 16 MiB or 5,000 files and directories on) only once for all such builds, into `inputs` in its private root. A project gets that copy only after `jdix` has read and checked the input for this project, so knowing an input's hash is not enough. Builders can only read it, and see only the inputs of their own derivation. Before each build, and once in each evaluation that reads earlier builds, `jdix` checks that no file of it changed, by size, times, mode, owner and inode, and unpacks a changed one again.
 - **Turned off:** `allow-import-from-derivation = false` in `nix.conf`, with `--option`, or in the flake's `nixConfig` makes such a read an error. A flake can't turn it on again. `--no-build`, `--dry-run`, `max-jobs = 0` and the tools of `jdix mcp` allow only what a cache or an earlier build has.
 - **Rust API:** off by default, see `Session::import_from_derivation` and `DerivationImports`.
 

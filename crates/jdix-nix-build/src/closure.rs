@@ -38,8 +38,9 @@ mod system;
 pub use develop::{DevShellInputs, dev_shell_inputs};
 mod earlier_builds;
 pub use earlier_builds::{EarlierBuilds, FinishedBuilds};
+use options::Checked;
 use options::FixedBuilders;
-pub use options::{BuildDirs, ClosureOptions, PlanOptions};
+pub use options::{BuildDirs, CheckedObjects, ClosureOptions, PlanOptions};
 #[cfg(target_os = "linux")]
 pub(crate) use program::GoVendorEnv;
 #[cfg(target_os = "linux")]
@@ -142,6 +143,8 @@ pub(crate) struct LocalInputs<'a> {
     pub(crate) present: bool,
     /// See [PlanOptions::with_earlier_builds].
     pub(crate) earlier: Option<&'a EarlierBuilds>,
+    /// See [PlanOptions::with_checked_objects]. None for a build.
+    pub(crate) restoring: Option<&'a CheckedObjects>,
 }
 
 impl<'a> FixedOutputNars<'a> {
@@ -327,6 +330,7 @@ impl ClosurePlan {
                 shared_inputs: None,
                 present: false,
                 earlier: None,
+                restoring: None,
             },
             fetch,
         )
@@ -372,6 +376,7 @@ impl ClosurePlan {
             shared_inputs,
             present,
             earlier,
+            restoring,
         } = inputs;
         for path in sources.keys() {
             if !closure.sources.contains(path)
@@ -435,6 +440,7 @@ impl ClosurePlan {
         };
         let expected = pins::Expected::new(closure, output);
         let client = expected.client(closure, client);
+        let checked = restoring.map(CheckedObjects::take).unwrap_or_default();
         let mut cache = Cache {
             expected,
             refused: BTreeMap::new(),
@@ -445,7 +451,8 @@ impl ClosurePlan {
             present,
             transport,
             objects: BTreeMap::new(),
-            verified: VerifiedObjects::default(),
+            verified: checked.signed,
+            inputs: restoring.map(|_| checked.shared),
         };
 
         // Parents come first, so every consumer has added the outputs it
@@ -869,6 +876,7 @@ impl ClosurePlan {
                 &derivations.edges,
                 &mut local_sources,
             )?;
+            cache.keep_checked(restoring);
             return Ok(Self {
                 output: output.unwrap_or_default().to_owned(),
                 store_path,
@@ -1081,6 +1089,7 @@ impl ClosurePlan {
             let out = derivations.output(drv, "out");
             out.is_ok_and(|out| reuse.contains_key(base(out)))
         });
+        cache.keep_checked(restoring);
         Ok(Self {
             output: output.unwrap_or_default().to_owned(),
             store_path,
@@ -2032,9 +2041,19 @@ struct Cache<'a, T> {
     /// What this plan's installs verified. A later root reuses these
     /// without checking them again, so shared objects are checked once.
     verified: VerifiedObjects,
+    /// The same for the store of [Self::shared], but only while a receipt is restored.
+    inputs: Option<VerifiedObjects>,
 }
 
 impl<T: CacheTransport> Cache<'_, T> {
+    /// After everything was found as it should be: let the next restore know.
+    fn keep_checked(&mut self, restoring: Option<&CheckedObjects>) {
+        if let (Some(checked), Some(shared)) = (restoring, self.inputs.take()) {
+            let signed = std::mem::take(&mut self.verified);
+            checked.put(Checked { signed, shared });
+        }
+    }
+
     fn source(
         &mut self,
         path: &str,
@@ -2091,7 +2110,7 @@ impl<T: CacheTransport> Cache<'_, T> {
             let installed = match (sources[&path], &mut self.shared) {
                 (source @ SourceNar::Input(_), Some((shared, used))) => {
                     used.insert(path.clone());
-                    source.install_shared(shared, &path, self.present)
+                    source.install_shared(shared, &path, self.present, self.inputs.as_mut())
                 }
                 (source, _) => source.install(self.store, &path, self.present),
             };
@@ -2800,6 +2819,7 @@ mod tests {
             expected: pins::Expected::default(),
             refused: BTreeMap::new(),
             verified: VerifiedObjects::default(),
+            inputs: None,
         };
         // More than the 4096-path closure resolve limit triggers Error::Limit
         // before any fetch in the batched call.
@@ -2855,6 +2875,7 @@ mod tests {
             expected: pins::Expected::default(),
             refused: BTreeMap::new(),
             verified: VerifiedObjects::default(),
+            inputs: None,
         };
         let paths: Vec<String> = (0..4097usize)
             .map(|i| {

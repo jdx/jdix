@@ -6,9 +6,11 @@ use crate::{
     Request, ShallowGitSources,
 };
 use jdix_nix_eval::verified::FlakeClosure;
+use jdix_store::VerifiedObjects;
 use std::collections::BTreeMap;
 use std::io::{self, Read};
 use std::path::Path;
+use std::sync::{Mutex, PoisonError};
 
 /// Private store and build directories used to plan, build, or replay a closure.
 #[derive(Clone, Copy, Debug)]
@@ -201,6 +203,37 @@ where
     }
 }
 
+/// What restoring receipts checked in the stores of
+/// [PlanOptions::with_signed_store] and [PlanOptions::with_shared_inputs], so that
+/// restoring the next one doesn't check the same files again. See
+/// [PlanOptions::with_checked_objects].
+#[derive(Debug, Default)]
+pub struct CheckedObjects(Mutex<Checked>);
+
+/// By store, as both can have an object of the same name.
+#[derive(Debug, Default)]
+pub(crate) struct Checked {
+    pub(crate) signed: VerifiedObjects,
+    pub(crate) shared: VerifiedObjects,
+}
+
+impl CheckedObjects {
+    /// Nothing is checked yet.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Everything, until [Self::put] returns it. So what a check that fails knew is
+    /// forgotten, and another thread meanwhile checks everything itself.
+    pub(crate) fn take(&self) -> Checked {
+        std::mem::take(&mut *self.0.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    pub(crate) fn put(&self, checked: Checked) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = checked;
+    }
+}
+
 /// Optional locked flake inputs, evaluation-fetched trees, Go module approvals,
 /// reviewed Go vendor derivations, and shallow Git sources for planning or
 /// replaying a [crate::LocalFlake] closure.
@@ -219,6 +252,9 @@ pub struct PlanOptions<'a> {
     pub(crate) shared_inputs: Option<&'a Path>,
     pub(crate) present: bool,
     pub(crate) earlier: Option<&'a EarlierBuilds>,
+    pub(crate) checked: Option<&'a CheckedObjects>,
+    /// [Self::checked], but only while a receipt is restored.
+    pub(crate) restoring: Option<&'a CheckedObjects>,
     #[cfg(target_os = "linux")]
     pub(crate) go_vendors: &'a [crate::GoVendorInput<'a>],
 }
@@ -240,6 +276,8 @@ impl<'a> PlanOptions<'a> {
             shared_inputs: None,
             present: false,
             earlier: None,
+            checked: None,
+            restoring: None,
             #[cfg(target_os = "linux")]
             go_vendors: &[],
         }
@@ -338,6 +376,22 @@ impl<'a> PlanOptions<'a> {
     #[must_use]
     pub const fn with_present_sources(mut self) -> Self {
         self.present = true;
+        self
+    }
+
+    /// While receipts are restored one after the other, check each object in the
+    /// stores of [Self::with_signed_store] and [Self::with_shared_inputs] only for the
+    /// first one that needs it. For the others, its signature or hash, its root
+    /// directory and the record of its files must be the same as then. If they are not,
+    /// it is checked as always.
+    ///
+    /// So a change of a file deep in an object between two of them is not noticed.
+    /// Keep `checked` only for a moment, such as one evaluation, and hold the lock that
+    /// protects the stores all that time. Only restoring a receipt uses it: planning a
+    /// build checks everything, as does [Self::with_present_sources].
+    #[must_use]
+    pub const fn with_checked_objects(mut self, checked: &'a CheckedObjects) -> Self {
+        self.checked = Some(checked);
         self
     }
 

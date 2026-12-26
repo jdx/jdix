@@ -42,8 +42,8 @@ pub mod system;
 pub use store::{
     Installed, InstalledSource, MAX_TEXT, Present, Replaced, VerifiedGroup, VerifiedObjects,
     detach_object, forget_verbatim_fingerprints, install_fixed_nar, install_fixed_nar_verbatim,
-    install_pinned_source_verbatim, install_source, install_source_verbatim, install_text,
-    remove_damaged, state_directory,
+    install_pinned_source_verbatim, install_pinned_source_verbatim_after, install_source,
+    install_source_verbatim, install_text, remove_damaged, state_directory,
 };
 
 use ed25519_dalek::VerifyingKey;

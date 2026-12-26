@@ -714,6 +714,7 @@ impl RecordedPlan {
                 shared_inputs: options.shared_inputs,
                 present: options.present,
                 earlier: options.earlier,
+                restoring: options.restoring,
             },
             transport,
         )?;
@@ -1331,6 +1332,8 @@ impl LocalBuildReceipt {
             shared_inputs: options.shared_inputs,
             present: options.present,
             earlier: None,
+            checked: None,
+            restoring: options.checked.filter(|_| !options.present),
             #[cfg(target_os = "linux")]
             go_vendors: &[],
         };

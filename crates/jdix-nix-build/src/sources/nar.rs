@@ -3,8 +3,8 @@
 use crate::BuildError;
 use jdix_store::source::{PinnedArchive, nar_hash};
 use jdix_store::{
-    InstalledSource, Present, install_pinned_source_verbatim, install_source_verbatim,
-    remove_damaged,
+    InstalledSource, Present, VerifiedObjects, install_pinned_source_verbatim,
+    install_pinned_source_verbatim_after, install_source_verbatim, remove_damaged,
 };
 #[cfg(target_os = "linux")]
 use jdix_store::{identity, source::LargeSource};
@@ -97,12 +97,14 @@ impl<'a> SourceNar<'a> {
 
     /// As [Self::install], for the store that plans share: it is made if it is not there, and
     /// an input that changed is unpacked again. If it has to be `present`, others can use the
-    /// store meanwhile. So then it is only checked, too.
+    /// store meanwhile. So then it is only checked, too. One that `verified` has is not
+    /// checked again, see [jdix_store::install_pinned_source_verbatim_after].
     pub(crate) fn install_shared(
         self,
         store: &Path,
         path: &str,
         present: bool,
+        verified: Option<&mut VerifiedObjects>,
     ) -> io::Result<InstalledSource> {
         if !present {
             let mut dirs = fs::DirBuilder::new();
@@ -113,7 +115,13 @@ impl<'a> SourceNar<'a> {
                 return Err(io::Error::new(io::ErrorKind::InvalidInput, message));
             }
         }
-        match self.install(store, path, present) {
+        let installed = match (self, verified) {
+            (Self::Input(archive), Some(verified)) if !present => {
+                install_pinned_source_verbatim_after(store, path, archive, verified)
+            }
+            _ => self.install(store, path, present),
+        };
+        match installed {
             Err(_) if !present && remove_damaged(store, path)? => self.install(store, path, false),
             installed => installed,
         }

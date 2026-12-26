@@ -7,7 +7,8 @@
 //! and can follow links only within the output's own closure.
 //!
 //! What was built is kept with its receipt, and a later evaluation of the same
-//! files verifies and reads that instead. The evaluation itself is not saved.
+//! files verifies and reads that instead. The evaluation itself is not saved. What
+//! several outputs need is checked only once in an evaluation, see [State::checked].
 //! A package or shell that has the same derivation as an input takes a copy too,
 //! see [Session::finished].
 use crate::projects::Usage;
@@ -21,8 +22,8 @@ use crate::{Error, Result, nix_config};
 use jdix_core::FileLock;
 use jdix_core::progress::Task;
 use jdix_nix_build::{
-    BuildCache, BuildDirs, BuildError, FetchedSources, FinishedBuilds, FlakeClosure,
-    LocalBuildReceipt, LockedFetches, PlanOptions, PublicGoProxy, RecordedPlan,
+    BuildCache, BuildDirs, BuildError, CheckedObjects, FetchedSources, FinishedBuilds,
+    FlakeClosure, LocalBuildReceipt, LockedFetches, PlanOptions, PublicGoProxy, RecordedPlan,
 };
 use jdix_nix_eval::verified::{AttributeRequest, EvaluatedAttribute};
 use jdix_store::source::SourceSnapshot;
@@ -63,6 +64,9 @@ struct State {
     /// The directories that it reads from.
     used: Vec<PathBuf>,
     builds: BuildCache,
+    /// What restoring an output checked, so that the next one doesn't do it again: many
+    /// need the same large inputs and packages. It ends with this evaluation.
+    checked: CheckedObjects,
 }
 
 impl<'a> Imports<'a> {
@@ -107,7 +111,7 @@ impl<'a> Imports<'a> {
         let identity = format!("import:{key}");
         // Not below, where an error means to build again and replace the record.
         let saved = runtime.usable_for::<Local>(&identity, &*session.report)?;
-        match self.restore(runtime, saved, &key, producer) {
+        match self.restore((runtime, &state.checked), saved, &key, producer) {
             Ok(Some((work, found))) => {
                 self.note(&work, producer, output);
                 state.used.push(work);
@@ -206,7 +210,7 @@ impl<'a> Imports<'a> {
     /// Nothing is built or sent.
     fn restore(
         &self,
-        runtime: &Runtime,
+        (runtime, checked): (&Runtime, &CheckedObjects),
         saved: Option<Local>,
         key: &str,
         producer: &FlakeClosure,
@@ -227,7 +231,8 @@ impl<'a> Imports<'a> {
             producer,
             &self.session.client.borrow(),
             BuildDirs::new(&work.join("store"), &work.join("builds")),
-            self.options(runtime, &go_proxy, shared),
+            self.options(runtime, &go_proxy, shared)
+                .with_checked_objects(checked),
         )?;
         self.finished(&receipt, &work);
         Ok(Some((work, (receipt.store_path().to_owned(), snapshot))))

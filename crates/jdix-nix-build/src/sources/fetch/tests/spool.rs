@@ -224,7 +224,7 @@ fn a_plan_reads_a_large_input_from_its_file() {
         panic!("expected an archive")
     };
     let store = base.join("shared").join("store");
-    let share = |present| SourceNar::Input(archive).install_shared(&store, path, present);
+    let share = |present| SourceNar::Input(archive).install_shared(&store, path, present, None);
     assert_eq!(share(true).unwrap_err().kind(), io::ErrorKind::NotFound);
     assert!(!base.join("shared").exists());
     let object = share(false).unwrap().path;
@@ -235,7 +235,7 @@ fn a_plan_reads_a_large_input_from_its_file() {
     let other = base.join("shared").join("..").join("shared").join("store");
     assert!(
         SourceNar::Input(archive)
-            .install_shared(&other, path, false)
+            .install_shared(&other, path, false, None)
             .is_err()
     );
     let file = object.join("flake.nix");

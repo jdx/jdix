@@ -1524,3 +1524,61 @@ fn removal_waits_for_running_installs() {
     assert!(removal.join().unwrap().unwrap());
     assert!(!fixture.object().exists());
 }
+
+/// As for signed objects: an input that a caller checked moments ago is taken as it is,
+/// unless its root or its fingerprint is another one.
+#[test]
+fn a_source_checked_before_is_not_checked_again() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = temp.path().canonicalize().unwrap().join("store");
+    fs::create_dir(&store).unwrap();
+    fs::set_permissions(&store, fs::Permissions::from_mode(0o700)).unwrap();
+    let bytes = tree("file", "..");
+    let path = crate::identity::nar("source", Sha256::digest(&bytes).into(), &[]).unwrap();
+    let hash = crate::source::nar_hash(&bytes);
+    let limits = crate::source::TarballLimits::default();
+    let archive = limits.verify_nar(bytes, &hash).unwrap();
+    let install = |verified: &mut VerifiedObjects| {
+        install_pinned_source_verbatim_after(&store, &path, &archive, verified)
+    };
+    let object = store.join(&path[PREFIX.len()..]);
+    let file = object.join("file");
+    let edit = || {
+        Fixture::settle();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(&file, b"DATA").unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o555)).unwrap();
+        nar::normalize_mtime(&file).unwrap();
+    };
+    let remove = || {
+        make_writable(&object, 0).unwrap();
+        fs::remove_dir_all(&object).unwrap();
+    };
+
+    let mut verified = VerifiedObjects::default();
+    let first = install(&mut verified).unwrap();
+    edit();
+    assert_eq!(install(&mut verified).unwrap(), first);
+    // Without it, the edit shows.
+    let mut fresh = VerifiedObjects::default();
+    assert!(install(&mut fresh).is_err());
+    // That is not remembered as good.
+    assert!(fresh.0.is_empty());
+    assert!(install(&mut fresh).is_err());
+    assert!(install_pinned_source_verbatim(&store, &path, &archive).is_err());
+    // The failed check removed the fingerprint, which voids the earlier one, too.
+    assert!(install(&mut verified).is_err());
+
+    // So does another object in its place.
+    remove();
+    let mut verified = VerifiedObjects::default();
+    install(&mut verified).unwrap();
+    remove();
+    install_pinned_source_verbatim(&store, &path, &archive).unwrap();
+    edit();
+    assert!(install(&mut verified).is_err());
+    // A missing one is unpacked.
+    remove();
+    install(&mut verified).unwrap();
+    assert_eq!(fs::read(&file).unwrap(), b"data");
+}
