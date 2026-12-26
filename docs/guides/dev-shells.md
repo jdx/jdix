@@ -62,7 +62,7 @@ A flake's `shellHook` and certain environment variables can trigger arbitrary co
 
 1. **Sandboxed capture:** `stdenv` setup runs once inside a sandbox with no network, no credentials, and no access to your home directory. The resulting environment is recorded as plain, verifiable data. This works on Linux and macOS and needs no trust yet. On macOS a setup can [leave a process running](/architecture/security#macos-seatbelt) in that sandbox.
 2. **One answer for the project:** when you type `jdix dev` in a project of your own, `jdix` trusts it, says so, and runs its `shellHook`. After that nothing asks again, also when the hook changes. In CI it runs without recording anything. If `make` or most scripts run it on your terminal, it asks ([what counts as typed](/architecture/security#what-counts-as-typed)). Without a terminal, `jdix dev` fails with the command to run until the project is trusted. Pass `--no-hook` to skip the hook. The [security page](/architecture/security#one-answer-for-each-project) has the whole table.
-3. **Code-bearing variable filtering:** without a yes to the project, data-only paths (`jdix env`, `jdix x`) leave these variables out, so entering a directory never runs untrusted code. (`mise` [refuses an untrusted flake](/guides/mise-integration#trust-and-stores) instead, and `mise activate` loads none.) Two exceptions: a variable that you allowed earlier with a single `env:<VAR>` grant still comes through, and in CI `jdix env` and `jdix x` apply them all, for that run:
+3. **Code-bearing variable filtering:** without a yes to the project, data-only paths (`jdix env`, `jdix x`) leave these variables out. That limits what the project can change, but [its programs are still on `PATH`](/architecture/security#programs-of-a-project-you-do-not-trust). (`mise` [refuses an untrusted flake](/guides/mise-integration#trust-and-stores) instead, and `mise activate` loads none.) Two exceptions: a variable that you allowed earlier with a single `env:<VAR>` grant still comes through, and in CI `jdix env` and `jdix x` apply them all, for that run:
    - **Runtime search paths** (`PYTHONPATH`, `RUBYLIB`, `PERL5LIB`, `LD_LIBRARY_PATH`, `NODE_OPTIONS`).
    - **Shell/loader injection variables** (`BASH_ENV`, `PROMPT_COMMAND`, `LD_PRELOAD`, `DYLD_INSERT_LIBRARIES`, `BASH_FUNC_*`, `GIT_SSH_COMMAND`, `DIRENV_*`).
    - **Steering variables** (`CI`, `CLAUDECODE`, `JDIX_*`, `MISE_*`, `NIX_CONFIG`, `GOPROXY`, `HTTPS_PROXY` and [others](/architecture/security#steering-variables)): change what jdix, mise, Nix or Go trust or fetch. Only `jdix env` and `jdix x` leave these out so far. Without a project's own `GOPRIVATE`, Go may ask the public proxy for the names of private modules.
@@ -73,8 +73,12 @@ A flake's `shellHook` and certain environment variables can trigger arbitrary co
 
 On macOS, `DEVELOPER_DIR`, `SDKROOT`, `TOOLCHAINS`, `COMPILER_PATH`, `CCC_OVERRIDE_OPTIONS` and `CFFIXED_USER_HOME` are not passed on before trust either.
 
-::: tip Never runs on `cd`
-Merely discovering or entering a directory with a `flake.nix` never runs its `shellHook`, never asks whether to run it, and never trusts the project. The project's code-bearing variables and shell functions apply only if you trust the project, by `jdix trust` or by typing a command such as `jdix dev` there, or one by one with an earlier `env:<VAR>` grant. In CI they apply for that run. After `jdix trust --ignore`, `jdix` starts nothing of the project outside of the sandbox by itself, so `jdix dev` and `jdix run` fail. `jdix build` in the sandbox and `jdix x -- CMD`, which runs the command that you name, still work.
+::: tip What happens on `cd`
+`jdix` has no shell hook of its own, so entering a directory does nothing unless your shell or another tool loads the environment there. With `jdix env`, `jdix` then starts nothing of the project outside of the sandbox before you trust it: it doesn't run the `shellHook`, doesn't ask whether to run it, and doesn't trust the project. [`direnv`](#direnv-use-flake-devenv) works differently. The project's code-bearing variables and shell functions apply only if you trust the project, by `jdix trust` or by typing a command such as `jdix dev` there, or one by one with an earlier `env:<VAR>` grant. In CI they apply for that run. After `jdix trust --ignore`, `jdix` starts nothing of the project outside of the sandbox by itself, so `jdix dev` and `jdix run` fail. `jdix build` in the sandbox and `jdix x -- CMD`, which runs the command that you name, still work.
+:::
+
+::: warning Projects you don't trust
+Once a project's environment is applied, a program that is started by name can be the project's, also one that your prompt or another tool starts. If you don't trust a project, don't build it or work in its shell.
 :::
 
 ## `direnv` (`use flake`) & `devenv`
@@ -108,8 +112,12 @@ use flake . --impure
 
 In Nix-compatibility mode (`argv[0] == "nix"` or `jdix nix`), `jdix` implements the exact `nix print-dev-env`, `nix flake metadata`, and `nix profile wipe-history --profile <path>` stdout, stderr, `--json`, and exit-code contract expected by `direnv`, `nix-direnv`, and `devenv`. See [Nix compatibility & migration](/guides/nix-compatibility) for full shim details.
 
+::: warning `direnv allow` is your answer for the project
+`use flake` loads the whole environment, as with Nix: it runs the `shellHook` and applies every variable and function, also without `jdix trust`. `direnv` asks again when the `.envrc` changes, not when `flake.nix` does. So run `direnv allow` only for a project that you trust. After `jdix trust --ignore`, `use flake` fails. With [strict trust](/architecture/security#strict-trust), it fails until you approve the shell.
+:::
+
 ::: tip Note on network builders in `.envrc`
-Entering a directory via `direnv` never runs a project's `shellHook` or starts [networked fixed-output builders](/architecture/security#fixed-outputs-with-network-access) for an untrusted project. Run `jdix trust` (or `jdix dev`) once in the repo if your dev shell requires them.
+Entering a directory via `direnv` never starts [networked fixed-output builders](/architecture/security#fixed-outputs-with-network-access) for an untrusted project. Run `jdix trust` (or `jdix dev`) once in the repo if your dev shell requires them.
 :::
 
 ## Fast warm activation
