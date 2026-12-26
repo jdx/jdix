@@ -461,7 +461,13 @@ fn a_link_to_a_missing_file_in_the_project_is_no_reason() {
     // Not in Git: all files are the source.
     let fx = project();
     let link = fx.flake.join("link");
-    for (target, runs) in [("gone", true), ("lib/gone", true), ("../gone", false)] {
+    for (target, runs) in [
+        ("gone", true),
+        ("lib/gone", true),
+        ("../gone", false),
+        // The way there leaves the project. Who reads it decides where it leads.
+        ("/proc/self/cwd/gone", false),
+    ] {
         symlink(target, &link).unwrap();
         ran(&fx, "env --hook", runs, target);
         ran(&fx, "dev -- /usr/bin/env", runs, target);

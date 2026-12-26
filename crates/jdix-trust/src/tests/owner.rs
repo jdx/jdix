@@ -313,7 +313,6 @@ fn a_missing_file_in_the_project_is_skipped() {
     ] {
         assert_eq!(check(file), Ok(()), "{file}");
     }
-    let name = p.root.file_name().unwrap().to_str().unwrap();
     for (link, target) in [
         ("sub/same", "gone".to_owned()),
         ("sub/dot", "./gone".into()),
@@ -323,8 +322,6 @@ fn a_missing_file_in_the_project_is_skipped() {
         ("deep", "sub/gone/deep".into()),
         ("through", "settings/gone".into()),
         ("second", "through".into()),
-        ("sub/out-and-back", format!("../../{name}/sub/gone")),
-        ("absolute", p.root.join("sub/gone").display().to_string()),
     ] {
         symlink(&target, p.root.join(link)).unwrap();
         for file in [link.to_owned(), format!("{link}/x.toml")] {
@@ -369,6 +366,9 @@ fn a_link_to_a_missing_file_elsewhere_is_refused() {
     mode(&p.root.join("file"), 0o644);
     let missing = p.base.file_name().unwrap().to_str().unwrap().to_owned() + "-gone";
     let link = p.root.join("sub/link");
+    // The user's own links elsewhere that lead back into the project.
+    symlink(&p.root, away.join("back")).unwrap();
+    symlink(p.root.join("sub/gone"), away.join("gone-in-project")).unwrap();
     for target in [
         Path::new("/tmp").join(&missing),
         Path::new("/").join(&missing),
@@ -377,6 +377,14 @@ fn a_link_to_a_missing_file_elsewhere_is_refused() {
         "../../gone".into(),
         "../../app2/gone".into(),
         "../../app-gone".into(),
+        // The way to it leaves the project and comes back.
+        away.join("back/gone"),
+        away.join("back/sub/gone"),
+        away.join("gone-in-project"),
+        "../away/back/gone".into(),
+        "../away/../app/gone".into(),
+        "../../app/sub/gone".into(),
+        p.root.join("sub/gone"),
         // Behind the missing name.
         "gone/../../..".into(),
         "gone/../../../away/x".into(),
