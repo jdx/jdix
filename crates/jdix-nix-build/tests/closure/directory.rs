@@ -264,6 +264,19 @@ fn only_restores_reuse_what_an_earlier_one_checked() {
     repair();
     edit();
     assert!(restore(sharing).is_err());
+    repair();
+
+    // Also if only what comes after the plan fails, here reading the output.
+    restore(sharing).unwrap();
+    let output = signed.store.join(base(OUT)).join("bin/hello");
+    let (good, mode) = (fs::read(&output).unwrap(), output.metadata().unwrap());
+    fs::set_permissions(&output, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(&output, b"changed").unwrap();
+    edit();
+    assert!(restore(sharing).is_err());
+    fs::write(&output, good).unwrap();
+    fs::set_permissions(&output, mode.permissions()).unwrap();
+    assert!(restore(sharing).is_err());
 }
 
 #[test]

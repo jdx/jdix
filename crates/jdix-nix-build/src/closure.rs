@@ -441,6 +441,7 @@ impl ClosurePlan {
         let expected = pins::Expected::new(closure, output);
         let client = expected.client(closure, client);
         let checked = restoring.map(CheckedObjects::take).unwrap_or_default();
+        let failures = checked.failures;
         let mut cache = Cache {
             expected,
             refused: BTreeMap::new(),
@@ -876,7 +877,7 @@ impl ClosurePlan {
                 &derivations.edges,
                 &mut local_sources,
             )?;
-            cache.keep_checked(restoring);
+            cache.keep_checked(restoring, failures);
             return Ok(Self {
                 output: output.unwrap_or_default().to_owned(),
                 store_path,
@@ -1089,7 +1090,7 @@ impl ClosurePlan {
             let out = derivations.output(drv, "out");
             out.is_ok_and(|out| reuse.contains_key(base(out)))
         });
-        cache.keep_checked(restoring);
+        cache.keep_checked(restoring, failures);
         Ok(Self {
             output: output.unwrap_or_default().to_owned(),
             store_path,
@@ -2047,10 +2048,14 @@ struct Cache<'a, T> {
 
 impl<T: CacheTransport> Cache<'_, T> {
     /// After everything was found as it should be: let the next restore know.
-    fn keep_checked(&mut self, restoring: Option<&CheckedObjects>) {
+    fn keep_checked(&mut self, restoring: Option<&CheckedObjects>, failures: u64) {
         if let (Some(checked), Some(shared)) = (restoring, self.inputs.take()) {
             let signed = std::mem::take(&mut self.verified);
-            checked.put(Checked { signed, shared });
+            checked.put(Checked {
+                signed,
+                shared,
+                failures,
+            });
         }
     }
 

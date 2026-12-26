@@ -215,6 +215,8 @@ pub struct CheckedObjects(Mutex<Checked>);
 pub(crate) struct Checked {
     pub(crate) signed: VerifiedObjects,
     pub(crate) shared: VerifiedObjects,
+    /// How many restores had failed when this was taken.
+    pub(crate) failures: u64,
 }
 
 impl CheckedObjects {
@@ -223,14 +225,54 @@ impl CheckedObjects {
         Self::default()
     }
 
-    /// Everything, until [Self::put] returns it. So what a check that fails knew is
-    /// forgotten, and another thread meanwhile checks everything itself.
+    /// Everything, until [Self::put] returns it. Another thread meanwhile checks
+    /// everything itself.
     pub(crate) fn take(&self) -> Checked {
-        std::mem::take(&mut *self.0.lock().unwrap_or_else(PoisonError::into_inner))
+        let mut checked = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let failures = checked.failures;
+        let empty = Checked {
+            failures,
+            ..Checked::default()
+        };
+        std::mem::replace(&mut *checked, empty)
     }
 
-    pub(crate) fn put(&self, checked: Checked) {
-        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = checked;
+    /// Keep what a plan took and added, unless a restore failed meanwhile: it can be
+    /// about an object that was checked before. Returns whether it did.
+    pub(crate) fn put(&self, new: Checked) -> bool {
+        let mut checked = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let keep = checked.failures == new.failures;
+        if keep {
+            *checked = new;
+        }
+        keep
+    }
+
+    /// Run all of a restore, and forget everything unless it succeeds, also after its
+    /// plan did: the output that it reads can be damaged, and be an input of the next.
+    pub(crate) fn unless_failed<T, E>(
+        checked: Option<&Self>,
+        restore: impl FnOnce() -> Result<T, E>,
+    ) -> Result<T, E> {
+        // Dropped after an error, and by a panic.
+        let forget = Forget(checked);
+        let restored = restore()?;
+        std::mem::forget(forget);
+        Ok(restored)
+    }
+}
+
+struct Forget<'a>(Option<&'a CheckedObjects>);
+
+impl Drop for Forget<'_> {
+    fn drop(&mut self) {
+        if let Some(CheckedObjects(checked)) = self.0 {
+            let mut checked = checked.lock().unwrap_or_else(PoisonError::into_inner);
+            *checked = Checked {
+                failures: checked.failures + 1,
+                ..Checked::default()
+            };
+        }
     }
 }
 
@@ -383,7 +425,7 @@ impl<'a> PlanOptions<'a> {
     /// stores of [Self::with_signed_store] and [Self::with_shared_inputs] only for the
     /// first one that needs it. For the others, its signature or hash, its root
     /// directory and the record of its files must be the same as then. If they are not,
-    /// it is checked as always.
+    /// it is checked as always. If restoring one fails, `checked` forgets everything.
     ///
     /// So a change of a file deep in an object between two of them is not noticed.
     /// Keep `checked` only for a moment, such as one evaluation, and hold the lock that
@@ -499,5 +541,32 @@ impl<'a> PlanOptions<'a> {
             }
         }
         Ok(sources)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_failed_restore_forgets_what_others_had_taken() {
+        let objects = CheckedObjects::new();
+        let restore = |result: Result<(), ()>| {
+            let _ = CheckedObjects::unless_failed(Some(&objects), || result);
+        };
+        let taken = objects.take();
+        restore(Ok(()));
+        assert!(objects.put(taken));
+
+        let taken = objects.take();
+        restore(Err(()));
+        assert!(!objects.put(taken));
+
+        let taken = objects.take();
+        let panic =
+            || CheckedObjects::unless_failed(Some(&objects), || -> Result<(), ()> { panic!() });
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(panic)).is_err());
+        assert!(!objects.put(taken));
+        assert!(objects.put(objects.take()));
     }
 }

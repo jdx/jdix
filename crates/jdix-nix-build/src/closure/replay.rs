@@ -1,5 +1,5 @@
 //! Offline reuse of an explicitly authorized local build.
-use super::options::FixedBuilders;
+use super::options::{CheckedObjects, FixedBuilders};
 use super::{
     Body, BuildDirs, CacheTransport, FixedOutputNars, Goal, LocalInputs, PlanOptions,
     SharedTransport, Transport, execute::Realization,
@@ -1227,15 +1227,11 @@ impl LocalBuildReceipt {
         dirs: BuildDirs<'_>,
         options: PlanOptions<'_>,
     ) -> Result<SourceSnapshot, BuildError> {
-        let (plan, result) = self.restore(
-            root,
-            producer,
-            Target::source(producer)?,
-            client,
-            dirs,
-            options,
-        )?;
-        plan.capture_source(&result.closure)
+        CheckedObjects::unless_failed(options.checked, || {
+            let target = Target::source(producer)?;
+            let (plan, result) = self.restore(root, producer, target, client, dirs, options)?;
+            plan.capture_source(&result.closure)
+        })
     }
 
     fn restore(
@@ -1247,19 +1243,12 @@ impl LocalBuildReceipt {
         dirs: BuildDirs<'_>,
         options: PlanOptions<'_>,
     ) -> Result<(ClosurePlan, Realization), BuildError> {
-        let owned = options.plan_sources(root, closure)?;
-        let fetched = borrow_fetched(&owned);
-        self.restore_with(
-            root,
-            closure,
-            target,
-            client,
-            dirs,
-            Resolved {
-                options,
-                fetched: &fetched,
-            },
-        )
+        CheckedObjects::unless_failed(options.checked, || {
+            let owned = options.plan_sources(root, closure)?;
+            let fetched = &borrow_fetched(&owned);
+            let resolved = Resolved { options, fetched };
+            self.restore_with(root, closure, target, client, dirs, resolved)
+        })
     }
 
     // As [Self::restore], using pre-resolved evaluation-fetched trees.
