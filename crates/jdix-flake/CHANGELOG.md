@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.7.1](https://github.com/jdx/jdix/compare/jdix-flake-v1.7.0...jdix-flake-v1.7.1) - 2026-12-26
+
+### Fixed
+
+- *(jdix-flake)* keep the downloads of a dev shell that is set up again ([#1135](https://github.com/jdx/jdix/pull/1135))
+- *(jdix-flake)* keep the cleanup report if a lock fails halfway ([#1132](https://github.com/jdx/jdix/pull/1132))
+- keep only the metadata of what is installed ([#1127](https://github.com/jdx/jdix/pull/1127))
+
+### Other
+
+- *(jdix-flake)* check shared inputs once in an evaluation ([#1134](https://github.com/jdx/jdix/pull/1134))
+
 ## [1.7.0](https://github.com/jdx/jdix/compare/jdix-flake-v1.6.0...jdix-flake-v1.7.0) - 2026-12-26
 
 ### Added

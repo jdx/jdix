@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.7.1](https://github.com/jdx/jdix/compare/jdix-nix-build-v1.7.0...jdix-nix-build-v1.7.1) - 2026-12-26
+
+### Fixed
+
+- *(nix-build)* let macOS builds use /dev/stdin, /dev/stdout and /dev/stderr ([#1141](https://github.com/jdx/jdix/pull/1141))
+- *(flake)* name jdix lock when flake.lock lacks an input ([#1129](https://github.com/jdx/jdix/pull/1129))
+- keep only the metadata of what is installed ([#1127](https://github.com/jdx/jdix/pull/1127))
+
+### Other
+
+- *(jdix-flake)* check shared inputs once in an evaluation ([#1134](https://github.com/jdx/jdix/pull/1134))
+
 ## [1.7.0](https://github.com/jdx/jdix/compare/jdix-nix-build-v1.6.0...jdix-nix-build-v1.7.0) - 2026-12-26
 
 ### Added

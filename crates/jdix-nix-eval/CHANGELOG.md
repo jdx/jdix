@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.7.1](https://github.com/jdx/jdix/compare/jdix-nix-eval-v1.7.0...jdix-nix-eval-v1.7.1) - 2026-12-26
+
+### Fixed
+
+- *(flake)* name jdix lock when flake.lock lacks an input ([#1129](https://github.com/jdx/jdix/pull/1129))
+
 ## [1.7.0](https://github.com/jdx/jdix/compare/jdix-nix-eval-v1.6.0...jdix-nix-eval-v1.7.0) - 2026-12-26
 
 ### Added

@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.7.1](https://github.com/jdx/jdix/compare/jdix-relocate-v1.7.0...jdix-relocate-v1.7.1) - 2026-12-26
+
+### Fixed
+
+- *(relocate)* relocate OCaml 5.5 ([#1126](https://github.com/jdx/jdix/pull/1126))
+
 ## [1.7.0](https://github.com/jdx/jdix/compare/jdix-relocate-v1.6.0...jdix-relocate-v1.7.0) - 2026-12-26
 
 ### Added

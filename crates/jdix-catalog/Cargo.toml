@@ -11,8 +11,8 @@ description = "Local staging and verification of signed mise package catalogs"
 jdix-core.workspace = true
 ed25519-dalek = { version = "3", default-features = false }
 hex = "0.4"
-jdix-index = { version = "=1.7.0", path = "../jdix-index" }
-jdix-store = { version = "=1.7.0", path = "../jdix-store" }
+jdix-index = { version = "=1.7.1", path = "../jdix-index" }
+jdix-store = { version = "=1.7.1", path = "../jdix-store" }
 serde.workspace = true
 serde_json = "1"
 sha2 = "0.11"
