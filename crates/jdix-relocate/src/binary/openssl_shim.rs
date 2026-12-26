@@ -181,8 +181,11 @@ fn is_function<H: FileHeader<Endian = LE>>(
             fields.push(field);
             if let Some((_, called)) = CALLS.iter().find(|(at, _)| *at == field) {
                 let symbol = SymbolIndex(entry.r_sym(LE, false) as usize);
-                let name = symbols.symbol(symbol).ok()?.name(LE, symbols.strings());
-                (name.ok()? == *called && entry.r_addend(LE).into() == -4).then_some(())?;
+                let symbol = symbols.symbol(symbol).ok()?;
+                let name = symbol.name(LE, symbols.strings()).ok()?;
+                // One that is defined here could do something else.
+                (symbol.is_undefined(LE) && name == *called && entry.r_addend(LE).into() == -4)
+                    .then_some(())?;
             }
         }
     }

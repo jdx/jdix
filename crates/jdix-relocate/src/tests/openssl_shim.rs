@@ -264,6 +264,9 @@ fn an_array_that_something_else_could_use_is_refused() {
     case("a start in the array", |o| o.symbols[0].3 = 1);
     case("other calls", |o| o.symbols[2].0 = "strcmp");
     case("another loader", |o| o.symbols[3].0 = "puts");
+    case("its own strcat", |o| o.symbols[2].2 = CODE);
+    case("its own loader", |o| o.symbols[3].2 = CODE);
+    case("a fixed address", |o| o.symbols[3].2 = 0xfff1);
     case("code that can change", |o| o.code_flags = 7);
     case("AArch64", |o| o.machine = 183);
     case("no addends", |o| o.table.0 = 9);
