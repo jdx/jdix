@@ -71,6 +71,10 @@ impl std::error::Error for NotOwned {}
 /// - A link must belong to the user as well as its target and every link on the
 ///   way there. Directories on the way that are outside of `root` may also
 ///   belong to the system's root account, and be sticky.
+/// - A link that leads to nothing is skipped like a missing file if the first
+///   name that is missing would be in `root` or in a directory below it, no
+///   `..` follows, and the way there never leaves `root`, not even to come back.
+///   Any other one is refused, as somebody else may be able to create its target.
 /// - `root` must not be `/`, the `home` directory or one above it: a project
 ///   there, such as dotfiles in Git, would cover everything the user has.
 /// - What can't be determined counts as another account's.
@@ -209,7 +213,10 @@ impl<'a, A: Look> Check<'a, A> {
         let mut links = 0;
         // How many of the pending names are from a link.
         let mut linked = 0usize;
+        // Whether the way so far has never left the project.
+        let mut inside = true;
         while let Some(name) = pending.pop_front() {
+            inside &= current.starts_with(self.root);
             let from_link = linked > 0;
             linked = linked.saturating_sub(1);
             if Path::new(&name).is_absolute() || Path::new(&name).has_root() {
@@ -231,6 +238,13 @@ impl<'a, A: Look> Check<'a, A> {
                 |why: &dyn fmt::Display| NotOwned::new(&next, Why::Unknown(why.to_string()));
             match self.accounts.node(&next).map_err(|err| unknown(&err))? {
                 Node::Absent if !from_link => return Ok(()),
+                // Only the user can create it: every directory from the root to
+                // here is theirs alone, as for a missing file without a link.
+                // What a `..` after it would lead to can't be told now, and a way
+                // through other directories can lead elsewhere later.
+                Node::Absent if inside && pending.iter().all(|name| name != "..") => {
+                    return Ok(());
+                }
                 Node::Absent => return Err(unknown(&"a link leads to nothing")),
                 Node::Link(target) => {
                     links += 1;
