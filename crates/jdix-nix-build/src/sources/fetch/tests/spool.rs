@@ -231,7 +231,15 @@ fn a_plan_reads_a_large_input_from_its_file() {
     let entries = || fs::read_dir(base.join("shared")).unwrap().count();
     let before = entries();
     assert_eq!(share(true).unwrap().nar_hash, expected.nar_hash);
+    // A bad name of the directory damages nothing in it.
+    let other = base.join("shared").join("..").join("shared").join("store");
+    assert!(
+        SourceNar::Input(archive)
+            .install_shared(&other, path, false)
+            .is_err()
+    );
     let file = object.join("flake.nix");
+    assert!(file.exists());
     let writable = |mode| fs::set_permissions(&object, fs::Permissions::from_mode(mode)).unwrap();
     writable(0o755);
     fs::remove_file(&file).unwrap();

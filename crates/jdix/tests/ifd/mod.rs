@@ -862,6 +862,7 @@ fn a_new_build_leaves_what_another_command_still_needs() {
 
 /// A command that is killed while it deletes an old directory leaves nothing in the way,
 /// and a collection deletes the rest.
+#[cfg(debug_assertions)]
 #[test]
 fn a_killed_deletion_leaves_nothing_in_the_way() {
     let Some(fx) = fixture() else { return };

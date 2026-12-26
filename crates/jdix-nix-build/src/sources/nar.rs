@@ -107,6 +107,11 @@ impl<'a> SourceNar<'a> {
         if !present {
             let mut dirs = fs::DirBuilder::new();
             dirs.recursive(true).mode(0o700).create(store)?;
+            // Every install refuses it, and nothing in it is damaged because of that.
+            if store.canonicalize()?.as_os_str() != store.as_os_str() {
+                let message = "expected a canonical directory for shared inputs";
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, message));
+            }
         }
         match self.install(store, path, present) {
             Err(_) if !present && remove_damaged(store, path)? => self.install(store, path, false),

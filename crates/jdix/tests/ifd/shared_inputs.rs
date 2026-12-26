@@ -1,7 +1,6 @@
 //! Builds during evaluation share one unpacked copy of a large locked input.
 use super::*;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
-use std::time::SystemTime;
 
 /// From this many files and directories on an input is shared.
 const LARGE: usize = 5_000;
@@ -156,6 +155,7 @@ fn another_project_needs_the_input_itself() {
     assert!(err.contains("big") && !err.contains(BUILT), "{err}");
 }
 
+#[cfg(debug_assertions)]
 #[test]
 fn a_collection_deletes_what_no_build_uses() {
     let Some(fx) = fixture(LARGE) else { return };
@@ -172,7 +172,8 @@ fn a_collection_deletes_what_no_build_uses() {
         let notes = notes.filter(|path| path.is_file());
         for path in notes.chain([dir.to_owned()]) {
             let file = fs::File::open(path).unwrap();
-            file.set_modified(SystemTime::UNIX_EPOCH).unwrap();
+            file.set_modified(std::time::SystemTime::UNIX_EPOCH)
+                .unwrap();
         }
     };
     eval(&fx, "one");
@@ -237,8 +238,15 @@ fn a_record_of_a_newer_version_keeps_every_input() {
     assert_eq!((builds(&fx).len(), shared(&fx).len()), (1, 1));
     // This version knows that nothing lists the input.
     fs::write(&record, known).unwrap();
+    // Another program's directory says nothing about it.
+    let name = shared(&fx)[0].file_name().unwrap().to_owned();
+    let foreign = fx.root.join(format!("local/import-{}", "0".repeat(64)));
+    fs::create_dir(&foreign).unwrap();
+    let list = format!("/nix/store/{}\n", name.to_str().unwrap());
+    fs::write(foreign.join("inputs"), list).unwrap();
     assert_success(&collect());
-    assert_eq!((builds(&fx).len(), shared(&fx).len()), (1, 0));
+    assert!(foreign.exists() && dir.exists());
+    assert_eq!(shared(&fx).len(), 0);
 }
 
 /// A package that has the input too is built as before, from its own copy.

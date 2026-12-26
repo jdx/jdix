@@ -6,7 +6,8 @@
 //! next collection of old builds. Everything here happens under the runtime lock.
 //!
 //! [PlanOptions::with_shared_inputs]: jdix_nix_build::PlanOptions::with_shared_inputs
-use crate::{Error, Result, imports, store};
+use crate::{Error, Result, imports, old_builds, store};
+use jdix_core::FileLock;
 use std::collections::BTreeSet;
 use std::fs;
 use std::io;
@@ -54,10 +55,13 @@ fn noted(work: &Path) -> io::Result<BTreeSet<String>> {
 }
 
 /// Move the inputs that no build in `root` lists out of the way, and return where they
-/// are now, to delete without the lock. An error if a list can't be read: then all stay.
+/// are now, to delete without the lock, each with a lock of its own. An error if a list can't be read: then all stay.
 /// One that can't be moved stays too, and `errors` says why.
 /// A killed collection leaves some, which the next one of any version removes.
-pub(crate) fn detach_unused(root: &Path, errors: &mut Vec<Error>) -> Result<Vec<PathBuf>> {
+pub(crate) fn detach_unused(
+    root: &Path,
+    errors: &mut Vec<Error>,
+) -> Result<Vec<(PathBuf, Option<FileLock>)>> {
     let Some(inputs) = directory(root) else {
         return Ok(Vec::new());
     };
@@ -66,20 +70,16 @@ pub(crate) fn detach_unused(root: &Path, errors: &mut Vec<Error>) -> Result<Vec<
         entries => entries?,
     };
     let mut used = BTreeSet::new();
-    for entry in fs::read_dir(root.join("local"))? {
-        let entry = entry?;
-        if imports::is_import(&entry.file_name().to_string_lossy()) {
-            let work = entry.path();
-            // The listing of the builds has said so already. One of a newer version can
-            // use inputs in a way that this one doesn't know.
-            if imports::check_records(root, &work).is_err() {
-                return Ok(Vec::new());
-            }
-            let noted = noted(&work).map_err(|err| {
-                Error::msg(format!("cannot read what {} uses: {err}", work.display()))
-            })?;
-            used.extend(noted);
+    for work in old_builds::evaluation_builds(root)? {
+        // The listing of the builds has said so already. One of a newer version can
+        // use inputs in a way that this one doesn't know.
+        if imports::check_records(root, &work).is_err() {
+            return Ok(Vec::new());
         }
+        let noted = noted(&work).map_err(|err| {
+            Error::msg(format!("cannot read what {} uses: {err}", work.display()))
+        })?;
+        used.extend(noted);
     }
     let mut detached = Vec::new();
     for entry in entries {
@@ -91,11 +91,15 @@ pub(crate) fn detach_unused(root: &Path, errors: &mut Vec<Error>) -> Result<Vec<
         if used.contains(&path) {
             continue;
         }
-        let to = store::detached_name(root, name);
+        // A longer name would be too long. The hash is enough.
+        let hash = name.split('-').next().unwrap_or(name);
+        let to = store::detached_name(root, &format!("input-{hash}"));
         match jdix_store::detach_object(&inputs, &path, &to) {
             Ok(true) => {
                 crate::share::step("detached an input");
-                detached.push(to);
+                // Before the caller gives up the store lock, so that no sweep deletes it, too.
+                let lock = fs::File::open(&to).and_then(FileLock::try_exclusive);
+                detached.push((to, lock.ok()));
             }
             Ok(false) => {}
             Err(err) => errors.push(Error::msg(format!(

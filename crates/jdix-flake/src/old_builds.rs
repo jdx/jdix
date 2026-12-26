@@ -362,7 +362,7 @@ fn delete_inputs(root: &Path, patience: Option<&Patience<'_>>, collected: &mut C
         collected.errors.push(err);
         Vec::new()
     });
-    for dir in detached {
+    for (dir, _lock) in detached {
         let mut freed = Freed::default();
         freed.add(&dir);
         match remove_tree(&dir) {
@@ -657,11 +657,13 @@ pub(crate) fn remove(root: &Path, dir: &Path) -> Result<()> {
     };
     // Held until it is deleted, so that no collection does that at the same time. Where
     // locks don't work, none is needed, as in [is_replaceable].
-    if rustix::fs::flock(&opened, FlockOperation::NonBlockingLockExclusive)
-        == Err(Errno::WOULDBLOCK)
-    {
-        return Err(Error::msg(format!("{} is in use", dir.display())));
-    }
+    let _lock = match rustix::fs::flock(&opened, FlockOperation::NonBlockingLockExclusive) {
+        Err(Errno::WOULDBLOCK) => {
+            return Err(Error::msg(format!("{} is in use", dir.display())));
+        }
+        // Given up explicitly, whichever program another thread starts now.
+        lock => lock.is_ok().then(|| FileLock::held(opened)),
+    };
     if let Some(detached) = store::detach_prefix(root, dir)? {
         crate::share::step("detached an import");
         remove_tree(&detached)?;
@@ -861,6 +863,19 @@ struct Entry {
     /// Whether jdix certainly made it. A root can be a directory that other programs use,
     /// too, so nothing may change or delete any other.
     made: bool,
+}
+
+/// The directories of what evaluations built, only those that jdix made. An error if one
+/// can't be read, as jdix may have made it.
+pub(crate) fn evaluation_builds(root: &Path) -> Result<Vec<PathBuf>> {
+    let mut builds = Vec::new();
+    for Entry { dir, made, .. } in entries(root, imports::is_import)? {
+        let state = jdix_store::state_directory(&dir.join("store"))?;
+        if made || is_dir(&state).map_err(|err| unreadable(&dir, err))? {
+            builds.push(dir);
+        }
+    }
+    Ok(builds)
 }
 
 /// The sign is the state directory that the store of every build has beside it. All
