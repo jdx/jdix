@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+from ssl import SSLCertVerificationError
 import subprocess
 from tempfile import TemporaryDirectory
 import time
@@ -59,6 +60,8 @@ def fetch(name):
                     f"bad metadata response for {name} ({response.status})"
                 )
             failure = f"HTTP {response.status}"
+        except SSLCertVerificationError:
+            raise
         except OSError as error:
             failure = str(error)
         finally:

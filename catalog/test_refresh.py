@@ -465,6 +465,9 @@ class CaptureTests(unittest.TestCase):
             for answer in (404, b""), (503, b""), TimeoutError("timed out"):
                 with self.subTest(answer=answer), self.assertRaises(refresh.Unavailable):
                     refresh.fetch("a.narinfo")
+            answer = refresh.SSLCertVerificationError("wrong certificate")
+            with self.assertRaises(refresh.SSLCertVerificationError):
+                refresh.fetch("a.narinfo")
             for answer in (200, bytes(65537)), (302, b""), (403, b""):
                 with self.subTest(answer=answer), self.assertRaises(ValueError):
                     refresh.fetch("a.narinfo")
