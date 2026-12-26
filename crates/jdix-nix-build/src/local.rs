@@ -356,11 +356,7 @@ impl LocalFlake {
     /// The source of a remote flake can still be in the file of its
     /// [ReferenceCache](crate::ReferenceCache), also if `Session` in `jdix-flake` opened
     /// it. The first call then reads all of it, and panics if the file cannot be read or
-    /// was changed. [Self::try_nar] returns that as an error.
-    #[deprecated(
-        since = "1.7.0",
-        note = "it can panic for a remote flake; use `try_nar`"
-    )]
+    /// was changed. Prefer [Self::try_nar], which returns that as an error.
     pub fn nar(&self) -> &[u8] {
         self.try_nar()
             .expect("the file of a flake's source stays readable and unchanged")
