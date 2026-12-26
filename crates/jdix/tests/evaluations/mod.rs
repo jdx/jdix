@@ -15,7 +15,7 @@ struct Project {
     dir: PathBuf,
 }
 
-fn git(home: &Path, dir: &Path, args: &[&str]) {
+pub(crate) fn git(home: &Path, dir: &Path, args: &[&str]) {
     let out = Command::new("git")
         .current_dir(dir)
         .env_clear()
