@@ -136,10 +136,10 @@ const TEXT_LIMIT: usize = 900;
 
 const INPUT: &str = "process-exec file-read*";
 
-/// What the rules for store objects among the inputs compare. A build gets the first
-/// of these whose profile fits. Only names are compared in the system store, where
-/// others can put anything beside an object. In the private directories of jdix and
-/// its callers, what else there may be does not start like the name of an input.
+/// What the rules for store objects among the inputs compare. A build in a private store
+/// that jdix made for it gets the first of these whose profile fits, since nothing else
+/// there starts like the name of an input. Elsewhere only names are compared: others can
+/// put anything beside an object in the system store or a directory of a caller.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Compare {
     /// The whole name. As many fit as with a rule for each path, but that takes much
@@ -275,7 +275,8 @@ impl Profile {
     }
 
     /// The size of this profile if `sandbox-exec` refuses it for that. It says so
-    /// before it looks at the command.
+    /// before it looks at the command. An error if the profile is too large for the
+    /// command line, or if `sandbox-exec` crashes, as it does with some large ones.
     fn too_large(&self) -> Result<Option<usize>, SandboxError> {
         let output = sandbox_command()
             .args(self.arguments())
@@ -284,9 +285,11 @@ impl Profile {
             .output()
             .map_err(SandboxError::Launch)?;
         let stderr = String::from_utf8_lossy(&output.stderr);
-        let Some(message) = setup_failure(output.status.success(), &stderr) else {
+        // Usually the sandbox does not let it run the command.
+        if output.status.success() || stderr.contains(": execvp() of ") {
             return Ok(None);
-        };
+        }
+        let message = diagnostic(&stderr, "sandbox-exec failed");
         match compiled_size(&message) {
             Some(size) => Ok(Some(size)),
             None => Err(SandboxError::Setup {
@@ -425,29 +428,30 @@ fn has_pnpm(read: &[PathBuf]) -> bool {
         .any(|(_, name)| name.starts_with("pnpm-"))
 }
 
-/// The profile for the inputs `read` that `make` makes, with the first comparison that
-/// fits. An error instead of a build that ends with a status of `sandbox-exec`.
-fn fitting(read: &[PathBuf], make: impl Fn(Compare) -> Profile) -> Result<Profile, BuildError> {
-    let shared = read.iter().any(|path| path.starts_with(STORE));
-    for compare in Compare::ALL {
+/// The profile for the inputs `read` that `make` makes, with the first of `comparisons`
+/// that fits. An error instead of a build that ends with a status of `sandbox-exec`.
+fn fitting(
+    read: &[PathBuf],
+    comparisons: &[Compare],
+    make: impl Fn(Compare) -> Profile,
+) -> Result<Profile, BuildError> {
+    let mut refused = BuildError::Unsupported("no rules for the inputs".into());
+    for &compare in comparisons {
         let profile = make(compare);
         if profile.size <= FITS {
             return Ok(profile);
         }
-        let last = shared || compare == Compare::Starts;
-        match profile.too_large()? {
-            None => return Ok(profile),
-            Some(size) if last => {
-                return Err(BuildError::Unsupported(format!(
-                    "this build has {} inputs, too many for the macOS sandbox (its profile \
-                     would be {size} bytes, at most {PROFILE_LIMIT})",
-                    read.len()
-                )));
-            }
-            Some(_) => {}
-        }
+        refused = match profile.too_large() {
+            Ok(None) => return Ok(profile),
+            Ok(Some(size)) => BuildError::Unsupported(format!(
+                "this build has {} inputs, too many for the macOS sandbox (its profile \
+                 would be {size} bytes, at most {PROFILE_LIMIT})",
+                read.len()
+            )),
+            Err(error) => error.into(),
+        };
     }
-    unreachable!("the last comparison returns")
+    Err(refused)
 }
 
 /// What a build may write always has a rule for each path.
@@ -498,7 +502,8 @@ pub(crate) fn isolate_command(
     builder: &Command,
 ) -> Result<Command, BuildError> {
     let write = [directory.to_owned()];
-    let profile = fitting(inputs, |compare| profile(inputs, &write, compare))?;
+    let names = [Compare::Names];
+    let profile = fitting(inputs, &names, |compare| profile(inputs, &write, compare))?;
     launch(profile, &directory.join("work"), builder)
 }
 
@@ -539,7 +544,9 @@ pub(crate) fn isolate_store_command(
     } else {
         rules.push_str(PARENT_NAMES);
     }
-    let profile = fitting(read, |compare| {
+    let shared = read.iter().any(|path| path.starts_with(STORE));
+    let comparisons = &Compare::ALL[..if shared { 1 } else { 3 }];
+    let profile = fitting(read, comparisons, |compare| {
         let mut profile = profile(read, write, compare);
         for path in store.ancestors().skip(1).filter(|p| p.parent().is_some()) {
             profile.allow("file-read-metadata", "literal", path);
@@ -1053,25 +1060,33 @@ pub(crate) mod tests {
             command.env_clear().args(["-c", "echo started"]);
             inputs.push("/private/tmp/tool".into());
             let commands = [
-                isolate_store_command(&inputs, write, store, store, &build, grants, &command),
-                isolate_command(&inputs, &build, &command),
+                (
+                    compare,
+                    isolate_store_command(&inputs, write, store, store, &build, grants, &command),
+                ),
+                // Others may use these directories, too.
+                (
+                    compare.filter(|compare| *compare == Compare::Names),
+                    isolate_command(&inputs, &build, &command),
+                ),
             ];
-            let Some(compare) = compare else {
-                for command in commands {
+            for (compare, command) in commands {
+                let Some(compare) = compare else {
                     let error = command.unwrap_err().to_string();
                     let (start, rest) = error.split_once("would be ").unwrap();
                     assert_eq!(
                         start,
-                        "unsupported derivation: this build has 5001 inputs, too many for \
-                         the macOS sandbox (its profile "
+                        format!(
+                            "unsupported derivation: this build has {} inputs, too many for \
+                             the macOS sandbox (its profile ",
+                            inputs.len()
+                        )
                     );
                     let size = rest.strip_suffix(" bytes, at most 65535)").unwrap();
                     assert!(size.parse::<usize>().unwrap() > PROFILE_LIMIT, "{error}");
-                }
-                continue;
-            };
-            let expected = profile(&inputs, write, compare);
-            for command in commands {
+                    continue;
+                };
+                let expected = profile(&inputs, write, compare);
                 let mut command = command.unwrap();
                 let text = command
                     .get_args()
@@ -1091,26 +1106,50 @@ pub(crate) mod tests {
     #[test]
     fn inputs_in_the_system_store_always_have_rules_for_names() {
         let tmp = tempfile::Builder::new().tempdir_in("/private/tmp").unwrap();
-        let write = [tmp.path().to_owned()];
+        let dir = tmp.path();
+        let write = [dir.to_owned()];
         let builder = Command::new("/usr/bin/true");
+        let isolate = |inputs: &[PathBuf]| {
+            let grants = StoreGrants::default();
+            isolate_store_command(inputs, &write, dir, dir, dir, grants, &builder)
+        };
         let name = "a-package-with-a-usual-name-1.0";
         let mut inputs = objects(Path::new("/nix/store"), 1_200, name);
-        let command = isolate_command(&inputs[..800], &write[0], &builder).unwrap();
+        let command = isolate(&inputs[..800]).unwrap();
         let expected = profile(&inputs[..800], &write, Compare::Names).text;
-        assert!(command.get_args().any(|arg| arg == &expected[..]));
+        let mut args = command.get_args().filter_map(OsStr::to_str);
+        assert!(args.any(|arg| arg.starts_with(&expected)));
         let refused = |inputs: &[PathBuf]| {
-            let error = isolate_command(inputs, &write[0], &builder).unwrap_err();
-            assert!(
-                error.to_string().contains("1200 inputs, too many"),
-                "{error}"
-            );
+            let error = isolate(inputs).unwrap_err().to_string();
+            assert!(error.contains("1200 inputs, too many"), "{error}");
         };
         refused(&inputs);
         // Also if only some of them are there.
         inputs.truncate(1);
         inputs.extend(objects(Path::new("/private/tmp/abcde"), 1_199, name));
         refused(&inputs);
-        assert!(isolate_command(&inputs[1..], &write[0], &builder).is_ok());
+        assert!(isolate(&inputs[1..]).is_ok());
+    }
+
+    /// Rules for names can be too long for the command line. The dots take up more there.
+    #[test]
+    fn rules_too_long_for_the_command_line_do_not_fit() {
+        let tmp = tempfile::Builder::new().tempdir_in("/private/tmp").unwrap();
+        let dir = tmp.path();
+        let write = [dir.to_owned()];
+        let inputs = objects(dir, 3_300, &format!("a{}", ".".repeat(177)));
+        assert!(
+            profile(&inputs, &write, Compare::Names)
+                .too_large()
+                .is_err()
+        );
+        let grants = StoreGrants::default();
+        let builder = Command::new("/usr/bin/true");
+        let command = isolate_store_command(&inputs, &write, dir, dir, dir, grants, &builder);
+        let expected = profile(&inputs, &write, Compare::Starts).text;
+        let command = command.unwrap();
+        let mut args = command.get_args().filter_map(OsStr::to_str);
+        assert!(args.any(|arg| arg.starts_with(&expected)));
     }
 
     /// A build that fits with a rule for each path must not get rules that allow more.
