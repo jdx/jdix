@@ -132,6 +132,58 @@ class JournalTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             refresh.check_build()
 
+    @patch.dict("os.environ", GITHUB_SHA="head")
+    @patch.object(refresh, "cli_crates", return_value={"crates/jdix-index/"})
+    @patch.object(refresh, "github")
+    def test_a_list_survives_only_unrelated_changes_of_main(self, api, _):
+        def moved(*files, status="ahead"):
+            files = [f if isinstance(f, dict) else {"filename": f} for f in files]
+            api.side_effect = [{"object": {"sha": "new"}}, {"status": status, "files": files}]
+            refresh.check_unmoved()
+            self.assertEqual(api.call_args.args, ("compare/head...new",))
+
+        api.side_effect = [{"object": {"sha": "head"}}]
+        refresh.check_unmoved()
+        moved("docs/index.md", "crates/jdix-indexer/src/lib.rs", "crates/jdix-relocate/src/lib.rs", "src/catalog/x.rs",
+              "README.md", "test/propose.bats", {"filename": "docs/new.md", "previous_filename": "docs/old.md"})
+        for name in [
+            "catalog/review.json", "catalog/discovery/release.py", "tools/native_batches.py",
+            ".github/workflows/nix-propose.yml", "Cargo.lock", "Cargo.toml", "rust-toolchain.toml",
+            "crates/jdix-index/src/lib.rs", ".buildkite/run.sh", "mise.toml", "mise.lock",
+            ".mise.toml", "mise/config.toml", ".config/mise/config.toml", ".mise-tasks/check", "examples/check_platform.rs",
+            "unknown", "unknown/README.md",
+        ]:
+            with self.subTest(name), self.assertRaisesRegex(RuntimeError, "dispatch the list again"):
+                moved("docs/index.md", name)
+            with self.subTest(name), self.assertRaisesRegex(RuntimeError, "dispatch the list again"):
+                moved({"filename": "docs/index.md", "previous_filename": name})
+        for status in ("diverged", "behind"):
+            with self.assertRaisesRegex(RuntimeError, "too far"):
+                moved("docs/index.md", status=status)
+        with self.assertRaisesRegex(RuntimeError, "too far"):
+            moved(*(f"docs/{i}.md" for i in range(300)))
+
+    def test_the_cli_crates_come_from_cargo(self):
+        root = refresh.ROOT
+        tree = f"mise-pkg-cli v1 ({root}/crates/mise-pkg-cli)\nserde v1\nproc v1 (proc-macro)\njdix-index v1 ({root}/crates/jdix-index) (*)\n"
+        with patch.object(refresh.subprocess, "check_output", return_value=tree) as run:
+            self.assertEqual(refresh.cli_crates(), {"crates/mise-pkg-cli/", "crates/jdix-index/"})
+        self.assertNotIn("GH_TOKEN", run.call_args.kwargs["env"])
+        with patch.object(refresh.subprocess, "check_output", return_value=""), self.assertRaises(RuntimeError):
+            refresh.cli_crates()
+
+    @patch.dict("os.environ", GITHUB_SHA="head")
+    @patch.object(refresh, "check_unmoved")
+    @patch.object(refresh, "github")
+    def test_a_list_still_needs_a_green_build_of_its_commit(self, api, unmoved):
+        check = {"app": {"id": 805657}, "name": "final", "head_sha": "head", "conclusion": "failure"}
+        api.side_effect = [{"check_runs": [check]}]
+        with self.assertRaisesRegex(RuntimeError, "must pass"):
+            refresh.check_build(listed=True)
+        api.side_effect = [{"check_runs": [check | {"conclusion": "success"}]}]
+        refresh.check_build(listed=True)
+        self.assertEqual(unmoved.call_count, 2)
+
     def build_states(self, *states, head="head"):
         """Run check_build(wait=900) on a fake clock over successive check states."""
         clock = [0]

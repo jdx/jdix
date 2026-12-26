@@ -3,6 +3,7 @@
 # updates and new tools both change catalog/review.json, so neither opens
 # while a proposal of either kind is open. PROPOSAL_PREFIX, PROPOSAL_TITLE
 # and PROPOSAL_BODY (a Markdown file) select a new-tool proposal.
+# PROPOSAL_LISTED=true says a maintainer listed the tools: fail rather than skip.
 # PROPOSAL_ROUTINE=true says nix-index.yml will merge the proposal itself.
 # With --open it only prints the number of an open proposal, if any.
 set -euo pipefail
@@ -34,10 +35,16 @@ codex/nix-index-rows | codex/nix-catalog-new) ;;
 esac
 if [[ -n "$open" ]]; then
   echo "A catalog proposal is already open: #$open"
+  [[ ${PROPOSAL_LISTED:-} != true ]] || exit 1
   exit 0
 fi
 
-test "$(gh api "$repo/git/ref/heads/main" --jq .object.sha)" = "$GITHUB_SHA"
+# A list of tools may continue on a newer main that leaves the catalog alone.
+if [[ ${PROPOSAL_LISTED:-} == true ]]; then
+  python3 -B -c 'from catalog.refresh import check_unmoved; check_unmoved()'
+else
+  test "$(gh api "$repo/git/ref/heads/main" --jq .object.sha)" = "$GITHUB_SHA"
+fi
 base_tree=$(git rev-parse "$GITHUB_SHA^{tree}")
 mode=$(git ls-tree "$GITHUB_SHA" -- "$file" | cut -d' ' -f1)
 tree=$(gh api --method POST "$repo/git/trees" -f base_tree="$base_tree" \
