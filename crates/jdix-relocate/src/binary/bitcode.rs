@@ -298,16 +298,25 @@ fn scan(data: &[u8]) -> Vec<Found> {
     found
 }
 
+/// The characters of a hash that count as a part of it. Fewer occur by chance:
+/// debug information is full of text such as MD5 sums, and tables of numbers
+/// hold some characters too. No compiler leaves only fewer. A string is stored
+/// whole, or cut at a `/`, which no hash has. A copy in numbers has the whole
+/// hash. A hash that a program itself cuts into four texts leaves one of eight.
+const PIECE: usize = 8;
+
+/// The same for characters in several places, four at least in each. A copy
+/// in numbers of four bytes has 28, and two places occur by chance.
+const APART: u32 = 12;
+
 /// Whether a part of one of `hashes` is anywhere in `data`, at any bit and in
-/// any encoding.
+/// any encoding of text.
 fn has_piece(data: &[u8], hashes: &[[u8; 32]]) -> bool {
     let number = |piece: &[u8]| piece.iter().fold(0, |n, byte| n << 8 | u64::from(*byte));
     Encoding::ALL.into_iter().any(|encoding| {
-        // Of at least 42 bits, which don't occur by chance.
-        let len = if encoding == Encoding::Six { 8 } else { 6 };
         let mut pieces: Vec<u64> = hashes
             .iter()
-            .flat_map(|hash| hash.windows(len))
+            .flat_map(|hash| hash.windows(PIECE))
             .map(number)
             .collect();
         pieces.sort_unstable();
@@ -317,7 +326,6 @@ fn has_piece(data: &[u8], hashes: &[[u8; 32]]) -> bool {
         for piece in &pieces {
             ends[*piece as usize & 0xffff] = true;
         }
-        let kept = u64::MAX >> (64 - 8 * len);
         let width = encoding.width();
         (0..width).any(|phase| {
             let mut last = 0_u64;
@@ -329,7 +337,7 @@ fn has_piece(data: &[u8], hashes: &[[u8; 32]]) -> bool {
                     let n = from.len().min(4);
                     bytes[..n].copy_from_slice(&from[..n]);
                     let bits = u32::from_le_bytes(bytes) >> (at % 8) & ((1 << width) - 1);
-                    last = (last << 8 | u64::from(encoding.decode(bits))) & kept;
+                    last = last << 8 | u64::from(encoding.decode(bits));
                     ends[last as usize & 0xffff] && pieces.binary_search(&last).is_ok()
                 })
         })
@@ -417,8 +425,13 @@ const DEPTH: usize = 16;
 struct Walk<'a> {
     data: &'a [u8],
     at: usize,
-    /// Every four characters of the hashes, sorted.
-    pieces: Vec<[u8; 4]>,
+    /// Every four characters of the hashes, sorted, with the number of the hash
+    /// and their place in it.
+    pieces: Vec<([u8; 4], usize, usize)>,
+    /// Whether the first of the pieces with the same text was in numbers.
+    seen: Vec<bool>,
+    /// The characters of each hash that were in numbers, a bit for each.
+    spelled: Vec<u32>,
     /// Definitions for all blocks of a kind.
     shapes: BTreeMap<u64, Shapes>,
     texts: Vec<Text>,
@@ -437,18 +450,23 @@ impl<'a> Walk<'a> {
     /// Read a whole file, and sort the strings with a store path by position.
     /// `None` for a file that isn't understood to its end, has several hashes
     /// of its modules or those of other modules, or has a part of one of
-    /// `hashes` in a number.
+    /// `hashes` in numbers.
     fn read(data: &'a [u8], hashes: &[[u8; 32]]) -> Option<Self> {
         data.starts_with(MAGIC).then_some(())?;
-        let mut pieces: Vec<[u8; 4]> = hashes
+        let mut pieces: Vec<_> = hashes
             .iter()
-            .flat_map(|hash| hash.windows(4))
-            .map(|piece| piece.try_into().unwrap())
+            .enumerate()
+            .flat_map(|(hash, text)| {
+                let pieces = text.windows(4).enumerate();
+                pieces.map(move |(at, piece)| (piece.try_into().unwrap(), hash, at))
+            })
             .collect();
         pieces.sort_unstable();
         let mut walk = Self {
             data,
             at: 32,
+            seen: vec![false; pieces.len()],
+            spelled: vec![0; hashes.len()],
             pieces,
             shapes: BTreeMap::new(),
             texts: Vec::new(),
@@ -696,8 +714,8 @@ impl<'a> Walk<'a> {
                 Some(())
             }
             (INTEGER | WIDE_INTEGER | DATA, _) => {
-                let mut last = [0; 4];
-                let mut check = |walk: &Self, value| {
+                let mut last = [[0; 2]; 4];
+                let mut check = |walk: &mut Self, value| {
                     (!walk.spells_piece(code == DATA, value, &mut last)).then_some(())
                 };
                 for value in values {
@@ -719,9 +737,10 @@ impl<'a> Walk<'a> {
         }
     }
 
-    /// Whether the numbers up to `value` hold four characters of a hash, in
-    /// each way to read them as text. `last` has the four characters before.
-    fn spells_piece(&self, array: bool, value: u64, last: &mut [u32; 4]) -> bool {
+    /// Whether the numbers of the file up to `value` hold a part of a hash, in
+    /// each way to read them as text: [PIECE] characters in a row, or [APART]
+    /// in several places. `last` has the four characters before.
+    fn spells_piece(&mut self, array: bool, value: u64, last: &mut [[u32; 2]; 4]) -> bool {
         // The numbers of an array have one to eight bytes. Others have eight,
         // with the sign in the lowest bit.
         let texts = match array {
@@ -732,10 +751,34 @@ impl<'a> Walk<'a> {
             }
         };
         texts.iter().zip(last).any(|((value, size), last)| {
-            value.to_le_bytes()[..*size].iter().any(|byte| {
-                *last = *last << 8 | u32::from(*byte);
-                self.pieces.binary_search(&last.to_be_bytes()).is_ok()
+            // A comparison of strings can load them with the highest byte first.
+            let bytes = &value.to_le_bytes()[..*size];
+            bytes.iter().zip(bytes.iter().rev()).any(|(little, big)| {
+                [little, big]
+                    .into_iter()
+                    .zip(&mut *last)
+                    .any(|(byte, last)| {
+                        *last = *last << 8 | u32::from(*byte);
+                        self.spell(last.to_be_bytes())
+                    })
             })
+        })
+    }
+
+    /// Whether a part of a hash was in numbers, now with `text`.
+    fn spell(&mut self, text: [u8; 4]) -> bool {
+        let first = self.pieces.partition_point(|(piece, ..)| *piece < text);
+        let same = self.pieces[first..].iter();
+        let mut same = same.take_while(|(piece, ..)| *piece == text).peekable();
+        // Each piece only once, so that many of the same don't take long.
+        if same.peek().is_none() || std::mem::replace(&mut self.seen[first], true) {
+            return false;
+        }
+        same.any(|(_, hash, at)| {
+            let spelled = &mut self.spelled[*hash];
+            *spelled |= 0b1111 << at;
+            let in_a_row = (1..PIECE).fold(*spelled, |rest, i| rest & *spelled >> i);
+            in_a_row != 0 || spelled.count_ones() >= APART
         })
     }
 

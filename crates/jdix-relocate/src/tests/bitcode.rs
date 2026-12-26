@@ -489,7 +489,7 @@ fn a_path_split_after_its_first_folder_loses_its_hash() {
         refused_alone(case, &module.visible());
     }
     // The last string of its block, cut in the hash or before the dash.
-    for len in [12, 20, 37, 38] {
+    for len in [14, 20, 37, 38] {
         let mut module = cut(len).visible();
         module.debug.rotate_right(1);
         refused_alone(&format!("cut to {len}"), &module);
@@ -550,6 +550,109 @@ fn no_member_keeps_a_part_of_a_path_that_another_one_shows() {
         for bytes in both(&visible, &other) {
             rewritten(prefix.path(), &bytes).unwrap();
         }
+    }
+
+    // Fewer than eight characters of a hash occur by chance, as in the tables
+    // of PostgreSQL, but not in many places.
+    let hash = &OTHER[11..43];
+    let mut shown = visible.clone();
+    shown.debug.push(format!("{OTHER}/x.h"));
+    let parts = |encoding, parts: &[&str]| Module {
+        constants: Vec::from_iter(
+            parts
+                .iter()
+                .map(|text| (encoding, text.as_bytes().to_vec())),
+        ),
+        ..Module::default()
+    };
+    let four = As::Integers(4);
+    for (case, module, accepted) in [
+        ("4 in a table", parts(As::Array(1), &[&hash[..4]]), true),
+        ("7 in a table", parts(As::Array(1), &[&hash[9..16]]), true),
+        (
+            "the same again",
+            parts(four, &[&hash[..4], &hash[..4]]),
+            true,
+        ),
+        ("8 in a table", parts(As::Array(1), &[&hash[9..17]]), false),
+        (
+            "in two numbers",
+            parts(four, &[&hash[1..5], &hash[21..25]]),
+            true,
+        ),
+        (
+            "in three numbers",
+            parts(four, &[&hash[1..5], &hash[21..25], &hash[9..13]]),
+            false,
+        ),
+        (
+            "8 in one number",
+            parts(As::Integers(8), &[&hash[5..13]]),
+            false,
+        ),
+        ("7 in text", parts(As::Fixed(8), &[&hash[9..16]]), true),
+        ("8 in text", parts(As::Fixed(8), &[&hash[9..17]]), false),
+        ("8 in 7 bits", parts(As::Fixed(7), &[&hash[9..17]]), false),
+    ] {
+        for (i, bytes) in both(&shown, &module).into_iter().enumerate() {
+            let result = rewritten(prefix.path(), &bytes);
+            assert_eq!(result.is_ok(), accepted, "{case} {i}");
+        }
+    }
+
+    // A whole path in numbers, wherever they start in it and in both orders of
+    // their bytes. LLVM keeps constants once each, so not in the order of the
+    // text.
+    let text = format!("{OTHER}/share/x.h");
+    for size in [4, 8] {
+        for start in 0..size {
+            for reversed in [false, true] {
+                let mut numbers: Vec<Vec<u8>> = text.as_bytes()[start..]
+                    .chunks_exact(size)
+                    .map(|bytes| match reversed {
+                        true => bytes.iter().rev().copied().collect(),
+                        false => bytes.to_vec(),
+                    })
+                    .collect();
+                let array = |size| Module {
+                    constants: vec![(As::Array(size), numbers.concat())],
+                    ..Module::default()
+                };
+                refused(
+                    format!("array of {size} from {start}, {reversed}"),
+                    both(&shown, &array(size))[0].clone(),
+                );
+                numbers.sort();
+                let single = Module {
+                    constants: Vec::from_iter(
+                        numbers.iter().map(|n| (As::Integers(size), n.clone())),
+                    ),
+                    ..Module::default()
+                };
+                refused(
+                    format!("numbers of {size} from {start}, {reversed}"),
+                    both(&shown, &single)[0].clone(),
+                );
+            }
+        }
+    }
+    let swapped: Vec<u8> = text
+        .as_bytes()
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .flat_map(|[a, b]| [*b, *a])
+        .collect();
+    for (size, bytes) in [
+        (1, text.clone().into_bytes()),
+        (2, text.clone().into_bytes()),
+        (2, swapped),
+    ] {
+        let module = Module {
+            constants: vec![(As::Array(size), bytes)],
+            ..Module::default()
+        };
+        refused(format!("array of {size}"), both(&shown, &module)[0].clone());
     }
 
     // The name of a split path, in a member without a whole one.
@@ -1026,14 +1129,14 @@ fn an_archive_with_bitcode_too_large_to_read_whole_is_refused() {
 const OTHER: &str = "/nix/store/829wdfzh7bhnay6g998pwq915dkfdlgb-other/lib";
 
 /// Whether `bytes` have `path` up to the dash after its hash, and whether they
-/// have any six characters of that hash, at any bit.
+/// have any eight characters of that hash, at any bit.
 fn whole_and_piece(bytes: &[u8], path: &str) -> (bool, bool) {
     let bits = bits_of(bytes, 8);
     let has = |text: &[u8]| {
         let mut widths = [7, 8].iter();
         widths.any(|width| memchr::memmem::find(&bits, &bits_of(text, *width)).is_some())
     };
-    let mut pieces = path.as_bytes()[11..43].windows(6);
+    let mut pieces = path.as_bytes()[11..43].windows(8);
     (has(&path.as_bytes()[..44]), pieces.any(has))
 }
 
