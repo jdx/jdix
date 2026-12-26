@@ -1227,33 +1227,38 @@ fn builds_wait_for_a_directory_whose_executor_was_killed() {
     assert!(build_multi(&slow("", 0)).is_ok());
 }
 
-/// A store directory that can't be removed fails the build that waits for it,
-/// as it fails a later one.
+/// A builder that locks its files can't keep its directories, so the build that
+/// waits for them and later ones go on.
 #[test]
-fn builds_do_not_wait_for_a_directory_that_stays() {
+fn a_builder_can_not_keep_its_directory_by_locking_files() {
     let _serial = serial();
     let _placed = Placed::claim();
     let frozen = slow(
         r#""$probe/bin/probe" -mkdir "$NIX_STORE/77777777777777777777777777777777-multi"
 : > "$out/file"
 "$probe/bin/probe" -freeze "$out/file"
+: > "$NIX_BUILD_TOP/file"
+"$probe/bin/probe" -freeze "$NIX_BUILD_TOP/file"
 "#,
         2,
     );
+    let output = Path::new(MULTI_STORE).join("77777777777777777777777777777777-multi");
+    let top = PathBuf::from(build_top());
+    let locked = |file: &Path| {
+        use std::os::macos::fs::MetadataExt as _;
+        const UF_IMMUTABLE: u32 = 2;
+        fs::symlink_metadata(file).is_ok_and(|found| found.st_flags() & UF_IMMUTABLE != 0)
+    };
     let (first, second) = std::thread::scope(|scope| {
         let first = scope.spawn(|| build_multi(&frozen));
-        wait_until(|| Path::new(MULTI_STORE).join(super::BUILDER).exists());
+        // Both files are locked while the builder still runs.
+        wait_until(|| locked(&output.join("file")) && locked(&top.join("file")));
         let second = scope.spawn(|| build_multi(&slow("", 0)));
         (first.join().unwrap(), second.join().unwrap())
     });
-    let stayed = Path::new(MULTI_STORE).exists();
-    let status = Command::new("/usr/bin/chflags")
-        .args(["-R", "nouchg", "/private/tmp/88888"])
-        .status()
-        .unwrap();
-    assert!(first.is_err(), "{first:?}");
-    assert!(stayed && status.success(), "{second:?}");
-    assert!(second.is_err(), "{second:?}");
+    assert!(second.is_ok(), "{first:?} {second:?}");
+    assert!(!Path::new(MULTI_STORE).exists(), "{first:?}");
+    assert!(!Path::new(&build_top()).exists(), "{first:?}");
     build_multi(&slow("", 0)).unwrap();
 }
 

@@ -30,26 +30,20 @@ impl<'a> Eval<'a> {
     }
 
     // Only syntactic tails reuse this frame. Calls, forced arguments,
-    // conditions and non-tail operands still descend as usual. Preserve
-    // the original logical nesting cap outside verified closure planning.
+    // conditions and non-tail operands still descend as usual. A tail takes
+    // work, but no stack and so no depth.
     pub(super) fn evaluate(
         &mut self,
         mut expr: &'a Expr,
         env: &Env<'a>,
-        mut next_depth: usize,
+        depth: usize,
     ) -> Result<Head<'a>> {
-        #[cfg(feature = "verified-sources")]
-        let count_tails = self.identities.records.is_none();
-        #[cfg(not(feature = "verified-sources"))]
-        let count_tails = true;
+        if depth >= self.depth_limit {
+            return Err(Error::Limit);
+        }
         let mut scope = None;
         loop {
             let env = scope.as_ref().unwrap_or(env);
-            let depth = next_depth;
-            if depth >= self.depth_limit {
-                return Err(Error::Limit);
-            }
-            next_depth += usize::from(count_tails);
             self.charge(128)?;
             return match expr {
                 #[cfg(feature = "verified-sources")]
@@ -239,18 +233,11 @@ impl<'a> Eval<'a> {
     }
 }
 
-#[cfg(all(test, feature = "verified-sources"))]
 #[test]
 fn tails_consume_work_even_when_the_last_available_frame_is_reused() {
     let (expr, order) = crate::parse::parse("let in 1").unwrap();
     let (mut eval, env) = Eval::new(&expr, &order, false, None).unwrap();
     let last = eval.depth_limit - 1;
-    assert!(matches!(
-        eval.evaluate(&expr, &env, last),
-        Err(Error::Limit)
-    ));
-
-    eval.identities.records = Some(Default::default());
     eval.budget = 255;
     assert!(matches!(
         eval.evaluate(&expr, &env, last),

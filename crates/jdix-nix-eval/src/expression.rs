@@ -1,6 +1,6 @@
 //! Evaluate an expression string for display, as `nix eval --expr` and
 //! `nix eval -f` do.
-use crate::archive::{ArchiveProfile, on_worker};
+use crate::archive::{ArchiveProfile, Limits, on_worker};
 use crate::{CompatibilityTarget, Printed, Result, bundle, eval};
 use jdix_store::source::LargeSource;
 use std::collections::BTreeMap;
@@ -79,18 +79,25 @@ impl CompatibilityTarget {
     /// record positions, so an error in a binding is wrapped in
     /// [crate::Error::At] with the [Expression::file] name.
     pub fn evaluate_printed(self, expression: &Expression<'_>) -> Result<Printed> {
-        let limits = expression.profile.limits();
+        self.print_within(expression, &expression.profile.limits())
+    }
+
+    pub(crate) fn print_within(
+        self,
+        expression: &Expression<'_>,
+        limits: &Limits,
+    ) -> Result<Printed> {
         let attribute = if expression.attribute.is_empty() {
             Vec::new()
         } else {
             eval::closure::components(expression.attribute)?
         };
-        on_worker(&limits, || {
+        on_worker(limits, || {
             let (bundle, root) = if let (None, Some(dir)) = (expression.root, expression.root_dir) {
-                bundle::Bundle::from_local_dir(dir, &limits)?
+                bundle::Bundle::from_local_dir(dir, limits)?
             } else {
                 let sources = Vec::from_iter(expression.root);
-                bundle::Bundle::from_archives("null", &sources, &limits)?
+                bundle::Bundle::from_archives("null", &sources, limits)?
             };
             let main = bundle.parse_expression(expression.source, expression.file)?;
             let apply = expression
@@ -104,7 +111,7 @@ impl CompatibilityTarget {
                 environment: expression.environment,
                 output: expression.output,
             };
-            eval::print(&root, &bundle, request, self, &limits)
+            eval::print(&root, &bundle, request, self, limits)
         })
     }
 }

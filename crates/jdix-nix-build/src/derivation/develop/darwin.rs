@@ -15,6 +15,7 @@ use jdix_store::system;
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fs;
+use std::io::{Read, Seek};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -287,12 +288,13 @@ impl DevShellPlan {
     }
 
     /// Run the fixed `head` fragment, setup and then the fixed `tail`
-    /// fragment, which receives `argv`, over relocated inputs. Copy
-    /// stderr to ours if asked, as an environment capture does.
+    /// fragment, which receives `argv`, over relocated inputs. For a
+    /// `capture` of the environment, setup sees the hook, its stderr is
+    /// copied to ours, and processes that it leaves behind are not waited for.
     fn launch_relocated(
         &self,
         (head, tail): (&str, &str),
-        copy_stderr: bool,
+        capture: bool,
         scratch: &Path,
         argv: &[impl AsRef<OsStr>],
         snapshot: Option<Snapshot<'_>>,
@@ -424,7 +426,7 @@ impl DevShellPlan {
         // A capture shows setup the hook, as `nix print-dev-env` does. Only
         // a capture rewrites it, so a hook that cannot be relocated never
         // stops a command.
-        if copy_stderr && let Some(hook) = &self.command_hook {
+        if capture && let Some(hook) = &self.command_hook {
             command.env("shellHook", environment_value(hook, &names)?);
         }
         command.env("NIX_STORE", &prefix);
@@ -433,16 +435,35 @@ impl DevShellPlan {
         }
         let mut sandboxed = sandbox::isolate_command(&inputs, &build, &command)?;
         sandboxed.stdin(Stdio::null());
-        let mut relay = crate::relay::Relay::new()?;
-        if copy_stderr {
-            sandboxed.stderr(relay.to(std::io::stderr())?);
-        }
-        let output = sandboxed.output();
-        drop(relay);
+        let output = if capture {
+            capture_output(&mut sandboxed)
+        } else {
+            sandboxed.output()
+        };
         // Setup and the command can leave populated read-only directories.
         // Use the build cleaner even when collecting the output failed.
         Ok((temp.finish(output)?, relocated))
     }
+}
+
+/// Run `command` with its stderr copied to ours, and return what it wrote to
+/// stdout. A process that setup left behind can keep both pipes open for as
+/// long as it lives: macOS has no PID namespace to end it with the command.
+fn capture_output(command: &mut Command) -> std::io::Result<Output> {
+    let mut file = tempfile::tempfile()?;
+    let mut relay = crate::relay::Relay::new()?;
+    command.stdout(relay.to(&file)?);
+    command.stderr(relay.to(std::io::stderr())?);
+    let status = command.status()?;
+    drop(relay);
+    let mut stdout = Vec::new();
+    file.rewind()?;
+    file.read_to_end(&mut stdout)?;
+    Ok(Output {
+        status,
+        stdout,
+        stderr: Vec::new(),
+    })
 }
 
 /// What a relocated invocation substituted for the shell's own paths.
