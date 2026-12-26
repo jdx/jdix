@@ -213,9 +213,11 @@ impl Registry {
     }
 
     /// What [Self::collect] would remove without a grace period or a limit.
-    /// Removes no object and leaves the grace history as it is. It doesn't
-    /// finish an interrupted cleanup as [Self::collect] does first, and fails
-    /// if that left an object detached.
+    /// Removes no object, only temporary folders of killed installs, and
+    /// leaves the grace history as it is. If that history is damaged,
+    /// [Self::collect] fails, but this doesn't notice. It doesn't finish an
+    /// interrupted cleanup as [Self::collect] does first, and fails if that
+    /// left an object detached.
     pub fn preview_collect<'a>(
         &self,
         client: &Client,
@@ -223,6 +225,10 @@ impl Registry {
         external_roots: impl FnOnce() -> io::Result<Vec<Root<'a>>>,
     ) -> io::Result<Collected> {
         let observation = self.observation()?;
+        // As in a cleanup, which can't list the store with a stage in it.
+        if crate::system::guard(&self.store).is_ok() {
+            store::clear_stages(&self.store)?;
+        }
         let roots = external_roots()?;
         let objects = observation.objects(client)?;
         let entries: Vec<_> = objects

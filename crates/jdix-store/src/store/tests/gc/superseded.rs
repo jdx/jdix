@@ -483,3 +483,17 @@ fn a_preview_leaves_an_interrupted_removal_to_collecting() {
     assert_eq!(done.unwrap().objects, 2);
     assert!(f.there().is_empty());
 }
+
+#[test]
+fn a_preview_gets_past_what_a_killed_install_left() {
+    let f = Fixture::new();
+    let client = &f.caches[0].1.client;
+    let stage = f.store().join(format!("{STAGE_PREFIX}{}", "a".repeat(24)));
+    fs::create_dir(&stage).unwrap();
+    fs::set_permissions(&stage, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(stage.join("file"), "part").unwrap();
+    let preview = f.registry.preview_collect(client, 101, || Ok(vec![]));
+    assert_eq!(preview.unwrap().objects, 3);
+    assert!(!stage.exists());
+    assert_eq!(f.there(), [ROOT, DEP, LONE]);
+}
