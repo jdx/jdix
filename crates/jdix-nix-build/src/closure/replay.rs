@@ -1167,8 +1167,10 @@ impl LocalBuildReceipt {
         options: PlanOptions<'_>,
         destination: (&Path, &Path),
     ) -> Result<ClosureReport, BuildError> {
-        self.restore_package(root, package.0, package.1, client, dirs, options)?
-            .relocate(destination.0, destination.1)
+        CheckedObjects::unless_failed(options.checked, || {
+            self.restore_package(root, package.0, package.1, client, dirs, options)?
+                .relocate(destination.0, destination.1)
+        })
     }
 
     /// Reverify the original package for a sandboxed app under [Self::replay]'s
@@ -1208,10 +1210,12 @@ impl LocalBuildReceipt {
         dirs: BuildDirs<'_>,
         options: PlanOptions<'_>,
     ) -> Result<DevShellPlan, BuildError> {
-        let (plan, result) =
-            self.restore(root, closure, Target::DevShell, client, dirs, options)?;
-        let shell = DevShellPlan::new(closure, &result.closure)?;
-        Ok(shell.with_signed(plan.signed_objects()))
+        CheckedObjects::unless_failed(options.checked, || {
+            let (plan, result) =
+                self.restore(root, closure, Target::DevShell, client, dirs, options)?;
+            let shell = DevShellPlan::new(closure, &result.closure)?;
+            Ok(shell.with_signed(plan.signed_objects()))
+        })
     }
 
     /// Recheck the exact producer output against the independently trusted
