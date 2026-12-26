@@ -17,7 +17,7 @@ import time
 
 from catalog.journal import Journal, checkpoint, github
 from catalog import r2
-from catalog.rows import approved, cell, resolution
+from catalog.rows import approved, failures, resolution
 from catalog.select import left_out
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -281,24 +281,12 @@ def report(out, total):
     """Name the rows that this index leaves out in the log and the run's summary."""
     if not out:
         return
-    lines = [
-        f"### {len(out)} of {total} approved rows left out of the index",
-        "",
-        "| Tool | Version | System | Reason |",
-        "|---|---|---|---|",
-    ]
-    for entry in out:
-        row = entry["row"]
-        # The reason can quote a server's answer. Keep it on one line.
-        fields = [
-            " ".join(text.split())[:300]
-            for text in (row["tool"], row["version"], row["system"], entry["reason"])
-        ]
-        lines.append(f"| {' | '.join(map(cell, fields))} |")
-        print(f"::warning::Left out {' '.join(fields[:3])}: {fields[3]}", flush=True)
+    table, lines = failures(f"{len(out)} of {total} approved rows left out of the index", out)
+    for line in lines:
+        print(f"::warning::Left out {line}", flush=True)
     if summary := os.environ.get("GITHUB_STEP_SUMMARY"):
         with open(summary, "a") as file:
-            file.write("\n".join(lines) + "\n")
+            file.write(table)
 
 
 def refresh(work, live, executable):

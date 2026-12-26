@@ -33,11 +33,25 @@ def build(*extra):
     return [json.loads(line) for line in output.splitlines()]
 
 
-def check_rows(cli, base_review=None, shard=(0, 1)):
+def excusable(cli, known_review, shard, store):
+    """What `select.outside` may excuse: rows that `known_review` has already."""
+    from catalog import rows, select
+
+    head = [rows.resolution(row) for row in json.loads(rows.approved(cli, store=store))]
+    try:
+        known = [rows.resolution(row) for row in json.loads(rows.approved(cli, known_review, store))]
+    except Exception as error:  # noqa: BLE001 - without them nothing is excused
+        print(f"Excusing no row: cannot read the known rows ({error})", file=sys.stderr)
+        known = []
+    return select.excusable(head, known, *shard)
+
+
+def check_rows(cli, base_review=None, shard=(0, 1), store=None):
     """The approved rows to install: all of them, or a pull request's share."""
     from catalog import rows, select
 
-    # Head and base share most objects, so one store downloads each once.
+    if store is not None:
+        return _check_rows(rows, select, cli, base_review, shard, store)
     with tempfile.TemporaryDirectory() as store:
         return _check_rows(rows, select, cli, base_review, shard, Path(store))
 
@@ -76,16 +90,24 @@ if __name__ == "__main__":
                         help="with --check, keep rows added since this review and a sample")
     parser.add_argument("--shard", metavar="I/N", type=_shard, default=(0, 1),
                         help="with --check, keep part I of N of each system's rows")
+    parser.add_argument("--excuse", metavar=("KNOWN_REVIEW", "FILE"), type=Path, nargs=2,
+                        help="with --check, write which rows the cache may fail to deliver")
     args = parser.parse_args()
-    if args.check is None and (args.since or args.shard != (0, 1)):
-        parser.error("--since and --shard need --check")
+    if args.check is None and (args.since or args.excuse or args.shard != (0, 1)):
+        parser.error("--since, --shard and --excuse need --check")
     if args.check:
         # Resolve both targets together so mbx never has to overwrite a
         # read-only artifact from a different feature set in a second build.
         artifacts = build("-p", "jdix-lib", "--example", "check_platform")
         checker = executable(artifacts, "example", "check_platform")
         cli = executable(artifacts, "bin", "mise-pkg")
-        args.check.write_text(json.dumps(check_rows(cli, args.since, args.shard)) + "\n")
+        # These share most objects, so one store downloads each once.
+        with tempfile.TemporaryDirectory() as store:
+            chosen = check_rows(cli, args.since, args.shard, Path(store))
+            args.check.write_text(json.dumps(chosen) + "\n")
+            if args.excuse:
+                known, file = args.excuse
+                file.write_text(json.dumps(excusable(cli, known, args.shard, Path(store))))
         print(checker)
     else:
         artifacts = build()

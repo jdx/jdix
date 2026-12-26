@@ -260,8 +260,9 @@ description = "Verify and install the approved outputs for this Buildkite host w
 usage = '''
 flag "--since <rev>" help="Install only rows added since this revision's review, plus a fixed sample"
 flag "--shard <part>" help="Install part I/N of each system's rows, counting from 0"
+flag "--excuse <rev>" help="Only warn if the cache does not deliver a row that this revision's review has too"
 '''
-run = 'bash catalog/check-platform.sh ${usage_since:+--since "$usage_since"} ${usage_shard:+--shard "$usage_shard"}'
+run = 'bash catalog/check-platform.sh ${usage_since:+--since "$usage_since"} ${usage_shard:+--shard "$usage_shard"} ${usage_excuse:+--excuse "$usage_excuse"}'
 
 [tasks.docs]
 description = "Start the documentation development server"

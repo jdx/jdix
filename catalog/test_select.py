@@ -85,6 +85,42 @@ class LeftOutTest(unittest.TestCase):
         self.assertEqual(json.loads(output.getvalue()), [{"row": rows[5], "reason": "a\nb\u2028c"}])
 
 
+class OutsideTest(unittest.TestCase):
+    head = [row(f"t{i}") for i in range(400)] + [row("new")]
+
+    def failed(self, *rows, outside=True):
+        return [{"row": r, "reason": "gone", "outside": outside} for r in rows]
+
+    def test_excuses_known_rows_of_this_part_within_the_limit(self):
+        base = self.head[:-1]
+        for part, count, limit in ((0, 1, 4), (1, 2, 2)):
+            allowed = select.excusable(self.head, base, part, count)
+            self.assertEqual(allowed["limit"], limit)
+            self.assertNotIn(row("new"), allowed["rows"])
+            failed = self.failed(*allowed["rows"][:limit + 1])
+            self.assertEqual(select.outside(failed[:limit], allowed), failed[:limit])
+            with self.assertRaisesRegex(ValueError, "more than"):
+                select.outside(failed, allowed)
+        self.assertEqual(select.excusable(self.head, [], 0, 1)["rows"], [])
+
+    def test_a_new_row_or_another_failure_still_fails(self):
+        allowed = select.excusable(self.head, self.head[:-1], 0, 1)
+        with self.assertRaisesRegex(ValueError, "new 1 on x86_64-linux is new here"):
+            select.outside(self.failed(row("t1"), row("new")), allowed)
+        with self.assertRaisesRegex(ValueError, "t2 1 on x86_64-linux was delivered but does not install"):
+            select.outside(self.failed(row("t1")) + self.failed(row("t2"), outside=False), allowed)
+
+    def test_unreadable_known_rows_excuse_nothing(self):
+        def approved(cli, review=None, store=None):
+            if review is not None:
+                raise RuntimeError("unavailable")
+            return json.dumps(self.head).encode()
+
+        with patch.object(rows, "approved", approved), contextlib.redirect_stderr(io.StringIO()):
+            allowed = build.excusable(Path("cli"), Path("known.json"), (0, 1), Path("store"))
+        self.assertEqual(allowed, {"rows": [], "limit": 4})
+
+
 class ShardTest(unittest.TestCase):
     def test_shards_partition_each_system_into_contiguous_runs(self):
         rows = [row(f"t{i}") for i in range(7)] + [row(f"d{i}", system="aarch64-darwin") for i in range(3)]

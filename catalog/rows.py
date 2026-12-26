@@ -346,6 +346,22 @@ def describe(changed) -> str:
     return "\n".join(lines) + "\n"
 
 
+def failures(title: str, entries: list[dict]) -> tuple[str, list[str]]:
+    """A Markdown table of rows that failed with a reason, and a line for each."""
+    table = [f"### {title}", "", "| Tool | Version | System | Reason |", "|---|---|---|---|"]
+    lines = []
+    for entry in entries:
+        row = entry["row"]
+        # The reason can quote a server's answer. Keep it on one line.
+        fields = [
+            " ".join(text.split())[:300]
+            for text in (row["tool"], row["version"], row["system"], entry["reason"])
+        ]
+        table.append(f"| {' | '.join(map(cell, fields))} |")
+        lines.append(f"{' '.join(fields[:3])}: {fields[3]}")
+    return "\n".join(table) + "\n", lines
+
+
 if __name__ == "__main__":
     if len(sys.argv) == 3 and sys.argv[1] == "fetch":
         sys.stdout.buffer.write(approved(Path(sys.argv[2]).resolve()))
