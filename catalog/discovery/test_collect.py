@@ -6,7 +6,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import Mock, call, patch
 
-from catalog.discovery.collect import CACHE, GITHUB, HYDRA, Recorder, Transport, private_capture, replace_bytes, update_observation
+from catalog.discovery.collect import BASE, CACHE, GITHUB, HYDRA, RELEASE_HOST, Recorder, Transport, private_capture, replace_bytes, update_observation
 from catalog.discovery.capture import Capture, Missing, digest
 
 
@@ -75,6 +75,22 @@ class Collector(unittest.TestCase):
         calls = connect.return_value.request.call_args_list
         self.assertEqual([call.args for call in calls], [("GET", endpoint) for endpoint in valid])
         self.assertTrue(all("Authorization" not in call.kwargs["headers"] for call in calls))
+
+    @patch("catalog.discovery.collect.time.sleep")
+    @patch("catalog.discovery.collect.http.client.HTTPSConnection")
+    def test_only_github_gets_a_token(self, connect, _sleep):
+        response = connect.return_value.getresponse.return_value.__enter__.return_value
+        response.status, response.length = 200, 2
+        response.read.return_value = b"{}"
+        commit = f"https://{GITHUB}/repos/NixOS/nixpkgs/git/commits/{'a' * 40}"
+        urls = [commit, BUILD, f"https://{CACHE}/{'0' * 32}.narinfo", f"{BASE}nixpkgs-27.05pre1.aaaaaaaaaaaa/git-revision"]
+        for token, expected in ((None, [None] * 4), ("test-token", ["Bearer test-token", None, None, None])):
+            connect.return_value.request.reset_mock()
+            transport = Transport({GITHUB: 1, HYDRA: 1, CACHE: 1, RELEASE_HOST: 1}, token)
+            for url in urls:
+                transport.get(url, 128)
+            calls = connect.return_value.request.call_args_list
+            self.assertEqual([call.kwargs["headers"].get("Authorization") for call in calls], expected)
 
     def test_tag_observation_names_do_not_collide_on_case_insensitive_filesystems(self):
         path = "/repos/sample/project/releases/tags/"
