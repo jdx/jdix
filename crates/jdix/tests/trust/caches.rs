@@ -348,6 +348,14 @@ fn a_terminal_asks_only_about_what_the_user_does_not_have() {
 /// can't read from the terminal, so a question would stop it for good.
 #[test]
 fn a_background_process_asks_nothing() {
+    // macOS 15 has none.
+    let timeout = std::process::Command::new("timeout")
+        .args(["9", "true"])
+        .status();
+    if timeout.is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound) {
+        crate::support::skipped("no timeout command");
+        return;
+    }
     let fx = Fixture::new();
     FROM_FLAKE(&fx);
     let jdix = env!("CARGO_BIN_EXE_jdix");

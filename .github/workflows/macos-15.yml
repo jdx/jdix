@@ -50,6 +50,8 @@ jobs:
       # The sandbox of macOS decides what a build may do, and differs per version.
       - name: Test builds in the sandbox
         run: cargo nextest run -p jdix-nix-build --all-features --locked --no-fail-fast --lib --test closure --test native
+      - name: Test the command line
+        run: cargo nextest run -p jdix --all-features --locked --no-fail-fast --test cli
       # In an empty home, without this job's environment. What the package
       # contains runs without network access and can write only to that home.
       - name: Install and run a package
