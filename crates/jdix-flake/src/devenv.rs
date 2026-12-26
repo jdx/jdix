@@ -177,6 +177,11 @@ struct Kept<C> {
     failed: Option<u64>,
 }
 
+/// Whether this version can use the kept `record` as a capture.
+pub(crate) fn is_capture(record: Value) -> bool {
+    serde_json::from_value::<Kept<Captured>>(record).is_ok()
+}
+
 /// How long an outdated capture is used before the next attempt to replace it,
 /// which can take a build.
 const RETRY_SECS: u64 = 3600;
@@ -1008,7 +1013,7 @@ fn capture_flake(
         }
     };
     let saved = runtime
-        .read::<Kept<Captured>>()?
+        .usable::<Kept<Captured>>(&*session.report)?
         .filter(|saved| kept(&session.root, &saved.captured.prefix, &closure.drv_path));
     let current = saved
         .as_ref()
@@ -1115,7 +1120,7 @@ fn dev_shell_plan(
         receipt: DevShellReceipt,
     }
     let identity = format!("devshell:{}", closure.drv_path);
-    if let Some(saved) = runtime.read_for::<Saved>(&identity)? {
+    if let Some(saved) = runtime.usable_for::<Saved>(&identity, &*session.report)? {
         let plan = saved
             .receipt
             .replay(snapshot, closure, &session.client.borrow(), &runtime.store)
@@ -1184,6 +1189,9 @@ fn local_plan(
             )));
         }
     }
+    // Nothing here needs the old record, but one of a newer jdix has to stay, with its build.
+    let identity = format!("shell-objects:{}", closure.drv_path);
+    runtime.usable_for::<Local>(&identity, &*session.report)?;
     let build = shell_build(closure);
     let work = session.root.join("local").join(&build);
     crate::realise::remove_tree(&work)?;
@@ -1243,10 +1251,7 @@ fn local_plan(
     // Only a warning about a damaged download depends on it.
     let _ = std::fs::write(work.join(crate::realise::FINISHED), "");
     // The next change of the project most likely needs the same objects.
-    runtime.publish_for(
-        &format!("shell-objects:{}", closure.drv_path),
-        &Local::shell(shared),
-    )?;
+    runtime.publish_for(&identity, &Local::shell(shared))?;
     Ok(plan)
 }
 
@@ -1485,9 +1490,10 @@ pub fn write_profile(root: &Path, profile: &Path, captured: &Captured) -> Result
     let json = captured.json();
     let digest = hex::encode(&Sha256::digest(json.as_bytes())[..16]);
     let target = captured.dir(root).join(format!("env-{digest}.json"));
-    if !target.exists() {
-        let temp = tempfile::NamedTempFile::new_in(captured.dir(root))?;
-        fs::write(temp.path(), &json)?;
+    if !fs::read(&target).is_ok_and(|kept| kept == json.as_bytes()) {
+        let mut temp = tempfile::NamedTempFile::new_in(captured.dir(root))?;
+        std::io::Write::write_all(&mut temp, json.as_bytes())?;
+        temp.as_file().sync_all()?;
         temp.persist(&target).map_err(|e| e.error)?;
     }
     let profile = std::path::absolute(profile)?;
@@ -2549,6 +2555,14 @@ eval \"${shellHook:-}\"
         );
         // As upstream, no lock file is left beside the profile.
         assert!(!dir.path().join("flake-profile.lock").exists());
+        assert_eq!(generations(dir.path(), "flake-profile").unwrap().len(), 2);
+        // A file that was cut off is written again, for the same generation.
+        let whole = fs::read(&profile).unwrap();
+        for damaged in [&whole[..whole.len() / 2], b""] {
+            fs::write(fs::canonicalize(&profile).unwrap(), damaged).unwrap();
+            write_profile(&root, &profile, &c).unwrap();
+            assert_eq!(fs::read(&profile).unwrap(), whole);
+        }
         assert_eq!(generations(dir.path(), "flake-profile").unwrap().len(), 2);
     }
 

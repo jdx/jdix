@@ -13,7 +13,7 @@ const DISABLED: &str =
 
 /// `one` and `two` are named after what `generated` has, which is built here. Both
 /// are in the cache, and so is what builds `generated`. None without a sandbox.
-fn fixture() -> Option<Fixture> {
+pub(crate) fn fixture() -> Option<Fixture> {
     let shell = crate::sandbox_shell()?;
     let fx = Fixture::new();
     edit(
@@ -59,7 +59,7 @@ fn failure(out: &Output) -> String {
 }
 
 /// The directories of what evaluation built.
-fn builds(fx: &Fixture) -> Vec<PathBuf> {
+pub(crate) fn builds(fx: &Fixture) -> Vec<PathBuf> {
     let Ok(entries) = fs::read_dir(fx.root.join("local")) else {
         return Vec::new();
     };
