@@ -70,6 +70,11 @@ pub(crate) fn detach_unused(root: &Path, errors: &mut Vec<Error>) -> Result<Vec<
         let entry = entry?;
         if imports::is_import(&entry.file_name().to_string_lossy()) {
             let work = entry.path();
+            // The listing of the builds has said so already. One of a newer version can
+            // use inputs in a way that this one doesn't know.
+            if imports::check_records(root, &work).is_err() {
+                return Ok(Vec::new());
+            }
             let noted = noted(&work).map_err(|err| {
                 Error::msg(format!("cannot read what {} uses: {err}", work.display()))
             })?;
