@@ -100,6 +100,12 @@ fn an_error_from_the_limit_says_what_helps() {
     assert!(run(32).contains(help));
     // Not because there are many packages.
     assert!(!run(LIMIT).contains(help) && !run(256).contains(help));
+    // Nor because the user wrote it.
+    let mut usage = limited(&fx);
+    usage.args(["store", "gc", "--max", "(os error 24)"]);
+    let err = stderr(&usage.output().unwrap());
+    assert!(err.contains("invalid integer '(os error 24)'"), "{err}");
+    assert!(!err.contains(help), "{err}");
 }
 
 #[test]

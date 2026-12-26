@@ -1,13 +1,16 @@
 //! What helps when a command needs more open files than it may have.
+use super::Error;
 use rustix::process::{Resource, getrlimit};
 
 /// Enough for a few thousand packages in one command.
 const ENOUGH: u64 = 4096;
 
-/// A line for an error with the text `message`, if it is from the limit for open files.
-pub fn explain(message: &str) -> Option<String> {
+/// A line for `err`, if it is from the limit for open files. A usage error only quotes what
+/// the user wrote.
+pub fn explain(err: &Error) -> Option<String> {
     let limit = getrlimit(Resource::Nofile);
-    text(message, limit.current?, limit.maximum)
+    let message = (!matches!(err, Error::Usage(_))).then(|| err.to_string())?;
+    text(&message, limit.current?, limit.maximum)
 }
 
 fn text(message: &str, soft: u64, hard: Option<u64>) -> Option<String> {

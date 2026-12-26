@@ -406,7 +406,7 @@ pub fn main() -> ExitCode {
         Err(Error::Exit(code)) => ExitCode::from(code),
         Err(err) => {
             let text = err.to_string();
-            match go_proxy::explain(&text).or_else(|| files::explain(&text)) {
+            match go_proxy::explain(&text).or_else(|| files::explain(&err)) {
                 Some(why) => print_error(&Error::msg(format!("{err}\n{why}"))),
                 None => print_error(&err),
             }
