@@ -3,7 +3,7 @@
 //! A checkout can belong to someone else, and its `.git/config` can include any path.
 //! So nothing here may wait forever, read without end, or quote what a file says.
 //! The files are data: no filter, hook or other command in them ever runs.
-use crate::{Error, Result};
+use super::Result;
 use gix::bstr::ByteSlice;
 use gix::config::{File, Source, file::Metadata, parse::Events};
 use std::io::Read;
@@ -22,11 +22,11 @@ const ATTRIBUTE_BYTES: u64 = 100 << 20;
 /// read safely. Returns the error for the first file with invalid syntax. Whether
 /// it counts is up to the caller, as a condition can be false. Files that can't be read
 /// go to `skipped`, as gix goes on without them.
-pub(crate) fn check(
+pub(super) fn check(
     git_dir: &Path,
     common_dir: &Path,
     skipped: &mut Vec<PathBuf>,
-) -> Result<Option<Error>> {
+) -> Result<Option<String>> {
     let mut variable = |name: &str| match name {
         "HOME" | "XDG_CONFIG_HOME" => std::env::var_os(name),
         _ => None,
@@ -34,13 +34,14 @@ pub(crate) fn check(
     let shared = [Source::System, Source::Git, Source::User]
         .into_iter()
         .filter_map(|source| source.storage_location(&mut variable));
-    let own = [common_dir.join("config"), git_dir.join("config.worktree")];
-    walk(shared.chain(own).collect(), skipped)
+    let config = common_dir.join("config");
+    let worktree = has_worktree_config(&config)?.then(|| git_dir.join("config.worktree"));
+    walk(shared.chain([config]).chain(worktree).collect(), skipped)
 }
 
 /// Look at a repository's own configuration before gix opens it: refuse what can't be
 /// read safely, and name the line of invalid syntax, which gix would quote.
-pub(crate) fn check_own(root: &Path) -> Result<()> {
+pub fn check_own(root: &Path) -> Result<()> {
     let line = |path: &Path| -> Result<Option<String>> {
         let text = read(path, BYTES, &mut Vec::new())?.unwrap_or_default();
         Ok(text
@@ -56,20 +57,38 @@ pub(crate) fn check_own(root: &Path) -> Result<()> {
     {
         git_dir = root.join(path.trim_end());
     }
+    if !git_dir.exists() {
+        // A bare repository.
+        git_dir = root.to_owned();
+    }
     let common_dir = match line(&git_dir.join("commondir"))? {
         Some(path) => git_dir.join(path.trim_end()),
         None => git_dir.clone(),
     };
-    for path in [common_dir.join("config"), git_dir.join("config.worktree")] {
-        let text = read(&path, BYTES, &mut Vec::new())?.unwrap_or_default();
-        if let Some(err) = syntax_error(&path, &text) {
-            return Err(err);
-        }
+    let config = common_dir.join("config");
+    let worktree = git_dir.join("config.worktree");
+    let mut nothing = Vec::new();
+    let text = read(&config, BYTES, &mut nothing)?.unwrap_or_default();
+    let worktree_text = read(&worktree, BYTES, &mut nothing)?.unwrap_or_default();
+    let mut invalid = syntax_error(&config, &text);
+    if invalid.is_none() && has_worktree_config(&config)? {
+        invalid = syntax_error(&worktree, &worktree_text);
     }
-    Ok(())
+    invalid.map_or(Ok(()), Err)
 }
 
-fn walk(roots: Vec<PathBuf>, skipped: &mut Vec<PathBuf>) -> Result<Option<Error>> {
+/// Whether Git reads `config.worktree`, too.
+fn has_worktree_config(config: &Path) -> Result<bool> {
+    let text = read(config, BYTES, &mut Vec::new())?.unwrap_or_default();
+    let options = gix::config::file::init::Options::default();
+    let config = File::from_bytes_no_includes(&text, Metadata::from(Source::Local), options);
+    let value = config
+        .ok()
+        .and_then(|config| config.boolean("extensions.worktreeConfig").ok()?);
+    Ok(value.unwrap_or(false))
+}
+
+fn walk(roots: Vec<PathBuf>, skipped: &mut Vec<PathBuf>) -> Result<Option<String>> {
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let program = std::env::current_exe().ok();
     let context = gix::config::path::interpolate::Context {
@@ -125,7 +144,7 @@ fn walk(roots: Vec<PathBuf>, skipped: &mut Vec<PathBuf>) -> Result<Option<Error>
 
 /// The text of an attribute file. Like Git and Nix, go on without one that can't be
 /// read, but put it into `skipped`.
-pub(crate) fn read_attributes(path: &Path, skipped: &mut Vec<PathBuf>) -> Result<Option<Vec<u8>>> {
+pub(super) fn read_attributes(path: &Path, skipped: &mut Vec<PathBuf>) -> Result<Option<Vec<u8>>> {
     read(path, ATTRIBUTE_BYTES, skipped)
 }
 
@@ -162,7 +181,7 @@ fn read(path: &Path, limit: u64, skipped: &mut Vec<PathBuf>) -> Result<Option<Ve
     Ok(Some(text))
 }
 
-fn syntax_error(path: &Path, text: &[u8]) -> Option<Error> {
+fn syntax_error(path: &Path, text: &[u8]) -> Option<String> {
     let line = Events::from_bytes(text, None).err()?.line_number();
     Some(error(format!(
         "line {line} of {} is invalid",
@@ -170,15 +189,15 @@ fn syntax_error(path: &Path, text: &[u8]) -> Option<Error> {
     )))
 }
 
-pub(crate) fn error(reason: impl std::fmt::Display) -> Error {
-    Error::msg(format!("reading the Git configuration: {reason}"))
+pub(super) fn error(reason: impl std::fmt::Display) -> String {
+    format!("reading the Git configuration: {reason}")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn walked(files: &[(&str, &str)]) -> (tempfile::TempDir, Result<Option<Error>>) {
+    fn walked(files: &[(&str, &str)]) -> (tempfile::TempDir, Result<Option<String>>) {
         let dir = tempfile::tempdir().unwrap();
         for (name, text) in files {
             std::fs::write(dir.path().join(name), text).unwrap();
@@ -193,7 +212,7 @@ mod tests {
             ("config", "[include]\n\tpath = other\n"),
             ("other", "[x]\n\ty = 1\npassword: secret\n"),
         ]);
-        let err = result.unwrap().unwrap().to_string();
+        let err = result.unwrap().unwrap();
         let place = format!(
             "line 3 of {} is invalid",
             dir.path().join("other").display()
@@ -205,7 +224,7 @@ mod tests {
     #[test]
     fn includes_that_multiply_are_refused() {
         let twice = "[include]\n\tpath = config\n\tpath = config\n";
-        let err = walked(&[("config", twice)]).1.unwrap_err().to_string();
+        let err = walked(&[("config", twice)]).1.unwrap_err();
         assert!(err.contains("too many files"), "{err}");
         // gix refuses this one by its depth.
         let once = "[includeIf \"onbranch:none\"]\n\tpath = config\n";

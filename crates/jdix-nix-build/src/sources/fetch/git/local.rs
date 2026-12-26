@@ -4,15 +4,20 @@
 //! The tree is serialized by the same code as a fetched commit.
 
 use super::super::lock::reference::shown_name;
-use super::pack::{Kind, Objects, Oid, object_id};
+use super::pack::{Kind, Objects, Oid};
 use super::tree::{self, Node};
 use super::{Failure, MAX_HISTORY_OBJECTS, failure, invalid, too_large};
 use crate::BuildError;
+use crate::checkout::{self, Found};
 use jdix_core::git_error;
 use jdix_store::source::{LimitExceeded, PinnedArchive, TarballLimits};
-use std::collections::{BTreeMap, HashSet};
+use std::cell::RefCell;
+use std::collections::HashSet;
+use std::ffi::OsStr;
 use std::io;
-use std::path::Path;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
 
 /// A local commit resolved for a lock.
 pub(in crate::sources::fetch) struct LocalCommit {
@@ -54,6 +59,7 @@ pub(in crate::sources::fetch) fn read(
     label: &str,
 ) -> Result<LocalCommit, Failure> {
     let fail = |e| failure(label, e);
+    checkout::check_own(path).map_err(|err| unreadable(label, err))?;
     let repo = gix::open_opts(path, gix::open::Options::isolated())
         .map_err(|err| unreadable(label, git_error::open_reason(path, &err)))?;
     if repo.object_hash() != gix::hash::Kind::Sha1 {
@@ -164,7 +170,13 @@ pub(in crate::sources::fetch) fn read(
         let index = repo
             .index_or_empty()
             .map_err(|err| unreadable(label, git_error::reason(repo.git_dir(), &err)))?;
-        if dirty(&objects, &commit.tree, &index, workdir).map_err(fail)? {
+        let head = gix::ObjectId::from_bytes_or_panic(&commit.tree);
+        let directories = RefCell::new(HashSet::new());
+        let find = |path: &[u8]| find_file(workdir, path, &mut directories.borrow_mut());
+        // The evaluation of the locked input doesn't depend on such a file.
+        let mut warn = |_: &str| {};
+        let clean = checkout::is_clean(&repo, workdir, &index, head, &find, &mut warn);
+        if !clean.map_err(|err| BuildError::Invalid(format!("source node {label:?}: {err}")))? {
             return Err(BuildError::Invalid(format!(
                 "cannot lock the dirty Git tree '{}'; commit the changes first",
                 path.display()
@@ -292,140 +304,43 @@ fn count_history(
     Ok(seen.len() as u64)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Tracked {
-    Regular(Oid, bool),
-    Symlink(Oid),
-    Gitlink(Oid),
-}
-
-// Every non-directory path of a tree, as Git records it.
-fn flatten(
-    objects: &Objects,
-    id: &Oid,
-    prefix: &mut Vec<u8>,
-    out: &mut BTreeMap<Vec<u8>, Tracked>,
-) -> io::Result<()> {
-    let Some((Kind::Tree, data)) = objects.get(id) else {
-        return Err(invalid("git pack is missing a tree object"));
-    };
-    for (name, node) in tree::entries(data, usize::MAX)? {
-        let start = prefix.len();
-        if start > 0 {
-            prefix.push(b'/');
-        }
-        prefix.extend_from_slice(name);
-        match node {
-            Node::Directory(child) => flatten(objects, &child, prefix, out)?,
-            Node::Regular(blob, executable) => {
-                out.insert(prefix.clone(), Tracked::Regular(blob, executable));
-            }
-            Node::Symlink(blob) => {
-                out.insert(prefix.clone(), Tracked::Symlink(blob));
-            }
-            Node::Submodule(commit) => {
-                out.insert(prefix.clone(), Tracked::Gitlink(commit));
-            }
-        }
-        prefix.truncate(start);
-    }
-    Ok(())
-}
-
-/// Whether the index or the worktree differs from the commit's tree, as
-/// `git status` would report it, ignoring untracked files and the contents
-/// of submodules.
-fn dirty(
-    objects: &Objects,
-    tree: &Oid,
-    index: &gix::index::State,
+/// The tracked file at `path`. Git takes everything below a linked directory for deleted,
+/// so never look there. `directories` holds those that are none.
+fn find_file(
     workdir: &Path,
-) -> io::Result<bool> {
-    let mut committed = BTreeMap::new();
-    flatten(objects, tree, &mut Vec::new(), &mut committed)?;
-    let mut staged = BTreeMap::new();
-    for entry in index.entries() {
-        if entry.stage_raw() != 0 {
-            return Ok(true);
+    path: &[u8],
+    directories: &mut HashSet<PathBuf>,
+) -> Result<Option<Found<'static>>, String> {
+    let relative = Path::new(OsStr::from_bytes(path));
+    let parents = relative.ancestors().skip(1);
+    for directory in parents.take_while(|directory| !directory.as_os_str().is_empty()) {
+        if directories.contains(directory) {
+            break;
         }
-        let path: &[u8] = entry.path(index).as_ref();
-        let id = oid(entry.id);
-        let tracked = match entry.mode {
-            gix::index::entry::Mode::COMMIT => Tracked::Gitlink(id),
-            gix::index::entry::Mode::SYMLINK => Tracked::Symlink(id),
-            gix::index::entry::Mode::FILE_EXECUTABLE => Tracked::Regular(id, true),
-            gix::index::entry::Mode::FILE => Tracked::Regular(id, false),
-            _ => return Ok(true),
-        };
-        staged.insert(path.to_vec(), tracked);
-    }
-    if staged != committed {
-        return Ok(true);
-    }
-    let mut directories = HashSet::new();
-    for (path, tracked) in &staged {
-        let path = std::str::from_utf8(path).map_err(|_| invalid("Git index path is not UTF-8"))?;
-        // Git takes everything below a linked directory for deleted, so never
-        // look there.
-        for (end, _) in path.match_indices('/') {
-            if directories.insert(&path[..end])
-                && !workdir
-                    .join(&path[..end])
-                    .symlink_metadata()
-                    .is_ok_and(|meta| meta.is_dir())
-            {
-                return Ok(true);
-            }
+        let meta = workdir.join(directory).symlink_metadata();
+        if !meta.is_ok_and(|meta| meta.is_dir()) {
+            return Ok(None);
         }
-        let file = workdir.join(path);
-        let Ok(meta) = file.symlink_metadata() else {
-            return Ok(true);
-        };
-        let matches = match *tracked {
-            // The submodule's own worktree is not compared.
-            Tracked::Gitlink(_) => true,
-            Tracked::Symlink(id) => {
-                meta.file_type().is_symlink() && {
-                    use std::os::unix::ffi::OsStrExt;
-                    let target = std::fs::read_link(&file)?;
-                    object_id(Kind::Blob, target.as_os_str().as_bytes()) == id
-                }
-            }
-            Tracked::Regular(id, executable) => {
-                use std::os::unix::fs::PermissionsExt;
-                let Some((Kind::Blob, blob)) = objects.get(&id) else {
-                    return Err(invalid("git pack is missing a blob object"));
-                };
-                meta.file_type().is_file()
-                    && (meta.permissions().mode() & 0o100 != 0) == executable
-                    && meta.len() == blob.len() as u64
-                    && same_contents(&file, blob)?
-            }
-        };
-        if !matches {
-            return Ok(true);
-        }
+        directories.insert(directory.to_owned());
     }
-    Ok(false)
-}
-
-// Compare a file with a committed blob in bounded reads, so a file that
-// grew is never read whole.
-fn same_contents(file: &Path, blob: &[u8]) -> io::Result<bool> {
-    use std::io::Read;
-    let mut reader = std::fs::File::open(file)?.take(blob.len() as u64 + 1);
-    let mut buf = vec![0; (64 << 10).min(blob.len() + 1)];
-    let mut offset = 0;
-    loop {
-        let n = match reader.read(&mut buf) {
-            Ok(0) => return Ok(offset == blob.len()),
-            Ok(n) => n,
-            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-            Err(err) => return Err(err),
-        };
-        if blob.get(offset..offset + n) != Some(&buf[..n]) {
-            return Ok(false);
-        }
-        offset += n;
-    }
+    let file = workdir.join(relative);
+    let Ok(meta) = file.symlink_metadata() else {
+        return Ok(None);
+    };
+    let failed = |file: &Path, err: io::Error| format!("reading {}: {err}", file.display());
+    Ok(if meta.is_symlink() {
+        let target = std::fs::read_link(&file).map_err(|err| failed(&file, err))?;
+        Some(Found::Link(target.into_os_string().into_vec().into()))
+    } else if meta.is_file() {
+        Some(Found::File {
+            size: meta.len(),
+            executable: meta.permissions().mode() & 0o100 != 0,
+            read: Box::new(move || match std::fs::read(&file) {
+                Ok(bytes) => Ok(bytes.into()),
+                Err(err) => Err(failed(&file, err)),
+            }),
+        })
+    } else {
+        None
+    })
 }
