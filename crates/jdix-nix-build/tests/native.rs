@@ -21,23 +21,11 @@ fn host_system(source: &str) -> String {
 }
 
 /// A builder that runs in the host sandbox. On macOS that is a copy of the
-/// host's `dash`, which needs only libSystem. macOS kills a copied platform
-/// binary at exec unless it is signed again, and an ad hoc signature is part
-/// of the bytes. Linux needs a static shell, which the host rarely provides.
+/// host's `dash`, which needs only libSystem. Linux needs a static
+/// shell, which the host rarely provides.
 fn trusted_shell() -> Vec<u8> {
     if cfg!(target_os = "macos") {
-        let tmp = tempfile::tempdir().unwrap();
-        let path = tmp.path().join("sh");
-        fs::copy("/bin/dash", &path).unwrap();
-        let status = std::process::Command::new("/usr/bin/codesign")
-            .env_clear()
-            .args(["--force", "--sign", "-", "--timestamp=none"])
-            .arg(&path)
-            .stderr(std::process::Stdio::null())
-            .status()
-            .unwrap();
-        assert!(status.success(), "codesign failed");
-        fs::read(path).unwrap()
+        signed::signed_copy("/bin/dash")
     } else {
         fs::read(std::env::var_os("MISE_PKG_TEST_STATIC_SH").unwrap()).unwrap()
     }
@@ -203,3 +191,5 @@ fn locked_flake_builds_offline_without_nix() {
 
 #[path = "native/bundle.rs"]
 mod bundle;
+#[path = "support/signed.rs"]
+mod signed;

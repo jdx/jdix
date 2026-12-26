@@ -385,10 +385,13 @@ mod tests {
 
     /// The same if the system resolves the path. Each file contains its path.
     fn resolved(source: &Path, path: &str) -> String {
+        let slash = path.ends_with('/');
         let path = source.join(path);
-        // On macOS, `canonicalize` accepts a slash after a file. Nothing else does.
+        // On macOS, `canonicalize` accepts a slash after a file. On macOS 15, so
+        // does everything else if the file is reached through a link.
         let target = fs::canonicalize(&path).and_then(|target| match fs::metadata(&path) {
             Err(err) if Errno::from_io_error(&err) == Some(Errno::NOTDIR) => Err(err),
+            Ok(found) if slash && !found.is_dir() => Err(Errno::NOTDIR.into()),
             _ => Ok(target),
         });
         match target {

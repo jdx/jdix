@@ -660,31 +660,11 @@ pub(crate) mod tests {
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::process::ExitStatus;
 
-    /// A copy of the host's `dash`, which needs only libSystem. macOS kills a
-    /// copied platform binary at exec unless it is signed again, and an ad
-    /// hoc signature is part of the bytes, so the copy can move anywhere.
+    use crate::sandbox::signed_copy;
+
+    /// A copy of the host's `dash`, which needs only libSystem.
     pub(crate) fn shell() -> Vec<u8> {
         signed_copy("/bin/dash")
-    }
-
-    pub(crate) fn signed_copy(source: &str) -> Vec<u8> {
-        let tmp = tempfile::tempdir().unwrap();
-        let path = tmp.path().join("sh");
-        // Only the bytes belong in the fixture. Do not copy the host's
-        // extended attributes or permissions into the signing input.
-        fs::write(&path, fs::read(source).unwrap()).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
-        let output = Command::new("/usr/bin/codesign")
-            .env_clear()
-            .args(["--force", "--sign", "-", "--timestamp=none"])
-            .arg(&path)
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "codesign {source} failed: {output:?}"
-        );
-        fs::read(path).unwrap()
     }
 
     /// The rules of [BASE] about other processes.
@@ -1527,9 +1507,18 @@ pub(crate) mod tests {
         // The launcher would inherit it.
         rustix::io::fcntl_setfd(&secret, rustix::io::FdFlags::empty()).unwrap();
         let secret = std::os::fd::AsRawFd::as_raw_fd(&secret);
+        // macOS 15 accepts a slash after a link to a file. There, this name is
+        // the build's own input like the one without the slash.
+        let tmp = tempfile::tempdir().unwrap();
+        fs::write(tmp.path().join("file"), "").unwrap();
+        std::os::unix::fs::symlink("file", tmp.path().join("link")).unwrap();
+        let slash = match fs::metadata(tmp.path().join("link/")) {
+            Ok(_) => "",
+            Err(_) => "stdin/",
+        };
         let script = format!(
             r#"
-            for name in stdin/ tty console ptmx disk0 bpf0 stdin.x autofs_nowait; do
+            for name in {slash} tty console ptmx disk0 bpf0 stdin.x autofs_nowait; do
                 test ! -e "/dev/$name" || echo "sees $name"
                 test ! -L "/dev/$name" || echo "sees the link $name"
                 ! cat "/dev/$name" 2>/dev/null || echo "reads $name"
