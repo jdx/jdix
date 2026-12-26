@@ -393,7 +393,10 @@ fn accepts_filtered_root_sources_that_retain_regular_go_mod_and_go_sum() {
         .as_str()
         .unwrap()
         .to_owned();
-    assert_ne!(closure.generated_sources[&src_path], root.nar());
+    assert_ne!(
+        closure.generated_sources[&src_path],
+        root.try_nar().unwrap()
+    );
 
     // Any divergence in retained file bytes or executable mode fails closed.
     for (contents, executable) in [

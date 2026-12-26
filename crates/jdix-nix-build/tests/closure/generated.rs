@@ -132,7 +132,7 @@ fn assert_subpaths_are_staged(package: &str) {
 fn planning_uses_only_referenced_snapshot_and_filtered_sources() {
     for package in ["default", "both", "copy", "combined", "repeated"] {
         let (snapshot, closure, cache) = resolve(package);
-        let root = LargeSource::verify(snapshot.nar(), snapshot.nar_hash())
+        let root = LargeSource::verify(snapshot.try_nar().unwrap(), snapshot.nar_hash())
             .unwrap()
             .source_path()
             .unwrap();

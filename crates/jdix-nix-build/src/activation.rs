@@ -1031,7 +1031,7 @@ impl StoredFetch {
         // secret in the path is not recognized. It comes from the flake's code,
         // and only the user can read the entry.
         let url = fetch.request.url();
-        if redact::url(&url) != url {
+        if redact::url_has_secret(&url) {
             return None;
         }
         Some(Self {

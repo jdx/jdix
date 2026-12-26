@@ -181,6 +181,6 @@ pub(super) fn refuse(path: &[&str], attrs: &Attrs) -> BuildError {
         "input '{input}': the local path '{}' comes from the flake.lock of the downloaded flake \
          itself, and only your own flakes can name local paths; to use it anyway, pass \
          --override-input {argument} REFERENCE or open the flake from a local checkout",
-        reference::to_url(attrs)
+        reference::shown_url(attrs)
     ))
 }
