@@ -20,7 +20,7 @@ When a package hits any limit documented below, switch to the [opt-in single-use
 | **ELF relocatable objects (`.o`)** | Standalone `.o` files (such as DMD's `libphobos2.so` companion object) follow the same rules and 512 MiB limit as `ar` archive members. |
 | **Mach-O binaries** | Single-arch and universal binaries (up to 512 MiB), re-signed in-process in Rust and verified with `codesign --verify --strict --all-architectures`. On Linux, only files that name no object of the installation (see [Mach-O files on Linux](#mach-o-files-on-linux)). |
 | **GNU/BSD `ar` static archives** | String literals (including native OCaml strings/source file names and DMD strings on Linux, plus named read-only character arrays in ELF objects) in x86-64, AArch64, and i386 ELF or arm64 Mach-O objects. |
-| **CPython `.pyc` bytecode** | Hash-based CPython 3.10 to 3.15 bytecode, updating source hashes automatically. |
+| **CPython `.pyc` bytecode** | CPython 3.10 to 3.15 bytecode, updating source hashes automatically (see [timestamp-based caches](#timestamp-based-cpython-caches)). |
 | **zsh wordcode dumps** | Rewritten in place. |
 | **PHP `.phar` archives** | Updates checksums and valid SHA-1, SHA-256, or SHA-512 signatures; refuses archives that name a store path anywhere outside their stub and uncompressed text files. |
 | **terminfo databases** | Rewritten in place. |
@@ -73,6 +73,13 @@ Linux can't run or sign Mach-O files, but a project may have some in its sources
 
 - If none of a file's store paths belongs to the installation, `jdix` redirects them to paths that never exist, as in any other file. The file's signature then no longer matches its contents, so don't copy it to a Mac: macOS checks signatures and can refuse to run it.
 - If a file names an object of the installation, as a package built for macOS does, or is cut off, the install stops. (An object that several installations share is relocated on its own: there, only its own dependencies count.)
+
+### Timestamp-based CPython caches
+
+A `.pyc` file that records its source's modification time and size, instead of a hash, keeps that header. Its store paths are rewritten.
+
+- If relocation copied the source, the copy has a newer modification time. Python then ignores the cache and compiles the module in memory each time it starts.
+- If the source is unchanged and still has the store's modification time, Python loads the relocated cache.
 
 ### Linked CPython caches
 

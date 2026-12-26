@@ -2,7 +2,7 @@
 //! already read-only are hard-linked where the filesystem cannot clone
 //! them. Reuse checks accept a link only to the file's own input.
 use super::existing::check_reuse;
-use super::{StoreObject, fs, input, private};
+use super::{StoreObject, fs, input, private, store::pyc};
 use crate::{relocate, relocate_linked, verify_relocated};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
@@ -133,5 +133,65 @@ fn only_the_named_objects_are_linked() {
         assert_eq!(crate::tree::LINKS.get(), 1);
         let file = input(sources.path(), &objects[1]);
         assert_eq!(ino(&file), ino(&report.objects[1].path));
+    }
+}
+
+/// CPython loads a timestamp-based cache only if it records the time and the
+/// size of its source. Relocation keeps what it records, so that must not
+/// fit the copy of a source whose text changed. An unchanged source can keep
+/// the store's time, and its cache then names the prefix.
+#[test]
+fn timestamp_based_python_caches_never_fit_a_changed_source() {
+    let objects = objects();
+    let reference = objects[1].store_path.as_str();
+    let sources = private();
+    let tree = input(sources.path(), &objects[0]);
+    fs::create_dir_all(tree.join("__pycache__")).unwrap();
+    fs::create_dir(input(sources.path(), &objects[1])).unwrap();
+    let store_time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1);
+    // The second one's constant is computed, so only its cache has the path.
+    let texts = [format!("P = '{reference}'\n"), "P = f()\n".to_owned()];
+    for (name, text) in ["changed", "same"].iter().zip(&texts) {
+        let mut cache = pyc(0, &[reference]);
+        cache[8..12].copy_from_slice(&1u32.to_le_bytes());
+        cache[12..16].copy_from_slice(&(text.len() as u32).to_le_bytes());
+        for (path, bytes) in [
+            (format!("{name}.py"), text.as_bytes()),
+            (format!("__pycache__/{name}.cpython-312.pyc"), &cache),
+        ] {
+            let path = tree.join(path);
+            write(&path, bytes, 0o444);
+            let file = fs::File::open(&path).unwrap();
+            file.set_modified(store_time).unwrap();
+        }
+    }
+    let all = objects.each_ref().map(|o| o.store_path.as_str());
+    for link in [false, true] {
+        let prefix = private();
+        let (root, to) = (sources.path(), prefix.path());
+        let report = match link {
+            true => relocate_linked(root, to, to, &objects, &all),
+            false => relocate(root, to, to, &objects),
+        }
+        .unwrap();
+        assert_eq!(report.python_bytecode_changed, 2);
+        let output = &report.objects[0].path;
+        let local = report.objects[1].path.to_str().unwrap();
+        for (name, text) in ["changed", "same"].iter().zip(&texts) {
+            let source = output.join(format!("{name}.py"));
+            let cache = output.join(format!("__pycache__/{name}.cpython-312.pyc"));
+            let original = tree.join(format!("__pycache__/{name}.cpython-312.pyc"));
+            let (cache, original) = (fs::read(cache).unwrap(), fs::read(original).unwrap());
+            assert_eq!(cache[..16], original[..16]);
+            let constants = String::from_utf8_lossy(&cache);
+            assert!(constants.contains(local) && !constants.contains(reference));
+            let changed = fs::read_to_string(&source).unwrap() != *text;
+            assert_eq!(changed, *name == "changed");
+            // An unchanged one keeps the time as a hard link, but not as a
+            // reflink, and its cache is right with either.
+            let time = source.metadata().unwrap().modified().unwrap();
+            assert!(!changed || time != store_time);
+        }
+        check_reuse(to, verify_relocated(root, to, &objects), &report);
     }
 }
