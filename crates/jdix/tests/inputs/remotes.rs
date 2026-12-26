@@ -262,6 +262,11 @@ fn a_lock_message_hides_a_parameter_in_a_branch_or_directory() {
             "invalid 'dir' ***",
         ),
         ("nixpkgs?ref=x;tok=hunter2", 1, "('flake:nixpkgs/***')"),
+        (
+            "github:o/a?dir=y;tok=hunter2",
+            1,
+            "does not contain a '***/flake.nix' file",
+        ),
     ] {
         let flake = format!(r#"{{ inputs.a.url = "{url}"; outputs = _: {{ }}; }}"#);
         fs::write(fx.flake.join("flake.nix"), flake).unwrap();
@@ -280,6 +285,34 @@ fn a_lock_message_hides_a_parameter_in_a_branch_or_directory() {
     }
 }
 
+/// So do the messages about a directory that the source does not have.
+#[test]
+fn a_missing_directory_shows_no_parameter_in_its_name() {
+    let fx = Fixture::new();
+    let ca = fx.base.join("ca.pem");
+    let (proxy, _) = serve_as(
+        &["github.com"],
+        forge(FIRST, &[(FIRST, remote_flake())]),
+        &ca,
+    );
+    for separator in [";", "%3B", "%26"] {
+        let url = format!("github:o/a?dir=y{separator}tok=hunter2");
+        for command in [&["build", "--dry-run"][..], &["nix", "flake", "metadata"]] {
+            let mut jdix = fx.jdix();
+            jdix.env("SSL_CERT_FILE", &ca)
+                .env("https_proxy", &proxy)
+                .arg("-v")
+                .args(command)
+                .arg(&url);
+            let out = jdix.output().unwrap();
+            let log = stderr(&out);
+            assert_eq!(out.status.code(), Some(1), "{url}: {log}");
+            assert!(log.contains("a '***/flake.nix'"), "{url}: {log}");
+            assert!(!log.contains("hunter2"), "{url}: {log}");
+        }
+    }
+}
+
 /// Damages the kept source once it is in use, which is when this is told of it.
 struct Damages(PathBuf);
 
@@ -292,9 +325,10 @@ impl jdix_flake::Reporter for Damages {
     }
 }
 
-/// What a library gets has all of its source in memory, or is an error.
+/// A library gets a flake whose source is still in its file, and an error if it reads
+/// that after the file changed.
 #[test]
-fn opening_a_flake_whose_kept_source_changes_is_an_error() {
+fn reading_a_kept_source_that_changed_is_an_error() {
     let fx = Fixture::new();
     let ca = fx.base.join("ca.pem");
     let archives = [(FIRST, remote_flake())];
@@ -328,18 +362,13 @@ fn opening_a_flake_whose_kept_source_changes_is_an_error() {
     for open in opens {
         fs::write(&source, &good).unwrap();
         let flake = open(&session(false), &reference).unwrap();
+        assert_eq!(flake.snapshot.try_nar().unwrap(), good);
+        // Now it is in memory.
         fs::write(&source, "").unwrap();
-        assert_eq!(flake.snapshot.nar(), good);
+        assert_eq!(flake.snapshot.try_nar().unwrap(), good);
 
         fs::write(&source, &good).unwrap();
-        let err = open(&session(true), &reference).err().unwrap().to_string();
-        assert!(err.contains("reading the source of 'github:o/a'"), "{err}");
-
-        // On request the source stays in its file, and reading it says what is wrong.
-        fs::write(&source, &good).unwrap();
-        let mut lazy = session(true);
-        lazy.leave_sources_in_files();
-        let flake = open(&lazy, &reference).unwrap();
+        let flake = open(&session(true), &reference).unwrap();
         assert!(flake.snapshot.try_nar().is_err());
     }
 }

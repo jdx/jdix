@@ -1546,7 +1546,7 @@ fn a_snapshot_lookup_compares_the_selection_policy_and_metadata() {
 fn archived(project: &Project) -> LocalFlake {
     let captured = project.snapshot();
     let mut file = tempfile::tempfile().unwrap();
-    io::Write::write_all(&mut file, captured.nar()).unwrap();
+    io::Write::write_all(&mut file, captured.try_nar().unwrap()).unwrap();
     let archive = TarballLimits::default()
         .read_large_nar_file(file, captured.nar_hash())
         .unwrap();
@@ -1622,13 +1622,13 @@ fn an_archive_that_a_caller_gave_does_not_need_its_file() {
     let project = Project::new();
     let captured = project.snapshot();
     let mut file = tempfile::tempfile().unwrap();
-    io::Write::write_all(&mut file, captured.nar()).unwrap();
+    io::Write::write_all(&mut file, captured.try_nar().unwrap()).unwrap();
     let archive = TarballLimits::default()
         .read_large_nar_file(file.try_clone().unwrap(), captured.nar_hash())
         .unwrap();
     let flake = LocalFlake::from_archive(archive, "").unwrap();
     file.set_len(0).unwrap();
-    assert_eq!(flake.nar(), captured.nar());
+    assert_eq!(flake.try_nar().unwrap(), captured.try_nar().unwrap());
     let source = flake.source().unwrap();
     let lock = source.file_contents("flake.lock").unwrap();
     assert_eq!(lock.bytes().unwrap(), LOCK.as_bytes());

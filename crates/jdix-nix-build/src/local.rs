@@ -353,17 +353,23 @@ impl LocalFlake {
     ///
     /// # Panics
     ///
-    /// The source of a flake from [fetch_flake_with](crate::fetch_flake_with) can still be
-    /// in the file of its [ReferenceCache](crate::ReferenceCache). The first call then
-    /// reads all of it, and panics if the file cannot be read or was changed. Use
-    /// [Self::try_nar] or [Self::source] to read such a flake.
+    /// The source of a remote flake can still be in the file of its
+    /// [ReferenceCache](crate::ReferenceCache), also if `Session` in `jdix-flake` opened
+    /// it. The first call then reads all of it, and panics if the file cannot be read or
+    /// was changed. [Self::try_nar] returns that as an error.
+    #[deprecated(
+        since = "1.7.0",
+        note = "it can panic for a remote flake; use `try_nar`"
+    )]
     pub fn nar(&self) -> &[u8] {
         self.try_nar()
             .expect("the file of a flake's source stays readable and unchanged")
     }
 
-    /// [Self::nar], with an error if the file of the source cannot be read or was
-    /// changed. After this returned the bytes once, [Self::nar] does not panic.
+    /// Exact bytes for replay or source materialization. The source of a remote flake can
+    /// still be in a file of the cache. The first call then reads all of it into memory,
+    /// and it is an error if the file cannot be read or was changed. To read only some of
+    /// its files, use [Self::source].
     pub fn try_nar(&self) -> io::Result<&[u8]> {
         self.snapshot.nar()
     }

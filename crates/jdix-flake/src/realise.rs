@@ -97,8 +97,6 @@ pub struct Session {
     // Saved evaluations of local flakes, opened on first use. None when the
     // directory cannot be used, which only costs evaluations.
     evaluations: OnceCell<Option<ActivationCache>>,
-    // With [Session::leave_sources_in_files].
-    sources_in_files: bool,
     // With [Session::keep_sources], what this session has read so far.
     kept: Option<Kept>,
     // See [Session::collect_old_builds].
@@ -277,7 +275,6 @@ impl Session {
             finished: RefCell::default(),
             reading: RefCell::default(),
             evaluations: OnceCell::new(),
-            sources_in_files: false,
             kept: None,
             collects_old_builds: false,
             said_waiting: Cell::new(false),
@@ -294,15 +291,6 @@ impl Session {
     /// pinned once, too. The lock pins all other inputs.
     pub fn keep_sources(&mut self) {
         self.kept.get_or_insert_default();
-    }
-
-    /// From now on, let [Session::open], [Session::open_available] and
-    /// [Session::open_flake] leave the source of a remote flake in the file of its
-    /// cache, which needs less memory. [LocalFlake::nar](jdix_nix_build::LocalFlake::nar)
-    /// can then panic for such a flake, so use
-    /// [LocalFlake::try_nar](jdix_nix_build::LocalFlake::try_nar) instead.
-    pub fn leave_sources_in_files(&mut self) {
-        self.sources_in_files = true;
     }
 
     /// From now on, let the automatic collection delete old local builds, too: those
@@ -367,37 +355,17 @@ impl Session {
     /// Snapshot a local flake (or fetch a remote flake) and fetch its locked inputs.
     /// Fails if one of them cannot be had.
     pub fn open(&self, flake: &FlakeRef) -> Result<(Flake, FetchedSources)> {
-        self.in_memory(self.open_with(flake, Missing::Refuse)?)
+        self.open_with(flake, Missing::Refuse)
     }
 
     /// Like [Self::open], but only record an input that cannot be had.
     /// Evaluation fails once it needs that input. A downloaded flake whose lock
     /// has a local path is still an error, whether or not that path exists.
     pub fn open_available(&self, flake: &FlakeRef) -> Result<(Flake, FetchedSources)> {
-        self.in_memory(self.open_with(flake, Missing::Record)?)
+        self.open_with(flake, Missing::Record)
     }
 
-    /// Read all of the source now, so that a file that cannot be read is an error here.
-    fn in_memory(&self, opened: (Flake, FetchedSources)) -> Result<(Flake, FetchedSources)> {
-        self.load(&opened.0)?;
-        Ok(opened)
-    }
-
-    fn load(&self, flake: &Flake) -> Result<()> {
-        if !self.sources_in_files {
-            flake.snapshot.try_nar().map_err(|err| {
-                let url = printable_text(&redact::url(&flake.url()));
-                Error::msg(format!("reading the source of '{url}': {err}"))
-            })?;
-        }
-        Ok(())
-    }
-
-    pub(crate) fn open_with(
-        &self,
-        flake: &FlakeRef,
-        missing: Missing,
-    ) -> Result<(Flake, FetchedSources)> {
+    fn open_with(&self, flake: &FlakeRef, missing: Missing) -> Result<(Flake, FetchedSources)> {
         let (mut flake, applied) = self.open_source(flake)?;
         self.override_inputs(&*self.report, &mut flake)?;
         let inputs = self.fetch_inputs(&*self.report, &flake, &applied, missing)?;
@@ -435,9 +403,7 @@ impl Session {
     /// The source of a flake for inspection, without its inputs and any check of its
     /// lock. A remote flake can come from the cache, as in [Self::open].
     pub fn open_flake(&self, flake: &FlakeRef) -> Result<Flake> {
-        let flake = self.source(&*self.report, flake)?;
-        self.load(&flake)?;
-        Ok(flake)
+        self.source(&*self.report, flake)
     }
 
     fn source(&self, report: &dyn Reporter, flake: &FlakeRef) -> Result<Flake> {

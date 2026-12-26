@@ -286,7 +286,7 @@ fn a_kept_source_that_changes_while_it_is_in_use_is_an_error() {
     assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     assert!(unread.clone().try_nar().is_err());
     // This one has it all in memory.
-    assert_eq!(loaded.clone().nar(), good);
+    assert_eq!(loaded.clone().try_nar().unwrap(), good);
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]

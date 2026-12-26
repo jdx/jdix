@@ -9,6 +9,7 @@ use super::reference::Attrs;
 use super::{FlakeFiles, MAX_FLAKE_NIX, Source, declare, names_local_path, optional};
 use super::{flake_directory, read_flake_in, same_declaration};
 use crate::BuildError;
+use jdix_core::redact;
 use jdix_store::source::{Entry, LargeSource, PinnedArchive};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::ErrorKind;
@@ -102,7 +103,8 @@ impl<'a> Place<'a> {
     pub(super) fn read(&self, label: &str) -> Result<FlakeFiles, BuildError> {
         let read = |source: &LargeSource<'_>| {
             check_directory(source, &self.dir).map_err(|reason| {
-                BuildError::Invalid(format!("input '{label}': '{}' {reason}", self.dir))
+                let dir = redact::directory(&self.dir);
+                BuildError::Invalid(format!("input '{label}': '{dir}' {reason}"))
             })?;
             read_flake_in(source, &self.dir, label)
         };
@@ -128,7 +130,7 @@ impl<'a> Place<'a> {
             }
             _ => Err(BuildError::Invalid(format!(
                 "input '{label}': a link at '{}' leads out of the source or nowhere",
-                self.dir
+                redact::directory(&self.dir)
             ))),
         }
     }

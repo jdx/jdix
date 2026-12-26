@@ -2283,7 +2283,7 @@ fn fetched(
         return Err(BuildError::Invalid(format!(
             "'{}' does not contain a '{}'",
             label,
-            printable_text(&flake_nix)
+            printable_text(&shown_file(&flake_dir, "flake.nix"))
         )));
     }
     let mut flake = open(source.archive, &flake_dir)?;
@@ -2384,6 +2384,14 @@ fn read_flake(source: &Source, flake: bool, label: &str) -> Result<FlakeFiles, B
     read_flake_in(&tree, &dir, label)
 }
 
+// A file of a flake for a message, without a value that is in the name of its directory.
+fn shown_file(dir: &str, name: &str) -> String {
+    match jdix_core::redact::directory(dir) {
+        "" => name.to_owned(),
+        dir => format!("{dir}/{name}"),
+    }
+}
+
 fn read_flake_in(tree: &LargeSource<'_>, dir: &str, label: &str) -> Result<FlakeFiles, BuildError> {
     let path = |name: &str| {
         if dir.is_empty() {
@@ -2395,6 +2403,7 @@ fn read_flake_in(tree: &LargeSource<'_>, dir: &str, label: &str) -> Result<Flake
     let read = |name: &str, max: usize| -> Result<Option<String>, BuildError> {
         let file = path(name);
         let found = tree.file_contents(&file);
+        let file = shown_file(dir, name);
         // Before the file is read.
         if found.as_ref().is_ok_and(|contents| contents.len() > max) {
             return Err(BuildError::Invalid(format!(
@@ -2414,7 +2423,7 @@ fn read_flake_in(tree: &LargeSource<'_>, dir: &str, label: &str) -> Result<Flake
     let flake_nix = read("flake.nix", MAX_FLAKE_NIX)?.ok_or_else(|| {
         BuildError::Invalid(format!(
             "input '{label}': source tree does not contain a '{}' file",
-            path("flake.nix")
+            shown_file(dir, "flake.nix")
         ))
     })?;
     Ok(FlakeFiles {

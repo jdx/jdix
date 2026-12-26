@@ -102,6 +102,15 @@ pub fn shows_parameter(key: &str, value: &str) -> bool {
     HARMLESS.contains(&key) && harmless(key, value)
 }
 
+/// `dir`, the directory of a flake, for a message. [url] hides the same ones.
+pub fn directory(dir: &str) -> &str {
+    if shows_parameter("dir", dir) {
+        dir
+    } else {
+        HIDDEN
+    }
+}
+
 /// `text` for a message if it is a name in a lockfile that can go on with a
 /// URL, such as `pkg@https://h/x`. Unlike in [text], the URL goes on to the
 /// end, also after a space or a quote.
@@ -634,6 +643,8 @@ mod tests {
             assert!(!shows_parameter("ref", value), "{value}");
         }
         assert!(!shows_parameter("token", "x"));
+        assert_eq!(directory("a/b"), "a/b");
+        assert_eq!(directory("x;tok=SECRET"), "***");
     }
 
     #[test]
