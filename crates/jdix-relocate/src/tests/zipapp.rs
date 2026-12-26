@@ -9,6 +9,7 @@ use flate2::{Compression, Crc, write::DeflateEncoder};
 use std::fs;
 use std::io::{ErrorKind, Write};
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::symlink;
 use std::path::Path;
 use std::time::UNIX_EPOCH;
 
@@ -29,6 +30,8 @@ struct Member {
     deflated: bool,
     /// Extra fields of the local header.
     extra: Vec<u8>,
+    /// Written as a stream: the checksum and sizes follow the data.
+    streamed: bool,
 }
 
 fn member(name: &str, contents: impl Into<Vec<u8>>, deflated: bool) -> Member {
@@ -37,6 +40,7 @@ fn member(name: &str, contents: impl Into<Vec<u8>>, deflated: bool) -> Member {
         contents: contents.into(),
         deflated,
         extra: Vec::new(),
+        streamed: false,
     }
 }
 
@@ -68,7 +72,14 @@ impl Zip {
             } else {
                 member.contents.clone()
             };
-            let mut shared = vec![20, 0, 0, 0, if member.deflated { 8 } else { 0 }, 0];
+            let mut shared = vec![
+                20,
+                0,
+                if member.streamed { 8 } else { 0 },
+                0,
+                if member.deflated { 8 } else { 0 },
+                0,
+            ];
             shared.extend([1, 2, 3, 4]); // Time and date.
             shared.extend(crc.sum().to_le_bytes());
             shared.extend((data.len() as u32).to_le_bytes());
@@ -80,11 +91,19 @@ impl Zip {
             central.extend(((zip.len() - base) as u32).to_le_bytes());
             central.extend(&member.name);
             zip.extend(b"PK\x03\x04");
+            let recorded = shared[10..22].to_vec();
+            if member.streamed {
+                shared[10..22].fill(0);
+            }
             zip.extend(&shared);
             zip.extend((member.extra.len() as u16).to_le_bytes());
             zip.extend(&member.name);
             zip.extend(&member.extra);
             zip.extend(data);
+            if member.streamed {
+                zip.extend(b"PK\x07\x08");
+                zip.extend(recorded);
+            }
         }
         let start = zip.len() - base;
         zip.extend(&central);
@@ -746,4 +765,206 @@ fn an_elf_image_around_a_zip_with_packed_members_is_refused() {
     for paths in both() {
         binary::rewrite(&mut zip.build(), &paths, &mut Report::default()).unwrap();
     }
+}
+
+/// A NuGet package with a path in two stored texts.
+fn package(path: &str) -> Zip {
+    let props = format!("<Project><L>{path}/lib</L><L>{path}/lib64</L></Project>\n");
+    Zip {
+        members: vec![
+            member("Some.Package.nuspec", "<package/>", true),
+            member("build/Some.Package.props", props, false),
+            member("lib/a.dll", vec![0, 1, 2, 3], false),
+            member("build/ünix.targets", format!("{path}\n"), false),
+        ],
+        ..Zip::default()
+    }
+}
+
+#[test]
+fn texts_of_a_nuget_package_are_rewritten_with_their_checksums() {
+    let path = &jq()[0].store_path;
+    for comment in ["", "a comment"] {
+        let mut zip = package(path);
+        zip.comment = comment.into();
+        let paths = &both()[0];
+        let mut data = zip.build();
+        let mut report = Report::default();
+        assert!(!binary::rewrite(&mut data, paths, &mut report).unwrap());
+        assert_eq!(report.text_files_changed, 1);
+        for member in &mut zip.members {
+            if !member.deflated {
+                paths.rewrite(&mut member.contents).unwrap();
+            }
+        }
+        // The same package with the new texts, and so with their CRC-32.
+        assert!(data == zip.build());
+        assert!(crate::paths::next_reference(&data, 0).is_none());
+        // A second time, nothing is left to do.
+        let mut again = data.clone();
+        binary::rewrite(&mut again, paths, &mut Report::default()).unwrap();
+        assert!(again == data);
+    }
+}
+
+#[test]
+fn any_other_package_with_a_path_is_refused() {
+    let path = jq()[0].store_path.clone();
+    let private = &both()[0];
+    let refuse = |what: &str, mut file: Vec<u8>| {
+        let error = binary::rewrite(&mut file, private, &mut Report::default()).expect_err(what);
+        assert_eq!(error.kind(), ErrorKind::Unsupported, "{what}: {error}");
+    };
+    let case = |what: &str, change: &dyn Fn(&mut Zip)| {
+        let mut zip = package(&path);
+        change(&mut zip);
+        refuse(what, zip.build());
+    };
+    for name in [".signature.p7s", "META/.Signature.P7S", "a\\.signature.p7s"] {
+        case(name, &|zip| zip.members.push(member(name, "x", true)));
+    }
+    case("no description", &|zip| drop(zip.members.remove(0)));
+    case("a description in a folder", &|zip| {
+        zip.members[0].name = b"a/Some.Package.nuspec".to_vec();
+    });
+    case("a deflated text", &|zip| {
+        zip.members.push(member("a", path.as_str(), true));
+    });
+    case("data with a NUL", &|zip| {
+        zip.members.push(member("a", format!("{path}\0"), false));
+    });
+    // The next header starts with letters that could belong to the name.
+    case("a path at the end of a text", &|zip| {
+        zip.members.push(member("a", path.as_str(), false));
+    });
+    case("no UTF-8", &|zip| {
+        zip.members[1].contents.push(0xff);
+    });
+    case("a stream", &|zip| zip.members[1].streamed = true);
+    case("a path in UTF-16", &|zip| {
+        let wide: Vec<u8> = path.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        zip.members.push(member("b.dll", wide, false));
+    });
+    case("a deflated path in UTF-16", &|zip| {
+        let wide: Vec<u8> = path.encode_utf16().flat_map(u16::to_be_bytes).collect();
+        zip.members.push(member("b.dll", wide, true));
+    });
+    case("a path as a name", &|zip| {
+        zip.members.push(member(&path, "x", false));
+    });
+    case("a path in the comment", &|zip| {
+        zip.comment = path.clone().into_bytes();
+    });
+    case("a path in an extra field", &|zip| {
+        zip.members[2].extra = path.clone().into_bytes();
+    });
+    case("a script before it", &|zip| {
+        zip.script = b"#!/bin/sh\n".to_vec();
+    });
+
+    let file = package(&path).build();
+    let paths = Paths::store(Path::new("/tmp/abcde"), &jq()).unwrap();
+    assert!(binary::rewrite(&mut file.clone(), &paths, &mut Report::default()).is_err());
+    refuse("more data", [&file[..], b"x"].concat());
+    let props = file.windows(9).position(|w| w == b"<Project>").unwrap();
+    let mut damaged = file.clone();
+    damaged[props + 1] ^= 1;
+    refuse("another checksum", damaged);
+}
+
+#[test]
+fn a_package_in_the_folder_that_nuget_unpacked_it_to_is_refused() {
+    let objects = &jq()[..1];
+    let relocated = |other: &str, package: &Zip| {
+        let (source, output) = (private(), private());
+        let root = input(source.path(), &objects[0]);
+        let folder = root.join("some.package/1.0.0");
+        fs::create_dir_all(&folder).unwrap();
+        fs::write(folder.join("some.package.1.0.0.nupkg"), package.build()).unwrap();
+        fs::write(folder.join(other), "hash").unwrap();
+        relocate(source.path(), output.path(), output.path(), objects).map(drop)
+    };
+    let changed = package(&objects[0].store_path);
+    relocated("some.package.nuspec", &changed).unwrap();
+    for other in ["some.package.1.0.0.nupkg.sha512", ".nupkg.metadata"] {
+        let error = relocated(other, &changed).unwrap_err().to_string();
+        assert!(error.contains("some.package.1.0.0.nupkg"), "{error}");
+        assert!(error.contains("unpacked NuGet package"), "{error}");
+        // The hash of a package without a path still fits.
+        relocated(other, &package("/usr")).unwrap();
+    }
+
+    // Beside a package that is an object itself are other objects.
+    let (source, output) = (private(), private());
+    fs::write(input(source.path(), &objects[0]), changed.build()).unwrap();
+    fs::write(source.path().join("other.nupkg.sha512"), "hash").unwrap();
+    relocate(source.path(), output.path(), output.path(), objects).unwrap();
+}
+
+#[test]
+fn a_link_to_a_changed_package_beside_its_recorded_hash_is_refused() {
+    let objects = &jq()[..3];
+    let name = "some.package.1.0.0.nupkg";
+    let store = |i: usize| &objects[i].store_path;
+    // `target` can start with a number for the object.
+    let relocated = |other: Option<&str>, package: &Zip, target: &str| {
+        let (source, output) = (private(), private());
+        let folder = input(source.path(), &objects[0]).join("some.package/1.0.0");
+        fs::create_dir_all(&folder).unwrap();
+        let dep = input(source.path(), &objects[1]);
+        fs::create_dir_all(dep.join("real")).unwrap();
+        fs::write(dep.join("real").join(name), package.build()).unwrap();
+        symlink(format!("real/{name}"), dep.join(name)).unwrap();
+        symlink("real", dep.join("dir")).unwrap();
+        fs::write(input(source.path(), &objects[2]), package.build()).unwrap();
+        // Nothing in this folder changes.
+        let own = folder.parent().unwrap().join("own");
+        fs::create_dir(&own).unwrap();
+        fs::write(own.join(name), package.build()).unwrap();
+        let target = match target.as_bytes()[0] {
+            b'1' => format!("{}{}", store(1), &target[1..]),
+            b'2' => store(2).clone(),
+            _ => target.to_owned(),
+        };
+        symlink(target, folder.join(name)).unwrap();
+        if let Some(other) = other {
+            fs::write(folder.join(other), "hash").unwrap();
+        }
+        // As in a real store, so that macOS clones a folder that doesn't change.
+        super::clone::seal_as_store(&input(source.path(), &objects[0]));
+        relocate(source.path(), output.path(), output.path(), objects).map(drop)
+    };
+    let changed = package(store(0));
+    for target in [
+        format!("1/{name}"),
+        format!("1/real/{name}"),
+        format!("1/dir/{name}"),
+        "2".to_owned(),
+        format!("../own/{name}"),
+    ] {
+        relocated(None, &changed, &target).unwrap();
+        for other in ["some.package.1.0.0.nupkg.sha512", ".nupkg.metadata"] {
+            let error = relocated(Some(other), &changed, &target).unwrap_err();
+            let error = error.to_string();
+            assert!(error.contains("unpacked NuGet package"), "{error}");
+            // The hash of a package without a path still fits.
+            relocated(Some(other), &package("/usr"), &target).unwrap();
+        }
+    }
+    for target in [
+        "1/missing",
+        "missing",
+        "/etc/some.nupkg",
+        "../../../../../etc/some.nupkg",
+    ] {
+        relocated(Some(".nupkg.metadata"), &changed, target).unwrap();
+    }
+    // A package that is too large to read whole never changes.
+    let large = |package: &Zip| {
+        crate::tree::with_input_limit(package.build().len() as u64 - 1, || {
+            relocated(Some(".nupkg.metadata"), package, &format!("1/{name}"))
+        })
+    };
+    large(&package("/usr")).unwrap();
+    large(&changed).unwrap_err();
 }

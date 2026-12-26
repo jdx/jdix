@@ -1041,6 +1041,7 @@ fn copy_node(
     } else if meta.is_symlink() {
         let link = || {
             check_linked_python_cache(input, depth, paths, source, &state.roots)?;
+            check_linked_package(input, depth, paths, source, &state.roots)?;
             let old = fs::read_link(input)?;
             context::check_link(&old, paths, &state.roots)?;
             let new = fontconfig::link(input, &old, paths)?;
@@ -1158,6 +1159,10 @@ impl FileCopy<'_> {
                     .transpose()
             })
             .and_then(|rewritten| {
+                // The folder of a package that is an object itself is the store.
+                if rewritten.package && depth > 0 {
+                    check_package_folder(input)?;
+                }
                 Object::new(input, depth, paths, source, &state.roots)?.check_cache(&data)?;
                 Ok(rewritten)
             })
@@ -1165,6 +1170,66 @@ impl FileCopy<'_> {
         .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", input.display())))?;
         state.finish_file(input, output, data, executable, rewritten)
     }
+}
+
+/// Refuse the changed NuGet package at `input` in a folder that NuGet unpacked
+/// it to. The files there with the hash of the package would no longer fit.
+fn check_package_folder(input: &Path) -> io::Result<()> {
+    let folder = input.parent().ok_or_else(|| invalid("invalid path"))?;
+    for entry in fs::read_dir(folder)? {
+        let mut name = entry?.file_name().into_encoded_bytes();
+        name.make_ascii_lowercase();
+        if name.ends_with(b".nupkg.sha512") || name == b".nupkg.metadata" {
+            return Err(crate::unsupported(
+                "store reference in an unpacked NuGet package with a recorded hash",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// [check_package_folder] for a link to a package that changes in its own
+/// folder. The recorded hash is beside the link.
+fn check_linked_package(
+    link: &Path,
+    depth: usize,
+    paths: &Paths,
+    source: &str,
+    roots: &BTreeMap<String, PathBuf>,
+) -> io::Result<()> {
+    let is_package = |path: &Path| {
+        path.extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("nupkg"))
+    };
+    // Renaming the store refuses to change a package.
+    if depth == 0 || paths.renames_store() || !is_package(link) {
+        return Ok(());
+    }
+    let Err(refused) = check_package_folder(link) else {
+        return Ok(());
+    };
+    let object = Object::new(link, depth, paths, source, roots)?;
+    let package = match object.follow(object.at) {
+        Ok(Some(package)) => package,
+        Ok(None) => return Ok(()),
+        // Nothing outside the store changes. Anywhere else it isn't known.
+        Err(e) if e.kind() == ErrorKind::Unsupported => {
+            let outside = paths.leaves_store(&fs::read_link(link)?, depth);
+            return if outside { Ok(()) } else { Err(refused) };
+        }
+        Err(e) => return Err(e),
+    };
+    // Without the `/` that is at the end if the object itself is the package.
+    let package: PathBuf = package.components().collect();
+    let meta = package.symlink_metadata()?;
+    // The copy of a larger archive refuses to change it.
+    if meta.is_file() && meta.len() > input_limit() {
+        return Ok(());
+    }
+    if meta.is_file() && !paths.rewrite(&mut read_file(&package, input_limit())?)? {
+        return Ok(());
+    }
+    Err(refused)
 }
 
 const MAX_PYTHON_CACHE_LINKS: usize = 16;

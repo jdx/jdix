@@ -50,7 +50,8 @@ pub fn rewrite(bytes: &mut [u8], paths: &Paths, report: &mut Report) -> io::Resu
 /// leading bytes made of it. The kind comes from the original bytes, which
 /// a rewrite could make look like an archive. Only a script before a ZIP
 /// ([zipapp::script]) and an ELF image around one ([zipapp::in_elf]) are
-/// outside its checksums. The checksum of a V8 startup snapshot in a program
+/// outside its checksums. Those of texts in a NuGet package
+/// ([zipapp::nuget]) are recorded again. The checksum of a V8 startup snapshot in a program
 /// is recorded again.
 pub(crate) fn rewrite_file(
     bytes: &mut [u8],
@@ -67,6 +68,17 @@ pub(crate) fn rewrite_file(
         report.text_files_changed += usize::from(changed);
         return Ok(Rewritten {
             words,
+            ..Rewritten::changed(changed)
+        });
+    }
+    if archive == Some("ZIP")
+        && !paths.renames_store()
+        && let Some(texts) = zipapp::nuget(bytes)
+    {
+        let changed = zipapp::rewrite(bytes, texts, paths)?;
+        report.text_files_changed += usize::from(changed);
+        return Ok(Rewritten {
+            package: changed,
             ..Rewritten::changed(changed)
         });
     }
@@ -122,6 +134,8 @@ pub(crate) struct Rewritten {
     /// The file is a shell script with renamed words, to be written with the
     /// modification time [RENAMED_MTIME].
     pub(crate) words: bool,
+    /// The file is a changed [NuGet package](zipapp::nuget).
+    pub(crate) package: bool,
     /// The snapshot checksums that were recorded again.
     pub(crate) checksums: Vec<snapshot::Replaced>,
 }
@@ -131,6 +145,7 @@ impl Rewritten {
         changed: false,
         sign: false,
         words: false,
+        package: false,
         checksums: Vec::new(),
     };
 
