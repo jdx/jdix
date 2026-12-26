@@ -26,11 +26,14 @@
 use super::{SandboxCheck, SandboxError, SandboxHint, diagnostic, launch_failure};
 use crate::derivation::{STORE, check_name};
 use crate::{BuildError, BuildPlan};
+use rustix::io::Errno;
+use rustix::process::Signal;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
 use std::{fs, io};
 
 pub(super) const LAUNCHER: &str = "/usr/bin/sandbox-exec";
@@ -274,29 +277,16 @@ impl Profile {
         }
     }
 
-    /// The size of this profile if `sandbox-exec` refuses it for that. It says so
-    /// before it looks at the command. An error if the profile is too large for the
-    /// command line, or if `sandbox-exec` crashes, as it does with some large ones.
-    fn too_large(&self) -> Result<Option<usize>, SandboxError> {
-        let output = sandbox_command()
-            .args(self.arguments())
-            .arg("/usr/bin/true")
-            .stdin(Stdio::null())
-            .output()
-            .map_err(SandboxError::Launch)?;
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        // Usually the sandbox does not let it run the command.
-        if output.status.success() || stderr.contains(": execvp() of ") {
-            return Ok(None);
-        }
-        let message = diagnostic(&stderr, "sandbox-exec failed");
-        match compiled_size(&message) {
-            Some(size) => Ok(Some(size)),
-            None => Err(SandboxError::Setup {
-                message,
-                hint: SandboxHint::Unknown,
-            }),
-        }
+    /// Whether `sandbox-exec` takes this profile. It says so before it looks at the
+    /// command.
+    fn check(&self) -> Result<Check, SandboxError> {
+        Check::new(
+            sandbox_command()
+                .args(self.arguments())
+                .arg("/usr/bin/true")
+                .stdin(Stdio::null())
+                .output(),
+        )
     }
 
     fn arguments(&self) -> impl Iterator<Item = &OsStr> {
@@ -316,6 +306,54 @@ impl Profile {
         self.text.push_str(&format!(
             "(allow {operations} ({filter} (param \"{name}\")))\n"
         ));
+    }
+}
+
+/// What `sandbox-exec` says about the size of a profile.
+#[derive(Debug)]
+enum Check {
+    Fits,
+    /// It is this large once compiled.
+    TooLarge(usize),
+    /// It is too long for the command line, or makes `sandbox-exec` abort, as some do
+    /// that have rules for hundreds of directories.
+    Unusable(SandboxError),
+}
+
+impl Check {
+    /// Only an error that comes from the size of the profile is a [Check]. After any
+    /// other, a build must not get another profile.
+    fn new(output: io::Result<Output>) -> Result<Self, SandboxError> {
+        let output = match output {
+            Ok(output) => output,
+            Err(error) => {
+                let too_long = error.raw_os_error() == Some(Errno::TOOBIG.raw_os_error());
+                let error = SandboxError::Launch(error);
+                return if too_long {
+                    Ok(Self::Unusable(error))
+                } else {
+                    Err(error)
+                };
+            }
+        };
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        // Usually the sandbox does not let it run the command.
+        if output.status.success() || stderr.contains(": execvp() of ") {
+            return Ok(Self::Fits);
+        }
+        let message = diagnostic(&stderr, "sandbox-exec failed");
+        if let Some(size) = compiled_size(&message) {
+            return Ok(Self::TooLarge(size));
+        }
+        let error = SandboxError::Setup {
+            message,
+            hint: SandboxHint::Unknown,
+        };
+        if output.status.signal() == Some(Signal::ABORT.as_raw()) {
+            Ok(Self::Unusable(error))
+        } else {
+            Err(error)
+        }
     }
 }
 
@@ -441,14 +479,14 @@ fn fitting(
         if profile.size <= FITS {
             return Ok(profile);
         }
-        refused = match profile.too_large() {
-            Ok(None) => return Ok(profile),
-            Ok(Some(size)) => BuildError::Unsupported(format!(
+        refused = match profile.check()? {
+            Check::Fits => return Ok(profile),
+            Check::TooLarge(size) => BuildError::Unsupported(format!(
                 "this build has {} inputs, too many for the macOS sandbox (its profile \
                  would be {size} bytes, at most {PROFILE_LIMIT})",
                 read.len()
             )),
-            Err(error) => error.into(),
+            Check::Unusable(error) => error.into(),
         };
     }
     Err(refused)
@@ -596,7 +634,7 @@ pub(crate) mod tests {
     use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV6, TcpListener, TcpStream, UdpSocket};
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::{UnixListener, UnixStream};
-    use std::os::unix::process::ExitStatusExt;
+    use std::process::ExitStatus;
 
     /// A copy of the host's `dash`, which needs only libSystem. macOS kills a
     /// copied platform binary at exec unless it is signed again, and an ad
@@ -1138,11 +1176,8 @@ pub(crate) mod tests {
         let dir = tmp.path();
         let write = [dir.to_owned()];
         let inputs = objects(dir, 3_300, &format!("a{}", ".".repeat(177)));
-        assert!(
-            profile(&inputs, &write, Compare::Names)
-                .too_large()
-                .is_err()
-        );
+        let names = profile(&inputs, &write, Compare::Names).check().unwrap();
+        assert!(matches!(names, Check::Unusable(_)), "{names:?}");
         let grants = StoreGrants::default();
         let builder = Command::new("/usr/bin/true");
         let command = isolate_store_command(&inputs, &write, dir, dir, dir, grants, &builder);
@@ -1175,7 +1210,7 @@ pub(crate) mod tests {
                 }
                 profile
             };
-            let fits = |profile: Profile| profile.too_large().unwrap().is_none();
+            let fits = |profile: Profile| matches!(profile.check().unwrap(), Check::Fits);
             // The largest number of inputs that fits.
             let (mut most, mut large) = (1, inputs.len());
             while large - most > 1 {
@@ -1215,7 +1250,7 @@ pub(crate) mod tests {
                         *path = directory.join(format!("p{}", i / together)).join(name);
                     }
                     let profile = profile(&inputs, &[], compare);
-                    if let Some(real) = profile.too_large().unwrap() {
+                    if let Check::TooLarge(real) = profile.check().unwrap() {
                         break (profile.size, real);
                     }
                     count *= 2;
@@ -1710,6 +1745,33 @@ pub(crate) mod tests {
         named.env("A=B", "x");
         assert!(plan.isolate(&named).is_err());
         assert!(plan.isolate(&Command::new("/private/a=b")).is_err());
+    }
+
+    /// A passing failure must not give a build rules that allow more.
+    #[test]
+    fn only_the_size_of_a_profile_leads_to_other_rules() {
+        let failed = |error: Errno| Check::new(Err(error.into()));
+        assert!(matches!(failed(Errno::TOOBIG), Ok(Check::Unusable(_))));
+        for error in [Errno::MFILE, Errno::AGAIN, Errno::NOMEM, Errno::NOENT] {
+            assert!(failed(error).is_err(), "{error}");
+        }
+        let ended = |status: i32, stderr: &str| {
+            Check::new(Ok(Output {
+                status: ExitStatus::from_raw(status),
+                stdout: Vec::new(),
+                stderr: stderr.into(),
+            }))
+        };
+        let exit = |code: i32, stderr: &str| ended(code << 8, stderr);
+        assert!(matches!(exit(0, ""), Ok(Check::Fits)));
+        let refused = "sandbox-exec: execvp() of '/usr/bin/true' failed: Operation not permitted\n";
+        assert!(matches!(exit(71, refused), Ok(Check::Fits)));
+        let large = "sandbox-exec: data object length 87938 exceeds maximum (65535)\n";
+        assert!(matches!(exit(65, large), Ok(Check::TooLarge(87_938))));
+        assert!(exit(65, "sandbox-exec: something else\n").is_err());
+        let aborted = ended(6, "Assertion failed\n");
+        assert!(matches!(aborted, Ok(Check::Unusable(_))));
+        assert!(ended(9, "").is_err());
     }
 
     #[test]
