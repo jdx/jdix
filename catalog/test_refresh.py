@@ -394,6 +394,7 @@ class CaptureTests(unittest.TestCase):
             patch.object(refresh, "check_build"),
             patch.object(refresh, "reconcile", return_value=(bytes(32), Mock())),
             patch.object(refresh.subprocess, "check_output", side_effect=stage),
+            patch.object(refresh, "confirm") as confirm,
             contextlib.redirect_stdout(output),
         ):
             with self.assertRaisesRegex(RuntimeError, "stop before signing fixture"):
@@ -403,6 +404,31 @@ class CaptureTests(unittest.TestCase):
         self.assertIn("| t3 | 1 | x86\\_64-linux | bad \\| link ::error::x |\n", summary)
         self.assertIn("| t7 | 1 | x86\\_64-linux | the cache has no such object |\n", summary)
         self.assertEqual(len(output.getvalue().splitlines()), 2)
+        self.assertEqual([call.args[1]["tool"] for call in confirm.call_args_list], ["t3", "t7"])
+
+    def test_leaves_out_only_what_a_signed_object_misses(self):
+        row = {"tool": "t", "system": "x86_64-linux", "store_path": "/nix/store/" + "0" * 32 + "-t"}
+        gone, there = "1" * 32 + ".narinfo", "2" * 32 + ".narinfo"
+        with TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            (work / "staging").mkdir()
+            (work / "staging" / there).touch()
+
+            def run(code, error):
+                with patch.object(refresh.subprocess, "run") as verifier:
+                    verifier.return_value = Mock(returncode=code, stderr=error.encode())
+                    (work / "left-out").mkdir(exist_ok=True)
+                    refresh.confirm("cli", row, work / "staging", work)
+
+            run(0, "")
+            run(1, f"cache request {gone} failed: No such file or directory")
+            for error in (
+                f"cache request {there} failed: Permission denied",
+                "/nix/store/x: no valid trusted signature",
+                "",
+            ):
+                with self.subTest(error=error), self.assertRaisesRegex(RuntimeError, "cannot leave out t on"):
+                    run(1, error)
 
     def test_publishing_needs_the_result_of_the_install_check(self):
         with (

@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 from tempfile import TemporaryDirectory
 import time
@@ -234,6 +235,31 @@ def reconcile():
     return key, Journal(key_id, r2.get_pointer(key_id))
 
 
+def confirm(executable, row, staging, work):
+    """Verify what the cache delivered for a row before leaving it out.
+
+    `capture` follows references that nobody has verified. The verifier checks
+    the signature of each object before it asks for the ones it refers to. So
+    it either accepts the row's closure, or first misses an object that a
+    signed one names. Any other failure, such as a wrong signature, stops here.
+    """
+    file = work / "left-out.json"
+    file.write_text(json.dumps(row))
+    now = int(time.time())
+    result = subprocess.run(
+        [executable, "catalog", "stage-install", work / "left-out", "1", str(now),
+         str(now + TTL), staging, file],
+        input=bytes(32), capture_output=True, env={}, timeout=60,
+    )
+    if result.returncode == 0:
+        shutil.rmtree(work / "left-out")
+        return
+    error = result.stderr.decode(errors="replace").strip()
+    missing = re.search(r"cache request ([0-9a-z]{32}\.narinfo) failed: ", error)
+    if not missing or (staging / missing[1]).exists():
+        raise RuntimeError(f"cannot leave out {row['tool']} on {row['system']}: {error}")
+
+
 def report(out, total):
     """Name the rows that this index leaves out in the log and the run's summary."""
     if not out:
@@ -269,8 +295,10 @@ def refresh(work, live, executable):
         return left_out(everything, failed + missing)
 
     out = unusable(capture(everything, staging, unusable))
-    report(out, len(rows))
     dropped = [entry["row"] for entry in out]
+    for row in dropped:
+        confirm(executable, row, staging, work)
+    report(out, len(rows))
     rows = [row for row in rows if resolution(row) not in dropped]
     resolutions = [resolution(row) for row in rows]
     files = []

@@ -71,13 +71,32 @@ mod native {
             .arg(format!("https://cache.nixos.org/{key}"))
             .output()?;
         if !response.status.success() || response.stdout != b"200" {
-            return Err(io::Error::other(NotDelivered(format!(
+            let error = format!(
                 "cache request failed (HTTP {}): {}",
                 String::from_utf8_lossy(&response.stdout),
                 String::from_utf8_lossy(&response.stderr).trim()
-            ))));
+            );
+            return Err(if not_delivered(response.status.code(), &response.stdout) {
+                io::Error::other(NotDelivered(error))
+            } else {
+                io::Error::other(error)
+            });
         }
         Ok(file)
+    }
+
+    /// Whether curl's exit code and the HTTP status mean that the object is
+    /// absent or the network or server failed. An answer that refuses the
+    /// request, a file over the limit or a local error does not count.
+    fn not_delivered(exit: Option<i32>, http: &[u8]) -> bool {
+        match exit {
+            // No address, connection or TLS session, a partial file, a
+            // timeout, an empty answer, or a failed transfer.
+            Some(6 | 7 | 18 | 28 | 35 | 52 | 55 | 56 | 92) => true,
+            // --fail reports statuses from 400 on.
+            Some(22) => http == b"404" || http.first() == Some(&b'5'),
+            _ => false,
+        }
     }
 
     // Reuse only transport bytes, never a verification result. install still
@@ -941,6 +960,25 @@ mod native {
             let error = forged.error.unwrap();
             assert!(error.contains("no valid trusted signature"), "{error}");
             assert!(!forged.unusable);
+        }
+
+        #[test]
+        fn only_absence_and_transfer_failures_count_as_not_delivered() {
+            for (exit, http) in [(22, "404"), (22, "503"), (6, "000"), (28, "200")] {
+                assert!(not_delivered(Some(exit), http.as_bytes()), "{exit} {http}");
+            }
+            // Refused, redirected, too large, not written, wrong certificate.
+            for (exit, http) in [
+                (22, "403"),
+                (22, "429"),
+                (0, "302"),
+                (63, "200"),
+                (23, "200"),
+                (60, "000"),
+            ] {
+                assert!(!not_delivered(Some(exit), http.as_bytes()), "{exit} {http}");
+            }
+            assert!(!not_delivered(None, b"000"));
         }
 
         #[test]
