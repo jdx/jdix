@@ -205,7 +205,7 @@ fn holders(locks: &str, inode: u64) -> impl Iterator<Item = u32> + '_ {
 /// read this output and an argument can be a secret.
 #[cfg(target_os = "linux")]
 fn command(line: &[u8]) -> String {
-    const KNOWN: [&str; 16] = [
+    const KNOWN: [&str; 23] = [
         "build",
         "run",
         "dev",
@@ -222,9 +222,16 @@ fn command(line: &[u8]) -> String {
         "path-info",
         "gpu",
         "mcp",
+        "eval",
+        "info",
+        "ls",
+        "lock",
+        "update",
+        "prefetch",
+        "doctor",
     ];
     // Global options, with how many values follow. Values must not count as subcommands.
-    const OPTIONS: [(&str, usize); 22] = [
+    const OPTIONS: [(&str, usize); 21] = [
         ("--option", 2),
         ("--override-input", 2),
         ("--extra-experimental-features", 1),
@@ -235,7 +242,6 @@ fn command(line: &[u8]) -> String {
         ("--cores", 1),
         ("--accept-flake-config", 0),
         ("--no-accept-flake-config", 0),
-        ("-v", 0),
         ("--verbose", 0),
         ("--quiet", 0),
         ("--debug", 0),
@@ -255,7 +261,13 @@ fn command(line: &[u8]) -> String {
         if KNOWN.contains(&&*arg) {
             return format!("{program} {arg}");
         }
-        if arg == "nix" || (arg.starts_with("--") && arg.contains('=')) {
+        // Also repeated and together, such as `-vv` and `-qv`.
+        let detail = arg.strip_prefix('-').is_some_and(|letters| {
+            !letters.is_empty() && letters.bytes().all(|letter| matches!(letter, b'v' | b'q'))
+        });
+        // The second one is the word before a command that `jdix mcp` starts.
+        let prefix = arg == "nix" || arg == "__jdix-mcp-tool";
+        if detail || prefix || (arg.starts_with("--") && arg.contains('=')) {
             continue;
         }
         // After anything else it is not certain what the next one is.
@@ -314,6 +326,12 @@ mod tests {
         let input = ["jdix", "nix", "--override-input", "build", "./dev", "run"];
         assert_eq!(line(&input), "jdix run");
         assert_eq!(line(&["jdix", "-L", "--cores=2", "build"]), "jdix build");
+        assert_eq!(line(&["jdix", "-q", "-vv", "-qv", "dev"]), "jdix dev");
+        assert_eq!(line(&["jdix", "-", "build"]), "jdix");
+        assert_eq!(
+            line(&["jdix", "__jdix-mcp-tool", "-q", "build"]),
+            "jdix build"
+        );
         assert_eq!(line(&[]), "");
     }
 
