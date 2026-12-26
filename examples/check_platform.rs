@@ -295,7 +295,8 @@ mod native {
                 .env_clear()
                 .args(["--verify", "--strict", "--all-architectures"])
                 .arg(&bin)
-                .status()?
+                .status()
+                .map_err(|error| CannotCheck(format!("cannot run codesign: {error}")))?
                 .success()
         {
             return Err("invalid installed Mach-O signature".into());
@@ -336,6 +337,19 @@ mod native {
     #[derive(Debug, thiserror::Error)]
     #[error("{0}")]
     struct Unusable(String);
+
+    /// The check itself could not run, which says nothing about the package.
+    #[derive(Debug, thiserror::Error)]
+    #[error("{0}")]
+    struct CannotCheck(String);
+
+    fn refused(error: Box<dyn std::error::Error>) -> Box<dyn std::error::Error> {
+        if error.is::<CannotCheck>() {
+            error
+        } else {
+            Unusable(error.to_string()).into()
+        }
+    }
 
     fn installation(error: InstallError) -> Box<dyn std::error::Error> {
         use jdix_store::Error::{Fetch, Store};
@@ -614,7 +628,7 @@ mod native {
                 if root.source.store_path != row.store_path || root.path.parent() != Some(prefix) {
                     return Err("expected the pinned output".into());
                 }
-                check_bin(row, &root.path, prefix).map_err(|error| Unusable(error.to_string()))?;
+                check_bin(row, &root.path, prefix).map_err(refused)?;
                 writeln!(
                     log,
                     "{} verified objects, {} ELF changed, {} Mach-O signed",
@@ -989,6 +1003,8 @@ mod native {
             };
             assert!(!installation(store("SHA-256 mismatch").into()).is::<Unusable>());
             assert!(!installation(jdix_store::Error::Limit.into()).is::<Unusable>());
+            assert!(!refused(CannotCheck("no codesign".into()).into()).is::<Unusable>());
+            assert!(refused("a script".into()).is::<Unusable>());
             assert!(installation(io::Error::other("refused").into()).is::<Unusable>());
         }
 

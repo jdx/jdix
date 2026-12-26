@@ -50,16 +50,18 @@ def fetch(name):
                 },
             )
             response = conn.getresponse()
-            data = response.read(65537)
-            if response.status == 200 and len(data) <= 65536:
-                return data
+            # Judge the status first: reading the body can fail as well.
             if response.status == 404:
                 raise Unavailable(f"the cache has no {name}")
-            if response.status < 500:
-                raise ValueError(
-                    f"bad metadata response for {name} ({response.status})"
-                )
-            failure = f"HTTP {response.status}"
+            if response.status >= 500:
+                failure = f"HTTP {response.status}"
+            else:
+                data = response.read(65537) if response.status == 200 else b""
+                if response.status != 200 or len(data) > 65536:
+                    raise ValueError(
+                        f"bad metadata response for {name} ({response.status})"
+                    )
+                return data
         except SSLCertVerificationError:
             raise
         except OSError as error:
@@ -242,10 +244,22 @@ def confirm(executable, row, staging, work):
     """Verify what the cache delivered for a row before leaving it out.
 
     `capture` follows references that nobody has verified. The verifier checks
-    the signature of each object before it asks for the ones it refers to. So
-    it either accepts the row's closure, or first misses an object that a
-    signed one names. Any other failure, such as a wrong signature, stops here.
+    an object's signature before it asks for the ones it refers to, but stops
+    at the first that is missing. So start it at each delivered object of the
+    closure. Any failure except a missing object stops here.
     """
+    todo, seen = [_root(row)], set()
+    while todo:
+        item = todo.pop()
+        file = staging / (item[:32] + ".narinfo")
+        if item in seen or not file.exists():
+            continue
+        seen.add(item)
+        todo.extend(_references(file.name, file.read_bytes()))
+        _confirm(executable, row | {"store_path": "/nix/store/" + item}, staging, work)
+
+
+def _confirm(executable, row, staging, work):
     file = work / "left-out.json"
     file.write_text(json.dumps(row))
     now = int(time.time())

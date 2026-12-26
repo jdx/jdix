@@ -413,12 +413,20 @@ class CaptureTests(unittest.TestCase):
             work = Path(tmp)
             (work / "staging").mkdir()
             (work / "staging" / there).touch()
+            (work / "staging" / ("0" * 32 + ".narinfo")).write_text(
+                f"References: {'0' * 32}-t {'1' * 32}-gone {'2' * 32}-there\n"
+            )
 
             def run(code, error):
-                with patch.object(refresh.subprocess, "run") as verifier:
-                    verifier.return_value = Mock(returncode=code, stderr=error.encode())
-                    (work / "left-out").mkdir(exist_ok=True)
+                def verify(*_, **__):
+                    if code == 0:
+                        (work / "left-out").mkdir()
+                    return Mock(returncode=code, stderr=error.encode())
+
+                with patch.object(refresh.subprocess, "run", side_effect=verify) as verifier:
                     refresh.confirm("cli", row, work / "staging", work)
+                # The row's own object and the delivered one it refers to.
+                self.assertEqual(verifier.call_count, 2)
 
             run(0, "")
             run(1, f"cache request {gone} failed: No such file or directory")
@@ -453,6 +461,8 @@ class CaptureTests(unittest.TestCase):
             def getresponse(self):
                 if isinstance(answer, Exception):
                     raise answer
+                if isinstance(answer[1], Exception):
+                    return Mock(status=answer[0], read=Mock(side_effect=answer[1]))
                 return Mock(status=answer[0], read=lambda _: answer[1])
 
             def close(self):
@@ -468,7 +478,8 @@ class CaptureTests(unittest.TestCase):
             answer = refresh.SSLCertVerificationError("wrong certificate")
             with self.assertRaises(refresh.SSLCertVerificationError):
                 refresh.fetch("a.narinfo")
-            for answer in (200, bytes(65537)), (302, b""), (403, b""):
+            slow = TimeoutError("timed out")
+            for answer in (200, bytes(65537)), (302, b""), (403, b""), (403, slow):
                 with self.subTest(answer=answer), self.assertRaises(ValueError):
                     refresh.fetch("a.narinfo")
 
