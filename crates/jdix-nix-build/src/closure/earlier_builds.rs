@@ -39,6 +39,12 @@ impl EarlierBuilds {
         Self { outputs }
     }
 
+    /// Whether any of them has something for `store_path`. Only its name says so: it can
+    /// be damaged.
+    pub fn may_have(&self, store_path: &str) -> bool {
+        self.outputs.contains_key(super::base(store_path))
+    }
+
     /// An output with the store path that the fixed-output derivation `drv`
     /// declares and the contents that it pins. Every byte is read. One with
     /// other contents is added to `damaged` and left alone.

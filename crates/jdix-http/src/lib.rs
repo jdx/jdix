@@ -397,7 +397,7 @@ impl Http {
     }
 
     /// GET `url` once, for something that can also be had elsewhere. It is an error if
-    /// the connection takes longer than `limit`, or if the server then sends nothing for
+    /// looking up the host or the connection takes longer than `limit`, or if the server then sends nothing for
     /// that long, also in the body.
     pub fn get_within(&self, url: &str, limit: Duration) -> io::Result<Body> {
         self.check(url)?;
@@ -405,7 +405,12 @@ impl Http {
             0 => limit,
             seconds => limit.min(Duration::from_secs(seconds)),
         };
-        let agent = agent_within(Some(connect), limit, self.proxy.as_ref())?;
+        let limits = Limits {
+            resolve: Some(connect),
+            connect: Some(connect),
+            io: limit,
+        };
+        let agent = agent_within(limits, self.proxy.as_ref())?;
         request(&agent, url, &[], None, Redirects::Any, &mut None)
     }
 
@@ -442,24 +447,40 @@ pub fn read_limited(mut r: impl Read, limit: u64) -> io::Result<Vec<u8>> {
 /// use.
 fn shared_agent(connect_timeout: u64, proxy: Option<&Proxy>) -> io::Result<Agent> {
     let connect = (connect_timeout > 0).then(|| Duration::from_secs(connect_timeout));
-    agent_within(connect, IO_TIMEOUT, proxy)
+    agent_within(Limits::usual(connect), proxy)
 }
 
-/// [shared_agent] with another limit than [IO_TIMEOUT].
-fn agent_within(
+/// How long an agent waits.
+#[derive(Clone, Copy, PartialEq)]
+struct Limits {
+    /// For the address of the host.
+    resolve: Option<Duration>,
     connect: Option<Duration>,
+    /// For each read and write.
     io: Duration,
-    proxy: Option<&Proxy>,
-) -> io::Result<Agent> {
-    type Agents = Vec<((Option<Duration>, Duration, Option<Proxy>), Agent)>;
+}
+
+impl Limits {
+    const fn usual(connect: Option<Duration>) -> Self {
+        Self {
+            resolve: None,
+            connect,
+            io: IO_TIMEOUT,
+        }
+    }
+}
+
+/// [shared_agent] with other limits.
+fn agent_within(limits: Limits, proxy: Option<&Proxy>) -> io::Result<Agent> {
+    type Agents = Vec<((Limits, Option<Proxy>), Agent)>;
     static AGENTS: Mutex<Agents> = Mutex::new(Vec::new());
-    let key = (connect, io, proxy.cloned());
+    let key = (limits, proxy.cloned());
     let roots = system_roots()?;
     let mut agents = AGENTS.lock().unwrap_or_else(PoisonError::into_inner);
     if let Some((_, agent)) = agents.iter().find(|(k, _)| *k == key) {
         return Ok(agent.clone());
     }
-    let agent = new_agent(connect, io, roots, proxy)?;
+    let agent = new_agent(limits, roots, proxy)?;
     agents.push((key, agent.clone()));
     Ok(agent)
 }
@@ -501,12 +522,7 @@ fn ring_provider() -> rustls::crypto::CryptoProvider {
     rustls::crypto::ring::default_provider()
 }
 
-fn new_agent(
-    connect: Option<Duration>,
-    io: Duration,
-    roots: RootCerts,
-    proxy: Option<&Proxy>,
-) -> io::Result<Agent> {
+fn new_agent(limits: Limits, roots: RootCerts, proxy: Option<&Proxy>) -> io::Result<Agent> {
     let tls = TlsConfig::builder()
         .provider(TlsProvider::Rustls)
         .root_certs(roots)
@@ -524,9 +540,10 @@ fn new_agent(
         // Ask for the bytes as stored, even if another crate turns on ureq's
         // decompression features.
         .accept_encoding(AutoHeaderValue::None)
-        .timeout_connect(connect)
-        .timeout_per_read(Some(io))
-        .timeout_per_write(Some(io))
+        .timeout_resolve(limits.resolve)
+        .timeout_connect(limits.connect)
+        .timeout_per_read(Some(limits.io))
+        .timeout_per_write(Some(limits.io))
         .tls_config(tls)
         .build()
         .new_agent())
@@ -623,11 +640,14 @@ fn send_once(
     .map_err(|err| download_error(url, err))
 }
 
-/// Whether ureq may look up the name of a proxy on a new thread. It does so if there
-/// is a timeout for that. A redirect that it follows can lead from a host without the
+/// Whether ureq may look up the name of a host or a proxy on a new thread. It does so if
+/// there is a timeout for that. A redirect that it follows can lead from a host without the
 /// proxy to one with it.
 fn needs_thread(agent: &Agent, url: &str, max_redirects: u32) -> bool {
     let config = agent.config();
+    if config.timeouts().resolve.is_some() {
+        return true;
+    }
     let Some(proxy) = config.proxy() else {
         return false;
     };
@@ -881,6 +901,7 @@ mod tests {
     use std::net::TcpListener;
 
     const CONNECT: Option<Duration> = Some(Duration::from_secs(5));
+    const LIMITS: Limits = Limits::usual(CONNECT);
 
     #[test]
     fn offline_refuses_before_network() {
@@ -1045,7 +1066,7 @@ mod tests {
         }
 
         fn agent(&self) -> Agent {
-            new_agent(CONNECT, IO_TIMEOUT, self.roots(), None).unwrap()
+            new_agent(LIMITS, self.roots(), None).unwrap()
         }
     }
 
@@ -1511,7 +1532,7 @@ mod tests {
             no_proxy: vec!["direct.example".into()],
         };
         let agent =
-            |timeout, proxy| new_agent(timeout, IO_TIMEOUT, RootCerts::WebPki, proxy).unwrap();
+            |timeout, proxy| new_agent(Limits::usual(timeout), RootCerts::WebPki, proxy).unwrap();
         let (direct, proxied) = ("https://direct.example/a", "https://a.example/a");
         for (timeout, proxy, url, redirects, needed) in [
             (CONNECT, Some(&proxy), proxied, 0, true),
@@ -1526,6 +1547,14 @@ mod tests {
             let found = needs_thread(&agent(timeout, proxy), url, redirects);
             assert_eq!(found, needed, "{timeout:?} {url} {redirects}");
         }
+        // A limit for looking up the host itself takes one, too.
+        let limits = Limits {
+            resolve: CONNECT,
+            ..Limits::usual(CONNECT)
+        };
+        let agent = new_agent(limits, RootCerts::WebPki, None).unwrap();
+        assert_eq!(agent.config().timeouts().resolve, CONNECT);
+        assert!(needs_thread(&agent, direct, 0));
     }
 
     #[test]
@@ -1536,7 +1565,7 @@ mod tests {
             url: format!("http://127.0.0.1:{port}"),
             no_proxy: Vec::new(),
         };
-        let agent = new_agent(CONNECT, IO_TIMEOUT, server.roots(), Some(&proxy)).unwrap();
+        let agent = new_agent(LIMITS, server.roots(), Some(&proxy)).unwrap();
         let body = request(
             &agent,
             &server.url("/"),
@@ -1557,7 +1586,7 @@ mod tests {
             url: format!("http://user:secret@127.0.0.1:{port}"),
             no_proxy: Vec::new(),
         };
-        let agent = new_agent(CONNECT, IO_TIMEOUT, server.roots(), Some(&authenticated)).unwrap();
+        let agent = new_agent(LIMITS, server.roots(), Some(&authenticated)).unwrap();
         let body = request(
             &agent,
             &server.url("/"),
@@ -1581,7 +1610,7 @@ mod tests {
             no_proxy: vec!["127.0.0.1".into()],
             ..proxy
         };
-        let agent = new_agent(CONNECT, IO_TIMEOUT, server.roots(), Some(&direct)).unwrap();
+        let agent = new_agent(LIMITS, server.roots(), Some(&direct)).unwrap();
         let body = request(
             &agent,
             &server.url("/"),
@@ -1610,7 +1639,7 @@ mod tests {
                 no_proxy: Vec::new(),
             };
             assert!(
-                new_agent(CONNECT, IO_TIMEOUT, RootCerts::WebPki, Some(&proxy)).is_ok(),
+                new_agent(LIMITS, RootCerts::WebPki, Some(&proxy)).is_ok(),
                 "{url}"
             );
         }
@@ -1618,7 +1647,7 @@ mod tests {
             url: "ftp://user:secret@p:21".into(),
             no_proxy: Vec::new(),
         };
-        let err = new_agent(CONNECT, IO_TIMEOUT, RootCerts::WebPki, Some(&proxy)).unwrap_err();
+        let err = new_agent(LIMITS, RootCerts::WebPki, Some(&proxy)).unwrap_err();
         assert_eq!(
             err.to_string(),
             "proxy 'ftp://***@p:21': unsupported scheme; use http, https, socks4, socks4a, socks5 or socks5h"
@@ -1628,7 +1657,7 @@ mod tests {
             url: "socks4a://user:secret@p:1080".into(),
             no_proxy: Vec::new(),
         };
-        let err = new_agent(CONNECT, IO_TIMEOUT, RootCerts::WebPki, Some(&proxy)).unwrap_err();
+        let err = new_agent(LIMITS, RootCerts::WebPki, Some(&proxy)).unwrap_err();
         assert_eq!(
             err.to_string(),
             "proxy 'socks4a://***@p:1080': SOCKS4 proxies take no password; use socks5:// for an authenticated proxy"
@@ -1731,7 +1760,7 @@ mod tests {
             url: "ftp://user:pass/secret@proxy.invalid:21".into(),
             no_proxy: Vec::new(),
         };
-        let err = new_agent(CONNECT, IO_TIMEOUT, RootCerts::WebPki, Some(&proxy)).unwrap_err();
+        let err = new_agent(LIMITS, RootCerts::WebPki, Some(&proxy)).unwrap_err();
         assert!(!err.to_string().contains("secret"), "{err}");
         let http = Http {
             offline: true,
@@ -1751,7 +1780,7 @@ mod tests {
     fn refuses_untrusted_certificate() {
         let server = Server::start(|_, _| ok("secret"));
         let other = Server::start(|_, _| ok(""));
-        let agent = new_agent(CONNECT, IO_TIMEOUT, other.roots(), None).unwrap();
+        let agent = new_agent(LIMITS, other.roots(), None).unwrap();
         let err = request(
             &agent,
             &server.url("/"),
@@ -1784,7 +1813,7 @@ mod tests {
             Certificate::from_der(&source.cert).to_owned(),
             Certificate::from_der(&target.cert).to_owned(),
         ]);
-        let agent = new_agent(CONNECT, IO_TIMEOUT, roots, None).unwrap();
+        let agent = new_agent(LIMITS, roots, None).unwrap();
         let body = request(
             &agent,
             &source.url("/start"),
@@ -1825,7 +1854,7 @@ mod tests {
             Certificate::from_der(&source.cert).to_owned(),
             Certificate::from_der(&target.cert).to_owned(),
         ]);
-        let agent = new_agent(CONNECT, IO_TIMEOUT, roots, None).unwrap();
+        let agent = new_agent(LIMITS, roots, None).unwrap();
         let body = request(
             &agent,
             &source.url("/start"),

@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-/// How long a cache may take to connect, and to send anything.
+/// How long finding a cache and connecting to it may take each, and it to send anything.
 const LIMIT: Duration = Duration::from_secs(5);
 
 /// The caches that failed in a session.
@@ -74,6 +74,11 @@ impl Shortcut {
 
     pub(crate) fn is_for(&self, key: &str) -> bool {
         key == self.narinfo || self.state().archive.as_deref() == Some(key)
+    }
+
+    /// Whether a cache has sent the narinfo. What it says can still be wrong.
+    pub(crate) fn found(&self) -> bool {
+        self.state().archive.is_some()
     }
 
     pub(crate) fn failure(&self) -> Failure {

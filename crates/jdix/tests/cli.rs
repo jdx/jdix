@@ -1505,7 +1505,7 @@ fn a_failing_cache_is_asked_once_for_all_downloads() {
     }
     let hosts = ["example.invalid", "cache.invalid"];
     let (proxy, requests) = inputs::serve_as(&hosts, files, &ca);
-    for (asked, warnings) in [(1, 1), (0, 0)] {
+    for (asked, warnings) in [(1, 1), (0, 0), (0, 0)] {
         let mut jdix = fx.jdix();
         jdix.env("SSL_CERT_FILE", &ca)
             .env("https_proxy", &proxy)
@@ -1523,6 +1523,13 @@ fn a_failing_cache_is_asked_once_for_all_downloads() {
         let requests = std::mem::take(&mut *requests.lock().unwrap());
         let found = requests.iter().filter(|path| narinfos.contains(path));
         assert_eq!(found.count(), asked, "{requests:?}");
+        // An edit of something else changes nothing for the downloads. Before the second
+        // run there is none.
+        if asked == 0 {
+            let flake = fx.flake.join("flake.nix");
+            let text = fs::read_to_string(&flake).unwrap();
+            fs::write(&flake, format!("# edited\n{text}")).unwrap();
+        }
     }
 }
 
