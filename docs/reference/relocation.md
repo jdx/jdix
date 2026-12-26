@@ -59,7 +59,8 @@ A relocated path keeps the name of its package, such as `gcc-16.2.0`, because a 
 - An archive is read bit by bit once a store path is visible in it. A path in any other place than a string is refused: symbol names, the name of the source file, inline assembly, or numbers that hold a part of it. A C string with a character outside ASCII is also stored in another form, so one with a store path is refused. So is bitcode with a hash of itself (`-flto=thin`) and bitcode in a wrapper.
 - Strings in 7 bits a character need a prefix with only ASCII characters. With another one, the archive is refused with an error that says so.
 - An archive over 512 MiB with a visible store path is refused.
-- **Known limit:** An archive whose store paths are all stored in 7 bits, and bitcode outside of static archives or inside ELF sections, isn't noticed. It keeps the `/nix/store` paths, and so does a program that you link from it.
+- Bitcode outside of a GNU static archive is refused if a store path is visible in it: BSD archives (macOS), and loose `.bc` files such as those of PostgreSQL extensions like PostGIS.
+- **Known limit:** Store paths that are all stored in 7 bits aren't noticed, in an archive, a loose file or an ELF section. The file keeps the `/nix/store` paths, and so does a program that you link from it. In an archive with visible paths, a lone piece of a path's hash is only noticed in a member that also has a whole path.
 
 ### Split constants in ELF binaries
 
