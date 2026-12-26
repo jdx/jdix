@@ -11,8 +11,8 @@ python3 -B tools/native_batches.py "$tree" "$manifest_sha256" x86_64-linux \
 
 This emits all pending jobs in attribute order, at most ten per batch.
 The planner and exporter accept only rows whose program matches the stock
-checker. It uses the public tool name, with `mlr` for `miller` and `yq` for
-`yq-go`.
+checker. It uses the public tool name, with `mlr` for `miller`, `rg` for
+`ripgrep` and `yq` for `yq-go`.
 Dispatch only as many batches as the worker budget permits. Size limits the
 job count only. Workers must separately limit archive bytes, time and disk.
 Use `aarch64-darwin` for Apple Silicon. Pin the actual check_platform binary
