@@ -1020,7 +1020,9 @@ impl Client {
     /// relatively, including root symlinks to a whole dependency or a path
     /// inside one, and links into a dependency that are relative already are
     /// stored with a leading `./` to tell the two apart. Targets can be real
-    /// directories, regular files or a single alias to a regular sibling file.
+    /// directories, regular files or further links, at most 17 in a row. Each
+    /// of those stays in its object or leads into one that the object refers
+    /// to itself.
     /// Relative root symlinks, links through symlinked dependency directories and
     /// targets containing `..` after a named component are unsupported.
     /// A link to one of the few files of the system that NixOS links to
