@@ -3,6 +3,7 @@ use crate::derivation::{Unverified, matches_pin, store::private_dir};
 use crate::{LocalBuild, LocalBuildReceipt};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// The outputs in the build directories of earlier plans, for
 /// [crate::PlanOptions::with_earlier_builds].
@@ -75,7 +76,7 @@ pub struct FinishedBuilds {
 #[derive(Clone, Debug)]
 pub(crate) struct Finished {
     pub(crate) outputs: BTreeMap<String, LocalBuild>,
-    places: EarlierBuilds,
+    places: Arc<EarlierBuilds>,
 }
 
 impl Finished {
@@ -92,14 +93,14 @@ impl FinishedBuilds {
     /// itself, and its builds must have run in the sandbox. Nothing in `builds` is
     /// trusted.
     pub fn add(&mut self, receipt: &LocalBuildReceipt, builds: &Path) {
-        let places = EarlierBuilds::new([builds]);
+        let places = Arc::new(EarlierBuilds::new([builds]));
         let mut found: BTreeMap<&str, BTreeMap<String, LocalBuild>> = BTreeMap::new();
         for build in receipt.built() {
             let outputs = found.entry(&build.drv).or_default();
             outputs.insert(build.output.clone(), build.clone());
         }
         for (drv, outputs) in found {
-            let places = places.clone();
+            let places = Arc::clone(&places);
             let builds = self.builds.entry(drv.to_owned()).or_default();
             builds.push(Finished { outputs, places });
         }

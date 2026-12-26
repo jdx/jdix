@@ -486,6 +486,27 @@ fn has_sign(dir: &File) -> io::Result<bool> {
     }
 }
 
+/// Whether a new build can take the path `dir`: there is nothing, or a directory of
+/// jdix that no command needs. The caller holds the runtime lock, without which none
+/// starts to need it.
+pub(crate) fn is_replaceable(dir: &Path) -> bool {
+    let opened = match open(dir) {
+        Ok(Some(opened)) => opened,
+        // Also false for a file or a link, and for what can't be read.
+        _ => {
+            return matches!(dir.symlink_metadata(), Err(err) if err.kind() == io::ErrorKind::NotFound);
+        }
+    };
+    // One that was killed at the start has no sign yet, but nothing else either.
+    let is_empty = || {
+        dir.read_dir()
+            .is_ok_and(|mut entries| entries.next().is_none())
+    };
+    // Where locks don't work, no command has one.
+    let lock = rustix::fs::flock(&opened, FlockOperation::NonBlockingLockExclusive);
+    lock != Err(Errno::WOULDBLOCK) && (has_sign(&opened).unwrap_or(false) || is_empty())
+}
+
 /// Whether `path` still leads to the opened directory `dir`.
 fn is_at(dir: &File, path: &Path) -> io::Result<bool> {
     let opened = dir.metadata()?;
@@ -1384,6 +1405,31 @@ mod tests {
         assert!(uses.note(&prefix) && uses.errors().is_empty());
         mode(0o700);
         assert_eq!(state(), before);
+    }
+
+    #[test]
+    fn a_new_build_only_takes_the_place_of_an_unused_one() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("import");
+        assert!(is_replaceable(&dir));
+        fs::create_dir(&dir).unwrap();
+        assert!(is_replaceable(&dir));
+        fs::write(dir.join("notes"), "").unwrap();
+        assert!(!is_replaceable(&dir));
+        fs::create_dir(jdix_store::state_directory(&dir.join("store")).unwrap()).unwrap();
+        assert!(is_replaceable(&dir));
+        let lock = File::open(&dir).unwrap();
+        lock.lock_shared().unwrap();
+        assert!(!is_replaceable(&dir));
+        drop(lock);
+        assert!(is_replaceable(&dir));
+
+        let link = root.path().join("link");
+        std::os::unix::fs::symlink(&dir, &link).unwrap();
+        assert!(!is_replaceable(&link));
+        let file = root.path().join("file");
+        fs::write(&file, "").unwrap();
+        assert!(!is_replaceable(&file));
     }
 
     /// Also if its files have the names of those that jdix writes.
