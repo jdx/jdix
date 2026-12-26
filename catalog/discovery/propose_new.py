@@ -250,7 +250,7 @@ def fetch_checkpoint(origin, checkout):
 
 
 def propose(evidence, discovery, approved_path, output, now, fetch_discovery=fetch_checkpoint):
-    """Write the proposal. Fetches only the discovery checkpoints of added tools.
+    """Write the proposal. Fetches the discovery checkpoint of every current pass.
 
     A tool whose discovery checkpoint has expired is skipped with that
     reason; the other tools are still proposed. Checkpoints that current rules
@@ -280,17 +280,14 @@ def propose(evidence, discovery, approved_path, output, now, fetch_discovery=fet
                 inventories[origin] = None
         return inventories[origin]
 
-    # Without a changed checkpoint, older passes can count again. Their
-    # checkpoints need the same check, so repeat until nothing more drops out.
-    while True:
-        known = len(changed)
-        found, origins = gather(evidence, now, changed)
-        added, skipped = select(found, approved)
-        for jobs in added:
-            for origin in origins_of(jobs):
-                load(origin)
-        if len(changed) == known:
-            break
+    # Check every checkpoint before choosing. The newest pass of a tool can
+    # come from a changed one and hide an older pass that still counts.
+    for directory in runs(evidence):
+        jobs, (origin, _) = passes(directory, now)
+        if jobs:
+            load(origin)
+    found, origins = gather(evidence, now, changed)
+    added, skipped = select(found, approved)
 
     kept, chosen = [], {}
     for jobs in added:

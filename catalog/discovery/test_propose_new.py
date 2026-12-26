@@ -133,7 +133,7 @@ class Propose(unittest.TestCase):
         self.assertNotIn("checked_until", found[("b", "x86_64-linux")])
         self.assertEqual([jobs[0]["resolution"]["tool"] for jobs in propose.select(found, [])[0]], ["b"])
 
-    def test_only_checkpoints_of_added_tools_are_fetched(self):
+    def test_the_checkpoint_of_every_current_pass_is_fetched(self):
         # Run 40's checkpoint 6 only has a tool that is already approved.
         self.verification(40, ("x86_64-linux", [("old", "1.0", True)], 6), ("aarch64-darwin", [("old", "1.0", True)], 6))
         self.verification(42, ("x86_64-linux", [("new", "1.0", True)], 7), ("aarch64-darwin", [("new", "1.0", True)], 7))
@@ -149,7 +149,7 @@ class Propose(unittest.TestCase):
         with patch.object(propose, "inventory", return_value=({}, {})):
             report = propose.propose(self.root / "evidence", self.root / "discovery", self.root / "approved.json",
                                      self.root / "out", NOW, fetch_discovery=fetch)
-        self.assertEqual(fetched, [7])
+        self.assertEqual(fetched, [7, 6])
         self.assertEqual([item["tool"] for item in report["added"]], ["new"])
 
     def test_a_tool_whose_checkpoint_expired_is_skipped_alone(self):
@@ -198,15 +198,14 @@ class Propose(unittest.TestCase):
         self.assertEqual(report["skipped"], {})
 
     def test_a_checkpoint_that_replays_differently_never_counts(self):
-        # Checkpoint 6 comes from before a rule change. It has the newest pass
-        # of "mixed" on Linux; its passes from checkpoint 7 count again.
+        # Checkpoint 6 comes from before a rule change and has no tool to add,
+        # but its newer pass of "mixed" on Linux would hide the one from 7.
         both = ("x86_64-linux", "aarch64-darwin")
         self.verification(41, *((system, [("new", "1.0", True), ("mixed", "1.0", True)], 7) for system in both))
         directory = self.root / "evidence" / "42"
         directory.mkdir()
         (directory / "run.json").write_text(json.dumps(dict(run=42)))
         worker(directory, "x86_64-linux", [("stale", "1.0", True), ("mixed", "2.0", True)], origin=6, expires=NOW + 50)
-        worker(directory, "aarch64-darwin", [("stale", "1.0", True)], origin=6, expires=NOW + 50)
         (self.root / "approved.json").write_text(json.dumps([]))
         for origin in (6, 7):
             (self.root / "discovery" / str(origin)).mkdir(parents=True)
