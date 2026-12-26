@@ -572,3 +572,125 @@ fn a_shell_of_another_project_does_not_get_it() {
     let err = refused(&command.current_dir(&other).output().unwrap());
     assert!(err.contains("cannot download"), "{err}");
 }
+
+/// Build the same package again without the network. The script fails, so it needs its
+/// inputs every time.
+fn retry(fx: &Fixture, verb: &str) {
+    let mut command = fx.shim();
+    command.args(["--offline", verb, ".#local"]);
+    let err = refused(&command.output().unwrap());
+    assert!(!err.contains("cannot download"), "{verb}: {err}");
+    // It got as far as the script.
+    assert!(err.contains("builder failed"), "{verb}: {err}");
+}
+
+#[test]
+fn a_failed_package_that_is_built_again_keeps_its_download() {
+    for collect in [false, true] {
+        let Some(fx) = fixture() else { return };
+        fs::write(fx.flake.join("script"), "exit 1").unwrap();
+        refused(&download(&fx));
+        for verb in ["build", "run", "build", "run"] {
+            if collect {
+                assert_success(&fx.shim().args(["store", "gc"]).output().unwrap());
+            }
+            retry(&fx, verb);
+        }
+        // The other package has a directory of its own.
+        let mut command = fx.shim();
+        command.args(["--offline", "build", "--no-link", ".#deps"]);
+        assert_success(&command.output().unwrap());
+        retry(&fx, "build");
+    }
+}
+
+#[test]
+fn two_builds_of_a_package_both_get_the_download() {
+    let Some(fx) = fixture() else { return };
+    fs::write(fx.flake.join("script"), "exit 1").unwrap();
+    refused(&download(&fx));
+    std::thread::scope(|scope| {
+        for verb in ["build", "run", "build"] {
+            let fx = &fx;
+            scope.spawn(move || retry(fx, verb));
+        }
+    });
+}
+
+/// It was finished, but can't be restored. A retry can stop at each step.
+#[test]
+fn a_package_without_a_good_receipt_keeps_its_download() {
+    type Stop = fn(&Path);
+    let stops: [(&str, Stop); 5] = [
+        ("damaged", |work| {
+            fs::write(work.join("receipt.json"), "{}").unwrap();
+        }),
+        ("moved the builds", |work| {
+            fs::rename(work.join("builds"), work.join("earlier")).unwrap();
+        }),
+        ("moved the sign", |work| {
+            fs::rename(work.join("builds"), work.join("earlier")).unwrap();
+            fs::rename(work.join("receipt.json"), work.join("earlier/finished")).unwrap();
+        }),
+        ("started to build", |work| {
+            fs::rename(work.join("builds"), work.join("earlier")).unwrap();
+            fs::rename(work.join("receipt.json"), work.join("earlier/finished")).unwrap();
+            fs::create_dir_all(work.join("builds/half")).unwrap();
+        }),
+        ("not recorded", |work| {
+            fs::create_dir_all(work.join("earlier/half")).unwrap();
+            fs::write(work.join("receipt.json"), "{}").unwrap();
+        }),
+    ];
+    for (step, stop) in stops {
+        let Some(fx) = fixture() else { return };
+        assert_eq!(text(&download(&fx)), "done first\n");
+        let work = files(&fx, Some("receipt.json")).remove(0);
+        let work = work.parent().unwrap();
+        stop(work);
+        for _ in 0..2 {
+            let out = command(&fx).arg("--offline").output().unwrap();
+            assert_success(&out);
+            assert_eq!(text(&out), "done first\n", "{step}");
+            assert!(work.join("receipt.json").is_file(), "{step}");
+            assert!(!work.join("earlier").exists(), "{step}");
+        }
+    }
+}
+
+#[test]
+fn a_package_does_not_take_its_own_damaged_download() {
+    let Some(fx) = fixture() else { return };
+    assert_eq!(text(&download(&fx)), "done first\n");
+    let path = files(&fx, None).remove(0);
+    remove(&path);
+    fs::write(&path, "evil\n").unwrap();
+    fs::write(files(&fx, Some("receipt.json")).remove(0), "{}").unwrap();
+    for _ in 0..2 {
+        let err = refused(&command(&fx).arg("--offline").output().unwrap());
+        assert!(err.contains("it is incomplete or damaged"), "{err}");
+        assert!(err.contains("cannot download"), "{err}");
+    }
+    assert_eq!(text(&download(&fx)), "done first\n");
+    assert_eq!(fs::read(&files(&fx, None)[0]).unwrap(), b"done\n");
+}
+
+/// A copy of a project has the same package in the same directory.
+#[test]
+fn a_failed_package_of_another_project_does_not_get_it() {
+    let Some(fx) = fixture() else { return };
+    fs::write(fx.flake.join("script"), "exit 1").unwrap();
+    refused(&download(&fx));
+    let other = fx.base.join("other");
+    fs::create_dir(&other).unwrap();
+    for entry in fs::read_dir(&fx.flake).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_file() {
+            fs::copy(&path, other.join(path.file_name().unwrap())).unwrap();
+        }
+    }
+    let mut command = command(&fx);
+    let out = command.arg("--offline").current_dir(&other).output();
+    let err = refused(&out.unwrap());
+    assert!(err.contains("cannot download"), "{err}");
+}

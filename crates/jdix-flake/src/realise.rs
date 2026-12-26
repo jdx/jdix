@@ -2510,14 +2510,16 @@ impl Session {
         if !is_fixed_output(closure, name) {
             require_sandbox()?;
         }
-        // Fresh state: an earlier failed attempt leaves nothing to trust.
-        remove_tree(&work)?;
+        // An earlier failed attempt leaves nothing to trust. Its downloads are hashed again.
+        let kept = crate::devenv::keep_downloads(&work, flake, closure, &*self.report)?;
         crate::fs::private_dir(&work)?;
         // Shows that jdix made it, before anything else is there.
         crate::fs::private_dir(&jdix_store::state_directory(&store)?)?;
         crate::fs::private_dir(&store)?;
         crate::fs::private_dir(&builds)?;
-        crate::projects::record(&work, flake)?;
+        if !kept {
+            crate::projects::record(&work, flake)?;
+        }
         usage.note(&work, &*self.report);
         let earlier = self.earlier(flake)?;
         let missing = narinfo_key(logical).ok_or_else(|| Error::msg("invalid output path"))?;
@@ -2566,6 +2568,8 @@ impl Session {
         self.remember_got(got);
         let relocated = relocate(package, false)?;
         let pin = receipt.publish(&receipt_path)?;
+        // The new build has what it took from there.
+        let _ = remove_tree(&work.join(EARLIER));
         // The record names the prefix only once that is sure to be kept. The
         // build itself is worth recording either way.
         // A program runs from this prefix too; keep it until `store gc`.
@@ -3146,8 +3150,8 @@ pub(crate) const RECEIPT: &str = "receipt.json";
 /// An empty file in the directory of a development shell whose inputs are built. A shell
 /// has no receipt there.
 pub(crate) const FINISHED: &str = "finished";
-/// In the directory of a development shell: the builds of the setup before this one, for
-/// their downloads, until this one has finished.
+/// In the directory of a local build: the builds of earlier attempts, for their downloads,
+/// until one has finished.
 pub(crate) const EARLIER: &str = "earlier";
 
 /// An empty file in the directory of a development shell that was opened, so its setup
