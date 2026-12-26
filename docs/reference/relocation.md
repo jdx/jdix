@@ -20,7 +20,7 @@ When a package hits any limit documented below, switch to the [opt-in single-use
 | **ELF relocatable objects (`.o`)** | Standalone `.o` files (such as DMD's `libphobos2.so` companion object) follow the same rules and 512 MiB limit as `ar` archive members. |
 | **Mach-O binaries** | Single-arch and universal binaries (up to 512 MiB), re-signed in-process in Rust and verified with `codesign --verify --strict --all-architectures`. On Linux, only files that name no object of the installation (see [Mach-O files on Linux](#mach-o-files-on-linux)). |
 | **GNU/BSD `ar` static archives** | String literals (including native OCaml strings/source file names and DMD strings on Linux, plus named read-only character arrays in ELF objects) in x86-64, AArch64, and i386 ELF or arm64 Mach-O objects. |
-| **LLVM bitcode** | In GNU static archives (`clang -flto`, such as PostgreSQL's `libpgcommon.a`) and loose files (such as PostGIS' `.bc` files for PostgreSQL's JIT): string constants and the strings of debug information, stored in 7 or 8 bits a character. |
+| **LLVM bitcode** | In static archives (`clang -flto`, such as PostgreSQL's `libpgcommon.a` on Linux and macOS) and loose files (such as PostGIS' `.bc` files for PostgreSQL's JIT): string constants and the strings of debug information, stored in 7 or 8 bits a character. |
 | **Compiled packages of Go 1.16 to 1.19** | The store paths that nixpkgs compiles into `mime`, `net`, `time`, `internal/buildcfg` and `runtime/cgo`, with the hashes Go records for them. |
 | **CPython `.pyc` bytecode** | CPython 3.10 to 3.15 bytecode, updating source hashes automatically (see [timestamp-based caches](#timestamp-based-cpython-caches)). |
 | **zsh wordcode dumps** | Rewritten in place. |
@@ -57,11 +57,11 @@ A relocated path keeps the name of its package, such as `gcc-16.2.0`, because a 
 
 ### LLVM bitcode
 
-- An archive or a loose file is read bit by bit once a store path is visible in it. A path in any other place than a string is refused: symbol names, the name of the source file, inline assembly, or numbers that hold a part of it. A C string with a character outside ASCII is also stored in another form, so one with a store path is refused. So is bitcode in a wrapper, and an archive whose bitcode has a hash of itself (`-flto=thin`).
+- An archive or a loose file is read bit by bit once a store path is visible in it. A path in any other place than a string is refused: symbol names, the name of the source file, inline assembly, or numbers that hold a part of it. A C string with a character outside ASCII is also stored in another form, so one with a store path is refused. So is an archive whose bitcode has a hash of itself (`-flto=thin`).
 - Strings in 7 bits a character need a prefix with only ASCII characters. With another one, the archive is refused with an error that says so.
 - An archive with bitcode, or a loose file, over 512 MiB with a visible store path is refused.
 - **Loose files:** a changed file loses the hash of its contents: jdix writes zeros, which LLVM takes as no hash. An index beside it (`*.index.bc`) keeps the old hash. PostgreSQL doesn't check it, but a ThinLTO link that uses such an index together with a cache isn't supported. A file with several hashes, or with one in another form, is refused.
-- Bitcode in a BSD archive (macOS) is refused if a store path is visible in it.
+- **macOS:** Clang puts bitcode for macOS in a wrapper: a header of 20 bytes, the bitcode, and zeros up to a multiple of 16 bytes. BSD archives need that wrapper and GNU archives can't have it. Any other wrapper is refused if a store path is visible in the archive or file. Neither the wrapper nor the archive is signed.
 - **Known limit:** Store paths in 7 bits go unnoticed only if no store path at all is visible in the archive or loose file. It then keeps the `/nix/store` paths, and so does a program that you link from it. As soon as one is visible, all bitcode in it is read, also the members without a visible path. Bitcode inside an ELF section is never read this way.
 - In an archive with visible paths, a lone piece of a path's hash is only noticed in a member that also has a whole path with that hash.
 
