@@ -616,7 +616,8 @@ impl Observation<'_> {
     /// signed object is checked, but only if something would be removed, in a
     /// store that may hold local outputs, and without hashing it again if it
     /// is unchanged since it last matched. An edited signed object can't be
-    /// told from an output, so what it names is kept too. The entry itself is
+    /// told from an output, so what it names is kept too, and everything if
+    /// that can't be read in another user's tree. The entry itself is
     /// left as it is: if nothing keeps it, it fails its check as a candidate.
     fn superseded<'a>(
         &self,
@@ -641,21 +642,40 @@ impl Observation<'_> {
             return Ok(named);
         }
         let registry = store.join(DIRECTORY);
+        // Only a store that is still admitted gets new fingerprints.
+        let admitted = crate::system::guard(store).is_ok();
         for entry in inventory.entries {
             let object = entry.object;
             if !inventory::has_record(&registry, &object.store_path)? {
                 continue;
             }
-            let Err(error) = store::verify_unchanged_object(store, object) else {
+            let checked = if admitted {
+                store::verify_unchanged_object(store, object)
+            } else {
+                store::verify_inventory_object(store, object)
+            };
+            let Err(error) = checked else {
                 continue;
             };
+            // Ownership decides before the contents, as above.
+            let unowned = owner_root(store, object)?;
             let path = store.join(&object.store_path[metadata::PREFIX.len()..]);
             let references = match local::references(&path, &removable) {
-                Ok(references) if error.kind() == io::ErrorKind::InvalidData => references,
-                // Another user's tree, or one that hides its contents, is
-                // kept with its recorded references, as above.
-                Ok(references) if owner_root(store, object)?.is_some() => references,
-                Err(_) if owner_root(store, object)?.is_some() => continue,
+                Ok(references)
+                    if unowned.is_some() || error.kind() == io::ErrorKind::InvalidData =>
+                {
+                    references
+                }
+                // Another user's tree, or one that hides its contents, must not
+                // fail every pass. But nobody knows what it needs.
+                Err(_) if let Some(kind) = unowned => {
+                    named.push(Root {
+                        kind,
+                        store_path: &object.store_path,
+                        nar_hash: &object.nar_hash,
+                    });
+                    removable.clone()
+                }
                 Ok(_) => return Err(error),
                 Err(error) => {
                     return Err(io::Error::new(
@@ -884,8 +904,8 @@ fn other_contents(store: &Path, kind: &str, path: &str) -> io::Error {
     let fix = match kind {
         "lease" => "End the program that holds the lease and try again".to_owned(),
         _ => format!(
-            "If the package it was made for was deleted by hand, delete {} and install that \
-             package again",
+            "Only if somebody deleted the package it was made for by hand: delete {} and \
+             install that package again. Otherwise leave it as it is",
             entry.display()
         ),
     };

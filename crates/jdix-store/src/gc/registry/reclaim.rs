@@ -67,13 +67,20 @@ impl Registry {
     /// rechecks the signed metadata, reference graph and root metadata of
     /// every installed tree, as [Self::observe] does. It hashes the full
     /// contents of only the batch it selects, before saving grace history
-    /// or removing anything. Success is no integrity check of retained
+    /// or removing anything. The exception is a store that may hold local
+    /// outputs, such as the system store: if there is something to remove, its
+    /// first run also hashes each kept signed object once, which can take
+    /// long in a large store. Later runs hash only what changed since, also
+    /// after a run that was interrupted. Private stores without local
+    /// outputs never pay this. Success is no integrity check of retained
     /// trees: see [Self::objects]. An object it could otherwise remove, or
     /// whose root fails its check, is walked first. If it has any node
     /// another user owns, or a directory this user cannot search, it is
     /// kept unchecked with its dependencies and listed in
     /// [Reclaimed::foreign] or [Reclaimed::unverifiable]. An object already
     /// kept by another root, with a sound root, is not walked or listed.
+    /// In a store that may hold local outputs, one whose files can't be read
+    /// keeps everything, as nobody knows what it needs, and is listed.
     /// No saved plan or caller-selected paths are accepted. Multi-object cycles
     /// and their dependencies are deferred. Signed proofs survive reclamation.
     ///
