@@ -110,7 +110,7 @@ pub(super) fn clear_pending(registry: &Path) -> io::Result<()> {
 
 /// The signed object whose proof is recorded for `path`, as the proof
 /// records it, its signature unchecked, or None without one.
-fn recorded(directory: &Path, path: &str) -> io::Result<Option<Object>> {
+pub(super) fn recorded(directory: &Path, path: &str) -> io::Result<Option<Object>> {
     let record = match read_record(&directory.join(key(path)?)) {
         Ok(record) => record,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),

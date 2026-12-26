@@ -9,6 +9,7 @@ use std::sync::{Arc, Barrier};
 
 mod compression;
 mod fingerprint;
+mod links;
 #[cfg(target_os = "linux")]
 mod syncs;
 
@@ -621,6 +622,7 @@ fn transferred_bytes_count_against_the_closure_budget() {
         max_nodes: crate::nar::MAX_NODES,
         store,
         dependencies: HashSet::new(),
+        references: &nar::no_references,
         verbatim: true,
         check_root_reference: true,
         fingerprinted: false,
@@ -851,6 +853,7 @@ fn file_and_directory_stages_match_the_final_path_length() {
                     max_nodes: crate::nar::MAX_NODES,
                     store: store.path(),
                     dependencies: dependencies.clone(),
+                    references: &nar::no_references,
                     verbatim: false,
                     check_root_reference: true,
                     fingerprinted: false,
@@ -1349,8 +1352,8 @@ fn dependency_directory_and_library_alias_keep_the_signed_spelling() {
 }
 
 #[test]
-fn dependency_alias_must_name_a_regular_sibling_directly() {
-    for alias in ["link", "missing", "file/", "./file", "file/../file"] {
+fn an_unclear_alias_in_a_dependency_is_refused() {
+    for alias in ["link", "missing", "file/", "file/../file"] {
         let tmp = tempfile::tempdir().unwrap();
         let store = tmp.path().join("store");
         let bytes = tree("file", alias);
@@ -1699,6 +1702,7 @@ fn batched_verbatim_reused_dependent_waits_for_staged_dependency() {
         max_nodes: crate::nar::MAX_NODES,
         store: &store,
         dependencies: HashSet::new(),
+        references: &nar::no_references,
         verbatim: true,
         check_root_reference: true,
         fingerprinted: false,
@@ -1793,6 +1797,7 @@ fn dropping_staged_restores_sealed_dirs_before_cleanup() {
         max_nodes: crate::nar::MAX_NODES,
         store: &store,
         dependencies: HashSet::new(),
+        references: &nar::no_references,
         verbatim: true,
         check_root_reference: true,
         fingerprinted: false,
@@ -2262,6 +2267,7 @@ fn concurrent_staging_enforces_transfer_budget() {
                     max_nodes: crate::nar::MAX_NODES,
                     store: &store,
                     dependencies: HashSet::new(),
+                    references: &nar::no_references,
                     verbatim: true,
                     check_root_reference: true,
                     fingerprinted: false,
@@ -2443,6 +2449,7 @@ fn staging_continues_while_a_batch_is_published() {
                     max_nodes: crate::nar::MAX_NODES,
                     store: &store,
                     dependencies: HashSet::new(),
+                    references: &nar::no_references,
                     verbatim: true,
                     check_root_reference: true,
                     fingerprinted: false,
@@ -2523,6 +2530,7 @@ fn staging_verifies_the_extracted_tree() {
         max_nodes: crate::nar::MAX_NODES,
         store: &store,
         dependencies: HashSet::new(),
+        references: &nar::no_references,
         verbatim: true,
         check_root_reference: true,
         fingerprinted: false,
@@ -2555,6 +2563,7 @@ fn staged_snapshots_share_a_budget() {
         max_nodes: crate::nar::MAX_NODES,
         store: &store,
         dependencies: HashSet::new(),
+        references: &nar::no_references,
         verbatim: true,
         check_root_reference: true,
         fingerprinted: false,

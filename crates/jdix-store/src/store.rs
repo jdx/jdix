@@ -423,6 +423,7 @@ fn publish_verified_nar(
             false => most,
         },
         dependencies: HashSet::new(),
+        references: &nar::no_references,
         verbatim,
         check_root_reference: true,
         fingerprinted: verbatim && known,
@@ -550,6 +551,7 @@ fn check_present(
             store,
             max_nodes: most,
             dependencies: HashSet::new(),
+            references: &nar::no_references,
             verbatim,
             check_root_reference: true,
             fingerprinted: false,
@@ -753,6 +755,7 @@ fn replace_object<R: Read>(
         store,
         max_nodes: crate::nar::MAX_NODES,
         dependencies: HashSet::new(),
+        references: &nar::no_references,
         verbatim: true,
         check_root_reference: true,
         fingerprinted: false,
@@ -953,6 +956,7 @@ pub(crate) fn import_verbatim<R: Read>(
         // too, fails for the whole store if one object has more.
         max_nodes: crate::nar::MAX_NODES,
         dependencies: HashSet::new(),
+        references: &nar::no_references,
         verbatim: true,
         check_root_reference: false,
         fingerprinted: false,
@@ -1338,6 +1342,10 @@ impl Client {
             .iter()
             .map(|record| (record.object.store_path.as_str(), record))
             .collect();
+        let references = |name: &str| match by_path.get(format!("{PREFIX}{name}").as_str()) {
+            Some(record) => Ok(record.object.references.clone()),
+            None => Err(unrecorded(name)),
+        };
         // An object this install's caller verified against the same signed
         // NAR is not checked again while its root and manifest are the ones
         // seen then, checked here before any fetch. A republished object has
@@ -1434,6 +1442,7 @@ impl Client {
                         .filter(|r| prior.contains(r.as_str()))
                         .map(|r| &r[PREFIX.len()..])
                         .collect(),
+                    references: &references,
                     verbatim,
                     check_root_reference: true,
                     fingerprinted: fingerprinted.contains(object.store_path.as_str()),
@@ -1503,6 +1512,7 @@ impl Client {
                         })
                         .map(|r| &r[PREFIX.len()..])
                         .collect(),
+                    references: &references,
                     verbatim,
                     check_root_reference: true,
                     fingerprinted: fingerprinted.contains(object.store_path.as_str()),
@@ -1649,6 +1659,12 @@ impl<'c, R: Read> InstallCaches<'_, 'c, R> {
 
 fn invalid(reason: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, reason)
+}
+
+/// Not of kind InvalidData: the tree that needs them isn't damaged, and repair
+/// must leave it alone.
+fn unrecorded(name: &str) -> io::Error {
+    io::Error::other(format!("the references of {PREFIX}{name} aren't recorded"))
 }
 
 fn create_private(path: &Path) -> io::Result<File> {
@@ -3047,6 +3063,19 @@ pub(crate) fn verify_inventory_object(store: &Path, object: &Object) -> io::Resu
 // Hash one installed tree, given whether a prefix may link its files. Errors
 // of kind InvalidData mean the tree itself no longer matches.
 pub(crate) fn verify_inventory_tree(store: &Path, object: &Object, shared: bool) -> io::Result<()> {
+    let references = |name: &str| match crate::gc::references(store, name)? {
+        Some(references) => Ok(references),
+        None => Err(unrecorded(name)),
+    };
+    verify_tree(store, object, shared, &references)
+}
+
+fn verify_tree(
+    store: &Path,
+    object: &Object,
+    shared: bool,
+    references: &nar::References,
+) -> io::Result<()> {
     let links = nar::Links {
         store,
         max_nodes: crate::nar::MAX_NODES,
@@ -3055,6 +3084,7 @@ pub(crate) fn verify_inventory_tree(store: &Path, object: &Object, shared: bool)
             .iter()
             .map(|p| &p[PREFIX.len()..])
             .collect(),
+        references,
         // The system store keeps every link as signed.
         verbatim: crate::system::is_system_store(store),
         check_root_reference: true,

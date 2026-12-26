@@ -54,6 +54,16 @@ fn check_link(target: &[u8], depth: usize) -> io::Result<()> {
     nar::check_link(target, depth)
 }
 
+/// The components of a checked path in an object.
+fn parts(path: &str) -> Vec<String> {
+    let parts = path.split('/').filter(|part| *part != ".");
+    parts.map(str::to_owned).collect()
+}
+
+fn at_fault(reason: String) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, reason)
+}
+
 fn check_dependency_syntax(path: &str, allow_whole: bool) -> io::Result<(&str, Option<&str>)> {
     let (name, suffix) = match path.split_once('/') {
         Some((name, suffix)) => (name, Some(suffix)),
@@ -103,10 +113,23 @@ pub(crate) fn is_store_root_link(path: &Path) -> io::Result<bool> {
 /// private form starts with `../` instead.
 const SIBLING: &str = "./";
 
+/// Most links that lead from one in an object to a file in a dependency.
+const MAX_HOPS: usize = 16;
+
+/// The signed references, as whole store paths, of an object given by name.
+pub(super) type References<'a> = dyn Fn(&str) -> io::Result<Vec<String>> + Sync + 'a;
+
+/// For links that are kept as signed, or that may not leave their object.
+pub(super) fn no_references(name: &str) -> io::Result<Vec<String>> {
+    Err(super::unrecorded(name))
+}
+
 #[derive(Clone)]
 pub(super) struct Links<'a> {
     pub store: &'a Path,
     pub dependencies: HashSet<&'a str>,
+    /// Those of a dependency, whose own links may lead into them.
+    pub references: &'a References<'a>,
     /// Most entries that an object to extract may have.
     pub max_nodes: usize,
     /// Keep every target exactly as signed, without checking or following it.
@@ -151,8 +174,6 @@ impl Links<'_> {
     }
 
     fn check_dependency(&self, path: &str, allow_whole: bool) -> io::Result<()> {
-        const MAX_ROOT_HOPS: usize = 16;
-
         let (name, suffix) = check_dependency_syntax(path, allow_whole)?;
         if !self.dependencies.contains(name) {
             return Err(invalid("unverified symlink dependency"));
@@ -164,56 +185,103 @@ impl Links<'_> {
             }
             return Ok(());
         }
-        let mut local = self.store.join(name);
-        let mut tail: Vec<String> = suffix
-            .map(|s| s.split('/').map(str::to_owned).collect())
-            .unwrap_or_default();
-        // A dependency's own root may be a verified store symlink (`<dep>` or
-        // `<dep>/<suffix>`). Resolve bounded root-symlink hops before checking
-        // directory components and the leaf target.
-        for _ in 0..MAX_ROOT_HOPS {
-            if !local.symlink_metadata()?.is_symlink() {
-                break;
+        let mut name = name.to_owned();
+        let mut tail = suffix.map(parts).unwrap_or_default();
+        let mut passed = BTreeSet::new();
+        loop {
+            let root = self.store.join(&name);
+            let mut local = root.clone();
+            if !root.symlink_metadata()?.is_symlink() {
+                for component in &tail {
+                    if !local.symlink_metadata()?.is_dir() {
+                        return Err(invalid("invalid dependency directory"));
+                    }
+                    local.push(component);
+                }
+                let meta = local.symlink_metadata()?;
+                if meta.is_file() || meta.is_dir() {
+                    return Ok(());
+                }
+                if !meta.is_symlink() {
+                    return Err(invalid("unsupported dependency symlink target"));
+                }
             }
+            let at = std::iter::once(name.as_str())
+                .chain(tail.iter().map(String::as_str))
+                .collect::<Vec<_>>()
+                .join("/");
+            if passed.contains(&at) {
+                return Err(at_fault(format!("symlinks go in a circle at {PREFIX}{at}")));
+            }
+            if passed.len() == MAX_HOPS {
+                return Err(at_fault(format!(
+                    "more than {MAX_HOPS} symlinks in a row, the next at {PREFIX}{at}"
+                )));
+            }
+            passed.insert(at);
             let target = fs::read_link(&local)?;
             let raw = target
                 .to_str()
                 .ok_or_else(|| invalid("unsupported dependency symlink target"))?;
-            let (next_name, next_suffix) = check_dependency_syntax(raw, true)?;
-            if crate::metadata::path_hash(&format!("{PREFIX}{next_name}")).is_none() {
-                return Err(invalid("unsupported dependency symlink target"));
-            }
-            local = self.store.join(next_name);
-            if let Some(next_suffix) = next_suffix {
-                let mut combined: Vec<String> = next_suffix.split('/').map(str::to_owned).collect();
-                combined.extend(tail);
-                tail = combined;
-            }
-        }
-        if local.symlink_metadata()?.is_symlink() {
-            return Err(invalid("unsupported dependency symlink target"));
-        }
-        for component in &tail {
-            if !local.symlink_metadata()?.is_dir() {
-                return Err(invalid("invalid dependency directory"));
-            }
-            local.push(component);
-        }
-        let meta = local.symlink_metadata()?;
-        if meta.is_file() || meta.is_dir() {
-            return Ok(());
-        }
-        // Library aliases such as libdl.so -> libdl.so.2 may name a
-        // regular sibling. Never follow an arbitrary link or a chain.
-        if meta.is_symlink() {
-            let alias = fs::read_link(&local)?;
-            if alias.file_name() == Some(alias.as_os_str())
-                && local.with_file_name(alias).symlink_metadata()?.is_file()
-            {
-                return Ok(());
+            // A dependency's own root may be a verified store symlink (`<dep>`
+            // or `<dep>/<suffix>`), which names the rest of the path in there.
+            if local == root {
+                let (next, suffix) = check_dependency_syntax(raw, true)?;
+                if crate::metadata::path_hash(&format!("{PREFIX}{next}")).is_none() {
+                    return Err(invalid("unsupported dependency symlink target"));
+                }
+                tail.splice(0..0, suffix.map(parts).unwrap_or_default());
+                name = next.to_owned();
+            } else {
+                (name, tail) = self.follow(&name, &tail, raw)?;
             }
         }
-        Err(invalid("unsupported dependency symlink target"))
+    }
+
+    /// Where a link of the dependency `name`, at `tail` in it, leads: to
+    /// another place in it, or into one that its own references name. The
+    /// dependency was checked the same way when it was published, so nothing
+    /// outside the verified closure is reached. Each folder on the way there
+    /// is still to be checked.
+    fn follow(&self, name: &str, tail: &[String], raw: &str) -> io::Result<(String, Vec<String>)> {
+        let depth = tail.len();
+        let unsupported = || invalid("unsupported dependency symlink target");
+        // The two forms that [Links::local] writes for another object.
+        let other = match raw.strip_prefix(&"../".repeat(depth)) {
+            Some(path) => Some(path),
+            None => raw.strip_prefix(SIBLING).and_then(|signed| {
+                let offset = nar::sibling(signed.as_bytes(), depth)?;
+                Some(&signed[offset..])
+            }),
+        };
+        if let Some(path) = other {
+            let (next, Some(suffix)) = check_dependency_syntax(path, false)? else {
+                return Err(unsupported());
+            };
+            let logical = format!("{PREFIX}{next}");
+            if next != name && !(self.references)(name)?.contains(&logical) {
+                return Err(invalid("symlink of a dependency to an unverified object"));
+            }
+            return Ok((next.to_owned(), parts(suffix)));
+        }
+        nar::check_link(raw.as_bytes(), depth).map_err(|_| unsupported())?;
+        if matches!(raw.rsplit('/').next(), Some("." | "..")) {
+            return Err(unsupported());
+        }
+        // Every `..` comes before the first name, and the folders that it
+        // leaves are real ones.
+        let mut path = tail[..depth - 1].to_vec();
+        for part in raw.split('/') {
+            match part {
+                "" => return Err(unsupported()),
+                "." => {}
+                ".." => {
+                    path.pop();
+                }
+                name => path.push(name.to_owned()),
+            }
+        }
+        Ok((name.to_owned(), path))
     }
 
     fn local(&self, target: &Path, depth: usize) -> io::Result<PathBuf> {
