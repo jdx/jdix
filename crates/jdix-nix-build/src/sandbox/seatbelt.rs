@@ -1174,7 +1174,8 @@ pub(crate) mod tests {
     fn rules_too_long_for_the_command_line_do_not_fit() {
         let tmp = tempfile::Builder::new().tempdir_in("/private/tmp").unwrap();
         let dir = tmp.path();
-        let write = [dir.to_owned()];
+        // Not `dir`: a rule for all of it would replace those for the inputs.
+        let write = [dir.join("build")];
         let inputs = objects(dir, 3_300, &format!("a{}", ".".repeat(177)));
         let names = profile(&inputs, &write, Compare::Names).check().unwrap();
         assert!(matches!(names, Check::Unusable(_)), "{names:?}");
