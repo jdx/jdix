@@ -18,7 +18,7 @@ When a package hits any limit documented below, switch to the [opt-in single-use
 | **GNU Info files** | Rewritten including the NUL bytes of their image and index directives. |
 | **ELF binaries** | 64-bit, plus 32-bit x86 and little-endian ARM; streamed up to 4 GiB. |
 | **ELF relocatable objects (`.o`)** | Standalone `.o` files (such as DMD's `libphobos2.so` companion object) follow the same rules and 512 MiB limit as `ar` archive members. |
-| **Mach-O binaries** | Single-arch and universal binaries (up to 512 MiB), re-signed in-process in Rust and verified with `codesign --verify --strict --all-architectures`. |
+| **Mach-O binaries** | Single-arch and universal binaries (up to 512 MiB), re-signed in-process in Rust and verified with `codesign --verify --strict --all-architectures`. On Linux, only files that name no object of the installation (see [Mach-O files on Linux](#mach-o-files-on-linux)). |
 | **GNU/BSD `ar` static archives** | String literals (including native OCaml strings/source file names and DMD strings on Linux, plus named read-only character arrays in ELF objects) in x86-64, AArch64, and i386 ELF or arm64 Mach-O objects. |
 | **CPython `.pyc` bytecode** | Hash-based CPython 3.10 to 3.15 bytecode, updating source hashes automatically. |
 | **zsh wordcode dumps** | Rewritten in place. |
@@ -66,6 +66,13 @@ Compilers sometimes emit a path string as overlapping 16-byte constants.
 - Store paths are rewritten in uncompressed strings of `LitT` (literals), `Line` (file names), `Attr`/`CInf` (attributes and compile info), `Dbgi` (debug info), `Docs`, and Elixir `ExCk`/`Meta` chunks.
 - **Compressed literals (Erlang 24–27):** Compilers in Erlang 24–27 compress module literals, including strings in code. Store paths inside compressed literals **keep pointing at `/nix/store` without an error**, and code using them fails on a machine without `/nix/store`.
 - **Refused cases:** A visible store path in an atom, shared binary data (`StrT`), another chunk, a string containing a NUL byte (which may be binary data with its own checksum), or a character list when the private store path contains non-ASCII characters stops the install. Use `/nix/store` mode for those packages.
+
+### Mach-O files on Linux
+
+Linux can't run or sign Mach-O files, but a project may have some in its sources.
+
+- If none of a file's store paths belongs to the installation, `jdix` redirects them to paths that never exist, as in any other file. The file's signature then no longer matches its contents, so don't copy it to a Mac: macOS checks signatures and can refuse to run it.
+- If a file names an object of the installation, as a package built for macOS does, the install stops.
 
 ### Linked CPython caches
 

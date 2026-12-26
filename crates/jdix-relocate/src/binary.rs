@@ -260,6 +260,7 @@ fn relocate(bytes: &mut [u8], paths: &Paths, report: &mut Report) -> io::Result<
         shared::check(&*bytes, paths)?;
     }
     let split = bytes.starts_with(b"\x7fELF") && split::rewrite(bytes, paths);
+    let foreign = cfg!(not(target_os = "macos")) && is_macho(bytes) && only_foreign(bytes, paths);
     if !paths.rewrite(bytes)? && !split {
         return Ok(Rewritten::UNCHANGED);
     }
@@ -272,9 +273,15 @@ fn relocate(bytes: &mut [u8], paths: &Paths, report: &mut Report) -> io::Result<
         report.elf_files_changed += 1;
     } else if is_macho(bytes) {
         check_macho(bytes)?;
+        // Only macOS runs or signs an image. A project can have one in its
+        // sources, built on another machine. Its paths then lead to no object
+        // here, and they still must not reach the system's store. The image's
+        // signature no longer fits. An image that names an object of the
+        // closure can be a package for macOS, which must not lose its
+        // signature unnoticed, so signing fails for it.
         return Ok(Rewritten {
             changed: true,
-            sign: true,
+            sign: !foreign,
             words: false,
             ..Rewritten::UNCHANGED
         });
@@ -286,6 +293,21 @@ fn relocate(bytes: &mut [u8], paths: &Paths, report: &mut Report) -> io::Result<
         ));
     }
     Ok(Rewritten::changed(true))
+}
+
+/// Whether no store reference in `bytes` has the hash part of an object of the
+/// closure, by which Nix counts references.
+fn only_foreign(bytes: &[u8], paths: &Paths) -> bool {
+    let mut offset = 0;
+    while let Some(range) = paths::next_reference(bytes, offset) {
+        offset = range.end;
+        if std::str::from_utf8(&bytes[range])
+            .map_or(true, |key| paths.with_hash_of(key).next().is_some())
+        {
+            return false;
+        }
+    }
+    true
 }
 
 /// Whether `bytes` is a list of strings with a NUL after each, as

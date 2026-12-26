@@ -1,6 +1,6 @@
-use super::{input, jq, private};
+use super::{input, jq, private, support};
 use crate::paths::{MAX_DANGLING, MAX_DANGLING_BYTES, Paths};
-use crate::relocate;
+use crate::{Report, binary, relocate};
 use std::collections::BTreeSet;
 use std::fs;
 use std::io::ErrorKind;
@@ -193,4 +193,71 @@ fn early_prefix_length_check_rejects_too_long_prefix() {
     assert_eq!(error.kind(), ErrorKind::Unsupported);
     assert!(error.to_string().contains("maximum 47 bytes"), "{error}");
     assert!(error.to_string().contains("at most 43 bytes"), "{error}");
+}
+
+/// Only macOS can sign a Mach-O file again. Elsewhere, one whose store paths
+/// are all foreign is rewritten without a new signature, as nothing there
+/// runs it.
+#[test]
+fn a_foreign_macho_needs_a_signature_only_on_macos() {
+    let objects = jq();
+    let paths = Paths::new(Path::new("/home/user/.p"), &objects).unwrap();
+    let rewrite = |bytes: &mut [u8]| {
+        let mut report = Report::default();
+        binary::rewrite(bytes, &paths, &mut report)
+    };
+    let local = |path: &str| {
+        let mut path = path.as_bytes().to_vec();
+        paths.rewrite(&mut path).unwrap();
+        String::from_utf8(path).unwrap()
+    };
+    let mut foreign = support::macho(HELLO, SOURCE);
+    assert_eq!(rewrite(&mut foreign).unwrap(), cfg!(target_os = "macos"));
+    assert_eq!(foreign, support::macho(&local(HELLO), &local(SOURCE)));
+    assert!(local(HELLO).starts_with("/home/user/.p/_"));
+
+    // One path of the closure is enough to need a signature, also as another
+    // name with an object's hash.
+    let object = &objects[0].store_path;
+    for own in [object.clone(), format!("{}-extra", &object[..43])] {
+        for mut bytes in [support::macho(HELLO, &own), support::macho(&own, HELLO)] {
+            assert!(rewrite(&mut bytes).unwrap(), "{own}");
+        }
+    }
+
+    // A damaged image is refused, as is a 32-bit one.
+    let mut damaged = support::macho(HELLO, SOURCE);
+    damaged[36..40].fill(0);
+    rewrite(&mut damaged).unwrap_err();
+    let mut narrow = support::macho(HELLO, SOURCE);
+    narrow[0] = 0xce;
+    rewrite(&mut narrow).unwrap_err();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_relocates_a_foreign_macho_and_refuses_one_of_the_closure() {
+    let objects = jq();
+    let relocated = |path: &str| {
+        let source = private();
+        for object in &objects {
+            fs::create_dir(input(source.path(), object)).unwrap();
+        }
+        let file = input(source.path(), &objects[5]).join("tool");
+        fs::write(file, support::macho(HELLO, path)).unwrap();
+        let prefix = private();
+        let report = relocate(source.path(), prefix.path(), prefix.path(), &objects)?;
+        // Checking the installed prefix gives the same file and report.
+        let checked = crate::verify_relocated(source.path(), prefix.path(), &objects).unwrap();
+        assert_eq!(checked, report);
+        assert_eq!(report.macho_files_signed, 0);
+        let bytes = fs::read(report.objects[5].path.join("tool")).unwrap();
+        assert!(!String::from_utf8_lossy(&bytes).contains("/nix/store/"));
+        std::io::Result::Ok(report.dangling)
+    };
+    let dangling = BTreeSet::from([HELLO.to_owned(), SOURCE.to_owned()]);
+    assert_eq!(relocated(SOURCE).unwrap(), dangling);
+    let error = relocated(&objects[0].store_path).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Unsupported);
+    assert!(error.to_string().contains("ad hoc signing"), "{error}");
 }
