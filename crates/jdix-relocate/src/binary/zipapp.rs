@@ -60,7 +60,8 @@ pub(super) struct Text {
 
 /// The texts with store references in a NuGet package, such as the one with
 /// the native compiler in .NET's SDK. `None` for any other file, and for a
-/// package with a reference anywhere else, also in a deflated member.
+/// package with a reference anywhere else, also in a deflated member or, unless
+/// it is deflated, in UTF-16.
 ///
 /// The package must be a whole file in which every byte is accounted for, and
 /// must not be signed, as a signature covers all of it. NuGet records no
@@ -85,6 +86,7 @@ pub(super) fn nuget(bytes: &[u8]) -> Option<Vec<Text>> {
         || !members.iter().any(is_package)
         || members.iter().any(is_signature)
         || !archive.members_are_sound(Inside::References)
+        || has_wide_reference(bytes)
     {
         return None;
     }

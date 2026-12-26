@@ -29,6 +29,8 @@ struct Member {
     deflated: bool,
     /// Extra fields of the local header.
     extra: Vec<u8>,
+    /// Written as a stream: the checksum and sizes follow the data.
+    streamed: bool,
 }
 
 fn member(name: &str, contents: impl Into<Vec<u8>>, deflated: bool) -> Member {
@@ -37,6 +39,7 @@ fn member(name: &str, contents: impl Into<Vec<u8>>, deflated: bool) -> Member {
         contents: contents.into(),
         deflated,
         extra: Vec::new(),
+        streamed: false,
     }
 }
 
@@ -68,7 +71,14 @@ impl Zip {
             } else {
                 member.contents.clone()
             };
-            let mut shared = vec![20, 0, 0, 0, if member.deflated { 8 } else { 0 }, 0];
+            let mut shared = vec![
+                20,
+                0,
+                if member.streamed { 8 } else { 0 },
+                0,
+                if member.deflated { 8 } else { 0 },
+                0,
+            ];
             shared.extend([1, 2, 3, 4]); // Time and date.
             shared.extend(crc.sum().to_le_bytes());
             shared.extend((data.len() as u32).to_le_bytes());
@@ -80,11 +90,19 @@ impl Zip {
             central.extend(((zip.len() - base) as u32).to_le_bytes());
             central.extend(&member.name);
             zip.extend(b"PK\x03\x04");
+            let recorded = shared[10..22].to_vec();
+            if member.streamed {
+                shared[10..22].fill(0);
+            }
             zip.extend(&shared);
             zip.extend((member.extra.len() as u16).to_le_bytes());
             zip.extend(&member.name);
             zip.extend(&member.extra);
             zip.extend(data);
+            if member.streamed {
+                zip.extend(b"PK\x07\x08");
+                zip.extend(recorded);
+            }
         }
         let start = zip.len() - base;
         zip.extend(&central);
@@ -820,6 +838,11 @@ fn any_other_package_with_a_path_is_refused() {
     });
     case("no UTF-8", &|zip| {
         zip.members[1].contents.push(0xff);
+    });
+    case("a stream", &|zip| zip.members[1].streamed = true);
+    case("a path in UTF-16", &|zip| {
+        let wide: Vec<u8> = path.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        zip.members.push(member("b.dll", wide, false));
     });
     case("a path as a name", &|zip| {
         zip.members.push(member(&path, "x", false));
