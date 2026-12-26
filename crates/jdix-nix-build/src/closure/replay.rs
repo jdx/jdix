@@ -1,5 +1,5 @@
 //! Offline reuse of an explicitly authorized local build.
-use super::options::FixedBuilders;
+use super::options::{CheckedObjects, FixedBuilders};
 use super::{
     Body, BuildDirs, CacheTransport, FixedOutputNars, Goal, LocalInputs, PlanOptions,
     SharedTransport, Transport, execute::Realization,
@@ -714,6 +714,7 @@ impl RecordedPlan {
                 shared_inputs: options.shared_inputs,
                 present: options.present,
                 earlier: options.earlier,
+                restoring: options.restoring,
             },
             transport,
         )?;
@@ -1166,8 +1167,10 @@ impl LocalBuildReceipt {
         options: PlanOptions<'_>,
         destination: (&Path, &Path),
     ) -> Result<ClosureReport, BuildError> {
-        self.restore_package(root, package.0, package.1, client, dirs, options)?
-            .relocate(destination.0, destination.1)
+        CheckedObjects::unless_failed(options.checked, || {
+            self.restore_package(root, package.0, package.1, client, dirs, options)?
+                .relocate(destination.0, destination.1)
+        })
     }
 
     /// Reverify the original package for a sandboxed app under [Self::replay]'s
@@ -1207,10 +1210,12 @@ impl LocalBuildReceipt {
         dirs: BuildDirs<'_>,
         options: PlanOptions<'_>,
     ) -> Result<DevShellPlan, BuildError> {
-        let (plan, result) =
-            self.restore(root, closure, Target::DevShell, client, dirs, options)?;
-        let shell = DevShellPlan::new(closure, &result.closure)?;
-        Ok(shell.with_signed(plan.signed_objects()))
+        CheckedObjects::unless_failed(options.checked, || {
+            let (plan, result) =
+                self.restore(root, closure, Target::DevShell, client, dirs, options)?;
+            let shell = DevShellPlan::new(closure, &result.closure)?;
+            Ok(shell.with_signed(plan.signed_objects()))
+        })
     }
 
     /// Recheck the exact producer output against the independently trusted
@@ -1226,15 +1231,11 @@ impl LocalBuildReceipt {
         dirs: BuildDirs<'_>,
         options: PlanOptions<'_>,
     ) -> Result<SourceSnapshot, BuildError> {
-        let (plan, result) = self.restore(
-            root,
-            producer,
-            Target::source(producer)?,
-            client,
-            dirs,
-            options,
-        )?;
-        plan.capture_source(&result.closure)
+        CheckedObjects::unless_failed(options.checked, || {
+            let target = Target::source(producer)?;
+            let (plan, result) = self.restore(root, producer, target, client, dirs, options)?;
+            plan.capture_source(&result.closure)
+        })
     }
 
     fn restore(
@@ -1246,19 +1247,12 @@ impl LocalBuildReceipt {
         dirs: BuildDirs<'_>,
         options: PlanOptions<'_>,
     ) -> Result<(ClosurePlan, Realization), BuildError> {
-        let owned = options.plan_sources(root, closure)?;
-        let fetched = borrow_fetched(&owned);
-        self.restore_with(
-            root,
-            closure,
-            target,
-            client,
-            dirs,
-            Resolved {
-                options,
-                fetched: &fetched,
-            },
-        )
+        CheckedObjects::unless_failed(options.checked, || {
+            let owned = options.plan_sources(root, closure)?;
+            let fetched = &borrow_fetched(&owned);
+            let resolved = Resolved { options, fetched };
+            self.restore_with(root, closure, target, client, dirs, resolved)
+        })
     }
 
     // As [Self::restore], using pre-resolved evaluation-fetched trees.
@@ -1331,6 +1325,8 @@ impl LocalBuildReceipt {
             shared_inputs: options.shared_inputs,
             present: options.present,
             earlier: None,
+            checked: None,
+            restoring: options.checked.filter(|_| !options.present),
             #[cfg(target_os = "linux")]
             go_vendors: &[],
         };

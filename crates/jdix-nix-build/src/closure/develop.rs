@@ -80,6 +80,7 @@ impl ClosurePlan {
                 shared_inputs: None,
                 present: false,
                 earlier: None,
+                restoring: None,
             },
             fetch,
         )
@@ -173,6 +174,7 @@ impl LocalFlake {
                 shared_inputs: options.shared_inputs,
                 present: options.present,
                 earlier: options.earlier,
+                restoring: None,
             },
             fetch,
         )
@@ -266,6 +268,7 @@ pub(super) fn stage_with_transport<'a, T: CacheTransport>(
         transport,
         objects: BTreeMap::new(),
         verified: Default::default(),
+        inputs: None,
     };
     // No speculative probes. The store bounds the whole union before
     // issuing requests and validates each narinfo before reading the next.

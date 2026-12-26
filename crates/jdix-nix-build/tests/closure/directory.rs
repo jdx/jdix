@@ -185,6 +185,100 @@ fn directory_replay_rechecks_cached_bytes_and_exact_selection() {
     assert_eq!(dirs.prefix.read_dir().unwrap().count(), 0);
 }
 
+/// Restores that share what they checked look at a package once. A build looks itself.
+#[test]
+fn only_restores_reuse_what_an_earlier_one_checked() {
+    use jdix_nix_build::{CheckedObjects, LocalFlake, RecordedPlan};
+
+    let src = tempfile::tempdir().unwrap();
+    fs::write(src.path().join("flake.nix"), "{}").unwrap();
+    let root = LocalFlake::snapshot(src.path(), |_| true).unwrap();
+    let producer = super::closure();
+    let mut cache = FakeCache::new();
+    let sh = Node::File(b"unused".to_vec(), true);
+    let bin = Node::Dir(vec![("sh", sh)]);
+    cache.add(BUSYBOX, Node::Dir(vec![("bin", bin)]), &[]);
+    populate(&mut cache, b"unused", &[OUT]);
+    let client = cache.client();
+    let (dirs, signed) = (Dirs::new(), Dirs::new());
+    let (checked, another) = (CheckedObjects::new(), CheckedObjects::new());
+    let options = PlanOptions::new().with_signed_store(&signed.store);
+    let plan = |options| {
+        RecordedPlan::for_source(
+            &root,
+            &producer,
+            &client,
+            dirs.build_dirs(),
+            options,
+            |key| cache.fetch(key),
+        )
+    };
+    let (_, receipt) = plan(options).unwrap().execute_source_trusted().unwrap();
+    let restore = |options| {
+        let dirs = dirs.build_dirs();
+        receipt.replay_source(&root, &producer, &client, dirs, options)
+    };
+    let sharing = options.with_checked_objects(&checked);
+    // Below the directory whose own times would show it.
+    let object = signed.store.join(base(BUSYBOX));
+    let file = object.join("bin/sh");
+    let edit = || {
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(&file, b"changed").unwrap();
+    };
+    // Unpack it again.
+    let repair = || {
+        jdix_relocate::remove_tree(&object).unwrap();
+        plan(options).unwrap();
+    };
+
+    // What planning a build checks, it tells nobody.
+    plan(sharing).unwrap();
+    edit();
+    assert!(restore(sharing).is_err());
+    repair();
+
+    // A build looks itself. So do others, and those that don't rely on a lock.
+    let looks: [&dyn Fn() -> bool; 4] = [
+        &|| plan(sharing).is_err(),
+        &|| restore(sharing.with_present_sources()).is_err(),
+        &|| restore(options.with_checked_objects(&another)).is_err(),
+        &|| restore(options).is_err(),
+    ];
+    for (case, notices) in looks.iter().enumerate() {
+        restore(sharing).unwrap();
+        edit();
+        restore(sharing).unwrap();
+        assert!(notices(), "{case}");
+        repair();
+    }
+    restore(sharing).unwrap();
+    edit();
+    assert!(plan(sharing).is_err());
+    // What failed is not known afterwards, and a new object has to be checked.
+    for _ in 0..2 {
+        assert!(restore(sharing).is_err());
+    }
+    repair();
+    restore(sharing).unwrap();
+    repair();
+    edit();
+    assert!(restore(sharing).is_err());
+    repair();
+
+    // Also if only what comes after the plan fails, here reading the output.
+    restore(sharing).unwrap();
+    let output = signed.store.join(base(OUT)).join("bin/hello");
+    let (good, mode) = (fs::read(&output).unwrap(), output.metadata().unwrap());
+    fs::set_permissions(&output, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(&output, b"changed").unwrap();
+    edit();
+    assert!(restore(sharing).is_err());
+    fs::write(&output, good).unwrap();
+    fs::set_permissions(&output, mode.permissions()).unwrap();
+    assert!(restore(sharing).is_err());
+}
+
 #[test]
 fn file_recording_requires_explicit_download_and_replays_offline() {
     use jdix_nix_build::{BuildError, LocalFlake, RecordedPlan};

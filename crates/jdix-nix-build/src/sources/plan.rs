@@ -56,6 +56,7 @@ impl LocalFlake {
                 shared_inputs: options.shared_inputs,
                 present: options.present,
                 earlier: options.earlier,
+                restoring: None,
             },
             fetch,
         )

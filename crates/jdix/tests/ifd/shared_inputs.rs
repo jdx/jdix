@@ -1,6 +1,9 @@
 //! Builds during evaluation share one unpacked copy of a large locked input.
 use super::*;
+use jdix_flake::realise::Runtime;
+use std::cell::Cell;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::rc::Rc;
 
 /// From this many files and directories on an input is shared.
 const LARGE: usize = 5_000;
@@ -358,4 +361,124 @@ fn a_build_after_the_evaluation_has_the_same_input() {
     let result = fs::read_to_string(stdout(&out).trim()).unwrap();
     assert_eq!(result.trim(), "\"two\"");
     assert_eq!(shared(&fx).len(), 1);
+}
+
+/// Reports to a test, and trusts nobody.
+struct Hook<F>(F);
+
+impl<F: Fn(&str)> jdix_flake::Reporter for Hook<F> {
+    fn progress(&self, message: &str) {
+        (self.0)(message);
+    }
+}
+
+struct Nothing;
+
+impl jdix_flake::TrustPolicy for Nothing {
+    fn decide(
+        &self,
+        _: &jdix_flake::source::Flake,
+        _: &std::collections::BTreeMap<String, String>,
+    ) -> jdix_flake::Result<jdix_flake::nix_config::Applied> {
+        Ok(Default::default())
+    }
+}
+
+/// An evaluation that restores several outputs looks at an input that they share once.
+/// The next one, also of the same session, looks itself.
+#[test]
+fn one_evaluation_checks_a_shared_input_once() {
+    let Some(fx) = fixture(LARGE) else { return };
+    let read = |name: &str| {
+        format!(r#"${{import (make "read-{name}" "read x < ${{big}}/{name}; echo $x > $out")}}"#)
+    };
+    let all = format!(
+        r#"all = mk "all-{}-${{import (make "middle" "echo '\"middle\"' > $out")}}-{}" {{ }};
+      fail = mk"#,
+        read("one"),
+        read("two")
+    );
+    edit(&fx, "fail = mk", &all);
+    edit(&fx, "sh stdenv one two;", "sh stdenv one two all;");
+    let key = base64(fx.trusted.verifying_key().as_bytes());
+    let settings = jdix_flake::Settings {
+        root: fx.root.clone(),
+        cache_dir: fx.base.join("session-cache"),
+        substituters: vec![format!("file://{}", fx.cache.display())],
+        trusted_public_keys: vec![format!("{KEY_NAME}:{key}")],
+        offline: false,
+        connect_timeout: 5,
+        system: None,
+        warn_dirty: false,
+        proxy: None,
+        home: Some(fx.home.clone()),
+        cores: None,
+        access_tokens: Vec::new(),
+        auto_gc: jdix_flake::store::AutoGcPolicy {
+            enabled: false,
+            ..Default::default()
+        },
+    };
+    // Between the restores of `read-one` and `read-two`, `middle` is built: jdix says so.
+    let copy = fx.root.join("inputs/store");
+    let (armed, built) = (Rc::new(Cell::new(false)), Rc::new(Cell::new(0)));
+    let changed = move || objects(&copy)[0].join("f10");
+    let open = || {
+        let (armed, built, changed) = (armed.clone(), built.clone(), changed.clone());
+        let report = move |message: &str| {
+            if message.starts_with("  /nix/store/") {
+                built.set(built.get() + 1);
+                if armed.take() {
+                    assert!(message.contains("-middle.drv"), "{message}");
+                    // The directory itself stays as it is.
+                    let file = changed();
+                    fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+                    fs::write(&file, "changed").unwrap();
+                }
+            }
+        };
+        let (report, trust) = (Box::new(Hook(report)), Box::new(Nothing));
+        let mut session = jdix_flake::Session::new(settings.clone(), report, trust).unwrap();
+        session.import_from_derivation = true;
+        session
+    };
+    let flake = jdix_flake::flakeref::parse_flake(fx.flake.to_str().unwrap(), None).unwrap();
+    let evaluate = |session: &jdix_flake::Session| {
+        built.set(0);
+        let installable = jdix_nix_build::Installable::Package("all");
+        let found = session.evaluate(&flake, installable, &session.fetches());
+        let found = found.unwrap().resolved.closure.drv_path;
+        assert!(found.ends_with("-all-one-middle-two.drv"), "{found}");
+        (found, built.get())
+    };
+    let (first, count) = evaluate(&open());
+    assert_eq!(count, 3);
+
+    // Forget only `middle`.
+    let [dir] = &builds(&fx)[..] else { panic!() };
+    let receipts = fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path());
+    let middle = receipts.filter(|path| {
+        path.extension().is_some_and(|kind| kind == "json")
+            && fs::read_to_string(path).unwrap().contains("-middle.drv")
+    });
+    let [middle] = &middle.collect::<Vec<_>>()[..] else {
+        panic!()
+    };
+    let name = middle.file_stem().unwrap().to_str().unwrap();
+    let key = name.strip_prefix("receipt-").unwrap();
+    let runtime = Runtime::open(&fx.root, &format!("import:{key}")).unwrap();
+    assert!(runtime.remove().unwrap());
+    drop(runtime);
+
+    // The session that built it would still have it.
+    let session = open();
+    armed.set(true);
+    assert_eq!(evaluate(&session), (first.clone(), 1));
+    assert!(!armed.get());
+    // So `read-two` did not look at all files again. The next evaluation does.
+    assert_eq!(fs::read_to_string(changed()).unwrap(), "changed");
+    assert_eq!(evaluate(&session), (first, 0));
+    assert_eq!(fs::read_to_string(changed()).unwrap(), "");
 }

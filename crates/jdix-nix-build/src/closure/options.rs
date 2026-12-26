@@ -6,9 +6,11 @@ use crate::{
     Request, ShallowGitSources,
 };
 use jdix_nix_eval::verified::FlakeClosure;
+use jdix_store::VerifiedObjects;
 use std::collections::BTreeMap;
 use std::io::{self, Read};
 use std::path::Path;
+use std::sync::{Mutex, PoisonError};
 
 /// Private store and build directories used to plan, build, or replay a closure.
 #[derive(Clone, Copy, Debug)]
@@ -201,6 +203,79 @@ where
     }
 }
 
+/// What restoring receipts checked in the stores of
+/// [PlanOptions::with_signed_store] and [PlanOptions::with_shared_inputs], so that
+/// restoring the next one doesn't check the same files again. See
+/// [PlanOptions::with_checked_objects].
+#[derive(Debug, Default)]
+pub struct CheckedObjects(Mutex<Checked>);
+
+/// By store, as both can have an object of the same name.
+#[derive(Debug, Default)]
+pub(crate) struct Checked {
+    pub(crate) signed: VerifiedObjects,
+    pub(crate) shared: VerifiedObjects,
+    /// How many restores had failed when this was taken.
+    pub(crate) failures: u64,
+}
+
+impl CheckedObjects {
+    /// Nothing is checked yet.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Everything, until [Self::put] returns it. Another thread meanwhile checks
+    /// everything itself.
+    pub(crate) fn take(&self) -> Checked {
+        let mut checked = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let failures = checked.failures;
+        let empty = Checked {
+            failures,
+            ..Checked::default()
+        };
+        std::mem::replace(&mut *checked, empty)
+    }
+
+    /// Keep what a plan took and added, unless a restore failed meanwhile: it can be
+    /// about an object that was checked before. Returns whether it did.
+    pub(crate) fn put(&self, new: Checked) -> bool {
+        let mut checked = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let keep = checked.failures == new.failures;
+        if keep {
+            *checked = new;
+        }
+        keep
+    }
+
+    /// Run all of a restore, and forget everything unless it succeeds, also after its
+    /// plan did: the output that it reads can be damaged, and be an input of the next.
+    pub(crate) fn unless_failed<T, E>(
+        checked: Option<&Self>,
+        restore: impl FnOnce() -> Result<T, E>,
+    ) -> Result<T, E> {
+        // Dropped after an error, and by a panic.
+        let forget = Forget(checked);
+        let restored = restore()?;
+        std::mem::forget(forget);
+        Ok(restored)
+    }
+}
+
+struct Forget<'a>(Option<&'a CheckedObjects>);
+
+impl Drop for Forget<'_> {
+    fn drop(&mut self) {
+        if let Some(CheckedObjects(checked)) = self.0 {
+            let mut checked = checked.lock().unwrap_or_else(PoisonError::into_inner);
+            *checked = Checked {
+                failures: checked.failures + 1,
+                ..Checked::default()
+            };
+        }
+    }
+}
+
 /// Optional locked flake inputs, evaluation-fetched trees, Go module approvals,
 /// reviewed Go vendor derivations, and shallow Git sources for planning or
 /// replaying a [crate::LocalFlake] closure.
@@ -219,6 +294,9 @@ pub struct PlanOptions<'a> {
     pub(crate) shared_inputs: Option<&'a Path>,
     pub(crate) present: bool,
     pub(crate) earlier: Option<&'a EarlierBuilds>,
+    pub(crate) checked: Option<&'a CheckedObjects>,
+    /// [Self::checked], but only while a receipt is restored.
+    pub(crate) restoring: Option<&'a CheckedObjects>,
     #[cfg(target_os = "linux")]
     pub(crate) go_vendors: &'a [crate::GoVendorInput<'a>],
 }
@@ -240,6 +318,8 @@ impl<'a> PlanOptions<'a> {
             shared_inputs: None,
             present: false,
             earlier: None,
+            checked: None,
+            restoring: None,
             #[cfg(target_os = "linux")]
             go_vendors: &[],
         }
@@ -338,6 +418,22 @@ impl<'a> PlanOptions<'a> {
     #[must_use]
     pub const fn with_present_sources(mut self) -> Self {
         self.present = true;
+        self
+    }
+
+    /// While receipts are restored one after the other, check each object in the
+    /// stores of [Self::with_signed_store] and [Self::with_shared_inputs] only for the
+    /// first one that needs it. For the others, its signature or hash, its root
+    /// directory and the record of its files must be the same as then. If they are not,
+    /// it is checked as always. If restoring one fails, `checked` forgets everything.
+    ///
+    /// So a change of a file deep in an object between two of them is not noticed.
+    /// Keep `checked` only for a moment, such as one evaluation, and hold the lock that
+    /// protects the stores all that time. Only restoring a receipt uses it: planning a
+    /// build checks everything, as does [Self::with_present_sources].
+    #[must_use]
+    pub const fn with_checked_objects(mut self, checked: &'a CheckedObjects) -> Self {
+        self.checked = Some(checked);
         self
     }
 
@@ -445,5 +541,32 @@ impl<'a> PlanOptions<'a> {
             }
         }
         Ok(sources)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_failed_restore_forgets_what_others_had_taken() {
+        let objects = CheckedObjects::new();
+        let restore = |result: Result<(), ()>| {
+            let _ = CheckedObjects::unless_failed(Some(&objects), || result);
+        };
+        let taken = objects.take();
+        restore(Ok(()));
+        assert!(objects.put(taken));
+
+        let taken = objects.take();
+        restore(Err(()));
+        assert!(!objects.put(taken));
+
+        let taken = objects.take();
+        let panic =
+            || CheckedObjects::unless_failed(Some(&objects), || -> Result<(), ()> { panic!() });
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(panic)).is_err());
+        assert!(!objects.put(taken));
+        assert!(objects.put(objects.take()));
     }
 }

@@ -2651,6 +2651,7 @@ fn a_publication_keeps_to_the_entry_limit_it_is_given() {
             (bytes.len(), digest),
             Keep::Verbatim,
             most,
+            None,
         )
     };
     assert!(publish(2).unwrap_err().to_string().contains("entry limit"));

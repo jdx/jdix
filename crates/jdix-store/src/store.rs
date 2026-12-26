@@ -77,14 +77,19 @@ impl VerifiedObjects {
     /// Record `object`, just verified in `store`. One without a fingerprint
     /// manifest is not kept, and is checked each time.
     fn record(&mut self, object: &Object, store: &Path) {
-        let name = OsStr::new(&object.store_path[PREFIX.len()..]);
-        match fingerprint::evidence(store, name, (object.nar_size, &object.nar_hash)) {
+        let name = &object.store_path[PREFIX.len()..];
+        self.record_nar(store, name, (object.nar_size, &object.nar_hash));
+    }
+
+    /// [Self::record], for the object `name` with the NAR size and hash `nar`.
+    fn record_nar(&mut self, store: &Path, name: &str, nar: (u64, &str)) {
+        let path = format!("{PREFIX}{name}");
+        match fingerprint::evidence(store, OsStr::new(name), nar) {
             Some(evidence) => {
-                let verified = (object.nar_size, object.nar_hash.clone(), evidence);
-                self.0.insert(object.store_path.clone(), verified);
+                self.0.insert(path, (nar.0, nar.1.to_owned(), evidence));
             }
             None => {
-                self.0.remove(&object.store_path);
+                self.0.remove(&path);
             }
         }
     }
@@ -92,13 +97,17 @@ impl VerifiedObjects {
     /// Whether `object` in `store` was verified against the same signed NAR,
     /// and its root and manifest are the ones there then.
     fn vouches_for(&self, object: &Object, store: &Path) -> bool {
-        let name = OsStr::new(&object.store_path[PREFIX.len()..]);
-        let signed = (object.nar_size, object.nar_hash.as_str());
+        let name = &object.store_path[PREFIX.len()..];
+        self.vouches_for_nar(store, name, (object.nar_size, &object.nar_hash))
+    }
+
+    /// [Self::vouches_for], for the object `name` with the NAR size and hash `nar`.
+    fn vouches_for_nar(&self, store: &Path, name: &str, nar: (u64, &str)) -> bool {
         self.0
-            .get(&object.store_path)
+            .get(&format!("{PREFIX}{name}"))
             .is_some_and(|(size, hash, evidence)| {
-                (*size, hash.as_str()) == signed
-                    && fingerprint::evidence(store, name, signed)
+                (*size, hash.as_str()) == nar
+                    && fingerprint::evidence(store, OsStr::new(name), nar)
                         .is_some_and(|now| now == *evidence)
             })
     }
@@ -153,7 +162,21 @@ pub fn install_pinned_source_verbatim(
     store_path: &str,
     archive: &crate::source::PinnedArchive,
 ) -> io::Result<InstalledSource> {
-    install_pinned(store, store_path, archive, Keep::Verbatim)
+    install_pinned(store, store_path, archive, Keep::Verbatim, None)
+}
+
+/// Like [install_pinned_source_verbatim], reusing an object in `verified` as
+/// [crate::Client::install_verbatim_many_checked_after] does: without checking its
+/// files again if it was verified against the same archive, and its root and
+/// fingerprint manifest are unchanged since. A successful call adds the object. Pass
+/// the same `verified` only to calls for one `store` that run moments apart.
+pub fn install_pinned_source_verbatim_after(
+    store: &Path,
+    store_path: &str,
+    archive: &crate::source::PinnedArchive,
+    verified: &mut VerifiedObjects,
+) -> io::Result<InstalledSource> {
+    install_pinned(store, store_path, archive, Keep::Verbatim, Some(verified))
 }
 
 fn install_pinned(
@@ -161,9 +184,10 @@ fn install_pinned(
     store_path: &str,
     archive: &crate::source::PinnedArchive,
     keep: Keep,
+    verified: Option<&mut VerifiedObjects>,
 ) -> io::Result<InstalledSource> {
     if let Some(nar) = archive.resident_nar() {
-        return install_recursive_nar(store, store_path, nar, None, keep);
+        return install_recursive_nar_after(store, store_path, nar, None, keep, verified);
     }
     let bad_path = || invalid("invalid recursive source store path");
     crate::metadata::path_hash(store_path).ok_or_else(bad_path)?;
@@ -185,6 +209,7 @@ fn install_pinned(
         (size, digest),
         keep,
         most,
+        verified,
     )
 }
 
@@ -268,7 +293,15 @@ fn install_text_as(
     }
     let digest: [u8; 32] = Sha256::digest(&nar).into();
     let most = crate::nar::MAX_NODES;
-    publish_verified_nar(store, basename, &*nar, (nar.len(), digest), keep, most)
+    publish_verified_nar(
+        store,
+        basename,
+        &*nar,
+        (nar.len(), digest),
+        keep,
+        most,
+        None,
+    )
 }
 
 fn install_recursive_nar(
@@ -277,6 +310,17 @@ fn install_recursive_nar(
     nar: &[u8],
     fixed: Option<FixedHash>,
     keep: Keep,
+) -> io::Result<InstalledSource> {
+    install_recursive_nar_after(store, store_path, nar, fixed, keep, None)
+}
+
+fn install_recursive_nar_after(
+    store: &Path,
+    store_path: &str,
+    nar: &[u8],
+    fixed: Option<FixedHash>,
+    keep: Keep,
+    verified: Option<&mut VerifiedObjects>,
 ) -> io::Result<InstalledSource> {
     let bad_path = || invalid("invalid recursive source store path");
     crate::metadata::path_hash(store_path).ok_or_else(bad_path)?;
@@ -334,10 +378,12 @@ fn install_recursive_nar(
             return Err(invalid("source NAR does not match its store path"));
         }
     }
-    publish_verified_nar(store, basename, nar, (nar.len(), digest), keep, most)
+    let nar_of = (nar.len(), digest);
+    publish_verified_nar(store, basename, nar, nar_of, keep, most, verified)
 }
 
-// `nar` has `size` bytes with the SHA-256 `digest`, and may have `most` entries.
+// `nar` has `size` bytes with the SHA-256 `digest`, and may have `most` entries. One that
+// `verified` vouches for is not checked again.
 fn publish_verified_nar(
     store: &Path,
     basename: &str,
@@ -345,6 +391,7 @@ fn publish_verified_nar(
     (size, digest): (usize, [u8; 32]),
     keep: Keep,
     most: usize,
+    mut verified: Option<&mut VerifiedObjects>,
 ) -> io::Result<InstalledSource> {
     let verbatim = match keep {
         Keep::Checked => false,
@@ -364,6 +411,11 @@ fn publish_verified_nar(
     let _activity = install_lock(store, system)?;
     let path = store.join(basename);
     let nar_hash = nix_hash(&digest);
+    let expected = (size as u64, nar_hash.as_str());
+    // Under the lock, as for a signed object.
+    let known = verified
+        .as_ref()
+        .is_some_and(|verified| verified.vouches_for_nar(store, basename, expected));
     let links = nar::Links {
         store,
         max_nodes: match system {
@@ -373,11 +425,10 @@ fn publish_verified_nar(
         dependencies: HashSet::new(),
         verbatim,
         check_root_reference: true,
-        fingerprinted: false,
+        fingerprinted: verbatim && known,
         deferred: None,
         tree_check: None,
     };
-    let expected = (size as u64, nar_hash.as_str());
     let publication = install_archive(&path, &links, expected, false, None, || Ok(()), || Ok(nar))?;
     if let Publication::Reused = publication {
         crate::gc::check_reuse(store, basename)?;
@@ -388,6 +439,9 @@ fn publish_verified_nar(
         if system || batched_sync(&dir)? {
             sync_store(&dir)?;
         }
+    }
+    if let Some(verified) = &mut verified {
+        verified.record_nar(store, basename, expected);
     }
     Ok(InstalledSource { path, nar_hash })
 }
@@ -428,7 +482,7 @@ impl<'a> Present<'a> {
         store_path: &str,
         archive: &crate::source::PinnedArchive,
     ) -> io::Result<InstalledSource> {
-        install_pinned(self.0, store_path, archive, Self::VERBATIM)
+        install_pinned(self.0, store_path, archive, Self::VERBATIM, None)
     }
 
     /// Check what [install_fixed_nar_verbatim] installed.
