@@ -137,13 +137,15 @@ impl<'a> Imports<'a> {
     }
 
     /// An empty directory to build in. What an earlier evaluation left under the
-    /// name goes, unless this one reads from it.
+    /// name goes, unless this one reads from it, or a command that is still going to
+    /// build has it, see [Self::finished].
     fn fresh(&self, key: &str, used: &[PathBuf]) -> Result<PathBuf> {
         let local = self.session.root.join("local");
-        let mut work = local.join(format!("{PREFIX}{key}"));
-        if used.contains(&work) {
-            work = local.join(format!("{PREFIX}{key}-2"));
-        }
+        let names = std::iter::once(String::new()).chain(COPIES.map(|n| format!("-{n}")));
+        let mut works = names.map(|copy| local.join(format!("{PREFIX}{key}{copy}")));
+        let work = works
+            .find(|work| !used.contains(work) && !is_locked(work))
+            .ok_or_else(|| Error::msg("other jdix commands still use what evaluation built"))?;
         crate::realise::remove_tree(&work)?;
         crate::fs::private_dir(&work)?;
         // As for a package: this shows that jdix made it.
@@ -274,10 +276,27 @@ impl<'a> Imports<'a> {
 /// How the directory in `<root>/local` of what an evaluation built starts.
 const PREFIX: &str = "import-";
 
+/// The numbers at the end of the names, if directories without one are in use.
+const COPIES: std::ops::RangeInclusive<u8> = 2..=9;
+
+/// Whether a command still needs the directory `work`. The caller holds the runtime
+/// lock, without which none starts to.
+fn is_locked(work: &Path) -> bool {
+    let Ok(dir) = std::fs::File::open(work) else {
+        return false;
+    };
+    let lock = rustix::fs::flock(&dir, FlockOperation::NonBlockingLockExclusive);
+    lock == Err(rustix::io::Errno::WOULDBLOCK)
+}
+
 /// Whether `name` is that of such a directory.
 pub(crate) fn is_import(name: &str) -> bool {
     let key = name.strip_prefix(PREFIX);
-    key.is_some_and(|key| crate::projects::is_digest(key.strip_suffix("-2").unwrap_or(key)))
+    let Some(key) = key else { return false };
+    let copy = COPIES
+        .into_iter()
+        .find_map(|n| key.strip_suffix(&format!("-{n}")));
+    crate::projects::is_digest(copy.unwrap_or(key))
 }
 
 /// Remove the records in `root` of what the directory `name` had, which is in `work`

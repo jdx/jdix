@@ -2,7 +2,7 @@
 //! such build follows the rules of the other local builds.
 use crate::support::*;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Output;
 
 const DISABLED: &str =
@@ -748,6 +748,51 @@ fn only_a_local_project_is_told_to_trust_itself() {
     let copy = "it can't be trusted. To use it anyway, get a local copy";
     assert!(err.contains(REFUSAL) && err.contains(copy), "{err}");
     assert!(!err.contains("If you trust its code"), "{err}");
+}
+
+/// A command that evaluated and is still going to build has a shared lock on what
+/// evaluation read. Another one that can't use that builds beside it.
+#[test]
+fn a_new_build_leaves_what_another_command_still_needs() {
+    let Some(fx) = fixture() else { return };
+    let eval = || {
+        let out = run(&fx, &["eval", "--raw", ".#one.name"]);
+        assert_success(&out);
+        assert!(stderr(&out).contains(BUILT), "{}", stderr(&out));
+    };
+    eval();
+    let [dir] = &builds(&fx)[..] else { panic!() };
+    let forget = |dir: &Path| {
+        let entries = fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path());
+        let name = |path: &PathBuf| path.file_name().unwrap().to_string_lossy().into_owned();
+        let receipts: Vec<_> = entries
+            .filter(|path| name(path).starts_with("receipt-"))
+            .collect();
+        assert!(!receipts.is_empty());
+        for path in receipts {
+            fs::remove_file(path).unwrap();
+        }
+    };
+    forget(dir);
+    let marker = dir.join("marker");
+    fs::write(&marker, "").unwrap();
+    let lock = fs::File::open(dir).unwrap();
+    lock.lock_shared().unwrap();
+    eval();
+    assert!(marker.exists());
+    let both = builds(&fx);
+    assert_eq!(both.len(), 2, "{both:?}");
+    // What the second one built is found again.
+    let out = run(&fx, &["eval", "--raw", ".#one.name"]);
+    assert_success(&out);
+    assert!(!stderr(&out).contains(BUILT), "{}", stderr(&out));
+
+    drop(lock);
+    forget(both.iter().find(|path| *path != dir).unwrap());
+    eval();
+    assert!(!marker.exists());
 }
 
 /// What evaluation read goes after 7 unused days, without `store gc`. If it is needed
