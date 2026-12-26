@@ -1473,31 +1473,18 @@ fn signed_objects(fx: &Fixture, name: &str) -> Vec<PathBuf> {
         .collect()
 }
 
-/// The pin of an archive can be compared with the signed metadata. So a wrong entry for
-/// something that a build needs is not downloaded either, and its source is.
-#[test]
-fn a_dependency_is_fetched_if_its_cache_entry_is_not_what_it_pins() {
-    let Some(shell) = sandbox_shell() else {
-        return;
-    };
+/// Packages `local`, which needs the download `src`, and `outer`, which needs `local`. The
+/// cache has `entry` for `src`.
+fn add_dependency(fx: &Fixture, shell: &[u8], entry: &[u8]) {
     let tree = |body: &[u8]| Node::File(body.to_vec(), true);
     let hash = support::nix32(&<sha2::Sha256 as sha2::Digest>::digest(support::nar(
         &tree(b"right\n"),
     )));
     let directory = |name, node| Node::Dir(vec![(name, node)]);
-    // The caches can also have a package that refers to the entry. It is built then, whether
-    // it is what the command asks for or something else needs it.
-    let users = [(false, "local"), (true, "local"), (true, "outer")];
-    for (entry, warnings) in [(&b"right\n"[..], 0), (b"wrong\n", 1)] {
-        for (source, (user, target)) in [true, false]
-            .into_iter()
-            .flat_map(|source| users.map(|user| (source, user)))
-        {
-            let fx = Fixture::new();
-            let path = fx.flake.join("flake.nix");
-            let text = fs::read_to_string(&path).unwrap();
-            let packages = format!(
-                r#"      sh = mk "sh-${{hello.name}}" {{ }};
+    let path = fx.flake.join("flake.nix");
+    let text = fs::read_to_string(&path).unwrap();
+    let packages = format!(
+        r#"      sh = mk "sh-${{hello.name}}" {{ }};
       stdenv = mk "stdenv-${{hello.name}}" {{ shell = "${{sh}}/bin/sh"; }};
       src = derivation {{
         name = "${{hello.name}}-src";
@@ -1523,17 +1510,36 @@ fn a_dependency_is_fetched_if_its_cache_entry_is_not_what_it_pins() {
         args = [ "-c" "IFS= read -r line < \"$1\"; printf '%s\\n' \"$line\" > \"$out\"" "_" "${{local}}" ];
       }};
       fail = mk"#
-            );
-            let text = text.replacen("      fail = mk", &packages, 1).replacen(
-                "inherit hello fail;",
-                "inherit hello fail sh stdenv src local outer;",
-                1,
-            );
-            fs::write(&path, text).unwrap();
-            let program = directory("bin", directory("sh", tree(&shell)));
-            fx.publish("sh", &program, &fx.trusted);
-            fx.publish("stdenv", &Node::Dir(vec![]), &fx.trusted);
-            fx.publish("src", &tree(entry), &fx.trusted);
+    );
+    let text = text.replacen("      fail = mk", &packages, 1).replacen(
+        "inherit hello fail;",
+        "inherit hello fail sh stdenv src local outer;",
+        1,
+    );
+    fs::write(&path, text).unwrap();
+    let program = directory("bin", directory("sh", tree(shell)));
+    fx.publish("sh", &program, &fx.trusted);
+    fx.publish("stdenv", &Node::Dir(vec![]), &fx.trusted);
+    fx.publish("src", &tree(entry), &fx.trusted);
+}
+
+/// The pin of an archive can be compared with the signed metadata. So a wrong entry for
+/// something that a build needs is not downloaded either, and its source is.
+#[test]
+fn a_dependency_is_fetched_if_its_cache_entry_is_not_what_it_pins() {
+    let Some(shell) = sandbox_shell() else {
+        return;
+    };
+    // The caches can also have a package that refers to the entry. It is built then, whether
+    // it is what the command asks for or something else needs it.
+    let users = [(false, "local"), (true, "local"), (true, "outer")];
+    for (entry, warnings) in [(&b"right\n"[..], 0), (b"wrong\n", 1)] {
+        for (source, (user, target)) in [true, false]
+            .into_iter()
+            .flat_map(|source| users.map(|user| (source, user)))
+        {
+            let fx = Fixture::new();
+            add_dependency(&fx, &shell, entry);
             if user {
                 let paths = ["local", "src"].map(|name| fx.eval_raw(&format!(".#{name}.outPath")));
                 let local = Node::File(format!("{}\n", paths[1]).into_bytes(), false);
@@ -1571,6 +1577,46 @@ fn a_dependency_is_fetched_if_its_cache_entry_is_not_what_it_pins() {
             }
         }
     }
+}
+
+/// The store can have the right output from before. A wrong entry leaves it and its metadata
+/// alone, so that it can still be used offline.
+#[test]
+fn a_wrong_cache_entry_does_not_replace_the_metadata_of_the_right_one() {
+    let Some(shell) = sandbox_shell() else {
+        return;
+    };
+    let fx = Fixture::new();
+    add_dependency(&fx, &shell, b"right\n");
+    let src = fx.eval_raw(".#src.outPath");
+    let build = |source: bool| {
+        // Another derivation of `local`, with the same `src`.
+        let path = fx.flake.join("flake.nix");
+        let text = fs::read_to_string(&path).unwrap();
+        fs::write(&path, text.replacen("\"local-", "\"local-a", 1)).unwrap();
+        let ca = fx.base.join("ca.pem");
+        let files = source.then(|| ("/src".to_owned(), b"right\n".to_vec()));
+        let files = files.into_iter().collect();
+        let (proxy, _) = inputs::serve_as(&["example.invalid"], files, &ca);
+        let mut jdix = fx.jdix();
+        jdix.env("SSL_CERT_FILE", &ca).env("https_proxy", &proxy);
+        let out = jdix.args(["build", ".#local"]).output().unwrap();
+        assert_success(&out);
+        assert_eq!(fs::read(stdout(&out).trim_end()).unwrap(), b"right\n");
+        stderr(&out)
+    };
+    build(false);
+    let kept = signed_objects(&fx, "-src");
+    assert_eq!(kept.len(), 2, "{kept:?}");
+    let narinfo = || {
+        let name = format!("{}.narinfo", &src["/nix/store/".len()..][..32]);
+        fs::read(fx.root.join("runtime/narinfos").join(name)).unwrap()
+    };
+    let right = narinfo();
+    fx.publish("src", &Node::File(b"wrong\n".to_vec(), true), &fx.trusted);
+    let log = build(true);
+    assert!(log.contains("-src from the binary cache: "), "{log}");
+    assert_eq!(narinfo(), right);
 }
 
 /// `count` more downloads, `s0` and so on, whose contents are their own names.

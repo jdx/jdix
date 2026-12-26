@@ -113,7 +113,9 @@ impl Client {
     /// anything is published. If it returns an error, the object is not
     /// installed, and [Error::Store] has that error as its source. Objects
     /// that are in the store already are not checked. Installs can run `check`
-    /// on several threads.
+    /// on several threads. The same goes for the download of
+    /// `Client::replace_damaged`. A client that has a check already runs that
+    /// first, and then this one.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub fn with_tree_check(
         mut self,
@@ -124,7 +126,13 @@ impl Client {
         + RefUnwindSafe
         + 'static,
     ) -> Self {
-        self.tree_check = Some(Arc::new(check));
+        self.tree_check = Some(match self.tree_check.take() {
+            Some(first) => Arc::new(move |path: &str, tree: &Path| {
+                first(path, tree)?;
+                check(path, tree)
+            }),
+            None => Arc::new(check),
+        });
         self
     }
 

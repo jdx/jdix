@@ -161,6 +161,16 @@ fn a_tree_check_refuses_an_object_before_it_is_published() {
         // One that is there already is not checked.
         install(&cache.client, &store, concurrent).unwrap();
         install(&refusing, &store, concurrent).unwrap();
+        // A replacement is, and the old one stays.
+        let path = store.join(&ROOT[PREFIX.len()..]);
+        let before = path.symlink_metadata().unwrap().ino();
+        let error = refusing.replace_damaged(&store, ROOT, |key| Ok(cache.fetch(key)));
+        assert!(error.unwrap_err().to_string().contains("refused here"));
+        assert_eq!(path.symlink_metadata().unwrap().ino(), before);
+        // A second check doesn't replace the first.
+        let both = refusing.clone().with_tree_check(|_, _| Ok(()));
+        let other = temp.path().join("other");
+        assert!(install(&both, &other, concurrent).is_err());
     }
 }
 

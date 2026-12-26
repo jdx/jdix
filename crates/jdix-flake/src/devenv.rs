@@ -1236,8 +1236,8 @@ fn local_plan(
             |key: &str| substituter.get(key),
         )
     });
-    if recorded.is_ok() {
-        substituter.keep_narinfos(&*session.report);
+    if let Ok(recorded) = &recorded {
+        substituter.keep_narinfos_of(recorded.plan(), &*session.report);
     }
     substituter.flush_debug(&*session.report);
     let mut recorded = recorded?;

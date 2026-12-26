@@ -51,6 +51,9 @@ impl ClosurePlan {
     }
 
     /// Like [Self::substitute], using explicitly trusted cache sources in order.
+    /// A pin of the output that the signed metadata can't show, such as the hash of
+    /// a single file, is checked only once the output is in the store, unlike with
+    /// [Self::substitute]. The caller can add [Client::with_tree_check].
     /// Only a definite narinfo miss advances to the next cache. The archive
     /// for each authenticated narinfo stays on that cache's transport.
     /// A conflict with an existing store object fails verification. Use a

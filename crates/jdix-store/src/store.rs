@@ -657,7 +657,7 @@ impl Client {
                 path: store_path.to_owned(),
                 reason,
             })?;
-        replace_object(&store, name, &object, &mut fetch).map_err(local)
+        replace_object(&store, name, &object, self.tree_check(), &mut fetch).map_err(local)
     }
 }
 
@@ -677,6 +677,7 @@ fn replace_object<R: Read>(
     store: &Path,
     name: &str,
     object: &Object,
+    tree_check: Option<&crate::TreeCheck>,
     fetch: &mut impl FnMut(&str) -> io::Result<R>,
 ) -> io::Result<Replaced> {
     let path = store.join(name);
@@ -688,7 +689,7 @@ fn replace_object<R: Read>(
         check_root_reference: true,
         fingerprinted: false,
         deferred: None,
-        tree_check: None,
+        tree_check,
     };
     let store_dir = File::open(store)?;
     let batched = batched_sync(&store_dir)?;

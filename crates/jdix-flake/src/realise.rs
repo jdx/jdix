@@ -2528,8 +2528,8 @@ impl Session {
                 },
             )
         });
-        if recorded.is_ok() {
-            substituter.keep_narinfos(&*self.report);
+        if let Ok(recorded) = &recorded {
+            substituter.keep_narinfos_of(recorded.plan(), &*self.report);
         }
         substituter.flush_debug(&*self.report);
         let mut recorded = recorded?;
@@ -2995,7 +2995,21 @@ impl Substituter {
     /// Keep the narinfos of the objects that were installed, for offline use.
     /// The caller holds the [Runtime]. A failure costs only that.
     pub(crate) fn keep_narinfos(&self, report: &dyn Reporter) {
-        let seen = std::mem::take(&mut *self.seen.lock().unwrap_or_else(PoisonError::into_inner));
+        self.keep_narinfos_but(&BTreeMap::new(), report);
+    }
+
+    /// [Self::keep_narinfos] after `plan`. What it refused stays out: the store can have
+    /// the right object from before, and the kept narinfo is for that one.
+    pub(crate) fn keep_narinfos_of(&self, plan: &ClosurePlan, report: &dyn Reporter) {
+        self.keep_narinfos_but(plan.refused_from_cache(), report);
+    }
+
+    fn keep_narinfos_but(&self, refused: &BTreeMap<String, String>, report: &dyn Reporter) {
+        let mut seen =
+            std::mem::take(&mut *self.seen.lock().unwrap_or_else(PoisonError::into_inner));
+        for key in refused.keys().filter_map(|path| narinfo_key(path)) {
+            seen.remove(&key);
+        }
         let seen = seen.iter().map(|(key, bytes)| (&**key, &**bytes));
         report_kept(self.narinfos.keep(&self.client, seen), report);
     }

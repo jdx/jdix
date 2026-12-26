@@ -159,6 +159,11 @@ impl Expected {
         Ok(())
     }
 
+    /// Whether [Self::check] compares the NAR hash of `path`.
+    pub(super) fn is_nar_pin(&self, path: &str) -> bool {
+        self.nars.contains_key(path)
+    }
+
     /// Why `narinfo`, which need not be signed, can't be used for `path`.
     pub(crate) fn refuse(&self, path: &str, narinfo: &str) -> Option<String> {
         let pin = self.nars.get(path)?;

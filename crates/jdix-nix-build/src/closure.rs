@@ -2335,8 +2335,13 @@ impl<T: CacheTransport> Cache<'_, T> {
         );
         let installed = installed.map_err(|refusal| {
             let error = pins::unwrap_refused(refusal.error);
-            for path in pending.iter().filter(|path| refusal.users.contains(**path)) {
-                self.refused.insert((*path).to_owned(), error.to_string());
+            // Also the wrong output itself, whose metadata is as useless.
+            let refused = refusal
+                .users
+                .into_iter()
+                .filter(|path| pending.contains(&path.as_str()) || self.expected.is_nar_pin(path));
+            for path in refused {
+                self.refused.insert(path, error.to_string());
             }
             error
         })?;

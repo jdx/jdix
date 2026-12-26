@@ -1318,8 +1318,14 @@ fn a_source_with_another_archive_in_the_cache_is_downloaded() {
             !requests.iter().any(|path| path.starts_with("/nar/")),
             "{requests:?}"
         );
-        let both = log.contains("the binary cache can't be used either: ");
-        assert_eq!(both, !source, "{log}");
+        let error = log.split_once("error: ").map(|(_, error)| error);
+        assert_eq!(error.is_some(), !source, "{log}");
+        if let Some(error) = error {
+            let parts = error.split_once("the binary cache can't be used either: ");
+            let (source, cache) = parts.unwrap_or_else(|| panic!("{log}"));
+            assert!(source.contains("https://example.invalid/src"), "{log}");
+            assert!(cache.contains("but its metadata has sha256-"), "{log}");
+        }
     }
 }
 

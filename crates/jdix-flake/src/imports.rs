@@ -285,9 +285,9 @@ impl<'a> Imports<'a> {
                 )
             })
         };
-        let done = |substituter: Substituter, planned: bool| {
-            if planned {
-                substituter.keep_narinfos(&*session.report);
+        let done = |substituter: Substituter, recorded: &Result<RecordedPlan>| {
+            if let Ok(recorded) = recorded {
+                substituter.keep_narinfos_of(recorded.plan(), &*session.report);
             }
             substituter.flush_debug(&*session.report);
         };
@@ -352,7 +352,7 @@ impl<'a> Imports<'a> {
             Ok(found) => refused = refused_by(found).or(refused),
             Err(_) => {}
         }
-        done(substituter, recorded.is_ok());
+        done(substituter, &recorded);
         if let (Some(logical), Some(reason)) = (fixed, &refused) {
             session.warn_refused(logical, reason, !again || failure.new);
         }
@@ -372,7 +372,7 @@ impl<'a> Imports<'a> {
                 }
                 let substituter = session.substituter();
                 let recorded = plan(&substituter, None);
-                done(substituter, recorded.is_ok());
+                done(substituter, &recorded);
                 let recorded = match recorded {
                     Ok(recorded) => recorded,
                     Err(reason) => {
