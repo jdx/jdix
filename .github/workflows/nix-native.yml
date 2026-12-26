@@ -4,6 +4,22 @@ on:
     workflows: ["Nix candidate discovery"]
     branches: [main]
     types: [completed]
+  # nix-propose.yml calls this for a dispatched list of tools. It passes no
+  # secrets, and the checkpoint is an artifact of the calling run.
+  workflow_call:
+    inputs:
+      discovery_run:
+        type: string
+        required: true
+      listed:
+        type: boolean
+        required: true
+      artifact:
+        type: string
+        required: true
+      digest:
+        type: string
+        required: true
   workflow_dispatch:
     inputs:
       discovery_run:
@@ -54,13 +70,15 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           DISCOVERY_RUN: ${{ inputs.discovery_run || github.event.workflow_run.id }}
+          LISTED_ARTIFACT: ${{ inputs.artifact }}
+          LISTED_DIGEST: ${{ inputs.digest }}
         run: /usr/bin/python3 -B -m catalog.discovery.native_plan fetch "$RUNNER_TEMP/source"
       - name: Replay signed metadata and budget both platforms
         id: prepare
         env:
           RETRY_JOB: ${{ inputs.retry_job }}
           ALL_ROWS: ${{ inputs.all_rows || false }}
-          PAGE: ${{ github.event_name == 'workflow_run' && 'auto' || inputs.page || 0 }}
+          PAGE: ${{ inputs.listed && 'list' || github.event_name == 'workflow_run' && 'auto' || inputs.page || 0 }}
         run: |
           /usr/bin/python3 -B -m unittest discover -s catalog/discovery
           /usr/bin/python3 -B -m unittest discover -s tools

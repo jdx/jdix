@@ -19,13 +19,14 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory, TemporaryFile
 import time
+import unicodedata
 from zipfile import ZipFile
 
 from catalog import refresh
-from catalog.discovery import candidates, native_plan, scheduled
+from catalog.discovery import candidates, listed, native_plan, scheduled
 from catalog.discovery.capture import decode, digest, read
 from catalog.discovery.discover import SYSTEMS, require
-from catalog.discovery.release import BASE, RELEASE
+from catalog.discovery.release import BASE, RELEASE, RELEASE_FILES
 from catalog.rows import resolution
 from tools import native_batches as native
 
@@ -52,6 +53,8 @@ def usable(run):
 
 
 def verified_run(run_id):
+    if scheduled.is_own(run_id):
+        return scheduled.own_run()
     run = scheduled.api(f"runs/{run_id}")
     require(run["id"] == run_id and usable(run), "expected a successful first-attempt main verification run")
     return run
@@ -172,6 +175,20 @@ def passes(evidence, now):
     return found, origins.pop()
 
 
+def reasons(evidence):
+    """Why each failed installation failed, by tool and system. Only for messages."""
+    failed = {}
+    for directory in evidence.iterdir():
+        if directory.is_dir() and WORKER.fullmatch(directory.name):
+            plan, receipts = (decode(read(directory / f"{n}.json", MAX_ARTIFACT)) for n in ("plan", "receipts"))
+            for job, receipt in zip((job for batch in plan["batches"] for job in batch), receipts):
+                if receipt["passed"] is not True:
+                    pin = job["resolution"]
+                    failed.setdefault(pin["tool"], []).append(
+                        f"{pin['system']} {str(receipt.get('reason') or receipt['status'])[:80]!a}")
+    return failed
+
+
 def gather(evidence, now, without=()):
     """Current passes across runs, the most recently checked per tool and platform, with their origin run.
 
@@ -217,6 +234,49 @@ class ReplayChanged(ValueError):
     """Current rules make other candidates from this checkpoint than its own run did."""
 
 
+def exactly(wanted, added, skipped, failed):
+    """Require that a list is proposed as a whole and brings nothing else."""
+    chosen = {jobs[0]["resolution"]["tool"] for jobs in added}
+    problems = {}
+    for tool in set(wanted) - chosen:
+        why = [skipped.get(tool, "did not pass the installation check")]
+        problems[tool] = "; ".join(why + sorted(failed.get(tool, [])))
+    problems.update({tool: "is not on the list" for tool in (chosen | skipped.keys()) - set(wanted)})
+    listed.refuse(problems)
+
+
+def replayed(jobs, package):
+    """The same jobs as this job derived them itself from the metadata.
+
+    The receipts and plans come from machines that installed packages. They
+    may choose among these pins, never supply one, nor any text.
+    """
+    own = []
+    for job in jobs:
+        pin = job["resolution"]
+        row = package.get("rows", {}).get(pin["system"])
+        require(row is not None and row["resolution"] == pin, f"{pin['tool']} on {pin['system']} differs from the replay")
+        own.append({key: row[key] for key in ("resolution", "program", "closure", "evidence")})
+    return own
+
+
+def sheet(jobs, package, facts):
+    """What a reviewer should know about one tool beyond the table."""
+    pin = jobs[0]["resolution"]
+    notes = []
+    if pin["output"] != "out":
+        notes.append(f"installs the output {pin['output']}")
+    if jobs[0]["program"] != pin["tool"]:
+        notes.append(f"the program is called {jobs[0]['program']}")
+    if not facts["maintainers"]:
+        notes.append("no maintainer in nixpkgs")
+    if not package.get("homepage"):
+        notes.append("no homepage")
+    size = {job["resolution"]["system"]: job["closure"]["nar_bytes"] for job in jobs}
+    return dict(licences=facts["licences"], notes=notes, sizes=size,
+                builds={job["resolution"]["system"]: job["evidence"]["build_url"] for job in jobs})
+
+
 def inventory(discovery):
     """Replay the discovery checkpoint and return its package inventory by attribute."""
     checkpoint = decode((discovery / "checkpoint.json").read_bytes())
@@ -231,8 +291,20 @@ def inventory(discovery):
         raw = read(tree / "manifest.json", 16 << 20)
         if digest(raw) != result["candidate_manifest_sha256"]:
             raise ReplayChanged("discovery replay differs from checkpoint")
-        packages = decode(read(tree / "inventory.json", 64 << 20))
-    return {package["attr"]: package for package in packages}, result["source"]
+        packages = {package["attr"]: package for package in decode(read(tree / "inventory.json", 64 << 20))}
+        if result.get("listed"):
+            capture = workspace / release / "capture" / "inputs"
+            listed.aged(capture, time.time())
+            attrs = {job.rpartition(".")[0] for job in checkpoint["signed_jobs"]}
+            require(attrs <= packages.keys(), "a listed tool is missing from the replay")
+            facts = listed.licences(read(capture / "packages.json.br", RELEASE_FILES["packages.json.br"]), attrs)
+            for attr in attrs:
+                packages[attr]["facts"], rows = facts[attr], {}
+                for system in SYSTEMS:
+                    shard = decode(read(tree / "shards" / system / f"{digest(attr.encode())[:2]}.json", 64 << 20))
+                    rows.update({system: row for row in shard if row["attr"] == attr and row["stage"] == "signed_closure"})
+                packages[attr]["rows"] = rows
+    return packages, result["source"]
 
 
 def fetch_checkpoint(origin, checkout):
@@ -242,6 +314,9 @@ def fetch_checkpoint(origin, checkout):
     checkpoint the API lists as expired, or no longer lists, is skipped;
     any other problem still fails the whole proposal.
     """
+    if scheduled.is_own(origin):
+        native_plan.fetch(origin, checkout)
+        return True
     items = scheduled.api(f"runs/{origin}/artifacts")["artifacts"]
     if not any(item["name"] == f"discovery-{origin}" and item["expired"] is False for item in items):
         return False
@@ -249,12 +324,14 @@ def fetch_checkpoint(origin, checkout):
     return True
 
 
-def propose(evidence, discovery, approved_path, output, now, fetch_discovery=fetch_checkpoint):
+def propose(evidence, discovery, approved_path, output, now, fetch_discovery=fetch_checkpoint, wanted=None):
     """Write the proposal. Fetches the discovery checkpoint of every current pass.
 
     A tool whose discovery checkpoint has expired is skipped with that
     reason; the other tools are still proposed. Checkpoints that current rules
     replay differently lose all their passes, and the report names them.
+
+    With `wanted`, a dispatched list, the proposal is exactly these tools or fails.
     """
     approved = json.loads(approved_path.read_bytes())
     inventories, changed = {}, set()
@@ -284,10 +361,15 @@ def propose(evidence, discovery, approved_path, output, now, fetch_discovery=fet
     # come from a changed one and hide an older pass that still counts.
     for directory in runs(evidence):
         jobs, (origin, _) = passes(directory, now)
+        require(wanted is None or scheduled.is_own(origin), "the installation used metadata of another run")
         if jobs:
             load(origin)
     found, origins = gather(evidence, now, changed)
     added, skipped = select(found, approved)
+    if wanted is not None:
+        require(not changed, "nothing was proposed, because current rules replay this run's metadata differently; "
+                             "dispatch the list again")
+        exactly(wanted, added, skipped, {tool: why for run in runs(evidence) for tool, why in reasons(run).items()})
 
     kept, chosen = [], {}
     for jobs in added:
@@ -299,13 +381,18 @@ def propose(evidence, discovery, approved_path, output, now, fetch_discovery=fet
             chosen[tool] = origin
             kept.append(jobs)
     added = kept
+    if wanted is not None:
+        exactly(wanted, added, skipped, {})
+        added = [replayed(jobs, inventories[chosen[jobs[0]["resolution"]["tool"]]][0].get(jobs[0]["resolution"]["attr"], {}))
+                 for jobs in added]
 
     def describe(jobs):
         pin = jobs[0]["resolution"]
         origin = chosen[pin["tool"]]
         packages, source = inventories[origin]
         package = packages.get(pin["attr"], {})
-        return dict(tool=pin["tool"], version=pin["version"], attr=pin["attr"], program=jobs[0]["program"],
+        extra = {} if wanted is None else dict(sheet=sheet(jobs, package, package["facts"]))
+        return dict(**extra, tool=pin["tool"], version=pin["version"], attr=pin["attr"], program=jobs[0]["program"],
                     homepage=package.get("homepage"), position=package.get("position"), discovery_run=origin,
                     evaluation=source.get("evaluation"), revision=source.get("revision", ""),
                     store_paths={job["resolution"]["system"]: job["resolution"]["store_path"] for job in jobs})
@@ -333,9 +420,29 @@ def budget(proposed_path):
         return len(list((Path(temp) / "capture").iterdir()))
 
 
+def title(tools):
+    return "feat(catalog): add " + (", ".join(tools) if len(tools) <= 5 else f"{len(tools)} listed tools")
+
+
+def code(text):
+    """Text from package metadata, as code. GitHub acts on nothing in there: no
+    mention, no issue reference, no closing word, no link and no HTML."""
+    plain = "".join(" " if unicodedata.category(c)[0] in "CZ" else c for c in str(text)).replace("`", "'").strip()
+    # A bar ends a table cell even inside code, and an escaped one still does
+    # after a backslash from the text.
+    plain = plain.replace("|", "¦")
+    plain = plain if len(plain) <= 200 else plain[:199] + "…"
+    return f"`{plain}`" if plain else "—"
+
+
 def link(text, url):
-    safe = re.sub(r"([\\`*_\[\]<>|])", r"\\\1", str(text))
-    return f"[{safe}]({url})" if url and re.fullmatch(r"https://[^\s()<>]+", url) else safe
+    # A link to an issue or pull request would leave a reference there.
+    url = str(url or "")
+    known = re.fullmatch(r"https://[A-Za-z0-9.-]+(?:/[A-Za-z0-9._~/+%#?=&-]*)?", url) and (
+        not re.match(r"https://(?:www\.)?github\.com(?:/|$)", url, re.I)
+        or re.fullmatch(r"https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/?", url)
+        or re.fullmatch(r"https://github\.com/NixOS/nixpkgs/blob/[0-9a-f]{40}/[A-Za-z0-9._/+-]+(?:#L[0-9]+)?", url))
+    return f"[{code(text)}]({url})" if known else code(text)
 
 
 def body(report, before, after):
@@ -363,9 +470,21 @@ def body(report, before, after):
                      f"{link(item['attr'], recipe)} | {link(item.get('homepage') or '', item.get('homepage'))} | "
                      f"Hydra evaluation {link(item.get('evaluation') or '', None)}, nixpkgs `{revision[:12]}`, "
                      f"[discovery]({repo}/actions/runs/{int(origin)}) |")
+    if any("sheet" in item for item in report["added"]):
+        lines += ["", "## Review sheet", ""]
+        for item in report["added"]:
+            facts = item["sheet"]
+            builds = ", ".join(link(system, url) for system, url in facts["builds"].items())
+            sizes = ", ".join(f"{code(system)} {size / (1 << 20):.0f} MiB" for system, size in sorted(facts["sizes"].items()))
+            notes = ", ".join(map(code, facts["notes"])) or "nothing"
+            lines.append(f"- **{link(item['tool'], None)}** {link(item['version'], None)}: "
+                         f"licence {code(', '.join(facts['licences']) or 'unknown')}; builds {builds}; "
+                         f"unpacked with all dependencies {sizes}; unusual: {notes}")
+        lines += ["", "A maintainer listed exactly these tools. The version is the one in the pinned nixpkgs "
+                  "release; the project may have a newer one."]
     if report["skipped"]:
         lines += ["", "<details><summary>Passed but not proposed</summary>", ""]
-        lines += [f"- {link(tool, None)}: {why}" for tool, why in sorted(report["skipped"].items())]
+        lines += [f"- {code(tool)}: {why}" for tool, why in sorted(report["skipped"].items())]
         lines += ["", "</details>"]
     if report.get("changed_origins"):
         names = ", ".join(f"[{int(origin)}]({repo}/actions/runs/{int(origin)})" for origin in report["changed_origins"])
@@ -377,7 +496,8 @@ def body(report, before, after):
         "",
         "- Check each tool's upstream project and that the recipe builds the intended program. "
         "A matching name or homepage alone doesn't establish identity.",
-        "- Both Buildkite platform jobs must install every proposed row. They never run the packages.",
+        "- Buildkite must install every proposed Linux row. The Apple Silicon rows are installed again before "
+        "publishing. No job runs the packages.",
         "- Merging approves these rows. The next scheduled publish signs them.",
         "",
         "*Opened automatically by the Nix proposal workflow.*",
@@ -392,7 +512,10 @@ if __name__ == "__main__":
         # One run by ID, or every recent run with workers. With none, DEST stays absent.
         destination = Path(args[1])
         destination.mkdir(mode=0o700)
-        if args[0]:
+        if os.environ.get("TOOLS"):
+            require(not args[0], "a list verifies its own tools; leave native_run empty")
+            fetch(int(os.environ["GITHUB_RUN_ID"]), destination / os.environ["GITHUB_RUN_ID"])
+        elif args[0]:
             fetch(int(args[0]), destination / args[0])
         else:
             for run_id in recent_runs(time.time()):
@@ -401,11 +524,14 @@ if __name__ == "__main__":
             destination.rmdir()
     elif command == "propose" and len(args) == 4:
         Path(args[1]).mkdir(mode=0o700, exist_ok=True)
-        report = propose(Path(args[0]), Path(args[1]), Path(args[2]), Path(args[3]), int(time.time()))
+        wanted = listed.names(os.environ["TOOLS"]) if os.environ.get("TOOLS") else None
+        report = propose(Path(args[0]), Path(args[1]), Path(args[2]), Path(args[3]), int(time.time()), wanted=wanted)
         print(json.dumps(dict(added=[a["tool"] for a in report["added"]], skipped=report["skipped"]), sort_keys=True))
         if github := os.environ.get("GITHUB_OUTPUT"):
             with open(github, "a") as stream:
                 print(f"added={len(report['added'])}", file=stream)
+                if wanted is not None:
+                    print(f"title={title(wanted)}", file=stream)
     elif command == "budget" and len(args) == 1:
         print(f"the proposed catalog captures {budget(Path(args[0]))} objects within the publisher's budget")
     elif command == "body" and len(args) == 3:

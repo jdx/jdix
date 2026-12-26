@@ -10,6 +10,7 @@ use super::{DevShellPlan, ENTER, LEAVE, RUN_SETUP};
 use crate::derivation::store::{private_dir, relocation_trees, remove_tree, store_name};
 use crate::derivation::{physical, rewrite};
 use crate::{BuildError, BuildError::Invalid, SandboxError, check_sandbox, paths, sandbox};
+use jdix_relocate::{Report, SharedObjects};
 use jdix_store::source::LargeSource;
 use jdix_store::system;
 use std::collections::BTreeMap;
@@ -184,8 +185,36 @@ impl DevShellPlan {
         inputs: &Path,
         scratch: &Path,
     ) -> Result<DevEnvironment, BuildError> {
+        self.environment(scratch, Inputs::Reused(inputs))
+    }
+
+    /// Like [Self::environment_reused_trusted], for inputs that are in place
+    /// already: some in the directory of `shared`, from [Self::shared_objects], and
+    /// the others in the prefix that `own` reports, from
+    /// [Self::relocate_inputs_beside]. Setup reads both and writes neither. Every one of
+    /// them is below `store`, a canonical directory, which setup gets as
+    /// `NIX_STORE`. It can't read anything else there.
+    pub fn environment_beside_trusted(
+        &self,
+        shared: &SharedObjects,
+        own: &Report,
+        store: &Path,
+        scratch: &Path,
+    ) -> Result<DevEnvironment, BuildError> {
+        let own = (own.objects.iter()).map(|object| (&object.source, &*object.path));
+        let placed: BTreeMap<_, _> = (shared.objects().chain(own))
+            .map(|(source, path)| (&*source.store_path, path))
+            .collect();
+        self.environment(scratch, Inputs::Placed(&placed, store))
+    }
+
+    fn environment(
+        &self,
+        scratch: &Path,
+        source: Inputs<'_>,
+    ) -> Result<DevEnvironment, BuildError> {
         let none: Option<&[&str]> = None;
-        let (output, relocated) = self.invoke_relocated(scratch, none, None, Some(inputs))?;
+        let (output, relocated) = self.invoke(scratch, none, None, source)?;
         if !output.status.success() {
             return Err(BuildError::Failed(output.status));
         }
@@ -302,7 +331,7 @@ impl DevShellPlan {
     ) -> Result<(Output, Relocated), BuildError> {
         let reuse = match source {
             Inputs::Reused(inputs) => Some(inputs),
-            Inputs::Scratch | Inputs::System => None,
+            Inputs::Scratch | Inputs::Placed(..) | Inputs::System => None,
         };
         private_dir(scratch)?;
         if let Some(inputs) = reuse {
@@ -338,7 +367,7 @@ impl DevShellPlan {
                         .map(|object| object.store_path.as_str()),
                 )?;
             }
-            Inputs::System => {}
+            Inputs::Placed(..) | Inputs::System => {}
         }
         check_sandbox()?;
         let temp = tempfile::Builder::new()
@@ -349,6 +378,7 @@ impl DevShellPlan {
         let prefix = match source {
             Inputs::Reused(inputs) => inputs.to_owned(),
             Inputs::Scratch => temp.path().join("s"),
+            Inputs::Placed(_, store) => store.to_owned(),
             Inputs::System => PathBuf::from(system::STORE),
         };
         let build = temp.path().join("b");
@@ -382,13 +412,22 @@ impl DevShellPlan {
                 inputs.push(object.path.clone());
             }
         }
+        if let Inputs::Placed(placed, store) = source {
+            for object in plan.closure.values() {
+                let path = &*object.store_path;
+                let place = (placed.get(path)).filter(|place| place.starts_with(store));
+                let place = place.ok_or_else(|| Invalid(format!("{path} is not in its place")))?;
+                names.insert(store_name(path)?, physical(place)?);
+                inputs.push(place.to_path_buf());
+            }
+        }
         let objects = match source {
             Inputs::Reused(inputs) => super::reuse::reused_inputs(&self.plan, inputs)?,
             Inputs::Scratch => {
                 let trees = relocation_trees(plan.closure.values());
                 jdix_relocate::relocate_scratch(&trees, &prefix)?
             }
-            Inputs::System => Vec::new(),
+            Inputs::Placed(..) | Inputs::System => Vec::new(),
         };
         for object in &objects {
             names.insert(
@@ -479,6 +518,8 @@ enum Inputs<'a> {
     Scratch,
     /// A durable relocation in this directory.
     Reused(&'a Path),
+    /// Each input's place, by its store path, all of them below the directory.
+    Placed(&'a BTreeMap<&'a str, &'a Path>, &'a Path),
     /// The system store, in place.
     System,
 }

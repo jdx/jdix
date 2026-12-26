@@ -415,6 +415,8 @@ impl<'a> Walk<'a> {
             // Outside of blocks, codes have two bits.
             (walk.fixed(2)? == 1).then_some(())?;
             walk.block(&mut Vec::new(), data.len() * 8)?;
+            // Each module has its own.
+            walk.shapes.clear();
         }
         walk.texts.sort_unstable_by_key(|text| text.at);
         Some((walk.texts, walk.hash))
@@ -511,7 +513,7 @@ impl<'a> Walk<'a> {
     fn block(&mut self, parents: &mut Vec<u64>, limit: usize) -> Option<()> {
         (parents.len() < DEPTH).then_some(())?;
         let id = self.variable(8)?;
-        (id != MODULE_NAMES).then_some(())?;
+        (id != MODULE_NAMES && (id != MODULE || parents.is_empty())).then_some(())?;
         let width = self.size(4).filter(|width| (2..=32).contains(width))?;
         self.align()?;
         let words = usize::try_from(self.fixed(32)?).ok()?;

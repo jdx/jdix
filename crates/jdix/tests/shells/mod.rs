@@ -110,9 +110,11 @@ more=more"#;
     let prefixes = fx.prefixes();
     assert_eq!(prefixes.len(), 1);
     let kept = fx.canonical_root().join(prefixes[0].file_name().unwrap());
+    // macOS can't show the inputs at another path. There, setup sees them where
+    // the shell uses them, below the root.
     let store = value(&first, "STORE");
     if cfg!(target_os = "macos") {
-        assert_eq!(Path::new(&store), kept.join("r"));
+        assert_eq!(Path::new(&store), fx.canonical_root());
     } else {
         assert_eq!(store, "/nix/store");
     }

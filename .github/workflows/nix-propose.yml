@@ -7,6 +7,10 @@ on:
     - cron: "37 3,9,15,21 * * *"
   workflow_dispatch:
     inputs:
+      tools:
+        type: string
+        default: ""
+        description: Propose exactly these new tools, as nixpkgs attributes separated by spaces (at most 25)
       native_run:
         type: string
         default: ""
@@ -14,22 +18,94 @@ on:
 
 permissions: {}
 
-# Shared only with the nix-index discover job, which opens release-update
-# proposals, so the two never open a proposal at the same time. Publishing
-# stays outside it: a pending proposal never displaces a pending publish.
-concurrency:
-  group: nix-catalog-proposal
-  cancel-in-progress: false
-  # Keep every pending run; never let one replace another's dispatch.
-  queue: max
-
 jobs:
-  propose:
+  # A list of tools doesn't wait for the discovery sweep. This job collects
+  # their signed metadata, and nix-native.yml installs them on both platforms.
+  # Neither job has a credential beyond the read-only token.
+  collect:
     if: >-
       github.repository == 'jdx/jdix' && github.ref == 'refs/heads/main' &&
-      (github.event_name == 'workflow_dispatch' || vars.NIX_PROPOSE_ENABLED == 'true')
+      github.event_name == 'workflow_dispatch' && inputs.tools != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    # Fixed before anything is installed. Later jobs accept no other metadata.
+    outputs:
+      artifact: ${{ steps.upload.outputs.artifact-id }}
+      digest: ${{ steps.upload.outputs.artifact-digest }}
+    permissions:
+      actions: read
+      checks: read
+      contents: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: /usr/bin/python3 -c 'import cryptography' || sudo apt-get install -y python3-cryptography
+      - name: Refuse a list that can't be proposed now
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TOOLS: ${{ inputs.tools }}
+          NATIVE_RUN: ${{ inputs.native_run }}
+        run: |
+          /usr/bin/python3 -B -m catalog.discovery.listed check
+          if [[ -n $NATIVE_RUN ]]; then
+            echo "A list verifies its own tools. Leave native_run empty." >&2
+            exit 1
+          fi
+          open=$(bash catalog/propose.sh --open)
+          if [[ -n $open ]]; then
+            echo "A catalog proposal is already open: #$open" >&2
+            exit 1
+          fi
+          python3 -B -c 'from catalog.refresh import check_build; check_build(wait=900, listed=True)'
+      - name: Collect the signed metadata of exactly these tools
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TOOLS: ${{ inputs.tools }}
+        run: |
+          /usr/bin/python3 -B -m unittest discover -s catalog/discovery
+          cli=$(python3 -B -m catalog.build)
+          /usr/bin/python3 -B -m catalog.discovery.listed collect "$RUNNER_TEMP/listed" "$cli"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: upload
+        with:
+          name: discovery-${{ github.run_id }}
+          path: ${{ runner.temp }}/listed
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 3
+
+  verify:
+    needs: collect
+    permissions:
+      actions: read
+      contents: read
+    uses: ./.github/workflows/nix-native.yml
+    with:
+      discovery_run: ${{ github.run_id }}
+      listed: true
+      artifact: ${{ needs.collect.outputs.artifact }}
+      digest: ${{ needs.collect.outputs.digest }}
+
+  propose:
+    needs: [collect, verify]
+    # Without a list, the two jobs above are skipped and this one runs alone.
+    if: >-
+      !cancelled() &&
+      github.repository == 'jdx/jdix' && github.ref == 'refs/heads/main' &&
+      (github.event_name == 'workflow_dispatch' || vars.NIX_PROPOSE_ENABLED == 'true') &&
+      (inputs.tools == '' && needs.verify.result == 'skipped' || needs.verify.result == 'success')
     runs-on: ubuntu-latest
     timeout-minutes: 35
+    # Shared only with the nix-index discover job, which opens release-update
+    # proposals, so the two never open a proposal at the same time. Publishing
+    # stays outside it: a pending proposal never displaces a pending publish.
+    concurrency:
+      group: nix-catalog-proposal
+      cancel-in-progress: false
+      # Keep every pending run; never let one replace another's dispatch.
+      queue: max
     environment: nix-index
     permissions:
       actions: read
@@ -46,12 +122,16 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           NATIVE_RUN: ${{ inputs.native_run }}
+          TOOLS: ${{ inputs.tools }}
+          LISTED_ARTIFACT: ${{ needs.collect.outputs.artifact }}
+          LISTED_DIGEST: ${{ needs.collect.outputs.digest }}
         run: |
           /usr/bin/python3 -B -m unittest discover -s catalog/discovery
           # One review at a time: skip this run while any catalog proposal is open.
           open=$(bash catalog/propose.sh --open)
           if [[ -n $open ]]; then
             echo "A catalog proposal is already open: #$open"
+            [[ -z $TOOLS ]] || exit 1
             exit 0
           fi
           cli=$(python3 -B -m catalog.build)
@@ -77,7 +157,8 @@ jobs:
         if: fromJSON(steps.select.outputs.added || '0') > 0
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python3 -B -c 'from catalog.refresh import check_build; check_build()'
+          LISTED: ${{ inputs.tools != '' }}
+        run: python3 -B -c 'import os; from catalog.refresh import check_build; check_build(listed=os.environ["LISTED"] == "true")'
       - name: Stage immutable candidate rows for review
         if: fromJSON(steps.select.outputs.added || '0') > 0
         env:
@@ -94,6 +175,8 @@ jobs:
           # A PR opened with GITHUB_TOKEN would not trigger the normal checks.
           GH_TOKEN: ${{ secrets.RELEASE_PLZ_TOKEN }}
           PROPOSAL_PREFIX: codex/nix-catalog-new
-          PROPOSAL_TITLE: "feat(catalog): propose new Nix tools for Linux and Apple Silicon"
+          PROPOSAL_TITLE: >-
+            ${{ steps.select.outputs.title || 'feat(catalog): propose new Nix tools for Linux and Apple Silicon' }}
+          PROPOSAL_LISTED: ${{ inputs.tools != '' }}
           PROPOSAL_BODY: ${{ runner.temp }}/body.md
         run: bash catalog/propose.sh
