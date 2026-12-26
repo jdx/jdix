@@ -2,13 +2,18 @@
 #[cfg(target_os = "linux")]
 use crate::BuildError;
 use jdix_store::source::{PinnedArchive, nar_hash};
-use jdix_store::{InstalledSource, install_pinned_source_verbatim, install_source_verbatim};
+use jdix_store::{
+    InstalledSource, Present, install_pinned_source_verbatim, install_source_verbatim,
+    remove_damaged,
+};
 #[cfg(target_os = "linux")]
 use jdix_store::{identity, source::LargeSource};
 #[cfg(target_os = "linux")]
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
+use std::fs;
 use std::io;
+use std::os::unix::fs::DirBuilderExt;
 use std::path::Path;
 
 /// A source NAR. Installing it checks its identity.
@@ -69,13 +74,43 @@ impl<'a> SourceNar<'a> {
         }
     }
 
-    /// Materialize the source at `path` of a private store.
-    pub(crate) fn install(self, store: &Path, path: &str) -> io::Result<InstalledSource> {
+    /// Materialize the source at `path` of a private store, or only check it if it
+    /// has to be `present`.
+    pub(crate) fn install(
+        self,
+        store: &Path,
+        path: &str,
+        present: bool,
+    ) -> io::Result<InstalledSource> {
+        let there = Present::new(store);
         match self {
+            Self::Bytes(nar) if present => there.source_verbatim(path, nar),
+            Self::Archive(archive) | Self::Input(archive) if present => {
+                there.pinned_source_verbatim(path, archive)
+            }
             Self::Bytes(nar) => install_source_verbatim(store, path, nar),
             Self::Archive(archive) | Self::Input(archive) => {
                 install_pinned_source_verbatim(store, path, archive)
             }
+        }
+    }
+
+    /// As [Self::install], for the store that plans share: it is made if it is not there, and
+    /// an input that changed is unpacked again. If it has to be `present`, others can use the
+    /// store meanwhile. So then it is only checked, too.
+    pub(crate) fn install_shared(
+        self,
+        store: &Path,
+        path: &str,
+        present: bool,
+    ) -> io::Result<InstalledSource> {
+        if !present {
+            let mut dirs = fs::DirBuilder::new();
+            dirs.recursive(true).mode(0o700).create(store)?;
+        }
+        match self.install(store, path, present) {
+            Err(_) if !present && remove_damaged(store, path)? => self.install(store, path, false),
+            installed => installed,
         }
     }
 

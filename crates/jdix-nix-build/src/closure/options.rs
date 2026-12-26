@@ -217,6 +217,7 @@ pub struct PlanOptions<'a> {
     pub(crate) recorded: &'a [crate::FetchedOutput],
     pub(crate) signed_store: Option<&'a Path>,
     pub(crate) shared_inputs: Option<&'a Path>,
+    pub(crate) present: bool,
     pub(crate) earlier: Option<&'a EarlierBuilds>,
     #[cfg(target_os = "linux")]
     pub(crate) go_vendors: &'a [crate::GoVendorInput<'a>],
@@ -237,6 +238,7 @@ impl<'a> PlanOptions<'a> {
             recorded: &[],
             signed_store: None,
             shared_inputs: None,
+            present: false,
             earlier: None,
             #[cfg(target_os = "linux")]
             go_vendors: &[],
@@ -315,7 +317,9 @@ impl<'a> PlanOptions<'a> {
     /// Only an input that the caller has itself is looked for there, so nobody gets one by
     /// knowing its hash. A plan checks that no file of it changed, as for
     /// [Self::with_signed_store], and unpacks a changed one again. So no other plan may
-    /// use the store at the same time, nor the result of one.
+    /// use the store at the same time, nor the result of one. [Self::with_present_sources]
+    /// only checks them there, too, and fails if one is missing or changed. It can run
+    /// meanwhile.
     ///
     /// An input must stay there until the result is no longer used, also that of a
     /// receipt. [super::ClosurePlan::shared_inputs] lists which ones a plan uses.
@@ -323,6 +327,17 @@ impl<'a> PlanOptions<'a> {
     #[must_use]
     pub const fn with_shared_inputs(mut self, store: &'a Path) -> Self {
         self.shared_inputs = Some(store);
+        self
+    }
+
+    /// Only check the sources and texts in [BuildDirs::store], and fail if one is
+    /// missing there instead of adding it. With [Self::with_signed_store],
+    /// restoring a receipt then writes nothing in [BuildDirs]. So it is safe while
+    /// another process builds there or removes them: either it fails, or everything
+    /// that it returns was there and correct.
+    #[must_use]
+    pub const fn with_present_sources(mut self) -> Self {
+        self.present = true;
         self
     }
 

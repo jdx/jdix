@@ -40,6 +40,11 @@ pub(crate) fn note<'a>(work: &Path, inputs: impl Iterator<Item = &'a str>) -> Re
     Ok(())
 }
 
+/// Whether the builds in `work` use any. An unreadable list says so, too.
+pub(crate) fn are_noted(work: &Path) -> bool {
+    work.join(LIST).symlink_metadata().is_ok()
+}
+
 fn noted(work: &Path) -> io::Result<BTreeSet<String>> {
     match fs::read_to_string(work.join(LIST)) {
         Ok(text) => Ok(text.lines().map(str::to_owned).collect()),

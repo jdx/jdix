@@ -54,6 +54,7 @@ impl LocalFlake {
                 recorded: &[],
                 signed_store: options.signed_store,
                 shared_inputs: options.shared_inputs,
+                present: options.present,
                 earlier: options.earlier,
             },
             fetch,

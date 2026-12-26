@@ -124,6 +124,20 @@ fn a_changed_copy_is_unpacked_again() {
     }
 }
 
+/// What no list names can go any time, so nothing is read with its help.
+#[test]
+fn a_build_that_lost_its_list_is_made_again() {
+    let Some(fx) = fixture(LARGE) else { return };
+    eval(&fx, "one");
+    let [dir] = &builds(&fx)[..] else { panic!() };
+    fs::remove_file(dir.join("inputs")).unwrap();
+    assert!(eval(&fx, "one").contains(BUILT));
+    assert!(!eval(&fx, "one").contains(BUILT));
+    let left = builds(&fx);
+    assert!(left.iter().any(|dir| dir.join("inputs").exists()));
+    assert_eq!(shared(&fx).len(), 1);
+}
+
 /// Knowing the hash of an input gives nobody its contents.
 #[test]
 fn another_project_needs_the_input_itself() {
@@ -191,6 +205,40 @@ fn a_collection_deletes_what_no_build_uses() {
     assert!(eval(&fx, "two").contains(BUILT));
     assert_success(&run(&fx, &["store", "gc"]));
     assert_eq!((builds(&fx).len(), shared(&fx).len(), rests()), (1, 1, 0));
+}
+
+/// It may use inputs that its build doesn't list in a way that this version knows.
+#[test]
+fn a_record_of_a_newer_version_keeps_every_input() {
+    let Some(fx) = fixture(LARGE) else { return };
+    fx.publish("hello", &hello_tree(), &fx.trusted);
+    let collect = || {
+        let mut command = fx.jdix();
+        let command = crate::sharing::collecting(&mut command).args(["build", ".#hello", "-v"]);
+        command.output().unwrap()
+    };
+    eval(&fx, "one");
+    assert_success(&collect());
+    let [dir] = &builds(&fx)[..] else { panic!() };
+    fs::remove_file(dir.join("inputs")).unwrap();
+    let records = fs::read_dir(fx.root.join("runtime")).unwrap();
+    let records = records.map(|entry| entry.unwrap().path());
+    let name = dir.file_name().unwrap().to_str().unwrap();
+    let record = records
+        .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+        .find(|path| fs::read_to_string(path).unwrap().contains(name))
+        .unwrap();
+    let known = fs::read(&record).unwrap();
+    fs::write(&record, "{\"form\":2}").unwrap();
+    let out = collect();
+    assert_success(&out);
+    let warned = stderr(&out);
+    assert!(warned.contains(&record.display().to_string()), "{warned}");
+    assert_eq!((builds(&fx).len(), shared(&fx).len()), (1, 1));
+    // This version knows that nothing lists the input.
+    fs::write(&record, known).unwrap();
+    assert_success(&collect());
+    assert_eq!((builds(&fx).len(), shared(&fx).len()), (1, 0));
 }
 
 /// A package that has the input too is built as before, from its own copy.

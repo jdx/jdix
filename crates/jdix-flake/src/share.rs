@@ -4,7 +4,8 @@
 //! A prefix names what it uses in a list beside it, before anything is looked up
 //! or written in the shared directory. Collection deletes only what no
 //! list names, and nothing at all while it can't read one. Only the holder of the
-//! [Runtime] writes there, so two builds never do at the same time.
+//! [Runtime] writes there, so two builds never do at the same time. A command that
+//! finds its result finished only reads there, without the [Runtime].
 use crate::realise::{KeptMarker, MARKER, Runtime, remove_tree};
 use crate::store::{DETACHED_PREFIX, prefixes, store_lock, tree_size};
 use crate::{Error, Reporter, Result};
@@ -237,9 +238,48 @@ pub(crate) fn verify(
     root: &Path,
     package: &LocalPackage,
     dir: &Path,
-) -> std::result::Result<Report, Refused> {
+) -> std::result::Result<(SharedObjects, Report), Refused> {
     let shared = provide(runtime, root, package, dir, true)?;
-    Ok(package.verify_beside(&shared, &dir.join("r"))?)
+    let report = package.verify_beside(&shared, &dir.join("r"))?;
+    Ok((shared, report))
+}
+
+/// [verify] for a process that holds the prefix, but not the [Runtime]. It writes
+/// nothing, and restores nothing: what is missing or different is an error. While the
+/// prefix is held, its list keeps what this found.
+pub(crate) fn verify_only(
+    root: &Path,
+    package: &LocalPackage,
+    dir: &Path,
+) -> std::result::Result<(SharedObjects, Report), Refused> {
+    let share = root.join(DIR);
+    if !is_ours(&share)? {
+        return Err(Error::msg("no shared files").into());
+    }
+    let shared = package.shared_objects(&share)?;
+    if list(dir)?.as_ref() != Some(&wanted(&shared)) {
+        return Err(Error::msg("the prefix uses other shared files").into());
+    }
+    if let Some((path, err)) = shared.check_only()?.first_key_value() {
+        return Err(Error::msg(format!("{path}: {err}")).into());
+    }
+    let report = package.verify_beside(&shared, &dir.join("r"))?;
+    Ok((shared, report))
+}
+
+/// The list for a prefix that uses `shared`.
+fn wanted(shared: &SharedObjects) -> List {
+    let objects = (shared.objects())
+        .map(|(object, path)| Entry {
+            name: name(path),
+            store_path: object.store_path.clone(),
+            nar_hash: object.nar_hash.clone(),
+        })
+        .collect();
+    List {
+        version: VERSION,
+        objects,
+    }
 }
 
 /// Undo what a failed [relocate] left in `dir`, which then has an empty prefix that
@@ -285,17 +325,7 @@ fn provide(
     jdix_relocate::check_reusable_prefix(&share)
         .map_err(|err| Refused::Unsupported(err.to_string()))?;
     let shared = package.shared_objects(&share)?;
-    let objects = (shared.objects())
-        .map(|(object, path)| Entry {
-            name: name(path),
-            store_path: object.store_path.clone(),
-            nar_hash: object.nar_hash.clone(),
-        })
-        .collect();
-    let wanted = List {
-        version: VERSION,
-        objects,
-    };
+    let wanted = wanted(&shared);
     // Collection reads the lists under the exclusive lock. From here on it leaves
     // these objects alone.
     let store = store_lock(root, FlockOperation::LockShared)?;

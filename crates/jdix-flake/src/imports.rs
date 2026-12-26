@@ -171,14 +171,20 @@ impl<'a> Imports<'a> {
         Ok(work)
     }
 
-    fn options<'o>(&'o self, runtime: &'o Runtime, go_proxy: &'o PublicGoProxy) -> PlanOptions<'o> {
+    /// With `shared` the large locked inputs are there, otherwise in the build's own store.
+    fn options<'o>(
+        &'o self,
+        runtime: &'o Runtime,
+        go_proxy: &'o PublicGoProxy,
+        shared: Option<&'o Path>,
+    ) -> PlanOptions<'o> {
         let mut options = PlanOptions::new()
             .with_public_go_proxy(go_proxy)
             .with_fixed_builders()
             .with_inputs(self.inputs)
             .with_fetches(self.fetches)
             .with_signed_store(&runtime.store);
-        if let Some(shared) = &self.shared {
+        if let Some(shared) = shared {
             options = options.with_shared_inputs(shared);
         }
         if let Some(cores) = self.session.settings.cores {
@@ -206,12 +212,16 @@ impl<'a> Imports<'a> {
         let pin = (saved.pin()).ok_or_else(|| Error::msg("invalid jdix receipt"))?;
         let receipt = LocalBuildReceipt::open(&receipt(&work, key), pin)?;
         let go_proxy = PublicGoProxy::undecided();
+        // An earlier version left large inputs with the build, and no list that would keep
+        // shared ones.
+        let shared = self.shared.as_deref();
+        let shared = shared.filter(|_| crate::shared_inputs::are_noted(&work));
         let snapshot = receipt.replay_source(
             &self.flake.snapshot,
             producer,
             &self.session.client.borrow(),
             BuildDirs::new(&work.join("store"), &work.join("builds")),
-            self.options(runtime, &go_proxy),
+            self.options(runtime, &go_proxy, shared),
         )?;
         self.finished(&receipt, &work);
         Ok(Some((work, (receipt.store_path().to_owned(), snapshot))))
@@ -248,7 +258,7 @@ impl<'a> Imports<'a> {
         )?;
         let go_proxy = PublicGoProxy::undecided();
         let options = self
-            .options(runtime, &go_proxy)
+            .options(runtime, &go_proxy, self.shared.as_deref())
             .with_earlier_builds(&earlier);
         let (store, build) = (work.join("store"), work.join("builds"));
         let name = crate::realise::short_name(&producer.drv_path);
