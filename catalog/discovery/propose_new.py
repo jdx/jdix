@@ -494,7 +494,7 @@ def body(report, before, after):
             "- A maintainer listed these tools. No job runs the packages.",
             "- Both platforms install the rows again on new machines. Another job works them out again from the "
             "nixpkgs release. If all of that and Buildkite pass, GitHub merges this. Otherwise it waits for a person.",
-            "- To stop it, close this pull request or turn off its auto-merge.",
+            "- To stop it, close this pull request.",
             "- The next scheduled publish installs the Apple Silicon rows once more and signs all of them.",
             "",
             "*Opened automatically by the Nix proposal workflow.*",

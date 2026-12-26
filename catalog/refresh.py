@@ -113,6 +113,10 @@ def capture(rows, dest):
                 (dest / name).write_bytes(data)
 
 
+# The GitHub app whose `final` check counts.
+BUILDKITE = 805657
+
+
 def cli_crates():
     """Directories of the workspace crates that the catalog CLI is built from."""
     output = subprocess.check_output(
@@ -167,7 +171,7 @@ def check_build(wait=0, listed=False):
         conclusions = [
             r["conclusion"]
             for r in checks["check_runs"]
-            if r["head_sha"] == sha and r["app"]["id"] == 805657 and r["name"] == "final"
+            if r["head_sha"] == sha and r["app"]["id"] == BUILDKITE and r["name"] == "final"
         ]
         if conclusions == ["success"]:
             return

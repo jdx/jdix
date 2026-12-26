@@ -99,7 +99,8 @@ New tools can also merge without a person reading each one. A maintainer
 opens one PR that merges itself if all of this holds:
 
 - The repository variable `NIX_NEW_TOOLS_MERGE` is `true`. It is unset by
-  default. Delete it to stop all further merges of this kind.
+  default. Delete it to stop later runs from merging. For a run that has
+  already started, also close its PR or cancel the run.
 - After the PR is open, Linux and Apple Silicon install its rows again on new
   machines, with the installer that main has then. Only the result that GitHub
   records for these jobs counts, never a file from a job that installed
@@ -111,7 +112,17 @@ opens one PR that merges itself if all of this holds:
   changes no file but `catalog/review.json`.
 - No more tools enter the index in 24 hours than the maximum below, including
   those merged by hand.
-- Buildkite passes on the PR.
+- Buildkite passes on the PR within 20 minutes.
+
+The run then merges at once. It never leaves an auto-merge armed. It waits for a
+running `nix-index` run to finish first, because publishing aborts when main moves. If a
+check fails, or the checks are over an hour old by then, the PR stays open for a
+person.
+
+The merge uses the workflow's own token, so GitHub starts no Actions workflow
+for that push to main. Buildkite builds such pushes too. `release-plz`, `perf` and
+`link-discussions` run at the next other push, and the daily `nix-index` run
+publishes the rows.
 
 ### How many tools a day
 
@@ -123,7 +134,7 @@ the numbers of the days before it.
 |---|---|---|
 | 25 | 3 days with merged lists | |
 | 100 | 5 days with merged lists | main and `verify-macos` install only changed rows and a sample; an unavailable package no longer stops publishing |
-| 250 | | a higher limit than 8,192 objects in `refresh.py`; the install jobs split over more machines |
+| 250 | | a higher limit than 8,192 objects in `refresh.py`; the install jobs split over more machines; more time for the `recheck` job |
 
 The days count only if none of these stop rules was hit:
 

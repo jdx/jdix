@@ -234,8 +234,12 @@ jobs:
       vars.NIX_NEW_TOOLS_MERGE == 'true' &&
       needs.propose.result == 'success' && needs.propose.outputs.number != ''
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # Up to 20 of these minutes can go to waiting for Buildkite.
+    timeout-minutes: 45
+    outputs:
+      until: ${{ steps.recheck.outputs.until }}
     permissions:
+      checks: read
       contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -243,7 +247,8 @@ jobs:
           ref: main
           persist-credentials: false
       - run: /usr/bin/python3 -c 'import cryptography' || sudo apt-get install -y python3-cryptography
-      - name: Work out the proposed rows again
+      - name: Work out the proposed rows again, then wait for Buildkite
+        id: recheck
         env:
           GH_TOKEN: ${{ github.token }}
           TOOLS: ${{ inputs.tools }}
@@ -262,16 +267,36 @@ jobs:
       needs.reinstall.result == 'success' && needs.recheck.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    # This job checks out nothing and holds no secret. Its token expires with
-    # the job, reaches only this repository and can't change workflows.
+    # Publishing aborts if main advances. In the group of the nix-index
+    # workflow, this waits for a running publish, and none starts meanwhile.
+    concurrency:
+      group: nix-index
+      cancel-in-progress: false
+      queue: max
+    # Main requires Buildkite's `final` and no review, so this token could
+    # write more than this merge. So the job checks out nothing, runs no code
+    # from the repository and holds no secret. The token expires with the job.
     permissions:
       contents: write
       pull-requests: write
     steps:
-      - name: Merge the listed tools once Buildkite passes
+      - name: Merge the listed tools now, or leave the pull request open
         env:
           GH_TOKEN: ${{ github.token }}
           NUMBER: ${{ needs.propose.outputs.number }}
           HEAD: ${{ needs.propose.outputs.head }}
-        # Main requires Buildkite's final check, and --auto waits for it.
-        run: gh pr merge "$NUMBER" --repo "$GITHUB_REPOSITORY" --auto --squash --match-head-commit "$HEAD"
+          UNTIL: ${{ needs.recheck.outputs.until }}
+          ENABLED: ${{ vars.NIX_NEW_TOOLS_MERGE }}
+        # Never --auto: an armed merge could happen much later, on old checks.
+        # GitHub refuses this merge if the pull request is closed, has another
+        # head or lacks Buildkite's final check.
+        run: |
+          if [[ $ENABLED != true ]]; then
+            echo "Merging new tools is switched off: the pull request stays open" >&2
+            exit 1
+          fi
+          if (($(date +%s) >= UNTIL)); then
+            echo "The checks are over an hour old: the pull request stays open" >&2
+            exit 1
+          fi
+          gh pr merge "$NUMBER" --repo "$GITHUB_REPOSITORY" --squash --match-head-commit "$HEAD"

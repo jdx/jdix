@@ -15,16 +15,21 @@ from pathlib import Path
 import re
 import sys
 from tempfile import TemporaryDirectory
+import time
 
 from catalog import rows
 from catalog.discovery import candidates, collect, listed
 from catalog.discovery.discover import SYSTEMS, require
 from catalog.discovery.release import RELEASE, package_hint, packages, release_inputs, store_paths
 from catalog.journal import github
+from catalog.refresh import BUILDKITE
 from tools.native_batches import CHECKER_PROGRAMS
 
 # An older release can hold versions with holes that are fixed by now.
 MAX_AGE = timedelta(days=30)
+# How long to wait for Buildkite, and how long the finished checks count.
+WAIT = 20 * 60
+VALID = 60 * 60
 
 
 def before(now):
@@ -54,6 +59,20 @@ def only_rows(head, review):
     require(files == [("catalog/review.json", "modified")], "it changes other files than the approved rows")
     content = base64.b64decode(github(f"contents/catalog/review.json?ref={head}")["content"])
     require(json.loads(content) == json.loads(review), "its rows are not the ones that were checked")
+
+
+def passed(head, wait=WAIT):
+    """Wait for Buildkite's final check on exactly this commit."""
+    deadline = time.monotonic() + wait
+    while True:
+        runs = github(f"commits/{head}/check-runs?check_name=final&filter=latest")["check_runs"]
+        conclusions = [run["conclusion"] for run in runs
+                       if run["head_sha"] == head and run["app"]["id"] == BUILDKITE and run["name"] == "final"]
+        if conclusions == ["success"]:
+            return
+        require(conclusions in ([], [None]), "Buildkite did not pass")
+        require(time.monotonic() < deadline, "Buildkite did not finish in time")
+        time.sleep(30)
 
 
 def rederive(root, release, wanted, now):
@@ -103,7 +122,10 @@ def main(cli):
         bundle = Path(temp)
         (bundle / "review.json").write_text(os.environ["REVIEW"])
         check(cli, bundle, os.environ["RELEASE"], wanted, datetime.now(timezone.utc))
-    print("These rows may merge once both fresh installations and Buildkite pass:", " ".join(wanted))
+    passed(os.environ["HEAD"])
+    with open(os.environ["GITHUB_OUTPUT"], "a") as stream:
+        print(f"until={int(time.time()) + VALID}", file=stream)
+    print("These rows may merge once both fresh installations pass:", " ".join(wanted))
 
 
 if __name__ == "__main__":

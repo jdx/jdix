@@ -5,7 +5,9 @@ from datetime import datetime, timezone
 import json
 from pathlib import Path
 import re
+import subprocess
 from tempfile import TemporaryDirectory
+import time
 import unittest
 from unittest.mock import patch
 
@@ -100,6 +102,23 @@ class Limit(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.limited(wanted, {f"hand{i}" for i in range(6)}, {f"gone{i}" for i in range(9)})
 
+    def test_buildkite_must_pass_on_this_commit_in_time(self):
+        head = "a" * 40
+
+        def run(conclusion, app=merge.BUILDKITE, sha=head):
+            return dict(check_runs=[dict(name="final", head_sha=sha, app=dict(id=app), conclusion=conclusion)])
+
+        with patch.object(merge.time, "sleep") as sleep:
+            with patch.object(merge, "github", side_effect=[dict(check_runs=[]), run(None), run("success")]):
+                merge.passed(head)
+            self.assertEqual(sleep.call_count, 2)
+            for bad in ("failure", "cancelled", "skipped"):
+                with patch.object(merge, "github", return_value=run(bad)), self.assertRaisesRegex(ValueError, "did not pass"):
+                    merge.passed(head)
+            for foreign in (run("success", app=1), run("success", sha="b" * 40), run(None)):
+                with patch.object(merge, "github", return_value=foreign), self.assertRaisesRegex(ValueError, "in time"):
+                    merge.passed(head, 0)
+
     def test_the_merged_commit_has_only_the_checked_rows(self):
         head, review = "a" * 40, '{"root": 1}'
         content = dict(content=base64.b64encode(b'{\n  "root": 1\n}\n').decode())
@@ -160,9 +179,34 @@ class Jobs(unittest.TestCase):
             self.assertIn(part, condition)
         self.assertNotIn("||", condition)
         self.assertIn("permissions:\n      contents: write\n      pull-requests: write\n    steps:", job)
-        for word in ("secrets.", "environment:", "uses:", "outputs.release", "verify"):
-            self.assertNotIn(word, job)
-        self.assertIn('--auto --squash --match-head-commit "$HEAD"', job)
+        for word in ("secrets.", "environment:", "uses:", "outputs.release", "verify", " --auto", "--admin"):
+            self.assertNotIn(word, job.replace("Never --auto", ""))
+        self.assertIn('--squash --match-head-commit "$HEAD"', job)
+        # The lock of the publishing workflow, so no publish runs meanwhile.
+        lock = "concurrency:\n{0}  group: nix-index\n{0}  cancel-in-progress: false\n"
+        self.assertIn(lock.format("    "), job)
+        self.assertIn("\n" + lock.format(""), (ROOT / ".github/workflows/nix-index.yml").read_text())
+
+    def test_the_merge_step_stops_when_switched_off_or_late(self):
+        job = self.job("nix-propose.yml", "merge")
+        script = "\n".join(line[10:] for line in job.split("        run: |\n")[1].splitlines())
+        with TemporaryDirectory() as temp:
+            gh = Path(temp, "gh")
+            gh.write_text('#!/bin/sh\necho "$@" >"$(dirname "$0")/called"\n')
+            gh.chmod(0o700)
+
+            def run(enabled, until):
+                Path(temp, "called").unlink(missing_ok=True)
+                result = subprocess.run(["bash", "-e", "-c", script], capture_output=True, text=True, env=dict(
+                    PATH=f"{temp}:/usr/bin:/bin", ENABLED=enabled, UNTIL=until, NUMBER="7", HEAD="a" * 40, GITHUB_REPOSITORY="o/r"))
+                called = Path(temp, "called")
+                return result.returncode, called.read_text().strip() if called.exists() else None
+
+            later = str(int(time.time()) + 100)
+            self.assertEqual(run("true", later), (0, "pr merge 7 --repo o/r --squash --match-head-commit " + "a" * 40))
+            for enabled, until in (("", later), ("false", later), ("true", "1"), ("true", "")):
+                with self.subTest(enabled=enabled, until=until):
+                    self.assertEqual(run(enabled, until), (1, None))
 
     def test_nothing_from_an_installing_job_reaches_the_decision(self):
         for name in ("reinstall", "recheck"):
@@ -170,9 +214,9 @@ class Jobs(unittest.TestCase):
             condition = " ".join(job.split("runs-on")[0].split())
             for part in ("needs: propose", "inputs.tools != ''", "vars.NIX_NEW_TOOLS_MERGE == 'true'"):
                 self.assertIn(part, condition)
-            self.assertIn("permissions:\n      contents: read\n    steps:", job)
+            self.assertRegex(job, r"permissions:\n(      checks: read\n)?      contents: read\n    steps:")
             for word in ("secrets.", "environment:", "artifact:", "actions/upload", "actions/download", "gh api",
-                         "needs.verify", "needs.collect", "continue-on-error", "outputs:"):
+                         "needs.verify", "needs.collect", "continue-on-error"):
                 self.assertNotIn(word, job)
             self.assertIn("ref: main\n", job)
         self.assertIn("runner: [ubuntu-latest, xcode-27]", self.job("nix-propose.yml", "reinstall"))
