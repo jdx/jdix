@@ -350,6 +350,90 @@ fn a_missing_file_in_the_project_is_skipped() {
     }
 }
 
+/// Whoever can add files to the directory behind a link can add the missing one.
+#[test]
+fn the_directory_of_a_missing_file_behind_a_link_is_looked_at() {
+    let p = Project::new();
+    let way = p.base.join("way");
+    let away = way.join("away");
+    fs::create_dir_all(&away).unwrap();
+    let conf = p.root.join("conf");
+    fs::create_dir(&conf).unwrap();
+    for dir in [&p.base, &way, &away, &conf] {
+        mode(dir, 0o755);
+    }
+    symlink("away", way.join("hop")).unwrap();
+    symlink(&conf, way.join("back")).unwrap();
+    let link = p.root.join("sub/link");
+    let me = p.me.uid;
+    let root_owns = |mode| (0, 0, mode);
+    let check = |file: &str, other: &[(&Path, (u32, u32, u32))]| {
+        let other = other
+            .iter()
+            .map(|(path, as_if)| (path.to_path_buf(), *as_if));
+        let accounts = Pretend {
+            me: p.me,
+            other: other.collect(),
+        };
+        Check::new(accounts, &p.root).run(None, [file])
+    };
+    for target in [
+        away.clone(),
+        way.join("hop"),
+        way.join("back"),
+        "../../way/away".into(),
+    ] {
+        symlink(&target, &link).unwrap();
+        let last = if target.ends_with("back") {
+            &conf
+        } else {
+            &away
+        };
+        for file in ["sub/link/none", "sub/link/none/none"] {
+            // The user's own directories, or root's.
+            assert_eq!(check(file, &[]), Ok(()), "{target:?}");
+            assert_eq!(check(file, &[(&way, root_owns(0o040_755))]), Ok(()));
+            if last == &away {
+                assert_eq!(check(file, &[(&away, root_owns(0o040_555))]), Ok(()));
+            }
+            for dir in [&way, last] {
+                for as_if in [
+                    (other(), 0, 0o040_755),
+                    (me, other(), 0o040_775),
+                    (me, other(), 0o041_775),
+                    (me, 0, 0o040_777),
+                    (me, 0, 0o041_777),
+                    root_owns(0o041_777),
+                ] {
+                    let err = check(file, &[(dir, as_if)]).unwrap_err();
+                    assert_eq!(err.path(), dir, "{target:?} {as_if:?}");
+                }
+            }
+        }
+        // One that is there can be in a sticky directory, but not belong to root.
+        let there = last.join("there");
+        fs::write(&there, "").unwrap();
+        mode(&there, 0o644);
+        let sticky = [(way.as_path(), root_owns(0o041_777))];
+        assert_eq!(check("sub/link/there", &sticky), Ok(()));
+        if me != 0 {
+            assert!(check("sub/link/there", &[(&there, root_owns(0o100_644))]).is_err());
+        }
+        fs::remove_file(&there).unwrap();
+        fs::remove_file(&link).unwrap();
+    }
+    // The directory above the project.
+    symlink("../..", &link).unwrap();
+    assert_eq!(check("sub/link/none", &[]), Ok(()));
+    let err = check("sub/link/none", &[(&p.base, root_owns(0o041_777))]);
+    assert_eq!(err.unwrap_err().path(), p.base);
+    // On the way only, it is no more looked at than for the project itself.
+    fs::remove_file(&link).unwrap();
+    symlink("../../way/away", &link).unwrap();
+    let above = [(p.base.as_path(), root_owns(0o041_777))];
+    assert_eq!(check("sub/link/none", &above), Ok(()));
+}
+
 /// Another account may be able to create what such a link leads to.
 #[test]
 fn a_link_to_a_missing_file_elsewhere_is_refused() {

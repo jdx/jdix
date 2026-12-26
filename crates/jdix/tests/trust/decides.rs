@@ -522,6 +522,30 @@ fn a_link_to_a_missing_file_in_the_project_is_no_reason() {
     ran(&fx, &trees[1], false, "the main worktree");
 }
 
+/// A `.config` that Git doesn't track is still read, so the directory behind it
+/// counts, also without a file in it.
+#[test]
+fn the_directory_behind_a_link_is_looked_at() {
+    let fx = project();
+    for args in [&["init", "-q"][..], &["add", "-A"]] {
+        let out = fx.command("git").args(args).output().unwrap();
+        assert_success(&out);
+    }
+    let conf = fx.flake.with_file_name("conf");
+    fs::create_dir(&conf).unwrap();
+    std::os::unix::fs::symlink(&conf, fx.flake.join(".config")).unwrap();
+    for (bits, runs) in [(0o755, true), (0o1777, false), (0o777, false)] {
+        mode(&conf, bits);
+        for args in ["env --hook", "dev -- /usr/bin/env"] {
+            let out = run_in(&fx, Ci, args, None).unwrap();
+            assert_eq!(out.code == "0", runs, "{bits:o} {args}: {}", out.err);
+            let why = format!("other accounts can write to {}", conf.display());
+            assert_eq!(out.err.contains(&why), !runs, "{}", out.err);
+            assert_eq!(answer(&fx), None);
+        }
+    }
+}
+
 fn refuses_git_files(fx: &Fixture, git: &std::path::Path) {
     for name in ["HEAD", "index"] {
         mode(&git.join(name), 0o666);
