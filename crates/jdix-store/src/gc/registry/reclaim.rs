@@ -71,8 +71,9 @@ impl Registry {
     /// outputs, such as the system store: if there is something to remove, its
     /// first run also hashes each kept signed object once, which can take
     /// long in a large store. Later runs hash only what changed since, also
-    /// after a run that was interrupted. Private stores without local
-    /// outputs never pay this. Success is no integrity check of retained
+    /// after a run that was interrupted, and each output that a version up
+    /// to 1.7.0 left at the path of a removed signed object. Private stores
+    /// without local outputs never pay this. Success is no integrity check of retained
     /// trees: see [Self::objects]. An object it could otherwise remove, or
     /// whose root fails its check, is walked first. If it has any node
     /// another user owns, or a directory this user cannot search, it is

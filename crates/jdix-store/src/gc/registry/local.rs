@@ -627,4 +627,13 @@ mod tests {
         fs::remove_file(temp.path().join("link")).unwrap();
         assert!(references(temp.path(), &[&object]).unwrap().is_empty());
     }
+
+    #[test]
+    fn only_the_system_store_can_hold_outputs_without_any_record() {
+        assert!(possible(Path::new("/nix/store")).unwrap());
+        let temp = tempfile::tempdir().unwrap();
+        assert!(!possible(temp.path()).unwrap());
+        fs::create_dir_all(temp.path().join(super::super::DIRECTORY).join(DIRECTORY)).unwrap();
+        assert!(possible(temp.path()).unwrap());
+    }
 }
