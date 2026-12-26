@@ -1,0 +1,370 @@
+//! Local outputs at the path of a signed object that was removed before.
+use super::*;
+
+const LONE: &str = "/nix/store/22222222222222222222222222222222-lone";
+const TOP: &str = "/nix/store/33333333333333333333333333333333-top";
+const REGISTRY: &str = ".mise-pkg-roots-v1";
+
+struct Fixture {
+    temp: tempfile::TempDir,
+    registry: Registry,
+    caches: Vec<(&'static str, Cache)>,
+}
+
+impl Fixture {
+    /// [ROOT] refers to [DEP], and nothing to [LONE].
+    fn new() -> Self {
+        Self::with(&nar(&["(", "type", "regular", "contents", "data", ")"]))
+    }
+
+    /// With `bytes` as the archive of each object.
+    fn with(bytes: &[u8]) -> Self {
+        let temp = tempfile::tempdir().unwrap();
+        let registry = Registry::initialize(&temp.path().join("store")).unwrap();
+        let fixture = Self {
+            temp,
+            registry,
+            caches: vec![
+                (ROOT, Cache::signed(ROOT, DEP, bytes, bytes)),
+                (DEP, Cache::signed(DEP, "", bytes, bytes)),
+                (LONE, Cache::signed(LONE, "", bytes, bytes)),
+            ],
+        };
+        fixture.install(ROOT);
+        fixture.install(LONE);
+        fixture
+    }
+
+    fn install(&self, path: &str) -> Object {
+        let fetch = |key: &str| {
+            let info = |path: &str| key.starts_with(&path[PREFIX.len()..][..32]);
+            let found = self.caches.iter().find(|(path, _)| info(path));
+            Ok(found.unwrap_or(&self.caches[0]).1.fetch(key))
+        };
+        let client = &self.caches[0].1.client;
+        let guard = self.registry.install(client, path, fetch).unwrap();
+        guard.root().clone()
+    }
+
+    fn store(&self) -> std::path::PathBuf {
+        self.temp.path().join("store")
+    }
+
+    fn proof(&self, path: &str) -> std::path::PathBuf {
+        let hash = &path[PREFIX.len()..][..32];
+        let proofs = self.store().join(REGISTRY).join("narinfo-v1");
+        proofs.join(format!("{hash}.narinfo"))
+    }
+
+    fn build(&self, path: &str, contents: &str) -> String {
+        let bytes = nar(&["(", "type", "regular", "contents", contents, ")"]);
+        let hash = nix_hash(&Sha256::digest(&bytes).into());
+        let expected = (bytes.len() as u64, hash.as_str());
+        import_verbatim(&self.store(), || Ok(()), path, expected, &[], &bytes[..]).unwrap();
+        hash
+    }
+
+    /// Build as up to 1.7.0, which kept the old proof and recorded nothing.
+    fn build_before(&self, path: &str, contents: &str) -> String {
+        let proof = fs::read(self.proof(path)).unwrap();
+        let hash = self.build(path, contents);
+        assert!(!self.proof(path).exists());
+        fs::write(self.proof(path), proof).unwrap();
+        fs::set_permissions(self.proof(path), fs::Permissions::from_mode(0o600)).unwrap();
+        let records = self.store().join(REGISTRY).join("local-v1");
+        let hash_part = &path[PREFIX.len()..][..32];
+        fs::remove_file(records.join(format!("{hash_part}.local"))).unwrap();
+        hash
+    }
+
+    fn reclaim(&self, now: u64, grace: u64, limit: usize) -> io::Result<usize> {
+        let client = &self.caches[0].1.client;
+        let done = self
+            .registry
+            .reclaim(client, now, grace, limit, || Ok(vec![]))?;
+        Ok(done.objects)
+    }
+
+    fn there(&self) -> Vec<&'static str> {
+        let all = [ROOT, DEP, LONE, TOP].into_iter();
+        all.filter(|path| self.store().join(&path[PREFIX.len()..]).exists())
+            .collect()
+    }
+
+    fn remove_root(&self) {
+        assert_eq!(self.reclaim(100, 0, 1).unwrap(), 1);
+        assert_eq!(self.there(), [DEP, LONE]);
+        assert!(self.proof(ROOT).exists());
+    }
+}
+
+#[test]
+fn an_output_at_the_path_of_a_removed_object_keeps_what_it_needs() {
+    let f = Fixture::new();
+    f.remove_root();
+    let hash = f.build(ROOT, LONE);
+    // The old proof is gone, and what it refers to doesn't count.
+    assert!(!f.proof(ROOT).exists());
+    let object = f.registry.local(ROOT).unwrap().unwrap();
+    assert_eq!(
+        (&object.nar_hash, &object.references[..]),
+        (&hash, &[LONE.to_owned()][..])
+    );
+    let lease = f.registry.lease(&object).unwrap();
+    assert_eq!(f.reclaim(101, 0, 10).unwrap(), 1);
+    assert_eq!(f.there(), [ROOT, LONE]);
+    // Nothing needs them any more.
+    drop(lease);
+    assert_eq!(f.reclaim(102, 0, 10).unwrap(), 2);
+    assert!(f.there().is_empty());
+    // The signed object can come back, and counts again.
+    f.install(ROOT);
+    assert!(f.proof(ROOT).exists());
+    let _lease = f.registry.lease(&f.install(ROOT)).unwrap();
+    assert_eq!(f.reclaim(103, 0, 10).unwrap(), 0);
+    assert_eq!(f.there(), [ROOT, DEP]);
+}
+
+#[test]
+fn an_output_from_before_keeps_what_it_needs() {
+    for how in ["pin", "lease", "grace", "limit"] {
+        let f = Fixture::new();
+        let signed = f.install(ROOT);
+        let grace = if how == "grace" { 10 } else { 0 };
+        if how == "grace" {
+            // The others are old enough to go, the new output isn't.
+            assert_eq!(f.reclaim(90, grace, 10).unwrap(), 0);
+        }
+        assert_eq!(f.reclaim(100, grace, 1).unwrap(), 1);
+        assert_eq!(f.there(), [DEP, LONE], "{how}");
+        f.build_before(ROOT, LONE);
+        let mut lease = None;
+        match how {
+            "pin" => {
+                f.build(TOP, ROOT);
+                let top = f.registry.local(TOP).unwrap().unwrap();
+                f.registry.pin(&top).unwrap();
+            }
+            "lease" => lease = Some(f.registry.lease(&signed).unwrap()),
+            _ => {}
+        }
+        for now in [101, 102, 103] {
+            let limit = if how == "limit" { 1 } else { 10 };
+            let done = f.reclaim(now, grace, limit);
+            if how == "limit" {
+                // Nothing keeps the output, so its own check fails, as before.
+                let error = done.unwrap_err();
+                assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{error}");
+            } else {
+                assert_eq!(done.unwrap(), 0, "{how}");
+            }
+            let there = f.there();
+            assert!(there.contains(&ROOT), "{how}");
+            assert!(there.contains(&LONE), "{how}");
+        }
+        drop(lease);
+    }
+}
+
+#[test]
+fn another_import_of_an_output_from_before_records_it() {
+    let f = Fixture::new();
+    f.remove_root();
+    f.build_before(ROOT, LONE);
+    assert!(f.registry.local(ROOT).unwrap().is_none());
+    f.build(ROOT, LONE);
+    assert!(!f.proof(ROOT).exists());
+    let object = f.registry.local(ROOT).unwrap().unwrap();
+    let _lease = f.registry.lease(&object).unwrap();
+    assert_eq!(f.reclaim(101, 0, 10).unwrap(), 1);
+    assert_eq!(f.there(), [ROOT, LONE]);
+}
+
+#[test]
+fn a_proof_of_the_same_contents_stays() {
+    let f = Fixture::new();
+    f.remove_root();
+    f.build(ROOT, "data");
+    assert!(f.proof(ROOT).exists());
+    let _lease = f.registry.lease(&f.install(ROOT)).unwrap();
+    assert_eq!(f.reclaim(101, 0, 10).unwrap(), 1);
+    assert_eq!(f.there(), [ROOT, DEP]);
+}
+
+#[test]
+fn a_proof_stays_while_a_removal_is_unfinished() {
+    let f = Fixture::new();
+    f.remove_root();
+    let journal = f.store().join(REGISTRY).join("reclaim-v1");
+    fs::DirBuilder::new().mode(0o700).create(&journal).unwrap();
+    f.build(ROOT, LONE);
+    assert!(f.proof(ROOT).exists());
+    // The output isn't recorded, but its contents tell.
+    f.build(TOP, ROOT);
+    let _lease = f.registry.lease(&f.registry.local(TOP).unwrap().unwrap());
+    assert_eq!(f.reclaim(101, 0, 10).unwrap(), 0);
+    assert_eq!(f.there(), [ROOT, DEP, LONE, TOP]);
+}
+
+#[test]
+fn only_stores_with_local_outputs_check_what_is_kept_and_only_once() {
+    use crate::store::fingerprint::FULL;
+    let f = Fixture::new();
+    let _lease = f.registry.lease(&f.install(ROOT)).unwrap();
+    FULL.set(0);
+    f.registry
+        .reclaim(&f.caches[0].1.client, 1, 10, 10, || Ok(vec![]))
+        .unwrap();
+    assert_eq!(FULL.get(), 0);
+    f.build(TOP, "top");
+    FULL.set(0);
+    assert_eq!(f.reclaim(2, 10, 10).unwrap(), 0);
+    assert_eq!(FULL.get(), 3);
+    assert_eq!(f.reclaim(3, 10, 10).unwrap(), 0);
+    assert_eq!(FULL.get(), 3);
+}
+
+#[test]
+fn a_root_for_the_old_contents_is_named() {
+    let f = Fixture::new();
+    let signed = f.install(ROOT);
+    f.remove_root();
+    let lease = f.registry.lease(&signed).err();
+    assert_eq!(lease.map(|e| e.kind()), Some(io::ErrorKind::NotFound));
+
+    // A lease that started while the old proof was still there.
+    let f = Fixture::new();
+    f.remove_root();
+    f.build_before(ROOT, LONE);
+    let lease = f.registry.lease(&signed).unwrap();
+    f.build(ROOT, LONE);
+    let error = f.reclaim(101, 0, 10).unwrap_err().to_string();
+    assert!(error.contains(&format!("a lease holds {ROOT} ")), "{error}");
+    assert!(error.contains("End the program"), "{error}");
+    assert_eq!(f.there(), [ROOT, DEP, LONE]);
+    drop(lease);
+    assert_eq!(f.reclaim(102, 0, 10).unwrap(), 3);
+
+    // A pinned object that was deleted by hand.
+    let f = Fixture::new();
+    f.registry.pin(&signed).unwrap();
+    let entry = f.store().join(NAME);
+    fs::remove_file(&entry).unwrap();
+    f.build(ROOT, LONE);
+    let error = f.reclaim(101, 0, 10).unwrap_err().to_string();
+    assert!(error.contains(&format!("a pin holds {ROOT} ")), "{error}");
+    let fix = format!("delete {} and install", entry.display());
+    assert!(error.contains(&fix), "{error}");
+    assert_eq!(f.there(), [ROOT, DEP, LONE]);
+    // What it says helps.
+    fs::remove_file(&entry).unwrap();
+    f.install(ROOT);
+    assert_eq!(f.reclaim(102, 0, 10).unwrap(), 1);
+    assert_eq!(f.there(), [ROOT, DEP]);
+}
+
+#[test]
+fn a_kept_file_that_cannot_be_read_is_named() {
+    if rustix::process::geteuid().is_root() {
+        return;
+    }
+    let f = Fixture::with(&tree("bin", "bin"));
+    f.build(TOP, "top");
+    let _lease = f.registry.lease(&f.install(ROOT)).unwrap();
+    let mut file = f.store().join(NAME);
+    while file.is_dir() {
+        file = fs::read_dir(&file).unwrap().next().unwrap().unwrap().path();
+    }
+    let mode = fs::metadata(&file).unwrap().permissions();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o000)).unwrap();
+    let error = f.reclaim(101, 0, 10).unwrap_err().to_string();
+    assert!(error.contains(&file.display().to_string()), "{error}");
+    assert!(error.contains("Make it readable"), "{error}");
+    assert_eq!(f.there(), [ROOT, DEP, LONE, TOP]);
+    fs::set_permissions(&file, mode).unwrap();
+    assert_eq!(f.reclaim(102, 0, 10).unwrap(), 2);
+    assert_eq!(f.there(), [ROOT, DEP]);
+}
+
+#[test]
+fn an_interrupted_cleanup_keeps_what_it_checked() {
+    use crate::store::fingerprint::FULL;
+    if rustix::process::geteuid().is_root() {
+        return;
+    }
+    let f = Fixture::with(&tree("bin", "bin"));
+    f.build(TOP, "top");
+    let objects = [f.install(ROOT), f.install(LONE)];
+    let _leases = objects.each_ref().map(|o| f.registry.lease(o).unwrap());
+    // The last of the three can't be read, which stops the first cleanup.
+    let file = f.store().join(&LONE[PREFIX.len()..]).join("bin");
+    let mode = fs::metadata(&file).unwrap().permissions();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o000)).unwrap();
+    FULL.set(0);
+    f.reclaim(101, 0, 10).unwrap_err();
+    assert_eq!(FULL.get(), 3);
+    fs::set_permissions(&file, mode).unwrap();
+    FULL.set(0);
+    assert_eq!(f.reclaim(102, 0, 10).unwrap(), 1);
+    assert_eq!(FULL.get(), 1);
+}
+
+#[test]
+fn a_store_that_is_not_admitted_gets_no_fingerprints() {
+    let f = Fixture::new();
+    f.build(TOP, "top");
+    let _lease = f.registry.lease(&f.install(ROOT)).unwrap();
+    let client = &f.caches[0].1.client;
+    let state = f.temp.path().join(".mise-pkg-state-store/fingerprints-v1");
+    let saved = || fs::read_dir(&state).map_or(0, Iterator::count);
+    let before = saved();
+    let objects = f.registry.objects(client).unwrap();
+    let entries: Vec<_> = objects
+        .iter()
+        .map(|object| Entry {
+            object,
+            unreferenced_since: None,
+        })
+        .collect();
+    crate::system::ADMITTED.set(Some(0));
+    let plan = f.registry.plan(&inventory(&entries), 1, 0);
+    crate::system::ADMITTED.set(None);
+    assert_eq!(plan.unwrap().candidate_order().ordered.len(), 2);
+    assert_eq!(saved(), before);
+    f.registry.plan(&inventory(&entries), 1, 0).unwrap();
+    assert_eq!(saved(), before + 3);
+}
+
+#[test]
+fn an_object_that_hides_its_files_keeps_everything_and_is_listed() {
+    if rustix::process::geteuid().is_root() {
+        return;
+    }
+    // Another directory, so that the root itself is sound.
+    let file = |name| {
+        let node = ["(", "type", "regular", "contents", "data", ")"];
+        [&["entry", "(", "name", name, "node"], &node[..], &[")"]].concat()
+    };
+    let mut tokens = vec!["(", "type", "directory", "entry", "(", "name", "d", "node"];
+    tokens.extend(["(", "type", "directory"]);
+    tokens.extend(file("f"));
+    tokens.extend([")", ")", ")"]);
+    let f = Fixture::with(&nar(&tokens));
+    f.build(TOP, "top");
+    let _lease = f.registry.lease(&f.install(ROOT)).unwrap();
+    let hidden = f.store().join(NAME).join("d");
+    let run = |now| {
+        let client = &f.caches[0].1.client;
+        f.registry
+            .reclaim(client, now, 0, 10, || Ok(vec![]))
+            .unwrap()
+    };
+    fs::set_permissions(&hidden, fs::Permissions::from_mode(0o000)).unwrap();
+    let done = run(101);
+    assert_eq!((done.objects, done.unverifiable), (0, vec![ROOT.into()]));
+    assert_eq!(f.there(), [ROOT, DEP, LONE, TOP]);
+    fs::set_permissions(&hidden, fs::Permissions::from_mode(0o555)).unwrap();
+    let done = run(102);
+    assert_eq!((done.objects, done.unverifiable), (2, vec![]));
+    assert_eq!(f.there(), [ROOT, DEP]);
+}
