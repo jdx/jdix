@@ -95,13 +95,15 @@ pub(super) fn format(bytes: &[u8]) -> Option<Format> {
     None
 }
 
-/// Rewrites with `rewrite` each string that holds a store reference, and
-/// returns whether any changed. Refuses, with nothing changed, a file that
+/// Rewrites each string that holds a store reference with `rewrite`, and the
+/// ELF program of a launcher with `rewrite_program`. Returns whether any
+/// changed. Refuses, with nothing changed, a file that
 /// does not parse as a whole or has a reference anywhere else.
 pub(super) fn rewrite(
     bytes: &mut [u8],
     format: Format,
     mut rewrite: impl FnMut(&mut [u8]) -> io::Result<bool>,
+    mut rewrite_program: impl FnMut(&mut [u8]) -> io::Result<bool>,
 ) -> io::Result<bool> {
     let strings = match format {
         Format::Object => object(bytes)?,
@@ -138,7 +140,12 @@ pub(super) fn rewrite(
                 continue;
             }
             originals.push((string.start, bytes[string.clone()].to_vec()));
-            changed |= rewrite(&mut bytes[string])?;
+            changed |= match format {
+                Format::LaunchInfo(program) if string.start == program => {
+                    rewrite_program(&mut bytes[string])?
+                }
+                _ => rewrite(&mut bytes[string])?,
+            };
         }
         if let (true, Format::LaunchInfo(program)) = (changed, format)
             && bytes[program..].starts_with(ELF)

@@ -825,6 +825,52 @@ fn relocates_the_program_of_a_launcher_like_a_file_of_its_own() {
 }
 
 #[test]
+fn a_launcher_gets_the_rules_for_strings_in_programs() {
+    let (store, short) = fixture();
+    let path = &store.store_path;
+    // No room for the start of the object's name.
+    let long = format!("/tmp/{}", "p".repeat(38));
+    let long = Paths::new(Path::new(&long), std::slice::from_ref(&store)).unwrap();
+    let program = |text: &str| {
+        let mut bytes = support::elf("/lib/ld.so", "");
+        let at = bytes.len();
+        bytes.extend(text.as_bytes());
+        let size = (bytes.len() as u64).to_le_bytes();
+        bytes[96..104].copy_from_slice(&size);
+        bytes[104..112].copy_from_slice(&size);
+        (bytes, at)
+    };
+    let rewrite = |mut bytes: Vec<u8>, paths: &Paths| {
+        binary::rewrite(&mut bytes, paths, &mut Report::default())
+            .map(|_| bytes)
+            .map_err(|error| error.to_string())
+    };
+    // A path in two constants of 16 bytes, the second of which overlaps.
+    let whole = format!("{path}/lib");
+    let (split, at) = program(&format!("{}{}", &whole[..48], &whole[whole.len() - 16..]));
+    let new = rewrite(split.clone(), &short).unwrap();
+    let local = short.object(path).unwrap().1;
+    assert_eq!(&new[at..at + 48], &local[..48]);
+    // `lea rdi, [rip + ...]` of the name's start in the path.
+    let (mut shared, at) = program(&format!("{path}\0"));
+    shared[0x240..0x243].copy_from_slice(&[0x48, 0x8d, 0x3d]);
+    let distance = (at + 43 - (0x240 + 7)) as u32;
+    shared[0x243..0x247].copy_from_slice(&distance.to_le_bytes());
+    let error = rewrite(shared.clone(), &long).unwrap_err();
+    assert!(error.contains("shares the end of"), "{error}");
+
+    for start in [b"a104".to_vec(), format!("sh\n{path}/bin\0\n").into_bytes()] {
+        for program in [&split, &shared] {
+            for paths in [&short, &long] {
+                let launcher = [start.as_slice(), program].concat();
+                let new = rewrite(launcher, paths).map(|new| new[start.len()..].to_vec());
+                assert_eq!(new, rewrite(program.clone(), paths));
+            }
+        }
+    }
+}
+
+#[test]
 fn refuses_programs_after_anything_but_an_identifier() {
     let (store, paths) = fixture();
     let refused = |bytes: &[u8]| {
@@ -954,11 +1000,12 @@ fn renaming_the_store_changes_compiled_ocaml_files() {
 proptest! {
     #[test]
     fn fuzz_damaged_compiled_ocaml_files_never_panic_or_resize(
-        file in 0..18usize,
+        file in any::<prop::sample::Index>(),
         damage in proptest::collection::vec((any::<prop::sample::Index>(), any::<u8>()), 1..6),
     ) {
         let (store, paths) = fixture();
-        let (_, mut bytes) = files(&store.store_path).swap_remove(file);
+        let mut files = files(&store.store_path);
+        let (_, mut bytes) = files.swap_remove(file.index(files.len()));
         for (at, byte) in damage {
             let at = at.index(bytes.len());
             bytes[at] = byte;
