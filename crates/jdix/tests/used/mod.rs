@@ -370,7 +370,7 @@ fn a_directory_that_jdix_did_not_make_is_only_counted() {
         let (_, err) = gc(&fx, options);
         let local = fx.root.join("local");
         let said = format!(
-            "keeping 1 directory in {} that jdix did not make or cannot read, ",
+            "keeping 1 directory in {} that jdix can't identify, ",
             local.display()
         );
         assert!(err.lines().last().unwrap().starts_with(&said), "{err}");
@@ -588,12 +588,9 @@ fn old_builds_go_without_a_command_for_it() {
     assert_eq!(text(&build(&fx)), "first\n");
 }
 
-/// Whether its inputs are built or, as here the second time, only its
-/// environment is opened again.
-#[test]
-fn a_development_shell_notes_each_use() {
-    let Some(fx) = fixture(COPY) else { return };
-    // A shell with an input that no cache has.
+/// A project with a development shell that has an input that no cache has.
+fn shell_fixture() -> Option<Fixture> {
+    let fx = fixture(COPY)?;
     let flake = fx.flake.join("flake.nix");
     let dev = "      dev = mk \"dev-${hello.name}\" { inherit stdenv local; };\n      fail = mk";
     let nix = fs::read_to_string(&flake).unwrap();
@@ -603,21 +600,223 @@ fn a_development_shell_notes_each_use() {
         1,
     );
     fs::write(&flake, nix).unwrap();
-    let shell = || {
-        let mut command = fx.shim();
-        command.args(["develop", ".#dev", "-c", "/usr/bin/env"]);
-        command.output().unwrap()
-    };
-    // The fixture's shell is no Bash, so what comes after the inputs fails.
-    assert!(!shell().status.success());
-    let work = works(&fx).remove(0);
-    let note = notes(&work).remove(0);
-    age(&note);
+    Some(fx)
+}
+
+/// Run `args` in the shell.
+fn in_shell(fx: &Fixture, options: &[&str], args: &[&str]) -> std::process::Command {
+    let mut command = fx.shim();
+    command.args(options).args(["develop", ".#dev", "-c"]);
+    command.args(args);
+    command
+}
+
+/// Build the inputs of the shell. The fixture's shell is no Bash, so what comes after
+/// them fails, and this does the rest. The directory in which they were built.
+fn shell_inputs(fx: &Fixture) -> PathBuf {
+    let work = added(fx, || {
+        let out = in_shell(fx, &[], &["/usr/bin/env"]).output().unwrap();
+        assert!(!out.status.success());
+    });
+    // As jdix does before it runs the setup.
+    fs::write(work.join("finished"), "").unwrap();
+    work
+}
+
+/// Keep the shell as if it had been set up.
+fn set_up(fx: &Fixture) {
     let drv = fx.eval_raw(".#dev.drvPath");
     let path = serde_json::json!({ "PATH": { "type": "exported", "value": "/s/bin" } });
-    crate::keep_capture(&fx, &drv, path);
+    crate::keep_capture(fx, &drv, path);
+}
+
+/// Whether its inputs are built or, as here the second time, only its
+/// environment is opened again.
+#[test]
+fn a_development_shell_notes_each_use() {
+    let Some(fx) = shell_fixture() else { return };
+    let work = shell_inputs(&fx);
+    let note = notes(&work).remove(0);
+    age(&note);
+    set_up(&fx);
+    let shell = || in_shell(&fx, &[], &["/usr/bin/env"]).output().unwrap();
     assert_success(&shell());
     assert_eq!(works(&fx), [&*work]);
     assert_eq!(notes(&work), [&*note]);
     assert!(!is_old(&note));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_development_shell_writes_nothing_into_the_directory_of_another_program() {
+    let Some(fx) = shell_fixture() else { return };
+    let work = shell_inputs(&fx);
+    set_up(&fx);
+    fs::remove_dir_all(&work).unwrap();
+    fs::create_dir_all(work.join("store")).unwrap();
+    let before = state(&work);
+    let out = in_shell(&fx, &[], &["/usr/bin/env"]).output().unwrap();
+    assert_success(&out);
+    assert_eq!(state(&work), before);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_development_shell_works_without_its_directory() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::Stdio;
+    let Some(fx) = shell_fixture() else { return };
+    let work = shell_inputs(&fx);
+    set_up(&fx);
+    let script = "echo open; read line; echo \"still $line\"";
+    let mut open = in_shell(&fx, &[], &["/bin/sh", "-c", script])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(open.stdout.take().unwrap()).lines();
+    assert_eq!(lines.next().unwrap().unwrap(), "open");
+
+    // A later one replaces it, but it is still in use.
+    edit(&fx, "second");
+    let second = shell_inputs(&fx);
+    gc(&fx, &[]);
+    assert!(work.exists() && second.exists());
+
+    // Neither the open one nor a new one needs the directory.
+    let gone = fx.base.join("gone");
+    fs::rename(&work, &gone).unwrap();
+    edit(&fx, "first");
+    let env = ["/bin/sh", "-c", "echo again"];
+    for options in [&[][..], &["--offline"]] {
+        let out = in_shell(&fx, options, &env).output().unwrap();
+        assert_success(&out);
+        assert_eq!(stdout(&out), "again\n");
+    }
+    assert!(!work.exists());
+    open.stdin.take().unwrap().write_all(b"open\n").unwrap();
+    assert_eq!(lines.next().unwrap().unwrap(), "still open");
+    assert!(open.wait().unwrap().success());
+
+    // Once it is closed, only the last one stays.
+    fs::rename(&gone, &work).unwrap();
+    let last = [&work, &second].map(|work| notes(work).remove(0));
+    age(&last[1]);
+    assert!(!is_old(&last[0]));
+    gc(&fx, &[]);
+    assert!(work.exists());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_shell_that_fails_does_not_replace_one_that_opened() {
+    let Some(fx) = shell_fixture() else { return };
+    let good = shell_inputs(&fx);
+    set_up(&fx);
+    let open = || {
+        in_shell(&fx, &["--offline"], &["/usr/bin/env"])
+            .output()
+            .unwrap()
+    };
+    assert_success(&open());
+    // Something can still hold what it uses for a moment after it was closed.
+    for path in list(&fx.root) {
+        if path.join("marker.json").exists() {
+            fs::remove_dir_all(path).unwrap();
+        }
+    }
+    let failed = ["second", "third"].map(|text| {
+        edit(&fx, text);
+        shell_inputs(&fx)
+    });
+    gc(&fx, &[]);
+    // The last failed one can have downloads.
+    assert!(good.exists() && !failed[0].exists() && failed[1].exists());
+}
+
+/// It opens as an earlier jdix made it, but its directory is new and has nothing that
+/// was set up.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_shell_that_cannot_be_captured_again_does_not_replace_one_that_opened() {
+    use jdix_flake::realise::Runtime;
+    let Some(fx) = shell_fixture() else { return };
+    let open = || {
+        let out = in_shell(&fx, &[], &["/usr/bin/env"]).output().unwrap();
+        assert_success(&out);
+        stderr(&out)
+    };
+    let good = shell_inputs(&fx);
+    set_up(&fx);
+    open();
+    assert!(good.join("opened").exists());
+
+    edit(&fx, "second");
+    let second = shell_inputs(&fx);
+    set_up(&fx);
+    let drv = fx.eval_raw(".#dev.drvPath");
+    let runtime = Runtime::open(&fx.root, &format!("devenv-v2:{drv}")).unwrap();
+    let mut kept: serde_json::Value = runtime.read().unwrap().unwrap();
+    kept.as_object_mut().unwrap().remove("transform_version");
+    runtime.publish(&kept).unwrap();
+    drop(runtime);
+    let old = second.join("old");
+    fs::write(&old, "").unwrap();
+    for warning in ["could not relocate", "within the last hour"] {
+        let err = open();
+        assert!(err.contains(warning), "{err}");
+        assert!(!old.exists() && !second.join("opened").exists());
+    }
+    for path in list(&fx.root) {
+        if path.join("marker.json").exists() {
+            fs::remove_dir_all(path).unwrap();
+        }
+    }
+    gc(&fx, &[]);
+    assert!(good.exists() && second.exists());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn replaced_development_shells_go() {
+    let Some(fx) = shell_fixture() else { return };
+    let build = added(&fx, || assert_success(&build(&fx)));
+    let shells = ["second", "third", "fourth"].map(|text| {
+        edit(&fx, text);
+        shell_inputs(&fx)
+    });
+    // A shell that is being set up holds this from the start to the end.
+    let runtime = fs::File::open(fx.root.join("runtime")).unwrap();
+    runtime.lock().unwrap();
+    gc(&fx, &[]);
+    assert!(shells.iter().all(|shell| shell.exists()));
+    runtime.unlock().unwrap();
+
+    let (_, dry) = gc(&fx, &["--dry-run", "-v"]);
+    for (n, shell) in shells.iter().enumerate() {
+        let line = format!("old local build: {}\n", shell.display());
+        assert_eq!(dry.contains(&line), n < 2, "{dry}");
+    }
+    let (_, err) = gc(&fx, &[]);
+    assert!(err.contains("2 old local builds deleted, "), "{err}");
+    let mut kept = vec![build.clone(), shells[2].clone()];
+    kept.sort();
+    assert_eq!(works(&fx), kept);
+    assert_eq!(left_over(&fx), 0);
+
+    // The automatic collection takes the last one, too, if it may.
+    let other = |auto: &str| {
+        let last = &shells[2];
+        for path in [notes(last).remove(0), last.join("finished"), last.clone()] {
+            let file = fs::File::open(path).unwrap();
+            file.set_modified(SystemTime::UNIX_EPOCH).unwrap();
+        }
+        let mut command = command(&fx, "other");
+        let out = collecting(&mut command).env("JDIX_AUTO_GC", auto).output();
+        assert_success(&out.unwrap());
+        last.exists()
+    };
+    assert!(other("false"));
+    assert!(!other("true"));
+    assert!(build.exists());
 }

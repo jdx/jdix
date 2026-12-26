@@ -212,7 +212,7 @@ fn say_unidentified(ctx: &Context, root: &Path, plan: &Plan) {
             "directories"
         };
         (ctx.report()).progress(&format!(
-            "keeping {count} {directories} in {} that jdix did not make or cannot read, {}",
+            "keeping {count} {directories} in {} that jdix can't identify, {}",
             root.join("local").display(),
             store::human(size.bytes())
         ));

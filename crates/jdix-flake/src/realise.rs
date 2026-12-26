@@ -2462,9 +2462,12 @@ fn ask_each<T>(
 
 /// The receipt of a finished package build, in its directory.
 pub(crate) const RECEIPT: &str = "receipt.json";
-/// An empty file in the directory of a finished development shell, which has no
-/// receipt there.
+/// An empty file in the directory of a development shell whose inputs are built. A shell
+/// has no receipt there.
 pub(crate) const FINISHED: &str = "finished";
+/// An empty file in the directory of a development shell that was opened, so its setup
+/// didn't fail.
+pub(crate) const OPENED: &str = "opened";
 
 /// Name the downloads of earlier builds without their pinned contents. A build
 /// that never finished can have half of one, which is no reason to warn.
