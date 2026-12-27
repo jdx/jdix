@@ -401,6 +401,23 @@ let near = ./near; in
     }
 }
 
+/// nixpkgs' Hackage package set passed 16 MiB at dc6ea027. Everything written in
+/// Haskell needs it.
+#[test]
+fn a_module_can_be_larger_than_the_package_set_of_hackage() {
+    let fields = |mib: usize| {
+        let body = "x".repeat((1 << 20) - 64);
+        let fields = (0..mib).map(|i| format!("k{i} = \"{body}\";\n"));
+        format!("{{ {} last = \"ok\"; }}", fields.collect::<String>())
+    };
+    let run = |module: &str| {
+        let files = [("large.nix", module.as_bytes())];
+        plan("(import ./large.nix).last", &files)
+    };
+    assert_eq!(run(&fields(19)), Ok("ok".into()));
+    assert_eq!(run(&fields(21)).unwrap_err().root(), &Error::Limit);
+}
+
 #[test]
 fn malformed_and_oversized_modules_fail_before_evaluation() {
     for (bytes, expected) in [
@@ -408,7 +425,7 @@ fn malformed_and_oversized_modules_fail_before_evaluation() {
             vec![0xff; MODULE + 1],
             Error::Unsupported("non-UTF-8 source"),
         ),
-        (vec![b' '; (16 << 20) + 1], Error::Limit),
+        (vec![b' '; (20 << 20) + 1], Error::Limit),
     ] {
         assert_eq!(
             plan("import ./bad", &[("bad", &bytes)]).unwrap_err().root(),
