@@ -4,7 +4,7 @@ use crate::support::{Fixture, KEY_NAME, Node, assert_success, publish_with, stde
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// The shape of nixpkgs' script. `@libc@` is a package, as all paths in it are.
+/// The script of nixpkgs 25.11, where `@libc@` stands for all packages in it.
 const START: &str = include_str!("start.sh");
 /// jdix 1.8.1 and earlier leave the script as it is.
 const EARLIER: &str = "JDIX_TEST_OLD_FHS_START";
@@ -17,7 +17,7 @@ fn fixture() -> Option<crate::shared_files::Shared> {
     let fx = crate::shells::fixture(setup)?;
     let path = fx.flake.join("flake.nix");
     fs::write(fx.flake.join("start.sh"), START).unwrap();
-    let packages = r#"      libc = mk "libc-glibc-1" { };
+    let packages = r##"      libc = mk "glibc-1" { };
       hook = builtins.replaceStrings [ "@libc@" ] [ "${libc}" ] (builtins.readFile ./start.sh);
       start = derivation {
         name = "demo-bwrap";
@@ -29,13 +29,25 @@ fn fixture() -> Option<crate::shared_files::Shared> {
       user = local "user-1" "${cached} ${start}";
       hooked = shellOf "hooked-1" { inherit hook; };
       path = shellOf "path-1" { inherit start cached; hook = "echo hi"; };
-      one = local "one-1""#;
+      built = shellOf "built-1" { inherit start; hook = "echo hi"; };
+      common = shellOf "common-1" { inherit cached; hook = "echo hi"; };
+      write = name: text: derivation {
+        inherit name system stdenv text;
+        builder = "${sh}/bin/sh";
+        args = [ "-c" "printf '%s' \"$text\" > \"$out\"" ];
+      };
+      others = shellOf "others-1" {
+        start = write "bare-bwrap" (builtins.replaceStrings [ "@libc@" ] [ "" ] (builtins.readFile ./start.sh));
+        cached = write "text-bwrap" (builtins.replaceStrings [ "#!${libc}/bin/sh\n" ] [ "" ] hook);
+        hook = "echo hi";
+      };
+      one = local "one-1""##;
     let nix = fs::read_to_string(&path).unwrap();
     let nix = nix
         .replacen("      one = local \"one-1\"", packages, 1)
         .replacen(
             "inherit hello fail ",
-            "inherit hello fail libc start cached user hooked path ",
+            "inherit hello fail libc start cached user hooked path built common others ",
             1,
         );
     fs::write(&path, nix).unwrap();
@@ -137,6 +149,53 @@ fn a_shell_of_an_earlier_version_is_adapted() {
     assert_eq!(shell(&fx, "path", false, &[]).1, before);
 }
 
+/// What it has itself and what it shares count alone too.
+#[test]
+fn one_script_of_an_earlier_version_is_enough() {
+    let Some(fx) = fixture() else { return };
+    for name in ["built", "common"] {
+        for (earlier, adapted) in [(true, false), (false, true)] {
+            let scripts = shell(&fx, name, earlier, &[]).1;
+            assert_eq!(scripts.len(), 1);
+            assert_eq!(file(&scripts[0]), adapted, "{name}");
+        }
+    }
+}
+
+/// Relocation leaves them alone, so they are not from an earlier version either.
+#[test]
+fn a_shell_with_other_scripts_is_set_up_once() {
+    let Some(fx) = fixture() else { return };
+    let before = shell(&fx, "others", false, &[]).1;
+    assert_eq!(before.len(), 2);
+    for script in &before {
+        assert!(!file(script), "{}", script.display());
+    }
+    for _ in 0..2 {
+        assert_eq!(shell(&fx, "others", false, &[]).1, before);
+    }
+}
+
+/// While another command builds, only a shell that is up to date opens at once.
+#[test]
+fn a_shell_of_an_earlier_version_waits_for_its_turn() {
+    use crate::waiting::{hold, start};
+    let Some(fx) = fixture() else { return };
+    let command = || {
+        let mut command = fx.jdix();
+        command.args(["env", "--json", ".#path"]);
+        command
+    };
+    shell(&fx, "path", true, &[]);
+    let held = hold(&fx);
+    start(command()).waits();
+    drop(held);
+    let new = shell(&fx, "path", false, &[]).1;
+    assert!(new.iter().all(|script| file(script)));
+    let _held = hold(&fx);
+    start(command()).finish();
+}
+
 /// If jdix ends before the new script is in its place, the old one stays usable.
 #[test]
 fn an_interrupted_change_leaves_the_shell_of_an_earlier_version() {
@@ -153,7 +212,7 @@ fn an_interrupted_change_leaves_the_shell_of_an_earlier_version() {
     assert_eq!(shell(&fx, "path", false, &["--offline"]), before);
 }
 
-/// It can't be set up again then, and opens as it is.
+/// It can't be set up again then, and opens as it is, with a word on what that means.
 #[test]
 fn a_shell_of_an_earlier_version_opens_without_its_originals() {
     let Some(fx) = fixture() else { return };
@@ -162,4 +221,11 @@ fn a_shell_of_an_earlier_version_opens_without_its_originals() {
         fs::rename(&path, path.with_extension("away")).unwrap();
     }
     assert_eq!(shell(&fx, "path", false, &["--offline"]), before);
+    for options in [&["--offline"][..], &[]] {
+        let mut command = fx.jdix();
+        command.args(["env", "--json", ".#path"]).args(options);
+        let out = command.output().unwrap();
+        assert_success(&out);
+        assert!(stderr(&out).contains("wrong text or not start"));
+    }
 }

@@ -454,6 +454,11 @@ impl Paths {
         }
     }
 
+    /// Whether `path` is where an object of the closure is, exactly as it is written there.
+    pub fn has_local(&self, path: &str) -> bool {
+        (self.by_source.values()).any(|local| local.as_os_str() == path)
+    }
+
     /// Whether the object at `local` is in the prefix, not beside it.
     pub fn in_prefix(&self, local: &Path) -> bool {
         let parent = local.parent().map(|parent| parent.as_os_str().as_bytes());

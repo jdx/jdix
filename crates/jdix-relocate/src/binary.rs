@@ -326,7 +326,7 @@ fn relocate(bytes: &mut [u8], paths: &Paths, report: &mut Report) -> io::Result<
         });
     } else if text {
         if is_script(bytes) {
-            crate::fhs::adapt(bytes);
+            crate::fhs::adapt(bytes, &|path| paths.has_local(path));
         }
         report.text_files_changed += 1;
     } else {

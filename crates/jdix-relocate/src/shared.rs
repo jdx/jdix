@@ -219,7 +219,7 @@ impl SharedObjects {
                     let Some(error) = different.get(path) else {
                         continue;
                     };
-                    if alone.unchanged() && crate::fhs::is_old(&alone.path) {
+                    if alone.unchanged() && self.is_old_start(alone)? {
                         // As jdix 1.8.1 or earlier wrote and checked it. That is still
                         // true if it can't be replaced now.
                         old.insert(path.clone());
@@ -237,6 +237,25 @@ impl SharedObjects {
         existing.finish()?;
         different.extend(compared.0);
         Ok(different)
+    }
+
+    /// Whether the object is a start script of `buildFHSEnv` in which nothing but the two
+    /// lines differs from what this version writes, see [crate::is_old_fhs_start].
+    fn is_old_start(&self, alone: &Alone<'_>) -> io::Result<bool> {
+        let source = &self.objects[&alone.object.store_path];
+        let paths = self.closure(&source.object)?.paths;
+        let is_object = |path: &str| paths.has_local(path);
+        let old = crate::fhs::read(&alone.path);
+        let Some(new) = old.and_then(|old| crate::fhs::adapted(&old, &is_object)) else {
+            return Ok(false);
+        };
+        let Some(expected) = crate::fhs::read(&source.tree) else {
+            return Ok(false);
+        };
+        let mut expected = expected.into_bytes();
+        let report = &mut Report::default();
+        crate::binary::rewrite_file(&mut expected, &paths, report, || Ok(None))?;
+        Ok(expected == new.as_bytes())
     }
 
     /// Whether every one of `objects` is at its path in a shared directory, by a quick

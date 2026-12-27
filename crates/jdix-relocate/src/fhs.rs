@@ -5,177 +5,76 @@
 //! one binds the host's top directories over what was put into the C library of the store.
 //! The store of jdix is below one of those directories. [adapt] binds them first and
 //! makes `/nix` optional, in place and without a change of length.
+//!
+//! Only a script that is one of [SCRIPTS] from its first to its last byte is changed. A
+//! line of it is a line of the template as it is, and nothing is cut, renamed or left out
+//! to compare them. Shell code can change what is bound in too many ways to look for them.
+//!
+//! # Provenance and License
+//!
+//! The templates in `fhs/` are the text of `bwrapCmd` in
+//! `pkgs/build-support/build-fhsenv-bubblewrap/default.nix` of nixpkgs
+//! (<https://github.com/NixOS/nixpkgs>), in the releases that name them, and `26.05.sh`
+//! also as of commit `16914089e6f00ca5242c1afa4af46c40a78fd547`. What depends on the
+//! package was replaced by the marks that [Template] describes.
+//!
+//! SPDX-FileCopyrightText: 2003-2026 Eelco Dolstra and the Nixpkgs/NixOS contributors
+//! SPDX-License-Identifier: MIT
+//!
+//! Permission is hereby granted, free of charge, to any person obtaining
+//! a copy of this software and associated documentation files (the
+//! "Software"), to deal in the Software without restriction, including
+//! without limitation the rights to use, copy, modify, merge, publish,
+//! distribute, sublicense, and/or sell copies of the Software, and to
+//! permit persons to whom the Software is furnished to do so, subject to
+//! the following conditions:
+//!
+//! The above copyright notice and this permission notice shall be
+//! included in all copies or substantial portions of the Software.
+//!
+//! THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+//! EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+//! MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+//! NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE
+//! LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+//! OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
+//! WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 /// Much more than any of these scripts.
-const MOST: u64 = 1 << 20;
+pub(crate) const MOST: u64 = 1 << 20;
 
-/// The host's directories, bound by the script's loop. `/nix` is never one of them.
-const HOST: &str = "\"${auto_mounts[@]}\"";
+/// Each text that nixpkgs had, by the first release with it.
+pub(crate) const SCRIPTS: [&str; 5] = [
+    include_str!("fhs/22.11.sh"),
+    include_str!("fhs/23.05.sh"),
+    include_str!("fhs/24.05.sh"),
+    // Also 25.05 and 25.11.
+    include_str!("fhs/24.11.sh"),
+    include_str!("fhs/26.05.sh"),
+];
 
-/// All `extraPreBwrapCmds` that are known to change nothing here, each as a whole. Shell
-/// code can change a list without its name, so there is no way to tell from a part of it.
-const EXTRA: [&str; 1] = [
+/// All `extraPreBwrapCmds` that are known to change nothing here, each as a whole.
+const EXTRA: [&str; 2] = [
+    "",
     // Of zoom-us.
     "unset QT_PLUGIN_PATH",
 ];
 
-/// What fills the lists that are bound, as the lines of the script in their order, without
-/// comments, blank lines and indentation. `<path>` is a path. Each part has the forms of all
-/// releases of nixpkgs since 22.11, and an empty one if some don't have it. Nothing else may
-/// fill the lists, as the host's directories then hide it no more.
-const LISTS: [&[&str]; 8] = [
-    &[r#"for i in <path>/*; do
-path="/${i##*/}"
-if [[ $path == '/etc' ]]; then
-:
-elif [[ -L $i ]]; then
-symlinks+=(--symlink "$(<path>/bin/readlink "$i")" "$path")
-ignored+=("$path")
-else
-ro_mounts+=(--ro-bind "$i" "$path")
-ignored+=("$path")
-fi
-done"#],
-    &[
-        r#"if [[ -d <path>/etc ]]; then
-for i in <path>/etc/*; do
-path="/${i##*/}"
-if [[ $path == '/fonts' || $path == '/ssl' ]]; then
-continue
-fi
-if [[ -L $i ]]; then
-symlinks+=(--symlink "$i" "/etc$path")
-else
-ro_mounts+=(--ro-bind "$i" "/etc$path")
-fi
-etc_ignored+=("/etc$path")
-done
-fi"#,
-        r#"if [[ -d <path>/etc ]]; then
-for i in <path>/etc/*; do
-path="/${i##*/}"
-if [[ $path == '/fonts' || $path == '/ssl' ]]; then
-continue
-fi
-ro_mounts+=(--ro-bind "$i" "/etc$path")
-etc_ignored+=("/etc$path")
-done
-fi"#,
-        r#"if [[ -d <path>/etc ]]; then
-for i in <path>/etc/*; do
-path="/${i##*/}"
-if [[ $path == '/fonts' || $path == '/ssl' ]]; then
-continue
-fi
-ro_mounts+=(--ro-bind "$i" "/etc$path")
-done
-fi"#,
-    ],
-    &[
-        r#"if [[ -e /.host-etc ]]; then
-ro_mounts+=(--ro-bind /.host-etc /.host-etc)
-else
-ro_mounts+=(--ro-bind /etc /.host-etc)
-fi"#,
-        "",
-    ],
-    // Its first line is [is_etc_loop].
-    &[
-        r#"if [[ "${etc_ignored[@]}" =~ "$i" ]]; then
-continue
-fi
-if [[ -e $i ]]; then
-symlinks+=(--symlink "/.host-etc/${i#/etc/}" "$i")
-fi
-done"#,
-        r#"if [[ -n "${etc_ignored_set[$i]:-}" ]]; then
-continue
-fi
-if [[ -e $i ]]; then
-symlinks+=(--symlink "/.host-etc/${i#/etc/}" "$i")
-fi
-done"#,
-        r#"if [[ "${etc_ignored[@]}" =~ "$i" ]]; then
-continue
-fi
-if [[ -L $i ]]; then
-symlinks+=(--symlink "$(<path>/bin/readlink "$i")" "$i")
-else
-ro_mounts+=(--ro-bind-try "$i" "$i")
-fi
-done"#,
-        "",
-    ],
-    &[
-        r#"declare -A ignored_set
-for ign in "${ignored[@]}"; do
-ignored_set[$ign]=1
-done"#,
-        "",
-    ],
-    &[
-        r#"declare -a auto_mounts
-for dir in /*; do
-if [[ -d "$dir" ]] && [[ ! "${ignored[@]}" =~ "$dir" ]]; then
-auto_mounts+=(--bind "$dir" "$dir")
-fi
-done"#,
-        r#"declare -a auto_mounts
-for dir in /*; do
-if [[ -d "$dir" ]] && [[ -z "${ignored_set[$dir]:-}" ]]; then
-auto_mounts+=(--bind "$dir" "$dir")
-fi
-done"#,
-    ],
-    &[
-        r#"declare -a x11_args
-x11_args+=(--tmpfs /tmp/.X11-unix)
-if [[ "$DISPLAY" == *:* ]]; then
-display_nr=${DISPLAY/#*:} # strip host
-display_nr=${display_nr/%.*} # strip screen
-local_socket=/tmp/.X11-unix/X$display_nr
-x11_args+=(--ro-bind-try "$local_socket" "$local_socket")
-fi"#,
-        r#"declare -a x11_args
-x11_args+=(--tmpfs /tmp/.X11-unix)
-if [[ "$DISPLAY" == :* ]]; then
-display_nr=${DISPLAY#?}
-local_socket=/tmp/.X11-unix/X$display_nr
-x11_args+=(--ro-bind-try "$local_socket" "$local_socket")
-fi"#,
-        "",
-    ],
-    // `privateTmp`.
-    &[
-        r#"if [[ "$XAUTHORITY" == /tmp/* ]]; then
-x11_args+=(--ro-bind-try "$XAUTHORITY" "$XAUTHORITY")
-fi
-IFS=";" read -ra addrs <<<"$DBUS_SESSION_BUS_ADDRESS"
-for addr in "${addrs[@]}"; do
-[[ "$addr" == unix:* ]] || continue
-IFS="," read -ra parts <<<"${addr#unix:}"
-for part in "${parts[@]}"; do
-printf -v part '%s' "${part//\\/\\\\}"
-printf -v part '%b' "${part//%/\\x}"
-[[ "$part" == path=/tmp/* ]] || continue
-x11_args+=(--ro-bind-try "${part#path=}" "${part#path=}")
-done
-done"#,
-        "",
-    ],
-];
+/// How the script binds `/nix`. Up to nixpkgs 25.05, it is read-only.
+const BINDS: [&str; 2] = ["--bind", "--ro-bind"];
 
-const ETC_SET: &str = r#"declare -A etc_ignored_set
-for ign in "${etc_ignored[@]}"; do
-etc_ignored_set[$ign]=1
-done"#;
+/// Whether a path is the one of an object that jdix relocated, exactly as it is written
+/// there.
+pub type IsObject<'a> = &'a dyn Fn(&str) -> bool;
 
-/// Change the two lines if `text` has exactly the script's call of Bubblewrap, and return
-/// whether it does. Anything else stays as it is.
-pub(crate) fn adapt(text: &mut [u8]) -> bool {
-    let Some(new) = std::str::from_utf8(text).ok().and_then(adapted) else {
+/// Change the two lines if `text` is exactly the known script, and return whether it is.
+/// Anything else stays as it is.
+pub(crate) fn adapt(text: &mut [u8], is_object: IsObject<'_>) -> bool {
+    let new = std::str::from_utf8(text).ok();
+    let Some(new) = new.and_then(|text| adapted(text, is_object)) else {
         return false;
     };
     text.copy_from_slice(new.as_bytes());
@@ -185,16 +84,20 @@ pub(crate) fn adapt(text: &mut [u8]) -> bool {
 /// Whether the file at `path` is a relocated start script that [adapt] would change, as
 /// jdix 1.8.1 and earlier wrote them. This version writes other bytes for it with the same
 /// [crate::TRANSFORM_VERSION], so whoever reuses files without comparing them has to ask.
-pub fn is_old(path: &Path) -> bool {
-    path.symlink_metadata()
-        .is_ok_and(|meta| meta.is_file() && meta.len() <= MOST)
-        && std::fs::read_to_string(path)
-            .is_ok_and(|text| text.starts_with("#!") && adapted(&text).is_some())
+pub fn is_old(path: &Path, is_object: IsObject<'_>) -> bool {
+    read(path).is_some_and(|text| text.starts_with("#!") && adapted(&text, is_object).is_some())
+}
+
+/// The text of the file at `path`, if it can be such a script.
+pub(crate) fn read(path: &Path) -> Option<String> {
+    let meta = path.symlink_metadata().ok()?;
+    let read = meta.is_file() && meta.len() <= MOST;
+    read.then(|| std::fs::read_to_string(path).ok()).flatten()
 }
 
 /// [adapt] of a text that is not in a file, such as the hook of a development shell. None
 /// if there is nothing to change.
-pub fn adapted(text: &str) -> Option<String> {
+pub fn adapted(text: &str, is_object: IsObject<'_>) -> Option<String> {
     // Tests make what an earlier version leaves behind.
     #[cfg(debug_assertions)]
     if std::env::var_os("JDIX_TEST_OLD_FHS_START").is_some() {
@@ -203,205 +106,182 @@ pub fn adapted(text: &str) -> Option<String> {
     if text.len() as u64 > MOST {
         return None;
     }
-    let host = format!("  {HOST}\n");
-    let (at, option) = ["--bind", "--ro-bind"]
-        .into_iter()
-        .filter_map(|option| {
-            Some((
-                once(text, &format!("\n  {option} /nix /nix\n"))? + 1,
-                option,
-            ))
-        })
-        .next()?;
-    let end = once(text, &format!("\n{host}"))? + 1;
-    let nix = format!("  {option} /nix /nix\n");
-    let between = text.get(at + nix.len()..end)?;
-    let before = &text[..at];
-    let after = &text[end + host.len()..];
-    let known = is_call(before) && fills(before) && is_known(between) && runs(after);
-    // An empty directory there must not hide the host's, which used to come later.
-    let hides = between
-        .lines()
-        .any(|line| option_of(line) == "--tmpfs /tmp");
-    let left_out = "ignored=(/nix /dev /proc /etc /tmp)";
-    if !known || hides && !before.lines().any(|line| line.trim() == left_out) {
+    let host = "\n  \"${auto_mounts[@]}\"\n";
+    let binds = BINDS.map(|bind| (bind, format!("\n  {bind} /nix /nix\n")));
+    // Also no other one among the `extraBwrapArgs`.
+    let mut binds = binds.iter().filter(|(_, line)| text.contains(line));
+    let (Some((bind, nix)), None) = (binds.next(), binds.next()) else {
+        return None;
+    };
+    if text.matches(nix).count() != 1 || text.matches(host).count() != 1 {
         return None;
     }
-    let new = format!("{before}{HOST} {option}-try /nix /nix\n{between}{after}");
+    let lines: Vec<_> = text.split('\n').collect();
+    if !Template::all().any(|template| template.is(&lines, is_object)) {
+        return None;
+    }
+    let first = format!("\n\"${{auto_mounts[@]}}\" {bind}-try /nix /nix\n");
+    let new = text.replacen(nix, &first, 1).replacen(host, "\n", 1);
     (new.len() == text.len()).then_some(new)
 }
 
-/// Where `part` is in `text`, if it is there once.
-fn once(text: &str, part: &str) -> Option<usize> {
-    let at = text.find(part)?;
-    (text.rfind(part) == Some(at)).then_some(at)
-}
+/// One of [SCRIPTS] with some of the options of `buildFHSEnv`.
+///
+/// `[option]` at the start of a line says when it is there: in the file, in a hook, with or
+/// without `privateTmp`, or with a second C library. A line of the form `  [--x]` has `--x` or
+/// nothing after the indentation. The names in `<…>` are what [Self::is] takes there.
+struct Template(Vec<&'static str>);
 
-/// Whether `before` ends in the script's first options for Bubblewrap.
-fn is_call(before: &str) -> bool {
-    let Some(at) = before.rfind("\ncmd=(\n") else {
-        return false;
-    };
-    let mut lines = before[at + "\ncmd=(\n".len()..].lines();
-    let program = lines.next().is_some_and(|line| {
-        let path = line.strip_prefix("  /").unwrap_or_default();
-        path.ends_with("/bin/bwrap") && is_path(path)
-    });
-    program
-        && lines.next() == Some("  --dev-bind /dev /dev")
-        && lines.next() == Some("  --proc /proc")
-        && lines.all(|line| {
-            let line = line.trim();
-            line.is_empty()
-                || line == r#"--chdir "$(pwd)""#
-                || line == "--die-with-parent"
-                || line.strip_prefix("--unshare-").is_some_and(|what| {
-                    ["user", "ipc", "pid", "net", "uts", "cgroup"].contains(&what)
+impl Template {
+    fn all() -> impl Iterator<Item = Self> {
+        let flags = [false, true];
+        SCRIPTS.into_iter().flat_map(move |script| {
+            flags.into_iter().flat_map(move |file| {
+                flags.into_iter().flat_map(move |private| {
+                    (flags.into_iter()).map(move |multi| Self::with(script, file, private, multi))
                 })
+            })
         })
-}
-
-/// Whether `before`, up to the command, is the script as [LISTS] says, and nothing else.
-fn fills(before: &str) -> bool {
-    // Called so in nixpkgs 22.11.
-    let before = match before.contains("blacklist=(") {
-        true => before.replace("blacklist", "ignored"),
-        false => before.to_owned(),
-    };
-    // A hook has no first line for the kernel.
-    let before = match before
-        .strip_prefix("#!")
-        .and_then(|text| text.split_once('\n'))
-    {
-        Some((shell, text)) if shell.starts_with('/') && is_path(shell) => text,
-        Some(_) => return false,
-        None => &before,
-    };
-    let lines: Vec<_> = (before.lines().map(str::trim))
-        .filter(|line| !line.is_empty() && !line.starts_with('#'))
-        .collect();
-    let mut rest = &lines[..];
-    let ignored = [")", " )", " /tmp)"].map(|end| format!("ignored=(/nix /dev /proc /etc{end}"));
-    if !ignored.iter().any(|line| take(&mut rest, line))
-        || !take(&mut rest, "ro_mounts=()\nsymlinks=()")
-    {
-        return false;
     }
-    take(&mut rest, "etc_ignored=()");
-    let _ = EXTRA.iter().any(|extra| take(&mut rest, extra));
-    for (at, forms) in LISTS.iter().enumerate() {
-        if at == 3 {
-            take(&mut rest, ETC_SET);
-            match rest.split_first() {
-                Some((line, after)) if is_etc_loop(line) => rest = after,
-                _ => continue,
-            }
-        }
-        if !forms.iter().any(|form| take(&mut rest, form)) {
+
+    fn with(script: &'static str, file: bool, private: bool, multi: bool) -> Self {
+        let options = [
+            ("[script]", file),
+            ("[hook]", !file),
+            ("[privateTmp]", private),
+            ("[no privateTmp]", !private),
+            ("[32-bit]", multi),
+        ];
+        // The last line has its end here, and an empty one behind it in the script.
+        let lines = script.split('\n').filter_map(|line| {
+            let option =
+                (options.iter()).find_map(|(option, on)| Some((line.strip_prefix(option)?, *on)));
+            let (line, on) = option.unwrap_or((line, true));
+            on.then_some(line)
+        });
+        Self(lines.collect())
+    }
+
+    /// Whether `lines` are the script.
+    fn is(&self, lines: &[&str], is_object: IsObject<'_>) -> bool {
+        let Some(args) = self.0.iter().position(|line| *line == "  <args>") else {
             return false;
-        }
-    }
-    // [is_call] looks at what follows the last one.
-    rest.first() == Some(&"cmd=(") && !rest[1..].contains(&"cmd=(")
-}
-
-/// Whether what follows [HOST] only adds `extraBwrapArgs` that the shell takes as they are,
-/// the program, and then runs the command. An argument that the shell evaluates could end
-/// the command and change it.
-fn runs(after: &str) -> bool {
-    let lines: Vec<_> = (after.lines().map(str::trim))
-        .filter(|line| !line.is_empty())
-        .collect();
-    let [args @ .., program, ")", r#"exec "${cmd[@]}""#] = &lines[..] else {
-        return false;
-    };
-    let args = match args {
-        [r#""${x11_args[@]}""#, args @ ..] => args,
-        _ => args,
-    };
-    let program = program.strip_suffix(r#" "$@""#).unwrap_or(program);
-    let plain = |c: char| c.is_ascii_alphanumeric() || "/._-+=:,@ ".contains(c);
-    program.starts_with('/') && is_path(program) && args.iter().all(|line| line.chars().all(plain))
-}
-
-/// Remove the lines of `form` from the start of `lines`, if they are there.
-fn take(lines: &mut &[&str], form: &str) -> bool {
-    let count = form.lines().count();
-    let same = lines.len() >= count
-        && (lines.iter().zip(form.lines())).all(|(line, form)| is_line(line, form));
-    if same {
-        *lines = &lines[count..];
-    }
-    same
-}
-
-/// Whether `line` is `form`, where `<path>` stands for the path of a package.
-fn is_line(line: &str, form: &str) -> bool {
-    match form.split_once("<path>") {
-        Some((start, end)) => (line.strip_prefix(start))
-            .and_then(|line| line.strip_suffix(end))
-            .is_some_and(|path| path.starts_with('/') && is_path(path)),
-        None => line == form,
-    }
-}
-
-/// Whether `line` starts the loop through the files in `/etc` that come from the host.
-fn is_etc_loop(line: &str) -> bool {
-    let files = line.strip_prefix("for i in ");
-    let files = files.and_then(|files| files.strip_suffix("; do"));
-    files.is_some_and(|files| {
-        files.split(' ').all(|file| {
-            // Up to nixpkgs 24.05, all are quoted.
-            let quoted = file.strip_prefix('\'');
-            let file = quoted.map_or(Some(file), |file| file.strip_suffix('\''));
-            file.is_some_and(|file| file.starts_with("/etc/") && is_path(file))
-        })
-    })
-}
-
-/// Whether `between` only has what the script puts into C libraries and `/etc`.
-fn is_known(between: &str) -> bool {
-    between.lines().all(|line| {
-        let line = option_of(line);
-        let words: Vec<_> = line.split(' ').collect();
-        // Only in a package of the C library, never in a directory of the host.
-        let libc = |path: &str, name: &str| {
-            let package = path.strip_suffix(&format!("/etc{name}"));
-            let name = package.and_then(|package| package.rsplit_once('/'));
-            name.is_some_and(|(_, name)| name.contains("-glibc-"))
-                && path.starts_with('/')
-                && is_path(path)
         };
-        match words[..] {
-            [""] | [r#""${ro_mounts[@]}""#] | [r#""${symlinks[@]}""#] => true,
-            ["--tmpfs", "/tmp" | "/etc"] => true,
-            ["--tmpfs" | "--remount-ro", path] => libc(path, ""),
-            ["--symlink", target, "/init"] => target.starts_with('/') && is_path(target),
-            ["--symlink", "/etc/ld.so.conf", path] => libc(path, "/ld.so.conf"),
-            ["--symlink", "/etc/ld.so.cache", path] => libc(path, "/ld.so.cache"),
-            ["--ro-bind", from, path] => from == path && libc(path, "/rpc"),
-            // nixpkgs 22.11: --ro-bind-try $(…/bin/readlink -m /etc/x) /etc/x
-            ["--ro-bind-try", program, "-m", from, path] => {
-                program.starts_with("$(/")
-                    && program.ends_with("/bin/readlink")
-                    && is_path(&program[2..])
-                    && path.starts_with("/etc/")
-                    && is_path(path)
-                    && from.strip_suffix(')') == Some(path)
-            }
-            _ => line.starts_with('#'),
+        let (start, end) = (&self.0[..args], &self.0[args + 1..]);
+        // `extraBwrapArgs` are one line or more, and an empty one if there are none.
+        let Some(end_at) = (lines.len().checked_sub(end.len())).filter(|at| *at > args) else {
+            return false;
+        };
+        let mut line = Line {
+            objects: BTreeMap::new(),
+            is_object,
+        };
+        let mut same = |forms: &[&'static str], lines: &[&str]| {
+            (forms.iter().zip(lines)).all(|(form, text)| line.is(form, text))
+        };
+        same(start, &lines[..args])
+            && lines[args].starts_with("  ")
+            && lines[args..end_at].iter().all(|line| is_plain(line))
+            && same(end, &lines[end_at..])
+    }
+}
+
+/// Compares single lines of a script with those of a [Template].
+struct Line<'a> {
+    /// The object that each name in the template stands for.
+    objects: BTreeMap<&'static str, String>,
+    is_object: IsObject<'a>,
+}
+
+impl Line<'_> {
+    fn is(&mut self, form: &'static str, line: &str) -> bool {
+        if form == "<extra>" {
+            return EXTRA.contains(&line);
         }
+        if let Some(option) = form.strip_prefix("  [--") {
+            let set = line.strip_prefix("  --");
+            return line == "  " || set == option.strip_suffix(']');
+        }
+        let Some((before, name, after)) = hole(form) else {
+            return line == form;
+        };
+        let Some(rest) = line.strip_prefix(before) else {
+            return false;
+        };
+        let rest = match name {
+            "bind" => (BINDS.into_iter())
+                .find_map(|bind| rest.strip_prefix(bind).filter(|rest| rest.starts_with(' '))),
+            "etc" => etc(rest),
+            "program" => self.object(rest).map(|object| {
+                let path = &rest[object.len()..];
+                path.trim_start_matches(|c| is_name(c) || c == '/')
+            }),
+            _ => self.object(rest).and_then(|object| {
+                let glibc = !name.starts_with("glibc") || is_glibc(object);
+                let first = self.objects.entry(name).or_insert_with(|| object.into());
+                (glibc && first == object).then(|| &rest[object.len()..])
+            }),
+        };
+        rest.is_some_and(|rest| self.is(after, rest))
+    }
+
+    /// The path of an object that `text` starts with, and that ends there or goes on below it.
+    /// Only one that the shell takes as it is, without a way up in the rest.
+    fn object<'t>(&self, text: &'t str) -> Option<&'t str> {
+        let end = text.find(|c: char| !(c.is_alphanumeric() || "/+-._".contains(c)));
+        let path = &text[..end.unwrap_or(text.len())];
+        if path.split('/').any(|name| name == "..") {
+            return None;
+        }
+        let ends = path.match_indices('/').map(|(at, _)| at);
+        let object = ends
+            .chain([path.len()])
+            .map(|at| &path[..at])
+            .find(|path| (self.is_object)(path))?;
+        let (_, name) = object.rsplit_once('/')?;
+        name.chars().all(is_name).then_some(object)
+    }
+}
+
+/// The first `<name>` in a line of a template, with what is before and after it.
+fn hole(form: &'static str) -> Option<(&'static str, &'static str, &'static str)> {
+    // `<<<"$x"` is no name.
+    form.match_indices('<').find_map(|(at, _)| {
+        let (name, after) = form[at + 1..].split_once('>')?;
+        let named = !name.is_empty() && name.bytes().all(|c| c.is_ascii_alphanumeric());
+        named.then_some((&form[..at], name, after))
     })
 }
 
-/// A line of the command without its indentation and the end of a continued one.
-fn option_of(line: &str) -> &str {
-    let line = line.trim();
-    line.strip_suffix(" \\").unwrap_or(line)
+fn is_name(c: char) -> bool {
+    c.is_ascii_alphanumeric() || "+-._".contains(c)
 }
 
-/// Whether `path` is a plain word without a way up.
-fn is_path(path: &str) -> bool {
-    let plain = |c: char| c.is_alphanumeric() || "/._-+=?".contains(c);
-    path.chars().all(plain) && !path.split('/').any(|name| name == "..")
+/// Whether the shell takes `line` as words that are just what is written there.
+fn is_plain(line: &str) -> bool {
+    line.chars().all(|c| is_name(c) || "/=:,@ ".contains(c))
+}
+
+/// Whether a relocated object, `<digits>-<name>`, is the C library.
+fn is_glibc(object: &str) -> bool {
+    let name = object.rsplit_once('/').map(|(_, name)| name);
+    let name = name.and_then(|name| name.split_once('-'));
+    name.is_some_and(|(_, name)| name.starts_with("glibc-"))
+}
+
+/// What follows the list of files in `/etc` that `text` starts with. All or none of them are
+/// quoted.
+fn etc(text: &str) -> Option<&str> {
+    let end = text.find(';')?;
+    let quote = if text.starts_with('\'') { "'" } else { "" };
+    let known = text[..end].split(' ').all(|file| {
+        let file = file.strip_prefix(quote);
+        let file = file.and_then(|file| file.strip_suffix(quote));
+        let name = file.and_then(|file| file.strip_prefix("/etc/"));
+        name.is_some_and(|name| {
+            (name.split('/'))
+                .all(|part| !["", ".", ".."].contains(&part) && part.chars().all(is_name))
+        })
+    });
+    known.then_some(&text[end..])
 }

@@ -1043,7 +1043,7 @@ fn capture_flake(
     let captured = match saved {
         Some(saved) if current => saved.captured,
         Some(saved) if failed(&saved) && intact(&saved).is_ok() => {
-            session.report.warn("an earlier jdix made this development shell, and some of its programs can show wrong text; it could not be relocated again within the last hour");
+            session.report.warn("an earlier jdix made this development shell, and some of its programs can show wrong text or not start; it could not be relocated again within the last hour");
             earlier = true;
             saved.captured
         }
@@ -1079,7 +1079,7 @@ fn capture_flake(
                         let _ = runtime.publish(&saved);
                     }
                     session.report.warn(&format!(
-                        "could not relocate this development shell again, so it stays as an earlier jdix made it, and some of its programs can show wrong text: {err}"
+                        "could not relocate this development shell again, so it stays as an earlier jdix made it, and some of its programs can show wrong text or not start: {err}"
                     ));
                     earlier = true;
                     saved.captured
@@ -1119,8 +1119,7 @@ fn has_old_start(root: &Path, captured: &Captured) -> bool {
     // The hook is only adapted on Linux. Nothing else has such a script.
     let hook = captured.env["variables"]["shellHook"]["value"].as_str();
     let hook = hook.filter(|_| cfg!(target_os = "linux"));
-    hook.is_some_and(|hook| jdix_relocate::adapted_fhs_start(hook).is_some())
-        || crate::share::has_old_start(root, &root.join(&captured.prefix))
+    crate::share::has_old_start(root, &root.join(&captured.prefix), hook)
 }
 
 /// Whether kept prefix `id` still holds the capture of `drv_path`, and what it

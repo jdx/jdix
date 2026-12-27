@@ -1,9 +1,18 @@
-use crate::adapted_fhs_start as adapted;
+use super::*;
+use crate::adapted_fhs_start;
+use crate::fhs::SCRIPTS;
 
 const START: &str = include_str!("../../../jdix/tests/fhs/start.sh");
 
+/// The object that stands for all packages.
+const LIBC: &str = "/home/a/.local/share/jdix/r/1234-glibc-2.42-1";
+
 fn start() -> String {
-    START.replace("@libc@", "/home/a/.local/share/jdix/r/1234-glibc-2.42-1")
+    START.replace("@libc@", LIBC)
+}
+
+fn adapted(text: &str) -> Option<String> {
+    adapted_fhs_start(text, &|path| path == LIBC)
 }
 
 /// `text` with a part replaced that it has once.
@@ -11,21 +20,6 @@ fn with(text: &str, from: &str, to: &str) -> String {
     assert_eq!(text.matches(from).count(), 1, "{from}");
     text.replace(from, to)
 }
-
-/// `text` without what is from `from` up to `to`.
-fn without(text: &str, from: &str, to: &str) -> String {
-    let (start, rest) = text.split_once(from).unwrap();
-    let (_, end) = rest.split_once(to).unwrap();
-    format!("{start}{to}{end}")
-}
-
-/// How releases since 24.05 bind what is in the package's `/etc`.
-const LINKS: &str = r#"    if [[ -L $i ]]; then
-      symlinks+=(--symlink "$i" "/etc$path")
-    else
-      ro_mounts+=(--ro-bind "$i" "/etc$path")
-    fi
-"#;
 
 /// Only these two lines change, and the length doesn't.
 fn check(text: &str, option: &str) {
@@ -44,104 +38,203 @@ fn check(text: &str, option: &str) {
     assert_eq!(adapted(&new), None);
 }
 
+/// All scripts of nixpkgs with the C library at `libc`, as files and as hooks, with and
+/// without each of the options.
+fn scripts(libc: &str) -> Vec<String> {
+    let mut all = Vec::new();
+    for script in SCRIPTS {
+        for options in 0..32 {
+            let on = |option: u32| options & (1 << option) != 0;
+            let conditions = [
+                ("[script]", on(0)),
+                ("[hook]", !on(0)),
+                ("[privateTmp]", on(1)),
+                ("[no privateTmp]", !on(1)),
+                ("[32-bit]", on(2)),
+            ];
+            let mut text = script.to_owned();
+            for (condition, holds) in conditions {
+                let lines = text.split_inclusive('\n');
+                let line = |line| match str::strip_prefix(line, condition) {
+                    Some(line) if holds => line,
+                    Some(_) => "",
+                    None => line,
+                };
+                text = lines.map(line).collect();
+            }
+            let lines = text.split('\n').map(|line| {
+                let option = line.strip_prefix("  [--");
+                let option = option.and_then(|option| option.strip_suffix(']'));
+                match option {
+                    Some(option) if on(3) => format!("  --{option}"),
+                    Some(_) => "  ".into(),
+                    None => line.into(),
+                }
+            });
+            let text = lines.collect::<Vec<_>>().join("\n");
+            let (etc, args) = match on(4) {
+                true => ("/etc/static /etc/ssl/certs", "  "),
+                false => (
+                    "'/etc/static' '/etc/ssl/certs'",
+                    "  --setenv A b\n  --bind /srv /home/a/x",
+                ),
+            };
+            let program = format!("{libc}/bin/demo-init");
+            let text = text
+                .replace("<extra>", if on(4) { "" } else { "unset QT_PLUGIN_PATH" })
+                .replace("  <args>", args)
+                .replace("<etc>", etc)
+                .replace("<bind>", if on(4) { "--bind" } else { "--ro-bind" })
+                .replace("<program>", &program);
+            let packages = ["root", "coreutils", "bwrap", "glibc", "glibc32", "init"];
+            let text =
+                (packages.iter()).fold(text, |text, name| text.replace(&format!("<{name}>"), libc));
+            all.push(text);
+        }
+    }
+    all
+}
+
 #[test]
 fn both_lines_change_in_the_scripts_of_all_releases() {
+    check(&start(), "--bind");
+    for script in scripts(LIBC) {
+        let option = if script.contains("\n  --bind /nix /nix\n") {
+            "--bind"
+        } else {
+            "--ro-bind"
+        };
+        check(&script, option);
+    }
+}
+
+/// The shell takes these characters as part of a word or a name, wherever they are.
+#[test]
+fn a_script_with_one_more_character_or_line_stays() {
+    // One of each release, as a file, with two lines of `extraBwrapArgs`.
+    for script in scripts(LIBC).iter().skip(1).step_by(32) {
+        check(script, "--ro-bind");
+        let lines: Vec<_> = script.split('\n').collect();
+        let changed = |at: usize, line: &[&str]| {
+            let lines = [&lines[..at], line, &lines[at + 1..]].concat();
+            adapted(&lines.join("\n"))
+        };
+        for (at, line) in lines.iter().enumerate() {
+            for char in [
+                "\r", "\t", "\u{b}", "\u{c}", "\0", "\u{85}", "\u{a0}", "\u{2028}",
+            ] {
+                for text in [format!("{line}{char}"), format!("{char}{line}")] {
+                    assert_eq!(changed(at, &[&text]), None, "{line} with {char:?}");
+                }
+            }
+            let is_arg = ["  --setenv A b", "  --bind /srv /home/a/x"].contains(line);
+            assert_eq!(changed(at, &[]).is_some(), is_arg, "without {line}");
+            assert_eq!(changed(at, &[line, line]).is_some(), is_arg, "twice {line}");
+            assert_eq!(changed(at, &[line, "# x"]), None, "a comment after {line}");
+        }
+    }
+}
+
+/// Another name for a list, also if a comment has the one of nixpkgs 22.11.
+#[test]
+fn a_script_with_names_of_two_releases_stays() {
+    for script in scripts(LIBC) {
+        let (from, to) = match script.contains("blacklist") {
+            true => ("blacklist", "ignored"),
+            false => ("ignored", "blacklist"),
+        };
+        for (at, _) in script.match_indices(from) {
+            let (start, end) = (&script[..at], &script[at + from.len()..]);
+            let mixed = format!("{start}{to}{end}");
+            assert_eq!(adapted(&mixed), None, "{mixed}");
+            let comment = "\nro_mounts=()\n";
+            let mixed = with(&mixed, comment, &format!("\n# {to}=({comment}"));
+            assert_eq!(adapted(&mixed), None, "{mixed}");
+        }
+    }
+}
+
+/// Only an object that jdix relocated, and only if the shell takes its path as it is.
+#[test]
+fn a_script_with_another_path_stays() {
+    let script = |libc: &str, object: &str| {
+        let script = START.replace("@libc@", libc);
+        adapted_fhs_start(&script, &|path| path == object)
+    };
+    assert!(script(LIBC, LIBC).is_some());
+    for libc in [
+        "/home/a/x-glibc-y",
+        "/home/a/.local/share/jdix/r/x/1234-glibc-2.42-1",
+        "/home/a/.local/share/jdix/r/../r/1234-glibc-2.42-1",
+        "/home/a/.local/share/jdix/r//1234-glibc-2.42-1",
+        "/home/a/.local/share/jdix/r/1234-glibc-2.42-1x",
+        "/home/a/.local/share/jdix/r",
+        "",
+    ] {
+        assert_eq!(script(libc, LIBC), None, "{libc}");
+        // It is not enough if only the C library is another one.
+        let mixed = start().replace(&format!("{LIBC}/etc \\"), &format!("{libc}/etc \\"));
+        assert_eq!(adapted(&mixed), None, "{libc}");
+    }
+    for libc in [
+        // Not the C library.
+        "/r/1234-demo-1",
+        "/r/1234-x-glibc-1",
+        // Valid in a store path, but not for this.
+        "/r/1234-glibc-1?",
+        "/r/1234-glibc=1",
+        "/r/1234-glibc-é",
+        "/r /1234-glibc-1",
+        "/r*/1234-glibc-1",
+        "/r?/1234-glibc-1",
+        "/$r/1234-glibc-1",
+    ] {
+        assert_eq!(script(libc, libc), None, "{libc}");
+    }
+    assert!(script("/home/é/1234-glibc-1", "/home/é/1234-glibc-1").is_some());
     let start = start();
-    check(&start, "--bind");
-    // A hook.
-    let hook = start.split_once('\n').unwrap().1;
-    check(
-        &with(hook, "container-init \"$@\"", "container-init "),
-        "--bind",
-    );
-    // Up to 25.05.
-    let read_only = with(&start, "  --bind /nix /nix\n", "  --ro-bind /nix /nix\n");
-    check(&read_only, "--ro-bind");
-    // `privateTmp`, and options of a package.
-    let private = with(&start, "/etc )\n", "/etc /tmp)\n");
-    let private = with(&private, "/nix /nix\n  \n", "/nix /nix\n  --tmpfs /tmp\n");
-    let private = with(
-        &private,
-        "[@]}\"\n  \n",
-        "[@]}\"\n  --bind /srv /home/a/x\n",
-    );
-    check(&private, "--bind");
-    let quoted = with(
-        &read_only,
-        "/etc/static /etc/nix;",
-        "'/etc/static' '/etc/nix';",
-    );
-    check(&quoted, "--ro-bind");
-    // 23.05 and 23.11.
-    let links = r#"  if [[ -e $i ]]; then
-    symlinks+=(--symlink "/.host-etc/${i#/etc/}" "$i")
-  fi
-"#;
-    let linked = r#"  if [[ -L $i ]]; then
-    symlinks+=(--symlink "$(/r/x-coreutils/bin/readlink "$i")" "$i")
-  else
-    ro_mounts+=(--ro-bind-try "$i" "$i")
-  fi
-"#;
-    let older = with(&quoted, links, linked);
-    let older = with(
-        &older,
-        LINKS,
-        "    ro_mounts+=(--ro-bind \"$i\" \"/etc$path\")\n",
-    );
-    let older = without(&older, "# propagate", "# link selected");
-    check(&older, "--ro-bind");
-    // After 25.11.
-    let sets = with(
-        &start,
-        "# link selected",
-        "declare -A etc_ignored_set\nfor ign in \"${etc_ignored[@]}\"; do\n  \
-         etc_ignored_set[$ign]=1\ndone\n\n# link selected",
-    );
-    let sets = with(
-        &sets,
-        r#"[[ "${etc_ignored[@]}" =~ "$i" ]]"#,
-        r#"[[ -n "${etc_ignored_set[$i]:-}" ]]"#,
-    );
-    let sets = with(
-        &sets,
-        "declare -a auto_mounts",
-        "declare -A ignored_set\nfor ign in \"${ignored[@]}\"; do\n  \
-         ignored_set[$ign]=1\ndone\n\ndeclare -a auto_mounts",
-    );
-    let sets = with(
-        &sets,
-        r#"[[ ! "${ignored[@]}" =~ "$dir" ]]"#,
-        r#"[[ -z "${ignored_set[$dir]:-}" ]]"#,
-    );
-    check(&sets, "--bind");
-    // The `extraPreBwrapCmds` of zoom-us.
-    let more = with(
-        &start,
-        "etc_ignored=()\n",
-        "etc_ignored=()\n\nunset QT_PLUGIN_PATH\n",
-    );
-    check(&more, "--bind");
-    // 22.11 has no `/etc` of its own, and other names.
-    let old = with(
-        &read_only,
-        "ignored=(/nix /dev /proc /etc )\n",
-        "blacklist=(/nix /dev /proc /etc)\n",
-    );
-    let old = old.replace("ignored", "blacklist");
-    let old = without(&old, "# propagate", "declare -a auto_mounts");
-    let old = with(&old, "etc_blacklist=()\n", "");
-    let old = with(&old, "    etc_blacklist+=(\"/etc$path\")\n", "");
-    let old = with(
-        &old,
-        LINKS,
-        "    ro_mounts+=(--ro-bind \"$i\" \"/etc$path\")\n",
-    );
-    let old = with(&old, "  --tmpfs /etc \\\n", "");
-    let bound =
-        "  --ro-bind-try $(/r/x-coreutils/bin/readlink -m /etc/hosts) /etc/hosts\n  \"${ro_";
-    let old = with(&old, "  \"${ro_", bound);
-    check(&old, "--ro-bind");
+    let other = "/home/a/.local/share/jdix/r/5678-other";
+    let both = |text: &str| adapted_fhs_start(text, &|path| [LIBC, other].contains(&path));
+    for (from, to) in [
+        // Two packages where the script has one.
+        (format!("{LIBC}/etc/*"), format!("{other}/etc/*")),
+        (
+            format!("{LIBC}/etc/ld.so.conf"),
+            format!("{other}/etc/ld.so.conf"),
+        ),
+        // A way up, which would be another file.
+        (format!("{LIBC}/bin/bwrap"), format!("{LIBC}/../bin/bwrap")),
+        (
+            format!("{LIBC}/container-init"),
+            format!("{LIBC}/../../container-init"),
+        ),
+        (format!("{LIBC}/bin/sh"), format!("{LIBC}/../bin/sh")),
+        // The shell looks for files with such a name.
+        ("container-init".into(), "container-ini?".into()),
+        ("container-init".into(), "container-ini*".into()),
+        ("container-init".into(), "container-[i]nit".into()),
+        ("container-init".into(), "container=init".into()),
+    ] {
+        assert_eq!(both(&with(&start, &from, &to)), None, "{to}");
+    }
+}
+
+/// [adapted] for a file wants its first line, as relocation does.
+#[test]
+fn only_a_script_is_an_old_file() {
+    let dir = private();
+    let path = dir.path().join("demo-bwrap");
+    let is_old = |text: &str| {
+        fs::write(&path, text).unwrap();
+        crate::is_old_fhs_start(&path, &|path| path == LIBC)
+    };
+    for script in scripts(LIBC) {
+        assert_eq!(is_old(&script), script.starts_with("#!"));
+        assert!(!is_old(&adapted(&script).unwrap()));
+    }
+    // Without a store path, there is nothing to relocate.
+    assert!(!is_old(&START.replace("@libc@", "")));
+    assert!(!is_old(&START.replace("@libc@", "/usr")));
 }
 
 /// No list of words finds all of these, so only known text may be there.
@@ -214,6 +307,8 @@ fn text_of_a_package_that_the_shell_evaluates_stays() {
         "--bind /a* /a",
         "--bind /a /a \\",
         "--bind /a /a # a",
+        "--bind /nix /nix",
+        "--ro-bind /nix /nix",
         "<(x)",
         "'",
     ] {
@@ -232,7 +327,6 @@ fn text_of_a_package_that_the_shell_evaluates_stays() {
 #[test]
 fn any_other_script_stays() {
     let start = start();
-    let libc = "/home/a/.local/share/jdix/r/1234-glibc-2.42-1";
     let changed = [
         // Twice, or in another order.
         (
@@ -261,7 +355,7 @@ fn any_other_script_stays() {
         ("  --tmpfs /etc \\\n", "  --tmpfs /home/a/etc \\\n".into()),
         (
             "  --tmpfs /etc \\\n",
-            format!("  --tmpfs {libc}/../../etc \\\n"),
+            format!("  --tmpfs {LIBC}/../../etc \\\n"),
         ),
         (
             "ro_mounts=()\n",
@@ -292,17 +386,20 @@ fn any_other_script_stays() {
         // Other directories of the host.
         (r#"[[ ! "${ignored[@]}" =~ "$dir" ]]"#, "true".into()),
         (
-            "in /etc/static /etc/nix;",
-            "in /etc/static /srv/nix;".into(),
-        ),
-        ("in /etc/static /etc/nix;", "in /etc/static /etc/*;".into()),
-        (
-            "in /etc/static /etc/nix;",
-            "in /etc/static '/srv/nix';".into(),
+            "in /etc/static /etc/nix /etc/shells ",
+            "in /etc/static /srv/nix ".into(),
         ),
         (
-            "in /etc/static /etc/nix;",
-            "in /etc/static '/etc/nix;".into(),
+            "in /etc/static /etc/nix /etc/shells ",
+            "in /etc/static /etc/* ".into(),
+        ),
+        (
+            "in /etc/static /etc/nix /etc/shells ",
+            "in /etc/static '/srv/nix' ".into(),
+        ),
+        (
+            "in /etc/static /etc/nix /etc/shells ",
+            "in /etc/static '/etc/nix ".into(),
         ),
         // Another command than the one that was looked at.
         (
@@ -310,6 +407,7 @@ fn any_other_script_stays() {
             "cmd+=(a)\nexec \"${cmd[@]}\"\n".into(),
         ),
         ("exec \"${cmd[@]}\"\n", "exec \"${cmd[@]:3}\"\n".into()),
+        ("cmd=(\n", "cmd=(\n  --clearenv\n)\ncmd=(\n".into()),
         // The host's `/tmp` would be hidden.
         ("/nix /nix\n  \n", "/nix /nix\n  --tmpfs /tmp\n".into()),
         ("/nix /nix\n  \n", "/nix /nix\n    --tmpfs /tmp\n".into()),

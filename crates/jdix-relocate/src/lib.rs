@@ -25,7 +25,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 #[doc(hidden)]
-pub use fhs::{adapted as adapted_fhs_start, is_old as is_old_fhs_start};
+pub use fhs::{IsObject, adapted as adapted_fhs_start, is_old as is_old_fhs_start};
 pub use fingerprint::Check;
 pub use restore::{Restored, restore_store};
 pub use shared::{SharedObject, SharedObjects};
