@@ -40,7 +40,7 @@ use std::io::{self, Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 /// The transport for locked inputs: HTTPS responses streamed as they arrive.
@@ -112,6 +112,8 @@ pub struct Session {
     said_waiting: Cell<bool>,
     // Whether it was said that a finished build is used as a cache failed.
     said_no_cache: Cell<bool>,
+    // The first thing wrong with a cache, other than an outage.
+    refused: Refused,
     // Caches that failed for a fixed output that was asked for itself.
     pub(crate) failing: Failing,
 }
@@ -356,6 +358,7 @@ impl Session {
             collects_old_builds: false,
             said_waiting: Cell::new(false),
             said_no_cache: Cell::new(false),
+            refused: Refused::default(),
             failing: Failing::default(),
             settings,
             report,
@@ -736,7 +739,10 @@ impl Session {
         key: &str,
     ) -> io::Result<Box<dyn Read>> {
         let mut debug = Vec::new();
-        let result = substitute_from(substituters, &self.http, key, |_, msg| debug.push(msg));
+        let result = substitute_from(substituters, &self.http, key, |err, msg| {
+            self.refused.note_failed(err, &msg);
+            debug.push(msg);
+        });
         for msg in debug {
             report.debug(&msg);
         }
@@ -753,7 +759,7 @@ impl Session {
             seen: Mutex::default(),
             shortcut: None,
             others_failed: AtomicBool::new(false),
-            refused: AtomicBool::new(false),
+            refused: self.refused.clone(),
         }
     }
 
@@ -2198,20 +2204,14 @@ impl Session {
                 false => None,
             };
             let mut stop = Stop::Other;
-            let (result, first) = jdix_core::checks::watch(|| {
-                self.install_signed(
-                    closure,
-                    name,
-                    &runtime,
-                    &prefix,
-                    shortcut.clone(),
-                    &mut stop,
-                )
-            });
-            if let Some(first) = &first {
-                // Whoever else watches wants to know it too.
-                jdix_core::checks::refused(first);
-            }
+            let result = self.install_signed(
+                closure,
+                name,
+                &runtime,
+                &prefix,
+                shortcut.clone(),
+                &mut stop,
+            );
             let failure = shortcut.map(|shortcut| shortcut.failure());
             let failure = failure.unwrap_or_default();
             if failure.reason.is_some() {
@@ -2227,7 +2227,7 @@ impl Session {
                 }
                 // A cache could not be asked. That must not start a build, but what is
                 // finished here is as good as after a miss.
-                Err(err) if stop == Stop::NoCache && first.is_none() && !self.no_build => {
+                Err(err) if stop == Stop::NoCache && !self.no_build => {
                     task.fail();
                     drop(runtime);
                     let path = self.without_cache(wanted, inputs, err)?;
@@ -2286,6 +2286,11 @@ impl Session {
         if matches!(saved, Ok(None)) {
             return Err(err);
         }
+        if let Some(reason) = self.refused.reason() {
+            return Err(Error::msg(format!(
+                "{err}\nThe finished build of it here isn't used, as this was wrong with a binary cache: {reason}"
+            )));
+        }
         let restored = inputs.present(self).and_then(|inputs| {
             let inputs =
                 inputs.ok_or_else(|| Error::msg("an input of its flake has to be downloaded"))?;
@@ -2326,7 +2331,7 @@ impl Session {
             shortcut,
             ..self.substituter()
         };
-        let result = self.repairing(&runtime.store, || {
+        let install = || {
             ClosurePlan::substitute_recorded_concurrent(
                 closure,
                 name,
@@ -2343,9 +2348,14 @@ impl Session {
                     _ => Stop::Other,
                 }
             })
-        });
-        if *stop == Stop::NoCache && substituter.refused.load(Ordering::Relaxed) {
-            *stop = Stop::Other;
+        };
+        let (result, first) = jdix_core::checks::watch(|| self.repairing(&runtime.store, install));
+        if let Some(first) = &first {
+            // Whoever else watches wants to know it too.
+            jdix_core::checks::refused(first);
+            if result.is_err() {
+                self.refused.note(printable_text(first));
+            }
         }
         if result.is_ok() {
             substituter.keep_narinfos(&*self.report);
@@ -2833,7 +2843,11 @@ impl Session {
             };
             let object = damaged_object(store, &err);
             let Some(object) = object.filter(|object| !repaired.contains(&object.path)) else {
-                return Err(err.into());
+                let failure = Failure::from(err);
+                if !failure.harmless {
+                    self.refused.note(&failure);
+                }
+                return Err(failure);
             };
             // It was altered, whatever the last try stops at.
             jdix_core::checks::refused(&object);
@@ -3211,14 +3225,37 @@ pub(crate) struct Substituter {
     pub(crate) shortcut: Option<Shortcut>,
     /// Whether the caches failed for anything else, after the usual attempts.
     others_failed: AtomicBool,
-    /// Whether a cache failed with more than an outage, such as a wrong certificate, also
-    /// if another one answered then.
-    refused: AtomicBool,
+    /// Also what is wrong with a cache if another one answered then.
+    refused: Refused,
+}
+
+/// Why a cache of a session was refused: it was reached, but could not show who it is, or
+/// sent something wrong. From then on, a failed cache is no reason to use a finished build
+/// without asking them, whichever package it was for.
+#[derive(Clone, Default)]
+struct Refused(Arc<OnceLock<String>>);
+
+impl Refused {
+    fn note(&self, reason: impl std::fmt::Display) {
+        self.0.get_or_init(|| reason.to_string());
+    }
+
+    /// For the failed request `message` is about.
+    fn note_failed(&self, err: &io::Error, message: &str) {
+        if !is_missing(err) && !crate::failure::is_outage(err) {
+            self.note(message);
+        }
+    }
+
+    fn reason(&self) -> Option<&str> {
+        self.0.get().map(String::as_str)
+    }
 }
 
 impl Substituter {
     pub(crate) fn get(&self, key: &str) -> io::Result<Box<dyn Read>> {
-        let debug = |msg| {
+        let debug = |err: &io::Error, msg: String| {
+            self.refused.note_failed(err, &msg);
             self.debug
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
@@ -3228,12 +3265,7 @@ impl Substituter {
         let result = match shortcut.filter(|shortcut| shortcut.is_for(key)) {
             Some(shortcut) => shortcut.ask(&self.substituters, &self.http, key, debug),
             None => {
-                let result = substitute_from(&self.substituters, &self.http, key, |err, msg| {
-                    if !crate::failure::is_harmless(err) {
-                        self.refused.store(true, Ordering::Relaxed);
-                    }
-                    debug(msg);
-                });
+                let result = substitute_from(&self.substituters, &self.http, key, debug);
                 if result.as_ref().is_err_and(|err| !is_missing(err)) {
                     self.others_failed.store(true, Ordering::Relaxed);
                 }
@@ -3324,12 +3356,31 @@ fn kept_narinfo(narinfos: &Narinfos, client: &Client, key: &str) -> io::Result<B
     }
 }
 
+/// All of a narinfo that a cache sends.
+fn read_narinfo(key: &str, body: impl Read) -> io::Result<Box<dyn Read>> {
+    let mut bytes = Vec::new();
+    // The caller refuses one that is longer.
+    body.take(jdix_store::MAX_NARINFO_SIZE + 1)
+        .read_to_end(&mut bytes)
+        // Only a cache that has none may answer NotFound.
+        .map_err(|err| {
+            let message = format!("{key}: {err}");
+            let kind = match err.kind() {
+                io::ErrorKind::NotFound => io::ErrorKind::Other,
+                kind => kind,
+            };
+            jdix_core::unavailable::reworded(&err, kind, message)
+        })?;
+    Ok(Box::new(io::Cursor::new(bytes)))
+}
+
 fn substitute_from(
     substituters: &[String],
     http: &Http,
     key: &str,
     mut on_error: impl FnMut(&io::Error, String),
 ) -> io::Result<Box<dyn Read>> {
+    let narinfo = key.ends_with(".narinfo");
     ask_each(
         substituters,
         |base, retry| {
@@ -3340,8 +3391,11 @@ fn substitute_from(
                 Err(io::ErrorKind::NotFound.into())
             } else {
                 let url = format!("{base}/{key}");
-                http.attempt(&url, retry)
-                    .map(|f| Box::new(f) as Box<dyn Read>)
+                http.attempt(&url, retry).and_then(|body| match narinfo {
+                    // Read now, so that another cache is asked if this one breaks off.
+                    true => read_narinfo(key, body),
+                    false => Ok(Box::new(body) as Box<dyn Read>),
+                })
             };
             if let Err(err) = &result
                 && !is_missing(err)
@@ -4079,6 +4133,28 @@ mod tests {
         .unwrap()
     }
 
+    #[test]
+    fn an_answer_that_is_cut_off_is_no_outage() {
+        struct Fails(io::ErrorKind);
+        impl Read for Fails {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(self.0.into())
+            }
+        }
+        for (kind, outage) in [
+            (io::ErrorKind::UnexpectedEof, false),
+            (io::ErrorKind::Other, false),
+            // Only a cache that has none may answer so.
+            (io::ErrorKind::NotFound, false),
+            (io::ErrorKind::NetworkUnreachable, true),
+        ] {
+            let err = read_narinfo("a.narinfo", "half".as_bytes().chain(Fails(kind)));
+            let err = err.err().unwrap();
+            assert_eq!(crate::failure::is_outage(&err), outage, "{kind:?}");
+            assert!(!is_missing(&err), "{kind:?}");
+        }
+    }
+
     /// The answer of the second one can still fail, and then the finished build must not be
     /// used as if there had only been an outage.
     #[test]
@@ -4094,7 +4170,8 @@ mod tests {
             let session = session_with(home.path(), caches, Vec::new());
             let substituter = session.substituter();
             assert!(substituter.get("a.narinfo").is_ok());
-            assert_eq!(substituter.refused.load(Ordering::Relaxed), refused);
+            // Whatever the session asks for next.
+            assert_eq!(session.refused.reason().is_some(), refused);
         }
     }
 

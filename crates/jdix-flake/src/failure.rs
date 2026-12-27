@@ -110,11 +110,21 @@ pub(crate) fn is_harmless_build(err: &BuildError) -> bool {
     }
 }
 
-/// Whether a cache could not be asked. A server that has the wrong thing, or one that
-/// can't show who it is, was asked.
+/// Whether a server gave no answer, or one that says it can't answer now. Everything else,
+/// such as a wrong certificate, a refused login or an answer that is cut off, is no outage.
+pub(crate) fn is_outage(err: &io::Error) -> bool {
+    let status = err.get_ref().and_then(|err| err.downcast_ref());
+    let busy = |status: &http::Status| matches!(status.0, 408 | 429 | 500..=599);
+    is_unavailable(err) || status.is_some_and(busy)
+}
+
+/// Whether the caches could not be asked if they have a package. If one said that it does
+/// and then failed to send it, this is false.
 pub(crate) fn is_no_cache(err: &BuildError) -> bool {
     match err {
-        BuildError::Cache(jdix_store::Error::Fetch { source, .. }) => is_harmless(source),
+        BuildError::Cache(jdix_store::Error::Fetch { key, source }) => {
+            key.ends_with(".narinfo") && is_outage(source)
+        }
         _ => false,
     }
 }
@@ -160,12 +170,17 @@ mod tests {
 
     #[test]
     fn only_a_failed_request_means_that_no_cache_answers() {
-        let fetch = |source| {
-            is_no_cache(&BuildError::Cache(Store::Fetch {
-                key: "key".into(),
-                source,
-            }))
+        let fetch_key = |key: &str, source| {
+            let key = key.into();
+            is_no_cache(&BuildError::Cache(Store::Fetch { key, source }))
         };
+        let fetch = |source| fetch_key("a.narinfo", source);
+        assert!(!fetch_key("nar/a.nar", ErrorKind::TimedOut.into()));
+        for (status, outage) in [(401, false), (403, false), (429, true), (500, true)] {
+            assert_eq!(fetch(io::Error::other(http::Status(status))), outage);
+        }
+        assert!(!fetch(ErrorKind::UnexpectedEof.into()));
+        assert!(!fetch(ErrorKind::StorageFull.into()));
         assert!(fetch(ErrorKind::TimedOut.into()));
         assert!(fetch(io::Error::other(http::Status(503))));
         assert!(!fetch(ErrorKind::InvalidData.into()));

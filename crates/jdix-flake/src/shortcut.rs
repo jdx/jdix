@@ -92,7 +92,7 @@ impl Shortcut {
         substituters: &[String],
         http: &Http,
         key: &str,
-        mut on_debug: impl FnMut(String),
+        mut on_error: impl FnMut(&io::Error, String),
     ) -> io::Result<Box<dyn Read>> {
         let narinfo = key == self.narinfo;
         let mut failed = None;
@@ -113,7 +113,7 @@ impl Shortcut {
                 Err(err) if is_missing(&err) => {}
                 Err(err) => {
                     let reason = self.failed(base, &err);
-                    on_debug(reason.clone());
+                    on_error(&err, reason.clone());
                     failed.get_or_insert(reason);
                 }
             }
@@ -154,7 +154,10 @@ impl Shortcut {
         // The caller refuses one that is longer.
         body.take(jdix_store::MAX_NARINFO_SIZE + 1)
             .read_to_end(&mut bytes)
-            .map_err(|err| io::Error::other(format!("{key}: {err}")))?;
+            .map_err(|err| {
+                let message = format!("{key}: {err}");
+                jdix_core::unavailable::reworded(&err, io::ErrorKind::Other, message)
+            })?;
         let text = String::from_utf8_lossy(&bytes);
         let archive = text.lines().find_map(|line| line.strip_prefix("URL: "));
         self.state().archive = archive.map(str::to_owned);

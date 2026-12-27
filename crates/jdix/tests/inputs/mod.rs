@@ -81,7 +81,8 @@ pub type Requests = Arc<Mutex<Vec<String>>>;
 /// answer is a 503, and the others have the rest. `after: ` is a 404 that waits until
 /// the path behind it was asked for. `then: ` and a path in a line of its own let the rest
 /// wait until that path was answered. After `half: `, the answer stops halfway through the
-/// rest, but the connection stays.
+/// rest, but the connection stays. After `cut: `, it stops there and the connection is
+/// closed.
 ///
 /// The URL has a password of its own. A `jdix` that outlives its test can still
 /// ask the port of its old proxy, which another test may have by then. So a
@@ -219,6 +220,13 @@ fn answer(
             stream.flush()?;
             // Until the client goes.
             return stream.read(&mut [0]).map(drop);
+        }
+        Some(body) if body.starts_with(b"cut: ") => {
+            let body = &body[5..];
+            let length = body.len();
+            write!(stream, "HTTP/1.1 200 X\r\ncontent-length: {length}\r\n\r\n")?;
+            stream.write_all(&body[..length / 2])?;
+            return stream.flush();
         }
         Some(body) if body.starts_with(b"location: ") => {
             let line = String::from_utf8_lossy(body);

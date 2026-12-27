@@ -1,14 +1,16 @@
 //! `--offline` after an edit: the objects are in the shared store, and jdix
 //! has kept their signed metadata.
+use crate::inputs::serve_as;
 use crate::sharing::{
     COPY, archives, build, collecting, command, damage, data, edit, fixture, name_of, names,
     remove, shared, text,
 };
-use crate::support::{Fixture, Node, UNTRUSTED, assert_success, stderr, stdout};
+use crate::support::{Fixture, KEY_NAME, Node, UNTRUSTED, assert_success, stderr, stdout};
 use ed25519_dalek::SigningKey;
+use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 /// A build of `attr` with `--offline` and only a cache on the network, which
@@ -330,17 +332,15 @@ fn a_failed_check_stops_also_without_a_cache() {
     assert!(!err.contains(NO_CACHE), "{err}");
 }
 
-#[test]
-fn a_built_program_starts_without_a_cache() {
+/// A fixture whose package `local` is a program. None where the sandbox can't make one.
+fn program() -> Option<Fixture> {
     let script = r#"$tool/bin/busybox mkdir -p "$out/bin"
 printf '#!%s/bin/sh\necho "hello from the build"\n' "$tool" > "$out/bin/local"
 $tool/bin/busybox chmod 755 "$out/bin/local""#;
     if cfg!(target_os = "macos") {
-        return;
+        return None;
     }
-    let Some(fx) = fixture(script) else {
-        return;
-    };
+    let fx = fixture(script)?;
     let flake = fx.flake.join("flake.nix");
     let source = fs::read_to_string(&flake).unwrap();
     let end = "tool = \"${sh}\";\n      }";
@@ -351,6 +351,12 @@ $tool/bin/busybox chmod 755 "$out/bin/local""#;
     );
     assert_ne!(named, source);
     fs::write(&flake, named).unwrap();
+    Some(fx)
+}
+
+#[test]
+fn a_built_program_starts_without_a_cache() {
+    let Some(fx) = program() else { return };
     assert_success(&build(&fx));
     let mut run = fx.shim();
     run.args(["run", ".#local"]);
@@ -361,4 +367,178 @@ $tool/bin/busybox chmod 755 "$out/bin/local""#;
     assert_success(&out);
     assert_eq!(stdout(&out), "hello from the build\n");
     assert!(stderr(&out).contains(NO_CACHE), "{}", stderr(&out));
+}
+
+/// Caches on the network, by the path of each on `good.example`. The certificate is wrong
+/// for `wrong.example`, and nothing listens on localhost.
+struct Mirrors {
+    proxy: String,
+    ca: PathBuf,
+}
+
+const WRONG: &str = "https://wrong.example";
+const NOBODY: &str = "https://localhost:1";
+
+impl Mirrors {
+    fn new(fx: &Fixture, caches: &[(&str, &Path)], more: &[(String, Vec<u8>)]) -> Self {
+        let mut files: BTreeMap<_, _> = more.iter().cloned().collect();
+        for (name, dir) in caches {
+            for sub in ["", "nar/"] {
+                for entry in fs::read_dir(dir.join(sub)).unwrap() {
+                    let entry = entry.unwrap();
+                    if entry.file_type().unwrap().is_file() {
+                        let file = entry.file_name().into_string().unwrap();
+                        let body = fs::read(entry.path()).unwrap();
+                        files.entry(format!("/{name}/{sub}{file}")).or_insert(body);
+                    }
+                }
+            }
+        }
+        let ca = fx.base.join("mirrors.pem");
+        let (proxy, _) = serve_as(&["good.example"], files, &ca);
+        Self { proxy, ca }
+    }
+
+    fn run(&self, fx: &Fixture, args: &[&str], caches: &[&str]) -> Output {
+        let mut jdix = fx.shim();
+        jdix.args(args)
+            .args(["--option", "substituters", &caches.join(" ")])
+            .env("https_proxy", &self.proxy)
+            .env("no_proxy", "localhost")
+            .env("SSL_CERT_FILE", &self.ca);
+        jdix.output().unwrap()
+    }
+}
+
+fn narinfo(fx: &Fixture, attr: &str) -> String {
+    format!("{}.narinfo", &name_of(fx, attr)[..32])
+}
+
+const BUILD: [&str; 3] = ["build", ".#local", "--no-link"];
+const RUN: [&str; 2] = ["run", ".#local"];
+
+const CUT: &str = "https://good.example/cut";
+const BUSY: &str = "https://good.example/busy";
+/// Caches that can't be trusted with an answer, and what the error says.
+const REFUSED: [(&str, &str); 3] = [
+    (WRONG, "certificate"),
+    (
+        "https://good.example/signature",
+        "no valid trusted signature",
+    ),
+    ("https://good.example/hash", "mismatch"),
+];
+
+/// The finished build of `local`, and what the caches of the constants above have for it.
+fn refusing() -> Option<(Fixture, Mirrors)> {
+    let fx = program()?;
+    assert_success(&build(&fx));
+    let tree = Node::File(b"other\n".to_vec(), false);
+    let (signature, hash) = (fx.base.join("signature"), fx.base.join("hash"));
+    let untrusted = SigningKey::from_bytes(&UNTRUSTED);
+    fx.publish_to(&signature, "local", &tree, &untrusted, KEY_NAME);
+    fx.publish_to(&hash, "local", &tree, &fx.trusted, KEY_NAME);
+    for entry in fs::read_dir(hash.join("nar")).unwrap() {
+        let path = entry.unwrap().path();
+        let mut nar = fs::read(&path).unwrap();
+        let at = nar.windows(5).position(|part| part == b"other").unwrap();
+        nar[at] ^= 1;
+        fs::write(path, nar).unwrap();
+    }
+    let name = narinfo(&fx, "local");
+    let answer = fs::read(hash.join(&name)).unwrap();
+    let after = |word: &str| [word.as_bytes(), &answer].concat();
+    let more = [
+        (format!("/cut/{name}"), after("cut: ")),
+        (format!("/busy/{name}"), b"status: 503".to_vec()),
+    ];
+    let caches = [("signature", &*signature), ("hash", &*hash)];
+    let mirrors = Mirrors::new(&fx, &caches, &more);
+    Some((fx, mirrors))
+}
+
+fn stops(fx: &Fixture, mirrors: &Mirrors, args: &[&str], caches: &[&str], said: &str) {
+    let out = mirrors.run(fx, args, caches);
+    let err = stderr(&out);
+    assert!(!out.status.success(), "{args:?} {caches:?}: {err}");
+    assert!(err.contains(said), "{args:?} {caches:?}: {err}");
+    assert!(!err.contains(NO_CACHE), "{args:?} {caches:?}: {err}");
+    assert_eq!(stdout(&out), "");
+}
+
+fn goes_on(fx: &Fixture, mirrors: &Mirrors, args: &[&str], caches: &[&str]) {
+    let out = mirrors.run(fx, args, caches);
+    assert_success(&out);
+    let err = stderr(&out);
+    assert!(err.contains(NO_CACHE), "{args:?} {caches:?}: {err}");
+}
+
+#[test]
+fn a_refusal_by_one_cache_counts_whatever_another_one_does() {
+    let Some((fx, mirrors)) = refusing() else {
+        return;
+    };
+    for args in [&BUILD[..], &RUN] {
+        for outage in [&[NOBODY][..], &[BUSY], &[NOBODY, BUSY], &[BUSY, NOBODY]] {
+            goes_on(&fx, &mirrors, args, outage);
+        }
+        // An answer that is cut off is no outage.
+        for caches in [&[CUT][..], &[CUT, NOBODY], &[NOBODY, CUT]] {
+            stops(&fx, &mirrors, args, caches, "isconnected");
+        }
+        for (cache, said) in REFUSED {
+            for other in [CUT, NOBODY, BUSY] {
+                stops(&fx, &mirrors, args, &[cache, other], said);
+                // The first failed request is the error, if both failed for good.
+                let said = match (other, cache) {
+                    (CUT, WRONG) => "isconnected",
+                    _ => said,
+                };
+                stops(&fx, &mirrors, args, &[other, cache], said);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_refusal_for_an_earlier_package_counts_too() {
+    let Some(fx) = fixture(COPY) else { return };
+    assert_eq!(text(&build(&fx)), "first\n");
+    let bad = fx.base.join("bad");
+    let tree = Node::File(b"other\n".to_vec(), false);
+    let untrusted = SigningKey::from_bytes(&UNTRUSTED);
+    fx.publish_to(&bad, "other", &tree, &untrusted, KEY_NAME);
+    let name = narinfo(&fx, "local");
+    let busy = |cache: &str| (format!("/{cache}/{name}"), b"status: 503".to_vec());
+    let caches = [("right", &*fx.cache), ("bad", &*bad)];
+    let mirrors = Mirrors::new(&fx, &caches, &[busy("right"), busy("bad")]);
+    let args = [
+        "build",
+        ".#other",
+        ".#local",
+        "--keep-going",
+        "--no-link",
+        "--print-out-paths",
+    ];
+    // Without a refusal, the first one is installed and the second one is used as it is.
+    let clean = mirrors.run(&fx, &args, &["https://good.example/right"]);
+    assert_success(&clean);
+    assert!(stderr(&clean).contains(NO_CACHE), "{}", stderr(&clean));
+    assert_eq!(stdout(&clean).lines().count(), 2);
+
+    remove(&fx.root.join("runtime"));
+    remove_prefixes(&fx);
+    assert_eq!(text(&build(&fx)), "first\n");
+    // Here the first one is not installed.
+    let out = mirrors.run(&fx, &args, &["https://good.example/bad"]);
+    let err = refused(&out);
+    assert!(err.contains("isn't used"), "{err}");
+    assert!(!err.contains(NO_CACHE), "{err}");
+    assert_eq!(stdout(&out), "");
+    // Here another cache had it, and only the certificate of the first one was wrong.
+    let out = mirrors.run(&fx, &args, &[WRONG, "https://good.example/right"]);
+    let err = refused(&out);
+    assert!(err.contains("certificate"), "{err}");
+    assert!(!err.contains(NO_CACHE), "{err}");
+    assert_eq!(stdout(&out).lines().count(), 1);
 }
