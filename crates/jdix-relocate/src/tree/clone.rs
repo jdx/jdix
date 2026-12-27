@@ -11,7 +11,7 @@
 //! tree is already in the state [super::seal] leaves a written copy in, and
 //! [super::seal] still clears any ACL. Files keep the input's modification
 //! time, where a written copy gets the current time or, for a script with
-//! renamed words, [binary::RENAMED_MTIME]: the store's time keeps CPython's
+//! renamed words, [crate::binary::RENAMED_MTIME]: the store's time keeps CPython's
 //! timestamp caches consistent with their sources. Its digest is the one the per-file copy computes, from the same bytes.
 //!
 //! As for directories and links the per-file copy creates, the device
@@ -24,10 +24,10 @@
 //! goes through the per-file copy, which reports any error itself.
 
 use super::{
-    DirectoryDigest, Object, Paths, cache_source, check_linked_package, check_linked_python_cache,
-    directory_names, file_digest, input_limit, link_digest, read_file, sealed_mode,
+    DirectoryDigest, Object, Paths, check_linked_package, check_linked_python_cache,
+    directory_names, file_digest, input_limit, link_digest, read_file, rewrite_whole, sealed_mode,
 };
-use crate::{Report, binary};
+use crate::Report;
 use jdix_core::tree::Identity;
 use sha2::Digest as _;
 use std::collections::{BTreeMap, HashMap};
@@ -163,11 +163,14 @@ fn node(input: &Path, depth: usize, ctx: &ScanContext<'_>, found: &mut Unchanged
     }
     let mut rewritten = data.clone();
     let mut report = Report::default();
-    let rewritten_as = binary::rewrite_file(&mut rewritten, ctx.paths, &mut report, || {
-        cache_source(input, depth, ctx.paths)?
-            .map(|py| read_file(&py, limit))
-            .transpose()
-    })
+    let rewritten_as = rewrite_whole(
+        input,
+        &mut rewritten,
+        depth,
+        ctx.paths,
+        ctx.source,
+        &mut report,
+    )
     .ok()?;
     let object = Object::new(input, depth, ctx.paths, ctx.source, ctx.roots).ok()?;
     object.check_cache(&rewritten).ok()?;

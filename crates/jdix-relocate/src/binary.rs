@@ -12,6 +12,7 @@ mod ocaml;
 pub(crate) mod openssl_shim;
 pub(crate) mod phar;
 pub(crate) mod python;
+pub(crate) mod rdb;
 mod shared;
 pub(crate) mod snapshot;
 mod split;
@@ -149,7 +150,7 @@ impl Rewritten {
         checksums: Vec::new(),
     };
 
-    fn changed(changed: bool) -> Self {
+    pub(crate) fn changed(changed: bool) -> Self {
         Self {
             changed,
             ..Self::UNCHANGED
