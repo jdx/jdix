@@ -302,6 +302,8 @@ fn text_of_a_package_that_the_shell_evaluates_stays() {
         "`echo --clearenv`",
         "\"${cmd:=x}\"",
         "$((cmd=1))",
+        "--bind $HOME/a /a",
+        "--bind /a /a$",
         "--bind \"$HOME\"/a /a",
         "--bind ~/a /a",
         "--bind /a* /a",
@@ -388,6 +390,14 @@ fn any_other_script_stays() {
         (
             "in /etc/static /etc/nix /etc/shells ",
             "in /etc/static /srv/nix ".into(),
+        ),
+        (
+            "in /etc/static /etc/nix /etc/shells ",
+            "in /etc/static /etc/../srv/nix ".into(),
+        ),
+        (
+            "in /etc/static /etc/nix /etc/shells ",
+            "in /etc/static /etc/.. ".into(),
         ),
         (
             "in /etc/static /etc/nix /etc/shells ",

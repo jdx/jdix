@@ -14,9 +14,18 @@
 //!
 //! The templates in `fhs/` are the text of `bwrapCmd` in
 //! `pkgs/build-support/build-fhsenv-bubblewrap/default.nix` of nixpkgs
-//! (<https://github.com/NixOS/nixpkgs>), in the releases that name them, and `26.05.sh`
-//! also as of commit `16914089e6f00ca5242c1afa4af46c40a78fd547`. What depends on the
-//! package was replaced by the marks that [Template] describes.
+//! (<https://github.com/NixOS/nixpkgs>), as of these commits:
+//!
+//! - `22.11.sh`: `ea4c80b39be4c09702b0cb3b42eab59e2ba4f24b`, there in
+//!   `pkgs/build-support/build-fhs-userenv-bubblewrap/default.nix`
+//! - `23.05.sh`: `70bdadeb94ffc8806c0570eb5c2695ad29f0e421`
+//! - `24.05.sh`: `b134951a4c9f3c995fd7be05f3243f8ecd65d798`
+//! - `24.11.sh`: `50ab793786d9de88ee30ec4e4c24fb4236fc2674`
+//! - `26.05.sh`: `16914089e6f00ca5242c1afa4af46c40a78fd547`
+//!
+//! Local changes: it is the text that Nix makes of it, without the indentation. What
+//! depends on the package or its options was replaced by the marks that [Template]
+//! describes, and the first and last line of the script file were added.
 //!
 //! SPDX-FileCopyrightText: 2003-2026 Eelco Dolstra and the Nixpkgs/NixOS contributors
 //! SPDX-License-Identifier: MIT
