@@ -365,6 +365,8 @@ fn a_script_before_a_zip_with_data_descriptors_is_rewritten() {
     for (own_offsets, mixed) in [(true, false), (false, false), (true, true)] {
         let mut zip = streamed(path);
         zip.own_offsets = own_offsets;
+        // Java marks a JAR with an empty field.
+        zip.members[0].extra = vec![0xfe, 0xca, 0, 0];
         if mixed {
             zip.members.push(member("stored", "text", false));
             zip.members.push(member("sized", "text", true));
@@ -487,6 +489,16 @@ fn a_zip_with_other_data_descriptors_is_refused() {
     };
     // Its end can't be told from the contents.
     case("a stored stream", &|zip| zip.members[1].deflated = false);
+    // Some readers expect longer sizes after a field of ZIP64.
+    let zip64 = [&[1, 0, 16, 0][..], &[0; 16]].concat();
+    for (what, extra) in [
+        ("a field of ZIP64", zip64.clone()),
+        ("a later one", [&[0xfe, 0xca, 0, 0][..], &zip64].concat()),
+        ("a cut field", vec![0xfe, 0xca, 1, 0]),
+        ("a cut header", vec![0xfe, 0xca, 0]),
+    ] {
+        case(what, &|zip| zip.members[1].extra = extra.clone());
+    }
     case("a path in a stream", &|zip| {
         zip.members[1].contents = path.repeat(2).into_bytes();
     });

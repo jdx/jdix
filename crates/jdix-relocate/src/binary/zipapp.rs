@@ -374,7 +374,7 @@ impl<'a> Archive<'a> {
     /// A member written as a stream has zeros in its local header, and a data
     /// descriptor after it that repeats the CRC-32 and sizes of the directory.
     /// It must be deflated, which shows where the contents end, and the
-    /// descriptor must have its optional signature.
+    /// descriptor must have its optional signature and no sizes of ZIP64.
     fn is_sound(&self, bytes: &[u8], inside: Inside) -> bool {
         // Names, comments, extra fields and stored contents.
         !inside.is_in(&bytes[self.range.clone()]) && self.members_are_sound(inside)
@@ -453,7 +453,10 @@ impl<'a> Archive<'a> {
             if streamed {
                 stop = to.checked_add(DESCRIPTOR)?;
                 let descriptor = local.get(to..stop)?;
-                if !descriptor.starts_with(b"PK\x07\x08") || descriptor[4..] != fixed[16..28] {
+                if !descriptor.starts_with(b"PK\x07\x08")
+                    || descriptor[4..] != fixed[16..28]
+                    || may_be_zip64(local.get(LOCAL + name.len()..from)?)
+                {
                     return None;
                 }
             }
@@ -483,6 +486,24 @@ impl<'a> Archive<'a> {
             headers,
         })
     }
+}
+
+/// Whether the extra fields of a local header have one of ZIP64, after which
+/// some readers expect longer sizes in the data descriptor, or can't be read.
+fn may_be_zip64(mut extra: &[u8]) -> bool {
+    while !extra.is_empty() {
+        let Some((field, rest)) = extra.split_at_checked(4) else {
+            return true;
+        };
+        let Some(rest) = rest.get(short(field, 2)..) else {
+            return true;
+        };
+        if short(field, 0) == 1 {
+            return true;
+        }
+        extra = rest;
+    }
+    false
 }
 
 fn short(bytes: &[u8], at: usize) -> usize {
