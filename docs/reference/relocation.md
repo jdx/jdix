@@ -7,6 +7,17 @@ description: Exact format support, size limits, prefix-length math, and edge-cas
 
 In the [private store](/guides/system-store), jdix replaces each supported `/nix/store/<32-char-hash>-<name>` reference with a local path of exactly the same byte length. This keeps the offsets of surrounding data intact.
 
+<figure class="diagram">
+  <figcaption>One path changes. The next byte stays put.</figcaption>
+  Original file in the store
+  <div class="bytes"><span>…</span><span>/nix/store/…-hello</span><span>…</span></div>
+  <div class="arrow" aria-hidden="true">↓</div>
+  Local copy in the private prefix
+  <div class="bytes"><span>…</span><span>/home/…/.jdix/…</span><span>…</span></div>
+</figure>
+
+The vertical marks show the start and end of the reference. Both paths are abbreviated. A longer home directory leaves fewer bytes for the rest of the alias.
+
 If `jdix doctor` reports a long prefix, check the [path budget](#prefix-length-names-shared-strings) first. If a file format prevents rewriting, a [dedicated single-user store](/guides/system-store#opt-in-single-user-nix-store) lets the program use its original paths.
 
 ## Supported formats

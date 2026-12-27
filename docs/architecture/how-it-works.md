@@ -5,9 +5,23 @@ description: End-to-end architecture of jdix's Nix evaluator, derivation planner
 
 # How `jdix` works
 
-What happens when you run `jdix build .#server`? The name selects one output. To produce it, jdix needs a build plan, a way to obtain each dependency and a place where the finished program can find its libraries.
+What happens when you run `jdix build .#hello`? The name selects one output. To produce it, jdix needs a build plan, a way to obtain each dependency and a place where the finished program can find its libraries.
 
 ## Pipeline overview
+
+<figure class="diagram">
+  <figcaption>Where does a missing package come from?</figcaption>
+  <div class="step"><b>jdix build .#hello</b>Evaluate the locked flake to find the output path.</div>
+  <div class="arrow" aria-hidden="true">↓</div>
+  <div class="branch">
+    <div class="step"><b>Cache hit</b>Check the signature and the archive hash.</div>
+    <div class="step"><b>Cache miss</b>Build the recipe in a sandbox if allowed.</div>
+  </div>
+  <div class="arrow" aria-hidden="true">↓</div>
+  <div class="step"><b>Private installation</b>Relocate the files and print the local path.</div>
+</figure>
+
+For the [Hello example](/guides/first-flake), a bad signature or archive hash stops the download. It doesn't count as a cache miss.
 
 1. **Evaluate the flake.** jdix reads `flake.nix` with the inputs pinned by `flake.lock`. The evaluator produces a derivation (`.drv`), a recipe that names inputs, a builder and expected outputs. The recipe and all its dependencies form a graph.
 2. **Look for existing outputs.** For each required path, jdix checks the store and configured binary caches. A cache supplies signed metadata and a Nix archive (NAR). jdix checks the signature and archive hash. A verification failure stops the operation.

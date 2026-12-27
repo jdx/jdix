@@ -51,7 +51,18 @@ export function writeLlmsFiles(srcDir, outDir, siteUrl) {
     .map((file) => {
       const rel = relative(srcDir, file).replace(/\\/g, "/");
       const raw = readFileSync(file, "utf8");
-      const { meta, body } = parseFrontmatter(raw);
+      const { meta, body: markdown } = parseFrontmatter(raw);
+      // Include the downloadable example and every choice in the text edition.
+      const body = markdown
+        .replace(/^<<< @\/public\/hello\/flake\.nix$/m, () =>
+          [
+            "```nix",
+            readFileSync(join(srcDir, "public/hello/flake.nix"), "utf8").trimEnd(),
+            "```",
+          ].join("\n"),
+        )
+        .replace(/^<template #(\w+)>$/gm, "### jdix $1")
+        .replace(/^<\/?(?:CommandChooser|template)>$/gm, "");
       if (rel === "index.md") {
         return null;
       }

@@ -3,6 +3,7 @@ import type { Theme } from "vitepress";
 import { enhanceAppWithTabs } from "vitepress-plugin-tabs/client";
 import { h, onMounted, onUnmounted } from "vue";
 import { data as starsData } from "../stars.data";
+import CommandChooser from "./CommandChooser.vue";
 import EndevFooter from "./EndevFooter.vue";
 import EndevSponsors from "./EndevSponsors.vue";
 import { initBanner } from "./banner";
@@ -16,6 +17,7 @@ export default {
     });
   },
   enhanceApp({ app }) {
+    app.component("CommandChooser", CommandChooser);
     enhanceAppWithTabs(app);
     initBanner();
   },

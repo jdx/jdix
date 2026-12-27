@@ -2,7 +2,7 @@
 
 Run tools from [nixpkgs](https://github.com/NixOS/nixpkgs), enter development shells and build Nix flakes on Linux and Apple Silicon macOS. jdix implements Nix in Rust and keeps packages under `~/.jdix` by default. You don't need to install Nix, start a daemon or create `/nix`.
 
-[Getting started](https://jdix.jdx.dev/getting-started) · [CLI reference](https://jdix.jdx.dev/cli/) · [Security](https://jdix.jdx.dev/architecture/security) · [Rust API](https://jdix.jdx.dev/reference/rust-api)
+[Getting started](https://jdix.jdx.dev/getting-started) · [Your first flake](https://jdix.jdx.dev/guides/first-flake) · [CLI reference](https://jdix.jdx.dev/cli/) · [Security](https://jdix.jdx.dev/architecture/security) · [Rust API](https://jdix.jdx.dev/reference/rust-api)
 
 ## Install
 

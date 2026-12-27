@@ -55,6 +55,8 @@ jdix x nixpkgs#jq -- jq --version
 
 A **flake** is a project with a `flake.nix` file. It declares inputs, such as nixpkgs, and outputs, such as packages and development shells. A `flake.lock` pins the inputs to specific versions.
 
+**No project yet?** [Create your first flake](/guides/first-flake) with one file and follow along with the examples below.
+
 In a checkout with both files, inspect the inputs and list the outputs for your system.
 
 ```sh
@@ -62,17 +64,53 @@ jdix info
 jdix ls
 ```
 
-Look for a name under `devShells`, `packages` or `apps`. In `.#server`, the dot means the current project and `server` is the output name. Omit the reference to use the default.
+Look for a name under `devShells`, `packages` or `apps`. In `.#hello`, the dot means the current project and `hello` is the output name. Omit the reference to use the default.
 
 ::: warning Before running project code
 Review the project first. By default, typing a command such as `jdix dev` or `jdix build` directly in your terminal can save trust for the project. A dev shell can run its `shellHook` as your user, including after the hook changes. [See what counts as approval](/architecture/security#what-counts-as-typed).
 :::
 
-| If the project provides… | Try | What happens |
-| --- | --- | --- |
-| `devShells` → `default` | [`jdix dev`](/guides/dev-shells) | Open a shell with the project's tools. Type `exit` to leave. |
-| `packages` → `server` | [`jdix build .#server`](/guides/flakes#building-packages) | Print the output path. Add `-o result` to create a link. |
-| `apps` → `formatter` | [`jdix run .#formatter -- --help`](/cli/run) | Ask the formatter for its help text. |
-| `checks` | [`jdix check`](/guides/flakes#running-checks) | Run the checks for your system. |
+## Choose a command
 
-These commands use the existing lock file. To change the pinned inputs, see [managing `flake.lock`](/guides/flakes#inspecting-and-managing-flake-lock).
+These examples use the [Hello project](/guides/first-flake). In another checkout, substitute names from `jdix ls`.
+
+<CommandChooser>
+<template #run>
+
+```sh
+jdix run .#greet -- --greeting=Hi
+```
+
+[`run`](/cli/run) launches the executable selected by the flake. Here `greet` points to GNU Hello. The program receives `--greeting=Hi` and prints `Hi`. If there's no app with that name, jdix looks for a package.
+
+</template>
+<template #x>
+
+```sh
+jdix x .#hello -- hello --version
+```
+
+[`x`](/cli/x) puts a package on `PATH` for one command. You choose the program after `--`. Omit `.#hello` to use the default dev shell instead. Its hook is off unless you pass `--hook`.
+
+</template>
+<template #dev>
+
+```sh
+jdix dev -- hello --version
+```
+
+[`dev`](/guides/dev-shells) loads the project's development environment and normally runs its `shellHook`. Omit everything after `dev` to open an interactive shell. Type `exit` to leave.
+
+</template>
+<template #build>
+
+```sh
+jdix build .#hello -o result
+```
+
+[`build`](/guides/flakes#building-packages) prints the package directory without starting its main program. Look for `result/bin/hello`. Omit `-o result` if you don't want a symlink.
+
+</template>
+</CommandChooser>
+
+For projects that define `checks`, [`jdix check`](/guides/flakes#running-checks) runs them for your system. To change pinned inputs, see [managing `flake.lock`](/guides/flakes#inspecting-and-managing-flake-lock).

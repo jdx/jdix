@@ -1,35 +1,60 @@
 ---
 title: Why jdix?
-description: Decide whether to use the standalone CLI, mise or the Rust libraries, and understand the limits of a private store.
+description: Compare jdix, mise and Nix for a team using flakes. See when private storage helps and when to keep a system installation.
 ---
 
 # Why jdix?
 
-Suppose your team already has a `flake.nix` that pins the compiler, libraries and tools for a project. You want to use that environment on a laptop where you can't create `/nix`. With jdix you can keep the project's files and run `jdix dev` as your own user.
+A teammate checks in a `flake.nix` and `flake.lock` so everyone can use the same compiler. You want that compiler for one project. You also want to keep your current shell, your other tools and the machine's setup.
 
-## What you install
-
-jdix implements the Nix language, package store and builder in Rust. The CLI runs with no persistent daemon or dedicated build accounts. A binary cache can supply a prebuilt package. A local build needs [sandbox support](/installation#platform-requirements).
-
-The default store lives under your home directory. You can keep an existing Nix installation and [compare commands](/guides/nix-compatibility) before changing any scripts.
-
-## What you trade for a private store
-
-Many programs have paths like `/nix/store/…-openssl` embedded in the executable. Moving the files alone would leave the program looking for its libraries in the wrong place.
-
-jdix verifies the original package, then rewrites those paths in a local copy. This takes time and requires a short enough path. Some [binary formats](/reference/relocation) can't be rewritten safely. On a machine you administer, a [dedicated single-user store](/guides/system-store) lets packages use their original paths.
+With jdix, run `jdix dev` in the checkout you trust. The compiler is on your path until you type `exit`. The packages stay in your home directory for next time. You can do this without a Nix installation, a daemon or an administrator account on a [supported host](/installation#platform-requirements).
 
 ## Which interface fits?
 
-| Goal | Start here |
-| --- | --- |
-| Run a tool once or use an existing flake | [Standalone CLI](/getting-started) |
-| Combine a flake with `mise.toml` tasks and version pins | [mise integration](/guides/mise-integration) |
-| Keep a script that invokes `nix` | [Supported shim commands](/guides/nix-compatibility#supported-nix-subcommands) |
-| Add package installation to a Rust tool | [MIT-licensed libraries](/reference/rust-api) |
+| Your starting point | Try first | Why |
+| --- | --- | --- |
+| Someone sent you a flake | [jdix](/getting-started) | Inspect the outputs, open a shell or build a package with one binary. |
+| Your project already runs tasks through `mise.toml` | [mise](/guides/mise-integration) | Keep your task definitions and add the flake's environment to them. mise embeds the jdix engine. |
+| Your team relies on shared Nix stores, remote builders or NixOS | [Nix](https://nix.dev/) | Keep the infrastructure your workflow depends on. |
+| You're embedding package installation in a Rust application | [jdix-lib](/reference/rust-api) | Call the MIT-licensed libraries directly. |
+
+## One project, three commands
+
+Suppose a Rust project provides `cargo` through its default dev shell. After reviewing the project, choose **one** way to run the tests.
+
+::: tabs
+== jdix
+```sh
+jdix dev -- cargo test
+```
+
+Use the flake's shell environment, including its `shellHook` by default. Drop `-- cargo test` to stay in the shell.
+== mise
+```sh
+mise exec --flake -- cargo test
+```
+
+[Enable Nix support and trust the project in mise](/guides/mise-integration) first. The flake's tools take precedence over conflicting mise tools. Add `--hook` before `--` if you need the shell hook.
+== Nix
+```sh
+nix develop -c cargo test
+```
+
+Use your configured Nix installation and store. If a script depends on this command, check [which flags the jdix shim supports](/guides/nix-compatibility) before switching.
+:::
+
+Installing the standalone CLI through `mise use -g jdix` gives you the `jdix` command. Running `mise exec --flake` uses the engine built into mise. The two maintain [separate project approvals and private stores](/guides/mise-integration#trust-and-stores).
+
+## What you trade for a private store
+
+A prebuilt program can have `/nix/store/…-openssl` embedded in its executable. Simply moving the directory would leave it looking for libraries in the wrong place.
+
+jdix verifies the package, keeps the original and [rewrites paths in a local copy](/reference/relocation). That takes time, and the replacement path has to fit. If a package uses a format that can't be rewritten safely, you may need a [dedicated single-user store](/guides/system-store). That setup requires administrative access.
 
 ## Where compatibility ends
 
-jdix targets development and CI on Linux and macOS. It can evaluate NixOS configurations but can't build a complete system or activate one. Shared multi-user stores, remote builders and legacy `nix-env` profiles are outside its scope.
+If you already use Nix, keep it installed and try jdix with its default private store alongside it. Compare `jdix ls` and `nix flake show`, then run your project's tests. The [compatibility report](/architecture/parity) separates matching build plans from successful builds and smoke tests.
 
-The [compatibility tests](/architecture/parity) report evaluation, builds and smoke tests separately. Matching the build plan is only the first of those checks.
+jdix can evaluate NixOS configurations. It can't build a complete system, activate one or manage legacy `nix-env` profiles.
+
+[Try a package](/getting-started#run-a-package) or [write a small flake](/guides/first-flake) before changing an existing project.
