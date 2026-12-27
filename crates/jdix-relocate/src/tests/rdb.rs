@@ -372,7 +372,7 @@ fn a_record_that_gets_too_long_keeps_only_harmless_paths() {
         // A search that leaves out the slow work can't say that it stays.
         let objects = objects();
         let paths = Paths::new(Path::new("/tmp/abc"), &objects).unwrap();
-        let index = rdb::Index::read(&rdx[..]).unwrap();
+        let index = rdb::Index::read(&rdx[..]);
         let own = &objects[0].store_path;
         let searched = rdb::rewrite(&mut rdb.clone(), &index, own, &paths, None, None);
         assert_eq!(searched.unwrap_err().kind(), ErrorKind::Unsupported);
@@ -510,16 +510,25 @@ fn only_a_database_with_its_index_is_read() {
         gzip.write_all(&plain[..len]).unwrap();
         gzip.finish().unwrap()
     };
-    // Not R's.
-    for rdx in [None, Some(b"another program's".to_vec()), Some(cut(1))] {
-        let (new, report) = relocated(&rdb, rdx.as_deref()).unwrap();
-        assert_eq!((new, report.archives_changed), (rdb.clone(), 0));
-    }
+    // Without an index it is another program's.
+    let (new, report) = relocated(&rdb, None).unwrap();
+    assert_eq!((new, report.archives_changed), (rdb.clone(), 0));
     // R's, but in a form that isn't known.
     let mut unknown: Vec<_> = (2..plain.len()).step_by(7).map(cut).collect();
     unknown.push(index(&[(0, 9), (9, 9)], 4));
     // Damaged or cut off before it says whose it is.
     unknown.extend([0, 1, 2, 10, 12].map(|len| rdx[..len].to_vec()));
+    unknown.extend([1, 2].map(|len| plain[..len].to_vec()));
+    unknown.extend([cut(0), cut(1), [cut(0), rdx.clone()].concat()]);
+    unknown.extend([0, 1].map(|at| {
+        let mut damaged = rdx.clone();
+        damaged[at] ^= 1;
+        damaged
+    }));
+    unknown.push(b"another program's".to_vec());
+    // A record with two lengths.
+    let len = records[0].len();
+    unknown.push(index(&[(0, len), (0, len - 1)], 1));
     let mut damaged = rdx.clone();
     damaged[10] = 0xff;
     unknown.push(damaged);
@@ -539,6 +548,30 @@ fn only_a_database_with_its_index_is_read() {
             assert_eq!((&new, report.archives_changed), (rdb, 0));
         }
     }
+}
+
+/// Only a compressed path of the closure stops it.
+#[test]
+fn a_database_of_another_program_is_an_ordinary_file() {
+    let [_, which, _] = objects();
+    let foreign = Some(&b"another program's"[..]);
+    let visible = format!("{}/bin/which\n", which.store_path).into_bytes();
+    let (new, _) = relocated(&visible, foreign).unwrap();
+    assert!(new != visible && new.len() == visible.len());
+    let compressed = zlib(b"unchanged");
+    assert_eq!(relocated(&compressed, foreign).unwrap().0, compressed);
+}
+
+#[test]
+fn an_index_that_fails_to_be_read_is_unknown() {
+    struct Failing;
+    impl Read for Failing {
+        fn read(&mut self, _: &mut [u8]) -> Result<usize> {
+            Err(ErrorKind::PermissionDenied.into())
+        }
+    }
+    let index = rdb::Index::read(std::io::BufReader::new(Failing));
+    assert!(matches!(index, rdb::Index::Unknown));
 }
 
 /// Installs of earlier versions have the old paths in these databases, and
@@ -658,12 +691,21 @@ fn one_stream_that_the_index_leaves_out_has_the_same_limit() {
     assert_eq!(part.total_in(), PART as u64);
     let harmless = record(9, &[&zlib(b"unchanged")]);
     let rdx = index(&[(0, harmless.len()), (harmless.len(), harmless.len())], 1);
-    for (parts, stops) in [(2, false), (17, true)] {
+    // With a wrong sum it only looks like a stream.
+    let stream = |parts: usize, wrong: u32| {
         // Each part stands for itself, and an empty last block ends the stream.
         let mut stream = [&b"\x78\x01"[..], &block.repeat(parts), b"\x03\0"].concat();
         let sum = (parts * PART % 65521) as u32;
-        stream.extend((sum << 16 | 1).to_be_bytes());
-        let rdb = [harmless.repeat(2), stream].concat();
+        stream.extend(((sum << 16 | 1) ^ wrong).to_be_bytes());
+        stream
+    };
+    for (streams, stops) in [
+        (stream(2, 0), false),
+        (stream(17, 0), true),
+        // What only looks like one leaves less for the next.
+        ([stream(9, 1), stream(9, 0)].concat(), true),
+    ] {
+        let rdb = [harmless.repeat(2), streams].concat();
         if stops {
             refused(&rdb, &rdx, "too much unknown data in an R database");
         } else {
@@ -740,19 +782,26 @@ fn only_one_large_file_changes_at_a_time() {
     changes(&large);
     let usual = started.elapsed();
     let (send, done) = std::sync::mpsc::channel();
-    std::thread::scope(|scope| {
+    let (first, second) = std::thread::scope(|scope| {
         let other = rdb::LARGE.lock().unwrap_or_else(PoisonError::into_inner);
+        let start = |database| {
+            let (changes, send) = (&changes, send.clone());
+            scope.spawn(move || {
+                changes(database);
+                send.send(()).unwrap();
+            });
+        };
         // This one doesn't wait.
-        changes(&small);
-        scope.spawn(|| {
-            changes(&large);
-            send.send(()).unwrap();
-        });
-        let waited = done.recv_timeout(usual * 3 + Duration::from_millis(200));
-        assert!(waited.is_err(), "it did not wait");
+        start(&small);
+        let first = done.recv_timeout(usual * 20 + Duration::from_secs(20));
+        start(&large);
+        let second = done.recv_timeout(usual * 3 + Duration::from_millis(200));
+        // Before any assertion, as the threads have to end.
         drop(other);
-        done.recv().unwrap();
+        (first, second)
     });
+    assert!(first.is_ok(), "a small one waited");
+    assert!(second.is_err(), "a large one did not wait");
 }
 
 #[test]

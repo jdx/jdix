@@ -1217,7 +1217,7 @@ fn r_index(input: &Path, depth: usize) -> io::Result<Option<binary::rdb::Index>>
     match index.symlink_metadata() {
         Ok(meta) if meta.is_file() => {
             let file = io::BufReader::new(File::open(&index)?);
-            Ok(binary::rdb::Index::read(file))
+            Ok(Some(binary::rdb::Index::read(file)))
         }
         // Not followed, since it can lead out of the store.
         Ok(meta) if meta.is_symlink() => Ok(Some(binary::rdb::Index::Unknown)),

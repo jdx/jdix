@@ -46,11 +46,13 @@ pub(crate) enum Index {
     },
     /// Data of R in another form, or none that can be read.
     Unknown,
+    /// Nothing that looks like R's: another program's, or damaged at its start.
+    Other,
 }
 
 impl Index {
-    /// Read an `.rdx` file, or `None` if it has nothing that R wrote.
-    pub(crate) fn read(mut file: impl BufRead) -> Option<Self> {
+    /// Read an `.rdx` file.
+    pub(crate) fn read(mut file: impl BufRead) -> Self {
         // R writes gzip, but the help of its `gzfile` says that it reads these too:
         // no compression, bzip2, xz, lzma and zstd.
         const OTHERS: [&[u8]; 7] = [
@@ -64,11 +66,11 @@ impl Index {
         ];
         const GZIP: &[u8] = b"\x1f\x8b";
         let Ok(start) = file.fill_buf() else {
-            return Some(Self::Unknown);
+            return Self::Unknown;
         };
         // Also one that is cut off before it says anything.
         if OTHERS.iter().any(|other| start.starts_with(other)) || GZIP.starts_with(start) {
-            return Some(Self::Unknown);
+            return Self::Unknown;
         }
         let gzip = start.starts_with(GZIP);
         let mut data = Vec::new();
@@ -78,11 +80,14 @@ impl Index {
             .read_to_end(&mut data);
         if !(data.starts_with(b"X\n") || data.starts_with(b"A\n") || data.starts_with(b"B\n")) {
             // Nobody can tell whose damaged data it is.
-            return (gzip && read.is_err()).then_some(Self::Unknown);
+            return match gzip && read.is_err() {
+                true => Self::Unknown,
+                false => Self::Other,
+            };
         }
         let whole = read.is_ok() && data.len() as u64 <= INDEX_LIMIT;
         let index = whole.then(|| Self::parse(&data)).flatten();
-        Some(index.unwrap_or(Self::Unknown))
+        index.unwrap_or(Self::Unknown)
     }
 
     fn parse(data: &[u8]) -> Option<Self> {
@@ -420,13 +425,21 @@ pub(crate) fn rewrite(
     existing: Option<&[u8]>,
     work: Option<&Work>,
 ) -> io::Result<Option<bool>> {
-    let Index::Records {
-        records,
-        kinds,
-        environments,
-    } = index
-    else {
-        return search(bytes, paths);
+    let (records, kinds, environments) = match index {
+        Index::Records {
+            records,
+            kinds,
+            environments,
+        } => (records, kinds, environments),
+        Index::Unknown => return search(bytes, paths),
+        // Whatever it is, a path that the install would leave in it is an error. Nothing
+        // else is.
+        Index::Other => {
+            return match streams(bytes, paths, &mut 0) {
+                Ok(Streams::Closure) => Err(unknown()),
+                _ => Ok(None),
+            };
+        }
     };
     let mut end = 0;
     let mut false_starts = 0;
@@ -556,10 +569,13 @@ pub(crate) fn rewrite(
     Ok(Some(changed))
 }
 
+fn unknown() -> io::Error {
+    unsupported("unknown index of an R database")
+}
+
 /// Search a database whose index is unknown, one record after the other. A
 /// path of the closure must not stay in it unnoticed.
 fn search(bytes: &[u8], paths: &Paths) -> io::Result<Option<bool>> {
-    let unknown = || Err(unsupported("unknown index of an R database"));
     let mut at = 0;
     while at < bytes.len() {
         let record = &bytes[at..];
@@ -582,10 +598,10 @@ fn search(bytes: &[u8], paths: &Paths) -> io::Result<Option<bool>> {
                     // Nothing in it looks like a database.
                     Streams::None => Ok(None),
                     Streams::Others if !visible(bytes, paths) => Ok(Some(false)),
-                    Streams::Others | Streams::Closure => unknown(),
+                    Streams::Others | Streams::Closure => Err(unknown()),
                 };
             }
-            _ => return unknown(),
+            _ => return Err(unknown()),
         }
     }
     Ok(Some(false))
