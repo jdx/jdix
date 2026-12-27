@@ -722,9 +722,13 @@ fn builds_and_stages_symlink_root_outputs_in_bubblewrap() {
     }
 }
 
-/// The links to files of the system in a NixOS system, by name.
-const SYSTEM_LINKS: [(&str, &str); 13] = [
+/// The links to files of the system in a NixOS system, by name, and three that
+/// nixpkgs' `buildFHSEnv` makes. No other program of the traced test uses their names.
+const SYSTEM_LINKS: [(&str, &str); 16] = [
     ("getty.service", "/dev/null"),
+    ("sbin", "/usr/sbin"),
+    ("lib32", "/usr/lib32"),
+    ("libexec", "/usr/libexec"),
     ("mtab", "/proc/mounts"),
     ("localtime", "/etc/zoneinfo/Europe/Berlin"),
     ("fonts.conf", "/etc/fonts/fonts.conf"),
@@ -1006,6 +1010,11 @@ fn links_to_system_files_build_and_relocate_in_bubblewrap() {
         ("x", "/etc/bluetooth/mesh.conf"),
         ("x", "../../../etc/bluetooth/main.conf"),
         ("", "/etc/bluetooth/main.conf"),
+        ("bin", "/usr/sbin"),
+        ("bin", "/usr/bin/"),
+        ("lib", "/usr/lib64"),
+        ("x", "/usr/bin"),
+        ("", "/usr/bin"),
         ("", "../../etc/environment"),
     ]
     .iter()

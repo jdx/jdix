@@ -122,6 +122,14 @@ impl<'a> AppProgram<'a> {
             .filter(|root| root.source.store_path == self.store_path)
             .ok_or_else(|| Invalid("relocation does not match selected app output".into()))?;
         verify()?;
+        // Say more than that the program is outside the closure.
+        if let Some((folder, _)) = self.relative.and_then(|path| path.split_once('/'))
+            && jdix_core::is_fhs_directory_link(&root.path, folder)
+        {
+            return Err(Invalid(format!(
+                "the package's {folder} leads to /usr, and jdix starts nothing from there"
+            )));
+        }
         let mut path = root.path.clone();
         if let Some(relative) = self.relative {
             path.push(relative);

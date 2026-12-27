@@ -1609,3 +1609,59 @@ fn unicode_does_not_allow_unsafe_prefixes() {
     let long = Path::new("/").join("東".repeat(17));
     assert!(Paths::new(&long, &objects).is_err());
 }
+
+#[test]
+fn fhs_links_relocate_as_text_only_in_their_place() {
+    const FHS: [(&str, &str); 9] = [
+        ("bin", "/usr/bin"),
+        ("sbin", "/usr/sbin"),
+        ("lib", "/usr/lib"),
+        ("lib32", "/usr/lib32"),
+        ("lib64", "/usr/lib64"),
+        ("libexec", "/usr/libexec"),
+        ("usr/lib", "/usr/lib64"),
+        ("usr/lib", "/usr/lib32"),
+        ("usr/lib64/ld-linux.so.2", "/usr/lib32/ld-linux.so.2"),
+    ];
+    const NEAR_MISSES: [(&str, &str); 14] = [
+        ("bin", "/usr/sbin"),
+        ("bin", "/usr/bin/"),
+        ("bin", "/usr//bin"),
+        ("bin", "/usr/bin/env"),
+        ("bin", "/bin"),
+        ("bin", "../../../usr/bin"),
+        ("lib", "/usr/lib64"),
+        ("lib64", "/usr/lib"),
+        ("share", "/usr/share"),
+        ("share/bin", "/usr/bin"),
+        ("usr/bin", "/usr/bin"),
+        ("usr/lib", "/usr/lib"),
+        ("usr/lib64", "/usr/lib64"),
+        ("usr/lib/ld-linux.so.2", "/usr/lib32/ld-linux.so.2"),
+    ];
+    let objects = &jq()[..1];
+    let run = |place: &str, target: &str| {
+        let source = private();
+        let link = input(source.path(), &objects[0]).join(place);
+        fs::create_dir_all(link.parent().unwrap()).unwrap();
+        symlink(target, &link).unwrap();
+        let prefix = private();
+        let report = relocate(source.path(), prefix.path(), prefix.path(), objects)?;
+        report.verify_at(prefix.path())?;
+        let kept = fs::read_link(report.objects[0].path.join(place))?;
+        assert_eq!(kept.as_os_str(), target);
+        assert_eq!(report.links_changed, 0);
+        std::io::Result::Ok(())
+    };
+    for (place, target) in FHS {
+        run(place, target).unwrap();
+        // Nothing looks for a file behind it.
+        let paths = Paths::new(Path::new("/home/user/.p"), objects).unwrap();
+        let source = &objects[0].store_path;
+        let resolved = paths.resolve_link(source, Path::new(place), Path::new(target));
+        assert!(resolved.is_none(), "{place}");
+    }
+    for (place, target) in NEAR_MISSES {
+        assert!(run(place, target).is_err(), "{place} -> {target}");
+    }
+}
