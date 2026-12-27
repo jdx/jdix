@@ -3,8 +3,8 @@ use super::{
     signed_cache, writable,
 };
 use jdix_lib::nix::nixpkgs::{
-    LargeSource, SelectError, ToolError, ToolRecord, select, select_tool, select_tool_explained,
-    select_tool_locked,
+    LargeSource, SelectError, ToolError, ToolRecord, select, select_library, select_tool,
+    select_tool_explained, select_tool_locked,
 };
 use jdix_lib::nix::{Client, InstallError};
 use sha2::{Digest, Sha256};
@@ -20,6 +20,7 @@ const MODULE: &str = r#"{ system, ... }:
   in {
     inherit single;
     alias = single // { pname = "renamed"; bin = throw "unrelated passthrough"; };
+    python3Packages.demo = single;
     nested.demo = split // { pname = throw "not used"; meta.mainProgram = "demo"; };
     forged = split // { bin = single.out; };
     missing = mk [ "lib" ];
@@ -86,6 +87,65 @@ fn a_package_can_carry_the_attributes_of_another_one() {
     assert_eq!(wrapper.selection.drv_path, text.selection.drv_path);
     assert_eq!(wrapper.selection.store_path, text.selection.store_path);
     assert_eq!(text.selection.version, "4.0.10");
+}
+
+#[test]
+fn a_package_without_a_version_has_the_one_in_its_name() {
+    let module = r#"{ system, ... }:
+      let mk = name: derivation { inherit name system; builder = "/never-run"; };
+      in {
+        named = mk "demo-tool-2.7.12";
+        dated = mk "demo-unstable-2024-01-02";
+        versioned = mk "demo-tool-2.7.12" // { version = "rolling"; };
+        bare = mk "demo-tool";
+        trailing = mk "demo-tool-";
+        empty = mk "demo-tool-2.7.12" // { version = ""; };
+        null = mk "demo-tool-2.7.12" // { version = null; };
+        broken = mk "demo-tool-2.7.12" // { version = throw "no version"; };
+      }"#;
+    let nar = archive(module);
+    let source = source(&nar);
+    for (attr, version, program) in [
+        ("named", "2.7.12", "demo-tool"),
+        ("dated", "2024-01-02", "demo-unstable"),
+        ("versioned", "rolling", "demo-tool"),
+    ] {
+        let lock = select_tool(&source, SYSTEM, attr).unwrap().record();
+        assert_eq!(lock.selection.version, version);
+        assert_eq!(lock.main_program, program);
+        assert!(select_tool_locked(&source, SYSTEM, attr, &lock).is_ok());
+        let named = select(&source, SYSTEM, attr, "out").unwrap();
+        assert_eq!(named.record(), &lock.selection);
+        let library = select_library(&source, SYSTEM, attr).unwrap();
+        assert_eq!(library[0].record(), &lock.selection);
+    }
+    let missing = "it has no version, and its name does not contain one";
+    let unusable = "its version is not a printable string";
+    for (attr, reason) in [
+        ("bare", missing),
+        ("trailing", missing),
+        // The package has its say, even if that is no version.
+        ("empty", unusable),
+        ("null", unusable),
+    ] {
+        let error = select_tool_explained(&source, SYSTEM, attr).unwrap_err();
+        assert!(
+            matches!(error, ToolError::Invalid(found) if found == reason),
+            "{attr}: {error}"
+        );
+        let error = select_tool(&source, SYSTEM, attr).unwrap_err();
+        if reason == missing {
+            assert_eq!(
+                error.to_string(),
+                format!("cannot evaluate nixpkgs: invalid package: {missing}")
+            );
+            assert!(matches!(error, SelectError::Evaluation(_)));
+        } else {
+            assert!(matches!(error, SelectError::InvalidOutput));
+        }
+    }
+    let error = select_tool_explained(&source, SYSTEM, "broken").unwrap_err();
+    assert!(matches!(error, ToolError::Refused(_)), "{error}");
 }
 
 #[test]
@@ -256,17 +316,33 @@ fn a_guessed_program_that_is_missing_does_not_fail_the_install() {
     let install = |attr: &str, files: &[(&str, &str)], executable| {
         install_nar(attr, directory_with_mode(files, executable))
     };
-    // `single` only has its name, and `alias` a pname.
-    for attr in ["single", "alias"] {
-        assert_eq!(install(attr, &[("bin/psql", "inert")], true).unwrap(), 1);
+    // `single` only has its name, `alias` a pname, and the package declares the
+    // program of `nested.demo`.
+    for attr in ["single", "alias", "python3Packages.demo", "nested.demo"] {
+        if attr != "nested.demo" {
+            assert_eq!(install(attr, &[("bin/psql", "inert")], true).unwrap(), 1);
+        }
         for (files, executable) in [
             // No program at all, as in a library.
             (&[("lib/psql", "inert")][..], true),
             (&[("bin/psql", "data")], false),
             (&[("bin/.psql-wrapped", "inert")], true),
         ] {
-            let error = install(attr, files, executable).unwrap_err().to_string();
-            assert!(error.contains("cannot resolve tool program"), "{error}");
+            let error = install(attr, files, executable).unwrap_err();
+            let instead = if attr == "python3Packages.demo" {
+                "To use a Python module, add it to the dev shell of a flake with \
+                 `python3.withPackages`"
+            } else {
+                "If it is a library, add it to the dev shell of a flake instead"
+            };
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "cannot publish a private Nix closure: the package {attr} has no program to \
+                     run, so it can't be installed as a tool. {instead}"
+                )
+            );
+            assert!(matches!(error, InstallError::Local(e) if e.kind() == io::ErrorKind::NotFound));
         }
     }
     // A file of the guessed name has to be a program.
@@ -311,7 +387,7 @@ fn a_guessed_program_that_is_missing_does_not_fail_the_install() {
         let error = install_nar(attr, nar_tokens(&tokens)).unwrap_err();
         assert!(error.to_string().contains("has no programs"), "{error}");
     }
-    // The package declares this one.
+    // A declared program has to exist, even if there is another one.
     let error = install("nested.demo", &[("bin/psql", "inert")], true).unwrap_err();
     assert!(
         error.to_string().contains("cannot resolve tool program"),

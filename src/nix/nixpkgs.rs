@@ -61,6 +61,8 @@ pub struct Record {
     pub system: String,
     pub attr: String,
     pub output: String,
+    /// The `version` of the package. If it has none, the version in its name by
+    /// the rule of `builtins.parseDrvName`: `2026.05.21` for `kakoune-2026.05.21`.
     pub version: String,
     pub drv_path: String,
     pub store_path: String,
@@ -182,7 +184,8 @@ fn evaluate_outputs(
                else null"#,
         ),
     };
-    // nixpkgs' ruby has a set with `__toString` for its version.
+    // nixpkgs' ruby has a set with `__toString` for its version, and some
+    // packages have only a name. Say whether the version is its own, for the error.
     let expr = format!(
         r#"let
           pkgs = import ./. {{ system = "{system}"; config = {{}}; overlays = []; }};
@@ -202,13 +205,14 @@ fn evaluate_outputs(
           outputs = builtins.map output names;
           matches = pkg.system == "{system}"
             && builtins.all (o: o.drvPath == pkg.drvPath && o.outputName == o.name) outputs;
-          version = if builtins.isAttrs pkg.version && pkg.version ? __toString
+          version = if !(pkg ? version) then (builtins.parseDrvName pkg.name).version
+            else if builtins.isAttrs pkg.version && pkg.version ? __toString
             then builtins.toString pkg.version else pkg.version;
         in if pkg.type != "derivation" then null else [
           pkg.drvPath pkg.system pkg.outputName
           (if builtins.elem pkg.outputName names then pkg.outPath else null)
           (builtins.map (o: [ o.name o.drvPath o.outputName o.outPath ]) outputs)
-          (if matches then version else null)
+          (if matches then [ (pkg ? version) version ] else null)
           (if matches then {program} else null)
         ]"#
     );
@@ -270,9 +274,17 @@ fn evaluate_outputs(
         store_paths.push((name, store_path));
     }
     let version = match version {
-        Value::String(version) if !version.is_empty() && !version.chars().any(char::is_control) => {
-            version
-        }
+        Value::List(fields) => match fields.as_slice() {
+            [Value::Bool(false), Value::String(version)] if version.is_empty() => {
+                return invalid(tool::NO_VERSION);
+            }
+            [_, Value::String(version)]
+                if !version.is_empty() && !version.chars().any(char::is_control) =>
+            {
+                version
+            }
+            _ => return invalid("its version is not a printable string"),
+        },
         _ => return invalid("its version is not a printable string"),
     };
     let outputs = store_paths.into_iter().map(|(name, store_path)| {

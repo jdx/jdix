@@ -44,6 +44,9 @@ pub fn select_tool(
     Ok(select_tool_explained(source, system, attr)?)
 }
 
+/// A set of other packages, as nixpkgs' influxdb2, often has neither.
+pub(super) const NO_VERSION: &str = "it has no version, and its name does not contain one";
+
 /// Why [select_tool_explained] selected nothing.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -79,6 +82,10 @@ impl From<ToolError> for SelectError {
         match error {
             ToolError::InvalidRequest => Self::InvalidRequest,
             ToolError::Refused(error) | ToolError::Evaluation(error) => Self::Evaluation(error),
+            // As before, not one of the vague errors: callers show its text.
+            ToolError::Invalid(NO_VERSION) => {
+                Self::Evaluation(jdix_nix_eval::Error::InvalidPackage(NO_VERSION))
+            }
             ToolError::Invalid(_) => Self::InvalidOutput,
         }
     }
@@ -151,6 +158,8 @@ impl Tool {
     /// If the package doesn't declare its main program and has no file of the
     /// guessed name, any other program in `bin` is enough: postgresql has many,
     /// and none of that name.
+    /// If the program is missing and `bin` has no other one, as in a library, the
+    /// error says that the package has no program.
     /// Keep the prefix private until this succeeds. A failed executable check
     /// can leave a complete relocated closure, which the caller must discard.
     pub fn install<R: Read>(
@@ -167,14 +176,32 @@ impl Tool {
         }
         let bin = report.objects[0].path.join("bin");
         let program = bin.join(&self.main_program);
-        let guessed_wrong = !self.declared
-            && matches!(program.symlink_metadata(), Err(e) if e.kind() == io::ErrorKind::NotFound);
-        if guessed_wrong && has_program(&report, &bin)? {
-            return Ok(report);
+        let missing =
+            matches!(program.symlink_metadata(), Err(e) if e.kind() == io::ErrorKind::NotFound);
+        if missing {
+            if !has_program(&report, &bin)? {
+                let reason = no_program(&self.output.0.attr);
+                return Err(io::Error::new(io::ErrorKind::NotFound, reason).into());
+            }
+            if !self.declared {
+                return Ok(report);
+            }
         }
         check_program(&report, &program)?;
         Ok(report)
     }
+}
+
+fn no_program(attr: &str) -> String {
+    // Python doesn't find a module that is only in the `packages` of a dev shell.
+    let instead = if attr.starts_with("python") && attr.contains("Packages.") {
+        "To use a Python module, add it to the dev shell of a flake with `python3.withPackages`"
+    } else {
+        "If it is a library, add it to the dev shell of a flake instead"
+    };
+    format!(
+        "the package {attr} has no program to run, so it can't be installed as a tool. {instead}"
+    )
 }
 
 /// Whether any visible file in `bin` is a program.
