@@ -14,6 +14,7 @@ use gix::filter::plumbing::{
 };
 use gix::glob::pattern::Case;
 use gix::index;
+use jdix_core::git_error;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -123,7 +124,8 @@ impl<'a> Attributes<'a> {
                 && let Some(entry) = self.index.entry_by_path(name.as_bstr())
                 && entry.mode.contains(index::entry::Mode::FILE)
             {
-                let blob = self.repo.find_blob(entry.id).map_err(git)?;
+                let blob = self.repo.find_blob(entry.id);
+                let blob = blob.map_err(|err| unreadable(self.repo, &err))?;
                 text = Some(blob.data.clone());
             }
             // An empty list for a directory without a file, so that there is one to pop.
@@ -179,8 +181,9 @@ impl<'a> Attributes<'a> {
             round_trip_check: None,
             config: self.config,
         };
-        let mut changed =
-            eol::convert_to_git(contents, digest, out, &mut stored_blob, options).map_err(git)?;
+        // It fails only if the stored blob can't be read.
+        let changed = eol::convert_to_git(contents, digest, out, &mut stored_blob, options);
+        let mut changed = changed.map_err(|err| unreadable(repo, &err))?;
         if matches!(ident, StateRef::Set) {
             let mut undone = Vec::new();
             let input = if changed { &out[..] } else { contents };
@@ -397,6 +400,12 @@ fn line_endings(
         (Some(digest), None) => digest,
         (None, None) => config.auto_crlf.into(),
     }
+}
+
+/// The message of gix for an object can name files outside of the repository.
+fn unreadable(repo: &gix::Repository, err: &(dyn std::error::Error + 'static)) -> String {
+    let reason = git_error::reason(repo.git_dir(), err);
+    format!("reading the Git repository: {reason}")
 }
 
 fn git(err: impl std::fmt::Display) -> String {

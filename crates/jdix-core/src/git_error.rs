@@ -21,6 +21,10 @@ pub fn reason(git_dir: &Path, err: &(dyn Error + 'static)) -> String {
         let Some(text) = text(&path) else {
             continue;
         };
+        // Git takes an empty packed-refs for one without references.
+        if text.is_empty() && path.ends_with("packed-refs") {
+            continue;
+        }
         let text = text.strip_suffix(b"\n").unwrap_or(&text);
         if let Some(line) = text.split(|byte| *byte == b'\n').position(|l| !valid(l)) {
             return format!("line {} of {} is invalid", line + 1, path.display());
@@ -104,6 +108,17 @@ mod tests {
         let (dir, text) = reason_with(&[("HEAD", "ref: refs/heads/main\n")], quoting());
         let path = dir.path().display();
         assert_eq!(text, format!("a file in {path} is missing or damaged"));
+    }
+
+    #[test]
+    fn an_empty_packed_refs_is_valid() {
+        let damaged = || std::io::Error::other("invalid index");
+        let head = ("HEAD", "ref: refs/heads/main\n");
+        let (dir, text) = reason_with(&[head, ("packed-refs", "")], damaged());
+        let path = dir.path().display();
+        assert_eq!(text, format!("a file in {path} is missing or damaged"));
+        let (_dir, text) = reason_with(&[("HEAD", ""), ("packed-refs", "")], damaged());
+        assert!(text.ends_with("HEAD is invalid"), "{text}");
     }
 
     #[test]

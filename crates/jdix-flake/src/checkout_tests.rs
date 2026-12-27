@@ -359,6 +359,39 @@ fn a_nearer_attribute_file_wins_and_counts_only_below_it() {
 }
 
 #[test]
+fn an_object_that_cannot_be_read_is_not_described() {
+    // Git's rule for `text=auto` needs the stored file, and a missing `.gitattributes` counts as it
+    // is in the index.
+    for name in ["f", ".gitattributes"] {
+        let checkout = Checkout::new("f text=auto\n", LF, &[]);
+        let out = std::process::Command::new("git")
+            .current_dir(checkout.0.path())
+            .args(["rev-parse", &format!("HEAD:{name}")])
+            .output()
+            .unwrap();
+        let id = String::from_utf8(out.stdout).unwrap();
+        let (directory, file) = id.trim().split_at(2);
+        checkout.write("f", b"one\r\ntwo\r\n");
+        // The index has no sizes, so that contents decide.
+        checkout.forget();
+        if name == ".gitattributes" {
+            std::fs::remove_file(checkout.path(name)).unwrap();
+            checkout.git(&["update-index", "--assume-unchanged", name]);
+        }
+        let object = checkout.path(&format!(".git/objects/{directory}/{file}"));
+        std::fs::remove_file(&object).unwrap();
+        std::fs::write(&object, "secret").unwrap();
+        let err = checkout.opened().unwrap_err();
+        assert!(
+            err.contains("reading the Git repository: "),
+            "{name}: {err}"
+        );
+        assert!(err.ends_with(".git is missing or damaged"), "{name}: {err}");
+        assert!(!err.contains(file) && !err.contains("secret"), "{err}");
+    }
+}
+
+#[test]
 fn macros_that_expand_too_far_give_no_verdict() {
     let mut attributes = "[attr]m0 text\n".to_owned();
     for index in 1..30 {
