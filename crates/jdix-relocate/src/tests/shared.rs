@@ -482,3 +482,90 @@ fn a_host_that_labels_files_shares_nothing() {
     assert_eq!(relocated.unwrap_err().kind(), ErrorKind::Unsupported);
     assert_eq!(checked.unwrap_err().kind(), ErrorKind::Unsupported);
 }
+
+/// Without a source, and whichever version left the fingerprint.
+#[test]
+fn a_fingerprint_of_another_version_vouches_for_every_file() {
+    let root = Root::new();
+    if !supports_reuse(&root.at("share")) {
+        return;
+    }
+    root.publish(&[LIB, TOOL]);
+    let (share, state) = (root.at("share"), root.at("state"));
+    let lib = local(&root.shared(), LIB);
+    let wanted = object(LIB);
+    let look_for = |object: &StoreObject, at: &Path| {
+        SharedObjects::are_unchanged(&share, &state, [(object, at.to_owned())])
+    };
+    let look = || look_for(&wanted, &lib);
+    assert!(look());
+
+    let manifest = state.join(lib.file_name().unwrap());
+    let written = fs::read(&manifest).unwrap();
+    let version = crate::fingerprint::MAGIC.len() + 4;
+    let counted = version + 4;
+    let names = u64::from_le_bytes(written[counted..counted + 8].try_into().unwrap());
+    let bound = counted + 8 + names as usize;
+    let counts = written[counted + 8..bound].iter();
+    let counts = counts.filter(|&&byte| byte == b',').count();
+    let kinds = |names: &str, count: usize| {
+        let object = lib.as_os_str().len() + wanted.store_path.len() + wanted.nar_hash.len();
+        let report = bound + 8 + 8 + 8 + 8 + object;
+        let entries = report + 4 + (counts + 2) * 8;
+        let mut bytes = written[..version].to_vec();
+        bytes.extend((TRANSFORM_VERSION - 1).to_le_bytes());
+        bytes.extend((names.len() as u64).to_le_bytes());
+        bytes.extend(names.as_bytes());
+        bytes.extend(&written[bound..report]);
+        bytes.extend(vec![0; 4 + (count + 2) * 8]);
+        bytes.extend(&written[entries..]);
+        fs::write(&manifest, bytes).unwrap();
+    };
+    // That version can count other files.
+    kinds("one,two,", 2);
+    assert!(look());
+    assert!(!SharedObjects::are_in_place(
+        &state,
+        [(&wanted, lib.clone())]
+    ));
+    kinds("one,two,", 1);
+    assert!(!look());
+    kinds("one,two,", 2);
+
+    // Not another object, other contents, or a place elsewhere.
+    let mut other = object(LIB);
+    other.nar_hash = other.nar_hash.replacen('0', "1", 1);
+    assert!(!look_for(&other, &lib));
+    assert!(!look_for(&object(TOOL), &lib));
+    assert!(!look_for(&wanted, &root.tree(LIB)));
+    let bytes = fs::read(&manifest).unwrap();
+    for wrong in [&bytes[..bytes.len() - 1], &[&bytes[..], b"x"].concat()] {
+        fs::write(&manifest, wrong).unwrap();
+        assert!(!look());
+    }
+    fs::write(&manifest, &bytes).unwrap();
+    assert!(look());
+    for (path, insecure) in [(&manifest, 0o644), (&state, 0o777), (&share, 0o755)] {
+        let mode = fs::metadata(path).unwrap().permissions();
+        fs::set_permissions(path, fs::Permissions::from_mode(insecure)).unwrap();
+        assert!(!look(), "{}", path.display());
+        fs::set_permissions(path, mode).unwrap();
+        assert!(look());
+    }
+
+    // The same size and time, where a quick look sees nothing.
+    let file = lib.join("lib");
+    let modified = file.metadata().unwrap().modified().unwrap();
+    let changed = text(file.clone()).replacen("not", "NOT", 1);
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+    fs::write(&file, changed).unwrap();
+    let opened = fs::File::options().write(true).open(&file).unwrap();
+    opened.set_modified(modified).unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o444)).unwrap();
+    assert!(!look());
+    // The check of this version finds it, and leaves nothing that vouches for it.
+    assert_eq!(root.different(false), [LIB]);
+    assert!(!look());
+    fs::remove_file(&manifest).unwrap();
+    assert!(!look());
+}

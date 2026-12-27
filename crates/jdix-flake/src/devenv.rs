@@ -1020,10 +1020,17 @@ fn capture_flake(
     }
     let saved = runtime
         .usable::<Kept<Captured>>(&*session.report)?
-        .filter(|saved| kept(&session.root, &saved.captured.prefix, &closure.drv_path));
+        .filter(|saved| {
+            saved.transform_version != jdix_relocate::TRANSFORM_VERSION
+                || kept(&session.root, &saved.captured.prefix, &closure.drv_path)
+        });
     let current = saved
         .as_ref()
         .is_some_and(|saved| saved.transform_version == jdix_relocate::TRANSFORM_VERSION);
+    // Only just before it is used: a failed attempt can have replaced what it shares.
+    let intact = |saved: &Kept<Captured>| {
+        kept_unchanged(&session.root, &saved.captured.prefix, &closure.drv_path)
+    };
     let now = SystemTime::now().duration_since(UNIX_EPOCH);
     let now = now.map_or(0, |now| now.as_secs());
     let failed = |saved: &Kept<Captured>| {
@@ -1034,7 +1041,7 @@ fn capture_flake(
     let mut earlier = false;
     let captured = match saved {
         Some(saved) if current => saved.captured,
-        Some(saved) if failed(&saved) => {
+        Some(saved) if failed(&saved) && intact(&saved) => {
             session.report.warn("an earlier jdix made this development shell, and some of its programs can show wrong text; it could not be relocated again within the last hour");
             earlier = true;
             saved.captured
@@ -1046,7 +1053,7 @@ fn capture_flake(
                 (Ok(captured), _) => captured,
                 // The shell of an earlier version still works, for example
                 // offline without what a new one needs.
-                (Err(err), Some(mut saved)) => {
+                (Err(err), Some(mut saved)) if intact(&saved) => {
                     // Without the note, the next start tries again. It should
                     // after one that was not allowed to build or download.
                     if !session.no_build && !session.settings.offline {
@@ -1059,7 +1066,7 @@ fn capture_flake(
                     earlier = true;
                     saved.captured
                 }
-                (Err(err), None) => return Err(err),
+                (Err(err), _) => return Err(err),
             }
         }
     };
@@ -1094,12 +1101,23 @@ fn kept(root: &Path, id: &str, drv_path: &str) -> bool {
     Prefix::existing(root, id).is_some_and(|prefix| holds(root, &prefix, drv_path))
 }
 
+/// [kept] for a capture of another version. This one can't check what that one
+/// made, but only that nothing changed since.
+fn kept_unchanged(root: &Path, id: &str, drv_path: &str) -> bool {
+    Prefix::existing(root, id).is_some_and(|prefix| {
+        is_of(&prefix, drv_path) && crate::share::unchanged(root, &prefix.dir)
+    })
+}
+
 fn holds(root: &Path, prefix: &Prefix, drv_path: &str) -> bool {
+    is_of(prefix, drv_path) && crate::share::in_place(root, &prefix.dir)
+}
+
+fn is_of(prefix: &Prefix, drv_path: &str) -> bool {
     fs::read(prefix.dir.join(MARKER))
         .ok()
         .and_then(|bytes| serde_json::from_slice::<Marker>(&bytes).ok())
         .is_some_and(|marker| marker.logical == drv_path && marker.path == prefix.path())
-        && crate::share::in_place(root, &prefix.dir)
 }
 
 /// Refuse a capture larger than [Runtime::read] accepts, before it is kept.

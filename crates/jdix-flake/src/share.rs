@@ -134,6 +134,24 @@ pub(crate) fn uses(dir: &Path) -> bool {
 /// Whether what the prefix in `dir` shares is there, by the quick look of
 /// [SharedObjects::are_in_place]. The caller holds the prefix.
 pub(crate) fn in_place(root: &Path, dir: &Path) -> bool {
+    look(root, dir, |_, state, objects| {
+        SharedObjects::are_in_place(state, objects)
+    })
+}
+
+/// Whether what the prefix in `dir` shares is just as the version of jdix that made it
+/// left it, by [SharedObjects::are_unchanged]. For a prefix of another version,
+/// whose objects this one can't compare with their originals. The caller holds the
+/// prefix.
+pub(crate) fn unchanged(root: &Path, dir: &Path) -> bool {
+    look(root, dir, |share, state, objects| {
+        SharedObjects::are_unchanged(share, state, objects)
+    })
+}
+
+type Places<'a> = Vec<(&'a StoreObject, PathBuf)>;
+
+fn look(root: &Path, dir: &Path, all: impl FnOnce(&Path, &Path, Places<'_>) -> bool) -> bool {
     let objects = match list(dir) {
         Ok(None) => return true,
         Ok(Some(list)) => list.objects,
@@ -150,7 +168,7 @@ pub(crate) fn in_place(root: &Path, dir: &Path) -> bool {
         })
         .collect();
     let objects = objects.iter().map(|(object, path)| (object, path.clone()));
-    SharedObjects::are_in_place(&share.join(STATE), objects)
+    all(&share, &share.join(STATE), objects.collect())
 }
 
 /// What has signed objects to share.

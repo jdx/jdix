@@ -301,6 +301,134 @@ fn a_shell_that_cannot_be_completed_does_not_open() {
     assert!(stderr(&out).contains("error: "), "{}", stderr(&out));
 }
 
+/// Make the kept `shell` and what it shares look as an earlier version left them.
+fn make_earlier(fx: &Fixture, shell: &str) {
+    use jdix_flake::realise::Runtime;
+    let current = jdix_relocate::TRANSFORM_VERSION;
+    let drv = fx.eval_raw(&format!(".#{shell}.drvPath"));
+    let runtime = Runtime::open(&fx.root, &format!("devenv-v2:{drv}")).unwrap();
+    let mut kept: serde_json::Value = runtime.read().unwrap().unwrap();
+    assert_eq!(kept["transform_version"], current);
+    kept["transform_version"] = (current - 1).into();
+    runtime.publish(&kept).unwrap();
+    let marker = only_prefix(fx).join("marker.json");
+    let mut json: serde_json::Value = serde_json::from_str(&text(&marker)).unwrap();
+    json["transform_version"] = (current - 1).into();
+    fs::write(&marker, json.to_string()).unwrap();
+    for entry in fs::read_dir(fx.canonical_root().join("jdixs/.jdix")).unwrap() {
+        let path = entry.unwrap().path();
+        let mut bytes = fs::read(&path).unwrap();
+        // After what starts every fingerprint and the version of its format.
+        let version = bytes.iter().position(|&byte| byte == 0).unwrap() + 1 + 4;
+        let version = &mut bytes[version..version + 4];
+        assert_eq!(*version, current.to_le_bytes());
+        version.copy_from_slice(&(current - 1).to_le_bytes());
+        fs::write(&path, bytes).unwrap();
+    }
+}
+
+/// Without the originals and the cache, no version can set it up again.
+fn lose_originals(fx: &Fixture) {
+    for path in [fx.root.join("runtime/store"), fx.cache.clone()] {
+        fs::rename(&path, path.with_extension("away")).unwrap();
+    }
+}
+
+fn restore_originals(fx: &Fixture) {
+    for path in [fx.root.join("runtime/store"), fx.cache.clone()] {
+        let _ = jdix_relocate::remove_tree(&path);
+        fs::rename(path.with_extension("away"), &path).unwrap();
+    }
+}
+
+#[test]
+fn a_shell_of_an_earlier_version_opens_when_its_inputs_cannot_be_had() {
+    let Some(fx) = fixture() else { return };
+    let tool = env(&fx, "dev").tool;
+    make_earlier(&fx, "dev");
+    lose_originals(&fx);
+    let open = |options: &[&str], warning: &str| {
+        let out = env_command(&fx, "dev").args(options).output().unwrap();
+        assert_eq!(env_of(&out).tool, tool);
+        check_tool(&fx, &tool);
+        assert!(stderr(&out).contains(warning), "{}", stderr(&out));
+    };
+    let again = "could not relocate this development shell again";
+    open(&["--offline"], again);
+    open(&["--offline"], again);
+    open(&[], again);
+    open(&[], "within the last hour");
+    let mut develop = fx.shim();
+    develop.args(["develop", ".#dev", "-c", "/bin/sh", "-c", "cat \"$TOOL\""]);
+    let out = develop.output().unwrap();
+    assert_success(&out);
+    assert_eq!(stdout(&out), text(&tool));
+}
+
+/// A build by this version has checked them and left its own fingerprints.
+#[test]
+fn a_shell_of_an_earlier_version_opens_after_a_build_checked_its_inputs() {
+    let Some(fx) = fixture() else { return };
+    let tool = env(&fx, "dev").tool;
+    make_earlier(&fx, "dev");
+    build(&fx, "one");
+    lose_originals(&fx);
+    let out = env_command(&fx, "dev").arg("--offline").output().unwrap();
+    assert_eq!(env_of(&out).tool, tool);
+    assert!(stderr(&out).contains("could not relocate this development shell again"));
+}
+
+/// Nothing but fingerprints vouches for what it shares, so any difference is an error.
+#[test]
+fn a_changed_shell_of_an_earlier_version_does_not_open() {
+    type Change = fn(&Path, &Path);
+    let changes: [(&str, Change); 6] = [
+        ("altered", |lib, _| {
+            let file = lib.join("lib");
+            let same_size = text(&file).replacen(" not ", " NOT ", 1);
+            write_sealed(&file, &same_size);
+        }),
+        ("one file more", |lib, _| {
+            fs::set_permissions(lib, fs::Permissions::from_mode(0o755)).unwrap();
+            fs::write(lib.join("extra"), "").unwrap();
+            fs::set_permissions(lib, fs::Permissions::from_mode(0o555)).unwrap();
+        }),
+        ("gone", |lib, _| jdix_relocate::remove_tree(lib).unwrap()),
+        ("no fingerprint", |_, state| fs::remove_file(state).unwrap()),
+        ("a cut fingerprint", |_, state| {
+            let bytes = fs::read(state).unwrap();
+            fs::write(state, &bytes[..bytes.len() - 1]).unwrap();
+        }),
+        ("a fingerprint of nothing", |_, state| {
+            fs::write(state, "").unwrap();
+        }),
+    ];
+    for (what, change) in changes {
+        let Some(fx) = fixture() else { return };
+        let tool = env(&fx, "dev").tool;
+        let lib = share(&fx)["lib-1"].clone();
+        make_earlier(&fx, "dev");
+        lose_originals(&fx);
+        assert_eq!(env(&fx, "dev").tool, tool, "{what}");
+        let state = fx.canonical_root().join("jdixs/.jdix");
+        change(&lib, &state.join(lib.file_name().unwrap()));
+        // Also within an hour of the failure above.
+        for options in [&["--offline"][..], &[]] {
+            let out = env_command(&fx, "dev").args(options).output().unwrap();
+            assert!(!out.status.success(), "{what}");
+            assert!(stdout(&out).is_empty(), "{what}: {}", stdout(&out));
+            let err = stderr(&out);
+            assert!(err.contains("error: "), "{what}: {err}");
+            assert!(!err.contains("earlier jdix"), "{what}: {err}");
+        }
+        // With the originals back, it is set up again.
+        restore_originals(&fx);
+        assert_eq!(env(&fx, "dev").tool, tool, "{what}");
+        check_tool(&fx, &tool);
+        assert!(text(lib.join("lib")).contains(" not "), "{what}");
+    }
+}
+
 #[cfg(debug_assertions)]
 #[test]
 fn a_killed_capture_leaves_nothing_wrong() {

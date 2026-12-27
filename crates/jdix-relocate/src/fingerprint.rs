@@ -161,6 +161,36 @@ impl Alone<'_> {
         let mut start = vec![0; expected.len() + size_of::<u64>() + now.len()];
         file.read_exact(&mut start).is_ok() && start.starts_with(&expected) && start.ends_with(&now)
     }
+
+    /// Whether nothing changed since a version of jdix, this one or another, compared
+    /// every byte of the object with what it would write and recorded it. Without its
+    /// manifest there is nothing to tell.
+    pub(crate) fn unchanged_since_any(&self) -> bool {
+        let Some(bytes) = load(&self.manifest) else {
+            return false;
+        };
+        let mut input = Input(&bytes);
+        self.recorded_by_any(&mut input)
+            .is_some_and(|recorded| input.0.is_empty() && unchanged(&self.path, recorded))
+    }
+
+    /// The entries that a manifest of any version recorded for this object.
+    fn recorded_by_any<'a>(&self, input: &mut Input<'a>) -> Option<&'a [u8]> {
+        let start = input.bytes(MAGIC.len())? == MAGIC && input.u32()? == FORMAT;
+        let _version = input.u32()?;
+        // The kinds that version counts, which can be others.
+        let counted = input.chunk()?;
+        let mut bound = Vec::new();
+        put_bound(&mut bound, &self.path, std::slice::from_ref(self.object));
+        // An empty report: its version, the number of objects, each count and the
+        // number of dangling paths.
+        let counts = counted.iter().filter(|&&byte| byte == b',').count();
+        let empty = size_of::<u32>() + (counts + 2) * size_of::<u64>();
+        let same = start
+            && input.bytes(bound.len())? == bound
+            && input.bytes(empty)?.iter().all(|&byte| byte == 0);
+        same.then(|| input.chunk())?
+    }
 }
 
 /// Whether each of `objects`, with their manifests in `dir`, is [Alone::in_place].
@@ -223,13 +253,18 @@ fn binding(prefix: &Path, closure: &[StoreObject]) -> Vec<u8> {
     put_u32(&mut out, FORMAT);
     put_u32(&mut out, TRANSFORM_VERSION);
     put_bytes(&mut out, COUNTED.as_bytes());
-    put_bytes(&mut out, prefix.as_os_str().as_bytes());
-    put_u64(&mut out, closure.len() as u64);
-    for object in closure {
-        put_bytes(&mut out, object.store_path.as_bytes());
-        put_bytes(&mut out, object.nar_hash.as_bytes());
-    }
+    put_bound(&mut out, prefix, closure);
     out
+}
+
+/// The part of a [binding] that every version of jdix writes the same.
+fn put_bound(out: &mut Vec<u8>, prefix: &Path, closure: &[StoreObject]) {
+    put_bytes(out, prefix.as_os_str().as_bytes());
+    put_u64(out, closure.len() as u64);
+    for object in closure {
+        put_bytes(out, object.store_path.as_bytes());
+        put_bytes(out, object.nar_hash.as_bytes());
+    }
 }
 
 /// The metadata of every entry under `prefix`, the prefix included, in
@@ -475,6 +510,18 @@ fn settle_with(probe: &Path, walk: &Walk) -> io::Result<()> {
 /// The report and entries a manifest at `path` recorded, if it is ours and
 /// bound to `binding`.
 fn read(path: &Path, binding: &[u8]) -> Option<(Report, Vec<u8>)> {
+    let bytes = load(path)?;
+    let mut input = Input(&bytes);
+    if input.bytes(binding.len())? != binding {
+        return None;
+    }
+    let report = report(&mut input)?;
+    let recorded = input.chunk()?;
+    input.0.is_empty().then(|| (report, recorded.to_vec()))
+}
+
+/// All of the manifest at `path`, if nobody else could have written it.
+fn load(path: &Path) -> Option<Vec<u8>> {
     private_parent(path).ok()?;
     let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
     let file = File::from(rustix::fs::open(path, flags, Mode::empty()).ok()?);
@@ -490,13 +537,7 @@ fn read(path: &Path, binding: &[u8]) -> Option<(Report, Vec<u8>)> {
     }
     let mut bytes = Vec::with_capacity(meta.len() as usize);
     file.take(MANIFEST_LIMIT).read_to_end(&mut bytes).ok()?;
-    let mut input = Input(&bytes);
-    if input.bytes(binding.len())? != binding {
-        return None;
-    }
-    let report = report(&mut input)?;
-    let recorded = input.chunk()?;
-    input.0.is_empty().then(|| (report, recorded.to_vec()))
+    Some(bytes)
 }
 
 /// Replace the manifest at `path` atomically, readable by the owner alone.
