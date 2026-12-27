@@ -5,7 +5,9 @@ use crate::sharing::{
     COPY, archives, build, collecting, command, damage, data, edit, fixture, name_of, names,
     remove, shared, text,
 };
-use crate::support::{Fixture, KEY_NAME, Node, UNTRUSTED, assert_success, stderr, stdout};
+use crate::support::{
+    Fixture, KEY_NAME, Node, UNTRUSTED, assert_success, publish_with, stderr, stdout,
+};
 use ed25519_dalek::SigningKey;
 use std::collections::BTreeMap;
 use std::fs;
@@ -520,6 +522,56 @@ fn a_refusal_by_one_cache_counts_whatever_another_one_does() {
             }
         }
     }
+}
+
+/// The first try finds a damaged shared object. One cache refuses to send it again and the
+/// other one does, but then neither can be asked for the package.
+#[test]
+fn a_refusal_during_a_replacement_counts() {
+    let Some(fx) = fixture(COPY) else { return };
+    assert_eq!(text(&build(&fx)), "first\n");
+    let good = fs::read(data(&fx)).unwrap();
+    damage(&fx);
+    let cache = fx.base.join("both");
+    let tree = Node::File(b"other\n".to_vec(), false);
+    let sh = fx.out_path("sh");
+    publish_with(
+        &cache,
+        &fx.out_path("local"),
+        &[&sh],
+        &tree,
+        &fx.trusted,
+        KEY_NAME,
+    );
+    let name = narinfo(&fx, "sh");
+    fs::copy(fx.cache.join(&name), cache.join(&name)).unwrap();
+    for entry in fs::read_dir(fx.cache.join("nar")).unwrap() {
+        let entry = entry.unwrap();
+        fs::copy(entry.path(), cache.join("nar").join(entry.file_name())).unwrap();
+    }
+    let first = |attr: &str, then: &str| {
+        let answer = fs::read(cache.join(narinfo(&fx, attr))).unwrap();
+        [format!("first, then status: {then}\n").as_bytes(), &answer].concat()
+    };
+    let more = [
+        (
+            format!("/a/{}", narinfo(&fx, "local")),
+            first("local", "503"),
+        ),
+        (format!("/a/{name}"), first("sh", "401")),
+        (
+            format!("/b/{}", narinfo(&fx, "local")),
+            b"status: 503".to_vec(),
+        ),
+    ];
+    let mirrors = Mirrors::new(&fx, &[("a", &cache), ("b", &cache)], &more);
+    let caches = ["https://good.example/a", "https://good.example/b"];
+    let err = refused(&mirrors.run(&fx, &BUILD, &caches));
+    // It was replaced.
+    assert_eq!(fs::read(data(&fx)).unwrap(), good, "{err}");
+    assert!(err.contains("HTTP status 503"), "{err}");
+    assert!(err.contains("also wrong"), "{err}");
+    assert!(!err.contains(NO_CACHE), "{err}");
 }
 
 /// Each finished build is checked by itself, so what happened to another package says

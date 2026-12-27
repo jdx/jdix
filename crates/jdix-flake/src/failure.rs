@@ -110,8 +110,10 @@ pub(crate) fn is_harmless_build(err: &BuildError) -> bool {
     }
 }
 
-/// Whether a server gave no answer, or one that says it can't answer now. Everything else,
-/// such as a wrong certificate, a refused login or an answer that ends early, is no outage.
+/// Whether a server gave no answer, or one that says it can't answer now. A network that
+/// fails or stalls in the middle of an answer is the same case: nothing was refused.
+/// Everything else, such as a wrong certificate, a refused login or an answer that ends
+/// early, is no outage.
 pub(crate) fn is_outage(err: &io::Error) -> bool {
     let status = err.get_ref().and_then(|err| err.downcast_ref());
     let busy = |status: &http::Status| matches!(status.0, 408 | 429 | 500..=599);

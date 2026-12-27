@@ -2329,8 +2329,9 @@ impl Session {
             shortcut,
             ..self.substituter()
         };
-        let result = self.repairing(&runtime.store, || {
-            let (result, first) = jdix_core::checks::watch(|| {
+        // Around all attempts: a cache can refuse something in one, and be down in the next.
+        let (result, wrong) = jdix_core::checks::watch(|| {
+            self.repairing(&runtime.store, || {
                 ClosurePlan::substitute_recorded_concurrent(
                     closure,
                     name,
@@ -2340,34 +2341,27 @@ impl Session {
                     prefix,
                     |key| substituter.get(key),
                 )
-            });
-            if let Some(first) = &first {
-                // Whoever else watches wants to know it too.
-                jdix_core::checks::refused(first);
-            }
-            result.inspect_err(|err| {
-                *stop = match err {
-                    BuildError::Fixed { .. } => Stop::Wrong,
-                    err if crate::failure::is_no_cache(err) => {
-                        // All metadata comes before any object in the store is looked
-                        // at, so this can't be about one of those.
-                        if let Some(first) = first {
-                            substituter.refused.get_or_init(|| printable_text(&first));
-                        }
-                        Stop::NoCache
+                .inspect_err(|err| {
+                    *stop = match err {
+                        BuildError::Fixed { .. } => Stop::Wrong,
+                        err if crate::failure::is_no_cache(err) => Stop::NoCache,
+                        _ => Stop::Other,
                     }
-                    _ => Stop::Other,
-                }
+                })
             })
         });
-        let result = match substituter.refused.get() {
+        if let Some(wrong) = &wrong {
+            // Whoever else watches wants to know it too.
+            jdix_core::checks::refused(wrong);
+        }
+        // A damaged object that was replaced is in `wrong` as well. So whatever a cache
+        // refused to send for that needs no look of its own.
+        let refused = (substituter.refused.get().cloned())
+            .or_else(|| wrong.map(|wrong| printable_text(&wrong)));
+        let result = match refused {
             Some(reason) if *stop == Stop::NoCache => {
                 *stop = Stop::Other;
-                result.map_err(|err| {
-                    Error::msg(format!(
-                        "{err}\nThis was also wrong with a binary cache: {reason}"
-                    ))
-                })
+                result.map_err(|err| Error::msg(format!("{err}\nThis was also wrong: {reason}")))
             }
             _ => result,
         };
