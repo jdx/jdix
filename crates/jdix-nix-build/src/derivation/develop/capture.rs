@@ -535,13 +535,14 @@ fn without_private_flags(name: &str, value: String, private: &str) -> String {
     if value.contains(['"', '\'', '\\']) {
         return value;
     }
+    let takes_next = |word: &String| TAKES.contains(&word.as_str());
     let mut kept = Vec::new();
     let mut words = value
         .split([' ', '\t', '\n'])
         .filter(|word| !word.is_empty());
     while let Some(word) = words.next() {
         // Without the word after one of these, it would take the next one.
-        let is_argument = (kept.last()).is_some_and(|before: &String| TAKES.contains(&&**before));
+        let is_argument = kept.last().is_some_and(takes_next);
         if FLAGS.contains(&word) {
             let Some(directory) = words.next() else {
                 kept.push(word.to_owned());
@@ -568,7 +569,13 @@ fn without_private_flags(name: &str, value: String, private: &str) -> String {
                 let before = &word[..word.len() - directory.len()];
                 match without_private_paths(flag, directory, private) {
                     Some(directory) => kept.push(format!("{before}{directory}")),
-                    None if is_argument => return value,
+                    None if is_argument => {
+                        // Both go, unless the one before is itself an argument.
+                        kept.pop();
+                        if kept.last().is_some_and(takes_next) {
+                            return value;
+                        }
+                    }
                     None => {}
                 }
             }
@@ -582,7 +589,7 @@ fn without_private_flags(name: &str, value: String, private: &str) -> String {
 }
 
 /// The directory that `flag` has, unless it is under `private`. Only `-rpath` takes a
-/// list, of which the others stay.
+/// list, of which the others stay if one of them isn't empty.
 fn without_private_paths(flag: &str, directory: &str, private: &str) -> Option<String> {
     // Not one with another separator, so that what comes after it isn't lost.
     let is_private = |path: &str| {
@@ -591,15 +598,14 @@ fn without_private_paths(flag: &str, directory: &str, private: &str) -> Option<S
     if flag != "-rpath" {
         return (!is_private(directory)).then(|| directory.to_owned());
     }
-    let paths: Vec<_> = directory
-        .split(':')
-        .filter(|path| !is_private(path))
-        .collect();
-    // An empty path is the current directory.
-    match paths.iter().all(|path| path.is_empty()) {
-        true => (!paths.is_empty()).then(|| ".".to_owned()),
-        false => Some(paths.join(":")),
+    if !directory.split(':').any(is_private) {
+        return Some(directory.to_owned());
     }
+    let paths = directory.split(':').filter(|path| !is_private(path));
+    let paths = paths.collect::<Vec<_>>().join(":");
+    // An empty path can be the current directory. If only such ones are left, the flag
+    // goes, so that no program loads a library from there because of it.
+    (!paths.trim_matches(':').is_empty()).then_some(paths)
 }
 
 /// Whether a value names `private` as a path, alone or in a list. Tokens
@@ -767,7 +773,16 @@ mod tests {
             ),
             (
                 "-lz -rpath /build/out: -rpath=:/build/a::/x".to_owned(),
-                "-lz -rpath . -rpath=::/x".to_owned(),
+                "-lz -rpath=::/x".to_owned(),
+            ),
+            (
+                "-lz -Xlinker -rpath=/build/a: -Xlinker -L/build/a -Wl,--as-needed".to_owned(),
+                "-lz -Wl,--as-needed".to_owned(),
+            ),
+            // What has no private path stays as it is, also if it is empty.
+            (
+                "-L/build/a -rpath= -rpath=: -rpath : -rpath=/x: -rpath=/build/a::".to_owned(),
+                "-rpath= -rpath=: -rpath : -rpath=/x:".to_owned(),
             ),
             (
                 format!("-Xlinker -rpath={zlib}:/build/a -L/build/out/lib"),
@@ -795,7 +810,7 @@ mod tests {
             "-Lx -L/build/a:/y",
             "-Lx -rpath /y,/build/a",
             "-Xlinker -rpath /build/out/lib -Wl,--as-needed",
-            "-Xlinker -L/build/out/lib -Wl,--as-needed",
+            "-Xlinker -Xlinker -L/build/out/lib -Wl,--as-needed",
         ] {
             assert_eq!(
                 env("NIX_LDFLAGS", value).dropped,

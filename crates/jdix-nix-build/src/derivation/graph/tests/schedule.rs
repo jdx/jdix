@@ -691,6 +691,31 @@ fn a_replay_tells_a_build_that_is_gone_from_a_damaged_one() {
     }
 }
 
+/// Nothing is read twice if builds are only gone.
+#[test]
+fn builds_that_are_gone_need_no_second_round() {
+    for (jobs, damaged) in [(1, false), (4, false), (4, true)] {
+        let f = fixture(WIDE);
+        let (paths, records) = recorded(&f);
+        fs::remove_dir_all(paths[0].parent().unwrap()).unwrap();
+        if damaged {
+            fs::remove_file(&paths[3]).unwrap();
+        }
+        let log = Log::default();
+        let result = f.graph.replay_with(&records, &[], limits(jobs), |plan| {
+            log.add(name(plan));
+            plan.audit()
+        });
+        assert!(matches!(result, Err(BuildError::Io(_))));
+        let mut read = log.all();
+        read.sort();
+        match damaged {
+            false => assert_eq!(read, ["1", "2", "3"], "{jobs} jobs"),
+            true => assert!(read.iter().filter(|name| *name == "3").count() == 2),
+        }
+    }
+}
+
 /// The first round stopped for a reason of the host before it got to the damaged one.
 #[test]
 fn the_checks_one_at_a_time_go_on_after_a_build_that_is_gone() {
