@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.8.0](https://github.com/jdx/jdix/compare/jdix-store-v1.7.0...jdix-store-v1.8.0) - 2026-12-27
+
+### Fixed
+
+- *(store)* install packages with the links to /usr of buildFHSEnv ([#1186](https://github.com/jdx/jdix/pull/1186))
+- *(store)* follow a folder on the way that is a link in the dependency ([#1183](https://github.com/jdx/jdix/pull/1183))
+- *(store)* install packages with BlueZ's links to /etc/bluetooth ([#1181](https://github.com/jdx/jdix/pull/1181))
+- *(store)* accept links that name their own package ([#1179](https://github.com/jdx/jdix/pull/1179))
+- *(store,relocate)* install gnat, which links to a whole other package ([#1177](https://github.com/jdx/jdix/pull/1177))
+- *(store)* don't fail with "unexpected store node type, link count or permissions" in parallel installs ([#1176](https://github.com/jdx/jdix/pull/1176))
+- *(store)* let a cleanup keep a damaged object and remove the rest ([#1171](https://github.com/jdx/jdix/pull/1171))
+- *(store)* keep what a local build needs at the path of a removed object ([#1166](https://github.com/jdx/jdix/pull/1166))
+- *(store)* install gcc and other packages whose links lead on ([#1162](https://github.com/jdx/jdix/pull/1162))
+- keep only the metadata of what is installed ([#1127](https://github.com/jdx/jdix/pull/1127))
+
+### Other
+
+- *(jdix-flake)* check shared inputs once in an evaluation ([#1134](https://github.com/jdx/jdix/pull/1134))
+
 ## [1.7.0](https://github.com/jdx/jdix/compare/jdix-store-v1.6.0...jdix-store-v1.7.0) - 2026-12-26
 
 ### Added

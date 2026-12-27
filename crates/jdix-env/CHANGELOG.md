@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.8.0](https://github.com/jdx/jdix/compare/jdix-env-v1.7.0...jdix-env-v1.8.0) - 2026-12-27
+
+### Fixed
+
+- *(store)* install packages with the links to /usr of buildFHSEnv ([#1186](https://github.com/jdx/jdix/pull/1186))
+
 ## [1.2.0](https://github.com/jdx/jdix/compare/jdix-env-v1.1.0...jdix-env-v1.2.0) - 2026-12-23
 
 ### Fixed
