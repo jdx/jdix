@@ -405,17 +405,20 @@ let near = ./near; in
 /// Haskell needs it.
 #[test]
 fn a_module_can_be_larger_than_the_package_set_of_hackage() {
-    let fields = |mib: usize| {
+    const LIMIT: usize = 20 << 20;
+    let module = |len: usize| {
         let body = "x".repeat((1 << 20) - 64);
-        let fields = (0..mib).map(|i| format!("k{i} = \"{body}\";\n"));
-        format!("{{ {} last = \"ok\"; }}", fields.collect::<String>())
+        let fields = (0..19).map(|i| format!("k{i} = \"{body}\";\n"));
+        let set = format!("{{ {} last = \"ok\"; }}", fields.collect::<String>());
+        format!("{set}{}", " ".repeat(len - set.len()))
     };
     let run = |module: &str| {
         let files = [("large.nix", module.as_bytes())];
         plan("(import ./large.nix).last", &files)
     };
-    assert_eq!(run(&fields(19)), Ok("ok".into()));
-    assert_eq!(run(&fields(21)).unwrap_err().root(), &Error::Limit);
+    assert_eq!(run(&module(LIMIT)), Ok("ok".into()));
+    let err = run(&module(LIMIT + 1)).unwrap_err();
+    assert_eq!(err.root(), &Error::Limit);
 }
 
 #[test]
