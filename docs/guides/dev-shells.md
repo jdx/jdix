@@ -62,7 +62,7 @@ jdix env --json
 
 ## How `shellHook` and code-bearing env vars work
 
-**Changing directories** does nothing on its own. jdix installs no automatic hook. If your shell calls `jdix env` on entry, that call uses existing trust decisions. [direnv works differently](#direnv-use-flake-devenv).
+**Changing directories** does nothing on its own. jdix installs no automatic hook. If your shell calls `jdix env` on entry, that call normally uses existing trust decisions. In [CI](/guides/ci-and-offline#trust-in-ci), it can apply all project variables for that run without saved approval, unless strict trust or another exception applies. [direnv works differently](#direnv-use-flake-devenv).
 
 **Preparing the environment** runs `stdenv` setup in a sandbox without your home, credentials or network. On macOS, setup can [leave a process running in the sandbox](/architecture/security#macos-seatbelt).
 

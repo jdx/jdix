@@ -17,8 +17,8 @@ A valid package signature tells you who signed the package. It doesn't tell you 
 
 ## Core invariants
 
-- **Verification.** A failed signature, hash or lock check stops the operation. If a required sandbox can't start, jdix reports the error. A missing object and a failed verification have different consequences.
-- **Directory changes.** jdix installs no automatic shell hook. `jdix info` and `jdix ls` don't grant project trust. A shell integration calling `jdix env` on entry uses the existing decision. [direnv's `use flake`](/guides/dev-shells#direnv-use-flake-devenv) uses its own approval.
+- **Verification.** A bad signature or a lock mismatch stops the operation. jdix rejects content that fails a hash check. If a [previously downloaded file](#finished-downloads) is damaged, jdix can fetch and verify a replacement online. If a required sandbox can't start, jdix reports the error. A missing object and a failed verification have different consequences.
+- **Directory changes.** jdix installs no automatic shell hook. `jdix info` and `jdix ls` don't grant project trust. A shell integration calling `jdix env` on entry normally uses the existing decision. [CI can grant trust for one run](/guides/ci-and-offline#trust-in-ci). [direnv's `use flake`](/guides/dev-shells#direnv-use-flake-devenv) uses its own approval.
 - **Identity.** Upstream identities and hashes stay separate from local relocated copies. Keep credentials and machine-specific install paths out of lock files.
 - **Dependencies.** The workspace forbids unsafe Rust. CI checks dependency licenses, bans and sources. A daily job checks RustSec advisories.
 

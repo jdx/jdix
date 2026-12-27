@@ -33,7 +33,7 @@ jdix build .#openssl^out,dev
 jdix build '.#pkg^*'
 ```
 
-Use `--dry-run` to inspect the plan. Evaluation itself can [require a build](/architecture/security#builds-during-evaluation). To require cached outputs, use `--no-build`. To build and capture the paths in a script, use `--json`.
+Use `--dry-run` to inspect the plan. Evaluation itself can [require a build](/architecture/security#builds-during-evaluation). Use `--no-build` to refuse local builds. Direct downloads of fixed outputs pinned by hash are still possible. To build and capture the paths in a script, use `--json`.
 
 When invoked with `--json`, `jdix` emits:
 
@@ -89,7 +89,7 @@ Errors, the output of a failed build and a summary such as `1 of 3 checks failed
 
 - `--fail-fast` stops at the first failure and reports the rest as `skipped`.
 - `--dry-run` evaluates the checks and shows what would be built, without building. This is what `nix flake check --no-build` does.
-- `--no-build` only downloads from binary caches, as in `jdix build`. A check that would have to be built fails.
+- `--no-build` fails if a check requires a local build. The same download rules apply as for `jdix build`.
 - `--json` prints one object:
 
 ```json
@@ -264,7 +264,7 @@ The same holds below a flake that you replaced with a local one. After `jdix loc
 
 - **Saved evaluations:** An unchanged flake is [not evaluated again](#when-a-flake-is-evaluated-again).
 - **Zero checkout edits:** Build outputs, receipts, evaluation caches, and relocated prefixes live outside the repository.
-- **Offline replay:** Once evaluated and realized, `jdix build --offline`, `jdix run --offline`, `jdix x --offline`, and `jdix dev --offline` verify cached NARs and receipts locally with zero network requests.
+- **Offline replay:** Once evaluated and realized, `jdix build --offline`, `jdix run --offline`, `jdix x --offline`, and `jdix dev --offline` verify cached NARs and receipts locally. [Isolate the runner separately](/guides/ci-and-offline#hermetic-execution-flags) if programs or hooks must stay offline.
 - **Remote flakes:** `--offline` also works for a flake such as `github:owner/repo` or `nixpkgs#hello` that you used before. See [below](#remote-flakes-that-you-used-before).
 
 ## Remote flakes that you used before

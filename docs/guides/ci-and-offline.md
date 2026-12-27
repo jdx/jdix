@@ -5,7 +5,7 @@ description: Run checks in CI, isolate commands, prepare offline builds and mana
 
 # CI and offline use
 
-Choose a runner that supports [local builds](/installation#platform-requirements) if your project needs to compile anything. For a job that must use prebuilt packages, pass `--no-build` to `jdix build`.
+Choose a runner that supports [local builds](/installation#platform-requirements) if your project needs to compile anything. Use `jdix build --no-build` to prevent local builds. jdix can still download fixed outputs directly by pinned hash.
 
 ## Using `jdix` in CI
 
@@ -115,20 +115,9 @@ The device lets a process make network interfaces in a network namespace of its 
 
 ## Hermetic execution flags
 
-For reproducible scripts, tests, or untrusted projects, isolate commands with `--deny-*` flags (matching `mise`):
+The build sandbox protects the build step. Programs started by `jdix run`, `jdix x` and `jdix dev`, including shell hooks, normally inherit your access. These commands currently reject `--deny-net`, `--deny-write` and `--deny-all` and exit without launching the program.
 
-```sh
-# Block network access during execution
-jdix dev --deny-net -- ./scripts/build.sh
-
-# Run against a disposable copy of the checkout (writes disappear on exit)
-jdix dev --deny-write -- make check
-
-# Full hermetic sandbox (no network, disposable checkout, clean environment)
-jdix run --deny-all .#tool -- --version
-```
-
-`mise exec --flake` and `mise run --flake` have flags of the same names.
+If the workload needs isolation, configure a sandboxed runner, container or VM **before the first launch**. Disable its network, limit mounts and remove credentials as needed. `--offline` controls downloads by jdix. The program itself can still use any network access the runner provides.
 
 ## Busy servers
 
@@ -136,15 +125,17 @@ Shared CI addresses often hit rate limits. When a source host or binary cache an
 
 ## Offline workflows
 
-Run the intended command online first to populate the store and input cache. Repeat it with `--offline` to check what jdix can resolve locally. If the program itself must stay off the network, also use [`--deny-net`](#hermetic-execution-flags).
+Prepare the inputs, packages and required approvals separately. For example, in a trusted preparation job, `jdix build .#app` can populate the store for a package named `app` without launching its main program. A dev shell may need additional inputs and a saved environment. Restore the store and cache at the same paths on the [isolated runner](#hermetic-execution-flags).
+
+With the runner restrictions in place, choose the command you need.
 
 ```sh
-jdix build --offline
-jdix dev --offline -- cargo test
-jdix run --offline .#app -- --version
+jdix --offline build
+jdix --offline dev -- cargo test
+jdix --offline run .#app -- --version
 ```
 
-`jdix` re-verifies receipts, source digests, and cached store objects locally. If something is missing, the command stops at once. The error names a missing flake input. For a missing store object, it may show only the hash from its path, or the derivation that would have to be built instead. Run the command once without `--offline` to get what is missing.
+jdix checks receipts, source digests and cached store objects locally. If an input is missing, the error names it. A missing store object may appear only as a hash or a derivation name. Fetch missing dependencies in the preparation job and retry on the isolated runner.
 
 You can also change a project and build it again offline, if everything the new build needs is on this machine. For that, `jdix` keeps the signed metadata (narinfo) of each object that it installs from a binary cache. It uses this only with `--offline`, and checks the signature against your trusted keys every time. If such a file is damaged, `jdix` names it and stops. Run the same command once without `--offline` to get it again. Downloads that an earlier build of the same project finished are [used again](/architecture/security#finished-downloads). A new one, such as npm packages after a change of the lock file, still needs the network.
 

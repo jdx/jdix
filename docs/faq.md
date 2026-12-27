@@ -35,7 +35,7 @@ Yes. [Configure the URL and signing key](/guides/caches-and-catalog) together. T
 
 ## Why does Linux local building need Bubblewrap?
 
-Bubblewrap isolates the build and mounts its inputs at the paths the builder expects. Downloading a prebuilt package doesn't require Bubblewrap. Use `jdix build --no-build` to [restrict a build to cached outputs](/cli/build).
+Bubblewrap isolates the build and mounts its inputs at the paths the builder expects. Downloading a prebuilt package doesn't require Bubblewrap. [`jdix build --no-build`](/cli/build) refuses local builds but still allows direct downloads pinned by hash.
 
 ## Why write an MIT-licensed implementation instead of wrapping Nix or Lix?
 

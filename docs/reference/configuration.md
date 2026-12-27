@@ -12,7 +12,7 @@ jdix config files
 jdix config explain offline
 ```
 
-For example, if `offline` is unexpectedly enabled, look for `JDIX_OFFLINE` before editing a file. An environment variable takes precedence over TOML. See [all settings and defaults](/cli/configuration).
+For example, if `offline` is unexpectedly enabled, look for `JDIX_OFFLINE` before editing a file. `JDIX_OFFLINE` takes precedence over TOML. [Strict trust](/architecture/security#strict-trust) has a special rule. `JDIX_STRICT_TRUST` can enable it but cannot turn off `strict-trust = true` in a file. See [all settings and defaults](/cli/configuration).
 
 ## Precedence
 

@@ -89,9 +89,9 @@ The default private installation uses these directories. Check `jdix doctor` and
 | Purpose | Default location |
 |---|---|
 | Private Nix store, relocated prefixes & live roots | `~/.jdix` |
-| Source & evaluation cache | `$XDG_CACHE_HOME/jdix` |
-| Configuration | `$XDG_CONFIG_HOME/jdix/config.toml` (plus `nix.conf`) |
-| Trust store | `$XDG_STATE_HOME/jdix/trust` |
+| Source & evaluation cache | `~/.cache/jdix` or `$XDG_CACHE_HOME/jdix` |
+| Configuration | `~/.config/jdix/config.toml` or `$XDG_CONFIG_HOME/jdix/config.toml` (plus `nix.conf`) |
+| Trust store | `~/.local/state/jdix/trust` or `$XDG_STATE_HOME/jdix/trust` |
 
 Override the root directory with `JDIX_ROOT` (or `MISE_NIX_ROOT` when invoked through `mise`).
 

@@ -11,7 +11,7 @@ What happens when you run `jdix build .#server`? The name selects one output. To
 
 1. **Evaluate the flake.** jdix reads `flake.nix` with the inputs pinned by `flake.lock`. The evaluator produces a derivation (`.drv`), a recipe that names inputs, a builder and expected outputs. The recipe and all its dependencies form a graph.
 2. **Look for existing outputs.** For each required path, jdix checks the store and configured binary caches. A cache supplies signed metadata and a Nix archive (NAR). jdix checks the signature and archive hash. A verification failure stops the operation.
-3. **Build missing outputs.** If a cache has no copy, jdix can build locally once the inputs are ready. [Sandbox rules](/architecture/security#build-sandboxing) depend on the platform and kind of build. Pass `--no-build` to require cached outputs.
+3. **Build missing outputs.** If a cache has no copy, jdix can build locally once the inputs are ready. [Sandbox rules](/architecture/security#build-sandboxing) depend on the platform and kind of build. Pass `--no-build` to prevent local builds. jdix can still download fixed outputs directly and verify them against their pinned hashes.
 4. **Make the program runnable.** In the default store, jdix preserves the original objects and [rewrites embedded paths](/reference/relocation) in a local copy. A dedicated `/nix/store` skips that step.
 5. **Return the path.** `jdix build` prints the result. With `-o result` it also creates a link that [keeps the output alive](/guides/ci-and-offline#garbage-collection-live-roots).
 
