@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.8.0](https://github.com/jdx/jdix/compare/jdix-nix-build-v1.7.0...jdix-nix-build-v1.8.0) - 2026-12-27
+
+### Fixed
+
+- *(store)* install packages with the links to /usr of buildFHSEnv ([#1186](https://github.com/jdx/jdix/pull/1186))
+- *(build)* ignore a derivation's TMP, TMPDIR, TEMP and TEMPDIR ([#1187](https://github.com/jdx/jdix/pull/1187))
+- *(store)* install packages with BlueZ's links to /etc/bluetooth ([#1181](https://github.com/jdx/jdix/pull/1181))
+- *(lock)* lock a Git checkout whose files Git converted ([#1180](https://github.com/jdx/jdix/pull/1180))
+- *(flake)* name the file and line when a Git file is damaged ([#1178](https://github.com/jdx/jdix/pull/1178))
+- *(nix-build)* hide home directories and other volumes from macOS builds ([#1174](https://github.com/jdx/jdix/pull/1174))
+- *(nix-build)* refuse two system calls that tell macOS builds file paths ([#1161](https://github.com/jdx/jdix/pull/1161))
+- *(nix-build)* let macOS builds see that a file in /etc is missing ([#1152](https://github.com/jdx/jdix/pull/1152))
+- *(nix-build)* let macOS builds use /dev/stdin, /dev/stdout and /dev/stderr ([#1141](https://github.com/jdx/jdix/pull/1141))
+- *(flake)* name jdix lock when flake.lock lacks an input ([#1129](https://github.com/jdx/jdix/pull/1129))
+- keep only the metadata of what is installed ([#1127](https://github.com/jdx/jdix/pull/1127))
+
+### Other
+
+- *(nix-build)* run the build sandbox tests on macOS 15 ([#1173](https://github.com/jdx/jdix/pull/1173))
+- update the Linux scoreboard to jdix 1.7.0 ([#1158](https://github.com/jdx/jdix/pull/1158))
+- *(jdix-flake)* share the signed inputs of macOS development shells ([#1149](https://github.com/jdx/jdix/pull/1149))
+- *(jdix-flake)* check shared inputs once in an evaluation ([#1134](https://github.com/jdx/jdix/pull/1134))
+
 ## [1.7.0](https://github.com/jdx/jdix/compare/jdix-nix-build-v1.6.0...jdix-nix-build-v1.7.0) - 2026-12-26
 
 ### Added
