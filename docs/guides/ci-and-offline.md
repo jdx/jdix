@@ -125,7 +125,9 @@ Shared CI addresses often hit rate limits. When a source host or binary cache an
 
 ## Offline workflows
 
-Prepare the inputs and packages without launching the workload. For example, in a trusted preparation job, `jdix build .#app` can populate the store for a package named `app` without launching its main program. A dev shell may need additional inputs and a saved environment. Restore the store and cache at the same paths on the [isolated runner](#hermetic-execution-flags).
+Prepare the inputs and packages without launching the workload. For example, in a trusted preparation job, `jdix build .#app` can populate the store for a package named `app` without launching its main program. A dev shell may need additional inputs and a saved environment.
+
+On the [isolated runner](#hermetic-execution-flags), restore the store and cache at the same paths. Keep the checkout at the same canonical path too. If a shell needs setup again, jdix can reuse [finished downloads](/architecture/security#finished-downloads) only from that project directory. Give unrelated projects separate checkout paths or separate `JDIX_ROOT` directories so they cannot reuse each other's downloads.
 
 Check `jdix trust --show` **on the isolated runner**. The store and cache exclude [trust records](/installation#storage-locations). Review the checkout there and establish any [required approvals](#trust-in-ci) before launching a shell. Without them, a non-interactive `jdix dev` can refuse to run a `shellHook`.
 
@@ -139,7 +141,7 @@ jdix --offline run .#app -- --version
 
 jdix checks receipts, source digests and cached store objects locally. If an input is missing, the error names it. A missing store object may appear only as a hash or a derivation name. Fetch missing dependencies in the preparation job and retry on the isolated runner.
 
-You can also change a project and build it again offline, if everything the new build needs is on this machine. For that, `jdix` keeps the signed metadata (narinfo) of each object that it installs from a binary cache. It uses this only with `--offline`, and checks the signature against your trusted keys every time. If such a file is damaged, `jdix` names it and stops. Run the same command once without `--offline` to get it again. Downloads that an earlier build of the same project finished are [used again](/architecture/security#finished-downloads). A new one, such as npm packages after a change of the lock file, still needs the network.
+You can also change a project and build it again offline, if everything the new build needs is on this machine. For that, `jdix` keeps the signed metadata (narinfo) of each object that it installs from a binary cache. It uses this only with `--offline`, and checks the signature against your trusted keys every time. If such a file is damaged, `jdix` names it and stops. Refresh the damaged metadata in the preparation job before retrying offline. Downloads that an earlier build of the same project finished are [used again](/architecture/security#finished-downloads). A new one, such as npm packages after a change of the lock file, still needs the network.
 
 ## Several commands at once
 
