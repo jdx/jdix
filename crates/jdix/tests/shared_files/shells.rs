@@ -711,25 +711,19 @@ fn a_wrong_download_never_opens_a_shell_with_a_local_build() {
     make_earlier(&fx, "own");
     // The download of the earlier build could be used again, but it isn't as it was.
     jdix_relocate::remove_tree(&fx.root.join("runtime/store")).unwrap();
-    let mut dirs = vec![fx.root.join("local")];
-    let mut altered = 0;
-    while let Some(dir) = dirs.pop() {
-        for entry in fs::read_dir(dir).unwrap() {
-            let path = entry.unwrap().path();
-            if path.to_str().unwrap().ends_with("-source") {
-                write_sealed(&path.join("a"), "b");
-                altered += 1;
-            } else if path.is_dir() && !path.is_symlink() {
-                dirs.push(path);
-            }
-        }
+    let downloads = find(&fx.root.join("local"), "-source");
+    assert!(!downloads.is_empty());
+    for download in downloads {
+        write_sealed(&download.join("a"), "b");
     }
-    assert!(altered > 0);
-    let out = open(None);
-    let err = stderr(&out);
-    assert!(!out.status.success(), "{err}");
-    assert!(err.contains("was altered; then: "), "{err}");
-    assert!(!err.contains("earlier jdix"), "{err}");
+    // Every time, not only once.
+    for _ in 0..3 {
+        let out = open(None);
+        let err = stderr(&out);
+        assert!(!out.status.success(), "{err}");
+        assert!(err.contains("was altered; then: "), "{err}");
+        assert!(!err.contains("earlier jdix"), "{err}");
+    }
     for path in ["runtime/store", "local"] {
         jdix_relocate::remove_tree(&fx.root.join(path)).unwrap();
     }
@@ -743,6 +737,92 @@ fn a_wrong_download_never_opens_a_shell_with_a_local_build() {
     assert_eq!(env_of(&out).tool, tool);
     let warning = "could not relocate this development shell again";
     assert!(stderr(&out).contains(warning), "{}", stderr(&out));
+}
+
+/// What an interrupted download left isn't altered. It is only no use.
+#[test]
+fn an_interrupted_download_does_not_close_the_shell_of_an_earlier_version() {
+    use sha2::Digest;
+    use std::collections::BTreeMap;
+    use std::time::{Duration, Instant};
+    let Some(fx) = fixture() else { return };
+    let body = vec![b'x'; 1 << 20];
+    let hash = hex::encode(sha2::Sha256::digest(&body));
+    let path = fx.flake.join("flake.nix");
+    let big = format!(
+        r#"      big = derivation {{
+        name = "big";
+        inherit system;
+        builder = "/bin/sh";
+        __structuredAttrs = true;
+        urls = [ "https://src.example/big" ];
+        outputHashMode = "flat";
+        outputHashAlgo = "sha256";
+        outputHash = "{hash}";
+      }};
+      own = shellOf"#
+    );
+    let nix = text(&path)
+        .replacen("      own = shellOf", &big, 1)
+        .replacen("{ inherit one; }", "{ inherit one big; }", 1);
+    assert!(nix.contains("{ inherit one big; }"));
+    fs::write(&path, nix).unwrap();
+    let ca = fx.base.join("ca.pem");
+    let command = |file: Option<Vec<u8>>| {
+        let files = file.map(|file| ("/big", file)).into_iter();
+        let proxy = crate::inputs::serve(files.collect::<BTreeMap<_, _>>(), &ca);
+        let mut open = env_command(&fx, "own");
+        open.env("SSL_CERT_FILE", &ca).env("https_proxy", proxy);
+        open
+    };
+    let tool = env_of(&command(Some(body.clone())).output().unwrap()).tool;
+    make_earlier(&fx, "own");
+    for path in ["runtime/store", "local"] {
+        jdix_relocate::remove_tree(&fx.root.join(path)).unwrap();
+    }
+    let half = command(Some([&b"half: "[..], &body].concat()))
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+    let mut half = half.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let is_there = || {
+        let path = find(&fx.root.join("local"), "-big").pop();
+        path.is_some_and(|path| fs::metadata(path).is_ok_and(|meta| meta.len() > 0))
+    };
+    while !is_there() && half.try_wait().unwrap().is_none() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let interrupted = is_there();
+    let pid = rustix::process::Pid::from_child(&half);
+    let sent = rustix::process::kill_process(pid, rustix::process::Signal::INT);
+    if sent.is_err() {
+        let _ = half.kill();
+    }
+    half.wait().unwrap();
+    assert!(interrupted);
+    for options in [&["--offline"][..], &[], &["--offline"]] {
+        let out = command(None).args(options).output().unwrap();
+        assert_eq!(env_of(&out).tool, tool);
+        let err = stderr(&out);
+        assert!(!err.contains("altered"), "{err}");
+        assert!(!find(&fx.root.join("local"), "-big").is_empty());
+    }
+}
+
+/// The files and directories below `dir` whose names end with `end`.
+fn find(dir: &Path, end: &str) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    // Another process can delete what is there.
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let path = entry.path();
+        if path.to_str().unwrap().ends_with(end) {
+            found.push(path);
+        } else if path.is_dir() && !path.is_symlink() {
+            found.extend(find(&path, end));
+        }
+    }
+    found
 }
 
 /// What `fetchzip` of nixpkgs does with a download.

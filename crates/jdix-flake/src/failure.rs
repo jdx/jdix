@@ -33,12 +33,14 @@ impl Failure {
     }
 
     /// This failure after the failed check `first`, which decides.
-    pub(crate) fn after(self, first: &dyn fmt::Display) -> Self {
-        let error = match first.to_string() {
-            first if self.error.to_string().contains(&first) => self.error,
-            first => Error::msg(format!("{first}; then: {}", self.error)),
-        };
-        error.into()
+    pub(crate) fn after(self, first: &str) -> Self {
+        let error = self.error.to_string();
+        match (error.contains(first), first.contains(&error)) {
+            (true, _) => self.error,
+            (_, true) => Error::msg(first),
+            _ => Error::msg(format!("{first}; then: {error}")),
+        }
+        .into()
     }
 }
 
@@ -132,6 +134,19 @@ mod tests {
 
     fn harmless(err: impl Into<BuildError>) -> bool {
         Failure::from(err.into()).harmless
+    }
+
+    #[test]
+    fn nothing_is_said_twice() {
+        let after = |error, first| Failure::harmless(Error::msg(error)).after(first);
+        for (error, first, said) in [
+            ("a", "b", "b; then: a"),
+            ("x: b", "b", "x: b"),
+            ("b", "x: b", "x: b"),
+        ] {
+            assert_eq!(after(error, first).to_string(), said);
+            assert!(!after(error, first).harmless);
+        }
     }
 
     #[test]

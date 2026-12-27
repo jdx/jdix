@@ -293,9 +293,13 @@ impl BuildGraph {
                     let copied = crate::output::copy_tree(place, path)
                         .map_err(BuildError::from)
                         .and_then(|()| crate::output::canonicalize(path));
-                    let same = copied.is_ok()
-                        && nar_digest::<Sha256>(path)
-                            .is_ok_and(|digest| nix32(&digest.into()) == nar_hashes[name]);
+                    let found = copied.and_then(|()| nar_digest::<Sha256>(path));
+                    let found = found.map(|digest| nix32(&digest.into()));
+                    let same = (found.as_ref()).is_ok_and(|hash| *hash == nar_hashes[name]);
+                    if found.is_ok() && !same {
+                        // Only a finished build has a receipt.
+                        checks::refused(format_args!("{} was altered", place.display()));
+                    }
                     if !same {
                         let _ = super::super::store::remove_tree(path);
                     }

@@ -3269,7 +3269,7 @@ pub(crate) fn warn_damaged(report: &dyn Reporter, plan: &ClosurePlan) {
             "not using the download in {}: it is incomplete or damaged",
             path.display()
         );
-        if may_have_finished(path) {
+        if path.ancestors().nth(2).is_none_or(has_finished) {
             report.warn(&text);
         } else {
             report.debug(&text);
@@ -3277,16 +3277,17 @@ pub(crate) fn warn_damaged(report: &dyn Reporter, plan: &ClosurePlan) {
     }
 }
 
-/// Whether the build that left `path`, which is
-/// `<root>/local/<build>/builds/<derivation>/<output>`, may have finished. In [EARLIER],
-/// which is there instead of `builds`, that has the sign itself.
-fn may_have_finished(path: &Path) -> bool {
+/// Whether the build in `builds`, which is `<root>/local/<build>/builds`, finished. In
+/// [EARLIER], which is there instead of `builds`, that has the sign itself. It is only
+/// still there next to a finished build if deleting it was interrupted, so it can be
+/// incomplete then.
+pub(crate) fn has_finished(builds: &Path) -> bool {
     let has = |dir: &Path, name| dir.join(name).symlink_metadata().is_ok();
-    match path.ancestors().nth(2) {
-        Some(builds) if builds.ends_with(EARLIER) => has(builds, FINISHED),
-        builds => builds
-            .and_then(Path::parent)
-            .is_none_or(|work| has(work, RECEIPT) || has(work, FINISHED)),
+    let is_done = |work| has(work, RECEIPT) || has(work, FINISHED);
+    let is_done = builds.parent().is_some_and(is_done);
+    match builds.ends_with(EARLIER) {
+        true => has(builds, FINISHED) && !is_done,
+        false => is_done,
     }
 }
 
@@ -3830,14 +3831,18 @@ mod tests {
     }
 
     #[test]
-    fn only_a_build_that_may_have_finished_warns() {
+    fn only_a_build_that_finished_warns() {
         let temp = tempfile::tempdir().unwrap();
-        let download = |build: &str| temp.path().join(build).join("builds/drv/out");
         for (build, file) in [("done", RECEIPT), ("shell-1", FINISHED)] {
-            fs::create_dir(temp.path().join(build)).unwrap();
-            assert!(!may_have_finished(&download(build)));
-            fs::write(temp.path().join(build).join(file), "").unwrap();
-            assert!(may_have_finished(&download(build)));
+            let work = temp.path().join(build);
+            let (builds, earlier) = (work.join("builds"), work.join(EARLIER));
+            fs::create_dir_all(&earlier).unwrap();
+            assert!(!has_finished(&builds) && !has_finished(&earlier));
+            fs::write(earlier.join(FINISHED), "").unwrap();
+            assert!(!has_finished(&builds) && has_finished(&earlier));
+            // The new build finished, and deleting the earlier one was interrupted.
+            fs::write(work.join(file), "").unwrap();
+            assert!(has_finished(&builds) && !has_finished(&earlier));
         }
     }
 

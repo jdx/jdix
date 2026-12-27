@@ -220,7 +220,9 @@ pub(crate) fn earlier(root: &Path, flake: &Flake, read: &[PathBuf]) -> Result<Ea
         let new = new.flat_map(|work| [work.join("builds"), work.join(EARLIER)]);
         dirs.extend(new.filter(|path| !read.contains(path)));
     }
-    Ok(EarlierBuilds::new(dirs))
+    let finished = dirs.iter().filter(|dir| crate::realise::has_finished(dir));
+    let finished: Vec<_> = finished.cloned().collect();
+    Ok(EarlierBuilds::new(dirs).with_finished(finished))
 }
 
 /// Whether the build in `work` was recorded for the project of `flake`.

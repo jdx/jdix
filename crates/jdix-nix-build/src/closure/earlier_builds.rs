@@ -1,6 +1,7 @@
 //! Outputs that earlier builds left in their private directories.
 use crate::derivation::{Unverified, matches_pin, store::private_dir};
 use crate::{LocalBuild, LocalBuildReceipt};
+use jdix_core::checks;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -11,6 +12,8 @@ use std::sync::Arc;
 pub struct EarlierBuilds {
     /// Where an output may be, by its base name in the store, best first.
     outputs: BTreeMap<String, Vec<PathBuf>>,
+    /// See [Self::with_finished].
+    finished: BTreeSet<PathBuf>,
 }
 
 impl EarlierBuilds {
@@ -36,7 +39,19 @@ impl EarlierBuilds {
                 }
             }
         }
-        Self { outputs }
+        Self {
+            outputs,
+            finished: BTreeSet::new(),
+        }
+    }
+
+    /// Say which of the directories given to [Self::new] are of builds that finished. All
+    /// that is in them was right then, so what isn't now was altered. In any other one,
+    /// it can also be a download that was interrupted.
+    #[must_use]
+    pub fn with_finished(mut self, builds: impl IntoIterator<Item = PathBuf>) -> Self {
+        self.finished = builds.into_iter().collect();
+        self
     }
 
     /// Whether any of them has something for `store_path`. Only its name says so: it can
@@ -61,7 +76,11 @@ impl EarlierBuilds {
                 Ok(()) => true,
                 Err(Unverified::Unsupported) => false,
                 Err(Unverified::Damaged) => {
-                    jdix_core::checks::refused(format_args!("{} was altered", path.display()));
+                    // `<builds>/<derivation>/<output>`
+                    let builds = path.ancestors().nth(2);
+                    if builds.is_some_and(|builds| self.finished.contains(builds)) {
+                        checks::refused(format_args!("{} was altered", path.display()));
+                    }
                     damaged.push(path.to_path_buf());
                     false
                 }

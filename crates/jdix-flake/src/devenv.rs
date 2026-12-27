@@ -1303,14 +1303,14 @@ fn sort_out_downloads(work: &Path, closure: &FlakeClosure) -> io::Result<()> {
         if !has_download(&build.path())? {
             continue;
         }
+        // It doesn't speak for this one. First, as each step can be the last.
+        remove_tree(&earlier.join(FINISHED))?;
         let mut to = earlier.join(build.file_name());
         if is_there(&to) {
             to.as_mut_os_string().push("-last");
             remove_tree(&to)?;
         }
         fs::rename(build.path(), to)?;
-        // It doesn't speak for this one.
-        remove_tree(&earlier.join(FINISHED))?;
     }
     let state = jdix_store::state_directory(&work.join("store"))?;
     for entry in entries(work)?.iter().map(fs::DirEntry::path) {
