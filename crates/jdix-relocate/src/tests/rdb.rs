@@ -678,6 +678,12 @@ fn false_starts_have_a_limit() {
     assert_eq!(relocated(&rdb, Some(&rdx)).unwrap().0, rdb);
     rdb.extend(broken.repeat(10));
     refused(&rdb, &rdx, "too much unknown data in an R database");
+    // Without R's index, too, as the rest was not searched.
+    refused(
+        &rdb,
+        b"another program's",
+        "too much unknown data in an R database",
+    );
 }
 
 /// Only its end tells whether it is a stream, and that can be far away.

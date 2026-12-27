@@ -432,12 +432,12 @@ pub(crate) fn rewrite(
             environments,
         } => (records, kinds, environments),
         Index::Unknown => return search(bytes, paths),
-        // Whatever it is, a path that the install would leave in it is an error. Nothing
-        // else is.
+        // Whatever it is, a path that the install would leave in it is an error, and so is
+        // more data than is searched. Nothing else is.
         Index::Other => {
-            return match streams(bytes, paths, &mut 0) {
-                Ok(Streams::Closure) => Err(unknown()),
-                _ => Ok(None),
+            return match streams(bytes, paths, &mut 0)? {
+                Streams::Closure => Err(unknown()),
+                Streams::None | Streams::Others => Ok(None),
             };
         }
     };
