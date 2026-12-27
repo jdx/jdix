@@ -46,6 +46,8 @@ const SYSTEM_TARGETS: [&[u8]; 11] = [
 /// - a path below `/etc/zoneinfo/`, for `/etc/localtime`: at least one name,
 ///   no empty, `.` or `..` component, only UTF-8 without control characters
 ///
+/// Any package may have such a link, not only the one named here.
+///
 /// The target is a path of the user's computer, not of the package. Callers
 /// keep the link as text and never follow it, do not count it as a reference,
 /// and refuse one that is itself the root of a store object.
