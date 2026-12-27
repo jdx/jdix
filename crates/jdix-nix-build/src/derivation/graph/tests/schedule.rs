@@ -686,8 +686,28 @@ fn a_replay_tells_a_build_that_is_gone_from_a_damaged_one() {
         // Several can be gone. What needs them can't be checked.
         let (result, reports) = replay(jobs, &|paths| paths[1..].iter().for_each(delete));
         assert!(result.is_err());
-        assert_eq!(reports.iter().count(), 3);
+        let gone: BTreeSet<_> = reports.iter().map(|report| report.text()).collect();
+        assert_eq!(gone.len(), 3);
     }
+}
+
+/// The first round stopped for a reason of the host before it got to the damaged one.
+#[test]
+fn the_checks_one_at_a_time_go_on_after_a_build_that_is_gone() {
+    let f = fixture(WIDE);
+    let (paths, records) = recorded(&f);
+    fs::remove_dir_all(paths[0].parent().unwrap()).unwrap();
+    let caller = std::thread::current().id();
+    let (result, reports) = jdix_core::checks::watch_all(|| {
+        f.graph.replay_with(&records, &[], limits(4), |plan| {
+            Err(match std::thread::current().id() == caller {
+                true => BuildError::Output(plan.directory.clone()),
+                false => Unsupported("busy".into()),
+            })
+        })
+    });
+    assert!(matches!(result, Err(BuildError::Io(_))));
+    assert!(reports.first_failed().is_some(), "{reports:?}");
 }
 
 /// A file that isn't there is no harmless report while the directory of the build is.

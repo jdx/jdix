@@ -941,7 +941,6 @@ impl BuildGraph {
             }
             Ok(built)
         };
-        // Also with one at a time, as it goes on after a build that is gone.
         let checked = self.run_concurrently(CHECKING, &mut cache, None, limits, check);
         let nodes = if limits.jobs > 1 {
             // Several audits need more files and memory than one. Running
@@ -950,7 +949,9 @@ impl BuildGraph {
             // one at a time reject a receipt.
             checked.or_else(|_| {
                 cache.receipts.clear();
-                self.run_each(CHECKING, &mut cache, None, true, check)
+                // Like the others, this goes on after a build that is gone.
+                let one = Limits { jobs: 1, ..limits };
+                self.run_concurrently(CHECKING, &mut cache, None, one, check)
             })?
         } else {
             checked?

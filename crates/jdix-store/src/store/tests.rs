@@ -668,7 +668,8 @@ fn transferred_bytes_count_against_the_closure_budget() {
 #[test]
 fn an_install_of_one_object_reports_what_is_wrong_with_it() {
     let temp = tempfile::tempdir().unwrap();
-    let store = temp.path();
+    let store = &temp.path().join("store");
+    fs::create_dir(store).unwrap();
     let bytes = tree("bin", "bin");
     let cache = Cache::new(&bytes, &bytes);
     let object = (cache.client.resolve(ROOT, |key| Ok(cache.fetch(key)))).unwrap()[0].clone();
