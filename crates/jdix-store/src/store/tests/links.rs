@@ -68,6 +68,9 @@ fn a_link_leads_on_only_within_the_references_of_each_dependency() {
         "y".into(),
         "./y".into(),
         "sub/z".into(),
+        // Through a folder that is a link itself.
+        "folder/z".into(),
+        format!("{up}/folder/x"),
     ];
     let refused = [
         // Not among the references of the dependency.
@@ -99,12 +102,14 @@ fn a_link_leads_on_only_within_the_references_of_each_dependency() {
         format!("{up}/."),
         format!("./{up}"),
         format!("{up}/bin/."),
-        // Nothing there, a file as a folder, and a link as a folder.
+        // Nothing there, and a file as a folder.
         "missing".into(),
         format!("{up}/bin/missing"),
         "y/z".into(),
-        "folder/z".into(),
-        format!("{up}/folder/x"),
+        "folder/missing".into(),
+        "folder/z/z".into(),
+        // `..` would leave the folder that the link leads to.
+        "folder/../y".into(),
     ];
     let targets = accepted.iter().map(|t| (t, true));
     for (target, expected) in targets.chain(refused.iter().map(|t| (t, false))) {
@@ -123,10 +128,17 @@ fn a_link_leads_on_only_within_the_references_of_each_dependency() {
         assert_eq!(result.is_ok(), expected, "{target}: {result:?}");
     }
 
-    // A link as a folder on the way of the first path stays refused too.
+    // A link as a folder on the way of the first path.
     let entries = [(format!("{A}/folder"), "bin"), file(&format!("{A}/bin/y"))];
-    assert!(check(&entries, &format!("{A}/folder/y")).is_err());
-    assert!(check(&entries, &format!("{A}/folder")).is_ok());
+    for (path, expected) in [
+        ("folder/y", true),
+        ("folder", true),
+        ("folder/missing", false),
+        ("folder/y/z", false),
+    ] {
+        let result = check(&entries, &format!("{A}/{path}"));
+        assert_eq!(result.is_ok(), expected, "{path}: {result:?}");
+    }
 
     // A file beside the link can have a name in any bytes.
     #[cfg(target_os = "linux")]
@@ -160,6 +172,67 @@ fn a_link_leads_on_only_within_the_references_of_each_dependency() {
         ];
         let result = check(&entries, &format!("{A}/bin/link"));
         assert_eq!(result.is_ok(), expected, "{target}: {result:?}");
+    }
+}
+
+/// jupyter's kernels and Python environments link to files below a folder that
+/// is a link in the dependency. That link has to pass the same checks.
+#[test]
+fn a_folder_on_the_way_can_be_a_link_within_the_references() {
+    for (target, path, expected) in [
+        ("real", "folder/sub/x", Ok(())),
+        ("./real", "folder/sub/x", Ok(())),
+        // On through another folder link, and to a link at the end.
+        ("second", "folder/sub/x", Ok(())),
+        ("real", "folder/link", Ok(())),
+        ("real", "folder/up/x", Ok(())),
+        // Into another object, and all of one.
+        (&format!("../{B}/lib"), "folder/x", Ok(())),
+        (&format!("./../{B}/lib"), "folder/x", Ok(())),
+        (&format!("../{B}"), "folder/lib/x", Ok(())),
+        (&format!("../{B}"), "folder/missing", Err("No such file")),
+        (&format!("../{C}/lib"), "folder/x", Err("unverified object")),
+        (&format!("../{C}"), "folder/lib/x", Err("unverified object")),
+        ("missing", "folder/x", Err("No such file")),
+        (
+            "real/sub/x",
+            "folder/x",
+            Err("invalid dependency directory"),
+        ),
+        ("folder", "folder/x", Err("in a circle")),
+        ("folder/y", "folder/x", Err("more than 17")),
+        ("real/../real", "folder/sub/x", Err("unsupported")),
+        ("..", "folder/x", Err("unsupported")),
+        (
+            &format!("../../store/{B}/lib"),
+            "folder/x",
+            Err("unverified object"),
+        ),
+        (
+            &format!("/nix/store/{B}/lib"),
+            "folder/x",
+            Err("unsupported"),
+        ),
+        ("/etc", "folder/passwd", Err("unsupported")),
+        ("/dev/null", "folder/x", Err("unsupported")),
+    ] {
+        let entries = [
+            (format!("{A}/folder"), target),
+            (format!("{A}/second"), "real"),
+            (format!("{A}/real/sub/x"), ""),
+            (format!("{A}/real/link"), "sub/x"),
+            // From where the link really is, not from the path to it.
+            (format!("{A}/real/up"), "../other"),
+            (format!("{A}/other/x"), ""),
+            (format!("{B}/lib/x"), ""),
+            (format!("{C}/lib/x"), ""),
+        ];
+        let result = check(&entries, &format!("{A}/{path}"));
+        match (result, expected) {
+            (Ok(()), Ok(())) => {}
+            (Err(error), Err(part)) if error.to_string().contains(part) => {}
+            (result, _) => panic!("{target}, {path}: {result:?}, not {expected:?}"),
+        }
     }
 }
 
