@@ -450,11 +450,17 @@ impl DevShellPlan {
         for (name, store_name) in &plan.outputs {
             names.insert(store_name.as_str(), relocated.outputs[name].as_str());
         }
+        // A capture records what setup left, like `nix print-dev-env`.
+        let leave = if capture {
+            LEAVE.to_owned()
+        } else {
+            self.leave()
+        };
         let mut command = Command::new(shell);
         command
             .env_clear()
             .args(&plan.args)
-            .arg(format!("{head}{ENTER}{RUN_SETUP}{LEAVE}{tail}"))
+            .arg(format!("{head}{ENTER}{RUN_SETUP}{leave}{tail}"))
             .arg("mise-develop")
             .arg(cwd)
             .arg(workspace)

@@ -178,6 +178,8 @@ mod files;
 mod hooks;
 #[path = "develop/libraries.rs"]
 mod libraries;
+#[path = "develop/purity.rs"]
+mod purity;
 #[path = "develop/snapshot.rs"]
 mod snapshot;
 #[path = "develop/state.rs"]

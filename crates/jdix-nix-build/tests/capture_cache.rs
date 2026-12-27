@@ -434,4 +434,16 @@ fn a_record_of_another_relocation_is_a_miss() {
     assert!(cache.lookup(key).unwrap().is_none());
     drop(cache.capture_with("00", key, capture).unwrap());
     assert!(cache.lookup(key).unwrap().is_some());
+    // Until 1.8.1 a capture had no `NIX_LDFLAGS`, but stdenv's
+    // `NIX_ENFORCE_PURITY`. The inputs in the slot are still good.
+    let mut older: serde_json::Value = serde_json::from_slice(&fs::read(record).unwrap()).unwrap();
+    older["format"] = serde_json::json!(1);
+    fs::write(record, older.to_string()).unwrap();
+    assert!(cache.lookup(key).unwrap().is_none());
+    let again = |inputs: &Path| {
+        assert!(inputs.join("old").exists());
+        Ok(CaptureAttempt::Captured(fake_env(inputs, "shell-a")))
+    };
+    drop(cache.capture_with("00", key, again).unwrap());
+    assert!(cache.lookup(key).unwrap().is_some());
 }

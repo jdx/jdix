@@ -1808,6 +1808,42 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    /// jdix-nix-build captures shells for mise with a list of its own.
+    #[test]
+    fn both_captures_leave_out_the_same_sandbox_variables() {
+        let theirs = jdix_nix_build::DEV_SHELL_SANDBOX_ONLY;
+        for name in NOT_IN_SCRIPT.iter().chain(SANDBOX_ONLY) {
+            // Bash's own, which it does not export, and two that are left
+            // out there only with the sandbox's value.
+            let by_value = ["NIX_ENFORCE_PURITY", "NIX_SSL_CERT_FILE", "SSL_CERT_FILE"];
+            if ["HOSTNAME", "OPTIND"].contains(name) || by_value.contains(name) {
+                continue;
+            }
+            assert!(theirs.contains(name), "jdix-nix-build keeps {name}");
+        }
+        for name in theirs {
+            // The script has a value of its own for these.
+            let set = [
+                "OLDPWD",
+                "IN_NIX_SHELL",
+                "SHELL",
+                "shellHook",
+                "out",
+                "outputs",
+            ];
+            // Upstream's scripts have the builder too. The sandbox sets
+            // neither of the names, and Bash keeps `_` to itself.
+            let harmless = ["builder", "USER", "LOGNAME", "_"];
+            assert!(
+                NOT_IN_SCRIPT.contains(&name)
+                    || SANDBOX_ONLY.contains(&name)
+                    || set.contains(&name)
+                    || harmless.contains(&name),
+                "jdix-flake keeps {name}"
+            );
+        }
+    }
+
     fn captured() -> Captured {
         Captured {
             env: json!({

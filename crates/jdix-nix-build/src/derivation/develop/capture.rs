@@ -216,8 +216,10 @@ exit 0
 );
 
 /// Host identity, the sandbox's private directories and setup's own
-/// control variables. None of them describes the shell's inputs.
-pub(super) const SANDBOX_ONLY: [&str; 23] = [
+/// control variables. None of them describes the shell's inputs. jdix-flake
+/// keeps its own lists for the script it prints, and a test there compares them.
+/// `NIX_ENFORCE_PURITY` is not here: see `NO_PURITY`.
+pub const SANDBOX_ONLY: [&str; 23] = [
     "HOME",
     "USER",
     "LOGNAME",
@@ -275,6 +277,8 @@ const NO_CERT_FILE: &str = "/no-cert-file.crt";
 ///
 /// Variables are the exported scalar variables after setup, minus host
 /// identity, the sandbox's private directories and the shell's own outputs.
+/// `NIX_ENFORCE_PURITY` is only there if the derivation or something that
+/// setup sources has a value of its own for it, as stdenv's is for builds.
 /// Store paths appear as the sandbox saw them: the original store paths
 /// from `capture_env` on Linux, and the reused relocated inputs from
 /// `capture_env_reused` on Linux and from macOS captures.
@@ -288,6 +292,8 @@ pub struct DevShellEnv {
     pub hook: Option<String>,
     /// Variables left out because they name the sandbox's private build
     /// directory or are setup's control variables. Callers may report them.
+    /// Flags like `NIX_LDFLAGS` only lose the search paths in that directory
+    /// and are not listed.
     pub dropped: Vec<String>,
 }
 
@@ -383,6 +389,7 @@ impl DevShellEnv {
                 }
                 continue;
             };
+            let value = without_private_flags(&name, value, private);
             let sandbox_only = SANDBOX_ONLY.contains(&name.as_str())
                 || output_names.contains(&name.as_str())
                 || name.starts_with(RESERVED)
@@ -508,6 +515,46 @@ fn take_exports(stdout: &[u8]) -> Result<(Vec<RawExport<'_>>, &[u8]), BuildError
             _ => return Ok((records, rest)),
         }
     }
+}
+
+/// The value of a variable of compiler or linker flags without the search
+/// paths under `private`. stdenv puts the shell's own output, which nothing
+/// ever builds, before the paths of the inputs: `-rpath /build/out/lib
+/// -L/nix/store/...-zlib/lib`. A value that names `private` in any other way
+/// stays as it is, so it is dropped.
+fn without_private_flags(name: &str, value: String, private: &str) -> String {
+    const VARIABLES: [&str; 3] = ["NIX_LDFLAGS", "NIX_CFLAGS_COMPILE", "NIX_CFLAGS_LINK"];
+    // Each takes its directory attached or as the next word.
+    const FLAGS: [&str; 6] = ["-rpath", "-L", "-I", "-isystem", "-iquote", "-idirafter"];
+    if !VARIABLES.iter().any(|prefix| name.starts_with(prefix)) || !mentions(&value, private) {
+        return value;
+    }
+    let mut kept = Vec::new();
+    let mut words = value
+        .split([' ', '\t', '\n'])
+        .filter(|word| !word.is_empty());
+    while let Some(word) = words.next() {
+        if FLAGS.contains(&word) {
+            let directory = words.next();
+            if !directory.is_some_and(|directory| mentions(directory, private)) {
+                kept.push(word);
+                kept.extend(directory);
+            }
+            continue;
+        }
+        let attached = FLAGS
+            .iter()
+            .filter_map(|flag| word.strip_prefix(flag))
+            .any(|directory| directory.trim_start_matches('=').starts_with('/'));
+        if !(attached && mentions(word, private)) {
+            kept.push(word);
+        }
+    }
+    // With nothing left there is nothing to set, so it is dropped.
+    if kept.is_empty() {
+        return value;
+    }
+    kept.join(" ")
 }
 
 /// Whether a value names `private` as a path, alone or in a list. Tokens
@@ -643,6 +690,53 @@ mod tests {
         assert_eq!(env.digest(), again.digest());
         let other = DevShellEnv::parse(output(stdout), None, "/build", []).unwrap();
         assert_ne!(env.digest(), other.digest());
+    }
+
+    #[test]
+    fn flags_lose_only_the_search_paths_of_the_shells_own_output() {
+        let env = |name: &str, value: &str| {
+            let stdout = format!("E{name}\0{value}\0N\0F\0");
+            DevShellEnv::parse(output(stdout.as_bytes()), None, "/build", []).unwrap()
+        };
+        let zlib = "/nix/store/a-zlib/lib";
+        for (value, kept) in [
+            // As stdenv writes it, with two spaces.
+            (
+                format!("-rpath /build/out/lib  -L{zlib} -L{zlib}"),
+                format!("-L{zlib} -L{zlib}"),
+            ),
+            (
+                format!("-L/build/out/lib -rpath {zlib} -lz -rpath=/build/dev/lib -L {zlib}"),
+                format!("-rpath {zlib} -lz -L {zlib}"),
+            ),
+            (
+                format!("-isystem /build/out/include -I{zlib} -frandom-seed=out"),
+                format!("-I{zlib} -frandom-seed=out"),
+            ),
+        ] {
+            for name in ["NIX_LDFLAGS", "NIX_LDFLAGS_FOR_BUILD", "NIX_CFLAGS_COMPILE"] {
+                let env = env(name, &value);
+                assert_eq!(env.variables[name], kept);
+                assert!(env.dropped.is_empty(), "{:?}", env.dropped);
+            }
+            assert_eq!(env("OTHER_FLAGS", &value).dropped, ["OTHER_FLAGS"]);
+        }
+        // Without a private path, not even a space changes.
+        let own = format!(" -L{zlib}  -rpath ");
+        assert_eq!(env("NIX_LDFLAGS", &own).variables["NIX_LDFLAGS"], own);
+        for value in [
+            "-rpath /build/out/lib ",
+            "-Lx -T /build/script",
+            "-Lx -Wl,-rpath -Wl,/build/out/lib",
+            "-Lx --version-script=/build/map",
+            "/build/out/lib/crt.o -Lx",
+        ] {
+            assert_eq!(
+                env("NIX_LDFLAGS", value).dropped,
+                ["NIX_LDFLAGS"],
+                "{value}"
+            );
+        }
     }
 
     #[test]
