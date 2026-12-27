@@ -236,3 +236,46 @@ fn checks_signed_contents_and_requires_an_executable_without_running_it() {
         }
     }
 }
+
+#[test]
+fn a_guessed_program_that_is_missing_does_not_fail_the_install() {
+    let nar = archive(MODULE);
+    let source = source(&nar);
+    let install = |attr: &str, files: &[(&str, &str)], executable| {
+        let tool = select_tool(&source, SYSTEM, attr).unwrap();
+        let object = &tool.output().record().store_path;
+        let bytes = directory_with_mode(files, executable);
+        let parent = private_dir();
+        let store = parent.path().join("store");
+        let prefix = fresh_root(parent.path(), "tool");
+        let (client, cache) = signed_cache(&[(object, bytes, &[])]);
+        let result = tool.install(&client, &store, &prefix, |key| Ok(&cache[key][..]));
+        writable(&store);
+        result.map(|report| report.objects.len())
+    };
+    // `single` only has its name, and `alias` a pname.
+    for attr in ["single", "alias"] {
+        assert_eq!(install(attr, &[("bin/psql", "inert")], true).unwrap(), 1);
+        for (files, executable) in [
+            // No program at all, as in a library.
+            (&[("lib/psql", "inert")][..], true),
+            (&[("bin/psql", "data")], false),
+            (&[("bin/.psql-wrapped", "inert")], true),
+        ] {
+            let error = install(attr, files, executable).unwrap_err().to_string();
+            assert!(error.contains("cannot resolve tool program"), "{error}");
+        }
+    }
+    // A file of the guessed name has to be a program.
+    let error = install("single", &[("bin/demo-tool", "data")], false).unwrap_err();
+    assert!(
+        error.to_string().contains("expected an executable"),
+        "{error}"
+    );
+    // The package declares this one.
+    let error = install("nested.demo", &[("bin/psql", "inert")], true).unwrap_err();
+    assert!(
+        error.to_string().contains("cannot resolve tool program"),
+        "{error}"
+    );
+}
