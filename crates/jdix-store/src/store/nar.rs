@@ -215,23 +215,35 @@ impl Links<'_> {
                 _ => self.store.join(&name),
             };
             let mut local = root.clone();
+            // What comes after a folder on the way that is a link itself.
+            let mut rest = Vec::new();
             if !root.symlink_metadata()?.is_symlink() {
-                for component in &tail {
-                    if !local.symlink_metadata()?.is_dir() {
+                let mut linked = None;
+                for (passed, component) in tail.iter().enumerate() {
+                    let meta = local.symlink_metadata()?;
+                    if meta.is_symlink() {
+                        linked = Some(passed);
+                        break;
+                    }
+                    if !meta.is_dir() {
                         return Err(invalid("invalid dependency directory"));
                     }
                     local.push(component);
                 }
-                let meta = local.symlink_metadata()?;
-                if meta.is_file() || meta.is_dir() {
-                    return Ok(());
-                }
-                if !meta.is_symlink() {
-                    return Err(invalid("unsupported dependency symlink target"));
+                if let Some(passed) = linked {
+                    rest = tail.split_off(passed);
+                } else {
+                    let meta = local.symlink_metadata()?;
+                    if meta.is_file() || meta.is_dir() {
+                        return Ok(());
+                    }
+                    if !meta.is_symlink() {
+                        return Err(invalid("unsupported dependency symlink target"));
+                    }
                 }
             }
             let at = std::iter::once(name.as_str())
-                .chain(tail.iter().map(String::as_str))
+                .chain(tail.iter().chain(&rest).map(String::as_str))
                 .collect::<Vec<_>>()
                 .join("/");
             if passed.contains(&at) {
@@ -248,6 +260,7 @@ impl Links<'_> {
                 // A name in any bytes was always accepted for a file beside it.
                 let beside = target.file_name() == Some(target.as_os_str());
                 if local != root
+                    && rest.is_empty()
                     && beside
                     && local.with_file_name(&target).symlink_metadata()?.is_file()
                 {
@@ -268,6 +281,7 @@ impl Links<'_> {
                 name = next.to_owned();
             } else {
                 (name, tail) = self.follow(&name, &tail, raw)?;
+                tail.append(&mut rest);
             }
         }
     }
