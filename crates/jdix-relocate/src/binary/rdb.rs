@@ -315,8 +315,8 @@ const CHANGED_LIMIT: usize = 256 << 20;
 /// Above this much in the records that change, only one file at a time has its
 /// contents in memory, over all threads: the copies that run together are
 /// limited by the size of their files, which says little here.
-const SMALL: usize = 16 << 20;
-static LARGE: Mutex<()> = Mutex::new(());
+pub(crate) const SMALL: usize = 16 << 20;
+pub(crate) static LARGE: Mutex<()> = Mutex::new(());
 /// How much of what only looks like a zlib stream is read in one file, both
 /// its data and its contents, and how much each such place counts at least.
 const FALSE_STARTS: u64 = 1 << 30;

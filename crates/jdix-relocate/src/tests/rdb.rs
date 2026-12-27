@@ -6,6 +6,8 @@ use crate::tree::without_sync;
 use crate::verify_relocated;
 use std::io::{ErrorKind, Read, Result, Write};
 use std::os::unix::fs::PermissionsExt;
+use std::sync::PoisonError;
+use std::time::{Duration, Instant};
 
 const RDB: &str = "library/demo/R/demo.rdb";
 
@@ -640,6 +642,12 @@ fn large_records_are_only_searched() {
     contents[at..end].copy_from_slice(which.store_path.replace('0', "1").as_bytes());
     let (rdb, rdx) = large(&contents);
     assert_eq!(relocated(&rdb, Some(&rdx)).unwrap().0, rdb);
+    // What is behind such a stream is searched all the same.
+    let hidden = zlib(&code(&which.store_path));
+    let behind = record(contents.len(), &[&zlib(&contents), &hidden]);
+    let (rdb, rdx) = database(&[record(9, &[&zlib(b"unchanged")]), behind], 1);
+    let message = "a store reference outside the records of an R database";
+    refused(&rdb, &rdx, message);
     contents[at..end].copy_from_slice(which.store_path.as_bytes());
     let (rdb, rdx) = large(&contents);
     refused(&rdb, &rdx, "in more than 64 MiB of an R database");
@@ -648,6 +656,39 @@ fn large_records_are_only_searched() {
     let one = record(contents.len(), &[&zlib(&contents)]);
     let (rdb, rdx) = database(&vec![one; 5], 1);
     refused(&rdb, &rdx, "in more than 256 MiB of an R database");
+}
+
+/// Its contents would add up to too much memory over all threads.
+#[test]
+fn only_one_large_file_changes_at_a_time() {
+    let [_, which, _] = objects();
+    let with_path = |len: usize| {
+        let mut contents = vec![b' '; len];
+        contents[..which.store_path.len()].copy_from_slice(which.store_path.as_bytes());
+        database(&vec![record(len, &[&zlib(&contents)]); 2], 1)
+    };
+    let changes = |(rdb, rdx): &(Vec<u8>, Vec<u8>)| {
+        assert!(relocated(rdb, Some(rdx)).unwrap().0 != *rdb);
+    };
+    let small = with_path(rdb::SMALL / 2);
+    let large = with_path(rdb::SMALL / 2 + 1);
+    let started = Instant::now();
+    changes(&large);
+    let usual = started.elapsed();
+    let (send, done) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        let other = rdb::LARGE.lock().unwrap_or_else(PoisonError::into_inner);
+        // This one doesn't wait.
+        changes(&small);
+        scope.spawn(|| {
+            changes(&large);
+            send.send(()).unwrap();
+        });
+        let waited = done.recv_timeout(usual * 3 + Duration::from_millis(200));
+        assert!(waited.is_err(), "it did not wait");
+        drop(other);
+        done.recv().unwrap();
+    });
 }
 
 #[test]
