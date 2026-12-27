@@ -8,6 +8,7 @@ use super::pack::{Kind, Objects, Oid, object_id};
 use super::tree::{self, Node};
 use super::{Failure, MAX_HISTORY_OBJECTS, failure, invalid, too_large};
 use crate::BuildError;
+use jdix_core::git_error;
 use jdix_store::source::{LimitExceeded, PinnedArchive, TarballLimits};
 use std::collections::{BTreeMap, HashSet};
 use std::io;
@@ -37,9 +38,9 @@ pub(in crate::sources::fetch) enum Selector<'a> {
     Rev(&'a str),
 }
 
-fn git_error(label: &str, err: impl std::fmt::Display) -> BuildError {
+fn unreadable(label: &str, reason: String) -> BuildError {
     BuildError::Invalid(format!(
-        "source node {label:?}: reading the Git repository: {err}"
+        "source node {label:?}: reading the Git repository: {reason}"
     ))
 }
 
@@ -54,7 +55,7 @@ pub(in crate::sources::fetch) fn read(
 ) -> Result<LocalCommit, Failure> {
     let fail = |e| failure(label, e);
     let repo = gix::open_opts(path, gix::open::Options::isolated())
-        .map_err(|err| git_error(label, err))?;
+        .map_err(|err| unreadable(label, git_error::open_reason(path, &err)))?;
     if repo.object_hash() != gix::hash::Kind::Sha1 {
         return Err(BuildError::Unsupported(format!(
             "source node {label:?}: SHA-256 Git repositories"
@@ -78,11 +79,11 @@ pub(in crate::sources::fetch) fn read(
             for candidate in candidates {
                 if let Some(mut reference) = repo
                     .try_find_reference(candidate.as_str())
-                    .map_err(|err| git_error(label, err))?
+                    .map_err(|err| unreadable(label, git_error::reason(repo.git_dir(), &err)))?
                 {
-                    let id = reference
-                        .peel_to_id()
-                        .map_err(|err| git_error(label, err))?;
+                    let id = reference.peel_to_id().map_err(|err| {
+                        unreadable(label, git_error::reason(repo.git_dir(), &err))
+                    })?;
                     found = Some(oid(id.detach()));
                     break;
                 }
@@ -97,7 +98,9 @@ pub(in crate::sources::fetch) fn read(
             (id, Some(name.to_owned()))
         }
         Selector::Head => {
-            let head = repo.head().map_err(|err| git_error(label, err))?;
+            let head = repo
+                .head()
+                .map_err(|err| unreadable(label, git_error::reason(repo.git_dir(), &err)))?;
             let reference = head.referent_name().map(|name| name.as_bstr().to_string());
             let id = head.id().ok_or_else(|| {
                 BuildError::Invalid(format!(
@@ -113,7 +116,7 @@ pub(in crate::sources::fetch) fn read(
     let find = |id: &Oid| -> Result<(Kind, Vec<u8>), Failure> {
         let object = repo
             .find_object(gix::ObjectId::from_bytes_or_panic(id))
-            .map_err(|err| git_error(label, err))?;
+            .map_err(|err| unreadable(label, git_error::reason(repo.git_dir(), &err)))?;
         let kind = match object.kind {
             gix::object::Kind::Commit => Kind::Commit,
             gix::object::Kind::Tree => Kind::Tree,
@@ -158,7 +161,9 @@ pub(in crate::sources::fetch) fn read(
     if matches!(selector, Selector::Head)
         && let Some(workdir) = repo.workdir()
     {
-        let index = repo.index_or_empty().map_err(|err| git_error(label, err))?;
+        let index = repo
+            .index_or_empty()
+            .map_err(|err| unreadable(label, git_error::reason(repo.git_dir(), &err)))?;
         if dirty(&objects, &commit.tree, &index, workdir).map_err(fail)? {
             return Err(BuildError::Invalid(format!(
                 "cannot lock the dirty Git tree '{}'; commit the changes first",
@@ -169,7 +174,11 @@ pub(in crate::sources::fetch) fn read(
     }
     drop(objects);
 
-    let rev_count = if !history || repo.is_shallow().map_err(|err| git_error(label, err))? {
+    let rev_count = if !history
+        || repo
+            .is_shallow()
+            .map_err(|err| unreadable(label, git_error::reason(repo.git_dir(), &err)))?
+    {
         None
     } else {
         Some(count_history(id, &find, label)?)

@@ -680,16 +680,17 @@ pub fn git_files(root: &Path) -> Result<Vec<PathBuf>> {
 
 /// An index that cannot be read, or that leaves out files, is an error.
 fn index_files(root: &Path, may_miss: bool) -> Result<Vec<PathBuf>> {
+    use jdix_core::git_error;
     use std::os::unix::ffi::OsStrExt;
-    let context = |err: &dyn std::fmt::Display| {
-        Error::msg(format!("reading Git index at {}: {err}", root.display()))
-    };
-    let repo = gix::open_opts(root, gix::open::Options::isolated()).map_err(|e| context(&e))?;
+    let context =
+        |reason: String| Error::msg(format!("reading Git index at {}: {reason}", root.display()));
+    let repo = gix::open_opts(root, gix::open::Options::isolated())
+        .map_err(|err| context(git_error::open_reason(root, &err)))?;
     let index = match may_miss {
         true => repo.index_or_empty(),
         false => repo.index(),
     };
-    let index = index.map_err(|e| context(&e))?;
+    let index = index.map_err(|err| context(git_error::reason(repo.git_dir(), &err)))?;
     if index.is_sparse() {
         return Err(Error::Unsupported("sparse Git indexes".into()));
     }
