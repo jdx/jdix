@@ -250,6 +250,25 @@ For `--offline`, `jdix` also keeps the signed metadata (narinfo) of these object
 
 If the contents of an object are wrong, jdix says so and downloads it again before it builds anything. The old object stays until the new one is verified. With `--offline`, only a cache on this machine (`file://`) can send it. If that fails, jdix stops with an error. If no cache lists the object any more, jdix builds the package itself without `--offline`, and the damaged object stays unused.
 
+### Links out of the store
+
+A package can have links to files of your system. A normal install of a signed package, as for a `nix:` tool in `mise`, and a build on your machine accept such a link only if the target is one of these, spelled exactly like this:
+
+- `/dev/null` and `/proc/mounts`
+- `/etc/fonts/fonts.conf`
+- `/etc/environment`
+- `/etc/bluetooth/input.conf`, `/etc/bluetooth/main.conf` and `/etc/bluetooth/network.conf`
+- `/var/lib/cups`
+- `/run/systemd/resolve/stub-resolv.conf` and `/run/systemd/resolve/resolv.conf`
+- `/run/opengl-driver/share/egl/egl_external_platform.d/`
+- a path below `/etc/zoneinfo/`
+
+`/etc/environment` can also be the target of a relative link that leads there from `/nix/store`.
+
+The list was made for certain packages, such as BlueZ for `/etc/bluetooth`, but it holds for every package. `jdix` keeps such a link as it is and never follows it. A program that you run can follow it, and then reads the file of your system, if there is one. The normal install refuses a package with any other link out of the store, and a build whose output has one fails.
+
+Signed packages that `jdix` downloads unchanged, to build with them or to run them, keep every link inside them as it was signed, also one that isn't on the list. The same goes for packages in `/nix/store`. `jdix` doesn't follow these links when it checks such a package either. When it copies a package into a private directory with new paths, it accepts the list and any path below `/etc` and `/run`, and refuses other links out of the store.
+
 ### Finished downloads
 
 After an edit, a download with a pinned hash (such as the packages of an npm lock file) often has another derivation but the same hash and name. A new local build then takes it from an earlier build of the same project. A development shell that has to be set up again, or a package whose build failed or was stopped, takes it from its own earlier attempts, too. Neither the download nor its builder starts, so it needs no yes for builders with network access. It needs no network either, with one exception: if `jdix` has its own fetcher for it, planning still wants what that fetcher would read, such as nixpkgs' list of mirrors for a `mirror://` URL. If that is not on the machine, it comes from a binary cache, or it is downloaded or built under the same rules as any other input.

@@ -860,6 +860,7 @@ fn imports_keep_the_links_nixos_makes_to_the_system() {
         "/run/opengl-driver/share/egl/egl_external_platform.d/",
         "/etc/environment",
         "../../../etc/environment",
+        "/etc/bluetooth/main.conf",
     ] {
         let root = store_root();
         let store = SystemStore::open_in(root.path()).unwrap();

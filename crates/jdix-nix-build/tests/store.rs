@@ -723,7 +723,7 @@ fn builds_and_stages_symlink_root_outputs_in_bubblewrap() {
 }
 
 /// The links to files of the system in a NixOS system, by name.
-const SYSTEM_LINKS: [(&str, &str); 10] = [
+const SYSTEM_LINKS: [(&str, &str); 13] = [
     ("getty.service", "/dev/null"),
     ("mtab", "/proc/mounts"),
     ("localtime", "/etc/zoneinfo/Europe/Berlin"),
@@ -736,6 +736,9 @@ const SYSTEM_LINKS: [(&str, &str); 10] = [
         "/run/opengl-driver/share/egl/egl_external_platform.d/",
     ),
     ("environment", "/etc/environment"),
+    ("input.conf", "/etc/bluetooth/input.conf"),
+    ("main.conf", "/etc/bluetooth/main.conf"),
+    ("network.conf", "/etc/bluetooth/network.conf"),
     ("99-environment.conf", CLIMBING),
 ];
 
@@ -999,6 +1002,10 @@ fn links_to_system_files_build_and_relocate_in_bubblewrap() {
         ("x", "../../../../etc/environment"),
         ("x", "../../../etc//environment"),
         ("", "/etc/environment"),
+        ("x", "/etc/bluetooth"),
+        ("x", "/etc/bluetooth/mesh.conf"),
+        ("x", "../../../etc/bluetooth/main.conf"),
+        ("", "/etc/bluetooth/main.conf"),
         ("", "../../etc/environment"),
     ]
     .iter()

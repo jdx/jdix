@@ -9,7 +9,7 @@ pub fn is_null_device_link(target: &[u8]) -> bool {
 
 /// The targets that [is_system_link] accepts byte for byte. The one with a
 /// slash at its end has it in nixpkgs too.
-const SYSTEM_TARGETS: [&[u8]; 8] = [
+const SYSTEM_TARGETS: [&[u8]; 11] = [
     b"/dev/null",
     b"/proc/mounts",
     b"/etc/fonts/fonts.conf",
@@ -18,6 +18,9 @@ const SYSTEM_TARGETS: [&[u8]; 8] = [
     b"/run/systemd/resolve/resolv.conf",
     b"/run/opengl-driver/share/egl/egl_external_platform.d/",
     b"/etc/environment",
+    b"/etc/bluetooth/input.conf",
+    b"/etc/bluetooth/main.conf",
+    b"/etc/bluetooth/network.conf",
 ];
 
 /// Whether a symbolic link's target is a path of the running system that a
@@ -38,8 +41,12 @@ const SYSTEM_TARGETS: [&[u8]; 8] = [
 /// - exactly `/etc/environment`, for the file in systemd's
 ///   `lib/environment.d`, which links to it relatively: see
 ///   [is_system_link_at]
+/// - exactly `/etc/bluetooth/input.conf`, `/etc/bluetooth/main.conf` and
+///   `/etc/bluetooth/network.conf`, for the files of those names in BlueZ
 /// - a path below `/etc/zoneinfo/`, for `/etc/localtime`: at least one name,
 ///   no empty, `.` or `..` component, only UTF-8 without control characters
+///
+/// Any package may have such a link, not only the one named here.
 ///
 /// The target is a path of the user's computer, not of the package. Callers
 /// keep the link as text and never follow it, do not count it as a reference,
@@ -139,6 +146,9 @@ mod tests {
             "/dev/null",
             "/proc/mounts",
             "/etc/environment",
+            "/etc/bluetooth/input.conf",
+            "/etc/bluetooth/main.conf",
+            "/etc/bluetooth/network.conf",
             "/etc/zoneinfo/UTC",
         ] {
             assert!(!is_system_link_at(target.as_bytes(), 0), "{target}");
@@ -147,6 +157,11 @@ mod tests {
             }
         }
         assert!(!is_system_link_at(b"/etc/passwd", 3));
+        // Only `/etc/environment` has a relative form.
+        let relative = b"../../../../../etc/bluetooth/main.conf";
+        for depth in 0..=8 {
+            assert!(!is_system_link_at(relative, depth), "{depth}");
+        }
         assert!(!is_system_link_at(b"../../etc/environment", 0));
     }
 
@@ -190,6 +205,9 @@ mod tests {
             "/run/systemd/resolve/resolv.conf",
             "/run/opengl-driver/share/egl/egl_external_platform.d/",
             "/etc/environment",
+            "/etc/bluetooth/input.conf",
+            "/etc/bluetooth/main.conf",
+            "/etc/bluetooth/network.conf",
             "/etc/zoneinfo/UTC",
             "/etc/zoneinfo/Europe/Berlin",
             "/etc/zoneinfo/America/Argentina/Buenos_Aires",
@@ -264,6 +282,30 @@ mod tests {
             "etc/environment",
             "../../../etc/environment",
             "../../../../../etc/environment",
+            "/etc/bluetooth",
+            "/etc/bluetooth/",
+            "/etc/bluetooth/.",
+            "/etc/bluetooth/..",
+            "/etc/bluetooth/main.conf/",
+            "/etc/bluetooth/main.conf/.",
+            "/etc/bluetooth/main.conf/x",
+            "/etc/bluetooth/main.conf/../main.conf",
+            "/etc/bluetooth/main.conf.d",
+            "/etc/bluetooth/main.conf\n",
+            "/etc/bluetooth/main.conf\0",
+            "/etc/bluetooth/main.con",
+            "/etc/bluetooth/Main.conf",
+            "/etc/bluetooth/mesh.conf",
+            "/etc/bluetooth//main.conf",
+            "/etc/bluetooth/./main.conf",
+            "/etc/bluetooth/../bluetooth/main.conf",
+            "/etc//bluetooth/main.conf",
+            "//etc/bluetooth/main.conf",
+            "/etc/main.conf",
+            "etc/bluetooth/main.conf",
+            "main.conf",
+            "../../../../etc/bluetooth/main.conf",
+            "../../../../../etc/bluetooth/main.conf",
             "/etc/zoneinfo",
             "/etc/zoneinfo/",
             "/etc/zoneinfo//UTC",
