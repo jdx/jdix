@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.8.1](https://github.com/jdx/jdix/compare/v1.8.0...v1.8.1) - 2026-12-27
+
+### Fixed
+
+- *(relocate)* rewrite store paths in R's databases ([#1189](https://github.com/jdx/jdix/pull/1189))
+
 ## [1.8.0](https://github.com/jdx/jdix/compare/v1.7.0...v1.8.0) - 2026-12-27
 
 ### Fixed

@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.8.1](https://github.com/jdx/jdix/compare/jdix-relocate-v1.8.0...jdix-relocate-v1.8.1) - 2026-12-27
+
+### Fixed
+
+- *(relocate)* rewrite store paths in R's databases ([#1189](https://github.com/jdx/jdix/pull/1189))
+- *(shell)* open an earlier version's shell when it can't be made again ([#1188](https://github.com/jdx/jdix/pull/1188))
+
 ## [1.8.0](https://github.com/jdx/jdix/compare/jdix-relocate-v1.7.0...jdix-relocate-v1.8.0) - 2026-12-27
 
 ### Added
