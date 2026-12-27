@@ -8,7 +8,7 @@ use super::pack::{Kind, Objects, Oid};
 use super::tree::{self, Node};
 use super::{Failure, MAX_HISTORY_OBJECTS, failure, invalid, too_large};
 use crate::BuildError;
-use crate::checkout::{self, Found};
+use crate::checkout::{self, Folders, Found};
 use jdix_core::git_error;
 use jdix_store::source::{LimitExceeded, PinnedArchive, TarballLimits};
 use std::cell::RefCell;
@@ -17,7 +17,7 @@ use std::ffi::OsStr;
 use std::io;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 /// A local commit resolved for a lock.
 pub(in crate::sources::fetch) struct LocalCommit {
@@ -171,8 +171,8 @@ pub(in crate::sources::fetch) fn read(
             .index_or_empty()
             .map_err(|err| unreadable(label, git_error::reason(repo.git_dir(), &err)))?;
         let head = gix::ObjectId::from_bytes_or_panic(&commit.tree);
-        let directories = RefCell::new(HashSet::new());
-        let find = |path: &[u8]| find_file(workdir, path, &mut directories.borrow_mut());
+        let folders = RefCell::new(Folders::default());
+        let find = |path: &[u8]| find_file(workdir, path, &mut folders.borrow_mut());
         // The evaluation of the locked input doesn't depend on such a file.
         let mut warn = |_: &str| {};
         let clean = checkout::is_clean(&repo, workdir, &index, head, &find, &mut warn);
@@ -304,29 +304,15 @@ fn count_history(
     Ok(seen.len() as u64)
 }
 
-/// The tracked file at `path`. Git takes everything below a linked directory for deleted,
-/// so never look there. `directories` holds real ones, whose parents are real, too.
+/// The tracked file at `path`, or None if there is none.
 fn find_file(
     workdir: &Path,
     path: &[u8],
-    directories: &mut HashSet<PathBuf>,
+    folders: &mut Folders,
 ) -> Result<Option<Found<'static>>, String> {
     let relative = Path::new(OsStr::from_bytes(path));
-    let parent = relative.parent().unwrap_or(relative);
-    if !directories.contains(parent) {
-        // The outer ones first: below a link, the inner ones look like directories, too.
-        let mut directory = PathBuf::new();
-        for name in parent {
-            directory.push(name);
-            if directories.contains(&directory) {
-                continue;
-            }
-            let meta = workdir.join(&directory).symlink_metadata();
-            if !meta.is_ok_and(|meta| meta.is_dir()) {
-                return Ok(None);
-            }
-            directories.insert(directory.clone());
-        }
+    if !folders.are_real(workdir, relative) {
+        return Ok(None);
     }
     let file = workdir.join(relative);
     let Ok(meta) = file.symlink_metadata() else {
@@ -362,22 +348,20 @@ mod tests {
         for name in ["f", "a/f", "a/b/f", "a/b/g", "a/b/c/f"] {
             std::fs::write(root.join(name), "x").unwrap();
         }
-        let find = |path: &str, directories: &mut HashSet<PathBuf>| {
-            find_file(root, path.as_bytes(), directories)
-                .unwrap()
-                .is_some()
+        let find = |path: &str, folders: &mut Folders| {
+            find_file(root, path.as_bytes(), folders).unwrap().is_some()
         };
-        let mut directories = HashSet::new();
+        let mut folders = Folders::default();
         for name in ["a/b/c/f", "f", "a/f", "a/b/f", "a/b/g"] {
-            assert!(find(name, &mut directories), "{name}");
+            assert!(find(name, &mut folders), "{name}");
         }
         std::fs::rename(root.join("a"), root.join("other")).unwrap();
         std::os::unix::fs::symlink("other", root.join("a")).unwrap();
         // One after the other, as the first look must not hide the link from the next.
-        let mut directories = HashSet::new();
+        let mut folders = Folders::default();
         for name in ["a/b/c/f", "a/b/f", "a/b/g", "a/f"] {
-            assert!(!find(name, &mut directories), "{name}");
+            assert!(!find(name, &mut folders), "{name}");
         }
-        assert!(find("f", &mut directories) && find("other/b/f", &mut directories));
+        assert!(find("f", &mut folders) && find("other/b/f", &mut folders));
     }
 }

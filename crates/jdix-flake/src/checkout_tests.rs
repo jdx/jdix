@@ -84,13 +84,16 @@ impl Checkout {
     }
 
     fn opened(&self) -> Result<bool, String> {
+        Ok(!self.open()?.git.unwrap().dirty)
+    }
+
+    fn open(&self) -> Result<crate::source::Flake, String> {
         let flake = FlakeRef::Local {
             path: self.0.path().canonicalize().unwrap(),
             git: None,
             params: Default::default(),
         };
-        let flake = crate::source::open(&Quiet, false, &flake).map_err(|err| err.to_string())?;
-        Ok(!flake.git.unwrap().dirty)
+        crate::source::open(&Quiet, false, &flake).map_err(|err| err.to_string())
     }
 }
 
@@ -388,6 +391,32 @@ fn an_object_that_cannot_be_read_is_not_described() {
         );
         assert!(err.ends_with(".git is missing or damaged"), "{name}: {err}");
         assert!(!err.contains(file) && !err.contains("secret"), "{err}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_link_in_place_of_a_folder_is_a_change() {
+    for mark in [None, Some("--skip-worktree"), Some("--assume-unchanged")] {
+        let checkout = Checkout::new("", LF, &[]);
+        std::fs::create_dir_all(checkout.path("a/b")).unwrap();
+        for name in ["a/b/f", "a/b/g"] {
+            checkout.write(name, LF);
+        }
+        checkout.git(&["add", "-A"]);
+        checkout.git(&["commit", "-qm", "folder"]);
+        if let Some(mark) = mark {
+            checkout.git(&["update-index", mark, "a/b/f", "a/b/g"]);
+        }
+        assert!(checkout.clean());
+        std::fs::rename(checkout.path("a"), checkout.path("other")).unwrap();
+        std::os::unix::fs::symlink("other", checkout.path("a")).unwrap();
+        let assumed = mark == Some("--assume-unchanged");
+        let flake = checkout.open().unwrap();
+        assert_eq!(!flake.git.as_ref().unwrap().dirty, assumed, "{mark:?}");
+        let source = flake.snapshot.source().unwrap();
+        let link = source.entries().any(|(path, _)| path == b"a");
+        assert_eq!(link, assumed, "{mark:?}");
     }
 }
 

@@ -4,9 +4,10 @@
 //! mode: no Git configuration, filters, hooks or `git` executable.
 use crate::flakeref::{FlakeRef, percent_decode};
 use crate::{Error, Reporter, Result};
+use gix::index::entry::Flags;
 use jdix_core::{git_error, redact};
 use jdix_nix_build::LocalFlake;
-use jdix_nix_build::checkout::{self, Found};
+use jdix_nix_build::checkout::{self, Folders, Found};
 use jdix_store::source::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -748,6 +749,7 @@ fn open_git(
     }
     let mut tracked = BTreeSet::new();
     let mut gitlinks = BTreeSet::new();
+    let mut folders = Folders::default();
     for entry in index.entries() {
         let bytes: &[u8] = entry.path(&index).as_ref();
         let relative = Path::new(
@@ -763,7 +765,11 @@ fn open_git(
         if gitlink {
             gitlinks.insert(relative.to_owned());
         }
-        if kind.is_some_and(|k| gitlink || k.is_file() || k.is_symlink()) {
+        // As in Nix, a link in place of a folder with tracked files isn't tracked itself,
+        // unless Git was told to assume that nothing changed.
+        let assumed = entry.flags.contains(Flags::ASSUME_VALID);
+        let present = kind.is_some_and(|k| gitlink || k.is_file() || k.is_symlink());
+        if present && (gitlink || assumed || folders.are_real(root, relative)) {
             tracked.extend(relative.ancestors().map(Path::to_owned));
         }
     }

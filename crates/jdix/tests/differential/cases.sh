@@ -222,6 +222,20 @@ for mark in - assume-unchanged skip-worktree; do
   case_ "submodule-link-$mark" /tmp "submodule $mark 'ln -s f sub'"
 done
 
+# A link in place of a folder with tracked files. What is below it counts as deleted.
+folder() { # index mark or -, shell command to replace the folder a
+  rm -rf /tmp/eol && mkdir -p /tmp/eol/a/b && cd /tmp/eol && git init -q -b main || return
+  echo '{ outputs = { self }: { x = [ (self.rev or "none") (self.dirtyRev or "none") (builtins.readDir ./.) ]; }; }' > flake.nix
+  printf '%s\n' "$*" > case; echo x > a/b/f; echo x > a/b/g; git add -A && git commit -qm one || return
+  [ "$1" = - ] || git update-index "--$1" a/b/f a/b/g; eval "$2"
+  nix eval --json .#x 2>/dev/null; echo "rc=$?"
+}
+for mark in - skip-worktree assume-unchanged; do
+  case_ "folder-gone-$mark" /tmp "folder $mark 'rm -r a'"
+  case_ "folder-link-$mark" /tmp "folder $mark 'mv a other; ln -s other a'"
+  case_ "folder-inner-link-$mark" /tmp "folder $mark 'mv a/b other; ln -s ../other a/b'"
+done
+
 # An input that Git checked out with CRLF.
 converted() {
   rm -rf /tmp/in && mkdir -p /tmp/in/dep /tmp/in/top && cd /tmp/in/dep && git init -q -b main || return

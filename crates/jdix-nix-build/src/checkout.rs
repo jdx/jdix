@@ -17,6 +17,7 @@ use gix::objs::{
 };
 use gix::{open::Permissions, sec::Permission};
 use std::borrow::Cow;
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 pub use gitconfig::check_own;
@@ -32,6 +33,35 @@ pub enum Found<'a> {
         executable: bool,
         read: Box<dyn FnOnce() -> Result<Cow<'a, [u8]>> + 'a>,
     },
+}
+
+/// The folders of a worktree that are none of its links, as far as they were asked for.
+/// Git takes what is below a linked folder for deleted, whatever the link leads to.
+#[derive(Default)]
+pub struct Folders(HashSet<PathBuf>);
+
+impl Folders {
+    /// Whether every folder above `path`, which is relative to `root`, is a real one.
+    pub fn are_real(&mut self, root: &Path, path: &Path) -> bool {
+        let parent = path.parent().unwrap_or(Path::new(""));
+        if self.0.contains(parent) {
+            return true;
+        }
+        // The outer ones first: below a link, the inner ones look real, too.
+        let mut folder = PathBuf::new();
+        for name in parent {
+            folder.push(name);
+            if self.0.contains(&folder) {
+                continue;
+            }
+            let meta = root.join(&folder).symlink_metadata();
+            if !meta.is_ok_and(|meta| meta.is_dir()) {
+                return false;
+            }
+            self.0.insert(folder.clone());
+        }
+        true
+    }
 }
 
 /// Compare HEAD's tree with the index, and the index with the files at `root`.
@@ -64,6 +94,7 @@ pub fn is_clean<'a>(
         use_stdev: false,
     };
     let mut attributes = None;
+    let mut folders = Folders::default();
     for entry in index.entries() {
         if entry.flags.contains(entry::Flags::ASSUME_VALID) {
             continue;
@@ -81,7 +112,10 @@ pub fn is_clean<'a>(
             return Ok(false);
         };
         if entry.flags.contains(entry::Flags::SKIP_WORKTREE) {
-            continue;
+            if gitlink || folders.are_real(root, &gix::path::from_bstr(path).map_err(git)?) {
+                continue;
+            }
+            return Ok(false);
         }
         if gitlink {
             if meta.is_dir() {
