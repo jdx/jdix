@@ -211,24 +211,31 @@ impl SharedObjects {
             &unread,
             || {
                 let different = self.compare(&existing, &unread)?;
+                let mut old = BTreeSet::new();
                 for alone in &unread {
                     let path = &alone.object.store_path;
                     // Another version can write it differently. Whatever else is different
                     // was altered, also if the caller repairs it.
-                    if let Some(error) = different.get(path)
-                        && (alone.unchanged() || !alone.unchanged_since_any())
-                        // As jdix 1.8.1 or earlier wrote and checked it.
-                        && !(alone.unchanged() && crate::fhs::is_old(&alone.path))
-                    {
+                    let Some(error) = different.get(path) else {
+                        continue;
+                    };
+                    if alone.unchanged() && crate::fhs::is_old(&alone.path) {
+                        // As jdix 1.8.1 or earlier wrote and checked it. That is still
+                        // true if it can't be replaced now.
+                        old.insert(path.clone());
+                    } else if alone.unchanged() || !alone.unchanged_since_any() {
                         checks::refused(format_args!("shared {path}: {error}"));
                     }
                 }
-                Ok(different)
+                Ok((different, old))
             },
-            |different, object| !different.contains_key(&object.store_path),
+            |(different, old), object| {
+                let path = &object.store_path;
+                (!old.contains(path)).then(|| !different.contains_key(path))
+            },
         )?;
         existing.finish()?;
-        different.extend(compared);
+        different.extend(compared.0);
         Ok(different)
     }
 
@@ -336,7 +343,7 @@ impl SharedObjects {
         let objects: Vec<_> = (self.sources(wanted)?.into_iter())
             .map(|(object, _)| self.alone(object, manifests))
             .collect();
-        fingerprint::recording(manifests, &objects, || Ok(()), |(), _| true)
+        fingerprint::recording(manifests, &objects, || Ok(()), |(), _| Some(true))
     }
 
     fn alone<'a>(&self, object: &'a StoreObject, manifests: &Path) -> Alone<'a> {

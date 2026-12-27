@@ -12,6 +12,21 @@ fn with(text: &str, from: &str, to: &str) -> String {
     text.replace(from, to)
 }
 
+/// `text` without what is from `from` up to `to`.
+fn without(text: &str, from: &str, to: &str) -> String {
+    let (start, rest) = text.split_once(from).unwrap();
+    let (_, end) = rest.split_once(to).unwrap();
+    format!("{start}{to}{end}")
+}
+
+/// How releases since 24.05 bind what is in the package's `/etc`.
+const LINKS: &str = r#"    if [[ -L $i ]]; then
+      symlinks+=(--symlink "$i" "/etc$path")
+    else
+      ro_mounts+=(--ro-bind "$i" "/etc$path")
+    fi
+"#;
+
 /// Only these two lines change, and the length doesn't.
 fn check(text: &str, option: &str) {
     let new = adapted(text).unwrap_or_else(|| panic!("{text}"));
@@ -45,6 +60,52 @@ fn both_lines_change_in_the_scripts_of_all_releases() {
         "[@]}\"\n  --bind /srv /home/a/x\n",
     );
     check(&private, "--bind");
+    // 23.05 and 23.11.
+    let links = r#"  if [[ -e $i ]]; then
+    symlinks+=(--symlink "/.host-etc/${i#/etc/}" "$i")
+  fi
+"#;
+    let linked = r#"  if [[ -L $i ]]; then
+    symlinks+=(--symlink "$(/r/x-coreutils/bin/readlink "$i")" "$i")
+  else
+    ro_mounts+=(--ro-bind-try "$i" "$i")
+  fi
+"#;
+    let older = with(&read_only, links, linked);
+    let older = with(
+        &older,
+        LINKS,
+        "    ro_mounts+=(--ro-bind \"$i\" \"/etc$path\")\n",
+    );
+    let older = without(&older, "# propagate", "# link selected");
+    check(&older, "--ro-bind");
+    // After 25.11.
+    let sets = with(
+        &start,
+        "# link selected",
+        "declare -A etc_ignored_set\nfor ign in \"${etc_ignored[@]}\"; do\n  \
+         etc_ignored_set[$ign]=1\ndone\n\n# link selected",
+    );
+    let sets = with(
+        &sets,
+        r#"[[ "${etc_ignored[@]}" =~ "$i" ]]"#,
+        r#"[[ -n "${etc_ignored_set[$i]:-}" ]]"#,
+    );
+    let sets = with(
+        &sets,
+        "declare -a auto_mounts",
+        "declare -A ignored_set\nfor ign in \"${ignored[@]}\"; do\n  \
+         ignored_set[$ign]=1\ndone\n\ndeclare -a auto_mounts",
+    );
+    let sets = with(
+        &sets,
+        r#"[[ ! "${ignored[@]}" =~ "$dir" ]]"#,
+        r#"[[ -z "${ignored_set[$dir]:-}" ]]"#,
+    );
+    check(&sets, "--bind");
+    // `extraPreBwrapCmds` that have nothing to do with it.
+    let more = with(&start, "etc_ignored=()\n", "etc_ignored=()\nexport A=1\n");
+    check(&more, "--bind");
     // 22.11 has no `/etc` of its own, and other names.
     let old = with(
         &read_only,
@@ -52,6 +113,14 @@ fn both_lines_change_in_the_scripts_of_all_releases() {
         "blacklist=(/nix /dev /proc /etc)\n",
     );
     let old = old.replace("ignored", "blacklist");
+    let old = without(&old, "# propagate", "declare -a auto_mounts");
+    let old = with(&old, "etc_blacklist=()\n", "");
+    let old = with(&old, "    etc_blacklist+=(\"/etc$path\")\n", "");
+    let old = with(
+        &old,
+        LINKS,
+        "    ro_mounts+=(--ro-bind \"$i\" \"/etc$path\")\n",
+    );
     let old = with(&old, "  --tmpfs /etc \\\n", "");
     let bound =
         "  --ro-bind-try $(/r/x-coreutils/bin/readlink -m /etc/hosts) /etc/hosts\n  \"${ro_";
@@ -105,8 +174,39 @@ fn any_other_script_stays() {
             "etc_ignored=()\n",
             "etc_ignored=()\nauto_mounts+=(--bind /srv /usr)\n".into(),
         ),
+        // Also if they look like the script's own.
+        (
+            "etc_ignored=()\n",
+            "etc_ignored=()\ni=/srv path=/home/a/x\nro_mounts+=(--ro-bind \"$i\" \"$path\")\n"
+                .into(),
+        ),
+        (
+            "cmd=(\n",
+            "i=/srv path=/home/a/x\nro_mounts+=(--ro-bind \"$i\" \"$path\")\ncmd=(\n".into(),
+        ),
+        (
+            "etc_ignored=()\n",
+            "etc_ignored=()\nignored+=(/srv)\n".into(),
+        ),
+        // Other directories of the host.
+        (r#"[[ ! "${ignored[@]}" =~ "$dir" ]]"#, "true".into()),
+        (
+            "in /etc/static /etc/nix;",
+            "in /etc/static /srv/nix;".into(),
+        ),
+        ("in /etc/static /etc/nix;", "in /etc/static /etc/*;".into()),
+        // Another command than the one that was looked at.
+        (
+            "exec \"${cmd[@]}\"\n",
+            "cmd+=(a)\nexec \"${cmd[@]}\"\n".into(),
+        ),
+        ("exec \"${cmd[@]}\"\n", "exec \"${cmd[@]:3}\"\n".into()),
         // The host's `/tmp` would be hidden.
         ("/nix /nix\n  \n", "/nix /nix\n  --tmpfs /tmp\n".into()),
+        ("/nix /nix\n  \n", "/nix /nix\n    --tmpfs /tmp\n".into()),
+        ("/nix /nix\n  \n", "/nix /nix\n  --tmpfs /tmp \\\n".into()),
+        // Too long for [is_old] too.
+        ("exec \"", format!("#{}\nexec \"", "x".repeat(1 << 20))),
         ("/etc )\n", "/etc /home)\n".into()),
         ("/etc )\n", ")\n".into()),
         ("for dir in /*; do\n", "for dir in /* /home/*; do\n".into()),

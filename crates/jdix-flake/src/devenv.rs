@@ -1116,7 +1116,9 @@ fn finished(root: &Path, identity: &str, drv_path: &str) -> Option<Captured> {
 /// Whether the capture has a start script of `buildFHSEnv` as jdix 1.8.1 and earlier wrote
 /// them, in the hook or among its inputs. It expects the store in `/nix`.
 fn has_old_start(root: &Path, captured: &Captured) -> bool {
+    // The hook is only adapted on Linux. Nothing else has such a script.
     let hook = captured.env["variables"]["shellHook"]["value"].as_str();
+    let hook = hook.filter(|_| cfg!(target_os = "linux"));
     hook.is_some_and(|hook| jdix_relocate::adapted_fhs_start(hook).is_some())
         || crate::share::has_old_start(root, &root.join(&captured.prefix))
 }

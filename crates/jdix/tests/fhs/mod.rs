@@ -123,7 +123,9 @@ fn a_package_of_an_earlier_version_is_adapted() {
 fn a_shell_of_an_earlier_version_is_adapted() {
     let Some(fx) = fixture() else { return };
     for (earlier, adapted) in [(true, false), (false, true), (true, true), (false, true)] {
-        assert_eq!(is_adapted(&shell(&fx, "hooked", earlier, &[]).0), adapted);
+        // The hook only on Linux, where such a script can run.
+        let hook = shell(&fx, "hooked", earlier, &[]).0;
+        assert_eq!(is_adapted(&hook), adapted && cfg!(target_os = "linux"));
         let (hook, scripts) = shell(&fx, "path", earlier, &[]);
         assert_eq!((&*hook, scripts.len()), ("echo hi", 2));
         for script in scripts {
@@ -133,6 +135,22 @@ fn a_shell_of_an_earlier_version_is_adapted() {
     // It was set up again once, and then only opened.
     let before = shell(&fx, "path", false, &[]).1;
     assert_eq!(shell(&fx, "path", false, &[]).1, before);
+}
+
+/// If jdix ends before the new script is in its place, the old one stays usable.
+#[test]
+fn an_interrupted_change_leaves_the_shell_of_an_earlier_version() {
+    let Some(fx) = fixture() else { return };
+    let before = shell(&fx, "path", true, &[]);
+    let mut command = fx.jdix();
+    command
+        .args(["env", "--json", ".#path"])
+        .env("JDIX_TEST_SHARE_KILL", "staged");
+    assert_eq!(command.output().unwrap().status.code(), None);
+    for path in [fx.root.join("runtime/store"), fx.cache.clone()] {
+        fs::rename(&path, path.with_extension("away")).unwrap();
+    }
+    assert_eq!(shell(&fx, "path", false, &["--offline"]), before);
 }
 
 /// It can't be set up again then, and opens as it is.

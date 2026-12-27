@@ -339,7 +339,7 @@ fn a_quick_look_refuses_what_a_check_found_different() {
             manifest: manifest.clone(),
         };
         let touch = || fs::set_permissions(&lib, fs::Permissions::from_mode(0o555));
-        crate::fingerprint::recording(&state, &[alone()], touch, |(), _| true).unwrap();
+        crate::fingerprint::recording(&state, &[alone()], touch, |(), _| Some(true)).unwrap();
         assert!(!manifest.exists() && look());
         assert!(root.different(false).is_empty());
         assert!(manifest.exists() && look());
