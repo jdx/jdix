@@ -169,6 +169,34 @@ pub(crate) fn originals(dir: &Path) -> Result<Vec<String>> {
     Ok(objects.into_iter().map(|entry| entry.store_path).collect())
 }
 
+/// Whether the prefix in `dir` has or shares a start script of `buildFHSEnv` that
+/// [jdix_relocate::is_old_fhs_start] describes, or `hook` is one.
+pub(crate) fn has_old_start(root: &Path, dir: &Path, hook: Option<&str>) -> bool {
+    let own = fs::read_dir(dir.join("r")).into_iter().flatten().flatten();
+    let own: BTreeSet<_> = own.map(|entry| entry.path()).collect();
+    let shared = list(dir).ok().flatten().map(|list| list.objects);
+    let shared: BTreeSet<_> = (shared.into_iter().flatten())
+        .map(|entry| root.join(DIR).join(entry.name))
+        .collect();
+    // What is shared never refers to what only this prefix has.
+    let is_shared = |path: &str| has(&shared, path);
+    let is_object = |path: &str| has(&own, path) || is_shared(path);
+    hook.is_some_and(|hook| jdix_relocate::adapted_fhs_start(hook, &is_object).is_some())
+        || own.iter().any(|path| is_old_start(path, &is_object))
+        || shared.iter().any(|path| is_old_start(path, &is_shared))
+}
+
+/// Whether one of `objects` is at `path`, exactly as it is written there.
+fn has(objects: &BTreeSet<PathBuf>, path: &str) -> bool {
+    (objects.get(Path::new(path))).is_some_and(|object| object.as_os_str() == path)
+}
+
+/// nixpkgs names them so since 23.05.
+fn is_old_start(path: &Path, is_object: jdix_relocate::IsObject<'_>) -> bool {
+    path.as_os_str().as_encoded_bytes().ends_with(b"-bwrap")
+        && jdix_relocate::is_old_fhs_start(path, is_object)
+}
+
 type Places<'a> = Vec<(&'a StoreObject, PathBuf)>;
 
 fn look(root: &Path, dir: &Path, all: impl FnOnce(&Path, &Path, Places<'_>) -> bool) -> bool {
@@ -382,7 +410,19 @@ fn provide(
     drop(store);
     step("listed");
 
-    let different = shared.check(&state, every_byte)?;
+    let mut different = shared.check(&state, every_byte)?;
+    // Without `every_byte`, their fingerprints would do.
+    let places: BTreeSet<_> = shared.objects().map(|(_, path)| path.into()).collect();
+    let is_object = |path: &str| has(&places, path);
+    let old: BTreeSet<_> = (shared.objects())
+        .filter(|(object, path)| {
+            !different.contains_key(&object.store_path) && is_old_start(path, &is_object)
+        })
+        .map(|(object, _)| object.store_path.clone())
+        .collect();
+    if !old.is_empty() {
+        different.extend(shared.check_some(old, &state, true)?);
+    }
     if different.is_empty() {
         return Ok(shared);
     }

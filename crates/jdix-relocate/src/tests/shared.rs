@@ -339,7 +339,7 @@ fn a_quick_look_refuses_what_a_check_found_different() {
             manifest: manifest.clone(),
         };
         let touch = || fs::set_permissions(&lib, fs::Permissions::from_mode(0o555));
-        crate::fingerprint::recording(&state, &[alone()], touch, |(), _| true).unwrap();
+        crate::fingerprint::recording(&state, &[alone()], touch, |(), _| Some(true)).unwrap();
         assert!(!manifest.exists() && look());
         assert!(root.different(false).is_empty());
         assert!(manifest.exists() && look());
@@ -603,4 +603,70 @@ fn a_fingerprint_of_another_version_vouches_for_every_file() {
     assert!(!look());
     fs::remove_file(&manifest).unwrap();
     assert!(!look());
+}
+
+/// Nothing but the two lines may differ from what this version writes.
+#[test]
+fn only_an_undamaged_old_start_script_is_no_failed_check() {
+    const GLIBC: &str = "/nix/store/44444444444444444444444444444444-glibc-1";
+    const DEMO: &str = "/nix/store/55555555555555555555555555555555-demo-bwrap";
+    const START: &str = include_str!("../../../jdix/tests/fhs/start.sh");
+    let root = Root::new();
+    let (share, state) = (root.at("share"), root.at("state"));
+    if !supports_reuse(&share) {
+        return;
+    }
+    fs::create_dir(root.tree(GLIBC)).unwrap();
+    fs::write(root.tree(DEMO), START.replace("@libc@", GLIBC)).unwrap();
+    let glibc = SharedObject::new(object(GLIBC), root.tree(GLIBC), BTreeSet::new());
+    let demo = SharedObject::new(object(DEMO), root.tree(DEMO), [GLIBC.to_owned()].into());
+    let shared = SharedObjects::new(&share, vec![glibc, demo]).unwrap();
+    let all: BTreeSet<_> = [GLIBC.to_owned(), DEMO.to_owned()].into();
+    let stage = root.private("stage");
+    shared.relocate(&all, &stage).unwrap();
+    for (_, path) in shared.objects() {
+        let from = stage.join(path.file_name().unwrap());
+        jdix_core::sealed::rename(&from, path).unwrap();
+    }
+    shared.record(&all, &state).unwrap();
+    let (demo, glibc) = (local(&shared, DEMO), local(&shared, GLIBC));
+    let checked = || {
+        let checked = || shared.check_some(all.clone(), &state, true).unwrap();
+        let (different, refused) = jdix_core::checks::watch(checked);
+        let different: Vec<_> = different.into_keys().collect();
+        (different, refused.is_some())
+    };
+    assert_eq!(checked(), (vec![], false));
+    let mode = fs::metadata(&demo).unwrap().permissions();
+    let write = |text: &str| {
+        fs::set_permissions(&demo, fs::Permissions::from_mode(0o644)).unwrap();
+        fs::write(&demo, text).unwrap();
+        fs::set_permissions(&demo, mode.clone()).unwrap();
+    };
+    let old = START.replace("@libc@", glibc.to_str().unwrap());
+    let is_object = |path: &str| glibc == Path::new(path);
+    assert_eq!(
+        crate::adapted_fhs_start(&old, &is_object).unwrap(),
+        text(demo.clone())
+    );
+    let different = vec![DEMO.to_owned()];
+    write(&old);
+    shared.record(&all, &state).unwrap();
+    // An overlay can give files another device than directories. No object that is a file
+    // is recorded there, so nothing shows that nobody changed this one.
+    let device = |path: &Path| std::os::unix::fs::MetadataExt::dev(&fs::metadata(path).unwrap());
+    let recorded = device(&demo) == device(&share);
+    assert_eq!(state.join(demo.file_name().unwrap()).exists(), recorded);
+    for _ in 0..2 {
+        assert_eq!(checked(), (different.clone(), !recorded));
+    }
+    // It is one for the matcher too, but not the one that belongs here.
+    let damaged = old.replacen("in /etc/static ", "in /etc/statix ", 1);
+    assert!(crate::adapted_fhs_start(&damaged, &is_object).is_some());
+    write(&damaged);
+    shared.record(&all, &state).unwrap();
+    assert_eq!(checked(), (different.clone(), true));
+    // Somebody changed it since it was recorded, also if it looks right.
+    write(&old);
+    assert_eq!(checked(), (different, true));
 }

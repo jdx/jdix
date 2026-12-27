@@ -201,7 +201,7 @@ pub(crate) fn in_place<'a>(dir: &Path, objects: impl IntoIterator<Item = Alone<'
 }
 
 /// Run `check`, which vouches for every byte of some of `objects` and returns whether
-/// it did for each, and record those that did not change meanwhile. All are
+/// it did for each, or None to leave its record as it is, and record those that did not change meanwhile. All are
 /// on one file system, and `dir` holds the manifests. What can't be recorded has every
 /// byte read again next time. What the check refused is never [Alone::in_place] until
 /// a later check or repair vouches for it, even if this process ends before that.
@@ -209,7 +209,7 @@ pub(crate) fn recording<T>(
     dir: &Path,
     objects: &[Alone<'_>],
     check: impl FnOnce() -> io::Result<T>,
-    vouched: impl Fn(&T, &StoreObject) -> bool,
+    vouched: impl Fn(&T, &StoreObject) -> Option<bool>,
 ) -> io::Result<T> {
     let before: Vec<_> = (objects.iter())
         .map(|object| walk(&object.path, false).ok())
@@ -222,9 +222,13 @@ pub(crate) fn recording<T>(
     });
     let checked = check()?;
     for (object, before) in objects.iter().zip(before) {
-        if !vouched(&checked, object.object) {
-            refuse(&object.manifest);
-            continue;
+        match vouched(&checked, object.object) {
+            Some(true) => {}
+            Some(false) => {
+                refuse(&object.manifest);
+                continue;
+            }
+            None => continue,
         }
         let recorded = settled
             && before.is_some_and(|before| {

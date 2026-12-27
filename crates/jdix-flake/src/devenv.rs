@@ -1027,9 +1027,10 @@ fn capture_flake(
             saved.transform_version != jdix_relocate::TRANSFORM_VERSION
                 || kept(&session.root, &saved.captured.prefix, &closure.drv_path)
         });
-    let current = saved
-        .as_ref()
-        .is_some_and(|saved| saved.transform_version == jdix_relocate::TRANSFORM_VERSION);
+    let current = saved.as_ref().is_some_and(|saved| {
+        saved.transform_version == jdix_relocate::TRANSFORM_VERSION
+            && !has_old_start(&session.root, &saved.captured)
+    });
     let intact = |saved: &Kept<Captured>| kept_unchanged(session, saved, &closure.drv_path);
     let now = SystemTime::now().duration_since(UNIX_EPOCH);
     let now = now.map_or(0, |now| now.as_secs());
@@ -1042,7 +1043,7 @@ fn capture_flake(
     let captured = match saved {
         Some(saved) if current => saved.captured,
         Some(saved) if failed(&saved) && intact(&saved).is_ok() => {
-            session.report.warn("an earlier jdix made this development shell, and some of its programs can show wrong text; it could not be relocated again within the last hour");
+            session.report.warn("an earlier jdix made this development shell, and some of its programs can show wrong text or not start; it could not be relocated again within the last hour");
             earlier = true;
             saved.captured
         }
@@ -1078,7 +1079,7 @@ fn capture_flake(
                         let _ = runtime.publish(&saved);
                     }
                     session.report.warn(&format!(
-                        "could not relocate this development shell again, so it stays as an earlier jdix made it, and some of its programs can show wrong text: {err}"
+                        "could not relocate this development shell again, so it stays as an earlier jdix made it, and some of its programs can show wrong text or not start: {err}"
                     ));
                     earlier = true;
                     saved.captured
@@ -1107,8 +1108,18 @@ fn finished(root: &Path, identity: &str, drv_path: &str) -> Option<Captured> {
     let saved = read()?;
     let current = saved.captured.prefix == prefix.id()
         && saved.transform_version == jdix_relocate::TRANSFORM_VERSION
-        && holds(root, &prefix, drv_path);
+        && holds(root, &prefix, drv_path)
+        && !has_old_start(root, &saved.captured);
     current.then_some(saved.captured)
+}
+
+/// Whether the capture has a start script of `buildFHSEnv` as jdix 1.8.1 and earlier wrote
+/// them, in the hook or among its inputs. It expects the store in `/nix`.
+fn has_old_start(root: &Path, captured: &Captured) -> bool {
+    // The hook is only adapted on Linux. Nothing else has such a script.
+    let hook = captured.env["variables"]["shellHook"]["value"].as_str();
+    let hook = hook.filter(|_| cfg!(target_os = "linux"));
+    crate::share::has_old_start(root, &root.join(&captured.prefix), hook)
 }
 
 /// Whether kept prefix `id` still holds the capture of `drv_path`, and what it

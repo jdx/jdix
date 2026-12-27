@@ -16,12 +16,12 @@ use std::time::{Duration, Instant};
 const LONG: Duration = Duration::from_secs(40);
 
 /// As a build holds it, of any version.
-fn hold(fx: &Fixture) -> FileLock {
+pub(crate) fn hold(fx: &Fixture) -> FileLock {
     FileLock::exclusive(File::open(fx.root.join("runtime")).unwrap()).unwrap()
 }
 
 /// Kills what a failed test leaves waiting.
-struct Running(Child, Receiver<String>);
+pub(crate) struct Running(Child, Receiver<String>);
 
 impl Drop for Running {
     fn drop(&mut self) {
@@ -30,7 +30,7 @@ impl Drop for Running {
     }
 }
 
-fn start(mut command: Command) -> Running {
+pub(crate) fn start(mut command: Command) -> Running {
     command.stdin(Stdio::null());
     let mut child = (command.stdout(Stdio::piped()).stderr(Stdio::piped()))
         .spawn()
@@ -84,7 +84,7 @@ fn a_command_says_once_that_it_waits() {
 
 impl Running {
     /// The output of a command that has to end without waiting for the lock.
-    fn finish(mut self) -> String {
+    pub(crate) fn finish(mut self) -> String {
         let mut err = Vec::new();
         while let Ok(line) = self.1.recv_timeout(LONG) {
             assert!(!line.starts_with("waiting for "), "{line}: {err:?}");
@@ -98,7 +98,7 @@ impl Running {
     }
 
     /// Wait until the command says that it waits.
-    fn waits(&self) {
+    pub(crate) fn waits(&self) {
         let mut seen = Vec::new();
         loop {
             match self.1.recv_timeout(LONG) {

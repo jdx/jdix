@@ -7,6 +7,9 @@ mod builders;
 mod checks;
 mod documentation;
 mod evaluations;
+// Only a debug build can leave what an earlier version does.
+#[cfg(debug_assertions)]
+mod fhs;
 mod go_proxy;
 #[cfg(target_os = "linux")]
 mod gpu;

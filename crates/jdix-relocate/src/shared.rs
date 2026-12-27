@@ -211,23 +211,51 @@ impl SharedObjects {
             &unread,
             || {
                 let different = self.compare(&existing, &unread)?;
+                let mut old = BTreeSet::new();
                 for alone in &unread {
                     let path = &alone.object.store_path;
                     // Another version can write it differently. Whatever else is different
                     // was altered, also if the caller repairs it.
-                    if let Some(error) = different.get(path)
-                        && (alone.unchanged() || !alone.unchanged_since_any())
-                    {
+                    let Some(error) = different.get(path) else {
+                        continue;
+                    };
+                    if alone.unchanged() && self.is_old_start(alone)? {
+                        // As jdix 1.8.1 or earlier wrote and checked it. That is still
+                        // true if it can't be replaced now.
+                        old.insert(path.clone());
+                    } else if alone.unchanged() || !alone.unchanged_since_any() {
                         checks::refused(format_args!("shared {path}: {error}"));
                     }
                 }
-                Ok(different)
+                Ok((different, old))
             },
-            |different, object| !different.contains_key(&object.store_path),
+            |(different, old), object| {
+                let path = &object.store_path;
+                (!old.contains(path)).then(|| !different.contains_key(path))
+            },
         )?;
         existing.finish()?;
-        different.extend(compared);
+        different.extend(compared.0);
         Ok(different)
+    }
+
+    /// Whether the object is a start script of `buildFHSEnv` in which nothing but the two
+    /// lines differs from what this version writes, see [crate::is_old_fhs_start].
+    fn is_old_start(&self, alone: &Alone<'_>) -> io::Result<bool> {
+        let source = &self.objects[&alone.object.store_path];
+        let paths = self.closure(&source.object)?.paths;
+        let is_object = |path: &str| paths.has_local(path);
+        let old = crate::fhs::read(&alone.path);
+        let Some(new) = old.and_then(|old| crate::fhs::adapted(&old, &is_object)) else {
+            return Ok(false);
+        };
+        let Some(expected) = crate::fhs::read(&source.tree) else {
+            return Ok(false);
+        };
+        let mut expected = expected.into_bytes();
+        let report = &mut Report::default();
+        crate::binary::rewrite_file(&mut expected, &paths, report, || Ok(None))?;
+        Ok(expected == new.as_bytes())
     }
 
     /// Whether every one of `objects` is at its path in a shared directory, by a quick
@@ -334,7 +362,7 @@ impl SharedObjects {
         let objects: Vec<_> = (self.sources(wanted)?.into_iter())
             .map(|(object, _)| self.alone(object, manifests))
             .collect();
-        fingerprint::recording(manifests, &objects, || Ok(()), |(), _| true)
+        fingerprint::recording(manifests, &objects, || Ok(()), |(), _| Some(true))
     }
 
     fn alone<'a>(&self, object: &'a StoreObject, manifests: &Path) -> Alone<'a> {
