@@ -78,9 +78,8 @@ impl Narinfos {
             },
         };
         match checked {
-            Ok((object, text)) => Ok(object
-                .is_some_and(|object| self.has(&object))
-                .then_some(text)),
+            Ok((Some(object), text)) => Ok(self.has(&object)?.then_some(text)),
+            Ok((None, _)) => Ok(None),
             // It is of no use without its object, whatever it says.
             Err(_) if !self.objects()?.contains(key) => Ok(None),
             Err(err) => Err(err),
@@ -88,9 +87,13 @@ impl Narinfos {
     }
 
     /// Check those of the `objects` that are in the store and have a kept narinfo. One that
-    /// can't be read is an error, too, as nothing is known about its object then.
+    /// can't be read is an error, too, as nothing is known about its object then, and so is
+    /// an object that nobody can tell is there.
     pub(crate) fn check(&self, client: &Client, objects: &[String]) -> Result<()> {
-        for object in objects.iter().filter(|object| self.has(object)) {
+        for object in objects {
+            if !self.has(object)? {
+                continue;
+            }
             let Some(key) = crate::realise::narinfo_key(object) else {
                 continue;
             };
@@ -238,10 +241,20 @@ impl Narinfos {
         Ok(objects)
     }
 
-    fn has(&self, object: &str) -> bool {
-        object
-            .strip_prefix("/nix/store/")
-            .is_some_and(|name| self.store.join(name).symlink_metadata().is_ok())
+    /// Whether `object` is in the store. Only NotFound says that it isn't.
+    fn has(&self, object: &str) -> io::Result<bool> {
+        let Some(name) = object.strip_prefix("/nix/store/") else {
+            return Ok(false);
+        };
+        let path = self.store.join(name);
+        match path.symlink_metadata() {
+            Ok(_) => Ok(true),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(err) => {
+                let message = format!("{} can't be checked: {err}", path.display());
+                Err(io::Error::new(err.kind(), message))
+            }
+        }
     }
 }
 
@@ -626,5 +639,24 @@ mod tests {
             assert_eq!(narinfos.read(&client, &all[0].0).unwrap(), None);
             fs::create_dir(&object).unwrap();
         }
+    }
+
+    #[test]
+    fn an_object_that_nobody_can_look_for_is_not_missing() {
+        let root = tempfile::tempdir().unwrap();
+        let narinfos = Narinfos::new(root.path());
+        let hash = "0".repeat(32);
+        let (client, all) = signed(&[&hash]);
+        let (key, text) = &all[0];
+        let objects = [format!("/nix/store/{hash}-new")];
+        crate::fs::private_dir(&narinfos.dir).unwrap();
+        fs::write(narinfos.dir.join(key), text).unwrap();
+        assert!(narinfos.check(&client, &objects).is_ok());
+        assert_eq!(narinfos.read(&client, key).unwrap(), None);
+        // A link to itself.
+        std::os::unix::fs::symlink("store", &narinfos.store).unwrap();
+        let err = narinfos.check(&client, &objects).unwrap_err().to_string();
+        assert!(err.contains("can't be checked"), "{err}");
+        assert!(narinfos.read(&client, key).is_err());
     }
 }

@@ -95,7 +95,12 @@ impl<R: Read> Read for SignedSize<R> {
         if buf.is_empty() {
             return Ok(0);
         }
-        let count = (self.inner.read(buf)).inspect_err(|err| checks::judge("source NAR", err))?;
+        let count = self.inner.read(buf).inspect_err(|err| {
+            // The caller reads again.
+            if err.kind() != io::ErrorKind::Interrupted {
+                checks::judge("source NAR", err);
+            }
+        })?;
         self.read += count as u64;
         if self.read > self.size {
             return invalid("NAR exceeds its signed size");

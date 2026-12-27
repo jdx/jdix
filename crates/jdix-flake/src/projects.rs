@@ -9,9 +9,9 @@
 //!
 //! The empty files `used-<digest>` beside it say when which output of which
 //! project last used the build: see [Usage].
+use crate::Reporter;
 use crate::realise::{EARLIER, OPENED};
 use crate::source::Flake;
-use crate::{Reporter, Result};
 use jdix_nix_build::EarlierBuilds;
 use rustix::fs::{CWD, FlockOperation, Mode, OFlags, openat};
 use sha2::{Digest, Sha256};
@@ -38,7 +38,7 @@ fn id(flake: &Flake) -> Option<String> {
 
 /// Record in `work`, the new directory of a local build, that it is for the
 /// project of `flake`.
-pub(crate) fn record(work: &Path, flake: &Flake) -> Result<()> {
+pub(crate) fn record(work: &Path, flake: &Flake) -> io::Result<()> {
     if let Some(id) = id(flake) {
         let mut file = File::options()
             .write(true)
@@ -200,7 +200,7 @@ pub(crate) fn is_digest(text: &str) -> bool {
 /// newest first. `read` are the build directories of what this session's evaluations of
 /// it read. They come before, and are all there is for a remote flake. The caller holds
 /// the runtime lock, as every build does.
-pub(crate) fn earlier(root: &Path, flake: &Flake, read: &[PathBuf]) -> Result<EarlierBuilds> {
+pub(crate) fn earlier(root: &Path, flake: &Flake, read: &[PathBuf]) -> io::Result<EarlierBuilds> {
     let mut dirs = read.to_vec();
     if let Some(id) = id(flake) {
         let mut builds: Vec<(SystemTime, PathBuf)> = Vec::new();

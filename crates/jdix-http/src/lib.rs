@@ -16,6 +16,7 @@
 //! `downloading <url>`, counting bytes against the `Content-Length` when the
 //! server sends one. It ends when the body is dropped, as failed if a read
 //! failed.
+use jdix_core::checks;
 use jdix_core::progress::Task;
 use jdix_core::redact;
 use jdix_core::unavailable;
@@ -755,12 +756,16 @@ fn redirect_target(
         .map_err(|_| download_error(url, ureq::Error::RedirectFailed))?;
     let target = resolve_redirect_url(url, location)?;
     if !is_https_url(&target) {
-        return Err(io::Error::other(format!(
-            "refusing non-HTTPS URL '{}'",
-            redact_url(&target)
-        )));
+        return Err(refused_redirect(&target));
     }
     Ok(Some(target))
+}
+
+/// A server's answer leads to a URL without HTTPS.
+fn refused_redirect(target: &str) -> io::Error {
+    let message = format!("refusing non-HTTPS URL '{}'", redact_url(target));
+    checks::refused(&message);
+    io::Error::other(message)
 }
 
 fn redirect_headers<'a>(headers: &[(&'a str, &'a str)]) -> Vec<(&'a str, &'a str)> {
@@ -900,7 +905,7 @@ fn request(
 fn download_error(url: &str, err: ureq::Error) -> io::Error {
     let kind = match &err {
         ureq::Error::RequireHttpsOnly(target) => {
-            return io::Error::other(format!("refusing non-HTTPS URL '{}'", redact_url(target)));
+            return refused_redirect(target);
         }
         ureq::Error::Io(err) => err.kind(),
         ureq::Error::Timeout(_) => io::ErrorKind::TimedOut,
@@ -1515,14 +1520,16 @@ mod tests {
     #[test]
     fn refuses_redirect_to_http() {
         let server = Server::start(|_, port| redirect(format!("http://127.0.0.1:{port}/plain")));
-        let err = fetch(&server, "/start", &[], None).unwrap_err();
-        assert_eq!(
-            err.to_string(),
-            format!(
-                "refusing non-HTTPS URL 'http://127.0.0.1:{}/plain'",
-                server.port
-            )
+        let refused = format!(
+            "refusing non-HTTPS URL 'http://127.0.0.1:{}/plain'",
+            server.port
         );
+        // With a header the redirects are followed here, not by ureq.
+        for headers in [&[][..], &[("PRIVATE-TOKEN", "a")]] {
+            let (err, noted) = checks::watch(|| fetch(&server, "/start", headers, None));
+            assert_eq!(err.unwrap_err().to_string(), refused);
+            assert_eq!(noted.as_deref(), Some(&*refused));
+        }
     }
 
     /// A CONNECT proxy that records each request line and tunnels it.

@@ -465,6 +465,15 @@ pub(crate) fn step(_name: &str) {
     }
 }
 
+/// Where tests run out of space.
+pub(crate) fn space() -> io::Result<()> {
+    #[cfg(debug_assertions)]
+    if std::env::var_os("JDIX_TEST_NO_SPACE").is_some() {
+        return Err(io::ErrorKind::StorageFull.into());
+    }
+    Ok(())
+}
+
 /// Whether `share` is a directory that [provide] made, not a link to one or
 /// another program's.
 fn is_ours(share: &Path) -> io::Result<bool> {

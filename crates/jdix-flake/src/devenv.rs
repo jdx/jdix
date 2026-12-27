@@ -1030,7 +1030,6 @@ fn capture_flake(
     let current = saved
         .as_ref()
         .is_some_and(|saved| saved.transform_version == jdix_relocate::TRANSFORM_VERSION);
-    // Only just before it is used: a failed attempt can have replaced what it shares.
     let intact =
         |saved: &Kept<Captured>| kept_unchanged(session, &saved.captured.prefix, &closure.drv_path);
     let now = SystemTime::now().duration_since(UNIX_EPOCH);
@@ -1049,6 +1048,9 @@ fn capture_flake(
             saved.captured
         }
         saved => {
+            // The attempt can repair what it shares, or get its id for a new prefix if it is
+            // gone. If it is still there, this process holds it from here on.
+            let before = saved.as_ref().map_or(Ok(()), intact);
             let (captured, refused) = jdix_core::checks::watch(|| {
                 dev_shell_plan(session, &evaluation, &runtime, &fetches)
                     .and_then(|plan| capture_plan(session, &plan, &closure.drv_path, &runtime))
@@ -1064,7 +1066,8 @@ fn capture_flake(
                 // offline without what a new one needs. But a failed check, such as a
                 // wrong hash or signature, always stops.
                 (Err(err), Some(mut saved)) if err.harmless => {
-                    intact(&saved).map_err(|reason| {
+                    // Again, as the attempt can have replaced what it shares.
+                    before.and_then(|()| intact(&saved)).map_err(|reason| {
                         Error::msg(format!(
                             "{err}\nThe one that an earlier jdix made can't be used instead: {reason}"
                         ))
@@ -1241,7 +1244,8 @@ pub(crate) fn keep_downloads(
     flake: &Flake,
     closure: &FlakeClosure,
     report: &dyn crate::Reporter,
-) -> Result<bool> {
+) -> io::Result<bool> {
+    crate::share::space()?;
     if crate::projects::is_for(work, flake) {
         match sort_out_downloads(work, closure) {
             Ok(()) => return Ok(true),
@@ -1443,6 +1447,7 @@ fn capture_plan(
     task.finish();
     let captured = record(&env, session.settings.cores, prefix.id())?;
     keepable(&captured).map_err(Failure::harmless)?;
+    crate::share::space()?;
     prefix.retain_with(drv_path, &prefix.path(), shared)?;
     runtime.try_publish(&Kept {
         captured: &captured,

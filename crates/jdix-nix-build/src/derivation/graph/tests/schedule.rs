@@ -415,7 +415,16 @@ fn a_wrong_output_is_noted_behind_a_missing_one() {
     let received = || BuildError::Io(std::io::ErrorKind::InvalidData.into());
     assert!(failed(missing, received).1.is_some());
     let full = || BuildError::Io(std::io::ErrorKind::StorageFull.into());
-    for harmless in [missing, full, || Unsupported("new".into())] {
+    use std::io::ErrorKind::UnexpectedEof;
+    let short = || BuildError::fetch("url", UnexpectedEof.into());
+    assert!(failed(missing, short).1.is_some());
+    let closed = || {
+        BuildError::fetch(
+            "url",
+            jdix_core::unavailable::error(UnexpectedEof, "closed"),
+        )
+    };
+    for harmless in [missing, full, closed, || Unsupported("new".into())] {
         assert_eq!(failed(missing, harmless).1, None);
     }
 }

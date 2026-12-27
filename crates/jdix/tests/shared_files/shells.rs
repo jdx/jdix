@@ -604,15 +604,16 @@ fn a_missing_download_does_not_hide_a_wrong_one() {
                     }
                 }
             }
-            // Its answer comes only when the other one was asked for, too.
+            // Both are asked for before the first answer, which is about the missing one.
             let after = format!("after: /{wrong}").into_bytes();
             files.insert(format!("/{missing}"), after).unwrap();
             if altered {
                 let nar = files.get_mut(&format!("/{wrong}")).unwrap();
                 *nar.last_mut().unwrap() ^= 1;
+                nar.splice(..0, format!("then: /{missing}\n").into_bytes());
             }
             let ca = fx.base.join("ca.pem");
-            let proxy = crate::inputs::serve_as(&["cache.example"], files, &ca).0;
+            let (proxy, requests) = crate::inputs::serve_as(&["cache.example"], files, &ca);
             let mut open = env_command(&fx, "dev");
             open.env("SSL_CERT_FILE", &ca).env("https_proxy", proxy);
             let given = open.get_envs().find(|(name, _)| *name == "NIX_CONFIG");
@@ -621,7 +622,12 @@ fn a_missing_download_does_not_hide_a_wrong_one() {
             if no_build {
                 config.push_str("max-jobs = 0\n");
             }
-            open.env("NIX_CONFIG", config).output().unwrap()
+            let out = open.env("NIX_CONFIG", config).output().unwrap();
+            let requests = requests.lock().unwrap();
+            for path in [&missing, &wrong] {
+                assert!(requests.contains(&format!("/{path}")), "{path}");
+            }
+            out
         };
         for _ in 0..2 {
             let out = open(true);
@@ -636,6 +642,117 @@ fn a_missing_download_does_not_hide_a_wrong_one() {
         assert_eq!(env_of(&out).tool, tool);
         let warning = "could not relocate this development shell again";
         assert!(stderr(&out).contains(warning), "{}", stderr(&out));
+    }
+}
+
+/// The attempt finds a shared object altered and puts the right one there. If something
+/// harmless stops it after that, it still was a failed check.
+#[cfg(debug_assertions)]
+#[test]
+fn a_repaired_object_never_opens_a_shell_of_an_earlier_version() {
+    for altered in [false, true] {
+        let Some(fx) = fixture() else { return };
+        let tool = env(&fx, "dev").tool;
+        make_earlier(&fx, "dev");
+        let lib = share(&fx)["lib-1"].join("lib");
+        if altered {
+            write_sealed(&lib, "altered");
+        }
+        let mut open = env_command(&fx, "dev");
+        let out = open.env("JDIX_TEST_NO_SPACE", "1").output().unwrap();
+        let err = stderr(&out);
+        assert!(text(&lib).contains(" not "));
+        if altered {
+            assert!(!out.status.success(), "{err}");
+            assert!(stdout(&out).is_empty());
+            assert!(err.contains("shared /nix/store/"), "{err}");
+            assert!(!err.contains("so it stays"), "{err}");
+        } else {
+            assert_eq!(env_of(&out).tool, tool, "{err}");
+            assert!(err.contains("could not relocate this development shell again"));
+        }
+        // The repair leads to a new shell.
+        assert_eq!(env(&fx, "dev").tool, tool);
+    }
+}
+
+/// Preparing the builds fails just as harmlessly as the builds.
+#[cfg(debug_assertions)]
+#[test]
+fn a_shell_with_a_local_build_opens_when_there_is_no_space_for_it() {
+    let Some(fx) = fixture() else { return };
+    let tool = env(&fx, "own").tool;
+    make_earlier(&fx, "own");
+    let mut open = env_command(&fx, "own");
+    let out = open.env("JDIX_TEST_NO_SPACE", "1").output().unwrap();
+    assert_eq!(env_of(&out).tool, tool);
+    let warning = "could not relocate this development shell again";
+    assert!(stderr(&out).contains(warning), "{}", stderr(&out));
+}
+
+/// What was wrong with the kept shell before the attempt counts, whatever is there after
+/// it: a new prefix can get the id of one that was removed.
+#[test]
+fn what_comes_back_during_the_attempt_opens_no_shell_of_an_earlier_version() {
+    for what in ["prefix", "fingerprint", "nothing"] {
+        let Some(fx) = fixture() else { return };
+        let tool = env(&fx, "dev").tool;
+        make_earlier(&fx, "dev");
+        let drv = fx.eval_raw(".#dev.drvPath");
+        let runtime = Runtime::open(&fx.root, &format!("devenv-v2:{drv}")).unwrap();
+        assert!(runtime.remove_for(&format!("devshell:{drv}")).unwrap());
+        drop(runtime);
+        jdix_relocate::remove_tree(&fx.root.join("runtime/store")).unwrap();
+        let (path, reason) = match what {
+            "prefix" => (only_prefix(&fx), "it is no longer there"),
+            _ => {
+                let lib = share(&fx)["lib-1"].clone();
+                let state = fx.canonical_root().join("jdixs/.jdix");
+                (state.join(lib.file_name().unwrap()), "was changed")
+            }
+        };
+        let away = fx.base.join("kept-away");
+        if what != "nothing" {
+            fs::rename(&path, &away).unwrap();
+        }
+        // Every narinfo is missing, but nobody says so before this test lets them.
+        let files = fs::read_dir(&fx.cache).unwrap().map(|entry| {
+            let name = entry.unwrap().file_name().into_string().unwrap();
+            (format!("/{name}"), b"after: /go".to_vec())
+        });
+        let ca = fx.base.join("ca.pem");
+        let served = files.collect();
+        let (proxy, requests) = crate::inputs::serve_as(&["cache.example"], served, &ca);
+        let mut open = env_command(&fx, "dev");
+        open.env("SSL_CERT_FILE", &ca).env("https_proxy", proxy);
+        let given = open.get_envs().find(|(name, _)| *name == "NIX_CONFIG");
+        let given = given.unwrap().1.unwrap().to_str().unwrap();
+        let config = format!("{given}substituters = https://cache.example\n");
+        open.env("NIX_CONFIG", config);
+        let open = open.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn();
+        let open = open.unwrap();
+        let started = std::time::Instant::now();
+        let asked = || (requests.lock().unwrap().iter()).any(|path| path.ends_with(".narinfo"));
+        while !asked() && started.elapsed().as_secs() < 20 {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        if what != "nothing" {
+            fs::rename(&away, &path).unwrap();
+        }
+        requests.lock().unwrap().push("/go".into());
+        let out = open.wait_with_output().unwrap();
+        let err = stderr(&out);
+        if what == "nothing" {
+            assert_eq!(env_of(&out).tool, tool, "{err}");
+            continue;
+        }
+        assert!(!out.status.success(), "{what}: {err}");
+        assert!(stdout(&out).is_empty(), "{what}");
+        let refused = "The one that an earlier jdix made can't be used instead: ";
+        assert!(
+            err.contains(refused) && err.contains(reason),
+            "{what}: {err}"
+        );
     }
 }
 

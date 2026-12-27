@@ -13,6 +13,7 @@ use crate::{BuildError, Input, LocalObject};
 use BuildError::{Invalid, Unsupported};
 use jdix_core::checks;
 use jdix_core::progress::{self, Task};
+use jdix_core::unavailable::is_unavailable;
 use sha2::Sha256;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::ErrorKind;
@@ -560,7 +561,12 @@ fn note_failed_check(name: &str, error: &BuildError) {
         // Most of these are about not getting an answer, with any kind.
         BuildError::Fetch { source, .. }
         | BuildError::Cache(jdix_store::Error::Fetch { source, .. }) => {
-            if let ErrorKind::InvalidData | ErrorKind::UnexpectedEof = source.kind() {
+            let wrong = matches!(
+                source.kind(),
+                ErrorKind::InvalidData | ErrorKind::UnexpectedEof
+            );
+            // A server that only closed the connection has the second kind, too.
+            if wrong && !is_unavailable(source) {
                 checks::refused(format_args!("{STORE}{name}: {error}"));
             }
         }

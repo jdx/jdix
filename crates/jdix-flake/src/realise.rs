@@ -2648,7 +2648,7 @@ impl Session {
     }
 
     /// See [crate::projects::earlier]. The caller holds the [Runtime].
-    pub(crate) fn earlier(&self, flake: &Flake) -> Result<EarlierBuilds> {
+    pub(crate) fn earlier(&self, flake: &Flake) -> io::Result<EarlierBuilds> {
         crate::projects::earlier(&self.root, flake, &self.finished.borrow().dirs(flake))
     }
 

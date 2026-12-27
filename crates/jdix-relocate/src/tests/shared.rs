@@ -483,6 +483,23 @@ fn a_host_that_labels_files_shares_nothing() {
     assert_eq!(checked.unwrap_err().kind(), ErrorKind::Unsupported);
 }
 
+/// What this version wrote, as only a look at every byte shows.
+#[test]
+fn a_shared_object_with_other_contents_is_a_failed_check() {
+    let root = Root::new();
+    if !supports_reuse(&root.at("share")) {
+        return;
+    }
+    root.publish(&[LIB]);
+    let checked = || jdix_core::checks::watch(|| root.different(true));
+    // One that is only missing is none.
+    assert_eq!(checked(), (vec![TOOL.to_owned()], None));
+    fs::write(root.tree(LIB).join("lib"), "other").unwrap();
+    let (different, refused) = checked();
+    assert_eq!(different, [TOOL, LIB]);
+    assert!(refused.unwrap().contains(LIB));
+}
+
 /// Without a source, and whichever version left the fingerprint.
 #[test]
 fn a_fingerprint_of_another_version_vouches_for_every_file() {
@@ -553,12 +570,17 @@ fn a_fingerprint_of_another_version_vouches_for_every_file() {
         assert!(look());
     }
 
-    // This version would write it differently. If it then fails before it has, for
-    // example without space, nothing vouches for the object any more.
+    // This version would write it differently, which is no failed check. If it then
+    // fails before it has, for example without space, nothing vouches for the object
+    // any more.
+    let checked = |every_byte| jdix_core::checks::watch(|| root.different(every_byte));
     let source = root.tree(LIB).join("lib");
     let original = fs::read(&source).unwrap();
     fs::write(&source, "other").unwrap();
-    assert_eq!(root.different(false), [LIB]);
+    for every_byte in [false, true] {
+        fs::write(&manifest, &bytes).unwrap();
+        assert_eq!(checked(every_byte), (vec![LIB.to_owned()], None));
+    }
     assert!(!look());
     fs::write(&source, original).unwrap();
     fs::write(&manifest, &bytes).unwrap();
@@ -575,7 +597,9 @@ fn a_fingerprint_of_another_version_vouches_for_every_file() {
     fs::set_permissions(&file, fs::Permissions::from_mode(0o444)).unwrap();
     assert!(!look());
     // The check of this version finds it, and leaves nothing that vouches for it.
-    assert_eq!(root.different(false), [LIB]);
+    let (different, refused) = checked(false);
+    assert_eq!(different, [LIB]);
+    assert!(refused.unwrap().contains(LIB));
     assert!(!look());
     fs::remove_file(&manifest).unwrap();
     assert!(!look());

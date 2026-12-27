@@ -79,7 +79,8 @@ pub type Requests = Arc<Mutex<Vec<String>>>;
 /// starts with `location: ` is a redirect. One that starts with `status: ` is an error
 /// with this status, which can be tried again at once. After `once: `, only the first
 /// answer is a 503, and the others have the rest. `after: ` is a 404 that waits until
-/// the path behind it was asked for. After `half: `, the answer stops halfway through the
+/// the path behind it was asked for. `then: ` and a path in a line of its own let the rest
+/// wait until that path was answered. After `half: `, the answer stops halfway through the
 /// rest, but the connection stays.
 ///
 /// The URL has a password of its own. A `jdix` that outlives its test can still
@@ -121,6 +122,7 @@ pub fn serve_as(
         .unwrap();
     let config = Arc::new(config);
     let files = Arc::new(files);
+    let answered = Requests::default();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     std::thread::spawn(move || {
@@ -138,10 +140,10 @@ pub fn serve_as(
                 continue;
             }
             let conn = rustls::ServerConnection::new(config.clone()).unwrap();
-            let (files, log) = (files.clone(), log.clone());
+            let (files, log, answered) = (files.clone(), log.clone(), answered.clone());
             // One can wait for another.
             std::thread::spawn(move || {
-                let _ = answer(rustls::StreamOwned::new(conn, tcp), &files, &log);
+                let _ = answer(rustls::StreamOwned::new(conn, tcp), &files, &log, &answered);
             });
         }
     });
@@ -171,6 +173,7 @@ fn answer(
     mut stream: rustls::StreamOwned<rustls::ServerConnection, std::net::TcpStream>,
     files: &BTreeMap<String, Vec<u8>>,
     log: &Requests,
+    answered: &Requests,
 ) -> std::io::Result<()> {
     let head = read_head(&mut stream)?;
     // Closing a connection with unread data can lose the answer.
@@ -198,14 +201,15 @@ fn answer(
         });
     let (status, body) = match file {
         Some(body) if body.starts_with(b"after: ") => {
-            let other = String::from_utf8_lossy(&body[7..]);
-            let started = std::time::Instant::now();
-            while !log.lock().unwrap().iter().any(|asked| *asked == other)
-                && started.elapsed().as_secs() < 20
-            {
-                std::thread::sleep(std::time::Duration::from_millis(2));
-            }
+            wait_for(log, &String::from_utf8_lossy(&body[7..]));
             (404, &b""[..])
+        }
+        Some(body) if body.starts_with(b"then: ") => {
+            let end = body.iter().position(|&byte| byte == b'\n').unwrap();
+            wait_for(answered, &String::from_utf8_lossy(&body[6..end]));
+            // The client reads that answer first.
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            (200, &body[end + 1..])
         }
         Some(body) if body.starts_with(b"half: ") => {
             let body = &body[6..];
@@ -244,7 +248,18 @@ fn answer(
     )?;
     stream.write_all(body)?;
     stream.conn.send_close_notify();
-    stream.flush()
+    stream.flush()?;
+    answered.lock().unwrap().push(path.to_owned());
+    Ok(())
+}
+
+fn wait_for(paths: &Requests, wanted: &str) {
+    let started = std::time::Instant::now();
+    while !paths.lock().unwrap().iter().any(|path| path == wanted)
+        && started.elapsed().as_secs() < 20
+    {
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
 }
 
 /// Lock `dep` as given. `ok` does not read it and `needs` does.

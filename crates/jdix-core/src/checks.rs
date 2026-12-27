@@ -87,12 +87,8 @@ mod tests {
         });
         assert_eq!(first.as_deref(), Some("on a thread"));
         assert_eq!(watch(|| ()).1, None);
-        let secret = watch(|| refused("https://me:hunter2@example.org/a: wrong")).1;
-        let secret = secret.unwrap();
-        assert!(
-            !secret.contains("hunter2") && secret.ends_with(": wrong"),
-            "{secret}"
-        );
+        let said = watch(|| refused("https://me:hunter2@example.org/a: wrong")).1;
+        assert_eq!(said.as_deref(), Some("https://***@example.org/a: wrong"));
     }
 
     #[test]

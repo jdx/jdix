@@ -7,6 +7,7 @@ use crate::fingerprint::{self, Alone};
 use crate::paths::{self, Paths};
 use crate::{Closure, Report, StoreObject, canonical_object, check_overlap, copy_some, invalid};
 use crate::{tree, unsupported};
+use jdix_core::checks;
 use jdix_core::ordered::{self, Ordered};
 use jdix_core::progress::Task;
 use std::collections::{BTreeMap, BTreeSet};
@@ -195,6 +196,9 @@ impl SharedObjects {
         for (object, _) in self.sources(&wanted)? {
             let alone = self.alone(object, manifests);
             if let Err(error) = alone.path.symlink_metadata() {
+                if error.kind() != io::ErrorKind::NotFound {
+                    checks::judge(format_args!("shared {}", object.store_path), &error);
+                }
                 different.insert(object.store_path.clone(), error);
                 continue;
             }
@@ -205,7 +209,20 @@ impl SharedObjects {
         let compared = fingerprint::recording(
             manifests,
             &unread,
-            || self.compare(&existing, &unread),
+            || {
+                let different = self.compare(&existing, &unread)?;
+                for alone in &unread {
+                    let path = &alone.object.store_path;
+                    // Another version can write it differently. Whatever else is different
+                    // was altered, also if the caller repairs it.
+                    if let Some(error) = different.get(path)
+                        && (alone.unchanged() || !alone.unchanged_since_any())
+                    {
+                        checks::refused(format_args!("shared {path}: {error}"));
+                    }
+                }
+                Ok(different)
+            },
             |different, object| !different.contains_key(&object.store_path),
         )?;
         existing.finish()?;
