@@ -1284,7 +1284,7 @@ fn linked_cache_keeps_source(
     let Some((py, name)) = cached_source(object.at) else {
         return Ok(false);
     };
-    let Some(cache) = object.end(object.at)? else {
+    let Some(cache) = object.end(object.at, None)? else {
         return Ok(false);
     };
     let Some((dep_py, dep_name)) = cached_source(&cache.path) else {
@@ -1305,7 +1305,7 @@ fn check_linked_pycache_dir(
 ) -> io::Result<()> {
     let refused = || unsupported("linked __pycache__ directory");
     let object = Object::new(link, depth, paths, source, roots)?;
-    let cache = object.end(object.at)?.ok_or_else(refused)?;
+    let cache = object.end(object.at, None)?.ok_or_else(refused)?;
     // Another name would not make the files in there caches of their object.
     if cache.source == source
         || cache.path.file_name() != Some("__pycache__".as_ref())
@@ -1497,7 +1497,7 @@ impl<'a> Object<'a> {
     /// objects of the closure. A missing path is None. A link that leaves the
     /// closure, or that this cannot follow, is unsupported.
     fn follow(&self, path: &Path) -> io::Result<Option<PathBuf>> {
-        let end = self.reach(path)?;
+        let end = self.reach(path, None)?;
         if end.linked_object {
             return Err(lost());
         }
@@ -1518,8 +1518,8 @@ impl<'a> Object<'a> {
     }
 
     /// Like [Self::reach], but None for a link that this cannot follow.
-    fn end(&self, path: &Path) -> io::Result<Option<End<'a>>> {
-        match self.reach(path) {
+    fn end(&self, path: &Path, stop: Option<(&str, &Path)>) -> io::Result<Option<End<'a>>> {
+        match self.reach(path, stop) {
             Err(e) if e.kind() == ErrorKind::Unsupported => Ok(None),
             end => end.map(Some),
         }
@@ -1536,12 +1536,20 @@ impl<'a> Object<'a> {
         if !meta.is_symlink() {
             return Ok(false);
         }
+        let own = (cache.source, dep_py);
+        let Some(read) = self.end(py, Some(own))? else {
+            return Ok(false);
+        };
+        // The rest of the way is the same for both, wherever it leads.
+        if (read.source, &*read.path) == own {
+            return Ok(!read.directory);
+        }
         let owner = Object {
             source: cache.source,
             root: cache.root,
             ..*self
         };
-        let (Some(read), Some(own)) = (self.end(py)?, owner.end(dep_py)?) else {
+        let Some(own) = owner.end(dep_py, None)? else {
             return Ok(false);
         };
         Ok(!read.directory
@@ -1552,8 +1560,9 @@ impl<'a> Object<'a> {
 
     /// Follow every link on the way to `path` in this object, also into other
     /// objects of the closure. A link that leaves the closure, or that this
-    /// cannot follow, is unsupported.
-    fn reach(&self, path: &Path) -> io::Result<End<'a>> {
+    /// cannot follow, is unsupported. An object and a path in it end the way
+    /// at `stop`, even if a link is there.
+    fn reach(&self, path: &Path, stop: Option<(&str, &Path)>) -> io::Result<End<'a>> {
         let names = |path: &Path| -> Vec<OsString> {
             let mut names: Vec<_> = path.iter().map(OsStr::to_owned).collect();
             names.reverse();
@@ -1571,6 +1580,9 @@ impl<'a> Object<'a> {
         let mut links = 0;
         while let Some(name) = rest.pop() {
             end.path.push(name);
+            if rest.is_empty() && stop == Some((end.source, &end.path)) {
+                return Ok(end);
+            }
             let full = end.root.join(&end.path);
             let meta = match full.symlink_metadata() {
                 Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {

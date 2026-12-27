@@ -296,3 +296,53 @@ fn linked_caches_of_another_source_are_refused() {
         }
     }
 }
+
+/// CPython reads the pair of the other object whatever its source leads to,
+/// if the environment links to that very source.
+#[test]
+fn a_source_that_leads_elsewhere_stays_with_its_cache() {
+    let objects = jq();
+    for (to, py, accepted) in [
+        ("/etc/x.py", "DEP/real/x.py", true),
+        ("x.py", "DEP/real/x.py", true),
+        ("__pycache__", "DEP/real/x.py", true),
+        ("/etc/x.py", "DEP/share/x.py", true),
+        ("/etc/x.py", "DEP/real/x.py/", false),
+        ("/etc/x.py", "/etc/x.py", false),
+        ("/etc/x.py", "THIRD/real/x.py", false),
+    ] {
+        let caches = ["DEP/real/__pycache__", "DEP/share/__pycache__"];
+        for (cache, one) in caches.iter().flat_map(|c| [(*c, false), (*c, true)]) {
+            let name = format!("{to} {py} {cache} {one}");
+            let source = private();
+            build(
+                source.path(),
+                &objects,
+                &Case {
+                    one,
+                    cache,
+                    py: Some(py),
+                    ..GOOD
+                },
+            );
+            let real = input(source.path(), &objects[3]).join("real");
+            fs::remove_file(real.join("x.py")).unwrap();
+            symlink(to, real.join("x.py")).unwrap();
+            // A cache with the time of its source, not its hash.
+            let pyc = real.join("__pycache__").join(X);
+            let mut data = checked_pyc(b"");
+            data[4..16].fill(0);
+            fs::write(&pyc, data).unwrap();
+            let prefix = private_prefix(25);
+            let result = relocate(source.path(), prefix.path(), prefix.path(), &objects);
+            if !accepted {
+                let error = result.unwrap_err();
+                assert_eq!(error.kind(), ErrorKind::Unsupported, "{name}: {error}");
+                continue;
+            }
+            let report = result.unwrap_or_else(|e| panic!("{name}: {e}"));
+            let full = verify_relocated(source.path(), prefix.path(), &objects).unwrap();
+            assert_eq!(full, report, "{name}");
+        }
+    }
+}
