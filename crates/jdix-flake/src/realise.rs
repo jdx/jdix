@@ -4,6 +4,7 @@
 //! are the relocated ones.
 use crate::batch::Evaluated;
 use crate::cache::Cache;
+use crate::failure::Failure;
 use crate::flakeref::FlakeRef;
 use crate::http::{self, Http};
 use crate::imports::{Import, Imports};
@@ -176,7 +177,11 @@ impl Inputs {
     }
 
     /// The inputs of an evaluated flake, fetched now if nothing needed them.
-    pub fn get(&self, session: &Session, flake: &Flake) -> Result<&FetchedSources> {
+    pub fn get(
+        &self,
+        session: &Session,
+        flake: &Flake,
+    ) -> std::result::Result<&FetchedSources, InputError> {
         if let Some(inputs) = self.fetched() {
             return Ok(inputs);
         }
@@ -243,7 +248,7 @@ impl<'a> InputsOf<'a> {
     fn get(self, session: &Session) -> Result<&'a FetchedSources> {
         match self {
             Self::Fetched(inputs) => Ok(inputs),
-            Self::Flake(inputs, flake) => inputs.get(session, flake),
+            Self::Flake(inputs, flake) => Ok(inputs.get(session, flake)?),
         }
     }
 
@@ -263,7 +268,7 @@ impl Evaluation {
     /// [Session::evaluate_available], an input that cannot be had now stays
     /// unavailable to this evaluation.
     pub fn inputs(&self, session: &Session) -> Result<&FetchedSources> {
-        self.inputs.get(session, &self.flake)
+        Ok(self.inputs.get(session, &self.flake)?)
     }
 }
 
@@ -1040,10 +1045,13 @@ fn saved_root(flake: &Flake) -> Cow<'_, Path> {
 }
 
 /// Why the locked inputs of a flake did not open.
+#[derive(Debug)]
 pub(crate) struct InputError {
     pub error: Error,
     /// Nothing was refused: a source could not be had, and may be later.
     pub unavailable: bool,
+    /// See [Failure].
+    pub harmless: bool,
 }
 
 impl From<Error> for InputError {
@@ -1051,6 +1059,7 @@ impl From<Error> for InputError {
         Self {
             error,
             unavailable: false,
+            harmless: false,
         }
     }
 }
@@ -1068,6 +1077,7 @@ impl From<jdix_nix_build::BuildError> for InputError {
             _ => false,
         };
         Self {
+            harmless: crate::failure::is_harmless_build(&err),
             error: err.into(),
             unavailable,
         }
@@ -1136,7 +1146,8 @@ fn cache_error(key: &str, err: io::Error) -> io::Error {
         return io::ErrorKind::NotFound.into();
     }
     if err.kind() == io::ErrorKind::NotFound {
-        return io::Error::other(format!("{key}: {err}"));
+        // A cache on this machine doesn't have the file.
+        return jdix_core::unavailable::error(io::ErrorKind::Other, format!("{key}: {err}"));
     }
     err
 }
@@ -1478,6 +1489,15 @@ impl Runtime {
 
     /// Publish another identity's record under the same lock.
     pub fn publish_for(&self, identity: &str, value: &impl Serialize) -> Result<()> {
+        Ok(self.try_publish_for(identity, value)?)
+    }
+
+    /// [Self::publish_for] with an error that says what failed.
+    pub(crate) fn try_publish_for(
+        &self,
+        identity: &str,
+        value: &impl Serialize,
+    ) -> std::result::Result<(), Failure> {
         Self::publish_path(&self.record(identity), value)
     }
 
@@ -1582,6 +1602,11 @@ impl Runtime {
     }
 
     pub fn publish(&self, value: &impl Serialize) -> Result<()> {
+        Ok(self.try_publish(value)?)
+    }
+
+    /// [Self::publish] with an error that says what failed.
+    pub(crate) fn try_publish(&self, value: &impl Serialize) -> std::result::Result<(), Failure> {
         Self::publish_path(&self.metadata, value)
     }
 
@@ -1609,11 +1634,11 @@ impl Runtime {
         }
     }
 
-    fn publish_path(path: &Path, value: &impl Serialize) -> Result<()> {
+    fn publish_path(path: &Path, value: &impl Serialize) -> std::result::Result<(), Failure> {
         // Never keep a record that reading would refuse.
-        let bytes = serde_json::to_vec(value)?;
+        let bytes = serde_json::to_vec(value).map_err(Error::from)?;
         if bytes.len() as u64 > MAX_RECEIPT {
-            return Err(Error::msg("jdix receipt is too large"));
+            return Err(Failure::harmless(Error::msg("jdix receipt is too large")));
         }
         let parent = path.parent().expect("receipt has a parent");
         let temp = tempfile::NamedTempFile::new_in(parent)?;
@@ -1706,6 +1731,11 @@ pub struct Prefix {
 impl Prefix {
     /// Create a prefix, held by this process as [crate::store::hold] says.
     pub fn new(root: &Path) -> Result<Self> {
+        Ok(Self::create(root)?)
+    }
+
+    /// [Self::new] with an error that says what failed.
+    pub(crate) fn create(root: &Path) -> std::result::Result<Self, Failure> {
         let store = crate::store::store_lock(root, rustix::fs::FlockOperation::LockShared)?;
         let dir = tempfile::Builder::new()
             .prefix("")
@@ -1716,7 +1746,7 @@ impl Prefix {
         let prefix = Self { dir, keep: false };
         crate::store::hold(&prefix.dir)?;
         drop(store);
-        crate::fs::private_dir(&prefix.path())?;
+        crate::fs::make_private(&prefix.path())?;
         Ok(prefix)
     }
 
@@ -1758,11 +1788,16 @@ impl Prefix {
     /// its marker, which appears complete or not at all. `path` is the output of `logical`,
     /// or a program in it.
     pub fn retain(&mut self, logical: &str, path: &Path) -> Result<()> {
-        self.retain_with(logical, path, false)
+        Ok(self.retain_with(logical, path, false)?)
     }
 
     /// [Self::retain], saying whether the prefix refers to shared objects.
-    pub(crate) fn retain_with(&mut self, logical: &str, path: &Path, shared: bool) -> Result<()> {
+    pub(crate) fn retain_with(
+        &mut self,
+        logical: &str,
+        path: &Path,
+        shared: bool,
+    ) -> std::result::Result<(), Failure> {
         let mut marker = tempfile::NamedTempFile::new_in(&self.dir)?;
         serde_json::to_writer(
             &mut marker,
@@ -1774,7 +1809,8 @@ impl Prefix {
                 transform_version: jdix_relocate::TRANSFORM_VERSION,
                 shared,
             },
-        )?;
+        )
+        .map_err(io::Error::from)?;
         marker.as_file().sync_all()?;
         #[cfg(test)]
         MARKER_SYNCED.get()(&self.dir)?;
@@ -2292,7 +2328,7 @@ impl Session {
                 &[GoProxyRequest],
             ) -> std::result::Result<Option<PublicGoProxy>, BuildError>,
         ) -> std::result::Result<T, BuildError>,
-    ) -> Result<T> {
+    ) -> std::result::Result<T, Failure> {
         let mut refused = None;
         let result = run(&mut |requests| {
             let chosen = self.trust.go_proxy(flake, requests);
@@ -2302,7 +2338,7 @@ impl Session {
             }))
         });
         match refused {
-            Some(err) => Err(err),
+            Some(err) => Err(err.into()),
             None => Ok(result?),
         }
     }
@@ -2312,7 +2348,11 @@ impl Session {
     /// rules for every local build: of a package, of a development shell's inputs,
     /// and during evaluation. Nothing of `plan` has started, and nothing may
     /// without this.
-    pub(crate) fn allow_builds(&self, flake: &Flake, plan: &ClosurePlan) -> Result<()> {
+    pub(crate) fn allow_builds(
+        &self,
+        flake: &Flake,
+        plan: &ClosurePlan,
+    ) -> std::result::Result<(), Failure> {
         self.allow(plan, |derivations| {
             self.trust.network_builds(flake, derivations)
         })
@@ -2324,17 +2364,22 @@ impl Session {
         self.allow(plan, |derivations| {
             self.trust.network_builds_in_evaluation(flake, derivations)
         })
+        .map_err(Error::from)
     }
 
     /// `network` asks the [TrustPolicy] about the builders that have network
     /// access.
-    fn allow(&self, plan: &ClosurePlan, network: impl Fn(&[String]) -> Result<()>) -> Result<()> {
-        check_no_build_for_plan(self.no_build, plan.builds())?;
-        check_offline_for_plan(self.settings.offline, plan)?;
+    fn allow(
+        &self,
+        plan: &ClosurePlan,
+        network: impl Fn(&[String]) -> Result<()>,
+    ) -> std::result::Result<(), Failure> {
+        check_no_build_for_plan(self.no_build, plan.builds()).map_err(Failure::harmless)?;
+        check_offline_for_plan(self.settings.offline, plan).map_err(Failure::harmless)?;
         if !plan.network_builds().is_empty() {
             network(plan.network_builds())?;
         }
-        check_sandbox_for_plan(plan.builds(), require_sandbox)?;
+        check_sandbox_for_plan(plan.builds(), require_sandbox).map_err(Failure::harmless)?;
         announce(&*self.report, plan);
         Ok(())
     }
@@ -2621,13 +2666,22 @@ impl Session {
     pub(crate) fn repairing<T>(
         &self,
         store: &Path,
-        mut install: impl FnMut() -> std::result::Result<T, jdix_nix_build::BuildError>,
+        install: impl FnMut() -> std::result::Result<T, jdix_nix_build::BuildError>,
     ) -> Result<T> {
+        Ok(self.try_repairing(store, install)?)
+    }
+
+    /// [Self::repairing] with an error that says what failed.
+    pub(crate) fn try_repairing<T>(
+        &self,
+        store: &Path,
+        mut install: impl FnMut() -> std::result::Result<T, jdix_nix_build::BuildError>,
+    ) -> std::result::Result<T, Failure> {
         let mut repaired = BTreeSet::new();
         loop {
             let err = match install() {
                 Err(err) => err,
-                result => return result.map_err(Error::from),
+                result => return result.map_err(Failure::from),
             };
             let object = damaged_object(store, &err);
             let Some(object) = object.filter(|object| !repaired.contains(&object.path)) else {
@@ -3027,7 +3081,10 @@ impl Substituter {
                 body.take(jdix_store::MAX_NARINFO_SIZE + 1)
                     .read_to_end(&mut bytes)
                     // Only a cache that has none may answer NotFound.
-                    .map_err(|err| io::Error::other(format!("{key}: {err}")))?;
+                    .map_err(|err| {
+                        let message = format!("{key}: {err}");
+                        jdix_core::unavailable::reworded(&err, io::ErrorKind::Other, message)
+                    })?;
                 self.seen
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)

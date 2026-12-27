@@ -553,6 +553,17 @@ fn a_fingerprint_of_another_version_vouches_for_every_file() {
         assert!(look());
     }
 
+    // This version would write it differently. If it then fails before it has, for
+    // example without space, nothing vouches for the object any more.
+    let source = root.tree(LIB).join("lib");
+    let original = fs::read(&source).unwrap();
+    fs::write(&source, "other").unwrap();
+    assert_eq!(root.different(false), [LIB]);
+    assert!(!look());
+    fs::write(&source, original).unwrap();
+    fs::write(&manifest, &bytes).unwrap();
+    assert!(look());
+
     // The same size and time, where a quick look sees nothing.
     let file = lib.join("lib");
     let modified = file.metadata().unwrap().modified().unwrap();

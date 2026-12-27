@@ -2,7 +2,10 @@
 use super::{
     Shared, build, check, check_clean, gc, inode, names, prefix, share, text, write_sealed,
 };
-use crate::support::{Fixture, assert_success, stderr, stdout};
+use crate::support::{
+    Fixture, KEY_NAME, Node, UNTRUSTED, assert_success, publish_with, stderr, stdout,
+};
+use jdix_flake::realise::Runtime;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::{PermissionsExt, symlink};
@@ -303,7 +306,6 @@ fn a_shell_that_cannot_be_completed_does_not_open() {
 
 /// Make the kept `shell` and what it shares look as an earlier version left them.
 fn make_earlier(fx: &Fixture, shell: &str) {
-    use jdix_flake::realise::Runtime;
     let current = jdix_relocate::TRANSFORM_VERSION;
     let drv = fx.eval_raw(&format!(".#{shell}.drvPath"));
     let runtime = Runtime::open(&fx.root, &format!("devenv-v2:{drv}")).unwrap();
@@ -315,7 +317,10 @@ fn make_earlier(fx: &Fixture, shell: &str) {
     let mut json: serde_json::Value = serde_json::from_str(&text(&marker)).unwrap();
     json["transform_version"] = (current - 1).into();
     fs::write(&marker, json.to_string()).unwrap();
-    for entry in fs::read_dir(fx.canonical_root().join("jdixs/.jdix")).unwrap() {
+    let Ok(fingerprints) = fs::read_dir(fx.canonical_root().join("jdixs/.jdix")) else {
+        return;
+    };
+    for entry in fingerprints {
         let path = entry.unwrap().path();
         let mut bytes = fs::read(&path).unwrap();
         // After what starts every fingerprint and the version of its format.
@@ -429,6 +434,155 @@ fn a_changed_shell_of_an_earlier_version_does_not_open() {
     }
 }
 
+/// Something that was checked is wrong, so nothing opens, not even what an earlier
+/// version made and what still is as it left it.
+#[test]
+fn a_failed_check_never_opens_a_shell_of_an_earlier_version() {
+    /// Of the shell's library.
+    type Change = fn(&Fixture, &str);
+    let changes: [(&str, bool, Change, &str); 4] = [
+        (
+            "a wrong signature",
+            false,
+            |fx, lib| {
+                let untrusted = ed25519_dalek::SigningKey::from_bytes(&UNTRUSTED);
+                let tree = Node::Dir(vec![("lib", Node::File(b"forged".to_vec(), false))]);
+                publish_with(&fx.cache, lib, &[], &tree, &untrusted, KEY_NAME);
+            },
+            "no valid trusted signature",
+        ),
+        (
+            "a wrong hash",
+            false,
+            |fx, _| {
+                for entry in fs::read_dir(fx.cache.join("nar")).unwrap() {
+                    let path = entry.unwrap().path();
+                    let mut nar = fs::read(&path).unwrap();
+                    let at = nar.windows(5).position(|part| part == b" not ");
+                    if let Some(at) = at {
+                        nar[at + 1] = b'N';
+                        fs::write(path, nar).unwrap();
+                    }
+                }
+            },
+            "SHA-256 mismatch",
+        ),
+        (
+            "a cache with something else for a fixed output",
+            false,
+            |fx, _| {
+                let pin = fx.out_path("pin");
+                let tree = Node::File(b"other".to_vec(), false);
+                publish_with(&fx.cache, &pin, &[], &tree, &fx.trusted, KEY_NAME);
+            },
+            "hash mismatch, expected",
+        ),
+        (
+            "an altered original",
+            true,
+            |fx, lib| {
+                let store = fx.root.join("runtime/store");
+                let name = lib.strip_prefix("/nix/store/").unwrap();
+                write_sealed(&store.join(name).join("lib"), "altered");
+                fs::rename(&fx.cache, fx.cache.with_extension("away")).unwrap();
+            },
+            "failed to replay",
+        ),
+    ];
+    for long in [false, true] {
+        for (what, replayed, change, cause) in changes {
+            let Some(mut fx) = fixture() else { return };
+            if long {
+                lengthen_root(&mut fx);
+            }
+            add_pin(&fx);
+            let tool = env(&fx, "dev").tool;
+            assert_eq!(tool.starts_with(fx.canonical_root().join("jdixs")), !long);
+            make_earlier(&fx, "dev");
+            let drv = fx.eval_raw(".#dev.drvPath");
+            if !replayed {
+                let runtime = Runtime::open(&fx.root, &format!("devenv-v2:{drv}")).unwrap();
+                assert!(runtime.remove_for(&format!("devshell:{drv}")).unwrap());
+                jdix_relocate::remove_tree(&fx.root.join("runtime/store")).unwrap();
+            }
+            change(&fx, &fx.out_path("lib"));
+            for _ in 0..2 {
+                let out = env_command(&fx, "dev").output().unwrap();
+                let err = stderr(&out);
+                assert!(!out.status.success(), "{what} {long}: {err}");
+                assert!(stdout(&out).is_empty(), "{what} {long}");
+                assert!(err.contains(cause), "{what} {long}: {err}");
+                assert!(!err.contains("earlier jdix"), "{what} {long}: {err}");
+            }
+            if replayed {
+                continue;
+            }
+            // A cache that has nothing is no failed check.
+            fs::rename(&fx.cache, fx.cache.with_extension("away")).unwrap();
+            for options in [&["--offline"][..], &[]] {
+                let out = env_command(&fx, "dev").args(options).output().unwrap();
+                assert_eq!(env_of(&out).tool, tool, "{what} {long}");
+                let warning = "could not relocate this development shell again";
+                assert!(stderr(&out).contains(warning), "{}", stderr(&out));
+            }
+        }
+    }
+}
+
+/// The plan of a shell with something to build doesn't stop at the wrong output itself,
+/// but at having no other way to get it.
+#[test]
+fn a_wrong_output_in_the_cache_never_opens_a_shell_with_a_local_build() {
+    let Some(fx) = fixture() else { return };
+    add_pin(&fx);
+    env(&fx, "own");
+    make_earlier(&fx, "own");
+    let open = || env_command(&fx, "own").output().unwrap();
+    for path in ["runtime/store", "local"] {
+        jdix_relocate::remove_tree(&fx.root.join(path)).unwrap();
+    }
+    let pin = fx.out_path("pin");
+    let tree = Node::File(b"other".to_vec(), false);
+    publish_with(&fx.cache, &pin, &[], &tree, &fx.trusted, KEY_NAME);
+    let out = open();
+    let err = stderr(&out);
+    assert!(!out.status.success(), "{err}");
+    assert!(err.contains("hash mismatch, expected"), "{err}");
+    assert!(!err.contains("earlier jdix"), "{err}");
+    // Without it there is only no way to get it.
+    let narinfo = format!("{}.narinfo", &pin["/nix/store/".len()..][..32]);
+    fs::remove_file(fx.cache.join(narinfo)).unwrap();
+    let out = open();
+    assert_success(&out);
+    let warning = "could not relocate this development shell again";
+    assert!(stderr(&out).contains(warning), "{}", stderr(&out));
+}
+
+/// A fixed output, which only a cache can have, for the shells `dev` and `own`.
+fn add_pin(fx: &Fixture) {
+    use sha2::Digest;
+    let tree = Node::File(b"pinned".to_vec(), false);
+    let hash = hex::encode(sha2::Sha256::digest(crate::support::nar(&tree)));
+    let path = fx.flake.join("flake.nix");
+    let pin = format!(
+        r#"      pin = derivation {{
+        name = "pin-1";
+        inherit system;
+        builder = "/never";
+        outputHashMode = "recursive";
+        outputHashAlgo = "sha256";
+        outputHash = "{hash}";
+      }};
+      dev = shellOf "dev-1" {{ inherit pin; }};"#
+    );
+    let nix = text(&path)
+        .replacen(r#"      dev = shellOf "dev-1" { };"#, &pin, 1)
+        .replacen("{ inherit one; }", "{ inherit one pin; }", 1)
+        .replacen("inherit hello fail ", "inherit hello fail pin ", 1);
+    fs::write(&path, nix).unwrap();
+    fx.publish("pin", &tree, &fx.trusted);
+}
+
 #[cfg(debug_assertions)]
 #[test]
 fn a_killed_capture_leaves_nothing_wrong() {
@@ -528,13 +682,18 @@ fn shells_opened_at_the_same_moment_share_their_inputs() {
     }
 }
 
-#[test]
-fn a_shell_in_a_long_root_has_its_own_copy() {
-    let Some(mut fx) = fixture() else { return };
+/// Too long to share anything.
+fn lengthen_root(fx: &mut Fixture) {
     let parent = fx.root.parent().unwrap().canonicalize().unwrap();
     // A temporary directory can be that long already.
     let root = "r".repeat(28usize.saturating_sub(parent.as_os_str().len()).max(1));
     fx.root = fx.root.with_file_name(root);
+}
+
+#[test]
+fn a_shell_in_a_long_root_has_its_own_copy() {
+    let Some(mut fx) = fixture() else { return };
+    lengthen_root(&mut fx);
     let shell = env(&fx, "dev");
     let kept = only_prefix(&fx);
     assert!(shell.tool.starts_with(kept.join("r")));

@@ -10,6 +10,7 @@ use jdix_store::VerifiedObjects;
 use std::collections::BTreeMap;
 use std::io::{self, Read};
 use std::path::Path;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Mutex, PoisonError};
 
 /// Private store and build directories used to plan, build, or replay a closure.
@@ -297,6 +298,7 @@ pub struct PlanOptions<'a> {
     pub(crate) checked: Option<&'a CheckedObjects>,
     /// [Self::checked], but only while a receipt is restored.
     pub(crate) restoring: Option<&'a CheckedObjects>,
+    pub(crate) refusal: Option<&'a AtomicBool>,
     #[cfg(target_os = "linux")]
     pub(crate) go_vendors: &'a [crate::GoVendorInput<'a>],
 }
@@ -320,6 +322,7 @@ impl<'a> PlanOptions<'a> {
             earlier: None,
             checked: None,
             restoring: None,
+            refusal: None,
             #[cfg(target_os = "linux")]
             go_vendors: &[],
         }
@@ -386,6 +389,16 @@ impl<'a> PlanOptions<'a> {
     #[must_use]
     pub const fn with_signed_store(mut self, store: &'a Path) -> Self {
         self.signed_store = Some(store);
+        self
+    }
+
+    /// Set `flag` when a binary cache has something else for a fixed output than its
+    /// derivation pins. The plan then builds or downloads it, and
+    /// [super::ClosurePlan::refused_from_cache] names it. An error of a plan that can do
+    /// neither doesn't tell the two apart.
+    #[must_use]
+    pub const fn with_refusal_flag(mut self, flag: &'a AtomicBool) -> Self {
+        self.refusal = Some(flag);
         self
     }
 

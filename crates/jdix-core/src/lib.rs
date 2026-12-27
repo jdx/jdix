@@ -20,6 +20,9 @@ pub mod sealed;
 #[cfg(unix)]
 #[doc(hidden)]
 pub mod tree;
+// Shared by the crates of jdix, no public API.
+#[doc(hidden)]
+pub mod unavailable;
 
 pub use env_code::{
     CODE_BEARING, CODE_BEARING_PREFIXES, CodeClass, DATA_EXCEPTIONS, EnvPolicy, NUMERIC,

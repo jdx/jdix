@@ -72,7 +72,7 @@ pub struct Evaluated<'a> {
 impl<'a> Evaluated<'a> {
     /// The flake's locked inputs, as [Evaluation::inputs].
     pub fn inputs(&self, session: &Session) -> Result<&'a FetchedSources> {
-        self.inputs.get(session, self.flake)
+        Ok(self.inputs.get(session, self.flake)?)
     }
 }
 

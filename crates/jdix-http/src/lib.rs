@@ -18,6 +18,7 @@
 //! failed.
 use jdix_core::progress::Task;
 use jdix_core::redact;
+use jdix_core::unavailable;
 use std::fmt;
 use std::io::{self, Read};
 use std::panic::AssertUnwindSafe;
@@ -417,10 +418,10 @@ impl Http {
 
     fn check(&self, url: &str) -> io::Result<()> {
         if self.offline {
-            return Err(io::Error::other(format!(
-                "cannot download '{}' in offline mode",
-                redact_url(url)
-            )));
+            return Err(unavailable::error(
+                io::ErrorKind::Other,
+                format!("cannot download '{}' in offline mode", redact_url(url)),
+            ));
         }
         if !url.starts_with("https://") {
             return Err(io::Error::other(format!(
@@ -911,10 +912,20 @@ fn download_error(url: &str, err: ureq::Error) -> io::Error {
         ureq::Error::BadUri(target) => format!("bad uri: {}", redact_url(target)),
         err => scrub(&err.to_string(), url),
     };
-    io::Error::new(
-        kind,
-        format!("unable to download '{}': {reason}", redact_url(url)),
-    )
+    let message = format!("unable to download '{}': {reason}", redact_url(url));
+    // Not what can also be an answer that was refused, such as a wrong certificate.
+    let no_answer = match &err {
+        ureq::Error::HostNotFound
+        | ureq::Error::ConnectionFailed
+        | ureq::Error::ConnectProxyFailed(_)
+        | ureq::Error::Timeout(_) => true,
+        ureq::Error::Io(err) => err.kind() == io::ErrorKind::UnexpectedEof,
+        _ => false,
+    };
+    match no_answer {
+        true => unavailable::error(kind, message),
+        false => io::Error::new(kind, message),
+    }
 }
 
 #[cfg(test)]
@@ -926,6 +937,17 @@ mod tests {
 
     const CONNECT: Option<Duration> = Some(Duration::from_secs(5));
     const LIMITS: Limits = Limits::usual(CONNECT);
+
+    #[test]
+    fn only_a_missing_answer_is_unavailable() {
+        let made = |err| unavailable::is_unavailable(&download_error("https://a.example/", err));
+        assert!(made(ureq::Error::HostNotFound));
+        assert!(made(ureq::Error::ConnectionFailed));
+        assert!(made(ureq::Error::Io(io::ErrorKind::ConnectionReset.into())));
+        assert!(!made(ureq::Error::Tls("wrong certificate")));
+        assert!(!made(ureq::Error::Io(io::ErrorKind::InvalidData.into())));
+        assert!(!made(ureq::Error::RequireHttpsOnly("http://a".into())));
+    }
 
     #[test]
     fn offline_refuses_before_network() {

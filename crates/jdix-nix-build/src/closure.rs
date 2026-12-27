@@ -23,6 +23,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{self, Cursor, Read};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
 
 mod develop;
@@ -145,6 +146,8 @@ pub(crate) struct LocalInputs<'a> {
     pub(crate) earlier: Option<&'a EarlierBuilds>,
     /// See [PlanOptions::with_checked_objects]. None for a build.
     pub(crate) restoring: Option<&'a CheckedObjects>,
+    /// See [PlanOptions::with_refusal_flag].
+    pub(crate) refusal: Option<&'a AtomicBool>,
 }
 
 impl<'a> FixedOutputNars<'a> {
@@ -331,6 +334,7 @@ impl ClosurePlan {
                 present: false,
                 earlier: None,
                 restoring: None,
+                refusal: None,
             },
             fetch,
         )
@@ -377,6 +381,7 @@ impl ClosurePlan {
             present,
             earlier,
             restoring,
+            refusal,
         } = inputs;
         for path in sources.keys() {
             if !closure.sources.contains(path)
@@ -445,6 +450,7 @@ impl ClosurePlan {
         let mut cache = Cache {
             expected,
             refused: BTreeMap::new(),
+            refusal,
             client: &client,
             store,
             signed_store: signed_store.unwrap_or(store),
@@ -2028,6 +2034,8 @@ struct Cache<'a, T> {
     expected: pins::Expected,
     /// See [ClosurePlan::refused_from_cache].
     refused: BTreeMap<String, String>,
+    /// Set as soon as anything is refused.
+    refusal: Option<&'a AtomicBool>,
     client: &'a Client,
     /// Holds the sources and texts that no cache signed.
     store: &'a Path,
@@ -2290,10 +2298,17 @@ impl<T: CacheTransport> Cache<'_, T> {
             return Ok(false);
         };
         if let Some(reason) = self.expected.refuse(path, &narinfo) {
-            self.refused.insert(path.to_owned(), reason);
+            self.refuse(path.to_owned(), reason);
             return Ok(false);
         }
         Ok(true)
+    }
+
+    fn refuse(&mut self, path: String, reason: String) {
+        if let Some(refusal) = self.refusal {
+            refusal.store(true, Ordering::Relaxed);
+        }
+        self.refused.insert(path, reason);
     }
 
     /// Add to `reason`, why something can't be fetched or built, what the cache has.
@@ -2369,12 +2384,13 @@ impl<T: CacheTransport> Cache<'_, T> {
         let installed = installed.map_err(|refusal| {
             let error = pins::unwrap_refused(refusal.error);
             // Also the wrong output itself, whose metadata is as useless.
-            let refused = refusal
+            let refused: Vec<_> = refusal
                 .users
                 .into_iter()
-                .filter(|path| pending.contains(&path.as_str()) || self.expected.is_nar_pin(path));
+                .filter(|path| pending.contains(&path.as_str()) || self.expected.is_nar_pin(path))
+                .collect();
             for path in refused {
-                self.refused.insert(path, error.to_string());
+                self.refuse(path, error.to_string());
             }
             error
         })?;
@@ -2548,7 +2564,10 @@ impl<R: Read, F: FnMut(&str) -> io::Result<R>> Transport<F> {
         reader
             .take(MAX_NARINFO)
             .read_to_end(&mut bytes)
-            .map_err(|e| io::Error::other(format!("reading {key}: {e}")))?;
+            .map_err(|e| {
+                let message = format!("reading {key}: {e}");
+                jdix_core::unavailable::reworded(&e, io::ErrorKind::Other, message)
+            })?;
         self.narinfos.insert(key.to_owned(), Some(bytes.clone()));
         Ok(Body::Memo(Cursor::new(bytes)))
     }
@@ -2670,7 +2689,10 @@ impl<R: Read, F: Fn(&str) -> io::Result<R> + Sync> SharedTransport<F> {
         reader
             .take(MAX_NARINFO)
             .read_to_end(&mut bytes)
-            .map_err(|e| io::Error::other(format!("reading {key}: {e}")))?;
+            .map_err(|e| {
+                let message = format!("reading {key}: {e}");
+                jdix_core::unavailable::reworded(&e, io::ErrorKind::Other, message)
+            })?;
         let len = bytes.len();
         let inserted = self
             .narinfos
@@ -2823,6 +2845,7 @@ mod tests {
             objects: BTreeMap::new(),
             expected: pins::Expected::default(),
             refused: BTreeMap::new(),
+            refusal: None,
             verified: VerifiedObjects::default(),
             inputs: None,
         };
@@ -2879,6 +2902,7 @@ mod tests {
             objects: BTreeMap::new(),
             expected: pins::Expected::default(),
             refused: BTreeMap::new(),
+            refusal: None,
             verified: VerifiedObjects::default(),
             inputs: None,
         };
