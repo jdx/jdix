@@ -500,18 +500,19 @@ fn a_refusal_by_one_cache_counts_whatever_another_one_does() {
     }
 }
 
+/// Each finished build is checked by itself, so what happened to another package says
+/// nothing about it.
 #[test]
-fn a_refusal_for_an_earlier_package_counts_too() {
+fn a_refusal_for_another_package_does_not_count() {
     let Some(fx) = fixture(COPY) else { return };
-    assert_eq!(text(&build(&fx)), "first\n");
+    let built = build(&fx);
+    assert_eq!(text(&built), "first\n");
     let bad = fx.base.join("bad");
     let tree = Node::File(b"other\n".to_vec(), false);
     let untrusted = SigningKey::from_bytes(&UNTRUSTED);
     fx.publish_to(&bad, "other", &tree, &untrusted, KEY_NAME);
-    let name = narinfo(&fx, "local");
-    let busy = |cache: &str| (format!("/{cache}/{name}"), b"status: 503".to_vec());
-    let caches = [("right", &*fx.cache), ("bad", &*bad)];
-    let mirrors = Mirrors::new(&fx, &caches, &[busy("right"), busy("bad")]);
+    let busy = format!("/bad/{}", narinfo(&fx, "local"));
+    let mirrors = Mirrors::new(&fx, &[("bad", &bad)], &[(busy, b"status: 503".to_vec())]);
     let args = [
         "build",
         ".#other",
@@ -520,25 +521,9 @@ fn a_refusal_for_an_earlier_package_counts_too() {
         "--no-link",
         "--print-out-paths",
     ];
-    // Without a refusal, the first one is installed and the second one is used as it is.
-    let clean = mirrors.run(&fx, &args, &["https://good.example/right"]);
-    assert_success(&clean);
-    assert!(stderr(&clean).contains(NO_CACHE), "{}", stderr(&clean));
-    assert_eq!(stdout(&clean).lines().count(), 2);
-
-    remove(&fx.root.join("runtime"));
-    remove_prefixes(&fx);
-    assert_eq!(text(&build(&fx)), "first\n");
-    // Here the first one is not installed.
     let out = mirrors.run(&fx, &args, &["https://good.example/bad"]);
     let err = refused(&out);
-    assert!(err.contains("isn't used"), "{err}");
-    assert!(!err.contains(NO_CACHE), "{err}");
-    assert_eq!(stdout(&out), "");
-    // Here another cache had it, and only the certificate of the first one was wrong.
-    let out = mirrors.run(&fx, &args, &[WRONG, "https://good.example/right"]);
-    let err = refused(&out);
-    assert!(err.contains("certificate"), "{err}");
-    assert!(!err.contains(NO_CACHE), "{err}");
-    assert_eq!(stdout(&out).lines().count(), 1);
+    assert!(err.contains("no valid trusted signature"), "{err}");
+    assert_eq!(err.matches(NO_CACHE).count(), 1, "{err}");
+    assert_eq!(stdout(&out), stdout(&built));
 }
