@@ -902,6 +902,13 @@ fn request(
     })
 }
 
+/// Whether the name of a host could not be looked up, as without a network. The standard
+/// library has no kind for that, only this text.
+fn is_lookup(err: &io::Error) -> bool {
+    err.to_string()
+        .starts_with("failed to lookup address information")
+}
+
 fn download_error(url: &str, err: ureq::Error) -> io::Error {
     let kind = match &err {
         ureq::Error::RequireHttpsOnly(target) => {
@@ -924,7 +931,7 @@ fn download_error(url: &str, err: ureq::Error) -> io::Error {
         | ureq::Error::ConnectionFailed
         | ureq::Error::ConnectProxyFailed(_)
         | ureq::Error::Timeout(_) => true,
-        ureq::Error::Io(err) => err.kind() == io::ErrorKind::UnexpectedEof,
+        ureq::Error::Io(err) => err.kind() == io::ErrorKind::UnexpectedEof || is_lookup(err),
         _ => false,
     };
     match no_answer {
@@ -947,6 +954,9 @@ mod tests {
     fn only_a_missing_answer_is_unavailable() {
         let made = |err| unavailable::is_unavailable(&download_error("https://a.example/", err));
         assert!(made(ureq::Error::HostNotFound));
+        // Names below .invalid never exist, with a network or without one.
+        let lookup = std::net::ToSocketAddrs::to_socket_addrs("cache.invalid:443");
+        assert!(made(ureq::Error::Io(lookup.err().unwrap())));
         assert!(made(ureq::Error::ConnectionFailed));
         assert!(made(ureq::Error::Io(io::ErrorKind::ConnectionReset.into())));
         assert!(!made(ureq::Error::Tls("wrong certificate")));

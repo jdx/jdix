@@ -282,6 +282,12 @@ fn a_finished_build_needs_no_cache() {
     assert_eq!(stdout(&out), stdout(&built));
     let err = stderr(&out);
     assert_eq!(err.matches(NO_CACHE).count(), 1, "{err}");
+    // Also if the name of the cache can't be looked up, the usual error without a network.
+    let mut unknown = unreachable(&fx, "local");
+    unknown.args(["--option", "substituters", "https://cache.invalid"]);
+    let out = unknown.output().unwrap();
+    assert_eq!(text(&out), "first\n");
+    assert!(stderr(&out).contains(NO_CACHE), "{}", stderr(&out));
     // Also if it has to be relocated again, as after an update of jdix.
     remove_prefixes(&fx);
     let out = unreachable(&fx, "local").output().unwrap();
