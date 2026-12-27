@@ -6,6 +6,7 @@
 //! list names, and nothing at all while it can't read one. Only the holder of the
 //! [Runtime] writes there, so two builds never do at the same time. A command that
 //! finds its result finished only reads there, without the [Runtime].
+use crate::failure::Failure;
 use crate::realise::{KeptMarker, MARKER, Runtime, remove_tree};
 use crate::store::{DETACHED_PREFIX, prefixes, store_lock, tree_size};
 use crate::{Error, Reporter, Result};
@@ -53,7 +54,17 @@ struct Entry {
 pub(crate) enum Refused {
     /// Never on this host, in this root or for this package.
     Unsupported(String),
-    Failed(Error),
+    Failed(Failure),
+}
+
+impl Refused {
+    /// `failure` of what was done instead. A failed check here comes first.
+    pub(crate) fn before(&self, failure: Failure) -> Failure {
+        match self {
+            Self::Failed(first) if !first.harmless => failure.after(first),
+            _ => failure,
+        }
+    }
 }
 
 impl std::fmt::Display for Refused {
@@ -83,9 +94,15 @@ impl From<BuildError> for Refused {
     }
 }
 
+impl From<Failure> for Refused {
+    fn from(err: Failure) -> Self {
+        Self::Failed(err)
+    }
+}
+
 impl From<Error> for Refused {
     fn from(err: Error) -> Self {
-        Self::Failed(err)
+        Self::Failed(err.into())
     }
 }
 
@@ -141,12 +158,25 @@ pub(crate) fn in_place(root: &Path, dir: &Path) -> bool {
 
 /// Whether what the prefix in `dir` shares is just as the version of jdix that made it
 /// left it, by [SharedObjects::are_unchanged]. For a prefix of another version,
-/// whose objects this one can't compare with their originals. The caller holds the
-/// prefix.
-pub(crate) fn unchanged(root: &Path, dir: &Path) -> bool {
-    look(root, dir, |share, state, objects| {
-        SharedObjects::are_unchanged(share, state, objects)
-    })
+/// whose objects this one can't compare with their originals. If not, the first one
+/// that is not. The caller holds the prefix.
+pub(crate) fn unchanged(root: &Path, dir: &Path) -> std::result::Result<(), PathBuf> {
+    let mut changed = root.join(DIR);
+    let unchanged = look(root, dir, |share, state, objects| {
+        let one = |object| SharedObjects::are_unchanged(share, state, [object]);
+        SharedObjects::are_unchanged(share, state, objects.iter().cloned())
+            || objects.into_iter().all(|(object, path)| {
+                changed.clone_from(&path);
+                one((object, path))
+            })
+    });
+    unchanged.then_some(()).ok_or(changed)
+}
+
+/// The store paths of what the prefix in `dir` shares, whose originals are signed.
+pub(crate) fn originals(dir: &Path) -> Result<Vec<String>> {
+    let objects = list(dir)?.map(|list| list.objects).unwrap_or_default();
+    Ok(objects.into_iter().map(|entry| entry.store_path).collect())
 }
 
 type Places<'a> = Vec<(&'a StoreObject, PathBuf)>;
@@ -210,8 +240,8 @@ impl Sharing for DevShellPlan {
     }
 }
 
-/// [relocate], or None if `package` needs a prefix with everything, which is then
-/// empty again. `what` it is, for the message.
+/// [relocate], or why `package` needs a prefix with everything, which is then empty
+/// again. `what` it is, for the message.
 pub(crate) fn try_relocate(
     runtime: &Runtime,
     root: &Path,
@@ -219,17 +249,17 @@ pub(crate) fn try_relocate(
     (what, package): (&str, &dyn Sharing),
     dir: &Path,
     every_byte: bool,
-) -> Result<Option<(SharedObjects, Report)>> {
+) -> std::result::Result<std::result::Result<(SharedObjects, Report), Refused>, Failure> {
     match relocate(runtime, root, package, dir, every_byte) {
-        Ok(relocated) => Ok(Some(relocated)),
+        Ok(relocated) => Ok(Ok(relocated)),
         Err(err) => {
             let said = format!("not sharing the dependencies of this {what}: {err}");
-            match err {
+            match &err {
                 Refused::Unsupported(_) => report.debug(&said),
                 Refused::Failed(_) => report.warn(&said),
             }
             abandon(dir)?;
-            Ok(None)
+            Ok(Err(err))
         }
     }
 }
@@ -302,18 +332,18 @@ fn wanted(shared: &SharedObjects) -> List {
 
 /// Undo what a failed [relocate] left in `dir`, which then has an empty prefix that
 /// uses nothing shared.
-fn abandon(dir: &Path) -> Result<()> {
+fn abandon(dir: &Path) -> std::result::Result<(), Failure> {
     remove(&dir.join(STAGE))?;
     remove(&dir.join("r"))?;
-    crate::fs::private_dir(&dir.join("r"))?;
+    crate::fs::make_private(&dir.join("r"))?;
     match fs::remove_file(dir.join(LIST)) {
         Err(err) if err.kind() != io::ErrorKind::NotFound => Err(err.into()),
         _ => Ok(()),
     }
 }
 
-fn remove(tree: &Path) -> Result<()> {
-    Ok(jdix_relocate::remove_tree(tree)?)
+fn remove(tree: &Path) -> io::Result<()> {
+    jdix_relocate::remove_tree(tree)
 }
 
 /// Have every signed dependency of `package` in the shared directory, for the
@@ -327,7 +357,7 @@ fn provide(
 ) -> std::result::Result<SharedObjects, Refused> {
     let share = root.join(DIR);
     let state = share.join(STATE);
-    crate::fs::private_dir(&share)?;
+    crate::fs::make_private(&share)?;
     if !is_ours(&share)? {
         if fs::read_dir(&share)?.next().is_some() {
             return Err(Error::msg(format!(
@@ -336,7 +366,7 @@ fn provide(
             ))
             .into());
         }
-        crate::fs::private_dir(&state)?;
+        crate::fs::make_private(&state)?;
         File::open(&share)?.sync_all()?;
     }
     // What a host adds to every file would fail every later check.
@@ -380,7 +410,7 @@ fn provide(
     }
     let stage = dir.join(STAGE);
     remove(&stage)?;
-    crate::fs::private_dir(&stage)?;
+    crate::fs::make_private(&stage)?;
     let missing: BTreeSet<_> = different.keys().cloned().collect();
     shared.relocate(&missing, &stage)?;
     step("staged");
@@ -410,7 +440,7 @@ fn name(path: &Path) -> String {
 
 /// Put `new` in the place of the damaged `old` in one step, so that a running program
 /// always finds one of them, and leave the old one at `new`.
-fn replace(new: &Path, old: &Path) -> Result<()> {
+fn replace(new: &Path, old: &Path) -> io::Result<()> {
     if old.symlink_metadata()?.is_dir() {
         // Moving a directory can need write access to it.
         fs::set_permissions(old, fs::Permissions::from_mode(0o755))?;
@@ -425,10 +455,9 @@ fn replace(new: &Path, old: &Path) -> Result<()> {
             // In two steps then. If this process dies between them, the next build
             // finds the object missing.
             fs::rename(old, new.with_extension("old"))?;
-            sealed::rename_path_noreplace_locked(&lock, new, old)?;
-            Ok(())
+            sealed::rename_path_noreplace_locked(&lock, new, old)
         }
-        swapped => Ok(swapped?),
+        swapped => swapped,
     }
 }
 

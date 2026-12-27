@@ -84,6 +84,29 @@ impl Narinfos {
         }
     }
 
+    /// Check those of the `objects` that are in the store and have a kept narinfo.
+    pub(crate) fn check(&self, client: &Client, objects: &[String]) -> Result<()> {
+        for object in objects.iter().filter(|object| self.has(object)) {
+            let Some(key) = crate::realise::narinfo_key(object) else {
+                continue;
+            };
+            let Some(text) = self.read(client, &key)? else {
+                continue;
+            };
+            let store = self.store.canonicalize()?;
+            match Present::new(&store).narinfo(client, &key, &text) {
+                Err(err) if err.kind() != io::ErrorKind::NotFound => {
+                    return Err(crate::Error::msg(format!(
+                        "{object} was damaged ({err}) in {}",
+                        self.store.display()
+                    )));
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
     /// Keep those of `narinfos` that `client` trusts and whose objects are in
     /// the store with the contents they sign. Caches can have several builds of one
     /// path, and the narinfo of another one would be of no use offline, but replace

@@ -25,6 +25,7 @@
 //! # }
 //! ```
 
+mod decoded;
 pub mod derivation;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod dirs;

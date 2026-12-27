@@ -7,6 +7,7 @@
 //! package code.
 use crate::failure::Failure;
 use crate::flakeref::{FlakeRef, Installable};
+use crate::narinfos::Narinfos;
 use crate::projects::Usage;
 use crate::realise::{
     EARLIER, Evaluation, FINISHED, Local, MARKER, Marker, Missing, Prefix, RECEIPT, Runtime,
@@ -176,9 +177,10 @@ struct Kept<C> {
     /// a record from before this field.
     #[serde(default)]
     transform_version: u32,
-    /// When a capture by this version failed last, in seconds since 1970.
+    /// When this version could not make a new capture last, in seconds since 1970, and
+    /// no check had failed. jdix 1.7.0 has another field, which says neither of the two.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    failed: Option<u64>,
+    unavailable: Option<u64>,
 }
 
 /// Whether this version can use the kept `record` as a capture.
@@ -1030,20 +1032,19 @@ fn capture_flake(
         .as_ref()
         .is_some_and(|saved| saved.transform_version == jdix_relocate::TRANSFORM_VERSION);
     // Only just before it is used: a failed attempt can have replaced what it shares.
-    let intact = |saved: &Kept<Captured>| {
-        kept_unchanged(&session.root, &saved.captured.prefix, &closure.drv_path)
-    };
+    let intact =
+        |saved: &Kept<Captured>| kept_unchanged(session, &saved.captured.prefix, &closure.drv_path);
     let now = SystemTime::now().duration_since(UNIX_EPOCH);
     let now = now.map_or(0, |now| now.as_secs());
     let failed = |saved: &Kept<Captured>| {
-        (saved.failed).is_some_and(|at| (at..at.saturating_add(RETRY_SECS)).contains(&now))
+        (saved.unavailable).is_some_and(|at| (at..at.saturating_add(RETRY_SECS)).contains(&now))
     };
     // Whether it opens as an earlier jdix made it. Then its directory can be a new one
     // whose setup failed.
     let mut earlier = false;
     let captured = match saved {
         Some(saved) if current => saved.captured,
-        Some(saved) if failed(&saved) && intact(&saved) => {
+        Some(saved) if failed(&saved) && intact(&saved).is_ok() => {
             session.report.warn("an earlier jdix made this development shell, and some of its programs can show wrong text; it could not be relocated again within the last hour");
             earlier = true;
             saved.captured
@@ -1056,11 +1057,16 @@ fn capture_flake(
                 // The shell of an earlier version still works, for example
                 // offline without what a new one needs. But a failed check, such as a
                 // wrong hash or signature, always stops.
-                (Err(err), Some(mut saved)) if err.harmless && intact(&saved) => {
+                (Err(err), Some(mut saved)) if err.harmless => {
+                    intact(&saved).map_err(|reason| {
+                        Error::msg(format!(
+                            "{err}\nThe one that an earlier jdix made can't be used instead: {reason}"
+                        ))
+                    })?;
                     // Without the note, the next start tries again. It should
                     // after one that was not allowed to build or download.
                     if !session.no_build && !session.settings.offline {
-                        saved.failed = Some(now);
+                        saved.unavailable = Some(now);
                         let _ = runtime.publish(&saved);
                     }
                     session.report.warn(&format!(
@@ -1105,11 +1111,21 @@ fn kept(root: &Path, id: &str, drv_path: &str) -> bool {
 }
 
 /// [kept] for a capture of another version. This one can't check what that one
-/// made, but only that nothing changed since.
-fn kept_unchanged(root: &Path, id: &str, drv_path: &str) -> bool {
-    Prefix::existing(root, id).is_some_and(|prefix| {
-        is_of(&prefix, drv_path) && crate::share::unchanged(root, &prefix.dir)
-    })
+/// made, but only that nothing changed since, and that no original it was made from is
+/// damaged, as far as it is still there. Nobody may have looked at them, for example if
+/// something else could not be had.
+fn kept_unchanged(session: &Session, id: &str, drv_path: &str) -> Result<()> {
+    let root = &session.root;
+    let prefix = Prefix::existing(root, id).filter(|prefix| is_of(prefix, drv_path));
+    let prefix = prefix.ok_or_else(|| Error::msg("it is no longer there"))?;
+    crate::share::unchanged(root, &prefix.dir).map_err(|path| {
+        Error::msg(format!(
+            "{}, which it shares, was changed or removed, or what shows that it wasn't is gone",
+            path.display()
+        ))
+    })?;
+    let originals = crate::share::originals(&prefix.dir)?;
+    Narinfos::new(root).check(&session.client.borrow(), &originals)
 }
 
 fn holds(root: &Path, prefix: &Prefix, drv_path: &str) -> bool {
@@ -1181,9 +1197,11 @@ fn dev_shell_plan(
                 "building the development shell's inputs: {substitution}"
             ));
             let refused = AtomicBool::new(false);
+            let received = session.received();
             let plan = local_plan(session, evaluation, runtime, fetches, &refused).map_err(|err| {
+                let doubtful = err.unsupported && session.received() != received;
                 Failure {
-                    harmless: err.harmless && !refused.load(Ordering::Relaxed),
+                    harmless: err.harmless && !doubtful && !refused.load(Ordering::Relaxed),
                     ..err
                 }
             });
@@ -1196,6 +1214,7 @@ fn dev_shell_plan(
                         text => Error::msg(format!("{text}; building instead: {failure}")),
                     },
                     harmless: false,
+                    unsupported: false,
                 }),
             }
         }
@@ -1434,7 +1453,7 @@ fn capture_plan(
     runtime.try_publish(&Kept {
         captured: &captured,
         transform_version: jdix_relocate::TRANSFORM_VERSION,
-        failed: None,
+        unavailable: None,
     })?;
     Ok(captured)
 }
@@ -1454,10 +1473,12 @@ fn capture_environment(
     let (root, report) = (&session.root, &*session.report);
     let shared = crate::share::try_relocate(runtime, root, report, shell, &prefix.dir, false)?;
     match &shared {
-        Some((shared, own)) => env.relocate_beside(own, shared)?,
-        None => env.relocate(&plan.relocate_inputs(&prefix.path(), &prefix.path())?)?,
+        Ok((shared, own)) => env.relocate_beside(own, shared)?,
+        Err(refused) => (plan.relocate_inputs(&prefix.path(), &prefix.path()))
+            .and_then(|relocated| env.relocate(&relocated))
+            .map_err(|err| refused.before(err.into()))?,
     }
-    Ok((env, prefix, shared.is_some()))
+    Ok((env, prefix, shared.is_ok()))
 }
 
 /// Seatbelt can't show the inputs at another path, so setup already runs over
@@ -1476,7 +1497,7 @@ fn capture_environment(
     let scratch = prefix.dir.join("b");
     crate::fs::make_private(&scratch)?;
     let env = match &shared {
-        Some((shared, own)) => {
+        Ok((shared, own)) => {
             let mut env = plan.environment_beside_trusted(shared, own, root, &scratch)?;
             // Programs must not take the root for the store directory. jdix 1.7
             // knows only a prefix as such a value, so the capture says so itself.
@@ -1488,10 +1509,11 @@ fn capture_environment(
             }
             env
         }
-        None => plan.environment_reused_trusted(&prefix.path(), &scratch)?,
+        Err(refused) => (plan.environment_reused_trusted(&prefix.path(), &scratch))
+            .map_err(|err| refused.before(err.into()))?,
     };
     crate::realise::remove_tree(&scratch)?;
-    Ok((env, prefix, shared.is_some()))
+    Ok((env, prefix, shared.is_ok()))
 }
 
 /// The directory setup ran in, which holds the shell's outputs: always

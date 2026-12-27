@@ -13,6 +13,9 @@ pub(crate) struct Failure {
     /// space, this version refuses the package, or a build failed. What can't be told
     /// apart from a failed check is not one of these.
     pub(crate) harmless: bool,
+    /// [Self::harmless] only if what this version has no support for isn't something
+    /// that was just downloaded: nobody knows then whether it was the right thing.
+    pub(crate) unsupported: bool,
 }
 
 impl Failure {
@@ -21,6 +24,7 @@ impl Failure {
         Self {
             error,
             harmless: true,
+            unsupported: false,
         }
     }
 
@@ -28,8 +32,17 @@ impl Failure {
     pub(crate) fn reworded(self, words: impl FnOnce(Error) -> Error) -> Self {
         Self {
             error: words(self.error),
-            harmless: self.harmless,
+            ..self
         }
+    }
+
+    /// This failure after the failed check `first`, which decides.
+    pub(crate) fn after(self, first: &dyn fmt::Display) -> Self {
+        let error = match first.to_string() {
+            first if first == self.error.to_string() => self.error,
+            first => Error::msg(format!("{first}; then: {}", self.error)),
+        };
+        error.into()
     }
 }
 
@@ -45,6 +58,7 @@ impl From<Error> for Failure {
         Self {
             error,
             harmless: false,
+            unsupported: false,
         }
     }
 }
@@ -57,10 +71,7 @@ impl From<Failure> for Error {
 
 impl From<io::Error> for Failure {
     fn from(err: io::Error) -> Self {
-        Self {
-            harmless: is_harmless(&err),
-            error: err.into(),
-        }
+        BuildError::Io(err).into()
     }
 }
 
@@ -68,6 +79,7 @@ impl From<BuildError> for Failure {
     fn from(err: BuildError) -> Self {
         Self {
             harmless: is_harmless_build(&err),
+            unsupported: is_unsupported(&err),
             error: err.into(),
         }
     }
@@ -78,6 +90,7 @@ impl From<InputError> for Failure {
         Self {
             error: err.error,
             harmless: err.harmless,
+            unsupported: false,
         }
     }
 }
@@ -89,9 +102,8 @@ pub(crate) fn is_harmless_build(err: &BuildError) -> bool {
         | BuildError::Fetch { source, .. } => {
             is_harmless(source) || source.kind() == ErrorKind::NotFound
         }
-        BuildError::Cache(jdix_store::Error::Store { source, .. }) | BuildError::Io(source) => {
-            is_harmless(source)
-        }
+        BuildError::Cache(jdix_store::Error::Store { source, .. }) => is_harmless(source),
+        BuildError::Io(source) => is_harmless(source) || source.kind() == ErrorKind::Unsupported,
         // Whoever asks for a plan also has to look at [PlanOptions::with_refusal_flag].
         //
         // [PlanOptions::with_refusal_flag]: jdix_nix_build::PlanOptions::with_refusal_flag
@@ -105,13 +117,18 @@ pub(crate) fn is_harmless_build(err: &BuildError) -> bool {
     }
 }
 
-fn is_harmless(err: &io::Error) -> bool {
+pub(crate) fn is_unsupported(err: &BuildError) -> bool {
+    match err {
+        BuildError::Unsupported(_) => true,
+        BuildError::Io(source) => source.kind() == ErrorKind::Unsupported,
+        _ => false,
+    }
+}
+
+pub(crate) fn is_harmless(err: &io::Error) -> bool {
     let kind = matches!(
         err.kind(),
-        ErrorKind::StorageFull
-            | ErrorKind::QuotaExceeded
-            | ErrorKind::ReadOnlyFilesystem
-            | ErrorKind::Unsupported
+        ErrorKind::StorageFull | ErrorKind::QuotaExceeded | ErrorKind::ReadOnlyFilesystem
     );
     let status = err.get_ref().is_some_and(|err| err.is::<http::Status>());
     kind || status || is_unavailable(err)
@@ -148,7 +165,10 @@ mod tests {
             assert!(harmless(source()), "{}", source());
         }
         assert!(harmless(fetch(ErrorKind::NotFound.into())));
-        assert!(harmless(store(ErrorKind::Unsupported.into())));
+        // Relocation refuses a package so, but in what a cache sent it is just as wrong.
+        assert!(harmless(io::Error::from(ErrorKind::Unsupported)));
+        assert!(!harmless(fetch(ErrorKind::Unsupported.into())));
+        assert!(!harmless(store(ErrorKind::Unsupported.into())));
         assert!(harmless(BuildError::Unsupported("a kind".into())));
 
         for source in [
@@ -174,5 +194,24 @@ mod tests {
         }));
         assert!(!harmless(BuildError::Invalid("offline".into())));
         assert!(!Failure::from(Error::msg("offline")).harmless);
+    }
+
+    #[test]
+    fn why_nothing_is_shared_counts_if_it_was_a_failed_check() {
+        use crate::share::Refused;
+        let full = || Failure::from(io::Error::from(ErrorKind::StorageFull));
+        let wrong = Refused::from(io::Error::new(ErrorKind::InvalidData, "a wrong hash"));
+        let failure = wrong.before(full());
+        assert!(!failure.harmless);
+        let text = failure.to_string();
+        assert!(text.contains("a wrong hash; then: "), "{text}");
+        for refused in [
+            Refused::from(full()),
+            io::Error::from(ErrorKind::Unsupported).into(),
+        ] {
+            let failure = refused.before(full());
+            assert!(failure.harmless);
+            assert_eq!(failure.to_string(), full().to_string());
+        }
     }
 }

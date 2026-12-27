@@ -4899,7 +4899,8 @@ fn a_shell_of_an_earlier_version_opens_when_it_cannot_be_captured_again() {
     assert_eq!(open(), (false, true));
     let runtime = Runtime::open(&fx.root, &format!("devenv-v2:{drv}")).unwrap();
     let mut kept: serde_json::Value = runtime.read().unwrap().unwrap();
-    kept["failed"] = 1.into();
+    assert!(kept["unavailable"].as_u64() > Some(1));
+    kept["unavailable"] = 1.into();
     runtime.publish(&kept).unwrap();
     drop(runtime);
     assert_eq!(open(), (true, false));

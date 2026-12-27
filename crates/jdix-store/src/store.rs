@@ -2678,25 +2678,12 @@ fn open_verified<R: Read>(
         budget,
     };
     let archive = match object.compression {
-        Compression::Zstd => {
-            let transfer = spooled_file(store, transfer, limit)?;
-            let mut decoder = zstd::Decoder::new(transfer)?;
-            decoder.window_log_max(crate::ZSTD_WINDOW_LOG)?;
-            verified_file(store, decoder, size, hash)?
-        }
-        Compression::Xz => {
-            let transfer = spooled_file(store, transfer, limit)?;
-            let decoder = lzma_rust2::XzReader::new_mem_limit(transfer, true, crate::XZ_MEMORY_KIB);
-            verified_file(store, decoder, size, hash)?
-        }
-        Compression::Bzip2 => {
-            // Parallel compressors write several streams one after another.
-            // The decoder needs at most a few MiB.
-            let transfer = spooled_file(store, transfer, limit)?;
-            let decoder = bzip2::read::MultiBzDecoder::new(transfer);
-            verified_file(store, decoder, size, hash)?
-        }
         Compression::None => verified_file(store, transfer, size, hash)?,
+        compression => {
+            let transfer = spooled_file(store, transfer, limit)?;
+            let decoder = crate::decoded::decoded(compression, transfer)?;
+            verified_file(store, decoder, size, hash)?
+        }
     };
     Ok(BufReader::with_capacity(COPY_BUF_LEN, archive))
 }
