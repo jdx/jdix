@@ -591,15 +591,14 @@ fn without_private_paths(flag: &str, directory: &str, private: &str) -> Option<S
     if flag != "-rpath" {
         return (!is_private(directory)).then(|| directory.to_owned());
     }
-    let paths: Vec<_> = directory
-        .split(':')
-        .filter(|path| !is_private(path))
-        .collect();
-    // An empty path is the current directory.
-    match paths.iter().all(|path| path.is_empty()) {
-        true => (!paths.is_empty()).then(|| ".".to_owned()),
-        false => Some(paths.join(":")),
+    if !directory.split(':').any(is_private) {
+        return Some(directory.to_owned());
     }
+    let paths = directory.split(':').filter(|path| !is_private(path));
+    let paths = paths.collect::<Vec<_>>().join(":");
+    // An empty path can be the current directory. If only such ones are left, the flag
+    // goes, so that no program loads a library from there because of it.
+    (!paths.trim_matches(':').is_empty()).then_some(paths)
 }
 
 /// Whether a value names `private` as a path, alone or in a list. Tokens
@@ -767,7 +766,12 @@ mod tests {
             ),
             (
                 "-lz -rpath /build/out: -rpath=:/build/a::/x".to_owned(),
-                "-lz -rpath . -rpath=::/x".to_owned(),
+                "-lz -rpath=::/x".to_owned(),
+            ),
+            // What has no private path stays as it is, also if it is empty.
+            (
+                "-L/build/a -rpath= -rpath=: -rpath : -rpath=/x: -rpath=/build/a::".to_owned(),
+                "-rpath= -rpath=: -rpath : -rpath=/x:".to_owned(),
             ),
             (
                 format!("-Xlinker -rpath={zlib}:/build/a -L/build/out/lib"),

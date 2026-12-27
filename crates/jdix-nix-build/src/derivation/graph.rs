@@ -38,6 +38,9 @@ pub struct BuildCache {
     // including copies superseded by signed objects in the final report.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(crate) recording: Option<Vec<crate::LocalBuild>>,
+    /// The last concurrent run failed, and only as earlier builds are gone.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    only_gone: bool,
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -947,7 +950,11 @@ impl BuildGraph {
             // out of either can look like a bad output, and a caller may
             // delete a build that fails to replay. So only checks that ran
             // one at a time reject a receipt.
-            checked.or_else(|_| {
+            checked.or_else(|error| {
+                if cache.only_gone {
+                    // All that can be checked was fine.
+                    return Err(error);
+                }
                 cache.receipts.clear();
                 // Like the others, this goes on after a build that is gone.
                 let one = Limits { jobs: 1, ..limits };

@@ -524,6 +524,10 @@ impl BuildGraph {
                 }
             }
         });
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            cache.only_gone = queue.only_gone();
+        }
         let nodes = queue.finish()?;
         task.finish();
         Ok(cache.finish(nodes))
@@ -883,6 +887,14 @@ impl<'g> Queue<'g> {
         }
         drop(state);
         self.changed.notify_all();
+    }
+
+    /// Once the work has ended: whether there were failures, and each was an earlier
+    /// build that is gone.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn only_gone(&self) -> bool {
+        let state = lock(&self.state);
+        state.failed.is_some() && !state.stopped
     }
 
     /// Start nothing more.
