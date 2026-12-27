@@ -5,14 +5,14 @@ description: Choose a flake output, run an app, build packages, run checks and u
 
 # Packages, apps and checks
 
-Start with `jdix ls` in a checkout to see what the flake offers on your system. The examples below use names like `server` and `formatter`. Substitute names from your own project.
+Start with `jdix ls` in a checkout to see what the flake offers on your system. The table uses [your first flake](/guides/first-flake). Later examples assume additional outputs such as `server` and `formatter`. Substitute names from your own project.
 
 | Goal | Command | Where jdix looks |
 | --- | --- | --- |
-| Get the files | `jdix build .#server` | [Packages](#building-packages) |
-| Launch the program | `jdix run .#server` | [Apps, then packages](#executing-tools-running-flake-apps) |
-| Run your own command | `jdix x -- make` | [Default dev shell](/guides/dev-shells) |
-| Test the flake | `jdix check` | [Checks](#running-checks) |
+| Get the files | `jdix build .#hello` | [Packages](#building-packages) |
+| Launch the program | `jdix run .#greet` | [Apps, then packages](#executing-tools-running-flake-apps) |
+| Run your own command | `jdix x -- hello --version` | [Default dev shell](/guides/dev-shells) |
+| Test a flake that defines checks | `jdix check` | [Checks](#running-checks) |
 
 Use a project you trust. [Typing a command](/architecture/security#what-counts-as-typed) can record approval for future runs, even if you're only building a package.
 

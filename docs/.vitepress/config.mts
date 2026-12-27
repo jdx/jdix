@@ -86,6 +86,7 @@ export default defineConfig({
         text: "Start here",
         items: [
           { text: "Getting started", link: "/getting-started" },
+          { text: "Your first flake", link: "/guides/first-flake" },
           { text: "Installation", link: "/installation" },
           { text: "Why jdix?", link: "/why-jdix" },
         ],

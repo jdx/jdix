@@ -13,7 +13,7 @@ jdix prepares the environment in a sandbox. The interactive shell, its `shellHoo
 
 ## Interactive development shells
 
-Run `jdix ls` and look under `devShells` for your system. If it lists `default`, open it with the following command. Type `exit` to return to your original shell.
+In [your first flake](/guides/first-flake), `jdix dev -- hello --version` uses the package listed in `mkShell`. For another project, run `jdix ls` and look under `devShells` for your system. If it lists `default`, open it with the following command. Type `exit` to return to your original shell.
 
 ```sh
 jdix dev

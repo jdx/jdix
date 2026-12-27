@@ -4,7 +4,7 @@ import { ref } from "vue";
 const examples = [
   ["Run a tool", "jdix run nixpkgs#jq -- --version", "/getting-started"],
   ["Enter a dev shell", "jdix dev", "/guides/dev-shells"],
-  ["Build a package", "jdix build .#server", "/guides/flakes"],
+  ["Build a package", "jdix build .#hello", "/guides/first-flake"],
   ["Test with mise", "mise exec --flake -- cargo test", "/guides/mise-integration"],
 ];
 const sections = [
@@ -45,7 +45,7 @@ async function copy(command: string) {
     </section>
     <section>
       <h2>Pick a task</h2>
-      <p class="hint">Try jq in any directory. Run the other commands in a project you trust.</p>
+      <p class="hint">Try jq anywhere. For a project you trust, <a href="/getting-started#choose-a-command">choose a command →</a></p>
       <div v-for="[task, command, url] in examples" :key="url" class="example">
         <a :href="url">{{ task }} <span aria-hidden="true">→</span></a>
         <code>{{ command }}</code>
@@ -113,6 +113,7 @@ span, button:hover, nav a:hover, .example a:hover { color: var(--accent); }
 .actions span { color: inherit; margin-left: 10px; }
 .actions a:hover { box-shadow: 0 0 0 4px var(--vp-c-brand-soft); }
 h2 { font-size: 32px; line-height: 1.25; letter-spacing: -.04em; }
+.hint a { color: var(--accent); text-decoration: underline; text-underline-offset: 3px; }
 .hint { margin: 8px 0 22px; }
 .example {
   grid-template-columns: 30% 1fr auto;

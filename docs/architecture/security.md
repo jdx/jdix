@@ -7,6 +7,20 @@ description: Find out which commands save trust, when project code runs and how 
 
 A valid package signature tells you who signed the package. It doesn't tell you whether to run a project's code. Review the flake and its inputs before opening a shell, running an app or loading environment variables.
 
+<figure class="diagram">
+  <figcaption>What runs when you enter a dev shell?</figcaption>
+  <div class="step boundary"><b>Inside the build sandbox</b>Prepare dependencies and capture the shell environment.</div>
+  <div class="crossing">↓ Apply the environment</div>
+  <div class="step"><b>On your machine, as your user</b>
+    <div class="branch">
+      <div>Project hook<br>Can run at startup</div>
+      <div>Programs on PATH<br>Can run by name</div>
+    </div>
+  </div>
+</figure>
+
+With `jdix dev --no-hook` the hook stays off. Your shell can still find a project's programs on `PATH`. [Project approval](#one-answer-for-each-project) and [trusting a cache signer](#caches-of-a-project) are separate decisions.
+
 | Decision | Where to check |
 | --- | --- |
 | Will this command remember my approval? | [Project trust](#one-answer-for-each-project) and [direct terminal commands](#what-counts-as-typed) |

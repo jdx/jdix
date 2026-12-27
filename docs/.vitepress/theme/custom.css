@@ -170,3 +170,85 @@ summary:focus-visible {
   padding-inline: 10px;
   margin-inline: -10px;
 }
+
+/* Keep diagrams selectable, readable at high zoom and in the text edition. */
+.vp-doc .diagram {
+  margin: 24px 0;
+  padding: 20px;
+  background: var(--vp-c-bg-soft);
+  border: 1px solid var(--vp-c-divider);
+  border-radius: 12px;
+  text-align: center;
+  font-size: 15px;
+  line-height: 1.5;
+}
+
+.diagram figcaption {
+  font: 600 18px/1.4 var(--jdix-display);
+  margin-bottom: 16px;
+}
+
+.diagram .branch {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 170px), 1fr));
+  gap: 12px;
+}
+
+.diagram .step {
+  padding: 12px;
+  background: var(--vp-c-bg);
+  border: 1px solid var(--vp-c-divider);
+  border-radius: 8px;
+}
+
+.diagram .step b {
+  display: block;
+  color: var(--vp-c-brand-1);
+}
+
+.diagram .arrow {
+  color: var(--vp-c-brand-1);
+  font-size: 22px;
+  line-height: 32px;
+}
+
+.diagram .bytes {
+  display: grid;
+  grid-template-columns: 1fr 4fr 1fr;
+  margin-top: 8px;
+  font-family: var(--vp-font-family-mono);
+  font-size: 13px;
+  background: repeating-linear-gradient(90deg, var(--vp-c-divider) 0 1px, transparent 1px calc(100% / 24));
+}
+
+.diagram .bytes span {
+  border-block: 1px solid var(--vp-c-divider);
+  padding-block: 10px;
+  background: var(--vp-c-brand-soft);
+  color: var(--vp-c-brand-1);
+}
+
+.diagram .bytes span:nth-child(2) {
+  border-inline: 2px solid var(--vp-c-brand-1);
+  background: var(--vp-c-bg);
+  overflow-wrap: anywhere;
+}
+
+.diagram .boundary {
+  border: 2px dashed var(--vp-c-brand-1);
+}
+
+.diagram .crossing {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 16px 0;
+  font-weight: 600;
+}
+
+.diagram .crossing::before,
+.diagram .crossing::after {
+  content: "";
+  flex: 1;
+  border-top: 1px solid var(--vp-c-divider);
+}
