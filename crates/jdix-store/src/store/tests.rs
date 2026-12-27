@@ -2781,3 +2781,94 @@ fn a_verified_nar_file_installs_like_its_bytes() {
     );
     assert!(empty());
 }
+
+/// An object with a link at `place` and nothing else.
+fn placed(place: &str, target: &str) -> Vec<u8> {
+    let names: Vec<_> = place.split('/').collect();
+    let mut tokens = vec![];
+    for name in &names {
+        tokens.extend(["(", "type", "directory", "entry", "(", "name", name, "node"]);
+    }
+    tokens.extend(["(", "type", "symlink", "target", target, ")"]);
+    tokens.extend([")"].repeat(2 * names.len()));
+    nar(&tokens)
+}
+
+#[test]
+fn fhs_links_are_kept_only_in_their_place() {
+    const FHS: [(&str, &str); 9] = [
+        ("bin", "/usr/bin"),
+        ("sbin", "/usr/sbin"),
+        ("lib", "/usr/lib"),
+        ("lib32", "/usr/lib32"),
+        ("lib64", "/usr/lib64"),
+        ("libexec", "/usr/libexec"),
+        ("usr/lib", "/usr/lib64"),
+        ("usr/lib", "/usr/lib32"),
+        ("usr/lib64/ld-linux.so.2", "/usr/lib32/ld-linux.so.2"),
+    ];
+    const NEAR_MISSES: [(&str, &str); 14] = [
+        ("bin", "/usr/sbin"),
+        ("bin", "/usr/bin/"),
+        ("bin", "/usr//bin"),
+        ("bin", "/usr/bin/env"),
+        ("bin", "/bin"),
+        ("bin", "../../../usr/bin"),
+        ("lib", "/usr/lib64"),
+        ("lib64", "/usr/lib"),
+        ("share", "/usr/share"),
+        ("share/bin", "/usr/bin"),
+        ("usr/bin", "/usr/bin"),
+        ("usr/lib", "/usr/lib"),
+        ("usr/lib64", "/usr/lib64"),
+        ("usr/lib/ld-linux.so.2", "/usr/lib32/ld-linux.so.2"),
+    ];
+    let install = |bytes: &[u8], store: &Path| Cache::new(bytes, bytes).install(store);
+    for (place, target) in FHS {
+        let temp = tempfile::tempdir().unwrap();
+        let store = temp.path().join("store");
+        let bytes = placed(place, target);
+        let installed = install(&bytes, &store).unwrap();
+        let link = installed[0].path.join(place);
+        assert_eq!(fs::read_link(&link).unwrap().as_os_str(), target);
+        // Verified again from the disk, with the same NAR hash.
+        assert_eq!(install(&bytes, &store).unwrap(), installed);
+        // Another spelling on the disk is damage.
+        let folder = link.parent().unwrap();
+        fs::set_permissions(folder, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::remove_file(&link).unwrap();
+        symlink(format!("{target}/"), &link).unwrap();
+        nar::normalize_mtime(&link).unwrap();
+        nar::normalize_mtime(folder).unwrap();
+        fs::set_permissions(folder, fs::Permissions::from_mode(0o555)).unwrap();
+        assert!(install(&bytes, &store).is_err(), "{place}");
+    }
+    for (place, target) in NEAR_MISSES {
+        let temp = tempfile::tempdir().unwrap();
+        let store = temp.path().join("store");
+        let result = install(&placed(place, target), &store);
+        assert!(result.is_err(), "{place} -> {target}");
+        assert!(!store.join(NAME).exists());
+    }
+    // Never as the object itself.
+    let bytes = nar(&["(", "type", "symlink", "target", "/usr/bin", ")"]);
+    let temp = tempfile::tempdir().unwrap();
+    assert!(install(&bytes, &temp.path().join("store")).is_err());
+}
+
+/// A link to a file through such a folder would lead to the user's computer.
+#[test]
+fn no_object_links_through_the_fhs_link_of_a_dependency() {
+    for (place, target) in [("bin", "/usr/bin"), ("usr/lib", "/usr/lib64")] {
+        let temp = tempfile::tempdir().unwrap();
+        let store = temp.path().join("store");
+        let bytes = placed(place, target);
+        let dep = Cache::signed(DEP, "", &bytes, &bytes);
+        let through = format!("{DEP}/{place}/env");
+        let result = install_link(&store, &dep, &through, DEP);
+        assert!(result.is_err(), "{place}");
+        assert!(!store.join(NAME).exists());
+        // The package itself can be named.
+        assert!(install_link(&store, &dep, DEP, DEP).is_ok(), "{place}");
+    }
+}

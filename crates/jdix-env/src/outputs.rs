@@ -18,7 +18,8 @@ use std::path::{Path, PathBuf};
 /// lookup. Use [`crate::activation`] and [`crate::build_flags`] on the result.
 ///
 /// Missing roots and directory links that resolve outside their output are
-/// errors. Links to files and dangling links are ignored. Callers remain
+/// errors. Links to files and dangling links are ignored, as are the links to
+/// `/usr` of nixpkgs' `buildFHSEnv` ([`jdix_core::is_fhs_link`]). Callers remain
 /// responsible for verifying the installed contents.
 pub fn from_output_roots(
     roots: impl IntoIterator<Item = impl AsRef<Path>>,
@@ -68,11 +69,16 @@ fn discover(
         if !seen.insert(root.clone()) {
             continue;
         }
+        // Links to the user's `/usr/lib` and `/usr/lib64`: not the output's.
+        let foreign = |name| jdix_core::is_fhs_directory_link(&root, name);
         if let Some(include) = directory(&root, closure, &root.join("include"))? {
             env.include_dirs.push(include);
         }
         let mut cmake = false;
         for name in ["lib", "lib64", "share"] {
+            if foreign(name) {
+                continue;
+            }
             let Some(base) = directory(&root, closure, &root.join(name))? else {
                 continue;
             };

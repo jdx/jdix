@@ -153,3 +153,40 @@ fn closure_links_resolve_only_into_listed_objects() {
     );
     assert!(from_closure_roots([&output], [Path::new("relative")]).is_err());
 }
+
+// nixpkgs' `buildFHSEnv` links to the folders in `/usr`, which are the user's.
+#[cfg(unix)]
+#[test]
+fn fhs_links_are_no_search_directories() {
+    use std::os::unix::fs::symlink;
+    let temp = tempfile::tempdir().unwrap();
+    let output = temp.path().canonicalize().unwrap().join("output");
+    fs::create_dir_all(output.join("include")).unwrap();
+    fs::create_dir(output.join("usr")).unwrap();
+    symlink("/usr/lib64", output.join("usr/lib")).unwrap();
+    for (lib, lib64) in [
+        ("/usr/lib", "/usr/lib64"),
+        // Also by way of another link in the package.
+        ("/usr/lib", "lib"),
+        ("usr/lib", "/usr/lib64"),
+    ] {
+        symlink(lib, output.join("lib")).unwrap();
+        symlink(lib64, output.join("lib64")).unwrap();
+        for package in [
+            from_output_roots([&output]).unwrap(),
+            from_closure_roots([&output], [&output]).unwrap(),
+        ] {
+            let include_dirs = vec![output.join("include")];
+            let expected = PackageEnvironment {
+                include_dirs,
+                ..Default::default()
+            };
+            assert_eq!(package, expected, "{lib} {lib64}");
+        }
+        fs::remove_file(output.join("lib")).unwrap();
+        fs::remove_file(output.join("lib64")).unwrap();
+    }
+    // Any other folder of the system is still an error.
+    symlink("/usr", output.join("lib")).unwrap();
+    assert!(from_output_roots([&output]).is_err());
+}

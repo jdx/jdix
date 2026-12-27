@@ -228,18 +228,19 @@ impl DevShellPlan {
                     ));
                 }
                 let hook = env_hook.or(top_hook);
-                let has_stripped_env = attrs
-                    .get("env")
-                    .and_then(|v| v.as_object())
-                    .is_some_and(|m| m.contains_key("shellHook") || m.contains_key("HOME"));
-                if attrs.contains_key("shellHook") || attrs.contains_key("HOME") || has_stripped_env
-                {
+                // The shell has its own values for these. A script that reads the
+                // attributes would replace them.
+                let own = ["shellHook", "HOME", "TMPDIR", "TMP", "TEMP", "TEMPDIR"];
+                let env = attrs.get("env").and_then(|v| v.as_object());
+                if (own.iter()).any(|name| {
+                    attrs.contains_key(*name) || env.is_some_and(|m| m.contains_key(*name))
+                }) {
                     let mut filtered = attrs.clone();
-                    filtered.remove("shellHook");
-                    filtered.remove("HOME");
-                    if let Some(env_map) = filtered.get_mut("env").and_then(|v| v.as_object_mut()) {
-                        env_map.remove("shellHook");
-                        env_map.remove("HOME");
+                    for name in own {
+                        filtered.remove(name);
+                        if let Some(env) = filtered.get_mut("env").and_then(|v| v.as_object_mut()) {
+                            env.remove(name);
+                        }
                     }
                     plan.replace_attributes(filtered);
                 }
@@ -384,7 +385,15 @@ impl DevShellPlan {
                     check_structured_shell_key(name)?;
                     if matches!(
                         name.as_str(),
-                        "shellHook" | "HOME" | "env" | "stdenv" | "outputs"
+                        "shellHook"
+                            | "HOME"
+                            | "env"
+                            | "stdenv"
+                            | "outputs"
+                            | "TMPDIR"
+                            | "TMP"
+                            | "TEMP"
+                            | "TEMPDIR"
                     ) {
                         return Err(Unsupported(format!(
                             "{} named {name}",
@@ -1124,10 +1133,6 @@ fn check_structured_shell_key(key: &str) -> Result<(), BuildError> {
             | "NIX_LOG_FD"
             | "PWD"
             | "TERM"
-            | "TMPDIR"
-            | "TMP"
-            | "TEMP"
-            | "TEMPDIR"
     ) {
         return Err(Unsupported(key.to_owned()));
     }

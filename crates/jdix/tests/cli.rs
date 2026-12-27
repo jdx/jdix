@@ -2930,6 +2930,108 @@ fn native_run_and_x() {
     );
 }
 
+// nixpkgs' `buildFHSEnv` links `bin` to `/usr/bin`. Such a package has no programs.
+#[test]
+fn a_bin_folder_that_links_to_usr_bin_stays_out_of_path() {
+    let fx = Fixture::new();
+    let tree = Node::Dir(vec![("bin", Node::Link("/usr/bin"))]);
+    fx.publish("hello", &tree, &fx.trusted);
+    fx.publish("fail", &fail_tree(), &fx.trusted);
+    let path = |installables: &[&str], old: &str| {
+        let mut command = fx.jdix();
+        command.arg("x").args(installables).env("PATH", old);
+        let out = command
+            .args(["--", "/bin/sh", "-c", "echo \"$PATH\""])
+            .output();
+        let out = out.unwrap();
+        assert_success(&out);
+        stdout(&out).trim_end().to_owned()
+    };
+    // Not an empty entry either, which is the current directory.
+    assert_eq!(path(&[".#hello"], "/some:/where"), "/some:/where");
+    let both = path(&[".#hello", ".#fail"], "/some");
+    let (own, rest) = both.split_once(':').unwrap();
+    assert!(own.ends_with("/bin") && rest == "/some", "{both}");
+    assert!(fs::read_link(own).is_err(), "{both}");
+    // `/usr/bin/sh` isn't the package's, so the user's `PATH` decides.
+    let own = fx.base.join("own");
+    fs::create_dir(&own).unwrap();
+    fs::write(own.join("sh"), "#!/bin/sh\necho \"$@\"\n").unwrap();
+    let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+    fs::set_permissions(own.join("sh"), mode).unwrap();
+    let mut command = fx.jdix();
+    command.args(["x", ".#hello", "--", "sh", "mine"]);
+    let out = command.env("PATH", &own).output().unwrap();
+    assert_success(&out);
+    assert_eq!(stdout(&out), "mine\n");
+    // Nor does `run` start the user's program of that name.
+    let out = fx.jdix().args(["run", ".#hello"]).output().unwrap();
+    assert!(!out.status.success() && stdout(&out).is_empty());
+    let reason = "the package's bin leads to /usr, and jdix starts nothing from there";
+    assert!(stderr(&out).contains(reason), "{}", stderr(&out));
+
+    // Without any folder there is no `PATH`: an empty one is the current directory.
+    let script = "#!/bin/sh\necho planted\n";
+    fs::write(fx.flake.join("planted"), script).unwrap();
+    let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+    fs::set_permissions(fx.flake.join("planted"), mode).unwrap();
+    for old in [None, Some("")] {
+        for verb in [&["x"][..], &["nix", "shell"]] {
+            let start = |shell: Option<&str>, command: &[&str]| {
+                let mut jdix = fx.jdix();
+                jdix.args(verb).arg(".#hello").args(command);
+                jdix.env_remove("PATH").env_remove("SHELL");
+                jdix.envs(old.map(|old| ("PATH", old)));
+                jdix.envs(shell.map(|shell| ("SHELL", shell)));
+                jdix.output().unwrap()
+            };
+            let end = if verb[0] == "x" { "--" } else { "-c" };
+            let out = start(None, &[end, "planted"]);
+            assert_eq!(stdout(&out), "", "{old:?} {verb:?}");
+            let reason = "unable to execute 'planted': no package has this program, and PATH";
+            assert!(stderr(&out).contains(reason), "{}", stderr(&out));
+            let print = &[end, "/usr/bin/env"];
+            let out = start(None, print);
+            assert_success(&out);
+            assert!(!stdout(&out).contains("PATH="), "{}", stdout(&out));
+            // The user's shell, which `x` doesn't start.
+            if verb[0] == "nix" {
+                let out = start(Some("/usr/bin/env"), &[]);
+                assert_success(&out);
+                assert!(!stdout(&out).contains("PATH="), "{}", stdout(&out));
+                let out = start(None, &[]);
+                assert!(stderr(&out).contains("unable to execute 'bash': no package"));
+            }
+        }
+    }
+}
+
+// The same by way of another folder.
+#[test]
+fn a_bin_folder_that_leads_to_another_folder_of_usr_stays_out_of_path() {
+    for (folder, target) in [
+        ("lib", "/usr/lib"),
+        ("libexec", "/usr/libexec"),
+        ("sbin", "/usr/sbin"),
+    ] {
+        if !Path::new(target).is_dir() {
+            continue;
+        }
+        let fx = Fixture::new();
+        let tree = Node::Dir(vec![
+            ("bin", Node::Link(folder)),
+            (folder, Node::Link(target)),
+        ]);
+        fx.publish("hello", &tree, &fx.trusted);
+        let mut command = fx.jdix();
+        command.env("PATH", "/some:/where");
+        command.args(["x", ".#hello", "--", "/bin/sh", "-c", "echo \"$PATH\""]);
+        let out = command.output().unwrap();
+        assert_success(&out);
+        assert_eq!(stdout(&out), "/some:/where\n", "{target}");
+    }
+}
+
 // A package may link to `/var/lib/cups`. What the host has there isn't the
 // package's, so no command that names the package runs it.
 #[test]

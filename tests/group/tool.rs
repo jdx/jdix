@@ -292,6 +292,25 @@ fn a_guessed_program_that_is_missing_does_not_fail_the_install() {
         let error = install_nar("single", bytes).unwrap_err().to_string();
         assert!(error.contains(reason), "{error}");
     }
+    // nixpkgs' `buildFHSEnv` links the folder to that of the user.
+    let tokens = [
+        "nix-archive-1",
+        "(",
+        "type",
+        "directory",
+        "entry",
+        "(",
+        "name",
+        "bin",
+    ];
+    let link = [
+        "node", "(", "type", "symlink", "target", "/usr/bin", ")", ")", ")",
+    ];
+    let tokens: Vec<_> = tokens.iter().chain(&link).map(|s| s.as_bytes()).collect();
+    for attr in ["single", "nested.demo"] {
+        let error = install_nar(attr, nar_tokens(&tokens)).unwrap_err();
+        assert!(error.to_string().contains("has no programs"), "{error}");
+    }
     // The package declares this one.
     let error = install("nested.demo", &[("bin/psql", "inert")], true).unwrap_err();
     assert!(

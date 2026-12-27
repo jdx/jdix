@@ -265,9 +265,17 @@ A package can have links to files of your system. A normal install of a signed p
 
 `/etc/environment` can also be the target of a relative link that leads there from `/nix/store`.
 
-The list was made for certain packages, such as BlueZ for `/etc/bluetooth`, but it holds for every package. `jdix` keeps such a link as it is and never follows it. A program that you run can follow it, and then reads the file of your system, if there is one. The normal install refuses a package with any other link out of the store, and a build whose output has one fails.
+These links count only at one place in the package, because nixpkgs' `buildFHSEnv` makes them there:
 
-Signed packages that `jdix` downloads unchanged, to build with them or to run them, keep every link inside them as it was signed, also one that isn't on the list. The same goes for packages in `/nix/store`. `jdix` doesn't follow these links when it checks such a package either. When it copies a package into a private directory with new paths, it accepts the list and any path below `/etc` and `/run`, and refuses other links out of the store.
+- `bin`, `sbin`, `lib`, `lib32`, `lib64` and `libexec` at the top of the package, each to the folder of the same name in `/usr`
+- `usr/lib`, to `/usr/lib64` or `/usr/lib32`
+- `usr/lib64/ld-linux.so.2`, to `/usr/lib32/ld-linux.so.2`
+
+Both lists were made for certain packages, such as BlueZ for `/etc/bluetooth`, but they hold for every package. `jdix` keeps such a link as it is and never follows it. A program that you run can follow it, and then reads the file of your system, if there is one. The normal install refuses a package with any other link out of the store, and a build whose output has one fails.
+
+Signed packages that `jdix` downloads unchanged, to build with them or to run them, keep every link inside them as it was signed, also one that isn't on the lists. The same goes for packages in `/nix/store`. `jdix` doesn't follow these links when it checks such a package either. When it copies a package into a private directory with new paths, it accepts the lists and any path below `/etc` and `/run`, and refuses other links out of the store.
+
+A package whose `bin` is a link to `/usr/bin` has no programs for `jdix`: the folder doesn't go into the `PATH` of `jdix x` and `jdix nix shell`, and `jdix run` starts nothing from it. In the same way, its `lib` or `lib64` is no folder with libraries. The packages that `buildFHSEnv` makes for you to run have a real `bin`, and only a package inside them has these links. Their start script puts that package's own `/usr` in place first.
 
 ### Finished downloads
 
