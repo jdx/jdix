@@ -1520,6 +1520,9 @@ mod tests {
             "/run/opengl-driver/share/egl/egl_external_platform.d/",
             "/etc/environment",
             CLIMBING,
+            "/etc/bluetooth/input.conf",
+            "/etc/bluetooth/main.conf",
+            "/etc/bluetooth/network.conf",
         ] {
             let root = tmp.path().join("out");
             fs::create_dir(&root).unwrap();
@@ -1602,6 +1605,12 @@ mod tests {
             "./../../../etc/environment",
             "../../../etc/./environment",
             "../../../etc/passwd",
+            "/etc/bluetooth",
+            "/etc/bluetooth/",
+            "/etc/bluetooth/main.conf/",
+            "/etc/bluetooth/../bluetooth/main.conf",
+            "/etc/bluetooth/mesh.conf",
+            "../../../etc/bluetooth/main.conf",
         ] {
             let link = root.join("link");
             symlink(target, &link).unwrap();

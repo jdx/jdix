@@ -1105,6 +1105,12 @@ fn only_the_links_nixos_makes_may_leave_the_store() {
         "/etc/environment/",
         "/etc//environment",
         "/etc/environment.d",
+        "/etc/bluetooth",
+        "/etc/bluetooth/",
+        "/etc/bluetooth/main.conf/",
+        "/etc/bluetooth/../bluetooth/main.conf",
+        "/etc/bluetooth/mesh.conf",
+        "../../../etc/bluetooth/main.conf",
         "/etc",
         "../etc/environment",
         "../../etc/environment",
@@ -1135,6 +1141,9 @@ fn only_the_links_nixos_makes_may_leave_the_store() {
         "/run/opengl-driver/share/egl/egl_external_platform.d/",
         "/etc/environment",
         "../../../etc/environment",
+        "/etc/bluetooth/input.conf",
+        "/etc/bluetooth/main.conf",
+        "/etc/bluetooth/network.conf",
     ] {
         let temp = tempfile::tempdir().unwrap();
         let store = temp.path().join("store");
@@ -1159,6 +1168,8 @@ fn only_the_links_nixos_makes_may_leave_the_store() {
         ("/var/lib/cups", true),
         ("/etc/environment", false),
         ("/etc/environment", true),
+        ("/etc/bluetooth/main.conf", false),
+        ("/etc/bluetooth/main.conf", true),
         ("../../etc/environment", false),
         ("../../etc/environment", true),
         ("/run/systemd/resolve/stub-resolv.conf", false),
