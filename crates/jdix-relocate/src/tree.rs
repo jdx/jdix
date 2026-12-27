@@ -1194,7 +1194,12 @@ fn rewrite_whole(
             same.then(|| read_file(path, meta.len()).ok()).flatten()
         });
         let existing = existing.as_deref();
+        // A file made for it can be both. The change would leave the archive's checksums.
+        let archive = binary::archive_in(data)?;
         if let Some(changed) = binary::rdb::rewrite(data, &index, source, paths, existing, work)? {
+            if let (true, Some(kind)) = (changed, archive) {
+                return Err(binary::stale_archive(kind));
+            }
             report.archives_changed += usize::from(changed);
             return Ok(binary::Rewritten::changed(changed));
         }

@@ -1,6 +1,6 @@
 use super::existing::{check_reuse, supports_reuse};
-use super::{Path, Report, StoreObject, fs, input, private, relocate};
-use crate::binary::rdb;
+use super::{Path, Report, StoreObject, fs, input, private, relocate, then_zip};
+use crate::binary::{self, rdb};
 use crate::paths::Paths;
 use crate::tree::without_sync;
 use crate::verify_relocated;
@@ -768,6 +768,52 @@ fn large_records_are_only_searched() {
     let one = record(contents.len(), &[&zlib(&contents)]);
     let (rdb, rdx) = database(&vec![one; 5], 1);
     refused(&rdb, &rdx, "in more than 256 MiB of an R database");
+}
+
+#[test]
+fn stored_records_have_the_same_limits() {
+    let [_, which, _] = objects();
+    let path = which.store_path.as_bytes();
+    let foreign = which.store_path.replace('0', "1");
+    let stored = |len: usize, path: &[u8]| {
+        let rest = vec![b' '; len - path.len()];
+        record(len, &[b"0", path, &rest])
+    };
+    let small = record(path.len(), &[b"0", path]);
+    let (rdb, rdx) = database(&[small.clone(), stored(64 << 20, path)], 2);
+    let (new, report) = relocated(&rdb, Some(&rdx)).unwrap();
+    let place = report.objects[1].path.to_str().unwrap().as_bytes();
+    let expected = [record(place.len(), &[b"0", place]), stored(64 << 20, place)];
+    assert!(new == expected.concat());
+    let (rdb, rdx) = database(&[small.clone(), stored((64 << 20) + 1, path)], 2);
+    refused(&rdb, &rdx, "in more than 64 MiB of an R database");
+    let (rdb, rdx) = database(&vec![stored(60 << 20, path); 5], 2);
+    refused(&rdb, &rdx, "in more than 256 MiB of an R database");
+    // One of another object leads nowhere either way.
+    let large = stored((64 << 20) + 1, foreign.as_bytes());
+    let (rdb, rdx) = database(&[small.clone(), large.clone()], 2);
+    let (new, _) = relocated(&rdb, Some(&rdx)).unwrap();
+    assert!(new[small.len()..] == large && new[..small.len()] != small);
+}
+
+/// The change would leave the checksums of the archive wrong.
+#[test]
+fn refuses_a_database_that_is_also_an_archive() {
+    let [_, which, _] = objects();
+    let path = which.store_path.as_bytes();
+    let database = |first: Vec<u8>| {
+        let zip = then_zip(b"unchanged".to_vec());
+        database(&[first, record(zip.len(), &[b"0", &zip])], 2)
+    };
+    let (rdb, rdx) = database(record(path.len(), &[b"0", path]));
+    assert_eq!(binary::archive_in(&rdb).unwrap(), Some("ZIP"));
+    refused(
+        &rdb,
+        &rdx,
+        "a ZIP archive, whose checksums the change would leave stale",
+    );
+    let (rdb, rdx) = database(record(9, &[b"0", b"unchanged"]));
+    assert_eq!(relocated(&rdb, Some(&rdx)).unwrap().0, rdb);
 }
 
 /// Its contents would add up to too much memory over all threads.

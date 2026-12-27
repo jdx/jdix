@@ -407,6 +407,39 @@ struct Found {
     closure: bool,
 }
 
+impl Found {
+    /// What is in `bytes`, not compressed.
+    fn visible(bytes: &[u8], paths: &Paths) -> Self {
+        let mut found = Self::default();
+        for path in references(bytes) {
+            found.any = true;
+            found.closure |= in_closure(std::str::from_utf8(&bytes[path]).unwrap(), paths);
+        }
+        found
+    }
+}
+
+/// Whether a record with `len` bytes of contents and the paths in `found` can
+/// change too, after others with `total`. If not, it stays as it is, which is
+/// an error for a path of the closure.
+fn has_room(found: Found, len: usize, total: &mut usize) -> io::Result<bool> {
+    let limit = if len > CONTENTS_LIMIT {
+        CONTENTS_LIMIT
+    } else if *total + len > CHANGED_LIMIT {
+        CHANGED_LIMIT
+    } else {
+        *total += len;
+        return Ok(true);
+    };
+    if !found.closure {
+        return Ok(false);
+    }
+    Err(unsupported(format!(
+        "store references in more than {} MiB of an R database",
+        limit >> 20
+    )))
+}
+
 /// Rewrite the store paths in the records of the database `bytes`, which
 /// belongs to the object `own`, at the same length. `None` if it is no
 /// database that R wrote. Otherwise, whether it changed.
@@ -472,7 +505,11 @@ pub(crate) fn rewrite(
                 b'2' | b'Z' => continue,
                 // Not compressed, as that would have made it longer.
                 b'0' => {
-                    stored |= paths.rewrite(&mut bytes[start..record.end])?;
+                    let data = &mut bytes[start..record.end];
+                    let found = Found::visible(data, paths);
+                    if found.any && has_room(found, data.len(), &mut total)? {
+                        stored |= paths.rewrite(data)?;
+                    }
                     continue;
                 }
                 _ => return Err(unsupported("unknown record in an R database")),
@@ -484,21 +521,10 @@ pub(crate) fn rewrite(
             check_rest(&data[used..])?;
             continue;
         }
-        if len > CONTENTS_LIMIT || total + len > CHANGED_LIMIT {
-            if !found.closure {
-                check_rest(&data[used..])?;
-                continue;
-            }
-            return Err(unsupported(format!(
-                "store references in more than {} MiB of an R database",
-                if len > CONTENTS_LIMIT {
-                    CONTENTS_LIMIT
-                } else {
-                    CHANGED_LIMIT
-                } >> 20
-            )));
+        if !has_room(found, len, &mut total)? {
+            check_rest(&data[used..])?;
+            continue;
         }
-        total += len;
         if total > SMALL && alone.is_none() {
             alone = Some(LARGE.lock().unwrap_or_else(PoisonError::into_inner));
         }
@@ -597,7 +623,7 @@ fn search(bytes: &[u8], paths: &Paths) -> io::Result<Option<bool>> {
                 return match streams(bytes, paths, &mut 0)? {
                     // Nothing in it looks like a database.
                     Streams::None => Ok(None),
-                    Streams::Others if !visible(bytes, paths) => Ok(Some(false)),
+                    Streams::Others if !Found::visible(bytes, paths).closure => Ok(Some(false)),
                     Streams::Others | Streams::Closure => Err(unknown()),
                 };
             }
@@ -605,11 +631,6 @@ fn search(bytes: &[u8], paths: &Paths) -> io::Result<Option<bool>> {
         }
     }
     Ok(Some(false))
-}
-
-/// Whether a store path of the closure is in `bytes`, not compressed.
-fn visible(bytes: &[u8], paths: &Paths) -> bool {
-    references(bytes).any(|path| in_closure(std::str::from_utf8(&bytes[path]).unwrap(), paths))
 }
 
 /// The zlib streams in some data.
