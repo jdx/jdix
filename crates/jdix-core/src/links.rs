@@ -131,6 +131,17 @@ pub fn is_fhs_link_at(path: &Path, depth: usize, target: &Path) -> bool {
     names.len() == depth && is_fhs_link(&names.join(&b'/'), target.as_os_str().as_encoded_bytes())
 }
 
+/// The part of the absolute path `target` below `root`, also if the two are written in
+/// another way because a folder above the object is a link.
+fn below<'a>(root: &Path, target: &'a Path) -> Option<&'a Path> {
+    if let Ok(inside) = target.strip_prefix(root) {
+        return Some(inside);
+    }
+    let real = root.canonicalize().ok()?;
+    let own = |path: &&Path| path.canonicalize().is_ok_and(|path| path == real);
+    target.strip_prefix(target.ancestors().find(own)?).ok()
+}
+
 /// Whether the folder `name` at the top of the installed object `root` is a link that
 /// [is_fhs_link] describes, or leads to one by way of other links in the object, such as
 /// `lib64` to `lib` to `/usr/lib`. The object then has no such folder: what is there
@@ -158,7 +169,7 @@ pub fn is_fhs_directory_link(root: &Path, name: &str) -> bool {
         }
         links += 1;
         let inside = if target.is_absolute() {
-            target.strip_prefix(root).ok()
+            below(root, &target)
         } else {
             Some(target.as_path())
         };
@@ -313,6 +324,15 @@ mod tests {
         ] {
             link(target, place);
             assert!(!is_fhs_directory_link(&root, place), "{place}");
+        }
+        // An absolute link inside the object, when a folder above it is a link.
+        let alias = dir.path().join("alias");
+        std::os::unix::fs::symlink(dir.path(), &alias).unwrap();
+        for (place, installed) in [("k", alias.join("object")), ("l", root.clone())] {
+            link(installed.join("usr/lib").to_str().unwrap(), place);
+            for root in [&root, &alias.join("object"), &root.canonicalize().unwrap()] {
+                assert!(is_fhs_directory_link(root, place), "{place} {root:?}");
+            }
         }
     }
 

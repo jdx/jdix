@@ -127,7 +127,7 @@ impl<'a> AppProgram<'a> {
             && jdix_core::is_fhs_directory_link(&root.path, folder)
         {
             return Err(Invalid(format!(
-                "the package's {folder} is a link to /usr/{folder}, and jdix starts nothing from there"
+                "the package's {folder} leads to /usr, and jdix starts nothing from there"
             )));
         }
         let mut path = root.path.clone();

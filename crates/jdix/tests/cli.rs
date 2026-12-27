@@ -2967,7 +2967,7 @@ fn a_bin_folder_that_links_to_usr_bin_stays_out_of_path() {
     // Nor does `run` start the user's program of that name.
     let out = fx.jdix().args(["run", ".#hello"]).output().unwrap();
     assert!(!out.status.success() && stdout(&out).is_empty());
-    let reason = "the package's bin is a link to /usr/bin, and jdix starts nothing from there";
+    let reason = "the package's bin leads to /usr, and jdix starts nothing from there";
     assert!(stderr(&out).contains(reason), "{}", stderr(&out));
 
     // Without any folder there is no `PATH`: an empty one is the current directory.
