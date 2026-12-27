@@ -11,6 +11,7 @@ use std::io::Write;
 use std::path::PathBuf;
 
 mod arguments;
+mod converted;
 mod immutable_links;
 mod kept;
 mod kept_overrides;

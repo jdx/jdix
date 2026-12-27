@@ -68,6 +68,10 @@
 pub mod activation;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod capture_cache;
+// Shared with jdix-flake, no public API.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[doc(hidden)]
+pub mod checkout;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod closure;
 mod derivation;

@@ -1,12 +1,15 @@
 //! Snapshot a local flake. A Git worktree contributes only the files in its
 //! index, as upstream does, and the snapshot is bound to HEAD only when the
-//! worktree is clean ([crate::worktree]). The index is read with gix in isolated
+//! worktree is clean ([checkout]). The index is read with gix in isolated
 //! mode: no Git configuration, filters, hooks or `git` executable.
 use crate::flakeref::{FlakeRef, percent_decode};
 use crate::{Error, Reporter, Result};
+use gix::index::entry::Flags;
 use jdix_core::{git_error, redact};
 use jdix_nix_build::LocalFlake;
-use std::collections::BTreeSet;
+use jdix_nix_build::checkout::{self, Folders, Found};
+use jdix_store::source::Entry;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug)]
@@ -746,6 +749,7 @@ fn open_git(
     }
     let mut tracked = BTreeSet::new();
     let mut gitlinks = BTreeSet::new();
+    let mut folders = Folders::default();
     for entry in index.entries() {
         let bytes: &[u8] = entry.path(&index).as_ref();
         let relative = Path::new(
@@ -761,7 +765,11 @@ fn open_git(
         if gitlink {
             gitlinks.insert(relative.to_owned());
         }
-        if kind.is_some_and(|k| gitlink || k.is_file() || k.is_symlink()) {
+        // As in Nix, a link in place of a folder with tracked files isn't tracked itself,
+        // unless Git was told to assume that nothing changed.
+        let assumed = entry.flags.contains(Flags::ASSUME_VALID);
+        let present = kind.is_some_and(|k| gitlink || k.is_file() || k.is_symlink());
+        if present && (gitlink || assumed || folders.are_real(root, relative)) {
             tracked.extend(relative.ancestors().map(Path::to_owned));
         }
     }
@@ -823,7 +831,29 @@ fn open_git(
         .unwrap_or(0);
     let head_tree = commit.tree_id().map_err(|err| git(&repo, &err))?.detach();
     let source = snapshot.source()?;
-    let clean = crate::worktree::is_clean(report, &repo, root, &index, head_tree, &source)?;
+    // From the snapshot, which is what evaluation gets.
+    let files: BTreeMap<&[u8], Entry<'_>> = source.entries().collect();
+    let find = |path: &[u8]| {
+        Ok(match files.get(path) {
+            Some(Entry::Symlink { target }) => Some(Found::Link((*target).into())),
+            Some(Entry::Regular {
+                contents,
+                executable,
+            }) => Some(Found::File {
+                size: contents.len() as u64,
+                executable: *executable,
+                read: Box::new(|| match contents.bytes() {
+                    Ok(bytes) => Ok(bytes.into()),
+                    Err(err) => Err(err.to_string()),
+                }),
+            }),
+            _ => None,
+        })
+    };
+    let mut warn = |message: &str| report.warn(message);
+    let clean =
+        checkout::is_clean(&repo, root, &index, head_tree, &find, &mut warn).map_err(Error::msg)?;
+    drop(files);
     drop(source);
     let (snapshot, git) = if clean {
         // As in Nix, a shallow source has no count.
@@ -933,7 +963,7 @@ pub fn track(root: &Path, path: &str) -> Result<()> {
 }
 
 fn open_repository(root: &Path) -> Result<gix::Repository> {
-    crate::gitconfig::check_own(root)?;
+    checkout::check_own(root).map_err(Error::msg)?;
     gix::open_opts(root, gix::open::Options::isolated()).map_err(|err| {
         let reason = git_error::open_reason(root, &err);
         Error::msg(format!(
@@ -998,7 +1028,6 @@ fn revision_count(repo: &gix::Repository, commit: &gix::Commit<'_>) -> Result<Op
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::BTreeMap;
 
     struct Quiet;
     impl Reporter for Quiet {}

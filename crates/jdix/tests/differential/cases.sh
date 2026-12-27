@@ -161,6 +161,108 @@ case_ attributes-info-unset /tmp 'attributes "f -text\n" "f text\n"'
 case_ attributes-info-set /tmp 'attributes "f text\n" "f -text\n"'
 case_ attributes-macro /tmp 'attributes "" "[attr]lines text\nf lines\n"'
 
+# A line gets a macro as the files read so far define it: those of the system and the user, then
+# .git/info/attributes, then the tree's. A definition behind the line counts less than any
+# attribute in the same file. Git takes the last definition for all lines.
+macro() { # contents of .gitattributes, .git/info/attributes, the user's file, the system's file
+  rm -rf /tmp/eol && mkdir -p /tmp/eol && cd /tmp/eol && git init -q -b main || return
+  echo '{ outputs = { self }: { x = [ (self.rev or "none") (self.dirtyRev or "none") ]; }; }' > flake.nix
+  printf '%s\n' "$*" > case; printf 'one\n' > f; printf "$1" > .gitattributes; git add -A && git commit -qm one || return
+  printf 'one\r\n' > f; rm .git/index; git read-tree HEAD; mkdir -p .git/info; printf "$2" > .git/info/attributes
+  printf "$3" > .git/user; git config core.attributesFile /tmp/eol/.git/user; printf "$4" > /etc/gitattributes
+  nix eval --json .#x 2>/dev/null; echo "rc=$?"; rm /etc/gitattributes
+}
+for way in 1 2; do
+  a='[attr]m text\n' b='[attr]m -text\n'; [ $way = 1 ] || { a='[attr]m -text\n' b='[attr]m text\n'; }
+  case_ macro-tree-info-$way /tmp "macro '${a}f m\n' '$b' '' ''"
+  case_ macro-tree-user-$way /tmp "macro '${a}f m\n' '' '$b' ''"
+  case_ macro-info-user-$way /tmp "macro 'f m\n' '$a' '$b' ''"
+  case_ macro-info-system-$way /tmp "macro 'f m\n' '$a' '' '$b'"
+  case_ macro-user-system-$way /tmp "macro 'f m\n' '' '$a' '$b'"
+  case_ macro-redefined-before-$way /tmp "macro '$a${b}f m\n' '' '' ''"
+  case_ macro-redefined-after-$way /tmp "macro '${a}f m\n$b' '' '' ''"
+  case_ macro-used-in-info-$way /tmp "macro '$a' '${b}f m\n' '' ''"
+  case_ macro-used-in-user-$way /tmp "macro '$a' '' '${b}f m\n' ''"
+  case_ macro-nested-$way /tmp "macro '$a[attr]n m\n${b}f n\n' '' '' ''"
+  case_ macro-nested-later-$way /tmp "macro '[attr]n m\n${a}f n\n' '' '' ''"
+  case_ macro-then-attribute-$way /tmp "macro '${a}f m ${b#*m }' '' '' ''"
+  case_ macro-negated-$way /tmp "macro '${a}f text\nf -m\n' '' '' ''"
+  case_ macro-unspecified-$way /tmp "macro '${a}f m\nf !m\n' '' '' ''"
+  case_ macro-later-$way /tmp "macro 'f m\\n$a' '' '' ''"
+  case_ macro-later-twice-$way /tmp "macro 'f m\\n$a$b' '' '' ''"
+  case_ macro-later-and-attribute-$way /tmp "macro 'f -text\\nf m\\n$a' '' '' ''"
+  case_ macro-later-and-user-$way /tmp "macro 'f m\\n$a' '' 'f -text\\n' ''"
+  case_ macro-later-in-tree-$way /tmp "macro '$a' 'f m\\n' '' ''"
+  case_ macro-with-value-$way /tmp "macro '${a}f m=x\n' '' '' ''"
+done
+case_ macro-binary /tmp 'macro "f binary\n" "" "" ""'
+case_ macro-binary-redefined /tmp 'macro "[attr]binary text\nf binary\n" "" "" ""'
+case_ macro-later-two-levels /tmp 'macro "f m\n[attr]m k\n[attr]k text\n" "" "" ""'
+case_ macro-nested-in-info /tmp 'macro "[attr]m text\nf n\n" "[attr]n m\n" "" ""'
+case_ macro-quoted-pattern /tmp 'macro "[attr]m text\n\"f\" m\n" "" "" ""'
+
+# Git and Nix read config.worktree only with the extension.
+case_ config-worktree-off /tmp 'config "cp /tmp/on .git/config.worktree"'
+case_ config-worktree-on /tmp 'config "cp /tmp/on .git/config.worktree; git config extensions.worktreeConfig true"'
+case_ config-worktree-broken-off /tmp 'config "git config core.autocrlf true; echo [core > .git/config.worktree"'
+case_ config-worktree-broken-on /tmp 'config "git config core.autocrlf true; git config extensions.worktreeConfig true; echo [core > .git/config.worktree"'
+# A marked submodule counts as it is in the index, whatever is at its path.
+submodule() { # mark, shell command to put something at sub
+  rm -rf /tmp/eol && mkdir -p /tmp/eol && cd /tmp/eol && git init -q -b main || return
+  echo '{ outputs = { self }: { x = [ (self.rev or "none") (self.dirtyRev or "none") ]; }; }' > flake.nix
+  printf '%s\n' "$*" > case; git add -A && git commit -qm one || return
+  git update-index --add --cacheinfo "160000,$(git rev-parse HEAD),sub"; git commit -qm two || return
+  [ "$1" = - ] || git update-index "--$1" sub; eval "$2"
+  nix eval --json .#x 2>/dev/null; echo "rc=$?"
+}
+for mark in - assume-unchanged skip-worktree; do
+  case_ "submodule-gone-$mark" /tmp "submodule $mark :"
+  case_ "submodule-directory-$mark" /tmp "submodule $mark 'mkdir sub'"
+  case_ "submodule-file-$mark" /tmp "submodule $mark 'echo x > sub'"
+  case_ "submodule-link-$mark" /tmp "submodule $mark 'ln -s f sub'"
+done
+
+# A link in place of a folder with tracked files. What is below it counts as deleted.
+folder() { # index mark or -, shell command to replace the folder a
+  rm -rf /tmp/eol && mkdir -p /tmp/eol/a/b && cd /tmp/eol && git init -q -b main || return
+  echo '{ outputs = { self }: { x = [ (self.rev or "none") (self.dirtyRev or "none") (builtins.readDir ./.) ]; }; }' > flake.nix
+  printf '%s\n' "$*" > case; echo x > a/b/f; echo x > a/b/g; git add -A && git commit -qm one || return
+  [ "$1" = - ] || git update-index "--$1" a/b/f a/b/g; eval "$2"
+  nix eval --json .#x 2>/dev/null; echo "rc=$?"
+}
+for mark in - skip-worktree assume-unchanged; do
+  case_ "folder-gone-$mark" /tmp "folder $mark 'rm -r a'"
+  case_ "folder-link-$mark" /tmp "folder $mark 'mv a other; ln -s other a'"
+  case_ "folder-inner-link-$mark" /tmp "folder $mark 'mv a/b other; ln -s ../other a/b'"
+done
+
+# An input that Git checked out with CRLF.
+converted() {
+  rm -rf /tmp/in && mkdir -p /tmp/in/dep /tmp/in/top && cd /tmp/in/dep && git init -q -b main || return
+  echo '{ outputs = { self }: { x = [ self.rev (builtins.readFile ./f) ]; }; }' > flake.nix
+  echo 'f text eol=crlf' > .gitattributes; printf 'one\n' > f; git add -A && git commit -qm one || return
+  rm f .git/index && git reset -q --hard && cd ../top || return
+  echo '{ inputs.dep.url = "git+file:///tmp/in/dep"; outputs = { dep, ... }: { inherit (dep) x; }; }' > flake.nix
+}
+case_ lock-converted /tmp 'converted; nix flake lock path:/tmp/in/top; cat flake.lock'
+# The same lock, with one of the hashes from there, used where Git converts and where it doesn't.
+locked() { # narHash, checkout or clone
+  converted || return
+  rev=$(git -C ../dep rev-parse HEAD)
+  printf '{"nodes":{"dep":{"locked":{"lastModified":1797707685,"narHash":"%s","ref":"refs/heads/main","rev":"%s","revCount":1,"type":"git","url":"file:///tmp/in/dep"},"original":{"type":"git","url":"file:///tmp/in/dep"}},"root":{"inputs":{"dep":"dep"}}},"root":"root","version":7}\n' "$1" "$rev" > flake.lock
+  if [ "$2" = clone ]; then
+    mv ../dep ../dep0; git clone -q --no-checkout ../dep0 ../dep; echo 'f -text' > ../dep/.git/info/attributes
+    git -C ../dep checkout -q main; rm -rf ../dep0
+  fi
+  od -An -c ../dep/f; before=$(< flake.lock); rm -rf /root/.cache/nix # Nix trusts what it has there.
+  nix eval --json path:/tmp/in/top#x 2>/tmp/e || echo refused
+  ! grep -aq "NAR hash mismatch" /tmp/e || echo 'NAR hash mismatch'; [ "$(< flake.lock)" = "$before" ] && echo kept
+}
+for where in checkout clone; do
+  case_ "lock-converted-committed-hash-$where" /tmp "locked sha256-Da6BMmdfAmu2APAM8vPCJec1eL50Y1ZpL6G9BX6UNfo= $where"
+  case_ "lock-converted-converted-hash-$where" /tmp "locked sha256-YLeFYYflKgV4/Z2HAe0qcJP+RoYbvdQXNEQaIBHGnog= $where"
+done
+
 # path-info
 case_ path-info /work/sx 'nix path-info .#hello'
 # Upstream built sx itself, so only the fields before registrationTime agree.

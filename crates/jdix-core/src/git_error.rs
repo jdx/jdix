@@ -21,6 +21,10 @@ pub fn reason(git_dir: &Path, err: &(dyn Error + 'static)) -> String {
         let Some(text) = text(&path) else {
             continue;
         };
+        // Git takes an empty packed-refs for one without references.
+        if text.is_empty() && path.ends_with("packed-refs") {
+            continue;
+        }
         let text = text.strip_suffix(b"\n").unwrap_or(&text);
         if let Some(line) = text.split(|byte| *byte == b'\n').position(|l| !valid(l)) {
             return format!("line {} of {} is invalid", line + 1, path.display());
@@ -42,7 +46,19 @@ pub fn reason(git_dir: &Path, err: &(dyn Error + 'static)) -> String {
 /// As [reason], for the repository at `root` that can't be opened. It can be bare.
 pub fn open_reason(root: &Path, err: &(dyn Error + 'static)) -> String {
     let git_dir = root.join(".git");
-    reason(if git_dir.is_dir() { &git_dir } else { root }, err)
+    // A linked worktree or a submodule has a file that names the directory. The files at
+    // its `root` belong to the project, also one called HEAD.
+    let linked = text(&git_dir).and_then(|text| {
+        let path = std::str::from_utf8(&text).ok()?.strip_prefix("gitdir: ")?;
+        Some(root.join(path.trim_end())).filter(|path| path.is_dir())
+    });
+    let bare = git_dir.symlink_metadata().is_err();
+    reason(
+        linked
+            .as_deref()
+            .unwrap_or(if bare { root } else { &git_dir }),
+        err,
+    )
 }
 
 /// None for anything but a readable regular file of a usual size.
@@ -77,7 +93,7 @@ fn is_packed(line: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::reason;
+    use super::{open_reason, reason};
 
     const ID: &str = "80fe82cb33e7b7fc157be25928a11e467fe395df";
 
@@ -104,6 +120,35 @@ mod tests {
         let (dir, text) = reason_with(&[("HEAD", "ref: refs/heads/main\n")], quoting());
         let path = dir.path().display();
         assert_eq!(text, format!("a file in {path} is missing or damaged"));
+    }
+
+    #[test]
+    fn an_empty_packed_refs_is_valid() {
+        let damaged = || std::io::Error::other("invalid index");
+        let head = ("HEAD", "ref: refs/heads/main\n");
+        let (dir, text) = reason_with(&[head, ("packed-refs", "")], damaged());
+        let path = dir.path().display();
+        assert_eq!(text, format!("a file in {path} is missing or damaged"));
+        let (_dir, text) = reason_with(&[("HEAD", ""), ("packed-refs", "")], damaged());
+        assert!(text.ends_with("HEAD is invalid"), "{text}");
+    }
+
+    #[test]
+    fn a_linked_worktree_is_not_a_bare_repository() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let err = std::io::Error::other("secret");
+        std::fs::write(root.join("HEAD"), "a file of the project\n").unwrap();
+        let named = |path: &std::path::Path| format!("line 1 of {} is invalid", path.display());
+        assert_eq!(open_reason(root, &err), named(&root.join("HEAD")));
+
+        std::fs::write(root.join(".git"), "gitdir: other\n").unwrap();
+        let git = root.join(".git");
+        let unknown = format!("a file in {} is missing or damaged", git.display());
+        assert_eq!(open_reason(root, &err), unknown);
+        std::fs::create_dir(root.join("other")).unwrap();
+        std::fs::write(root.join("other/HEAD"), "damaged\n").unwrap();
+        assert_eq!(open_reason(root, &err), named(&root.join("other/HEAD")));
     }
 
     #[test]
