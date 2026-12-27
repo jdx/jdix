@@ -644,6 +644,89 @@ fn only_checks_that_ran_one_at_a_time_reject_a_receipt() {
     );
 }
 
+/// The user can delete one build, and another one can be damaged at the same time.
+#[test]
+fn a_replay_tells_a_build_that_is_gone_from_a_damaged_one() {
+    let replay = |jobs: usize, damage: &dyn Fn(&[PathBuf])| {
+        let f = fixture(WIDE);
+        let (paths, records) = recorded(&f);
+        damage(&paths);
+        jdix_core::checks::watch_all(|| {
+            f.graph
+                .replay_with(&records, &[], limits(jobs), StorePlan::audit)
+        })
+    };
+    let delete = |path: &PathBuf| fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    let empty = |path: &PathBuf| fs::remove_file(path).unwrap();
+    let is_missing = |error: &std::io::Error| error.kind() == std::io::ErrorKind::NotFound;
+
+    for jobs in [1, 2, 4] {
+        for at in 0..WIDE.len() {
+            let (result, reports) = replay(jobs, &|paths| delete(&paths[at]));
+            assert!(matches!(result, Err(BuildError::Io(error)) if is_missing(&error)));
+            assert!(reports.first_failed().is_none(), "{reports:?}");
+            let gone = reports.iter().next().unwrap();
+            let text = std::io::Error::from_raw_os_error(2).to_string();
+            assert!(gone.is_missing() && gone.text().ends_with(&format!(": {text}")));
+
+            // A directory without its output is not what jdix left there.
+            let (_, reports) = replay(jobs, &|paths| empty(&paths[at]));
+            assert!(reports.first_failed().is_some());
+        }
+        // The one that is gone starts first, so it can't stop the other.
+        for at in 1..4 {
+            let (result, reports) = replay(jobs, &|paths| {
+                delete(&paths[0]);
+                empty(&paths[at]);
+            });
+            assert!(matches!(result, Err(BuildError::Io(error)) if is_missing(&error)));
+            assert!(reports.iter().any(|report| report.is_missing()));
+            assert!(reports.first_failed().is_some(), "{jobs} jobs, {at}");
+        }
+        // Several can be gone. What needs them can't be checked.
+        let (result, reports) = replay(jobs, &|paths| paths[1..].iter().for_each(delete));
+        assert!(result.is_err());
+        let gone: BTreeSet<_> = reports.iter().map(|report| report.text()).collect();
+        assert_eq!(gone.len(), 3);
+    }
+}
+
+/// The first round stopped for a reason of the host before it got to the damaged one.
+#[test]
+fn the_checks_one_at_a_time_go_on_after_a_build_that_is_gone() {
+    let f = fixture(WIDE);
+    let (paths, records) = recorded(&f);
+    fs::remove_dir_all(paths[0].parent().unwrap()).unwrap();
+    let caller = std::thread::current().id();
+    let (result, reports) = jdix_core::checks::watch_all(|| {
+        f.graph.replay_with(&records, &[], limits(4), |plan| {
+            Err(match std::thread::current().id() == caller {
+                true => BuildError::Output(plan.directory.clone()),
+                false => Unsupported("busy".into()),
+            })
+        })
+    });
+    assert!(matches!(result, Err(BuildError::Io(_))));
+    assert!(reports.first_failed().is_some(), "{reports:?}");
+}
+
+/// A file that isn't there is no harmless report while the directory of the build is.
+#[test]
+fn a_build_with_a_missing_file_is_not_gone() {
+    for jobs in [1, 4] {
+        let f = fixture(WIDE);
+        let (_, records) = recorded(&f);
+        let (result, reports) = jdix_core::checks::watch_all(|| {
+            f.graph.replay_with(&records, &[], limits(jobs), |_| {
+                Err(BuildError::Io(std::io::ErrorKind::NotFound.into()))
+            })
+        });
+        assert!(result.is_err());
+        assert!(reports.first_failed().is_some());
+        assert!(!reports.iter().any(|report| report.is_missing()));
+    }
+}
+
 #[test]
 fn a_failed_replay_does_not_report_a_failed_build() {
     let f = fixture(WIDE);

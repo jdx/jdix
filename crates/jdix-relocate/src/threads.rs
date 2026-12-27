@@ -4,6 +4,7 @@
 //! their inputs at the same time. The thread that asks always works too and
 //! never waits, so each relocation gets on however busy the others are. What
 //! the other threads hold in memory comes on top of that, up to [ROOM].
+use jdix_core::{checks, progress};
 use std::cmp::Reverse;
 use std::io;
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
@@ -66,14 +67,18 @@ pub(crate) fn each<T: Send>(
         lock(&results)[at] = Some(result);
     };
     let cores = thread::available_parallelism().map_or(1, usize::from);
+    // For the checks that a job reports.
+    let context = progress::context();
     let mut helpers = Helpers::new(most().min(cores).min(jobs.len()).saturating_sub(1));
     thread::scope(|scope| {
         let mut started = 0;
         for _ in 0..helpers.0 {
             let help = || {
-                while let Some((at, _held)) = waiting.fitting() {
-                    run(at);
-                }
+                progress::enter(context.as_ref(), || {
+                    while let Some((at, _held)) = waiting.fitting() {
+                        run(at);
+                    }
+                });
             };
             let thread = thread::Builder::new().stack_size(STACK);
             // Make do with those there are.
@@ -90,8 +95,25 @@ pub(crate) fn each<T: Send>(
         }
     });
     let results = results.into_inner().unwrap_or_else(PoisonError::into_inner);
+    // Only the first failure is returned. One of another job can say that something is
+    // wrong when that one doesn't, as with a full disk.
+    let failures = results
+        .iter()
+        .flatten()
+        .filter_map(|result| result.as_ref().err());
+    note(failures.skip(1));
     // Those after a failure may be missing.
     results.into_iter().map_while(|result| result).collect()
+}
+
+/// Report the `failures` that are not returned, if they say that something is wrong.
+pub(crate) fn note<'a>(failures: impl Iterator<Item = &'a io::Error>) {
+    use io::ErrorKind::{InvalidData, UnexpectedEof};
+    for error in failures {
+        if matches!(error.kind(), InvalidData | UnexpectedEof) {
+            checks::judge("relocation", error);
+        }
+    }
 }
 
 struct Waiting(Mutex<Vec<(usize, Job)>>);
@@ -249,6 +271,44 @@ mod tests {
                 assert!(unused());
             });
         }
+    }
+
+    /// As with a full disk at one object, and a damaged one after it.
+    #[test]
+    fn a_failed_check_is_noted_behind_another_failure() {
+        use io::ErrorKind::{InvalidData, NotFound, StorageFull, Unsupported};
+        for threads in [1, 2] {
+            with(threads, || {
+                let failed = |second: io::ErrorKind| {
+                    // The second has more work, so it starts before the first can fail.
+                    let jobs = [job(1, 0), job(2, 0)];
+                    let (done, noted) = checks::watch_all(|| {
+                        each(&jobs, |at| Err::<(), _>([StorageFull, second][at].into()))
+                    });
+                    assert_eq!(done.unwrap_err().kind(), StorageFull);
+                    noted
+                };
+                assert!(failed(InvalidData).first_failed().is_some());
+                for harmless in [StorageFull, Unsupported, NotFound] {
+                    assert_eq!(failed(harmless).iter().count(), 0);
+                }
+            });
+        }
+    }
+
+    /// Whichever thread does the job. Where no other one can start, it is this one.
+    #[test]
+    fn a_job_reports_to_the_watch_of_its_caller() {
+        with(2, || {
+            let (_, noted) = checks::watch_all(|| {
+                each(&[job(1, 0); 20], |at| {
+                    thread::sleep(Duration::from_millis(1));
+                    checks::refused(at);
+                    Ok(())
+                })
+            });
+            assert_eq!(noted.iter().count(), 20);
+        });
     }
 
     #[test]

@@ -2339,20 +2339,30 @@ pub(crate) fn digests(trees: &[PathBuf], limit: u64) -> io::Result<Vec<io::Resul
         entry().unwrap_or_else(|error| Entry::Known(Err(error)))
     }
 
-    fn combine(entry: Entry, files: &mut [Option<io::Result<[u8; 32]>>]) -> io::Result<[u8; 32]> {
-        match entry {
+    /// None after a failure, which is added to `failed`.
+    fn combine(
+        entry: Entry,
+        files: &mut [Option<io::Result<[u8; 32]>>],
+        failed: &mut Vec<io::Error>,
+    ) -> Option<[u8; 32]> {
+        let digest = match entry {
             Entry::File(at) => {
                 (files[at].take()).unwrap_or_else(|| Err(io::Error::other("a file was not read")))
             }
             Entry::Directory(entries) => {
                 let mut hash = DirectoryDigest::new();
+                let mut complete = true;
                 for (name, entry) in entries {
-                    hash.add(&name, combine(entry, files)?);
+                    match combine(entry, files, failed) {
+                        Some(digest) => hash.add(&name, digest),
+                        None => complete = false,
+                    }
                 }
-                Ok(hash.finish())
+                return complete.then(|| hash.finish());
             }
             Entry::Known(digest) => digest,
-        }
+        };
+        digest.map_err(|error| failed.push(error)).ok()
     }
 
     let mut done = Vec::with_capacity(trees.len());
@@ -2376,7 +2386,16 @@ pub(crate) fn digests(trees: &[PathBuf], limit: u64) -> io::Result<Vec<io::Resul
             Ok(digest_within(path, *depth, limit))
         })?;
         let mut digests: Vec<_> = digests.into_iter().map(Some).collect();
-        done.extend(group.into_iter().map(|tree| combine(tree, &mut digests)));
+        done.extend(group.into_iter().map(|tree| {
+            let mut failed = Vec::new();
+            let digest = combine(tree, &mut digests, &mut failed);
+            // Only the first is returned.
+            threads::note(failed.iter().skip(1));
+            match failed.into_iter().next() {
+                Some(first) => Err(first),
+                None => digest.ok_or_else(|| io::Error::other("a tree was not read")),
+            }
+        }));
     }
     Ok(done)
 }

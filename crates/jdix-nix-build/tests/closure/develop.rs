@@ -527,6 +527,52 @@ fn a_recorded_shell_fetches_an_uncached_input_then_restores_offline() {
         receipt.restore_dev_shell(&root, shell, &client, dirs.build_dirs(), PlanOptions::new())
     };
     restore(&shell).unwrap();
+    // Without one of the originals, or what the receipt says of it, the error says so.
+    // Neither is a failed check.
+    let restore_from = |receipt: &jdix_nix_build::LocalBuildReceipt| {
+        let options = PlanOptions::new();
+        jdix_core::checks::watch(|| {
+            let dirs = dirs.build_dirs();
+            receipt.restore_dev_shell(&root, &shell, &client, dirs, options)
+        })
+    };
+    let (place, aside) = (dirs.store.join(base(TOOL)), dirs.store.join("aside"));
+    fs::rename(&place, &aside).unwrap();
+    let (gone, refused) = restore_from(&receipt);
+    match gone.err() {
+        Some(BuildError::Cache(jdix_store::Error::Store { path, source })) => {
+            assert_eq!(path, TOOL);
+            assert_missing(&source, ".nar");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(refused, None);
+    // A damaged one is there.
+    fs::write(&place, "damaged").unwrap();
+    let (damaged, refused) = restore_from(&receipt);
+    let damaged = damaged.err().unwrap();
+    assert!(!damaged.to_string().contains("missing"), "{damaged}");
+    assert!(refused.unwrap().starts_with(TOOL));
+    fs::remove_file(&place).unwrap();
+    fs::rename(&aside, &place).unwrap();
+    let mut less: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let narinfos = less["inputs"]["narinfos"].as_object_mut().unwrap();
+    narinfos.remove(&narinfo_key(TOOL)).unwrap();
+    let less = serde_json::to_vec(&less).unwrap();
+    let less_path = dirs.store.parent().unwrap().join("less");
+    fs::write(&less_path, &less).unwrap();
+    let pin = Sha256::digest(&less).into();
+    let less = jdix_nix_build::LocalBuildReceipt::open(&less_path, pin).unwrap();
+    let (gone, refused) = restore_from(&less);
+    match gone.err() {
+        Some(BuildError::Fetch { url, source }) => {
+            assert_eq!(url, narinfo_key(TOOL));
+            assert_missing(&source, &url);
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(refused, None);
+    restore(&shell).unwrap();
     // A shell receipt is bound to its derivation and is not a package.
     let mut changed = closure();
     changed.attribute.push_str(".other");
@@ -698,4 +744,16 @@ fn a_shell_builds_an_uncached_input_in_the_sandbox_and_replays_it() {
     fs::set_permissions(&local, fs::Permissions::from_mode(0o755)).unwrap();
     fs::write(&local, b"changed").unwrap();
     assert!(matches!(restore(), Err(BuildError::Output(_))));
+}
+
+/// The text was the only way to know this error before it had a type.
+fn assert_missing(error: &std::io::Error, suffix: &str) {
+    let missing = jdix_nix_build::MissingOfflineInput::of(error)
+        .unwrap_or_else(|| panic!("another error: {error:?}"));
+    assert!(missing.key.ends_with(suffix), "{missing}");
+    assert_eq!(
+        error.to_string(),
+        format!("missing offline input {}", missing.key)
+    );
+    assert_eq!(error.kind(), std::io::ErrorKind::Other);
 }

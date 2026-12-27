@@ -664,6 +664,55 @@ fn transferred_bytes_count_against_the_closure_budget() {
     assert_eq!(budget.remaining(), 7);
 }
 
+/// Where objects are installed one after the other, as on macOS.
+#[test]
+fn an_install_of_one_object_reports_what_is_wrong_with_it() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = &temp.path().join("store");
+    fs::create_dir(store).unwrap();
+    let bytes = tree("bin", "bin");
+    let cache = Cache::new(&bytes, &bytes);
+    let object = (cache.client.resolve(ROOT, |key| Ok(cache.fetch(key)))).unwrap()[0].clone();
+    let path = store.join(&object.store_path[PREFIX.len()..]);
+    let links = nar::Links {
+        max_nodes: crate::nar::MAX_NODES,
+        store,
+        dependencies: HashSet::new(),
+        own: None,
+        references: &nar::no_references,
+        verbatim: true,
+        check_root_reference: true,
+        fingerprinted: false,
+        deferred: None,
+        tree_check: None,
+    };
+    let install = |file: io::Result<&[u8]>, admitted: bool| {
+        let mut file = Some(file);
+        let mut fetch = |_: &str| file.take().unwrap();
+        let admit = || match admitted {
+            true => Ok(()),
+            false => Err(io::Error::other("not wanted")),
+        };
+        let budget = TransferBudget::new(1 << 20);
+        let (installed, refused) = checks::watch(|| {
+            install_one(&object, &path, &links, &mut fetch, &budget, None, admit).map(drop)
+        });
+        (installed.is_ok(), refused)
+    };
+    // Something else than the object is wrong.
+    let unsent = Err(io::Error::other("not sent"));
+    assert_eq!(install(unsent, true), (false, None));
+    assert_eq!(install(Ok(&cache.file), false), (false, None));
+    let other = zstd::encode_all(&tree("bad", "bad")[..], 1).unwrap();
+    let (installed, refused) = install(Ok(&other), true);
+    assert!(!installed && refused.unwrap().starts_with(&object.store_path));
+    assert_eq!(install(Ok(&cache.file), true), (true, None));
+    // It is there, and damaged.
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    let (installed, refused) = install(Ok(&cache.file), true);
+    assert!(!installed && refused.unwrap().starts_with(&object.store_path));
+}
+
 #[test]
 fn even_signed_malformed_archives_never_escape_or_publish() {
     let temp = tempfile::tempdir().unwrap();
