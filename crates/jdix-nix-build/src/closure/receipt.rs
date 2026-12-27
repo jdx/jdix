@@ -245,9 +245,10 @@ fn narinfos_from_map(
 
 fn offline<'a>(narinfos: &'a BTreeMap<String, String>, key: &str) -> io::Result<&'a [u8]> {
     if !key.ends_with(".narinfo") {
-        return Err(io::Error::other(format!(
-            "missing offline object for {key}"
-        )));
+        return Err(jdix_core::unavailable::error(
+            io::ErrorKind::Other,
+            format!("missing offline object for {key}"),
+        ));
     }
     narinfos
         .get(key)

@@ -5,7 +5,9 @@
 //! JSON form `print-dev-env --json` prints, beside the relocated inputs.
 //! Later calls reuse that record, so shell activation (direnv) never runs
 //! package code.
+use crate::failure::Failure;
 use crate::flakeref::{FlakeRef, Installable};
+use crate::narinfos::Narinfos;
 use crate::projects::Usage;
 use crate::realise::{
     EARLIER, Evaluation, FINISHED, Local, MARKER, Marker, Missing, Prefix, RECEIPT, Runtime,
@@ -174,9 +176,10 @@ struct Kept<C> {
     /// a record from before this field.
     #[serde(default)]
     transform_version: u32,
-    /// When a capture by this version failed last, in seconds since 1970.
+    /// When this version could not make a new capture last, in seconds since 1970, and
+    /// no check had failed. jdix 1.7.0 has another field, which says neither of the two.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    failed: Option<u64>,
+    unavailable: Option<u64>,
 }
 
 /// Whether this version can use the kept `record` as a capture.
@@ -1020,37 +1023,58 @@ fn capture_flake(
     }
     let saved = runtime
         .usable::<Kept<Captured>>(&*session.report)?
-        .filter(|saved| kept(&session.root, &saved.captured.prefix, &closure.drv_path));
+        .filter(|saved| {
+            saved.transform_version != jdix_relocate::TRANSFORM_VERSION
+                || kept(&session.root, &saved.captured.prefix, &closure.drv_path)
+        });
     let current = saved
         .as_ref()
         .is_some_and(|saved| saved.transform_version == jdix_relocate::TRANSFORM_VERSION);
+    let intact = |saved: &Kept<Captured>| kept_unchanged(session, saved, &closure.drv_path);
     let now = SystemTime::now().duration_since(UNIX_EPOCH);
     let now = now.map_or(0, |now| now.as_secs());
     let failed = |saved: &Kept<Captured>| {
-        (saved.failed).is_some_and(|at| (at..at.saturating_add(RETRY_SECS)).contains(&now))
+        (saved.unavailable).is_some_and(|at| (at..at.saturating_add(RETRY_SECS)).contains(&now))
     };
     // Whether it opens as an earlier jdix made it. Then its directory can be a new one
     // whose setup failed.
     let mut earlier = false;
     let captured = match saved {
         Some(saved) if current => saved.captured,
-        Some(saved) if failed(&saved) => {
+        Some(saved) if failed(&saved) && intact(&saved).is_ok() => {
             session.report.warn("an earlier jdix made this development shell, and some of its programs can show wrong text; it could not be relocated again within the last hour");
             earlier = true;
             saved.captured
         }
         saved => {
-            let captured = dev_shell_plan(session, &evaluation, &runtime, &fetches)
-                .and_then(|plan| capture_plan(session, &plan, &closure.drv_path, &runtime));
+            // The attempt can repair what it shares, or get its id for a new prefix if it is
+            // gone. If it is still there, this process holds it from here on.
+            let before = saved.as_ref().map_or(Ok(()), intact);
+            let (captured, refused) = jdix_core::checks::watch(|| {
+                dev_shell_plan(session, &evaluation, &runtime, &fetches)
+                    .and_then(|plan| capture_plan(session, &plan, &closure.drv_path, &runtime))
+            });
+            // It counts, whatever the attempt stopped at.
+            let captured = captured.map_err(|err| match &refused {
+                Some(first) => err.after(&jdix_nix_build::printable_text(first)),
+                None => err,
+            });
             match (captured, saved) {
                 (Ok(captured), _) => captured,
                 // The shell of an earlier version still works, for example
-                // offline without what a new one needs.
-                (Err(err), Some(mut saved)) => {
+                // offline without what a new one needs. But a failed check, such as a
+                // wrong hash or signature, always stops.
+                (Err(err), Some(mut saved)) if err.harmless => {
+                    // Again, as the attempt can have replaced what it shares.
+                    before.and_then(|()| intact(&saved)).map_err(|reason| {
+                        Error::msg(format!(
+                            "{err}\nThe one that an earlier jdix made can't be used instead: {reason}"
+                        ))
+                    })?;
                     // Without the note, the next start tries again. It should
                     // after one that was not allowed to build or download.
                     if !session.no_build && !session.settings.offline {
-                        saved.failed = Some(now);
+                        saved.unavailable = Some(now);
                         let _ = runtime.publish(&saved);
                     }
                     session.report.warn(&format!(
@@ -1059,7 +1083,7 @@ fn capture_flake(
                     earlier = true;
                     saved.captured
                 }
-                (Err(err), None) => return Err(err),
+                (Err(err), _) => return Err(err.into()),
             }
         }
     };
@@ -1094,12 +1118,38 @@ fn kept(root: &Path, id: &str, drv_path: &str) -> bool {
     Prefix::existing(root, id).is_some_and(|prefix| holds(root, &prefix, drv_path))
 }
 
+/// [kept] for a capture of another version. This one can't check what that one
+/// made, but only that nothing changed since, and that no original it was made from is
+/// damaged, as far as it is still there. Nobody may have looked at them, for example if
+/// something else could not be had.
+fn kept_unchanged(session: &Session, saved: &Kept<Captured>, drv_path: &str) -> Result<()> {
+    let root = &session.root;
+    // Without a record of its own, a prefix that this version made can have the id of the
+    // one that is gone. Before jdix 1.5, neither the marker nor the record had a version.
+    let same =
+        |prefix: &Prefix| crate::store::made_by(&prefix.dir) == Some(saved.transform_version);
+    let prefix = Prefix::existing(root, &saved.captured.prefix)
+        .filter(|prefix| is_of(prefix, drv_path) && same(prefix));
+    let prefix = prefix.ok_or_else(|| Error::msg("it is no longer there"))?;
+    crate::share::unchanged(root, &prefix.dir).map_err(|path| {
+        Error::msg(format!(
+            "{}, which it shares, was changed or removed, or what shows that it wasn't is gone",
+            path.display()
+        ))
+    })?;
+    let originals = crate::share::originals(&prefix.dir)?;
+    Narinfos::new(root).check(&session.client.borrow(), &originals)
+}
+
 fn holds(root: &Path, prefix: &Prefix, drv_path: &str) -> bool {
+    is_of(prefix, drv_path) && crate::share::in_place(root, &prefix.dir)
+}
+
+fn is_of(prefix: &Prefix, drv_path: &str) -> bool {
     fs::read(prefix.dir.join(MARKER))
         .ok()
         .and_then(|bytes| serde_json::from_slice::<Marker>(&bytes).ok())
         .is_some_and(|marker| marker.logical == drv_path && marker.path == prefix.path())
-        && crate::share::in_place(root, &prefix.dir)
 }
 
 /// Refuse a capture larger than [Runtime::read] accepts, before it is kept.
@@ -1118,7 +1168,7 @@ fn dev_shell_plan(
     evaluation: &Evaluation,
     runtime: &Runtime,
     fetches: &jdix_nix_build::LockedFetches<'_, crate::realise::Send>,
-) -> Result<DevShellPlan> {
+) -> std::result::Result<DevShellPlan, Failure> {
     let snapshot = &evaluation.flake.snapshot;
     let closure = &evaluation.resolved.closure;
     #[derive(Serialize, Deserialize)]
@@ -1130,12 +1180,15 @@ fn dev_shell_plan(
         let plan = saved
             .receipt
             .replay(snapshot, closure, &session.client.borrow(), &runtime.store)
-            .map_err(|err| crate::realise::receipt_replay_error(&closure.drv_path, err))?;
+            .map_err(|err| {
+                Failure::from(err)
+                    .reworded(|err| crate::realise::receipt_replay_error(&closure.drv_path, err))
+            })?;
         session.keep_replayed(saved.receipt.narinfos());
         return Ok(plan);
     }
     let substituter = session.substituter();
-    let result = session.repairing(&runtime.store, || {
+    let result = session.try_repairing(&runtime.store, || {
         snapshot.dev_shell_recorded_concurrent(
             closure,
             &session.client.borrow(),
@@ -1149,14 +1202,25 @@ fn dev_shell_plan(
     substituter.flush_debug(&*session.report);
     match result {
         Ok((plan, receipt)) => {
-            runtime.publish_for(&identity, &Saved { receipt })?;
+            runtime.try_publish_for(&identity, &Saved { receipt })?;
             Ok(plan)
         }
         Err(substitution) => {
             session.report.debug(&format!(
                 "building the development shell's inputs: {substitution}"
             ));
-            local_plan(session, evaluation, runtime, fetches)
+            let plan = local_plan(session, evaluation, runtime, fetches);
+            match substitution.harmless {
+                true => plan,
+                // Whatever stopped the builds, this comes first.
+                false => plan.map_err(|failure| Failure {
+                    error: match substitution.to_string() {
+                        text if text == failure.to_string() => failure.error,
+                        text => Error::msg(format!("{text}; building instead: {failure}")),
+                    },
+                    harmless: false,
+                }),
+            }
         }
     }
 }
@@ -1184,7 +1248,8 @@ pub(crate) fn keep_downloads(
     flake: &Flake,
     closure: &FlakeClosure,
     report: &dyn crate::Reporter,
-) -> Result<bool> {
+) -> io::Result<bool> {
+    crate::share::space()?;
     if crate::projects::is_for(work, flake) {
         match sort_out_downloads(work, closure) {
             Ok(()) => return Ok(true),
@@ -1218,21 +1283,21 @@ fn sort_out_downloads(work: &Path, closure: &FlakeClosure) -> io::Result<()> {
         Ok((outputs.iter()).any(|output| downloads.contains(&*output.file_name())))
     };
     let (builds, earlier) = (work.join("builds"), work.join(EARLIER));
-    let is_there = |path: &Path| path.symlink_metadata().is_ok();
+    let is_there = crate::fs::is_there;
     // A package's receipt is the same sign. First, so that no later command tries to
     // restore what is only half there.
     let (receipt, finished) = (work.join(RECEIPT), work.join(FINISHED));
-    if is_there(&receipt) {
+    if is_there(&receipt)? {
         fs::rename(&receipt, &finished)?;
     }
-    if is_there(&builds) && is_there(&finished) {
+    if is_there(&builds)? && is_there(&finished)? {
         // It has all that it took from an earlier one.
         remove_tree(&earlier)?;
     }
-    if is_there(&builds) && !is_there(&earlier) {
+    if is_there(&builds)? && !is_there(&earlier)? {
         fs::rename(&builds, &earlier)?;
     }
-    if is_there(&finished) && is_there(&earlier) {
+    if is_there(&finished)? && is_there(&earlier)? {
         fs::rename(&finished, earlier.join(FINISHED))?;
     }
     for build in entries(&earlier)? {
@@ -1246,14 +1311,14 @@ fn sort_out_downloads(work: &Path, closure: &FlakeClosure) -> io::Result<()> {
         if !has_download(&build.path())? {
             continue;
         }
+        // It doesn't speak for this one. First, as each step can be the last.
+        remove_tree(&earlier.join(FINISHED))?;
         let mut to = earlier.join(build.file_name());
-        if is_there(&to) {
+        if is_there(&to)? {
             to.as_mut_os_string().push("-last");
             remove_tree(&to)?;
         }
         fs::rename(build.path(), to)?;
-        // It doesn't speak for this one.
-        remove_tree(&earlier.join(FINISHED))?;
     }
     let state = jdix_store::state_directory(&work.join("store"))?;
     for entry in entries(work)?.iter().map(fs::DirEntry::path) {
@@ -1276,22 +1341,22 @@ fn local_plan(
     evaluation: &Evaluation,
     runtime: &Runtime,
     fetches: &jdix_nix_build::LockedFetches<'_, crate::realise::Send>,
-) -> Result<DevShellPlan> {
+) -> std::result::Result<DevShellPlan, Failure> {
     let snapshot = &evaluation.flake.snapshot;
     let closure = &evaluation.resolved.closure;
     if session.no_build {
-        return Err(Error::msg(format!(
+        return Err(Failure::harmless(Error::msg(format!(
             "refusing to build '{}' locally (--no-build, --dry-run or max-jobs = 0) and no binary cache substituted it",
             closure.drv_path
-        )));
+        ))));
     }
     match check_sandbox() {
         Ok(jdix_nix_build::SandboxCheck::Verified) => {}
-        Ok(_) => return Err(crate::realise::unverified_sandbox()),
+        Ok(_) => return Err(Failure::harmless(crate::realise::unverified_sandbox())),
         Err(err) => {
-            return Err(Error::msg(format!(
+            return Err(Failure::harmless(Error::msg(format!(
                 "the build sandbox is unavailable: {err}"
-            )));
+            ))));
         }
     }
     // Nothing here needs the old record, but one of a newer jdix has to stay, with its build.
@@ -1302,9 +1367,9 @@ fn local_plan(
     let kept = keep_downloads(&work, &evaluation.flake, closure, &*session.report)?;
     let (store, builds) = (work.join("store"), work.join("builds"));
     // As for a package.
-    crate::fs::private_dir(&jdix_store::state_directory(&store)?)?;
-    crate::fs::private_dir(&store)?;
-    crate::fs::private_dir(&builds)?;
+    crate::fs::make_private(&jdix_store::state_directory(&store)?)?;
+    crate::fs::make_private(&store)?;
+    crate::fs::make_private(&builds)?;
     if !kept {
         crate::projects::record(&work, &evaluation.flake)?;
     }
@@ -1314,7 +1379,7 @@ fn local_plan(
         &evaluation.flake,
         &session.finished.borrow().dirs(&evaluation.flake),
     )?;
-    let inputs = evaluation.inputs(session)?;
+    let inputs = evaluation.inputs.get(session, &evaluation.flake)?;
     let go_proxy = jdix_nix_build::PublicGoProxy::undecided();
     let mut options = jdix_nix_build::PlanOptions::new()
         .with_public_go_proxy(&go_proxy)
@@ -1330,7 +1395,7 @@ fn local_plan(
         options = options.with_max_jobs(max_jobs);
     }
     let substituter = session.substituter();
-    let recorded = session.repairing(&runtime.store, || {
+    let recorded = session.try_repairing(&runtime.store, || {
         snapshot.plan_dev_shell_recorded_concurrent(
             closure,
             &session.client.borrow(),
@@ -1362,7 +1427,7 @@ fn local_plan(
         let _ = crate::realise::remove_tree(&work.join(EARLIER));
     }
     // The next change of the project most likely needs the same objects.
-    runtime.publish_for(&identity, &Local::shell(shared))?;
+    runtime.try_publish_for(&identity, &Local::shell(shared))?;
     Ok(plan)
 }
 
@@ -1380,17 +1445,18 @@ fn capture_plan(
     plan: &DevShellPlan,
     drv_path: &str,
     runtime: &Runtime,
-) -> Result<Captured> {
+) -> std::result::Result<Captured, Failure> {
     let task = Task::start("relocating the development shell");
     let (env, mut prefix, shared) = capture_environment(session, plan, runtime)?;
     task.finish();
     let captured = record(&env, session.settings.cores, prefix.id())?;
-    keepable(&captured)?;
+    keepable(&captured).map_err(Failure::harmless)?;
+    crate::share::space()?;
     prefix.retain_with(drv_path, &prefix.path(), shared)?;
-    runtime.publish(&Kept {
+    runtime.try_publish(&Kept {
         captured: &captured,
         transform_version: jdix_relocate::TRANSFORM_VERSION,
-        failed: None,
+        unavailable: None,
     })?;
     Ok(captured)
 }
@@ -1403,9 +1469,9 @@ fn capture_environment(
     session: &Session,
     plan: &DevShellPlan,
     runtime: &Runtime,
-) -> Result<(DevEnvironment, Prefix, bool)> {
+) -> std::result::Result<(DevEnvironment, Prefix, bool), Failure> {
     let mut env = plan.environment_trusted()?;
-    let prefix = Prefix::new(&session.root)?;
+    let prefix = Prefix::create(&session.root)?;
     let shell = ("development shell", plan as &dyn crate::share::Sharing);
     let (root, report) = (&session.root, &*session.report);
     let shared = crate::share::try_relocate(runtime, root, report, shell, &prefix.dir, false)?;
@@ -1423,14 +1489,14 @@ fn capture_environment(
     session: &Session,
     plan: &DevShellPlan,
     runtime: &Runtime,
-) -> Result<(DevEnvironment, Prefix, bool)> {
-    let prefix = Prefix::new(&session.root)?;
+) -> std::result::Result<(DevEnvironment, Prefix, bool), Failure> {
+    let prefix = Prefix::create(&session.root)?;
     let shell = ("development shell", plan as &dyn crate::share::Sharing);
     let (root, report) = (&session.root, &*session.report);
     let shared = crate::share::try_relocate(runtime, root, report, shell, &prefix.dir, false)?;
     // In the prefix, so that `store gc` takes both if this process is killed.
     let scratch = prefix.dir.join("b");
-    crate::fs::private_dir(&scratch)?;
+    crate::fs::make_private(&scratch)?;
     let env = match &shared {
         Some((shared, own)) => {
             let mut env = plan.environment_beside_trusted(shared, own, root, &scratch)?;

@@ -2,7 +2,10 @@
 use super::{
     Shared, build, check, check_clean, gc, inode, names, prefix, share, text, write_sealed,
 };
-use crate::support::{Fixture, assert_success, stderr, stdout};
+use crate::support::{
+    Fixture, KEY_NAME, Node, UNTRUSTED, assert_success, publish_with, stderr, stdout,
+};
+use jdix_flake::realise::Runtime;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::{PermissionsExt, symlink};
@@ -301,6 +304,750 @@ fn a_shell_that_cannot_be_completed_does_not_open() {
     assert!(stderr(&out).contains("error: "), "{}", stderr(&out));
 }
 
+/// Make the kept `shell` and what it shares look as an earlier version left them.
+fn make_earlier(fx: &Fixture, shell: &str) {
+    let current = jdix_relocate::TRANSFORM_VERSION;
+    let drv = fx.eval_raw(&format!(".#{shell}.drvPath"));
+    let runtime = Runtime::open(&fx.root, &format!("devenv-v2:{drv}")).unwrap();
+    let mut kept: serde_json::Value = runtime.read().unwrap().unwrap();
+    assert_eq!(kept["transform_version"], current);
+    kept["transform_version"] = (current - 1).into();
+    // jdix 1.7.0 noted this after a failed check, too, so it says nothing.
+    let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs();
+    kept["failed"] = now.into();
+    runtime.publish(&kept).unwrap();
+    let marker = only_prefix(fx).join("marker.json");
+    let mut json: serde_json::Value = serde_json::from_str(&text(&marker)).unwrap();
+    json["transform_version"] = (current - 1).into();
+    fs::write(&marker, json.to_string()).unwrap();
+    let Ok(fingerprints) = fs::read_dir(fx.canonical_root().join("jdixs/.jdix")) else {
+        return;
+    };
+    for entry in fingerprints {
+        let path = entry.unwrap().path();
+        let mut bytes = fs::read(&path).unwrap();
+        // After what starts every fingerprint and the version of its format.
+        let version = bytes.iter().position(|&byte| byte == 0).unwrap() + 1 + 4;
+        let version = &mut bytes[version..version + 4];
+        assert_eq!(*version, current.to_le_bytes());
+        version.copy_from_slice(&(current - 1).to_le_bytes());
+        fs::write(&path, bytes).unwrap();
+    }
+}
+
+/// Without the originals and the cache, no version can set it up again.
+fn lose_originals(fx: &Fixture) {
+    for path in [fx.root.join("runtime/store"), fx.cache.clone()] {
+        fs::rename(&path, path.with_extension("away")).unwrap();
+    }
+}
+
+fn restore_originals(fx: &Fixture) {
+    for path in [fx.root.join("runtime/store"), fx.cache.clone()] {
+        let _ = jdix_relocate::remove_tree(&path);
+        fs::rename(path.with_extension("away"), &path).unwrap();
+    }
+}
+
+#[test]
+fn a_shell_of_an_earlier_version_opens_when_its_inputs_cannot_be_had() {
+    let Some(fx) = fixture() else { return };
+    let tool = env(&fx, "dev").tool;
+    make_earlier(&fx, "dev");
+    lose_originals(&fx);
+    let open = |options: &[&str], warning: &str| {
+        let out = env_command(&fx, "dev").args(options).output().unwrap();
+        assert_eq!(env_of(&out).tool, tool);
+        check_tool(&fx, &tool);
+        assert!(stderr(&out).contains(warning), "{}", stderr(&out));
+    };
+    let again = "could not relocate this development shell again";
+    open(&["--offline"], again);
+    open(&["--offline"], again);
+    open(&[], again);
+    open(&[], "within the last hour");
+    let mut develop = fx.shim();
+    develop.args(["develop", ".#dev", "-c", "/bin/sh", "-c", "cat \"$TOOL\""]);
+    let out = develop.output().unwrap();
+    assert_success(&out);
+    assert_eq!(stdout(&out), text(&tool));
+}
+
+/// A build by this version has checked them and left its own fingerprints.
+#[test]
+fn a_shell_of_an_earlier_version_opens_after_a_build_checked_its_inputs() {
+    let Some(fx) = fixture() else { return };
+    let tool = env(&fx, "dev").tool;
+    make_earlier(&fx, "dev");
+    build(&fx, "one");
+    lose_originals(&fx);
+    let out = env_command(&fx, "dev").arg("--offline").output().unwrap();
+    assert_eq!(env_of(&out).tool, tool);
+    assert!(stderr(&out).contains("could not relocate this development shell again"));
+}
+
+/// Nothing but fingerprints vouches for what it shares, so any difference is an error.
+#[test]
+fn a_changed_shell_of_an_earlier_version_does_not_open() {
+    type Change = fn(&Path, &Path);
+    let changes: [(&str, Change); 6] = [
+        ("altered", |lib, _| {
+            let file = lib.join("lib");
+            let same_size = text(&file).replacen(" not ", " NOT ", 1);
+            write_sealed(&file, &same_size);
+        }),
+        ("one file more", |lib, _| {
+            fs::set_permissions(lib, fs::Permissions::from_mode(0o755)).unwrap();
+            fs::write(lib.join("extra"), "").unwrap();
+            fs::set_permissions(lib, fs::Permissions::from_mode(0o555)).unwrap();
+        }),
+        ("gone", |lib, _| jdix_relocate::remove_tree(lib).unwrap()),
+        ("no fingerprint", |_, state| fs::remove_file(state).unwrap()),
+        ("a cut fingerprint", |_, state| {
+            let bytes = fs::read(state).unwrap();
+            fs::write(state, &bytes[..bytes.len() - 1]).unwrap();
+        }),
+        ("a fingerprint of nothing", |_, state| {
+            fs::write(state, "").unwrap();
+        }),
+    ];
+    for (what, change) in changes {
+        let Some(fx) = fixture() else { return };
+        let tool = env(&fx, "dev").tool;
+        let lib = share(&fx)["lib-1"].clone();
+        make_earlier(&fx, "dev");
+        lose_originals(&fx);
+        assert_eq!(env(&fx, "dev").tool, tool, "{what}");
+        let state = fx.canonical_root().join("jdixs/.jdix");
+        change(&lib, &state.join(lib.file_name().unwrap()));
+        // Also within an hour of the failure above.
+        for options in [&["--offline"][..], &[]] {
+            let out = env_command(&fx, "dev").args(options).output().unwrap();
+            assert!(!out.status.success(), "{what}");
+            assert!(stdout(&out).is_empty(), "{what}: {}", stdout(&out));
+            let err = stderr(&out);
+            assert!(err.contains("error: "), "{what}: {err}");
+            assert!(!err.contains("so it stays"), "{what}: {err}");
+            // Both why there is no new one and what is wrong with the old one.
+            let missing = if options.is_empty() {
+                "cache"
+            } else {
+                "offline"
+            };
+            assert!(err.contains(missing), "{what}: {err}");
+            let reason = format!(
+                "The one that an earlier jdix made can't be used instead: {}, which it shares, was changed",
+                lib.display()
+            );
+            assert!(err.contains(&reason), "{what}: {err}");
+        }
+        // With the originals back, it is set up again.
+        restore_originals(&fx);
+        assert_eq!(env(&fx, "dev").tool, tool, "{what}");
+        check_tool(&fx, &tool);
+        assert!(text(lib.join("lib")).contains(" not "), "{what}");
+    }
+}
+
+/// Something that was checked is wrong, so nothing opens, not even what an earlier
+/// version made and what still is as it left it.
+#[test]
+fn a_failed_check_never_opens_a_shell_of_an_earlier_version() {
+    /// Of the shell's library.
+    type Change = fn(&Fixture, &str);
+    let changes: [(&str, bool, Change, &str); 5] = [
+        (
+            "a wrong signature",
+            false,
+            |fx, lib| {
+                let untrusted = ed25519_dalek::SigningKey::from_bytes(&UNTRUSTED);
+                let tree = Node::Dir(vec![("lib", Node::File(b"forged".to_vec(), false))]);
+                publish_with(&fx.cache, lib, &[], &tree, &untrusted, KEY_NAME);
+            },
+            "no valid trusted signature",
+        ),
+        (
+            "a wrong hash",
+            false,
+            |fx, _| {
+                for entry in fs::read_dir(fx.cache.join("nar")).unwrap() {
+                    let path = entry.unwrap().path();
+                    let mut nar = fs::read(&path).unwrap();
+                    let at = nar.windows(5).position(|part| part == b" not ");
+                    if let Some(at) = at {
+                        nar[at + 1] = b'N';
+                        fs::write(path, nar).unwrap();
+                    }
+                }
+            },
+            "SHA-256 mismatch",
+        ),
+        (
+            "an archive that can't be unpacked",
+            false,
+            |fx, lib| {
+                // Neither of the two fields is signed.
+                let narinfo = &lib["/nix/store/".len()..][..32];
+                let narinfo = fx.cache.join(format!("{narinfo}.narinfo"));
+                let unknown = format!("nar/{}.nar.xz", "0".repeat(52));
+                let changed = text(&narinfo)
+                    .lines()
+                    .map(|line| match line.split_once(": ").unwrap().0 {
+                        "URL" => format!("URL: {unknown}\n"),
+                        "Compression" => "Compression: xz\n".into(),
+                        _ => format!("{line}\n"),
+                    })
+                    .collect::<String>();
+                fs::write(&narinfo, changed).unwrap();
+                // No version of the format defines the flag in the header, whose checksum is right.
+                let archive = b"\xfd7zXZ\0\x01\x00\xbe\x23\xc2\x58and more";
+                fs::write(fx.cache.join(unknown), archive).unwrap();
+            },
+            "invalid XZ stream flags",
+        ),
+        (
+            "a cache with something else for a fixed output",
+            false,
+            |fx, _| {
+                let pin = fx.out_path("pin");
+                let tree = Node::File(b"other".to_vec(), false);
+                publish_with(&fx.cache, &pin, &[], &tree, &fx.trusted, KEY_NAME);
+            },
+            "hash mismatch, expected",
+        ),
+        (
+            "an altered original",
+            true,
+            |fx, lib| {
+                let store = fx.root.join("runtime/store");
+                let name = lib.strip_prefix("/nix/store/").unwrap();
+                write_sealed(&store.join(name).join("lib"), "altered");
+                fs::rename(&fx.cache, fx.cache.with_extension("away")).unwrap();
+            },
+            "failed to replay",
+        ),
+    ];
+    for long in [false, true] {
+        for (what, replayed, change, cause) in changes {
+            let Some(mut fx) = fixture() else { return };
+            if long {
+                lengthen_root(&mut fx);
+            }
+            add_pin(&fx);
+            let tool = env(&fx, "dev").tool;
+            assert_eq!(tool.starts_with(fx.canonical_root().join("jdixs")), !long);
+            make_earlier(&fx, "dev");
+            let drv = fx.eval_raw(".#dev.drvPath");
+            if !replayed {
+                let runtime = Runtime::open(&fx.root, &format!("devenv-v2:{drv}")).unwrap();
+                assert!(runtime.remove_for(&format!("devshell:{drv}")).unwrap());
+                jdix_relocate::remove_tree(&fx.root.join("runtime/store")).unwrap();
+            }
+            change(&fx, &fx.out_path("lib"));
+            // Also if something else stops the builds that would come next.
+            for config in ["", "", "max-jobs = 0"] {
+                let mut open = env_command(&fx, "dev");
+                let given = open.get_envs().find(|(name, _)| *name == "NIX_CONFIG");
+                let given = given.unwrap().1.unwrap().to_str().unwrap();
+                let config = format!("{given}{config}\n");
+                let out = open.env("NIX_CONFIG", config).output().unwrap();
+                let err = stderr(&out);
+                assert!(!out.status.success(), "{what} {long}: {err}");
+                assert!(stdout(&out).is_empty(), "{what} {long}");
+                assert!(err.contains(cause), "{what} {long}: {err}");
+                assert!(!err.contains("earlier jdix"), "{what} {long}: {err}");
+            }
+            if replayed {
+                continue;
+            }
+            // A cache that has nothing is no failed check.
+            fs::rename(&fx.cache, fx.cache.with_extension("away")).unwrap();
+            for options in [&["--offline"][..], &[]] {
+                let out = env_command(&fx, "dev").args(options).output().unwrap();
+                assert_eq!(env_of(&out).tool, tool, "{what} {long}");
+                let warning = "could not relocate this development shell again";
+                assert!(stderr(&out).contains(warning), "{}", stderr(&out));
+            }
+        }
+    }
+}
+
+/// Several objects are downloaded at the same time. One that is only missing can come
+/// first, but it doesn't hide that another one is wrong.
+#[test]
+fn a_missing_download_does_not_hide_a_wrong_one() {
+    for (missing, wrong, no_build) in [("lib", "tool", false), ("bashenv", "lib", true)] {
+        let Some(fx) = fixture() else { return };
+        let tool = env(&fx, "dev").tool;
+        make_earlier(&fx, "dev");
+        let drv = fx.eval_raw(".#dev.drvPath");
+        let runtime = Runtime::open(&fx.root, &format!("devenv-v2:{drv}")).unwrap();
+        assert!(runtime.remove_for(&format!("devshell:{drv}")).unwrap());
+        drop(runtime);
+        jdix_relocate::remove_tree(&fx.root.join("runtime/store")).unwrap();
+        let archive = |name: &str| {
+            let hash = &fx.out_path(name)["/nix/store/".len()..][..32];
+            let narinfo = fx.cache.join(format!("{hash}.narinfo"));
+            let narinfo = text(&narinfo);
+            let url = narinfo.lines().find_map(|line| line.strip_prefix("URL: "));
+            url.unwrap().to_owned()
+        };
+        let (missing, wrong) = (archive(missing), archive(wrong));
+        let open = |altered: bool| {
+            let mut files = std::collections::BTreeMap::new();
+            for dir in ["", "nar"] {
+                for entry in fs::read_dir(fx.cache.join(dir)).unwrap() {
+                    let path = entry.unwrap().path();
+                    if path.is_file() {
+                        let name = path.strip_prefix(&fx.cache).unwrap().display();
+                        files.insert(format!("/{name}"), fs::read(&path).unwrap());
+                    }
+                }
+            }
+            // Both are asked for before the first answer, which is about the missing one.
+            let after = format!("after: /{wrong}").into_bytes();
+            files.insert(format!("/{missing}"), after).unwrap();
+            if altered {
+                let nar = files.get_mut(&format!("/{wrong}")).unwrap();
+                *nar.last_mut().unwrap() ^= 1;
+                nar.splice(..0, format!("then: /{missing}\n").into_bytes());
+            }
+            let ca = fx.base.join("ca.pem");
+            let (proxy, requests) = crate::inputs::serve_as(&["cache.example"], files, &ca);
+            let mut open = env_command(&fx, "dev");
+            open.env("SSL_CERT_FILE", &ca).env("https_proxy", proxy);
+            let given = open.get_envs().find(|(name, _)| *name == "NIX_CONFIG");
+            let given = given.unwrap().1.unwrap().to_str().unwrap();
+            let mut config = format!("{given}substituters = https://cache.example\n");
+            if no_build {
+                config.push_str("max-jobs = 0\n");
+            }
+            let out = open.env("NIX_CONFIG", config).output().unwrap();
+            let requests = requests.lock().unwrap();
+            for path in [&missing, &wrong] {
+                assert!(requests.contains(&format!("/{path}")), "{path}");
+            }
+            out
+        };
+        for _ in 0..2 {
+            let out = open(true);
+            let err = stderr(&out);
+            assert!(!out.status.success(), "{err}");
+            assert!(stdout(&out).is_empty());
+            assert!(!err.contains("earlier jdix"), "{err}");
+            assert!(err.contains("SHA-256 mismatch"), "{err}");
+        }
+        // Nothing is wrong with one that is only missing.
+        let out = open(false);
+        assert_eq!(env_of(&out).tool, tool);
+        let warning = "could not relocate this development shell again";
+        assert!(stderr(&out).contains(warning), "{}", stderr(&out));
+    }
+}
+
+/// The attempt finds a shared object altered and puts the right one there. If something
+/// harmless stops it after that, it still was a failed check.
+#[cfg(debug_assertions)]
+#[test]
+fn a_repaired_object_never_opens_a_shell_of_an_earlier_version() {
+    for altered in [false, true] {
+        let Some(fx) = fixture() else { return };
+        let tool = env(&fx, "dev").tool;
+        make_earlier(&fx, "dev");
+        let lib = share(&fx)["lib-1"].join("lib");
+        if altered {
+            write_sealed(&lib, "altered");
+        }
+        let mut open = env_command(&fx, "dev");
+        let out = open.env("JDIX_TEST_NO_SPACE", "1").output().unwrap();
+        let err = stderr(&out);
+        assert!(text(&lib).contains(" not "));
+        if altered {
+            assert!(!out.status.success(), "{err}");
+            assert!(stdout(&out).is_empty());
+            assert!(err.contains("shared /nix/store/"), "{err}");
+            assert!(!err.contains("so it stays"), "{err}");
+        } else {
+            assert_eq!(env_of(&out).tool, tool, "{err}");
+            assert!(err.contains("could not relocate this development shell again"));
+        }
+        // The repair leads to a new shell.
+        assert_eq!(env(&fx, "dev").tool, tool);
+    }
+}
+
+/// Preparing the builds fails just as harmlessly as the builds.
+#[cfg(debug_assertions)]
+#[test]
+fn a_shell_with_a_local_build_opens_when_there_is_no_space_for_it() {
+    let Some(fx) = fixture() else { return };
+    let tool = env(&fx, "own").tool;
+    make_earlier(&fx, "own");
+    let mut open = env_command(&fx, "own");
+    let out = open.env("JDIX_TEST_NO_SPACE", "1").output().unwrap();
+    assert_eq!(env_of(&out).tool, tool);
+    let warning = "could not relocate this development shell again";
+    assert!(stderr(&out).contains(warning), "{}", stderr(&out));
+}
+
+/// What was wrong with the kept shell before the attempt counts, whatever is there after
+/// it: a new prefix can get the id of one that was removed.
+#[test]
+fn what_comes_back_during_the_attempt_opens_no_shell_of_an_earlier_version() {
+    for what in ["prefix", "fingerprint", "nothing"] {
+        let Some(fx) = fixture() else { return };
+        let tool = env(&fx, "dev").tool;
+        make_earlier(&fx, "dev");
+        let drv = fx.eval_raw(".#dev.drvPath");
+        let runtime = Runtime::open(&fx.root, &format!("devenv-v2:{drv}")).unwrap();
+        assert!(runtime.remove_for(&format!("devshell:{drv}")).unwrap());
+        drop(runtime);
+        jdix_relocate::remove_tree(&fx.root.join("runtime/store")).unwrap();
+        let (path, reason) = match what {
+            "prefix" => (only_prefix(&fx), "it is no longer there"),
+            _ => {
+                let lib = share(&fx)["lib-1"].clone();
+                let state = fx.canonical_root().join("jdixs/.jdix");
+                (state.join(lib.file_name().unwrap()), "was changed")
+            }
+        };
+        let away = fx.base.join("kept-away");
+        if what != "nothing" {
+            fs::rename(&path, &away).unwrap();
+        }
+        // Every narinfo is missing, but nobody says so before this test lets them.
+        let files = fs::read_dir(&fx.cache).unwrap().map(|entry| {
+            let name = entry.unwrap().file_name().into_string().unwrap();
+            (format!("/{name}"), b"after: /go".to_vec())
+        });
+        let ca = fx.base.join("ca.pem");
+        let served = files.collect();
+        let (proxy, requests) = crate::inputs::serve_as(&["cache.example"], served, &ca);
+        let mut open = env_command(&fx, "dev");
+        open.env("SSL_CERT_FILE", &ca).env("https_proxy", proxy);
+        let given = open.get_envs().find(|(name, _)| *name == "NIX_CONFIG");
+        let given = given.unwrap().1.unwrap().to_str().unwrap();
+        let config = format!("{given}substituters = https://cache.example\n");
+        open.env("NIX_CONFIG", config);
+        let open = open.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn();
+        let open = open.unwrap();
+        let started = std::time::Instant::now();
+        let asked = || (requests.lock().unwrap().iter()).any(|path| path.ends_with(".narinfo"));
+        while !asked() && started.elapsed().as_secs() < 20 {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        if what != "nothing" {
+            fs::rename(&away, &path).unwrap();
+        }
+        requests.lock().unwrap().push("/go".into());
+        let out = open.wait_with_output().unwrap();
+        let err = stderr(&out);
+        if what == "nothing" {
+            assert_eq!(env_of(&out).tool, tool, "{err}");
+            continue;
+        }
+        assert!(!out.status.success(), "{what}: {err}");
+        assert!(stdout(&out).is_empty(), "{what}");
+        let refused = "The one that an earlier jdix made can't be used instead: ";
+        assert!(
+            err.contains(refused) && err.contains(reason),
+            "{what}: {err}"
+        );
+    }
+}
+
+/// An attempt that got the id of the prefix that is gone, and failed before it could
+/// record its own shell, leaves the old record with a new prefix.
+#[test]
+fn a_prefix_of_this_version_belongs_to_no_record_of_an_earlier_one() {
+    let current = jdix_relocate::TRANSFORM_VERSION;
+    for (version, opens) in [(current - 1, true), (current, false)] {
+        let Some(fx) = fixture() else { return };
+        let tool = env(&fx, "dev").tool;
+        make_earlier(&fx, "dev");
+        lose_originals(&fx);
+        let marker = only_prefix(&fx).join("marker.json");
+        let mut json: serde_json::Value = serde_json::from_str(&text(&marker)).unwrap();
+        json["transform_version"] = version.into();
+        fs::write(&marker, json.to_string()).unwrap();
+        let out = env_command(&fx, "dev").arg("--offline").output().unwrap();
+        let err = stderr(&out);
+        if opens {
+            assert_eq!(env_of(&out).tool, tool, "{err}");
+        } else {
+            assert!(!out.status.success(), "{err}");
+            assert!(stdout(&out).is_empty());
+            assert!(err.contains("it is no longer there"), "{err}");
+        }
+    }
+}
+
+/// The plan of a shell with something to build doesn't stop at the wrong output itself,
+/// but at having no other way to get it.
+#[test]
+fn a_wrong_output_in_the_cache_never_opens_a_shell_with_a_local_build() {
+    let Some(fx) = fixture() else { return };
+    add_pin(&fx);
+    env(&fx, "own");
+    make_earlier(&fx, "own");
+    let open = || env_command(&fx, "own").output().unwrap();
+    for path in ["runtime/store", "local"] {
+        jdix_relocate::remove_tree(&fx.root.join(path)).unwrap();
+    }
+    let pin = fx.out_path("pin");
+    let tree = Node::File(b"other".to_vec(), false);
+    publish_with(&fx.cache, &pin, &[], &tree, &fx.trusted, KEY_NAME);
+    let out = open();
+    let err = stderr(&out);
+    assert!(!out.status.success(), "{err}");
+    assert!(err.contains("hash mismatch, expected"), "{err}");
+    assert!(!err.contains("earlier jdix"), "{err}");
+    // Without it there is only no way to get it.
+    let narinfo = format!("{}.narinfo", &pin["/nix/store/".len()..][..32]);
+    fs::remove_file(fx.cache.join(narinfo)).unwrap();
+    let out = open();
+    assert_success(&out);
+    let warning = "could not relocate this development shell again";
+    assert!(stderr(&out).contains(warning), "{}", stderr(&out));
+}
+
+/// What a server sent instead of the pinned archive can be something that jdix doesn't
+/// support. The right one is supported.
+#[test]
+fn a_wrong_download_never_opens_a_shell_with_a_local_build() {
+    use std::collections::BTreeMap;
+    let Some(fx) = fixture() else { return };
+    let tree = Node::Dir(vec![("a", Node::File(b"a".to_vec(), false))]);
+    let hash = crate::inputs::sri(&crate::support::nar(&tree));
+    let path = fx.flake.join("flake.nix");
+    let source = format!(
+        r#"      source = derivation {{
+        name = "source";
+        inherit system;
+        builder = "/bin/sh";
+        __structuredAttrs = true;
+        urls = [ "https://src.example/a.tar.gz" ];
+        downloadToTemp = true;
+        postFetch = ''{UNPACK}'';
+        outputHashMode = "recursive";
+        outputHashAlgo = "sha256";
+        outputHash = "{hash}";
+      }};
+      own = shellOf"#
+    );
+    let nix = text(&path)
+        .replacen("      own = shellOf", &source, 1)
+        .replacen("{ inherit one; }", "{ inherit one source; }", 1);
+    assert!(nix.contains("{ inherit one source; }"));
+    fs::write(&path, nix).unwrap();
+
+    let open = |file: Option<Vec<u8>>| {
+        let ca = fx.base.join("ca.pem");
+        let files = file.map(|file| ("/a.tar.gz", file)).into_iter();
+        let proxy = crate::inputs::serve(files.collect::<BTreeMap<_, _>>(), &ca);
+        let mut open = env_command(&fx, "own");
+        open.env("SSL_CERT_FILE", &ca).env("https_proxy", proxy);
+        open.output().unwrap()
+    };
+    let good = crate::inputs::archive(&[("a", "a")]);
+    let tool = env_of(&open(Some(good.clone()))).tool;
+    make_earlier(&fx, "own");
+    // The download of the earlier build could be used again, but it isn't as it was.
+    jdix_relocate::remove_tree(&fx.root.join("runtime/store")).unwrap();
+    let downloads = find(&fx.root.join("local"), "-source");
+    assert!(!downloads.is_empty());
+    for download in downloads {
+        write_sealed(&download.join("a"), "b");
+    }
+    // Every time, not only once.
+    for _ in 0..3 {
+        let out = open(None);
+        let err = stderr(&out);
+        assert!(!out.status.success(), "{err}");
+        assert!(err.contains("was altered; then: "), "{err}");
+        assert!(!err.contains("earlier jdix"), "{err}");
+    }
+    for path in ["runtime/store", "local"] {
+        jdix_relocate::remove_tree(&fx.root.join(path)).unwrap();
+    }
+    let out = open(Some(b"something else".to_vec()));
+    let err = stderr(&out);
+    assert!(!out.status.success(), "{err}");
+    assert!(err.contains("unsupported source archive format"), "{err}");
+    assert!(!err.contains("earlier jdix"), "{err}");
+    // A server that doesn't have it is no failed check.
+    let out = open(None);
+    assert_eq!(env_of(&out).tool, tool);
+    let warning = "could not relocate this development shell again";
+    assert!(stderr(&out).contains(warning), "{}", stderr(&out));
+}
+
+/// What an interrupted download left isn't altered. It is only no use.
+#[test]
+fn an_interrupted_download_does_not_close_the_shell_of_an_earlier_version() {
+    use sha2::Digest;
+    use std::collections::BTreeMap;
+    use std::time::{Duration, Instant};
+    let Some(fx) = fixture() else { return };
+    let body = vec![b'x'; 1 << 20];
+    let hash = hex::encode(sha2::Sha256::digest(&body));
+    let path = fx.flake.join("flake.nix");
+    let big = format!(
+        r#"      big = derivation {{
+        name = "big";
+        inherit system;
+        builder = "/bin/sh";
+        __structuredAttrs = true;
+        urls = [ "https://src.example/big" ];
+        outputHashMode = "flat";
+        outputHashAlgo = "sha256";
+        outputHash = "{hash}";
+      }};
+      own = shellOf"#
+    );
+    let nix = text(&path)
+        .replacen("      own = shellOf", &big, 1)
+        .replacen("{ inherit one; }", "{ inherit one big; }", 1);
+    assert!(nix.contains("{ inherit one big; }"));
+    fs::write(&path, nix).unwrap();
+    let ca = fx.base.join("ca.pem");
+    let command = |file: Option<Vec<u8>>| {
+        let files = file.map(|file| ("/big", file)).into_iter();
+        let proxy = crate::inputs::serve(files.collect::<BTreeMap<_, _>>(), &ca);
+        let mut open = env_command(&fx, "own");
+        open.env("SSL_CERT_FILE", &ca).env("https_proxy", proxy);
+        open
+    };
+    let tool = env_of(&command(Some(body.clone())).output().unwrap()).tool;
+    make_earlier(&fx, "own");
+    for path in ["runtime/store", "local"] {
+        jdix_relocate::remove_tree(&fx.root.join(path)).unwrap();
+    }
+    let half = command(Some([&b"half: "[..], &body].concat()))
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+    let mut half = half.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let is_there = || {
+        let path = find(&fx.root.join("local"), "-big").pop();
+        path.is_some_and(|path| fs::metadata(path).is_ok_and(|meta| meta.len() > 0))
+    };
+    while !is_there() && half.try_wait().unwrap().is_none() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let interrupted = is_there();
+    let pid = rustix::process::Pid::from_child(&half);
+    let sent = rustix::process::kill_process(pid, rustix::process::Signal::INT);
+    if sent.is_err() {
+        let _ = half.kill();
+    }
+    half.wait().unwrap();
+    assert!(interrupted);
+    for options in [&["--offline"][..], &[], &["--offline"]] {
+        let out = command(None).args(options).output().unwrap();
+        assert_eq!(env_of(&out).tool, tool);
+        let err = stderr(&out);
+        assert!(!err.contains("altered"), "{err}");
+        assert!(!find(&fx.root.join("local"), "-big").is_empty());
+    }
+}
+
+/// The files and directories below `dir` whose names end with `end`.
+fn find(dir: &Path, end: &str) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    // Another process can delete what is there.
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let path = entry.path();
+        if path.to_str().unwrap().ends_with(end) {
+            found.push(path);
+        } else if path.is_dir() && !path.is_symlink() {
+            found.extend(find(&path, end));
+        }
+    }
+    found
+}
+
+/// What `fetchzip` of nixpkgs does with a download.
+const UNPACK: &str = r#"unpackDir="$TMPDIR/unpack"
+mkdir "$unpackDir"
+cd "$unpackDir"
+
+renamed="$TMPDIR/download.tar.gz"
+mv "$downloadedFile" "$renamed"
+unpackFile "$renamed"
+chmod -R +w "$unpackDir"
+if [ $(ls -A "$unpackDir" | wc -l) != 1 ]; then
+  echo "error: zip file must contain a single file or directory."
+  echo "hint: Pass stripRoot=false; to fetchzip to assume flat list of files."
+  exit 1
+fi
+fn=$(cd "$unpackDir" && ls -A)
+if [ -f "$unpackDir/$fn" ]; then
+  mkdir $out
+fi
+mv "$unpackDir/$fn" "$out"
+
+
+chmod 755 "$out"
+"#;
+
+/// The cache no longer has what vouches for the original, but the kept signature does.
+#[test]
+fn an_altered_original_never_opens_a_shell_with_a_local_build() {
+    let Some(fx) = fixture() else { return };
+    let tool = env(&fx, "own").tool;
+    make_earlier(&fx, "own");
+    let lib = fx.out_path("lib");
+    let original = (fx.root.join("runtime/store"))
+        .join(lib.strip_prefix("/nix/store/").unwrap())
+        .join("lib");
+    let right = text(&original);
+    write_sealed(&original, &right.replacen(" not ", " NOT ", 1));
+    fs::rename(&fx.cache, fx.cache.with_extension("away")).unwrap();
+    fs::create_dir(&fx.cache).unwrap();
+    for options in [&["--offline"][..], &[], &[]] {
+        let out = env_command(&fx, "own").args(options).output().unwrap();
+        let err = stderr(&out);
+        assert!(!out.status.success(), "{options:?}: {err}");
+        assert!(stdout(&out).is_empty(), "{options:?}");
+        assert!(err.contains(&lib), "{options:?}: {err}");
+        assert!(err.contains("damaged"), "{options:?}: {err}");
+        assert!(!err.contains("so it stays"), "{options:?}: {err}");
+    }
+    // Nothing is wrong with one that is there as it was.
+    write_sealed(&original, &right);
+    let out = env_command(&fx, "own").output().unwrap();
+    assert_eq!(env_of(&out).tool, tool);
+    let warning = "could not relocate this development shell again";
+    assert!(stderr(&out).contains(warning), "{}", stderr(&out));
+}
+
+/// A fixed output, which only a cache can have, for the shells `dev` and `own`.
+fn add_pin(fx: &Fixture) {
+    use sha2::Digest;
+    let tree = Node::File(b"pinned".to_vec(), false);
+    let hash = hex::encode(sha2::Sha256::digest(crate::support::nar(&tree)));
+    let path = fx.flake.join("flake.nix");
+    let pin = format!(
+        r#"      pin = derivation {{
+        name = "pin-1";
+        inherit system;
+        builder = "/never";
+        outputHashMode = "recursive";
+        outputHashAlgo = "sha256";
+        outputHash = "{hash}";
+      }};
+      dev = shellOf "dev-1" {{ inherit pin; }};"#
+    );
+    let nix = text(&path)
+        .replacen(r#"      dev = shellOf "dev-1" { };"#, &pin, 1)
+        .replacen("{ inherit one; }", "{ inherit one pin; }", 1)
+        .replacen("inherit hello fail ", "inherit hello fail pin ", 1);
+    fs::write(&path, nix).unwrap();
+    fx.publish("pin", &tree, &fx.trusted);
+}
+
 #[cfg(debug_assertions)]
 #[test]
 fn a_killed_capture_leaves_nothing_wrong() {
@@ -400,13 +1147,18 @@ fn shells_opened_at_the_same_moment_share_their_inputs() {
     }
 }
 
-#[test]
-fn a_shell_in_a_long_root_has_its_own_copy() {
-    let Some(mut fx) = fixture() else { return };
+/// Too long to share anything.
+fn lengthen_root(fx: &mut Fixture) {
     let parent = fx.root.parent().unwrap().canonicalize().unwrap();
     // A temporary directory can be that long already.
     let root = "r".repeat(28usize.saturating_sub(parent.as_os_str().len()).max(1));
     fx.root = fx.root.with_file_name(root);
+}
+
+#[test]
+fn a_shell_in_a_long_root_has_its_own_copy() {
+    let Some(mut fx) = fixture() else { return };
+    lengthen_root(&mut fx);
     let shell = env(&fx, "dev");
     let kept = only_prefix(&fx);
     assert!(shell.tool.starts_with(kept.join("r")));

@@ -424,6 +424,7 @@ fn download<R: Read>(
     }
     let failed = |err: io::Error| {
         let message = format!("{request}: {err}");
+        jdix_core::checks::judge(request, &err);
         match err.kind() {
             io::ErrorKind::Unsupported => BuildError::Unsupported(message),
             _ => BuildError::Invalid(message),

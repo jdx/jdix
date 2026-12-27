@@ -1479,11 +1479,12 @@ fn read_local_git(
         label,
     )?;
     if commit.nar_hash != nar_hash {
-        return Err(BuildError::Invalid(format!(
+        let message = format!(
             "source node {label:?}: NAR hash mismatch: expected {nar_hash}, got {}",
             commit.nar_hash
-        ))
-        .into());
+        );
+        jdix_core::checks::refused(&message);
+        return Err(BuildError::Invalid(message).into());
     }
     if let Some(locked) = last_modified
         && commit.last_modified != locked

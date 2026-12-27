@@ -187,7 +187,7 @@ pub fn error(error: io::Error) -> io::Error {
     if shown == message && matches!(text(&format!("{error:?}")), Cow::Borrowed(_)) {
         return error;
     }
-    io::Error::new(error.kind(), shown.into_owned())
+    crate::unavailable::reworded(&error, error.kind(), shown.into_owned())
 }
 
 /// Shows a value as [text] of what it would show itself.

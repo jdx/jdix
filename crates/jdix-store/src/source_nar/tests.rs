@@ -314,3 +314,31 @@ fn checks_the_length_when_the_tree_fills_the_callers_limit() {
         "NAR is shorter than its signed size"
     );
 }
+
+#[test]
+fn an_interrupted_read_is_no_failed_check() {
+    struct Failing(Vec<io::ErrorKind>);
+    impl Read for Failing {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if let Some(kind) = self.0.pop() {
+                return Err(kind.into());
+            }
+            buf[0] = b'x';
+            Ok(1)
+        }
+    }
+    let read = |errors| {
+        let inner = Failing(errors).take(1);
+        let mut nar = SignedSize {
+            inner,
+            size: 1,
+            read: 0,
+        };
+        checks::watch(|| nar.read_to_end(&mut Vec::new()))
+    };
+    let (read_all, noted) = read(vec![io::ErrorKind::Interrupted]);
+    assert_eq!(read_all.unwrap(), 1);
+    assert_eq!(noted, None);
+    let (failed, noted) = read(vec![io::ErrorKind::InvalidData]);
+    assert!(failed.is_err() && noted.is_some());
+}

@@ -1110,9 +1110,10 @@ fn a_plan_takes_only_the_unchanged_build_that_evaluation_read() {
     let package = resolved.closure.drv_path.clone();
     let both = [producer.drv_path.clone(), package.clone()];
     assert_eq!(builds(&FinishedBuilds::default()), both);
-    assert_eq!(builds(&finished), [package]);
+    let (left, noted) = jdix_core::checks::watch(|| builds(&finished));
+    assert_eq!((left, noted), (vec![package], None));
 
-    // Another content under the same name is not taken.
+    // Another content under the same name is not taken, and noted: the build had finished.
     let output = fs::read_dir(&eval_dirs.builds).unwrap().next().unwrap();
     let output = output
         .unwrap()
@@ -1120,7 +1121,9 @@ fn a_plan_takes_only_the_unchanged_build_that_evaluation_read() {
         .join(generated_out.rsplit('/').next().unwrap());
     fs::remove_file(&output).unwrap();
     fs::write(&output, "\"other\"\n").unwrap();
-    assert_eq!(builds(&finished), both);
+    let (left, noted) = jdix_core::checks::watch(|| builds(&finished));
+    assert_eq!(left, both);
+    assert!(noted.unwrap().ends_with("was altered"));
 }
 
 #[test]

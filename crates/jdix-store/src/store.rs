@@ -6,6 +6,7 @@ use crate::{
     derivation::FixedHash,
     metadata::{MAX_CLOSURE_SIZE, MAX_NAR_SIZE, PREFIX, transfer_limit},
 };
+use jdix_core::checks;
 use jdix_core::progress::Task;
 use rustix::fs::fsync;
 use sha2::{Digest, Sha256, Sha512};
@@ -733,10 +734,7 @@ impl Client {
         }
         let object = self
             .parse(store_path, &text)
-            .map_err(|reason| Error::Metadata {
-                path: store_path.to_owned(),
-                reason,
-            })?;
+            .map_err(|reason| crate::wrong(store_path, reason))?;
         replace_object(&store, name, &object, self.tree_check(), &mut fetch).map_err(local)
     }
 }
@@ -2678,30 +2676,27 @@ fn open_verified<R: Read>(
         budget,
     };
     let archive = match object.compression {
-        Compression::Zstd => {
-            let transfer = spooled_file(store, transfer, limit)?;
-            let mut decoder = zstd::Decoder::new(transfer)?;
-            decoder.window_log_max(crate::ZSTD_WINDOW_LOG)?;
-            verified_file(store, decoder, size, hash)?
-        }
-        Compression::Xz => {
-            let transfer = spooled_file(store, transfer, limit)?;
-            let decoder = lzma_rust2::XzReader::new_mem_limit(transfer, true, crate::XZ_MEMORY_KIB);
-            verified_file(store, decoder, size, hash)?
-        }
-        Compression::Bzip2 => {
-            // Parallel compressors write several streams one after another.
-            // The decoder needs at most a few MiB.
-            let transfer = spooled_file(store, transfer, limit)?;
-            let decoder = bzip2::read::MultiBzDecoder::new(transfer);
-            verified_file(store, decoder, size, hash)?
-        }
         Compression::None => verified_file(store, transfer, size, hash)?,
+        compression => {
+            let transfer = spooled_file(store, transfer, limit)?;
+            let decoder = crate::decoded::decoded(compression, transfer)?;
+            verified_file(store, decoder, size, hash)?
+        }
     };
     Ok(BufReader::with_capacity(COPY_BUF_LEN, archive))
 }
 
 fn check_existing(
+    object: &Object,
+    path: &Path,
+    links: &nar::Links,
+    linked: &Linked,
+) -> io::Result<Option<Publication>> {
+    check_there(object, path, links, linked)
+        .inspect_err(|err| checks::judge(&object.store_path, err))
+}
+
+fn check_there(
     object: &Object,
     path: &Path,
     links: &nar::Links,
@@ -2743,9 +2738,19 @@ fn stage_one<R: Read>(
     budget: &TransferBudget,
     batched: bool,
 ) -> io::Result<Staged> {
-    let open = || open_verified(object, links.store, fetch, budget);
+    // Nothing was received then, which says nothing about it.
+    let mut unsent = false;
+    let mut fetch = |key: &str| fetch(key).inspect_err(|_| unsent = true);
+    let open = || open_verified(object, links.store, &mut fetch, budget);
     let expected = (object.nar_size, object.nar_hash.as_str());
-    stage_archive(links, basename, expected, batched, open)
+    let staged = stage_archive(links, basename, expected, batched, open);
+    // Here, as other objects are staged at the same time and one that can't be had can
+    // come first.
+    staged.inspect_err(|err| {
+        if !unsent {
+            checks::judge(&object.store_path, err);
+        }
+    })
 }
 
 /// Extract, seal and verify an object for the store name `basename`.

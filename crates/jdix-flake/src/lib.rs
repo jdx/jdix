@@ -13,6 +13,7 @@
 pub mod batch;
 pub mod cache;
 pub mod devenv;
+mod failure;
 pub mod flakeref;
 pub mod fs;
 mod imports;

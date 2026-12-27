@@ -8,7 +8,7 @@ use crate::output::{DigestWriter, nar_digest};
 use crate::{BuildError, Input};
 use BuildError::{Invalid, Unsupported};
 use base64::prelude::*;
-use jdix_core::redact;
+use jdix_core::{checks, redact};
 use jdix_store::Client;
 use jdix_store::derivation::FixedHash;
 use jdix_store::identity::FixedOutput;
@@ -1364,6 +1364,14 @@ impl Fixed {
                 Err(error @ Unsupported(_)) if !requested.get() => {
                     refusal.get_or_insert(error);
                     clear(directory)?;
+                }
+                Err(error) => {
+                    // Whatever isn't supported in what was received can be something else
+                    // than the right thing.
+                    if let Unsupported(_) = error {
+                        checks::refused(&error);
+                    }
+                    return Err(error);
                 }
                 result => return result,
             }

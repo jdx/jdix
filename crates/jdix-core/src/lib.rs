@@ -1,5 +1,8 @@
 //! Shared contracts for native packages. Providers own version matching and solving.
 
+// Shared by the crates of jdix, no public API.
+#[doc(hidden)]
+pub mod checks;
 mod env_code;
 mod env_steering;
 mod file_lock;
@@ -20,6 +23,9 @@ pub mod sealed;
 #[cfg(unix)]
 #[doc(hidden)]
 pub mod tree;
+// Shared by the crates of jdix, no public API.
+#[doc(hidden)]
+pub mod unavailable;
 
 pub use env_code::{
     CODE_BEARING, CODE_BEARING_PREFIXES, CodeClass, DATA_EXCEPTIONS, EnvPolicy, NUMERIC,

@@ -4,6 +4,7 @@
 //! are the relocated ones.
 use crate::batch::Evaluated;
 use crate::cache::Cache;
+use crate::failure::Failure;
 use crate::flakeref::FlakeRef;
 use crate::http::{self, Http};
 use crate::imports::{Import, Imports};
@@ -33,6 +34,7 @@ use sha2::{Digest, Sha256};
 use std::borrow::Cow;
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -176,7 +178,11 @@ impl Inputs {
     }
 
     /// The inputs of an evaluated flake, fetched now if nothing needed them.
-    pub fn get(&self, session: &Session, flake: &Flake) -> Result<&FetchedSources> {
+    pub fn get(
+        &self,
+        session: &Session,
+        flake: &Flake,
+    ) -> std::result::Result<&FetchedSources, InputError> {
         if let Some(inputs) = self.fetched() {
             return Ok(inputs);
         }
@@ -243,7 +249,7 @@ impl<'a> InputsOf<'a> {
     fn get(self, session: &Session) -> Result<&'a FetchedSources> {
         match self {
             Self::Fetched(inputs) => Ok(inputs),
-            Self::Flake(inputs, flake) => inputs.get(session, flake),
+            Self::Flake(inputs, flake) => Ok(inputs.get(session, flake)?),
         }
     }
 
@@ -263,7 +269,7 @@ impl Evaluation {
     /// [Session::evaluate_available], an input that cannot be had now stays
     /// unavailable to this evaluation.
     pub fn inputs(&self, session: &Session) -> Result<&FetchedSources> {
-        self.inputs.get(session, &self.flake)
+        Ok(self.inputs.get(session, &self.flake)?)
     }
 }
 
@@ -1040,10 +1046,13 @@ fn saved_root(flake: &Flake) -> Cow<'_, Path> {
 }
 
 /// Why the locked inputs of a flake did not open.
+#[derive(Debug)]
 pub(crate) struct InputError {
     pub error: Error,
     /// Nothing was refused: a source could not be had, and may be later.
     pub unavailable: bool,
+    /// See [Failure].
+    pub harmless: bool,
 }
 
 impl From<Error> for InputError {
@@ -1051,6 +1060,7 @@ impl From<Error> for InputError {
         Self {
             error,
             unavailable: false,
+            harmless: false,
         }
     }
 }
@@ -1068,6 +1078,9 @@ impl From<jdix_nix_build::BuildError> for InputError {
             _ => false,
         };
         Self {
+            // An input that isn't supported can be one that is not the right one.
+            harmless: crate::failure::is_harmless_build(&err)
+                && !crate::failure::is_unsupported(&err),
             error: err.into(),
             unavailable,
         }
@@ -1136,7 +1149,8 @@ fn cache_error(key: &str, err: io::Error) -> io::Error {
         return io::ErrorKind::NotFound.into();
     }
     if err.kind() == io::ErrorKind::NotFound {
-        return io::Error::other(format!("{key}: {err}"));
+        // A cache on this machine doesn't have the file.
+        return jdix_core::unavailable::error(io::ErrorKind::Other, format!("{key}: {err}"));
     }
     err
 }
@@ -1320,6 +1334,17 @@ struct Damaged {
     reason: String,
 }
 
+impl fmt::Display for Damaged {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            path,
+            there,
+            reason,
+        } = self;
+        write!(f, "{path} was damaged ({reason}) in {}", there.display())
+    }
+}
+
 /// The object in the shared `store` that made an install or a restore fail.
 fn damaged_object(store: &Path, err: &BuildError) -> Option<Damaged> {
     let BuildError::Cache(jdix_store::Error::Store { path, source }) = err else {
@@ -1478,6 +1503,15 @@ impl Runtime {
 
     /// Publish another identity's record under the same lock.
     pub fn publish_for(&self, identity: &str, value: &impl Serialize) -> Result<()> {
+        Ok(self.try_publish_for(identity, value)?)
+    }
+
+    /// [Self::publish_for] with an error that says what failed.
+    pub(crate) fn try_publish_for(
+        &self,
+        identity: &str,
+        value: &impl Serialize,
+    ) -> std::result::Result<(), Failure> {
         Self::publish_path(&self.record(identity), value)
     }
 
@@ -1582,6 +1616,11 @@ impl Runtime {
     }
 
     pub fn publish(&self, value: &impl Serialize) -> Result<()> {
+        Ok(self.try_publish(value)?)
+    }
+
+    /// [Self::publish] with an error that says what failed.
+    pub(crate) fn try_publish(&self, value: &impl Serialize) -> std::result::Result<(), Failure> {
         Self::publish_path(&self.metadata, value)
     }
 
@@ -1609,11 +1648,11 @@ impl Runtime {
         }
     }
 
-    fn publish_path(path: &Path, value: &impl Serialize) -> Result<()> {
+    fn publish_path(path: &Path, value: &impl Serialize) -> std::result::Result<(), Failure> {
         // Never keep a record that reading would refuse.
-        let bytes = serde_json::to_vec(value)?;
+        let bytes = serde_json::to_vec(value).map_err(Error::from)?;
         if bytes.len() as u64 > MAX_RECEIPT {
-            return Err(Error::msg("jdix receipt is too large"));
+            return Err(Failure::harmless(Error::msg("jdix receipt is too large")));
         }
         let parent = path.parent().expect("receipt has a parent");
         let temp = tempfile::NamedTempFile::new_in(parent)?;
@@ -1706,6 +1745,11 @@ pub struct Prefix {
 impl Prefix {
     /// Create a prefix, held by this process as [crate::store::hold] says.
     pub fn new(root: &Path) -> Result<Self> {
+        Ok(Self::create(root)?)
+    }
+
+    /// [Self::new] with an error that says what failed.
+    pub(crate) fn create(root: &Path) -> std::result::Result<Self, Failure> {
         let store = crate::store::store_lock(root, rustix::fs::FlockOperation::LockShared)?;
         let dir = tempfile::Builder::new()
             .prefix("")
@@ -1716,7 +1760,7 @@ impl Prefix {
         let prefix = Self { dir, keep: false };
         crate::store::hold(&prefix.dir)?;
         drop(store);
-        crate::fs::private_dir(&prefix.path())?;
+        crate::fs::make_private(&prefix.path())?;
         Ok(prefix)
     }
 
@@ -1758,11 +1802,16 @@ impl Prefix {
     /// its marker, which appears complete or not at all. `path` is the output of `logical`,
     /// or a program in it.
     pub fn retain(&mut self, logical: &str, path: &Path) -> Result<()> {
-        self.retain_with(logical, path, false)
+        Ok(self.retain_with(logical, path, false)?)
     }
 
     /// [Self::retain], saying whether the prefix refers to shared objects.
-    pub(crate) fn retain_with(&mut self, logical: &str, path: &Path, shared: bool) -> Result<()> {
+    pub(crate) fn retain_with(
+        &mut self,
+        logical: &str,
+        path: &Path,
+        shared: bool,
+    ) -> std::result::Result<(), Failure> {
         let mut marker = tempfile::NamedTempFile::new_in(&self.dir)?;
         serde_json::to_writer(
             &mut marker,
@@ -1774,7 +1823,8 @@ impl Prefix {
                 transform_version: jdix_relocate::TRANSFORM_VERSION,
                 shared,
             },
-        )?;
+        )
+        .map_err(io::Error::from)?;
         marker.as_file().sync_all()?;
         #[cfg(test)]
         MARKER_SYNCED.get()(&self.dir)?;
@@ -2292,7 +2342,7 @@ impl Session {
                 &[GoProxyRequest],
             ) -> std::result::Result<Option<PublicGoProxy>, BuildError>,
         ) -> std::result::Result<T, BuildError>,
-    ) -> Result<T> {
+    ) -> std::result::Result<T, Failure> {
         let mut refused = None;
         let result = run(&mut |requests| {
             let chosen = self.trust.go_proxy(flake, requests);
@@ -2302,7 +2352,7 @@ impl Session {
             }))
         });
         match refused {
-            Some(err) => Err(err),
+            Some(err) => Err(err.into()),
             None => Ok(result?),
         }
     }
@@ -2312,7 +2362,11 @@ impl Session {
     /// rules for every local build: of a package, of a development shell's inputs,
     /// and during evaluation. Nothing of `plan` has started, and nothing may
     /// without this.
-    pub(crate) fn allow_builds(&self, flake: &Flake, plan: &ClosurePlan) -> Result<()> {
+    pub(crate) fn allow_builds(
+        &self,
+        flake: &Flake,
+        plan: &ClosurePlan,
+    ) -> std::result::Result<(), Failure> {
         self.allow(plan, |derivations| {
             self.trust.network_builds(flake, derivations)
         })
@@ -2324,17 +2378,22 @@ impl Session {
         self.allow(plan, |derivations| {
             self.trust.network_builds_in_evaluation(flake, derivations)
         })
+        .map_err(Error::from)
     }
 
     /// `network` asks the [TrustPolicy] about the builders that have network
     /// access.
-    fn allow(&self, plan: &ClosurePlan, network: impl Fn(&[String]) -> Result<()>) -> Result<()> {
-        check_no_build_for_plan(self.no_build, plan.builds())?;
-        check_offline_for_plan(self.settings.offline, plan)?;
+    fn allow(
+        &self,
+        plan: &ClosurePlan,
+        network: impl Fn(&[String]) -> Result<()>,
+    ) -> std::result::Result<(), Failure> {
+        check_no_build_for_plan(self.no_build, plan.builds()).map_err(Failure::harmless)?;
+        check_offline_for_plan(self.settings.offline, plan).map_err(Failure::harmless)?;
         if !plan.network_builds().is_empty() {
             network(plan.network_builds())?;
         }
-        check_sandbox_for_plan(plan.builds(), require_sandbox)?;
+        check_sandbox_for_plan(plan.builds(), require_sandbox).map_err(Failure::harmless)?;
         announce(&*self.report, plan);
         Ok(())
     }
@@ -2589,7 +2648,7 @@ impl Session {
     }
 
     /// See [crate::projects::earlier]. The caller holds the [Runtime].
-    pub(crate) fn earlier(&self, flake: &Flake) -> Result<EarlierBuilds> {
+    pub(crate) fn earlier(&self, flake: &Flake) -> io::Result<EarlierBuilds> {
         crate::projects::earlier(&self.root, flake, &self.finished.borrow().dirs(flake))
     }
 
@@ -2621,18 +2680,29 @@ impl Session {
     pub(crate) fn repairing<T>(
         &self,
         store: &Path,
-        mut install: impl FnMut() -> std::result::Result<T, jdix_nix_build::BuildError>,
+        install: impl FnMut() -> std::result::Result<T, jdix_nix_build::BuildError>,
     ) -> Result<T> {
+        Ok(self.try_repairing(store, install)?)
+    }
+
+    /// [Self::repairing] with an error that says what failed.
+    pub(crate) fn try_repairing<T>(
+        &self,
+        store: &Path,
+        mut install: impl FnMut() -> std::result::Result<T, jdix_nix_build::BuildError>,
+    ) -> std::result::Result<T, Failure> {
         let mut repaired = BTreeSet::new();
         loop {
             let err = match install() {
                 Err(err) => err,
-                result => return result.map_err(Error::from),
+                result => return result.map_err(Failure::from),
             };
             let object = damaged_object(store, &err);
             let Some(object) = object.filter(|object| !repaired.contains(&object.path)) else {
                 return Err(err.into());
             };
+            // It was altered, whatever the last try stops at.
+            jdix_core::checks::refused(&object);
             // If no cache lists it any more, the next try finds that out, too.
             self.replace(store, &object)?;
             repaired.insert(object.path);
@@ -2720,7 +2790,11 @@ impl Session {
             return Ok(None);
         }
         let package = ("build", package as &dyn crate::share::Sharing);
-        crate::share::try_relocate(runtime, &self.root, &*self.report, package, dir, every_byte)
+        let report = &*self.report;
+        let root = &self.root;
+        Ok(crate::share::try_relocate(
+            runtime, root, report, package, dir, every_byte,
+        )?)
     }
 
     /// The name of the directory in `<root>/local` for a build.
@@ -3027,7 +3101,10 @@ impl Substituter {
                 body.take(jdix_store::MAX_NARINFO_SIZE + 1)
                     .read_to_end(&mut bytes)
                     // Only a cache that has none may answer NotFound.
-                    .map_err(|err| io::Error::other(format!("{key}: {err}")))?;
+                    .map_err(|err| {
+                        let message = format!("{key}: {err}");
+                        jdix_core::unavailable::reworded(&err, io::ErrorKind::Other, message)
+                    })?;
                 self.seen
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
@@ -3083,7 +3160,13 @@ fn report_kept(kept: Result<()>, report: &dyn Reporter) {
 
 /// The narinfo kept for `key`, or the answer of a cache that has none.
 fn kept_narinfo(narinfos: &Narinfos, client: &Client, key: &str) -> io::Result<Box<dyn Read>> {
-    match narinfos.read(client, key)? {
+    let read = narinfos.read(client, key).map_err(|err| {
+        // Here, as another one that is only missing can come first.
+        jdix_core::checks::judge(key, &err);
+        let message = format!("{err}; run this once without --offline to get it again");
+        io::Error::new(err.kind(), message)
+    });
+    match read? {
         Some(text) => Ok(Box::new(io::Cursor::new(text))),
         None => Err(io::ErrorKind::NotFound.into()),
     }
@@ -3155,6 +3238,11 @@ fn ask_each<T>(
         .into_iter()
         .map(|(_, _, err)| err)
         .partition(is_missing);
+    // The first one says what to tell the user. Any can be about more than an outage, such
+    // as a wrong certificate.
+    if let Some(wrong) = failed.iter().find(|err| !crate::failure::is_harmless(err)) {
+        jdix_core::checks::refused(wrong);
+    }
     Err(failed
         .into_iter()
         .next()
@@ -3183,7 +3271,7 @@ pub(crate) fn warn_damaged(report: &dyn Reporter, plan: &ClosurePlan) {
             "not using the download in {}: it is incomplete or damaged",
             path.display()
         );
-        if may_have_finished(path) {
+        if path.ancestors().nth(2).is_none_or(has_finished) {
             report.warn(&text);
         } else {
             report.debug(&text);
@@ -3191,17 +3279,25 @@ pub(crate) fn warn_damaged(report: &dyn Reporter, plan: &ClosurePlan) {
     }
 }
 
-/// Whether the build that left `path`, which is
-/// `<root>/local/<build>/builds/<derivation>/<output>`, may have finished. In [EARLIER],
-/// which is there instead of `builds`, that has the sign itself.
-fn may_have_finished(path: &Path) -> bool {
-    let has = |dir: &Path, name| dir.join(name).symlink_metadata().is_ok();
-    match path.ancestors().nth(2) {
-        Some(builds) if builds.ends_with(EARLIER) => has(builds, FINISHED),
-        builds => builds
-            .and_then(Path::parent)
-            .is_none_or(|work| has(work, RECEIPT) || has(work, FINISHED)),
-    }
+/// Whether the build in `builds`, which is `<root>/local/<build>/builds`, finished. In
+/// [EARLIER], which is there instead of `builds`, that has the sign itself. It is only
+/// still there next to a finished build if deleting it was interrupted, so it can be
+/// incomplete then.
+///
+/// Also true if nobody can tell: an altered download must not pass for an incomplete one.
+pub(crate) fn has_finished(builds: &Path) -> bool {
+    let has = |dir: &Path, name| crate::fs::is_there(&dir.join(name));
+    let finished = || {
+        let is_done = match builds.parent() {
+            Some(work) => has(work, RECEIPT)? || has(work, FINISHED)?,
+            None => false,
+        };
+        Ok::<_, io::Error>(match builds.ends_with(EARLIER) {
+            true => has(builds, FINISHED)? && !is_done,
+            false => is_done,
+        })
+    };
+    finished().unwrap_or(true)
 }
 
 /// One line about the downloads `names` from earlier builds, if there are any.
@@ -3529,6 +3625,80 @@ mod tests {
     }
 
     #[test]
+    fn what_is_wrong_with_a_cache_is_noted_also_if_another_one_is_out() {
+        let out = || io::Error::other(jdix_http::Status(503));
+        let wrong = || io::Error::other("invalid certificate");
+        let ask = |answers: &[&dyn Fn() -> io::Result<u8>]| {
+            let bases: Vec<_> = (0..answers.len()).map(|n| n.to_string()).collect();
+            let ask = |base: &str, _: &mut Retry| answers[base.parse::<usize>().unwrap()]();
+            jdix_core::checks::watch(|| {
+                ask_each(&bases, ask, |_| {}).map_err(|err| err.to_string())
+            })
+        };
+        let (out, wrong) = (|| Err(out()), || Err(wrong()));
+        let missing = || Err(io::ErrorKind::NotFound.into());
+        let noted = Some("invalid certificate".to_owned());
+        // The first one is the error, as the message for the user.
+        let first = |of: &dyn Fn() -> io::Result<u8>| of().map_err(|err| err.to_string());
+        assert_eq!(ask(&[&out, &wrong]), (first(&out), noted.clone()));
+        assert_eq!(ask(&[&wrong, &out]), (first(&wrong), noted.clone()));
+        let all: [&dyn Fn() -> io::Result<u8>; 4] = [&missing, &out, &wrong, &missing];
+        assert_eq!(ask(&all), (first(&out), noted));
+        assert_eq!(ask(&[&out, &missing]), (first(&out), None));
+        // What one of them has decides over both.
+        assert_eq!(ask(&[&out, &wrong, &|| Ok(1)]), (Ok(1), None));
+    }
+
+    #[test]
+    fn a_damaged_object_is_never_forgotten() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let cache = base.join("substituter");
+        fs::create_dir(&cache).unwrap();
+        // Which has nothing.
+        let session = session_with(&base, vec![format!("file://{}", cache.display())], vec![]);
+        let store = base.join("store");
+        let path = "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-lib";
+        fs::create_dir(&store).unwrap();
+        fs::set_permissions(&store, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(store.join(short_base(path)), "altered").unwrap();
+        let missing = || {
+            BuildError::Cache(jdix_store::Error::Fetch {
+                key: "key".into(),
+                source: io::ErrorKind::NotFound.into(),
+            })
+        };
+        let damaged = || {
+            BuildError::Cache(jdix_store::Error::Store {
+                path: path.into(),
+                source: io::Error::new(io::ErrorKind::InvalidData, "SHA-256 mismatch"),
+            })
+        };
+        let run = |errors: Vec<BuildError>| {
+            let mut errors = errors.into_iter();
+            let install = || errors.next().map_or(Ok(()), Err);
+            let (result, noted) =
+                jdix_core::checks::watch(|| session.try_repairing(&store, install));
+            (result.map_err(|failure| failure.harmless), noted)
+        };
+        assert_eq!(run(vec![missing()]), (Err(true), None));
+        let (result, noted) = run(vec![damaged(), missing()]);
+        assert_eq!(result, Err(true));
+        let noted = noted.unwrap();
+        assert!(
+            noted.contains(path) && noted.contains("SHA-256 mismatch"),
+            "{noted}"
+        );
+        assert_eq!(run(vec![damaged(), damaged()]).0, Err(false));
+        // A build can do without it.
+        assert_eq!(run(vec![damaged()]).0, Ok(()));
+    }
+
+    fn short_base(path: &str) -> &str {
+        path.strip_prefix("/nix/store/").unwrap()
+    }
+
+    #[test]
     fn a_prefix_needs_one_open_file_while_it_is_there() {
         let dir = tempfile::tempdir().unwrap();
         let mut prefix = Prefix::new(dir.path()).unwrap();
@@ -3670,15 +3840,50 @@ mod tests {
     }
 
     #[test]
-    fn only_a_build_that_may_have_finished_warns() {
+    fn only_a_build_that_finished_warns() {
         let temp = tempfile::tempdir().unwrap();
-        let download = |build: &str| temp.path().join(build).join("builds/drv/out");
         for (build, file) in [("done", RECEIPT), ("shell-1", FINISHED)] {
-            fs::create_dir(temp.path().join(build)).unwrap();
-            assert!(!may_have_finished(&download(build)));
-            fs::write(temp.path().join(build).join(file), "").unwrap();
-            assert!(may_have_finished(&download(build)));
+            let work = temp.path().join(build);
+            let (builds, earlier) = (work.join("builds"), work.join(EARLIER));
+            fs::create_dir_all(&earlier).unwrap();
+            assert!(!has_finished(&builds) && !has_finished(&earlier));
+            fs::write(earlier.join(FINISHED), "").unwrap();
+            assert!(!has_finished(&builds) && has_finished(&earlier));
+            // The new build finished, and deleting the earlier one was interrupted.
+            fs::write(work.join(file), "").unwrap();
+            assert!(has_finished(&builds) && !has_finished(&earlier));
         }
+    }
+
+    #[test]
+    fn a_build_that_nobody_can_look_at_may_have_finished() {
+        let temp = tempfile::tempdir().unwrap();
+        assert!(!has_finished(&temp.path().join("gone/builds")));
+        // A link to itself.
+        let work = temp.path().join("work");
+        std::os::unix::fs::symlink(&work, &work).unwrap();
+        for builds in ["builds", EARLIER] {
+            assert!(has_finished(&work.join(builds)));
+        }
+    }
+
+    #[test]
+    fn a_damaged_kept_narinfo_is_noted() {
+        let root = tempfile::tempdir().unwrap();
+        let hash = "0".repeat(32);
+        let runtime = root.path().join("runtime");
+        fs::create_dir_all(runtime.join("store").join(format!("{hash}-a"))).unwrap();
+        fs::create_dir(runtime.join("narinfos")).unwrap();
+        let key = format!("{hash}.narinfo");
+        let client = Client::with_keys(&[]).unwrap();
+        let ask = || {
+            let narinfos = Narinfos::new(root.path());
+            jdix_core::checks::watch(|| kept_narinfo(&narinfos, &client, &key).err().unwrap())
+        };
+        let (missing, noted) = ask();
+        assert_eq!((missing.kind(), noted), (io::ErrorKind::NotFound, None));
+        fs::write(runtime.join("narinfos").join(&key), "half").unwrap();
+        assert!(ask().1.unwrap().contains("is damaged"));
     }
 
     #[test]

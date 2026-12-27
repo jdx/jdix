@@ -68,20 +68,62 @@ impl Narinfos {
         let path = self.dir.join(key);
         let checked = match read_file(&path) {
             Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(err) => Err(damaged(&path, err)),
+            Err(err) => Err(unusable(&path, err)),
             Ok(text) => match client.check_narinfo(key, &text) {
                 Ok(object) => Ok((object, text)),
-                Err(err) => Err(damaged(&path, err)),
+                Err(err) => {
+                    let err = io::Error::new(io::ErrorKind::InvalidData, err.to_string());
+                    Err(unusable(&path, err))
+                }
             },
         };
         match checked {
-            Ok((object, text)) => Ok(object
-                .is_some_and(|object| self.has(&object))
-                .then_some(text)),
+            Ok((Some(object), text)) => Ok(self.has(&object)?.then_some(text)),
+            Ok((None, _)) => Ok(None),
             // It is of no use without its object, whatever it says.
-            Err(_) if !self.objects()?.contains(key) => Ok(None),
-            Err(err) => Err(err),
+            Err(damaged) => match self.objects() {
+                Ok(objects) if objects.contains(key) => Err(damaged),
+                Ok(_) => Ok(None),
+                // Without a store there is no object either.
+                Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+                Err(err) => Err(err),
+            },
         }
+    }
+
+    /// Check those of the `objects` that are in the store and have a kept narinfo. One that
+    /// can't be read is an error, too, as nothing is known about its object then, and so is
+    /// an object that nobody can tell is there.
+    pub(crate) fn check(&self, client: &Client, objects: &[String]) -> Result<()> {
+        for object in objects {
+            if !self.has(object)? {
+                continue;
+            }
+            let Some(key) = crate::realise::narinfo_key(object) else {
+                continue;
+            };
+            let Some(text) = self.read(client, &key)? else {
+                continue;
+            };
+            let store = self.store.canonicalize()?;
+            match Present::new(&store).narinfo(client, &key, &text) {
+                Err(err) if self.is_gone(object, &err)? => {}
+                Err(err) => {
+                    // As [crate::realise] takes an install's error.
+                    let what = match err.kind() {
+                        io::ErrorKind::InvalidData | io::ErrorKind::PermissionDenied => {
+                            "was damaged"
+                        }
+                        _ => "can't be checked",
+                    };
+                    let store = self.store.display();
+                    let message = format!("{object} {what} ({err}) in {store}");
+                    return Err(crate::Error::msg(message));
+                }
+                Ok(_) => {}
+            }
+        }
+        Ok(())
     }
 
     /// Keep those of `narinfos` that `client` trusts and whose objects are in
@@ -204,10 +246,26 @@ impl Narinfos {
         Ok(objects)
     }
 
-    fn has(&self, object: &str) -> bool {
-        object
-            .strip_prefix("/nix/store/")
-            .is_some_and(|name| self.store.join(name).symlink_metadata().is_ok())
+    /// Whether checking `object` failed with `err` only because it is no longer there.
+    /// Something in it can be missing, too.
+    fn is_gone(&self, object: &str, err: &io::Error) -> io::Result<bool> {
+        Ok(err.kind() == io::ErrorKind::NotFound && !self.has(object)?)
+    }
+
+    /// Whether `object` is in the store. Only NotFound says that it isn't.
+    fn has(&self, object: &str) -> io::Result<bool> {
+        let Some(name) = object.strip_prefix("/nix/store/") else {
+            return Ok(false);
+        };
+        let path = self.store.join(name);
+        match path.symlink_metadata() {
+            Ok(_) => Ok(true),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(err) => {
+                let message = format!("{} can't be checked: {err}", path.display());
+                Err(io::Error::new(err.kind(), message))
+            }
+        }
     }
 }
 
@@ -222,26 +280,32 @@ fn read_file(path: &Path) -> io::Result<String> {
     let file = File::options()
         .read(true)
         .custom_flags(flags.bits() as i32)
-        .open(path)?;
+        .open(path);
+    let file = file.map_err(|err| match rustix::io::Errno::from_io_error(&err) {
+        // jdix writes no link.
+        Some(rustix::io::Errno::LOOP) => io::Error::new(io::ErrorKind::InvalidData, err),
+        _ => err,
+    })?;
     if !file.metadata()?.is_file() {
-        return Err(io::Error::other("not a file"));
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "not a file"));
     }
     let mut text = String::new();
     file.take(MAX_NARINFO_SIZE + 1).read_to_string(&mut text)?;
     if text.len() as u64 > MAX_NARINFO_SIZE {
-        return Err(io::Error::other("too large"));
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "too large"));
     }
     Ok(text)
 }
 
-fn damaged(path: &Path, err: impl std::fmt::Display) -> io::Error {
-    io::Error::new(
-        io::ErrorKind::InvalidData,
-        format!(
-            "the signed metadata kept in {} is damaged ({err}); run this once without --offline to get it again",
-            path.display()
-        ),
-    )
+/// A file that is damaged, or that can't be read, perhaps only now.
+fn unusable(path: &Path, err: io::Error) -> io::Error {
+    let what = match err.kind() {
+        io::ErrorKind::InvalidData => "is damaged",
+        _ => "can't be read",
+    };
+    let path = path.display();
+    let message = format!("the signed metadata kept in {path} {what} ({err})");
+    io::Error::new(err.kind(), message)
 }
 
 /// `new` with the signatures of `kept` too, if both are for the same contents.
@@ -436,6 +500,14 @@ mod tests {
     }
 
     #[test]
+    fn a_file_that_cannot_be_read_now_is_not_called_damaged() {
+        let busy = io::Error::from(rustix::io::Errno::MFILE);
+        let err = unusable(Path::new("/x.narinfo"), busy).to_string();
+        assert!(err.contains("/x.narinfo can't be read"), "{err}");
+        assert!(!err.contains("damaged"), "{err}");
+    }
+
+    #[test]
     fn a_damaged_file_is_replaced_at_the_limit() {
         let root = tempfile::tempdir().unwrap();
         let mut narinfos = Narinfos::new(root.path());
@@ -576,7 +648,39 @@ mod tests {
             assert!(narinfos.read(&client, &all[0].0).is_err());
             fs::remove_dir(&object).unwrap();
             assert_eq!(narinfos.read(&client, &all[0].0).unwrap(), None);
-            fs::create_dir(&object).unwrap();
+            fs::remove_dir(&narinfos.store).unwrap();
+            assert_eq!(narinfos.read(&client, &all[0].0).unwrap(), None);
+            fs::create_dir_all(&object).unwrap();
         }
+    }
+
+    #[test]
+    fn only_an_object_that_is_gone_is_missing() {
+        let root = tempfile::tempdir().unwrap();
+        let narinfos = Narinfos::new(root.path());
+        let object = format!("/nix/store/{}-new", "0".repeat(32));
+        let missing = io::ErrorKind::NotFound.into();
+        assert!(narinfos.is_gone(&object, &missing).unwrap());
+        fs::create_dir_all(narinfos.store.join(&object["/nix/store/".len()..])).unwrap();
+        assert!(!narinfos.is_gone(&object, &missing).unwrap());
+    }
+
+    #[test]
+    fn an_object_that_nobody_can_look_for_is_not_missing() {
+        let root = tempfile::tempdir().unwrap();
+        let narinfos = Narinfos::new(root.path());
+        let hash = "0".repeat(32);
+        let (client, all) = signed(&[&hash]);
+        let (key, text) = &all[0];
+        let objects = [format!("/nix/store/{hash}-new")];
+        crate::fs::private_dir(&narinfos.dir).unwrap();
+        fs::write(narinfos.dir.join(key), text).unwrap();
+        assert!(narinfos.check(&client, &objects).is_ok());
+        assert_eq!(narinfos.read(&client, key).unwrap(), None);
+        // A link to itself.
+        std::os::unix::fs::symlink("store", &narinfos.store).unwrap();
+        let err = narinfos.check(&client, &objects).unwrap_err().to_string();
+        assert!(err.contains("can't be checked"), "{err}");
+        assert!(narinfos.read(&client, key).is_err());
     }
 }

@@ -384,6 +384,51 @@ fn the_first_failure_in_graph_order_is_reported() {
     assert!(matches!(error, Invalid(name) if name == "0"));
 }
 
+/// The graph has the missing one first, so its failure is the one that is returned.
+#[test]
+fn a_wrong_output_is_noted_behind_a_missing_one() {
+    let failed = |of_0: fn() -> BuildError, of_1: fn() -> BuildError| {
+        let f = fixture(WIDE);
+        let log = Log::default();
+        jdix_core::checks::watch(|| {
+            let run = |plan: StorePlan| {
+                let name = name(&plan);
+                log.add(format!("start {name}"));
+                // Both have started before one fails.
+                log.wait(|events| ["start 0", "start 1"].iter().all(|e| Log::has(events, e)));
+                Err(if name == "0" { of_0() } else { of_1() })
+            };
+            let cache = &mut BuildCache::default();
+            (f.graph
+                .run_concurrently(BUILDING, cache, None, limits(2), run))
+            .unwrap_err()
+        })
+    };
+    let missing = || BuildError::fetch("url", std::io::ErrorKind::NotFound.into());
+    let wrong = || BuildError::Fixed {
+        drv: "1".into(),
+        reason: "hash mismatch".into(),
+    };
+    let (error, noted) = failed(missing, wrong);
+    assert!(matches!(error, BuildError::Fetch { .. }), "{error}");
+    assert!(noted.unwrap().contains("hash mismatch"));
+    let received = || BuildError::Io(std::io::ErrorKind::InvalidData.into());
+    assert!(failed(missing, received).1.is_some());
+    let full = || BuildError::Io(std::io::ErrorKind::StorageFull.into());
+    use std::io::ErrorKind::UnexpectedEof;
+    let short = || BuildError::fetch("url", UnexpectedEof.into());
+    assert!(failed(missing, short).1.is_some());
+    let closed = || {
+        BuildError::fetch(
+            "url",
+            jdix_core::unavailable::error(UnexpectedEof, "closed"),
+        )
+    };
+    for harmless in [missing, full, closed, || Unsupported("new".into())] {
+        assert_eq!(failed(missing, harmless).1, None);
+    }
+}
+
 #[test]
 fn a_wrong_pinned_hash_stops_the_graph() {
     let mut f = fixture(WIDE);

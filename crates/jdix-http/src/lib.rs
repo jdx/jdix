@@ -16,8 +16,10 @@
 //! `downloading <url>`, counting bytes against the `Content-Length` when the
 //! server sends one. It ends when the body is dropped, as failed if a read
 //! failed.
+use jdix_core::checks;
 use jdix_core::progress::Task;
 use jdix_core::redact;
+use jdix_core::unavailable;
 use std::fmt;
 use std::io::{self, Read};
 use std::panic::AssertUnwindSafe;
@@ -417,10 +419,10 @@ impl Http {
 
     fn check(&self, url: &str) -> io::Result<()> {
         if self.offline {
-            return Err(io::Error::other(format!(
-                "cannot download '{}' in offline mode",
-                redact_url(url)
-            )));
+            return Err(unavailable::error(
+                io::ErrorKind::Other,
+                format!("cannot download '{}' in offline mode", redact_url(url)),
+            ));
         }
         if !url.starts_with("https://") {
             return Err(io::Error::other(format!(
@@ -754,12 +756,16 @@ fn redirect_target(
         .map_err(|_| download_error(url, ureq::Error::RedirectFailed))?;
     let target = resolve_redirect_url(url, location)?;
     if !is_https_url(&target) {
-        return Err(io::Error::other(format!(
-            "refusing non-HTTPS URL '{}'",
-            redact_url(&target)
-        )));
+        return Err(refused_redirect(&target));
     }
     Ok(Some(target))
+}
+
+/// A server's answer leads to a URL without HTTPS.
+fn refused_redirect(target: &str) -> io::Error {
+    let message = format!("refusing non-HTTPS URL '{}'", redact_url(target));
+    checks::refused(&message);
+    io::Error::other(message)
 }
 
 fn redirect_headers<'a>(headers: &[(&'a str, &'a str)]) -> Vec<(&'a str, &'a str)> {
@@ -899,7 +905,7 @@ fn request(
 fn download_error(url: &str, err: ureq::Error) -> io::Error {
     let kind = match &err {
         ureq::Error::RequireHttpsOnly(target) => {
-            return io::Error::other(format!("refusing non-HTTPS URL '{}'", redact_url(target)));
+            return refused_redirect(target);
         }
         ureq::Error::Io(err) => err.kind(),
         ureq::Error::Timeout(_) => io::ErrorKind::TimedOut,
@@ -911,10 +917,20 @@ fn download_error(url: &str, err: ureq::Error) -> io::Error {
         ureq::Error::BadUri(target) => format!("bad uri: {}", redact_url(target)),
         err => scrub(&err.to_string(), url),
     };
-    io::Error::new(
-        kind,
-        format!("unable to download '{}': {reason}", redact_url(url)),
-    )
+    let message = format!("unable to download '{}': {reason}", redact_url(url));
+    // Not what can also be an answer that was refused, such as a wrong certificate.
+    let no_answer = match &err {
+        ureq::Error::HostNotFound
+        | ureq::Error::ConnectionFailed
+        | ureq::Error::ConnectProxyFailed(_)
+        | ureq::Error::Timeout(_) => true,
+        ureq::Error::Io(err) => err.kind() == io::ErrorKind::UnexpectedEof,
+        _ => false,
+    };
+    match no_answer {
+        true => unavailable::error(kind, message),
+        false => io::Error::new(kind, message),
+    }
 }
 
 #[cfg(test)]
@@ -926,6 +942,17 @@ mod tests {
 
     const CONNECT: Option<Duration> = Some(Duration::from_secs(5));
     const LIMITS: Limits = Limits::usual(CONNECT);
+
+    #[test]
+    fn only_a_missing_answer_is_unavailable() {
+        let made = |err| unavailable::is_unavailable(&download_error("https://a.example/", err));
+        assert!(made(ureq::Error::HostNotFound));
+        assert!(made(ureq::Error::ConnectionFailed));
+        assert!(made(ureq::Error::Io(io::ErrorKind::ConnectionReset.into())));
+        assert!(!made(ureq::Error::Tls("wrong certificate")));
+        assert!(!made(ureq::Error::Io(io::ErrorKind::InvalidData.into())));
+        assert!(!made(ureq::Error::RequireHttpsOnly("http://a".into())));
+    }
 
     #[test]
     fn offline_refuses_before_network() {
@@ -1493,14 +1520,16 @@ mod tests {
     #[test]
     fn refuses_redirect_to_http() {
         let server = Server::start(|_, port| redirect(format!("http://127.0.0.1:{port}/plain")));
-        let err = fetch(&server, "/start", &[], None).unwrap_err();
-        assert_eq!(
-            err.to_string(),
-            format!(
-                "refusing non-HTTPS URL 'http://127.0.0.1:{}/plain'",
-                server.port
-            )
+        let refused = format!(
+            "refusing non-HTTPS URL 'http://127.0.0.1:{}/plain'",
+            server.port
         );
+        // With a header the redirects are followed here, not by ureq.
+        for headers in [&[][..], &[("PRIVATE-TOKEN", "a")]] {
+            let (err, noted) = checks::watch(|| fetch(&server, "/start", headers, None));
+            assert_eq!(err.unwrap_err().to_string(), refused);
+            assert_eq!(noted.as_deref(), Some(&*refused));
+        }
     }
 
     /// A CONNECT proxy that records each request line and tunnels it.
