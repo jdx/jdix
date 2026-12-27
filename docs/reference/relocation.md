@@ -101,6 +101,7 @@ A `.pyc` file that records its source's modification time and size, instead of a
 A Python environment may symlink to the `.pyc` caches of another object, either as a whole `__pycache__` directory or file by file:
 
 - Accepted when the link reaches a cache of the same name and the environment's own `.py` file is absent or links to that cache's source (for a linked directory, this must hold for every cache in it).
+- `jdix` follows links to their end for this, also through folders that are links themselves, as pybind11's `share` is, and into other objects of the closure. At most 40 links count. A path that leaves the closure is refused. These limits apply until the environment's `.py` link reaches the cache's own source file; `jdix` doesn't follow that file further, wherever it leads.
 - A link to a single cache is also accepted when relocation leaves the environment's `.py` file unchanged.
 
 ### ConTeXt in TeX Live

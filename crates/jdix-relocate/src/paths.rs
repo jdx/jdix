@@ -1032,6 +1032,16 @@ impl Paths {
         })
     }
 
+    /// Like [Self::resolve_link], for an object that is a link itself.
+    pub(crate) fn resolve_root_link(&self, target: &Path) -> Option<ResolvedLink<'_>> {
+        self.link(target, 0).ok()?;
+        if target.is_absolute() {
+            return self.resolve_store_target(target);
+        }
+        // The private store spells it from the store directory.
+        self.resolve_store_target(&Path::new(STORE).join(target))
+    }
+
     fn resolve_store_target(&self, target: &Path) -> Option<ResolvedLink<'_>> {
         if target.components().any(|c| c == Component::ParentDir) {
             return None;
