@@ -48,6 +48,7 @@
 //! stream into it: show the label or latest message of the innermost
 //! running task, count [Event::Advance] against [Event::Total] as items or
 //! bytes by [Unit], and show [Event::Log] lines as process output.
+use crate::checks::Watch;
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -150,13 +151,17 @@ pub fn current() -> Option<Arc<dyn Sink>> {
 /// same sink, as children of the same task.
 #[derive(Clone)]
 pub struct Context {
-    sink: Arc<dyn Sink>,
+    sink: Option<Arc<dyn Sink>>,
     parent: Option<Arc<State>>,
+    watch: Option<Watch>,
 }
 
-/// This thread's [Context], if anything receives events here.
+/// This thread's [Context], if anything receives events here or watches the checks.
 pub fn context() -> Option<Context> {
-    let sink = current()?;
+    let (sink, watch) = (current(), Watch::current());
+    if sink.is_none() && watch.is_none() {
+        return None;
+    }
     let parent = RUNNING.with(|running| {
         running
             .borrow()
@@ -165,7 +170,11 @@ pub fn context() -> Option<Context> {
             .find(|task| task.running.load(Ordering::Relaxed))
             .cloned()
     });
-    Some(Context { sink, parent })
+    Some(Context {
+        sink,
+        parent,
+        watch,
+    })
 }
 
 impl Context {
@@ -183,13 +192,21 @@ impl Context {
                 }
             }
         }
-        scoped(self.sink.clone(), || {
+        let f = || {
             if let Some(parent) = &self.parent {
                 RUNNING.with(|running| running.borrow_mut().push(parent.clone()));
             }
             let _exit = Exit(self.parent.clone());
             f()
-        })
+        };
+        let f = || match &self.watch {
+            Some(watch) => watch.enter(f),
+            None => f(),
+        };
+        match &self.sink {
+            Some(sink) => scoped(sink.clone(), f),
+            None => f(),
+        }
     }
 }
 

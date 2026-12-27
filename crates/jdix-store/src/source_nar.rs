@@ -1,7 +1,9 @@
 //! Substitute one source tree, identified by its NAR hash.
+use crate::decoded::decoded;
 use crate::identity::{self, append_nix32};
 use crate::metadata::{path_hash, transfer_limit};
-use crate::{CacheSource, Client, Compression, Error, MAX_INFO, open_narinfo};
+use crate::{CacheSource, Client, Error, MAX_INFO, open_narinfo};
+use jdix_core::checks;
 use std::io::{self, Read};
 
 impl Client {
@@ -41,14 +43,12 @@ impl Client {
         response
             .take(MAX_INFO + 1)
             .read_to_string(&mut text)
-            .map_err(|source| Error::Fetch { key, source })?;
+            .map_err(|source| crate::unread(key, source))?;
         if text.len() as u64 > MAX_INFO {
+            checks::refused(format_args!("{path}: narinfo is too large"));
             return Err(Error::Limit);
         }
-        let refuse = |reason| Error::Metadata {
-            path: path.clone(),
-            reason,
-        };
+        let refuse = |reason| crate::wrong(&path, reason);
         let object = self.parse(&path, &text).map_err(refuse)?;
         let mut expected = String::from("sha256:");
         append_nix32(&mut expected, &nar_sha256);
@@ -69,25 +69,7 @@ impl Client {
         let transfer = fetch(&object.url)
             .map_err(failed)?
             .take(transfer_limit(object.nar_size));
-        let nar: Box<dyn Read + 'a> = match object.compression {
-            #[cfg(any(target_os = "linux", target_os = "macos"))]
-            Compression::Zstd => {
-                let mut decoder = zstd::Decoder::new(transfer).map_err(failed)?;
-                decoder
-                    .window_log_max(crate::ZSTD_WINDOW_LOG)
-                    .map_err(failed)?;
-                Box::new(decoder)
-            }
-            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-            Compression::Zstd => return Err(failed(io::ErrorKind::Unsupported.into())),
-            Compression::Xz => Box::new(lzma_rust2::XzReader::new_mem_limit(
-                transfer,
-                true,
-                crate::XZ_MEMORY_KIB,
-            )),
-            Compression::Bzip2 => Box::new(bzip2::read::MultiBzDecoder::new(transfer)),
-            Compression::None => Box::new(transfer),
-        };
+        let nar = decoded(object.compression, transfer).map_err(failed)?;
         Ok(Some(Box::new(SignedSize {
             inner: nar.take(object.nar_size + 1),
             size: object.nar_size,
@@ -106,11 +88,19 @@ struct SignedSize<R> {
 
 impl<R: Read> Read for SignedSize<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let invalid = |reason: &str| Err(io::Error::new(io::ErrorKind::InvalidData, reason));
+        let invalid = |reason: &str| {
+            checks::refused(reason);
+            Err(io::Error::new(io::ErrorKind::InvalidData, reason))
+        };
         if buf.is_empty() {
             return Ok(0);
         }
-        let count = self.inner.read(buf)?;
+        let count = self.inner.read(buf).inspect_err(|err| {
+            // The caller reads again.
+            if err.kind() != io::ErrorKind::Interrupted {
+                checks::judge("source NAR", err);
+            }
+        })?;
         self.read += count as u64;
         if self.read > self.size {
             return invalid("NAR exceeds its signed size");

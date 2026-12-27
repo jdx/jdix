@@ -7,6 +7,7 @@ use crate::fingerprint::{self, Alone};
 use crate::paths::{self, Paths};
 use crate::{Closure, Report, StoreObject, canonical_object, check_overlap, copy_some, invalid};
 use crate::{tree, unsupported};
+use jdix_core::checks;
 use jdix_core::ordered::{self, Ordered};
 use jdix_core::progress::Task;
 use std::collections::{BTreeMap, BTreeSet};
@@ -163,7 +164,7 @@ impl SharedObjects {
     /// must not write while another one does.
     pub fn check_only(&self) -> io::Result<BTreeMap<String, io::Error>> {
         let existing = tree::Existing::within(&self.dir)?;
-        self.no_reserved_name()?;
+        no_reserved_name(&self.dir)?;
         let mut different = BTreeMap::new();
         let mut unread = Vec::new();
         for shared in self.objects.values() {
@@ -181,16 +182,6 @@ impl SharedObjects {
         Ok(different)
     }
 
-    fn no_reserved_name(&self) -> io::Result<()> {
-        for entry in std::fs::read_dir(&self.dir)? {
-            // Dangling references point there.
-            if paths::is_reserved(entry?.file_name().as_encoded_bytes()) {
-                return Err(invalid("reserved name in the shared directory"));
-            }
-        }
-        Ok(())
-    }
-
     /// [Self::check] of the `wanted` objects only, by store path.
     pub fn check_some(
         &self,
@@ -199,12 +190,15 @@ impl SharedObjects {
         every_byte: bool,
     ) -> io::Result<BTreeMap<String, io::Error>> {
         let existing = tree::Existing::within(&self.dir)?;
-        self.no_reserved_name()?;
+        no_reserved_name(&self.dir)?;
         let mut different = BTreeMap::new();
         let mut unread = Vec::new();
         for (object, _) in self.sources(&wanted)? {
             let alone = self.alone(object, manifests);
             if let Err(error) = alone.path.symlink_metadata() {
+                if error.kind() != io::ErrorKind::NotFound {
+                    checks::judge(format_args!("shared {}", object.store_path), &error);
+                }
                 different.insert(object.store_path.clone(), error);
                 continue;
             }
@@ -215,7 +209,20 @@ impl SharedObjects {
         let compared = fingerprint::recording(
             manifests,
             &unread,
-            || self.compare(&existing, &unread),
+            || {
+                let different = self.compare(&existing, &unread)?;
+                for alone in &unread {
+                    let path = &alone.object.store_path;
+                    // Another version can write it differently. Whatever else is different
+                    // was altered, also if the caller repairs it.
+                    if let Some(error) = different.get(path)
+                        && (alone.unchanged() || !alone.unchanged_since_any())
+                    {
+                        checks::refused(format_args!("shared {path}: {error}"));
+                    }
+                }
+                Ok(different)
+            },
             |different, object| !different.contains_key(&object.store_path),
         )?;
         existing.finish()?;
@@ -233,12 +240,32 @@ impl SharedObjects {
         manifests: &Path,
         objects: impl IntoIterator<Item = (&'a StoreObject, PathBuf)>,
     ) -> bool {
-        let alone = |(object, path): (&'a StoreObject, PathBuf)| Alone {
-            object,
-            manifest: manifests.join(path.file_name().unwrap_or_default()),
-            path,
+        let objects = objects.into_iter().map(|at| alone_at(manifests, at));
+        fingerprint::in_place(manifests, objects)
+    }
+
+    /// Whether every one of `objects` is at its path in the shared directory `dir` just
+    /// as [Self::check] or [Self::record] of some version of jdix found or
+    /// left it, by its fingerprint in `manifests`. This needs no source, so it can vouch for
+    /// objects that this version would write differently.
+    ///
+    /// Unlike [Self::are_in_place], this looks at every file in them, and an object
+    /// without a fingerprint fails, as nothing is known about it. See
+    /// [crate::Check::Fingerprint] for what a fingerprint does not notice.
+    pub fn are_unchanged<'a>(
+        dir: &Path,
+        manifests: &Path,
+        objects: impl IntoIterator<Item = (&'a StoreObject, PathBuf)>,
+    ) -> bool {
+        let safe = || {
+            let existing = tree::Existing::within(dir)?;
+            no_reserved_name(dir)?;
+            existing.finish()
         };
-        fingerprint::in_place(manifests, objects.into_iter().map(alone))
+        let mut objects = objects.into_iter().map(|at| alone_at(manifests, at));
+        safe().is_ok()
+            && objects
+                .all(|object| object.path.parent() == Some(dir) && object.unchanged_since_any())
     }
 
     /// Compare every byte of `unread`, several objects at once, and return why some
@@ -448,4 +475,22 @@ fn largest(tree: &Path, depth: usize) -> io::Result<u64> {
 #[cfg(test)]
 pub(crate) fn needed(shared: &SharedObjects, store_path: &str) -> usize {
     memory(&[&shared.objects[store_path].tree], 1)[0]
+}
+
+fn no_reserved_name(dir: &Path) -> io::Result<()> {
+    for entry in std::fs::read_dir(dir)? {
+        // Dangling references point there.
+        if paths::is_reserved(entry?.file_name().as_encoded_bytes()) {
+            return Err(invalid("reserved name in the shared directory"));
+        }
+    }
+    Ok(())
+}
+
+fn alone_at<'a>(manifests: &Path, (object, path): (&'a StoreObject, PathBuf)) -> Alone<'a> {
+    Alone {
+        object,
+        manifest: manifests.join(path.file_name().unwrap_or_default()),
+        path,
+    }
 }

@@ -11,9 +11,12 @@ use crate::derivation::{Derivation, STORE};
 use crate::output::nar_digest;
 use crate::{BuildError, Input, LocalObject};
 use BuildError::{Invalid, Unsupported};
+use jdix_core::checks;
 use jdix_core::progress::{self, Task};
+use jdix_core::unavailable::is_unavailable;
 use sha2::Sha256;
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::ErrorKind;
 use std::num::NonZeroU32;
 use std::panic::resume_unwind;
 use std::path::PathBuf;
@@ -291,9 +294,13 @@ impl BuildGraph {
                     let copied = crate::output::copy_tree(place, path)
                         .map_err(BuildError::from)
                         .and_then(|()| crate::output::canonicalize(path));
-                    let same = copied.is_ok()
-                        && nar_digest::<Sha256>(path)
-                            .is_ok_and(|digest| nix32(&digest.into()) == nar_hashes[name]);
+                    let found = copied.and_then(|()| nar_digest::<Sha256>(path));
+                    let found = found.map(|digest| nix32(&digest.into()));
+                    let same = (found.as_ref()).is_ok_and(|hash| *hash == nar_hashes[name]);
+                    if found.is_ok() && !same {
+                        // Only a finished build has a receipt.
+                        checks::refused(format_args!("{} was altered", place.display()));
+                    }
                     if !same {
                         let _ = super::super::store::remove_tree(path);
                     }
@@ -547,6 +554,35 @@ impl BuildGraph {
     }
 }
 
+/// Tell [checks] about an error that says, or may say, that something was wrong. What
+/// could not be had, built or supported isn't.
+fn note_failed_check(name: &str, error: &BuildError) {
+    match error {
+        // Most of these are about not getting an answer, with any kind.
+        BuildError::Fetch { source, .. }
+        | BuildError::Cache(jdix_store::Error::Fetch { source, .. }) => {
+            let wrong = matches!(
+                source.kind(),
+                ErrorKind::InvalidData | ErrorKind::UnexpectedEof
+            );
+            // A server that only closed the connection has the second kind, too.
+            if wrong && !is_unavailable(source) {
+                checks::refused(format_args!("{STORE}{name}: {error}"));
+            }
+        }
+        BuildError::Io(source) | BuildError::Cache(jdix_store::Error::Store { source, .. }) => {
+            if source.kind() != ErrorKind::Unsupported {
+                checks::judge(format_args!("{STORE}{name}"), source);
+            }
+        }
+        Unsupported(_)
+        | BuildError::Failed(_)
+        | BuildError::Reference { .. }
+        | BuildError::Sandbox(_) => {}
+        _ => checks::refused(format_args!("{STORE}{name}: {error}")),
+    }
+}
+
 /// Say which build failed: errors such as a builder's exit status don't,
 /// and with several builds running, the log around them doesn't either.
 fn report_failure(task: &Task, node: &Node) {
@@ -797,6 +833,8 @@ impl<'g> Queue<'g> {
                 }
             }
             Err(error) => {
+                // Before another node's failure can hide it.
+                note_failed_check(&self.nodes[at].name, &error);
                 // Before the lock is free, or another thread could start a
                 // node while this one reports the failure.
                 state.stop(Some((at, error)));

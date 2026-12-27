@@ -782,6 +782,13 @@ fn a_shell_that_cannot_be_captured_again_does_not_replace_one_that_opened() {
     kept.as_object_mut().unwrap().remove("transform_version");
     runtime.publish(&kept).unwrap();
     drop(runtime);
+    let marker = fx
+        .root
+        .join(kept["prefix"].as_str().unwrap())
+        .join("marker.json");
+    let mut json: serde_json::Value = serde_json::from_slice(&fs::read(&marker).unwrap()).unwrap();
+    json.as_object_mut().unwrap().remove("transform_version");
+    fs::write(&marker, json.to_string()).unwrap();
     let old = second.join("old");
     fs::write(&old, "").unwrap();
     for warning in ["could not relocate", "within the last hour"] {
