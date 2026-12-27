@@ -37,7 +37,6 @@ pub(crate) fn make_private(path: &Path) -> std::result::Result<(), Failure> {
     Ok(())
 }
 
-/// Whether this is a directory of this user that others can't use.
 /// Whether something is at `path`. Only NotFound, also of a folder on the way, says that
 /// nothing is.
 pub(crate) fn is_there(path: &Path) -> io::Result<bool> {
@@ -50,6 +49,7 @@ pub(crate) fn is_there(path: &Path) -> io::Result<bool> {
     }
 }
 
+/// Whether this is a directory of this user that others can't use.
 pub(crate) fn is_private(meta: &fs::Metadata) -> bool {
     meta.is_dir() && meta.uid() == rustix_uid() && meta.mode() & 0o077 == 0
 }

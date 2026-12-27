@@ -81,8 +81,13 @@ impl Narinfos {
             Ok((Some(object), text)) => Ok(self.has(&object)?.then_some(text)),
             Ok((None, _)) => Ok(None),
             // It is of no use without its object, whatever it says.
-            Err(_) if !self.objects()?.contains(key) => Ok(None),
-            Err(err) => Err(err),
+            Err(damaged) => match self.objects() {
+                Ok(objects) if objects.contains(key) => Err(damaged),
+                Ok(_) => Ok(None),
+                // Without a store there is no object either.
+                Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+                Err(err) => Err(err),
+            },
         }
     }
 
@@ -643,7 +648,9 @@ mod tests {
             assert!(narinfos.read(&client, &all[0].0).is_err());
             fs::remove_dir(&object).unwrap();
             assert_eq!(narinfos.read(&client, &all[0].0).unwrap(), None);
-            fs::create_dir(&object).unwrap();
+            fs::remove_dir(&narinfos.store).unwrap();
+            assert_eq!(narinfos.read(&client, &all[0].0).unwrap(), None);
+            fs::create_dir_all(&object).unwrap();
         }
     }
 
