@@ -736,7 +736,7 @@ impl Session {
         key: &str,
     ) -> io::Result<Box<dyn Read>> {
         let mut debug = Vec::new();
-        let result = substitute_from(substituters, &self.http, key, |msg| debug.push(msg));
+        let result = substitute_from(substituters, &self.http, key, |_, msg| debug.push(msg));
         for msg in debug {
             report.debug(&msg);
         }
@@ -753,6 +753,7 @@ impl Session {
             seen: Mutex::default(),
             shortcut: None,
             others_failed: AtomicBool::new(false),
+            refused: AtomicBool::new(false),
         }
     }
 
@@ -2343,6 +2344,9 @@ impl Session {
                 }
             })
         });
+        if *stop == Stop::NoCache && substituter.refused.load(Ordering::Relaxed) {
+            *stop = Stop::Other;
+        }
         if result.is_ok() {
             substituter.keep_narinfos(&*self.report);
         }
@@ -3207,6 +3211,9 @@ pub(crate) struct Substituter {
     pub(crate) shortcut: Option<Shortcut>,
     /// Whether the caches failed for anything else, after the usual attempts.
     others_failed: AtomicBool,
+    /// Whether a cache failed with more than an outage, such as a wrong certificate, also
+    /// if another one answered then.
+    refused: AtomicBool,
 }
 
 impl Substituter {
@@ -3221,7 +3228,12 @@ impl Substituter {
         let result = match shortcut.filter(|shortcut| shortcut.is_for(key)) {
             Some(shortcut) => shortcut.ask(&self.substituters, &self.http, key, debug),
             None => {
-                let result = substitute_from(&self.substituters, &self.http, key, debug);
+                let result = substitute_from(&self.substituters, &self.http, key, |err, msg| {
+                    if !crate::failure::is_harmless(err) {
+                        self.refused.store(true, Ordering::Relaxed);
+                    }
+                    debug(msg);
+                });
                 if result.as_ref().is_err_and(|err| !is_missing(err)) {
                     self.others_failed.store(true, Ordering::Relaxed);
                 }
@@ -3316,7 +3328,7 @@ fn substitute_from(
     substituters: &[String],
     http: &Http,
     key: &str,
-    mut on_debug: impl FnMut(String),
+    mut on_error: impl FnMut(&io::Error, String),
 ) -> io::Result<Box<dyn Read>> {
     ask_each(
         substituters,
@@ -3335,7 +3347,7 @@ fn substitute_from(
                 && !is_missing(err)
             {
                 let url = jdix_core::redact::url(&format!("{base}/{key}"));
-                on_debug(format!("{url}: {err}"));
+                on_error(err, format!("{url}: {err}"));
             }
             result
         },
@@ -4065,6 +4077,25 @@ mod tests {
             Box::new(crate::TrustNothing),
         )
         .unwrap()
+    }
+
+    /// The answer of the second one can still fail, and then the finished build must not be
+    /// used as if there had only been an outage.
+    #[test]
+    fn a_refused_cache_is_remembered_if_another_one_answers() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        fs::write(base.join("a.narinfo"), "answer").unwrap();
+        let answers = format!("file://{}", base.display());
+        // Refused before any connection, and one where nothing listens.
+        for (first, refused) in [("http://127.0.0.1:1", true), ("https://127.0.0.1:1", false)] {
+            let home = tempfile::tempdir().unwrap();
+            let caches = vec![first.to_owned(), answers.clone()];
+            let session = session_with(home.path(), caches, Vec::new());
+            let substituter = session.substituter();
+            assert!(substituter.get("a.narinfo").is_ok());
+            assert_eq!(substituter.refused.load(Ordering::Relaxed), refused);
+        }
     }
 
     #[test]
@@ -5230,7 +5261,7 @@ mod tests {
             proxy: Some(proxy.clone()),
         };
         let mut shown = Vec::new();
-        let result = substitute_from(&bases, &http, "nix-cache-info", |msg| shown.push(msg));
+        let result = substitute_from(&bases, &http, "nix-cache-info", |_, msg| shown.push(msg));
         shown.push(result.err().unwrap().to_string());
         assert!(shown[0].starts_with("http://***@cache.example/nix-cache-info: "));
         assert!(shown[1].starts_with("http://cache.example/?token=***: "));
