@@ -40,8 +40,11 @@ pub(crate) enum Index {
         records: Vec<Range<usize>>,
         /// Whether a byte in front of each record's data tells its kind.
         kinds: bool,
+        /// Where the records start that only the environments of the package itself have.
+        /// Any other can be a value of the package, whatever it looks like.
+        environments: BTreeSet<usize>,
     },
-    /// Data of R in another form.
+    /// Data of R in another form, or none that can be read.
     Unknown,
 }
 
@@ -59,17 +62,23 @@ impl Index {
             b"\x5d\0\0",
             b"\x28\xb5\x2f\xfd",
         ];
-        let start = file.fill_buf().unwrap_or_default();
-        if OTHERS.iter().any(|other| start.starts_with(other)) {
+        const GZIP: &[u8] = b"\x1f\x8b";
+        let Ok(start) = file.fill_buf() else {
+            return Some(Self::Unknown);
+        };
+        // Also one that is cut off before it says anything.
+        if OTHERS.iter().any(|other| start.starts_with(other)) || GZIP.starts_with(start) {
             return Some(Self::Unknown);
         }
+        let gzip = start.starts_with(GZIP);
         let mut data = Vec::new();
         // What comes before an error is enough to tell whose file it is.
         let read = GzDecoder::new(file)
             .take(INDEX_LIMIT + 1)
             .read_to_end(&mut data);
         if !(data.starts_with(b"X\n") || data.starts_with(b"A\n") || data.starts_with(b"B\n")) {
-            return None;
+            // Nobody can tell whose damaged data it is.
+            return (gzip && read.is_err()).then_some(Self::Unknown);
         }
         let whole = read.is_ok() && data.len() as u64 <= INDEX_LIMIT;
         let index = whole.then(|| Self::parse(&data)).flatten();
@@ -85,11 +94,38 @@ impl Index {
             _ => return None,
         };
         let mut found = BTreeMap::new();
-        for group in [index.get(b"variables")?, index.get(b"references")?] {
-            places(group, &mut found)?;
+        places(index.get(b"variables")?, &mut found)?;
+        // A reference is an environment. One with large values is in several records: the
+        // environment itself, and those values.
+        let mut own = BTreeMap::new();
+        let references = match index.get(b"references")? {
+            Value::List(references, _) => &references[..],
+            other => std::slice::from_ref(other),
+        };
+        for reference in references {
+            let Value::List(parts, names) = reference else {
+                places(reference, &mut own)?;
+                continue;
+            };
+            for (at, part) in parts.iter().enumerate() {
+                let itself = names.get(at) == Some(&&b"eagerKey"[..]);
+                places(part, if itself { &mut own } else { &mut found })?;
+            }
+        }
+        let environments = (own.keys().copied())
+            .filter(|start| !found.contains_key(start))
+            .collect();
+        for (start, end) in own {
+            if *found.entry(start).or_insert(end) != end {
+                return None;
+            }
         }
         let records = found.into_iter().map(|(start, end)| start..end).collect();
-        Some(Self::Records { records, kinds })
+        Some(Self::Records {
+            records,
+            kinds,
+            environments,
+        })
     }
 }
 
@@ -318,7 +354,8 @@ const CHANGED_LIMIT: usize = 256 << 20;
 pub(crate) const SMALL: usize = 16 << 20;
 pub(crate) static LARGE: Mutex<()> = Mutex::new(());
 /// How much of what only looks like a zlib stream is read in one file, both
-/// its data and its contents, and how much each such place counts at least.
+/// its data and its contents, and how much each such place counts at least. As only its
+/// end tells, a stream that the index doesn't name can't have more either.
 const FALSE_STARTS: u64 = 1 << 30;
 const FALSE_START: u64 = 4 << 10;
 /// The highest one of zlib's levels.
@@ -383,7 +420,12 @@ pub(crate) fn rewrite(
     existing: Option<&[u8]>,
     work: Option<&Work>,
 ) -> io::Result<Option<bool>> {
-    let Index::Records { records, kinds } = index else {
+    let Index::Records {
+        records,
+        kinds,
+        environments,
+    } = index
+    else {
         return search(bytes, paths);
     };
     let mut end = 0;
@@ -424,7 +466,7 @@ pub(crate) fn rewrite(
             }
         }
         let data = &bytes[start..record.end];
-        let (found, used) = scan(data, Some(len), paths, &mut 0)?;
+        let (found, used) = scan(data, Some(len), paths, &mut 0, u64::MAX)?;
         if !found.any {
             check_rest(&data[used..])?;
             continue;
@@ -451,7 +493,10 @@ pub(crate) fn rewrite(
             return Err(unsupported("unknown data in a record of an R database"));
         }
         let mut contents = inflate(data, len)?.0;
-        let unused = unused(&contents);
+        let unused = match environments.contains(&record.start) {
+            true => unused(&contents),
+            false => None,
+        };
         let optional = references(&contents).all(|path| {
             let key = std::str::from_utf8(&contents[path.clone()]).unwrap();
             // A path outside the closure leads nowhere either way.
@@ -519,7 +564,13 @@ fn search(bytes: &[u8], paths: &Paths) -> io::Result<Option<bool>> {
     while at < bytes.len() {
         let record = &bytes[at..];
         let searched = match record.len() > HEADER {
-            true => scan(&record[HEADER..], Some(length(record)), paths, &mut 0),
+            true => scan(
+                &record[HEADER..],
+                Some(length(record)),
+                paths,
+                &mut 0,
+                u64::MAX,
+            ),
             false => Err(invalid("an R database ends early")),
         };
         match searched {
@@ -568,7 +619,8 @@ fn streams(bytes: &[u8], paths: &Paths, false_starts: &mut u64) -> io::Result<St
             continue;
         }
         let mut work = 0;
-        match scan(stream, None, paths, &mut work) {
+        let most = FALSE_STARTS - *false_starts;
+        match scan(stream, None, paths, &mut work, most) {
             Ok((in_it, _)) if in_it.closure => return Ok(Streams::Closure),
             Ok((_, used)) => {
                 found = Streams::Others;
@@ -635,7 +687,9 @@ fn accepted(existing: &[u8], bytes: &[u8], changes: &[Change]) -> bool {
 
 /// Where a string is that names a file or folder of the package, but that
 /// nothing needs. It can stay if there is no room for the new path. R writes
-/// environments as a list of its own, and two kinds have such a string:
+/// environments as a list of its own, which a value of a package can look just like, so
+/// `contents` has to be a record of [Index::Records]' environments. Two kinds have such a
+/// string:
 ///
 /// - The namespace has the folder that the package was installed in as `path`.
 ///   R sets it again when it loads the package.
@@ -719,7 +773,7 @@ fn length(record: &[u8]) -> usize {
 /// `len` bytes, and the length of the stream.
 fn inflate(data: &[u8], len: usize) -> io::Result<(Vec<u8>, usize)> {
     let mut contents = Vec::new();
-    let used = read(data, Some(len), &mut 0, |piece| {
+    let used = read(data, Some(len), &mut 0, u64::MAX, |piece| {
         contents.extend_from_slice(piece);
     })?;
     Ok((contents, used))
@@ -732,10 +786,11 @@ fn scan(
     len: Option<usize>,
     paths: &Paths,
     work: &mut u64,
+    most: u64,
 ) -> io::Result<(Found, usize)> {
     let mut found = Found::default();
     let mut window = Vec::new();
-    let used = read(data, len, work, |piece| {
+    let used = read(data, len, work, most, |piece| {
         window.extend_from_slice(piece);
         let mut offset = 0;
         // The hash part of a reference tells the object.
@@ -754,11 +809,13 @@ fn scan(
 
 /// Hand the contents of the zlib stream that `data` starts with to `piece`.
 /// They must have `len` bytes, if it is known. Returns the length of the
-/// stream, and counts what it read and unpacked in `work`, also on failure.
+/// stream, and counts what it read and unpacked in `work`, also on failure. More than
+/// `most` is one.
 fn read(
     data: &[u8],
     len: Option<usize>,
     work: &mut u64,
+    most: u64,
     mut piece: impl FnMut(&[u8]),
 ) -> io::Result<usize> {
     let mut stream = ZlibDecoder::new(data);
@@ -767,6 +824,9 @@ fn read(
     loop {
         let read = stream.read(&mut buffer);
         *work = stream.total_in() + stream.total_out();
+        if *work > most {
+            return Err(unsupported("too much data in a record of an R database"));
+        }
         let Ok(n) = read else {
             return Err(invalid("damaged record in an R database"));
         };

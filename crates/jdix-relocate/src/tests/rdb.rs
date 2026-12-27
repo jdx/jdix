@@ -94,6 +94,11 @@ impl Serial {
 /// An index with the last of `places` as a reference, and the others as
 /// variables.
 fn index(places: &[(usize, usize)], compressed: i32) -> Vec<u8> {
+    index_with(places, compressed, None)
+}
+
+/// [index] where the reference is a list of one `part`, as for a large environment.
+fn index_with(places: &[(usize, usize)], compressed: i32, part: Option<&str>) -> Vec<u8> {
     let mut out = Serial(b"X\n".to_vec());
     out.number(3);
     out.number(0x0004_0602);
@@ -107,7 +112,15 @@ fn index(places: &[(usize, usize)], compressed: i32) -> Vec<u8> {
         out.number(0x213);
         out.number(group.len() as i32);
         for &(start, len) in group {
+            let part = part.filter(|_| !new);
+            if part.is_some() {
+                out.number(0x213);
+                out.number(1);
+            }
             out.numbers(13, &[start as i32, len as i32]);
+            if let Some(part) = part {
+                out.names(&[part], false);
+            }
         }
         let names: Vec<_> = group.iter().map(|_| "name").collect();
         out.names(&names, new);
@@ -318,13 +331,39 @@ fn a_record_that_gets_too_long_keeps_only_harmless_paths() {
         ]
     };
     let file: &[(&str, &[&str])] = &[("filename", &["PATH/library/demo"])];
-    let kept = [
+    let harmless = record(9, &[&zlib(b"unchanged")]);
+    // The last one is an environment of the package.
+    let as_environment = |contents: &[u8]| database(&[harmless.clone(), tight(contents)], 1);
+    let environments = [
         environment(&own, &namespace(true), "none"),
         environment(&own, file, "srcfile"),
-        format!("{outside}/bin/cc").into_bytes(),
     ];
-    for contents in kept {
-        let (rdb, rdx) = database(&vec![tight(&contents); 2], 1);
+    let mut kept = vec![database(
+        &vec![tight(format!("{outside}/bin/cc").as_bytes()); 2],
+        1,
+    )];
+    for contents in &environments {
+        let (rdb, rdx) = as_environment(contents);
+        let places = [
+            (0, harmless.len()),
+            (harmless.len(), rdb.len() - harmless.len()),
+        ];
+        // Itself, and a value of it that looks like one.
+        kept.push((rdb.clone(), index_with(&places, 1, Some("eagerKey"))));
+        let value = index_with(&places, 1, Some("lazyKeys"));
+        refused(&rdb, &value, "whose record gets too long");
+        kept.push((rdb, rdx));
+        // So can a variable, also one that shares its record with an environment.
+        let (rdb, rdx) = database(&[tight(contents), harmless.clone()], 1);
+        refused(&rdb, &rdx, "whose record gets too long");
+        let rdx = index(&[places[0], places[1], places[1]], 1);
+        refused(
+            &as_environment(contents).0,
+            &rdx,
+            "whose record gets too long",
+        );
+    }
+    for (rdb, rdx) in kept {
         let (new, report) = relocated(&rdb, Some(&rdx)).unwrap();
         assert_eq!((new, report.archives_changed), (rdb.clone(), 0));
         // It points nowhere else, as nothing changed it.
@@ -356,7 +395,7 @@ fn a_record_that_gets_too_long_keeps_only_harmless_paths() {
         environment(&other.store_path, file, "srcfile"),
         format!("{outside} {}", other.store_path).into_bytes(),
     ] {
-        let (rdb, rdx) = database(&vec![tight(&contents); 2], 1);
+        let (rdb, rdx) = as_environment(&contents);
         refused(&rdb, &rdx, "whose record gets too long");
     }
 }
@@ -472,18 +511,18 @@ fn only_a_database_with_its_index_is_read() {
         gzip.finish().unwrap()
     };
     // Not R's.
-    for rdx in [
-        None,
-        Some(b"another program's".to_vec()),
-        Some(cut(1)),
-        Some(vec![]),
-    ] {
+    for rdx in [None, Some(b"another program's".to_vec()), Some(cut(1))] {
         let (new, report) = relocated(&rdb, rdx.as_deref()).unwrap();
         assert_eq!((new, report.archives_changed), (rdb.clone(), 0));
     }
     // R's, but in a form that isn't known.
     let mut unknown: Vec<_> = (2..plain.len()).step_by(7).map(cut).collect();
     unknown.push(index(&[(0, 9), (9, 9)], 4));
+    // Damaged or cut off before it says whose it is.
+    unknown.extend([0, 1, 2, 10, 12].map(|len| rdx[..len].to_vec()));
+    let mut damaged = rdx.clone();
+    damaged[10] = 0xff;
+    unknown.push(damaged);
     // R can read an index without gzip too.
     unknown.push(plain.clone());
     for magic in [&b"BZh91AY&SY"[..], b"\xfd7zXZ\0\0\x04", b"\x5d\0\0\x80\0"] {
@@ -606,6 +645,31 @@ fn false_starts_have_a_limit() {
     assert_eq!(relocated(&rdb, Some(&rdx)).unwrap().0, rdb);
     rdb.extend(broken.repeat(10));
     refused(&rdb, &rdx, "too much unknown data in an R database");
+}
+
+/// Only its end tells whether it is a stream, and that can be far away.
+#[test]
+fn one_stream_that_the_index_leaves_out_has_the_same_limit() {
+    const PART: usize = 64 << 20;
+    let mut part = flate2::Compress::new(flate2::Compression::fast(), false);
+    let mut block = Vec::with_capacity(1 << 20);
+    part.compress_vec(&vec![0; PART], &mut block, flate2::FlushCompress::Full)
+        .unwrap();
+    assert_eq!(part.total_in(), PART as u64);
+    let harmless = record(9, &[&zlib(b"unchanged")]);
+    let rdx = index(&[(0, harmless.len()), (harmless.len(), harmless.len())], 1);
+    for (parts, stops) in [(2, false), (17, true)] {
+        // Each part stands for itself, and an empty last block ends the stream.
+        let mut stream = [&b"\x78\x01"[..], &block.repeat(parts), b"\x03\0"].concat();
+        let sum = (parts * PART % 65521) as u32;
+        stream.extend((sum << 16 | 1).to_be_bytes());
+        let rdb = [harmless.repeat(2), stream].concat();
+        if stops {
+            refused(&rdb, &rdx, "too much unknown data in an R database");
+        } else {
+            assert!(relocated(&rdb, Some(&rdx)).unwrap().0 == rdb);
+        }
+    }
 }
 
 #[test]
