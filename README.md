@@ -1,46 +1,43 @@
 # jdix
 
-An MIT-licensed reimplementation of [Nix](https://nixos.org/) in Rust — evaluator, store, binary relocator, and sandboxed builder. No daemon, no root, no `/nix`, and no Nix installation required.
+Run tools from [nixpkgs](https://github.com/NixOS/nixpkgs), enter development shells and build Nix flakes on Linux and Apple Silicon macOS. jdix implements Nix in Rust and keeps packages under `~/.jdix` by default. You don't need to install Nix, start a daemon or create `/nix`.
 
-`jdix` is a standalone CLI and a set of Rust libraries. The `jdix-*` workspace crates also power [mise](https://mise.jdx.dev)'s native Nix (as well as Conda and Homebrew) package engine. Documentation: [jdix.jdx.dev](https://jdix.jdx.dev).
+[Getting started](https://jdix.jdx.dev/getting-started) · [CLI reference](https://jdix.jdx.dev/cli/) · [Security](https://jdix.jdx.dev/architecture/security) · [Rust API](https://jdix.jdx.dev/reference/rust-api)
 
 ## Install
 
+With mise 2026.12.15 or later, install the CLI and try a package.
+
 ```sh
-mise use -g jdix     # mise 2026.12.15 or later
-cargo install jdix   # or build from crates.io
+mise use -g jdix
+jdix run nixpkgs#jq -- --version
 ```
 
-Prebuilt binaries for Linux (`x86_64` and `aarch64`, glibc and musl) and Apple Silicon macOS are attached to each [GitHub release](https://github.com/jdx/jdix/releases). See [Installation](https://jdix.jdx.dev/installation) for platform requirements.
+Alternatively, run `cargo install jdix` or download a [release binary](https://github.com/jdx/jdix/releases). See [installation](https://jdix.jdx.dev/installation) for platform and sandbox requirements.
 
-## Goals & Design
+## Work with a flake
 
-- **MIT-licensed Rust:** Compatibility is checked with differential tests against upstream Nix 2.36. No dependencies on Nix, Lix, or GPL/LGPL crates, and `unsafe_code = "forbid"` across the workspace.
-- **Rootless by default:** Installs verified closures into a private store under `$HOME` with fixed-width binary relocation (ELF, Mach-O with in-place ad-hoc signing on macOS, `ar` archives, CPython bytecode, zsh wordcode, terminfo) and hard-link / reflink deduplication.
-- **Opt-in `/nix/store` for zero-relocation speed:** Users who want binaries to run verbatim at their original `/nix/store` paths can opt into a single-user store (including FileVault-encrypted APFS volumes on macOS) via interactive `setup`, `status`, and `teardown` commands — no daemon, and never touching an existing Nix installation.
-- **Authenticated substitution & sandboxed local builds:** Verifies Ed25519 `cache.nixos.org` signatures and NAR hashes before extraction, and builds cache misses locally in isolated sandboxes (Bubblewrap on Linux, Seatbelt on macOS) with fixed-output derivations, multiple outputs, `__structuredAttrs`, and import-from-derivation.
-- **Fail closed:** Signature or hash verification failures, network errors, and lock mismatches stop immediately. Never modifies user profiles or project checkouts. `jdix` has no shell hook of its own, and `jdix env` starts nothing of a project outside of the sandbox before you trust it. [Programs in its environment can still be the project's](https://jdix.jdx.dev/architecture/security#programs-of-a-project-you-do-not-trust).
-- **Optional signed catalog:** A bucketed, content-addressed package index under a single Ed25519-signed snapshot with rollback floors and provable absence ([catalog/README.md](https://github.com/jdx/jdix/blob/main/catalog/README.md)). Native Nix evaluation works without it when an entry is missing or the catalog is unreachable.
+In a checkout with `flake.nix` and `flake.lock`, run `jdix info` to inspect the inputs and `jdix ls` to list the outputs. Choose a command that matches what the project provides.
 
-## The `jdix` CLI
+| Goal | Command |
+| --- | --- |
+| Enter the default shell | `jdix dev` |
+| Run one command in that shell | `jdix dev -- cargo test` |
+| Build a package and print its path | `jdix build .#server` |
+| Run the flake's checks | `jdix check` |
+| Show project trust and grants | `jdix trust --show` |
 
-The `jdix` binary is built on the workspace libraries and has two faces in one:
+Review the project first. [Direct terminal commands](https://jdix.jdx.dev/architecture/security#what-counts-as-typed) can save trust for the checkout. A dev shell can run the project's `shellHook` as your user.
 
-- **Native `jdix` CLI** (`mise nix <cmd>` has part of it): `jdix dev`, `x`, `run`, `env`, `build`, `eval`, `info`, `ls`, `lock`, `update`, `prefetch`, `store setup|status|teardown|gc|info`, `trust`, and `doctor`, backed by `jdix.toml` / `config.toml` + `nix.conf` and one persistent trust store.
-- **Strict Nix 2.36.x compatibility shim** (`argv[0] == "nix"` via an opt-in symlink, or `jdix nix <args...>`): drop-in compatibility for `direnv`, `devenv`, Makefiles, and CI scripts (`build`, `run`, `shell`, `develop`, `print-dev-env`, `flake metadata|show|lock|update|prefetch`, `eval`, `path-info`, `store gc`, `profile wipe-history`).
+## Choose an interface
 
-On crates.io, `jdix` is the CLI, `jdix-lib` is the root library API, and the other `jdix-*` crates cover one subsystem each. They all share one version, so upgrade them together.
+- **Existing scripts** can use [`jdix nix` or a `nix` symlink](https://jdix.jdx.dev/guides/nix-compatibility) for supported Nix 2.36 commands.
+- **[mise](https://jdix.jdx.dev/guides/mise-integration)** embeds the engine. Use `--flake` to combine a development shell with mise tools and tasks. The two CLIs keep separate trust decisions.
+- **Rust applications** can depend on [`jdix-lib`](https://docs.rs/jdix-lib) for package installation or select individual workspace crates. The `jdix` crate on crates.io is the CLI.
 
 ## Compatibility & Parity
 
-Real-project compatibility is tracked continuously against official Nix 2.36 over 106 frozen, unchanged developer flakes (Rust, Go, Python, Haskell, C/C++, Zig, Node, Nix tooling, and more — covering `crane`, `naersk`, `rust-overlay`, `gomod2nix`, `uv2nix`, `poetry2nix`, `flake-parts`, `devenv`, and `mkShell`):
-
-- Harness & methodology: [crates/jdix-nix-build/tests/real-flakes/README.md](https://github.com/jdx/jdix/blob/main/crates/jdix-nix-build/tests/real-flakes/README.md)
-- Linux (`x86_64-linux`) scoreboard: [SCOREBOARD.md](https://github.com/jdx/jdix/blob/main/crates/jdix-nix-build/tests/real-flakes/SCOREBOARD.md)
-- macOS (`aarch64-darwin`) scoreboard: [SCOREBOARD-darwin.md](https://github.com/jdx/jdix/blob/main/crates/jdix-nix-build/tests/real-flakes/SCOREBOARD-darwin.md)
-- Differential evaluator & runtime probes: [crates/jdix-nix-runtime/tests/differential/README.md](https://github.com/jdx/jdix/blob/main/crates/jdix-nix-runtime/tests/differential/README.md)
-
-Every selection evaluated natively is checked for exact `.drv` closure and output-path equality against upstream Nix, with zero derivation mismatches recorded in [regressions.tsv](https://github.com/jdx/jdix/blob/main/crates/jdix-nix-build/tests/real-flakes/regressions.tsv).
+The [compatibility report](https://jdix.jdx.dev/architecture/parity) separates matching derivations from successful builds and smoke tests. See the [test methodology](crates/jdix-nix-build/tests/real-flakes/README.md), [Linux results](crates/jdix-nix-build/tests/real-flakes/SCOREBOARD.md), [macOS results](crates/jdix-nix-build/tests/real-flakes/SCOREBOARD-darwin.md) and [differential tests](crates/jdix-nix-runtime/tests/differential/README.md).
 
 ## Workspace Architecture
 
@@ -128,8 +125,9 @@ One-time setup inspects the host and builds an explicit plan of `sudo` commands 
 jdix store setup --dry-run   # print the plan without making changes
 jdix store setup             # review, confirm, and run via sudo
 jdix store status
-jdix store teardown          # remove the store and undo setup
 ```
+
+[Teardown](https://jdix.jdx.dev/guides/system-store#remove-the-store) deletes packages used by both jdix and mise.
 
 On Linux, setup creates `/nix`, the user marker, `/nix/store`, and its state directory `/nix/.mise-pkg-state-store` (for fingerprints and claims, `0700`). On macOS, setup adds a case-sensitive APFS volume (`mise-pkg-nix`) mounted at `/nix` via `/etc/synthetic.conf` and `/etc/fstab` with Spotlight disabled (also creating `/nix/store` and `/nix/.mise-pkg-state-store`); when FileVault is enabled, setup creates the volume encrypted with a random 256-bit passphrase stored in `/Library/Keychains/System.keychain` (scoped to `diskutil` and `security`) and installs the `dev.jdx.mise-pkg.nix-volume` LaunchDaemon to unlock it at boot. Teardown reverses only what setup attributed to itself.
 

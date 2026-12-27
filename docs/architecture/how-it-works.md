@@ -5,45 +5,17 @@ description: End-to-end architecture of jdix's Nix evaluator, derivation planner
 
 # How `jdix` works
 
-`jdix` implements the entire Nix execution pipeline in safe Rust, cleanly split into composable crates so both the standalone `jdix` CLI and `mise` share one engine.
+What happens when you run `jdix build .#server`? The name selects one output. To produce it, jdix needs a build plan, a way to obtain each dependency and a place where the finished program can find its libraries.
 
 ## Pipeline overview
 
-```text
-flake.nix + flake.lock
-        │
-        ▼
-┌──────────────────────────────┐
-│  1. Trace-cached Evaluation  │  jdix-nix-eval
-│  Lazy Nix lang + builtins    │  (skip if read files unchanged)
-└──────────────┬───────────────┘
-               │ Exact .drv closure (matches Nix 2.36)
-               ▼
-┌──────────────────────────────┐
-│  2. Substitution & Planning  │  jdix-nix-runtime / jdix-store
-│  Verify Ed25519 + NAR hash   │  (cache.nixos.org, Cachix, etc.)
-└──────────────┬───────────────┘
-               │ Cache misses only
-               ▼
-┌──────────────────────────────┐
-│  3. Sandboxed Local Builds   │  jdix-nix-build
-│  Bubblewrap (Linux)          │  Fixed outputs, multi-output,
-│  Seatbelt (macOS)            │  __structuredAttrs, IFD
-└──────────────┬───────────────┘
-               │ Verified store objects
-               ▼
-┌──────────────────────────────┐
-│  4. Store & Relocation       │  jdix-store / jdix-relocate
-│  Rootless fixed-width alias  │  (or verbatim /nix/store)
-│  In-place Mach-O signing     │  Fingerprint-verified warm reuse
-└──────────────┬───────────────┘
-               │
-               ▼
-┌──────────────────────────────┐
-│  5. Environment & Launch     │  jdix-env / jdix-flake / jdix
-│  Composable env layer        │  Interactive shell, direnv, mise run
-└──────────────────────────────┘
-```
+1. **Evaluate the flake.** jdix reads `flake.nix` with the inputs pinned by `flake.lock`. The evaluator produces a derivation (`.drv`), a recipe that names inputs, a builder and expected outputs. The recipe and all its dependencies form a graph.
+2. **Look for existing outputs.** For each required path, jdix checks the store and configured binary caches. A cache supplies signed metadata and a Nix archive (NAR). jdix checks the signature and archive hash. A verification failure stops the operation.
+3. **Build missing outputs.** If a cache has no copy, jdix can build locally once the inputs are ready. [Sandbox rules](/architecture/security#build-sandboxing) depend on the platform and kind of build. Pass `--no-build` to require cached outputs.
+4. **Make the program runnable.** In the default store, jdix preserves the original objects and [rewrites embedded paths](/reference/relocation) in a local copy. A dedicated `/nix/store` skips that step.
+5. **Return the path.** `jdix build` prints the result. With `-o result` it also creates a link that [keeps the output alive](/guides/ci-and-offline#garbage-collection-live-roots).
+
+On a second build, jdix can [reuse the evaluation](/guides/flakes#when-a-flake-is-evaluated-again) and the stored outputs. Changing a file the evaluator read can invalidate the plan even if the eventual package stays the same.
 
 ## Key subsystems
 
@@ -68,15 +40,22 @@ When a derivation output is absent from your configured binary caches, `jdix` bu
 
 - **Upstream vs. local separation:** Verified upstream NAR extracts remain untouched in the store. Local transformed copies are published atomically via exclusive rename into private prefixes, and upstream identities are never mixed with machine-local paths in lockfiles.
 - **Fixed-width rewriting:** Rewrites `/nix/store/<32>-<name>` references into same-length aliases under `$HOME` across ELF, Mach-O, `ar`, CPython `.pyc`, zsh wordcode, compiled OCaml files, compiled Erlang modules, terminfo, and UTF-8 scripts, then signs changed Mach-O binaries in-process and verifies them with Apple's `codesign --verify`.
-- **Shared dependencies:** Local builds and development shells refer to one relocated copy of each signed dependency in `~/.jdix/jdixs`. Only what was built here is relocated for each of them. These files are read-only. Whoever changes one anyway changes it for every build and shell in that root, and the next build that uses it restores it. Building the same thing again compares every byte. Opening a shell again only looks whether each dependency is in its place, and sets the shell up again if one is not. A new version of jdix that relocates files differently sets it up again once. If that fails, for example offline, the shell opens as the earlier version made it, with a warning, but only if the record of these dependencies' files is there and shows that none has changed since, and if no original that is still there is damaged, as far as signed metadata of it is kept that a trusted key signed. If a check fails while the shell is set up again, for example because no trusted key signed what a cache sent or a hash is wrong, and the setup can't be finished, that is an error. With a root of more than 28 bytes, on hosts that label new files (such as SELinux), or with `jdix build --self-contained`, each has copies of its own.
+- **Shared dependencies.** Builds and shells share read-only copies of signed dependencies in `~/.jdix/jdixs`. Changing one affects all its users until a build restores it. Roots longer than 28 bytes, hosts that label new files (such as SELinux) and `jdix build --self-contained` use separate copies. See [how jdix checks shared objects](/architecture/security#objects-shared-between-builds).
+
 - **Fast warm reuse:** Uses `lstat`/`ctime` fingerprints over sealed prefixes and store objects, falling back to full cryptographic NAR verification on any discrepancy.
 - **Opt-in `/nix/store`:** Bypasses relocation completely when a user-owned single-user `/nix/store` is configured, using the same verification, claims, leases, and GC registry.
+
+### Reusing a shell after an upgrade
+
+A repeat build compares the contents of shared dependencies. Reopening a shell normally checks only that its dependencies are present. A missing dependency or a change to how jdix relocates files triggers setup again.
+
+If setup can't finish, for example offline, jdix can reopen the previous shell with a warning. It needs a record showing the shared files haven't changed. Any remaining originals must also pass the checks possible with the retained metadata signed by trusted keys. A failed verification during setup, such as a bad signature or hash, blocks that fallback.
 
 ## Workspace crates
 
 | Crate | Responsibility |
 |---|---|
-| `jdix` | Standalone CLI binary with two faces: clean native `jdix` UX + strict Nix 2.36 compat shim (`argv[0] == "nix"` / `jdix nix`) |
+| `jdix` | Standalone CLI and Nix 2.36 compatibility shim |
 | `jdix-lib` | Root public Rust library API (`nix` installation, `group` resolution, `narinfo_path`) |
 | `jdix-flake` | Flake orchestration (`develop`, `build`, `run`, `shell`) for `jdix` |
 | `jdix-http` | Verified HTTP/TLS transport layer (`rustls`) |

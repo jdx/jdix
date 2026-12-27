@@ -5,9 +5,6 @@ import { h, onMounted, onUnmounted } from "vue";
 import { data as starsData } from "../stars.data";
 import EndevFooter from "./EndevFooter.vue";
 import EndevSponsors from "./EndevSponsors.vue";
-import HomeComparison from "./HomeComparison.vue";
-import HomeQuickStart from "./HomeQuickStart.vue";
-import HomeWorkflowDemo from "./HomeWorkflowDemo.vue";
 import { initBanner } from "./banner";
 import "./custom.css";
 
@@ -15,9 +12,6 @@ export default {
   extends: DefaultTheme,
   Layout() {
     return h(DefaultTheme.Layout, null, {
-      "home-hero-actions-after": () => h(HomeQuickStart),
-      "home-hero-after": () => h(HomeWorkflowDemo),
-      "home-features-after": () => h(HomeComparison),
       "layout-bottom": () => [h(EndevSponsors), h(EndevFooter)],
     });
   },

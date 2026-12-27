@@ -5,13 +5,17 @@ description: Diagnose and fix common jdix errors — long $HOME prefixes, Bubble
 
 # Troubleshooting
 
-Start every investigation with `jdix doctor` (or `jdix doctor --json`):
+Run `jdix doctor` first. It reports the sandbox, store root, path budget, caches and `nix` symlink. Use `jdix doctor --json` in scripts.
 
-```sh
-jdix doctor
-```
+| Where it fails | What to check |
+| --- | --- |
+| Reading the project | [Git tracking](#git-ignores-flake-lock-or-a-new-file) and `jdix ls` |
+| Downloading dependencies | [Cache approvals](/architecture/security#caches-of-a-project) and [private Go modules](/architecture/security#go-modules) |
+| Starting a local build | [Sandbox support](/installation#platform-requirements) and `jdix build -L` for builder logs |
+| Installing the result | [Path length](#long-home-relocation-prefix-errors) and [binary formats](/reference/relocation) |
+| Loading a shell | `jdix trust --show` and [environment filtering](/guides/dev-shells#how-shellhook-and-code-bearing-env-vars-work) |
 
-It reports your sandbox status (`bwrap` or Seatbelt), store mode and root path, relocation prefix budget, configured binary caches, and `nix` symlink state. Re-run failing commands with `-v` (or `-vv`) to see evaluation cache decisions and detailed diagnostics, or `-L` to stream local builder logs.
+Repeat the failing command with `-v` or `-vv` to see evaluation and cache decisions.
 
 ## Long `$HOME` / relocation prefix errors
 
@@ -19,15 +23,7 @@ It reports your sandbox status (`bwrap` or Seatbelt), store mode and root path, 
 
 **Why:** Rootless mode rewrites `/nix/store/<32>-<name>` paths in place using an alias prefix of your store root plus 5 bytes (hard limit ~45 bytes). Keeping the alias prefix at **41 bytes or less** (40 above 32 packages, 39 above 1,024) preserves full package names, and keeping it at **34 bytes or less** (store root ≤ 29 bytes, with no name/digest-prefix collision) also preserves prebuilt Fontconfig caches.
 
-**Fix:**
-1. Set a shorter private store root via `JDIX_ROOT` (or `root` in `~/.config/jdix/config.toml`):
-   ```sh
-   export JDIX_ROOT=/tmp/jdix-$USER
-   ```
-2. Or switch to the zero-relocation single-user store:
-   ```sh
-   jdix store setup
-   ```
+Choose a shorter, persistent directory that only your user controls. Set `JDIX_ROOT` to its absolute path or set `root` in `~/.config/jdix/config.toml`. Run `jdix doctor` again to confirm the new path budget. If that still leaves too little room, [review the dedicated store option](/guides/system-store).
 
 See [Binary relocation](/reference/relocation#prefix-length-names-shared-strings) for exact byte budgets.
 

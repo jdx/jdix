@@ -1,31 +1,34 @@
 ---
-title: CI, sandboxes & offline
-description: Run jdix in GitHub Actions, Buildkite, Docker containers, hermetic sandboxes, and air-gapped offline environments, and reclaim space with safe GC.
+title: CI and offline use
+description: Run checks in CI, isolate commands, prepare offline builds and manage disk space.
 ---
 
-# CI, sandboxes & offline
+# CI and offline use
 
-`jdix` is designed to work identically on laptops and CI runners without privileged daemons, host Nix installations, or dirty checkouts.
+Choose a runner that supports [local builds](/installation#platform-requirements) if your project needs to compile anything. For a job that must use prebuilt packages, pass `--no-build` to `jdix build`.
 
 ## Using `jdix` in CI
 
-Because `jdix` is a single user-space binary with a self-contained store under `$HOME`, adding it to GitHub Actions or Buildkite takes one step:
+::: warning Review what the runner can access
+By default, setting `CI=true` lets project code run for that job, including a dev shell's `shellHook`. Keep untrusted changes away from credentials, writable shared caches and privileged runners. [Check the exceptions](#trust-in-ci) before choosing a trust policy.
+:::
 
-```yaml
-- uses: jdx/mise-action@v3
-- run: |
-    mise settings experimental=true
-    mise trust .
-    mise exec --flake -- cargo test
+After [installing jdix](/installation) and checking out a trusted flake with its lock file, run the checks it defines for the runner's platform.
+
+```sh
+jdix doctor
+jdix check
 ```
 
-Or with standalone `jdix`:
+A flake without checks produces a warning and can still pass. If the project runs tests inside a development shell instead, invoke the test command directly.
 
 ```sh
 jdix dev -- cargo test
 ```
 
-Cache `~/.jdix` and `~/.cache/jdix` across runs for fast warm builds. On self-hosted runners where you control the host, running `jdix store setup` once unlocks zero-relocation `/nix/store` speed.
+For [mise projects](/guides/mise-integration), use `mise exec --flake -- cargo test` after enabling experimental features and reviewing the project for `mise trust`.
+
+Reuse `~/.jdix` and `~/.cache/jdix` between trusted jobs on the same platform. Keep the absolute paths stable.
 
 ### Copying a build into an image
 
@@ -133,7 +136,7 @@ Shared CI addresses often hit rate limits. When a source host or binary cache an
 
 ## Offline workflows
 
-Once a flake's inputs, closure, and trust grants are in place, every operation works completely offline with zero network calls and without re-supplying approval flags:
+Run the intended command online first to populate the store and input cache. Repeat it with `--offline` to check what jdix can resolve locally. If the program itself must stay off the network, also use [`--deny-net`](#hermetic-execution-flags).
 
 ```sh
 jdix build --offline

@@ -1,14 +1,13 @@
 ---
-title: Nix compatibility & migration
-description: Command mapping from Nix to jdix, how to use the drop-in nix shim (jdix nix / argv[0] == nix), and which flags and legacy commands are supported or refused.
+title: Migrate from Nix
+description: Translate Nix commands, test scripts with jdix nix and check which flags the shim accepts.
 ---
 
-# Nix compatibility & migration
+# Migrate from Nix
 
-`jdix` ships two interfaces in one binary:
+For an interactive session, choose a native command from the table. For an existing script, first try its command with `jdix nix`, for example `jdix nix flake show`. This lets you test compatibility without changing which `nix` your shell finds.
 
-1. **The native `jdix` CLI:** Flat, ergonomic commands (`jdix dev`, `jdix x`, `jdix build`, `jdix ls`, `jdix update`) that never create `./result` symlinks unless asked and never edit `flake.lock` silently.
-2. **The Nix 2.36 compatibility shim (`jdix nix` or a `nix` symlink):** Strict stdout, stderr, `--json`, exit-code, and `nix.conf` parity with upstream Nix 2.36.1 so existing tools (`direnv`, `nix-direnv`, `devenv`, Makefiles, and CI scripts) keep working unchanged.
+The shim targets Nix 2.36. Check [supported commands](#supported-nix-subcommands) and [configuration differences](#configuration-differences-in-shim-mode) before enabling it for other tools.
 
 ## Command mapping (`nix` → `jdix`)
 

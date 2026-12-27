@@ -1,20 +1,17 @@
 ---
-title: Caches & signed catalog
-description: Configure Nix binary caches like cache.nixos.org and Cachix, and understand the optional signed R2 catalog at nix.jdx.dev.
+title: Caches and catalog
+description: Configure a signed binary cache and learn how mise resolves package versions with the optional catalog.
 ---
 
-# Caches & signed catalog
+# Caches and catalog
 
-`jdix` uses two complementary acceleration layers, both verified cryptographically before anything touches your store:
-
-1. **Nix binary caches (substituters):** Standard `.narinfo` + compressed NAR caches such as `cache.nixos.org`, Cachix, Attic, and private HTTP/S3 caches.
-2. **The signed package catalog (`nix.jdx.dev`):** An optional, signed index that maps tool names and versions straight to pinned Nix store paths so `mise use nix:jq` installs without evaluating nixpkgs.
+A **binary cache** answers “Can I download this exact package instead of building it?” A **catalog** answers “Which store path corresponds to this tool and version?” You can use jdix with the default binary cache without configuring either service.
 
 ## Binary caches (substituters)
 
 By default, `jdix` substitutes from `https://cache.nixos.org` using the official NixOS public key (`cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY=`).
 
-Add team or project caches in `~/.config/jdix/config.toml` (`jdix.toml`) or standard `nix.conf` (`~/.config/nix/nix.conf`, `/etc/nix/nix.conf`):
+To use a team cache, get its URL and public key from the operator. Replace both placeholders below. A trusted key can authenticate objects from **any** configured cache. Add it only if you trust the signer. For project-supplied settings, see [cache approvals](/architecture/security#caches-of-a-project).
 
 ::: tabs
 == jdix.toml / config.toml
