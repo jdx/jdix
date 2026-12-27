@@ -76,6 +76,8 @@ pub struct CopyState {
     /// Comparisons with an existing tree, run while the walk goes on.
     pub(crate) checks: Option<Checks>,
     pub(crate) font_caches: fontconfig::Links,
+    /// For the current object.
+    pub(crate) r_work: std::sync::Arc<binary::rdb::Work>,
     #[cfg(target_os = "linux")]
     writes: sync::Writes,
     #[cfg(target_os = "macos")]
@@ -1153,22 +1155,80 @@ impl FileCopy<'_> {
                 binary::Rewritten::default()
             })
         } else {
-            binary::rewrite_file(&mut data, paths, &mut state.report, || {
-                cache_source(input, depth, paths)?
-                    .map(|py| read_file(&py, limit))
-                    .transpose()
-            })
-            .and_then(|rewritten| {
-                // The folder of a package that is an object itself is the store.
-                if rewritten.package && depth > 0 {
-                    check_package_folder(input)?;
-                }
-                Object::new(input, depth, paths, source, &state.roots)?.check_cache(&data)?;
-                Ok(rewritten)
-            })
+            // An earlier result decides how R's databases are compressed.
+            let existing = state.existing.is_some().then_some(output);
+            let work = (existing, Some(&*state.r_work));
+            let report = &mut state.report;
+            rewrite_whole(input, &mut data, depth, paths, source, report, work).and_then(
+                |rewritten| {
+                    // The folder of a package that is an object itself is the store.
+                    if rewritten.package && depth > 0 {
+                        check_package_folder(input)?;
+                    }
+                    Object::new(input, depth, paths, source, &state.roots)?.check_cache(&data)?;
+                    Ok(rewritten)
+                },
+            )
         }
         .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", input.display())))?;
         state.finish_file(input, output, data, executable, rewritten)
+    }
+}
+
+/// Rewrite `data`, the whole file at `input` in the object `source`. For the
+/// databases of R, with an earlier result to verify, and what was done for the
+/// package so far.
+fn rewrite_whole(
+    input: &Path,
+    data: &mut [u8],
+    depth: usize,
+    paths: &Paths,
+    source: &str,
+    report: &mut Report,
+    (existing, work): (Option<&Path>, Option<&binary::rdb::Work>),
+) -> io::Result<binary::Rewritten> {
+    if let Some(index) = r_index(input, depth)? {
+        let existing = existing.and_then(|path| {
+            let meta = path.symlink_metadata().ok()?;
+            let same = meta.is_file() && meta.len() == data.len() as u64;
+            same.then(|| read_file(path, meta.len()).ok()).flatten()
+        });
+        let existing = existing.as_deref();
+        // A file made for it can be both. The change would leave the archive's checksums.
+        let archive = binary::archive_in(data)?;
+        if let Some(changed) = binary::rdb::rewrite(data, &index, source, paths, existing, work)? {
+            if let (true, Some(kind)) = (changed, archive) {
+                return Err(binary::stale_archive(kind));
+            }
+            report.archives_changed += usize::from(changed);
+            return Ok(binary::Rewritten::changed(changed));
+        }
+    }
+    binary::rewrite_file(data, paths, report, || {
+        cache_source(input, depth, paths)?
+            .map(|py| read_file(&py, input_limit()))
+            .transpose()
+    })
+}
+
+/// The index of the lazy-load database of R at `input`, from the `.rdx` file
+/// beside it. `None` for any other file.
+fn r_index(input: &Path, depth: usize) -> io::Result<Option<binary::rdb::Index>> {
+    // What is beside an object that is a file itself belongs to other objects.
+    if depth == 0 || input.extension() != Some("rdb".as_ref()) {
+        return Ok(None);
+    }
+    let index = input.with_extension("rdx");
+    match index.symlink_metadata() {
+        Ok(meta) if meta.is_file() => {
+            let file = io::BufReader::new(File::open(&index)?);
+            Ok(Some(binary::rdb::Index::read(file)))
+        }
+        // Not followed, since it can lead out of the store.
+        Ok(meta) if meta.is_symlink() => Ok(Some(binary::rdb::Index::Unknown)),
+        Ok(_) => Ok(None),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
     }
 }
 

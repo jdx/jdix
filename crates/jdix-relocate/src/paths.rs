@@ -764,9 +764,22 @@ impl Paths {
         Ok(last)
     }
 
+    /// [Self::rewrite] for bytes that may not be used in the end. If they are,
+    /// the caller notes their references with [Self::record_dangling].
+    pub(crate) fn rewrite_unrecorded(&self, bytes: &mut [u8]) -> io::Result<()> {
+        let mut offset = 0;
+        while let Some(range) = next_reference(bytes, offset) {
+            offset = range.end;
+            let key = std::str::from_utf8(&bytes[range.clone()]).unwrap();
+            let target = self.replacement(key)?;
+            bytes[range].copy_from_slice(&target);
+        }
+        Ok(())
+    }
+
     /// Note a reference that [Self::rewrite] points at a path that does not
     /// exist.
-    fn record_dangling(&self, key: &str) -> io::Result<()> {
+    pub(crate) fn record_dangling(&self, key: &str) -> io::Result<()> {
         let Some(dangling) = &self.dangling else {
             return Ok(());
         };

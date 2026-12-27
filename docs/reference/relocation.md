@@ -25,6 +25,7 @@ When a package hits any limit documented below, switch to the [opt-in single-use
 | **CPython `.pyc` bytecode** | CPython 3.10 to 3.15 bytecode, updating source hashes automatically (see [timestamp-based caches](#timestamp-based-cpython-caches)). |
 | **zsh wordcode dumps** | Rewritten in place. |
 | **PHP `.phar` archives** | Updates checksums and valid SHA-1, SHA-256, or SHA-512 signatures; refuses archives that name a store path anywhere outside their stub and uncompressed text files. |
+| **R's lazy-load databases** | The functions and data of R packages (`.rdb` with its `.rdx`), in records that are compressed with zlib or not at all (see [R packages](#r-packages)). |
 | **terminfo databases** | Rewritten in place. |
 | **Compiled OCaml files** | Typed trees, interfaces, native and bytecode libraries, and bytecode programs. |
 | **Compiled Erlang & Elixir (`.beam`)** | Rewritten in uncompressed chunks (see [Erlang & Elixir caveats](#erlang-and-elixir-modules)). |
@@ -81,6 +82,23 @@ Compilers sometimes emit a path string as overlapping 16-byte constants.
 - Store paths are rewritten in uncompressed strings of `LitT` (literals), `Line` (file names), `Attr`/`CInf` (attributes and compile info), `Dbgi` (debug info), `Docs`, and Elixir `ExCk`/`Meta` chunks.
 - **Compressed literals (Erlang 24–27):** Compilers in Erlang 24–27 compress module literals, including strings in code. Store paths inside compressed literals **keep pointing at `/nix/store` without an error**, and code using them fails on a machine without `/nix/store`.
 - **Refused cases:** A visible store path in an atom, shared binary data (`StrT`), another chunk, a string containing a NUL byte (which may be binary data with its own checksum), or a character list when the private store path contains non-ASCII characters stops the install. Use `/nix/store` mode for those packages.
+
+### R packages
+
+- `jdix` compresses a record of an `.rdb` file again in its old place if it has a store path, such as the path of `which` in R's own base package. The `.rdx` index stays as it is.
+- If the new record is too long for its place, `jdix` compresses it again more slowly and densely. This is limited to 128 KiB of contents per record, 256 KiB per file and 1 MiB per package, and a package that needs more than 1 MiB stops the install.
+- If a record still doesn't fit, it stays unchanged if its only store paths are ones outside the installation, the folder in the package's namespace (R sets it again when it loads the package), or the file name in a `srcfile` object, which R only reads as text, to show source code. This only applies to the package's own environments, not to a list with the same names. Any other store path stops the install. R doesn't replace a path in a function or variable.
+- A database with an index that `jdix` can't read, also a damaged or empty one, stops the install if a record has a store path of the installation. So does such a path in compressed data that the index doesn't name, in a record with more than 64 MiB of contents, or if the records to change have more than 256 MiB in one file. Without such a path, the database is copied as it is, unless the records can't be told apart: if the index can't be read and the first record can, whatever follows has to be whole records too, so other or cut-off data after them stops the install.
+- An `.rdb` file that is also a ZIP or tar archive stops the install if a record would change, as the checksums of the archive would be wrong then.
+- `jdix` also searches data that the index doesn't name for compressed store paths. What only looks like zlib data counts towards a limit of 1 GiB per file, with its compressed and its unpacked size. The install stops if that is used up, or if a single valid stream needs more than what is left of it, with or without a store path. The limit doesn't apply to whole records, which have their length in front, even if the index can't be read.
+- If the `.rdx` file doesn't look like R's at all, for example because it is damaged at its start, only a compressed store path of the installation or the limit of 1 GiB above stops the install.
+- Store paths in records that are compressed with bzip2 or xz stay unchanged **without an error**, and so do those in an `.rdb` file over 512 MiB. R packages use them for large data sets.
+- An `.rdb` file is only read with an `.rdx` file of the same name beside it. If it is a link to a file with another extension, or to one without an `.rdx` beside it, compressed store paths in that file stay unchanged **without an error**.
+- Checking an existing installation compares the contents of the changed records, not their compressed bytes, as these can differ between versions of `jdix`.
+
+### Java's `jlink` and `jpackage`
+
+- Programs made with `jlink` or `jpackage` from a relocated JDK need the original store path of the C library, so they don't start on a machine without it. The compressed `.jmod` files that these commands read stay unchanged.
 
 ### Mach-O files on Linux
 

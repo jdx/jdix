@@ -142,7 +142,7 @@ pub mod fuzzing {
 }
 
 /// Change when the naming scheme or transformation changes.
-pub const TRANSFORM_VERSION: u32 = 26;
+pub const TRANSFORM_VERSION: u32 = 27;
 
 /// Original identity from verified cache metadata, independent of this host.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -925,6 +925,7 @@ fn copy_some(
     let mut nodes = Vec::with_capacity(sources.len());
     for (source, input) in sources {
         task.message(source.store_path.clone());
+        state.r_work = Default::default();
         #[cfg(target_os = "linux")]
         if let Some(linkable) = &state.linkable {
             state.link = linkable.contains(&source.store_path);

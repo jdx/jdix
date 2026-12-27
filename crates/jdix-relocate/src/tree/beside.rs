@@ -63,6 +63,7 @@ impl CopyState {
             let mut state = Self {
                 roots: Arc::clone(&self.roots),
                 no_clone: Arc::clone(&self.no_clone),
+                r_work: Arc::clone(&self.r_work),
                 link: self.link,
                 ..Self::default()
             };
