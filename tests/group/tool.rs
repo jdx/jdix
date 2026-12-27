@@ -1,5 +1,6 @@
 use super::{
-    SYSTEM, base64, directory, directory_with_mode, fresh_root, private_dir, signed_cache, writable,
+    SYSTEM, base64, directory, directory_with_mode, fresh_root, nar_tokens, private_dir,
+    signed_cache, writable,
 };
 use jdix_lib::nix::nixpkgs::{
     LargeSource, SelectError, ToolError, ToolRecord, select, select_tool, select_tool_explained,
@@ -241,10 +242,9 @@ fn checks_signed_contents_and_requires_an_executable_without_running_it() {
 fn a_guessed_program_that_is_missing_does_not_fail_the_install() {
     let nar = archive(MODULE);
     let source = source(&nar);
-    let install = |attr: &str, files: &[(&str, &str)], executable| {
+    let install_nar = |attr: &str, bytes: Vec<u8>| {
         let tool = select_tool(&source, SYSTEM, attr).unwrap();
         let object = &tool.output().record().store_path;
-        let bytes = directory_with_mode(files, executable);
         let parent = private_dir();
         let store = parent.path().join("store");
         let prefix = fresh_root(parent.path(), "tool");
@@ -252,6 +252,9 @@ fn a_guessed_program_that_is_missing_does_not_fail_the_install() {
         let result = tool.install(&client, &store, &prefix, |key| Ok(&cache[key][..]));
         writable(&store);
         result.map(|report| report.objects.len())
+    };
+    let install = |attr: &str, files: &[(&str, &str)], executable| {
+        install_nar(attr, directory_with_mode(files, executable))
     };
     // `single` only has its name, and `alias` a pname.
     for attr in ["single", "alias"] {
@@ -272,6 +275,23 @@ fn a_guessed_program_that_is_missing_does_not_fail_the_install() {
         error.to_string().contains("expected an executable"),
         "{error}"
     );
+    // Also if there is another one.
+    for (kind, reason) in [
+        (["regular", "contents"], "expected an executable"),
+        (["symlink", "target"], "cannot resolve tool program"),
+    ] {
+        let mut tokens = vec!["nix-archive-1", "(", "type", "directory"];
+        tokens.extend(["entry", "(", "name", "bin", "node", "("]);
+        tokens.extend(["type", "directory"]);
+        tokens.extend(["entry", "(", "name", "demo-tool", "node", "("]);
+        tokens.extend(["type", kind[0], kind[1], "missing", ")", ")"]);
+        tokens.extend(["entry", "(", "name", "psql", "node", "("]);
+        tokens.extend(["type", "regular", "executable", ""]);
+        tokens.extend(["contents", "inert", ")", ")", ")", ")", ")"]);
+        let bytes = nar_tokens(&tokens.iter().map(|s| s.as_bytes()).collect::<Vec<_>>());
+        let error = install_nar("single", bytes).unwrap_err().to_string();
+        assert!(error.contains(reason), "{error}");
+    }
     // The package declares this one.
     let error = install("nested.demo", &[("bin/psql", "inert")], true).unwrap_err();
     assert!(
