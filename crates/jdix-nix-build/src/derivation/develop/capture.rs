@@ -277,8 +277,8 @@ const NO_CERT_FILE: &str = "/no-cert-file.crt";
 ///
 /// Variables are the exported scalar variables after setup, minus host
 /// identity, the sandbox's private directories and the shell's own outputs.
-/// `NIX_ENFORCE_PURITY` is only there if the derivation or something that
-/// setup sources has a value of its own for it, as stdenv's is for builds.
+/// `NIX_ENFORCE_PURITY` is only there if the derivation declares it, or if
+/// setup leaves another value than `1`, which is stdenv's for builds.
 /// Store paths appear as the sandbox saw them: the original store paths
 /// from `capture_env` on Linux, and the reused relocated inputs from
 /// `capture_env_reused` on Linux and from macOS captures.
@@ -529,25 +529,37 @@ fn without_private_flags(name: &str, value: String, private: &str) -> String {
     if !VARIABLES.iter().any(|prefix| name.starts_with(prefix)) || !mentions(&value, private) {
         return value;
     }
+    // Where a word with a quote ends depends on what reads it.
+    if value.contains(['"', '\'', '\\']) {
+        return value;
+    }
     let mut kept = Vec::new();
     let mut words = value
         .split([' ', '\t', '\n'])
         .filter(|word| !word.is_empty());
     while let Some(word) = words.next() {
         if FLAGS.contains(&word) {
-            let directory = words.next();
-            if !directory.is_some_and(|directory| mentions(directory, private)) {
-                kept.push(word);
-                kept.extend(directory);
+            let Some(directory) = words.next() else {
+                kept.push(word.to_owned());
+                break;
+            };
+            if let Some(directory) = without_private_paths(word, directory, private) {
+                kept.extend([word.to_owned(), directory]);
             }
             continue;
         }
-        let attached = FLAGS
-            .iter()
-            .filter_map(|flag| word.strip_prefix(flag))
-            .any(|directory| directory.trim_start_matches('=').starts_with('/'));
-        if !(attached && mentions(word, private)) {
-            kept.push(word);
+        let attached = FLAGS.iter().find_map(|flag| {
+            let directory = word.strip_prefix(flag)?;
+            let directory = directory.strip_prefix('=').unwrap_or(directory);
+            directory.starts_with('/').then_some((*flag, directory))
+        });
+        match attached {
+            None => kept.push(word.to_owned()),
+            Some((flag, directory)) => {
+                let before = &word[..word.len() - directory.len()];
+                let directory = without_private_paths(flag, directory, private);
+                kept.extend(directory.map(|directory| format!("{before}{directory}")));
+            }
         }
     }
     // With nothing left there is nothing to set, so it is dropped.
@@ -555,6 +567,24 @@ fn without_private_flags(name: &str, value: String, private: &str) -> String {
         return value;
     }
     kept.join(" ")
+}
+
+/// The directory that `flag` has, unless it is under `private`. Only `-rpath` takes a
+/// list, of which the others stay.
+fn without_private_paths(flag: &str, directory: &str, private: &str) -> Option<String> {
+    // Not one with another separator, so that what comes after it isn't lost.
+    let is_private = |path: &str| {
+        path.starts_with('/') && !path.contains([':', ';', ',', '=']) && mentions(path, private)
+    };
+    if flag != "-rpath" {
+        return (!is_private(directory)).then(|| directory.to_owned());
+    }
+    let paths: Vec<_> = directory
+        .split(':')
+        .filter(|path| !is_private(path))
+        .collect();
+    let any = paths.iter().any(|path| !path.is_empty());
+    any.then(|| paths.join(":"))
 }
 
 /// Whether a value names `private` as a path, alone or in a list. Tokens
@@ -713,6 +743,13 @@ mod tests {
                 format!("-isystem /build/out/include -I{zlib} -frandom-seed=out"),
                 format!("-I{zlib} -frandom-seed=out"),
             ),
+            // Only `-rpath` takes a list.
+            (
+                format!(
+                    "-rpath {zlib}:/build/out/lib:/x -rpath=/build/a:{zlib} -rpath /build/a:/build/b"
+                ),
+                format!("-rpath {zlib}:/x -rpath={zlib}"),
+            ),
         ] {
             for name in ["NIX_LDFLAGS", "NIX_LDFLAGS_FOR_BUILD", "NIX_CFLAGS_COMPILE"] {
                 let env = env(name, &value);
@@ -730,6 +767,10 @@ mod tests {
             "-Lx -Wl,-rpath -Wl,/build/out/lib",
             "-Lx --version-script=/build/map",
             "/build/out/lib/crt.o -Lx",
+            r#"-Lx -L "/build/my dir""#,
+            r"-Lx -L/build/my\ dir",
+            "-Lx -L/build/a:/y",
+            "-Lx -rpath /y,/build/a",
         ] {
             assert_eq!(
                 env("NIX_LDFLAGS", value).dropped,

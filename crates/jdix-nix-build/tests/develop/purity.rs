@@ -39,10 +39,11 @@ fn seen(plan: &DevShellPlan, inputs: &Path) -> [Option<String>; 5] {
         status.success()
     };
     let other = ["unset", "0", "1"].into_iter().find(|value| status(value));
+    let other = other.expect("a value that the status shows");
     [
         text(plan.run_trusted(&argv).unwrap()),
         text(plan.run_trusted_with_hook(&argv).unwrap()),
-        other.filter(|value| *value != "unset").map(str::to_owned),
+        (other != "unset").then(|| other.to_owned()),
         captured(plan.capture_env().unwrap()),
         captured(plan.capture_env_reused(inputs).unwrap()),
     ]
@@ -93,15 +94,20 @@ fn a_shell_only_has_the_purity_setting_that_it_declares() {
     let [command, hooked, ..] = seen(&plan, &inputs);
     assert_eq!((command, hooked.as_deref()), (None, Some("1")));
 
-    // The same with structured attributes.
-    for value in [None, Some("1")] {
+    // The same with structured attributes, where setup sees one at the top, too.
+    for (value, at_the_top) in [(None, false), (Some("1"), false), (Some("1"), true)] {
         let root = closure.derivations.get_mut(&drv_path).unwrap();
         let mut attrs = plain.clone();
         attrs.as_object_mut().unwrap().remove("out");
         attrs["outputs"] = json!(["out"]);
         attrs["env"] = json!({"PLAIN": "1"});
         if let Some(value) = value {
-            attrs["env"]["NIX_ENFORCE_PURITY"] = json!(value);
+            let place = if at_the_top {
+                &mut attrs
+            } else {
+                &mut attrs["env"]
+            };
+            place["NIX_ENFORCE_PURITY"] = json!(value);
         }
         root.json["structuredAttrs"] = attrs;
         root.json["env"] = json!({"out": root.outputs["out"]});
@@ -109,7 +115,8 @@ fn a_shell_only_has_the_purity_setting_that_it_declares() {
         let env = plan.capture_env().unwrap();
         assert_eq!(
             env.variables.get("NIX_ENFORCE_PURITY").map(String::as_str),
-            value
+            value,
+            "at the top: {at_the_top}"
         );
     }
 }
