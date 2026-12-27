@@ -257,7 +257,8 @@ fn structured_shells_cannot_bypass_hook_and_startup_checks() {
         );
     }
 
-    // The shell uses its own directory for these, whatever the value.
+    // Accepted: structured_shell_stages_attrs_and_captures_arrays_in_bubblewrap checks
+    // that the shell keeps its own directory.
     for name in ["TMPDIR", "TMP", "TEMP", "TEMPDIR"] {
         for attrs in [
             json!({name: "/made/up"}),
@@ -505,6 +506,49 @@ export PATH="${nativeBuildInputs[0]}/bin"
         dev_env.variables["EXPORTED_FROM_ENV"],
         ShellVariable::Exported("from-env".into())
     );
+
+    // The shell keeps its own directory for temporary files, whatever the attributes say.
+    let names = ["TMP", "TMPDIR", "TEMP", "TEMPDIR"];
+    let show = r#"printf '%s\n' "TMP=$TMP TMPDIR=$TMPDIR TEMP=$TEMP TEMPDIR=$TEMPDIR""#;
+    let own = "TMP=/build TMPDIR=/build TEMP=/build TEMPDIR=/build\n";
+    for value in [
+        serde_json::json!("/made/up"),
+        serde_json::json!(["/made", "/up"]),
+    ] {
+        for nested in [false, true] {
+            if nested && value.is_array() {
+                continue; // `env` has only strings
+            }
+            let mut closure = closure.clone();
+            let root = closure.derivations.get_mut(&closure.drv_path).unwrap();
+            let mut attrs = &mut root.json["structuredAttrs"];
+            if nested {
+                attrs = &mut attrs["env"];
+            }
+            for name in names {
+                attrs[name] = value.clone();
+            }
+            let plan = DevShellPlan::new(&closure, &objects).unwrap();
+            let out = plan.run_trusted(&["/bin/sh", "-c", show]).unwrap();
+            assert_eq!(String::from_utf8(out.stdout).unwrap(), own, "{value}");
+            let out = plan
+                .run_trusted_with_hook(&["/bin/sh", "-c", show])
+                .unwrap();
+            let expected = format!("hook:/build/out\n{own}");
+            assert_eq!(String::from_utf8(out.stdout).unwrap(), expected, "{value}");
+            let check = format!("[[ $({show}) == '{}' ]]", own.trim_end());
+            let status = plan.status_trusted(&["/bin/sh", "-c", &check]).unwrap();
+            assert!(status.success(), "{value}");
+            let environment = plan.environment_trusted().unwrap();
+            for name in names {
+                assert_eq!(
+                    environment.variables[name],
+                    ShellVariable::Exported("/build".into()),
+                    "{name} {value}"
+                );
+            }
+        }
+    }
 
     let captured = plan.capture_env().unwrap();
     assert_eq!(captured.variables["EXPORTED_FROM_ENV"], "from-env");
