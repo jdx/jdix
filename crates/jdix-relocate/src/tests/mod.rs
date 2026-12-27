@@ -36,6 +36,7 @@ mod ocaml;
 mod ocaml_archive;
 mod openssl_shim;
 mod phar;
+mod pycache;
 mod sealed;
 mod shared;
 mod shared_strings;
