@@ -110,7 +110,7 @@ pub struct Session {
     collects_old_builds: bool,
     // Whether the user knows that this session waits for others.
     said_waiting: Cell<bool>,
-    // Whether it was said that a finished build is used as a cache failed.
+    // Whether it was said why a finished build is used, which is long.
     said_no_cache: Cell<bool>,
     // Caches that failed for a fixed output that was asked for itself.
     pub(crate) failing: Failing,
@@ -1349,6 +1349,18 @@ impl fmt::Display for Damaged {
     }
 }
 
+impl Damaged {
+    /// What to say if it isn't replaced now.
+    fn kept(&self) -> String {
+        format!(
+            "{} is damaged ({}) in {}. The next build that reaches the binary caches repairs it",
+            self.path,
+            self.reason,
+            self.there.display()
+        )
+    }
+}
+
 /// The object in the shared `store` that made an install or a restore fail.
 fn damaged_object(store: &Path, err: &BuildError) -> Option<Damaged> {
     let BuildError::Cache(jdix_store::Error::Store { path, source }) = err else {
@@ -2157,6 +2169,7 @@ impl Session {
         let mut prefix = dir.path();
         let mut substituted = None;
         let mut fresh = false;
+        let mut damaged = None;
         // A replay records this version's relocation in the receipt, which
         // the publish below keeps.
         if let Some(mut saved) = saved {
@@ -2179,6 +2192,7 @@ impl Session {
                 Err(err) => {
                     task.fail();
                     self.report.debug(&format!("replaying {logical}: {err}"));
+                    damaged = damaged_object(&runtime.store, &err);
                     dir = Prefix::new(&self.root)?;
                     prefix = dir.path();
                 }
@@ -2226,6 +2240,14 @@ impl Session {
                     refused = Some(err.to_string());
                     dir = Prefix::new(&self.root)?;
                     None
+                }
+                // What was installed from a cache is damaged. An older build of it is no
+                // reason to be silent about that.
+                Err(err)
+                    if stop == Stop::NoCache
+                        && let Some(damaged) = &damaged =>
+                {
+                    return Err(Error::msg(format!("{err}\n{}", damaged.kept())));
                 }
                 // A cache could not be asked. That must not start a build, but what is
                 // finished here is as good as after a miss.
@@ -2301,11 +2323,14 @@ impl Session {
         });
         match restored {
             Ok(Some(path)) => {
-                if !self.said_no_cache.replace(true) {
-                    self.report.warn(&format!(
-                        "a binary cache failed, so using what was built here before: {err}"
-                    ));
-                }
+                let name = wanted.purpose.output();
+                let logical = closure.outputs().get(name).unwrap_or(&closure.drv_path);
+                let name = short_name(logical);
+                let used = format!("a binary cache failed, so using the finished build of {name}");
+                self.report.warn(&match self.said_no_cache.replace(true) {
+                    true => used,
+                    false => format!("{used}: {err}"),
+                });
                 Ok(path)
             }
             Ok(None) => Err(err),
@@ -2620,13 +2645,7 @@ impl Session {
                 if let Some(object) = object.filter(|object| !replaced.contains(&object.path)) {
                     let replaced_now = match repair {
                         Repair::Yes => self.replace(&runtime.store, &object),
-                        Repair::No => Err(Error::msg(format!(
-                            "{} is damaged ({}) in {}. The next build that reaches the \
-                             binary caches repairs it",
-                            object.path,
-                            object.reason,
-                            object.there.display()
-                        ))),
+                        Repair::No => Err(Error::msg(object.kept())),
                     };
                     match replaced_now {
                         Ok(true) => *again = replaced.insert(object.path),

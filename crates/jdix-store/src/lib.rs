@@ -276,6 +276,7 @@ fn resolve_caches<R: Read>(
     let mut metadata_size = 0;
     let mut file_size = 0;
     let mut nar_size = 0;
+    let mut missing = None;
     while let Some(path) = pending.pop_front() {
         let hash = metadata::path_hash(&path).ok_or(Error::InvalidPath)?;
         let key = format!("{hash}.narinfo");
@@ -285,11 +286,12 @@ fn resolve_caches<R: Read>(
                 source,
             })?
         else {
-            return if roots == [path.as_str()] {
-                Ok(None)
-            } else {
-                Err(missing_narinfo(key))
-            };
+            if roots == [path.as_str()] {
+                return Ok(None);
+            }
+            // Any other failure says more, wherever it is. So the rest is asked for first.
+            missing.get_or_insert(key);
+            continue;
         };
         let mut text = String::new();
         response
@@ -326,7 +328,10 @@ fn resolve_caches<R: Read>(
             cache_index: cache,
         });
     }
-    Ok(Some(objects))
+    match missing {
+        Some(key) => Err(missing_narinfo(key)),
+        None => Ok(Some(objects)),
+    }
 }
 
 fn open_narinfo<R>(key: &str, caches: &mut [CacheSource<'_, R>]) -> io::Result<Option<(usize, R)>> {
@@ -403,6 +408,9 @@ struct ClosureState {
     metadata_size: usize,
     file_size: u64,
     nar_size: u64,
+    /// The first one that no cache has. Any other failure says more, wherever it is. So
+    /// this is the error only after the rest was asked for.
+    missing: Option<String>,
 }
 
 fn process_narinfo(
@@ -412,12 +420,12 @@ fn process_narinfo(
     state: &mut ClosureState,
 ) -> Result<bool, Error> {
     let Some(fetched) = outcome? else {
-        return if roots == [path.as_str()] {
-            Ok(false)
-        } else {
-            let hash = metadata::path_hash(&path).ok_or(Error::InvalidPath)?;
-            Err(missing_narinfo(format!("{hash}.narinfo")))
-        };
+        if roots == [path.as_str()] {
+            return Ok(false);
+        }
+        let hash = metadata::path_hash(&path).ok_or(Error::InvalidPath)?;
+        state.missing.get_or_insert(format!("{hash}.narinfo"));
+        return Ok(true);
     };
     let FetchedNarinfo {
         cache_index,
@@ -488,6 +496,7 @@ fn resolve_caches_concurrent<R: Read>(
         metadata_size: 0,
         file_size: 0,
         nar_size: 0,
+        missing: None,
     };
     for &root in roots {
         metadata::path_hash(root).ok_or(Error::InvalidPath)?;
@@ -556,7 +565,7 @@ fn resolve_caches_concurrent<R: Read>(
                             };
                             let outcome = fetch_narinfo_shared(&batch[idx], caches);
                             let mut guard = window.lock().unwrap_or_else(|e| e.into_inner());
-                            if !matches!(outcome, Ok(Some(_))) {
+                            if outcome.is_err() {
                                 guard.first_err = guard.first_err.min(idx);
                             }
                             if guard.stop {
@@ -655,7 +664,10 @@ fn resolve_caches_concurrent<R: Read>(
             return result;
         }
     }
-    Ok(Some(state.objects))
+    match state.missing {
+        Some(key) => Err(missing_narinfo(key)),
+        None => Ok(Some(state.objects)),
+    }
 }
 
 /// A narinfo that no trusted key signed, or that has something wrong in it.

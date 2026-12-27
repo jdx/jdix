@@ -19,18 +19,20 @@ use std::process::{Command, Output};
 /// then answers nothing. `keys` replaces the trusted ones.
 pub(crate) fn offline_command(fx: &Fixture, attr: &str, keys: Option<&str>) -> Command {
     let mut command = command(fx, attr);
-    let config = command
-        .get_envs()
-        .find(|(name, _)| *name == "NIX_CONFIG")
-        .and_then(|(_, value)| value?.to_str())
-        .unwrap()
-        .replace("file://", "https://localhost:1");
+    let config = config_of(&command).replace("file://", "https://localhost:1");
     let config = match (keys, config.split_once("trusted-public-keys")) {
         (Some(keys), Some((rest, _))) => format!("{rest}trusted-public-keys = {keys}\n"),
         _ => config,
     };
     command.env("NIX_CONFIG", config).arg("--offline");
     command
+}
+
+fn config_of(command: &Command) -> String {
+    let mut envs = command.get_envs();
+    let config = envs.find(|(name, _)| *name == "NIX_CONFIG");
+    let config = config.and_then(|(_, value)| value?.to_str());
+    config.unwrap().to_owned()
 }
 
 /// [offline_command] without the option: the cache can't be reached.
@@ -47,7 +49,7 @@ fn without_offline(command: &Command) -> Command {
     same
 }
 
-const NO_CACHE: &str = "a binary cache failed, so using what was built here before";
+const NO_CACHE: &str = "a binary cache failed, so using the finished build of local-";
 
 fn offline(fx: &Fixture) -> Output {
     offline_command(fx, "local", None).output().unwrap()
@@ -303,8 +305,56 @@ fn a_finished_build_needs_no_cache() {
     assert!(err.contains("cache request"), "{err}");
     // `--no-build` takes no local build after a miss either.
     edit(&fx, "first");
-    let out = unreachable(&fx, "local").arg("--no-build").output();
-    refused(&out.unwrap());
+    let mut jdix = fx.jdix();
+    jdix.args(["build", ".#local"]);
+    jdix.env("NIX_CONFIG", config_of(&unreachable(&fx, "local")));
+    let out = jdix.output().unwrap();
+    assert_success(&out);
+    assert!(stderr(&out).contains(NO_CACHE), "{}", stderr(&out));
+    let err = refused(&jdix.arg("--no-build").output().unwrap());
+    assert!(err.contains("cache request"), "{err}");
+}
+
+/// The cache got the package after it was built here, with other contents, and jdix
+/// installed that. If it is damaged, the older build is no replacement.
+#[test]
+fn damage_to_what_a_cache_sent_is_not_hidden_by_an_older_build() {
+    let Some(fx) = fixture(COPY) else { return };
+    assert_eq!(text(&build(&fx)), "first\n");
+    let tree = Node::File(b"signed\n".to_vec(), false);
+    fx.publish("local", &tree, &fx.trusted);
+    assert_eq!(text(&build(&fx)), "signed\n");
+    // Without the cache, it needs no other build.
+    let out = unreachable(&fx, "local").output().unwrap();
+    assert_eq!(text(&out), "signed\n");
+    assert!(!stderr(&out).contains(NO_CACHE), "{}", stderr(&out));
+
+    let name = name_of(&fx, "local");
+    let object = shared(&fx).join(&name);
+    fs::set_permissions(&object, fs::Permissions::from_mode(0o644)).unwrap();
+    fs::write(&object, "Signed\n").unwrap();
+    fs::set_permissions(&object, fs::Permissions::from_mode(0o444)).unwrap();
+    for relocated in [true, false] {
+        if !relocated {
+            remove_prefixes(&fx);
+        }
+        let err = refused(&offline(&fx));
+        assert!(err.contains(&name) && err.contains("is damaged"), "{err}");
+        let err = refused(&unreachable(&fx, "local").output().unwrap());
+        assert!(err.contains("cache request"), "{err}");
+        let line = err.lines().find(|line| line.contains("is damaged"));
+        assert!(line.is_some_and(|line| line.contains(&name)), "{err}");
+        assert!(!err.contains(NO_CACHE), "{err}");
+        assert_eq!(fs::read(&object).unwrap(), b"Signed\n");
+    }
+    assert_eq!(text(&build(&fx)), "signed\n");
+
+    // A receipt that only lost its object is stale, and says nothing is wrong.
+    remove(&object);
+    remove_prefixes(&fx);
+    let out = unreachable(&fx, "local").output().unwrap();
+    assert_eq!(text(&out), "first\n");
+    assert!(stderr(&out).contains(NO_CACHE), "{}", stderr(&out));
 }
 
 #[test]
@@ -379,9 +429,7 @@ fn a_built_program_starts_without_a_cache() {
     assert_success(&build(&fx));
     let mut run = fx.shim();
     run.args(["run", ".#local"]);
-    let config = unreachable(&fx, "local");
-    let config = config.get_envs().find(|(name, _)| *name == "NIX_CONFIG");
-    run.env("NIX_CONFIG", config.unwrap().1.unwrap());
+    run.env("NIX_CONFIG", config_of(&unreachable(&fx, "local")));
     let out = run.output().unwrap();
     assert_success(&out);
     assert_eq!(stdout(&out), "hello from the build\n");
@@ -444,13 +492,15 @@ const RUN: [&str; 2] = ["run", ".#local"];
 const CUT: &str = "https://good.example/cut";
 const BUSY: &str = "https://good.example/busy";
 /// Caches that can't be trusted with an answer, and what the error says.
-const REFUSED: [(&str, &str); 3] = [
+const REFUSED: [(&str, &str); 5] = [
     (WRONG, "certificate"),
     (
         "https://good.example/signature",
         "no valid trusted signature",
     ),
     ("https://good.example/hash", "mismatch"),
+    ("https://good.example/login", "HTTP status 401"),
+    ("https://good.example/forbidden", "HTTP status 403"),
 ];
 
 /// The finished build of `local`, and what the caches of the constants above have for it.
@@ -475,6 +525,8 @@ fn refusing() -> Option<(Fixture, Mirrors)> {
     let more = [
         (format!("/cut/{name}"), after("cut: ")),
         (format!("/busy/{name}"), b"status: 503".to_vec()),
+        (format!("/login/{name}"), b"status: 401".to_vec()),
+        (format!("/forbidden/{name}"), b"status: 403".to_vec()),
     ];
     let caches = [("signature", &*signature), ("hash", &*hash)];
     let mirrors = Mirrors::new(&fx, &caches, &more);
@@ -514,8 +566,11 @@ fn a_refusal_by_one_cache_counts_whatever_another_one_does() {
             for other in [CUT, NOBODY, BUSY] {
                 stops(&fx, &mirrors, args, &[cache, other], said);
                 // The first failed request is the error, if both failed for good.
-                let said = match (other, cache) {
-                    (CUT, WRONG) => "isconnected",
+                let answers = ["signature", "mismatch"]
+                    .iter()
+                    .any(|word| said.contains(word));
+                let said = match other {
+                    CUT if !answers => "isconnected",
                     _ => said,
                 };
                 stops(&fx, &mirrors, args, &[other, cache], said);
@@ -572,6 +627,31 @@ fn a_refusal_during_a_replacement_counts() {
     assert!(err.contains("HTTP status 503"), "{err}");
     assert!(err.contains("also wrong"), "{err}");
     assert!(!err.contains(NO_CACHE), "{err}");
+}
+
+/// The cache has the package, but not all that it refers to. That refuses nothing, so what
+/// happened to the others decides, in every order.
+#[test]
+fn a_missing_dependency_decides_nothing_in_any_order() {
+    let Some((fx, _)) = refusing() else { return };
+    let tree = Node::File(b"other\n".to_vec(), false);
+    let refs = ["sh", "stdenv"].map(|attr| fx.out_path(attr));
+    let cache = fx.base.join("listed");
+    let local = fx.out_path("local");
+    let refs = refs.each_ref().map(|path| path.as_str());
+    publish_with(&cache, &local, &refs, &tree, &fx.trusted, KEY_NAME);
+    let answer = |attr: &str, status: &str| {
+        let status = format!("status: {status}").into_bytes();
+        (format!("/listed/{}", narinfo(&fx, attr)), status)
+    };
+    let all = ["https://good.example/listed"];
+    let with = |more: &[_]| Mirrors::new(&fx, &[("listed", &cache)], more);
+    stops(&fx, &with(&[]), &BUILD, &all, "entity not found");
+    for attr in ["sh", "stdenv"] {
+        goes_on(&fx, &with(&[answer(attr, "503")]), &BUILD, &all);
+        let said = "HTTP status 403";
+        stops(&fx, &with(&[answer(attr, "403")]), &BUILD, &all, said);
+    }
 }
 
 /// Each finished build is checked by itself, so what happened to another package says

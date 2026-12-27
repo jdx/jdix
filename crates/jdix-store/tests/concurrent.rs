@@ -245,6 +245,45 @@ fn concurrent_resolve_reports_first_bfs_error_deterministically() {
     }
 }
 
+/// Else it depends on the order of the references what the caller hears of.
+#[test]
+fn any_other_failure_comes_before_a_missing_narinfo() {
+    let fixture = build_synthetic_fixture(40, 7, "missing-1");
+    let key = |at: usize| {
+        format!(
+            "{}.narinfo",
+            &fixture.order[at]["/nix/store/".len()..][..32]
+        )
+    };
+    let last = fixture.order.len() - 1;
+    for (missing, failing) in [(1, last), (last, 1), (2, 3), (3, 2)] {
+        let fetch = |asked: &str| {
+            if asked == key(failing) {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            let text = fixture
+                .narinfos
+                .get(asked)
+                .filter(|_| asked != key(missing));
+            text.map(|text| io::Cursor::new(text.clone()))
+                .ok_or_else(|| io::ErrorKind::NotFound.into())
+        };
+        for result in [
+            fixture.client.resolve(&fixture.root, fetch),
+            fixture.client.resolve_concurrent(&fixture.root, 1, fetch),
+            fixture.client.resolve_concurrent(&fixture.root, 8, fetch),
+        ] {
+            match result.unwrap_err() {
+                Error::Fetch { key: named, source } => {
+                    assert_eq!(source.kind(), io::ErrorKind::TimedOut);
+                    assert_eq!(named, key(failing));
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+}
+
 #[test]
 fn concurrent_resolve_from_caches_honors_precedence_and_fail_closed() {
     let primary = build_synthetic_fixture(10, 21, "primary-1");
