@@ -830,6 +830,15 @@ impl Paths {
         Some(crate::shell::Words::new(store.as_os_str().as_bytes()))
     }
 
+    /// [Self::link] for the link at `path`, whose last `depth` names are its place in the
+    /// object. It also keeps the links that [jdix_core::is_fhs_link] describes.
+    pub(crate) fn link_at(&self, path: &Path, target: &Path, depth: usize) -> io::Result<PathBuf> {
+        if jdix_core::is_fhs_link_at(path, depth, target) {
+            return Ok(target.to_path_buf());
+        }
+        self.link(target, depth)
+    }
+
     pub fn link(&self, target: &Path, depth: usize) -> io::Result<PathBuf> {
         // A relative link that climbs past `/nix/store` (such as systemd's
         // `lib/environment.d/99-environment.conf -> ../../../../../etc/environment`
