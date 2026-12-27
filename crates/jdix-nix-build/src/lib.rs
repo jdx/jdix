@@ -424,7 +424,7 @@ impl BuildError {
 /// assert_eq!(error.to_string(), "missing offline input abc.narinfo");
 /// ```
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
-// Released versions of mise know this error by its text, so it can't change in 1.x.
+// Callers may know this error by its text, so it can't change in 1.x.
 #[error("missing offline input {key}")]
 #[non_exhaustive]
 pub struct MissingOfflineInput {

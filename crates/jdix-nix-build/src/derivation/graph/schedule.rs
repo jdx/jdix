@@ -428,7 +428,8 @@ impl BuildGraph {
     ///
     /// Once a node fails, no other starts. Those already running finish, so
     /// each either leaves a receipt for a retry or cleans up after itself,
-    /// as it does alone.
+    /// as it does alone. An earlier build that is only gone doesn't stop the
+    /// others: one of them can be damaged, and [checks] has to hear of it.
     pub(super) fn run_concurrently(
         &self,
         label: &str,
@@ -490,7 +491,12 @@ impl BuildGraph {
         };
         thread::scope(|scope| {
             let mut threads = Vec::new();
-            for _ in 0..limits.jobs.min(self.builds()) {
+            // A single job at a time needs no other thread.
+            let wanted = match limits.jobs {
+                1 => 0,
+                jobs => jobs.min(self.builds()),
+            };
+            for _ in 0..wanted {
                 let (queue, context, run_build) = (&queue, context.as_ref(), &run_build);
                 let spawned = thread::Builder::new()
                     .name("jdix-build".into())
@@ -728,14 +734,18 @@ struct State {
 }
 
 impl State {
-    /// Start nothing more, and keep the failure that is first in graph order.
-    fn stop(&mut self, failed: Option<(usize, BuildError)>) {
-        self.stopped = true;
-        if let Some((at, error)) = failed
-            && self.failed.as_ref().is_none_or(|(first, _)| at < *first)
-        {
+    /// Keep the failure that is first in graph order.
+    fn fail(&mut self, at: usize, error: BuildError) {
+        if self.failed.as_ref().is_none_or(|(first, _)| at < *first) {
             self.failed = Some((at, error));
         }
+    }
+
+    /// Whether what is left waits for a node that failed.
+    fn is_stuck(&self) -> bool {
+        self.failed.is_some()
+            && self.running.is_empty()
+            && self.ready.iter().all(BTreeSet::is_empty)
     }
 }
 
@@ -785,14 +795,14 @@ impl<'g> Queue<'g> {
         }
     }
 
-    /// Run these lanes' nodes until none is left or one failed.
+    /// Run these lanes' nodes until none is left that can start, or one failed.
     fn work(&self, lanes: &[Lane], mut run: impl FnMut(&Node) -> Result<Done, BuildError>) {
         /// Lets the other threads end when a node panics.
         struct StopOnPanic<'q, 'g>(&'q Queue<'g>);
         impl Drop for StopOnPanic<'_, '_> {
             fn drop(&mut self) {
                 if thread::panicking() {
-                    self.0.stop(None);
+                    self.0.stop();
                 }
             }
         }
@@ -807,7 +817,10 @@ impl<'g> Queue<'g> {
     fn start(&self, lanes: &[Lane]) -> Option<usize> {
         let mut state = lock(&self.state);
         loop {
-            if state.stopped || lanes.iter().all(|&lane| state.left[lane as usize] == 0) {
+            if state.stopped
+                || state.is_stuck()
+                || lanes.iter().all(|&lane| state.left[lane as usize] == 0)
+            {
                 return None;
             }
             let first = lanes
@@ -854,10 +867,12 @@ impl<'g> Queue<'g> {
             Err(error) => {
                 // Before another node's failure can hide it.
                 let name = &self.nodes[at].name;
-                note_failed_check(name, &error, lock(&self.gone).contains(name));
+                let gone = lock(&self.gone).contains(name);
+                note_failed_check(name, &error, gone);
                 // Before the lock is free, or another thread could start a
                 // node while this one reports the failure.
-                state.stop(Some((at, error)));
+                state.fail(at, error);
+                state.stopped |= !gone;
                 drop(state);
                 self.changed.notify_all();
                 if self.builds && matches!(self.nodes[at].recipe, Recipe::Build(_)) {
@@ -871,8 +886,8 @@ impl<'g> Queue<'g> {
     }
 
     /// Start nothing more.
-    fn stop(&self, failed: Option<(usize, BuildError)>) {
-        lock(&self.state).stop(failed);
+    fn stop(&self) {
+        lock(&self.state).stopped = true;
         self.changed.notify_all();
     }
 

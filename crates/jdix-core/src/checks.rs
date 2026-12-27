@@ -33,7 +33,7 @@ const MAX_TEXT: usize = 2048;
 
 /// What [watch_all] collected, in the order in which it was reported.
 ///
-/// At most 64 reports are kept, each with at most 2048 bytes of its text. The rest is only
+/// Only a limited number of reports is kept, and a long text is cut. The rest is only
 /// counted, see [Self::left_out]. The first one of a [failed](Self::first_failed) check is
 /// always kept, however many there are.
 #[derive(Clone, Debug, Default)]
@@ -132,7 +132,10 @@ thread_local! {
 /// returned is lost.
 ///
 /// **Nesting:** a `watch` inside of `attempt` keeps what it gets to itself. The outer one
-/// does not hear of it. If `attempt` panics, so does this, and nothing is watched anymore.
+/// does not hear of it.
+///
+/// **Panics:** if `attempt` panics, so does this, and what it reported is lost, also to an
+/// outer `watch` that catches the panic. The outer one goes on with what comes later.
 pub fn watch<R>(attempt: impl FnOnce() -> R) -> (R, Option<String>) {
     let first = Arc::default();
     let result = Watch::First(Arc::clone(&first)).enter(attempt);

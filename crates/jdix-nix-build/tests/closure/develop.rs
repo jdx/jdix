@@ -746,7 +746,7 @@ fn a_shell_builds_an_uncached_input_in_the_sandbox_and_replays_it() {
     assert!(matches!(restore(), Err(BuildError::Output(_))));
 }
 
-/// Released versions of mise know the error by its text.
+/// The text was the only way to know this error before it had a type.
 fn assert_missing(error: &std::io::Error, suffix: &str) {
     let missing = jdix_nix_build::MissingOfflineInput::of(error)
         .unwrap_or_else(|| panic!("another error: {error:?}"));

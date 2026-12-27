@@ -101,16 +101,19 @@ pub(crate) fn each<T: Send>(
         .iter()
         .flatten()
         .filter_map(|result| result.as_ref().err());
-    for error in failures.skip(1) {
-        if matches!(
-            error.kind(),
-            io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof
-        ) {
+    note(failures.skip(1));
+    // Those after a failure may be missing.
+    results.into_iter().map_while(|result| result).collect()
+}
+
+/// Report the `failures` that are not returned, if they say that something is wrong.
+pub(crate) fn note<'a>(failures: impl Iterator<Item = &'a io::Error>) {
+    use io::ErrorKind::{InvalidData, UnexpectedEof};
+    for error in failures {
+        if matches!(error.kind(), InvalidData | UnexpectedEof) {
             checks::judge("relocation", error);
         }
     }
-    // Those after a failure may be missing.
-    results.into_iter().map_while(|result| result).collect()
 }
 
 struct Waiting(Mutex<Vec<(usize, Job)>>);
@@ -274,39 +277,37 @@ mod tests {
     #[test]
     fn a_failed_check_is_noted_behind_another_failure() {
         use io::ErrorKind::{InvalidData, NotFound, StorageFull, Unsupported};
-        with(2, || {
-            let failed = |second: io::ErrorKind| {
-                let both = std::sync::Barrier::new(2);
-                let (done, noted) = checks::watch_all(|| {
-                    each(&[job(1, 0); 2], |at| {
-                        // Both have started before one fails.
-                        both.wait();
-                        Err::<(), _>([StorageFull, second][at].into())
-                    })
-                });
-                assert_eq!(done.unwrap_err().kind(), StorageFull);
-                noted
-            };
-            assert!(failed(InvalidData).first_failed().is_some());
-            for harmless in [StorageFull, Unsupported, NotFound] {
-                assert_eq!(failed(harmless).iter().count(), 0);
-            }
-        });
+        for threads in [1, 2] {
+            with(threads, || {
+                let failed = |second: io::ErrorKind| {
+                    // The second has more work, so it starts before the first can fail.
+                    let jobs = [job(1, 0), job(2, 0)];
+                    let (done, noted) = checks::watch_all(|| {
+                        each(&jobs, |at| Err::<(), _>([StorageFull, second][at].into()))
+                    });
+                    assert_eq!(done.unwrap_err().kind(), StorageFull);
+                    noted
+                };
+                assert!(failed(InvalidData).first_failed().is_some());
+                for harmless in [StorageFull, Unsupported, NotFound] {
+                    assert_eq!(failed(harmless).iter().count(), 0);
+                }
+            });
+        }
     }
 
-    /// Whichever thread does the job.
+    /// Whichever thread does the job. Where no other one can start, it is this one.
     #[test]
     fn a_job_reports_to_the_watch_of_its_caller() {
         with(2, || {
-            let both = std::sync::Barrier::new(2);
             let (_, noted) = checks::watch_all(|| {
-                each(&[job(1, 0); 2], |at| {
-                    both.wait();
+                each(&[job(1, 0); 20], |at| {
+                    thread::sleep(Duration::from_millis(1));
                     checks::refused(at);
                     Ok(())
                 })
             });
-            assert_eq!(noted.iter().count(), 2);
+            assert_eq!(noted.iter().count(), 20);
         });
     }
 

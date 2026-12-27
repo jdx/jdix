@@ -711,15 +711,28 @@ pub fn relocate_store(objects: &[(StoreObject, PathBuf)], store: &Path) -> io::R
     COPIED.with_borrow_mut(|then| then.iter_mut().for_each(|then| then(&copies)));
     // Renaming streams files of any size.
     let digests = tree::digests(&copies, u64::MAX)?;
-    for (object, digest) in report.objects.iter().zip(digests) {
-        if digest? != object.tree_sha256 {
-            return Err(invalid(format!(
-                "relocation mismatch for {}",
-                object.source.store_path
-            )));
-        }
+    let failed = report
+        .objects
+        .iter()
+        .zip(digests)
+        .filter_map(|(object, digest)| {
+            let mismatch = || {
+                invalid(format!(
+                    "relocation mismatch for {}",
+                    object.source.store_path
+                ))
+            };
+            match digest {
+                Ok(digest) => (digest != object.tree_sha256).then(mismatch),
+                Err(error) => Some(error),
+            }
+        });
+    let failed: Vec<_> = failed.collect();
+    threads::note(failed.iter().skip(1));
+    match failed.into_iter().next() {
+        Some(first) => Err(first),
+        None => Ok(report),
     }
-    Ok(report)
 }
 
 #[cfg(test)]

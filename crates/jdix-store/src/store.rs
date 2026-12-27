@@ -2918,11 +2918,20 @@ fn install_one<R: Read>(
     store_dir: Option<&File>,
     admit: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<Publication> {
-    let open = || open_verified(object, links.store, fetch, budget);
+    // Nothing was received, or the caller doesn't want it. Neither says that something
+    // is wrong with the object.
+    let other = std::cell::Cell::new(false);
+    let mut fetch = |key: &str| fetch(key).inspect_err(|_| other.set(true));
+    let open = || open_verified(object, links.store, &mut fetch, budget);
+    let admit = || admit().inspect_err(|_| other.set(true));
     // Only a regular store records objects that managed prefixes link.
     let linked = || Ok(!links.verbatim && crate::gc::linked(links.store, object)?);
     let expected = (object.nar_size, object.nar_hash.as_str());
-    install_archive(path, links, expected, &linked, store_dir, admit, open)
+    install_archive(path, links, expected, &linked, store_dir, admit, open).inspect_err(|err| {
+        if !other.get() {
+            checks::judge(&object.store_path, err);
+        }
+    })
 }
 
 /// Verify the object at `path`, or extract, verify and publish it.

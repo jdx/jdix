@@ -941,18 +941,19 @@ impl BuildGraph {
             }
             Ok(built)
         };
+        // Also with one at a time, as it goes on after a build that is gone.
+        let checked = self.run_concurrently(CHECKING, &mut cache, None, limits, check);
         let nodes = if limits.jobs > 1 {
             // Several audits need more files and memory than one. Running
             // out of either can look like a bad output, and a caller may
             // delete a build that fails to replay. So only checks that ran
             // one at a time reject a receipt.
-            self.run_concurrently(CHECKING, &mut cache, None, limits, check)
-                .or_else(|_| {
-                    cache.receipts.clear();
-                    self.run_each(CHECKING, &mut cache, None, true, check)
-                })?
+            checked.or_else(|_| {
+                cache.receipts.clear();
+                self.run_each(CHECKING, &mut cache, None, true, check)
+            })?
         } else {
-            self.run_each(CHECKING, &mut cache, None, true, check)?
+            checked?
         };
         // Only the effective outputs are reported as locally built. Every
         // raw copy still participates in the audit, including a kept sibling.

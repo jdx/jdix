@@ -1,4 +1,4 @@
-//! mise uses these, so they can't change in 1.x.
+//! mise will use these, so they can't change in 1.x.
 use jdix_core::{checks, progress};
 use std::cell::Cell;
 use std::io;
@@ -73,7 +73,12 @@ fn an_inner_watch_keeps_its_report_and_a_panic_ends_one() {
     let (inner, outer) = watch(|| watch(|| checks::refused("inner")).1);
     assert_eq!((inner.as_deref(), outer), (Some("inner"), None));
     let (_, outer) = watch(|| {
-        let panicked = std::panic::catch_unwind(|| watch(|| panic!("expected")));
+        let panicked = std::panic::catch_unwind(|| {
+            watch(|| {
+                checks::refused("lost");
+                panic!("expected")
+            })
+        });
         assert!(panicked.is_err());
         checks::refused("outer");
     });
@@ -115,16 +120,17 @@ fn a_failed_check_is_kept_however_many_reports_there_are() {
         };
         checks::watch_all(attempt).1
     };
-    for (before, after) in [(0, 1000), (63, 0), (64, 0), (1000, 1000)] {
+    for (before, after) in [(0, 2000), (63, 1000), (64, 1000), (1000, 1000)] {
         let reports = many(before, after);
         assert_eq!(reports.first_failed().unwrap().text(), "wrong");
-        assert_eq!(reports.iter().count(), 64);
-        assert_eq!(reports.left_out(), before + 2 + after - 64);
+        let kept = reports.iter().count();
+        assert!((10..1000).contains(&kept));
+        assert_eq!(reports.left_out(), before + 2 + after - kept);
     }
-    // The text is bounded, too, and ends between two characters.
+    // A long text is cut, between two characters.
     let ((), reports) = checks::watch_all(|| checks::refused("é".repeat(1 << 20)));
     let text = reports.first_failed().unwrap().text();
-    assert!((2000..=2048).contains(&text.len()) && text.ends_with("é…"));
+    assert!(text.len() < 1 << 16 && text.ends_with("é…"));
 }
 
 #[test]
@@ -146,4 +152,12 @@ fn watch_all_hears_the_threads_and_nests_like_watch() {
     // Too late.
     on_a_thread(context);
     assert_eq!(reports.iter().count(), 1);
+}
+
+/// Callers can hand them to another thread.
+#[test]
+fn reports_are_send_and_sync() {
+    fn check<T: Send + Sync + 'static>() {}
+    check::<checks::Reports>();
+    check::<checks::Report>();
 }

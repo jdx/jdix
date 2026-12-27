@@ -1540,8 +1540,12 @@ fn store_relocation_finds_changed_copies() {
                 fs::set_permissions(parent, fs::Permissions::from_mode(0o555)).unwrap();
             }
         })));
-        let results = on_threads(&trees);
+        let (results, noted) = jdix_core::checks::watch_all(|| on_threads(&trees));
         crate::COPIED.set(None);
+        // The one that is not returned, each time.
+        let last = format!("relocation mismatch for {}", trees[11].0.store_path);
+        let texts = noted.iter().map(|report| report.text());
+        assert_eq!(texts.filter(|text| text.ends_with(&last)).count(), 2);
         for (result, _store) in results {
             let error = result.unwrap_err().to_string();
             let path = &trees[at].0.store_path;
@@ -1584,10 +1588,33 @@ fn digests_on_several_threads() {
         .collect();
     assert_eq!(expected.iter().filter(|digest| digest.is_err()).count(), 2);
     for threads in [1, 4] {
-        let digests = crate::threads::with(threads, || crate::tree::digests(&trees, limit));
+        let (digests, noted) = jdix_core::checks::watch_all(|| {
+            crate::threads::with(threads, || crate::tree::digests(&trees, limit))
+        });
+        assert_eq!(noted.iter().count(), 0);
         let digests: Vec<_> = digests.unwrap().into_iter().map(text).collect();
         assert_eq!(digests, expected);
     }
+}
+
+/// Only the first failure of a tree is returned.
+#[test]
+fn a_damaged_file_is_noted_behind_another_failure() {
+    let tree = tempfile::tempdir().unwrap();
+    // No kind of file that an object can have.
+    for name in ["b", "c"] {
+        std::os::unix::net::UnixListener::bind(tree.path().join(name)).unwrap();
+    }
+    let long = fs::File::create(tree.path().join("a")).unwrap();
+    long.set_len(1 << 33).unwrap();
+    let trees = [tree.path().to_owned()];
+    let (digests, noted) =
+        jdix_core::checks::watch_all(|| crate::tree::digests(&trees, 1 << 20).unwrap());
+    let first = digests[0].as_ref().unwrap_err();
+    let alone = crate::tree::digest_within(tree.path(), 0, 1 << 20).unwrap_err();
+    assert_eq!(first.to_string(), alone.to_string());
+    let texts: Vec<_> = noted.iter().map(|report| report.text()).collect();
+    assert_eq!(texts, ["relocation: unexpected file in relocated tree"; 2]);
 }
 
 /// The check of a linked Python file or cache reads files of other objects whole.
