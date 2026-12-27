@@ -1,42 +1,38 @@
 ---
-title: Rootless & /nix/store
-description: How jdix relocates binaries into a private store under $HOME by default, and how to opt into a zero-relocation single-user /nix/store with FileVault support.
+title: Choose a store
+description: Choose between the default private store and a dedicated single-user /nix/store on Linux or macOS.
 ---
 
-# Rootless & `/nix/store`
+# Choose a store
 
-`jdix` gives you two storage modes backed by the same verified closures and garbage collector:
-
-1. **Rootless private store (default):** Lives under `$HOME` (`~/.jdix`). Requires no root, no daemon, and no `/nix`.
-2. **Opt-in single-user `/nix/store`:** Runs binaries verbatim at their original `/nix/store` paths with zero relocation and zero Mach-O re-signing — still with no daemon and without touching any existing Nix installation.
+Start with the private store in `~/.jdix`. It works without root access and can coexist with Nix. Consider a dedicated `/nix/store` if a package depends on its original paths or you spend a lot of time relocating large packages.
 
 ## Rootless mode (default)
 
-Nix binaries embed `/nix/store/<32-char-hash>-<name>` paths in ELF `RPATH`/interpreters, Mach-O load commands, scripts, bytecode, and libraries. To run them from `$HOME` without `/nix`, `jdix` rewrites store paths into fixed-width aliases of the exact same byte length under your private prefix:
+Prebuilt programs can contain absolute paths to their dependencies. jdix replaces each supported path with an alias of the same length under your private root. It shares unchanged files with reflinks or hard links and signs changed Mach-O binaries on macOS.
 
-- **Wide format coverage:** Rewrites UTF-8 scripts/text, ELF binaries and `.o` objects, Mach-O binaries (single-arch and universal), `ar` static archives, CPython 3.10–3.15 `.pyc` bytecode, zsh wordcode, PHP `.phar` archives, terminfo databases, compiled OCaml and Erlang/Elixir (`.beam`) modules, TeX/Metafont dumps, ConTeXt databases, and Fontconfig caches.
-- **In-place Mach-O ad-hoc signing (macOS):** Rewritten Mach-O images are re-signed in-process in Rust and verified with Apple's strict `codesign --verify --strict --all-architectures` before publication.
-- **Deduplication:** Unchanged files are cloned with reflinks (`FICLONE` / `clonefile`) or hard-linked from the private store, minimizing disk usage across projects.
-- **Fail-closed safety:** Checksummed archives (ZIP, JAR, tar) and unsupported binary layouts that contain visible store paths are detected and refused rather than silently corrupted. Compressed ELF object sections (such as GCC LTO bytecode) are not read or refused — their `/nix/store` paths remain unchanged and linking with them compiles those paths in, so use `/nix/store` mode for packages that depend on them.
-
-See [Binary relocation](/reference/relocation) for the full format-by-format rules, size limits, split-constant caveats, Fontconfig/ConTeXt/Erlang edge cases, and when a package requires `/nix/store` mode.
+If a visible path is inside a format that jdix can't safely edit, installation stops. Some paths are invisible to the relocator. For example, compressed ELF sections can preserve the old path through linking. Check [format support and limitations](/reference/relocation) if a program still looks in `/nix/store`.
 
 ::: tip Short prefix hint
-Fixed-width rewriting uses an alias prefix of your store root plus 5 bytes, which must stay shorter than the shortest store path in the closure (~45 bytes). Keeping the alias prefix at **41 bytes or less** (40 above 32 packages, 39 above 1,024 — i.e. a store root of ~34–36 bytes) preserves full package names; keeping it at **34 bytes or less** (store root ≤ 29 bytes, with no name/digest-prefix collision) also preserves prebuilt Fontconfig caches. `jdix` uses `~/.jdix` by default. If your `$HOME` is long, set `JDIX_ROOT` / `MISE_NIX_ROOT` to a short private directory (such as `/tmp/jdix-$USER` or `/var/tmp/j`).
+Run `jdix doctor` to check your path budget. A long home directory leaves less room for package names. Set `JDIX_ROOT` to a shorter, persistent directory owned only by you if necessary. See [prefix limits](/reference/relocation#prefix-length-names-shared-strings).
 :::
 
 ## Opt-in single-user `/nix/store`
 
-If you work with large macOS dev shells or packages containing formats that cannot be relocated, opt into a dedicated single-user `/nix/store`:
+Setup makes system changes with `sudo`. Preview the commands first.
 
 ```sh
-jdix store setup --dry-run   # inspect the exact root commands first
-jdix store setup             # confirm and run via sudo
-jdix store status            # check health at any time
-jdix store teardown          # remove the store and reverse setup
+jdix store setup --dry-run
 ```
 
-*(When using `mise`, run `mise nix store setup|status|teardown` — both tools use the same `/nix/store`, and `jdix doctor` checks it.)*
+If the plan looks right, confirm setup and check the result.
+
+```sh
+jdix store setup
+jdix store status
+```
+
+mise and jdix share this store. You can also inspect it with `mise nix store status`.
 
 ### What `setup` does
 
@@ -69,3 +65,7 @@ When FileVault is active on macOS, `jdix store setup` **automatically creates th
 | First try, CI runners, restricted machines, single `nix:` tools | **Rootless (default)** |
 | Heavy macOS dev shells, gigabyte closures, non-relocatable binary formats | **Opt-in `/nix/store`** |
 | Machine already running upstream Nix / Lix | **Rootless (default)** (coexists cleanly) |
+
+## Remove the store
+
+**`jdix store teardown` deletes every package in the dedicated store**, including packages used by mise. On macOS it also removes the volume, mount configuration and unlock service created during setup. Check `jdix store status` and stop using the store in both tools before running teardown.

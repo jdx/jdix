@@ -79,13 +79,13 @@ pub enum Verb {
 /// Sandboxing for the command jdix starts, as in mise
 #[derive(Args, Default)]
 pub struct Deny {
-    /// Block all network access
+    /// Unsupported until network isolation is available. Refuses to run the command
     #[usage(long)]
     pub deny_net: bool,
-    /// Block writes except temporary and device paths
+    /// Unsupported until write isolation is available. Refuses to run the command
     #[usage(long)]
     pub deny_write: bool,
-    /// Block reads, writes, network and inherited environment
+    /// Unsupported until full isolation is available. Refuses to run the command
     #[usage(long)]
     pub deny_all: bool,
 }
@@ -115,7 +115,7 @@ pub struct BuildFlags {
     /// Stream builder logs to stderr
     #[usage(short = 'L', long)]
     pub print_build_logs: bool,
-    /// Substitute from binary caches only; fail rather than building locally
+    /// Refuse local builds but allow downloads from binary caches and by pinned hash
     #[usage(long)]
     pub no_build: bool,
     /// Let builtins.getEnv read the environment

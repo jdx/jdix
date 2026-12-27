@@ -1,22 +1,30 @@
 ---
-title: Security & trust model
-description: How jdix isolates builds, authenticates binary caches and the signed catalog, enforces one unified persistent trust store, and fails closed.
+title: Security and trust
+description: Find out which commands save trust, when project code runs and how jdix verifies downloads and isolates builds.
 ---
 
-# Security & trust model
+# Security and trust
 
-`jdix` is built around **fail-closed verification** and **one unified persistent trust model**.
+A valid package signature tells you who signed the package. It doesn't tell you whether to run a project's code. Review the flake and its inputs before opening a shell, running an app or loading environment variables.
+
+| Decision | Where to check |
+| --- | --- |
+| Will this command remember my approval? | [Project trust](#one-answer-for-each-project) and [direct terminal commands](#what-counts-as-typed) |
+| Can I review changes to a hook? | [Strict trust](#strict-trust) |
+| Can this project choose a cache or send module names to a proxy? | [Cache grants](#caches-of-a-project) and [Go modules](#go-modules) |
+| Can the builder access the network? | [Sandbox rules](#build-sandboxing) and [fixed outputs](#fixed-outputs-with-network-access) |
+| What can run after activation? | [Programs on the project's PATH](#programs-of-a-project-you-do-not-trust) |
 
 ## Core invariants
 
-1. **Fail closed everywhere:** Any signature failure, NAR hash mismatch, unexpected network failure, sandbox initialization error, or lock mismatch aborts immediately rather than falling back to unverified bytes or unsandboxed execution.
-2. **Entering a directory gives no trust:** `jdix` has no shell hook of its own. If your shell loads a project's environment with `jdix env` there, `jdix` starts nothing of the project outside of the sandbox before you trust it, and doesn't trust it by itself. The same goes for `jdix info` and `jdix ls`. [What you or your tools start in that environment](#programs-of-a-project-you-do-not-trust) can still be the project's. With `use flake` in an `.envrc`, your `direnv allow` [counts instead](/guides/dev-shells#direnv-use-flake-devenv).
-3. **Immutable upstream identities:** Lockfiles (`flake.lock` and `mise.lock`) record only immutable upstream identities and full cryptographic hashes — never credentials, tokens, or machine-local paths.
-4. **Zero `unsafe` & audited dependencies:** `unsafe_code = "forbid"` is enforced across the entire Rust workspace; `cargo-deny` enforces bans, licenses, and sources on every CI run and checks RustSec advisories on a daily schedule (plus manual dispatch).
+- **Verification.** A bad signature or a lock mismatch stops the operation. jdix rejects content that fails a hash check. If a [previously downloaded file](#finished-downloads) is damaged, jdix can fetch and verify a replacement online. If a required sandbox can't start, jdix reports the error. A missing object and a failed verification have different consequences.
+- **Directory changes.** jdix installs no automatic shell hook. `jdix info` and `jdix ls` don't grant project trust. A shell integration calling `jdix env` on entry normally uses the existing decision. [CI can grant trust for one run](/guides/ci-and-offline#trust-in-ci). [direnv's `use flake`](/guides/dev-shells#direnv-use-flake-devenv) uses its own approval.
+- **Identity.** Upstream identities and hashes stay separate from local relocated copies. Keep credentials and machine-specific install paths out of lock files.
+- **Dependencies.** The workspace forbids unsafe Rust. CI checks dependency licenses, bans and sources. A daily job checks RustSec advisories.
 
 ## Unified persistent trust & grant model
 
-Rather than scattering separate CLI approval flags across commands, `jdix` keeps **one persistent answer for each project**. `mise trust` is [separate](/guides/mise-integration#trust-and-stores): neither tool follows the other's answer, also not to ignore a project.
+jdix stores one decision per project. [mise maintains its own decisions](/guides/mise-integration#trust-and-stores). Ignoring a project in one tool leaves the other tool's approval intact.
 
 ### One answer for each project
 

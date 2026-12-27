@@ -33,7 +33,7 @@ const versionMatch = cargoToml.match(
 const latestVersion = versionMatch?.[1] ?? "0.0.0";
 const siteUrl = "https://jdix.jdx.dev";
 const siteDescription =
-  "An MIT-licensed reimplementation of Nix in Rust — evaluator, store, relocator, and sandboxed builder. No daemon, no /nix, no Nix required.";
+  "Run tools from nixpkgs, enter development shells and build flakes on Linux and macOS without installing Nix.";
 
 export default defineConfig({
   title: "jdix",
@@ -59,22 +59,20 @@ export default defineConfig({
     logo: "/logo.svg",
     nav: [
       {
-        text: "Docs",
+        text: "Guides",
         link: "/getting-started",
         activeMatch: "^/(getting-started|installation|why-jdix|guides/)",
       },
-      {
-        text: "Architecture",
-        link: "/architecture/how-it-works",
-        activeMatch: "^/architecture/",
-      },
+      { text: "CLI", link: "/cli/", activeMatch: "^/cli/" },
       {
         text: "Reference",
         items: [
-          { text: "CLI commands", link: "/cli/" },
           { text: "Configuration", link: "/reference/configuration" },
-          { text: "Binary relocation", link: "/reference/relocation" },
           { text: "Rust libraries", link: "/reference/rust-api" },
+          { text: "How jdix works", link: "/architecture/how-it-works" },
+          { text: "Security and trust", link: "/architecture/security" },
+          { text: "Nix compatibility tests", link: "/architecture/parity" },
+          { text: "Binary relocation", link: "/reference/relocation" },
           { text: "FAQ", link: "/faq" },
         ],
       },
@@ -93,25 +91,24 @@ export default defineConfig({
         ],
       },
       {
-        text: "Workflows & Guides",
+        text: "Work with a project",
         items: [
-          { text: "Flake projects", link: "/guides/flakes" },
-          { text: "Dev shells & direnv", link: "/guides/dev-shells" },
-          { text: "Using jdix with mise", link: "/guides/mise-integration" },
-          { text: "Nix compatibility & migration", link: "/guides/nix-compatibility" },
-          { text: "Rootless & /nix/store", link: "/guides/system-store" },
-          { text: "Caches & signed catalog", link: "/guides/caches-and-catalog" },
-          { text: "CI, sandboxes & offline", link: "/guides/ci-and-offline" },
-          { text: "Editor & AI integration", link: "/guides/editor-and-ai" },
-          { text: "Troubleshooting", link: "/guides/troubleshooting" },
+          { text: "Packages, apps and checks", link: "/guides/flakes" },
+          { text: "Dev shells and direnv", link: "/guides/dev-shells" },
+          { text: "Use flakes with mise", link: "/guides/mise-integration" },
+          { text: "Migrate from Nix", link: "/guides/nix-compatibility" },
+          { text: "Editors, MCP and completions", link: "/guides/editor-and-ai" },
         ],
       },
       {
-        text: "Architecture",
+        text: "Manage your environment",
         items: [
-          { text: "How jdix works", link: "/architecture/how-it-works" },
-          { text: "Security & trust model", link: "/architecture/security" },
-          { text: "Upstream Nix parity", link: "/architecture/parity" },
+          { text: "Security and trust", link: "/architecture/security" },
+          { text: "Choose a store", link: "/guides/system-store" },
+          { text: "Caches and catalog", link: "/guides/caches-and-catalog" },
+          { text: "CI and offline use", link: "/guides/ci-and-offline" },
+          { text: "Troubleshooting", link: "/guides/troubleshooting" },
+          { text: "FAQ", link: "/faq" },
         ],
       },
       {
@@ -132,7 +129,8 @@ export default defineConfig({
           { text: "Configuration", link: "/reference/configuration" },
           { text: "Binary relocation", link: "/reference/relocation" },
           { text: "Rust libraries", link: "/reference/rust-api" },
-          { text: "FAQ", link: "/faq" },
+          { text: "How jdix works", link: "/architecture/how-it-works" },
+          { text: "Nix compatibility tests", link: "/architecture/parity" },
         ],
       },
     ],

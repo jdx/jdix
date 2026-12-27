@@ -5,7 +5,14 @@ description: Configure jdix via config.toml, jdix.toml, jdix.local.toml, nix.con
 
 # Configuration
 
-`jdix` works out of the box with zero configuration. Settings are declared in one typed registry (`usage_rs::config`) and resolved with full origin tracking across command-line flags, `JDIX_*` environment variables, native TOML files, and `nix.conf`.
+Start with defaults. When a command behaves differently between projects, ask jdix which files it read and where the effective value came from.
+
+```sh
+jdix config files
+jdix config explain offline
+```
+
+For example, if `offline` is unexpectedly enabled, look for `JDIX_OFFLINE` before editing a file. `JDIX_OFFLINE` takes precedence over TOML. [Strict trust](/architecture/security#strict-trust) has a special rule. `JDIX_STRICT_TRUST` can enable it but cannot turn off `strict-trust = true` in a file. See [all settings and defaults](/cli/configuration).
 
 ## Precedence
 

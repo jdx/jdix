@@ -5,7 +5,9 @@ description: How jdix verifies exact .drv closure equality, end-to-end realizati
 
 # Upstream Nix parity
 
-Compatibility with upstream Nix is measured against **real, unchanged open-source repositories** on dedicated Linux and Apple Silicon test machines (the harness runs locally rather than in PR CI) — never synthetic toy fixtures alone.
+Read the results in two steps. First check whether jdix and Nix produced the same build recipe. Then check whether jdix obtained the outputs and the program passed its smoke test. A match in the first step doesn't guarantee success in the second.
+
+The real-project harness runs on dedicated machines outside pull request CI. The [scoreboards](#inspect-the-live-scoreboards) record which selections ran on each platform.
 
 ## The 106-project real-flake scoreboard
 

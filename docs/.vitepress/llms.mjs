@@ -65,7 +65,7 @@ export function writeLlmsFiles(srcDir, outDir, siteUrl) {
   const indexLines = [
     "# jdix",
     "",
-    "> An MIT-licensed reimplementation of Nix in Rust — evaluator, store, binary relocator, and sandboxed builder. No daemon, no root, no /nix, and no Nix installation required.",
+    "> Run tools from nixpkgs, enter development shells and build flakes on Linux and macOS without installing Nix. jdix is an MIT-licensed Rust CLI and library.",
     "",
     "## Documentation",
     "",

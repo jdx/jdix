@@ -1,31 +1,34 @@
 ---
-title: CI, sandboxes & offline
-description: Run jdix in GitHub Actions, Buildkite, Docker containers, hermetic sandboxes, and air-gapped offline environments, and reclaim space with safe GC.
+title: CI and offline use
+description: Run checks in CI, isolate commands, prepare offline builds and manage disk space.
 ---
 
-# CI, sandboxes & offline
+# CI and offline use
 
-`jdix` is designed to work identically on laptops and CI runners without privileged daemons, host Nix installations, or dirty checkouts.
+Choose a runner that supports [local builds](/installation#platform-requirements) if your project needs to compile anything. Use `jdix build --no-build` to prevent local builds. jdix can still download fixed outputs directly by pinned hash.
 
 ## Using `jdix` in CI
 
-Because `jdix` is a single user-space binary with a self-contained store under `$HOME`, adding it to GitHub Actions or Buildkite takes one step:
+::: warning Review what the runner can access
+By default, setting `CI=true` lets project code run for that job, including a dev shell's `shellHook`. Keep untrusted changes away from credentials, writable shared caches and privileged runners. [Check the exceptions](#trust-in-ci) before choosing a trust policy.
+:::
 
-```yaml
-- uses: jdx/mise-action@v3
-- run: |
-    mise settings experimental=true
-    mise trust .
-    mise exec --flake -- cargo test
+After [installing jdix](/installation) and checking out a trusted flake with its lock file, run the checks it defines for the runner's platform.
+
+```sh
+jdix doctor
+jdix check
 ```
 
-Or with standalone `jdix`:
+A flake without checks produces a warning and can still pass. If the project runs tests inside a development shell instead, invoke the test command directly.
 
 ```sh
 jdix dev -- cargo test
 ```
 
-Cache `~/.jdix` and `~/.cache/jdix` across runs for fast warm builds. On self-hosted runners where you control the host, running `jdix store setup` once unlocks zero-relocation `/nix/store` speed.
+For [mise projects](/guides/mise-integration), use `mise exec --flake -- cargo test` after enabling experimental features and reviewing the project for `mise trust`.
+
+Reuse `~/.jdix` and `~/.cache/jdix` between trusted jobs on the same platform. Keep the absolute paths stable.
 
 ### Copying a build into an image
 
@@ -112,20 +115,9 @@ The device lets a process make network interfaces in a network namespace of its 
 
 ## Hermetic execution flags
 
-For reproducible scripts, tests, or untrusted projects, isolate commands with `--deny-*` flags (matching `mise`):
+The build sandbox protects the build step. Programs started by `jdix run`, `jdix x` and `jdix dev`, including shell hooks, normally inherit your access. These commands currently reject `--deny-net`, `--deny-write` and `--deny-all` and exit without launching the program.
 
-```sh
-# Block network access during execution
-jdix dev --deny-net -- ./scripts/build.sh
-
-# Run against a disposable copy of the checkout (writes disappear on exit)
-jdix dev --deny-write -- make check
-
-# Full hermetic sandbox (no network, disposable checkout, clean environment)
-jdix run --deny-all .#tool -- --version
-```
-
-`mise exec --flake` and `mise run --flake` have flags of the same names.
+If the workload needs isolation, configure a sandboxed runner, container or VM **before the first launch**. Disable its network, limit mounts and remove credentials as needed. `--offline` controls downloads by jdix. The program itself can still use any network access the runner provides.
 
 ## Busy servers
 
@@ -133,17 +125,25 @@ Shared CI addresses often hit rate limits. When a source host or binary cache an
 
 ## Offline workflows
 
-Once a flake's inputs, closure, and trust grants are in place, every operation works completely offline with zero network calls and without re-supplying approval flags:
+Prepare the inputs and packages without launching the workload. For example, in a trusted preparation job, `jdix build .#app` can populate the store for a package named `app` without launching its main program. A dev shell may need additional inputs and a saved environment.
+
+On the [isolated runner](#hermetic-execution-flags), restore the store and cache at the same paths. Keep the checkout at the same canonical path too. If a shell needs setup again, jdix can reuse [finished downloads](/architecture/security#finished-downloads) only from that project directory. Give unrelated projects separate checkout paths or separate `JDIX_ROOT` directories so they cannot reuse each other's downloads.
+
+If you use an extra binary cache, [configure its URL and trusted public key](#caches-in-ci) on the isolated runner too. Restoring files doesn't grant trust to a signer. An object can appear missing when the runner doesn't trust its signing key. The default `cache.nixos.org` key is built in.
+
+Check `jdix trust --show` **on the isolated runner**. The store and cache exclude [trust records](/installation#storage-locations). Review the checkout there and establish any [required approvals](#trust-in-ci) before launching a shell. Without them, a non-interactive `jdix dev` can refuse to run a `shellHook`.
+
+With the runner restrictions in place, choose the command you need.
 
 ```sh
-jdix build --offline
-jdix dev --offline -- cargo test
-jdix run --offline .#app -- --version
+jdix --offline build
+jdix --offline dev -- cargo test
+jdix --offline run .#app -- --version
 ```
 
-`jdix` re-verifies receipts, source digests, and cached store objects locally. If something is missing, the command stops at once. The error names a missing flake input. For a missing store object, it may show only the hash from its path, or the derivation that would have to be built instead. Run the command once without `--offline` to get what is missing.
+jdix checks receipts, source digests and cached store objects locally. If an input is missing, the error names it. A missing store object may appear only as a hash or a derivation name. Fetch missing dependencies in the preparation job and retry on the isolated runner.
 
-You can also change a project and build it again offline, if everything the new build needs is on this machine. For that, `jdix` keeps the signed metadata (narinfo) of each object that it installs from a binary cache. It uses this only with `--offline`, and checks the signature against your trusted keys every time. If such a file is damaged, `jdix` names it and stops. Run the same command once without `--offline` to get it again. Downloads that an earlier build of the same project finished are [used again](/architecture/security#finished-downloads). A new one, such as npm packages after a change of the lock file, still needs the network.
+You can also change a project and build it again offline, if everything the new build needs is on this machine. For that, `jdix` keeps the signed metadata (narinfo) of each object that it installs from a binary cache. It uses this only with `--offline`, and checks the signature against your trusted keys every time. If such a file is damaged, `jdix` names it and stops. Refresh the damaged metadata in the preparation job before retrying offline. Downloads that an earlier build of the same project finished are [used again](/architecture/security#finished-downloads). A new one, such as npm packages after a change of the lock file, still needs the network.
 
 ## Several commands at once
 

@@ -4,13 +4,13 @@ about "Build and run flakes without Nix"
 unknown_flags error
 subcommand_required #true
 flagset deny {
-    flag --deny-net help="Block all network access"
-    flag --deny-write help="Block writes except temporary and device paths"
-    flag --deny-all help="Block reads, writes, network and inherited environment"
+    flag --deny-net help="Unsupported until network isolation is available. Refuses to run the command"
+    flag --deny-write help="Unsupported until write isolation is available. Refuses to run the command"
+    flag --deny-all help="Unsupported until full isolation is available. Refuses to run the command"
 }
 flagset build-flags {
     flag "-L --print-build-logs" help="Stream builder logs to stderr"
-    flag --no-build help="Substitute from binary caches only; fail rather than building locally"
+    flag --no-build help="Refuse local builds but allow downloads from binary caches and by pinned hash"
     flag --impure help="Let builtins.getEnv read the environment"
     flag --override-input help="Override a flake input for this command" {
         arg "<INPUT> <REF>" var_min=2 var_max=2

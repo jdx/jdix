@@ -1,11 +1,20 @@
 ---
-title: Flake projects
-description: Build packages, execute tools, run apps, inspect outputs, and manage flake.lock directly from any Nix flake with zero checkout clutter.
+title: Packages, apps and checks
+description: Choose a flake output, run an app, build packages, run checks and update locked inputs.
 ---
 
-# Flake projects
+# Packages, apps and checks
 
-`jdix` treats existing `flake.nix` and `flake.lock` repositories as first-class projects. Clone any flake and run it immediately — no `mise.toml`, no generated files, no automatic `./result` symlinks, and no host Nix installation.
+Start with `jdix ls` in a checkout to see what the flake offers on your system. The examples below use names like `server` and `formatter`. Substitute names from your own project.
+
+| Goal | Command | Where jdix looks |
+| --- | --- | --- |
+| Get the files | `jdix build .#server` | [Packages](#building-packages) |
+| Launch the program | `jdix run .#server` | [Apps, then packages](#executing-tools-running-flake-apps) |
+| Run your own command | `jdix x -- make` | [Default dev shell](/guides/dev-shells) |
+| Test the flake | `jdix check` | [Checks](#running-checks) |
+
+Use a project you trust. [Typing a command](/architecture/security#what-counts-as-typed) can record approval for future runs, even if you're only building a package.
 
 ## Building packages
 
@@ -24,13 +33,7 @@ jdix build .#openssl^out,dev
 jdix build '.#pkg^*'
 ```
 
-Inspect what would be fetched or built without executing anything, or fail closed if any derivation requires a local build:
-
-```sh
-jdix build --dry-run
-jdix build --json
-jdix build --no-build
-```
+Use `--dry-run` to inspect the plan. Evaluation itself can [require a build](/architecture/security#builds-during-evaluation). Use `--no-build` to refuse local builds. Direct downloads of fixed outputs pinned by hash are still possible. To build and capture the paths in a script, use `--json`.
 
 When invoked with `--json`, `jdix` emits:
 
@@ -86,7 +89,7 @@ Errors, the output of a failed build and a summary such as `1 of 3 checks failed
 
 - `--fail-fast` stops at the first failure and reports the rest as `skipped`.
 - `--dry-run` evaluates the checks and shows what would be built, without building. This is what `nix flake check --no-build` does.
-- `--no-build` only downloads from binary caches, as in `jdix build`. A check that would have to be built fails.
+- `--no-build` fails if a check requires a local build. The same download rules apply as for `jdix build`.
 - `--json` prints one object:
 
 ```json
@@ -145,36 +148,29 @@ jdix config set gpu true --global
 
 ## Inspecting and managing `flake.lock`
 
-`jdix` flattens Nix's nested `flake` subcommands into clean top-level commands and never mutates `flake.lock` silently during `build`, `run`, `x`, or `dev`:
+`jdix build`, `run`, `x` and `dev` leave `flake.lock` alone. Choose a command based on whether you want to change the file.
+
+| Read the current state | Command |
+| --- | --- |
+| Show resolved inputs and revisions | `jdix info --json` |
+| List outputs for all systems | `jdix ls --all-systems --json` |
+| Read an attribute | `jdix eval .#packages.x86_64-linux.default.version --raw` |
+| Download a source to the local store | `jdix prefetch github:NixOS/nixpkgs/nixos-25.05` |
+
+To try a different revision for one build, override the input on that command.
 
 ```sh
-# Inspect resolved URL, revision metadata, and locked inputs
-jdix info
-jdix info --json
-
-# List flake outputs (packages, devShells, apps, checks)
-jdix ls
-jdix ls --all-systems --json
-
-# Create or refresh flake.lock
-jdix lock
-jdix update
-jdix update nixpkgs
-
-# Override an input for a single invocation without editing flake.lock
 jdix build --override-input nixpkgs github:NixOS/nixpkgs/nixos-unstable
-jdix eval .#packages.x86_64-linux.default.version --override-input nixpkgs github:NixOS/nixpkgs/nixos-unstable
-
-# Keep an override in flake.lock until you update that input
-jdix lock --override-input nixpkgs github:NixOS/nixpkgs/nixos-unstable
-
-# Prefetch a flake archive into the local store
-jdix prefetch github:NixOS/nixpkgs/nixos-25.05
-
-# Evaluate arbitrary flake attributes or Nix expressions
-jdix eval .#packages.x86_64-linux.default.version --raw
-jdix eval --expr '1 + 2' --json
 ```
+
+To **write** `flake.lock`, choose one of these operations and review the diff before committing.
+
+| Change | Command |
+| --- | --- |
+| Create the file or fill in missing inputs | `jdix lock` |
+| Refresh only nixpkgs | `jdix update nixpkgs` |
+| Refresh all inputs | `jdix update` |
+| Keep the override until the next update of that input | `jdix lock --override-input nixpkgs github:NixOS/nixpkgs/nixos-unstable` |
 
 ### Inputs locked to another source
 
@@ -268,7 +264,7 @@ The same holds below a flake that you replaced with a local one. After `jdix loc
 
 - **Saved evaluations:** An unchanged flake is [not evaluated again](#when-a-flake-is-evaluated-again).
 - **Zero checkout edits:** Build outputs, receipts, evaluation caches, and relocated prefixes live outside the repository.
-- **Offline replay:** Once evaluated and realized, `jdix build --offline`, `jdix run --offline`, `jdix x --offline`, and `jdix dev --offline` verify cached NARs and receipts locally with zero network requests.
+- **Offline replay:** Once evaluated and realized, `jdix build --offline`, `jdix run --offline`, `jdix x --offline`, and `jdix dev --offline` verify cached NARs and receipts locally. [Isolate the runner separately](/guides/ci-and-offline#hermetic-execution-flags) if programs or hooks must stay offline.
 - **Remote flakes:** `--offline` also works for a flake such as `github:owner/repo` or `nixpkgs#hello` that you used before. See [below](#remote-flakes-that-you-used-before).
 
 ## Remote flakes that you used before

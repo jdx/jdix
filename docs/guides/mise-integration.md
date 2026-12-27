@@ -5,9 +5,9 @@ description: Use flakes in mise with mise nix and --flake, and see how mise's fl
 
 # Using `jdix` with `mise`
 
-[mise](https://mise.jdx.dev) embeds the `jdix` engine, so you can use flakes in `mise` without installing `jdix`. This page describes mise 2026.12.18. The [Nix page of mise](https://mise.jdx.dev/dev-tools/backends/nix.html) has all details.
+If you already use [mise](https://mise.jdx.dev), you can run a flake without installing jdix. Choose `mise exec --flake` to work in your checkout or `mise nix` for commands such as build and update.
 
-Nix support in `mise` is experimental. Turn it on first:
+These examples cover mise 2026.12.18. Check the [mise Nix documentation](https://mise.jdx.dev/dev-tools/backends/nix.html) for later versions. Enable experimental support first.
 
 ```sh
 mise settings experimental=true
@@ -15,20 +15,20 @@ mise settings experimental=true
 
 ## `mise nix`
 
-`mise nix` has part of the commands of `jdix`:
+Choose a command for the task. The last two rows change the lock file.
 
-```sh
-mise nix dev -- cargo test    # run a command in a sandboxed dev shell (alias: develop)
-mise nix build .#server       # build a package
-mise nix run .#formatter -- --check
-mise nix eval .#server        # print the store path of a package, app or dev shell
-mise nix lock                 # create or complete flake.lock
-mise nix update nixpkgs       # refresh inputs in flake.lock
-mise nix store setup          # opt into single-user /nix/store
-mise nix store status         # show whether /nix/store is set up and used
-mise nix store teardown       # remove opt-in /nix/store
-mise nix store gc             # reclaim unreferenced objects
-```
+| Task | Command |
+| --- | --- |
+| Run a command in a sandboxed shell | `mise nix dev -- cargo test` |
+| Build a package | `mise nix build .#server` |
+| Run a formatter | `mise nix run .#formatter -- --check` |
+| Print a store path | `mise nix eval .#server` |
+| Inspect the dedicated store | `mise nix store status` |
+| Reclaim unreferenced objects | `mise nix store gc` |
+| Create or complete `flake.lock` | `mise nix lock` |
+| Refresh the nixpkgs input | `mise nix update nixpkgs` |
+
+See [store setup and removal](/guides/system-store) before using `mise nix store setup` or `mise nix store teardown`.
 
 `mise nix dev` needs a command, and that command runs without network access. For everyday work in your checkout use `mise exec --flake`. `mise nix` has no `info`, `ls`, `check` or `doctor`: use `jdix` for those.
 
@@ -38,7 +38,7 @@ mise nix store gc             # reclaim unreferenced objects
 
 ### 1. Flake-only projects
 
-A repository with `flake.nix` and `flake.lock` needs no `mise.toml`. Trust the directory once:
+A repository with `flake.nix` and `flake.lock` needs no `mise.toml`. Review the flake before granting trust. [mise and jdix keep separate decisions](#trust-and-stores).
 
 ```sh
 mise trust .
@@ -74,7 +74,7 @@ mise run test
 ```
 
 - **Tools and libraries stay separate:** `[tools]` populate `PATH`; `[packages]` expose `PKG_CONFIG_PATH`, `CMAKE_PREFIX_PATH`, headers, and library rpaths (without global `LD_LIBRARY_PATH` overrides or host `.pc` leaks) scoped to the project or task.
-- **Multi-provider harmony:** `nix:` works alongside Conda (`conda:`) and Homebrew (`brew:`) in `[packages]` and alongside Aqua/Cargo/core backends in `[tools]`.
+- **Other providers.** `nix:` works alongside Conda (`conda:`) and Homebrew (`brew:`) in `[packages]` and alongside Aqua/Cargo/core backends in `[tools]`.
 - **Opt-in Nix preference:** Set `nix.prefer = true` to prefer the signed Nix catalog for supported registry tools while keeping explicit backends and existing `mise.lock` pins authoritative.
 
 ### 3. Mixed projects (`flake.nix` + `mise.toml`)

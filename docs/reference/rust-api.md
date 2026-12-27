@@ -5,7 +5,9 @@ description: Embed jdix's MIT-licensed Rust crates (jdix-lib, jdix-flake, jdix-n
 
 # Rust libraries
 
-Every subsystem of `jdix` is published as an independent, MIT-licensed Rust crate with `unsafe_code = "forbid"` and zero CLI dependencies in the libraries.
+For package installation, add `jdix-lib` and import it as `jdix_lib`. For flake commands, start with `jdix-flake`. The `jdix` package installs the standalone CLI.
+
+The libraries are MIT-licensed and the workspace forbids unsafe Rust. The CLI handles argument parsing separately.
 
 ## Crate entry points
 

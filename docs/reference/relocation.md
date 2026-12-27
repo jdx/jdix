@@ -5,9 +5,9 @@ description: Exact format support, size limits, prefix-length math, and edge-cas
 
 # Binary relocation
 
-In [rootless mode](/guides/system-store) (the default), `jdix` rewrites `/nix/store/<32-char-hash>-<name>` paths inside installed store objects into fixed-width aliases of the exact same byte length under your private store root (`~/.jdix` or `JDIX_ROOT`).
+In the [private store](/guides/system-store), jdix replaces each supported `/nix/store/<32-char-hash>-<name>` reference with a local path of exactly the same byte length. This keeps the offsets of surrounding data intact.
 
-When a package hits any limit documented below, switch to the [opt-in single-user `/nix/store`](/guides/system-store#opt-in-single-user-nix-store) to run binaries verbatim with zero relocation.
+If `jdix doctor` reports a long prefix, check the [path budget](#prefix-length-names-shared-strings) first. If a file format prevents rewriting, a [dedicated single-user store](/guides/system-store#opt-in-single-user-nix-store) lets the program use its original paths.
 
 ## Supported formats
 

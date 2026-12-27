@@ -1,11 +1,11 @@
 ---
-title: Editor & AI integration
-description: Connect AI coding assistants via jdix mcp, validate jdix.toml with JSON Schema (jdix schema), and install shell completions (jdix completion).
+title: Editors, MCP and completions
+description: Inspect flakes from a coding assistant, validate TOML and complete commands in your shell.
 ---
 
-# Editor & AI integration
+# Editors, MCP and completions
 
-`jdix` includes built-in tooling for AI coding agents (MCP), editor validation (JSON Schema), and shell completions — all from the single binary.
+Use [MCP](#mcp-server-for-ai-assistants-jdix-mcp) to inspect projects from an assistant, [JSON Schema](#toml-schema-for-editors-jdix-schema) to catch configuration mistakes or [completions](#shell-completions-jdix-completion) to discover flags in your terminal.
 
 ## MCP server for AI assistants (`jdix mcp`)
 
