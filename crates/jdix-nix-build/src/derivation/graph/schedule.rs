@@ -463,7 +463,12 @@ impl BuildGraph {
             )?;
             let directory = plan.directory.clone();
             let earlier = lock(&receipts).get(&directory).cloned();
-            let (outputs, receipt) = build(node, drv, plan, earlier.as_ref(), recording, &execute)?;
+            let (outputs, receipt) = build(node, drv, plan, earlier.as_ref(), recording, &execute)
+                .inspect_err(|error| {
+                    if label != BUILDING && is_gone(error, &directory) {
+                        lock(&queue.gone).insert(node.name.clone());
+                    }
+                })?;
             lock(&receipts).insert(directory, receipt.clone());
             let done = Done {
                 outputs,
@@ -554,10 +559,21 @@ impl BuildGraph {
     }
 }
 
+/// Whether the audit of an earlier build in `directory` failed only because that
+/// directory isn't there at all. One without its output is damaged.
+fn is_gone(error: &BuildError, directory: &std::path::Path) -> bool {
+    let missing = |error: &std::io::Error| error.kind() == ErrorKind::NotFound;
+    matches!(error, BuildError::Io(error) if missing(error))
+        && directory.symlink_metadata().is_err_and(|e| missing(&e))
+}
+
 /// Tell [checks] about an error that says, or may say, that something was wrong. What
-/// could not be had, built or supported isn't.
-fn note_failed_check(name: &str, error: &BuildError) {
+/// could not be had, built or supported isn't. `gone` is from [is_gone].
+fn note_failed_check(name: &str, error: &BuildError, gone: bool) {
     match error {
+        BuildError::Io(source) if gone => {
+            checks::missing(format_args!("{STORE}{name}: {source}"));
+        }
         // Most of these are about not getting an answer, with any kind.
         BuildError::Fetch { source, .. }
         | BuildError::Cache(jdix_store::Error::Fetch { source, .. }) => {
@@ -691,6 +707,8 @@ struct Queue<'g> {
     builds: bool,
     state: Mutex<State>,
     changed: Condvar,
+    /// The names of the nodes that failed as their earlier build [is gone](is_gone).
+    gone: Mutex<BTreeSet<String>>,
 }
 
 struct State {
@@ -763,6 +781,7 @@ impl<'g> Queue<'g> {
             builds,
             state: Mutex::new(state),
             changed: Condvar::new(),
+            gone: Mutex::default(),
         }
     }
 
@@ -834,7 +853,8 @@ impl<'g> Queue<'g> {
             }
             Err(error) => {
                 // Before another node's failure can hide it.
-                note_failed_check(&self.nodes[at].name, &error);
+                let name = &self.nodes[at].name;
+                note_failed_check(name, &error, lock(&self.gone).contains(name));
                 // Before the lock is free, or another thread could start a
                 // node while this one reports the failure.
                 state.stop(Some((at, error)));

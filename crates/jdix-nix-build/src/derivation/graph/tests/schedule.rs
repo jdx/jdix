@@ -644,6 +644,59 @@ fn only_checks_that_ran_one_at_a_time_reject_a_receipt() {
     );
 }
 
+/// The user can delete one build, and another one can be damaged at the same time.
+#[test]
+fn a_replay_tells_a_build_that_is_gone_from_a_damaged_one() {
+    use jdix_core::checks;
+    let replay = |damage: &dyn Fn(&[PathBuf])| {
+        let f = fixture(WIDE);
+        let (paths, records) = recorded(&f);
+        damage(&paths);
+        let log = Log::default();
+        checks::watch_all(|| {
+            f.graph.replay_with(&records, &[], limits(4), |plan| {
+                // The last one starts after the others, which nothing stops then.
+                log.add("start".into());
+                log.wait(|events| events.len() >= 3);
+                plan.audit()
+            })
+        })
+    };
+    let delete = |path: &PathBuf| fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    let empty = |path: &PathBuf| fs::remove_file(path).unwrap();
+
+    let (result, reports) = replay(&|paths| delete(&paths[3]));
+    assert!(matches!(result, Err(BuildError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound));
+    assert!(reports.first_failed().is_none());
+    let gone = reports.iter().next().unwrap();
+    assert!(gone.is_missing());
+    let text = std::io::Error::from_raw_os_error(2).to_string();
+    assert!(gone.text().ends_with(&format!(": {text}")), "{gone:?}");
+
+    // A directory without its output is not what jdix left there.
+    let (_, reports) = replay(&|paths| empty(&paths[3]));
+    assert!(reports.first_failed().is_some());
+}
+
+/// Both are reported, whichever fails first.
+#[test]
+fn a_build_that_is_gone_hides_no_wrong_one() {
+    let f = fixture(WIDE);
+    let (paths, records) = recorded(&f);
+    fs::remove_dir_all(paths[3].parent().unwrap()).unwrap();
+    let log = Log::default();
+    let (result, reports) = jdix_core::checks::watch_all(|| {
+        f.graph.replay_with(&records, &[], limits(4), |plan| {
+            log.add("start".into());
+            log.wait(|events| events.len() >= 3);
+            Err(BuildError::Output(plan.directory.clone()))
+        })
+    });
+    assert!(result.is_err());
+    assert!(reports.iter().any(|report| report.is_missing()));
+    assert!(reports.first_failed().is_some());
+}
+
 #[test]
 fn a_failed_replay_does_not_report_a_failed_build() {
     let f = fixture(WIDE);

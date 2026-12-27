@@ -1,4 +1,4 @@
-//! mise uses `watch`, so it can't change in 1.x.
+//! mise uses these, so they can't change in 1.x.
 use jdix_core::{checks, progress};
 use std::cell::Cell;
 use std::io;
@@ -78,4 +78,72 @@ fn an_inner_watch_keeps_its_report_and_a_panic_ends_one() {
         checks::refused("outer");
     });
     assert_eq!(outer.as_deref(), Some("outer"));
+}
+
+/// `watch` stops at the harmless one here, as it always did.
+#[test]
+fn a_harmless_report_hides_no_failed_check_from_watch_all() {
+    let attempt = || {
+        checks::missing("a: not here");
+        checks::refused("b: wrong hash");
+        checks::refused("https://me:hunter2@example.org/c");
+    };
+    assert_eq!(watch(attempt).1.as_deref(), Some("a: not here"));
+    let ((), reports): ((), checks::Reports) = checks::watch_all(attempt);
+    let all: Vec<_> = reports.iter().map(|r| (r.text(), r.is_missing())).collect();
+    let expected = [
+        ("a: not here", true),
+        ("b: wrong hash", false),
+        ("https://***@example.org/c", false),
+    ];
+    assert_eq!(all, expected);
+    assert_eq!(reports.first_failed().unwrap().text(), "b: wrong hash");
+    assert_eq!(reports.left_out(), 0);
+    let ((), harmless) = checks::watch_all(|| checks::missing("a"));
+    assert!(harmless.first_failed().is_none() && harmless.iter().count() == 1);
+    assert_eq!(checks::watch_all(|| ()).1.iter().count(), 0);
+}
+
+#[test]
+fn a_failed_check_is_kept_however_many_reports_there_are() {
+    let many = |before: usize, after: usize| {
+        let attempt = || {
+            (0..before).for_each(checks::missing);
+            checks::refused("wrong");
+            checks::refused("wrong, too");
+            (0..after).for_each(checks::missing);
+        };
+        checks::watch_all(attempt).1
+    };
+    for (before, after) in [(0, 1000), (63, 0), (64, 0), (1000, 1000)] {
+        let reports = many(before, after);
+        assert_eq!(reports.first_failed().unwrap().text(), "wrong");
+        assert_eq!(reports.iter().count(), 64);
+        assert_eq!(reports.left_out(), before + 2 + after - 64);
+    }
+    // The text is bounded, too, and ends between two characters.
+    let ((), reports) = checks::watch_all(|| checks::refused("é".repeat(1 << 20)));
+    let text = reports.first_failed().unwrap().text();
+    assert!((2000..=2048).contains(&text.len()) && text.ends_with("é…"));
+}
+
+#[test]
+fn watch_all_hears_the_threads_and_nests_like_watch() {
+    let on_a_thread = |context: Option<progress::Context>| {
+        std::thread::scope(|scope| {
+            let run = || progress::enter(context.as_ref(), || checks::refused("thread"));
+            scope.spawn(run).join().unwrap();
+        });
+    };
+    let (context, reports) = checks::watch_all(|| {
+        on_a_thread(progress::context());
+        on_a_thread(None);
+        assert!(watch(|| checks::refused("inner")).1.is_some());
+        progress::context()
+    });
+    let texts: Vec<_> = reports.iter().map(checks::Report::text).collect();
+    assert_eq!(texts, ["thread"]);
+    // Too late.
+    on_a_thread(context);
+    assert_eq!(reports.iter().count(), 1);
 }
