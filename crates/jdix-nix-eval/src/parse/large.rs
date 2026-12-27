@@ -12,11 +12,13 @@ use crate::{Error, Result, bundle::Origin};
 use std::cell::{Cell, OnceCell};
 use std::rc::Rc;
 
-// The pinned Hackage package set is 16,633,890 bytes and 1,782,217 tokens.
+// The Hackage package set of nixpkgs dc6ea027 is 16,809,446 bytes and 1,798,220
+// tokens, and has 19,587 fields. It grew by 175,556 bytes in two months. At its
+// density, MAX_TOKENS is enough for 19.6 million bytes.
 // The node2nix package set of nixpkgs 0b07d495 is 5,276,335 bytes and about
 // 475,000 tokens: 8,924 shared sources and 378 packages.
 // File, path and evaluation work are still shared with ordinary modules.
-pub(crate) const MAX_BYTES: usize = 16 << 20;
+pub(crate) const MAX_BYTES: usize = 20 << 20;
 /// Large modules with different bytes per evaluation. A flake that locks two
 /// nixpkgs revisions can use Haskell packages of both.
 pub(crate) const MAX_MODULES: usize = 2;

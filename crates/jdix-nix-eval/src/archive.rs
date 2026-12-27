@@ -16,7 +16,7 @@ pub enum ArchiveProfile {
     /// hash. Allows 4,096 files, 6,144 lookup paths, 24 MiB of ordinary
     /// source, 2,097,152 tokens, 8 MiB per JSON document and 480 times the
     /// basic work budget. Two larger modules, such as the Hackage package
-    /// set, can have up to 16 MiB each. Depth and stack are those of
+    /// set, can have up to 20 MiB each. Depth and stack are those of
     /// [Self::Nixpkgs]. It also limits copied text and lists to 640 MiB and
     /// evaluation to 5,242,880 thunks. The worst hostile expressions measured
     /// on x86_64 Linux had a peak of 1.9 GiB or took 10 seconds. Don't use it
