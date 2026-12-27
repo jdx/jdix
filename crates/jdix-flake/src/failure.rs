@@ -110,6 +110,15 @@ pub(crate) fn is_harmless_build(err: &BuildError) -> bool {
     }
 }
 
+/// Whether a cache could not be asked. A server that has the wrong thing, or one that
+/// can't show who it is, was asked.
+pub(crate) fn is_no_cache(err: &BuildError) -> bool {
+    match err {
+        BuildError::Cache(jdix_store::Error::Fetch { source, .. }) => is_harmless(source),
+        _ => false,
+    }
+}
+
 pub(crate) fn is_unsupported(err: &BuildError) -> bool {
     match err {
         BuildError::Unsupported(_) => true,
@@ -147,6 +156,27 @@ mod tests {
             assert_eq!(after(error, first).to_string(), said);
             assert!(!after(error, first).harmless);
         }
+    }
+
+    #[test]
+    fn only_a_failed_request_means_that_no_cache_answers() {
+        let fetch = |source| {
+            is_no_cache(&BuildError::Cache(Store::Fetch {
+                key: "key".into(),
+                source,
+            }))
+        };
+        assert!(fetch(ErrorKind::TimedOut.into()));
+        assert!(fetch(io::Error::other(http::Status(503))));
+        assert!(!fetch(ErrorKind::InvalidData.into()));
+        // Such as a wrong certificate.
+        assert!(!fetch(io::Error::other("invalid peer certificate")));
+        assert!(!is_no_cache(&BuildError::Cache(Store::Metadata {
+            path: "path".into(),
+            reason: "no valid trusted signature",
+        })));
+        // Not about a cache.
+        assert!(!is_no_cache(&BuildError::Io(ErrorKind::TimedOut.into())));
     }
 
     #[test]

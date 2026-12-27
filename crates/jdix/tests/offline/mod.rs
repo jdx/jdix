@@ -4,7 +4,8 @@ use crate::sharing::{
     COPY, archives, build, collecting, command, damage, data, edit, fixture, name_of, names,
     remove, shared, text,
 };
-use crate::support::{Fixture, assert_success, stderr};
+use crate::support::{Fixture, Node, UNTRUSTED, assert_success, stderr, stdout};
+use ed25519_dalek::SigningKey;
 use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::PathBuf;
@@ -28,6 +29,22 @@ pub(crate) fn offline_command(fx: &Fixture, attr: &str, keys: Option<&str>) -> C
     command
 }
 
+/// [offline_command] without the option: the cache can't be reached.
+fn unreachable(fx: &Fixture, attr: &str) -> Command {
+    without_offline(&offline_command(fx, attr, None))
+}
+
+fn without_offline(command: &Command) -> Command {
+    let mut same = Command::new(command.get_program());
+    same.args(command.get_args().filter(|arg| *arg != "--offline"));
+    same.env_clear();
+    same.envs(command.get_envs().filter_map(|(k, v)| Some((k, v?))));
+    same.current_dir(command.get_current_dir().unwrap());
+    same
+}
+
+const NO_CACHE: &str = "a binary cache failed, so using what was built here before";
+
 fn offline(fx: &Fixture) -> Output {
     offline_command(fx, "local", None).output().unwrap()
 }
@@ -39,6 +56,16 @@ fn kept(fx: &Fixture) -> PathBuf {
 /// The file kept for `attr`.
 fn file(fx: &Fixture, attr: &str) -> PathBuf {
     kept(fx).join(format!("{}.narinfo", &name_of(fx, attr)[..32]))
+}
+
+/// Everything that is relocated.
+fn remove_prefixes(fx: &Fixture) {
+    for entry in fs::read_dir(&fx.root).unwrap() {
+        let path = entry.unwrap().path();
+        if path.join("marker.json").exists() {
+            remove(&path);
+        }
+    }
 }
 
 fn refused(out: &Output) -> String {
@@ -155,12 +182,7 @@ fn a_replayed_receipt_keeps_its_metadata() {
         edit(&fx, round);
         assert_eq!(text(&offline(&fx)), format!("{round}\n"));
         remove(&kept(&fx));
-        for entry in fs::read_dir(&fx.root).unwrap() {
-            let path = entry.unwrap().path();
-            if path.join("marker.json").exists() {
-                remove(&path);
-            }
-        }
+        remove_prefixes(&fx);
     }
 }
 
@@ -242,4 +264,95 @@ fn collection_removes_what_no_object_needs() {
     archives(&fx, false);
     edit(&fx, "second");
     assert_eq!(text(&offline(&fx)), "second\n");
+}
+
+#[test]
+fn a_finished_build_needs_no_cache() {
+    let Some(fx) = fixture(COPY) else { return };
+    // Nothing to use yet. The cache might have it, so it isn't built.
+    let err = refused(&unreachable(&fx, "local").output().unwrap());
+    assert!(err.contains("cache request"), "{err}");
+    assert!(!err.contains("finished build"), "{err}");
+    let built = build(&fx);
+    assert_eq!(text(&built), "first\n");
+    assert!(!stderr(&built).contains(NO_CACHE));
+
+    let out = unreachable(&fx, "local").output().unwrap();
+    assert_eq!(text(&out), "first\n");
+    assert_eq!(stdout(&out), stdout(&built));
+    let err = stderr(&out);
+    assert_eq!(err.matches(NO_CACHE).count(), 1, "{err}");
+    // Also if it has to be relocated again, as after an update of jdix.
+    remove_prefixes(&fx);
+    let out = unreachable(&fx, "local").output().unwrap();
+    assert_eq!(text(&out), "first\n");
+
+    // An edit makes it another package.
+    edit(&fx, "second");
+    let err = refused(&unreachable(&fx, "local").output().unwrap());
+    assert!(err.contains("cache request"), "{err}");
+    // `--no-build` takes no local build after a miss either.
+    edit(&fx, "first");
+    let out = unreachable(&fx, "local").arg("--no-build").output();
+    refused(&out.unwrap());
+}
+
+#[test]
+fn a_failed_check_stops_also_without_a_cache() {
+    let Some(fx) = fixture(COPY) else { return };
+    assert_eq!(text(&build(&fx)), "first\n");
+
+    // The finished build is not what it was, and its input can't be had again.
+    let good = fs::read(data(&fx)).unwrap();
+    damage(&fx);
+    let bad = fs::read(data(&fx)).unwrap();
+    let err = refused(&unreachable(&fx, "local").output().unwrap());
+    assert!(err.contains("can't be used instead"), "{err}");
+    assert!(err.contains("is damaged"), "{err}");
+    assert_eq!(fs::read(data(&fx)).unwrap(), bad);
+    assert_eq!(text(&build(&fx)), "first\n");
+    assert_eq!(fs::read(data(&fx)).unwrap(), good);
+
+    // A second cache answers, with a signature by a key that isn't trusted.
+    let tree = Node::File(b"other\n".to_vec(), false);
+    fx.publish("local", &tree, &SigningKey::from_bytes(&UNTRUSTED));
+    let mut both = unreachable(&fx, "local");
+    let caches = format!("https://localhost:1 file://{}", fx.cache.display());
+    both.args(["--option", "substituters", &caches]);
+    let err = refused(&both.output().unwrap());
+    assert!(err.contains("no valid trusted signature"), "{err}");
+    assert!(!err.contains(NO_CACHE), "{err}");
+}
+
+#[test]
+fn a_built_program_starts_without_a_cache() {
+    let script = r#"$tool/bin/busybox mkdir -p "$out/bin"
+printf '#!%s/bin/sh\necho "hello from the build"\n' "$tool" > "$out/bin/local"
+$tool/bin/busybox chmod 755 "$out/bin/local""#;
+    if cfg!(target_os = "macos") {
+        return;
+    }
+    let Some(fx) = fixture(script) else {
+        return;
+    };
+    let flake = fx.flake.join("flake.nix");
+    let source = fs::read_to_string(&flake).unwrap();
+    let end = "tool = \"${sh}\";\n      }";
+    let named = source.replacen(
+        end,
+        &format!("{end} // {{ meta.mainProgram = \"local\"; }}"),
+        1,
+    );
+    assert_ne!(named, source);
+    fs::write(&flake, named).unwrap();
+    assert_success(&build(&fx));
+    let mut run = fx.shim();
+    run.args(["run", ".#local"]);
+    let config = unreachable(&fx, "local");
+    let config = config.get_envs().find(|(name, _)| *name == "NIX_CONFIG");
+    run.env("NIX_CONFIG", config.unwrap().1.unwrap());
+    let out = run.output().unwrap();
+    assert_success(&out);
+    assert_eq!(stdout(&out), "hello from the build\n");
+    assert!(stderr(&out).contains(NO_CACHE), "{}", stderr(&out));
 }
