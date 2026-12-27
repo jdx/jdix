@@ -482,11 +482,10 @@ impl Derivation {
                 | "NIX_BUILD_CORES"
                 | "NIX_ATTRS_JSON_FILE"
                 | "NIX_ATTRS_SH_FILE"
-                | "PWD"
-                | "TMPDIR"
-                | "TMP"
-                | "TEMP"
-                | "TEMPDIR" => return Err(Unsupported(key.clone())),
+                | "PWD" => return Err(Unsupported(key.clone())),
+                // As in Nix, the value is ignored: builds and shells set these to
+                // their own directory after the derivation's variables.
+                "TMPDIR" | "TMP" | "TEMP" | "TEMPDIR" => (),
                 key if plain_attr(key) => (),
                 _ if key.starts_with("__") => return Err(Unsupported(key.clone())),
                 _ => (),
