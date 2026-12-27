@@ -305,23 +305,28 @@ fn count_history(
 }
 
 /// The tracked file at `path`. Git takes everything below a linked directory for deleted,
-/// so never look there. `directories` holds those that are none.
+/// so never look there. `directories` holds real ones, whose parents are real, too.
 fn find_file(
     workdir: &Path,
     path: &[u8],
     directories: &mut HashSet<PathBuf>,
 ) -> Result<Option<Found<'static>>, String> {
     let relative = Path::new(OsStr::from_bytes(path));
-    let parents = relative.ancestors().skip(1);
-    for directory in parents.take_while(|directory| !directory.as_os_str().is_empty()) {
-        if directories.contains(directory) {
-            break;
+    let parent = relative.parent().unwrap_or(relative);
+    if !directories.contains(parent) {
+        // The outer ones first: below a link, the inner ones look like directories, too.
+        let mut directory = PathBuf::new();
+        for name in parent {
+            directory.push(name);
+            if directories.contains(&directory) {
+                continue;
+            }
+            let meta = workdir.join(&directory).symlink_metadata();
+            if !meta.is_ok_and(|meta| meta.is_dir()) {
+                return Ok(None);
+            }
+            directories.insert(directory.clone());
         }
-        let meta = workdir.join(directory).symlink_metadata();
-        if !meta.is_ok_and(|meta| meta.is_dir()) {
-            return Ok(None);
-        }
-        directories.insert(directory.to_owned());
     }
     let file = workdir.join(relative);
     let Ok(meta) = file.symlink_metadata() else {
@@ -343,4 +348,36 @@ fn find_file(
     } else {
         None
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nothing_below_a_linked_directory_is_found() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("a/b/c")).unwrap();
+        for name in ["f", "a/f", "a/b/f", "a/b/g", "a/b/c/f"] {
+            std::fs::write(root.join(name), "x").unwrap();
+        }
+        let find = |path: &str, directories: &mut HashSet<PathBuf>| {
+            find_file(root, path.as_bytes(), directories)
+                .unwrap()
+                .is_some()
+        };
+        let mut directories = HashSet::new();
+        for name in ["a/b/c/f", "f", "a/f", "a/b/f", "a/b/g"] {
+            assert!(find(name, &mut directories), "{name}");
+        }
+        std::fs::rename(root.join("a"), root.join("other")).unwrap();
+        std::os::unix::fs::symlink("other", root.join("a")).unwrap();
+        // One after the other, as the first look must not hide the link from the next.
+        let mut directories = HashSet::new();
+        for name in ["a/b/c/f", "a/b/f", "a/b/g", "a/f"] {
+            assert!(!find(name, &mut directories), "{name}");
+        }
+        assert!(find("f", &mut directories) && find("other/b/f", &mut directories));
+    }
 }
