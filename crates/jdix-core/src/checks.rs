@@ -2,11 +2,18 @@
 //!
 //! An attempt that fails has one error. Others get lost on the way: several downloads
 //! run at once and the first in order counts, or something else is tried instead. Whoever
-//! may only go on if nothing was wrong asks here. Each check says so where it fails, with
-//! [refused] or [judge]. An attempt that succeeds got everything right in the end, so
-//! nobody has to ask then.
+//! may only go on if nothing was wrong, such as with an earlier result, asks with [watch].
+//! An attempt that succeeds got everything right in the end, so nobody has to ask then.
 //!
-//! [crate::progress::Context] takes it to other threads.
+//! ```
+//! use jdix_core::checks;
+//!
+//! let (result, refused) = checks::watch(|| Err::<(), _>("no such file"));
+//! // It failed, but nothing that was there or was received was wrong.
+//! assert!(result.is_err() && refused.is_none());
+//! ```
+// Each check of jdix's crates says so where it fails, with [refused] or [judge]. Those two
+// are shared by the crates of jdix and no public API.
 use std::cell::RefCell;
 use std::fmt::Display;
 use std::io::{self, ErrorKind};
@@ -20,7 +27,30 @@ thread_local! {
     static WATCHES: RefCell<Vec<Watch>> = const { RefCell::new(Vec::new()) };
 }
 
-/// Run `attempt`, and return what the first failed check in it said, if there was one.
+/// Run `attempt`, and return its result and what the first failed check in it said, if
+/// there was one.
+///
+/// **What counts:** something that was received, or was already there, is not what it has
+/// to be. Examples are a wrong hash or size, a signature that no trusted key made, a
+/// damaged store object and a malformed answer. It counts whether `attempt` then fails,
+/// succeeds or tries something else. That a server or the network failed, that something
+/// isn't there or that there is no space is no failed check. An error of a check that
+/// jdix can't tell from these counts, to be on the safe side.
+///
+/// **What is returned:** only the first report is kept, in the order in which the checks
+/// failed, on whichever threads. Later ones are dropped. It is a text for people, and its
+/// wording can change. What may be a secret in a URL is left out. For an I/O error it ends
+/// with `: ` and the text of that error, unless that had something to leave out.
+///
+/// **Threads:** checks on this thread count, and those on the threads that jdix itself
+/// starts for `attempt`. A thread that `attempt` starts on its own only counts while it is
+/// in the [context](crate::progress::context) of this one, see
+/// [Context::enter](crate::progress::Context::enter). Other threads never do, so two
+/// attempts at the same time don't see each other's. What a thread reports after `watch`
+/// returned is lost.
+///
+/// **Nesting:** a `watch` inside of `attempt` keeps what it gets to itself. The outer one
+/// does not hear of it. If `attempt` panics, so does this, and nothing is watched anymore.
 pub fn watch<R>(attempt: impl FnOnce() -> R) -> (R, Option<String>) {
     let watch = Watch::default();
     let result = watch.enter(attempt);
@@ -46,16 +76,18 @@ impl Watch {
     }
 }
 
-/// Something that was received or was here is not what it has to be. What may be a secret
-/// in a URL is left out.
+/// No public API. Something that was received or was here is not what it has to be. What
+/// may be a secret in a URL is left out.
+#[doc(hidden)]
 pub fn refused(what: impl Display) {
     if let Some(Watch(first)) = Watch::current() {
         first.get_or_init(|| crate::redact::text(&what.to_string()).into_owned());
     }
 }
 
-/// [refused] for an error of checking `what`, unless it only says that something could
-/// not be had or that there is no space.
+/// No public API. [refused] for an error of checking `what`, unless it only says that
+/// something could not be had or that there is no space.
+#[doc(hidden)]
 pub fn judge(what: impl Display, err: &io::Error) {
     let space = matches!(
         err.kind(),

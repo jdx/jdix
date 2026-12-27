@@ -1,7 +1,5 @@
 //! Shared contracts for native packages. Providers own version matching and solving.
 
-// Shared by the crates of jdix, no public API.
-#[doc(hidden)]
 pub mod checks;
 mod env_code;
 mod env_steering;

@@ -406,6 +406,51 @@ impl BuildError {
     }
 }
 
+/// The error inside of an [io::Error](std::io::Error) that says that restoring from a
+/// [LocalBuildReceipt] would have to download a file, which it never does.
+///
+/// It is in the `source` of [BuildError::Fetch] if the receipt lacks what the cache says
+/// of an object, and in the one of [jdix_store::Error::Store] in [BuildError::Cache] if the
+/// object at its `path` has to be installed again. Mostly that is gone, but look whether it
+/// is if a damaged one is something else to you. The output of a local build that is gone
+/// has another error, a [BuildError::Io] of the kind `NotFound`.
+///
+/// ```
+/// use jdix_nix_build::MissingOfflineInput;
+///
+/// let error = std::io::Error::from(MissingOfflineInput::new("abc.narinfo"));
+/// let missing = MissingOfflineInput::of(&error).unwrap();
+/// assert_eq!(missing.key, "abc.narinfo");
+/// assert_eq!(error.to_string(), "missing offline input abc.narinfo");
+/// ```
+#[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
+// Released versions of mise know this error by its text, so it can't change in 1.x.
+#[error("missing offline input {key}")]
+#[non_exhaustive]
+pub struct MissingOfflineInput {
+    /// What a binary cache calls the file: `<hash>.narinfo`, or the `URL` of an archive.
+    pub key: String,
+}
+
+impl MissingOfflineInput {
+    pub fn new(key: impl Into<String>) -> Self {
+        Self { key: key.into() }
+    }
+
+    /// The one that `error` was made from, if any. An `error` that only has the same text
+    /// is not one.
+    pub fn of(error: &std::io::Error) -> Option<&Self> {
+        error.get_ref()?.downcast_ref()
+    }
+}
+
+/// Of the kind [Other](std::io::ErrorKind::Other).
+impl From<MissingOfflineInput> for std::io::Error {
+    fn from(missing: MissingOfflineInput) -> Self {
+        Self::other(missing)
+    }
+}
+
 impl std::fmt::Debug for BuildError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let tuple = |f: &mut std::fmt::Formatter<'_>, name: &str, field: &dyn std::fmt::Debug| {

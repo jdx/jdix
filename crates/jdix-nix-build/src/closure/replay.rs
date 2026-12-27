@@ -1343,7 +1343,7 @@ impl LocalBuildReceipt {
             |key| match inputs.narinfos.get(key) {
                 Some(Some(body)) if key.ends_with(".narinfo") => Ok(body.as_bytes()),
                 Some(None) if key.ends_with(".narinfo") => Err(io::ErrorKind::NotFound.into()),
-                _ => Err(io::Error::other(format!("missing offline input {key}"))),
+                _ => Err(crate::MissingOfflineInput::new(key).into()),
             },
         )?;
         if &recorded.inputs != inputs {
