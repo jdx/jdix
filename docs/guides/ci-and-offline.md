@@ -129,6 +129,8 @@ Prepare the inputs and packages without launching the workload. For example, in 
 
 On the [isolated runner](#hermetic-execution-flags), restore the store and cache at the same paths. Keep the checkout at the same canonical path too. If a shell needs setup again, jdix can reuse [finished downloads](/architecture/security#finished-downloads) only from that project directory. Give unrelated projects separate checkout paths or separate `JDIX_ROOT` directories so they cannot reuse each other's downloads.
 
+If you use an extra binary cache, [configure its URL and trusted public key](#caches-in-ci) on the isolated runner too. Restoring files doesn't grant trust to a signer. An object can appear missing when the runner doesn't trust its signing key. The default `cache.nixos.org` key is built in.
+
 Check `jdix trust --show` **on the isolated runner**. The store and cache exclude [trust records](/installation#storage-locations). Review the checkout there and establish any [required approvals](#trust-in-ci) before launching a shell. Without them, a non-interactive `jdix dev` can refuse to run a `shellHook`.
 
 With the runner restrictions in place, choose the command you need.
