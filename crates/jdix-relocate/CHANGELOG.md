@@ -7,6 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.8.0](https://github.com/jdx/jdix/compare/jdix-relocate-v1.7.0...jdix-relocate-v1.8.0) - 2026-12-27
+
+### Added
+
+- *(relocate)* relocate unsigned NuGet packages with stored texts ([#1168](https://github.com/jdx/jdix/pull/1168))
+- *(relocate)* relocate the OpenSSL path in the static library of .NET's SDK ([#1167](https://github.com/jdx/jdix/pull/1167))
+- *(relocate)* relocate LLVM bitcode in macOS archives ([#1156](https://github.com/jdx/jdix/pull/1156))
+- *(relocate)* relocate loose LLVM bitcode files, such as PostGIS's for the JIT ([#1151](https://github.com/jdx/jdix/pull/1151))
+- *(relocate)* relocate LLVM bitcode in static archives on Linux ([#1146](https://github.com/jdx/jdix/pull/1146))
+- *(relocate)* relocate the compiled packages of Go 1.16 to 1.19 ([#1142](https://github.com/jdx/jdix/pull/1142))
+
+### Fixed
+
+- *(store)* install packages with the links to /usr of buildFHSEnv ([#1186](https://github.com/jdx/jdix/pull/1186))
+- *(relocate)* accept a JAR with data descriptors after a script ([#1185](https://github.com/jdx/jdix/pull/1185))
+- *(relocate)* follow folder links to the Python caches of another object ([#1184](https://github.com/jdx/jdix/pull/1184))
+- *(store)* accept links that name their own package ([#1179](https://github.com/jdx/jdix/pull/1179))
+- *(store,relocate)* install gnat, which links to a whole other package ([#1177](https://github.com/jdx/jdix/pull/1177))
+- *(relocate)* search bitcode for the store paths of the whole archive ([#1160](https://github.com/jdx/jdix/pull/1160))
+- *(relocate)* relocate OCaml 5.5 ([#1126](https://github.com/jdx/jdix/pull/1126))
+
+### Other
+
+- *(relocate)* prepare the inputs of macOS builds on several threads ([#1155](https://github.com/jdx/jdix/pull/1155))
+
 ## [1.7.0](https://github.com/jdx/jdix/compare/jdix-relocate-v1.6.0...jdix-relocate-v1.7.0) - 2026-12-26
 
 ### Added
