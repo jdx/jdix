@@ -1,5 +1,5 @@
 use crate::BuildError;
-use jdix_core::{is_system_link, is_system_link_at};
+use jdix_core::{is_fhs_link, is_fhs_link_at, is_system_link, is_system_link_at};
 use memchr::memmem::Finder;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -49,7 +49,8 @@ pub(super) fn digest(root: &Path, inputs: &[PathBuf]) -> Result<[u8; 32], BuildE
         } else if meta.is_symlink() {
             let target = fs::read_link(&path)?;
             // Not the relative one, which only has a meaning in /nix/store.
-            let kept = path != root && is_system_link(target.as_os_str().as_encoded_bytes());
+            let bytes = target.as_os_str().as_encoded_bytes();
+            let kept = path != root && (is_system_link(bytes) || is_fhs_link(relative, bytes));
             if !kept {
                 crate::paths::resolve(&path, &roots)
                     .map_err(|_| BuildError::Output(path.clone()))?;
@@ -57,7 +58,6 @@ pub(super) fn digest(root: &Path, inputs: &[PathBuf]) -> Result<[u8; 32], BuildE
             if path == root && !target.is_absolute() {
                 return Err(BuildError::Output(path));
             }
-            let bytes = target.as_os_str().as_encoded_bytes();
             hash.update(b"l");
             hash.update((bytes.len() as u64).to_le_bytes());
             hash.update(bytes);
@@ -421,7 +421,7 @@ impl<'a> Nar<'a> {
                         .and_then(|r| r.components().next())
                         == Some(Component::Normal(own))
                 });
-            if self_root || !self.link_allowed(&target, depth) {
+            if self_root || !self.link_allowed(path, &target, depth) {
                 return Err(invalid());
             }
             self.string(b"symlink");
@@ -447,9 +447,11 @@ impl<'a> Nar<'a> {
     /// and continue into a candidate, or relative links that stay inside this
     /// object. A root link must be an absolute link into a candidate. Any
     /// other link may name one of the files of the system that NixOS links to
-    /// ([is_system_link_at]).
-    fn link_allowed(&self, target: &Path, depth: usize) -> bool {
-        if is_system_link_at(target.as_os_str().as_encoded_bytes(), depth) {
+    /// ([is_system_link_at]), or be one of nixpkgs' `buildFHSEnv` ([is_fhs_link_at]).
+    fn link_allowed(&self, path: &Path, target: &Path, depth: usize) -> bool {
+        if is_system_link_at(target.as_os_str().as_encoded_bytes(), depth)
+            || is_fhs_link_at(path, depth, target)
+        {
             return true;
         }
         if target.is_absolute() {
@@ -1618,5 +1620,64 @@ mod tests {
             assert!(digest(&root, &[]).is_err(), "{target:?}");
             fs::remove_file(&link).unwrap();
         }
+    }
+
+    #[test]
+    fn audit_keeps_fhs_links_only_in_their_place() {
+        const FHS: [(&str, &str); 9] = [
+            ("bin", "/usr/bin"),
+            ("sbin", "/usr/sbin"),
+            ("lib", "/usr/lib"),
+            ("lib32", "/usr/lib32"),
+            ("lib64", "/usr/lib64"),
+            ("libexec", "/usr/libexec"),
+            ("usr/lib", "/usr/lib64"),
+            ("usr/lib", "/usr/lib32"),
+            ("usr/lib64/ld-linux.so.2", "/usr/lib32/ld-linux.so.2"),
+        ];
+        const NEAR_MISSES: [(&str, &str); 14] = [
+            ("bin", "/usr/sbin"),
+            ("bin", "/usr/bin/"),
+            ("bin", "/usr//bin"),
+            ("bin", "/usr/bin/env"),
+            ("bin", "/bin"),
+            ("bin", "../../../usr/bin"),
+            ("lib", "/usr/lib64"),
+            ("lib64", "/usr/lib"),
+            ("share", "/usr/share"),
+            ("share/bin", "/usr/bin"),
+            ("usr/bin", "/usr/bin"),
+            ("usr/lib", "/usr/lib"),
+            ("usr/lib64", "/usr/lib64"),
+            ("usr/lib/ld-linux.so.2", "/usr/lib32/ld-linux.so.2"),
+        ];
+        let tmp = temp_dir();
+        let candidates = candidates();
+        let check = |place: &str, target: &str, accepted: bool| {
+            let root = tmp.path().join("out");
+            let link = root.join(place);
+            fs::create_dir_all(link.parent().unwrap()).unwrap();
+            symlink(target, &link).unwrap();
+            open_up(&root).unwrap();
+            canonicalize(&root).unwrap();
+            assert_eq!(fs::read_link(&link).unwrap().as_os_str(), target);
+            let audit = audit_store(&root, &candidates);
+            assert_eq!(audit.is_ok(), accepted, "{place} -> {target}");
+            if let Ok(audit) = audit {
+                assert!(audit.references.is_empty() && audit.dangling.is_empty());
+            }
+            assert_eq!(digest(&root, &[]).is_ok(), accepted, "{place} -> {target}");
+            jdix_relocate::remove_tree(&root).unwrap();
+        };
+        for (place, target) in FHS {
+            check(place, target, true);
+        }
+        for (place, target) in NEAR_MISSES {
+            check(place, target, false);
+        }
+        let link = tmp.path().join(&SELF[11..]);
+        symlink("/usr/bin", &link).unwrap();
+        assert!(audit_store(&link, &candidates).is_err());
+        assert!(digest(&link, &[]).is_err());
     }
 }

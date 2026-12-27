@@ -1045,7 +1045,7 @@ fn copy_node(
             let old = fs::read_link(input)?;
             context::check_link(&old, paths, &state.roots)?;
             let new = fontconfig::link(input, &old, paths)?;
-            let target = paths.link(new.as_deref().unwrap_or(&old), depth)?;
+            let target = paths.link_at(input, new.as_deref().unwrap_or(&old), depth)?;
             Ok((old, new.is_none(), target))
         };
         let link: io::Result<_> = link();

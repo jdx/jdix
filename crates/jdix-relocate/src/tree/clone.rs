@@ -140,7 +140,7 @@ fn node(input: &Path, depth: usize, ctx: &ScanContext<'_>, found: &mut Unchanged
         if super::fontconfig::cache_name(&target).is_some() {
             return None;
         }
-        if ctx.paths.link(&target, depth).ok()? != target {
+        if ctx.paths.link_at(input, &target, depth).ok()? != target {
             return None;
         }
         return Some(Node {

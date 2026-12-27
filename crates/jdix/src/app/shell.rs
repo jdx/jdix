@@ -41,6 +41,20 @@ fn executable(path: &PathBuf) -> bool {
     path.is_file() && rustix::fs::access(path, rustix::fs::Access::EXEC_OK).is_ok()
 }
 
+/// The folder of an output that goes into `PATH`. None if it is a link to the user's own
+/// `/usr/bin`, which nixpkgs' `buildFHSEnv` makes: the programs there aren't the package's.
+fn bin_directory(output: &Path) -> Option<PathBuf> {
+    let bin = output.join("bin");
+    if jdix_core::is_fhs_directory_link(output, "bin") {
+        return None;
+    }
+    // Or by way of another package that has the link.
+    let real = bin.canonicalize().ok();
+    let host = |folder: &str| Path::new(folder).canonicalize().ok() == real;
+    let is_host = real.is_some() && ["/usr/bin", "/usr/sbin"].into_iter().any(host);
+    (!is_host).then_some(bin)
+}
+
 /// The program of the first of `bins` that has the command `name`. Refuse it
 /// if it leads out of jdix's store, as [run] does. A package may link to a few
 /// paths of the system, such as `/var/lib/cups`, and what is there isn't the
@@ -146,7 +160,7 @@ pub fn shell(ctx: &Context, cmd: Shell, trailing: Option<Vec<OsString>>, gpu: bo
                 for name in select_outputs(&evaluation.resolved.closure, &outputs)? {
                     let r =
                         session.realise_evaluation(&evaluation, Purpose::Build(&name), &fetches)?;
-                    bins.push(r.path.join("bin"));
+                    bins.extend(bin_directory(&r.path));
                 }
                 strict::check(ctx, &evaluation.flake, &evaluation.resolved)?;
                 evaluations.push((flake, evaluation));
@@ -156,14 +170,17 @@ pub fn shell(ctx: &Context, cmd: Shell, trailing: Option<Vec<OsString>>, gpu: bo
                     Error::msg(format!("path '{path}' is not valid in jdix's store"))
                 })?;
                 super::build::warn_outdated(&session, &path, &r);
-                bins.push(r.path.join("bin"));
+                bins.extend(bin_directory(&r.path));
             }
         }
     }
     let mut path =
         std::env::join_paths(&bins).map_err(|_| Error::msg("an output path contains ':'"))?;
     if let Some(old) = std::env::var_os("PATH").filter(|p| !p.is_empty()) {
-        path.push(":");
+        // An empty entry would be the current directory.
+        if !bins.is_empty() {
+            path.push(":");
+        }
         path.push(old);
     }
     let argv = match trailing {

@@ -398,7 +398,7 @@ pub fn drivers(
 /// every program searches `LD_LIBRARY_PATH` first for every library.
 fn glx_directory(dir: &Path, mesa: &Path) -> Result<Option<PathBuf>> {
     let library = mesa.join("lib").join(GLX_LIBRARY);
-    if !library.exists() {
+    if jdix_core::is_fhs_directory_link(mesa, "lib") || !library.exists() {
         return Ok(None);
     }
     let dir = dir.join(format!("glx-{}", key(&library.display().to_string())));
@@ -452,7 +452,8 @@ fn variables(
     current: impl Fn(&str) -> Option<OsString>,
 ) -> Result<(Variables, Vec<&'static str>)> {
     let mut egl = json_files(&mesa.join("share/glvnd/egl_vendor.d"));
-    if egl.is_empty() {
+    // With `lib` a link to `/usr/lib`, the drivers would be the host's.
+    if egl.is_empty() || jdix_core::is_fhs_directory_link(mesa, "lib") {
         return Err(Error::msg(format!(
             "--gpu found no EGL driver in {}",
             mesa.display()
@@ -626,6 +627,15 @@ mod tests {
         let mesa = tree(&["lib/libother.so"]);
         let host = tree(&[]);
         assert!(variables(mesa.path(), host.path(), |_| None).is_err());
+    }
+
+    #[test]
+    fn a_link_to_the_hosts_libraries_is_no_mesa() {
+        let mesa = tree(&MESA[..1]);
+        std::os::unix::fs::symlink("/usr/lib", mesa.path().join("lib")).unwrap();
+        let host = tree(&[]);
+        assert!(variables(mesa.path(), host.path(), |_| None).is_err());
+        assert_eq!(glx_directory(host.path(), mesa.path()).unwrap(), None);
     }
 
     #[test]

@@ -2930,6 +2930,45 @@ fn native_run_and_x() {
     );
 }
 
+// nixpkgs' `buildFHSEnv` links `bin` to `/usr/bin`. Such a package has no programs.
+#[test]
+fn a_bin_folder_that_links_to_usr_bin_stays_out_of_path() {
+    let fx = Fixture::new();
+    let tree = Node::Dir(vec![("bin", Node::Link("/usr/bin"))]);
+    fx.publish("hello", &tree, &fx.trusted);
+    fx.publish("fail", &fail_tree(), &fx.trusted);
+    let path = |installables: &[&str], old: &str| {
+        let mut command = fx.jdix();
+        command.arg("x").args(installables).env("PATH", old);
+        let out = command
+            .args(["--", "/bin/sh", "-c", "echo \"$PATH\""])
+            .output();
+        let out = out.unwrap();
+        assert_success(&out);
+        stdout(&out).trim_end().to_owned()
+    };
+    // Not an empty entry either, which is the current directory.
+    assert_eq!(path(&[".#hello"], "/some:/where"), "/some:/where");
+    let both = path(&[".#hello", ".#fail"], "/some");
+    let (own, rest) = both.split_once(':').unwrap();
+    assert!(own.ends_with("/bin") && rest == "/some", "{both}");
+    assert!(fs::read_link(own).is_err(), "{both}");
+    // `/usr/bin/sh` isn't the package's, so the user's `PATH` decides.
+    let own = fx.base.join("own");
+    fs::create_dir(&own).unwrap();
+    fs::write(own.join("sh"), "#!/bin/sh\necho \"$@\"\n").unwrap();
+    let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+    fs::set_permissions(own.join("sh"), mode).unwrap();
+    let mut command = fx.jdix();
+    command.args(["x", ".#hello", "--", "sh", "mine"]);
+    let out = command.env("PATH", &own).output().unwrap();
+    assert_success(&out);
+    assert_eq!(stdout(&out), "mine\n");
+    // Nor does `run` start the user's `hello`, or that of any other folder.
+    let out = fx.jdix().args(["run", ".#hello"]).output().unwrap();
+    assert!(!out.status.success() && stdout(&out).is_empty());
+}
+
 // A package may link to `/var/lib/cups`. What the host has there isn't the
 // package's, so no command that names the package runs it.
 #[test]

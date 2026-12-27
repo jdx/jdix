@@ -161,6 +161,12 @@ impl Tool {
         fetch: impl FnMut(&str) -> io::Result<R>,
     ) -> Result<Report, InstallError> {
         let report = self.output.install(client, store, prefix, fetch)?;
+        if jdix_core::is_fhs_directory_link(&report.objects[0].path, "bin") {
+            // Any program there is the user's own.
+            return Err(
+                invalid("the package has no programs: its bin is a link to /usr/bin").into(),
+            );
+        }
         let bin = report.objects[0].path.join("bin");
         let program = bin.join(&self.main_program);
         let guessed_wrong = !self.declared

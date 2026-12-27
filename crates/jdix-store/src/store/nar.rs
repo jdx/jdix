@@ -44,14 +44,22 @@ fn verbatim(target: &Path) -> io::Result<PathBuf> {
 }
 
 /// Any other link below an object's root: one that stays inside the object, or
-/// one of the few NixOS makes to a file of the system, which is kept as signed
+/// one of the few NixOS and nixpkgs make to a path of the system, which is kept as signed
 /// and never followed. From a private store, the relative one that systemd has
 /// leads to some other file until relocation writes the absolute target.
-fn check_link(target: &[u8], depth: usize) -> io::Result<()> {
-    if jdix_core::is_system_link_at(target, depth) {
+///
+/// `path` is the link's own, and its last `depth` names are its place in the object.
+fn check_link(path: &Path, target: &[u8], depth: usize) -> io::Result<()> {
+    if is_kept(path, target, depth) {
         return Ok(());
     }
     nar::check_link(target, depth)
+}
+
+/// Whether the link is one out of the store that any object may have.
+fn is_kept(path: &Path, target: &[u8], depth: usize) -> bool {
+    jdix_core::is_system_link_at(target, depth)
+        || jdix_core::is_fhs_link_at(path, depth, Path::new(OsStr::from_bytes(target)))
 }
 
 /// The components of a checked path in an object.
@@ -313,7 +321,7 @@ impl Links<'_> {
         Ok((name.to_owned(), path))
     }
 
-    fn local(&self, target: &Path, depth: usize) -> io::Result<PathBuf> {
+    fn local(&self, link: &Path, target: &Path, depth: usize) -> io::Result<PathBuf> {
         if self.verbatim {
             if depth == 0 {
                 return self.verbatim_root(target);
@@ -339,7 +347,7 @@ impl Links<'_> {
             local.push(target);
             return Ok(local.into());
         }
-        check_link(raw, depth)?;
+        check_link(link, raw, depth)?;
         Ok(target.to_owned())
     }
 
@@ -356,7 +364,7 @@ impl Links<'_> {
     // links permit at most depth - 1, and links into another object start
     // with [SIBLING], so these representations are disjoint. At depth 0,
     // only an absolute dependency link is permitted, stored without parents.
-    fn upstream(&self, target: &Path, depth: usize) -> io::Result<PathBuf> {
+    fn upstream(&self, link: &Path, target: &Path, depth: usize) -> io::Result<PathBuf> {
         if self.verbatim {
             if depth == 0 {
                 return self.verbatim_root(target);
@@ -370,7 +378,7 @@ impl Links<'_> {
         }
         let raw = target.as_os_str().as_bytes();
         // One of them climbs past the store, which no dependency link does.
-        if jdix_core::is_system_link_at(raw, depth) {
+        if is_kept(link, raw, depth) {
             return Ok(target.to_owned());
         }
         if let Some(path) = target
@@ -386,7 +394,7 @@ impl Links<'_> {
             self.check_sibling(&signed[offset..])?;
             return Ok(Path::new(OsStr::from_bytes(signed)).to_owned());
         }
-        check_link(raw, depth)?;
+        check_link(link, raw, depth)?;
         Ok(target.to_owned())
     }
 }
@@ -469,7 +477,7 @@ impl<R: Read> Sink<R> for Extraction<'_> {
     fn symlink(&mut self, path: &[u8], target: Vec<u8>, depth: usize, _: &R) -> io::Result<()> {
         let target = Path::new(OsStr::from_bytes(&target));
         let path = self.path(path);
-        symlink(self.links.local(target, depth)?, &path)?;
+        symlink(self.links.local(&path, target, depth)?, &path)?;
         normalize_mtime(&path)
     }
 }
@@ -567,7 +575,7 @@ fn encode_node(
         super::copy_buffered(File::open(path)?, &mut *out)?;
         out.write_all(padding(meta.len()))?;
     } else if meta.is_symlink() {
-        let target = links.upstream(&fs::read_link(path)?, depth)?;
+        let target = links.upstream(path, &fs::read_link(path)?, depth)?;
         string(out, b"symlink")?;
         string(out, b"target")?;
         string(out, target.as_os_str().as_bytes())?;
