@@ -384,7 +384,15 @@ impl DevShellPlan {
                     check_structured_shell_key(name)?;
                     if matches!(
                         name.as_str(),
-                        "shellHook" | "HOME" | "env" | "stdenv" | "outputs"
+                        "shellHook"
+                            | "HOME"
+                            | "env"
+                            | "stdenv"
+                            | "outputs"
+                            | "TMPDIR"
+                            | "TMP"
+                            | "TEMP"
+                            | "TEMPDIR"
                     ) {
                         return Err(Unsupported(format!(
                             "{} named {name}",
@@ -1124,10 +1132,6 @@ fn check_structured_shell_key(key: &str) -> Result<(), BuildError> {
             | "NIX_LOG_FD"
             | "PWD"
             | "TERM"
-            | "TMPDIR"
-            | "TMP"
-            | "TEMP"
-            | "TEMPDIR"
     ) {
         return Err(Unsupported(key.to_owned()));
     }

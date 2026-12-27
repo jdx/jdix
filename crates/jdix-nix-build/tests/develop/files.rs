@@ -88,7 +88,17 @@ fn development_commands_plan_reference_graphs_and_reject_names_a_shell_uses() {
         json["env"] = json!({ "out": out });
         json
     };
-    for name in ["shellHook", "HOME", "env", "stdenv", "outputs"] {
+    for name in [
+        "shellHook",
+        "HOME",
+        "env",
+        "stdenv",
+        "outputs",
+        "TMPDIR",
+        "TMP",
+        "TEMP",
+        "TEMPDIR",
+    ] {
         let expected = format!("exportReferencesGraph named {name}");
         assert!(matches!(
             DevShellPlan::new(&set(structured(json!({ name: tool }))), &objects),

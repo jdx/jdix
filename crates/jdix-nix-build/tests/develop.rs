@@ -257,6 +257,20 @@ fn structured_shells_cannot_bypass_hook_and_startup_checks() {
         );
     }
 
+    // The shell uses its own directory for these, whatever the value.
+    for name in ["TMPDIR", "TMP", "TEMP", "TEMPDIR"] {
+        for attrs in [
+            json!({name: "/made/up"}),
+            json!({"env": {name: "/made/up"}}),
+        ] {
+            let root = closure.derivations.get_mut(&closure.drv_path).unwrap();
+            root.json["structuredAttrs"] = baseline.clone();
+            let own = root.json["structuredAttrs"].as_object_mut().unwrap();
+            own.extend(attrs.as_object().unwrap().clone());
+            DevShellPlan::new(&closure, &objects).unwrap();
+        }
+    }
+
     // structuredAttrs.env.shellHook is withheld like top-level shellHook, and
     // conflicting non-null definitions in both places are refused.
     let root = closure.derivations.get_mut(&closure.drv_path).unwrap();

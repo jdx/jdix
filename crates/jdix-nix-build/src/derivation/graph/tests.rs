@@ -734,11 +734,22 @@ fn a_derivation_sets_the_home_of_its_store_build() {
     assert_eq!(file.env["HOME"], "/homeless-shelter");
     assert!(file.env["HOMEPath"].starts_with("/build/.attr-"));
     // The other variables a build sets stay reserved.
-    for key in ["PATH", "NIX_STORE", "NIX_BUILD_TOP", "TMPDIR", "PWD"] {
+    for key in ["PATH", "NIX_STORE", "NIX_BUILD_TOP", "PWD"] {
         assert!(matches!(
             drv(&[(key, "/tmp/x")]).validate_store_build(SEED),
             Err(Unsupported(s)) if s == key
         ));
+    }
+    // Those for temporary files may be there, but never replace the directory.
+    for key in ["TMPDIR", "TMP", "TEMP", "TEMPDIR"] {
+        for value in ["/tmp/x", "", "$HOME", "/build/../root"] {
+            let drv = drv(&[(key, value)]);
+            drv.validate(SEED).unwrap();
+            assert_eq!(plan(&drv).env[key], "/build", "{key}={value}");
+        }
+        let file = plan(&drv(&[(key, "/tmp/x"), ("passAsFile", key)]));
+        assert_eq!(file.env[key], "/build");
+        assert!(file.env[&format!("{key}Path")].starts_with("/build/.attr-"));
     }
 }
 

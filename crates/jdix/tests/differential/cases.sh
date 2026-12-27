@@ -310,6 +310,23 @@ case_ np-path-info-closure /work/np 'nix path-info -rsSh .'
 case_ np-run /work/np 'nix run . -- --greeting=hi'
 case_ np-shell /work/np 'nix shell . -c hello -g x'
 case_ np-develop-c /work/np 'nix develop -c sh -c "echo FOO=\$FOO; echo HOOKED=\${HOOKED-unset}; echo IN_NIX_SHELL=\$IN_NIX_SHELL; echo name=\$name; echo out=\$out; h=\$(command -v hello); echo \${h##*/}"'
+# Attributes named like the variables for temporary files, which are ignored.
+tmp_attributes() { # more attributes of the package and the shell
+  rm -rf /tmp/ta && cp -r /work/np /tmp/ta && cd /tmp/ta || return
+  local set="$1 TMP = \"/made/up\"; TMPDIR = \"/made/up\"; TEMP = \"/made/up\"; TEMPDIR = \"/made/up\";"
+  local show='for n in TMP TMPDIR TEMP TEMPDIR; do [ -d "${!n}" ] && echo "$n: a folder" || echo "$n: ${!n}"; done'
+  printf '%s\n' "$show" > show.sh
+  local flake; flake=$(<flake.nix) # the image has no sed
+  flake=${flake/'FOO = "bar baz";'/"$set"}
+  flake=${flake/'default = pkgs.hello;'/"default = pkgs.runCommand \"t\" { $set } \"bash \${./show.sh} > \$out\";"}
+  printf '%s\n' "$flake" > flake.nix
+  git add -A
+  nix build 2>/dev/null && cat result
+  nix develop -c bash show.sh
+}
+case_ np-tmp-attributes /work/np 'tmp_attributes ""'
+case_ np-tmp-attributes-file /work/np 'tmp_attributes "passAsFile = [ \"TMP\" ];"'
+case_ np-tmp-attributes-structured /work/np 'tmp_attributes "__structuredAttrs = true;"'
 case_ np-develop-exit /work/np 'nix develop --command sh -c "exit 5"'
 case_ np-develop-stdin /work/np 'echo "echo FOO=\$FOO HOOKED=\${HOOKED-unset}; exit 7" | nix develop'
 case_ np-print-dev-env-json-keys /work/np 'nix print-dev-env --json > /tmp/e.json; grep -o "\"[A-Za-z_]*\":{\"type\"" /tmp/e.json | sort'
