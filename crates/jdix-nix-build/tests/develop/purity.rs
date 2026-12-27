@@ -94,7 +94,8 @@ fn a_shell_only_has_the_purity_setting_that_it_declares() {
     let [command, hooked, ..] = seen(&plan, &inputs);
     assert_eq!((command, hooked.as_deref()), (None, Some("1")));
 
-    // The same with structured attributes, where setup sees one at the top, too.
+    // The same with structured attributes. One at the top counts as declared, too. That
+    // it reaches the shell is not tested: this setup only exports what is in `env`.
     for (value, at_the_top) in [(None, false), (Some("1"), false), (Some("1"), true)] {
         let root = closure.derivations.get_mut(&drv_path).unwrap();
         let mut attrs = plain.clone();

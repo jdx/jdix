@@ -526,6 +526,8 @@ fn without_private_flags(name: &str, value: String, private: &str) -> String {
     const VARIABLES: [&str; 3] = ["NIX_LDFLAGS", "NIX_CFLAGS_COMPILE", "NIX_CFLAGS_LINK"];
     // Each takes its directory attached or as the next word.
     const FLAGS: [&str; 6] = ["-rpath", "-L", "-I", "-isystem", "-iquote", "-idirafter"];
+    // Each hands the next word to another program.
+    const TAKES: [&str; 4] = ["-Xlinker", "-Xpreprocessor", "-Xassembler", "-Xclang"];
     if !VARIABLES.iter().any(|prefix| name.starts_with(prefix)) || !mentions(&value, private) {
         return value;
     }
@@ -538,27 +540,37 @@ fn without_private_flags(name: &str, value: String, private: &str) -> String {
         .split([' ', '\t', '\n'])
         .filter(|word| !word.is_empty());
     while let Some(word) = words.next() {
+        // Without the word after one of these, it would take the next one.
+        let is_argument = (kept.last()).is_some_and(|before: &String| TAKES.contains(&&**before));
         if FLAGS.contains(&word) {
             let Some(directory) = words.next() else {
                 kept.push(word.to_owned());
                 break;
             };
-            if let Some(directory) = without_private_paths(word, directory, private) {
-                kept.extend([word.to_owned(), directory]);
+            match without_private_paths(word, directory, private) {
+                Some(directory) => kept.extend([word.to_owned(), directory]),
+                None if is_argument => return value,
+                None => {}
             }
             continue;
         }
         let attached = FLAGS.iter().find_map(|flag| {
-            let directory = word.strip_prefix(flag)?;
-            let directory = directory.strip_prefix('=').unwrap_or(directory);
-            directory.starts_with('/').then_some((*flag, directory))
+            let attached = word.strip_prefix(flag)?;
+            let directory = attached.strip_prefix('=');
+            // A list can start with an empty path.
+            let is_list = *flag == "-rpath" && directory.is_some();
+            let directory = directory.unwrap_or(attached);
+            (is_list || directory.starts_with('/')).then_some((*flag, directory))
         });
         match attached {
             None => kept.push(word.to_owned()),
             Some((flag, directory)) => {
                 let before = &word[..word.len() - directory.len()];
-                let directory = without_private_paths(flag, directory, private);
-                kept.extend(directory.map(|directory| format!("{before}{directory}")));
+                match without_private_paths(flag, directory, private) {
+                    Some(directory) => kept.push(format!("{before}{directory}")),
+                    None if is_argument => return value,
+                    None => {}
+                }
             }
         }
     }
@@ -583,8 +595,11 @@ fn without_private_paths(flag: &str, directory: &str, private: &str) -> Option<S
         .split(':')
         .filter(|path| !is_private(path))
         .collect();
-    let any = paths.iter().any(|path| !path.is_empty());
-    any.then(|| paths.join(":"))
+    // An empty path is the current directory.
+    match paths.iter().all(|path| path.is_empty()) {
+        true => (!paths.is_empty()).then(|| ".".to_owned()),
+        false => Some(paths.join(":")),
+    }
 }
 
 /// Whether a value names `private` as a path, alone or in a list. Tokens
@@ -750,6 +765,14 @@ mod tests {
                 ),
                 format!("-rpath {zlib}:/x -rpath={zlib}"),
             ),
+            (
+                "-lz -rpath /build/out: -rpath=:/build/a::/x".to_owned(),
+                "-lz -rpath . -rpath=::/x".to_owned(),
+            ),
+            (
+                format!("-Xlinker -rpath={zlib}:/build/a -L/build/out/lib"),
+                format!("-Xlinker -rpath={zlib}"),
+            ),
         ] {
             for name in ["NIX_LDFLAGS", "NIX_LDFLAGS_FOR_BUILD", "NIX_CFLAGS_COMPILE"] {
                 let env = env(name, &value);
@@ -771,6 +794,8 @@ mod tests {
             r"-Lx -L/build/my\ dir",
             "-Lx -L/build/a:/y",
             "-Lx -rpath /y,/build/a",
+            "-Xlinker -rpath /build/out/lib -Wl,--as-needed",
+            "-Xlinker -L/build/out/lib -Wl,--as-needed",
         ] {
             assert_eq!(
                 env("NIX_LDFLAGS", value).dropped,
