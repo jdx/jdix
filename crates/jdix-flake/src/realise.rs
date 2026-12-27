@@ -3386,12 +3386,14 @@ fn substitute_from(
                 Err(io::ErrorKind::NotFound.into())
             } else {
                 let url = format!("{base}/{key}");
-                http.attempt(&url, retry).and_then(|body| match narinfo {
-                    // Read now, so that another cache is asked if this one breaks off.
-                    true => read_narinfo(key, body),
-                    false => Ok(Box::new(body) as Box<dyn Read>),
-                })
+                http.attempt(&url, retry)
+                    .map(|f| Box::new(f) as Box<dyn Read>)
             };
+            let result = result.and_then(|body| match narinfo {
+                // Read now, so that another cache is asked if this one breaks off.
+                true => read_narinfo(key, body),
+                false => Ok(body),
+            });
             if let Err(err) = &result
                 && !is_missing(err)
             {
