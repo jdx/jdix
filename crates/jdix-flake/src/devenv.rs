@@ -30,7 +30,6 @@ use std::fs;
 use std::io;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Variables the script leaves out, as upstream does: the shell sets them.
@@ -1050,8 +1049,15 @@ fn capture_flake(
             saved.captured
         }
         saved => {
-            let captured = dev_shell_plan(session, &evaluation, &runtime, &fetches)
-                .and_then(|plan| capture_plan(session, &plan, &closure.drv_path, &runtime));
+            let (captured, refused) = jdix_core::checks::watch(|| {
+                dev_shell_plan(session, &evaluation, &runtime, &fetches)
+                    .and_then(|plan| capture_plan(session, &plan, &closure.drv_path, &runtime))
+            });
+            // It counts, whatever the attempt stopped at.
+            let captured = captured.map_err(|err| match &refused {
+                Some(first) => err.after(&jdix_nix_build::printable_text(first)),
+                None => err,
+            });
             match (captured, saved) {
                 (Ok(captured), _) => captured,
                 // The shell of an earlier version still works, for example
@@ -1196,15 +1202,7 @@ fn dev_shell_plan(
             session.report.debug(&format!(
                 "building the development shell's inputs: {substitution}"
             ));
-            let refused = AtomicBool::new(false);
-            let received = session.received();
-            let plan = local_plan(session, evaluation, runtime, fetches, &refused).map_err(|err| {
-                let doubtful = err.unsupported && session.received() != received;
-                Failure {
-                    harmless: err.harmless && !doubtful && !refused.load(Ordering::Relaxed),
-                    ..err
-                }
-            });
+            let plan = local_plan(session, evaluation, runtime, fetches);
             match substitution.harmless {
                 true => plan,
                 // Whatever stopped the builds, this comes first.
@@ -1214,7 +1212,6 @@ fn dev_shell_plan(
                         text => Error::msg(format!("{text}; building instead: {failure}")),
                     },
                     harmless: false,
-                    unsupported: false,
                 }),
             }
         }
@@ -1331,13 +1328,11 @@ fn sort_out_downloads(work: &Path, closure: &FlakeClosure) -> io::Result<()> {
     Ok(())
 }
 
-/// Sets `refused` if a cache has something else for a fixed output than is pinned.
 fn local_plan(
     session: &Session,
     evaluation: &Evaluation,
     runtime: &Runtime,
     fetches: &jdix_nix_build::LockedFetches<'_, crate::realise::Send>,
-    refused: &AtomicBool,
 ) -> std::result::Result<DevShellPlan, Failure> {
     let snapshot = &evaluation.flake.snapshot;
     let closure = &evaluation.resolved.closure;
@@ -1384,7 +1379,6 @@ fn local_plan(
         .with_inputs(inputs)
         .with_fetches(fetches)
         .with_signed_store(&runtime.store)
-        .with_refusal_flag(refused)
         .with_earlier_builds(&earlier);
     if let Some(cores) = session.settings.cores {
         options = options.with_cores(cores);
@@ -1473,12 +1467,10 @@ fn capture_environment(
     let (root, report) = (&session.root, &*session.report);
     let shared = crate::share::try_relocate(runtime, root, report, shell, &prefix.dir, false)?;
     match &shared {
-        Ok((shared, own)) => env.relocate_beside(own, shared)?,
-        Err(refused) => (plan.relocate_inputs(&prefix.path(), &prefix.path()))
-            .and_then(|relocated| env.relocate(&relocated))
-            .map_err(|err| refused.before(err.into()))?,
+        Some((shared, own)) => env.relocate_beside(own, shared)?,
+        None => env.relocate(&plan.relocate_inputs(&prefix.path(), &prefix.path())?)?,
     }
-    Ok((env, prefix, shared.is_ok()))
+    Ok((env, prefix, shared.is_some()))
 }
 
 /// Seatbelt can't show the inputs at another path, so setup already runs over
@@ -1497,7 +1489,7 @@ fn capture_environment(
     let scratch = prefix.dir.join("b");
     crate::fs::make_private(&scratch)?;
     let env = match &shared {
-        Ok((shared, own)) => {
+        Some((shared, own)) => {
             let mut env = plan.environment_beside_trusted(shared, own, root, &scratch)?;
             // Programs must not take the root for the store directory. jdix 1.7
             // knows only a prefix as such a value, so the capture says so itself.
@@ -1509,11 +1501,10 @@ fn capture_environment(
             }
             env
         }
-        Err(refused) => (plan.environment_reused_trusted(&prefix.path(), &scratch))
-            .map_err(|err| refused.before(err.into()))?,
+        None => plan.environment_reused_trusted(&prefix.path(), &scratch)?,
     };
     crate::realise::remove_tree(&scratch)?;
-    Ok((env, prefix, shared.is_ok()))
+    Ok((env, prefix, shared.is_some()))
 }
 
 /// The directory setup ran in, which holds the shell's outputs: always

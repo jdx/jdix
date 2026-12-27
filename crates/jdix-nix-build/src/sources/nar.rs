@@ -122,7 +122,10 @@ impl<'a> SourceNar<'a> {
             _ => self.install(store, path, present),
         };
         match installed {
-            Err(_) if !present && remove_damaged(store, path)? => self.install(store, path, false),
+            Err(err) if !present && remove_damaged(store, path)? => {
+                jdix_core::checks::judge(path, &err);
+                self.install(store, path, false)
+            }
             installed => installed,
         }
     }

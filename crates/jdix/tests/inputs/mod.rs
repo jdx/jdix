@@ -78,7 +78,8 @@ pub type Requests = Arc<Mutex<Vec<String>>>;
 /// Like [serve] for any `hosts`, also returning what was asked for. A file that
 /// starts with `location: ` is a redirect. One that starts with `status: ` is an error
 /// with this status, which can be tried again at once. After `once: `, only the first
-/// answer is a 503, and the others have the rest.
+/// answer is a 503, and the others have the rest. `after: ` is a 404 that waits until
+/// the path behind it was asked for.
 ///
 /// The URL has a password of its own. A `jdix` that outlives its test can still
 /// ask the port of its old proxy, which another test may have by then. So a
@@ -118,6 +119,7 @@ pub fn serve_as(
         .with_single_cert(vec![cert], private)
         .unwrap();
     let config = Arc::new(config);
+    let files = Arc::new(files);
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     std::thread::spawn(move || {
@@ -135,7 +137,11 @@ pub fn serve_as(
                 continue;
             }
             let conn = rustls::ServerConnection::new(config.clone()).unwrap();
-            let _ = answer(rustls::StreamOwned::new(conn, tcp), &files, &log);
+            let (files, log) = (files.clone(), log.clone());
+            // One can wait for another.
+            std::thread::spawn(move || {
+                let _ = answer(rustls::StreamOwned::new(conn, tcp), &files, &log);
+            });
         }
     });
     (format!("http://{user}@127.0.0.1:{port}"), requests)
@@ -190,6 +196,16 @@ fn answer(
             None => body,
         });
     let (status, body) = match file {
+        Some(body) if body.starts_with(b"after: ") => {
+            let other = String::from_utf8_lossy(&body[7..]);
+            let started = std::time::Instant::now();
+            while !log.lock().unwrap().iter().any(|asked| *asked == other)
+                && started.elapsed().as_secs() < 20
+            {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            (404, &b""[..])
+        }
         Some(body) if body.starts_with(b"location: ") => {
             let line = String::from_utf8_lossy(body);
             write!(

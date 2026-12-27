@@ -81,7 +81,6 @@ impl ClosurePlan {
                 present: false,
                 earlier: None,
                 restoring: None,
-                refusal: None,
             },
             fetch,
         )
@@ -176,7 +175,6 @@ impl LocalFlake {
                 present: options.present,
                 earlier: options.earlier,
                 restoring: None,
-                refusal: options.refusal,
             },
             fetch,
         )
@@ -262,7 +260,6 @@ pub(super) fn stage_with_transport<'a, T: CacheTransport>(
     let mut cache = Cache {
         expected: super::pins::Expected::new(closure, None),
         refused: BTreeMap::new(),
-        refusal: None,
         client,
         store,
         signed_store: store,

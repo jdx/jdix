@@ -68,10 +68,13 @@ impl Narinfos {
         let path = self.dir.join(key);
         let checked = match read_file(&path) {
             Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(err) => Err(damaged(&path, err)),
+            Err(err) => Err(unusable(&path, err)),
             Ok(text) => match client.check_narinfo(key, &text) {
                 Ok(object) => Ok((object, text)),
-                Err(err) => Err(damaged(&path, err)),
+                Err(err) => {
+                    let err = io::Error::new(io::ErrorKind::InvalidData, err.to_string());
+                    Err(unusable(&path, err))
+                }
             },
         };
         match checked {
@@ -84,7 +87,8 @@ impl Narinfos {
         }
     }
 
-    /// Check those of the `objects` that are in the store and have a kept narinfo.
+    /// Check those of the `objects` that are in the store and have a kept narinfo. One that
+    /// can't be read is an error, too, as nothing is known about its object then.
     pub(crate) fn check(&self, client: &Client, objects: &[String]) -> Result<()> {
         for object in objects.iter().filter(|object| self.has(object)) {
             let Some(key) = crate::realise::narinfo_key(object) else {
@@ -95,13 +99,20 @@ impl Narinfos {
             };
             let store = self.store.canonicalize()?;
             match Present::new(&store).narinfo(client, &key, &text) {
-                Err(err) if err.kind() != io::ErrorKind::NotFound => {
-                    return Err(crate::Error::msg(format!(
-                        "{object} was damaged ({err}) in {}",
-                        self.store.display()
-                    )));
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    // As [crate::realise] takes an install's error.
+                    let what = match err.kind() {
+                        io::ErrorKind::InvalidData | io::ErrorKind::PermissionDenied => {
+                            "was damaged"
+                        }
+                        _ => "can't be checked",
+                    };
+                    let store = self.store.display();
+                    let message = format!("{object} {what} ({err}) in {store}");
+                    return Err(crate::Error::msg(message));
                 }
-                _ => {}
+                Ok(_) => {}
             }
         }
         Ok(())
@@ -245,26 +256,32 @@ fn read_file(path: &Path) -> io::Result<String> {
     let file = File::options()
         .read(true)
         .custom_flags(flags.bits() as i32)
-        .open(path)?;
+        .open(path);
+    let file = file.map_err(|err| match rustix::io::Errno::from_io_error(&err) {
+        // jdix writes no link.
+        Some(rustix::io::Errno::LOOP) => io::Error::new(io::ErrorKind::InvalidData, err),
+        _ => err,
+    })?;
     if !file.metadata()?.is_file() {
-        return Err(io::Error::other("not a file"));
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "not a file"));
     }
     let mut text = String::new();
     file.take(MAX_NARINFO_SIZE + 1).read_to_string(&mut text)?;
     if text.len() as u64 > MAX_NARINFO_SIZE {
-        return Err(io::Error::other("too large"));
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "too large"));
     }
     Ok(text)
 }
 
-fn damaged(path: &Path, err: impl std::fmt::Display) -> io::Error {
-    io::Error::new(
-        io::ErrorKind::InvalidData,
-        format!(
-            "the signed metadata kept in {} is damaged ({err}); run this once without --offline to get it again",
-            path.display()
-        ),
-    )
+/// A file that is damaged, or that can't be read, perhaps only now.
+fn unusable(path: &Path, err: io::Error) -> io::Error {
+    let what = match err.kind() {
+        io::ErrorKind::InvalidData => "is damaged",
+        _ => "can't be read",
+    };
+    let path = path.display();
+    let message = format!("the signed metadata kept in {path} {what} ({err})");
+    io::Error::new(err.kind(), message)
 }
 
 /// `new` with the signatures of `kept` too, if both are for the same contents.
@@ -456,6 +473,14 @@ mod tests {
         fs::remove_dir(narinfos.store.join(format!("{hash}-new"))).unwrap();
         assert_eq!(narinfos.read(&client, &key).unwrap(), None);
         assert_eq!(narinfos.read(&client, "../x.narinfo").unwrap(), None);
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_read_now_is_not_called_damaged() {
+        let busy = io::Error::from(rustix::io::Errno::MFILE);
+        let err = unusable(Path::new("/x.narinfo"), busy).to_string();
+        assert!(err.contains("/x.narinfo can't be read"), "{err}");
+        assert!(!err.contains("damaged"), "{err}");
     }
 
     #[test]

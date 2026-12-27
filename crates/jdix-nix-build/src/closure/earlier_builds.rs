@@ -61,6 +61,7 @@ impl EarlierBuilds {
                 Ok(()) => true,
                 Err(Unverified::Unsupported) => false,
                 Err(Unverified::Damaged) => {
+                    jdix_core::checks::refused(format_args!("{} was altered", path.display()));
                     damaged.push(path.to_path_buf());
                     false
                 }

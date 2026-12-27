@@ -263,7 +263,7 @@ pub(super) fn source_error(label: &str, err: ReadNarError) -> Failure {
 
 /// The failure of an entry that is damaged.
 pub(super) fn damage(label: &str, err: &io::Error) -> Failure {
-    Failure::damaged(BuildError::Invalid(format!(
-        "cached source node {label:?}: {err}"
-    )))
+    let message = format!("cached source node {label:?}: {err}");
+    jdix_core::checks::refused(&message);
+    Failure::damaged(BuildError::Invalid(message))
 }

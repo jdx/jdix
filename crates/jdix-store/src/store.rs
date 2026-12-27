@@ -6,6 +6,7 @@ use crate::{
     derivation::FixedHash,
     metadata::{MAX_CLOSURE_SIZE, MAX_NAR_SIZE, PREFIX, transfer_limit},
 };
+use jdix_core::checks;
 use jdix_core::progress::Task;
 use rustix::fs::fsync;
 use sha2::{Digest, Sha256, Sha512};
@@ -733,10 +734,7 @@ impl Client {
         }
         let object = self
             .parse(store_path, &text)
-            .map_err(|reason| Error::Metadata {
-                path: store_path.to_owned(),
-                reason,
-            })?;
+            .map_err(|reason| crate::wrong(store_path, reason))?;
         replace_object(&store, name, &object, self.tree_check(), &mut fetch).map_err(local)
     }
 }
@@ -2694,6 +2692,16 @@ fn check_existing(
     links: &nar::Links,
     linked: &Linked,
 ) -> io::Result<Option<Publication>> {
+    check_there(object, path, links, linked)
+        .inspect_err(|err| checks::judge(&object.store_path, err))
+}
+
+fn check_there(
+    object: &Object,
+    path: &Path,
+    links: &nar::Links,
+    linked: &Linked,
+) -> io::Result<Option<Publication>> {
     let basename = path
         .file_name()
         .and_then(|name| name.to_str())
@@ -2730,9 +2738,19 @@ fn stage_one<R: Read>(
     budget: &TransferBudget,
     batched: bool,
 ) -> io::Result<Staged> {
-    let open = || open_verified(object, links.store, fetch, budget);
+    // Nothing was received then, which says nothing about it.
+    let mut unsent = false;
+    let mut fetch = |key: &str| fetch(key).inspect_err(|_| unsent = true);
+    let open = || open_verified(object, links.store, &mut fetch, budget);
     let expected = (object.nar_size, object.nar_hash.as_str());
-    stage_archive(links, basename, expected, batched, open)
+    let staged = stage_archive(links, basename, expected, batched, open);
+    // Here, as other objects are staged at the same time and one that can't be had can
+    // come first.
+    staged.inspect_err(|err| {
+        if !unsent {
+            checks::judge(&object.store_path, err);
+        }
+    })
 }
 
 /// Extract, seal and verify an object for the store name `basename`.

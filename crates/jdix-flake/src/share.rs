@@ -57,16 +57,6 @@ pub(crate) enum Refused {
     Failed(Failure),
 }
 
-impl Refused {
-    /// `failure` of what was done instead. A failed check here comes first.
-    pub(crate) fn before(&self, failure: Failure) -> Failure {
-        match self {
-            Self::Failed(first) if !first.harmless => failure.after(first),
-            _ => failure,
-        }
-    }
-}
-
 impl std::fmt::Display for Refused {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -240,8 +230,8 @@ impl Sharing for DevShellPlan {
     }
 }
 
-/// [relocate], or why `package` needs a prefix with everything, which is then empty
-/// again. `what` it is, for the message.
+/// [relocate], or None if `package` needs a prefix with everything, which is then
+/// empty again. `what` it is, for the message.
 pub(crate) fn try_relocate(
     runtime: &Runtime,
     root: &Path,
@@ -249,17 +239,22 @@ pub(crate) fn try_relocate(
     (what, package): (&str, &dyn Sharing),
     dir: &Path,
     every_byte: bool,
-) -> std::result::Result<std::result::Result<(SharedObjects, Report), Refused>, Failure> {
+) -> std::result::Result<Option<(SharedObjects, Report)>, Failure> {
     match relocate(runtime, root, package, dir, every_byte) {
-        Ok(relocated) => Ok(Ok(relocated)),
+        Ok(relocated) => Ok(Some(relocated)),
         Err(err) => {
             let said = format!("not sharing the dependencies of this {what}: {err}");
             match &err {
                 Refused::Unsupported(_) => report.debug(&said),
-                Refused::Failed(_) => report.warn(&said),
+                Refused::Failed(failure) => {
+                    if !failure.harmless {
+                        jdix_core::checks::refused(&said);
+                    }
+                    report.warn(&said);
+                }
             }
             abandon(dir)?;
-            Ok(Err(err))
+            Ok(None)
         }
     }
 }

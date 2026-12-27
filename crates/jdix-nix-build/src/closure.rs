@@ -11,6 +11,7 @@ use crate::sources::SourceNar;
 use crate::{BuildError, BuildGraph, Input, LocalObject, MaxJobs, PublicGoProxy, StoreInputs};
 use BuildError::{Invalid, Unsupported};
 use execute::Realization;
+use jdix_core::checks;
 use jdix_nix_eval::verified::FlakeClosure;
 use jdix_store::{
     Client, InstalledSource, VerifiedObjects, derivation::FixedHash, source::LargeSource,
@@ -23,7 +24,6 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{self, Cursor, Read};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
 
 mod develop;
@@ -146,8 +146,6 @@ pub(crate) struct LocalInputs<'a> {
     pub(crate) earlier: Option<&'a EarlierBuilds>,
     /// See [PlanOptions::with_checked_objects]. None for a build.
     pub(crate) restoring: Option<&'a CheckedObjects>,
-    /// See [PlanOptions::with_refusal_flag].
-    pub(crate) refusal: Option<&'a AtomicBool>,
 }
 
 impl<'a> FixedOutputNars<'a> {
@@ -334,7 +332,6 @@ impl ClosurePlan {
                 present: false,
                 earlier: None,
                 restoring: None,
-                refusal: None,
             },
             fetch,
         )
@@ -381,7 +378,6 @@ impl ClosurePlan {
             present,
             earlier,
             restoring,
-            refusal,
         } = inputs;
         for path in sources.keys() {
             if !closure.sources.contains(path)
@@ -450,7 +446,6 @@ impl ClosurePlan {
         let mut cache = Cache {
             expected,
             refused: BTreeMap::new(),
-            refusal,
             client: &client,
             store,
             signed_store: signed_store.unwrap_or(store),
@@ -2034,8 +2029,6 @@ struct Cache<'a, T> {
     expected: pins::Expected,
     /// See [ClosurePlan::refused_from_cache].
     refused: BTreeMap<String, String>,
-    /// Set as soon as anything is refused.
-    refusal: Option<&'a AtomicBool>,
     client: &'a Client,
     /// Holds the sources and texts that no cache signed.
     store: &'a Path,
@@ -2305,9 +2298,7 @@ impl<T: CacheTransport> Cache<'_, T> {
     }
 
     fn refuse(&mut self, path: String, reason: String) {
-        if let Some(refusal) = self.refusal {
-            refusal.store(true, Ordering::Relaxed);
-        }
+        checks::refused(format_args!("{path}: {reason}"));
         self.refused.insert(path, reason);
     }
 
@@ -2845,7 +2836,6 @@ mod tests {
             objects: BTreeMap::new(),
             expected: pins::Expected::default(),
             refused: BTreeMap::new(),
-            refusal: None,
             verified: VerifiedObjects::default(),
             inputs: None,
         };
@@ -2902,7 +2892,6 @@ mod tests {
             objects: BTreeMap::new(),
             expected: pins::Expected::default(),
             refused: BTreeMap::new(),
-            refusal: None,
             verified: VerifiedObjects::default(),
             inputs: None,
         };

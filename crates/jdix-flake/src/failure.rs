@@ -13,9 +13,6 @@ pub(crate) struct Failure {
     /// space, this version refuses the package, or a build failed. What can't be told
     /// apart from a failed check is not one of these.
     pub(crate) harmless: bool,
-    /// [Self::harmless] only if what this version has no support for isn't something
-    /// that was just downloaded: nobody knows then whether it was the right thing.
-    pub(crate) unsupported: bool,
 }
 
 impl Failure {
@@ -24,7 +21,6 @@ impl Failure {
         Self {
             error,
             harmless: true,
-            unsupported: false,
         }
     }
 
@@ -39,7 +35,7 @@ impl Failure {
     /// This failure after the failed check `first`, which decides.
     pub(crate) fn after(self, first: &dyn fmt::Display) -> Self {
         let error = match first.to_string() {
-            first if first == self.error.to_string() => self.error,
+            first if self.error.to_string().contains(&first) => self.error,
             first => Error::msg(format!("{first}; then: {}", self.error)),
         };
         error.into()
@@ -58,7 +54,6 @@ impl From<Error> for Failure {
         Self {
             error,
             harmless: false,
-            unsupported: false,
         }
     }
 }
@@ -79,7 +74,6 @@ impl From<BuildError> for Failure {
     fn from(err: BuildError) -> Self {
         Self {
             harmless: is_harmless_build(&err),
-            unsupported: is_unsupported(&err),
             error: err.into(),
         }
     }
@@ -90,7 +84,6 @@ impl From<InputError> for Failure {
         Self {
             error: err.error,
             harmless: err.harmless,
-            unsupported: false,
         }
     }
 }
@@ -104,9 +97,7 @@ pub(crate) fn is_harmless_build(err: &BuildError) -> bool {
         }
         BuildError::Cache(jdix_store::Error::Store { source, .. }) => is_harmless(source),
         BuildError::Io(source) => is_harmless(source) || source.kind() == ErrorKind::Unsupported,
-        // Whoever asks for a plan also has to look at [PlanOptions::with_refusal_flag].
-        //
-        // [PlanOptions::with_refusal_flag]: jdix_nix_build::PlanOptions::with_refusal_flag
+        // Unless [jdix_core::checks] has something, such as a wrong output in a cache.
         BuildError::Unsupported(_)
         | BuildError::Failed(_)
         | BuildError::Reference { .. }
@@ -194,24 +185,5 @@ mod tests {
         }));
         assert!(!harmless(BuildError::Invalid("offline".into())));
         assert!(!Failure::from(Error::msg("offline")).harmless);
-    }
-
-    #[test]
-    fn why_nothing_is_shared_counts_if_it_was_a_failed_check() {
-        use crate::share::Refused;
-        let full = || Failure::from(io::Error::from(ErrorKind::StorageFull));
-        let wrong = Refused::from(io::Error::new(ErrorKind::InvalidData, "a wrong hash"));
-        let failure = wrong.before(full());
-        assert!(!failure.harmless);
-        let text = failure.to_string();
-        assert!(text.contains("a wrong hash; then: "), "{text}");
-        for refused in [
-            Refused::from(full()),
-            io::Error::from(ErrorKind::Unsupported).into(),
-        ] {
-            let failure = refused.before(full());
-            assert!(failure.harmless);
-            assert_eq!(failure.to_string(), full().to_string());
-        }
     }
 }

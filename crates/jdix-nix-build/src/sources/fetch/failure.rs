@@ -71,6 +71,8 @@ impl Failure {
         if jdix_store::source::SpoolError::is_in(err) {
             return io::Error::new(err.kind(), message).into();
         }
+        let what = message.strip_suffix(&format!(": {err}"));
+        jdix_core::checks::judge(what.unwrap_or(&message), err);
         let error = match err.kind() {
             io::ErrorKind::Unsupported => BuildError::Unsupported(message),
             _ => BuildError::Invalid(message),

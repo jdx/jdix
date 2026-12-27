@@ -572,6 +572,73 @@ fn a_failed_check_never_opens_a_shell_of_an_earlier_version() {
     }
 }
 
+/// Several objects are downloaded at the same time. One that is only missing can come
+/// first, but it doesn't hide that another one is wrong.
+#[test]
+fn a_missing_download_does_not_hide_a_wrong_one() {
+    for (missing, wrong, no_build) in [("lib", "tool", false), ("bashenv", "lib", true)] {
+        let Some(fx) = fixture() else { return };
+        let tool = env(&fx, "dev").tool;
+        make_earlier(&fx, "dev");
+        let drv = fx.eval_raw(".#dev.drvPath");
+        let runtime = Runtime::open(&fx.root, &format!("devenv-v2:{drv}")).unwrap();
+        assert!(runtime.remove_for(&format!("devshell:{drv}")).unwrap());
+        drop(runtime);
+        jdix_relocate::remove_tree(&fx.root.join("runtime/store")).unwrap();
+        let archive = |name: &str| {
+            let hash = &fx.out_path(name)["/nix/store/".len()..][..32];
+            let narinfo = fx.cache.join(format!("{hash}.narinfo"));
+            let narinfo = text(&narinfo);
+            let url = narinfo.lines().find_map(|line| line.strip_prefix("URL: "));
+            url.unwrap().to_owned()
+        };
+        let (missing, wrong) = (archive(missing), archive(wrong));
+        let open = |altered: bool| {
+            let mut files = std::collections::BTreeMap::new();
+            for dir in ["", "nar"] {
+                for entry in fs::read_dir(fx.cache.join(dir)).unwrap() {
+                    let path = entry.unwrap().path();
+                    if path.is_file() {
+                        let name = path.strip_prefix(&fx.cache).unwrap().display();
+                        files.insert(format!("/{name}"), fs::read(&path).unwrap());
+                    }
+                }
+            }
+            // Its answer comes only when the other one was asked for, too.
+            let after = format!("after: /{wrong}").into_bytes();
+            files.insert(format!("/{missing}"), after).unwrap();
+            if altered {
+                let nar = files.get_mut(&format!("/{wrong}")).unwrap();
+                *nar.last_mut().unwrap() ^= 1;
+            }
+            let ca = fx.base.join("ca.pem");
+            let proxy = crate::inputs::serve_as(&["cache.example"], files, &ca).0;
+            let mut open = env_command(&fx, "dev");
+            open.env("SSL_CERT_FILE", &ca).env("https_proxy", proxy);
+            let given = open.get_envs().find(|(name, _)| *name == "NIX_CONFIG");
+            let given = given.unwrap().1.unwrap().to_str().unwrap();
+            let mut config = format!("{given}substituters = https://cache.example\n");
+            if no_build {
+                config.push_str("max-jobs = 0\n");
+            }
+            open.env("NIX_CONFIG", config).output().unwrap()
+        };
+        for _ in 0..2 {
+            let out = open(true);
+            let err = stderr(&out);
+            assert!(!out.status.success(), "{err}");
+            assert!(stdout(&out).is_empty());
+            assert!(!err.contains("earlier jdix"), "{err}");
+            assert!(err.contains("SHA-256 mismatch"), "{err}");
+        }
+        // Nothing is wrong with one that is only missing.
+        let out = open(false);
+        assert_eq!(env_of(&out).tool, tool);
+        let warning = "could not relocate this development shell again";
+        assert!(stderr(&out).contains(warning), "{}", stderr(&out));
+    }
+}
+
 /// The plan of a shell with something to build doesn't stop at the wrong output itself,
 /// but at having no other way to get it.
 #[test]
@@ -642,6 +709,27 @@ fn a_wrong_download_never_opens_a_shell_with_a_local_build() {
     let good = crate::inputs::archive(&[("a", "a")]);
     let tool = env_of(&open(Some(good.clone()))).tool;
     make_earlier(&fx, "own");
+    // The download of the earlier build could be used again, but it isn't as it was.
+    jdix_relocate::remove_tree(&fx.root.join("runtime/store")).unwrap();
+    let mut dirs = vec![fx.root.join("local")];
+    let mut altered = 0;
+    while let Some(dir) = dirs.pop() {
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.to_str().unwrap().ends_with("-source") {
+                write_sealed(&path.join("a"), "b");
+                altered += 1;
+            } else if path.is_dir() && !path.is_symlink() {
+                dirs.push(path);
+            }
+        }
+    }
+    assert!(altered > 0);
+    let out = open(None);
+    let err = stderr(&out);
+    assert!(!out.status.success(), "{err}");
+    assert!(err.contains("was altered; then: "), "{err}");
+    assert!(!err.contains("earlier jdix"), "{err}");
     for path in ["runtime/store", "local"] {
         jdix_relocate::remove_tree(&fx.root.join(path)).unwrap();
     }

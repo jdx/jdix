@@ -48,6 +48,7 @@ pub use store::{
 };
 
 use ed25519_dalek::VerifyingKey;
+use jdix_core::checks;
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::io::{self, Read};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -294,7 +295,10 @@ fn resolve_caches<R: Read>(
         response
             .take(MAX_INFO + 1)
             .read_to_string(&mut text)
-            .map_err(|source| Error::Fetch { key, source })?;
+            .map_err(|source| unread(key, source))?;
+        if text.len() as u64 > MAX_INFO {
+            checks::refused(format_args!("{path}: narinfo is too large"));
+        }
         metadata_size += text.len();
         if text.len() as u64 > MAX_INFO || metadata_size > MAX_METADATA_SIZE {
             return Err(Error::Limit);
@@ -302,7 +306,7 @@ fn resolve_caches<R: Read>(
         let object = caches[cache]
             .client
             .parse(&path, &text)
-            .map_err(|reason| Error::Metadata { path, reason })?;
+            .map_err(|reason| wrong(&path, reason))?;
         file_size += object.file_size;
         nar_size += object.nar_size;
         let limit = metadata::MAX_CLOSURE_SIZE;
@@ -352,7 +356,8 @@ fn open_narinfo_shared<R>(
 
 struct FetchedNarinfo {
     cache_index: usize,
-    text: String,
+    size: usize,
+    object: Result<Object, Error>,
 }
 
 type NarinfoOutcome = Result<Option<FetchedNarinfo>, Error>;
@@ -375,13 +380,19 @@ fn fetch_narinfo_shared<R: Read>(
     response
         .take(MAX_INFO + 1)
         .read_to_string(&mut text)
-        .map_err(|source| Error::Fetch { key, source })?;
+        .map_err(|source| unread(key, source))?;
     if text.len() as u64 > MAX_INFO {
+        checks::refused(format_args!("{path}: narinfo is too large"));
         return Err(Error::Limit);
     }
+    // Here, so that a wrong one counts even if another one is missing.
+    let object = (caches[cache].client)
+        .parse(path, &text)
+        .map_err(|reason| wrong(path, reason));
     Ok(Some(FetchedNarinfo {
         cache_index: cache,
-        text,
+        size: text.len(),
+        object,
     }))
 }
 
@@ -394,9 +405,8 @@ struct ClosureState {
     nar_size: u64,
 }
 
-fn process_narinfo<R>(
+fn process_narinfo(
     roots: &[&str],
-    caches: &[SharedCacheSource<'_, R>],
     path: String,
     outcome: NarinfoOutcome,
     state: &mut ClosureState,
@@ -409,17 +419,17 @@ fn process_narinfo<R>(
             Err(missing_narinfo(format!("{hash}.narinfo")))
         };
     };
-    let FetchedNarinfo { cache_index, text } = fetched;
+    let FetchedNarinfo {
+        cache_index,
+        size,
+        object,
+    } = fetched;
     state.metadata_size = state
         .metadata_size
-        .checked_add(text.len())
+        .checked_add(size)
         .filter(|&total| total <= MAX_METADATA_SIZE)
         .ok_or(Error::Limit)?;
-    let object = caches[cache_index]
-        .client
-        .parse(&path, &text)
-        .map_err(|reason| Error::Metadata { path, reason })?;
-    drop(text);
+    let object = object?;
     state.file_size += object.file_size;
     state.nar_size += object.nar_size;
     let limit = metadata::MAX_CLOSURE_SIZE;
@@ -494,7 +504,7 @@ fn resolve_caches_concurrent<R: Read>(
         if workers <= 1 {
             for path in batch {
                 let outcome = fetch_narinfo_shared(&path, caches);
-                if !process_narinfo(roots, caches, path, outcome, &mut state)? {
+                if !process_narinfo(roots, path, outcome, &mut state)? {
                     return Ok(None);
                 }
             }
@@ -567,7 +577,7 @@ fn resolve_caches_concurrent<R: Read>(
             if helpers.is_empty() {
                 for path in &batch {
                     let outcome = fetch_narinfo_shared(path, caches);
-                    match process_narinfo(roots, caches, path.clone(), outcome, &mut state) {
+                    match process_narinfo(roots, path.clone(), outcome, &mut state) {
                         Ok(true) => {}
                         Ok(false) => {
                             early = Some(Ok(None));
@@ -603,13 +613,7 @@ fn resolve_caches_concurrent<R: Read>(
                     }
                     pending.insert(idx, outcome);
                     while let Some(outcome) = pending.remove(&commit) {
-                        match process_narinfo(
-                            roots,
-                            caches,
-                            batch[commit].clone(),
-                            outcome,
-                            &mut state,
-                        ) {
+                        match process_narinfo(roots, batch[commit].clone(), outcome, &mut state) {
                             Ok(true) => commit += 1,
                             Ok(false) => {
                                 early = Some(Ok(None));
@@ -652,6 +656,21 @@ fn resolve_caches_concurrent<R: Read>(
         }
     }
     Ok(Some(state.objects))
+}
+
+/// A narinfo that no trusted key signed, or that has something wrong in it.
+fn wrong(path: &str, reason: &'static str) -> Error {
+    checks::refused(format_args!("{path}: {reason}"));
+    Error::Metadata {
+        path: path.to_owned(),
+        reason,
+    }
+}
+
+/// Reading what a cache answered for `key` failed.
+fn unread(key: String, source: io::Error) -> Error {
+    checks::judge(&key, &source);
+    Error::Fetch { key, source }
 }
 
 fn missing_narinfo(key: String) -> Error {

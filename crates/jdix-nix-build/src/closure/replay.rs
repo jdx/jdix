@@ -715,7 +715,6 @@ impl RecordedPlan {
                 present: options.present,
                 earlier: options.earlier,
                 restoring: options.restoring,
-                refusal: options.refusal,
             },
             transport,
         )?;
@@ -1328,7 +1327,6 @@ impl LocalBuildReceipt {
             earlier: None,
             checked: None,
             restoring: options.checked.filter(|_| !options.present),
-            refusal: options.refusal,
             #[cfg(target_os = "linux")]
             go_vendors: &[],
         };

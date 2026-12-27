@@ -57,7 +57,6 @@ impl LocalFlake {
                 present: options.present,
                 earlier: options.earlier,
                 restoring: None,
-                refusal: options.refusal,
             },
             fetch,
         )

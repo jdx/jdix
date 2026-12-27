@@ -39,8 +39,8 @@ use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 /// The transport for locked inputs: HTTPS responses streamed as they arrive.
@@ -112,8 +112,6 @@ pub struct Session {
     said_waiting: Cell<bool>,
     // Caches that failed for a fixed output that was asked for itself.
     pub(crate) failing: Failing,
-    // How many downloads of [Session::sender] have started to arrive.
-    received: Arc<AtomicUsize>,
 }
 
 /// What a session reads only once.
@@ -355,7 +353,6 @@ impl Session {
             kept: None,
             collects_old_builds: false,
             said_waiting: Cell::new(false),
-            received: Arc::default(),
             failing: Failing::default(),
             settings,
             report,
@@ -408,10 +405,8 @@ impl Session {
             }
             None => http.send_retrying(request.url, headers, request.body),
         };
-        let received = self.received.clone();
         Box::new(move |request: &Request<'_>| {
             let answered = |body: jdix_http::Body| {
-                received.fetch_add(1, Ordering::Relaxed);
                 if let Some(slot) = request.final_url {
                     let _ = slot.set(body.url().to_owned());
                 }
@@ -431,11 +426,6 @@ impl Session {
             }
             send(request, request.headers).map(answered)
         })
-    }
-
-    /// How many downloads there were: whether one was received since an earlier call.
-    pub(crate) fn received(&self) -> usize {
-        self.received.load(Ordering::Relaxed)
     }
 
     /// Snapshot a local flake (or fetch a remote flake) and fetch its locked inputs.
@@ -2701,25 +2691,21 @@ impl Session {
         store: &Path,
         mut install: impl FnMut() -> std::result::Result<T, jdix_nix_build::BuildError>,
     ) -> std::result::Result<T, Failure> {
-        let mut found: Vec<Damaged> = Vec::new();
+        let mut repaired = BTreeSet::new();
         loop {
             let err = match install() {
                 Err(err) => err,
-                Ok(installed) => return Ok(installed),
+                result => return result.map_err(Failure::from),
             };
-            let known = |object: &Damaged| found.iter().any(|known| known.path == object.path);
             let object = damaged_object(store, &err);
-            let Some(object) = object.filter(|object| !known(object)) else {
-                let failure = Failure::from(err);
-                // It was altered, whatever the last try stopped at.
-                return Err(match found.first() {
-                    Some(first) => failure.after(first),
-                    None => failure,
-                });
+            let Some(object) = object.filter(|object| !repaired.contains(&object.path)) else {
+                return Err(err.into());
             };
+            // It was altered, whatever the last try stops at.
+            jdix_core::checks::refused(&object);
             // If no cache lists it any more, the next try finds that out, too.
             self.replace(store, &object)?;
-            found.push(object);
+            repaired.insert(object.path);
         }
     }
 
@@ -2805,9 +2791,10 @@ impl Session {
         }
         let package = ("build", package as &dyn crate::share::Sharing);
         let report = &*self.report;
-        let shared =
-            crate::share::try_relocate(runtime, &self.root, report, package, dir, every_byte)?;
-        Ok(shared.ok())
+        let root = &self.root;
+        Ok(crate::share::try_relocate(
+            runtime, root, report, package, dir, every_byte,
+        )?)
     }
 
     /// The name of the directory in `<root>/local` for a build.
@@ -3173,7 +3160,11 @@ fn report_kept(kept: Result<()>, report: &dyn Reporter) {
 
 /// The narinfo kept for `key`, or the answer of a cache that has none.
 fn kept_narinfo(narinfos: &Narinfos, client: &Client, key: &str) -> io::Result<Box<dyn Read>> {
-    match narinfos.read(client, key)? {
+    let read = narinfos.read(client, key).map_err(|err| {
+        let message = format!("{err}; run this once without --offline to get it again");
+        io::Error::new(err.kind(), message)
+    });
+    match read? {
         Some(text) => Ok(Box::new(io::Cursor::new(text))),
         None => Err(io::ErrorKind::NotFound.into()),
     }
@@ -3215,9 +3206,6 @@ fn substitute_from(
 /// so that one with a temporary error does not delay what another one has. If
 /// none answers, only those with such an error are asked again. The others
 /// keep the answer they gave. A cache that is listed twice is asked once.
-///
-/// The error is that of a cache with more than an outage, such as a wrong certificate,
-/// if there is one.
 fn ask_each<T>(
     substituters: &[String],
     mut ask: impl FnMut(&str, &mut Retry) -> io::Result<T>,
@@ -3244,12 +3232,15 @@ fn ask_each<T>(
             }
         }
     }
-    let (missing, mut failed): (Vec<_>, Vec<_>) = answers
+    let (missing, failed): (Vec<_>, Vec<_>) = answers
         .into_iter()
         .map(|(_, _, err)| err)
         .partition(is_missing);
-    // One that is just not there now doesn't hide what is wrong with another one.
-    failed.sort_by_key(crate::failure::is_harmless);
+    // The first one says what to tell the user. Any can be about more than an outage, such
+    // as a wrong certificate.
+    if let Some(wrong) = failed.iter().find(|err| !crate::failure::is_harmless(err)) {
+        jdix_core::checks::refused(wrong);
+    }
     Err(failed
         .into_iter()
         .next()
@@ -3624,23 +3615,28 @@ mod tests {
     }
 
     #[test]
-    fn a_cache_that_is_out_does_not_hide_what_is_wrong_with_another_one() {
+    fn what_is_wrong_with_a_cache_is_noted_also_if_another_one_is_out() {
         let out = || io::Error::other(jdix_http::Status(503));
         let wrong = || io::Error::other("invalid certificate");
         let ask = |answers: &[&dyn Fn() -> io::Result<u8>]| {
             let bases: Vec<_> = (0..answers.len()).map(|n| n.to_string()).collect();
             let ask = |base: &str, _: &mut Retry| answers[base.parse::<usize>().unwrap()]();
-            ask_each(&bases, ask, |_| {}).map_err(|err| err.to_string())
+            jdix_core::checks::watch(|| {
+                ask_each(&bases, ask, |_| {}).map_err(|err| err.to_string())
+            })
         };
         let (out, wrong) = (|| Err(out()), || Err(wrong()));
         let missing = || Err(io::ErrorKind::NotFound.into());
-        let said = Err("invalid certificate".to_owned());
-        assert_eq!(ask(&[&out, &wrong]), said);
-        assert_eq!(ask(&[&wrong, &out]), said);
-        assert_eq!(ask(&[&missing, &out, &wrong, &missing]), said);
-        assert_eq!(ask(&[&out, &missing]), out().map_err(|err| err.to_string()));
+        let noted = Some("invalid certificate".to_owned());
+        // The first one is the error, as the message for the user.
+        let first = |of: &dyn Fn() -> io::Result<u8>| of().map_err(|err| err.to_string());
+        assert_eq!(ask(&[&out, &wrong]), (first(&out), noted.clone()));
+        assert_eq!(ask(&[&wrong, &out]), (first(&wrong), noted.clone()));
+        let all: [&dyn Fn() -> io::Result<u8>; 4] = [&missing, &out, &wrong, &missing];
+        assert_eq!(ask(&all), (first(&out), noted));
+        assert_eq!(ask(&[&out, &missing]), (first(&out), None));
         // What one of them has decides over both.
-        assert_eq!(ask(&[&out, &wrong, &|| Ok(1)]), Ok(1));
+        assert_eq!(ask(&[&out, &wrong, &|| Ok(1)]), (Ok(1), None));
     }
 
     #[test]
@@ -3670,20 +3666,22 @@ mod tests {
         };
         let run = |errors: Vec<BuildError>| {
             let mut errors = errors.into_iter();
-            let failure = session.try_repairing(&store, || errors.next().map_or(Ok(()), Err));
-            failure.map_err(|failure| (failure.harmless, failure.to_string()))
+            let install = || errors.next().map_or(Ok(()), Err);
+            let (result, noted) =
+                jdix_core::checks::watch(|| session.try_repairing(&store, install));
+            (result.map_err(|failure| failure.harmless), noted)
         };
-        assert!(run(vec![missing()]).unwrap_err().0);
-        let (harmless, text) = run(vec![damaged(), missing()]).unwrap_err();
-        assert!(!harmless, "{text}");
+        assert_eq!(run(vec![missing()]), (Err(true), None));
+        let (result, noted) = run(vec![damaged(), missing()]);
+        assert_eq!(result, Err(true));
+        let noted = noted.unwrap();
         assert!(
-            text.contains(path) && text.contains("SHA-256 mismatch"),
-            "{text}"
+            noted.contains(path) && noted.contains("SHA-256 mismatch"),
+            "{noted}"
         );
-        assert!(text.contains(&missing().to_string()), "{text}");
-        assert!(!run(vec![damaged(), damaged()]).unwrap_err().0);
+        assert_eq!(run(vec![damaged(), damaged()]).0, Err(false));
         // A build can do without it.
-        run(vec![damaged()]).unwrap();
+        assert_eq!(run(vec![damaged()]).0, Ok(()));
     }
 
     fn short_base(path: &str) -> &str {
