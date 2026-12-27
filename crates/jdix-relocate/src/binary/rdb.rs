@@ -18,11 +18,12 @@
 
 use crate::{invalid, paths, paths::Paths, unsupported};
 use flate2::bufread::{GzDecoder, ZlibDecoder};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, BufRead, Read};
 use std::num::NonZeroU64;
 use std::ops::Range;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::{Mutex, PoisonError};
 
 /// How much an index can hold unpacked. That of R's own base package has
 /// 41 KiB.
@@ -46,7 +47,22 @@ pub(crate) enum Index {
 
 impl Index {
     /// Read an `.rdx` file, or `None` if it has nothing that R wrote.
-    pub(crate) fn read(file: impl BufRead) -> Option<Self> {
+    pub(crate) fn read(mut file: impl BufRead) -> Option<Self> {
+        // R writes gzip, but the help of its `gzfile` says that it reads these too:
+        // no compression, bzip2, xz, lzma and zstd.
+        const OTHERS: [&[u8]; 7] = [
+            b"X\n",
+            b"A\n",
+            b"B\n",
+            b"BZh",
+            b"\xfd7zXZ\0",
+            b"\x5d\0\0",
+            b"\x28\xb5\x2f\xfd",
+        ];
+        let start = file.fill_buf().unwrap_or_default();
+        if OTHERS.iter().any(|other| start.starts_with(other)) {
+            return Some(Self::Unknown);
+        }
         let mut data = Vec::new();
         // What comes before an error is enough to tell whose file it is.
         let read = GzDecoder::new(file)
@@ -296,6 +312,15 @@ impl<'a> Reader<'a> {
 /// a file. Others are searched in small pieces, whatever their size.
 const CONTENTS_LIMIT: usize = 64 << 20;
 const CHANGED_LIMIT: usize = 256 << 20;
+/// Above this much in the records that change, only one file at a time has its
+/// contents in memory, over all threads: the copies that run together are
+/// limited by the size of their files, which says little here.
+const SMALL: usize = 16 << 20;
+static LARGE: Mutex<()> = Mutex::new(());
+/// How much of what only looks like a zlib stream is read in one file, both
+/// its data and its contents, and how much each such place counts at least.
+const FALSE_STARTS: u64 = 1 << 30;
+const FALSE_START: u64 = 4 << 10;
 /// The highest one of zlib's levels.
 const LEVEL: u8 = 9;
 /// How much a record can hold to be read for [unused]. The largest one known
@@ -321,6 +346,15 @@ struct Change {
     contents: Vec<u8>,
     /// Whether the record can also stay as it is.
     optional: bool,
+    /// The store paths that the old contents have.
+    paths: BTreeSet<String>,
+}
+
+impl Change {
+    /// Note the paths that no longer lead anywhere, once the record changes.
+    fn record_dangling(&self, paths: &Paths) -> io::Result<()> {
+        (self.paths.iter()).try_for_each(|path| paths.record_dangling(path))
+    }
 }
 
 /// Which store paths are in a record.
@@ -353,13 +387,24 @@ pub(crate) fn rewrite(
         return search(bytes, paths);
     };
     let mut end = 0;
+    let mut false_starts = 0;
+    let mut check_rest = |rest: &[u8]| match streams(rest, paths, &mut false_starts)? {
+        Streams::Closure => Err(unsupported(
+            "a store reference outside the records of an R database",
+        )),
+        Streams::None | Streams::Others => Ok(()),
+    };
     for record in records {
         if record.start < end || record.end > bytes.len() || record.len() < HEADER + 1 {
             return Err(invalid("invalid index of an R database"));
         }
+        // R writes no other data. Without the index it reads none.
+        check_rest(&bytes[end..record.start])?;
         end = record.end;
     }
+    check_rest(&bytes[end..])?;
     check_visible(bytes, records, *kinds)?;
+    let mut alone = None;
     let mut stored = false;
     let mut changes = Vec::new();
     let mut total = 0;
@@ -379,12 +424,14 @@ pub(crate) fn rewrite(
             }
         }
         let data = &bytes[start..record.end];
-        let (found, used) = scan(data, len, paths)?;
+        let (found, used) = scan(data, Some(len), paths, &mut 0)?;
         if !found.any {
+            check_rest(&data[used..])?;
             continue;
         }
         if len > CONTENTS_LIMIT || total + len > CHANGED_LIMIT {
             if !found.closure {
+                check_rest(&data[used..])?;
                 continue;
             }
             return Err(unsupported(format!(
@@ -397,6 +444,9 @@ pub(crate) fn rewrite(
             )));
         }
         total += len;
+        if total > SMALL && alone.is_none() {
+            alone = Some(LARGE.lock().unwrap_or_else(PoisonError::into_inner));
+        }
         if data[used..].iter().any(|&byte| byte != 0) {
             return Err(unsupported("unknown data in a record of an R database"));
         }
@@ -407,16 +457,31 @@ pub(crate) fn rewrite(
             // A path outside the closure leads nowhere either way.
             !in_closure(key, paths) || key == own && unused == Some(path.start)
         });
-        paths.rewrite(&mut contents)?;
+        let mut found = BTreeSet::new();
+        for path in references(&contents) {
+            let key = std::str::from_utf8(&contents[path]).unwrap();
+            if !found.contains(key) {
+                found.insert(key.to_owned());
+            }
+        }
+        // Only a record that changes in the end points them elsewhere.
+        paths.rewrite_unrecorded(&mut contents)?;
         changes.push(Change {
             record: start..record.end,
             contents,
             optional,
+            paths: found,
         });
     }
     if let Some(existing) = existing
         && accepted(existing, bytes, &changes)
     {
+        for change in &changes {
+            // One that stayed has the old bytes.
+            if existing[change.record.clone()] != bytes[change.record.clone()] {
+                change.record_dangling(paths)?;
+            }
+        }
         let changed = stored || existing != &*bytes;
         bytes.copy_from_slice(existing);
         return Ok(Some(changed));
@@ -424,7 +489,7 @@ pub(crate) fn rewrite(
     let mut changed = stored;
     let mut dense = DENSE_FILE;
     for change in changes {
-        let data = &mut bytes[change.record];
+        let data = &mut bytes[change.record.clone()];
         let Some(packed) = compress(&change.contents, data.len(), &mut dense, work)? else {
             if change.optional && work.is_some() {
                 continue;
@@ -433,9 +498,11 @@ pub(crate) fn rewrite(
                 "a store reference in an R database, whose record gets too long",
             ));
         };
-        if inflate(&packed, change.contents.len())? != (change.contents, packed.len()) {
+        let (contents, used) = inflate(&packed, change.contents.len())?;
+        if used != packed.len() || contents != change.contents {
             return Err(invalid("a record of an R database did not compress"));
         }
+        change.record_dangling(paths)?;
         let (start, rest) = data.split_at_mut(packed.len());
         start.copy_from_slice(&packed);
         rest.fill(0);
@@ -447,21 +514,76 @@ pub(crate) fn rewrite(
 /// Search a database whose index is unknown, one record after the other. A
 /// path of the closure must not stay in it unnoticed.
 fn search(bytes: &[u8], paths: &Paths) -> io::Result<Option<bool>> {
+    let unknown = || Err(unsupported("unknown index of an R database"));
     let mut at = 0;
     while at < bytes.len() {
         let record = &bytes[at..];
         let searched = match record.len() > HEADER {
-            true => scan(&record[HEADER..], length(record), paths),
+            true => scan(&record[HEADER..], Some(length(record)), paths, &mut 0),
             false => Err(invalid("an R database ends early")),
         };
         match searched {
             Ok((found, used)) if !found.closure => at += HEADER + used,
-            // Nothing in it looks like a database.
-            Err(_) if at == 0 => return Ok(None),
-            _ => return Err(unsupported("unknown index of an R database")),
+            // The first record can be in another form, such as bzip2. Its length
+            // is unknown, so look for a stream everywhere.
+            Err(_) if at == 0 => {
+                return match streams(bytes, paths, &mut 0)? {
+                    // Nothing in it looks like a database.
+                    Streams::None => Ok(None),
+                    Streams::Others if !visible(bytes, paths) => Ok(Some(false)),
+                    Streams::Others | Streams::Closure => unknown(),
+                };
+            }
+            _ => return unknown(),
         }
     }
     Ok(Some(false))
+}
+
+/// Whether a store path of the closure is in `bytes`, not compressed.
+fn visible(bytes: &[u8], paths: &Paths) -> bool {
+    references(bytes).any(|path| in_closure(std::str::from_utf8(&bytes[path]).unwrap(), paths))
+}
+
+/// The zlib streams in some data.
+enum Streams {
+    None,
+    /// None of them has a store path of the closure.
+    Others,
+    /// One has.
+    Closure,
+}
+
+/// Look for zlib streams at every place of `bytes`, as R and every usual
+/// compressor write them: with a window of 32 KiB. `false_starts` counts what
+/// was read of data that only looks like one.
+fn streams(bytes: &[u8], paths: &Paths, false_starts: &mut u64) -> io::Result<Streams> {
+    let mut found = Streams::None;
+    let mut at = 0;
+    while let Some(next) = memchr::memchr(0x78, &bytes[at..]) {
+        at += next;
+        let stream = &bytes[at..];
+        if stream.len() < 2 || !u16::from_be_bytes([stream[0], stream[1]]).is_multiple_of(31) {
+            at += 1;
+            continue;
+        }
+        let mut work = 0;
+        match scan(stream, None, paths, &mut work) {
+            Ok((in_it, _)) if in_it.closure => return Ok(Streams::Closure),
+            Ok((_, used)) => {
+                found = Streams::Others;
+                at += used;
+            }
+            Err(_) => {
+                *false_starts += work.max(FALSE_START);
+                if *false_starts > FALSE_STARTS {
+                    return Err(unsupported("too much unknown data in an R database"));
+                }
+                at += 1;
+            }
+        }
+    }
+    Ok(found)
 }
 
 /// Refuse a store path that is not compressed, except where the kind of its
@@ -511,14 +633,15 @@ fn accepted(existing: &[u8], bytes: &[u8], changes: &[Change]) -> bool {
     existing[at..] == bytes[at..]
 }
 
-/// Where a string is that names a file or folder of the package, but that R
-/// doesn't open. It can stay if there is no room for the new path. R writes
+/// Where a string is that names a file or folder of the package, but that
+/// nothing needs. It can stay if there is no room for the new path. R writes
 /// environments as a list of its own, and two kinds have such a string:
 ///
 /// - The namespace has the folder that the package was installed in as `path`.
 ///   R sets it again when it loads the package.
-/// - A `srcfile` has the name of the file that some code came from, for
-///   messages. vctrs has one, whose record even Zopfli makes too long.
+/// - A `srcfile` has the name of the file that some code came from. By its
+///   help, R reads that file as text to show the source, and does without if
+///   it can't. vctrs has one, whose record even Zopfli makes too long.
 ///
 /// Nothing replaces a path in code or in a variable, as a run of R 4.6.2 with
 /// a package in another folder showed.
@@ -596,16 +719,23 @@ fn length(record: &[u8]) -> usize {
 /// `len` bytes, and the length of the stream.
 fn inflate(data: &[u8], len: usize) -> io::Result<(Vec<u8>, usize)> {
     let mut contents = Vec::new();
-    let used = read(data, len, |piece| contents.extend_from_slice(piece))?;
+    let used = read(data, Some(len), &mut 0, |piece| {
+        contents.extend_from_slice(piece);
+    })?;
     Ok((contents, used))
 }
 
-/// Search the contents of a record in pieces, without keeping them. Returns
-/// the length of the stream too.
-fn scan(data: &[u8], len: usize, paths: &Paths) -> io::Result<(Found, usize)> {
+/// Search the contents of a stream in pieces, without keeping them, as [read]
+/// does. Returns the length of the stream too.
+fn scan(
+    data: &[u8],
+    len: Option<usize>,
+    paths: &Paths,
+    work: &mut u64,
+) -> io::Result<(Found, usize)> {
     let mut found = Found::default();
     let mut window = Vec::new();
-    let used = read(data, len, |piece| {
+    let used = read(data, len, work, |piece| {
         window.extend_from_slice(piece);
         let mut offset = 0;
         // The hash part of a reference tells the object.
@@ -623,23 +753,30 @@ fn scan(data: &[u8], len: usize, paths: &Paths) -> io::Result<(Found, usize)> {
 }
 
 /// Hand the contents of the zlib stream that `data` starts with to `piece`.
-/// They must have `len` bytes. Returns the length of the stream.
-fn read(data: &[u8], len: usize, mut piece: impl FnMut(&[u8])) -> io::Result<usize> {
+/// They must have `len` bytes, if it is known. Returns the length of the
+/// stream, and counts what it read and unpacked in `work`, also on failure.
+fn read(
+    data: &[u8],
+    len: Option<usize>,
+    work: &mut u64,
+    mut piece: impl FnMut(&[u8]),
+) -> io::Result<usize> {
     let mut stream = ZlibDecoder::new(data);
     let mut buffer = vec![0; 64 << 10];
     let mut left = len;
     loop {
-        let n = match stream.read(&mut buffer) {
-            Ok(n) => n,
-            Err(_) => return Err(invalid("damaged record in an R database")),
+        let read = stream.read(&mut buffer);
+        *work = stream.total_in() + stream.total_out();
+        let Ok(n) = read else {
+            return Err(invalid("damaged record in an R database"));
         };
-        if n > left || n == 0 && left != 0 {
+        if left.is_some_and(|left| n > left || n == 0 && left != 0) {
             return Err(invalid("wrong length in an R database"));
         }
         if n == 0 {
             return Ok(stream.total_in() as usize);
         }
-        left -= n;
+        left = left.map(|left| left - n);
         piece(&buffer[..n]);
     }
 }

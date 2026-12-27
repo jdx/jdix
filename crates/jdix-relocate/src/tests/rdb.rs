@@ -325,6 +325,8 @@ fn a_record_that_gets_too_long_keeps_only_harmless_paths() {
         let (rdb, rdx) = database(&vec![tight(&contents); 2], 1);
         let (new, report) = relocated(&rdb, Some(&rdx)).unwrap();
         assert_eq!((new, report.archives_changed), (rdb.clone(), 0));
+        // It points nowhere else, as nothing changed it.
+        assert!(report.dangling.is_empty());
 
         // A search that leaves out the slow work can't say that it stays.
         let objects = objects();
@@ -468,13 +470,23 @@ fn only_a_database_with_its_index_is_read() {
         gzip.finish().unwrap()
     };
     // Not R's.
-    for rdx in [None, Some(b"another program's".to_vec()), Some(cut(1))] {
+    for rdx in [
+        None,
+        Some(b"another program's".to_vec()),
+        Some(cut(1)),
+        Some(vec![]),
+    ] {
         let (new, report) = relocated(&rdb, rdx.as_deref()).unwrap();
         assert_eq!((new, report.archives_changed), (rdb.clone(), 0));
     }
     // R's, but in a form that isn't known.
     let mut unknown: Vec<_> = (2..plain.len()).step_by(7).map(cut).collect();
     unknown.push(index(&[(0, 9), (9, 9)], 4));
+    // R can read an index without gzip too.
+    unknown.push(plain.clone());
+    for magic in [&b"BZh91AY&SY"[..], b"\xfd7zXZ\0\0\x04", b"\x5d\0\0\x80\0"] {
+        unknown.push(magic.to_vec());
+    }
     let harmless = record(9, &[&zlib(b"unchanged")]).repeat(3);
     let outside = code(&which.store_path.replace('0', "1"));
     let outside = record(outside.len(), &[&zlib(&outside)]).repeat(2);
@@ -486,6 +498,112 @@ fn only_a_database_with_its_index_is_read() {
             assert_eq!((&new, report.archives_changed), (rdb, 0));
         }
     }
+}
+
+/// Installs of earlier versions have the old paths in these databases, and
+/// are only made again for another version.
+#[test]
+fn the_version_tells_installs_with_old_databases_apart() {
+    const { assert!(crate::TRANSFORM_VERSION >= 27) };
+}
+
+#[test]
+fn a_change_points_other_paths_elsewhere() {
+    let outside = objects()[2].store_path.replace('2', "3");
+    let old = code(&outside);
+    let (rdb, rdx) = database(&vec![record(old.len(), &[&zlib(&old)]); 2], 1);
+    let (new, report) = relocated(&rdb, Some(&rdx)).unwrap();
+    assert_ne!(new, rdb);
+    assert_eq!(report.dangling, [outside].into());
+}
+
+#[test]
+fn an_unknown_index_does_not_end_the_search_early() {
+    let [_, which, _] = objects();
+    let old = code(&which.store_path);
+    let good = record(old.len(), &[&zlib(&old)]);
+    let harmless = record(9, &[&zlib(b"unchanged")]);
+    let (_, rdx) = database(&vec![harmless.clone(); 2], 4);
+    // 0x78 and a check byte that fits look like the start of a stream.
+    let marked = record(9, &[b"2", b"BZh91AY&SY x\x9c not read"]);
+    for (records, message) in [
+        (vec![harmless.clone(), good.clone()], true),
+        (vec![marked.clone(), good.clone()], true),
+        (vec![marked.clone(), harmless.clone(), good], true),
+        // Stored as it is.
+        (
+            vec![
+                marked.clone(),
+                harmless.clone(),
+                record(old.len(), &[b"0", &old]),
+            ],
+            true,
+        ),
+        (vec![marked.clone(), harmless], false),
+        (vec![marked], false),
+    ] {
+        let rdb = records.concat();
+        if message {
+            refused(&rdb, &rdx, "unknown index of an R database");
+        } else {
+            assert_eq!(relocated(&rdb, Some(&rdx)).unwrap().0, rdb);
+        }
+    }
+}
+
+#[test]
+fn a_stream_that_the_index_leaves_out_is_searched() {
+    let [_, which, _] = objects();
+    let message = "a store reference outside the records of an R database";
+    let old = code(&which.store_path);
+    let (good, other) = (zlib(&old), zlib(b"unchanged"));
+    let plain = record(9, &[&other]);
+    for (stream, stops) in [(&good, true), (&other, false)] {
+        let extra = record(old.len(), &[stream]);
+        let (size, more) = (plain.len(), extra.len());
+        let two = 2 * size + more;
+        for (rdb, places) in [
+            // Before, between and after the records, and behind the stream of one.
+            (
+                [&extra[..], &plain, &plain].concat(),
+                [(more, size), (more + size, size)],
+            ),
+            (
+                [&plain[..], &extra, &plain].concat(),
+                [(0, size), (size + more, size)],
+            ),
+            (
+                [&plain[..], &plain, &extra].concat(),
+                [(0, size), (size, size)],
+            ),
+            (
+                [&plain[..], &plain, &extra].concat(),
+                [(0, size), (size, two - size)],
+            ),
+        ] {
+            let rdx = index(&places, 1);
+            if stops {
+                refused(&rdb, &rdx, message);
+            } else {
+                assert_eq!(relocated(&rdb, Some(&rdx)).unwrap().0, rdb);
+            }
+        }
+    }
+}
+
+/// A place that looks like a stream can cost a lot to read before it fails.
+#[test]
+fn false_starts_have_a_limit() {
+    let mut broken = zlib(&vec![0; 40 << 20]);
+    let len = broken.len();
+    broken[len - 1] ^= 1;
+    let harmless = record(9, &[&zlib(b"unchanged")]);
+    let mut rdb = harmless.repeat(2);
+    let rdx = index(&[(0, harmless.len()), (harmless.len(), harmless.len())], 1);
+    rdb.extend(broken.repeat(20));
+    assert_eq!(relocated(&rdb, Some(&rdx)).unwrap().0, rdb);
+    rdb.extend(broken.repeat(10));
+    refused(&rdb, &rdx, "too much unknown data in an R database");
 }
 
 #[test]
@@ -525,6 +643,11 @@ fn large_records_are_only_searched() {
     contents[at..end].copy_from_slice(which.store_path.as_bytes());
     let (rdb, rdx) = large(&contents);
     refused(&rdb, &rdx, "in more than 64 MiB of an R database");
+    // Each of these can change, but not all in one file.
+    contents.truncate(60 << 20);
+    let one = record(contents.len(), &[&zlib(&contents)]);
+    let (rdb, rdx) = database(&vec![one; 5], 1);
+    refused(&rdb, &rdx, "in more than 256 MiB of an R database");
 }
 
 #[test]
