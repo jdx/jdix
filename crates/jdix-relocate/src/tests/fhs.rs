@@ -60,6 +60,12 @@ fn both_lines_change_in_the_scripts_of_all_releases() {
         "[@]}\"\n  --bind /srv /home/a/x\n",
     );
     check(&private, "--bind");
+    let quoted = with(
+        &read_only,
+        "/etc/static /etc/nix;",
+        "'/etc/static' '/etc/nix';",
+    );
+    check(&quoted, "--ro-bind");
     // 23.05 and 23.11.
     let links = r#"  if [[ -e $i ]]; then
     symlinks+=(--symlink "/.host-etc/${i#/etc/}" "$i")
@@ -71,7 +77,7 @@ fn both_lines_change_in_the_scripts_of_all_releases() {
     ro_mounts+=(--ro-bind-try "$i" "$i")
   fi
 "#;
-    let older = with(&read_only, links, linked);
+    let older = with(&quoted, links, linked);
     let older = with(
         &older,
         LINKS,
@@ -195,6 +201,14 @@ fn any_other_script_stays() {
             "in /etc/static /srv/nix;".into(),
         ),
         ("in /etc/static /etc/nix;", "in /etc/static /etc/*;".into()),
+        (
+            "in /etc/static /etc/nix;",
+            "in /etc/static '/srv/nix';".into(),
+        ),
+        (
+            "in /etc/static /etc/nix;",
+            "in /etc/static '/etc/nix;".into(),
+        ),
         // Another command than the one that was looked at.
         (
             "exec \"${cmd[@]}\"\n",

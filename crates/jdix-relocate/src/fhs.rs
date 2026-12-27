@@ -308,7 +308,12 @@ fn is_etc_loop(line: &str) -> bool {
     let files = line.strip_prefix("for i in ");
     let files = files.and_then(|files| files.strip_suffix("; do"));
     files.is_some_and(|files| {
-        (files.split(' ')).all(|file| file.starts_with("/etc/") && is_path(file))
+        files.split(' ').all(|file| {
+            // Up to nixpkgs 24.05, all are quoted.
+            let quoted = file.strip_prefix('\'');
+            let file = quoted.map_or(Some(file), |file| file.strip_suffix('\''));
+            file.is_some_and(|file| file.starts_with("/etc/") && is_path(file))
+        })
     })
 }
 
