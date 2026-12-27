@@ -125,7 +125,9 @@ Shared CI addresses often hit rate limits. When a source host or binary cache an
 
 ## Offline workflows
 
-Prepare the inputs, packages and required approvals separately. For example, in a trusted preparation job, `jdix build .#app` can populate the store for a package named `app` without launching its main program. A dev shell may need additional inputs and a saved environment. Restore the store and cache at the same paths on the [isolated runner](#hermetic-execution-flags).
+Prepare the inputs and packages without launching the workload. For example, in a trusted preparation job, `jdix build .#app` can populate the store for a package named `app` without launching its main program. A dev shell may need additional inputs and a saved environment. Restore the store and cache at the same paths on the [isolated runner](#hermetic-execution-flags).
+
+Check `jdix trust --show` **on the isolated runner**. The store and cache exclude [trust records](/installation#storage-locations). Review the checkout there and establish any [required approvals](#trust-in-ci) before launching a shell. Without them, a non-interactive `jdix dev` can refuse to run a `shellHook`.
 
 With the runner restrictions in place, choose the command you need.
 

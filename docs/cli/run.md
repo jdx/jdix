@@ -12,10 +12,10 @@ Run a flake app or a package's main program
 ## Flags
 - **`--gpu`** — Supply OpenGL and Vulkan drivers (Mesa) from the program's nixpkgs
 - **`-L --print-build-logs`** — Stream builder logs to stderr
-- **`--no-build`** — Substitute from binary caches only; fail rather than building locally
+- **`--no-build`** — Refuse local builds but allow downloads from binary caches and by pinned hash
 - **`--impure`** — Let builtins.getEnv read the environment
 - **`--override-input <INPUT> <REF>`** — Override a flake input for this command
-- **`--deny-net`** — Block all network access
-- **`--deny-write`** — Block writes except temporary and device paths
-- **`--deny-all`** — Block reads, writes, network and inherited environment
+- **`--deny-net`** — Unsupported until network isolation is available. Refuses to run the command
+- **`--deny-write`** — Unsupported until write isolation is available. Refuses to run the command
+- **`--deny-all`** — Unsupported until full isolation is available. Refuses to run the command
 - **`-h --help`** — Print help

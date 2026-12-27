@@ -19,7 +19,7 @@ To evaluate the checks without building them, as `nix flake check --no-build` do
 - **`--json`** — Print JSON
 - **`--dry-run`** — Evaluate the checks and show what would be built
 - **`-L --print-build-logs`** — Stream builder logs to stderr
-- **`--no-build`** — Substitute from binary caches only; fail rather than building locally
+- **`--no-build`** — Refuse local builds but allow downloads from binary caches and by pinned hash
 - **`--impure`** — Let builtins.getEnv read the environment
 - **`--override-input <INPUT> <REF>`** — Override a flake input for this command
 - **`-h --help`** — Print help

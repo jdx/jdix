@@ -110,8 +110,8 @@
           {
             "name": "deny-net",
             "usage": "--deny-net",
-            "help": "Block all network access",
-            "help_first_line": "Block all network access",
+            "help": "Unsupported until network isolation is available. Refuses to run the command",
+            "help_first_line": "Unsupported until network isolation is available. Refuses to run the command",
             "short": [],
             "long": [
               "deny-net"
@@ -122,8 +122,8 @@
           {
             "name": "deny-write",
             "usage": "--deny-write",
-            "help": "Block writes except temporary and device paths",
-            "help_first_line": "Block writes except temporary and device paths",
+            "help": "Unsupported until write isolation is available. Refuses to run the command",
+            "help_first_line": "Unsupported until write isolation is available. Refuses to run the command",
             "short": [],
             "long": [
               "deny-write"
@@ -134,8 +134,8 @@
           {
             "name": "deny-all",
             "usage": "--deny-all",
-            "help": "Block reads, writes, network and inherited environment",
-            "help_first_line": "Block reads, writes, network and inherited environment",
+            "help": "Unsupported until full isolation is available. Refuses to run the command",
+            "help_first_line": "Unsupported until full isolation is available. Refuses to run the command",
             "short": [],
             "long": [
               "deny-all"
@@ -243,8 +243,8 @@
           {
             "name": "no-build",
             "usage": "--no-build",
-            "help": "Substitute from binary caches only; fail rather than building locally",
-            "help_first_line": "Substitute from binary caches only; fail rather than building locally",
+            "help": "Refuse local builds but allow downloads from binary caches and by pinned hash",
+            "help_first_line": "Refuse local builds but allow downloads from binary caches and by pinned hash",
             "short": [],
             "long": [
               "no-build"
@@ -293,8 +293,8 @@
           {
             "name": "deny-net",
             "usage": "--deny-net",
-            "help": "Block all network access",
-            "help_first_line": "Block all network access",
+            "help": "Unsupported until network isolation is available. Refuses to run the command",
+            "help_first_line": "Unsupported until network isolation is available. Refuses to run the command",
             "short": [],
             "long": [
               "deny-net"
@@ -305,8 +305,8 @@
           {
             "name": "deny-write",
             "usage": "--deny-write",
-            "help": "Block writes except temporary and device paths",
-            "help_first_line": "Block writes except temporary and device paths",
+            "help": "Unsupported until write isolation is available. Refuses to run the command",
+            "help_first_line": "Unsupported until write isolation is available. Refuses to run the command",
             "short": [],
             "long": [
               "deny-write"
@@ -317,8 +317,8 @@
           {
             "name": "deny-all",
             "usage": "--deny-all",
-            "help": "Block reads, writes, network and inherited environment",
-            "help_first_line": "Block reads, writes, network and inherited environment",
+            "help": "Unsupported until full isolation is available. Refuses to run the command",
+            "help_first_line": "Unsupported until full isolation is available. Refuses to run the command",
             "short": [],
             "long": [
               "deny-all"
@@ -413,8 +413,8 @@
           {
             "name": "no-build",
             "usage": "--no-build",
-            "help": "Substitute from binary caches only; fail rather than building locally",
-            "help_first_line": "Substitute from binary caches only; fail rather than building locally",
+            "help": "Refuse local builds but allow downloads from binary caches and by pinned hash",
+            "help_first_line": "Refuse local builds but allow downloads from binary caches and by pinned hash",
             "short": [],
             "long": [
               "no-build"
@@ -463,8 +463,8 @@
           {
             "name": "deny-net",
             "usage": "--deny-net",
-            "help": "Block all network access",
-            "help_first_line": "Block all network access",
+            "help": "Unsupported until network isolation is available. Refuses to run the command",
+            "help_first_line": "Unsupported until network isolation is available. Refuses to run the command",
             "short": [],
             "long": [
               "deny-net"
@@ -475,8 +475,8 @@
           {
             "name": "deny-write",
             "usage": "--deny-write",
-            "help": "Block writes except temporary and device paths",
-            "help_first_line": "Block writes except temporary and device paths",
+            "help": "Unsupported until write isolation is available. Refuses to run the command",
+            "help_first_line": "Unsupported until write isolation is available. Refuses to run the command",
             "short": [],
             "long": [
               "deny-write"
@@ -487,8 +487,8 @@
           {
             "name": "deny-all",
             "usage": "--deny-all",
-            "help": "Block reads, writes, network and inherited environment",
-            "help_first_line": "Block reads, writes, network and inherited environment",
+            "help": "Unsupported until full isolation is available. Refuses to run the command",
+            "help_first_line": "Unsupported until full isolation is available. Refuses to run the command",
             "short": [],
             "long": [
               "deny-all"
@@ -788,8 +788,8 @@
           {
             "name": "no-build",
             "usage": "--no-build",
-            "help": "Substitute from binary caches only; fail rather than building locally",
-            "help_first_line": "Substitute from binary caches only; fail rather than building locally",
+            "help": "Refuse local builds but allow downloads from binary caches and by pinned hash",
+            "help_first_line": "Refuse local builds but allow downloads from binary caches and by pinned hash",
             "short": [],
             "long": [
               "no-build"
@@ -955,8 +955,8 @@
           {
             "name": "no-build",
             "usage": "--no-build",
-            "help": "Substitute from binary caches only; fail rather than building locally",
-            "help_first_line": "Substitute from binary caches only; fail rather than building locally",
+            "help": "Refuse local builds but allow downloads from binary caches and by pinned hash",
+            "help_first_line": "Refuse local builds but allow downloads from binary caches and by pinned hash",
             "short": [],
             "long": [
               "no-build"
