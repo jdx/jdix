@@ -56,8 +56,10 @@ fn a_link_leads_on_only_within_the_references_of_each_dependency() {
         format!("{up}/bin/x"),
         format!("./{up}/bin/x"),
         format!("{up}/./bin/./x"),
-        // A folder.
+        // A folder, and all of an object.
         format!("{up}/bin"),
+        up.clone(),
+        format!("../../{A}"),
         // Its own references name it.
         format!("../../{A}/lib/y"),
         "../lib/y".into(),
@@ -69,6 +71,7 @@ fn a_link_leads_on_only_within_the_references_of_each_dependency() {
     let refused = [
         // Not among the references of the dependency.
         format!("../../{C}/x"),
+        format!("../../{C}"),
         format!("./../../{C}/x"),
         // Out of the object or the store, or not in the form of a store link.
         "../..".into(),
@@ -91,7 +94,9 @@ fn a_link_leads_on_only_within_the_references_of_each_dependency() {
         // Odd spellings.
         "y/".into(),
         "sub//z".into(),
-        up.clone(),
+        format!("{up}/"),
+        format!("{up}/."),
+        format!("./{up}"),
         format!("{up}/bin/."),
         // Nothing there, a file as a folder, and a link as a folder.
         "missing".into(),
