@@ -48,6 +48,12 @@ fn check(text: &str, option: &str) {
 fn both_lines_change_in_the_scripts_of_all_releases() {
     let start = start();
     check(&start, "--bind");
+    // A hook.
+    let hook = start.split_once('\n').unwrap().1;
+    check(
+        &with(hook, "container-init \"$@\"", "container-init "),
+        "--bind",
+    );
     // Up to 25.05.
     let read_only = with(&start, "  --bind /nix /nix\n", "  --ro-bind /nix /nix\n");
     check(&read_only, "--ro-bind");
@@ -109,8 +115,12 @@ fn both_lines_change_in_the_scripts_of_all_releases() {
         r#"[[ -z "${ignored_set[$dir]:-}" ]]"#,
     );
     check(&sets, "--bind");
-    // `extraPreBwrapCmds` that have nothing to do with it.
-    let more = with(&start, "etc_ignored=()\n", "etc_ignored=()\nexport A=1\n");
+    // The `extraPreBwrapCmds` of zoom-us.
+    let more = with(
+        &start,
+        "etc_ignored=()\n",
+        "etc_ignored=()\n\nunset QT_PLUGIN_PATH\n",
+    );
     check(&more, "--bind");
     // 22.11 has no `/etc` of its own, and other names.
     let old = with(
@@ -132,6 +142,91 @@ fn both_lines_change_in_the_scripts_of_all_releases() {
         "  --ro-bind-try $(/r/x-coreutils/bin/readlink -m /etc/hosts) /etc/hosts\n  \"${ro_";
     let old = with(&old, "  \"${ro_", bound);
     check(&old, "--ro-bind");
+}
+
+/// No list of words finds all of these, so only known text may be there.
+#[test]
+fn text_of_a_package_that_the_shell_evaluates_stays() {
+    let start = start();
+    let mount = "--ro-bind /srv /home/a/x";
+    let code = [
+        &*format!("r=ro_; s=mounts; declare -n x=\"$r$s\"\nx+=({mount})"),
+        &format!("eval \"$(echo cm_mounts | tr cm ro)+=({mount})\""),
+        "source /home/a/mounts",
+        ". /home/a/mounts",
+        "r=ro_\nprintf -v \"${r}mounts[0]\" %s --clearenv",
+        "r=ro_\nread -ra \"${r}mounts\" <<<\"--clearenv\"",
+        "exec() { command exec /bin/other; }",
+        "trap 'x' DEBUG",
+        "shopt -s extdebug",
+        "alias for=true",
+        "set -e",
+        "export A=1",
+        "unset QT_PLUGIN_PATH; x=1",
+        "unset QT_PLUGIN_PATH\nunset QT_PLUGIN_PATH",
+        "cat <<EOF",
+        "if true; then",
+    ];
+    for code in code {
+        for (before, after) in [
+            // Around the script, as in a hook.
+            ("ignored=(/nix", "ignored=(/nix"),
+            // `extraPreBwrapCmds`.
+            ("etc_ignored=()\n", "\n# loop through all"),
+            // Nothing of a package is here.
+            ("declare -a auto_mounts\n", "declare -a auto_mounts\n"),
+            ("cmd=(\n", "cmd=(\n"),
+            ("exec \"${cmd[@]}\"\n", "exec \"${cmd[@]}\"\n"),
+        ] {
+            let text = match before == after {
+                true => with(&start, before, &format!("{code}\n{before}")),
+                false => with(&start, before, &format!("{before}{code}\n")),
+            };
+            assert_eq!(adapted(&text), None, "{code} at {before}");
+        }
+        let after = format!("{start}{code}\n");
+        assert_eq!(adapted(&after), None, "{code} at the end");
+    }
+    // `extraBwrapArgs`.
+    let args = "  \"${x11_args[@]}\"\n  \n";
+    let new = |arg: &str| {
+        adapted(&with(
+            &start,
+            args,
+            &format!("  \"${{x11_args[@]}}\"\n  {arg}\n"),
+        ))
+    };
+    for arg in [
+        "--bind-try /etc/nixos/ /etc/nixos/",
+        "--setenv QT_QPA_PLATFORM xcb\n  --tmpfs /opt/todesk",
+    ] {
+        assert!(new(arg).is_some(), "{arg}");
+    }
+    for arg in [
+        ")\ncmd+=(--clearenv",
+        ") cmd=(/bin/other",
+        "$(echo --clearenv)",
+        "`echo --clearenv`",
+        "\"${cmd:=x}\"",
+        "$((cmd=1))",
+        "--bind \"$HOME\"/a /a",
+        "--bind ~/a /a",
+        "--bind /a* /a",
+        "--bind /a /a \\",
+        "--bind /a /a # a",
+        "<(x)",
+        "'",
+    ] {
+        assert_eq!(new(arg), None, "{arg}");
+    }
+    // `runScript`, and the first line.
+    for (from, to) in [
+        ("container-init \"$@\"", "container-init; x \"$@\""),
+        ("container-init \"$@\"", "container-init \"$@\" $(x)"),
+        ("/bin/sh\n", "/bin/sh -x\n"),
+    ] {
+        assert_eq!(adapted(&with(&start, from, to)), None, "{to}");
+    }
 }
 
 #[test]

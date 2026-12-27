@@ -14,17 +14,24 @@ const MOST: u64 = 1 << 20;
 /// The host's directories, bound by the script's loop. `/nix` is never one of them.
 const HOST: &str = "\"${auto_mounts[@]}\"";
 
+/// All `extraPreBwrapCmds` that are known to change nothing here, each as a whole. Shell
+/// code can change a list without its name, so there is no way to tell from a part of it.
+const EXTRA: [&str; 1] = [
+    // Of zoom-us.
+    "unset QT_PLUGIN_PATH",
+];
+
 /// What fills the lists that are bound, as the lines of the script in their order, without
-/// comments, blank lines and indentation. `%` is a path. Each part has the forms of all
+/// comments, blank lines and indentation. `<path>` is a path. Each part has the forms of all
 /// releases of nixpkgs since 22.11, and an empty one if some don't have it. Nothing else may
 /// fill the lists, as the host's directories then hide it no more.
-const LISTS: [&[&str]; 6] = [
-    &[r#"for i in %/*; do
+const LISTS: [&[&str]; 8] = [
+    &[r#"for i in <path>/*; do
 path="/${i##*/}"
 if [[ $path == '/etc' ]]; then
 :
 elif [[ -L $i ]]; then
-symlinks+=(--symlink "$(%/bin/readlink "$i")" "$path")
+symlinks+=(--symlink "$(<path>/bin/readlink "$i")" "$path")
 ignored+=("$path")
 else
 ro_mounts+=(--ro-bind "$i" "$path")
@@ -32,8 +39,8 @@ ignored+=("$path")
 fi
 done"#],
     &[
-        r#"if [[ -d %/etc ]]; then
-for i in %/etc/*; do
+        r#"if [[ -d <path>/etc ]]; then
+for i in <path>/etc/*; do
 path="/${i##*/}"
 if [[ $path == '/fonts' || $path == '/ssl' ]]; then
 continue
@@ -46,8 +53,8 @@ fi
 etc_ignored+=("/etc$path")
 done
 fi"#,
-        r#"if [[ -d %/etc ]]; then
-for i in %/etc/*; do
+        r#"if [[ -d <path>/etc ]]; then
+for i in <path>/etc/*; do
 path="/${i##*/}"
 if [[ $path == '/fonts' || $path == '/ssl' ]]; then
 continue
@@ -56,8 +63,8 @@ ro_mounts+=(--ro-bind "$i" "/etc$path")
 etc_ignored+=("/etc$path")
 done
 fi"#,
-        r#"if [[ -d %/etc ]]; then
-for i in %/etc/*; do
+        r#"if [[ -d <path>/etc ]]; then
+for i in <path>/etc/*; do
 path="/${i##*/}"
 if [[ $path == '/fonts' || $path == '/ssl' ]]; then
 continue
@@ -94,7 +101,7 @@ done"#,
 continue
 fi
 if [[ -L $i ]]; then
-symlinks+=(--symlink "$(%/bin/readlink "$i")" "$i")
+symlinks+=(--symlink "$(<path>/bin/readlink "$i")" "$i")
 else
 ro_mounts+=(--ro-bind-try "$i" "$i")
 fi
@@ -121,6 +128,42 @@ if [[ -d "$dir" ]] && [[ -z "${ignored_set[$dir]:-}" ]]; then
 auto_mounts+=(--bind "$dir" "$dir")
 fi
 done"#,
+    ],
+    &[
+        r#"declare -a x11_args
+x11_args+=(--tmpfs /tmp/.X11-unix)
+if [[ "$DISPLAY" == *:* ]]; then
+display_nr=${DISPLAY/#*:} # strip host
+display_nr=${display_nr/%.*} # strip screen
+local_socket=/tmp/.X11-unix/X$display_nr
+x11_args+=(--ro-bind-try "$local_socket" "$local_socket")
+fi"#,
+        r#"declare -a x11_args
+x11_args+=(--tmpfs /tmp/.X11-unix)
+if [[ "$DISPLAY" == :* ]]; then
+display_nr=${DISPLAY#?}
+local_socket=/tmp/.X11-unix/X$display_nr
+x11_args+=(--ro-bind-try "$local_socket" "$local_socket")
+fi"#,
+        "",
+    ],
+    // `privateTmp`.
+    &[
+        r#"if [[ "$XAUTHORITY" == /tmp/* ]]; then
+x11_args+=(--ro-bind-try "$XAUTHORITY" "$XAUTHORITY")
+fi
+IFS=";" read -ra addrs <<<"$DBUS_SESSION_BUS_ADDRESS"
+for addr in "${addrs[@]}"; do
+[[ "$addr" == unix:* ]] || continue
+IFS="," read -ra parts <<<"${addr#unix:}"
+for part in "${parts[@]}"; do
+printf -v part '%s' "${part//\\/\\\\}"
+printf -v part '%b' "${part//%/\\x}"
+[[ "$part" == path=/tmp/* ]] || continue
+x11_args+=(--ro-bind-try "${part#path=}" "${part#path=}")
+done
+done"#,
+        "",
     ],
 ];
 
@@ -218,32 +261,34 @@ fn is_call(before: &str) -> bool {
         })
 }
 
-/// Whether `before` fills the lists as [LISTS] says, and nothing else in it does.
+/// Whether `before`, up to the command, is the script as [LISTS] says, and nothing else.
 fn fills(before: &str) -> bool {
     // Called so in nixpkgs 22.11.
     let before = match before.contains("blacklist=(") {
         true => before.replace("blacklist", "ignored"),
         false => before.to_owned(),
     };
+    // A hook has no first line for the kernel.
+    let before = match before
+        .strip_prefix("#!")
+        .and_then(|text| text.split_once('\n'))
+    {
+        Some((shell, text)) if shell.starts_with('/') && is_path(shell) => text,
+        Some(_) => return false,
+        None => &before,
+    };
     let lines: Vec<_> = (before.lines().map(str::trim))
         .filter(|line| !line.is_empty() && !line.starts_with('#'))
         .collect();
-    let start = lines.iter().position(|line| {
-        let left_out = line.strip_prefix("ignored=(/nix /dev /proc /etc");
-        left_out.is_some_and(|rest| [")", " )", " /tmp)"].contains(&rest))
-    });
-    let Some(start) = start else { return false };
-    let mut rest = &lines[start + 1..];
-    if !take(&mut rest, "ro_mounts=()\nsymlinks=()") {
+    let mut rest = &lines[..];
+    let ignored = [")", " )", " /tmp)"].map(|end| format!("ignored=(/nix /dev /proc /etc{end}"));
+    if !ignored.iter().any(|line| take(&mut rest, line))
+        || !take(&mut rest, "ro_mounts=()\nsymlinks=()")
+    {
         return false;
     }
     take(&mut rest, "etc_ignored=()");
-    // `extraPreBwrapCmds`.
-    let first = LISTS[0][0].lines().next().unwrap_or_default();
-    let loops = rest.iter().position(|line| is_line(line, first));
-    let Some(loops) = loops else { return false };
-    let extra = &rest[..loops];
-    rest = &rest[loops..];
+    let _ = EXTRA.iter().any(|extra| take(&mut rest, extra));
     for (at, forms) in LISTS.iter().enumerate() {
         if at == 3 {
             take(&mut rest, ETC_SET);
@@ -256,30 +301,27 @@ fn fills(before: &str) -> bool {
             return false;
         }
     }
-    // Then come `x11_args` and the first lines of the command.
-    let end = rest.iter().position(|line| *line == "cmd=(");
-    let others = end.map(|end| lines[..start].iter().chain(extra).chain(&rest[..end]));
-    others.is_some_and(|mut others| !others.any(|line| names_a_list(line)))
+    // [is_call] looks at what follows the last one.
+    rest.first() == Some(&"cmd=(") && !rest[1..].contains(&"cmd=(")
 }
 
-/// Whether `line` can change what [fills] and [is_call] looked at.
-fn names_a_list(line: &str) -> bool {
-    ["ro_mounts", "symlinks", "ignored", "auto_mounts"]
-        .iter()
-        .any(|name| line.contains(name))
-        || names_the_command(line)
-}
-
-fn names_the_command(line: &str) -> bool {
-    line.starts_with("cmd") || line.contains("${cmd") || line.contains(" cmd")
-}
-
-/// Whether what follows [HOST] leaves the lists alone and runs the command as it is.
+/// Whether what follows [HOST] only adds `extraBwrapArgs` that the shell takes as they are,
+/// the program, and then runs the command. An argument that the shell evaluates could end
+/// the command and change it.
 fn runs(after: &str) -> bool {
-    after
-        .lines()
-        .map(str::trim)
-        .all(|line| line.starts_with('#') || line == r#"exec "${cmd[@]}""# || !names_a_list(line))
+    let lines: Vec<_> = (after.lines().map(str::trim))
+        .filter(|line| !line.is_empty())
+        .collect();
+    let [args @ .., program, ")", r#"exec "${cmd[@]}""#] = &lines[..] else {
+        return false;
+    };
+    let args = match args {
+        [r#""${x11_args[@]}""#, args @ ..] => args,
+        _ => args,
+    };
+    let program = program.strip_suffix(r#" "$@""#).unwrap_or(program);
+    let plain = |c: char| c.is_ascii_alphanumeric() || "/._-+=:,@ ".contains(c);
+    program.starts_with('/') && is_path(program) && args.iter().all(|line| line.chars().all(plain))
 }
 
 /// Remove the lines of `form` from the start of `lines`, if they are there.
@@ -293,9 +335,9 @@ fn take(lines: &mut &[&str], form: &str) -> bool {
     same
 }
 
-/// Whether `line` is `form`, where a `%` stands for the path of a package.
+/// Whether `line` is `form`, where `<path>` stands for the path of a package.
 fn is_line(line: &str, form: &str) -> bool {
-    match form.split_once('%') {
+    match form.split_once("<path>") {
         Some((start, end)) => (line.strip_prefix(start))
             .and_then(|line| line.strip_suffix(end))
             .is_some_and(|path| path.starts_with('/') && is_path(path)),
