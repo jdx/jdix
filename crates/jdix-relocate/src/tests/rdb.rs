@@ -1,9 +1,10 @@
 use super::existing::{check_reuse, supports_reuse};
 use super::{Path, Report, StoreObject, fs, input, private, relocate};
-use crate::tree::with_input_limit;
+use crate::binary::rdb;
+use crate::paths::Paths;
+use crate::tree::without_sync;
 use crate::verify_relocated;
-use sha2::{Digest, Sha256};
-use std::io::{ErrorKind, Result, Write};
+use std::io::{ErrorKind, Read, Result, Write};
 use std::os::unix::fs::PermissionsExt;
 
 const RDB: &str = "library/demo/R/demo.rdb";
@@ -26,8 +27,12 @@ fn zlib(contents: &[u8]) -> Vec<u8> {
     miniz_oxide::deflate::compress_to_vec_zlib(contents, 1)
 }
 
+/// The contents of a record that can have padding.
 fn unpacked(record: &[u8]) -> Vec<u8> {
-    let contents = miniz_oxide::inflate::decompress_to_vec_zlib(&record[4..]).unwrap();
+    let mut contents = Vec::new();
+    flate2::bufread::ZlibDecoder::new(&record[4..])
+        .read_to_end(&mut contents)
+        .unwrap();
     assert_eq!((contents.len() as u32).to_be_bytes(), record[..4]);
     contents
 }
@@ -39,7 +44,7 @@ fn record(len: usize, data: &[&[u8]]) -> Vec<u8> {
 /// Some code with `path`.
 fn code(path: &str) -> Vec<u8> {
     let mut text = format!("which <- function(names) system(\"{path}/bin/which\")\n");
-    for n in 0..200 {
+    for n in 0..150 {
         text += &format!("value_{} <- {}\n", n * 7919 % 1000, n * 104729 % 9973);
     }
     text.into_bytes()
@@ -137,7 +142,7 @@ fn relocated(rdb: &[u8], rdx: Option<&[u8]>) -> Result<(Vec<u8>, Report)> {
     let (source, output) = (private(), private());
     let objects = objects();
     write(source.path(), &objects, rdb, rdx);
-    let report = relocate(source.path(), output.path(), output.path(), &objects)?;
+    let report = without_sync(|| relocate(source.path(), output.path(), output.path(), &objects))?;
     let file = report.objects[0].path.join(RDB);
     if let Some(rdx) = rdx {
         assert_eq!(fs::read(file.with_extension("rdx"))?, rdx);
@@ -183,78 +188,243 @@ fn rewrites_a_record_in_its_place() {
     assert_eq!(unpacked(middle), code(path));
 }
 
+/// Which bytes a compressor writes depends on its version, so any stream with
+/// the right contents is right.
 #[test]
-fn verification_finds_a_changed_or_unchanged_record() {
+fn verification_compares_the_contents_of_changed_records() {
     let (source, output) = (private(), private());
     let objects = objects();
     let old = code(&objects[1].store_path);
-    let (rdb, rdx) = database(&vec![record(old.len(), &[&zlib(&old)]); 2], 1);
+    let plain = record(9, &[&zlib(b"unchanged")]);
+    // Room for a worse compressor.
+    let loose = record(old.len(), &[&zlib(&old), &[0; 100]]);
+    let (rdb, rdx) = database(&[loose.clone(), plain.clone(), loose.clone()], 1);
     write(source.path(), &objects, &rdb, Some(&rdx));
     let prefix = output.path();
-    let report = relocate(source.path(), prefix, prefix, &objects).unwrap();
+    let report = without_sync(|| relocate(source.path(), prefix, prefix, &objects)).unwrap();
     if !supports_reuse(prefix) {
         return;
     }
     let verify = || verify_relocated(source.path(), prefix, &objects);
     assert_eq!(verify().unwrap(), report);
     let file = report.objects[0].path.join(RDB);
-    let right = fs::read(&file).unwrap();
-    let mode = |mode| fs::set_permissions(&file, fs::Permissions::from_mode(mode)).unwrap();
-    // One other byte in the padding, and the database as it was.
-    let mut padding = right.clone();
-    let last = rdb.len() / 2 - 1;
-    assert_eq!(std::mem::replace(&mut padding[last], 1), 0);
-    for wrong in [padding, rdb] {
+    let replace = |bytes: &[u8]| {
+        let mode = |mode| fs::set_permissions(&file, fs::Permissions::from_mode(mode)).unwrap();
         mode(0o644);
-        fs::write(&file, wrong).unwrap();
+        fs::write(&file, bytes).unwrap();
         mode(0o444);
+    };
+    let right = fs::read(&file).unwrap();
+    let new = code(report.objects[1].path.to_str().unwrap());
+    let first = |contents: &[u8], level| {
+        let packed = miniz_oxide::deflate::compress_to_vec_zlib(contents, level);
+        let mut bytes = right.clone();
+        bytes[4..loose.len()].fill(0);
+        bytes[4..4 + packed.len()].copy_from_slice(&packed);
+        bytes
+    };
+    let mut different = 0;
+    for level in [1, 3, 6, 10] {
+        let other = first(&new, level);
+        different += usize::from(other != right);
+        replace(&other);
+        let verified = verify().unwrap();
+        // The digest is of what is there.
+        assert_eq!(verified == report, other == right);
+        verified.verify_at(prefix).unwrap();
+    }
+    assert!(different > 1);
+
+    let mut contents = new.clone();
+    *contents.last_mut().unwrap() = b'!';
+    let mut padding = right.clone();
+    padding[loose.len() - 1] = 1;
+    let mut header = right.clone();
+    header[3] ^= 1;
+    // The record between them, with the same contents in another stream.
+    let mut between = right.clone();
+    let packed = miniz_oxide::deflate::compress_to_vec_zlib(b"unchanged", 0);
+    let at = loose.len() + 4;
+    let len = packed.len().min(plain.len() - 4);
+    between[at..at + len].copy_from_slice(&packed[..len]);
+    for wrong in [first(&contents, 9), padding, header, between, rdb.clone()] {
+        assert_ne!(wrong, right);
+        replace(&wrong);
         assert_eq!(verify().unwrap_err().kind(), ErrorKind::InvalidData);
     }
-    mode(0o644);
-    fs::write(&file, right).unwrap();
-    mode(0o444);
+    replace(&right);
     assert_eq!(verify().unwrap(), report);
 }
 
-/// A record that is too short for the digest in the new path.
-fn tight(path: &str) -> Vec<u8> {
-    let contents = format!("{path}/library/demo");
-    let packed = miniz_oxide::deflate::compress_to_vec_zlib(contents.as_bytes(), 10);
+/// A record that is too short for the digest in a new path.
+fn tight(contents: &[u8]) -> Vec<u8> {
+    let mut packed = Vec::new();
+    let options = zopfli::Options::default();
+    zopfli::compress(options, zopfli::Format::Zlib, contents, &mut packed).unwrap();
     record(contents.len(), &[&packed])
 }
 
+/// A list of R with names, and with `own` instead of the text "PATH".
+fn list(out: &mut Serial, items: &[(&str, &[&str])], own: &str) {
+    out.number(0x213);
+    out.number(items.len() as i32);
+    for (_, texts) in items {
+        out.number(16);
+        out.number(texts.len() as i32);
+        for text in *texts {
+            out.string(&text.replace("PATH", own));
+        }
+    }
+    let names: Vec<_> = items.iter().map(|(name, _)| *name).collect();
+    out.names(&names, false);
+}
+
+/// An environment as a package's database has it, with some variables and a
+/// class.
+fn environment(own: &str, bindings: &[(&str, &[&str])], class: &str) -> Vec<u8> {
+    let mut out = Serial(b"X\n".to_vec());
+    for number in [2, 0x0004_0602, 0x0002_0300] {
+        out.number(number);
+    }
+    out.number(0x213);
+    out.number(3);
+    // The first list of all has the symbol.
+    out.number(0x213);
+    out.number(0);
+    out.names(&[], true);
+    list(&mut out, bindings, own);
+    list(&mut out, &[("class", &[class])], own);
+    out.names(&["enclos", "bindings", "attributes"], false);
+    out.0
+}
+
 #[test]
-fn a_record_that_gets_too_long_keeps_only_the_packages_own_path() {
+fn a_record_that_gets_too_long_keeps_only_harmless_paths() {
     let [own, _, other] = objects();
-    let (rdb, rdx) = database(&vec![tight(&own.store_path); 2], 1);
-    let (new, report) = relocated(&rdb, Some(&rdx)).unwrap();
-    assert_eq!((new, report.archives_changed), (rdb, 0));
-    let (rdb, rdx) = database(&vec![tight(&other.store_path); 2], 1);
+    let own = own.store_path;
+    let outside = other.store_path.replace('2', "3");
+    let namespace = |path| -> [(&str, &[&str]); 4] {
+        let path = match path {
+            true => &["PATH/library/demo"][..],
+            false => &["demo"],
+        };
+        [
+            ("exports", &[]),
+            ("imports", &[]),
+            ("path", path),
+            ("spec", &["demo"]),
+        ]
+    };
+    let file: &[(&str, &[&str])] = &[("filename", &["PATH/library/demo"])];
+    let kept = [
+        environment(&own, &namespace(true), "none"),
+        environment(&own, file, "srcfile"),
+        format!("{outside}/bin/cc").into_bytes(),
+    ];
+    for contents in kept {
+        let (rdb, rdx) = database(&vec![tight(&contents); 2], 1);
+        let (new, report) = relocated(&rdb, Some(&rdx)).unwrap();
+        assert_eq!((new, report.archives_changed), (rdb.clone(), 0));
+
+        // A search that leaves out the slow work can't say that it stays.
+        let objects = objects();
+        let paths = Paths::new(Path::new("/tmp/abc"), &objects).unwrap();
+        let index = rdb::Index::read(&rdx[..]).unwrap();
+        let own = &objects[0].store_path;
+        let searched = rdb::rewrite(&mut rdb.clone(), &index, own, &paths, None, None);
+        assert_eq!(searched.unwrap_err().kind(), ErrorKind::Unsupported);
+    }
+    // R leaves everything else as it is.
+    let mut variable = Serial(b"X\n".to_vec());
+    for number in [2, 0x0004_0602, 0x0002_0300, 16, 1] {
+        variable.number(number);
+    }
+    variable.string(&format!("{own}/library/demo"));
+    let twice = [&namespace(true)[..], &[("other", &["PATH/library/demo"])]].concat();
+    let elsewhere = [&namespace(false)[..], file].concat();
+    for contents in [
+        variable.0,
+        environment(&own, &twice, "none"),
+        environment(&own, &elsewhere, "none"),
+        environment(&own, &namespace(true)[..3], "none"),
+        environment(&own, file, "none"),
+        environment(&other.store_path, &namespace(true), "none"),
+        environment(&other.store_path, file, "srcfile"),
+        format!("{outside} {}", other.store_path).into_bytes(),
+    ] {
+        let (rdb, rdx) = database(&vec![tight(&contents); 2], 1);
+        refused(&rdb, &rdx, "whose record gets too long");
+    }
+}
+
+/// A record with `contents`, which has as much room as the usual compressor
+/// needs for them, but for 20 bytes.
+fn dense(contents: &[u8]) -> Vec<u8> {
+    let usual = miniz_oxide::deflate::compress_to_vec_zlib(contents, 9).len();
+    let mut record = tight(contents);
+    assert!(record.len() + 40 < usual, "{} {usual}", record.len());
+    record.resize(usual - 20, 0);
+    record
+}
+
+#[test]
+fn a_denser_stream_makes_room_for_a_path() {
+    let [own, which, _] = objects();
+    for (at, path) in [own.store_path, which.store_path].iter().enumerate() {
+        let record = dense(&code(path));
+        let (rdb, rdx) = database(&vec![record.clone(); 2], 1);
+        let (new, report) = relocated(&rdb, Some(&rdx)).unwrap();
+        let path = report.objects[at].path.to_str().unwrap();
+        assert_eq!(unpacked(&new[..record.len()]), code(path));
+    }
+}
+
+/// As much as one slow record can have, with a path that can stay.
+fn slow() -> Vec<u8> {
+    let path = objects()[2].store_path.replace('2', "3");
+    let mut contents = format!("{path}/bin/cc").into_bytes();
+    contents.resize(128 << 10, 0);
+    tight(&contents)
+}
+
+#[test]
+fn slow_work_has_a_limit_for_each_record_and_file() {
+    let [_, which, _] = objects();
+    let small = dense(&code(&which.store_path));
+    let (rdb, rdx) = database(&[slow(), small.clone(), small.clone()], 1);
+    assert_eq!(relocated(&rdb, Some(&rdx)).unwrap().1.archives_changed, 1);
+    let (rdb, rdx) = database(&[slow(), slow(), small], 1);
+    refused(&rdb, &rdx, "whose record gets too long");
+    let mut large = code(&which.store_path);
+    large.resize((128 << 10) + 1, 0);
+    let (rdb, rdx) = database(&vec![dense(&large); 2], 1);
     refused(&rdb, &rdx, "whose record gets too long");
 }
 
 #[test]
-fn a_denser_stream_makes_room_for_another_packages_path() {
-    let [_, which, _] = objects();
-    let old = code(&which.store_path);
-    // As long as what the usual compressor writes, without its last bytes.
-    let packed = |path: &str| miniz_oxide::deflate::compress_to_vec_zlib(&code(path), 9).len();
-    let (_, report) = relocated(b"", None).unwrap();
-    let usual = packed(report.objects[1].path.to_str().unwrap());
-    let mut tight = Vec::new();
-    zopfli::compress(
-        zopfli::Options::default(),
-        zopfli::Format::Zlib,
-        &old[..],
-        &mut tight,
-    )
-    .unwrap();
-    assert!(tight.len() + 40 < usual, "{} {usual}", tight.len());
-    tight.resize(usual - 20, 0);
-    let (rdb, rdx) = database(&vec![record(old.len(), &[&tight]); 2], 1);
-    let (new, report) = relocated(&rdb, Some(&rdx)).unwrap();
-    let path = report.objects[1].path.to_str().unwrap();
-    assert_eq!(unpacked(&new[..rdb.len() / 2]), code(path));
+fn slow_work_has_a_limit_for_each_package() {
+    let objects = objects();
+    let (rdb, rdx) = database(&vec![slow(); 2], 1);
+    for (files, fits) in [(4, true), (5, false)] {
+        let (source, output) = (private(), private());
+        write(source.path(), &objects, &rdb, Some(&rdx));
+        // Another package has an amount of its own.
+        for object in &objects[..2] {
+            for n in 1..files {
+                let file = input(source.path(), object).join(format!("library/{n}/R/{n}.rdb"));
+                fs::create_dir_all(file.parent().unwrap()).unwrap();
+                fs::write(&file, &rdb).unwrap();
+                fs::write(file.with_extension("rdx"), &rdx).unwrap();
+            }
+        }
+        let run = || relocate(source.path(), output.path(), output.path(), &objects);
+        let result = without_sync(run);
+        assert_eq!(result.is_ok(), fits);
+        if let Err(error) = result {
+            let message = "more than 1 MiB of records in R databases that get too long";
+            assert!(error.to_string().ends_with(message), "{error}");
+        }
+    }
 }
 
 #[test]
@@ -277,6 +447,8 @@ fn a_mark_tells_the_kind_of_a_record() {
     refused(&rdb, &rdx, "unknown record in an R database");
     // Without marks, no record is stored as it is.
     let (rdb, rdx) = database(&vec![record(path.len(), &[b"0", path]); 2], 1);
+    refused(&rdb, &rdx, "damaged record in an R database");
+    let (rdb, rdx) = database(&vec![record(path.len(), &[b"Z", path]); 2], 2);
     refused(&rdb, &rdx, "outside the records of an R database");
 }
 
@@ -287,20 +459,86 @@ fn only_a_database_with_its_index_is_read() {
     let records = vec![record(old.len(), &[&zlib(&old)]); 2];
     let (rdb, rdx) = database(&records, 1);
     let mut plain = Vec::new();
-    std::io::Read::read_to_end(&mut flate2::read::GzDecoder::new(&rdx[..]), &mut plain).unwrap();
+    flate2::read::GzDecoder::new(&rdx[..])
+        .read_to_end(&mut plain)
+        .unwrap();
     let cut = |len| {
         let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
         gzip.write_all(&plain[..len]).unwrap();
         gzip.finish().unwrap()
     };
-    let mut others = vec![None, Some(b"another program's".to_vec())];
-    others.extend((0..plain.len()).step_by(7).map(|len| Some(cut(len))));
-    // A mode that is unknown.
-    others.push(Some(index(&[(0, 9), (9, 9)], 4)));
-    for rdx in others {
+    // Not R's.
+    for rdx in [None, Some(b"another program's".to_vec()), Some(cut(1))] {
         let (new, report) = relocated(&rdb, rdx.as_deref()).unwrap();
         assert_eq!((new, report.archives_changed), (rdb.clone(), 0));
     }
+    // R's, but in a form that isn't known.
+    let mut unknown: Vec<_> = (2..plain.len()).step_by(7).map(cut).collect();
+    unknown.push(index(&[(0, 9), (9, 9)], 4));
+    let harmless = record(9, &[&zlib(b"unchanged")]).repeat(3);
+    let outside = code(&which.store_path.replace('0', "1"));
+    let outside = record(outside.len(), &[&zlib(&outside)]).repeat(2);
+    for rdx in unknown {
+        refused(&rdb, &rdx, "unknown index of an R database");
+        // Without a path of the closure, it doesn't matter.
+        for rdb in [&harmless, &outside, &b"another program's".to_vec()] {
+            let (new, report) = relocated(rdb, Some(&rdx)).unwrap();
+            assert_eq!((&new, report.archives_changed), (rdb, 0));
+        }
+    }
+}
+
+#[test]
+fn an_index_that_is_a_link_is_unknown() {
+    let (source, output) = (private(), private());
+    let objects = objects();
+    let old = code(&objects[1].store_path);
+    let (rdb, rdx) = database(&vec![record(old.len(), &[&zlib(&old)]); 2], 1);
+    write(source.path(), &objects, &rdb, Some(&rdx));
+    let index = input(source.path(), &objects[0])
+        .join(RDB)
+        .with_extension("rdx");
+    fs::rename(&index, index.with_extension("other")).unwrap();
+    std::os::unix::fs::symlink("demo.other", &index).unwrap();
+    let error = relocate(source.path(), output.path(), output.path(), &objects).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .ends_with("unknown index of an R database"),
+        "{error}"
+    );
+}
+
+#[test]
+fn large_records_are_only_searched() {
+    let [_, which, _] = objects();
+    // Over the limit for a record that changes. A path crosses two pieces.
+    let mut contents = vec![b' '; (64 << 20) + 1];
+    let large = |contents: &[u8]| database(&vec![record(contents.len(), &[&zlib(contents)]); 2], 1);
+    let (rdb, rdx) = large(&contents);
+    assert_eq!(relocated(&rdb, Some(&rdx)).unwrap().0, rdb);
+    let at = (64 << 10) - 20;
+    let end = at + which.store_path.len();
+    contents[at..end].copy_from_slice(which.store_path.replace('0', "1").as_bytes());
+    let (rdb, rdx) = large(&contents);
+    assert_eq!(relocated(&rdb, Some(&rdx)).unwrap().0, rdb);
+    contents[at..end].copy_from_slice(which.store_path.as_bytes());
+    let (rdb, rdx) = large(&contents);
+    refused(&rdb, &rdx, "in more than 64 MiB of an R database");
+}
+
+#[test]
+fn a_path_can_be_visible_in_a_record() {
+    let [_, which, _] = objects();
+    // zlib leaves what doesn't compress as it is.
+    let text = [&code("")[..20], which.store_path.as_bytes(), b"/bin"].concat();
+    let data = miniz_oxide::deflate::compress_to_vec_zlib(&text, 0);
+    let one = record(text.len(), &[&data]);
+    let (rdb, rdx) = database(&vec![one.clone(); 2], 1);
+    let (new, report) = relocated(&rdb, Some(&rdx)).unwrap();
+    let path = report.objects[1].path.to_str().unwrap();
+    let expected = [&code("")[..20], path.as_bytes(), b"/bin"].concat();
+    assert_eq!(unpacked(&new[..one.len()]), expected);
 }
 
 #[test]
@@ -327,35 +565,4 @@ fn refuses_damaged_and_too_large_databases() {
     ] {
         refused(&rdb, &index(&places, 1), "invalid index of an R database");
     }
-
-    // One record can have a quarter of what all can have.
-    let (rdb, rdx) = database(&vec![good.clone(); 5], 1);
-    let limited = |limit, message| with_input_limit(limit as u64, || refused(&rdb, &rdx, message));
-    limited(4 * old.len() - 1, "MiB");
-    limited(4 * old.len(), "MiB of contents");
-}
-
-/// Verification compares every byte, so a new version of a compressor that
-/// writes others makes every installed R look damaged. Then see
-/// TRANSFORM_VERSION.
-#[test]
-fn the_compressors_write_the_same_bytes() {
-    let mut packed = Vec::new();
-    let options = zopfli::Options::default();
-    let contents = code("/nix/store/demo");
-    zopfli::compress(options, zopfli::Format::Zlib, &contents[..], &mut packed).unwrap();
-    let digest = data_encoding::HEXLOWER.encode(&Sha256::digest(packed));
-    // It counts with logarithms, which can differ between systems.
-    if cfg!(target_os = "linux") {
-        assert_eq!(
-            digest,
-            "0c4806668d6bd23770f57cbbfa3e0a0766e7819c27a116fae5b443dd21f7a022"
-        );
-    }
-    let packed = miniz_oxide::deflate::compress_to_vec_zlib(&code("/nix/store/demo"), 9);
-    let digest = data_encoding::HEXLOWER.encode(&Sha256::digest(packed));
-    assert_eq!(
-        digest,
-        "e37313b679275a03b80a2bd3e1d4d135d7de231eeefcdfea958a840dcb587de7"
-    );
 }

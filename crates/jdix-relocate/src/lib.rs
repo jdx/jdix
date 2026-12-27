@@ -925,6 +925,7 @@ fn copy_some(
     let mut nodes = Vec::with_capacity(sources.len());
     for (source, input) in sources {
         task.message(source.store_path.clone());
+        state.r_work = Default::default();
         #[cfg(target_os = "linux")]
         if let Some(linkable) = &state.linkable {
             state.link = linkable.contains(&source.store_path);

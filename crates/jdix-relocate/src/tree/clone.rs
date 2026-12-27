@@ -170,6 +170,8 @@ fn node(input: &Path, depth: usize, ctx: &ScanContext<'_>, found: &mut Unchanged
         ctx.paths,
         ctx.source,
         &mut report,
+        // Slow work only for the copy itself.
+        (None, None),
     )
     .ok()?;
     let object = Object::new(input, depth, ctx.paths, ctx.source, ctx.roots).ok()?;
