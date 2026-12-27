@@ -112,6 +112,13 @@ pub fn select_library_locked(
     Ok(outputs)
 }
 
+/// The main program of a package.
+struct Program {
+    name: String,
+    /// `meta.mainProgram` names it. Otherwise the name is a guess.
+    declared: bool,
+}
+
 enum Request<'a> {
     Named(&'a str),
     Tool,
@@ -123,7 +130,7 @@ fn evaluate(
     system: &str,
     attr: &str,
     requested: Option<&str>,
-) -> Result<(Output, Option<String>), ToolError> {
+) -> Result<(Output, Option<Program>), ToolError> {
     let request = requested.map_or(Request::Tool, Request::Named);
     let (outputs, program) = evaluate_outputs(source, system, attr, request)?;
     let [output] = outputs
@@ -137,7 +144,7 @@ fn evaluate_outputs(
     system: &str,
     attr: &str,
     request: Request<'_>,
-) -> Result<(Vec<Output>, Option<String>), ToolError> {
+) -> Result<(Vec<Output>, Option<Program>), ToolError> {
     // Interpolate only bounded literal components, always double quoted.
     // In particular, no escapes, quotes or Nix interpolation markers.
     let component = |s: &str| {
@@ -168,7 +175,10 @@ fn evaluate_outputs(
         Request::Tool => (
             r#"if has "bin" then [ "bin" ] else [ "out" ]"#.into(),
             r#"if builtins.isString pkg.name then
-                 pkg.meta.mainProgram or (pkg.pname or (builtins.parseDrvName pkg.name).name)
+                 [
+                   (pkg ? meta.mainProgram)
+                   (pkg.meta.mainProgram or (pkg.pname or (builtins.parseDrvName pkg.name).name))
+                 ]
                else null"#,
         ),
     };
@@ -277,7 +287,13 @@ fn evaluate_outputs(
         })
     });
     let program = match (request, program) {
-        (Request::Tool, Value::String(name)) => Some(name.clone()),
+        (Request::Tool, Value::List(fields)) => match fields.as_slice() {
+            [Value::Bool(declared), Value::String(name)] => Some(Program {
+                name: name.clone(),
+                declared: *declared,
+            }),
+            _ => return invalid("its main program is not a string"),
+        },
         (Request::Library | Request::Named(_), Value::Null) => None,
         _ => return invalid("its main program is not a string"),
     };

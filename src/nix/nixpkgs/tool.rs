@@ -1,7 +1,10 @@
-use super::{Client, InstallError, LargeSource, Output, Record, Report, SelectError, evaluate};
+use super::{
+    Client, InstallError, LargeSource, Output, Program, Record, Report, SelectError, evaluate,
+};
 use crate::nix::invalid;
 use serde::{Deserialize, Serialize};
 use std::io::{self, Read};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
@@ -11,7 +14,9 @@ use std::path::Path;
 #[serde(deny_unknown_fields)]
 pub struct ToolRecord {
     pub selection: Record,
-    /// One filename under the selected output's `bin` directory.
+    /// One filename under the selected output's `bin` directory. If the package
+    /// doesn't declare its main program this is a guess, and the file may be
+    /// missing: see [Tool::install].
     pub main_program: String,
 }
 
@@ -20,12 +25,14 @@ pub struct ToolRecord {
 pub struct Tool {
     output: Output,
     main_program: String,
+    /// Whether the package itself names the main program.
+    declared: bool,
 }
 
 /// Select a tool without consulting a catalog or running Nix. Prefer the
 /// derivation's `bin` output, otherwise require `out`. The program name is
 /// `meta.mainProgram`, then `pname`, then the unversioned derivation name.
-/// The name is a prediction until [Tool::install] checks the actual file.
+/// The name is a prediction until [Tool::install] looks for the actual file.
 ///
 /// Only opt into this source on an explicit lookup miss. A failed signature,
 /// network request or lock replay must not trigger a new selection.
@@ -91,7 +98,10 @@ pub fn select_tool_explained(
     attr: &str,
 ) -> Result<Tool, ToolError> {
     let (output, program) = evaluate(source, system, attr, None)?;
-    let main_program = program.ok_or(ToolError::Invalid("it has no main program"))?;
+    let Program {
+        name: main_program,
+        declared,
+    } = program.ok_or(ToolError::Invalid("it has no main program"))?;
     if matches!(main_program.as_str(), "" | "." | "..")
         || main_program.len() > 255
         || main_program.contains(['/', '\\'])
@@ -104,6 +114,7 @@ pub fn select_tool_explained(
     Ok(Tool {
         output,
         main_program,
+        declared,
     })
 }
 
@@ -137,6 +148,9 @@ impl Tool {
 
     /// Substitute using [Output::install] and require an executable regular
     /// file at `bin/<main_program>` within the verified closure. Never execute it.
+    /// If the package doesn't declare its main program and has no file of the
+    /// guessed name, any other program in `bin` is enough: postgresql has many,
+    /// and none of that name.
     /// Keep the prefix private until this succeeds. A failed executable check
     /// can leave a complete relocated closure, which the caller must discard.
     pub fn install<R: Read>(
@@ -147,20 +161,49 @@ impl Tool {
         fetch: impl FnMut(&str) -> io::Result<R>,
     ) -> Result<Report, InstallError> {
         let report = self.output.install(client, store, prefix, fetch)?;
-        let bin = report.objects[0].path.join("bin").join(&self.main_program);
-        let program = bin.canonicalize().map_err(|err| {
-            io::Error::new(
-                err.kind(),
-                format!("cannot resolve tool program {}: {err}", bin.display()),
-            )
-        })?;
-        if !report.objects.iter().any(|o| program.starts_with(&o.path)) {
-            return Err(invalid("tool program escapes the verified closure").into());
+        let bin = report.objects[0].path.join("bin");
+        let program = bin.join(&self.main_program);
+        let guessed_wrong = !self.declared
+            && matches!(program.symlink_metadata(), Err(e) if e.kind() == io::ErrorKind::NotFound);
+        if guessed_wrong && has_program(&report, &bin)? {
+            return Ok(report);
         }
-        let metadata = program.metadata()?;
-        if !metadata.is_file() || metadata.permissions().mode() & 0o111 == 0 {
-            return Err(invalid("expected an executable tool program").into());
-        }
+        check_program(&report, &program)?;
         Ok(report)
     }
+}
+
+/// Whether any visible file in `bin` is a program.
+fn has_program(report: &Report, bin: &Path) -> io::Result<bool> {
+    let entries = match bin.read_dir() {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        entries => entries?,
+    };
+    for entry in entries {
+        let entry = entry?;
+        // Wrapped programs, as `.name-wrapped`, are not for users.
+        let hidden = entry.file_name().as_bytes().starts_with(b".");
+        if !hidden && check_program(report, &entry.path()).is_ok() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Require an executable regular file within the verified closure.
+fn check_program(report: &Report, path: &Path) -> io::Result<()> {
+    let program = path.canonicalize().map_err(|err| {
+        io::Error::new(
+            err.kind(),
+            format!("cannot resolve tool program {}: {err}", path.display()),
+        )
+    })?;
+    if !report.objects.iter().any(|o| program.starts_with(&o.path)) {
+        return Err(invalid("tool program escapes the verified closure"));
+    }
+    let metadata = program.metadata()?;
+    if !metadata.is_file() || metadata.permissions().mode() & 0o111 == 0 {
+        return Err(invalid("expected an executable tool program"));
+    }
+    Ok(())
 }
