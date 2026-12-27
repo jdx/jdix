@@ -423,6 +423,7 @@ fn publish_verified_nar(
             false => most,
         },
         dependencies: HashSet::new(),
+        own: None,
         references: &nar::no_references,
         verbatim,
         check_root_reference: true,
@@ -559,6 +560,7 @@ fn check_present(
             store,
             max_nodes: most,
             dependencies: HashSet::new(),
+            own: None,
             references: &nar::no_references,
             verbatim,
             check_root_reference: true,
@@ -763,6 +765,7 @@ fn replace_object<R: Read>(
         store,
         max_nodes: crate::nar::MAX_NODES,
         dependencies: HashSet::new(),
+        own: None,
         references: &nar::no_references,
         verbatim: true,
         check_root_reference: true,
@@ -964,6 +967,7 @@ pub(crate) fn import_verbatim<R: Read>(
         // too, fails for the whole store if one object has more.
         max_nodes: crate::nar::MAX_NODES,
         dependencies: HashSet::new(),
+        own: None,
         references: &nar::no_references,
         verbatim: true,
         check_root_reference: false,
@@ -1450,9 +1454,12 @@ impl Client {
                     dependencies: object
                         .references
                         .iter()
-                        .filter(|r| prior.contains(r.as_str()))
+                        .filter(|r| {
+                            prior.contains(r.as_str()) || !verbatim && **r == object.store_path
+                        })
                         .map(|r| &r[PREFIX.len()..])
                         .collect(),
+                    own: (!verbatim).then_some(name),
                     references: &references,
                     verbatim,
                     check_root_reference: true,
@@ -1519,10 +1526,13 @@ impl Client {
                         .references
                         .iter()
                         .filter(|r| {
-                            verified.contains(r.as_str()) || staged_paths.contains(r.as_str())
+                            verified.contains(r.as_str())
+                                || staged_paths.contains(r.as_str())
+                                || !verbatim && **r == object.store_path
                         })
                         .map(|r| &r[PREFIX.len()..])
                         .collect(),
+                    own: (!verbatim).then_some(name),
                     references: &references,
                     verbatim,
                     check_root_reference: true,
@@ -2633,7 +2643,8 @@ struct Staged {
     /// A verbatim object's fingerprint, taken before its full hash, so that
     /// its first reuse need not hash it again.
     fingerprint: Option<fingerprint::Staged>,
-    /// Links into dependencies that [rename_staged] has yet to check.
+    /// Links into dependencies and the object itself that [rename_staged] has
+    /// yet to check.
     deferred: BTreeSet<String>,
 }
 
@@ -2734,15 +2745,7 @@ fn stage_one<R: Read>(
 ) -> io::Result<Staged> {
     let open = || open_verified(object, links.store, fetch, budget);
     let expected = (object.nar_size, object.nar_hash.as_str());
-    let deferred = Mutex::new(BTreeSet::new());
-    let links = nar::Links {
-        // Nothing checks or follows a verbatim link.
-        deferred: (!links.verbatim).then_some(&deferred),
-        ..links.clone()
-    };
-    let mut staged = stage_archive(&links, basename, expected, batched, open)?;
-    staged.deferred = deferred.into_inner().unwrap_or_else(|e| e.into_inner());
-    Ok(staged)
+    stage_archive(links, basename, expected, batched, open)
 }
 
 /// Extract, seal and verify an object for the store name `basename`.
@@ -2756,6 +2759,12 @@ fn stage_archive<R: Read>(
     batched: bool,
     open: impl FnOnce() -> io::Result<R>,
 ) -> io::Result<Staged> {
+    let deferred = Mutex::new(BTreeSet::new());
+    let links = &nar::Links {
+        // Nothing checks or follows a verbatim link.
+        deferred: (!links.verbatim).then_some(&deferred),
+        ..links.clone()
+    };
     let mut directories = Vec::new();
     let mut syncs = syncs::Syncs::new(batched);
     let extracted = nar::extract(open()?, links, basename.len(), &mut directories, &mut syncs);
@@ -2780,6 +2789,7 @@ fn stage_archive<R: Read>(
     // Reading the tree back needs no sync, so it can go on beside them.
     let verified = sealed.and_then(|()| verify_staged(&mut staged, basename, links, expected));
     syncs.finish(verified)?;
+    staged.deferred = deferred.into_inner().unwrap_or_else(|e| e.into_inner());
     Ok(staged)
 }
 
@@ -2815,7 +2825,8 @@ fn verify_staged(
 /// installer published one there first. The caller has flushed the tree and
 /// holds any publication lock.
 fn rename_staged(staged: &mut Staged, path: &Path, links: &nar::Links) -> io::Result<bool> {
-    let renamed = links.check_deferred(&staged.deferred).and_then(|()| {
+    let checked = links.check_deferred(&staged.deferred, &staged.tree);
+    let renamed = checked.and_then(|()| {
         // The stage's lock is on the tree itself if that is a directory.
         let lock = &staged.stage.lock;
         let renamed = jdix_core::sealed::rename_path_noreplace_locked(lock, &staged.tree, path);
@@ -3109,6 +3120,7 @@ fn verify_tree(
             .iter()
             .map(|p| &p[PREFIX.len()..])
             .collect(),
+        own: Some(&object.store_path[PREFIX.len()..]),
         references,
         // The system store keeps every link as signed.
         verbatim: crate::system::is_system_store(store),

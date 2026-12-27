@@ -39,6 +39,7 @@ impl Test {
             max_nodes: crate::nar::MAX_NODES,
             store: &self.store,
             dependencies: HashSet::new(),
+            own: None,
             references: &nar::no_references,
             verbatim: true,
             check_root_reference: true,
