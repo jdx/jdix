@@ -652,8 +652,13 @@ fn only_an_undamaged_old_start_script_is_no_failed_check() {
     let different = vec![DEMO.to_owned()];
     write(&old);
     shared.record(&all, &state).unwrap();
+    // An overlay can give files another device than directories. No object that is a file
+    // is recorded there, so nothing shows that nobody changed this one.
+    let device = |path: &Path| std::os::unix::fs::MetadataExt::dev(&fs::metadata(path).unwrap());
+    let recorded = device(&demo) == device(&share);
+    assert_eq!(state.join(demo.file_name().unwrap()).exists(), recorded);
     for _ in 0..2 {
-        assert_eq!(checked(), (different.clone(), false));
+        assert_eq!(checked(), (different.clone(), !recorded));
     }
     // It is one for the matcher too, but not the one that belongs here.
     let damaged = old.replacen("in /etc/static ", "in /etc/statix ", 1);
