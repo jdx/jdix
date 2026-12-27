@@ -41,18 +41,24 @@ fn executable(path: &PathBuf) -> bool {
     path.is_file() && rustix::fs::access(path, rustix::fs::Access::EXEC_OK).is_ok()
 }
 
-/// The folder of an output that goes into `PATH`. None if it is a link to the user's own
-/// `/usr/bin`, which nixpkgs' `buildFHSEnv` makes: the programs there aren't the package's.
-fn bin_directory(output: &Path) -> Option<PathBuf> {
+/// The folder of an output that goes into `PATH`. None if it leads to a folder of the
+/// user's own `/usr`, as the links of nixpkgs' `buildFHSEnv` do: the programs there aren't
+/// the package's. `root` has jdix's store.
+fn bin_directory(output: &Path, root: &Path) -> Option<PathBuf> {
     let bin = output.join("bin");
     if jdix_core::is_fhs_directory_link(output, "bin") {
         return None;
     }
-    // Or by way of another package that has the link.
-    let real = bin.canonicalize().ok();
-    let host = |folder: &str| Path::new(folder).canonicalize().ok() == real;
-    let is_host = real.is_some() && ["/usr/bin", "/usr/sbin"].into_iter().any(host);
-    (!is_host).then_some(bin)
+    // Also by way of another folder or package.
+    let below = |real: &Path, dir: &Path| dir.canonicalize().is_ok_and(|d| real.starts_with(d));
+    let foreign = bin.canonicalize().is_ok_and(|real| {
+        !below(&real, root)
+            && !real.starts_with("/nix/store")
+            && ["", "bin", "sbin", "lib", "lib32", "lib64", "libexec"]
+                .iter()
+                .any(|name| below(&real, &Path::new("/usr").join(name)))
+    });
+    (!foreign).then_some(bin)
 }
 
 /// The program of the first of `bins` that has the command `name`. Refuse it
@@ -160,7 +166,7 @@ pub fn shell(ctx: &Context, cmd: Shell, trailing: Option<Vec<OsString>>, gpu: bo
                 for name in select_outputs(&evaluation.resolved.closure, &outputs)? {
                     let r =
                         session.realise_evaluation(&evaluation, Purpose::Build(&name), &fetches)?;
-                    bins.extend(bin_directory(&r.path));
+                    bins.extend(bin_directory(&r.path, &session.root));
                 }
                 strict::check(ctx, &evaluation.flake, &evaluation.resolved)?;
                 evaluations.push((flake, evaluation));
@@ -170,7 +176,7 @@ pub fn shell(ctx: &Context, cmd: Shell, trailing: Option<Vec<OsString>>, gpu: bo
                     Error::msg(format!("path '{path}' is not valid in jdix's store"))
                 })?;
                 super::build::warn_outdated(&session, &path, &r);
-                bins.extend(bin_directory(&r.path));
+                bins.extend(bin_directory(&r.path, &session.root));
             }
         }
     }
@@ -191,7 +197,20 @@ pub fn shell(ctx: &Context, cmd: Shell, trailing: Option<Vec<OsString>>, gpu: bo
     // another package's if this one doesn't start.
     let program = package_program(&argv[0], &bins, &session.root)?;
     let mut command = Command::new(program.as_deref().map_or(&*argv[0], Path::as_os_str));
-    command.arg0(&argv[0]).args(&argv[1..]).env("PATH", path);
+    command.arg0(&argv[0]).args(&argv[1..]);
+    if path.is_empty() {
+        // An empty `PATH` would be the current directory, and without one the system
+        // would search folders that nobody named.
+        if program.is_none() && !argv[0].as_bytes().contains(&b'/') {
+            let name = argv[0].to_string_lossy();
+            return Err(Error::msg(format!(
+                "unable to execute '{name}': no package has this program, and PATH isn't set"
+            )));
+        }
+        command.env_remove("PATH");
+    } else {
+        command.env("PATH", path);
+    }
     if gpu {
         let source = || gpu::choose(ctx, &evaluations);
         supply(

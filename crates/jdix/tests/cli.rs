@@ -2964,9 +2964,72 @@ fn a_bin_folder_that_links_to_usr_bin_stays_out_of_path() {
     let out = command.env("PATH", &own).output().unwrap();
     assert_success(&out);
     assert_eq!(stdout(&out), "mine\n");
-    // Nor does `run` start the user's `hello`, or that of any other folder.
+    // Nor does `run` start the user's program of that name.
     let out = fx.jdix().args(["run", ".#hello"]).output().unwrap();
     assert!(!out.status.success() && stdout(&out).is_empty());
+    let reason = "the package's bin is a link to /usr/bin, and jdix starts nothing from there";
+    assert!(stderr(&out).contains(reason), "{}", stderr(&out));
+
+    // Without any folder there is no `PATH`: an empty one is the current directory.
+    let script = "#!/bin/sh\necho planted\n";
+    fs::write(fx.flake.join("planted"), script).unwrap();
+    let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+    fs::set_permissions(fx.flake.join("planted"), mode).unwrap();
+    for old in [None, Some("")] {
+        for verb in [&["x"][..], &["nix", "shell"]] {
+            let start = |shell: Option<&str>, command: &[&str]| {
+                let mut jdix = fx.jdix();
+                jdix.args(verb).arg(".#hello").args(command);
+                jdix.env_remove("PATH").env_remove("SHELL");
+                jdix.envs(old.map(|old| ("PATH", old)));
+                jdix.envs(shell.map(|shell| ("SHELL", shell)));
+                jdix.output().unwrap()
+            };
+            let end = if verb[0] == "x" { "--" } else { "-c" };
+            let out = start(None, &[end, "planted"]);
+            assert_eq!(stdout(&out), "", "{old:?} {verb:?}");
+            let reason = "unable to execute 'planted': no package has this program, and PATH";
+            assert!(stderr(&out).contains(reason), "{}", stderr(&out));
+            let print = &[end, "/usr/bin/env"];
+            let out = start(None, print);
+            assert_success(&out);
+            assert!(!stdout(&out).contains("PATH="), "{}", stdout(&out));
+            // The user's shell, which `x` doesn't start.
+            if verb[0] == "nix" {
+                let out = start(Some("/usr/bin/env"), &[]);
+                assert_success(&out);
+                assert!(!stdout(&out).contains("PATH="), "{}", stdout(&out));
+                let out = start(None, &[]);
+                assert!(stderr(&out).contains("unable to execute 'bash': no package"));
+            }
+        }
+    }
+}
+
+// The same by way of another folder.
+#[test]
+fn a_bin_folder_that_leads_to_another_folder_of_usr_stays_out_of_path() {
+    for (folder, target) in [
+        ("lib", "/usr/lib"),
+        ("libexec", "/usr/libexec"),
+        ("sbin", "/usr/sbin"),
+    ] {
+        if !Path::new(target).is_dir() {
+            continue;
+        }
+        let fx = Fixture::new();
+        let tree = Node::Dir(vec![
+            ("bin", Node::Link(folder)),
+            (folder, Node::Link(target)),
+        ]);
+        fx.publish("hello", &tree, &fx.trusted);
+        let mut command = fx.jdix();
+        command.env("PATH", "/some:/where");
+        command.args(["x", ".#hello", "--", "/bin/sh", "-c", "echo \"$PATH\""]);
+        let out = command.output().unwrap();
+        assert_success(&out);
+        assert_eq!(stdout(&out), "/some:/where\n", "{target}");
+    }
 }
 
 // A package may link to `/var/lib/cups`. What the host has there isn't the
