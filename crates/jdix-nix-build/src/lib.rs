@@ -112,6 +112,10 @@ pub use closure::{
 pub use closure::{DevShellInputs, DevShellReceipt, dev_shell_inputs};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use derivation::AppProgram;
+/// Only for jdix-flake's test that compares it with its own lists.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[doc(hidden)]
+pub use derivation::DEV_SHELL_SANDBOX_ONLY;
 #[cfg(target_os = "linux")]
 pub use derivation::DevShellLibraries;
 pub use derivation::PublicGoProxy;

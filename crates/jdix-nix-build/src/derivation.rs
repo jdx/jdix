@@ -7,6 +7,9 @@ use std::path::{Component, Path, PathBuf};
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod develop;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[doc(hidden)]
+pub use develop::DEV_SHELL_SANDBOX_ONLY;
 #[cfg(target_os = "linux")]
 pub use develop::DevShellLibraries;
 #[cfg(any(target_os = "linux", target_os = "macos"))]

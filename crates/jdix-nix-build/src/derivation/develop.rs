@@ -25,6 +25,8 @@ pub use host::{DevShellLaunch, DevShellProgram, HookExports};
 mod darwin;
 mod reuse;
 mod share;
+#[doc(hidden)]
+pub use capture::SANDBOX_ONLY as DEV_SHELL_SANDBOX_ONLY;
 pub use capture::{DataVariables, DevShellEnv};
 mod environment;
 #[cfg(target_os = "linux")]
@@ -88,6 +90,17 @@ if [[ $mise_dev_dir != "$mise_dev_home" && $PWD != "$mise_dev_root" && $PWD != "
 fi
 "#;
 
+/// stdenv's setup turns this on for builds, and `nix develop` leaves it out.
+/// With it, the compiler wrappers ignore every path outside of the store and
+/// the build directory, such as the project's own, and need
+/// `NIX_BUILD_TOP`, which a shell on the host does not have. Another value
+/// than setup's is somebody's own, so it stays.
+const NO_PURITY: &str = r#"
+if [[ ${NIX_ENFORCE_PURITY-} == 1 ]]; then
+    builtin unset -v NIX_ENFORCE_PURITY 2>/dev/null || :
+fi
+"#;
+
 #[cfg(target_os = "linux")]
 const HOOK: &str = r#"
 IFS= builtin read -r -d '' shellHook < /mise-shell-hook || exit 125
@@ -146,6 +159,8 @@ pub struct DevShellPlan {
     /// The hook with resolved placeholders. On Linux the output is
     /// `/build/out` here, as in the rest of the environment.
     command_hook: Option<String>,
+    /// Whether the derivation has a `NIX_ENFORCE_PURITY` of its own.
+    own_purity: bool,
     /// Safe build-directory slot name for each declared output.
     #[cfg(target_os = "linux")]
     output_slots: BTreeMap<String, String>,
@@ -299,8 +314,17 @@ impl DevShellPlan {
         }
         plan.env.insert("HOME".into(), "/homeless-shelter".into());
         plan.env.insert("IN_NIX_SHELL".into(), "pure".into());
+        let own_purity = match &drv.structured_attrs {
+            Some(attrs) => {
+                let env = attrs.get("env").and_then(|v| v.as_object());
+                attrs.contains_key("NIX_ENFORCE_PURITY")
+                    || env.is_some_and(|env| env.contains_key("NIX_ENFORCE_PURITY"))
+            }
+            None => drv.env.contains_key("NIX_ENFORCE_PURITY"),
+        };
         Ok(Self {
             command_hook,
+            own_purity,
             plan,
             signed: BTreeSet::new(),
             hook,
@@ -495,6 +519,12 @@ impl DevShellPlan {
         })
     }
 
+    /// What runs between setup and the hook or the command.
+    fn leave(&self) -> String {
+        let no_purity = if self.own_purity { "" } else { NO_PURITY };
+        format!("{LEAVE}{no_purity}")
+    }
+
     /// The derivation's original hook, for inspection only.
     pub fn shell_hook(&self) -> Option<&str> {
         self.hook.as_deref()
@@ -551,7 +581,7 @@ impl DevShellPlan {
     pub fn capture_env(&self) -> Result<DevShellEnv, BuildError> {
         let output = self.launch(
             None,
-            script(None, "", capture::CAPTURE)?,
+            script(None, "", &self.leave(), capture::CAPTURE)?,
             &[] as &[&OsStr],
             Command::output,
         )?;
@@ -645,6 +675,8 @@ impl DevShellPlan {
             script(
                 self.command_hook.as_deref().map(Hook::Setup),
                 environment::KEEP_STDOUT,
+                // Recorded as setup left it, like `nix print-dev-env`.
+                LEAVE,
                 environment::CAPTURE,
             )?,
             &[] as &[&str],
@@ -790,9 +822,10 @@ impl DevShellPlan {
             (_, Some(_)) => ("", HOOK),
             _ => ("", ""),
         };
+        let leave = self.leave();
         let run = |files| {
             let command = Script {
-                text: format!("{before}{ENTER}{}{LEAVE}{after}{EXEC}", state::RESTORE),
+                text: format!("{before}{ENTER}{}{leave}{after}{EXEC}", state::RESTORE),
                 data: Some([hook.unwrap_or_default().as_bytes(), b"\0", state].concat()),
                 files,
             };
@@ -829,7 +862,7 @@ impl DevShellPlan {
         run: impl FnOnce(&mut Command) -> std::io::Result<T>,
     ) -> Result<T, BuildError> {
         check_command(argv)?;
-        let script = script(hook.map(Hook::Run), "", EXEC)?;
+        let script = script(hook.map(Hook::Run), "", &self.leave(), EXEC)?;
         self.launch(checkout.as_ref(), script, argv, run)
     }
 
@@ -900,7 +933,11 @@ impl DevShellPlan {
         let mut command =
             plan.relocated_dev_command(etc.path(), inputs, &shell, &env, &files, 4)?;
         let output = command
-            .arg(format!("{ENTER}{RUN_SETUP}{LEAVE}{}", capture::CAPTURE))
+            .arg(format!(
+                "{ENTER}{RUN_SETUP}{}{}",
+                self.leave(),
+                capture::CAPTURE
+            ))
             .arg("mise-develop")
             .arg("/build")
             .arg("/workspace")
@@ -1040,10 +1077,15 @@ fn run_setup(command: &mut Command, info: &std::fs::File) -> std::io::Result<Set
     })
 }
 
-/// Run the fixed `head` fragment, setup and then the fixed `tail` fragment:
+/// Run the fixed `head` fragment, setup, `leave` and then the fixed `tail` fragment:
 /// [EXEC] for a command, or a capture script for the environment.
 #[cfg(target_os = "linux")]
-fn script(hook: Option<Hook<'_>>, head: &str, tail: &str) -> Result<Script, BuildError> {
+fn script(
+    hook: Option<Hook<'_>>,
+    head: &str,
+    leave: &str,
+    tail: &str,
+) -> Result<Script, BuildError> {
     let (text, before, after) = match hook {
         Some(Hook::Run(text)) => (Some(text), "", HOOK),
         Some(Hook::Setup(text)) => (Some(text), SETUP_HOOK, ""),
@@ -1051,7 +1093,7 @@ fn script(hook: Option<Hook<'_>>, head: &str, tail: &str) -> Result<Script, Buil
     };
     check_hook(text)?;
     Ok(Script {
-        text: format!("{head}{before}{ENTER}{RUN_SETUP}{LEAVE}{after}{tail}"),
+        text: format!("{head}{before}{ENTER}{RUN_SETUP}{leave}{after}{tail}"),
         data: text.map(|text| text.as_bytes().to_owned()),
         files: None,
     })
