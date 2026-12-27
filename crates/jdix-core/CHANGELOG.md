@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.8.0](https://github.com/jdx/jdix/compare/jdix-core-v1.7.0...jdix-core-v1.8.0) - 2026-12-27
+
+### Fixed
+
+- *(store)* install packages with the links to /usr of buildFHSEnv ([#1186](https://github.com/jdx/jdix/pull/1186))
+- *(store)* install packages with BlueZ's links to /etc/bluetooth ([#1181](https://github.com/jdx/jdix/pull/1181))
+- *(lock)* lock a Git checkout whose files Git converted ([#1180](https://github.com/jdx/jdix/pull/1180))
+- *(flake)* name the file and line when a Git file is damaged ([#1178](https://github.com/jdx/jdix/pull/1178))
+
 ## [1.7.0](https://github.com/jdx/jdix/compare/jdix-core-v1.6.0...jdix-core-v1.7.0) - 2026-12-26
 
 ### Added

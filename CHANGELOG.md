@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.8.0](https://github.com/jdx/jdix/compare/v1.7.0...v1.8.0) - 2026-12-27
+
+### Fixed
+
+- *(store)* install packages with the links to /usr of buildFHSEnv ([#1186](https://github.com/jdx/jdix/pull/1186))
+- *(nixpkgs)* don't fail an install because a guessed main program is missing ([#1182](https://github.com/jdx/jdix/pull/1182))
+- *(flake)* call a checkout clean when Git converted its files ([#1169](https://github.com/jdx/jdix/pull/1169))
+
+### Other
+
+- say what happens when a project's environment is loaded ([#1131](https://github.com/jdx/jdix/pull/1131))
+
 ## [1.7.0](https://github.com/jdx/jdix/compare/v1.6.0...v1.7.0) - 2026-12-26
 
 ### Other
