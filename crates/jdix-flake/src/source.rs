@@ -1,17 +1,12 @@
 //! Snapshot a local flake. A Git worktree contributes only the files in its
-//! index, as upstream does, and the snapshot is bound to HEAD only when its
-//! tree matches HEAD's tree exactly. The index is read with gix in isolated
+//! index, as upstream does, and the snapshot is bound to HEAD only when the
+//! worktree is clean ([crate::worktree]). The index is read with gix in isolated
 //! mode: no Git configuration, filters, hooks or `git` executable.
 use crate::flakeref::{FlakeRef, percent_decode};
 use crate::{Error, Reporter, Result};
-use gix::objs::{
-    Kind, Tree, WriteTo, compute_hash,
-    tree::{Entry as GitEntry, EntryKind},
-};
 use jdix_core::redact;
 use jdix_nix_build::LocalFlake;
-use jdix_store::source::{Entry, LargeSource};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug)]
@@ -751,9 +746,6 @@ fn open_git(
     }
     let mut tracked = BTreeSet::new();
     let mut gitlinks = BTreeSet::new();
-    // Each gitlink's staged commit, which the tree is compared with.
-    let mut links = BTreeMap::new();
-    let mut replaced_gitlink = false;
     for entry in index.entries() {
         let bytes: &[u8] = entry.path(&index).as_ref();
         let relative = Path::new(
@@ -768,8 +760,6 @@ fn open_git(
         let gitlink = entry.mode == gix::index::entry::Mode::COMMIT;
         if gitlink {
             gitlinks.insert(relative.to_owned());
-            links.insert(bytes.to_vec(), entry.id);
-            replaced_gitlink |= kind.is_some_and(|k| !k.is_dir());
         }
         if kind.is_some_and(|k| gitlink || k.is_file() || k.is_symlink()) {
             tracked.extend(relative.ancestors().map(Path::to_owned));
@@ -836,7 +826,7 @@ fn open_git(
         .map_err(|e| Error::msg(e.to_string()))?
         .detach();
     let source = snapshot.source()?;
-    let clean = !replaced_gitlink && tree_id(&source, &links)? == head_tree;
+    let clean = crate::worktree::is_clean(report, &repo, root, &index, head_tree, &source)?;
     drop(source);
     let (snapshot, git) = if clean {
         // As in Nix, a shallow source has no count.
@@ -946,6 +936,7 @@ pub fn track(root: &Path, path: &str) -> Result<()> {
 }
 
 fn open_repository(root: &Path) -> Result<gix::Repository> {
+    crate::gitconfig::check_own(root)?;
     gix::open_opts(root, gix::open::Options::isolated())
         .map_err(|err| Error::msg(format!("opening Git repository {}: {err}", root.display())))
 }
@@ -992,78 +983,10 @@ fn revision_count(repo: &gix::Repository, commit: &gix::Commit<'_>) -> Result<Op
     Ok(Some(count))
 }
 
-// Fold the snapshot into a Git tree id, from the leaves up, without reading
-// the host filesystem again.
-fn tree_id(
-    source: &LargeSource<'_>,
-    links: &BTreeMap<Vec<u8>, gix::ObjectId>,
-) -> Result<gix::ObjectId> {
-    let hash = gix::hash::Kind::Sha1;
-    let err = |e: &dyn std::fmt::Display| Error::msg(format!("hashing the Git tree: {e}"));
-    let mut pending = BTreeMap::<Vec<u8>, Tree>::new();
-    let mut entries: BTreeMap<Vec<u8>, Entry<'_>> = source
-        .entries()
-        .skip(1)
-        .map(|(path, entry)| (path.to_vec(), entry))
-        .collect();
-    for path in links.keys() {
-        let mut missing = path.clone();
-        while !missing.is_empty() && !entries.contains_key(&missing) {
-            entries.insert(missing.clone(), Entry::Directory);
-            match missing.iter().rposition(|b| *b == b'/') {
-                Some(i) => missing.truncate(i),
-                None => break,
-            }
-        }
-    }
-    for (path, node) in entries.into_iter().rev() {
-        let (parent, filename) = match path.iter().rposition(|&b| b == b'/') {
-            Some(i) => (path[..i].to_vec(), path[i + 1..].to_vec()),
-            None => (Vec::new(), path.clone()),
-        };
-        let (kind, oid) = match node {
-            Entry::Directory if links.contains_key(&path) => (EntryKind::Commit, links[&path]),
-            Entry::Directory => (
-                EntryKind::Tree,
-                hash_tree(pending.remove(&path).unwrap_or_default(), hash)?,
-            ),
-            Entry::Symlink { target } => (
-                EntryKind::Link,
-                compute_hash(hash, Kind::Blob, target).map_err(|e| err(&e))?,
-            ),
-            Entry::Regular {
-                contents,
-                executable,
-            } => (
-                if executable {
-                    EntryKind::BlobExecutable
-                } else {
-                    EntryKind::Blob
-                },
-                compute_hash(hash, Kind::Blob, contents.bytes()?).map_err(|e| err(&e))?,
-            ),
-        };
-        pending.entry(parent).or_default().entries.push(GitEntry {
-            mode: kind.into(),
-            filename: filename.into(),
-            oid,
-        });
-    }
-    hash_tree(pending.remove(&Vec::new()).unwrap_or_default(), hash)
-}
-
-fn hash_tree(mut tree: Tree, hash: gix::hash::Kind) -> Result<gix::ObjectId> {
-    tree.entries.sort_unstable();
-    let mut bytes = Vec::new();
-    tree.write_to(&mut bytes)
-        .map_err(|e| Error::msg(format!("hashing the Git tree: {e}")))?;
-    compute_hash(hash, Kind::Tree, &bytes)
-        .map_err(|e| Error::msg(format!("hashing the Git tree: {e}")))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeMap;
 
     struct Quiet;
     impl Reporter for Quiet {}
@@ -1114,7 +1037,10 @@ mod tests {
 
     #[test]
     fn a_staged_gitlink_commit_makes_the_tree_dirty() {
-        use gix::objs::tree::Entry as TreeEntry;
+        use gix::objs::{
+            Tree,
+            tree::{Entry as TreeEntry, EntryKind},
+        };
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         gix::init(&root).unwrap();

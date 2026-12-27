@@ -19,6 +19,8 @@ mod imports;
 pub use jdix_http as http;
 mod memory;
 pub use jdix_nix_build::MaxJobs;
+mod attributes;
+mod gitconfig;
 pub mod metadata;
 mod narinfos;
 pub mod nix_config;
@@ -33,6 +35,7 @@ mod shortcut;
 pub mod source;
 pub mod store;
 mod waiting;
+mod worktree;
 
 use jdix_core::redact;
 use std::fmt;
