@@ -162,21 +162,31 @@ fn fhs_links_are_no_search_directories() {
     let temp = tempfile::tempdir().unwrap();
     let output = temp.path().canonicalize().unwrap().join("output");
     fs::create_dir_all(output.join("include")).unwrap();
-    symlink("/usr/lib", output.join("lib")).unwrap();
-    symlink("/usr/lib64", output.join("lib64")).unwrap();
-    for package in [
-        from_output_roots([&output]).unwrap(),
-        from_closure_roots([&output], [&output]).unwrap(),
+    fs::create_dir(output.join("usr")).unwrap();
+    symlink("/usr/lib64", output.join("usr/lib")).unwrap();
+    for (lib, lib64) in [
+        ("/usr/lib", "/usr/lib64"),
+        // Also by way of another link in the package.
+        ("/usr/lib", "lib"),
+        ("usr/lib", "/usr/lib64"),
     ] {
-        let include_dirs = vec![output.join("include")];
-        let expected = PackageEnvironment {
-            include_dirs,
-            ..Default::default()
-        };
-        assert_eq!(package, expected);
+        symlink(lib, output.join("lib")).unwrap();
+        symlink(lib64, output.join("lib64")).unwrap();
+        for package in [
+            from_output_roots([&output]).unwrap(),
+            from_closure_roots([&output], [&output]).unwrap(),
+        ] {
+            let include_dirs = vec![output.join("include")];
+            let expected = PackageEnvironment {
+                include_dirs,
+                ..Default::default()
+            };
+            assert_eq!(package, expected, "{lib} {lib64}");
+        }
+        fs::remove_file(output.join("lib")).unwrap();
+        fs::remove_file(output.join("lib64")).unwrap();
     }
     // Any other folder of the system is still an error.
-    fs::remove_file(output.join("lib")).unwrap();
     symlink("/usr", output.join("lib")).unwrap();
     assert!(from_output_roots([&output]).is_err());
 }

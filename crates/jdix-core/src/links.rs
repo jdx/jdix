@@ -132,11 +132,50 @@ pub fn is_fhs_link_at(path: &Path, depth: usize, target: &Path) -> bool {
 }
 
 /// Whether the folder `name` at the top of the installed object `root` is a link that
-/// [is_fhs_link] describes. The object then has no such folder: what is there belongs to
-/// the user's computer.
+/// [is_fhs_link] describes, or leads to one by way of other links in the object, such as
+/// `lib64` to `lib` to `/usr/lib`. The object then has no such folder: what is there
+/// belongs to the user's computer.
 pub fn is_fhs_directory_link(root: &Path, name: &str) -> bool {
-    let path = root.join(name);
-    std::fs::read_link(&path).is_ok_and(|target| is_fhs_link_at(&path, 1, &target))
+    use std::path::Component;
+
+    // Where the walk is, below `root`, and the names that are still ahead, last one first.
+    let mut place = std::path::PathBuf::new();
+    let mut ahead = vec![std::ffi::OsString::from(name)];
+    let mut links = 0;
+    while let Some(next) = ahead.pop() {
+        if next == ".." {
+            if !place.pop() {
+                return false; // out of the object
+            }
+            continue;
+        }
+        place.push(next);
+        let Ok(target) = std::fs::read_link(root.join(&place)) else {
+            continue;
+        };
+        if is_fhs_link_at(&place, place.components().count(), &target) {
+            return true;
+        }
+        links += 1;
+        let inside = if target.is_absolute() {
+            target.strip_prefix(root).ok()
+        } else {
+            Some(target.as_path())
+        };
+        let Some(inside) = inside.filter(|_| links <= 40) else {
+            return false;
+        };
+        if target.is_absolute() {
+            place.clear();
+        } else {
+            place.pop();
+        }
+        ahead.extend(inside.components().rev().filter_map(|part| match part {
+            Component::Normal(_) | Component::ParentDir => Some(part.as_os_str().to_owned()),
+            _ => None,
+        }));
+    }
+    false
 }
 
 #[cfg(test)]
@@ -238,6 +277,42 @@ mod tests {
         assert!(is_fhs_directory_link(dir.path(), "bin"));
         for other in ["sbin", "lib", "libexec"] {
             assert!(!is_fhs_directory_link(dir.path(), other), "{other}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_that_leads_to_an_fhs_link_is_recognized() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("object");
+        let link = |target: &str, place: &str| {
+            std::os::unix::fs::symlink(target, root.join(place)).unwrap();
+        };
+        std::fs::create_dir_all(root.join("usr/lib64")).unwrap();
+        std::fs::create_dir(root.join("own")).unwrap();
+        link("/usr/lib64", "usr/lib");
+        link("/usr/bin", "bin");
+        for (place, target) in [
+            ("lib", "usr/lib"),
+            ("lib64", "lib"),
+            ("a", "./usr/../bin"),
+            ("b", "own/../usr/lib/dri"),
+            ("c", root.join("lib64").to_str().unwrap()),
+        ] {
+            link(target, place);
+            assert!(is_fhs_directory_link(&root, place), "{place}");
+        }
+        for (place, target) in [
+            ("d", "own"),
+            ("e", "usr/lib64"),
+            ("f", "missing"),
+            ("g", "../object/bin"),
+            ("h", "/usr/bin"),
+            ("i", "i"),
+            ("j", "."),
+        ] {
+            link(target, place);
+            assert!(!is_fhs_directory_link(&root, place), "{place}");
         }
     }
 

@@ -631,11 +631,15 @@ mod tests {
 
     #[test]
     fn a_link_to_the_hosts_libraries_is_no_mesa() {
-        let mesa = tree(&MESA[..1]);
-        std::os::unix::fs::symlink("/usr/lib", mesa.path().join("lib")).unwrap();
-        let host = tree(&[]);
-        assert!(variables(mesa.path(), host.path(), |_| None).is_err());
-        assert_eq!(glx_directory(host.path(), mesa.path()).unwrap(), None);
+        // The second is by way of another link in the package.
+        for (lib, lib64) in [("/usr/lib", "/usr/lib64"), ("lib64", "/usr/lib64")] {
+            let mesa = tree(&MESA[..1]);
+            std::os::unix::fs::symlink(lib, mesa.path().join("lib")).unwrap();
+            std::os::unix::fs::symlink(lib64, mesa.path().join("lib64")).unwrap();
+            let host = tree(&[]);
+            assert!(variables(mesa.path(), host.path(), |_| None).is_err());
+            assert_eq!(glx_directory(host.path(), mesa.path()).unwrap(), None);
+        }
     }
 
     #[test]
