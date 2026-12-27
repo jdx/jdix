@@ -5,6 +5,7 @@
 #![cfg(unix)]
 
 mod binary;
+mod fhs;
 mod fingerprint;
 mod paths;
 mod restore;
@@ -23,6 +24,8 @@ use std::io::{self, ErrorKind};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
+#[doc(hidden)]
+pub use fhs::{adapted as adapted_fhs_start, is_old as is_old_fhs_start};
 pub use fingerprint::Check;
 pub use restore::{Restored, restore_store};
 pub use shared::{SharedObject, SharedObjects};
@@ -141,7 +144,9 @@ pub mod fuzzing {
     }
 }
 
-/// Change when the naming scheme or transformation changes.
+/// Change when the naming scheme or transformation changes. The start scripts of
+/// `buildFHSEnv`, which jdix 1.8.1 and earlier left as they were, are the exception: whoever
+/// reuses files without comparing them asks [is_old_fhs_start].
 pub const TRANSFORM_VERSION: u32 = 27;
 
 /// Original identity from verified cache metadata, independent of this host.

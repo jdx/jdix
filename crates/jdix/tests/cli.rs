@@ -7,6 +7,7 @@ mod builders;
 mod checks;
 mod documentation;
 mod evaluations;
+mod fhs;
 mod go_proxy;
 #[cfg(target_os = "linux")]
 mod gpu;

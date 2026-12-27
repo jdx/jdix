@@ -16,6 +16,7 @@ mod elf32;
 mod elf_segments;
 mod existing;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+mod fhs;
 mod fingerprint;
 mod fontconfig;
 mod fuzz;

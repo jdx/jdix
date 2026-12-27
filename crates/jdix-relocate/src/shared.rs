@@ -217,6 +217,8 @@ impl SharedObjects {
                     // was altered, also if the caller repairs it.
                     if let Some(error) = different.get(path)
                         && (alone.unchanged() || !alone.unchanged_since_any())
+                        // As jdix 1.8.1 or earlier wrote and checked it.
+                        && !(alone.unchanged() && crate::fhs::is_old(&alone.path))
                     {
                         checks::refused(format_args!("shared {path}: {error}"));
                     }

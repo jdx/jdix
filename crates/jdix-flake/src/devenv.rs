@@ -1027,9 +1027,10 @@ fn capture_flake(
             saved.transform_version != jdix_relocate::TRANSFORM_VERSION
                 || kept(&session.root, &saved.captured.prefix, &closure.drv_path)
         });
-    let current = saved
-        .as_ref()
-        .is_some_and(|saved| saved.transform_version == jdix_relocate::TRANSFORM_VERSION);
+    let current = saved.as_ref().is_some_and(|saved| {
+        saved.transform_version == jdix_relocate::TRANSFORM_VERSION
+            && !has_old_start(&session.root, &saved.captured)
+    });
     let intact = |saved: &Kept<Captured>| kept_unchanged(session, saved, &closure.drv_path);
     let now = SystemTime::now().duration_since(UNIX_EPOCH);
     let now = now.map_or(0, |now| now.as_secs());
@@ -1107,8 +1108,17 @@ fn finished(root: &Path, identity: &str, drv_path: &str) -> Option<Captured> {
     let saved = read()?;
     let current = saved.captured.prefix == prefix.id()
         && saved.transform_version == jdix_relocate::TRANSFORM_VERSION
-        && holds(root, &prefix, drv_path);
+        && holds(root, &prefix, drv_path)
+        && !has_old_start(root, &saved.captured);
     current.then_some(saved.captured)
+}
+
+/// Whether the capture has a start script of `buildFHSEnv` as jdix 1.8.1 and earlier wrote
+/// them, in the hook or among its inputs. It expects the store in `/nix`.
+fn has_old_start(root: &Path, captured: &Captured) -> bool {
+    let hook = captured.env["variables"]["shellHook"]["value"].as_str();
+    hook.is_some_and(|hook| jdix_relocate::adapted_fhs_start(hook).is_some())
+        || crate::share::has_old_start(root, &root.join(&captured.prefix))
 }
 
 /// Whether kept prefix `id` still holds the capture of `drv_path`, and what it

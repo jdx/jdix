@@ -212,7 +212,14 @@ impl DevEnvironment {
                 ShellVariable::Associative(map) => map.values_mut().try_for_each(rewrite)?,
             }
         }
-        self.functions.values_mut().try_for_each(rewrite)
+        self.functions.values_mut().try_for_each(rewrite)?;
+        if let Some(ShellVariable::Exported(hook) | ShellVariable::Var(hook)) =
+            self.variables.get_mut("shellHook")
+            && let Some(adapted) = jdix_relocate::adapted_fhs_start(hook)
+        {
+            *hook = adapted;
+        }
+        Ok(())
     }
 }
 

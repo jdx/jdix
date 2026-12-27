@@ -169,6 +169,22 @@ pub(crate) fn originals(dir: &Path) -> Result<Vec<String>> {
     Ok(objects.into_iter().map(|entry| entry.store_path).collect())
 }
 
+/// Whether the prefix in `dir` has or shares a start script of `buildFHSEnv` that
+/// [jdix_relocate::is_old_fhs_start] describes. nixpkgs names them so since 23.05.
+pub(crate) fn has_old_start(root: &Path, dir: &Path) -> bool {
+    let own = fs::read_dir(dir.join("r")).into_iter().flatten().flatten();
+    let own = own.map(|entry| entry.path());
+    let shared = list(dir).ok().flatten().map(|list| list.objects);
+    let shared = shared.into_iter().flatten();
+    own.chain(shared.map(|entry| root.join(DIR).join(entry.name)))
+        .any(|path| is_old_start(&path))
+}
+
+fn is_old_start(path: &Path) -> bool {
+    path.as_os_str().as_encoded_bytes().ends_with(b"-bwrap")
+        && jdix_relocate::is_old_fhs_start(path)
+}
+
 type Places<'a> = Vec<(&'a StoreObject, PathBuf)>;
 
 fn look(root: &Path, dir: &Path, all: impl FnOnce(&Path, &Path, Places<'_>) -> bool) -> bool {
@@ -382,7 +398,15 @@ fn provide(
     drop(store);
     step("listed");
 
-    let different = shared.check(&state, every_byte)?;
+    let mut different = shared.check(&state, every_byte)?;
+    // Without `every_byte`, their fingerprints would do.
+    let old: BTreeSet<_> = (shared.objects())
+        .filter(|(object, path)| !different.contains_key(&object.store_path) && is_old_start(path))
+        .map(|(object, _)| object.store_path.clone())
+        .collect();
+    if !old.is_empty() {
+        different.extend(shared.check_some(old, &state, true)?);
+    }
     if different.is_empty() {
         return Ok(shared);
     }
