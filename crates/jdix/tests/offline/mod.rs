@@ -1,6 +1,6 @@
 //! `--offline` after an edit: the objects are in the shared store, and jdix
 //! has kept their signed metadata.
-use crate::inputs::serve_as;
+use crate::inputs::{Requests, serve_as};
 use crate::sharing::{
     COPY, archives, build, collecting, command, damage, data, edit, fixture, name_of, names,
     remove, shared, text,
@@ -321,6 +321,23 @@ fn a_failed_check_stops_also_without_a_cache() {
     assert_eq!(text(&build(&fx)), "first\n");
     assert_eq!(fs::read(data(&fx)).unwrap(), good);
 
+    // A cache that can't be asked for the package now could send that input. It isn't asked.
+    damage(&fx);
+    let busy = format!("/all/{}", narinfo(&fx, "local"));
+    let more = [(busy.clone(), b"status: 503".to_vec())];
+    let mirrors = Mirrors::new(&fx, &[("all", &fx.cache)], &more);
+    let all = "https://good.example/all";
+    let err = refused(&mirrors.run(&fx, &BUILD, &[all]));
+    assert!(err.contains("HTTP status 503"), "{err}");
+    assert!(err.contains("can't be used instead"), "{err}");
+    assert!(err.contains("is damaged"), "{err}");
+    assert!(!err.contains(NO_CACHE), "{err}");
+    assert_eq!(fs::read(data(&fx)).unwrap(), bad);
+    let mut asked = mirrors.requests.lock().unwrap().clone();
+    asked.retain(|request| request.starts_with('/') && *request != busy);
+    assert_eq!(asked, Vec::<String>::new());
+    assert_eq!(text(&build(&fx)), "first\n");
+
     // A second cache answers, with a signature by a key that isn't trusted.
     let tree = Node::File(b"other\n".to_vec(), false);
     fx.publish("local", &tree, &SigningKey::from_bytes(&UNTRUSTED));
@@ -373,6 +390,7 @@ fn a_built_program_starts_without_a_cache() {
 /// for `wrong.example`, and nothing listens on localhost.
 struct Mirrors {
     proxy: String,
+    requests: Requests,
     ca: PathBuf,
 }
 
@@ -395,8 +413,12 @@ impl Mirrors {
             }
         }
         let ca = fx.base.join("mirrors.pem");
-        let (proxy, _) = serve_as(&["good.example"], files, &ca);
-        Self { proxy, ca }
+        let (proxy, requests) = serve_as(&["good.example"], files, &ca);
+        Self {
+            proxy,
+            requests,
+            ca,
+        }
     }
 
     fn run(&self, fx: &Fixture, args: &[&str], caches: &[&str]) -> Output {
@@ -482,7 +504,7 @@ fn a_refusal_by_one_cache_counts_whatever_another_one_does() {
         for outage in [&[NOBODY][..], &[BUSY], &[NOBODY, BUSY], &[BUSY, NOBODY]] {
             goes_on(&fx, &mirrors, args, outage);
         }
-        // An answer that is cut off is no outage.
+        // An answer that ends early is no outage.
         for caches in [&[CUT][..], &[CUT, NOBODY], &[NOBODY, CUT]] {
             stops(&fx, &mirrors, args, caches, "isconnected");
         }

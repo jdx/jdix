@@ -276,9 +276,18 @@ impl Read for Body {
                 if let Some(task) = self.task.take() {
                     task.fail();
                 }
-                Err(err)
+                Err(read_error(err))
             }
         }
+    }
+}
+
+/// `err` of reading a body. A timeout there is one like any other, but ureq gives it no kind.
+fn read_error(err: io::Error) -> io::Error {
+    let ureq = err.get_ref().and_then(|err| err.downcast_ref());
+    match ureq {
+        Some(ureq::Error::Timeout(_)) => io::Error::new(io::ErrorKind::TimedOut, err),
+        _ => err,
     }
 }
 
@@ -1160,6 +1169,19 @@ mod tests {
             headers,
             body: Vec::new(),
         };
+        if let Some(end) = request.path.strip_prefix("/half/") {
+            let mut stream = reader.into_inner();
+            stream.write_all(b"HTTP/1.1 200 X\r\ncontent-length: 8\r\n\r\nhalf")?;
+            stream.flush()?;
+            if end == "stalls" {
+                // Until the client goes.
+                stream.sock.read_to_end(&mut Vec::new())?;
+            }
+            // The client has the first half by then. With a request that was not read to
+            // its end, this resets the connection.
+            std::thread::sleep(Duration::from_millis(300));
+            return Ok(());
+        }
         let length: usize = request
             .header("content-length")
             .map_or(0, |v| v.parse().unwrap());
@@ -1203,6 +1225,29 @@ mod tests {
             &mut None,
         )?;
         read_limited(body, 1 << 20)
+    }
+
+    #[test]
+    fn a_timeout_in_an_answer_is_one_too() {
+        let server = Server::start(|_, _| panic!("answered already"));
+        let limits = Limits {
+            io: Duration::from_secs(1),
+            ..LIMITS
+        };
+        let agent = new_agent(limits, server.roots(), None).unwrap();
+        let read = |end: &str, sent: Option<&[u8]>| {
+            let url = server.url(&format!("/half/{end}"));
+            let body = request(&agent, &url, &[], sent, Redirects::Any, &mut None);
+            read_limited(body.unwrap(), 100).unwrap_err()
+        };
+        let err = read("stalls", None);
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut, "{err}");
+        assert!(unavailable::is_unavailable(&err));
+        // The answer can be wrong, too, if it just ends.
+        assert!(!unavailable::is_unavailable(&read("ends", None)));
+        // So can one that is reset: ureq reports both in the same way.
+        let err = read("resets", Some(&[0; 1 << 16]));
+        assert!(!unavailable::is_unavailable(&err), "{err}");
     }
 
     /// Answer with `answers` in turn, repeating the last one. Returns the

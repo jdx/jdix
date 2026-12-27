@@ -1898,6 +1898,14 @@ struct Wanted<'a> {
     fetches: &'a LockedFetches<'a, Send>,
 }
 
+/// Whether to download a damaged shared object again.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Repair {
+    Yes,
+    /// Use only what is there: the caches just failed.
+    No,
+}
+
 /// Why a finished local build can't be used.
 enum Unrestored {
     /// A new build would need the same, or fail in the same way.
@@ -2267,7 +2275,8 @@ impl Session {
     }
 
     /// The finished local build of what a cache could not be asked for, as `err` says. It
-    /// is verified as always, and nothing is built. If there is none, the error is `err`.
+    /// is verified as always. Nothing is built, and no cache is asked again. If there is
+    /// none, the error is `err`.
     fn without_cache(
         &self,
         wanted: Wanted<'_>,
@@ -2285,7 +2294,7 @@ impl Session {
                 inputs.ok_or_else(|| Error::msg("an input of its flake has to be downloaded"))?;
             let runtime = self.runtime(&format!("local:{key}"))?;
             let mut dir = Prefix::new(&self.root)?;
-            self.restore_locally(wanted, inputs, &runtime, &mut dir)
+            self.restore_locally(wanted, inputs, &runtime, &mut dir, Repair::No)
                 .map_err(|err| match err {
                     Unrestored::Stop(err) | Unrestored::Stale(err) => err,
                 })
@@ -2559,14 +2568,15 @@ impl Session {
     }
 
     /// The finished build that `runtime` has recorded, verified. None if there is none.
-    /// Nothing is built. If it is in no prefix that can be used as it is, it is relocated
-    /// to `dir`.
+    /// Nothing is built, and a cache is only asked for a `repair`. If it is in no prefix
+    /// that can be used as it is, it is relocated to `dir`.
     fn restore_locally(
         &self,
         wanted: Wanted<'_>,
         inputs: &FetchedSources,
         runtime: &Runtime,
         dir: &mut Prefix,
+        repair: Repair,
     ) -> std::result::Result<Option<PathBuf>, Unrestored> {
         let Wanted {
             flake,
@@ -2614,7 +2624,17 @@ impl Session {
             let package = package.inspect_err(|err| {
                 let object = damaged_object(&runtime.store, err);
                 if let Some(object) = object.filter(|object| !replaced.contains(&object.path)) {
-                    match self.replace(&runtime.store, &object) {
+                    let replaced_now = match repair {
+                        Repair::Yes => self.replace(&runtime.store, &object),
+                        Repair::No => Err(Error::msg(format!(
+                            "{} is damaged ({}) in {}. The next build that reaches the \
+                             binary caches repairs it",
+                            object.path,
+                            object.reason,
+                            object.there.display()
+                        ))),
+                    };
+                    match replaced_now {
                         Ok(true) => *again = replaced.insert(object.path),
                         Ok(false) => {}
                         Err(err) => damage = Some(err),
@@ -2704,7 +2724,7 @@ impl Session {
         let logical = &closure.outputs()[name];
         let key = self.local_key(flake, closure, name)?;
         let runtime = self.runtime(&format!("local:{key}"))?;
-        match self.restore_locally(wanted, inputs, &runtime, &mut dir) {
+        match self.restore_locally(wanted, inputs, &runtime, &mut dir, Repair::Yes) {
             Ok(Some(path)) => return Ok((path, false)),
             Ok(None) => {}
             Err(Unrestored::Stop(err)) => return Err(err),
@@ -4128,6 +4148,8 @@ mod tests {
             // Only a cache that has none may answer so.
             (io::ErrorKind::NotFound, false),
             (io::ErrorKind::NetworkUnreachable, true),
+            (io::ErrorKind::ConnectionReset, true),
+            (io::ErrorKind::TimedOut, true),
         ] {
             let err = read_narinfo("a.narinfo", "half".as_bytes().chain(Fails(kind)));
             let err = err.err().unwrap();
