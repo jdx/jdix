@@ -252,7 +252,7 @@ If the contents of an object are wrong, jdix says so and downloads it again befo
 
 ### Links out of the store
 
-A package can have links to files of your system only if the target is one of these, spelled exactly like this:
+A package can have links to files of your system. A normal install of a signed package, as for a `nix:` tool in `mise`, and a build on your machine accept such a link only if the target is one of these, spelled exactly like this:
 
 - `/dev/null` and `/proc/mounts`
 - `/etc/fonts/fonts.conf`
@@ -265,7 +265,9 @@ A package can have links to files of your system only if the target is one of th
 
 `/etc/environment` can also be the target of a relative link that leads there from `/nix/store`.
 
-The list was made for certain packages, such as BlueZ for `/etc/bluetooth`, but it holds for every package. `jdix` keeps such a link as it is and never follows it. A program that you run can follow it, and then reads the file of your system, if there is one. An install refuses a package with any other link out of the store.
+The list was made for certain packages, such as BlueZ for `/etc/bluetooth`, but it holds for every package. `jdix` keeps such a link as it is and never follows it. A program that you run can follow it, and then reads the file of your system, if there is one. The normal install refuses a package with any other link out of the store, and a build whose output has one fails.
+
+Signed packages that `jdix` downloads unchanged, to build with them or to run them, keep every link inside them as it was signed, also one that isn't on the list. The same goes for packages in `/nix/store`. `jdix` doesn't follow these links when it checks such a package either. When it copies a package into a private directory with new paths, it accepts the list and any path below `/etc` and `/run`, and refuses other links out of the store.
 
 ### Finished downloads
 
