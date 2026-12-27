@@ -110,6 +110,8 @@ pub struct Session {
     collects_old_builds: bool,
     // Whether the user knows that this session waits for others.
     said_waiting: Cell<bool>,
+    // Whether it was said why a finished build is used, which is long.
+    said_no_cache: Cell<bool>,
     // Caches that failed for a fixed output that was asked for itself.
     pub(crate) failing: Failing,
 }
@@ -353,6 +355,7 @@ impl Session {
             kept: None,
             collects_old_builds: false,
             said_waiting: Cell::new(false),
+            said_no_cache: Cell::new(false),
             failing: Failing::default(),
             settings,
             report,
@@ -733,7 +736,7 @@ impl Session {
         key: &str,
     ) -> io::Result<Box<dyn Read>> {
         let mut debug = Vec::new();
-        let result = substitute_from(substituters, &self.http, key, |msg| debug.push(msg));
+        let result = substitute_from(substituters, &self.http, key, |_, msg| debug.push(msg));
         for msg in debug {
             report.debug(&msg);
         }
@@ -750,6 +753,7 @@ impl Session {
             seen: Mutex::default(),
             shortcut: None,
             others_failed: AtomicBool::new(false),
+            refused: OnceLock::new(),
         }
     }
 
@@ -1345,6 +1349,18 @@ impl fmt::Display for Damaged {
     }
 }
 
+impl Damaged {
+    /// What to say if it isn't replaced now.
+    fn kept(&self) -> String {
+        format!(
+            "{} is damaged ({}) in {}. The next build that reaches the binary caches repairs it",
+            self.path,
+            self.reason,
+            self.there.display()
+        )
+    }
+}
+
 /// The object in the shared `store` that made an install or a restore fail.
 fn damaged_object(store: &Path, err: &BuildError) -> Option<Damaged> {
     let BuildError::Cache(jdix_store::Error::Store { path, source }) = err else {
@@ -1885,6 +1901,37 @@ fn located(
 /// How long a command waits for the overdue collection of local builds.
 const AUTO_GC_WAITS: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// What a local build is of.
+#[derive(Clone, Copy)]
+struct Wanted<'a> {
+    flake: &'a Flake,
+    resolved: &'a ResolvedInstallable,
+    purpose: Purpose<'a>,
+    fetches: &'a LockedFetches<'a, Send>,
+}
+
+/// Whether to download a damaged shared object again.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Repair {
+    Yes,
+    /// Use only what is there: the caches just failed.
+    No,
+}
+
+/// Why a finished local build can't be used.
+enum Unrestored {
+    /// A new build would need the same, or fail in the same way.
+    Stop(Error),
+    /// Its record vouches for nothing any more. A new build replaces it.
+    Stale(Error),
+}
+
+impl From<Error> for Unrestored {
+    fn from(err: Error) -> Self {
+        Self::Stop(err)
+    }
+}
+
 /// What the realised path is for.
 #[derive(Clone, Copy)]
 pub enum Purpose<'a> {
@@ -2053,6 +2100,12 @@ impl Session {
         purpose: Purpose<'_>,
         fetches: &LockedFetches<'_, Send>,
     ) -> Result<Realised> {
+        let wanted = Wanted {
+            flake,
+            resolved,
+            purpose,
+            fetches,
+        };
         let closure = &resolved.closure;
         let name = purpose.output();
         let logical = closure.outputs().get(name).cloned().ok_or_else(|| {
@@ -2116,6 +2169,7 @@ impl Session {
         let mut prefix = dir.path();
         let mut substituted = None;
         let mut fresh = false;
+        let mut damaged = None;
         // A replay records this version's relocation in the receipt, which
         // the publish below keeps.
         if let Some(mut saved) = saved {
@@ -2138,6 +2192,7 @@ impl Session {
                 Err(err) => {
                     task.fail();
                     self.report.debug(&format!("replaying {logical}: {err}"));
+                    damaged = damaged_object(&runtime.store, &err);
                     dir = Prefix::new(&self.root)?;
                     prefix = dir.path();
                 }
@@ -2164,14 +2219,14 @@ impl Session {
                 true => self.shortcut(&logical),
                 false => None,
             };
-            let mut wrong = false;
+            let mut stop = Stop::Other;
             let result = self.install_signed(
                 closure,
                 name,
                 &runtime,
                 &prefix,
                 shortcut.clone(),
-                &mut wrong,
+                &mut stop,
             );
             let failure = shortcut.map(|shortcut| shortcut.failure());
             let failure = failure.unwrap_or_default();
@@ -2181,10 +2236,27 @@ impl Session {
             refused = failure.reason;
             substituted = match result {
                 // Whatever needs a wrong fixed output is built, with the right one.
-                Err(err) if fixed || wrong => {
+                Err(err) if fixed || stop == Stop::Wrong => {
                     refused = Some(err.to_string());
                     dir = Prefix::new(&self.root)?;
                     None
+                }
+                // What was installed from a cache is damaged. An older build of it is no
+                // reason to be silent about that.
+                Err(err)
+                    if stop == Stop::NoCache
+                        && let Some(damaged) = &damaged =>
+                {
+                    return Err(Error::msg(format!("{err}\n{}", damaged.kept())));
+                }
+                // A cache could not be asked. That must not start a build, but what is
+                // finished here is as good as after a miss.
+                Err(err) if stop == Stop::NoCache && !self.no_build => {
+                    task.fail();
+                    drop(runtime);
+                    let path = self.without_cache(wanted, inputs, err)?;
+                    self.maybe_auto_gc();
+                    return Ok(Realised { path });
                 }
                 result => result?,
             };
@@ -2209,8 +2281,7 @@ impl Session {
                 closure.drv_path
             )));
         }
-        let built = (inputs.get(self))
-            .and_then(|inputs| self.build_locally(flake, inputs, resolved, purpose, fetches, dir));
+        let built = (inputs.get(self)).and_then(|inputs| self.build_locally(wanted, inputs, dir));
         let (path, built) = match built {
             Err(err) if fixed => {
                 match self.substitute_after_all(closure, purpose, &logical, again, refused) {
@@ -2225,6 +2296,50 @@ impl Session {
         Ok(Realised { path })
     }
 
+    /// The finished local build of what a cache could not be asked for, as `err` says. It
+    /// is verified as always. Nothing is built, and no cache is asked again. If there is
+    /// none, the error is `err`.
+    fn without_cache(
+        &self,
+        wanted: Wanted<'_>,
+        inputs: InputsOf<'_>,
+        err: Error,
+    ) -> Result<PathBuf> {
+        let closure = &wanted.resolved.closure;
+        let key = self.local_key(wanted.flake, closure, wanted.purpose.output())?;
+        let saved = Runtime::read_in::<Local>(&self.root, &format!("local:{key}"));
+        if matches!(saved, Ok(None)) {
+            return Err(err);
+        }
+        let restored = inputs.present(self).and_then(|inputs| {
+            let inputs =
+                inputs.ok_or_else(|| Error::msg("an input of its flake has to be downloaded"))?;
+            let runtime = self.runtime(&format!("local:{key}"))?;
+            let mut dir = Prefix::new(&self.root)?;
+            self.restore_locally(wanted, inputs, &runtime, &mut dir, Repair::No)
+                .map_err(|err| match err {
+                    Unrestored::Stop(err) | Unrestored::Stale(err) => err,
+                })
+        });
+        match restored {
+            Ok(Some(path)) => {
+                let name = wanted.purpose.output();
+                let logical = closure.outputs().get(name).unwrap_or(&closure.drv_path);
+                let name = short_name(logical);
+                let used = format!("a binary cache failed, so using the finished build of {name}");
+                self.report.warn(&match self.said_no_cache.replace(true) {
+                    true => used,
+                    false => format!("{used}: {err}"),
+                });
+                Ok(path)
+            }
+            Ok(None) => Err(err),
+            Err(reason) => Err(Error::msg(format!(
+                "{err}\nThe finished build of it here can't be used instead: {reason}"
+            ))),
+        }
+    }
+
     /// Install a package from the caches. None if they don't have it.
     fn install_signed(
         &self,
@@ -2233,24 +2348,48 @@ impl Session {
         runtime: &Runtime,
         prefix: &Path,
         shortcut: Option<Shortcut>,
-        wrong: &mut bool,
+        stop: &mut Stop,
     ) -> Result<Option<(Report, SubstitutionReceipt)>> {
         let substituter = Substituter {
             shortcut,
             ..self.substituter()
         };
-        let result = self.repairing(&runtime.store, || {
-            ClosurePlan::substitute_recorded_concurrent(
-                closure,
-                name,
-                &self.client.borrow(),
-                &runtime.store,
-                prefix,
-                prefix,
-                |key| substituter.get(key),
-            )
-            .inspect_err(|err| *wrong = matches!(err, BuildError::Fixed { .. }))
+        // Around all attempts: a cache can refuse something in one, and be down in the next.
+        let (result, wrong) = jdix_core::checks::watch(|| {
+            self.repairing(&runtime.store, || {
+                ClosurePlan::substitute_recorded_concurrent(
+                    closure,
+                    name,
+                    &self.client.borrow(),
+                    &runtime.store,
+                    prefix,
+                    prefix,
+                    |key| substituter.get(key),
+                )
+                .inspect_err(|err| {
+                    *stop = match err {
+                        BuildError::Fixed { .. } => Stop::Wrong,
+                        err if crate::failure::is_no_cache(err) => Stop::NoCache,
+                        _ => Stop::Other,
+                    }
+                })
+            })
         });
+        if let Some(wrong) = &wrong {
+            // Whoever else watches wants to know it too.
+            jdix_core::checks::refused(wrong);
+        }
+        // A damaged object that was replaced is in `wrong` as well. So whatever a cache
+        // refused to send for that needs no look of its own.
+        let refused = (substituter.refused.get().cloned())
+            .or_else(|| wrong.map(|wrong| printable_text(&wrong)));
+        let result = match refused {
+            Some(reason) if *stop == Stop::NoCache => {
+                *stop = Stop::Other;
+                result.map_err(|err| Error::msg(format!("{err}\nThis was also wrong: {reason}")))
+            }
+            _ => result,
+        };
         if result.is_ok() {
             substituter.keep_narinfos(&*self.report);
         }
@@ -2301,7 +2440,7 @@ impl Session {
                 &runtime,
                 &dir.path(),
                 shortcut.clone(),
-                &mut false,
+                &mut Stop::Other,
             )?;
             found
                 .map(|found| self.keep_signed(purpose, logical, &runtime, dir, found))
@@ -2447,45 +2586,30 @@ impl Session {
         Ok(record.is_some())
     }
 
-    /// Returns whether it had to build, too.
-    fn build_locally(
+    /// The finished build that `runtime` has recorded, verified. None if there is none.
+    /// Nothing is built, and a cache is only asked for a `repair`. If it is in no prefix
+    /// that can be used as it is, it is relocated to `dir`.
+    fn restore_locally(
         &self,
-        flake: &Flake,
+        wanted: Wanted<'_>,
         inputs: &FetchedSources,
-        resolved: &ResolvedInstallable,
-        purpose: Purpose<'_>,
-        fetches: &LockedFetches<'_, Send>,
-        mut dir: Prefix,
-    ) -> Result<(PathBuf, bool)> {
+        runtime: &Runtime,
+        dir: &mut Prefix,
+        repair: Repair,
+    ) -> std::result::Result<Option<PathBuf>, Unrestored> {
+        let Wanted {
+            flake,
+            resolved,
+            purpose,
+            fetches,
+        } = wanted;
         let closure = &resolved.closure;
         let name = purpose.output();
         let logical = &closure.outputs()[name];
-        let prefix = dir.path();
-        // Where a finished build is in its prefix.
-        let locate = |(report, shared): &(Report, Option<SharedObjects>)| -> Result<PathBuf> {
-            located(purpose, report, shared.as_ref(), logical, &prefix)
-        };
         let key = self.local_key(flake, closure, name)?;
-        let runtime = self.runtime(&format!("local:{key}"))?;
-        let work = self.root.join("local").join(&key);
+        let work = self.root.join("local").join(key);
         let (store, builds) = (work.join("store"), work.join("builds"));
-        let receipt_path = work.join(RECEIPT);
         let usage = crate::projects::Usage::new(flake, &closure.attribute, Some(name));
-        let place = dir.dir.clone();
-        // Another build of it can have been changed since, so `again` reads every byte.
-        let relocate = |package: jdix_nix_build::LocalPackage, again: bool| -> Result<_> {
-            let task = Task::start(format!("relocating {}", short_name(logical)));
-            let relocated = match self.relocate_shared(&runtime, &package, &place, again)? {
-                Some((shared, report)) => (report, Some(shared)),
-                None => (package.relocate(&prefix, &prefix)?.relocation, None),
-            };
-            task.finish();
-            let first = relocated.0.objects.first();
-            if first.is_none_or(|o| &o.source.store_path != logical) {
-                return Err(Error::msg("unexpected local build output"));
-            }
-            Ok(relocated)
-        };
         let go_proxy = PublicGoProxy::undecided();
         // Not below, where an error means to build again and replace the record.
         let saved = runtime.usable::<Local>(&*self.report)?;
@@ -2497,7 +2621,7 @@ impl Session {
                 return Ok(None);
             };
             let pin = (saved.pin()).ok_or_else(|| Error::msg("invalid jdix receipt"))?;
-            let receipt = LocalBuildReceipt::open(&receipt_path, pin)?;
+            let receipt = LocalBuildReceipt::open(&work.join(RECEIPT), pin)?;
             // Restoring sends nothing, so it needs no decision about Go modules.
             let mut options = PlanOptions::new()
                 .with_public_go_proxy(&go_proxy)
@@ -2519,7 +2643,11 @@ impl Session {
             let package = package.inspect_err(|err| {
                 let object = damaged_object(&runtime.store, err);
                 if let Some(object) = object.filter(|object| !replaced.contains(&object.path)) {
-                    match self.replace(&runtime.store, &object) {
+                    let replaced_now = match repair {
+                        Repair::Yes => self.replace(&runtime.store, &object),
+                        Repair::No => Err(Error::msg(object.kept())),
+                    };
+                    match replaced_now {
                         Ok(true) => *again = replaced.insert(object.path),
                         Ok(false) => {}
                         Err(err) => damage = Some(err),
@@ -2540,15 +2668,17 @@ impl Session {
                 usage.note(&work, &*self.report);
                 self.warn_skipped(flake, inputs);
                 if let Some((dir, (report, shared))) =
-                    self.kept_local(Some(&runtime), &package, &saved, logical)
+                    self.kept_local(Some(runtime), &package, &saved, logical)
                 {
                     let path = located(purpose, &report, shared.as_ref(), logical, &dir.path())?;
-                    return Ok((path, false));
+                    return Ok(Some(path));
                 }
-                let relocated = relocate(package, true)?;
-                let path = locate(&relocated)?;
-                dir.retain_with(logical, &path, relocated.1.is_some())?;
-                let reusable = self.reusable_prefix(&dir);
+                // Another build of it can have been changed since, so read every byte.
+                let (report, shared) = self.relocate_local(runtime, package, dir, logical, true)?;
+                let path = located(purpose, &report, shared.as_ref(), logical, &dir.path())?;
+                dir.retain_with(logical, &path, shared.is_some())
+                    .map_err(Error::from)?;
+                let reusable = self.reusable_prefix(dir);
                 if saved.prefix != reusable {
                     saved.prefix = reusable;
                     // The new copy is complete. Without the record, the
@@ -2557,18 +2687,68 @@ impl Session {
                         self.report.debug(&format!("recording {logical}: {err}"));
                     }
                 }
-                return Ok((path, false));
+                Ok(Some(path))
             }
+            Ok(None) => Ok(None),
+            // A new plan needs the same object. Stop while the finished
+            // build is still there for when it is repaired.
+            Err(err) => Err(damage.map_or(Unrestored::Stale(err), Unrestored::Stop)),
+        }
+    }
+
+    /// Relocate a finished build to `dir`.
+    fn relocate_local(
+        &self,
+        runtime: &Runtime,
+        package: jdix_nix_build::LocalPackage,
+        dir: &Prefix,
+        logical: &str,
+        again: bool,
+    ) -> Result<(Report, Option<SharedObjects>)> {
+        let prefix = dir.path();
+        let task = Task::start(format!("relocating {}", short_name(logical)));
+        let relocated = match self.relocate_shared(runtime, &package, &dir.dir, again)? {
+            Some((shared, report)) => (report, Some(shared)),
+            None => (package.relocate(&prefix, &prefix)?.relocation, None),
+        };
+        task.finish();
+        let first = relocated.0.objects.first();
+        if first.is_none_or(|o| o.source.store_path != logical) {
+            return Err(Error::msg("unexpected local build output"));
+        }
+        Ok(relocated)
+    }
+
+    /// Returns whether it had to build, too.
+    fn build_locally(
+        &self,
+        wanted: Wanted<'_>,
+        inputs: &FetchedSources,
+        mut dir: Prefix,
+    ) -> Result<(PathBuf, bool)> {
+        let Wanted {
+            flake,
+            resolved,
+            purpose,
+            fetches,
+        } = wanted;
+        let closure = &resolved.closure;
+        let name = purpose.output();
+        let logical = &closure.outputs()[name];
+        let key = self.local_key(flake, closure, name)?;
+        let runtime = self.runtime(&format!("local:{key}"))?;
+        match self.restore_locally(wanted, inputs, &runtime, &mut dir, Repair::Yes) {
+            Ok(Some(path)) => return Ok((path, false)),
             Ok(None) => {}
-            Err(err) => {
-                // A new plan needs the same object. Stop while the finished
-                // build is still there for when it is repaired.
-                if let Some(damage) = damage {
-                    return Err(damage);
-                }
+            Err(Unrestored::Stop(err)) => return Err(err),
+            Err(Unrestored::Stale(err)) => {
                 self.report.debug(&format!("restoring {logical}: {err}"));
             }
         }
+        let work = self.root.join("local").join(&key);
+        let (store, builds) = (work.join("store"), work.join("builds"));
+        let usage = crate::projects::Usage::new(flake, &closure.attribute, Some(name));
+        let go_proxy = PublicGoProxy::undecided();
         if !is_fixed_output(closure, name) {
             require_sandbox()?;
         }
@@ -2628,15 +2808,17 @@ impl Session {
             recorded.realize_trusted_choosing(|request| send(request), ask)
         })?;
         self.remember_got(got);
-        let relocated = relocate(package, false)?;
-        let pin = receipt.publish(&receipt_path)?;
+        let (report, shared_objects) =
+            self.relocate_local(&runtime, package, &dir, logical, false)?;
+        let pin = receipt.publish(&work.join(RECEIPT))?;
         // The new build has what it took from there.
         let _ = remove_tree(&work.join(EARLIER));
         // The record names the prefix only once that is sure to be kept. The
         // build itself is worth recording either way.
         // A program runs from this prefix too; keep it until `store gc`.
-        let path = locate(&relocated).and_then(|path| {
-            dir.retain_with(logical, &path, relocated.1.is_some())?;
+        let objects = shared_objects.as_ref();
+        let path = located(purpose, &report, objects, logical, &dir.path()).and_then(|path| {
+            dir.retain_with(logical, &path, objects.is_some())?;
             Ok(path)
         });
         runtime.publish(&Local {
@@ -2969,7 +3151,16 @@ impl Session {
     }
 }
 
-/// `err` of the source of a fixed output, with why no cache could be used instead.
+/// Why a package could not be installed from the caches.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stop {
+    /// A fixed output that it needs is wrong there.
+    Wrong,
+    /// They could not be asked, or not to the end.
+    NoCache,
+    Other,
+}
+
 /// Whether the caches can be asked for a fixed output whose source failed.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Again {
@@ -2981,6 +3172,7 @@ enum Again {
     Second,
 }
 
+/// `err` of the source of a fixed output, with why no cache could be used instead.
 pub(crate) fn and_no_cache(err: Error, reason: &str) -> Error {
     let reason = printable_text(reason);
     let and = |text: String| match text.contains('\n') {
@@ -3067,11 +3259,17 @@ pub(crate) struct Substituter {
     pub(crate) shortcut: Option<Shortcut>,
     /// Whether the caches failed for anything else, after the usual attempts.
     others_failed: AtomicBool,
+    /// The first thing wrong with a cache other than an outage, such as a wrong
+    /// certificate, also if another one answered then.
+    refused: OnceLock<String>,
 }
 
 impl Substituter {
     pub(crate) fn get(&self, key: &str) -> io::Result<Box<dyn Read>> {
-        let debug = |msg| {
+        let debug = |err: &io::Error, msg: String| {
+            if !is_missing(err) && !crate::failure::is_outage(err) {
+                self.refused.get_or_init(|| msg.clone());
+            }
             self.debug
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
@@ -3172,12 +3370,31 @@ fn kept_narinfo(narinfos: &Narinfos, client: &Client, key: &str) -> io::Result<B
     }
 }
 
+/// All of a narinfo that a cache sends.
+fn read_narinfo(key: &str, body: impl Read) -> io::Result<Box<dyn Read>> {
+    let mut bytes = Vec::new();
+    // The caller refuses one that is longer.
+    body.take(jdix_store::MAX_NARINFO_SIZE + 1)
+        .read_to_end(&mut bytes)
+        // Only a cache that has none may answer NotFound.
+        .map_err(|err| {
+            let message = format!("{key}: {err}");
+            let kind = match err.kind() {
+                io::ErrorKind::NotFound => io::ErrorKind::Other,
+                kind => kind,
+            };
+            jdix_core::unavailable::reworded(&err, kind, message)
+        })?;
+    Ok(Box::new(io::Cursor::new(bytes)))
+}
+
 fn substitute_from(
     substituters: &[String],
     http: &Http,
     key: &str,
-    mut on_debug: impl FnMut(String),
+    mut on_error: impl FnMut(&io::Error, String),
 ) -> io::Result<Box<dyn Read>> {
+    let narinfo = key.ends_with(".narinfo");
     ask_each(
         substituters,
         |base, retry| {
@@ -3191,11 +3408,16 @@ fn substitute_from(
                 http.attempt(&url, retry)
                     .map(|f| Box::new(f) as Box<dyn Read>)
             };
+            let result = result.and_then(|body| match narinfo {
+                // Read now, so that another cache is asked if this one breaks off.
+                true => read_narinfo(key, body),
+                false => Ok(body),
+            });
             if let Err(err) = &result
                 && !is_missing(err)
             {
                 let url = jdix_core::redact::url(&format!("{base}/{key}"));
-                on_debug(format!("{url}: {err}"));
+                on_error(err, format!("{url}: {err}"));
             }
             result
         },
@@ -3925,6 +4147,49 @@ mod tests {
             Box::new(crate::TrustNothing),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn an_answer_that_is_cut_off_is_no_outage() {
+        struct Fails(io::ErrorKind);
+        impl Read for Fails {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(self.0.into())
+            }
+        }
+        for (kind, outage) in [
+            (io::ErrorKind::UnexpectedEof, false),
+            (io::ErrorKind::Other, false),
+            // Only a cache that has none may answer so.
+            (io::ErrorKind::NotFound, false),
+            (io::ErrorKind::NetworkUnreachable, true),
+            (io::ErrorKind::ConnectionReset, true),
+            (io::ErrorKind::TimedOut, true),
+        ] {
+            let err = read_narinfo("a.narinfo", "half".as_bytes().chain(Fails(kind)));
+            let err = err.err().unwrap();
+            assert_eq!(crate::failure::is_outage(&err), outage, "{kind:?}");
+            assert!(!is_missing(&err), "{kind:?}");
+        }
+    }
+
+    /// The answer of the second one can still fail, and then the finished build must not be
+    /// used as if there had only been an outage.
+    #[test]
+    fn a_refused_cache_is_remembered_if_another_one_answers() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        fs::write(base.join("a.narinfo"), "answer").unwrap();
+        let answers = format!("file://{}", base.display());
+        // Refused before any connection, and one where nothing listens.
+        for (first, refused) in [("http://127.0.0.1:1", true), ("https://127.0.0.1:1", false)] {
+            let home = tempfile::tempdir().unwrap();
+            let caches = vec![first.to_owned(), answers.clone()];
+            let session = session_with(home.path(), caches, Vec::new());
+            let substituter = session.substituter();
+            assert!(substituter.get("a.narinfo").is_ok());
+            assert_eq!(substituter.refused.get().is_some(), refused);
+        }
     }
 
     #[test]
@@ -5090,7 +5355,7 @@ mod tests {
             proxy: Some(proxy.clone()),
         };
         let mut shown = Vec::new();
-        let result = substitute_from(&bases, &http, "nix-cache-info", |msg| shown.push(msg));
+        let result = substitute_from(&bases, &http, "nix-cache-info", |_, msg| shown.push(msg));
         shown.push(result.err().unwrap().to_string());
         assert!(shown[0].starts_with("http://***@cache.example/nix-cache-info: "));
         assert!(shown[1].starts_with("http://cache.example/?token=***: "));
