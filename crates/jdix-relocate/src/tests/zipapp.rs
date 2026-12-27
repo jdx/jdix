@@ -344,6 +344,161 @@ fn only_a_text_script_that_ends_its_line_may_come_before_a_zip() {
     refused("not UTF-8", &zip.build());
 }
 
+/// The launcher of coursier: a shell script and a JAR whose members were all
+/// written as streams, as Java does.
+fn streamed(path: &str) -> Zip {
+    let mut zip = Zip::new(script(path));
+    zip.members = vec![
+        member("META-INF/MANIFEST.MF", "Main-Class: a.B\n", true),
+        member("a/B.class", vec![7; 3000], true),
+        member("a/empty", "", true),
+    ];
+    for member in &mut zip.members {
+        member.streamed = true;
+    }
+    zip
+}
+
+#[test]
+fn a_script_before_a_zip_with_data_descriptors_is_rewritten() {
+    let path = &jq()[0].store_path;
+    for (own_offsets, mixed) in [(true, false), (false, false), (true, true)] {
+        let mut zip = streamed(path);
+        zip.own_offsets = own_offsets;
+        if mixed {
+            zip.members.push(member("stored", "text", false));
+            zip.members.push(member("sized", "text", true));
+        }
+        let file = zip.build();
+        for paths in both() {
+            let mut expected = zip.script.clone();
+            assert!(paths.rewrite(&mut expected).unwrap());
+            assert_eq!(expected.len(), zip.script.len());
+            expected.extend(&file[zip.script.len()..]);
+            let mut data = file.clone();
+            binary::rewrite(&mut data, &paths, &mut Report::default()).unwrap();
+            assert!(data == expected);
+        }
+        // Also as the data of a program.
+        let mut inner = Zip::new(String::new());
+        inner.members = zip.members;
+        let mut image = elf_around(&mut inner, 9);
+        binary::rewrite(&mut image, &both()[0], &mut Report::default()).unwrap();
+    }
+}
+
+/// A data descriptor counts as much as a header.
+#[test]
+fn a_zip_with_other_data_descriptors_is_refused() {
+    let path = jq()[0].store_path.clone();
+    let refused = |what: &str, file: &[u8]| {
+        let error = binary::rewrite(&mut file.to_vec(), &both()[0], &mut Report::default())
+            .expect_err(what);
+        assert_eq!(error.kind(), ErrorKind::Unsupported, "{what}: {error}");
+    };
+    let zip = streamed(&path);
+    let file = zip.build();
+    let find =
+        |signature: &[u8]| -> Vec<usize> { memchr::memmem::find_iter(&file, signature).collect() };
+    let (locals, descriptors) = (find(b"PK\x03\x04"), find(b"PK\x07\x08"));
+    let central = find(b"PK\x01\x02")[0];
+    assert_eq!((locals.len(), descriptors.len()), (3, 3));
+    // Every byte of the headers, data and descriptors. The last bits of
+    // deflated data are padding.
+    for at in locals[0]..central {
+        for flip in [0x01, 0x80] {
+            if flip == 0x80 && descriptors.contains(&(at + 1)) {
+                continue;
+            }
+            let mut damaged = file.clone();
+            damaged[at] ^= flip;
+            refused(&format!("byte {at} by {flip}"), &damaged);
+        }
+    }
+    // The numbers of the directory in the local header as well.
+    let mut both_places = file.clone();
+    both_places.copy_within(descriptors[0] + 4..descriptors[0] + 16, locals[0] + 14);
+    refused("sizes in both places", &both_places);
+
+    // These move what follows, so the archive is written again.
+    let rebuild = |change: &dyn Fn(&mut Vec<u8>)| {
+        let members = &file[locals[0]..central];
+        let first = locals[1] - locals[0];
+        let mut one = members[..first].to_vec();
+        change(&mut one);
+        let moved = one.len() as i64 - first as i64;
+        let mut out = file[..locals[0]].to_vec();
+        out.extend(one);
+        out.extend(&file[locals[1]..]);
+        // Offsets of the second and third member and of the directory.
+        let shift = |out: &mut Vec<u8>, at: usize| {
+            let at = (at as i64 + moved) as usize;
+            let value = u32::from_le_bytes(out[at..at + 4].try_into().unwrap());
+            let value = (i64::from(value) + moved) as u32;
+            out[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        };
+        for record in &find(b"PK\x01\x02")[1..] {
+            shift(&mut out, record + 42);
+        }
+        shift(&mut out, find(b"PK\x05\x06")[0] + 16);
+        out
+    };
+    let accepted = rebuild(&|_| {});
+    assert!(accepted == file);
+    refused(
+        "no descriptor",
+        &rebuild(&|one| one.truncate(one.len() - 16)),
+    );
+    refused(
+        "no signature",
+        &rebuild(&|one| {
+            let at = one.len() - 16;
+            one.drain(at..at + 4);
+        }),
+    );
+    refused(
+        "sizes of ZIP64",
+        &rebuild(&|one| {
+            let at = one.len() - 8;
+            one.splice(at + 4..at + 4, [0; 4]);
+            one.extend([0; 4]);
+        }),
+    );
+    refused(
+        "two descriptors",
+        &rebuild(&|one| {
+            let at = one.len() - 16;
+            one.extend_from_within(at..);
+        }),
+    );
+    refused(
+        "a gap before it",
+        &rebuild(&|one| {
+            let at = one.len() - 16;
+            one.insert(at, 0);
+        }),
+    );
+    refused("a gap after it", &rebuild(&|one| one.push(0)));
+
+    let case = |what: &str, change: &dyn Fn(&mut Zip)| {
+        let mut zip = streamed(&path);
+        change(&mut zip);
+        refused(what, &zip.build());
+    };
+    // Its end can't be told from the contents.
+    case("a stored stream", &|zip| zip.members[1].deflated = false);
+    case("a path in a stream", &|zip| {
+        zip.members[1].contents = path.repeat(2).into_bytes();
+    });
+    // A descriptor where neither header announces one.
+    let mut unannounced = file.clone();
+    unannounced[locals[0] + 6] = 0;
+    unannounced[central + 8] = 0;
+    unannounced.copy_within(descriptors[0] + 4..descriptors[0] + 16, locals[0] + 14);
+    refused("an unannounced descriptor", &unannounced);
+    crate::tree::with_input_limit(3000, || refused("limit", &file));
+}
+
 /// Members too large to read in bounded time are refused.
 #[test]
 fn a_zip_that_inflates_past_the_limit_is_refused() {

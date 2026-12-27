@@ -93,6 +93,7 @@ pub(super) fn nuget(bytes: &[u8]) -> Option<Vec<Text>> {
     loop {
         let after = members.partition_point(|member| member.start <= reference.start);
         let member = &members[after.checked_sub(1)?];
+        // Nothing follows the data of a stored member.
         let data = member.end - member.data.len()..member.end;
         if member.deflated || reference.start < data.start || reference.end > data.end {
             return None;
@@ -335,7 +336,8 @@ struct Archive<'a> {
 }
 
 struct Member<'a> {
-    /// The member's place in the file, including its local header.
+    /// The member's place in the file, from its local header to the end of its
+    /// data or of the data descriptor after it.
     start: usize,
     end: usize,
     /// Where its header in the central directory starts.
@@ -350,6 +352,10 @@ struct Member<'a> {
 const END: usize = 22;
 const CENTRAL: usize = 46;
 const LOCAL: usize = 30;
+/// A data descriptor with its signature.
+const DESCRIPTOR: usize = 16;
+/// The flag of a member that a data descriptor follows.
+const STREAMED: usize = 8;
 
 /// How much of a name [headers] looks at.
 const NAME: usize = 256;
@@ -362,8 +368,13 @@ impl<'a> Archive<'a> {
     /// Whether the archive is accounted for to its last byte and has no store
     /// reference, also not in inflated contents: members back to back from its
     /// start to the central directory, the same fields in both headers of each,
-    /// and contents that match their size and CRC-32. ZIP64, encryption, data
-    /// descriptors and methods other than stored and deflated are not read.
+    /// and contents that match their size and CRC-32. ZIP64, encryption and
+    /// methods other than stored and deflated are not read.
+    ///
+    /// A member written as a stream has zeros in its local header, and a data
+    /// descriptor after it that repeats the CRC-32 and sizes of the directory.
+    /// It must be deflated, which shows where the contents end, and the
+    /// descriptor must have its optional signature.
     fn is_sound(&self, bytes: &[u8], inside: Inside) -> bool {
         // Names, comments, extra fields and stored contents.
         !inside.is_in(&bytes[self.range.clone()]) && self.members_are_sound(inside)
@@ -411,12 +422,13 @@ impl<'a> Archive<'a> {
             let fixed = records.get(..CENTRAL)?;
             let len = CENTRAL + short(fixed, 28) + short(fixed, 30) + short(fixed, 32);
             let name = records.get(CENTRAL..CENTRAL + short(fixed, 28))?;
-            // Any flag but the compression level and UTF-8 names changes how the
-            // member is read.
+            let streamed = short(fixed, 8) & STREAMED != 0;
+            // Any other flag but the compression level and UTF-8 names changes
+            // how the member is read.
             if !fixed.starts_with(b"PK\x01\x02")
                 || name.is_empty()
-                || short(fixed, 8) & !0x0806 != 0
-                || !matches!(short(fixed, 10), 0 | 8)
+                || short(fixed, 8) & !(0x0806 | STREAMED) != 0
+                || !matches!((short(fixed, 10), streamed), (0, false) | (8, _))
                 || short(fixed, 34) != 0
             {
                 return None;
@@ -425,19 +437,31 @@ impl<'a> Archive<'a> {
             let local = bytes.get(start..central)?;
             let header = local.get(..LOCAL)?;
             // Version, flags, method, time, CRC-32, sizes and the name's length.
+            let mut expected = *fixed[6..30].first_chunk::<24>()?;
+            if streamed {
+                expected[10..22].fill(0);
+            }
             if !header.starts_with(b"PK\x03\x04")
-                || header[4..28] != fixed[6..30]
+                || header[4..28] != expected
                 || local.get(LOCAL..LOCAL + name.len())? != name
             {
                 return None;
             }
             let from = LOCAL + name.len() + short(header, 28);
             let to = from.checked_add(long(fixed, 20)?)?;
+            let mut stop = to;
+            if streamed {
+                stop = to.checked_add(DESCRIPTOR)?;
+                let descriptor = local.get(to..stop)?;
+                if !descriptor.starts_with(b"PK\x07\x08") || descriptor[4..] != fixed[16..28] {
+                    return None;
+                }
+            }
             let at = end - records.len();
             headers.extend([start, at]);
             members.push(Member {
                 start,
-                end: start + to,
+                end: start + stop,
                 header: at,
                 name,
                 data: local.get(from..to)?,
