@@ -3161,6 +3161,8 @@ fn report_kept(kept: Result<()>, report: &dyn Reporter) {
 /// The narinfo kept for `key`, or the answer of a cache that has none.
 fn kept_narinfo(narinfos: &Narinfos, client: &Client, key: &str) -> io::Result<Box<dyn Read>> {
     let read = narinfos.read(client, key).map_err(|err| {
+        // Here, as another one that is only missing can come first.
+        jdix_core::checks::judge(key, &err);
         let message = format!("{err}; run this once without --offline to get it again");
         io::Error::new(err.kind(), message)
     });
@@ -3281,14 +3283,21 @@ pub(crate) fn warn_damaged(report: &dyn Reporter, plan: &ClosurePlan) {
 /// [EARLIER], which is there instead of `builds`, that has the sign itself. It is only
 /// still there next to a finished build if deleting it was interrupted, so it can be
 /// incomplete then.
+///
+/// Also true if nobody can tell: an altered download must not pass for an incomplete one.
 pub(crate) fn has_finished(builds: &Path) -> bool {
-    let has = |dir: &Path, name| dir.join(name).symlink_metadata().is_ok();
-    let is_done = |work| has(work, RECEIPT) || has(work, FINISHED);
-    let is_done = builds.parent().is_some_and(is_done);
-    match builds.ends_with(EARLIER) {
-        true => has(builds, FINISHED) && !is_done,
-        false => is_done,
-    }
+    let has = |dir: &Path, name| crate::fs::is_there(&dir.join(name));
+    let finished = || {
+        let is_done = match builds.parent() {
+            Some(work) => has(work, RECEIPT)? || has(work, FINISHED)?,
+            None => false,
+        };
+        Ok::<_, io::Error>(match builds.ends_with(EARLIER) {
+            true => has(builds, FINISHED)? && !is_done,
+            false => is_done,
+        })
+    };
+    finished().unwrap_or(true)
 }
 
 /// One line about the downloads `names` from earlier builds, if there are any.
@@ -3844,6 +3853,37 @@ mod tests {
             fs::write(work.join(file), "").unwrap();
             assert!(has_finished(&builds) && !has_finished(&earlier));
         }
+    }
+
+    #[test]
+    fn a_build_that_nobody_can_look_at_may_have_finished() {
+        let temp = tempfile::tempdir().unwrap();
+        assert!(!has_finished(&temp.path().join("gone/builds")));
+        // A link to itself.
+        let work = temp.path().join("work");
+        std::os::unix::fs::symlink(&work, &work).unwrap();
+        for builds in ["builds", EARLIER] {
+            assert!(has_finished(&work.join(builds)));
+        }
+    }
+
+    #[test]
+    fn a_damaged_kept_narinfo_is_noted() {
+        let root = tempfile::tempdir().unwrap();
+        let hash = "0".repeat(32);
+        let runtime = root.path().join("runtime");
+        fs::create_dir_all(runtime.join("store").join(format!("{hash}-a"))).unwrap();
+        fs::create_dir(runtime.join("narinfos")).unwrap();
+        let key = format!("{hash}.narinfo");
+        let client = Client::with_keys(&[]).unwrap();
+        let ask = || {
+            let narinfos = Narinfos::new(root.path());
+            jdix_core::checks::watch(|| kept_narinfo(&narinfos, &client, &key).err().unwrap())
+        };
+        let (missing, noted) = ask();
+        assert_eq!((missing.kind(), noted), (io::ErrorKind::NotFound, None));
+        fs::write(runtime.join("narinfos").join(&key), "half").unwrap();
+        assert!(ask().1.unwrap().contains("is damaged"));
     }
 
     #[test]

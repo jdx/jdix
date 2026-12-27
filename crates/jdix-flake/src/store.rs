@@ -309,9 +309,14 @@ pub(crate) fn output_of(dir: &Path, path: PathBuf) -> PathBuf {
 
 /// Whether this version relocated what is in the kept prefix `dir`.
 pub(crate) fn is_current(dir: &Path) -> bool {
-    let kept = fs::read(dir.join(MARKER)).ok();
-    let kept = kept.and_then(|kept| serde_json::from_slice::<KeptMarker>(&kept).ok());
-    kept.is_some_and(|kept| kept.transform_version == jdix_relocate::TRANSFORM_VERSION)
+    made_by(dir) == Some(jdix_relocate::TRANSFORM_VERSION)
+}
+
+/// The [KeptMarker::transform_version] of the kept prefix `dir`.
+pub(crate) fn made_by(dir: &Path) -> Option<u32> {
+    let kept = fs::read(dir.join(MARKER)).ok()?;
+    let kept = serde_json::from_slice::<KeptMarker>(&kept).ok()?;
+    Some(kept.transform_version)
 }
 
 /// Whether an earlier version of jdix relocated a realised path of the store

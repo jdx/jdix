@@ -4891,6 +4891,15 @@ fn a_shell_of_an_earlier_version_opens_when_it_cannot_be_captured_again() {
     assert!(version.is_some());
     runtime.publish(&kept).unwrap();
     drop(runtime);
+    // Nor had the marker.
+    let marker = fx
+        .root
+        .join(kept["prefix"].as_str().unwrap())
+        .join("marker.json");
+    let mut json: serde_json::Value = serde_json::from_slice(&fs::read(&marker).unwrap()).unwrap();
+    let version = json.as_object_mut().unwrap().remove("transform_version");
+    assert!(version.is_some());
+    fs::write(&marker, json.to_string()).unwrap();
     // A start with less than the usual means does not count.
     assert_eq!(open_with(&["--offline"], ""), (true, false));
     assert_eq!(open_with(&[], "max-jobs = 0"), (true, false));

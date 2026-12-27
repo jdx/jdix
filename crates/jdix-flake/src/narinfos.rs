@@ -102,7 +102,7 @@ impl Narinfos {
             };
             let store = self.store.canonicalize()?;
             match Present::new(&store).narinfo(client, &key, &text) {
-                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(err) if self.is_gone(object, &err)? => {}
                 Err(err) => {
                     // As [crate::realise] takes an install's error.
                     let what = match err.kind() {
@@ -239,6 +239,12 @@ impl Narinfos {
             }
         }
         Ok(objects)
+    }
+
+    /// Whether checking `object` failed with `err` only because it is no longer there.
+    /// Something in it can be missing, too.
+    fn is_gone(&self, object: &str, err: &io::Error) -> io::Result<bool> {
+        Ok(err.kind() == io::ErrorKind::NotFound && !self.has(object)?)
     }
 
     /// Whether `object` is in the store. Only NotFound says that it isn't.
@@ -639,6 +645,17 @@ mod tests {
             assert_eq!(narinfos.read(&client, &all[0].0).unwrap(), None);
             fs::create_dir(&object).unwrap();
         }
+    }
+
+    #[test]
+    fn only_an_object_that_is_gone_is_missing() {
+        let root = tempfile::tempdir().unwrap();
+        let narinfos = Narinfos::new(root.path());
+        let object = format!("/nix/store/{}-new", "0".repeat(32));
+        let missing = io::ErrorKind::NotFound.into();
+        assert!(narinfos.is_gone(&object, &missing).unwrap());
+        fs::create_dir_all(narinfos.store.join(&object["/nix/store/".len()..])).unwrap();
+        assert!(!narinfos.is_gone(&object, &missing).unwrap());
     }
 
     #[test]

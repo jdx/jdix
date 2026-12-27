@@ -38,6 +38,18 @@ pub(crate) fn make_private(path: &Path) -> std::result::Result<(), Failure> {
 }
 
 /// Whether this is a directory of this user that others can't use.
+/// Whether something is at `path`. Only NotFound, also of a folder on the way, says that
+/// nothing is.
+pub(crate) fn is_there(path: &Path) -> io::Result<bool> {
+    match path.symlink_metadata() {
+        Ok(_) => Ok(true),
+        Err(err) => match err.kind() {
+            io::ErrorKind::NotFound | io::ErrorKind::NotADirectory => Ok(false),
+            _ => Err(err),
+        },
+    }
+}
+
 pub(crate) fn is_private(meta: &fs::Metadata) -> bool {
     meta.is_dir() && meta.uid() == rustix_uid() && meta.mode() & 0o077 == 0
 }

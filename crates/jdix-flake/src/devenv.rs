@@ -1030,8 +1030,7 @@ fn capture_flake(
     let current = saved
         .as_ref()
         .is_some_and(|saved| saved.transform_version == jdix_relocate::TRANSFORM_VERSION);
-    let intact =
-        |saved: &Kept<Captured>| kept_unchanged(session, &saved.captured.prefix, &closure.drv_path);
+    let intact = |saved: &Kept<Captured>| kept_unchanged(session, saved, &closure.drv_path);
     let now = SystemTime::now().duration_since(UNIX_EPOCH);
     let now = now.map_or(0, |now| now.as_secs());
     let failed = |saved: &Kept<Captured>| {
@@ -1123,9 +1122,14 @@ fn kept(root: &Path, id: &str, drv_path: &str) -> bool {
 /// made, but only that nothing changed since, and that no original it was made from is
 /// damaged, as far as it is still there. Nobody may have looked at them, for example if
 /// something else could not be had.
-fn kept_unchanged(session: &Session, id: &str, drv_path: &str) -> Result<()> {
+fn kept_unchanged(session: &Session, saved: &Kept<Captured>, drv_path: &str) -> Result<()> {
     let root = &session.root;
-    let prefix = Prefix::existing(root, id).filter(|prefix| is_of(prefix, drv_path));
+    // Without a record of its own, a prefix that this version made can have the id of the
+    // one that is gone. Before jdix 1.5, neither the marker nor the record had a version.
+    let same =
+        |prefix: &Prefix| crate::store::made_by(&prefix.dir) == Some(saved.transform_version);
+    let prefix = Prefix::existing(root, &saved.captured.prefix)
+        .filter(|prefix| is_of(prefix, drv_path) && same(prefix));
     let prefix = prefix.ok_or_else(|| Error::msg("it is no longer there"))?;
     crate::share::unchanged(root, &prefix.dir).map_err(|path| {
         Error::msg(format!(
@@ -1279,21 +1283,21 @@ fn sort_out_downloads(work: &Path, closure: &FlakeClosure) -> io::Result<()> {
         Ok((outputs.iter()).any(|output| downloads.contains(&*output.file_name())))
     };
     let (builds, earlier) = (work.join("builds"), work.join(EARLIER));
-    let is_there = |path: &Path| path.symlink_metadata().is_ok();
+    let is_there = crate::fs::is_there;
     // A package's receipt is the same sign. First, so that no later command tries to
     // restore what is only half there.
     let (receipt, finished) = (work.join(RECEIPT), work.join(FINISHED));
-    if is_there(&receipt) {
+    if is_there(&receipt)? {
         fs::rename(&receipt, &finished)?;
     }
-    if is_there(&builds) && is_there(&finished) {
+    if is_there(&builds)? && is_there(&finished)? {
         // It has all that it took from an earlier one.
         remove_tree(&earlier)?;
     }
-    if is_there(&builds) && !is_there(&earlier) {
+    if is_there(&builds)? && !is_there(&earlier)? {
         fs::rename(&builds, &earlier)?;
     }
-    if is_there(&finished) && is_there(&earlier) {
+    if is_there(&finished)? && is_there(&earlier)? {
         fs::rename(&finished, earlier.join(FINISHED))?;
     }
     for build in entries(&earlier)? {
@@ -1310,7 +1314,7 @@ fn sort_out_downloads(work: &Path, closure: &FlakeClosure) -> io::Result<()> {
         // It doesn't speak for this one. First, as each step can be the last.
         remove_tree(&earlier.join(FINISHED))?;
         let mut to = earlier.join(build.file_name());
-        if is_there(&to) {
+        if is_there(&to)? {
             to.as_mut_os_string().push("-last");
             remove_tree(&to)?;
         }

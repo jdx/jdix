@@ -756,6 +756,32 @@ fn what_comes_back_during_the_attempt_opens_no_shell_of_an_earlier_version() {
     }
 }
 
+/// An attempt that got the id of the prefix that is gone, and failed before it could
+/// record its own shell, leaves the old record with a new prefix.
+#[test]
+fn a_prefix_of_this_version_belongs_to_no_record_of_an_earlier_one() {
+    let current = jdix_relocate::TRANSFORM_VERSION;
+    for (version, opens) in [(current - 1, true), (current, false)] {
+        let Some(fx) = fixture() else { return };
+        let tool = env(&fx, "dev").tool;
+        make_earlier(&fx, "dev");
+        lose_originals(&fx);
+        let marker = only_prefix(&fx).join("marker.json");
+        let mut json: serde_json::Value = serde_json::from_str(&text(&marker)).unwrap();
+        json["transform_version"] = version.into();
+        fs::write(&marker, json.to_string()).unwrap();
+        let out = env_command(&fx, "dev").arg("--offline").output().unwrap();
+        let err = stderr(&out);
+        if opens {
+            assert_eq!(env_of(&out).tool, tool, "{err}");
+        } else {
+            assert!(!out.status.success(), "{err}");
+            assert!(stdout(&out).is_empty());
+            assert!(err.contains("it is no longer there"), "{err}");
+        }
+    }
+}
+
 /// The plan of a shell with something to build doesn't stop at the wrong output itself,
 /// but at having no other way to get it.
 #[test]
