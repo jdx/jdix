@@ -32,6 +32,15 @@ mod beside;
 pub(crate) mod sync;
 
 pub fn check_prefix(path: &Path) -> io::Result<()> {
+    check_mode(path, |mode| mode == 0o700)
+}
+
+/// [check_prefix] for a directory that its owner may not list either.
+pub(crate) fn check_pool(path: &Path) -> io::Result<()> {
+    check_mode(path, |mode| [0o700, 0o300].contains(&mode))
+}
+
+fn check_mode(path: &Path, right: impl Fn(u32) -> bool) -> io::Result<()> {
     let uid = rustix::process::geteuid().as_raw();
     if path.starts_with("/nix") || path.canonicalize()?.as_os_str() != path.as_os_str() {
         return Err(invalid(
@@ -45,7 +54,7 @@ pub fn check_prefix(path: &Path) -> io::Result<()> {
         if !meta.is_dir()
             || (!owned && meta.uid() != 0)
             || (!sticky && meta.mode() & 0o022 != 0)
-            || (dir == path && (!owned || meta.mode() & 0o777 != 0o700))
+            || (dir == path && (!owned || !right(meta.mode() & 0o777)))
         {
             return Err(invalid(format!("insecure directory {}", dir.display())));
         }

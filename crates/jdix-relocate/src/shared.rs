@@ -65,6 +65,22 @@ impl SharedObjects {
                 "the path of the shared directory is too long to name objects by digests",
             ));
         }
+        Self::with(dir, objects, paths)
+    }
+
+    /// The objects under their own names in the store directory `store`, which leads to
+    /// `dir`, see [Paths::store_at].
+    pub(crate) fn in_store(
+        store: &Path,
+        dir: &Path,
+        objects: Vec<SharedObject>,
+    ) -> io::Result<Self> {
+        let sources: Vec<_> = objects.iter().map(|shared| shared.object.clone()).collect();
+        let paths = Paths::store_at(store, dir, &sources)?;
+        Self::with(dir, objects, paths)
+    }
+
+    fn with(dir: &Path, objects: Vec<SharedObject>, paths: Paths) -> io::Result<Self> {
         let mut found = BTreeMap::new();
         for mut shared in objects {
             shared.tree = canonical_object(&shared.tree)?;
@@ -114,7 +130,14 @@ impl SharedObjects {
         })
     }
 
-    fn sources(&self, wanted: &BTreeSet<String>) -> io::Result<Vec<(&StoreObject, PathBuf)>> {
+    pub(crate) fn paths(&self) -> &Paths {
+        &self.paths
+    }
+
+    pub(crate) fn sources(
+        &self,
+        wanted: &BTreeSet<String>,
+    ) -> io::Result<Vec<(&StoreObject, PathBuf)>> {
         (wanted.iter())
             .map(|path| {
                 let shared = (self.objects.get(path))
@@ -371,6 +394,7 @@ impl SharedObjects {
         Alone {
             object,
             path,
+            held: None,
             manifest,
         }
     }
@@ -518,6 +542,7 @@ fn no_reserved_name(dir: &Path) -> io::Result<()> {
 fn alone_at<'a>(manifests: &Path, (object, path): (&'a StoreObject, PathBuf)) -> Alone<'a> {
     Alone {
         object,
+        held: None,
         manifest: manifests.join(path.file_name().unwrap_or_default()),
         path,
     }

@@ -336,6 +336,7 @@ fn a_quick_look_refuses_what_a_check_found_different() {
         let alone = || crate::fingerprint::Alone {
             object: &wanted,
             path: lib.clone(),
+            held: None,
             manifest: manifest.clone(),
         };
         let touch = || fs::set_permissions(&lib, fs::Permissions::from_mode(0o555));

@@ -28,7 +28,9 @@
 //! disk writes that keep ctime, go unnoticed. Root is outside the
 //! single-user trust model, and Nix doesn't check store contents on use
 //! either. The owner can change anything they own in any case.
+use crate::threads::{self, Job};
 use crate::{RelocatedObject, Report, StoreObject, TRANSFORM_VERSION, invalid, unsupported};
+use jdix_core::sealed;
 use rustix::fs::{Mode, OFlags};
 use std::collections::BTreeSet;
 use std::ffi::OsString;
@@ -128,6 +130,8 @@ pub(crate) fn sealed(prefix: &Path, manifest: &Path, report: &Report) -> io::Res
 pub(crate) struct Alone<'a> {
     pub(crate) object: &'a StoreObject,
     pub(crate) path: PathBuf,
+    /// Where it is now, if not at `path`, where the caller moves it.
+    pub(crate) held: Option<PathBuf>,
     pub(crate) manifest: PathBuf,
 }
 
@@ -136,10 +140,32 @@ impl Alone<'_> {
         binding(&self.path, std::slice::from_ref(self.object))
     }
 
+    fn now(&self) -> &Path {
+        self.held.as_ref().unwrap_or(&self.path)
+    }
+
     /// Whether nothing changed since the object was recorded.
     pub(crate) fn unchanged(&self) -> bool {
         read(&self.manifest, &self.binding())
-            .is_some_and(|(_, recorded)| unchanged(&self.path, &recorded))
+            .is_some_and(|(_, recorded)| unchanged(self.now(), &recorded))
+    }
+
+    /// The report recorded with the object, if nothing changed since then.
+    fn unchanged_report(&self) -> Option<Report> {
+        let (report, recorded) = read(&self.manifest, &self.binding())?;
+        unchanged(self.now(), &recorded).then_some(report)
+    }
+
+    /// [Self::unchanged], and for an object that is a file, also its bytes. See
+    /// [made] for what the metadata of one can miss.
+    pub(crate) fn unchanged_with_file(&self) -> bool {
+        let Some(report) = self.unchanged_report() else {
+            return false;
+        };
+        let file = (self.now().symlink_metadata()).is_ok_and(|meta| meta.is_file());
+        !file
+            || matches!(&report.objects[..], [object] if crate::tree::digest_within(self.now(), 0, u64::MAX)
+                .is_ok_and(|digest| digest == object.tree_sha256))
     }
 
     /// Whether the entry of the object itself is as recorded, without a look at what
@@ -248,6 +274,138 @@ pub(crate) fn recording<T>(
         }
     }
     Ok(checked)
+}
+
+/// An object that was just written, and is at the path `made`.
+pub(crate) struct Made<'a> {
+    pub(crate) alone: Alone<'a>,
+    pub(crate) made: PathBuf,
+    pub(crate) tree_sha256: [u8; 32],
+}
+
+/// Record each of `objects` with its digest, under its own path. With `rename`, move
+/// each there first, and record it only if nothing but that happened to it. Without,
+/// the caller renames the directory that holds them all, which changes none of them.
+/// `dir` holds the manifests. Returns whether each has a record.
+///
+/// Someone who may write to an object's path, but not where it was made, can open one of
+/// its files for writing only after the rename. That takes a change of its mode, which
+/// shows as a newer change time. The object's own entry gets a new change time from the
+/// rename, though. Of a directory, all that is in it is compared again after that, and
+/// an access control list of its own is refused. A file could have been opened in
+/// between, and mapped memory can change it later without another trace. So the caller
+/// must add a file that someone else may write to where they can't reach it.
+pub(crate) fn made(dir: &Path, objects: &[Made<'_>], rename: bool) -> io::Result<Vec<bool>> {
+    let none = vec![Job::default(); objects.len()];
+    let before = threads::each(&none, |at| walk(&objects[at].made, false))?;
+    let mut there = vec![true; objects.len()];
+    if rename {
+        for (object, there) in objects.iter().zip(&mut there) {
+            let renamed = sealed::rename_path_noreplace(&object.made, object.alone.now());
+            *there = match renamed {
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => false,
+                renamed => renamed.map(|()| true)?,
+            };
+        }
+        #[cfg(test)]
+        if let Some(then) = MOVED.take() {
+            then();
+        }
+    }
+    let after = threads::each(&none, |at| {
+        if !rename || !there[at] {
+            return Ok(None);
+        }
+        let now = objects[at].alone.now();
+        let after = walk(now, false).ok();
+        let same = |after: &Walk| same_but_moved(&before[at].bytes, &after.bytes);
+        Ok(after.filter(|after| same(after) && !has_acl(now)))
+    })?;
+    let walks: Vec<_> = (before.into_iter().zip(after))
+        .map(|(before, after)| if rename { after } else { Some(before) })
+        .collect();
+    if let Some(newest) = walks.iter().flatten().max_by_key(|walk| walk.newest) {
+        settle(dir, newest)?;
+    }
+    threads::each(&none, |at| {
+        let Made {
+            alone, tree_sha256, ..
+        } = &objects[at];
+        let Some(walk) = &walks[at] else {
+            return Ok(false);
+        };
+        let report = Report {
+            transform_version: TRANSFORM_VERSION,
+            objects: vec![RelocatedObject {
+                source: alone.object.clone(),
+                path: alone.path.clone(),
+                tree_sha256: *tree_sha256,
+            }],
+            ..Report::default()
+        };
+        // One that a crash damages matches nothing.
+        write_with(
+            &alone.manifest,
+            &alone.binding(),
+            &report,
+            &walk.bytes,
+            false,
+        )?;
+        Ok(true)
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Runs once in [made] after the renames.
+    pub(crate) static MOVED: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Record the object at `path` as it is now in the manifest that [made] wrote for it.
+#[cfg(test)]
+pub(crate) fn record_again(manifest: &Path, path: &Path) {
+    let bytes = load(manifest).unwrap();
+    let recorded = snapshot(path).unwrap();
+    // One entry, of the same length.
+    let start = bytes.len() - recorded.len();
+    fs::write(manifest, [&bytes[..start], &recorded].concat()).unwrap();
+}
+
+/// Whether two snapshots differ in the change time of their first entry at most.
+fn same_but_moved(before: &[u8], after: &[u8]) -> bool {
+    // An empty relative path, the kind, and nine numbers.
+    const CTIME: std::ops::Range<usize> = 8 + 1 + 9 * 8..8 + 1 + 11 * 8;
+    before.len() == after.len()
+        && before.len() >= CTIME.end
+        && before[..CTIME.start] == after[..CTIME.start]
+        && before[CTIME.end..] == after[CTIME.end..]
+}
+
+/// The size of all files in the object that [made] recorded in the manifest at `path`.
+pub(crate) fn recorded_size(path: &Path) -> Option<u64> {
+    let bytes = load(path)?;
+    let mut input = Input(&bytes);
+    // The rest of a [binding] depends on the object.
+    let start = input.bytes(MAGIC.len())? == MAGIC && input.u32()? == FORMAT;
+    let same = input.u32()? == TRANSFORM_VERSION && input.chunk()? == COUNTED.as_bytes();
+    (start && same).then_some(())?;
+    input.chunk()?;
+    for _ in 0..input.u64()? {
+        input.chunk()?;
+        input.chunk()?;
+    }
+    report(&mut input)?;
+    let entries = recorded(input.chunk()?)?;
+    let size = |entry: &Recorded<'_>| {
+        // Its name, its kind, and the first of the numbers of [describe].
+        let mut input = Input(entry.bytes);
+        input.chunk()?;
+        let kind = input.bytes(1)?;
+        let [_device, _number, size] = [input.u64()?, input.u64()?, input.u64()?];
+        Some(if kind == b"f" { size } else { 0 })
+    };
+    entries.iter().map(size).sum()
 }
 
 /// What a manifest is bound to.
@@ -669,7 +827,7 @@ fn private_parent(path: &Path) -> io::Result<PathBuf> {
 /// user access that the mode bits do not show. On Linux a POSIX ACL's
 /// mask is the group bits, so no group or other bits means no one else
 /// has access.
-fn has_acl(path: &Path) -> bool {
+pub(crate) fn has_acl(path: &Path) -> bool {
     #[cfg(target_os = "macos")]
     return !matches!(
         exacl::getfacl(path, exacl::AclOption::SYMLINK_ACL),
