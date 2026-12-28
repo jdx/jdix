@@ -62,6 +62,24 @@ pub(super) fn reused_inputs(
     }
 }
 
+/// Relocate the inputs durably into an empty directory, also if a later run could not
+/// verify them there.
+pub(super) fn relocated_inputs(
+    plan: &StorePlan,
+    inputs: &Path,
+) -> Result<Vec<RelocatedObject>, BuildError> {
+    if inputs.read_dir()?.next().is_some() {
+        return Err(Invalid(format!("{} is not empty", inputs.display())));
+    }
+    // See [reused_inputs].
+    forget_fingerprint(inputs);
+    let trees = relocation_trees(plan.closure.values());
+    match jdix_relocate::relocate_trees(&trees, inputs, inputs) {
+        Ok(report) => Ok(report.objects),
+        Err(err) => Err(rolled_back(inputs, err)),
+    }
+}
+
 /// The reserved name of the fingerprint kept beside a prefix, which
 /// [jdix_relocate::Check::Fingerprint] compares before reading every
 /// byte. Never a staging name (`@`, `.mise-pkg-install-`), and reserved

@@ -293,6 +293,17 @@ phaseFunction() { :; }
     let before: Vec<_> = walk(&inputs);
     assert_eq!(plan.capture_env_reused(&inputs).unwrap(), env);
     assert_eq!(walk(&inputs), before);
+    // Without a check for reuse, only an empty directory will do. It leaves no fingerprint.
+    assert!(matches!(
+        plan.capture_env_relocated(&inputs),
+        Err(BuildError::Invalid(_))
+    ));
+    let fresh = inputs.with_file_name("f");
+    fs::DirBuilder::new().mode(0o700).create(&fresh).unwrap();
+    let other = plan.capture_env_relocated(&fresh).unwrap();
+    assert_eq!(other.variables["NIX_STORE"], fresh.to_str().unwrap());
+    assert_eq!(other.variables.len(), env.variables.len());
+    assert!(!fresh.with_file_name(".mise-pkg-fingerprint-f").exists());
     // The inputs cannot overlap a shell input.
     assert!(matches!(
         plan.capture_env_reused(&objects[0].path),

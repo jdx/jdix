@@ -72,13 +72,34 @@ impl DevShellPlan {
         inputs: &Path,
         scratch: &Path,
     ) -> Result<super::DevShellEnv, BuildError> {
+        self.capture_env_with(scratch, Inputs::Reused(inputs))
+    }
+
+    /// Like [Self::capture_env_reused], for an `inputs` that no later run can verify, which
+    /// that method refuses as `Unsupported`, such as where macOS labels every new file.
+    /// It must be empty and receives a read-only relocation, which this doesn't check for
+    /// labels. Use the environment as long as `inputs` stays in place and unchanged, but
+    /// don't take the directory for another capture: empty it first.
+    pub fn capture_env_relocated(
+        &self,
+        inputs: &Path,
+        scratch: &Path,
+    ) -> Result<super::DevShellEnv, BuildError> {
+        self.capture_env_with(scratch, Inputs::Relocated(inputs))
+    }
+
+    fn capture_env_with(
+        &self,
+        scratch: &Path,
+        source: Inputs<'_>,
+    ) -> Result<super::DevShellEnv, BuildError> {
         let (output, _) = self.launch_relocated(
             ("", super::capture::CAPTURE),
             false,
             scratch,
             &[] as &[&OsStr],
             None,
-            Inputs::Reused(inputs),
+            source,
         )?;
         let private = physical(scratch)?;
         super::DevShellEnv::parse(
@@ -330,7 +351,7 @@ impl DevShellPlan {
         source: Inputs<'_>,
     ) -> Result<(Output, Relocated), BuildError> {
         let reuse = match source {
-            Inputs::Reused(inputs) => Some(inputs),
+            Inputs::Reused(inputs) | Inputs::Relocated(inputs) => Some(inputs),
             Inputs::Scratch | Inputs::Placed(..) | Inputs::System => None,
         };
         private_dir(scratch)?;
@@ -350,7 +371,7 @@ impl DevShellPlan {
         // Reject a prefix that cannot fit the closure or dangling references
         // before creating scratch directories, staging snapshots, or copying.
         match source {
-            Inputs::Reused(inputs) => {
+            Inputs::Reused(inputs) | Inputs::Relocated(inputs) => {
                 jdix_relocate::check_prefix_len(
                     inputs,
                     plan.closure
@@ -376,7 +397,7 @@ impl DevShellPlan {
             .tempdir_in(scratch)?;
         let temp = Scratch(Some(temp.keep()));
         let prefix = match source {
-            Inputs::Reused(inputs) => inputs.to_owned(),
+            Inputs::Reused(inputs) | Inputs::Relocated(inputs) => inputs.to_owned(),
             Inputs::Scratch => temp.path().join("s"),
             Inputs::Placed(_, store) => store.to_owned(),
             Inputs::System => PathBuf::from(system::STORE),
@@ -423,6 +444,7 @@ impl DevShellPlan {
         }
         let objects = match source {
             Inputs::Reused(inputs) => super::reuse::reused_inputs(&self.plan, inputs)?,
+            Inputs::Relocated(inputs) => super::reuse::relocated_inputs(&self.plan, inputs)?,
             Inputs::Scratch => {
                 let trees = relocation_trees(plan.closure.values());
                 jdix_relocate::relocate_scratch(&trees, &prefix)?
@@ -524,6 +546,8 @@ enum Inputs<'a> {
     Scratch,
     /// A durable relocation in this directory.
     Reused(&'a Path),
+    /// The same in this empty directory, not to be used again.
+    Relocated(&'a Path),
     /// Each input's place, by its store path, all of them below the directory.
     Placed(&'a BTreeMap<&'a str, &'a Path>, &'a Path),
     /// The system store, in place.

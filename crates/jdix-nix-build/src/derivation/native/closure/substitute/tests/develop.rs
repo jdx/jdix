@@ -508,6 +508,52 @@ fn reused_inputs_capture_the_setup_environment_as_data() {
     );
 }
 
+/// An attribute that every check for reuse refuses stands in for the label that macOS gives
+/// the files of a downloaded terminal.
+#[test]
+fn inputs_that_can_not_be_reused_still_give_an_environment() {
+    let (fixture, _) = stage("set -eu\nexport answer=40 PATH=\"$nativeBuildInputs\"\n");
+    let objects = dev_shell_inputs(
+        &fixture.closure,
+        &fixture.client,
+        &fixture.store,
+        &BTreeMap::new(),
+        |key| fixture.fetch(key),
+    )
+    .unwrap();
+    let plan = DevShellPlan::new(&fixture.closure, &objects).unwrap();
+    let inputs = fixture.prefix.parent().unwrap().join("i");
+    fs::DirBuilder::new().mode(0o700).create(&inputs).unwrap();
+    let flags = rustix::fs::XattrFlags::empty();
+    rustix::fs::setxattr(&inputs, "user.label", b"x", flags).unwrap();
+    assert!(matches!(
+        plan.capture_env_reused(&inputs, &fixture.prefix),
+        Err(BuildError::Io(_))
+    ));
+    assert_eq!(inputs.read_dir().unwrap().count(), 0);
+    let env = plan
+        .capture_env_relocated(&inputs, &fixture.prefix)
+        .unwrap();
+    assert!(
+        env.variables["PATH"].starts_with(inputs.to_str().unwrap()),
+        "{env:?}"
+    );
+    assert_eq!(env.variables["answer"], "40");
+    let relocated = tree_state(&inputs);
+    assert!(relocated.len() > 4);
+    // Nothing takes them for another capture.
+    assert!(matches!(
+        plan.capture_env_reused(&inputs, &fixture.prefix),
+        Err(BuildError::Io(_))
+    ));
+    assert!(matches!(
+        plan.capture_env_relocated(&inputs, &fixture.prefix),
+        Err(BuildError::Invalid(_))
+    ));
+    assert_eq!(tree_state(&inputs), relocated);
+    assert_eq!(fixture.prefix.read_dir().unwrap().count(), 0);
+}
+
 /// macOS has only Bash 3.2, which a capture refuses, and its
 /// sandbox hides the libraries of a package manager's Bash.
 #[test]
