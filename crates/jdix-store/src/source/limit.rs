@@ -21,6 +21,33 @@ impl LimitExceeded {
     }
 }
 
+/// Inside an [io::Error], says that the file that holds a verified source changed
+/// after its hashes were taken. The error's kind is [io::ErrorKind::InvalidData].
+#[derive(Clone, Debug, thiserror::Error)]
+#[error("{reason}")]
+#[non_exhaustive]
+pub struct SourceChanged {
+    reason: &'static str,
+}
+
+impl SourceChanged {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub(crate) fn new(reason: &'static str) -> Self {
+        Self { reason }
+    }
+
+    /// Whether `err` holds this error, or another [io::Error] that does.
+    pub fn is_in(err: &io::Error) -> bool {
+        holds::<Self>(err)
+    }
+}
+
+impl From<SourceChanged> for io::Error {
+    fn from(err: SourceChanged) -> Self {
+        Self::new(io::ErrorKind::InvalidData, err)
+    }
+}
+
 /// Whether `err` holds an error of this type, or another [io::Error] that does.
 pub(crate) fn holds<E: std::error::Error + 'static>(err: &io::Error) -> bool {
     let mut next = err

@@ -11,7 +11,7 @@ use crate::bundle::{Bundle, TreeId};
 use crate::print::Printed;
 use crate::verified::{Attribute, Installable, TreePin};
 use crate::{Error, Result};
-use jdix_store::source::{LargeSource, LimitExceeded};
+use jdix_store::source::{LargeSource, LimitExceeded, SourceChanged};
 use serde_json::Value as Json;
 use std::collections::{BTreeMap, BTreeSet, btree_map};
 use std::rc::Rc;
@@ -828,6 +828,7 @@ pub(super) fn copy_error(err: &std::io::Error) -> Error {
     match inner {
         Some(err) => err.clone(),
         None if LimitExceeded::is_in(err) => Error::Unsupported(LARGE_COPY),
+        None if SourceChanged::is_in(err) => Error::SourceRead(err.to_string()),
         None => Error::InvalidSourcePath,
     }
 }

@@ -82,7 +82,7 @@ impl<'a> ContentsReader<'a> {
         self.file.take_if(|file| !std::ptr::eq(file.nar, nar));
         self.file.get_or_insert_with(|| Sequence {
             nar,
-            ahead: Ahead::default(),
+            ahead: Ahead::walk(),
             end: 0,
             window: 0,
         })

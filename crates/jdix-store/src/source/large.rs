@@ -26,7 +26,7 @@ pub struct LargeSource<'a>(VerifiedSource<'a>, Option<&'a SourceTrace>);
 
 mod pinned;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(super) use pinned::{Ahead, FileNar};
+pub(super) use pinned::{Ahead, FileNar, Recorder};
 pub use pinned::{PinnedArchive, ReadNarError};
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]

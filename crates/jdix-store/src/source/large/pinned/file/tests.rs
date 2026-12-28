@@ -310,3 +310,191 @@ fn an_archive_over_the_memory_limit_is_only_read_from_its_file() {
         assert!(LimitExceeded::is_in(&err), "{err}");
     }
 }
+
+fn record(dir: &tempfile::TempDir, nar: &[u8], size: usize) -> io::Result<PinnedArchive> {
+    let mut recorder = Recorder::spawn(limits(), 2).unwrap();
+    for bytes in nar.chunks(size) {
+        let mut next = recorder.feed(bytes.to_vec()).unwrap();
+        assert!(next.is_empty());
+        // What is in it later must not matter.
+        next.extend_from_slice(b"used again");
+    }
+    recorder.archive(limits(), write(dir, nar))
+}
+
+#[test]
+fn a_nar_recorded_from_memory_is_the_one_read_from_its_file() {
+    let (dir, nar) = tree();
+    let read = limits()
+        .read_nar_file(write(&dir, &nar), &nar_hash(&nar))
+        .unwrap();
+    for size in [1000, BLOCK - 1, BLOCK, 3 * BLOCK + 5, CHUNK, nar.len()] {
+        let recorded = record(&dir, &nar, size).unwrap();
+        assert_eq!(recorded.nar_hash(), read.nar_hash());
+        assert_eq!(recorded.nar_size(), nar.len());
+        let (a, b) = (recorded.index().unwrap(), read.index().unwrap());
+        assert!(a.entries().eq(b.entries()));
+        assert_eq!(a.copied_path("lib").unwrap(), b.copied_path("lib").unwrap());
+        let (Data::File(a), Data::File(b)) = (&recorded.data, &read.data) else {
+            panic!("expected files")
+        };
+        assert!(a.checked.blocks == b.checked.blocks, "{size}");
+        assert!(a.links == b.links);
+        assert_eq!(recorded.nar().unwrap(), nar);
+    }
+    // The same errors, also while the other threads still have work.
+    for bad in [&nar[..nar.len() - 8], &[&nar[..], b"\0"].concat(), b"no"] {
+        let read = limits().read_nar_file(write(&dir, bad), &nar_hash(bad));
+        let Err(ReadNarError::Invalid(read)) = read else {
+            panic!("expected an invalid archive")
+        };
+        let err = record(&dir, bad, 1000).unwrap_err();
+        assert_eq!(err.to_string(), read.to_string());
+    }
+}
+
+// More than is read before threads help, in files of many sizes.
+#[test]
+fn a_long_walk_returns_the_checked_bytes_in_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("src");
+    fs::create_dir(&root).unwrap();
+    for (i, len) in [9 * CHUNK + 5, 0, 40_000, 3 * CHUNK, 1, BLOCK, 5 * CHUNK]
+        .into_iter()
+        .enumerate()
+    {
+        let bytes: Vec<u8> = (0..len).map(|at| (at / 5 % 253 + i) as u8).collect();
+        fs::write(root.join(format!("{i}")), bytes).unwrap();
+    }
+    let nar = nar_from_directory(&root, |_| true).unwrap();
+    let pin = nar_hash(&nar);
+    let archive = limits().read_nar_file(write(&dir, &nar), &pin).unwrap();
+    let Data::File(file) = &archive.data else {
+        panic!("expected a file")
+    };
+    let part = |ahead: &mut Ahead, from: usize, to: usize| {
+        let mut read = Vec::new();
+        file.each_ahead(ahead, from as u32, (to - from) as u32, to as u32, |bytes| {
+            read.extend_from_slice(bytes);
+            Ok(())
+        })
+        .map(|()| read)
+    };
+    let mut read = Vec::new();
+    archive.reader().read_to_end(&mut read).unwrap();
+    assert!(read == nar);
+    for (mut ahead, refuse) in [
+        (Ahead::default(), false),
+        (Ahead::walk(), false),
+        (Ahead::walk(), true),
+    ] {
+        REFUSE_THREADS.set(refuse);
+        // In order with small gaps, back to the start, and far ahead.
+        let mut at = 0;
+        let mut helped = false;
+        while at < nar.len() {
+            let to = (at + 700_001).min(nar.len());
+            assert!(part(&mut ahead, at, to).unwrap() == nar[at..to]);
+            if ahead.pipe.is_some() && !helped {
+                helped = true;
+                // Back while threads read ahead.
+                assert!(part(&mut ahead, 3, 50).unwrap() == nar[3..50]);
+            }
+            at = to + 9000;
+        }
+        // The system can refuse a thread. Not to ask for one is a mistake.
+        assert_eq!(helped || ahead.refused, ahead.walk && parallel());
+        assert!(!(helped && refuse));
+        assert!(part(&mut ahead, 3, 50).unwrap() == nar[3..50]);
+        assert!(part(&mut ahead, 0, nar.len()).unwrap() == nar);
+        let late = nar.len() - 99_999;
+        assert!(part(&mut ahead, late, nar.len()).unwrap() == nar[late..]);
+    }
+    REFUSE_THREADS.set(false);
+    // A thread finds a change, and its reader gets nothing of that chunk.
+    let changed = fs::OpenOptions::new()
+        .write(true)
+        .open(dir.path().join("input.nar"))
+        .unwrap();
+    let at = 15 * CHUNK;
+    changed.write_all_at(&[!nar[at]], at as u64).unwrap();
+    let mut read = Vec::new();
+    let err = archive.reader().read_to_end(&mut read).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    assert!(read == nar[..at]);
+    // What was not changed can still be read, by the same walk as well.
+    let mut ahead = Ahead::walk();
+    assert!(part(&mut ahead, 0, nar.len()).is_err());
+    assert!(part(&mut ahead, 0, at).unwrap() == nar[..at]);
+    changed.set_len(at as u64).unwrap();
+    let err = archive.reader().read_to_end(&mut Vec::new()).unwrap_err();
+    assert!(err.to_string().contains("truncated"), "{err}");
+}
+
+#[test]
+fn a_failed_read_leaves_nothing_for_the_next_one() {
+    let (dir, nar) = tree();
+    let archive = limits()
+        .read_nar_file(write(&dir, &nar), &nar_hash(&nar))
+        .unwrap();
+    let Data::File(file) = &archive.data else {
+        panic!("expected a file")
+    };
+    let changed = fs::OpenOptions::new()
+        .write(true)
+        .open(dir.path().join("input.nar"))
+        .unwrap();
+    let block = BLOCK as u32;
+    changed.write_all_at(&[!nar[BLOCK]], BLOCK as u64).unwrap();
+    let mut ahead = Ahead::default();
+    let mut part = |from: u32| {
+        let mut read = Vec::new();
+        file.each_ahead(&mut ahead, from, 100, from + 100, |bytes| {
+            read.extend_from_slice(bytes);
+            Ok(())
+        })
+        .map(|()| read)
+    };
+    assert_eq!(part(0).unwrap(), nar[..100]);
+    for _ in 0..2 {
+        let err = part(block).unwrap_err();
+        assert!(SourceChanged::is_in(&err), "{err}");
+        // Not the bytes that were refused.
+        assert_eq!(part(0).unwrap(), nar[..100]);
+    }
+}
+
+#[test]
+fn a_block_without_a_digest_is_refused() {
+    let (dir, nar) = tree();
+    let digests = || {
+        let mut blocks = Blocks::default();
+        blocks.feed(&nar);
+        blocks.finish()
+    };
+    let scan = || {
+        Scan::decode(
+            &mut io::Cursor::new(&nar[..]),
+            nar.len(),
+            RootPolicy::Directory,
+            true,
+            1000,
+        )
+    };
+    let new = |blocks| FileNar::new(write(&dir, &nar), blocks, nar.len(), &mut scan().unwrap());
+    assert!(new(digests()).is_ok());
+    let mut more = digests();
+    more.push([0; 32]);
+    assert!(new(more).is_err());
+    let mut fewer = digests();
+    fewer.pop();
+    assert!(new(fewer.clone()).is_err());
+    let checked = Checked {
+        file: write(&dir, &nar),
+        size: nar.len(),
+        blocks: fewer.into(),
+    };
+    let last = nar.len() / BLOCK * BLOCK;
+    assert!(checked.read(0, last, &mut Vec::new()).is_ok());
+    assert!(checked.read(last, nar.len(), &mut Vec::new()).is_err());
+}
