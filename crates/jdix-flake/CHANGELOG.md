@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.9.0](https://github.com/jdx/jdix/compare/jdix-flake-v1.8.1...jdix-flake-v1.9.0) - 2026-12-28
+
+### Fixed
+
+- *(nix-build)* use NixOS's Bubblewrap where /usr/bin/bwrap is missing ([#1212](https://github.com/jdx/jdix/pull/1212))
+- *(flake)* open development shells where macOS labels every new file ([#1209](https://github.com/jdx/jdix/pull/1209))
+- *(relocate)* start buildFHSEnv programs without a store in /nix ([#1202](https://github.com/jdx/jdix/pull/1202))
+- *(flake)* use a finished build when the binary cache can't be reached ([#1201](https://github.com/jdx/jdix/pull/1201))
+- *(nix-build)* let compilers link in captured development shells ([#1197](https://github.com/jdx/jdix/pull/1197))
+
+### Other
+
+- *(flake)* keep a large project's source in a file, not in memory ([#1211](https://github.com/jdx/jdix/pull/1211))
+
 ## [1.8.1](https://github.com/jdx/jdix/compare/jdix-flake-v1.8.0...jdix-flake-v1.8.1) - 2026-12-27
 
 ### Fixed

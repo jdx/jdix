@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.9.0](https://github.com/jdx/jdix/compare/jdix-http-v1.8.1...jdix-http-v1.9.0) - 2026-12-28
+
+### Fixed
+
+- *(flake)* use a finished build when the binary cache can't be reached ([#1201](https://github.com/jdx/jdix/pull/1201))
+
 ## [1.8.1](https://github.com/jdx/jdix/compare/jdix-http-v1.8.0...jdix-http-v1.8.1) - 2026-12-27
 
 ### Fixed

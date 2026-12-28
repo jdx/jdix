@@ -275,7 +275,8 @@ fn a_source_goes_on_in_memory_if_its_file_cannot_grow() {
     }
 }
 
-// Each file is written in full, and something else is in it when it is read back.
+// Each file is written in full, and something else is in it when it is read back. Nothing
+// is read back before a file of the source is used.
 #[test]
 fn a_file_that_changed_since_it_was_written_is_refused() {
     let nar = crate::source::nar_from_files([("a", &body(BIG)[..], false)]).unwrap();
@@ -284,6 +285,7 @@ fn a_file_that_changed_since_it_was_written_is_refused() {
     // Finish in the file, or go on in memory after the last write to it failed.
     for falls_back in [false, true] {
         let mut out = Spooled::new(Some(&Spool::new(dir.path())));
+        out.seen = Some(threads());
         out.file = Some(SpoolFile {
             file: File::options()
                 .read(true)
@@ -300,15 +302,67 @@ fn a_file_that_changed_since_it_was_written_is_refused() {
         // In the contents of the file, so it is still a valid NAR.
         let file = &mut out.file.as_mut().unwrap().file;
         file.write_all_at(b"!", 5 << 20).unwrap();
-        let result = if falls_back {
+        if falls_back {
             *file = File::open(&path).unwrap();
-            out.write_all(rest)
+            let err = out.write_all(rest).unwrap_err().to_string();
+            assert!(err.contains("SHA-256 mismatch"), "{err}");
         } else {
             out.write_all(rest).unwrap();
-            out.archive().map(drop)
-        };
-        let err = result.unwrap_err().to_string();
-        assert!(err.contains("SHA-256 mismatch"), "{falls_back}: {err}");
+            let archive = out.archive().unwrap();
+            // Of what was captured, and not of what is in the file.
+            assert_eq!(archive.nar_hash(), crate::source::nar_hash(&nar));
+            let source = archive.index().unwrap();
+            for err in [
+                source.file("a").unwrap_err(),
+                archive.nar().unwrap_err(),
+                archive.reader().read_to_end(&mut Vec::new()).unwrap_err(),
+            ] {
+                assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+                assert!(err.to_string().contains("changed"), "{err}");
+            }
+        }
         std::fs::remove_file(&path).unwrap();
     }
+}
+
+#[test]
+fn a_file_that_lost_its_end_is_refused_at_once() {
+    let nar = crate::source::nar_from_files([("a", &body(BIG)[..], false)]).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut out = Spooled::new(Some(&Spool::new(dir.path())));
+    out.seen = Some(threads());
+    out.write_all(&nar).unwrap();
+    out.file.as_ref().unwrap().file.set_len(5 << 20).unwrap();
+    let err = out.archive().unwrap_err();
+    assert!(SpoolError::is_in(&err));
+    assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+}
+
+// As on one CPU, or if the system starts no thread.
+#[test]
+fn a_source_needs_little_memory_without_threads() {
+    let nar = crate::source::nar_from_files([("a", &body(BIG)[..], false)]).unwrap();
+    for changed in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut out = Spooled::new(Some(&Spool::new(dir.path())));
+        out.seen = Some(Seen::Here(Sha256::new()));
+        for part in nar.chunks(100_000) {
+            out.write_all(part).unwrap();
+        }
+        assert!(out.held() <= SPOOL_THRESHOLD + 100_000);
+        if changed {
+            let file = &out.file.as_ref().unwrap().file;
+            file.write_all_at(&[!nar[5 << 20]], 5 << 20).unwrap();
+            let err = out.archive().unwrap_err().to_string();
+            assert!(err.contains("SHA-256 mismatch"), "{err}");
+        } else {
+            let archive = out.archive().unwrap();
+            assert!(archive.nar_file().is_some() && archive.unspooled.is_none());
+            assert!(archive.nar().unwrap() == nar);
+        }
+    }
+}
+
+fn threads() -> Seen {
+    Seen::Threads(Recorder::spawn(LIMITS, 2).unwrap())
 }

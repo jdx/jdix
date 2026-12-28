@@ -27,11 +27,13 @@ pub use closure::{
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use contents::ContentsReader;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+use large::Recorder;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use large::SourceSnapshot;
 pub use large::{LargeSource, PinnedArchive, ReadNarError, SourceIndex, SourceReads, SourceTrace};
-pub use limit::LimitExceeded;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use limit::holds;
+pub use limit::{LimitExceeded, SourceChanged};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use tarball::{Download, Spool, SpoolError, UnpackedDownload};
 pub use tarball::{

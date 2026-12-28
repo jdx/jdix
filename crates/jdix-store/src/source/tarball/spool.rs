@@ -1,8 +1,9 @@
 //! Keep a large download, and the files and the archive that it unpacks to,
 //! in temporary files instead of memory. Nobody else can open these files:
 //! each has no name, or loses it right after it was made. The NAR is hashed
-//! from the file that it was written to, and that same open file is then read
-//! on demand, with every block checked against that pass.
+//! from the file that it was written to, or already from memory while it is
+//! written. That same open file is then read on demand, with every block
+//! checked against those hashes.
 mod stream;
 
 pub(super) use stream::Pieces;
@@ -15,14 +16,12 @@ use super::{
 };
 use crate::nar;
 use crate::source::{
-    LargeSource, PinnedArchive, ReadNarError, VerifiedSource, holds, sri, too_large,
+    LargeSource, PinnedArchive, ReadNarError, Recorder, VerifiedSource, holds, sri, too_large,
 };
 use std::fs::File;
 use std::io::{self, BufWriter, Read, Write};
 use std::os::unix::fs::{FileExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
-use std::sync::mpsc::{Receiver, SyncSender, channel, sync_channel};
-use std::thread::{self, JoinHandle};
 
 /// A download up to this size stays in memory. That is more than an archive of
 /// nixpkgs.
@@ -393,6 +392,12 @@ impl Tree {
     }
 }
 
+// Of the NAR of a directory.
+const LIMITS: TarballLimits = TarballLimits {
+    nar_bytes: LargeSource::MAX_NAR,
+    entries: TarballLimits::MAX_ENTRIES,
+};
+
 /// A NAR as it is written: in memory while it is small, then in a temporary file.
 /// Without a file, for example on a full disk, all of it stays in memory.
 pub(in crate::source) struct Spooled {
@@ -400,8 +405,8 @@ pub(in crate::source) struct Spooled {
     file: Option<SpoolFile>,
     // How much of the NAR the file has. The rest is in `bytes`.
     written: usize,
-    // Of what the file has, but taken from memory: what is read back has to match.
-    digest: Digester,
+    // Has seen what the file has, but in memory: what is read back has to match.
+    seen: Option<Seen>,
     bytes: Vec<u8>,
     unspooled: Option<String>,
     // The most that `bytes` held on the way to a file.
@@ -415,7 +420,7 @@ impl Spooled {
             spool: spool.cloned(),
             file: None,
             written: 0,
-            digest: Digester::default(),
+            seen: None,
             bytes: Vec::new(),
             unspooled: None,
             #[cfg(test)]
@@ -430,17 +435,14 @@ impl Spooled {
 
     // Move what is in memory to the file.
     fn spill(&mut self, spool: &Spool) -> io::Result<()> {
-        let file = match &mut self.file {
-            Some(file) => file,
-            none => {
-                let file = none.insert(spool.create_for_source()?);
-                self.digest = Digester::start();
-                file
-            }
-        };
+        if self.file.is_none() {
+            self.file = Some(spool.create_for_source()?);
+        }
+        let seen = self.seen.get_or_insert_with(Seen::start);
+        let file = self.file.as_mut().expect("made above");
         file.write_all(&self.bytes)?;
         self.written += self.bytes.len();
-        self.bytes = self.digest.feed(std::mem::take(&mut self.bytes))?;
+        self.bytes = seen.feed(std::mem::take(&mut self.bytes))?;
         if self.bytes.capacity() > 2 * COPY {
             self.bytes = Vec::with_capacity(COPY + (64 << 10));
         }
@@ -462,7 +464,9 @@ impl Spooled {
             let err = io::ErrorKind::UnexpectedEof.into();
             return Err(SpoolError::wrap(&file.dir, err));
         }
-        VerifiedSource::check_pin(Sha256::digest(&all).into(), &sri(&self.digest.finish()?))?;
+        if let Some(seen) = self.seen.take() {
+            VerifiedSource::check_pin(Sha256::digest(&all).into(), &sri(&seen.digest()?))?;
+        }
         all.append(&mut self.bytes);
         self.bytes = all;
         self.written = 0;
@@ -481,25 +485,32 @@ impl Spooled {
 
     /// Hash and index the complete NAR of a directory.
     pub(in crate::source) fn archive(mut self) -> io::Result<PinnedArchive> {
-        let limits = TarballLimits {
-            nar_bytes: LargeSource::MAX_NAR,
-            entries: TarballLimits::MAX_ENTRIES,
-        };
         if self.file.is_some() {
             self.settle(0)?;
         }
-        let Some(SpoolFile { file, dir }) = self.file else {
-            let mut archive = limits.hash_nar(self.bytes)?;
+        let (Some(SpoolFile { file, dir }), Some(seen)) = (self.file, self.seen) else {
+            let mut archive = LIMITS.hash_nar(self.bytes)?;
             // A small one belongs there.
             archive.unspooled = self
                 .unspooled
                 .filter(|_| archive.nar_size() > SPOOL_THRESHOLD);
             return Ok(archive);
         };
-        // The last buffers can still be hashed meanwhile.
-        let archive = limits.read_own_file(file, None, &dir)?;
-        VerifiedSource::check_pin(archive.digest, &sri(&self.digest.finish()?))?;
-        Ok(archive)
+        let recorder = match seen {
+            Seen::Threads(recorder) => recorder,
+            Seen::Here(hash) => {
+                let archive = LIMITS.read_own_file(file, None, &dir)?;
+                VerifiedSource::check_pin(archive.digest, &sri(&hash.finalize().into()))?;
+                return Ok(archive);
+            }
+        };
+        // Reading checks every block. That something is missing can be said at once.
+        let len = file.metadata().map_err(|err| SpoolError::wrap(&dir, err))?;
+        if len.len() != self.written as u64 {
+            let err = io::ErrorKind::UnexpectedEof.into();
+            return Err(SpoolError::wrap(&dir, err));
+        }
+        recorder.archive(LIMITS, file)
     }
 
     /// Keep everything in memory.
@@ -530,78 +541,40 @@ impl Write for Spooled {
     }
 }
 
-/// The SHA-256 of buffers in order, taken on another thread if one can be started.
-#[derive(Default)]
-struct Digester {
-    here: Sha256,
-    worker: Option<Worker>,
+/// What was written to the file, as it was in memory.
+enum Seen {
+    Threads(Recorder),
+    // Without threads only the hash. The file is read back for the rest.
+    Here(Sha256),
 }
 
-struct Worker {
-    buffers: SyncSender<Vec<u8>>,
-    // Those that were hashed, to be used again.
-    spare: Receiver<Vec<u8>>,
-    thread: JoinHandle<Sha256>,
-}
-
-impl Digester {
+impl Seen {
     fn start() -> Self {
-        let mut digester = Self::default();
-        if thread::available_parallelism().is_ok_and(|n| n.get() > 1) {
-            // Hashing can be slower than writing. Up to about 8 MiB may wait, so that a
-            // source that just needs a file is written without a pause.
-            let (buffers, full) = sync_channel::<Vec<u8>>(SPOOL_THRESHOLD / COPY);
-            let (empty, spare) = channel();
-            let hash = move || {
-                let mut hash = Sha256::new();
-                for bytes in full {
-                    hash.update(&bytes);
-                    let _ = empty.send(bytes);
-                }
-                hash
-            };
-            if let Ok(thread) = thread::Builder::new().spawn(hash) {
-                digester.worker = Some(Worker {
-                    buffers,
-                    spare,
-                    thread,
-                });
-            }
+        // Hashing can be slower than writing. Up to about 8 MiB may wait, so that a
+        // source that just needs a file is written without a pause.
+        match Recorder::start(LIMITS, SPOOL_THRESHOLD / COPY) {
+            Some(recorder) => Self::Threads(recorder),
+            None => Self::Here(Sha256::new()),
         }
-        digester
     }
 
     // Returns an empty buffer for what comes next.
     fn feed(&mut self, mut bytes: Vec<u8>) -> io::Result<Vec<u8>> {
-        if let Some(worker) = &self.worker {
-            worker
-                .buffers
-                .send(bytes)
-                .map_err(|_| io::Error::other("source digest worker stopped"))?;
-            bytes = worker.spare.try_recv().unwrap_or_default();
-        } else {
-            self.here.update(&bytes);
+        match self {
+            Self::Threads(recorder) => recorder.feed(bytes),
+            Self::Here(hash) => {
+                hash.update(&bytes);
+                bytes.clear();
+                Ok(bytes)
+            }
         }
-        bytes.clear();
-        Ok(bytes)
     }
 
-    fn finish(&mut self) -> io::Result<[u8; 32]> {
-        if let Some(worker) = self.worker.take() {
-            drop(worker.buffers);
-            self.here = worker
-                .thread
-                .join()
-                .map_err(|_| io::Error::other("source digest worker panicked"))?;
+    fn digest(self) -> io::Result<[u8; 32]> {
+        match self {
+            Self::Threads(recorder) => recorder.digest(),
+            Self::Here(hash) => Ok(hash.finalize().into()),
         }
-        Ok(std::mem::take(&mut self.here).finalize().into())
-    }
-}
-
-impl Drop for Digester {
-    // No thread outlives a capture that failed.
-    fn drop(&mut self) {
-        let _ = self.finish();
     }
 }
 

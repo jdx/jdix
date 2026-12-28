@@ -611,6 +611,17 @@ fn a_third_large_module_is_refused_before_it_is_read() {
     assert!(matches!(plan(one, "c"), Error::SourceRead(_)));
     let copy = format!("{two} + (import ./same).x");
     assert!(matches!(plan(&copy, "same"), Error::SourceRead(_)));
+    // A copy has to read it as well.
+    for copy in [
+        r#"builtins.stringLength "${./c}""#,
+        r#"builtins.stringLength (builtins.path { path = ./.; name = "n"; filter = _: _: true; })"#,
+    ] {
+        let err = plan(copy, "c");
+        assert!(
+            matches!(&err, Error::SourceRead(reason) if reason.contains("changed")),
+            "{copy}: {err}"
+        );
+    }
 }
 
 // The shape node2nix generates: packages share a let-bound set of sources.
