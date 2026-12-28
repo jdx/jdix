@@ -1457,7 +1457,8 @@ fn local_plan(
         recorded.realize_dev_shell_trusted_choosing(closure, |request| send(request), ask)
     })?;
     session.remember_got(got);
-    // Only a warning about a damaged download and the next [keep_downloads] depend on it.
+    // Only a warning about a damaged download and the next [keep_downloads] depend on it,
+    // and whether this shell replaces an earlier one: without it, both stay.
     if std::fs::write(work.join(FINISHED), "").is_ok() {
         // The new build has what it took from there.
         let _ = crate::realise::remove_tree(&work.join(EARLIER));

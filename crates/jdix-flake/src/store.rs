@@ -567,6 +567,9 @@ impl Garbage {
 }
 
 #[cfg(test)]
+type Renamed = Box<dyn FnOnce() -> io::Result<()>>;
+
+#[cfg(test)]
 thread_local! {
     /// Called by [garbage] with each dead prefix that it listed.
     static LISTED: std::cell::Cell<fn(&Path)> = const { std::cell::Cell::new(|_| ()) };
@@ -575,8 +578,9 @@ thread_local! {
     /// Called once by [detach_prefix], between its check and the rename.
     pub(crate) static CHECKED: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
-    /// Called once by [rename_opened], before it puts back what it renamed.
-    static PUT_BACK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+    /// Called once by [rename_opened], between its first rename and its check, which fails
+    /// if this does.
+    static RENAMED: std::cell::RefCell<Option<Renamed>> =
         const { std::cell::RefCell::new(None) };
 }
 
@@ -626,10 +630,18 @@ pub(crate) fn detached_name(root: &Path, name: &str) -> PathBuf {
     loop {
         let seq = DETACH_SEQ.fetch_add(1, Ordering::Relaxed);
         let candidate = root.join(format!("{DETACHED_PREFIX}{name}-{pid}-{seq}"));
-        if candidate.symlink_metadata().is_err() {
+        let is_free = |path: &Path| path.symlink_metadata().is_err();
+        if is_free(&candidate) && is_free(&unchecked_name(&candidate)) {
             return candidate;
         }
     }
+}
+
+/// What is to get the [detached_name] `to` is called this until it was checked. No
+/// collection deletes what has such a name.
+fn unchecked_name(to: &Path) -> PathBuf {
+    let name = to.file_name().unwrap_or_default().to_string_lossy();
+    to.with_file_name(format!("kept{name}"))
 }
 
 /// Detach `dir` to a unique hidden sibling name under `root`, then unlink its
@@ -658,7 +670,7 @@ pub(crate) fn detach_prefix(root: &Path, dir: &Path, opened: &File) -> io::Resul
         change();
     }
     let detached = detach_to(&[root, beside], &name.to_string_lossy(), |to| {
-        rename_opened(opened, (&from, name), to)
+        rename_opened(opened, (&from, dir), to)
     });
     let detached = match detached {
         Ok((detached, true)) => detached,
@@ -672,34 +684,55 @@ pub(crate) fn detach_prefix(root: &Path, dir: &Path, opened: &File) -> io::Resul
     }
 }
 
-/// Rename `name` in `from` to `to`, a free [detached_name], if it is the directory
+/// Rename `dir`, which is in `from`, to `to`, a free [detached_name], if it is the directory
 /// `opened`. No system call renames an opened directory, so this looks at what it renamed,
-/// and puts back anything else. False if it did that.
-fn rename_opened(opened: &File, (from, name): (&File, &OsStr), to: &Path) -> io::Result<bool> {
-    let (Some(place), Some(new)) = (to.parent(), to.file_name()) else {
+/// and puts back anything else. False if it did that. Only what was checked ever has the
+/// name `to`: another collection can delete that at once, and so can the next one if this
+/// process is killed.
+fn rename_opened(opened: &File, (from, dir): (&File, &Path), to: &Path) -> io::Result<bool> {
+    let unchecked = unchecked_name(to);
+    let (Some(name), Some(place), Some(new), Some(kept)) = (
+        dir.file_name(),
+        to.parent(),
+        to.file_name(),
+        unchecked.file_name(),
+    ) else {
         return Err(io::ErrorKind::InvalidInput.into());
     };
     let place_dir = open_directory(place)?;
-    renameat(from, name, &place_dir, new)?;
-    if is_in(opened, &place_dir, new)? {
-        return Ok(true);
-    }
+    let id = |parent: &File, name: &OsStr| {
+        let stat = statat(parent, name, AtFlags::SYMLINK_NOFOLLOW).ok()?;
+        Some((stat.st_dev, stat.st_ino))
+    };
+    renameat(from, name, &place_dir, kept)?;
+    let renamed = id(&place_dir, kept);
+    let checked = is_in(opened, &place_dir, kept);
     #[cfg(test)]
-    if let Some(change) = PUT_BACK.take() {
-        change();
-    }
-    let back = |to_dir: &File, to: &OsStr| {
-        sealed::rename_noreplace(&place_dir, Path::new(new), to_dir, Path::new(to))
+    let checked = match RENAMED.take() {
+        Some(change) => change().and_then(|()| is_in(opened, &place_dir, kept)),
+        None => checked,
     };
-    let Err(err) = back(from, name) else {
-        return Ok(false);
+    let checked = match checked {
+        Ok(true) => match renameat(&place_dir, kept, &place_dir, new) {
+            Ok(()) => return Ok(true),
+            Err(err) => Err(err.into()),
+        },
+        checked => checked,
     };
-    // The next collection would delete it under this name.
-    let kept = format!("kept{}", new.to_string_lossy());
-    let kept = back(&place_dir, OsStr::new(&kept)).map_or(to.to_owned(), |()| place.join(kept));
+    let back = sealed::rename_noreplace(&place_dir, Path::new(kept), from, Path::new(name));
+    let Err(err) = back else {
+        return checked;
+    };
+    // It can have moved in spite of the error.
+    let is_back = renamed.is_some() && id(from, name) == renamed;
+    let now = if is_back { dir } else { &unchecked };
+    let why = match checked {
+        Err(err) => format!("cannot rename {}: {err}", dir.display()),
+        Ok(_) => format!("another directory took the place of {}", dir.display()),
+    };
     Err(io::Error::other(format!(
-        "another directory took its place, which is now {}: {err}",
-        kept.display()
+        "{why}; what was there is now {}: {err}",
+        now.display()
     )))
 }
 
@@ -1441,32 +1474,71 @@ mod tests {
         assert_eq!(tried.get(), 1);
     }
 
-    /// A directory that takes the place of a prefix after the check, while something else
-    /// takes the place of that.
-    #[test]
-    fn a_directory_that_cannot_be_put_back_is_kept() {
-        let (_dir, root) = private_root();
+    /// A prefix `ab` in a root that was opened, and another directory in its place.
+    fn replaced_prefix(root: &Path) -> (File, File, PathBuf) {
         let prefix = root.join("ab");
         fs::create_dir(&prefix).unwrap();
         let opened = File::open(&prefix).unwrap();
         fs::rename(&prefix, root.join("moved")).unwrap();
         fs::create_dir(&prefix).unwrap();
         fs::write(prefix.join("file"), "text").unwrap();
-        let from = File::open(&root).unwrap();
-        // It stays where it is if it can go back.
-        let to = detached_name(&root, "ab");
-        assert!(!rename_opened(&opened, (&from, OsStr::new("ab")), &to).unwrap());
-        assert!(prefix.join("file").exists() && !to.exists());
+        (opened, File::open(root).unwrap(), prefix)
+    }
 
-        let old = root.join("old");
-        fs::create_dir(&old).unwrap();
-        let gone = File::open(&old).unwrap();
-        fs::rename(&prefix, old.join("ab")).unwrap();
-        let taken = old.join("ab");
-        PUT_BACK.set(Some(Box::new(move || fs::create_dir(taken).unwrap())));
-        let err = rename_opened(&opened, (&gone, OsStr::new("ab")), &to).unwrap_err();
-        let kept = root.join(format!("kept{}", to.file_name().unwrap().to_str().unwrap()));
+    #[test]
+    fn a_directory_that_took_the_place_of_a_prefix_is_put_back() {
+        let (_dir, root) = private_root();
+        let (opened, from, prefix) = replaced_prefix(&root);
+        let to = detached_name(&root, "ab");
+        let kept = unchecked_name(&to);
+        let rename = |change: Renamed| {
+            RENAMED.set(Some(change));
+            rename_opened(&opened, (&from, &prefix), &to)
+        };
+        // Another collection at the worst time leaves it alone.
+        let sweep = root.clone();
+        let put_back = rename(Box::new(move || {
+            sweep_detached(&sweep);
+            Ok(())
+        }));
+        assert!(!put_back.unwrap());
+        assert!(prefix.join("file").exists() && !to.exists() && !kept.exists());
+
+        // The same if it can't be checked.
+        let err = rename(Box::new(|| Err(Errno::IO.into()))).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(Errno::IO.raw_os_error()));
+        assert!(prefix.join("file").exists() && !to.exists() && !kept.exists());
+
+        // The error names the place where it is, even if putting it back both worked
+        // and failed.
+        let (now, back) = (kept.clone(), prefix.clone());
+        let err = rename(Box::new(move || fs::rename(now, back))).unwrap_err();
+        let place = format!("is now {}:", prefix.display());
+        assert!(err.to_string().contains(&place), "{err}");
+        assert!(prefix.join("file").exists());
+    }
+
+    /// While something else takes the place of that, or the process is killed.
+    #[test]
+    fn a_directory_that_cannot_be_put_back_is_kept() {
+        let (_dir, root) = private_root();
+        let (opened, from, prefix) = replaced_prefix(&root);
+        let to = detached_name(&root, "ab");
+        let kept = unchecked_name(&to);
+        let taken = prefix.clone();
+        RENAMED.set(Some(Box::new(move || fs::create_dir(taken))));
+        let err = rename_opened(&opened, (&from, &prefix), &to).unwrap_err();
         assert!(err.to_string().contains(kept.to_str().unwrap()), "{err}");
+        sweep_detached(&root);
+        assert_eq!(fs::read_to_string(kept.join("file")).unwrap(), "text");
+
+        fs::remove_dir(&prefix).unwrap();
+        fs::rename(&kept, &prefix).unwrap();
+        RENAMED.set(Some(Box::new(|| panic!("killed"))));
+        let killed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            rename_opened(&opened, (&from, &prefix), &to)
+        }));
+        assert!(killed.is_err() && !prefix.exists());
         sweep_detached(&root);
         assert_eq!(fs::read_to_string(kept.join("file")).unwrap(), "text");
     }

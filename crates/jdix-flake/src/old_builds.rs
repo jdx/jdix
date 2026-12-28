@@ -707,15 +707,13 @@ pub(crate) fn remove(root: &Path, dir: &Path) -> Result<()> {
     };
     // Held until it is deleted, so that no collection does that at the same time. Where
     // locks don't work, none is needed, as in [is_replaceable].
-    let lock = match rustix::fs::flock(&opened, FlockOperation::NonBlockingLockExclusive) {
-        Err(Errno::WOULDBLOCK) => {
-            return Err(Error::msg(format!("{} is in use", dir.display())));
-        }
-        // Given up explicitly, whichever program another thread starts now.
-        lock => lock.is_ok().then(|| opened.try_clone()).transpose()?,
-    };
-    let _lock = lock.map(FileLock::held);
-    if let Some(detached) = store::detach_prefix(root, dir, &opened)? {
+    let lock = rustix::fs::flock(&opened, FlockOperation::NonBlockingLockExclusive);
+    if lock == Err(Errno::WOULDBLOCK) {
+        return Err(Error::msg(format!("{} is in use", dir.display())));
+    }
+    // Given up explicitly, whichever program another thread starts now.
+    let lock = FileLock::held(opened);
+    if let Some(detached) = store::detach_prefix(root, dir, lock.file())? {
         crate::share::step("detached an import");
         remove_tree(&detached)?;
     } else if crate::fs::is_there(dir)? {
