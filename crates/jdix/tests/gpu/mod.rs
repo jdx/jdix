@@ -617,3 +617,81 @@ fn an_input_of_nixpkgs_that_follows_one_of_the_project_must_be_what_it_declares(
     let says = "but flake.lock has follows \"nixpkgs/lib\"";
     assert!(log.contains(says), "{log}");
 }
+
+/// A package can have a link to the host's `/usr/lib64`, and its Mesa another one to that.
+#[test]
+fn a_driver_directory_that_leads_to_the_host_is_refused() {
+    if has_drivers() || !Path::new("/usr/lib64").is_dir() {
+        crate::support::skipped("this system has its own drivers, or no /usr/lib64");
+        return;
+    }
+    let fx = pkgs();
+    let Node::Dir(mut tree) = mesa_tree() else {
+        unreachable!()
+    };
+    let Node::Dir(lib) = &mut tree[0].1 else {
+        unreachable!()
+    };
+    lib[0] = ("gbm", Node::Link("../lib64"));
+    tree.insert(1, ("lib64", Node::Link("/usr/lib64")));
+    fx.publish("mesa", &Node::Dir(tree), &fx.trusted);
+    let out = fx.jdix().args(["run", "--gpu", ".#hello"]).output();
+    let out = out.unwrap();
+    assert_eq!((out.status.code(), stdout(&out)), (Some(1), String::new()));
+    let log = stderr(&out);
+    let says = "/lib/gbm' leads to '/usr/lib";
+    assert!(log.contains(says), "{log}");
+}
+
+/// The store itself can be below the host's libraries.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_store_below_the_hosts_libraries_has_its_own_mesa() {
+    use std::os::unix::fs::PermissionsExt;
+
+    if has_drivers() {
+        crate::support::skipped("this system has its own drivers");
+        return;
+    }
+    let fx = with_mesa();
+    let store = fx.base.join("store");
+    fs::create_dir(&store).unwrap();
+    fs::set_permissions(&store, fs::Permissions::from_mode(0o755)).unwrap();
+    let bwrap = |program: &str| {
+        // Only Bubblewrap can put the store there without root.
+        let mut command = fx.command("/usr/bin/bwrap");
+        command.args(["--unshare-user", "--proc", "/proc", "--dev", "/dev"]);
+        command.args(["--dir", "/usr"]);
+        for dir in [
+            "/usr/bin",
+            "/usr/lib",
+            "/usr/lib64",
+            "/etc",
+            "/bin",
+            "/lib",
+            "/lib64",
+        ] {
+            command.args(["--ro-bind-try", dir, dir]);
+        }
+        let binary = Path::new(env!("CARGO_BIN_EXE_jdix"));
+        command.arg("--ro-bind").args([binary, binary]);
+        command.arg("--bind").args([&fx.base, &fx.base]);
+        command.arg("--bind").arg(&store);
+        command.args(["/usr/lib32", "--", program]);
+        command.env("JDIX_ROOT", "/usr/lib32/jdix");
+        command
+    };
+    let started = bwrap("/usr/bin/env").output();
+    if !started.as_ref().is_ok_and(|out| out.status.success()) {
+        crate::support::skipped(&format!("no Bubblewrap: {started:?}"));
+        return;
+    }
+    let out = bwrap(env!("CARGO_BIN_EXE_jdix"))
+        .args(["run", "--gpu", ".#hello"])
+        .output()
+        .unwrap();
+    let [_, gbm, _, libraries] = values(&out);
+    let gbm = gbm.unwrap();
+    assert!(gbm.starts_with("/usr/lib32/jdix/"), "{gbm}");
+    assert!(libraries.is_some());
+}
