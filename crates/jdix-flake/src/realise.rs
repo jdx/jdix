@@ -6,19 +6,20 @@ use crate::batch::Evaluated;
 use crate::cache::Cache;
 use crate::failure::Failure;
 use crate::flakeref::FlakeRef;
-use crate::http::{self, Http};
+#[cfg(feature = "http")]
+use crate::http::Http;
 use crate::imports::{Import, Imports};
 use crate::narinfos::Narinfos;
 use crate::nix_config;
 use crate::remotes::Remotes;
 use crate::shortcut::{Failing, Shortcut};
 use crate::source::{self, Flake, RemoteInfo};
+use crate::transport::{Backend, RetryState, SendBody, Transport};
 use crate::waiting::Patience;
 use crate::{Error, Reporter, Result, Settings, TrustPolicy};
 use jdix_core::FileLock;
 use jdix_core::progress::Task;
 use jdix_core::redact;
-use jdix_http::Retry;
 use jdix_nix_build::activation::{ActivationCache, Miss, Reuse};
 use jdix_nix_build::{
     AppProgram, BuildError, ClosurePlan, ClosureProfile, EarlierBuilds, FetchedSources,
@@ -40,11 +41,11 @@ use std::io::{self, Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 /// The transport for locked inputs: HTTPS responses streamed as they arrive.
-pub type Send = Box<dyn FnMut(&Request<'_>) -> io::Result<http::Body> + std::marker::Send>;
+pub type Send = Box<dyn FnMut(&Request<'_>) -> io::Result<SendBody> + std::marker::Send>;
 
 pub(crate) const MAX_RECEIPT: u64 = 32 << 20;
 const ID_LEN: usize = 2;
@@ -54,7 +55,9 @@ pub struct Session {
     pub settings: Settings,
     pub report: Box<dyn Reporter>,
     pub(crate) trust: Box<dyn TrustPolicy>,
+    #[cfg(feature = "http")]
     pub http: Http,
+    transport: Option<Arc<dyn Transport>>,
     pub client: RefCell<Client>,
     pub substituters: RefCell<Vec<String>>,
     /// Applied `nixConfig` of the last flake opened.
@@ -317,10 +320,36 @@ fn override_locker(
 
 impl Session {
     /// `settings.root` must already be a private directory.
+    #[cfg(feature = "http")]
     pub fn new(
         settings: Settings,
         report: Box<dyn Reporter>,
         trust: Box<dyn TrustPolicy>,
+    ) -> Result<Self> {
+        Self::build(settings, report, trust, None)
+    }
+
+    /// Create a session backed by a caller-supplied [`Transport`].
+    ///
+    /// This constructor is available whether or not the default `http` feature
+    /// is enabled, allowing embedders such as `mise` to compile `jdix-flake`
+    /// with `default-features = false` and plug in their own HTTP/TLS stack.
+    ///
+    /// `settings.root` must already be a private directory.
+    pub fn with_transport(
+        settings: Settings,
+        report: Box<dyn Reporter>,
+        trust: Box<dyn TrustPolicy>,
+        transport: Arc<dyn Transport>,
+    ) -> Result<Self> {
+        Self::build(settings, report, trust, Some(transport))
+    }
+
+    fn build(
+        settings: Settings,
+        report: Box<dyn Reporter>,
+        trust: Box<dyn TrustPolicy>,
+        transport: Option<Arc<dyn Transport>>,
     ) -> Result<Self> {
         let keys: Vec<&str> = settings
             .trusted_public_keys
@@ -331,11 +360,13 @@ impl Session {
             .map_err(|err| Error::msg(format!("invalid trusted-public-keys: {err}")))?;
         crate::fs::private_dir(&settings.root)?;
         Ok(Self {
+            #[cfg(feature = "http")]
             http: Http {
                 offline: settings.offline,
                 connect_timeout: settings.connect_timeout,
                 proxy: settings.proxy.clone(),
             },
+            transport,
             client: RefCell::new(client),
             substituters: RefCell::new(settings.substituters.clone()),
             applied: RefCell::default(),
@@ -364,6 +395,26 @@ impl Session {
             report,
             trust,
         })
+    }
+
+    pub(crate) fn backend(&self) -> Backend {
+        if let Some(transport) = &self.transport {
+            return Backend::Custom {
+                transport: Arc::clone(transport),
+                offline: self.settings.offline,
+                connect_timeout: self.settings.connect_timeout,
+            };
+        }
+        #[cfg(feature = "http")]
+        {
+            Backend::Default(self.http.clone())
+        }
+        #[cfg(not(feature = "http"))]
+        {
+            unreachable!(
+                "Session::with_transport always sets transport when the http feature is disabled"
+            )
+        }
     }
 
     /// From now on, read the source of each flake only once, and keep it in
@@ -403,17 +454,17 @@ impl Session {
 
     /// A transport for locked inputs and the sources evaluation fetches.
     pub fn sender(&self) -> Send {
-        let http = self.http.clone();
+        let backend = self.backend();
         let tokens = parse_access_tokens(&self.settings.access_tokens);
         let send = move |request: &Request<'_>, headers: &[(&str, &str)]| match request.hosts {
-            Some(hosts) => http.send_retrying_to(hosts, request.url, headers, request.body),
+            Some(hosts) => backend.send_retrying_to(hosts, request.url, headers, request.body),
             None if request.link.is_some() => {
-                http.send_retrying_with_links(request.url, headers, request.body)
+                backend.send_retrying_with_links(request.url, headers, request.body)
             }
-            None => http.send_retrying(request.url, headers, request.body),
+            None => backend.send_retrying(request.url, headers, request.body),
         };
         Box::new(move |request: &Request<'_>| {
-            let answered = |body: jdix_http::Body| {
+            let answered = |body: SendBody| {
                 if let Some(slot) = request.final_url {
                     let _ = slot.set(body.url().to_owned());
                 }
@@ -760,7 +811,8 @@ impl Session {
         key: &str,
     ) -> io::Result<Box<dyn Read>> {
         let mut debug = Vec::new();
-        let result = substitute_from(substituters, &self.http, key, |_, msg| debug.push(msg));
+        let backend = self.backend();
+        let result = substitute_from(substituters, &backend, key, |_, msg| debug.push(msg));
         for msg in debug {
             report.debug(&msg);
         }
@@ -770,7 +822,7 @@ impl Session {
     pub(crate) fn substituter(&self) -> Substituter {
         Substituter {
             substituters: self.substituters.borrow().clone(),
-            http: self.http.clone(),
+            backend: self.backend(),
             debug: Mutex::new(Vec::new()),
             client: self.client.borrow().clone(),
             narinfos: Narinfos::new(&self.root),
@@ -1178,7 +1230,8 @@ pub(crate) fn evaluate(
 }
 
 pub(crate) fn is_missing(err: &io::Error) -> bool {
-    http::is_not_found(err) || (err.kind() == io::ErrorKind::NotFound && err.get_ref().is_none())
+    crate::transport::is_not_found(err)
+        || (err.kind() == io::ErrorKind::NotFound && err.get_ref().is_none())
 }
 
 /// Only a definite narinfo miss may authorize a local build. Any other
@@ -3285,7 +3338,7 @@ fn check_sandbox_for_plan(builds: &[String], probe: impl FnOnce() -> Result<()>)
 
 pub(crate) struct Substituter {
     substituters: Vec<String>,
-    http: Http,
+    backend: Backend,
     debug: Mutex<Vec<String>>,
     client: Client,
     narinfos: Narinfos,
@@ -3313,9 +3366,9 @@ impl Substituter {
         };
         let shortcut = self.shortcut.as_ref();
         let result = match shortcut.filter(|shortcut| shortcut.is_for(key)) {
-            Some(shortcut) => shortcut.ask(&self.substituters, &self.http, key, debug),
+            Some(shortcut) => shortcut.ask(&self.substituters, &self.backend, key, debug),
             None => {
-                let result = substitute_from(&self.substituters, &self.http, key, debug);
+                let result = substitute_from(&self.substituters, &self.backend, key, debug);
                 if result.as_ref().is_err_and(|err| !is_missing(err)) {
                     self.others_failed.store(true, Ordering::Relaxed);
                 }
@@ -3326,10 +3379,10 @@ impl Substituter {
             return result;
         }
         match result {
-            Err(err) if self.http.offline && err.kind() == io::ErrorKind::NotFound => {
+            Err(err) if self.backend.offline() && err.kind() == io::ErrorKind::NotFound => {
                 kept_narinfo(&self.narinfos, &self.client, key)
             }
-            Ok(body) if !self.http.offline => {
+            Ok(body) if !self.backend.offline() => {
                 let mut bytes = Vec::new();
                 // The caller refuses one that is longer.
                 body.take(jdix_store::MAX_NARINFO_SIZE + 1)
@@ -3426,7 +3479,7 @@ fn read_narinfo(key: &str, body: impl Read) -> io::Result<Box<dyn Read>> {
 
 fn substitute_from(
     substituters: &[String],
-    http: &Http,
+    backend: &Backend,
     key: &str,
     mut on_error: impl FnMut(&io::Error, String),
 ) -> io::Result<Box<dyn Read>> {
@@ -3437,12 +3490,11 @@ fn substitute_from(
             let result: io::Result<Box<dyn Read>> = if let Some(dir) = base.strip_prefix("file://")
             {
                 local_cache_file(Path::new(dir), key).map(|f| Box::new(f) as Box<dyn Read>)
-            } else if http.offline {
+            } else if backend.offline() {
                 Err(io::ErrorKind::NotFound.into())
             } else {
                 let url = format!("{base}/{key}");
-                http.attempt(&url, retry)
-                    .map(|f| Box::new(f) as Box<dyn Read>)
+                backend.attempt(&url, retry)
             };
             let result = result.and_then(|body| match narinfo {
                 // Read now, so that another cache is asked if this one breaks off.
@@ -3468,16 +3520,16 @@ fn substitute_from(
 /// keep the answer they gave. A cache that is listed twice is asked once.
 fn ask_each<T>(
     substituters: &[String],
-    mut ask: impl FnMut(&str, &mut Retry) -> io::Result<T>,
+    mut ask: impl FnMut(&str, &mut RetryState) -> io::Result<T>,
     mut wait: impl FnMut(Duration),
 ) -> io::Result<T> {
-    let mut answers: Vec<(&str, Retry, io::Error)> = Vec::with_capacity(substituters.len());
+    let mut answers: Vec<(&str, RetryState, io::Error)> = Vec::with_capacity(substituters.len());
     for base in substituters {
         let base = base.trim_end_matches('/');
         if answers.iter().any(|(asked, ..)| *asked == base) {
             continue;
         }
-        let mut retry = Retry::default();
+        let mut retry = RetryState::default();
         match ask(base, &mut retry) {
             Ok(body) => return Ok(body),
             Err(err) => answers.push((base, retry, err)),
@@ -3791,6 +3843,34 @@ fn matching_access_token<'a>(
 }
 
 #[cfg(test)]
+pub(crate) fn test_session(
+    settings: Settings,
+    report: Box<dyn Reporter>,
+    trust: Box<dyn TrustPolicy>,
+) -> Result<Session> {
+    #[cfg(feature = "http")]
+    {
+        Session::new(settings, report, trust)
+    }
+    #[cfg(not(feature = "http"))]
+    {
+        struct NoNetwork;
+        impl Transport for NoNetwork {
+            fn send(
+                &self,
+                request: &crate::transport::HttpRequest<'_>,
+            ) -> io::Result<crate::transport::HttpResponse> {
+                Err(io::Error::new(
+                    io::ErrorKind::ConnectionRefused,
+                    format!("unexpected network request to {}", redact::url(request.url)),
+                ))
+            }
+        }
+        Session::with_transport(settings, report, trust, Arc::new(NoNetwork))
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -3868,7 +3948,7 @@ mod tests {
                 let n = log.borrow().iter().filter(|entry| *entry == base).count();
                 log.borrow_mut().push(base.to_owned());
                 answer(base, n).map_err(|(code, after)| {
-                    let err = io::Error::other(jdix_http::Status(code));
+                    let err = io::Error::other(crate::transport::HttpStatus(code));
                     retry.failed(&err, after.map(Duration::from_secs));
                     err
                 })
@@ -3883,11 +3963,11 @@ mod tests {
 
     #[test]
     fn what_is_wrong_with_a_cache_is_noted_also_if_another_one_is_out() {
-        let out = || io::Error::other(jdix_http::Status(503));
+        let out = || io::Error::other(crate::transport::HttpStatus(503));
         let wrong = || io::Error::other("invalid certificate");
         let ask = |answers: &[&dyn Fn() -> io::Result<u8>]| {
             let bases: Vec<_> = (0..answers.len()).map(|n| n.to_string()).collect();
-            let ask = |base: &str, _: &mut Retry| answers[base.parse::<usize>().unwrap()]();
+            let ask = |base: &str, _: &mut RetryState| answers[base.parse::<usize>().unwrap()]();
             jdix_core::checks::watch(|| {
                 ask_each(&bases, ask, |_| {}).map_err(|err| err.to_string())
             })
@@ -4162,22 +4242,12 @@ mod tests {
         let root = base.join("root");
         fs::create_dir(&root).unwrap();
         fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
-        Session::new(
-            Settings {
-                root,
-                cache_dir: base.join("cache"),
-                offline: substituters.is_empty(),
-                substituters,
-                trusted_public_keys: keys,
-                connect_timeout: 0,
-                system: None,
-                warn_dirty: false,
-                proxy: None,
-                home: None,
-                cores: None,
-                access_tokens: Vec::new(),
-                auto_gc: crate::store::AutoGcPolicy::default(),
-            },
+        let mut settings = Settings::new(root, base.join("cache"));
+        settings.offline = substituters.is_empty();
+        settings.substituters = substituters;
+        settings.trusted_public_keys = keys;
+        test_session(
+            settings,
             Box::new(crate::Quiet),
             Box::new(crate::TrustNothing),
         )
@@ -5143,22 +5213,9 @@ mod tests {
         )
         .unwrap();
 
-        let settings = Settings {
-            root,
-            cache_dir,
-            substituters: Vec::new(),
-            trusted_public_keys: Vec::new(),
-            offline: false,
-            connect_timeout: 5,
-            system: None,
-            warn_dirty: false,
-            proxy: None,
-            home: None,
-            cores: None,
-            access_tokens: Vec::new(),
-            auto_gc: crate::store::AutoGcPolicy::default(),
-        };
-        let mut session = Session::new(
+        let mut settings = Settings::new(root, cache_dir);
+        settings.connect_timeout = 5;
+        let mut session = test_session(
             settings,
             Box::new(crate::Quiet),
             Box::new(crate::TrustNothing),
@@ -5276,22 +5333,10 @@ mod tests {
             .unwrap();
         fs::write(app.join("flake.lock"), lock.lock()).unwrap();
         let open = |available: bool, downloaded: bool, inputs: &[&str]| {
-            let mut session = Session::new(
-                Settings {
-                    root: root.clone(),
-                    cache_dir: base.join("cache"),
-                    substituters: Vec::new(),
-                    trusted_public_keys: Vec::new(),
-                    offline: true,
-                    connect_timeout: 0,
-                    system: None,
-                    warn_dirty: false,
-                    proxy: None,
-                    home: None,
-                    cores: None,
-                    access_tokens: Vec::new(),
-                    auto_gc: crate::store::AutoGcPolicy::default(),
-                },
+            let mut settings = Settings::new(root.clone(), base.join("cache"));
+            settings.offline = true;
+            let mut session = test_session(
+                settings,
                 Box::new(crate::Quiet),
                 Box::new(crate::TrustNothing),
             )
@@ -5422,6 +5467,7 @@ mod tests {
         assert!(err.contains("the downloaded flake itself"), "{err}");
     }
 
+    #[cfg(feature = "http")]
     #[test]
     fn no_text_shows_the_secret_of_a_cache() {
         let bases = [
@@ -5432,13 +5478,13 @@ mod tests {
             url: "http://user:SECRET@proxy.example:1".into(),
             no_proxy: Vec::new(),
         };
-        let http = Http {
+        let backend = Backend::Default(Http {
             offline: false,
             connect_timeout: 1,
             proxy: Some(proxy.clone()),
-        };
+        });
         let mut shown = Vec::new();
-        let result = substitute_from(&bases, &http, "nix-cache-info", |_, msg| shown.push(msg));
+        let result = substitute_from(&bases, &backend, "nix-cache-info", |_, msg| shown.push(msg));
         shown.push(result.err().unwrap().to_string());
         assert!(shown[0].starts_with("http://***@cache.example/nix-cache-info: "));
         assert!(shown[1].starts_with("http://cache.example/?token=***: "));
@@ -5477,5 +5523,134 @@ mod tests {
         for text in shown {
             assert!(!text.contains("SECRET"), "{text}");
         }
+    }
+
+    #[test]
+    fn session_with_custom_transport_substitutes_and_sends_with_auth_and_redirect_policy() {
+        use crate::transport::{HttpRequest, HttpResponse};
+        use std::io::Cursor;
+
+        struct SeenRequest {
+            url: String,
+            headers: Vec<(String, String)>,
+        }
+
+        struct Scripted {
+            seen: Mutex<Vec<SeenRequest>>,
+        }
+
+        impl Transport for Scripted {
+            fn send(&self, request: &HttpRequest<'_>) -> io::Result<HttpResponse> {
+                self.seen.lock().unwrap().push(SeenRequest {
+                    url: request.url.to_owned(),
+                    headers: request
+                        .headers
+                        .iter()
+                        .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                        .collect(),
+                });
+                match request.url {
+                    "https://cache.example/missing.narinfo" => Ok(HttpResponse::new(
+                        404,
+                        Vec::new(),
+                        Box::new(Cursor::new(Vec::new())),
+                    )),
+                    "https://cache.example/present.narinfo" => Ok(HttpResponse::new(
+                        200,
+                        Vec::new(),
+                        Box::new(Cursor::new(b"StorePath: /nix/store/abc-pkg\n".to_vec())),
+                    )),
+                    "https://api.example/tarball" => Ok(HttpResponse::new(
+                        302,
+                        vec![
+                            ("Location".into(), "https://cdn.example/tarball.tgz".into()),
+                            (
+                                "Link".into(),
+                                "<https://immutable.example/v1>; rel=\"immutable\"".into(),
+                            ),
+                        ],
+                        Box::new(Cursor::new(Vec::new())),
+                    )),
+                    "https://cdn.example/tarball.tgz" => Ok(HttpResponse::new(
+                        200,
+                        Vec::new(),
+                        Box::new(Cursor::new(b"archive-bytes".to_vec())),
+                    )),
+                    other => Err(io::Error::other(format!("unexpected url {other}"))),
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        crate::fs::private_dir(&root).unwrap();
+        let mut settings = Settings::new(root, dir.path().join("cache"));
+        settings.substituters = vec!["https://cache.example".into()];
+        settings.access_tokens = vec!["api.example=TOKEN123".into()];
+        let transport = Arc::new(Scripted {
+            seen: Mutex::new(Vec::new()),
+        });
+        let session = Session::with_transport(
+            settings,
+            Box::new(crate::Quiet),
+            Box::new(crate::TrustNothing),
+            transport.clone(),
+        )
+        .unwrap();
+
+        // 404 narinfo becomes NotFound (authorized cache miss).
+        let miss = session.substitute("missing.narinfo").err().unwrap();
+        assert_eq!(miss.kind(), io::ErrorKind::NotFound);
+
+        // 200 narinfo streams through the custom transport.
+        let mut narinfo = String::new();
+        session
+            .substitute("present.narinfo")
+            .unwrap()
+            .read_to_string(&mut narinfo)
+            .unwrap();
+        assert_eq!(narinfo, "StorePath: /nix/store/abc-pkg\n");
+
+        // sender() attaches access-token on matching host and strips it on redirect.
+        let flake_nix = r#"{
+            inputs.a = { type = "file"; url = "https://api.example/tarball"; flake = false; };
+            outputs = _: { };
+        }"#;
+        let locked = jdix_nix_build::FlakeLocker::new(flake_nix, None)
+            .resolve(session.sender())
+            .unwrap();
+        assert!(
+            locked
+                .lock()
+                .contains("sha256-F/aPI+VZ0qcHXrBBCTwP8PC/EjVGUEzjr0uYwzajvSw="),
+            "expected narHash of redirected bytes in lock: {}",
+            locked.lock()
+        );
+
+        let seen = transport.seen.lock().unwrap();
+        let api_req = seen
+            .iter()
+            .find(|req| req.url == "https://api.example/tarball")
+            .unwrap();
+        assert!(
+            api_req
+                .headers
+                .iter()
+                .any(|(k, v)| k.eq_ignore_ascii_case("authorization") && v == "Bearer TOKEN123"),
+            "expected bearer auth on matching host: {:?}",
+            api_req.headers
+        );
+        let cdn_req = seen
+            .iter()
+            .find(|req| req.url == "https://cdn.example/tarball.tgz")
+            .unwrap();
+        assert!(
+            !cdn_req
+                .headers
+                .iter()
+                .any(|(k, _)| k.eq_ignore_ascii_case("authorization")),
+            "bearer auth must not be forwarded across redirects: {:?}",
+            cdn_req.headers
+        );
     }
 }
