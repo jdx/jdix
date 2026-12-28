@@ -97,7 +97,7 @@ def gather(root, source, capture, cli, tools, now):
                 problems[tool] = "already in the index"
                 continue
             try:
-                # Two closures of at most 48 objects always fit this budget.
+                # Three closures of at most 48 objects always fit this budget.
                 results = collect.collect(capture, jobs, collect.MAX_NARINFO, expected_source=source)
             except (KeyError, TypeError, ValueError, Missing) as error:
                 problems[tool] = str(error)

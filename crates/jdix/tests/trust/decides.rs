@@ -641,6 +641,24 @@ fn a_project_cannot_hide_an_agent() {
         variables[name] = exported(["", "0", "false"][i % 3]);
     }
     crate::keep_dev_shell_of(&fx, variables);
+    let has_var = |args: &[&str], text: &str, name: &str| match args {
+        ["env"] => text.lines().any(|line| {
+            line.strip_prefix("export ")
+                .unwrap_or(line)
+                .split_once('=')
+                .is_some_and(|(key, _)| key == name)
+        }),
+        ["env", "--json"] => {
+            let json: serde_json::Value = serde_json::from_str(text).unwrap();
+            json["variables"]
+                .as_object()
+                .is_some_and(|vars| vars.contains_key(name))
+        }
+        ["x", "--", "/usr/bin/env"] => text
+            .lines()
+            .any(|line| line.split_once('=').is_some_and(|(key, _)| key == name)),
+        _ => unreachable!("{args:?}"),
+    };
     for args in [
         &["env"][..],
         &["env", "--json"],
@@ -648,9 +666,10 @@ fn a_project_cannot_hide_an_agent() {
     ] {
         let out = fx.jdix().args(args).output().unwrap();
         assert_success(&out);
-        assert!(stdout(&out).contains("PLAIN"), "{}", stdout(&out));
+        let text = stdout(&out);
+        assert!(has_var(args, &text, "PLAIN"), "{args:?}\n{text}");
         for name in signs {
-            assert!(!stdout(&out).contains(name), "{args:?} {name}");
+            assert!(!has_var(args, &text, name), "{args:?} {name}\n{text}");
             assert!(stderr(&out).contains(name), "{args:?} {name}");
         }
     }

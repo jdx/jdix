@@ -194,7 +194,83 @@ impl<'a> AvailableInputs<'a> {
     }
 }
 
-impl SourceOptions<'_> {
+impl<'a> SourceOptions<'a> {
+    /// Construct default [SourceOptions].
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Set [Self::profile].
+    #[must_use]
+    pub fn with_profile(mut self, profile: super::ClosureProfile) -> Self {
+        self.profile = profile;
+        self
+    }
+
+    /// Set [Self::git].
+    #[must_use]
+    pub fn with_git(mut self, git: Option<&'a LocalGitRevision>) -> Self {
+        self.git = git;
+        self
+    }
+
+    /// Set [Self::archive].
+    #[must_use]
+    pub fn with_archive(mut self, archive: bool) -> Self {
+        self.archive = archive;
+        self
+    }
+
+    /// Set [Self::last_modified].
+    #[must_use]
+    pub fn with_last_modified(mut self, last_modified: Option<u64>) -> Self {
+        self.last_modified = last_modified;
+        self
+    }
+
+    /// Set [Self::fetch_trees].
+    #[must_use]
+    pub fn with_fetch_trees(mut self, fetch_trees: &'a [FetchTree<'a>]) -> Self {
+        self.fetch_trees = fetch_trees;
+        self
+    }
+
+    /// Set [Self::imports].
+    #[must_use]
+    pub fn with_imports(mut self, imports: &'a [super::ImportedOutput<'a>]) -> Self {
+        self.imports = imports;
+        self
+    }
+
+    /// Set [Self::realizer].
+    #[must_use]
+    pub fn with_realizer(mut self, realizer: Option<&'a dyn super::OutputRealizer<'a>>) -> Self {
+        self.realizer = realizer;
+        self
+    }
+
+    /// Set [Self::fetcher].
+    #[must_use]
+    pub fn with_fetcher(mut self, fetcher: Option<&'a dyn super::LockedFetcher>) -> Self {
+        self.fetcher = fetcher;
+        self
+    }
+
+    /// Set [Self::environment].
+    #[must_use]
+    pub fn with_environment(mut self, environment: Option<&'a BTreeMap<String, String>>) -> Self {
+        self.environment = environment;
+        self
+    }
+
+    /// Set [Self::overridden_inputs].
+    #[must_use]
+    pub fn with_overridden_inputs(mut self, overridden_inputs: &'a [String]) -> Self {
+        self.overridden_inputs = overridden_inputs;
+        self
+    }
+
     /// How many more sources one evaluation can hold.
     pub(super) fn sources_left(&self, graph: &Graph) -> usize {
         MAX_NODES.saturating_sub(self.fetch_trees.len() + self.imports.len() + graph.nodes.len())

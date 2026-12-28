@@ -237,10 +237,10 @@ class Jobs(unittest.TestCase):
         def at(age):
             return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - age))
 
-        def step(ages=(60, 60, 60, 60), enabled="true", conclusion="success", jobs=3, build=None, files=(), status="ahead",
+        def step(ages=(60, 60, 60, 60, 60), enabled="true", conclusion="success", jobs=4, build=None, files=(), status="ahead",
                  events=("labeled",), rows=("d" * 40, "d" * 40), late=False, base="main"):
-            names = ["reinstall (ubuntu-latest)", "reinstall (xcode-27)", "recheck"][:jobs]
-            check = dict(name="final", app=dict(id=805657), head_sha=head, conclusion="success", completed_at=at(ages[3]))
+            names = ["reinstall (ubuntu-latest)", "reinstall (ubuntu-26.04-arm)", "reinstall (xcode-27)", "recheck"][:jobs]
+            check = dict(name="final", app=dict(id=805657), head_sha=head, conclusion="success", completed_at=at(ages[4]))
             answers = {
                 "actions/runs/42/jobs?filter=latest&per_page=100": dict(jobs=[
                     dict(name="propose", conclusion="success", completed_at=at(9000)),
@@ -288,10 +288,10 @@ print(int(time.time()) + 3600 * os.path.exists("{temp}/late"))
         self.assertEqual(step(files=["docs/a.md", dict(filename="docs/new.md", previous_filename="docs/old.md")]), done)
         self.assertIn("switched off", step(enabled=""))
         self.assertIn("switched off", step(enabled="false"))
-        for old in range(4):
+        for old in range(5):
             with self.subTest(old=old):
-                self.assertIn("over an hour old", step(ages=[3601 if i == old else 60 for i in range(4)]))
-        for change in (dict(jobs=2), dict(conclusion="failure"), dict(build=dict(conclusion="failure")),
+                self.assertIn("over an hour old", step(ages=[3601 if i == old else 60 for i in range(5)]))
+        for change in (dict(jobs=3), dict(conclusion="failure"), dict(build=dict(conclusion="failure")),
                        dict(build=dict(conclusion=None, completed_at=None)), dict(build=dict(app=dict(id=1))),
                        dict(build=dict(head_sha=main))):
             with self.subTest(change):
@@ -326,7 +326,7 @@ print(int(time.time()) + 3600 * os.path.exists("{temp}/late"))
                 self.assertNotIn(word, job)
             # Both check the same commit of main, which `merge` compares again.
             self.assertIn("          ref: ${{ needs.propose.outputs.main }}\n", job)
-        self.assertIn("runner: [ubuntu-latest, xcode-27]", self.job("nix-propose.yml", "reinstall"))
+        self.assertIn("runner: [ubuntu-latest, ubuntu-26.04-arm, xcode-27]", self.job("nix-propose.yml", "reinstall"))
         # The values they get come from the job that installs nothing.
         outputs = self.job("nix-propose.yml", "propose").split("outputs:\n")[1].split("    permissions:")[0]
         self.assertEqual(re.findall(r"steps\.(\w+)\.outputs\.(\w+)", outputs),

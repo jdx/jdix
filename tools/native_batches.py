@@ -229,7 +229,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("tree", type=Path)
     parser.add_argument("manifest_sha256")
-    parser.add_argument("system", choices=["x86_64-linux", "aarch64-darwin"])
+    parser.add_argument("system", choices=["x86_64-linux", "aarch64-linux", "aarch64-darwin"])
     parser.add_argument("policy_sha256")
     parser.add_argument("installer_sha256")
     action = parser.add_mutually_exclusive_group(required=True)
