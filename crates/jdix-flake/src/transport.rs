@@ -191,6 +191,9 @@ impl std::error::Error for HttpStatus {}
 ///   redirects, and transient 408/429/5xx statuses.
 /// - Response bodies must be returned raw, without automatic content
 ///   decompression (i.e. do not request or decode `gzip`/`br`/`zstd`).
+/// - A body that ends early should fail its read. `jdix-flake` compares a body
+///   with its `Content-Length` itself, but only the transport sees a chunked
+///   response that is cut short.
 /// - Implementations should honor `request.connect_timeout` and
 ///   `request.timeout` when set, and must never include credentials from URLs
 ///   or headers in error messages.
@@ -202,11 +205,36 @@ pub trait Transport: std::marker::Send + Sync {
 struct TrackedReader {
     reader: Box<dyn Read + std::marker::Send>,
     task: Option<Task>,
+    /// The bytes that the `Content-Length` still promises.
+    left: Option<u64>,
+}
+
+impl TrackedReader {
+    /// Read, and refuse a body of another length than the response has said. A new lock
+    /// would otherwise keep the hash of a part.
+    fn read_promised(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.reader.read(buf)?;
+        if let Some(left) = &mut self.left {
+            if n == 0 && *left > 0 && !buf.is_empty() {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    format!("the response ended {left} bytes early"),
+                ));
+            }
+            *left = left.checked_sub(n as u64).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "the response is longer than its Content-Length",
+                )
+            })?;
+        }
+        Ok(n)
+    }
 }
 
 impl Read for TrackedReader {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        match self.reader.read(buf) {
+        match self.read_promised(buf) {
             Ok(n) => {
                 if let Some(task) = &self.task {
                     task.advance(n as u64);
@@ -948,14 +976,21 @@ fn send_request(
         links = response.headers_named("link").map(str::to_owned).collect();
     }
     let link = (!links.is_empty()).then(|| links.join("\n"));
+    // A Transfer-Encoding overrides the length (RFC 9112, section 6.3).
     let content_length = response
         .header("content-length")
+        .filter(|_| response.header("transfer-encoding").is_none())
         .and_then(|value| value.trim().parse::<u64>().ok());
+    // The fragment of a redirect is not a part of what was requested.
+    if let Some(fragment) = at.find('#') {
+        at.truncate(fragment);
+    }
     let task = Task::bytes(format!("downloading {}", redact::url(url)), content_length);
     Ok(Body {
         reader: TrackedReader {
             reader: response.body,
             task: Some(task),
+            left: content_length,
         },
         url: at,
         link,
@@ -1024,6 +1059,60 @@ mod tests {
             Vec::new(),
             Box::new(Cursor::new(body.to_vec())),
         ))
+    }
+
+    fn read_body(headers: &[(&str, &str)], body: &[u8]) -> io::Result<Vec<u8>> {
+        let headers = (headers.iter())
+            .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+            .collect();
+        let response = HttpResponse::new(200, headers, Box::new(Cursor::new(body.to_vec())));
+        let transport = MockTransport::new(vec![Ok(response)]);
+        let options = CallOptions {
+            connect_timeout: None,
+            timeout: None,
+            headers: &[],
+            body: None,
+            policy: RedirectPolicy::Any,
+        };
+        let mut body = request_retrying(&transport, "https://a.example/x", options, |_| {})?;
+        let mut read = Vec::new();
+        body.read_to_end(&mut read)?;
+        Ok(read)
+    }
+
+    #[test]
+    fn a_body_has_the_length_that_the_response_said() {
+        let kind = |length, body| {
+            read_body(&[("Content-Length", length)], body)
+                .map_err(|err| err.kind())
+                .map(|read| read.len())
+        };
+        assert_eq!(kind("5", b"hello"), Ok(5));
+        assert_eq!(kind("0", b""), Ok(0));
+        assert_eq!(kind("100", b"hello"), Err(io::ErrorKind::UnexpectedEof));
+        assert_eq!(kind("1", b""), Err(io::ErrorKind::UnexpectedEof));
+        assert_eq!(kind("4", b"hello"), Err(io::ErrorKind::InvalidData));
+        assert_eq!(read_body(&[], b"hello").unwrap(), b"hello");
+        let chunked = [("content-length", "100"), ("transfer-encoding", "chunked")];
+        assert_eq!(read_body(&chunked, b"hello").unwrap(), b"hello");
+    }
+
+    #[test]
+    fn the_url_that_answered_has_no_fragment() {
+        let to = |location: &str| {
+            let headers = vec![("location".to_owned(), location.to_owned())];
+            Ok(HttpResponse::new(302, headers, Box::new(io::empty())))
+        };
+        let transport = MockTransport::new(vec![to("/y?a=b#part"), ok_response(b"")]);
+        let options = CallOptions {
+            connect_timeout: None,
+            timeout: None,
+            headers: &[],
+            body: None,
+            policy: RedirectPolicy::Any,
+        };
+        let body = request_retrying(&transport, "https://a.example/x", options, |_| {}).unwrap();
+        assert_eq!(body.url(), "https://a.example/y?a=b");
     }
 
     #[test]
