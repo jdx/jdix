@@ -33,7 +33,7 @@ Use `jdix dev --no-hook` to skip the hook. [`jdix x -- cargo test`](/cli/x) also
 
 A program that you link in a dev shell on Linux finds the shell's libraries by itself, also when you start it outside the shell. As with Nix, it names their directories, so it stops working once `jdix store gc` removes that shell. Open the shell and link it again.
 
-`NIX_STORE` is not exported: `nix` would take it for its own store directory. In the shell's Bash it is an ordinary variable with the directory below which the shell's packages are, for functions such as `patchShebangs`. A project that sets `NIX_STORE` itself keeps its value.
+`NIX_STORE` is not exported: `nix` would take it for its own store directory. In the shell's Bash it is an ordinary variable with the directory below which the shell's packages are, for functions such as `patchShebangs`. A project that sets `NIX_STORE` itself keeps its value, but `jdix env` and `jdix x` leave it out until you trust the project.
 
 ### HTTPS certificates on macOS
 

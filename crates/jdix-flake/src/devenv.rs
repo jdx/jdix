@@ -137,6 +137,9 @@ fn code_bearing(name: &str, var: &Value) -> bool {
 /// An ordinary value counts as well when it has a path of the shell's own
 /// `outputs`: that becomes one below the current directory, whose name can
 /// then mean something else.
+///
+/// A `NIX_STORE` that isn't exported is for the shell itself, as jdix's own is.
+/// Programs get none then: see [Captured::hides_store].
 fn steering(name: &str, var: &Value, outputs: &BTreeMap<String, String>) -> bool {
     let is_final = |value: &str| !outputs.values().any(|path| value.contains(path.as_str()));
     var["value"]
@@ -146,7 +149,7 @@ fn steering(name: &str, var: &Value, outputs: &BTreeMap<String, String>) -> bool
             jdix_core::steers(name, value)
         })
         && (var["type"] == "exported"
-            || !name.bytes().any(|b| b.is_ascii_lowercase())
+            || (!name.bytes().any(|b| b.is_ascii_lowercase()) && name != "NIX_STORE")
             || name.ends_with("_proxy"))
 }
 
@@ -2318,6 +2321,9 @@ eval \"${shellHook:-}\"
         }
         let exported = shell.exported(Path::new("/work"));
         assert!(exported.iter().all(|(name, _)| name != "NIX_STORE"));
+        // Nobody has to allow this one.
+        assert!(shell.steering().is_empty());
+        assert!(shell.data_only(&[]).is_empty() && shell.hides_store());
         // The hook can still export one.
         shell.env["variables"]["shellHook"] =
             json!({ "type": "exported", "value": "export NIX_STORE=/hook" });
@@ -2442,6 +2448,12 @@ eval \"${shellHook:-}\"
         let caller = [("NIX_STORE".into(), "/mine".into())];
         let env = shell.environment(Path::new("/work"), caller, Path::new("/t"));
         assert_eq!(env[OsStr::new("NIX_STORE")], "/own");
+        // The project has to be trusted for that. Until then the caller's stays.
+        assert_eq!(shell.data_only(&[]), ["NIX_STORE"]);
+        assert_eq!(
+            stores(&shell, false, Some("/mine")),
+            "/mine NIX_STORE=/mine"
+        );
     }
 
     #[test]
