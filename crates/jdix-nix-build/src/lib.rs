@@ -133,8 +133,8 @@ pub use derivation::{
 pub use derivation::{GoProxyInput, GoProxyLimits, GoProxyRequest};
 pub use go_settings::{GoRefusal, GoSettings};
 pub use jdix_nix_eval::locked_inputs::{
-    FetchPin, Location as FetchLocation, ReplacedInput, nixos_release_path,
-    replaced_input_warnings, replaced_inputs,
+    FetchPin, Location as FetchLocation, ReplacedInput, SeparateInput, nixos_release_path,
+    replaced_input_warnings, replaced_inputs, separate_input_warning,
 };
 pub use jdix_nix_eval::verified::{
     ClosureProfile, EvaluationStep, FetchTree, FetchedArchive, FlakeClosure, ImportedOutput,

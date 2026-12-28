@@ -120,6 +120,91 @@ pub fn replaced_input_warnings(flake: &str, replaced: &[ReplacedInput]) -> Vec<S
     lines
 }
 
+/// An input that a flake below the root has follow another one, but for which the lock
+/// has a pin of its own: `inputs.DEP.inputs.INPUT.follows` in its `flake.nix`. An
+/// override of `DEP` in an earlier `jdix lock` or `nix flake lock` leaves such a pin.
+/// It is the one that `DEP` itself declares. The fields are for messages, without
+/// credentials. [Display](fmt::Display) also escapes and shortens them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SeparateInput {
+    /// The input's path from the root flake.
+    pub input: Vec<String>,
+    /// The path of the flake with the `follows`. Updating this input of the root, or of
+    /// another flake, locks what it declares.
+    pub flake: Vec<String>,
+    /// What the input should follow, from the root flake.
+    pub follows: Vec<String>,
+    /// The source that is used.
+    pub locked: String,
+}
+
+impl fmt::Display for SeparateInput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.line(""))
+    }
+}
+
+impl SeparateInput {
+    pub(super) fn new(prefix: &[&str], path: &[&str], follows: &str, locked: &wire::Attrs) -> Self {
+        let names = |names: &[&str]| names.iter().map(|name| redact::named(name)).collect();
+        let below: Vec<_> = follows.split('/').filter(|name| !name.is_empty()).collect();
+        let text = |key: &str| locked.get(key).and_then(|v| v.as_str());
+        Self {
+            input: names(&[prefix, path].concat()),
+            flake: names(prefix),
+            follows: names(&[prefix, &below].concat()),
+            locked: mismatch::reference(&text).unwrap_or_else(|| "an unknown source".into()),
+        }
+    }
+
+    fn line(&self, of: &str) -> String {
+        format!(
+            "input '{}'{of} is locked to '{}', but the flake.nix of '{}' has it follow '{}'",
+            shown_name(&self.input.join("/")),
+            shown_url(&self.locked),
+            shown_name(&self.flake.join("/")),
+            shown_name(&self.follows.join("/"))
+        )
+    }
+}
+
+/// A line about this input of `flake`, a reference for the reader, without a `warning: `
+/// prefix.
+pub fn separate_input_warning(flake: &str, separate: &SeparateInput) -> String {
+    separate.line(&format!(" of '{}'", shown_url(&redact::url(flake))))
+}
+
+/// The [SeparateInput]s of one lock that evaluations accepted. Only the declarations of
+/// its inputs show them, so they are known once those have been checked.
+#[derive(Debug, Default)]
+pub struct SeparateInputs(std::sync::Mutex<Vec<SeparateInput>>);
+
+impl SeparateInputs {
+    /// What any check of the declarations has accepted so far, once each, also if the
+    /// evaluation then failed. A later check that accepts less removes nothing, because
+    /// the result of an earlier one can still be in use.
+    pub fn list(&self) -> Vec<SeparateInput> {
+        self.found().clone()
+    }
+
+    #[cfg(feature = "verified-sources")]
+    pub(crate) fn add(&self, accepted: Vec<SeparateInput>) {
+        let mut found = self.found();
+        for input in accepted {
+            if !found.contains(&input) {
+                found.push(input);
+            }
+        }
+    }
+
+    fn found(&self) -> std::sync::MutexGuard<'_, Vec<SeparateInput>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
 /// The error for each entry of [replaced_inputs], by label.
 pub(super) fn refusals(raw: &wire::Lock) -> BTreeMap<&str, Error> {
     let error = |(label, replaced)| (label, Error::ReplacedInput(Box::new(replaced)));

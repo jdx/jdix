@@ -31,6 +31,7 @@ mod large;
 #[cfg(target_os = "linux")]
 mod link;
 mod loose_object;
+mod macho_archive;
 mod nixpkgs;
 mod nul_list;
 mod ocaml;

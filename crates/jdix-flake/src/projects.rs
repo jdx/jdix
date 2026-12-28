@@ -10,10 +10,11 @@
 //! The empty files `used-<digest>` beside it say when which output of which
 //! project last used the build: see [Usage].
 use crate::Reporter;
-use crate::realise::{EARLIER, OPENED};
+use crate::realise::{EARLIER, FINISHED, OPENED};
 use crate::source::Flake;
 use jdix_nix_build::EarlierBuilds;
-use rustix::fs::{CWD, FlockOperation, Mode, OFlags, openat};
+use rustix::fs::{AtFlags, CWD, FlockOperation, Mode, OFlags, openat, statat};
+use rustix::io::Errno;
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
@@ -95,10 +96,18 @@ impl Usage {
     }
 
     /// Note that the development shell in the opened directory `dir`, at `work`, opened
-    /// now. Without [OPENED], a later shell doesn't replace an earlier one.
+    /// now. Without [OPENED], a later shell doesn't replace an earlier one: not if this
+    /// one's inputs were never all built there, and came from a cache since.
     pub(crate) fn note_opened(&self, dir: &File, work: &Path, report: &dyn Reporter) {
         let now = SystemTime::now();
-        for note in [OPENED, &self.note] {
+        let opened = match is_unfinished(dir) {
+            Ok(unfinished) => (!unfinished).then_some(OPENED),
+            Err(err) => {
+                log(Err(err), work, report);
+                None
+            }
+        };
+        for note in opened.into_iter().chain([&*self.note]) {
             log(date(dir, Path::new(note), now), work, report);
         }
     }
@@ -122,6 +131,17 @@ impl Usage {
     fn try_note(&self, work: &Path) -> io::Result<()> {
         date(CWD, &work.join(&self.note), SystemTime::now())
     }
+}
+
+/// Whether the opened directory of a shell is of a setup that didn't build everything.
+/// jdix 1.5 and earlier don't say so, and have no [RECORD] there either.
+fn is_unfinished(dir: &File) -> io::Result<bool> {
+    let has = |name: &str| match statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(_) => Ok(true),
+        Err(Errno::NOENT) => Ok(false),
+        Err(err) => Err(io::Error::from(err)),
+    };
+    Ok(has(RECORD)? && !has(FINISHED)?)
 }
 
 /// Say if noting the use of the build in `work` failed, unless it isn't there.
@@ -389,5 +409,30 @@ mod tests {
         usage.note_opened(&opened, &moved, &crate::Quiet);
         assert_eq!(fs::read_to_string(work.join(OPENED)).unwrap(), "text");
         assert!(moved.join("used-x").is_file());
+    }
+
+    /// A setup that stopped left its directory, and a cache has the inputs since.
+    #[test]
+    fn a_shell_whose_inputs_were_not_built_there_is_only_noted_as_used() {
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path();
+        let usage = Usage {
+            note: "used-x".into(),
+        };
+        let opened = File::open(work).unwrap();
+        let note = || {
+            usage.note_opened(&opened, work, &crate::Quiet);
+            assert!(work.join("used-x").is_file());
+            work.join(OPENED).exists()
+        };
+        fs::write(work.join(RECORD), "id").unwrap();
+        assert!(!note());
+        fs::write(work.join(FINISHED), "").unwrap();
+        assert!(note());
+        // jdix 1.5 left neither file.
+        for name in [RECORD, FINISHED, OPENED] {
+            fs::remove_file(work.join(name)).unwrap();
+        }
+        assert!(note());
     }
 }

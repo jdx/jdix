@@ -606,6 +606,203 @@ fn a_fingerprint_of_another_version_vouches_for_every_file() {
     assert!(!look());
 }
 
+/// Then no new one can be made, so the shells that an earlier version made have to stay.
+/// It is the same wherever the difference and what is refused are in the package.
+#[test]
+fn a_refused_object_keeps_its_fingerprint_whatever_else_differs() {
+    let root = Root::new();
+    if !supports_reuse(&root.at("share")) {
+        return;
+    }
+    let (share, state) = (root.at("share"), root.at("state"));
+    let source = root.tree(LIB);
+    for n in 0..200 {
+        fs::write(source.join(format!("m{n:03}")), "same").unwrap();
+    }
+    fs::create_dir(source.join("dir")).unwrap();
+    symlink("lib", source.join("link")).unwrap();
+    root.publish(&[LIB, TOOL]);
+    let shared = root.shared();
+    let lib = local(&shared, LIB);
+    let manifest = state.join(lib.file_name().unwrap());
+    // As an earlier version recorded it.
+    let mut bytes = fs::read(&manifest).unwrap();
+    let version = crate::fingerprint::MAGIC.len() + 4;
+    bytes[version..version + 4].copy_from_slice(&(TRANSFORM_VERSION - 1).to_le_bytes());
+    let wanted = object(LIB);
+    let unchanged = || SharedObjects::are_unchanged(&share, &state, [(&wanted, lib.clone())]);
+    let check = || jdix_core::checks::watch(|| shared.check(&state, false));
+    let refused = source.join("zz");
+    type Change = fn(&Path);
+    let changes: [(&str, Change); 4] = [
+        ("a file", |lib| fs::write(lib.join("lib"), "other").unwrap()),
+        ("an entry", |lib| {
+            fs::write(lib.join("dir/new"), "").unwrap()
+        }),
+        ("a link", |lib| {
+            fs::remove_file(lib.join("link")).unwrap();
+            symlink("m000", lib.join("link")).unwrap();
+        }),
+        ("a longer file", |lib| {
+            fs::write(lib.join("m001"), "larger").unwrap()
+        }),
+    ];
+    for (what, change) in changes {
+        let restore = || {
+            for (name, text) in [
+                ("lib", format!("self {LIB} not {TOOL}\n")),
+                ("m001", "same".into()),
+            ] {
+                fs::write(source.join(name), text).unwrap();
+            }
+            let _ = fs::remove_file(source.join("dir/new"));
+            fs::remove_file(source.join("link")).unwrap();
+            symlink("lib", source.join("link")).unwrap();
+        };
+        change(&source);
+        // This version would write it differently, and can.
+        fs::write(&manifest, &bytes).unwrap();
+        let (different, noted) = check();
+        let different: Vec<_> = different.unwrap().into_keys().collect();
+        assert_eq!((different, noted), (vec![LIB.to_owned()], None), "{what}");
+        assert!(!unchanged(), "{what}");
+        // It refuses something after it.
+        fs::write(&manifest, &bytes).unwrap();
+        symlink("../../../outside", &refused).unwrap();
+        for _ in 0..3 {
+            let (checked, noted) = check();
+            let error = checked.unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::Unsupported, "{what}: {error}");
+            assert_eq!(noted, None, "{what}");
+            assert!(unchanged(), "{what}");
+        }
+        fs::remove_file(&refused).unwrap();
+        restore();
+    }
+
+    // Somebody altered it. That is a failed check, whatever is refused.
+    symlink("../../../outside", &refused).unwrap();
+    let file = lib.join("lib");
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+    fs::write(&file, "altered").unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o444)).unwrap();
+    fs::write(&manifest, &bytes).unwrap();
+    let (checked, noted) = check();
+    assert_eq!(checked.unwrap_err().kind(), ErrorKind::Unsupported);
+    assert!(noted.unwrap().contains(LIB));
+    assert!(!unchanged() && !SharedObjects::are_in_place(&state, [(&wanted, lib.clone())]));
+    // Nothing else tells whoever may not write.
+    let error = shared.check_only().unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Unsupported, "{error}");
+}
+
+/// Nothing in it differs as far as it was compared, but that isn't all of it. So it keeps
+/// the fingerprint that it had, and gets no new one.
+#[test]
+fn a_partly_compared_object_gets_no_new_fingerprint() {
+    for by_host in [false, true] {
+        let root = Root::new();
+        if !supports_reuse(&root.at("share")) {
+            return;
+        }
+        let source = root.tree(LIB);
+        let link = source.join("zz");
+        match by_host {
+            true => fs::write(source.join(crate::tree::REFUSED_BY_HOST), "same").unwrap(),
+            false => symlink("lib", &link).unwrap(),
+        }
+        root.publish(&[LIB, TOOL]);
+        let (shared, state) = (root.shared(), root.at("state"));
+        let lib = local(&shared, LIB);
+        let manifest = state.join(lib.file_name().unwrap());
+        let mut bytes = fs::read(&manifest).unwrap();
+        let version = crate::fingerprint::MAGIC.len() + 4;
+        bytes[version..version + 4].copy_from_slice(&(TRANSFORM_VERSION - 1).to_le_bytes());
+        fs::write(&manifest, &bytes).unwrap();
+        crate::tree::HOST_REFUSES.store(by_host, std::sync::atomic::Ordering::SeqCst);
+        if !by_host {
+            // This version refuses it, and the link that is there isn't compared.
+            fs::remove_file(&link).unwrap();
+            symlink("../../../outside", &link).unwrap();
+        }
+        for every_byte in [false, true] {
+            let (checked, noted) = jdix_core::checks::watch(|| shared.check(&state, every_byte));
+            let error = checked.unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::Unsupported, "{by_host}: {error}");
+            assert_eq!(noted, None, "{by_host}");
+            assert_eq!(fs::read(&manifest).unwrap(), bytes, "{by_host}");
+        }
+    }
+}
+
+/// What is only refused after the walk comes before a difference, too.
+#[test]
+fn a_refused_link_to_a_font_cache_keeps_the_fingerprint() {
+    let root = Root::new();
+    if !supports_reuse(&root.at("share")) {
+        return;
+    }
+    root.publish(&[LIB, TOOL]);
+    let (shared, state) = (root.shared(), root.at("state"));
+    let cache = "dir/0123456789abcdef0123456789abcdef-le64.cache-9";
+    symlink(cache, root.tree(LIB).join("zz")).unwrap();
+    let manifest = state.join(local(&shared, LIB).file_name().unwrap());
+    let mut bytes = fs::read(&manifest).unwrap();
+    let version = crate::fingerprint::MAGIC.len() + 4;
+    bytes[version..version + 4].copy_from_slice(&(TRANSFORM_VERSION - 1).to_le_bytes());
+    fs::write(&manifest, &bytes).unwrap();
+    let (checked, noted) = jdix_core::checks::watch(|| shared.check(&state, true));
+    assert_eq!(checked.unwrap_err().kind(), ErrorKind::Unsupported);
+    assert_eq!(noted, None);
+    assert_eq!(fs::read(&manifest).unwrap(), bytes);
+}
+
+/// They are all compared, however early the refused one is.
+#[test]
+fn an_altered_object_is_reported_beside_a_refused_one() {
+    let root = Root::new();
+    if !supports_reuse(&root.at("share")) {
+        return;
+    }
+    let (share, state) = (root.at("share"), root.at("state"));
+    let path = |at: usize| format!("/nix/store/{at:0>32}-many");
+    let objects = (0..200).map(|at| {
+        let tree = root.tree(&path(at));
+        fs::create_dir(&tree).unwrap();
+        fs::write(tree.join("f"), "text").unwrap();
+        SharedObject::new(object(&path(at)), tree, BTreeSet::new())
+    });
+    let shared = SharedObjects::new(&share, objects.collect()).unwrap();
+    let all: BTreeSet<_> = (0..200).map(path).collect();
+    let stage = root.private("stage");
+    shared.relocate(&all, &stage).unwrap();
+    for (_, to) in shared.objects() {
+        jdix_core::sealed::rename(&stage.join(to.file_name().unwrap()), to).unwrap();
+    }
+    shared.record(&all, &state).unwrap();
+    symlink("../../../outside", root.tree(&path(0)).join("zz")).unwrap();
+    // The link is new in the original, so an earlier version made this one.
+    let manifest = state.join(local(&shared, &path(0)).file_name().unwrap());
+    let mut bytes = fs::read(&manifest).unwrap();
+    let version = crate::fingerprint::MAGIC.len() + 4;
+    bytes[version..version + 4].copy_from_slice(&(TRANSFORM_VERSION - 1).to_le_bytes());
+    fs::write(&manifest, bytes).unwrap();
+    let file = local(&shared, &path(199)).join("f");
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+    fs::write(&file, "evil").unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o444)).unwrap();
+    let (checked, noted) = jdix_core::checks::watch(|| shared.check(&state, true));
+    assert_eq!(checked.unwrap_err().kind(), ErrorKind::Unsupported);
+    assert!(noted.unwrap().contains(&path(199)));
+    for at in 0..200 {
+        let (wanted, there) = (object(&path(at)), local(&shared, &path(at)));
+        let unchanged = SharedObjects::are_unchanged(&share, &state, [(&wanted, there.clone())]);
+        assert_eq!(unchanged, at != 199, "{at}");
+        let in_place = SharedObjects::are_in_place(&state, [(&wanted, there)]);
+        assert_eq!(in_place, at != 199 && at != 0, "{at}");
+    }
+}
+
 /// Nothing but the two lines may differ from what this version writes.
 #[test]
 fn only_an_undamaged_old_start_script_is_no_failed_check() {

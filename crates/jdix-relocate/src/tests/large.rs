@@ -2,7 +2,9 @@
 //! Every case compares that with the same file read whole.
 use super::archive::{ROOT, archive, object, source};
 use super::gnu_archive::{elf as elf_object, gnu, header};
-use super::{StoreObject, checked_pyc, fs, ocaml_archive, private, relocate_trees, support};
+use super::{
+    StoreObject, checked_pyc, fs, macho_archive, ocaml_archive, private, relocate_trees, support,
+};
 use crate::{Report, tree, verify_relocated_trees};
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
@@ -359,6 +361,29 @@ fn an_ocaml_archive_member_with_too_many_records_is_refused() {
                 }
             }
         }
+    }
+}
+
+/// Split paths are looked for in the whole archive.
+#[test]
+fn macho_archives_that_are_not_read_whole_are_refused() {
+    let prefix = private();
+    for bytes in [
+        macho_archive::with_debug_strings(ROOT),
+        ocaml_archive::macho_strings(ROOT),
+    ] {
+        let dir = private();
+        let trees = object_with(dir.path(), "lib/a.a", &bytes);
+        let limit = bytes.len() as u64;
+        let (_, report) = relocated(limit, &trees, prefix.path()).unwrap();
+        assert_eq!(report.archives_changed, 1);
+        let error = relocated(limit - 1, &trees, prefix.path())
+            .map(drop)
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("unsupported static archive"),
+            "{error}"
+        );
     }
 }
 

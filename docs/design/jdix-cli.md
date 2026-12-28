@@ -512,6 +512,8 @@ jdix build [installable...] [--no-link] [-o|--out-link <path>] [--print-out-path
 - Several installables evaluate concurrently, one evaluator each. Another evaluation
   starts only while the available memory covers 2 GiB for itself and for each one that
   is running or whose result still waits for its turn, and at most one runs per CPU.
+  Large evaluations can use over 4 GiB, so several of them at once can still run out of
+  memory. Naming fewer installables or checks per command avoids that.
   Warnings, trust questions, errors and results come in the order of the installables,
   as if they ran one by one. Each installable is built before the next one starts to
   build, and no evaluation runs during a build. After a failure without `--keep-going`,
@@ -636,6 +638,13 @@ contract in phase 1.
      If the caller has a `builtin` function of their own and `set -a` on, only POSIX mode can
      do that safely. Leaving it turns `inherit_errexit` on, and in a script turns
      `expand_aliases` off.
+- On macOS, jdix adds lines before step 1, which upstream doesn't have. Where the script is
+  loaded, they set `NIX_SSL_CERT_FILE` to macOS's own certificates if nothing else chooses
+  any, such as an `SSL_CERT_DIR` that the shell itself exports. The script names no file that it doesn't check first, since direnv and others keep
+  it. `--json` can't check, so it has no such value. With a hook, lines after step 7 take
+  the value back if the hook chose. They work whatever functions and aliases the hook
+  leaves, also one named `builtin`: then they use POSIX mode for a moment, with the effects
+  named in step 7. Without a hook nothing follows step 6, where the shell's functions exist.
 - Left out of the script but kept in `--json`: `HOME`, `NIX_BUILD_TOP`,
   `NIX_ENFORCE_PURITY`, `NIX_LOG_FD`, `TEMP`, `TEMPDIR`, `TERM`, `TMP`, `TMPDIR` and `TZ`.
 - Every occurrence of the shell's own output path in a value or function body is replaced
@@ -718,7 +727,8 @@ jdix develop [installable] [-c|--command cmd args...] [-i|--ignore-environment] 
   `bash --norc` with no environment loaded. This matches upstream's recorded behavior,
   and the test pins it.
 - `-i`, `--ignore-environment`: starts from an empty environment and keeps only what the
-  script sets, plus `--keep <name>` variables.
+  script sets, plus `--keep <name>` variables. The lines for macOS's certificates are left
+  out then.
 - Refused: `--phase`, `--unpack`, `--configure`, `--build`, `--check`, `--install`,
   `--installcheck` and `--redirect`. They are rarely called and need the phase machinery.
 - `--profile` as in `print-dev-env`.
@@ -948,6 +958,13 @@ jdix flake update [input...] [--flake <flake-ref>]
   project covers whatever it contains, so it covers another locked source too, but the
   warning still appears. With `strict-trust`, a yes is to the exact code, so code from
   another source asks again.
+- A flake below the root can have an input of its dependency follow another one, while the
+  lock has a pin there. Overriding the dependency leaves one in Nix 2.36.0 and jdix. Like
+  Nix, commands use the pin, and they print one warning with the `jdix update` command that
+  locks the `follows`. This needs a complete pin whose `original` is what the dependency
+  itself declares. If the dependency can't be read, or the root's `flake.nix` has the
+  `follows`, the lock is refused. Only the declarations of the inputs show such a pin, so
+  the evaluation is never saved. The library refuses it until its caller accepts it.
 - A dirty Git tree prints the dirty warning first.
 - The flake directory is locked (`flock`) from reading `flake.lock` to replacing it. The
   new file is written to a temporary file, synced and renamed over the old one, keeping its

@@ -2256,21 +2256,34 @@ static void sockets(const char *who, pid_t pid) {
   }
 }
 
-static void devices(const char *who, pid_t pid) {
+/* Returns 0 if the list changed each time before all of it was read. */
+static int devices(const char *who, pid_t pid) {
   char number[40];
   io_iterator_t all;
   io_object_t entry;
+  int found = 0, whole = 0;
   snprintf(number, sizeof number, "pid %d,", pid);
-  if (IORegistryCreateIterator(0, kIOServicePlane, kIORegistryIterateRecursively, &all)) return;
-  while ((entry = IOIteratorNext(all))) {
-    CFTypeRef user = IORegistryEntryCreateCFProperty(entry, CFSTR("IOUserClientCreator"), NULL, 0);
-    IOObjectRelease(entry);
-    if (!user) continue;
-    if (CFGetTypeID(user) == CFStringGetTypeID() &&
-        CFStringGetCString(user, text, sizeof text, kCFStringEncodingUTF8) && strstr(text, number))
-      printf("%s: in the list of devices\n", who);
-    CFRelease(user);
+  if (IORegistryCreateIterator(0, kIOServicePlane, kIORegistryIterateRecursively, &all)) return 1;
+  /* The walk also ends early if a device comes or goes. */
+  for (int tries = 0; tries < 200 && !found && !whole; tries++) {
+    if (tries) {
+      usleep(10000);
+      IOIteratorReset(all);
+    }
+    while ((entry = IOIteratorNext(all))) {
+      CFTypeRef user = IORegistryEntryCreateCFProperty(entry, CFSTR("IOUserClientCreator"), NULL, 0);
+      IOObjectRelease(entry);
+      if (!user) continue;
+      if (CFGetTypeID(user) == CFStringGetTypeID() &&
+          CFStringGetCString(user, text, sizeof text, kCFStringEncodingUTF8) && strstr(text, number))
+        found = 1;
+      CFRelease(user);
+    }
+    whole = IOIteratorIsValid(all);
   }
+  IOObjectRelease(all);
+  if (found) printf("%s: in the list of devices\n", who);
+  return found || whole;
 }
 
 /* Runs this program again as `mode`, and returns its number. */
@@ -2336,9 +2349,13 @@ int main(int argc, char **argv) {
   }
   char *number = argv[1] + strlen(argv[1]) + 1;
   sockets("outside", atoi(number));
-  devices("outside", atoi(number));
+  int whole = devices("outside", atoi(number));
   kill(grandchild, SIGKILL);
   kill(child, SIGKILL);
+  if (!whole) {
+    fputs("the list of devices never stayed the same for a whole walk\n", stderr);
+    return 5;
+  }
   puts("done");
   return 0;
 }

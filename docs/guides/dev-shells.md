@@ -33,7 +33,23 @@ Use `jdix dev --no-hook` to skip the hook. [`jdix x -- cargo test`](/cli/x) also
 
 A program that you link in a dev shell on Linux finds the shell's libraries by itself, also when you start it outside the shell. As with Nix, it names their directories, so it stops working once `jdix store gc` removes that shell. Open the shell and link it again.
 
-`NIX_STORE` is not exported: `nix` would take it for its own store directory. In the shell's Bash it is an ordinary variable with the directory below which the shell's packages are, for functions such as `patchShebangs`. A project that sets `NIX_STORE` itself keeps its value.
+`NIX_STORE` is not exported: `nix` would take it for its own store directory. In the shell's Bash it is an ordinary variable with the directory below which the shell's packages are, for functions such as `patchShebangs`. A project that sets `NIX_STORE` itself keeps its value. Until you trust the project, `jdix env` and `jdix x` leave out an exported value other than `/nix/store`.
+
+### HTTPS certificates on macOS
+
+Programs from nixpkgs that use its OpenSSL, such as Git, curl and Python, look for a certificate file that a Mac without Nix doesn't have. `jdix dev`, `jdix x`, `jdix run` and the same commands of `jdix nix` therefore set `NIX_SSL_CERT_FILE` to `/private/etc/ssl/cert.pem`. That is the `/etc/ssl/cert.pem` of macOS, which Apple's own `curl` and `git` use too. Only Nix and programs from nixpkgs read the variable.
+
+jdix sets nothing if
+
+- `NIX_SSL_CERT_FILE`, `SSL_CERT_FILE` or `SSL_CERT_DIR` is set in your shell, even to nothing. The `shellHook` can still set or remove `NIX_SSL_CERT_FILE`. If it sets one of the other two, jdix takes its own value back.
+- macOS's file is missing, or `/etc/ssl/certs/ca-certificates.crt` or the certificates of Nix's default profile exist.
+- `jdix nix develop --ignore-environment` starts the shell. Name a file yourself and add `--keep NIX_SSL_CERT_FILE`.
+
+The scripts of `jdix env` and `jdix nix print-dev-env` check all this where they are loaded, so they also work on another computer. With `--json`, the output has no such value.
+
+Apple's file is old. These programs still refuse a few sites with a newer authority, such as `example.com`, and they don't read the keychain. For such sites or your company's certificate authority, make a file with it and the public ones, and set `NIX_SSL_CERT_FILE` to it. In a shell of jdix, a script that sets only `SSL_CERT_FILE` for a program from nixpkgs must set `NIX_SSL_CERT_FILE` too, since that one wins.
+
+A project can choose certificates in its `shellHook`. jdix doesn't take these variables from the shell's derivation, for example from `mkShell { SSL_CERT_FILE = ...; }`.
 
 ## Exporting shell environments (`jdix env`)
 

@@ -184,6 +184,16 @@ warning: input 'dep' of 'git+file:///work' is locked to 'github:other/dep/<rev>'
 
 If you didn't expect that, look at who changed `flake.lock`. `jdix update dep` goes back to the declared source. You also see the warning for a flake from the internet, for the inputs of inputs, and in a project that you trust. Every such input gets a line. `--quiet` hides them like all warnings. `jdix mcp` puts them beside the output in the answer of a tool.
 
+### Inputs with a pin of their own
+
+An input can say in its `flake.nix` that an input of its dependency follows another one, for example `inputs.overlay.inputs.nixpkgs.follows = "nixpkgs"`. After an override of that dependency by `jdix lock` or Nix, `flake.lock` can pin a separate nixpkgs there instead. Like Nix, `jdix` uses what `flake.lock` has, and it says so:
+
+```text
+warning: input 'dep/overlay/nixpkgs' of 'git+file:///work' is locked to 'github:NixOS/nixpkgs/<rev>', but the flake.nix of 'dep' has it follow 'dep/nixpkgs'. To update 'dep' and lock its inputs as declared, run: jdix update dep
+```
+
+The dependency may then use an older nixpkgs than the author of `dep` intended. No command that only reads the flake changes `flake.lock`. `jdix` accepts such a pin only if it is complete, with a hash, and is for the source that the dependency itself declares. If your own `flake.nix` has the `follows`, a lock that differs from it is still an error. An evaluation with such a pin is not saved, so it runs again each time.
+
 ## Git source selection & fidelity
 
 `jdix` follows upstream Nix's Git snapshot rules so evaluation matches `nix` byte-for-byte:
@@ -309,6 +319,7 @@ A flake's code can also fetch a source itself, for example with `builtins.fetchT
 
 These are evaluated every time:
 
+- flakes with an [input that has a pin of its own](#inputs-with-a-pin-of-their-own)
 - remote flakes whose URL has a password or an unknown query parameter, or a branch or directory with text like `;key=value` in its name
 - `--impure` and `--override-input`
 - flakes whose evaluation reads what a derivation builds (import from derivation)

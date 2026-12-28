@@ -20,6 +20,9 @@ pub(crate) struct Existing {
     // tree is not reused, but every byte is still compared first: a
     // difference is an edit, not a limit of the host.
     labels: Arc<Labels>,
+    /// Below a directory that is something else. A link there can lead anywhere, so
+    /// nothing is looked at, and everything is a [mismatch].
+    pub(crate) skipped: bool,
 }
 
 type Labels = OnceLock<&'static str>;
@@ -43,6 +46,7 @@ impl Existing {
         let target = Self {
             mount: checked_mount(prefix, &labels)?,
             labels,
+            skipped: false,
         };
         target.directory_mode(prefix, 0o700)?;
         Ok(target)
@@ -66,6 +70,9 @@ impl Existing {
 
     // Like [Self::metadata], with any number of links.
     fn linked_metadata(&self, path: &Path) -> io::Result<fs::Metadata> {
+        if self.skipped {
+            return Err(mismatch(path));
+        }
         let meta = path.symlink_metadata()?;
         if meta.uid() != rustix::process::geteuid().as_raw()
             || checked_mount(path, &self.labels)? != self.mount
@@ -205,6 +212,9 @@ pub(crate) struct Checks {
     jobs: Ordered,
     /// How many walks share what one may hold in memory.
     walks: usize,
+    /// If the walk goes on after a difference, see [Self::of_several]: why the host or
+    /// this version refused a comparison, which says nothing about what is there.
+    refused: Option<Arc<OnceLock<io::Error>>>,
 }
 
 /// With the walks themselves, 32 threads at most.
@@ -212,26 +222,29 @@ const THREADS_OF_A_SHARED_OBJECT: usize = 32 / ordered::MOST_THREADS - 1;
 
 impl Checks {
     pub(crate) fn new() -> Self {
-        Self::with(ordered::MOST_THREADS, 1)
+        Self::with(ordered::MOST_THREADS, 1, false)
     }
 
-    /// For one of up to [ordered::MOST_THREADS] walks at once.
+    /// For one of up to [ordered::MOST_THREADS] walks at once. A difference doesn't
+    /// stop this one, so that it finds out whether this version refuses anything in the
+    /// original.
     pub(crate) fn of_several() -> Self {
-        Self::with(THREADS_OF_A_SHARED_OBJECT, ordered::MOST_THREADS)
+        Self::with(THREADS_OF_A_SHARED_OBJECT, ordered::MOST_THREADS, true)
     }
 
-    fn with(threads: usize, walks: usize) -> Self {
+    fn with(threads: usize, walks: usize, goes_on: bool) -> Self {
         let cores = thread::available_parallelism().map_or(1, std::num::NonZero::get);
         Self {
             jobs: Ordered::new(cores.min(threads), "comparing an existing file"),
             walks,
+            refused: goes_on.then(Arc::default),
         }
     }
 
     /// Queue a comparison of the existing file at `path` with `expected`,
     /// as [Existing::file] does. Once a queued comparison has failed, this
-    /// returns an error to stop the walk, and [Self::finish] reports the
-    /// failure.
+    /// returns an error to stop the walk, unless that goes on, and
+    /// [Self::finish] reports the failure.
     pub(crate) fn file(
         &mut self,
         existing: Existing,
@@ -241,11 +254,32 @@ impl Checks {
         expected: Vec<u8>,
     ) -> io::Result<()> {
         let (input, path) = (input.to_owned(), path.to_owned());
-        self.jobs.run(
+        let refused = self.refused.clone();
+        let queued = self.jobs.run(
             expected.len().saturating_mul(self.walks),
             ordered::MOST_JOBS,
-            Box::new(move |_| existing.file(&input, &path, mode, &expected)),
-        )
+            Box::new(move |_| {
+                let compared = existing.file(&input, &path, mode, &expected);
+                compared.or_else(|error| difference(refused.as_deref(), error).map_or(Ok(()), Err))
+            }),
+        );
+        match self.refused.is_some() {
+            // It only fails after another one did, which [Self::finish] still reports.
+            true => Ok(()),
+            false => queued,
+        }
+    }
+
+    /// The result of a comparison that the walk made itself. If the walk goes on, a
+    /// difference is only recorded.
+    pub(crate) fn compared(&mut self, result: io::Result<()>) -> io::Result<()> {
+        match result {
+            Err(error) if self.refused.is_some() => {
+                let at = self.reserve();
+                self.fail(at, error).map_or(Ok(()), Err)
+            }
+            result => result,
+        }
     }
 
     /// Take the next number in walk order for a comparison made elsewhere,
@@ -255,15 +289,32 @@ impl Checks {
     }
 
     /// Record the failure of the comparison numbered `at` by [Self::reserve].
-    /// [Self::finish] reports it if nothing earlier in walk order failed.
-    pub(crate) fn fail(&self, at: usize, error: io::Error) -> io::Error {
-        self.jobs.fail(at, error)
+    /// [Self::finish] reports it if nothing earlier in walk order failed. Returns the
+    /// error that stops the walk, or None if that goes on.
+    pub(crate) fn fail(&self, at: usize, error: io::Error) -> Option<io::Error> {
+        let error = difference(self.refused.as_deref(), error)?;
+        let stop = self.jobs.fail(at, error);
+        self.refused.is_none().then_some(stop)
     }
 
     /// Wait for every queued comparison, and report the first failure in
-    /// walk order.
-    pub(crate) fn finish(mut self) -> io::Result<()> {
-        self.jobs.finish().map_or(Ok(()), |(_, error)| Err(error))
+    /// walk order. If the walk went on, the second one is a refused comparison.
+    pub(crate) fn finish(mut self) -> (io::Result<()>, Option<io::Error>) {
+        let failed = self.jobs.finish().map_or(Ok(()), |(_, error)| Err(error));
+        // Every job is done, so nothing else has it.
+        let refused = self.refused.take().and_then(Arc::into_inner);
+        (failed, refused.and_then(OnceLock::into_inner))
+    }
+}
+
+/// `error` of a comparison, unless it was refused and that goes to `refused`.
+fn difference(refused: Option<&OnceLock<io::Error>>, error: io::Error) -> Option<io::Error> {
+    match refused {
+        Some(refused) if error.kind() == io::ErrorKind::Unsupported => {
+            let _ = refused.set(error);
+            None
+        }
+        _ => Some(error),
     }
 }
 
@@ -286,6 +337,8 @@ pub(super) fn names<'a>(dir: &Path, expected: impl Iterator<Item = &'a OsStr>) -
 fn checked_mount(path: &Path, labels: &Labels) -> io::Result<u64> {
     use rustix::fs::{AtFlags, CWD, StatxFlags, statx};
 
+    #[cfg(test)]
+    refused_for_tests(path)?;
     let id = StatxFlags::MNT_ID;
     let info = statx(CWD, path, AtFlags::SYMLINK_NOFOLLOW, id)?;
     if info.stx_mask & id.bits() == 0 {
@@ -334,6 +387,7 @@ fn reserved_comparisons_keep_their_place_in_walk_order() {
     let existing = Existing {
         mount: checked_mount(dir.path(), &labels).unwrap(),
         labels,
+        skipped: false,
     };
     let queued = dir.path().join("queued");
     fs::write(&queued, b"on disk").unwrap();
@@ -352,7 +406,7 @@ fn reserved_comparisons_keep_their_place_in_walk_order() {
         )
         .unwrap();
     let _ = checks.fail(at, reserved());
-    assert_eq!(checks.finish().unwrap_err().to_string(), "reserved");
+    assert_eq!(checks.finish().0.unwrap_err().to_string(), "reserved");
     // Queued first, reserved second: the queued mismatch is first.
     let mut checks = Checks::new();
     checks
@@ -366,9 +420,28 @@ fn reserved_comparisons_keep_their_place_in_walk_order() {
         .unwrap();
     let at = checks.reserve();
     let _ = checks.fail(at, reserved());
-    let error = checks.finish().unwrap_err();
+    let error = checks.finish().0.unwrap_err();
     assert_ne!(error.to_string(), "reserved");
     assert!(error.to_string().contains("queued"), "{error}");
+}
+
+/// What the host doesn't let it look at is no difference, and hides none.
+#[cfg(test)]
+#[test]
+fn a_refused_comparison_is_no_difference() {
+    let refusal = || unsupported("no metadata");
+    for differs in [false, true] {
+        let mut checks = Checks::of_several();
+        assert!(checks.compared(Err(refusal())).is_ok());
+        let at = checks.reserve();
+        assert!(checks.fail(at, refusal()).is_none());
+        if differs {
+            assert!(checks.compared(Err(invalid("different"))).is_ok());
+        }
+        let (compared, refused) = checks.finish();
+        assert_eq!(compared.is_err(), differs);
+        assert_eq!(refused.unwrap().to_string(), "no metadata");
+    }
 }
 
 // The slowest comparison comes first, and every later one fails at once.
@@ -382,6 +455,7 @@ fn checks_report_the_first_failure_in_walk_order() {
     let existing = Existing {
         mount: checked_mount(dir.path(), &labels).unwrap(),
         labels,
+        skipped: false,
     };
     let first = dir.path().join("first");
     let mut expected = vec![0; 64 << 20];
@@ -398,7 +472,7 @@ fn checks_report_the_first_failure_in_walk_order() {
             // Refused once a comparison failed, as the walk then stops.
             let _ = checks.file(existing.clone(), &missing, &missing, 0o444, Vec::new());
         }
-        let error = checks.finish().unwrap_err();
+        let error = checks.finish().0.unwrap_err();
         assert_eq!(error.to_string(), mismatch(&first).to_string());
     }
 }
@@ -430,6 +504,8 @@ fn distinguishes_platform_limits_from_unexpected_metadata() {
 // relocation sets none.
 #[cfg(target_os = "macos")]
 fn checked_mount(path: &Path, labels: &Labels) -> io::Result<u64> {
+    #[cfg(test)]
+    refused_for_tests(path)?;
     let info = rustix::fs::lstat(path)?;
     if info.st_flags != 0 {
         return Err(invalid("unexpected relocated file flags"));
@@ -528,6 +604,23 @@ thread_local! {
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 fn labeled_for_tests() -> bool {
     LABELED.get()
+}
+
+/// The host refuses to say anything about a file with this name while [HOST_REFUSES] is
+/// set, on whichever thread it is compared. Only one test has such a file.
+#[cfg(test)]
+pub(crate) const REFUSED_BY_HOST: &str = "refused-by-the-host";
+#[cfg(test)]
+pub(crate) static HOST_REFUSES: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+fn refused_for_tests(path: &Path) -> io::Result<()> {
+    let refuses = HOST_REFUSES.load(std::sync::atomic::Ordering::SeqCst);
+    match refuses && path.ends_with(REFUSED_BY_HOST) {
+        true => Err(unsupported("the host refuses to look at it")),
+        false => Ok(()),
+    }
 }
 
 fn mismatch(path: &Path) -> io::Error {

@@ -2725,6 +2725,79 @@ fn flake_metadata_and_show() {
     assert!(text.contains("app: no description\n"), "{text}");
 }
 
+/// `--json` has `{}` for everything of another system, also for an app, and evaluates
+/// nothing of it. Scripts can rely on that until 2.0: see `V2.md`.
+#[test]
+fn outputs_of_other_systems_are_empty_in_json() {
+    let fx = Fixture::new();
+    let dir = fx.base.join("systems");
+    fs::create_dir(&dir).unwrap();
+    let sys = system();
+    let nix = format!(
+        r#"{{ outputs = _: let
+  drv = name: derivation {{ inherit name; system = "{sys}"; builder = "/b"; }};
+  app = {{ type = "app"; program = "/x"; }};
+  never = throw "evaluated";
+in {{
+  apps.{sys} = {{
+    plain = app;
+    text = app // {{ meta.description = "text"; }};
+    empty = app // {{ meta.description = ""; }};
+  }};
+  apps.other = {{ a = never; b = never; }};
+  defaultApp.other = never;
+  packages.{sys}.p = drv "p";
+  packages.other.p = never;
+  checks.other.p = never;
+  devShells.other.p = never;
+  formatter.other = never;
+  legacyPackages.other = never;
+}}; }}"#
+    );
+    fs::write(dir.join("flake.nix"), nix).unwrap();
+    let run = |args: &[&str]| {
+        let out = fx.jdix().current_dir(&dir).args(args).output().unwrap();
+        assert_success(&out);
+        out
+    };
+    let out = run(&["ls", "--json"]);
+    let shown: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    let app = serde_json::json!({ "type": "app" });
+    assert_eq!(
+        shown,
+        serde_json::json!({
+            "apps": {
+                &sys: {
+                    "plain": app,
+                    "text": { "type": "app", "description": "text" },
+                    "empty": { "type": "app", "description": "" },
+                },
+                "other": { "a": {}, "b": {} },
+            },
+            "defaultApp": { "other": {} },
+            "packages": {
+                &sys: { "p": { "type": "derivation", "name": "p", "description": "" } },
+                "other": { "p": {} },
+            },
+            "checks": { "other": { "p": {} } },
+            "devShells": { "other": { "p": {} } },
+            "formatter": { "other": {} },
+            "legacyPackages": { "other": {} },
+        })
+    );
+    let log = stderr(&out);
+    for name in ["apps.other.a", "defaultApp.other", "packages.other.p"] {
+        let line = format!("warning: {name} omitted (use '--all-systems' to show)\n");
+        assert!(log.contains(&line), "{log}");
+    }
+    let text = stdout(&run(&["ls"]));
+    assert!(
+        text.contains("a omitted (use '--all-systems' to show)"),
+        "{text}"
+    );
+    assert!(text.contains("empty: app: no description"), "{text}");
+}
+
 /// The text of a flake cannot change what the terminal shows, and JSON has it as it is.
 #[test]
 fn flake_texts_are_shown_with_control_characters_as_escapes() {
@@ -5131,7 +5204,7 @@ fn env_does_not_pass_on_apples_variables_before_trust() {
 }
 
 /// Variables that steer jdix, mise, Nix or Go, in the order reported.
-const STEERING: [&str; 113] = [
+const STEERING: [&str; 114] = [
     "AC_APPCIRCLE",
     "AGOLA_REPOSITORY_URL",
     "ALL_PROXY",
@@ -5209,6 +5282,7 @@ const STEERING: [&str; 113] = [
     "NIX_SSL_CERT_FILE",
     "NIX_STATE_DIR",
     "NIX_STATE_HOME",
+    "NIX_STORE",
     "NIX_STORE_DIR",
     "NIX_USER_CONF_FILES",
     "NODE",
@@ -5344,6 +5418,209 @@ fn env_and_x_leave_out_variables_that_steer_the_users_tools() {
     // One answer for all of them.
     trust(&[]);
     check(&STEERING);
+}
+
+/// The programs of nixpkgs find no certificates on a Mac without Nix. Other
+/// systems get nothing.
+#[test]
+fn started_programs_find_the_certificates_of_macos() {
+    const NAME: &str = "NIX_SSL_CERT_FILE";
+    const SYSTEM: &str = "/private/etc/ssl/cert.pem";
+    let elsewhere = [
+        "/etc/ssl/certs/ca-certificates.crt",
+        "/nix/var/nix/profiles/default/etc/ssl/certs/ca-bundle.crt",
+    ];
+    let mac = cfg!(target_os = "macos");
+    let needed = Path::new(SYSTEM).exists() && !elsewhere.iter().any(|p| Path::new(p).exists());
+    let ours = (mac && needed).then_some(SYSTEM);
+    let fx = Fixture::new();
+    let env = Node::File(b"#!/bin/sh\nexec /usr/bin/env\n".to_vec(), true);
+    let tree = Node::Dir(vec![("bin", Node::Dir(vec![("hello", env)]))]);
+    fx.publish("hello", &tree, &fx.trusted);
+    let hook = r#"/bin/echo "hook=${NIX_SSL_CERT_FILE-none}"; eval "${TEST_HOOK-}""#;
+    // None of them may run without a hook, or change the result with one.
+    let functions = [":", "builtin", "export", "unset", "exit"]
+        .map(|name| (name.to_owned(), " \n    /bin/echo PACKAGE-RAN\n".into()));
+    keep_dev_shell_with(
+        &fx,
+        serde_json::json!({
+            "PATH": { "type": "exported", "value": "/s/bin" },
+            "shellHook": { "type": "exported", "value": hook },
+        }),
+        serde_json::Value::Object(functions.into_iter().collect()),
+    );
+    let run = |args: &[&str], caller: &[(&str, &str)]| {
+        let mut command = fx.jdix();
+        for name in [NAME, "SSL_CERT_FILE", "SSL_CERT_DIR"] {
+            command.env_remove(name);
+        }
+        let out = command
+            .args(args)
+            .envs(caller.iter().copied())
+            .output()
+            .unwrap();
+        assert_success(&out);
+        stdout(&out)
+    };
+    let value = |text: &str, name: &str| {
+        let line = text.lines().find_map(|line| line.strip_prefix(name));
+        line.and_then(|rest| rest.strip_prefix('='))
+            .map(str::to_owned)
+    };
+    assert_success(&fx.jdix().arg("trust").output().unwrap());
+    let env = "/usr/bin/env";
+    for args in [
+        &["run", ".#hello"][..],
+        &["x", ".#hello", "--", "hello"],
+        &["x", "--", env],
+        &["x", "--hook", "--", env],
+        &["dev", "--", env],
+        &["dev", "--no-hook", "--", env],
+        &["nix", "run", ".#hello"],
+        &["nix", "shell", ".#hello", "-c", "hello"],
+        &["nix", "develop", "-c", env],
+    ] {
+        let get = |caller: &[(&str, &str)]| {
+            let text = run(args, caller);
+            assert!(
+                text.contains("hook=") || !text.contains("PACKAGE-RAN"),
+                "{args:?}"
+            );
+            value(&text, NAME)
+        };
+        assert_eq!(get(&[]).as_deref(), ours, "{args:?}");
+        for own in ["/own.pem", "", "/etc/ssl/cert.pem"] {
+            let caller = [(NAME, own), ("SSL_CERT_FILE", "/other.pem")];
+            assert_eq!(get(&caller).as_deref(), Some(own), "{args:?}");
+        }
+        assert_eq!(get(&[("SSL_CERT_FILE", "/own.pem")]), None, "{args:?}");
+        assert_eq!(get(&[("SSL_CERT_DIR", "/own")]), None, "{args:?}");
+        if mac {
+            // Inherited from another jdix, which doesn't make it the user's.
+            let caller = [(NAME, SYSTEM), ("SSL_CERT_FILE", "/own.pem")];
+            assert_eq!(get(&caller), None, "{args:?}");
+        }
+    }
+    let dev = ["dev", "--", env];
+    let seen = value(&run(&dev, &[]), "hook");
+    assert_eq!(seen.as_deref(), Some(ours.unwrap_or("none")));
+    for (code, expected) in [
+        ("NIX_SSL_CERT_FILE=/hook.pem", ours.map(|_| "/hook.pem")),
+        ("SSL_CERT_FILE=/hook.pem", None),
+        (
+            "POSIXLY_CORRECT=1; \\unset NIX_SSL_CERT_FILE POSIXLY_CORRECT",
+            None,
+        ),
+    ] {
+        let text = run(&dev, &[("TEST_HOOK", code)]);
+        assert_eq!(value(&text, NAME).as_deref(), expected, "{code}");
+    }
+    // Loading a script without the hook runs none of the shell's functions.
+    let script = fx.base.join("env.sh");
+    fs::write(&script, run(&["env", "--bash"], &[])).unwrap();
+    for caller in [None, Some("/own.pem")] {
+        let mut bash = std::process::Command::new("bash");
+        bash.args(["--noprofile", "--norc", "-c"]);
+        bash.arg(r#". "$1"; /usr/bin/env"#).arg("bash").arg(&script);
+        for name in [NAME, "SSL_CERT_FILE", "SSL_CERT_DIR"] {
+            bash.env_remove(name);
+        }
+        let out = bash.envs(caller.map(|own| ("SSL_CERT_FILE", own))).output();
+        let out = out.unwrap();
+        assert_success(&out);
+        let text = stdout(&out);
+        assert!(!text.contains("PACKAGE-RAN"), "{text}");
+        let expected = ours.filter(|_| caller.is_none());
+        assert_eq!(value(&text, NAME).as_deref(), expected);
+    }
+    // Only what the user names comes into an empty environment.
+    let pure = ["nix", "develop", "--ignore-environment", "-c", env];
+    assert_eq!(value(&run(&pure, &[]), NAME), None);
+    // Printed scripts decide where they are loaded. JSON can't.
+    for args in [
+        &["env"][..],
+        &["env", "--zsh"],
+        &["env", "--fish"],
+        &["nix", "print-dev-env"],
+    ] {
+        let text = run(args, &[]);
+        assert_eq!(text.contains(SYSTEM), mac, "{args:?}");
+        let other = [("SSL_CERT_FILE", "/own.pem")];
+        assert_eq!(run(args, &other), text, "{args:?}");
+    }
+    for args in [&["env", "--json"][..], &["nix", "print-dev-env", "--json"]] {
+        assert!(!run(args, &[]).contains(SYSTEM), "{args:?}");
+    }
+}
+
+/// A trusted project's choice counts in every form, also for a jdix in the
+/// shell of another.
+#[test]
+fn a_dev_shell_that_chooses_certificates_gets_none_of_jdix() {
+    const NAME: &str = "NIX_SSL_CERT_FILE";
+    const SYSTEM: &str = "/private/etc/ssl/cert.pem";
+    let fx = Fixture::new();
+    keep_dev_shell_of(
+        &fx,
+        serde_json::json!({
+            "PATH": { "type": "exported", "value": "/usr/bin:/bin" },
+            "SSL_CERT_DIR": { "type": "exported", "value": "/project" },
+            "shellHook": { "type": "exported", "value": "echo hook=${NIX_SSL_CERT_FILE-none}" },
+        }),
+    );
+    assert_success(&fx.jdix().arg("trust").output().unwrap());
+    let env = "/usr/bin/env";
+    let inherited = cfg!(target_os = "macos").then_some(SYSTEM);
+    for caller in [None, inherited] {
+        let clean = |mut command: std::process::Command| {
+            for name in [NAME, "SSL_CERT_FILE", "SSL_CERT_DIR"] {
+                command.env_remove(name);
+            }
+            let out = command.envs(caller.map(|v| (NAME, v))).output().unwrap();
+            assert_success(&out);
+            stdout(&out)
+        };
+        let check = |text: &str, what: &[&str]| {
+            assert!(text.contains("SSL_CERT_DIR=/project\n"), "{what:?}: {text}");
+            assert!(!text.contains(SYSTEM), "{what:?}: {text}");
+        };
+        for args in [
+            &["dev", "--", env][..],
+            &["dev", "--no-hook", "--", env],
+            &["x", "--", env],
+            &["x", "--hook", "--", env],
+            &["nix", "develop", "-c", env],
+        ] {
+            let mut command = fx.jdix();
+            command.args(args);
+            check(&clean(command), args);
+        }
+        for (shell, args) in [
+            ("bash", &["env"][..]),
+            ("bash", &["env", "--hook"]),
+            ("bash", &["nix", "print-dev-env"]),
+            ("zsh", &["env", "--zsh"]),
+            ("fish", &["env", "--fish"]),
+        ] {
+            let mut command = fx.jdix();
+            command.args(args);
+            let script = fx.base.join("script");
+            fs::write(&script, clean(command)).unwrap();
+            let options = match shell {
+                "bash" => &["--noprofile", "--norc"][..],
+                "zsh" => &["-f"],
+                _ => &["--no-config"],
+            };
+            let mut command = fx.command(shell);
+            let load = format!("source '{}'; {env}", script.display());
+            command.args(options).args(["-c", &load]);
+            // Not every machine has zsh and fish.
+            if shell != "bash" && command.output().is_err() {
+                continue;
+            }
+            check(&clean(command), args);
+        }
+    }
 }
 
 /// A path of the shell's own output becomes one below the current directory,

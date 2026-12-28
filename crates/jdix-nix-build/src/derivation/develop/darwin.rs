@@ -5,6 +5,7 @@ mod snapshot;
 
 use self::snapshot::Snapshot;
 use super::environment::{self, DevEnvironment, DevShellOutput};
+use super::output::{self, Errors};
 use super::reuse::environment_value;
 use super::{DevShellPlan, ENTER, LEAVE, RUN_SETUP};
 use crate::derivation::store::{private_dir, relocation_trees, remove_tree, store_name};
@@ -16,7 +17,6 @@ use jdix_store::system;
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fs;
-use std::io::{Read, Seek};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -95,7 +95,7 @@ impl DevShellPlan {
     ) -> Result<super::DevShellEnv, BuildError> {
         let (output, _) = self.launch_relocated(
             ("", super::capture::CAPTURE),
-            false,
+            Run::Capture,
             scratch,
             &[] as &[&OsStr],
             None,
@@ -331,11 +331,18 @@ impl DevShellPlan {
         match argv {
             Some(argv) => {
                 let tail = format!("{OWN_SH}{}", super::EXEC);
-                self.launch_relocated((KEEP_SHELL, &tail), false, scratch, argv, snapshot, source)
+                self.launch_relocated(
+                    (KEEP_SHELL, &tail),
+                    Run::Command,
+                    scratch,
+                    argv,
+                    snapshot,
+                    source,
+                )
             }
             None => self.launch_relocated(
                 (environment::KEEP_STDOUT, environment::CAPTURE),
-                true,
+                Run::Environment,
                 scratch,
                 &[] as &[&OsStr],
                 snapshot,
@@ -350,18 +357,23 @@ impl DevShellPlan {
     pub(crate) fn capture_setup(&self, scratch: &Path) -> Result<Output, BuildError> {
         let fragments = ("", "trap - EXIT\n");
         let argv = &[] as &[&OsStr];
-        self.launch_relocated(fragments, true, scratch, argv, None, Inputs::Scratch)
-            .map(|(output, _)| output)
+        self.launch_relocated(
+            fragments,
+            Run::Environment,
+            scratch,
+            argv,
+            None,
+            Inputs::Scratch,
+        )
+        .map(|(output, _)| output)
     }
 
     /// Run the fixed `head` fragment, setup and then the fixed `tail`
-    /// fragment, which receives `argv`, over relocated inputs. For a
-    /// `capture` of the environment, setup sees the hook, its stderr is
-    /// copied to ours, and processes that it leaves behind are not waited for.
+    /// fragment, which receives `argv`, over relocated inputs.
     fn launch_relocated(
         &self,
         (head, tail): (&str, &str),
-        capture: bool,
+        run: Run,
         scratch: &Path,
         argv: &[impl AsRef<OsStr>],
         snapshot: Option<Snapshot<'_>>,
@@ -490,6 +502,7 @@ impl DevShellPlan {
             names.insert(store_name.as_str(), relocated.outputs[name].as_str());
         }
         // A capture records what setup left, like `nix print-dev-env`.
+        let capture = run == Run::Environment;
         let leave = if capture {
             LEAVE.to_owned()
         } else {
@@ -519,10 +532,10 @@ impl DevShellPlan {
         }
         let mut sandboxed = sandbox::isolate_command(&inputs, &build, &command)?;
         sandboxed.stdin(Stdio::null());
-        let output = if capture {
-            capture_output(&mut sandboxed)
-        } else {
-            sandboxed.output()
+        let output = match run {
+            Run::Command => sandboxed.output(),
+            Run::Capture => output::collect(&mut sandboxed, Errors::Kept),
+            Run::Environment => output::collect(&mut sandboxed, Errors::Shown),
         };
         // Setup and the command can leave populated read-only directories.
         // Use the build cleaner even when collecting the output failed.
@@ -530,30 +543,24 @@ impl DevShellPlan {
     }
 }
 
-/// Run `command` with its stderr copied to ours, and return what it wrote to
-/// stdout. A process that setup left behind can keep both pipes open for as
-/// long as it lives: macOS has no PID namespace to end it with the command.
-fn capture_output(command: &mut Command) -> std::io::Result<Output> {
-    let mut file = tempfile::tempfile()?;
-    let mut relay = crate::relay::Relay::new()?;
-    command.stdout(relay.to(&file)?);
-    command.stderr(relay.to(std::io::stderr())?);
-    let status = command.status()?;
-    drop(relay);
-    let mut stdout = Vec::new();
-    file.rewind()?;
-    file.read_to_end(&mut stdout)?;
-    Ok(Output {
-        status,
-        stdout,
-        stderr: Vec::new(),
-    })
-}
-
 /// What a relocated invocation substituted for the shell's own paths.
 struct Relocated {
     /// The shell's outputs in the build directory.
     outputs: BTreeMap<String, String>,
+}
+
+/// What runs after setup.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Run {
+    /// A command. It runs in the same shell as setup, so that leaves nothing for jdix to
+    /// read. What both print is returned whole.
+    Command,
+    /// The capture for [super::DevShellEnv]. Processes that setup leaves behind can still
+    /// read the inputs, so it waits for them as long as they have its output open.
+    Capture,
+    /// The capture for [DevEnvironment]. Setup sees the hook, and its stderr is copied to
+    /// ours. This doesn't wait for such processes.
+    Environment,
 }
 
 /// Where a command's inputs come from.
@@ -698,7 +705,7 @@ fn finish(directory: PathBuf, outcome: std::io::Result<Output>) -> Result<Output
             },
         )));
     }
-    Ok(outcome.map_err(SandboxError::Command)?)
+    outcome.map_err(|error| output::failed(error, SandboxError::Command))
 }
 
 #[test]

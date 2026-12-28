@@ -222,7 +222,7 @@ If you don't trust a project, don't work in its shell, and don't run builds ther
 | **jdix & mise** | `JDIX_*`, `MISE_*`, `__MISE_*` | All `jdix` and `mise` settings (caches, keys, trust store) |
 | **XDG & user dirs** | `XDG_CACHE_HOME`, `XDG_CONFIG_DIRS`, `XDG_DATA_HOME`, `XDG_STATE_HOME`; Windows `APPDATA`, `LOCALAPPDATA`, `PROGRAMDATA`, `USERPROFILE` | Locations of settings, trust records, caches, and plugins |
 | **Proxies & TLS** | `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY`, `SSL_CERT_FILE`, `SSL_CERT_DIR`, `NIX_SSL_CERT_FILE`, `CURL_HOME`, `CURL_CA_BUNDLE`, `GIT_SSL_NO_VERIFY`, `GIT_SSL_CAINFO`, `GIT_SSL_CAPATH` | Download proxies and trusted TLS certificates (including for Git and curl) |
-| **Nix config & store** | `NIX_CONFIG`, `NIX_CONF_DIR`, `NIX_USER_CONF_FILES`, `NIX_CONFIG_HOME`, `NIX_REMOTE`, `NIX_DAEMON_SOCKET_PATH`, `NIX_STORE_DIR`, `NIX_STATE_DIR`, `NIX_STATE_HOME`, `NIX_CACHE_HOME`, `NIX_BUILD_SHELL`, `NIX_SSHOPTS` | Nix configuration, store/state paths, and helper commands |
+| **Nix config & store** | `NIX_CONFIG`, `NIX_CONF_DIR`, `NIX_USER_CONF_FILES`, `NIX_CONFIG_HOME`, `NIX_REMOTE`, `NIX_DAEMON_SOCKET_PATH`, `NIX_STORE_DIR`, `NIX_STORE`, `NIX_STATE_DIR`, `NIX_STATE_HOME`, `NIX_CACHE_HOME`, `NIX_BUILD_SHELL`, `NIX_SSHOPTS` | Nix configuration, store/state paths, and helper commands |
 | **mise tool mirrors & shims** | `RUSTUP_DIST_SERVER`, `RUSTUP_UPDATE_ROOT`, `NODE_BUILD_MIRROR_URL`, `CARGO_REGISTRY_INDEX`, `NODE_DEFAULT_PACKAGES_FILE`, `NODENV_ROOT`, `NVM_DIR`, `PYENV_ROOT` | Upstream tool mirrors and version-manager roots |
 | **Go proxy & toolchain** | `GOENV`, `GOPROXY`, `GOPRIVATE`, `GONOPROXY`, `GOSUMDB`, `GONOSUMDB`, `GOINSECURE`, `GOVCS`, `GIT_ALLOW_PROTOCOL`, `GOAUTH`, `GOCACHEPROG`, `GOPACKAGESDRIVER`, `GOFLAGS` | Go module privacy, verification, and helper programs |
 
@@ -236,7 +236,7 @@ If you don't trust a project, don't work in its shell, and don't run builds ther
 
 - If an untrusted project sets `GOPRIVATE` or `GONOPROXY`, Go will not see it under `jdix x -- go build`. Configure them yourself (e.g. `go env -w`) or trust the project.
 - `SHELL`, `BASH`, and `XDG_DATA_DIRS` are stripped silently (nixpkgs sets them in nearly every shell); yours remain until you trust the project.
-- Matching is case-insensitive (`https_proxy` is filtered too, and `env:https_proxy` covers `HTTPS_PROXY`). `GOFLAGS` containing only ordinary build flags (like `-mod=vendor -trimpath`) is kept. `GOFLAGS`, `NODE`, and `JOB_URL` are always stripped if they reference the dev shell's own output path. Ordinary toolchain paths (`PATH`, `NIX_PATH`, `GOPATH`, `GOROOT`, `GOTOOLCHAIN`) stay.
+- Matching is case-insensitive (`https_proxy` is filtered too, and `env:https_proxy` covers `HTTPS_PROXY`). `GOFLAGS` containing only ordinary build flags (like `-mod=vendor -trimpath`) is kept, and so is `NIX_STORE` if it is `/nix/store` or not exported. `GOFLAGS`, `NODE`, and `JOB_URL` are always stripped if they reference the dev shell's own output path. Ordinary toolchain paths (`PATH`, `NIX_PATH`, `GOPATH`, `GOROOT`, `GOTOOLCHAIN`) stay.
 
 ## Single-user store model
 

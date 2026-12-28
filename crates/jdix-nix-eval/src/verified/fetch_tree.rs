@@ -156,6 +156,11 @@ pub struct AvailableInputs<'a> {
     /// user what [crate::locked_inputs::replaced_inputs] returns for this lock. Without
     /// this, such an input is an error, except one in [SourceOptions::overridden_inputs].
     pub accept_replaced: bool,
+    /// Accept each [SeparateInput](crate::locked_inputs::SeparateInput) of the lock and
+    /// add it to this list, which is for one lock but can be for many evaluations. Evaluation then uses its pin and says nothing: the caller must show
+    /// the user the list, also if the evaluation fails. With `None`, it is an error. It is
+    /// always one in the lock of a flake that `builtins.getFlake` loads.
+    pub separate: Option<&'a crate::locked_inputs::SeparateInputs>,
 }
 
 impl<'a> AvailableInputs<'a> {
@@ -167,6 +172,7 @@ impl<'a> AvailableInputs<'a> {
             sources,
             unavailable,
             accept_replaced: false,
+            separate: None,
         }
     }
 
@@ -174,6 +180,16 @@ impl<'a> AvailableInputs<'a> {
     #[must_use]
     pub fn accept_replaced(mut self, accept: bool) -> Self {
         self.accept_replaced = accept;
+        self
+    }
+
+    /// Set [Self::separate], which has what the caller must do for it.
+    #[must_use]
+    pub fn accept_separate(
+        mut self,
+        found: Option<&'a crate::locked_inputs::SeparateInputs>,
+    ) -> Self {
+        self.separate = found;
         self
     }
 }

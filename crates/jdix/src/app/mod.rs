@@ -10,6 +10,7 @@ use std::rc::Rc;
 
 mod args;
 mod build;
+mod certificates;
 mod check;
 mod config;
 mod decide;
@@ -329,7 +330,8 @@ pub fn warn(message: &str) {
 pub struct Report {
     verbosity: i32,
     said: Rc<RefCell<BTreeSet<String>>>,
-    /// The user has been told about the replaced inputs of the lock in use.
+    /// The user has been told about the replaced inputs of the lock in use. This says no
+    /// more about it, so a separate pin in it is refused.
     replaced_known: bool,
 }
 
@@ -343,6 +345,10 @@ impl jdix_flake::Reporter for Report {
     // Also with `--quiet`, by which the user chose not to see them.
     fn shows_replaced_inputs(&self) -> bool {
         true
+    }
+
+    fn shows_separate_inputs(&self) -> bool {
+        !self.replaced_known
     }
 
     fn replaced_input(&self, message: &str) {
