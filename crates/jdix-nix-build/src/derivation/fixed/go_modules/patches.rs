@@ -4,8 +4,8 @@
 //! No tool runs for this. It takes unified diffs, see
 //! <https://www.gnu.org/software/diffutils/manual/html_node/Detailed-Unified.html>,
 //! whose lines are all in the file, if at another place. What does not fit, or is
-//! something else, leaves its file as it is, and the hash of the output tells
-//! whether that matters.
+//! something else, leaves its file as it is and is noted. The hash of the output
+//! tells whether that matters.
 
 use super::budget::{Budget, STEP};
 use super::tree::{Directory, Kind, Tree};
@@ -78,12 +78,22 @@ pub(super) fn apply_texts(source: &Path, dir: &str, texts: &[Vec<u8>]) -> Result
     for text in texts {
         let lines: Vec<_> = text.split_inclusive(|b| *b == b'\n').collect();
         let sections = match parse_unified_sections(&lines) {
-            Ok(sections) if !sections.is_empty() && !has_other_changes(&lines) => sections,
+            Ok(sections) if !sections.is_empty() => sections,
             _ => {
                 patched.partial = true;
                 continue;
             }
         };
+        match other_changes(&lines, &sections) {
+            Other::None => {}
+            Other::Some => patched.partial = true,
+            Other::Moves => {
+                patched.partial = true;
+                continue;
+            }
+        }
+        // What this patch removes.
+        let mut gone = BTreeSet::new();
         for section in &sections {
             let paths = [section.old_path, section.new_path];
             let used = paths.into_iter().filter(|path| *path != b"/dev/null");
@@ -100,6 +110,15 @@ pub(super) fn apply_texts(source: &Path, dir: &str, texts: &[Vec<u8>]) -> Result
             if skipped.contains(&path) {
                 continue;
             }
+            // GNU patch strips every carriage return then.
+            let names = &lines[section.lines.start..][..2];
+            let strips = names.iter().any(|line| line.ends_with(b"\r\n"));
+            if strips || gone.contains(&path) {
+                patched.partial = true;
+                patched.files.remove(&path);
+                skipped.insert(path);
+                continue;
+            }
             let old = match patched.files.get(&path) {
                 Some(contents) => Ok(contents.clone()),
                 None => original(source, &tree, &path, &budget),
@@ -108,6 +127,9 @@ pub(super) fn apply_texts(source: &Path, dir: &str, texts: &[Vec<u8>]) -> Result
             if let Ok(new) = new {
                 let size = new.as_ref().map_or(0, Vec::len);
                 if budget.keep(1, path.len() + size).is_ok() {
+                    if new.is_none() {
+                        gone.insert(path.clone());
+                    }
                     patched.files.insert(path, new);
                     continue;
                 }
@@ -120,18 +142,173 @@ pub(super) fn apply_texts(source: &Path, dir: &str, texts: &[Vec<u8>]) -> Result
     Ok(patched)
 }
 
-/// Whether Git's headers have a change that no line of a file shows.
-fn has_other_changes(lines: &[&[u8]]) -> bool {
-    const HEADERS: [&[u8]; 4] = [
-        b"rename from ",
-        b"copy from ",
-        b"GIT binary patch",
-        b"Binary files ",
+/// What a patch changes besides its unified sections.
+enum Other {
+    None,
+    /// Something in another format, or that only Git's headers say.
+    Some,
+    /// Files with new names or binary contents, on which any section can depend.
+    Moves,
+}
+
+/// Look for changes in the text around the `sections`, where GNU patch finds more
+/// than they have. A commit message is there too, so only lines count that a
+/// tool writes.
+fn other_changes(lines: &[&[u8]], sections: &[Section<'_>]) -> Other {
+    let mut found = Other::None;
+    let ends = sections.iter().map(|section| section.lines.end);
+    let starts = std::iter::once(0).chain(ends);
+    let sections = sections.iter().map(Some).chain([None]);
+    for (start, section) in starts.zip(sections) {
+        let end = section.map_or(lines.len(), |section| section.lines.start);
+        // A diff can be indented as a whole.
+        let gap: Vec<_> = lines[start..end]
+            .iter()
+            .map(|line| line.trim_ascii())
+            .collect();
+        // Whether a line before names a file, for formats without names.
+        let mut named = false;
+        let mut command = None;
+        // In Git's headers, and whether they make or remove a file. A section has to
+        // follow then, unless the file is empty.
+        let (mut git, mut whole) = (false, false);
+        for (at, line) in gap.iter().enumerate() {
+            let next = gap.get(at + 1).copied().unwrap_or_default();
+            if line.starts_with(b"diff --git ") {
+                (git, named, command) = (true, true, Some(*line));
+                if std::mem::take(&mut whole) {
+                    found = Other::Some;
+                }
+                continue;
+            }
+            if git {
+                let moves: [&[u8]; 2] = [b"rename from ", b"copy from "];
+                if moves.iter().any(|start| line.starts_with(start)) || *line == b"GIT binary patch"
+                {
+                    return Other::Moves;
+                }
+                if let Some(mode) = mode(line) {
+                    whole |= !line.starts_with(b"old mode ") && !line.starts_with(b"new mode ");
+                    // Not a file, but a link or a submodule.
+                    if !mode.starts_with(b"100") {
+                        found = Other::Some;
+                    }
+                } else if !line.starts_with(b"index ") && !line.starts_with(b"similarity index ") {
+                    git = false;
+                    if std::mem::take(&mut whole) {
+                        found = Other::Some;
+                    }
+                }
+            }
+            if line.starts_with(b"Binary files ") && line.ends_with(b" differ") {
+                return Other::Moves;
+            }
+            let pair = (line.starts_with(b"--- ") && next.starts_with(b"+++ "))
+                || (line.starts_with(b"+++ ") && next.starts_with(b"--- "));
+            let normal = next.starts_with(b"< ") || next.starts_with(b"> ");
+            if line.starts_with(b"@@")
+                || pair
+                || is_context_range(line)
+                || (is_command(line) && (named || normal))
+            {
+                found = Other::Some;
+            }
+            named |= line.starts_with(b"Index:") || line.starts_with(b"diff ");
+        }
+        // GNU patch also takes names from the command, which can be for another file.
+        let other = |(section, command): (&Section<'_>, &[u8])| {
+            let paths = [section.old_path, section.new_path];
+            let mut names = paths.into_iter().filter_map(name);
+            !names.any(|name| {
+                let start = command.strip_suffix(name.as_bytes());
+                start.is_some_and(|start| start.ends_with(b"/"))
+            })
+        };
+        if (whole && section.is_none()) || section.zip(command).is_some_and(other) {
+            found = Other::Some;
+        }
+    }
+    found
+}
+
+/// The mode in a line of Git's headers.
+fn mode(line: &[u8]) -> Option<&[u8]> {
+    const MODES: [&[u8]; 4] = [
+        b"new file mode ",
+        b"deleted file mode ",
+        b"old mode ",
+        b"new mode ",
     ];
-    // A line of a file has a sign or a space before it.
-    lines
-        .iter()
-        .any(|line| HEADERS.iter().any(|header| line.starts_with(header)))
+    MODES.iter().find_map(|start| line.strip_prefix(*start))
+}
+
+/// Whether this is a range of lines in a context diff, such as `*** 1,3 ****`.
+fn is_context_range(line: &[u8]) -> bool {
+    let range = line.strip_prefix(b"*** ").unwrap_or_default();
+    let range = range.strip_suffix(b" ****").unwrap_or_default();
+    is_range(range)
+}
+
+fn is_range(range: &[u8]) -> bool {
+    let is_number = |part: &[u8]| !part.is_empty() && part.iter().all(u8::is_ascii_digit);
+    let mut parts = range.splitn(2, |b| *b == b',');
+    parts.all(is_number)
+}
+
+/// Whether this is a command of a normal diff or an ed script, such as `3,4c5`.
+fn is_command(line: &[u8]) -> bool {
+    let Some(at) = line.iter().position(|b| matches!(b, b'a' | b'c' | b'd')) else {
+        return false;
+    };
+    let (from, to) = (&line[..at], &line[at + 1..]);
+    is_range(from) && (to.is_empty() || is_range(to))
+}
+
+/// Whether the time after a name says that there is no file, which `diff -N` writes
+/// as the start of 1970 in any time zone. `None` if that is unclear: GNU patch reads
+/// many formats and also takes times near it.
+fn is_missing(time: &[u8]) -> Option<bool> {
+    let time = std::str::from_utf8(time).ok()?.trim();
+    if time.is_empty() {
+        return Some(false);
+    }
+    let mut parts = time.split_ascii_whitespace();
+    let date = parts.next()?;
+    let digits = |text: &str, len| text.len() == len && text.bytes().all(|b| b.is_ascii_digit());
+    let fields: Vec<_> = date.split('-').collect();
+    let [year, month, day] = fields[..] else {
+        return None;
+    };
+    if !digits(year, 4) || !digits(month, 2) || !digits(day, 2) {
+        return None;
+    }
+    if !matches!(year, "1969" | "1970") {
+        return Some(false);
+    }
+    let day = match date {
+        "1969-12-31" => -1,
+        "1970-01-01" => 0,
+        _ => return None,
+    };
+    let clock = parts.next()?;
+    let (clock, fraction) = clock.split_once('.').unwrap_or((clock, "0"));
+    let zone = parts.next()?;
+    let (hours, minutes) = (clock.get(..2)?, clock.get(3..5)?);
+    let (sign, zone) = zone.split_at_checked(1)?;
+    let exact = clock.get(2..3)? == ":" && clock.get(5..)? == ":00";
+    let good = exact && digits(hours, 2) && digits(minutes, 2) && digits(zone, 4);
+    if !good || !fraction.bytes().all(|b| b == b'0') || parts.next().is_some() {
+        return None;
+    }
+    let number = |text: &str| text.parse::<i32>().ok();
+    let zone = number(&zone[..2])? * 60 + number(&zone[2..])?;
+    let zone = match sign {
+        "+" => zone,
+        "-" => -zone,
+        _ => return None,
+    };
+    let minutes = day * 24 * 60 + number(hours)? * 60 + number(minutes)?;
+    (minutes == zone).then_some(true)
 }
 
 /// The path with `-p1`, or `None` for one that is not used.
@@ -203,6 +380,10 @@ impl<'a> Change<'a> {
                 .is_some_and(|next| next.starts_with(b"\\"))
             {
                 text = text.strip_suffix(b"\n").unwrap_or(text);
+                // No file has such a line.
+                if text.is_empty() {
+                    return None;
+                }
             }
             if sign != b'+' {
                 old.push(text);
@@ -237,25 +418,35 @@ fn change(
         .collect::<Option<Vec<_>>>()
         .ok_or(Skip)?;
     let creates = matches!(&changes[..], [only] if only.start == 0 && only.old.is_empty());
-    if (old.is_none() && !creates) || (old.is_some() && section.old_path == b"/dev/null") {
+    let exists = match section.old_path {
+        b"/dev/null" => false,
+        // A time alone can also be that of a file that only got an old one.
+        _ => !creates || is_missing(section.old_time) == Some(false),
+    };
+    if (old.is_none() && !creates) || (old.is_some() && !exists) {
         return Err(Skip);
     }
     let text = old.unwrap_or_default();
     let lines: Vec<_> = text.split_inclusive(|b| *b == b'\n').collect();
     let mut result = Vec::with_capacity(text.len());
     // Up to where the file is done, and how far the last hunk was from its place.
-    let (mut done, mut offset) = (0, 0_isize);
+    let (mut done, mut offset) = (0, 0_i128);
     for change in &changes {
-        let named = change.start - usize::from(!change.old.is_empty() && change.start > 0);
-        let expected = named.saturating_add_signed(offset);
-        let at = find(&lines, change, done, expected, budget)?;
-        offset = at as isize - named as isize;
+        let named = change.start as i128 - i128::from(!change.old.is_empty());
+        let at = find(&lines, change, done, named + offset, budget)?;
+        offset = at as i128 - named;
         append(&mut result, &lines[done..at])?;
         append(&mut result, &change.new)?;
         done = at + change.old.len();
     }
     append(&mut result, &lines[done..])?;
-    let removes = section.new_path == b"/dev/null";
+    // GNU patch keeps an empty file otherwise.
+    let removes = match is_missing(section.new_time) {
+        _ if section.new_path == b"/dev/null" => true,
+        Some(removes) => removes,
+        None if result.is_empty() => return Err(Skip),
+        None => false,
+    };
     if removes && !result.is_empty() {
         return Err(Skip);
     }
@@ -264,46 +455,57 @@ fn change(
 
 /// Add lines, but not to one without an end, which only the last can be.
 fn append(text: &mut Vec<u8>, lines: &[&[u8]]) -> Result<(), Skip> {
-    if !lines.is_empty() && !text.is_empty() && !text.ends_with(b"\n") {
-        return Err(Skip);
+    for line in lines {
+        if !text.is_empty() && !text.ends_with(b"\n") {
+            return Err(Skip);
+        }
+        text.extend(*line);
     }
-    text.extend(lines.concat());
     Ok(())
 }
 
-/// The place nearest to `expected`, not before `from`, that has the old lines.
+/// The place nearest to `expected`, not before `from`, that has the old lines. A
+/// patch can name any line, so only places in the file count.
 fn find(
     lines: &[&[u8]],
     change: &Change<'_>,
     from: usize,
-    expected: usize,
+    expected: i128,
     budget: &Budget,
 ) -> Result<usize, Skip> {
     let last = lines.len().checked_sub(change.old.len()).ok_or(Skip)?;
-    let fits = |at: usize| -> Result<bool, Skip> {
-        if at < from || at > last {
-            return Ok(false);
-        }
+    let places = from..=last;
+    let expected = match usize::try_from(expected) {
+        Ok(expected) if places.contains(&expected) => expected,
+        // Without lines to look for, only the number says where.
+        _ if places.is_empty() || change.old.is_empty() => return Err(Skip),
+        // From outside, the nearest place is also the nearest to that end.
+        Ok(expected) if expected > last => last,
+        _ => from,
+    };
+    if change.old.is_empty() {
+        return Ok(expected);
+    }
+    let fits = |at: Option<usize>| -> Result<Option<usize>, Skip> {
+        let Some(at) = at.filter(|at| places.contains(at)) else {
+            return Ok(None);
+        };
         for (line, old) in lines[at..].iter().zip(&change.old) {
             budget.step(STEP + old.len() as u64).map_err(|_| Skip)?;
             if line != old {
-                return Ok(false);
+                return Ok(None);
             }
         }
-        Ok(true)
+        Ok(Some(at))
     };
-    // Without lines to look for, only the number says where.
-    if change.old.is_empty() {
-        return fits(expected)?.then_some(expected).ok_or(Skip);
-    }
-    for distance in 0..=lines.len().max(expected) {
-        let after = expected.checked_add(distance).ok_or(Skip)?;
+    for distance in 0..=last - from {
+        budget.step(STEP).map_err(|_| Skip)?;
+        let after = fits(expected.checked_add(distance))?;
         let before = expected.checked_sub(distance).filter(|_| distance > 0);
-        let found = match (fits(after)?, before.map_or(Ok(false), fits)?) {
-            (true, true) => return Err(Skip),
-            (true, false) => after,
-            (false, true) => before.ok_or(Skip)?,
-            (false, false) => continue,
+        let found = match (after, fits(before)?) {
+            (Some(_), Some(_)) => return Err(Skip),
+            (Some(at), None) | (None, Some(at)) => at,
+            (None, None) => continue,
         };
         // Less context on one side means that the file starts or ends there.
         let (start, end) = change.context;

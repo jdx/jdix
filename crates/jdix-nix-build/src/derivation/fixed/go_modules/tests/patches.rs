@@ -124,6 +124,141 @@ fn leaves_out_what_does_not_fit_or_is_unknown() {
     assert!(patched.get("cmd/a").is_some());
 }
 
+/// A header can name any line. Only the file's own lines are looked at.
+#[test]
+fn a_line_number_costs_nothing() {
+    for number in [
+        "10",
+        "3000000000",
+        "9223372036854775807",
+        "9223372036854775808",
+        "18446744073709551615",
+    ] {
+        let good = format!("@@ -{number},3 +1,3 @@\n 4\n-5\n+x\n 6\n");
+        let two = format!("{good}@@ -{number},3 +{number},2 @@\n 7\n-8\n 9\n");
+        let patched = apply("", &[&patch("a", &good)]);
+        assert_changed(&patched, "a", "1\n2\n3\n4\nx\n6\n7\n8\n9\n");
+        let patched = apply("", &[&patch("a", &two)]);
+        assert_changed(&patched, "a", "1\n2\n3\n4\nx\n6\n7\n9\n");
+        for hunk in [
+            format!("@@ -{number},3 +1,3 @@\n 4\n-0\n+x\n 6\n"),
+            format!("@@ -{number},0 +1 @@\n+x\n"),
+            format!("@@ -1,{number} +1,3 @@\n 1\n-2\n+x\n 3\n"),
+            format!("@@ -1,3 +1,{number} @@\n 1\n-2\n+x\n 3\n"),
+        ] {
+            let patched = apply("", &[&patch("a", &hunk)]);
+            assert!(patched.partial && patched.is_empty(), "{hunk}");
+        }
+    }
+    let over = "@@ -18446744073709551616,3 +1,3 @@\n 4\n-5\n+x\n 6\n";
+    assert!(apply("", &[&patch("a", over)]).partial);
+}
+
+/// `diff -N` writes the start of 1970 for a file that is not there.
+#[test]
+fn a_time_can_say_that_a_file_is_gone() {
+    let old: String = TEXT.lines().map(|line| format!("-{line}\n")).collect();
+    let gone = |time: &str| {
+        let text = format!("--- a/a\t2024-01-01\n+++ b/a{time}\n@@ -1,9 +0,0 @@\n{old}");
+        apply("", &[&text])
+    };
+    for time in [
+        "\t1970-01-01 00:00:00.000000000 +0000",
+        "\t1969-12-31 19:00:00.000000000 -0500",
+        "\t1970-01-01 05:30:00 +0530",
+    ] {
+        let patched = gone(time);
+        assert_eq!(patched.get("a"), Some(None), "{time}");
+        assert!(!patched.partial);
+    }
+    for time in ["", "\t2024-01-01 00:00:00.000000000 +0000"] {
+        assert_changed(&gone(time), "a", "");
+    }
+    // GNU patch removes the file for some of these.
+    for time in [
+        "\t1970-01-01 00:00:01.000000000 +0000",
+        "\t1970-01-01 00:00:00",
+        "\t1970-01-01 00:00:00 +0200",
+        "\t1970-06-01 00:00:00 +0000",
+        "\tThu Jan  1 00:00:00 1970",
+    ] {
+        let patched = gone(time);
+        assert!(patched.partial && patched.is_empty(), "{time}");
+    }
+    let time = "1970-01-01 00:00:00.000000000 +0000";
+    // Not all of it is gone.
+    let some = format!("--- a/a\n+++ b/a\t{time}\n@@ -1,3 +1,2 @@\n 1\n-2\n 3\n");
+    assert!(apply("", &[&some]).partial);
+    // A file in the store can have that time too.
+    let some = format!("--- a/a\t{time}\n+++ b/a\n@@ -1,3 +1,2 @@\n 1\n-2\n 3\n");
+    assert_changed(&apply("", &[&some]), "a", "1\n3\n4\n5\n6\n7\n8\n9\n");
+    let new = |name| format!("--- a/{name}\t{time}\n+++ b/{name}\n@@ -0,0 +1 @@\n+x\n");
+    assert_changed(&apply("", &[&new("new")]), "new", "x\n");
+    assert!(apply("", &[&new("a")]).partial);
+}
+
+/// Each of these changes something for GNU patch that is not done here.
+#[test]
+fn notes_changes_in_other_formats() {
+    const HUNK: &str = "@@ -2,3 +2,3 @@\n 2\n-3\n+x\n 4\n";
+    const NAMES: &str = "--- a/cmd/a\n+++ b/cmd/a\n";
+    let good = patch("a", HUNK);
+    let indented: String = format!("{NAMES}{HUNK}")
+        .lines()
+        .map(|line| format!("    {line}\n"))
+        .collect();
+    let new = "diff --git a/new b/new\nnew file mode";
+    for (what, other) in [
+        (
+            "context",
+            "*** a/cmd/a\n--- b/cmd/a\n***************\n*** 2,4 ****\n  2\n! 3\n  4\n--- 2,4 ----\n  2\n! x\n  4\n".to_owned(),
+        ),
+        ("normal", "Index: a/cmd/a\n3c3\n< 3\n---\n> x\n".to_owned()),
+        ("ed", "Index: a/cmd/a\n3c\nx\n.\n".to_owned()),
+        ("ed, removed", "Index: a/cmd/a\n3,4d\n".to_owned()),
+        ("only Index", format!("Index: a/cmd/a\n{HUNK}")),
+        ("only Git's command", format!("diff --git a/cmd/a b/cmd/a\n{HUNK}")),
+        ("indented", indented),
+        ("names in the other order", format!("+++ b/cmd/a\n--- a/cmd/a\n{HUNK}")),
+        ("a line after the names", format!("{NAMES}text\n{HUNK}")),
+        ("a damaged header", format!("{NAMES}{}", HUNK.replace("@@ -", "@@-"))),
+        ("no end of a header", format!("{NAMES}{}", HUNK.replace(" @@", ""))),
+        ("a link", format!("{new} 120000\n--- /dev/null\n+++ b/new\n@@ -0,0 +1 @@\n+a\n\\ No newline at end of file\n")),
+        ("an empty file", format!("{new} 100644\nindex 0000000..e69de29\n")),
+        ("an empty file is gone", "diff --git a/e b/e\ndeleted file mode 100644\nindex e69de29..0000000\n".to_owned()),
+        ("the command names another file", format!("diff --git a/a b/a\nold mode 100644\nnew mode 100755\n{NAMES}{HUNK}")),
+        ("a carriage return", format!("{NAMES}{HUNK}").replace("cmd/a\n", "cmd/a\r\n")),
+        ("a carriage return after a time", format!("{NAMES}{HUNK}").replace("cmd/a\n", "cmd/a\t2024-01-01\r\n")),
+        ("Git's binary format", "diff --git a/cmd/a b/cmd/a\nGIT binary patch\nliteral 0\n".to_owned()),
+    ] {
+        for text in [format!("{good}{other}"), format!("{other}{good}")] {
+            assert!(apply("", &[&text]).partial, "{what}");
+        }
+    }
+    // Removed and made again.
+    let old: String = TEXT.lines().map(|line| format!("-{line}\n")).collect();
+    let gone = format!("--- a/a\n+++ /dev/null\n@@ -1,9 +0,0 @@\n{old}");
+    let again = "--- /dev/null\n+++ b/a\n@@ -0,0 +1 @@\n+x\n";
+    let patched = apply("", &[&format!("{gone}{again}")]);
+    assert!(patched.partial && patched.is_empty());
+    assert_changed(&apply("", &[&gone, again]), "a", "x\n");
+}
+
+#[test]
+fn ignores_the_text_of_a_commit() {
+    let hunk = "@@ -2,3 +2,3 @@\n 2\n-3\n+x\n 4\n";
+    let message = "From 0123 Mon Sep 17 00:00:00 2001\nSubject: [PATCH] Change 3d\n\n\
+        rename from the old name, copy from there\nBinary files are not read\n\
+        new file mode 100644 is what it needs\n- a point\n+ one more\n* and 1a\n\
+        *** Note ***\n1a\n3d\n--- old text\nIndex of names\n> quoted\n---\n \
+        a | 2 +-\n 1 file changed, 1 insertion(+), 1 deletion(-)\n\n";
+    let git = "diff --git a/a b/a\nold mode 100644\nnew mode 100755\nindex 123..456\n";
+    for start in [message.to_owned(), format!("{message}{git}")] {
+        let text = format!("{start}{}-- \n2.40.1\n\n", patch("a", hunk));
+        assert_changed(&apply("", &[&text]), "a", "1\n2\nx\n4\n5\n6\n7\n8\n9\n");
+    }
+}
+
 /// Which patches `buildGoModule` has are read.
 #[test]
 fn takes_patches_that_stdenv_applies_with_its_defaults() {

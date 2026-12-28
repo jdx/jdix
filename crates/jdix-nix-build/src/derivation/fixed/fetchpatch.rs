@@ -840,14 +840,16 @@ fn parse_filter_flags<'a>(input: &'a str, flag: &str) -> Option<(Vec<String>, &'
 }
 
 pub(super) struct Section<'a> {
+    /// Its lines from `---` on, by their places in the patch.
+    pub(super) lines: std::ops::Range<usize>,
     /// The `diff` command and Git's extended headers right before the names.
     headers: Vec<&'a [u8]>,
     pub(super) old_path: &'a [u8],
     /// What follows the path in its line: `--clean` keeps timestamps. A carriage
     /// return right after the path belongs to it.
-    old_time: &'a [u8],
+    pub(super) old_time: &'a [u8],
     pub(super) new_path: &'a [u8],
-    new_time: &'a [u8],
+    pub(super) new_time: &'a [u8],
     pub(super) hunks: Vec<Hunk<'a>>,
 }
 
@@ -956,6 +958,7 @@ pub(super) fn parse_unified_sections<'a>(lines: &[&'a [u8]]) -> Result<Vec<Secti
             && let Some((new_path, new_time)) = parse_header_line(lines[i + 1], b"+++ ")
         {
             let headers = section_headers(&lines[end..i]).to_vec();
+            let start = i;
             i += 2;
             let mut hunks = Vec::new();
             while i < lines.len() && lines[i].starts_with(b"@@ ") {
@@ -1010,6 +1013,7 @@ pub(super) fn parse_unified_sections<'a>(lines: &[&'a [u8]]) -> Result<Vec<Secti
             }
             end = i;
             sections.push(Section {
+                lines: start..end,
                 headers,
                 old_path,
                 old_time,
