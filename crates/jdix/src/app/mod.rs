@@ -10,6 +10,7 @@ use std::rc::Rc;
 
 mod args;
 mod build;
+mod certificates;
 mod check;
 mod config;
 mod decide;
