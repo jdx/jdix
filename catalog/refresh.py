@@ -23,9 +23,10 @@ from catalog.select import left_out
 ROOT = Path(__file__).resolve().parents[1]
 TTL = 7 * 86400
 # Bound the union across reviewed rows separately from Rust's per-closure
-# checks. Keep the previous 1,024 × 64 KiB worst-case metadata budget.
-MAX_OBJECTS = 8192
-MAX_METADATA = 64 << 20
+# checks. Sized for three catalog platforms (x86_64-linux, aarch64-linux,
+# aarch64-darwin) and broader mise registry coverage.
+MAX_OBJECTS = 16384
+MAX_METADATA = 128 << 20
 CAPTURE_WORKERS = 4
 OBJECT = re.compile(
     r"([0123456789abcdfghijklmnpqrsvwxyz]{32})-[a-zA-Z0-9+._?=-]{1,211}"
@@ -334,8 +335,10 @@ def report(out, total):
 
 def refresh(work, live, executable):
     rows = json.loads(approved(executable))
-    # The install check on macOS names the rows that it could not install.
+    # The install checks on macOS and ARM64 Linux name the rows they could not install.
     failed = json.loads(os.environ["LEFT_OUT"]) if live else []
+    if live and (arm64_left_out := os.environ.get("LEFT_OUT_LINUX_ARM64")):
+        failed = failed + json.loads(arm64_left_out)
     everything = [resolution(row) for row in rows]
     staging, serving = work / "staging", work / "serving"
 
@@ -343,7 +346,7 @@ def refresh(work, live, executable):
         return left_out(everything, failed + missing)
 
     missing = capture(everything, staging, unusable)
-    linux = [row for row in everything if row["system"] == "x86_64-linux"]
+    linux = [row for row in everything if row["system"] in ("x86_64-linux", "aarch64-linux")]
     missing += without_archive(linux, staging, lambda more: unusable(missing + more))
     out = unusable(missing)
     dropped = [entry["row"] for entry in out]

@@ -145,7 +145,7 @@ the numbers of the days before it.
 |---|---|---|
 | 25 | 3 days with merged lists | |
 | 100 | 5 days with merged lists | main and `verify-macos` install only changed rows and a sample ([from about 700 rows](#when-checks-need-a-sample)) |
-| 250 | | a higher limit than 8,192 objects in `refresh.py`; the install jobs split over more machines; more time for the `recheck` job |
+| 250 | | higher limits than 16,384 objects / 128 MiB metadata in `refresh.py`; the install jobs split over more machines; more time for the `recheck` job |
 
 The days count only if none of these stop rules was hit:
 
@@ -213,8 +213,8 @@ and publication. With that variable enabled, select `publish` on a dispatch
 to renew early. The separate `propose` input requests an update PR.
 
 Each capture reads up to four narinfo files concurrently and counts shared
-objects once across all reviewed rows. Each pass allows 8,192 distinct
-objects and 64 MiB of metadata in total, with a 64 KiB limit per file.
+objects once across all reviewed rows. Each pass allows 16,384 distinct
+objects and 128 MiB of metadata in total, with a 64 KiB limit per file.
 Exceeding a limit or encountering conflicting names for one store
 hash stops renewal before publication. The Rust verifier still checks the
 full signed closure for each row and compares both captures before promotion.

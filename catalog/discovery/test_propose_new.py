@@ -45,15 +45,17 @@ class Propose(unittest.TestCase):
     def test_only_new_tools_passing_everywhere_are_added(self):
         worker(self.root, "x86_64-linux", [("both", "1.0", True), ("linux", "1.0", True), ("old", "1.0", True),
                                            ("skew", "1.0", True), ("broken", "1.0", False)])
+        worker(self.root, "aarch64-linux", [("both", "1.0", True), ("old", "1.0", True),
+                                            ("skew", "1.0", True), ("broken", "1.0", True)])
         worker(self.root, "aarch64-darwin", [("both", "1.0", True), ("old", "1.0", True),
                                              ("skew", "2.0", True), ("broken", "1.0", True)])
         found, origin = propose.passes(self.root, NOW)
         self.assertEqual(origin, (7, "m" * 64))
         added, skipped = propose.select(found, [{"preferred": pin("old", "x86_64-linux")}])
         self.assertEqual([[job["resolution"]["system"] for job in jobs] for jobs in added],
-                         [["aarch64-darwin", "x86_64-linux"]])
+                         [["aarch64-darwin", "aarch64-linux", "x86_64-linux"]])
         self.assertEqual(added[0][0]["resolution"]["tool"], "both")
-        self.assertEqual(skipped, {"broken": "passed on one platform only", "linux": "passed on one platform only",
+        self.assertEqual(skipped, {"broken": "did not pass on all platforms", "linux": "did not pass on all platforms",
                                    "old": "already approved",
                                    "skew": "platforms differ in version, attribute or source"})
 
@@ -88,7 +90,9 @@ class Propose(unittest.TestCase):
         return directory
 
     def test_proposal_keeps_every_approved_row_and_reports_identity(self):
-        self.verification(42, ("x86_64-linux", [("new", "1.0", True)], 7), ("aarch64-darwin", [("new", "1.0", True)], 7))
+        self.verification(42, ("x86_64-linux", [("new", "1.0", True)], 7),
+                          ("aarch64-linux", [("new", "1.0", True)], 7),
+                          ("aarch64-darwin", [("new", "1.0", True)], 7))
         discovery = self.root / "discovery"
         (discovery / "7").mkdir(parents=True)
         (discovery / "7" / "origin.json").write_text(json.dumps(dict(run=7)))
@@ -103,8 +107,8 @@ class Propose(unittest.TestCase):
         self.assertEqual(fetched, [])
         proposed = json.loads((self.root / "out" / "proposed.json").read_text())
         self.assertEqual(proposed[:2], approved)
-        self.assertEqual(sorted(row["system"] for row in proposed[2:]), ["aarch64-darwin", "x86_64-linux"])
-        self.assertEqual((report["approved_rows"], report["proposed_rows"]), (2, 4))
+        self.assertEqual(sorted(row["system"] for row in proposed[2:]), ["aarch64-darwin", "aarch64-linux", "x86_64-linux"])
+        self.assertEqual((report["approved_rows"], report["proposed_rows"]), (2, 5))
         self.assertEqual((report["verification_runs"], report["added"][0]["discovery_run"]), ([42], 7))
         text = propose.body(report, "c" * 64, "d" * 64)
         self.assertIn("[`new`](https://github.com/NixOS/nixpkgs/blob/" + "b" * 40 + "/pkgs/by-name/ne/new/package.nix#L3)", text)
@@ -121,7 +125,7 @@ class Propose(unittest.TestCase):
         directory = self.root / "evidence" / "41"
         directory.mkdir(parents=True)
         (directory / "run.json").write_text(json.dumps(dict(run=41)))
-        for system in ("x86_64-linux", "aarch64-darwin"):
+        for system in ("x86_64-linux", "aarch64-linux", "aarch64-darwin"):
             worker(directory, system, [("b", "2.0", True)], expires=NOW + 50)
         directory = self.root / "evidence" / "43"
         directory.mkdir()
@@ -129,14 +133,18 @@ class Propose(unittest.TestCase):
         worker(directory, "x86_64-linux", [("b", "1.0", True)], origin=8, expires=NOW + 20)
         found, origins = propose.gather(self.root / "evidence", NOW)
         self.assertEqual({key: job["resolution"]["version"] for key, job in found.items()},
-                         {("b", "x86_64-linux"): "2.0", ("b", "aarch64-darwin"): "2.0"})
+                         {("b", "x86_64-linux"): "2.0", ("b", "aarch64-linux"): "2.0", ("b", "aarch64-darwin"): "2.0"})
         self.assertNotIn("checked_until", found[("b", "x86_64-linux")])
         self.assertEqual([jobs[0]["resolution"]["tool"] for jobs in propose.select(found, [])[0]], ["b"])
 
     def test_the_checkpoint_of_every_current_pass_is_fetched(self):
         # Run 40's checkpoint 6 only has a tool that is already approved.
-        self.verification(40, ("x86_64-linux", [("old", "1.0", True)], 6), ("aarch64-darwin", [("old", "1.0", True)], 6))
-        self.verification(42, ("x86_64-linux", [("new", "1.0", True)], 7), ("aarch64-darwin", [("new", "1.0", True)], 7))
+        self.verification(40, ("x86_64-linux", [("old", "1.0", True)], 6),
+                          ("aarch64-linux", [("old", "1.0", True)], 6),
+                          ("aarch64-darwin", [("old", "1.0", True)], 6))
+        self.verification(42, ("x86_64-linux", [("new", "1.0", True)], 7),
+                          ("aarch64-linux", [("new", "1.0", True)], 7),
+                          ("aarch64-darwin", [("new", "1.0", True)], 7))
         (self.root / "approved.json").write_text(json.dumps([pin("old", "x86_64-linux")]))
         fetched = []
 
@@ -153,8 +161,12 @@ class Propose(unittest.TestCase):
         self.assertEqual([item["tool"] for item in report["added"]], ["new"])
 
     def test_a_tool_whose_checkpoint_expired_is_skipped_alone(self):
-        self.verification(40, ("x86_64-linux", [("gone", "1.0", True)], 6), ("aarch64-darwin", [("gone", "1.0", True)], 6))
-        self.verification(42, ("x86_64-linux", [("new", "1.0", True)], 7), ("aarch64-darwin", [("new", "1.0", True)], 7))
+        self.verification(40, ("x86_64-linux", [("gone", "1.0", True)], 6),
+                          ("aarch64-linux", [("gone", "1.0", True)], 6),
+                          ("aarch64-darwin", [("gone", "1.0", True)], 6))
+        self.verification(42, ("x86_64-linux", [("new", "1.0", True)], 7),
+                          ("aarch64-linux", [("new", "1.0", True)], 7),
+                          ("aarch64-darwin", [("new", "1.0", True)], 7))
         (self.root / "approved.json").write_text(json.dumps([]))
 
         def fetch(origin, checkout):
@@ -176,7 +188,8 @@ class Propose(unittest.TestCase):
     def test_another_platforms_checkpoint_describes_a_tool(self):
         # Linux passed from checkpoint 8, which expired; Apple from 6, which
         # is retained. Either describes the same pin, so 6 is used.
-        self.verification(40, ("aarch64-darwin", [("new", "1.0", True)], 6))
+        self.verification(40, ("aarch64-darwin", [("new", "1.0", True)], 6),
+                          ("aarch64-linux", [("new", "1.0", True)], 6))
         self.verification(42, ("x86_64-linux", [("new", "1.0", True)], 8))
         (self.root / "approved.json").write_text(json.dumps([]))
         fetched = []
@@ -200,7 +213,7 @@ class Propose(unittest.TestCase):
     def test_a_checkpoint_that_replays_differently_never_counts(self):
         # Checkpoint 6 comes from before a rule change and has no tool to add,
         # but its newer pass of "mixed" on Linux would hide the one from 7.
-        both = ("x86_64-linux", "aarch64-darwin")
+        both = ("x86_64-linux", "aarch64-linux", "aarch64-darwin")
         self.verification(41, *((system, [("new", "1.0", True), ("mixed", "1.0", True)], 7) for system in both))
         directory = self.root / "evidence" / "42"
         directory.mkdir()
@@ -246,12 +259,13 @@ class Propose(unittest.TestCase):
         # The older run verified a full page from checkpoint 7; a newer retry
         # from checkpoint 8 rechecked only one tool on Linux.
         self.verification(41, ("x86_64-linux", [("a", "1.0", True), ("b", "1.0", True)], 7),
+                 ("aarch64-linux", [("a", "1.0", True), ("b", "1.0", True)], 7),
                  ("aarch64-darwin", [("a", "1.0", True), ("b", "1.0", True)], 7))
         self.verification(43, ("x86_64-linux", [("b", "2.0", True)], 8))
         found, origins = propose.gather(self.root / "evidence", NOW)
         self.assertEqual({key: job["resolution"]["version"] for key, job in found.items()},
-                         {("a", "x86_64-linux"): "1.0", ("a", "aarch64-darwin"): "1.0",
-                          ("b", "x86_64-linux"): "2.0", ("b", "aarch64-darwin"): "1.0"})
+                         {("a", "x86_64-linux"): "1.0", ("a", "aarch64-linux"): "1.0", ("a", "aarch64-darwin"): "1.0",
+                          ("b", "x86_64-linux"): "2.0", ("b", "aarch64-linux"): "1.0", ("b", "aarch64-darwin"): "1.0"})
         self.assertEqual(origins[("b", "x86_64-linux")], 8)
         added, skipped = propose.select(found, [])
         self.assertEqual([jobs[0]["resolution"]["tool"] for jobs in added], ["a"])

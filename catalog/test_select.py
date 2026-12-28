@@ -155,6 +155,16 @@ class ShardTest(unittest.TestCase):
                 select.main(["host-rows", file.name])
             self.assertEqual(int(stdout.getvalue()), expected)
 
+    def test_host_system_recognizes_supported_platforms(self):
+        for pair, expected in (
+            (("Linux", "x86_64"), "x86_64-linux"),
+            (("Linux", "aarch64"), "aarch64-linux"),
+            (("Darwin", "arm64"), "aarch64-darwin"),
+            (("Darwin", "x86_64"), None),
+        ):
+            with patch("platform.system", return_value=pair[0]), patch("platform.machine", return_value=pair[1]):
+                self.assertEqual(select.host_system(), expected)
+
     def test_host_rows_fails_on_an_unsupported_host(self):
         stderr = io.StringIO()
         with patch("catalog.select.host_system", return_value=None), \

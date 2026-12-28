@@ -61,6 +61,7 @@ def owned(head, chosen, index, count):
 def host_system():
     """This machine's Nix system, or None where the check does not run."""
     return {("Linux", "x86_64"): "x86_64-linux",
+            ("Linux", "aarch64"): "aarch64-linux",
             ("Darwin", "arm64"): "aarch64-darwin"}.get((platform.system(), platform.machine()))
 
 
