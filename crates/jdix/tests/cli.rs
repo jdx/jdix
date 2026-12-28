@@ -2725,6 +2725,79 @@ fn flake_metadata_and_show() {
     assert!(text.contains("app: no description\n"), "{text}");
 }
 
+/// `--json` has `{}` for everything of another system, also for an app, and evaluates
+/// nothing of it. Scripts can rely on that until 2.0: see `V2.md`.
+#[test]
+fn outputs_of_other_systems_are_empty_in_json() {
+    let fx = Fixture::new();
+    let dir = fx.base.join("systems");
+    fs::create_dir(&dir).unwrap();
+    let sys = system();
+    let nix = format!(
+        r#"{{ outputs = _: let
+  drv = name: derivation {{ inherit name; system = "{sys}"; builder = "/b"; }};
+  app = {{ type = "app"; program = "/x"; }};
+  never = throw "evaluated";
+in {{
+  apps.{sys} = {{
+    plain = app;
+    text = app // {{ meta.description = "text"; }};
+    empty = app // {{ meta.description = ""; }};
+  }};
+  apps.other = {{ a = never; b = never; }};
+  defaultApp.other = never;
+  packages.{sys}.p = drv "p";
+  packages.other.p = never;
+  checks.other.p = never;
+  devShells.other.p = never;
+  formatter.other = never;
+  legacyPackages.other = never;
+}}; }}"#
+    );
+    fs::write(dir.join("flake.nix"), nix).unwrap();
+    let run = |args: &[&str]| {
+        let out = fx.jdix().current_dir(&dir).args(args).output().unwrap();
+        assert_success(&out);
+        out
+    };
+    let out = run(&["ls", "--json"]);
+    let shown: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    let app = serde_json::json!({ "type": "app" });
+    assert_eq!(
+        shown,
+        serde_json::json!({
+            "apps": {
+                &sys: {
+                    "plain": app,
+                    "text": { "type": "app", "description": "text" },
+                    "empty": { "type": "app", "description": "" },
+                },
+                "other": { "a": {}, "b": {} },
+            },
+            "defaultApp": { "other": {} },
+            "packages": {
+                &sys: { "p": { "type": "derivation", "name": "p", "description": "" } },
+                "other": { "p": {} },
+            },
+            "checks": { "other": { "p": {} } },
+            "devShells": { "other": { "p": {} } },
+            "formatter": { "other": {} },
+            "legacyPackages": { "other": {} },
+        })
+    );
+    let log = stderr(&out);
+    for name in ["apps.other.a", "defaultApp.other", "packages.other.p"] {
+        let line = format!("warning: {name} omitted (use '--all-systems' to show)\n");
+        assert!(log.contains(&line), "{log}");
+    }
+    let text = stdout(&run(&["ls"]));
+    assert!(
+        text.contains("a omitted (use '--all-systems' to show)"),
+        "{text}"
+    );
+    assert!(text.contains("empty: app: no description"), "{text}");
+}
+
 /// The text of a flake cannot change what the terminal shows, and JSON has it as it is.
 #[test]
 fn flake_texts_are_shown_with_control_characters_as_escapes() {
