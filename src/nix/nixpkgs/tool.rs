@@ -114,9 +114,10 @@ pub fn select_tool_explained(
 /// so it requires [ArchiveProfile::NixpkgsSelection] (after the caller has
 /// pinned or explicitly trusted the project's locked `nixpkgs` source).
 /// [ArchiveProfile::Nixpkgs] (512 files / 1,024 paths) and
-/// [ArchiveProfile::Standard] impose tighter resource caps suitable only for
-/// smaller expressions or minimal package sets, and will hit resource limits
-/// on full `nixpkgs`.
+/// [ArchiveProfile::Standard] lower file, path, token and work limits (while
+/// [ArchiveProfile::NixpkgsSelection] also enforces explicit copied-data and
+/// thunk ceilings); they are suitable only for smaller expressions or minimal
+/// package sets, and will hit resource limits on full `nixpkgs`.
 pub fn select_tool_with_profile(
     source: &LargeSource<'_>,
     system: &str,
@@ -164,9 +165,11 @@ pub fn select_tool_locked(
 /// Like [select_tool_locked], with an explicit [ArchiveProfile].
 ///
 /// Full `nixpkgs` package selection requires [ArchiveProfile::NixpkgsSelection]
-/// (after the caller has pinned or explicitly trusted the source); tighter
-/// profiles such as [ArchiveProfile::Nixpkgs] (512 files / 1,024 paths) are
-/// intended only for smaller expressions or minimal package sets.
+/// (after the caller has pinned or explicitly trusted the source); profiles
+/// such as [ArchiveProfile::Nixpkgs] (512 files / 1,024 paths) lower file,
+/// path, token and work limits (while [ArchiveProfile::NixpkgsSelection] also
+/// enforces explicit copied-data and thunk ceilings) and are intended only for
+/// smaller expressions or minimal package sets.
 pub fn select_tool_locked_with_profile(
     source: &LargeSource<'_>,
     system: &str,

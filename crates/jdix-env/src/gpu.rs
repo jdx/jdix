@@ -78,11 +78,11 @@ pub fn present(host: &Path) -> bool {
 
 /// Assemble Mesa driver variables and the isolated GLX library directory.
 ///
-/// `cache_dir` holds the generated `glx-<hash>` symlink directory. `mesa` is
-/// the absolute path to the realised Mesa store output, `root` is the root
-/// containing jdix's store, `host` is the host root directory (typically `/`),
-/// and `current` returns the value a variable already has when the program
-/// starts.
+/// `cache_dir` is the absolute path that holds the generated `glx-<hash>`
+/// symlink directory. `mesa` is the absolute path to the realised Mesa store
+/// output, `root` is the root containing jdix's store, `host` is the host root
+/// directory (typically `/`), and `current` returns the value a variable
+/// already has when the program starts.
 pub fn drivers(
     cache_dir: &Path,
     mesa: &Path,
@@ -102,9 +102,19 @@ pub fn drivers(
 /// A directory with a link to Mesa's GLX library and nothing else, because
 /// every program searches `LD_LIBRARY_PATH` first for every library.
 ///
-/// `mesa` must be an absolute path so the generated symlink does not depend on
-/// the current working directory.
+/// Both `cache_dir` and `mesa` must be absolute paths so neither the generated
+/// symlink nor the `LD_LIBRARY_PATH` entry depends on the current working
+/// directory.
 pub fn glx_directory(cache_dir: &Path, mesa: &Path, root: &Path) -> io::Result<Option<PathBuf>> {
+    if !cache_dir.is_absolute() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "--gpu needs an absolute cache directory, not '{}'",
+                cache_dir.display()
+            ),
+        ));
+    }
     if !mesa.is_absolute() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -516,6 +526,13 @@ mod tests {
             glx_directory(cache.path(), Path::new("store/mesa"), Path::new("/store")).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
         assert_eq!(fs::read_dir(cache.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn relative_cache_dir_is_rejected_by_glx_directory() {
+        let mesa = tree(MESA);
+        let err = glx_directory(Path::new("cache/gpu"), mesa.path(), mesa.path()).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
     }
 
     #[test]
