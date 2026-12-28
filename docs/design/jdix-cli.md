@@ -512,6 +512,8 @@ jdix build [installable...] [--no-link] [-o|--out-link <path>] [--print-out-path
 - Several installables evaluate concurrently, one evaluator each. Another evaluation
   starts only while the available memory covers 2 GiB for itself and for each one that
   is running or whose result still waits for its turn, and at most one runs per CPU.
+  Large evaluations can use over 4 GiB, so several of them at once can still run out of
+  memory. Naming fewer installables or checks per command avoids that.
   Warnings, trust questions, errors and results come in the order of the installables,
   as if they ran one by one. Each installable is built before the next one starts to
   build, and no evaluation runs during a build. After a failure without `--keep-going`,
