@@ -447,3 +447,173 @@ fn mesa_does_not_use_a_separate_pin() {
     let line = line.unwrap_or_else(|| panic!("{log}"));
     assert!(line.contains("has follows \"nixpkgs/lib\""), "{log}");
 }
+
+/// A commit of a flake with this text, next to the project.
+fn repo(fx: &Fixture, name: &str, text: &str) {
+    let dir = fx.base.join(name);
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("flake.nix"), text).unwrap();
+    commit(&dir);
+}
+
+fn url(fx: &Fixture, name: &str) -> String {
+    format!("git+file://{}", fx.base.join(name).display())
+}
+
+/// `lib` and `other`, and `overlay`, which declares `lib`.
+fn with_overlay() -> Fixture {
+    let fx = with_mesa();
+    for lib in ["lib", "other"] {
+        repo(&fx, lib, "{ outputs = _: { }; }");
+    }
+    let text = format!(
+        "{{ inputs.lib.url = \"{}\"; outputs = _: {{ }}; }}",
+        url(&fx, "lib")
+    );
+    repo(&fx, "overlay", &text);
+    fx
+}
+
+/// Give the flake in the place of nixpkgs these inputs.
+fn add_inputs(fx: &Fixture, inputs: &str) {
+    let path = fx.flake.join("flake.nix");
+    let text = fs::read_to_string(&path).unwrap();
+    let text = text
+        .replacen("{\n", &format!("{{\n{inputs}\n"), 1)
+        .replacen("{ self }:", "{ self, ... }:", 1);
+    fs::write(&path, text).unwrap();
+}
+
+/// [project] with more inputs of its own.
+fn project_with(fx: &Fixture, inputs: &str) -> PathBuf {
+    let dir = project(fx);
+    let path = dir.join("flake.nix");
+    let text = fs::read_to_string(&path).unwrap();
+    let text = text
+        .replacen("{\n", &format!("{{\n{inputs}\n"), 1)
+        .replacen("{ self, nixpkgs }:", "{ self, nixpkgs, ... }:", 1);
+    fs::write(&path, text).unwrap();
+    assert_success(&jdix(fx, &dir, &["lock"]).output().unwrap());
+    dir
+}
+
+#[track_caller]
+fn assert_run(fx: &Fixture, dir: &Path) {
+    assert_success(&jdix(fx, dir, &["run"]).output().unwrap());
+    let out = jdix(fx, dir, &["run", "--gpu"]).output().unwrap();
+    assert_mesa(fx, &values(&out));
+}
+
+#[test]
+fn a_nixpkgs_can_have_its_inputs_follow_each_other() {
+    if has_drivers() {
+        crate::support::skipped("this system has its own drivers");
+        return;
+    }
+    // `overlay` declares the same source as what it follows, or another one.
+    for lib in ["lib", "other"] {
+        let fx = with_overlay();
+        let inputs = format!(
+            r#"inputs.lib.url = "{}"; inputs.overlay = {{ url = "{}"; inputs.lib.follows = "lib"; }};"#,
+            url(&fx, lib),
+            url(&fx, "overlay")
+        );
+        add_inputs(&fx, &inputs);
+        let dir = project(&fx);
+        assert_run(&fx, &dir);
+    }
+}
+
+#[test]
+fn a_nixpkgs_below_another_input_can_have_nested_follows() {
+    if has_drivers() {
+        crate::support::skipped("this system has its own drivers");
+        return;
+    }
+    let fx = with_overlay();
+    let (lib, other, overlay) = (url(&fx, "lib"), url(&fx, "other"), url(&fx, "overlay"));
+    // `inner` follows an input of `mid`, and `outer` one of nixpkgs, which follows another.
+    let text = format!(
+        r#"{{
+  inputs.lib.url = "{lib}";
+  inputs.inner = {{ url = "{overlay}"; inputs.lib.follows = "lib"; }};
+  inputs.outer.url = "{overlay}";
+  outputs = _: {{ }};
+}}"#
+    );
+    repo(&fx, "mid", &text);
+    let inputs = format!(
+        r#"inputs.lib.url = "{other}"; inputs.same.follows = "lib";
+  inputs.mid = {{ url = "{}"; inputs.outer.inputs.lib.follows = "same"; }};"#,
+        url(&fx, "mid")
+    );
+    add_inputs(&fx, &inputs);
+    let dir = project(&fx);
+    assert_run(&fx, &dir);
+
+    let unstable = format!(
+        "{{ inputs.pkgs.url = \"git+file://{}\"; outputs = _: {{ }}; }}",
+        fx.flake.display()
+    );
+    repo(&fx, "unstable", &unstable);
+    let path = dir.join("flake.nix");
+    let text = fs::read_to_string(&path).unwrap();
+    let pkgs = format!("nixpkgs.url = \"git+file://{}\";", fx.flake.display());
+    assert!(text.contains(&pkgs));
+    let follows = format!(
+        "nixpkgs.follows = \"unstable/pkgs\"; inputs.unstable.url = \"{}\";",
+        url(&fx, "unstable")
+    );
+    let text = text.replace(&pkgs, &follows);
+    let text = text.replacen("{ self, nixpkgs }:", "{ self, nixpkgs, ... }:", 1);
+    fs::write(&path, text).unwrap();
+    assert_success(&jdix(&fx, &dir, &["lock"]).output().unwrap());
+    assert_run(&fx, &dir);
+}
+
+/// The lock for Mesa has no input of the project but nixpkgs.
+#[test]
+fn an_input_of_nixpkgs_that_follows_one_of_the_project_must_be_what_it_declares() {
+    if has_drivers() {
+        crate::support::skipped("this system has its own drivers");
+        return;
+    }
+    let one = r#"inputs.nixpkgs.inputs.lib.follows = "mine";"#;
+    let two = format!(r#"{one} inputs.nixpkgs.inputs.overlay.inputs.lib.follows = "mine";"#);
+    let project = |mine: &str, follows: &str| {
+        let fx = with_overlay();
+        let inputs = format!(
+            r#"inputs.lib.url = "{}"; inputs.overlay.url = "{}";"#,
+            url(&fx, "lib"),
+            url(&fx, "overlay")
+        );
+        add_inputs(&fx, &inputs);
+        let mine = format!("inputs.mine.url = \"{}\"; {follows}", url(&fx, mine));
+        let dir = project_with(&fx, &mine);
+        (fx, dir)
+    };
+    for follows in [one, &two] {
+        let (fx, dir) = project("lib", follows);
+        assert_run(&fx, &dir);
+
+        let (fx, dir) = project("other", follows);
+        assert_success(&jdix(&fx, &dir, &["run"]).output().unwrap());
+        let out = jdix(&fx, &dir, &["run", "--gpu"]).output().unwrap();
+        assert_eq!((out.status.code(), stdout(&out)), (Some(1), String::new()));
+        let log = stderr(&out);
+        let says = "the project has 'nixpkgs/lib' follow 'mine'";
+        assert!(log.contains(says), "{log}");
+        // Not how to update the flake in the cache.
+        assert!(!log.contains("run: jdix"), "{log}");
+    }
+
+    // Nor does it have what the project sets for inputs further down.
+    let inside = r#"inputs.nixpkgs.inputs.overlay.inputs.lib.follows = "nixpkgs/lib";"#;
+    let (fx, dir) = project("lib", inside);
+    assert_success(&jdix(&fx, &dir, &["run"]).output().unwrap());
+    let out = jdix(&fx, &dir, &["run", "--gpu"]).output().unwrap();
+    assert_eq!((out.status.code(), stdout(&out)), (Some(1), String::new()));
+    let log = stderr(&out);
+    let says = "but flake.lock has follows \"nixpkgs/lib\"";
+    assert!(log.contains(says), "{log}");
+}

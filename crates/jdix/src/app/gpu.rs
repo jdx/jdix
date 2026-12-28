@@ -65,8 +65,9 @@ pub fn wanted(ctx: &Context, flag: bool) -> Result<bool> {
 /// The nixpkgs a flake's programs come from.
 #[derive(Debug, PartialEq)]
 enum Nixpkgs {
-    /// A lock whose only root input, `nixpkgs`, is that nixpkgs.
-    Locked(Value),
+    /// A lock whose only root input, `nixpkgs`, is that nixpkgs, and which inputs in it
+    /// follow one outside of it in the project's lock.
+    Locked(Value, Vec<Outside>),
     /// The local flake itself, which has no `nixpkgs` input.
     Local(FlakeRef),
 }
@@ -75,7 +76,7 @@ impl Nixpkgs {
     /// Whether both have the same source, however each flake names it.
     fn same(&self, other: &Self) -> bool {
         fn hash(nixpkgs: &Nixpkgs) -> Option<&Value> {
-            let Nixpkgs::Locked(lock) = nixpkgs else {
+            let Nixpkgs::Locked(lock, _) = nixpkgs else {
                 return None;
             };
             let name = root_inputs(lock)?["nixpkgs"].as_str()?;
@@ -112,8 +113,8 @@ fn nixpkgs(reference: &FlakeRef, flake: &Flake) -> Result<Nixpkgs> {
     } else {
         serde_json::from_str(text)?
     };
-    if let Some(lock) = locked_nixpkgs(&lock)? {
-        return Ok(Nixpkgs::Locked(lock));
+    if let Some((lock, outside)) = locked_nixpkgs(&lock)? {
+        return Ok(Nixpkgs::Locked(lock, outside));
     }
     let Some(remote) = &flake.remote else {
         return Ok(Nixpkgs::Local(reference.clone()));
@@ -122,10 +123,11 @@ fn nixpkgs(reference: &FlakeRef, flake: &Flake) -> Result<Nixpkgs> {
         return Err(none_found());
     }
     let node = json!({ "locked": remote.locked, "original": remote.resolved });
-    Ok(Nixpkgs::Locked(lock_of(
+    let lock = lock_of(
         "nixpkgs",
         [("nixpkgs".to_owned(), node)].into_iter().collect(),
-    )))
+    );
+    Ok(Nixpkgs::Locked(lock, Vec::new()))
 }
 
 pub fn none_found() -> Error {
@@ -149,36 +151,74 @@ fn lock_of(nixpkgs: &str, mut nodes: Map<String, Value>) -> Value {
     super::sorted(json!({ "nodes": nodes, "root": root, "version": 7 }))
 }
 
-/// The node an input leads to: its name, or the path from the root that it
-/// follows. `None` for a lock that does not make sense.
-fn node(lock: &Value, input: &Value, depth: usize) -> Option<String> {
-    if let Some(name) = input.as_str() {
-        return Some(name.to_owned());
-    }
+/// Where an input is in a lock: the inputs that lead there from the root, none of which
+/// follows another, and its node.
+#[derive(Clone, Debug, PartialEq)]
+struct Place {
+    path: Vec<String>,
+    node: String,
+}
+
+/// Where this path from the root leads. `None` for a lock that does not make sense.
+fn place(lock: &Value, path: &[String], depth: usize) -> Option<Place> {
     // Follows can name inputs that follow others. Real locks nest a few deep.
     let depth = depth.checked_sub(1)?;
-    let mut at = lock["root"].as_str()?.to_owned();
-    for name in input.as_array()? {
-        let next = lock["nodes"][&at]["inputs"].get(name.as_str()?)?;
-        at = node(lock, next, depth)?;
+    let mut at = Place {
+        path: Vec::new(),
+        node: lock["root"].as_str()?.to_owned(),
+    };
+    for name in path {
+        let input = lock["nodes"][&at.node]["inputs"].get(name)?;
+        at = match input.as_str() {
+            Some(node) => Place {
+                path: below(&at.path, name),
+                node: node.to_owned(),
+            },
+            None => place(lock, &follows(input)?, depth)?,
+        };
     }
     Some(at)
 }
 
-/// The part of `lock` that its root input `nixpkgs` needs.
-fn locked_nixpkgs(lock: &Value) -> Result<Option<Value>> {
-    let Some(input) = root_inputs(lock).and_then(|inputs| inputs.get("nixpkgs")) else {
-        return Ok(None);
-    };
-    let invalid = || Error::msg("--gpu cannot read the input 'nixpkgs' in flake.lock");
-    let start = node(lock, input, 16).ok_or_else(invalid)?;
-    let mut nodes = Map::new();
-    let mut left = vec![start.clone()];
-    while let Some(name) = left.pop() {
-        if nodes.contains_key(&name) {
-            continue;
+fn follows(input: &Value) -> Option<Vec<String>> {
+    let names = input.as_array()?.iter();
+    names.map(|name| name.as_str().map(str::to_owned)).collect()
+}
+
+fn below(path: &[String], name: &str) -> Vec<String> {
+    [path, &[name.to_owned()]].concat()
+}
+
+/// An input of nixpkgs that follows one outside of it, as paths in the new lock and in
+/// the project's.
+type Outside = (Vec<String>, Vec<String>);
+
+/// Copies nixpkgs and what it needs to a lock of its own.
+struct Part<'a> {
+    lock: &'a Value,
+    nodes: Map<String, Value>,
+    /// Where the flakes above the current one were, and where they are now.
+    moved: Vec<(Vec<String>, Vec<String>)>,
+    outside: Vec<Outside>,
+}
+
+impl Part<'_> {
+    /// Copy the input at `from` and return the name of its node.
+    ///
+    /// The lock check wants the `follows` of each flake as it is written, so only the part
+    /// of the path that leads to that flake changes. An input that follows one outside of
+    /// nixpkgs gets a copy of that one's pin. The check then compares it with what its own
+    /// flake declares.
+    fn copy(&mut self, from: Place, to: Vec<String>) -> Result<String> {
+        let invalid = || Error::msg("--gpu cannot read the input 'nixpkgs' in flake.lock");
+        // The limits of the lock check. A lock beyond them could be a cycle.
+        if to.len() > 64 || self.nodes.len() >= jdix_nix_eval::locked_inputs::MAX_NODES {
+            return Err(invalid());
         }
-        let mut found = lock["nodes"].get(&name).cloned().ok_or_else(invalid)?;
+        let mut found = self.lock["nodes"]
+            .get(&from.node)
+            .cloned()
+            .ok_or_else(invalid)?;
         // A relative path means nothing outside the flake that has it.
         if found["locked"]["type"] == "path"
             && !found["locked"]["path"]
@@ -189,16 +229,71 @@ fn locked_nixpkgs(lock: &Value) -> Result<Option<Value>> {
                 "--gpu cannot use an input 'nixpkgs' that is a relative path",
             ));
         }
+        // Each input with a pin has its own node.
+        let mut name = from.node;
+        while self.nodes.contains_key(&name) {
+            name.push('_');
+        }
+        self.nodes.insert(name.clone(), Value::Null);
+        self.moved.push((from.path.clone(), to.clone()));
         if let Some(inputs) = found.get_mut("inputs").and_then(Value::as_object_mut) {
-            for input in inputs.values_mut() {
-                let name = node(lock, input, 16).ok_or_else(invalid)?;
-                left.push(name.clone());
-                *input = name.into();
+            for (key, input) in inputs {
+                let (from, to) = (below(&from.path, key), below(&to, key));
+                if let Some(node) = input.as_str() {
+                    let node = node.to_owned();
+                    *input = self.copy(Place { path: from, node }, to)?.into();
+                    continue;
+                }
+                let path = follows(input).ok_or_else(invalid)?;
+                let target = place(self.lock, &path, 16).ok_or_else(invalid)?;
+                if let Some(path) = self.moved(&path).or_else(|| self.moved(&target.path)) {
+                    *input = path.into();
+                    continue;
+                }
+                if target.path.is_empty() {
+                    return Err(Error::msg(format!(
+                        "--gpu cannot use the project's nixpkgs: '{}' follows the project itself",
+                        shown(&to)
+                    )));
+                }
+                self.outside.push((to.clone(), path));
+                *input = self.copy(target, to)?.into();
             }
         }
-        nodes.insert(name, found);
+        self.moved.pop();
+        self.nodes.insert(name.clone(), found);
+        Ok(name)
     }
-    Ok(Some(lock_of(&start, nodes)))
+
+    /// Where the input at this path is now, if it is in one of the flakes above.
+    fn moved(&self, path: &[String]) -> Option<Vec<String>> {
+        self.moved.iter().rev().find_map(|(from, to)| {
+            let rest = path.strip_prefix(from.as_slice())?;
+            Some([to, rest].concat())
+        })
+    }
+}
+
+fn shown(path: &[String]) -> String {
+    jdix_core::printable::printable_text(&super::redact_text(&path.join("/"))).to_string()
+}
+
+/// The part of `lock` that its root input `nixpkgs` needs.
+fn locked_nixpkgs(lock: &Value) -> Result<Option<(Value, Vec<Outside>)>> {
+    if root_inputs(lock).is_none_or(|inputs| !inputs.contains_key("nixpkgs")) {
+        return Ok(None);
+    }
+    let path = ["nixpkgs".to_owned()];
+    let from = place(lock, &path, 16)
+        .ok_or_else(|| Error::msg("--gpu cannot read the input 'nixpkgs' in flake.lock"))?;
+    let mut part = Part {
+        lock,
+        nodes: Map::new(),
+        moved: Vec::new(),
+        outside: Vec::new(),
+    };
+    let start = part.copy(from, path.into())?;
+    Ok(Some((lock_of(&start, part.nodes), part.outside)))
 }
 
 /// A Nix string literal.
@@ -277,9 +372,10 @@ fn mesa(ctx: &Context, dir: &Path, source: &Source) -> Result<PathBuf> {
     session.no_build = true;
     let reference = match &source.nixpkgs {
         Nixpkgs::Local(reference) => reference.clone(),
-        Nixpkgs::Locked(lock) => {
+        Nixpkgs::Locked(lock, _) => {
             // The flake that the lock is from has been evaluated already. That says
-            // nothing about a separate pin here, because this lock has other follows.
+            // nothing about a separate pin here: an input that follows one outside of
+            // nixpkgs has become a pin.
             session.report = Box::new(super::Report {
                 replaced_known: true,
                 ..ctx.report()
@@ -298,8 +394,12 @@ fn mesa(ctx: &Context, dir: &Path, source: &Source) -> Result<PathBuf> {
         }
     };
     let failed = |err: &dyn std::fmt::Display| {
+        let mut text = err.to_string();
+        if let Nixpkgs::Locked(_, outside) = &source.nixpkgs {
+            explain(&mut text, outside);
+        }
         Error::msg(format!(
-            "--gpu could not get Mesa from the program's nixpkgs: {err}"
+            "--gpu could not get Mesa from the program's nixpkgs: {text}"
         ))
     };
     let fetches = session.fetches();
@@ -322,6 +422,27 @@ fn mesa(ctx: &Context, dir: &Path, source: &Source) -> Result<PathBuf> {
         strict::check(ctx, &evaluation.flake, &evaluation.resolved)?;
     }
     Ok(realised.path)
+}
+
+/// Say more about an input that the lock check refuses, and not how to lock the flake in
+/// jdix's cache again.
+fn explain(text: &mut String, outside: &[Outside]) {
+    const REFUSED: &str = " does not match its lock declaration";
+    if !text.contains(REFUSED) {
+        return;
+    }
+    if let Some(end) = text.find("\nTo ") {
+        text.truncate(end);
+    }
+    let input = |path: &[String]| format!("input {:?}{REFUSED}", path.join("/"));
+    if let Some((path, target)) = outside.iter().find(|(path, _)| text.contains(&input(path))) {
+        text.push_str(&format!(
+            "\nthe project has '{}' follow '{}', but --gpu uses only the project's nixpkgs, \
+             where this input must have the source that its flake declares",
+            shown(path),
+            shown(target)
+        ));
+    }
 }
 
 /// The nixpkgs of the first flake, with a warning when others differ: one
@@ -730,7 +851,7 @@ mod tests {
         let mut wanted = github("top");
         wanted["inputs"] = json!({ "lib": "lib_2" });
         assert_eq!(
-            locked_nixpkgs(&lock).unwrap().unwrap(),
+            locked_nixpkgs(&lock).unwrap().unwrap().0,
             json!({
                 "nodes": {
                     "nixpkgs": wanted, "lib_2": github("lib"),
@@ -754,7 +875,7 @@ mod tests {
                 "root": "root", "version": 7,
             })
         };
-        let found = locked_nixpkgs(&lock(json!(["unstable", "pkgs"])))
+        let (found, _) = locked_nixpkgs(&lock(json!(["unstable", "pkgs"])))
             .unwrap()
             .unwrap();
         assert_eq!(found["nodes"]["deep"], github("deep"));
@@ -763,6 +884,131 @@ mod tests {
         assert!(locked_nixpkgs(&lock(json!(["nixpkgs"]))).is_err());
         assert!(locked_nixpkgs(&lock(json!(["gone"]))).is_err());
         assert_eq!(locked_nixpkgs(&Value::Null).unwrap(), None);
+    }
+
+    #[test]
+    fn an_ordinary_nixpkgs_is_all_that_the_lock_has() {
+        let lock = json!({
+            "nodes": {
+                "nixpkgs": github("a"), "tool": github("tool"),
+                "root": { "inputs": { "nixpkgs": "nixpkgs", "tool": "tool" } },
+            },
+            "root": "root", "version": 7,
+        });
+        let wanted = json!({
+            "nodes": {
+                "nixpkgs": github("a"), "root": { "inputs": { "nixpkgs": "nixpkgs" } },
+            },
+            "root": "root", "version": 7,
+        });
+        assert_eq!(locked_nixpkgs(&lock).unwrap(), Some((wanted, Vec::new())));
+    }
+
+    #[test]
+    fn follows_keep_their_paths_from_nixpkgs() {
+        let node = |name: &str, inputs: Value| {
+            let mut node = github(name);
+            node["inputs"] = inputs;
+            node
+        };
+        // `mid` follows an input of nixpkgs, and `in` one of `mid`. `up` follows `unstable`,
+        // which has nixpkgs again.
+        let lock = json!({
+            "nodes": {
+                "unstable": node("unstable", json!({ "pkgs": "pkgs" })),
+                "pkgs": node("pkgs", json!({
+                    "lib": "lib", "mid": "mid", "same": ["unstable", "pkgs", "lib"],
+                })),
+                "mid": node("mid", json!({
+                    "in": "in", "lib": ["unstable", "pkgs", "same"], "own": ["nixpkgs", "lib"],
+                })),
+                "in": node("in", json!({ "mid": ["unstable", "pkgs", "mid"] })),
+                "lib": github("lib"),
+                "root": { "inputs": {
+                    "nixpkgs": ["unstable", "pkgs"], "unstable": "unstable",
+                } },
+            },
+            "root": "root", "version": 7,
+        });
+        let (found, outside) = locked_nixpkgs(&lock).unwrap().unwrap();
+        assert!(outside.is_empty());
+        assert_eq!(
+            found,
+            json!({
+                "nodes": {
+                    "pkgs": node("pkgs", json!({
+                        "lib": "lib", "mid": "mid", "same": ["nixpkgs", "lib"],
+                    })),
+                    "mid": node("mid", json!({
+                        "in": "in", "lib": ["nixpkgs", "same"], "own": ["nixpkgs", "lib"],
+                    })),
+                    "in": node("in", json!({ "mid": ["nixpkgs", "mid"] })),
+                    "lib": github("lib"),
+                    "root": { "inputs": { "nixpkgs": "pkgs" } },
+                },
+                "root": "root", "version": 7,
+            })
+        );
+    }
+
+    #[test]
+    fn a_follows_that_leaves_nixpkgs_becomes_a_pin_of_its_own() {
+        let node = |name: &str, inputs: Value| {
+            let mut node = github(name);
+            node["inputs"] = inputs;
+            node
+        };
+        let lock = |other: Value| {
+            json!({
+                "nodes": {
+                    "nixpkgs": node("nixpkgs", json!({ "a": ["other"], "b": ["other"] })),
+                    "other": node("other", other),
+                    "lib": github("lib"),
+                    "root": { "inputs": { "nixpkgs": "nixpkgs", "other": "other" } },
+                },
+                "root": "root", "version": 7,
+            })
+        };
+        let inside = json!({ "lib": "lib", "same": ["other", "lib"] });
+        let (found, outside) = locked_nixpkgs(&lock(inside)).unwrap().unwrap();
+        let path = |text: &str| text.split('/').map(str::to_owned).collect::<Vec<_>>();
+        assert_eq!(
+            outside,
+            [
+                (path("nixpkgs/a"), path("other")),
+                (path("nixpkgs/b"), path("other")),
+            ]
+        );
+        let nodes = &found["nodes"];
+        assert_eq!(
+            nodes["nixpkgs"]["inputs"],
+            json!({ "a": "other", "b": "other_" })
+        );
+        for (name, lib, at) in [("other", "lib", "a"), ("other_", "lib_", "b")] {
+            assert_eq!(nodes[name]["locked"], github("other")["locked"]);
+            assert_eq!(
+                nodes[name]["inputs"],
+                json!({ "lib": lib, "same": ["nixpkgs", at, "lib"] })
+            );
+            assert_eq!(nodes[lib], github("lib"));
+        }
+
+        // A cycle ends, and the project itself has no pin.
+        let (found, _) = locked_nixpkgs(&lock(json!({ "up": ["nixpkgs"], "me": ["other"] })))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            found["nodes"]["other"]["inputs"],
+            json!({ "up": ["nixpkgs"], "me": ["nixpkgs", "a"] })
+        );
+        assert!(locked_nixpkgs(&lock(json!({ "me": "other" }))).is_err());
+        let error = locked_nixpkgs(&lock(json!({ "up": [] }))).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("'nixpkgs/a/up' follows the project itself"),
+            "{error}"
+        );
     }
 
     #[test]
@@ -780,10 +1026,10 @@ mod tests {
     #[test]
     fn the_same_nixpkgs_can_have_two_names() {
         let named = |name: &str, rev: &str| {
-            Nixpkgs::Locked(lock_of(
-                name,
-                [(name.to_owned(), github(rev))].into_iter().collect(),
-            ))
+            Nixpkgs::Locked(
+                lock_of(name, [(name.to_owned(), github(rev))].into_iter().collect()),
+                Vec::new(),
+            )
         };
         assert!(named("nixpkgs", "a").same(&named("root", "a")));
         assert!(!named("nixpkgs", "a").same(&named("nixpkgs", "b")));
