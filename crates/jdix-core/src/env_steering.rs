@@ -123,6 +123,8 @@ pub const STEERING: &[&str] = &[
     "NIX_REMOTE",
     "NIX_STATE_DIR",
     "NIX_STATE_HOME",
+    // Nix uses it as `NIX_STORE_DIR`. See [steers] for the usual store.
+    "NIX_STORE",
     "NIX_STORE_DIR",
     // A program and SSH options that Nix's own commands start with.
     "NIX_BUILD_SHELL",
@@ -244,6 +246,7 @@ pub fn is_steering(name: &str) -> bool {
 ///   every such package has one.
 /// - `NODE` and `JOB_URL` that don't name the CI service they are a sign of.
 ///   Projects set `NODE` to the path of their Node.
+/// - `NIX_STORE` with `/nix/store`, as every build and shell of Nix has it.
 ///
 /// `value` has to be the final one: a path put into it later can change the
 /// answer.
@@ -255,6 +258,7 @@ pub fn steers(name: &str, value: &str) -> bool {
             "GOFLAGS" => !plain_go_flags(value),
             "NODE" => contains("heroku"),
             "JOB_URL" => contains("builds.sr.ht"),
+            "NIX_STORE" => value != "/nix/store",
             _ => true,
         }
 }
@@ -371,6 +375,7 @@ mod tests {
         "NIX_REMOTE",
         "NIX_STATE_DIR",
         "NIX_STATE_HOME",
+        "NIX_STORE",
         "NIX_STORE_DIR",
         "NIX_BUILD_SHELL",
         "NIX_SSHOPTS",
@@ -471,13 +476,21 @@ mod tests {
             "NIX_BUILD_CORES",
             "NIX_CFLAGS_COMPILE",
             "NIX_PATH",
-            "NIX_STORE",
             "PATH",
             "XDG_DATA_DIRS",
         ] {
             assert!(!is_steering(name), "{name}");
             assert!(!steers(name, "x"), "{name}");
         }
+    }
+
+    #[test]
+    fn only_another_nix_store_steers() {
+        assert!(!steers("NIX_STORE", "/nix/store"));
+        for value in ["", "/nix/store/", "/nix/store/../x", "/x"] {
+            assert!(steers("NIX_STORE", value), "{value}");
+        }
+        assert!(steers("NIX_STORE_DIR", "/nix/store"));
     }
 
     #[test]

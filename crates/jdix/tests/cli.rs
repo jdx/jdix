@@ -5204,7 +5204,7 @@ fn env_does_not_pass_on_apples_variables_before_trust() {
 }
 
 /// Variables that steer jdix, mise, Nix or Go, in the order reported.
-const STEERING: [&str; 113] = [
+const STEERING: [&str; 114] = [
     "AC_APPCIRCLE",
     "AGOLA_REPOSITORY_URL",
     "ALL_PROXY",
@@ -5282,6 +5282,7 @@ const STEERING: [&str; 113] = [
     "NIX_SSL_CERT_FILE",
     "NIX_STATE_DIR",
     "NIX_STATE_HOME",
+    "NIX_STORE",
     "NIX_STORE_DIR",
     "NIX_USER_CONF_FILES",
     "NODE",
