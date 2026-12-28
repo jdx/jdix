@@ -121,6 +121,8 @@ jdix run nixpkgs#jq -- '.version' package.json
 
 Everything after `--` is forwarded verbatim to the command or application.
 
+A package without `mainProgram` runs the program in `bin` that has the package's name. If there is none, such as in a library, `jdix run` says `the package has no program to run` and which file it expected. To start another program of the package, name it: `jdix x nixpkgs#ripgrep -- rg TODO`.
+
 ## OpenGL and Vulkan programs on Linux
 
 Outside NixOS, graphical programs from nixpkgs find no GPU driver, even if your system has one. They fail with messages such as `eglInitialize failed`, `couldn't find RGB GLX visual or fbconfig` or `ERROR_INCOMPATIBLE_DRIVER`. Add `--gpu` to give them Mesa:

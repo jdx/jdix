@@ -295,6 +295,8 @@ impl std::fmt::Display for Message<'_> {
             "flake.lock",
             "the new flake.lock",
             "a writable copy of more than 512 ",
+            "the package has no program to run: ",
+            "the package's program is a link to a missing file: ",
         ]) {
             ""
         } else if starts(&[
