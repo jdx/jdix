@@ -332,7 +332,7 @@ fn a_finished_result_is_not_used_against_no_build() {
 fn a_program_that_did_not_wait_keeps_its_files() {
     let Some(fx) = program() else { return };
     assert_success(&run(&fx, "local").output().unwrap());
-    let _held = hold(&fx);
+    let held = hold(&fx);
     let mut command = run(&fx, "local");
     command.args(["--", "wait"]);
     command.stdin(Stdio::piped()).stdout(Stdio::piped());
@@ -343,8 +343,13 @@ fn a_program_that_did_not_wait_keeps_its_files() {
     assert_eq!(line, "started\n");
     let mut gc = fx.shim();
     gc.args(["store", "gc"]);
-    #[cfg(debug_assertions)]
-    gc.env("JDIX_TEST_GC_WAITS", "0");
+    if cfg!(debug_assertions) {
+        gc.env("JDIX_TEST_GC_WAITS", "0");
+    } else {
+        // A released jdix waits a minute for the build, longer than this test may take.
+        // Without one, it collects at once, and has to keep the prefix all the same.
+        drop(held);
+    }
     assert_success(&gc.output().unwrap());
     let kept = prefixes(&fx);
     std::io::Write::write_all(&mut child.stdin.take().unwrap(), b"go\n").unwrap();
