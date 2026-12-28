@@ -345,7 +345,7 @@ pub fn enter(ctx: &Context, enter: Enter, argv: Option<Vec<OsString>>) -> Result
     }
     let mut script = captured.script_with(&cwd, hook);
     if !enter.ignore_environment {
-        script = certificates::bash(script);
+        script = certificates::bash(script, hook);
     }
     let prompt = prompt(ctx, &session.applied.borrow());
     let user_shell = std::env::var_os("SHELL")
@@ -569,7 +569,7 @@ pub fn print_dev_env(ctx: &Context, cmd: PrintDevEnv) -> Result<()> {
     } else {
         let cwd = std::env::current_dir()?;
         // Upstream ends the script with an empty line.
-        writeln!(out, "{}", certificates::bash(captured.script(&cwd)))?;
+        writeln!(out, "{}", certificates::bash(captured.script(&cwd), true))?;
     }
     Ok(())
 }
@@ -668,7 +668,7 @@ pub fn env(ctx: &Context, cmd: super::native::Env) -> Result<()> {
         };
         write!(out, "{certificates}")?;
     } else {
-        let script = certificates::bash(captured.script_with(&cwd, hook));
+        let script = certificates::bash(captured.script_with(&cwd, hook), hook);
         write!(out, "{script}")?;
     }
     Ok(())

@@ -636,11 +636,13 @@ contract in phase 1.
      If the caller has a `builtin` function of their own and `set -a` on, only POSIX mode can
      do that safely. Leaving it turns `inherit_errexit` on, and in a script turns
      `expand_aliases` off.
-- On macOS, jdix adds lines before step 1 and after step 7, which upstream doesn't have.
-  Where the script is loaded, they set `NIX_SSL_CERT_FILE` to macOS's own certificates if
-  nothing else chooses any, and take that back if the hook chose. The script names no file
-  that it doesn't check first, since direnv and others keep it. `--json` can't check, so it
-  has no such value.
+- On macOS, jdix adds lines before step 1, which upstream doesn't have. Where the script is
+  loaded, they set `NIX_SSL_CERT_FILE` to macOS's own certificates if nothing else chooses
+  any. The script names no file that it doesn't check first, since direnv and others keep
+  it. `--json` can't check, so it has no such value. With a hook, lines after step 7 take
+  the value back if the hook chose. They work whatever functions and aliases the hook
+  leaves, also one named `builtin`: then they use POSIX mode for a moment, with the effects
+  named in step 7. Without a hook nothing follows step 6, where the shell's functions exist.
 - Left out of the script but kept in `--json`: `HOME`, `NIX_BUILD_TOP`,
   `NIX_ENFORCE_PURITY`, `NIX_LOG_FD`, `TEMP`, `TEMPDIR`, `TERM`, `TMP`, `TMPDIR` and `TZ`.
 - Every occurrence of the shell's own output path in a value or function body is replaced

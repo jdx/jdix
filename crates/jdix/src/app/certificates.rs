@@ -74,36 +74,77 @@ pub fn complete(env: &mut BTreeMap<OsString, OsString>) {
     };
 }
 
-/// The Bash `script` of a dev shell, with what decides for the programs of its
-/// hook before it, and for those of the shell after it.
-pub fn bash(script: String) -> String {
+/// The Bash `script` of a dev shell, with the lines that decide before it. If it
+/// runs the shell's `hook`, lines after it take jdix's file back if the hook chose
+/// another. Without one, nothing may follow the script: it defines the shell's
+/// functions, and one of them could have the name of any command.
+pub fn bash(script: String, hook: bool) -> String {
     if !cfg!(target_os = "macos") {
         return script;
     }
-    around(&script, SYSTEM, &ELSEWHERE)
+    around(&script, hook, SYSTEM, &ELSEWHERE)
 }
 
-fn around(script: &str, system: &str, elsewhere: &[&str]) -> String {
+fn around(script: &str, hook: bool, system: &str, elsewhere: &[&str]) -> String {
+    let before = format!(
+        "if [[ ${{{NAME}-{system}}} == {system} ]]; then\nif {}; then\n{}\
+         elif [[ -n ${{{NAME}+x}} ]]; then\n{}fi\nfi\n",
+        unchosen(system, elsewhere),
+        special(
+            &format!("export {NAME}={system}"),
+            &format!("${{{NAME}-}} == {system}")
+        ),
+        remove(),
+    );
+    if !hook {
+        return before + script;
+    }
     let newline = if script.ends_with('\n') { "" } else { "\n" };
-    let chosen = chosen();
-    // The hook can have chosen or removed the variable, so this only takes back
-    // jdix's own. The status is that of the hook, as without these lines. The
-    // `&& :` keeps `set -e` from ending a shell that the hook didn't end.
+    // The hook can also have removed the variable, so this never sets it. The
+    // status is that of the hook, as without these lines, and the `&&` keeps
+    // `set -e` from ending a shell that the hook didn't end.
     format!(
-        "{}{script}{newline}nix_saved_status=$?\n\
-         if [[ -n {chosen} && ${{{NAME}-}} == {system} ]]; then \\builtin unset {NAME}; fi\n\
-         (\\builtin exit \"$nix_saved_status\") && :\n",
-        posix(system, elsewhere)
+        "{before}{script}{newline}nix_saved_status=$?\n\
+         if [[ -n {} && ${{{NAME}-}} == {system} ]]; then\n{}fi\n\
+         (POSIXLY_CORRECT=1; \\exit \"$nix_saved_status\") && [[ 1 ]]\n",
+        chosen(),
+        remove()
     )
 }
 
-/// The lines for zsh, after everything else.
+fn remove() -> String {
+    special(&format!("unset {NAME}"), &format!("-z ${{{NAME}+x}}"))
+}
+
+/// Bash code that runs `command`, one of the special builtins, whatever functions
+/// and aliases there are. If a function named `builtin` took the first attempt, `done` is
+/// false. POSIX mode finds special builtins before functions, but leaving it changes
+/// options of the shell, so it comes second.
+fn special(command: &str, done: &str) -> String {
+    format!(
+        "if [[ -o posix ]]; then\n\\{command}\nelse\n\\builtin {command} || [[ 1 ]]\n\
+         if ! [[ {done} ]]; then\nPOSIXLY_CORRECT=1\n\\{command}\n\\unset POSIXLY_CORRECT\nfi\nfi\n"
+    )
+}
+
+/// The lines for zsh, after everything else. No function of the shell is there.
 pub fn zsh() -> String {
     if cfg!(target_os = "macos") {
-        posix(SYSTEM, &ELSEWHERE)
+        zsh_with(SYSTEM, &ELSEWHERE)
     } else {
         String::new()
     }
+}
+
+fn zsh_with(system: &str, elsewhere: &[&str]) -> String {
+    // Both are reserved words, so no function of the caller replaces them, as one
+    // could with `unset`. No program gets the variable after the second.
+    format!(
+        "if [[ ${{{NAME}-{system}}} == {system} ]]; then\n\
+         if {}; then export {NAME}={system}\n\
+         elif [[ -n ${{{NAME}+x}} ]]; then typeset -g +x {NAME}; fi\nfi\n",
+        unchosen(system, elsewhere)
+    )
 }
 
 /// Not empty if one of [CHOSEN_BY] is set, also to nothing.
@@ -111,18 +152,14 @@ fn chosen() -> String {
     CHOSEN_BY.map(|name| format!("${{{name}+x}}")).concat()
 }
 
-/// [decide] for Bash and zsh.
-fn posix(system: &str, elsewhere: &[&str]) -> String {
+/// The condition of [Change::Set] for Bash and zsh.
+fn unchosen(system: &str, elsewhere: &[&str]) -> String {
     let none: String = elsewhere.iter().map(|p| format!(" && ! -e {p}")).collect();
-    format!(
-        "if [[ ${{{NAME}-{system}}} != {system} ]]; then :\n\
-         elif [[ -z {} && -e {system}{none} ]]; then \\builtin export {NAME}={system}\n\
-         else \\builtin unset {NAME}; fi\n",
-        chosen()
-    )
+    format!("[[ -z {} && -e {system}{none} ]]", chosen())
 }
 
-/// The lines for fish, after everything else.
+/// The lines for fish, after everything else. fish allows no function named like
+/// one of the commands in them.
 pub fn fish() -> String {
     if cfg!(target_os = "macos") {
         fish_with(SYSTEM, &ELSEWHERE)
@@ -199,6 +236,10 @@ mod tests {
         }
     }
 
+    /// Each does nothing, and says so with its status.
+    const FUNCTIONS: &str = ": () { return 9; }\nbuiltin () { return 9; }\n\
+        export () { return 9; }\nunset () { return 9; }\nexit () { return 9; }\n";
+
     /// Run `text` in `shell` as a caller with `env`, and return what a program
     /// gets then. None without that shell.
     fn load(shell: &str, text: &str, env: &[(&str, String)]) -> Option<String> {
@@ -250,8 +291,18 @@ mod tests {
                 let expected = expected.unwrap_or("none").replace('@', from);
                 let elsewhere = [elsewhere.as_str(), "/nonexistent/ca.crt"];
                 for (shell, text) in [
-                    ("bash", around("set -eu", from, &elsewhere)),
-                    ("zsh", format!("set -eu\n{}", posix(from, &elsewhere))),
+                    ("bash", around("set -eu", true, from, &elsewhere)),
+                    ("bash", around("set -eu", false, from, &elsewhere)),
+                    (
+                        "bash",
+                        format!("{FUNCTIONS}{}", around("", false, from, &elsewhere)),
+                    ),
+                    (
+                        "bash",
+                        format!("set -o posix\n{}", around("", true, from, &elsewhere)),
+                    ),
+                    ("zsh", format!("set -eu\n{}", zsh_with(from, &elsewhere))),
+                    ("zsh", format!("{FUNCTIONS}{}", zsh_with(from, &elsewhere))),
                     ("fish", fish_with(from, &elsewhere)),
                 ] {
                     if let Some(got) = load(shell, &text, &env) {
@@ -269,7 +320,7 @@ mod tests {
         let system = dir.path().join("cert.pem").display().to_string();
         std::fs::write(&system, "").unwrap();
         let after = |hook: &str| {
-            let text = around(hook, &system, &["/nonexistent/ca.crt"]);
+            let text = around(hook, true, &system, &["/nonexistent/ca.crt"]);
             load("bash", &text, &[]).unwrap()
         };
         assert_eq!(after("export() { false; }; unset() { false; }"), system);
@@ -283,7 +334,7 @@ mod tests {
         assert_eq!(after(both), "/b.pem");
         assert_eq!(after("(exit 3)\n"), system);
         let status = |hook: &str| {
-            let text = around(hook, &system, &[]) + "echo $?";
+            let text = around(hook, true, &system, &[]) + "echo $?";
             let out = Command::new("bash").arg("-c").arg(text).output().unwrap();
             String::from_utf8(out.stdout).unwrap()
         };
@@ -291,5 +342,42 @@ mod tests {
         assert_eq!(status("true"), "0\n");
         let ends = "set -e; [[ -f /nonexistent ]] && true";
         assert_eq!(status(ends), "1\n");
+    }
+
+    #[test]
+    fn no_function_or_alias_of_a_hook_changes_the_result() {
+        let _watchdog = crate::app::watchdog::Watchdog::start();
+        let dir = tempfile::tempdir().unwrap();
+        let system = dir.path().join("cert.pem").display().to_string();
+        std::fs::write(&system, "").unwrap();
+        let aliases = [":", "builtin", "export", "unset", "exit"]
+            .map(|name| format!("alias {name}='echo ALIAS'\n"))
+            .concat();
+        let aliases = format!("shopt -s expand_aliases\n{aliases}");
+        for names in [FUNCTIONS, &aliases] {
+            for (choice, expected) in [("", system.as_str()), ("SSL_CERT_FILE=/own.pem\n", "none")]
+            {
+                let hook =
+                    format!("{choice}{names}(\\return 3 2>/dev/null; /bin/sh -c 'exit 3')\n");
+                let print = "/bin/sh -c 'echo \"$1 ${NIX_SSL_CERT_FILE-none}\"' sh \"$?\"\n\
+                     [[ -o posix || -n ${POSIXLY_CORRECT+x} ]] && echo posix";
+                let text = around(&hook, true, &system, &[]) + print;
+                let mut command = Command::new("bash");
+                command.args(["--noprofile", "--norc", "-c", &text]);
+                for name in [NAME, FILE, DIR, "POSIXLY_CORRECT"] {
+                    command.env_remove(name);
+                }
+                let out = command.output().unwrap();
+                let said = String::from_utf8_lossy(&out.stdout);
+                assert_eq!(said, format!("3 {expected}\n"), "{text}\n{out:?}");
+            }
+        }
+    }
+
+    /// Then the shell's functions exist, and nobody agreed to run them.
+    #[test]
+    fn nothing_follows_a_script_without_a_hook() {
+        let script = "exit () { false; }\n";
+        assert!(around(script, false, SYSTEM, &ELSEWHERE).ends_with(&format!("fi\n{script}")));
     }
 }

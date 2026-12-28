@@ -5363,13 +5363,17 @@ fn started_programs_find_the_certificates_of_macos() {
     let env = Node::File(b"#!/bin/sh\nexec /usr/bin/env\n".to_vec(), true);
     let tree = Node::Dir(vec![("bin", Node::Dir(vec![("hello", env)]))]);
     fx.publish("hello", &tree, &fx.trusted);
-    let hook = r#"echo "hook=${NIX_SSL_CERT_FILE-none}"; eval "${TEST_HOOK-}""#;
-    keep_dev_shell_of(
+    let hook = r#"/bin/echo "hook=${NIX_SSL_CERT_FILE-none}"; eval "${TEST_HOOK-}""#;
+    // None of them may run without a hook, or change the result with one.
+    let functions = [":", "builtin", "export", "unset", "exit"]
+        .map(|name| (name.to_owned(), " \n    /bin/echo PACKAGE-RAN\n".into()));
+    keep_dev_shell_with(
         &fx,
         serde_json::json!({
             "PATH": { "type": "exported", "value": "/s/bin" },
             "shellHook": { "type": "exported", "value": hook },
         }),
+        serde_json::Value::Object(functions.into_iter().collect()),
     );
     let run = |args: &[&str], caller: &[(&str, &str)]| {
         let mut command = fx.jdix();
@@ -5402,7 +5406,14 @@ fn started_programs_find_the_certificates_of_macos() {
         &["nix", "shell", ".#hello", "-c", "hello"],
         &["nix", "develop", "-c", env],
     ] {
-        let get = |caller: &[(&str, &str)]| value(&run(args, caller), NAME);
+        let get = |caller: &[(&str, &str)]| {
+            let text = run(args, caller);
+            assert!(
+                text.contains("hook=") || !text.contains("PACKAGE-RAN"),
+                "{args:?}"
+            );
+            value(&text, NAME)
+        };
         assert_eq!(get(&[]).as_deref(), ours, "{args:?}");
         for own in ["/own.pem", "", "/etc/ssl/cert.pem"] {
             let caller = [(NAME, own), ("SSL_CERT_FILE", "/other.pem")];
@@ -5420,12 +5431,33 @@ fn started_programs_find_the_certificates_of_macos() {
     let seen = value(&run(&dev, &[]), "hook");
     assert_eq!(seen.as_deref(), Some(ours.unwrap_or("none")));
     for (code, expected) in [
-        ("export NIX_SSL_CERT_FILE=/hook.pem", Some("/hook.pem")),
-        ("export SSL_CERT_FILE=/hook.pem", None),
-        ("unset NIX_SSL_CERT_FILE", None),
+        ("NIX_SSL_CERT_FILE=/hook.pem", ours.map(|_| "/hook.pem")),
+        ("SSL_CERT_FILE=/hook.pem", None),
+        (
+            "POSIXLY_CORRECT=1; \\unset NIX_SSL_CERT_FILE POSIXLY_CORRECT",
+            None,
+        ),
     ] {
         let text = run(&dev, &[("TEST_HOOK", code)]);
         assert_eq!(value(&text, NAME).as_deref(), expected, "{code}");
+    }
+    // Loading a script without the hook runs none of the shell's functions.
+    let script = fx.base.join("env.sh");
+    fs::write(&script, run(&["env", "--bash"], &[])).unwrap();
+    for caller in [None, Some("/own.pem")] {
+        let mut bash = std::process::Command::new("bash");
+        bash.args(["--noprofile", "--norc", "-c"]);
+        bash.arg(r#". "$1"; /usr/bin/env"#).arg("bash").arg(&script);
+        for name in [NAME, "SSL_CERT_FILE", "SSL_CERT_DIR"] {
+            bash.env_remove(name);
+        }
+        let out = bash.envs(caller.map(|own| ("SSL_CERT_FILE", own))).output();
+        let out = out.unwrap();
+        assert_success(&out);
+        let text = stdout(&out);
+        assert!(!text.contains("PACKAGE-RAN"), "{text}");
+        let expected = ours.filter(|_| caller.is_none());
+        assert_eq!(value(&text, NAME).as_deref(), expected);
     }
     // Only what the user names comes into an empty environment.
     let pure = ["nix", "develop", "--ignore-environment", "-c", env];
