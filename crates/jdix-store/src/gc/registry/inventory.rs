@@ -42,6 +42,22 @@ fn read_record(path: &Path) -> io::Result<String> {
     Ok(read_private_record(path, HEADER + MAX_INFO)?.1)
 }
 
+fn check_live_local(registry: &Path, store: &Path, object: &Object) -> io::Result<()> {
+    let name = &object.store_path[metadata::PREFIX.len()..];
+    let meta = match store.join(name).symlink_metadata() {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    let Some(local) = super::local::current(registry, &object.store_path, &meta)? else {
+        return Ok(());
+    };
+    if identity(&local)? != identity(object)? {
+        return Err(invalid("conflicting local inventory metadata"));
+    }
+    Ok(())
+}
+
 // Return the directory of a matching proof so a durable claimant can
 // sync its name under the same lock before making the root permanent.
 pub(super) fn check_identity(registry: &Path, object: &Object) -> io::Result<Option<fs::File>> {
@@ -415,7 +431,9 @@ impl<'a> Recorder<'a> {
         let objects = selection.iter().map(|item| &item.object);
         self.registry.check_objects(objects.clone())?;
         for object in objects {
-            has_proof(&self.directory, self.client, object)?;
+            if !has_proof(&self.directory, self.client, object)? {
+                check_live_local(&self.parent, &self.registry.store, object)?;
+            }
             super::links::recorded(&self.registry.store, object)?;
         }
         Ok(())
@@ -461,6 +479,10 @@ impl<'a> Recorder<'a> {
         if publication.is_none() {
             self.registry.check_objects([object])?;
         }
+        // A live recorded local output commits to its identity, including its
+        // references. Never overwrite its retention edges with a conflicting
+        // first signed proof.
+        check_live_local(&self.parent, &self.registry.store, object)?;
         // A link record is a commitment too. Both are written
         // under this registry lock, so neither can contradict
         // the other.

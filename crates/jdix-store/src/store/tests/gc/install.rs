@@ -651,3 +651,121 @@ fn system_store_registry_installs_and_reclaims_verbatim_objects() {
         assert!(registry.objects(&cache.client).unwrap().is_empty());
     }
 }
+
+#[test]
+fn system_store_registry_rejects_signed_proof_omitting_local_references() {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            crate::system::TEST_SYSTEM_STORE.with(|slot| *slot.borrow_mut() = None);
+        }
+    }
+
+    let bytes = nar(&["(", "type", "regular", "contents", "data", ")"]);
+    let dep_cache = Cache::signed(DEP, "", &bytes, &bytes);
+    let dep_object = dep_cache
+        .client
+        .resolve(DEP, |key| Ok(dep_cache.fetch(key)))
+        .unwrap()
+        .remove(0);
+
+    // Same bytes at ROOT: signed cache omits DEP, while matching cache keeps DEP.
+    let omitting_cache = Cache::signed(ROOT, "", &bytes, &bytes);
+    let matching_cache = Cache::signed(ROOT, DEP, &bytes, &bytes);
+    let root_nar_hash = omitting_cache
+        .client
+        .resolve(ROOT, |key| Ok(omitting_cache.fetch(key)))
+        .unwrap()
+        .remove(0)
+        .nar_hash;
+
+    for concurrent in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let store = temp.path().join("store");
+        fs::DirBuilder::new().mode(0o700).create(&store).unwrap();
+        let store = std::path::absolute(&store).unwrap();
+        let _reset = Reset;
+        crate::system::TEST_SYSTEM_STORE.with(|slot| *slot.borrow_mut() = Some(store.clone()));
+
+        let registry = Registry::initialize(&store).unwrap();
+
+        // Install DEP via the registry so it is a signed object in the store.
+        drop(
+            registry
+                .install(&dep_cache.client, DEP, |key| Ok(dep_cache.fetch(key)))
+                .unwrap(),
+        );
+
+        // Import ROOT as a local build output with local reference R_local = {DEP}.
+        crate::store::import_verbatim(
+            &store,
+            || Ok(()),
+            ROOT,
+            (bytes.len() as u64, &root_nar_hash),
+            &[DEP.to_owned()],
+            &bytes[..],
+        )
+        .unwrap();
+
+        // Installing ROOT with a signed proof whose references omit DEP must fail
+        // closed rather than replacing the local record's retention edges.
+        let result = if concurrent {
+            registry.install_concurrent(&omitting_cache.client, ROOT, 4, |key| {
+                Ok(omitting_cache.fetch(key))
+            })
+        } else {
+            registry.install(&omitting_cache.client, ROOT, |key| {
+                Ok(omitting_cache.fetch(key))
+            })
+        };
+        let err = result.err().expect("conflicting signed proof must fail");
+        assert!(
+            err.to_string()
+                .contains("conflicting local inventory metadata"),
+            "{err}"
+        );
+
+        // With ROOT rooted by the build owner, GC must keep DEP as well.
+        let root_ref = Root {
+            kind: RootKind::Receipt,
+            store_path: ROOT,
+            nar_hash: &root_nar_hash,
+        };
+        for now in [100, 200] {
+            let reclaimed = registry
+                .reclaim(&dep_cache.client, now, 10, 10, || Ok(vec![root_ref]))
+                .unwrap();
+            assert_eq!(reclaimed.objects, 0);
+        }
+        assert!(store.join(DEP.strip_prefix(PREFIX).unwrap()).exists());
+        assert_eq!(registry.objects(&dep_cache.client).unwrap().len(), 2);
+
+        // A signed proof with the exact same references (including DEP) succeeds,
+        // and GC still retains DEP when ROOT is rooted.
+        let fetch_matching = |key: &str| {
+            Ok(if key.starts_with('1') {
+                dep_cache.fetch(key)
+            } else {
+                matching_cache.fetch(key)
+            })
+        };
+        let installed = if concurrent {
+            registry
+                .install_concurrent(&matching_cache.client, ROOT, 4, fetch_matching)
+                .unwrap()
+        } else {
+            registry
+                .install(&matching_cache.client, ROOT, fetch_matching)
+                .unwrap()
+        };
+        drop(installed);
+        assert_eq!(dep_object.store_path, DEP);
+        for now in [300, 400] {
+            let reclaimed = registry
+                .reclaim(&matching_cache.client, now, 10, 10, || Ok(vec![root_ref]))
+                .unwrap();
+            assert_eq!(reclaimed.objects, 0);
+        }
+        assert!(store.join(DEP.strip_prefix(PREFIX).unwrap()).exists());
+    }
+}
