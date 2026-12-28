@@ -22,7 +22,7 @@ const MAX_REST: usize = 1 << 20;
 pub(crate) struct Relay {
     ended: Option<PipeWriter>,
     signal: PipeReader,
-    threads: Vec<JoinHandle<()>>,
+    threads: Vec<JoinHandle<io::Result<()>>>,
 }
 
 impl Relay {
@@ -54,15 +54,19 @@ impl Relay {
             .name("jdix-output".into())
             // If `write` fails, this closes the pipe, and then the builder
             // can't print any more, as if it had the stream itself.
-            .spawn(move || drop(copy(reader, write, &ended)))?;
+            .spawn(move || copy(reader, write, &ended))?;
         self.threads.push(copy);
         Ok(writer)
     }
 
-    /// Like dropping this, but also wait for every other process that has a pipe open.
+    /// Like dropping this, but also wait for every other process that has a pipe open. That
+    /// goes in the order in which the pipes were made. Once one's `write` has failed, the
+    /// ones after it don't wait for other processes any more.
     pub(crate) fn finish(mut self) {
-        for thread in self.threads.drain(..) {
-            let _ = thread.join();
+        while !self.threads.is_empty() {
+            if !matches!(self.threads.remove(0).join(), Ok(Ok(()))) {
+                return;
+            }
         }
     }
 

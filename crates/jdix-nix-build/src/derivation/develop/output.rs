@@ -115,6 +115,8 @@ fn collect_up_to(max: usize, command: &mut Command, errors: Errors) -> io::Resul
     };
     let full = lock(&state).full;
     if waits && !full && ended.is_ok() {
+        // The rest of stdout can still be too much. It was made first, so that then ends
+        // the wait for stderr, too.
         relay.finish();
     } else {
         drop(relay);
@@ -188,6 +190,22 @@ mod tests {
         assert_eq!(
             (&*output.stdout, &*output.stderr),
             (&b"done\n"[..], &b"late\n"[..])
+        );
+    }
+
+    #[test]
+    fn too_much_after_the_command_ended_is_noticed() {
+        let started = Instant::now();
+        for errors in ["", "2>/dev/null"] {
+            let script = format!("(sleep 1; echo more; exec sleep 60) {errors} & exit 0");
+            assert!(sh(2, &script).is_err(), "{script}");
+        }
+        assert!(started.elapsed() < Duration::from_secs(30));
+        // What fits is all there, however late it comes.
+        let output = sh(10, "(sleep 1; echo late; echo error >&2) & echo done").unwrap();
+        assert_eq!(
+            (&*output.stdout, &*output.stderr),
+            (&b"done\nlate\n"[..], &b"error\n"[..])
         );
     }
 
