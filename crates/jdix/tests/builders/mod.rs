@@ -177,9 +177,13 @@ fn write_firmware(fx: &Fixture, script: &str, attrs: &str) -> bool {
 
 #[test]
 fn says_before_a_build_what_can_not_be_relocated() {
+    use std::os::unix::fs::PermissionsExt;
     const WARNING: &str = "jdix can't relocate firmware-";
-    let run = |script: &str, attrs: &str| {
+    let run_with = |script: &str, attrs: &str, prepare: &dyn Fn(&std::path::Path)| {
         let fx = Fixture::new();
+        fs::create_dir_all(&fx.root).unwrap();
+        fs::set_permissions(&fx.root, fs::Permissions::from_mode(0o700)).unwrap();
+        prepare(&fx.root);
         if !write_firmware(&fx, script, attrs) {
             return None;
         }
@@ -191,6 +195,7 @@ fn says_before_a_build_what_can_not_be_relocated() {
         }
         Some((out.status.success(), text))
     };
+    let run = |script: &str, attrs: &str| run_with(script, attrs, &|_| {});
     let firmware = r#"buildInputs = [ firmware ];"#;
     // It says so even if the build does not get far.
     let Some((built, text)) = run("exit 7", firmware) else {
@@ -210,4 +215,8 @@ fn says_before_a_build_what_can_not_be_relocated() {
     let tool = r#"nativeBuildInputs = [ firmware ];"#;
     let (built, text) = run("echo done > $out", tool).unwrap();
     assert!(built && !text.contains(WARNING), "{text}");
+    // It can work where files are shared. If nobody can tell, nothing is said.
+    let damage = |root: &std::path::Path| fs::write(root.join("jdixs"), "").unwrap();
+    let (built, text) = run_with("exit 7", firmware, &damage).unwrap();
+    assert!(!built && !text.contains(WARNING), "{text}");
 }

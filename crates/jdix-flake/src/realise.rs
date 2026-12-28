@@ -2895,8 +2895,22 @@ impl Session {
     /// refers to one, that would only show once everything is built. `prefix` is the
     /// one for the result.
     fn warn_unrelocatable(&self, plan: &ClosurePlan, closure: &FlakeClosure, prefix: &Path) {
-        let refused = |prefix: &Path| plan.unrelocatable_inputs(closure, prefix);
-        let mut found = match refused(prefix) {
+        let known = self.settings.cache_dir.join("unrelocatable.json");
+        let refused = |prefix: &Path| -> Result<_> {
+            Ok(plan.unrelocatable_inputs(closure, prefix, &known)?)
+        };
+        let found = refused(prefix).and_then(|mut found| {
+            // Shared ones have other names, with which it can work.
+            if !found.is_empty() && !self.self_contained {
+                let share = self.root.join(crate::share::DIR);
+                // As for the first prefix that shares something.
+                crate::fs::private_dir(&share)?;
+                let shared = refused(&share)?;
+                found.retain(|path, _| shared.contains_key(path));
+            }
+            Ok(found)
+        });
+        let found = match found {
             Ok(found) => found,
             Err(err) => {
                 self.report
@@ -2904,13 +2918,6 @@ impl Session {
                 return;
             }
         };
-        // Shared ones have other names, with which it can work.
-        if !found.is_empty()
-            && !self.self_contained
-            && let Ok(shared) = refused(&self.root.join(crate::share::DIR))
-        {
-            found.retain(|path, _| shared.contains_key(path));
-        }
         let Some((path, reason)) = found.first_key_value() else {
             return;
         };

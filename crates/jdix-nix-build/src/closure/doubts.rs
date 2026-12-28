@@ -5,8 +5,16 @@ use crate::derivation::STORE;
 use crate::derivation::store::relocation_trees;
 use jdix_nix_eval::verified::FlakeClosure;
 use serde_json::{Map, Value};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::io::{self, Read, Write};
 use std::path::Path;
+
+/// What was found for the last few sets of dependencies, the newest first.
+type Known = Vec<(String, BTreeMap<String, String>)>;
+const MAX_KNOWN: usize = 64;
+const MAX_KNOWN_BYTES: u64 = 1 << 20;
 
 /// Variables of nixpkgs' stdenv with what only runs or is read during the build, or what
 /// the outputs must not refer to. See the chapters "Specifying dependencies" and
@@ -52,12 +60,15 @@ impl ClosurePlan {
     /// looks at what the derivation has among its inputs for the host, such as
     /// `buildInputs`, and not at compilers and other tools.
     ///
-    /// This reads all of those objects and writes nothing. It is empty if nothing has to
-    /// be built.
+    /// This reads all of those objects. It is empty if nothing has to be built. `known`
+    /// is a file that keeps the results for the last sets of objects, so that only the
+    /// first build with one takes that time. It is made if its directory is there. One
+    /// that is damaged counts as missing, and any can be deleted.
     pub fn unrelocatable_inputs(
         &self,
         closure: &FlakeClosure,
         prefix: &Path,
+        known: &Path,
     ) -> Result<BTreeMap<String, String>, BuildError> {
         if self.system || self.shell_inputs.is_some() {
             return Ok(BTreeMap::new());
@@ -79,10 +90,21 @@ impl ClosurePlan {
         if wanted.is_empty() {
             return Ok(BTreeMap::new());
         }
+        // All that the result depends on. The names in a prefix are as long as it lets them.
+        let mut key = Sha256::new();
+        let version = (env!("CARGO_PKG_VERSION"), jdix_relocate::TRANSFORM_VERSION);
+        key.update(format!("{version:?} {}\n", prefix.as_os_str().len()));
+        for (path, object) in &wanted {
+            key.update(format!("{path} {}\n", object.nar_hash));
+        }
+        let key = hex::encode(key.finalize());
+        let mut results = read(known).unwrap_or_default();
+        if let Some((_, found)) = results.iter().find(|(set, _)| *set == key) {
+            return Ok(found.clone());
+        }
         let trees = relocation_trees(wanted.into_values());
         let refused = jdix_relocate::refused_trees(&trees, prefix)?;
-        Ok(refused
-            .into_iter()
+        let found: BTreeMap<_, _> = (refused.into_iter())
             .map(|(path, error)| {
                 // The object is named already, so say only which file of it is meant.
                 let mut reason = error.to_string();
@@ -94,8 +116,28 @@ impl ClosurePlan {
                 }
                 (path, reason)
             })
-            .collect())
+            .collect();
+        results.insert(0, (key, found.clone()));
+        results.truncate(MAX_KNOWN);
+        // Without it, the next build only looks again.
+        let _ = write(known, &results);
+        Ok(found)
     }
+}
+
+fn read(path: &Path) -> Option<Known> {
+    let mut text = Vec::new();
+    let file = fs::File::open(path).ok()?;
+    file.take(MAX_KNOWN_BYTES).read_to_end(&mut text).ok()?;
+    serde_json::from_slice(&text).ok()
+}
+
+fn write(path: &Path, known: &Known) -> io::Result<()> {
+    let dir = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    let mut file = tempfile::NamedTempFile::new_in(dir)?;
+    file.write_all(&serde_json::to_vec(known)?)?;
+    file.persist(path).map_err(|err| err.error)?;
+    Ok(())
 }
 
 /// The outputs of other derivations that the outputs of `root` probably refer to: what

@@ -25,8 +25,31 @@ fn cache(wanted: &[&str]) -> FakeCache {
 fn found(closure: &FlakeClosure, cache: &FakeCache) -> Vec<String> {
     let dirs = Dirs::new();
     let plan = dirs.plan_closure(closure, cache).unwrap();
-    let found = plan.unrelocatable_inputs(closure, &dirs.prefix).unwrap();
+    let known = tempfile::tempdir().unwrap();
+    let known = known.path().join("known");
+    let look = || {
+        plan.unrelocatable_inputs(closure, &dirs.prefix, &known)
+            .unwrap()
+    };
+    let found = look();
     assert_eq!(fs::read_dir(&dirs.prefix).unwrap().count(), 0);
+    // A result is kept if there was something to read. A damaged one is found again.
+    assert!(known.exists() || found.is_empty());
+    if known.exists() {
+        let text = fs::read_to_string(&known).unwrap();
+        fs::write(&known, text.replace("unsupported", "kept unsupported")).unwrap();
+        let kept = look();
+        assert_eq!(
+            kept.keys().collect::<Vec<_>>(),
+            found.keys().collect::<Vec<_>>()
+        );
+        assert!(kept.values().all(|reason| reason.contains("kept")));
+        for damaged in ["", "{}", "[[1]]"] {
+            fs::write(&known, damaged).unwrap();
+            assert_eq!(look(), found);
+            assert_eq!(fs::read_to_string(&known).unwrap(), text);
+        }
+    }
     for reason in found.values() {
         assert!(reason.contains("unsupported binary format"), "{reason}");
     }
