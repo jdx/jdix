@@ -888,6 +888,26 @@ impl DevShellPlan {
     /// may be empty. Setup runs in Bubblewrap as for [Self::capture_env],
     /// with only `inputs` mounted, read-only, at its own path.
     pub fn capture_env_reused(&self, inputs: &Path) -> Result<DevShellEnv, BuildError> {
+        self.capture_env_with(inputs, reuse::reused_inputs)
+    }
+
+    /// Like [Self::capture_env_reused], for an `inputs` that no later run can verify, which
+    /// that method refuses as `Unsupported`, such as where the host labels every new file.
+    /// It must be empty and receives a read-only relocation, which this doesn't check for
+    /// labels. Use the environment as long as `inputs` stays in place and unchanged, but
+    /// don't take the directory for another capture: empty it first.
+    pub fn capture_env_relocated(&self, inputs: &Path) -> Result<DevShellEnv, BuildError> {
+        self.capture_env_with(inputs, reuse::relocated_inputs)
+    }
+
+    fn capture_env_with(
+        &self,
+        inputs: &Path,
+        provide: impl FnOnce(
+            &StorePlan,
+            &Path,
+        ) -> Result<Vec<jdix_relocate::RelocatedObject>, BuildError>,
+    ) -> Result<DevShellEnv, BuildError> {
         use super::rewrite;
         use super::store::{private_dir, store_name};
 
@@ -909,7 +929,7 @@ impl DevShellPlan {
             return Err(Invalid("the reused inputs overlap a shell input".into()));
         }
         check_sandbox()?;
-        let objects = reuse::reused_inputs(plan, inputs)?;
+        let objects = provide(plan, inputs)?;
         let mut names = BTreeMap::new();
         for object in &objects {
             names.insert(
