@@ -22,6 +22,7 @@ mod clone;
 mod context;
 mod existing;
 mod fontconfig;
+pub(crate) mod racket;
 pub(crate) use existing::{Checks, Existing, check_host};
 #[cfg(test)]
 pub(crate) use existing::{HOST_REFUSES, LABELED, REFUSED_BY_HOST};
@@ -1061,13 +1062,14 @@ fn copy_node(
             renames.map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", input.display())))?;
         state.font_caches.renamed(&fonts);
         renames.extend(fonts);
+        let racket = racket::link(input, depth, paths, source);
         let copied = copy_directory(
             input,
             output,
             depth,
             names,
             state,
-            &renames,
+            (&renames, racket),
             |name, state| {
                 copy_node(
                     &input.join(name),
@@ -2241,7 +2243,7 @@ fn copy_directory(
     depth: usize,
     mut names: Vec<OsString>,
     state: &mut CopyState,
-    renames: &context::Renames,
+    (renames, racket): (&context::Renames, Option<racket::Link>),
     mut child: impl FnMut(&std::ffi::OsStr, &mut CopyState) -> io::Result<Copied>,
 ) -> io::Result<Copied> {
     if !renames.is_empty() {
@@ -2249,7 +2251,9 @@ fn copy_directory(
         names.sort_by(|a, b| copied_name(renames, a).cmp(copied_name(renames, b)));
     }
     if state.existing.as_ref().is_some_and(|there| !there.skipped) {
-        let compared = existing::names(output, names.iter().map(|name| copied_name(renames, name)));
+        let copied = names.iter().map(|name| copied_name(renames, name));
+        let added = racket.iter().map(|link| link.name().as_os_str());
+        let compared = existing::names(output, copied.chain(added));
         state.compared(compared)?;
     }
     let mut entries = Vec::with_capacity(names.len());
@@ -2302,6 +2306,11 @@ fn copy_directory(
         }
         entries.push((copied_name(renames, name).to_owned(), node));
         rest = tail;
+    }
+    if let Some(link) = racket {
+        let node = link.copy(output, state)?;
+        let at = entries.partition_point(|(name, _)| name < link.name());
+        entries.insert(at, (link.name().clone(), node));
     }
     #[cfg(target_os = "linux")]
     if (entries.iter()).any(|(_, node)| !matches!(node, Copied::Ready(_))) {

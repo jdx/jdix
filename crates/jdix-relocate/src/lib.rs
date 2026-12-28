@@ -1034,6 +1034,10 @@ fn copy_some(
             // All times first. A reused prefix is checked for its modes, not
             // for its times, and a clone has its final mode from the start.
             // The caches, which are no clones, don't until they are sealed.
+            for object in report.objects.iter().filter(|_| !paths.renames_store()) {
+                let copy = output.join(object.path.file_name().unwrap());
+                tree::racket::set_times(&copy, &object.source.store_path)?;
+            }
             if font_caches {
                 let time = tree::directory_time(paths);
                 for name in names() {

@@ -40,6 +40,7 @@ mod ocaml_archive;
 mod openssl_shim;
 mod phar;
 mod pycache;
+mod racket;
 mod rdb;
 mod sealed;
 mod shared;

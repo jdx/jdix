@@ -101,7 +101,9 @@ fn node(input: &Path, depth: usize, ctx: &ScanContext<'_>, found: &mut Unchanged
         let names = directory_names(input).ok()?;
         let mut digest = DirectoryDigest::new();
         let mut children = Vec::with_capacity(names.len());
-        let mut whole = plain && stored && meta.mode() & 0o7777 == 0o555;
+        // A copy that gets another entry is no clone.
+        let added = super::racket::link(input, depth, ctx.paths, ctx.source).is_some();
+        let mut whole = plain && stored && !added && meta.mode() & 0o7777 == 0o555;
         for name in &names {
             let path = input.join(name);
             let child = node(&path, depth + 1, ctx, found);

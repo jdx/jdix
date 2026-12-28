@@ -144,6 +144,14 @@ A `.pyc` file that records its source's modification time and size, instead of a
 - If relocation copied the source, the copy has a newer modification time. Python then ignores the cache and compiles the module in memory each time it starts.
 - If the source is unchanged and still has the store's modification time, Python loads the relocated cache.
 
+### Racket's compiled files
+
+`racket` and `racket-minimal` from nixpkgs keep compiled files in `lib/racket/compiled`, below the full path of their sources in `/nix/store`. Racket would not find them after relocation, and would compile the modules in memory at every start.
+
+- `jdix` adds a relative link there, from the new path to the old one. Nothing else in the package is added or renamed.
+- Everything in the copied package gets the modification time that it has in a Nix store, since Racket ignores a compiled file that is older than its source.
+- **Not covered:** a build on macOS that runs Racket. Its inputs keep the names that they have in the store, so Racket starts slowly there.
+
 ### Linked CPython caches
 
 A Python environment may symlink to the `.pyc` caches of another object, either as a whole `__pycache__` directory or file by file:
