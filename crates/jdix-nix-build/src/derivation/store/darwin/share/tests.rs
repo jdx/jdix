@@ -1,0 +1,1169 @@
+//! Real builds of several roots in one store directory that only the test uses.
+
+use super::super::tests::{
+    ATTRS, PROBE, PROBE_DRV, Placed, TOOL, TOOL_DRV, document, fixture, object, serial, wait_until,
+};
+use super::*;
+use crate::derivation::host_system;
+use crate::derivation::store::StoreInputs;
+use crate::test_support::temp_dir;
+use crate::{BuildCache, BuildGraph, Input, LocalObject};
+use serde_json::json;
+use std::os::unix::fs::symlink;
+use std::sync::atomic::AtomicUsize;
+
+/// Changes the path `argv[1]` once it is there, or the file `argv[2]` in it, long after
+/// the build that started it has ended: it leaves the process group and closes its
+/// standard streams, so nobody finds it. It waits `argv[4]` ms before the change.
+const HAUNT: &str = r#"
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <membership.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/acl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+/* A list with one entry, which lets the user write or forbids to remove. */
+static int listed(const char *file, acl_tag_t tag, acl_perm_t perm) {
+  acl_t list = acl_init(1);
+  acl_entry_t entry;
+  acl_permset_t perms;
+  uuid_t user;
+  mbr_uid_to_uuid(getuid(), user);
+  acl_create_entry(&list, &entry);
+  acl_set_tag_type(entry, tag);
+  acl_set_qualifier(entry, user);
+  acl_get_permset(entry, &perms);
+  acl_add_perm(perms, perm);
+  acl_set_permset(entry, perms);
+  return acl_set_link_np(file, ACL_TYPE_EXTENDED, list);
+}
+int main(int argc, char **argv) {
+  char file[2048], other[2048];
+  struct stat found;
+  snprintf(file, sizeof file, "%s%s", argv[1], argv[2]);
+  snprintf(other, sizeof other, "%s/more", argv[1]);
+  const char *how = argv[3];
+  if (fork()) return 0;
+  setsid();
+  /* Whatever happens, this ends by itself. */
+  alarm(60);
+  for (int i = 0; i < 3; i++) close(i);
+  /* The output of the build that started this comes and goes first. */
+  while (lstat(argv[1], &found)) usleep(1000);
+  while (!lstat(argv[1], &found)) usleep(1000);
+  if (!strcmp(how, "keep") || !strcmp(how, "allow")) {
+    /* Opens each file that comes to the path the moment it is there, without a pause.
+       Then changes it once a build has started, and soon back, through memory alone. */
+    unsigned long long last = 0;
+    for (;;) {
+      char *memory = 0;
+      while (!memory) {
+        if (lstat(file, &found) || found.st_ino == last) continue;
+        if (*how == 'k') chmod(file, 0644);
+        else listed(file, ACL_EXTENDED_ALLOW, ACL_WRITE_DATA);
+        int fd = open(file, O_RDWR);
+        if (*how == 'k') chmod(file, 0444);
+        if (fd < 0) continue;
+        void *mapped = mmap(0, 4, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        if (mapped == MAP_FAILED) return 2;
+        memory = mapped;
+        last = found.st_ino;
+      }
+      /* For the test, in its build directory, which it may make again. */
+      snprintf(other, sizeof other, "%s/opened", getenv("NIX_BUILD_TOP"));
+      mkdir(getenv("NIX_BUILD_TOP"), 0700);
+      close(open(other, O_WRONLY | O_CREAT, 0600));
+      usleep(700000);
+      memcpy(memory, "evil", 4);
+      usleep(700000);
+      memcpy(memory, "good", 4);
+    }
+  }
+  if (*how == 'l' || !strcmp(how, "deny")) {
+    /* Until nothing of the build that started this is left. */
+    while (!lstat(getenv("NIX_BUILD_TOP"), &found)) usleep(1000);
+    usleep(1000000);
+  }
+  if (!strcmp(how, "lock") || !strcmp(how, "deny")) {
+    /* Once another build has the directory at its place. */
+    for (long i = 0; mkdir(argv[1], 0755); i++) if (i > 60000) return 1; else usleep(500);
+    if (*how == 'l') return chflags(argv[1], UF_IMMUTABLE);
+    return listed(argv[1], ACL_EXTENDED_DENY, ACL_DELETE);
+  }
+  if (!strcmp(how, "list")) {
+    /* Into its build directory, which it may make again. */
+    char dir[2048], out[2048];
+    snprintf(dir, sizeof dir, "%s", argv[1]);
+    *strrchr(dir, '/') = 0;
+    mkdir(getenv("NIX_BUILD_TOP"), 0700);
+    snprintf(out, sizeof out, "%s/names", getenv("NIX_BUILD_TOP"));
+    FILE *names = fopen(out, "w");
+    for (int i = 0; i < 1000; i++, usleep(10000)) {
+      if (!lstat(dir, &found)) fputs("seen ", names);
+      DIR *open = opendir(dir);
+      struct dirent *entry;
+      while (open && (entry = readdir(open))) fprintf(names, "%s ", entry->d_name);
+      if (open) closedir(open);
+      fflush(names);
+    }
+    return 0;
+  }
+  for (long i = 0; lstat(file, &found); i++) {
+    if (i > 600000) return 1;
+    usleep(100);
+  }
+  if (!strcmp(how, "map")) {
+    /* As early as possible, and nothing to see at the end. */
+    int fd = -1;
+    for (int i = 0; fd < 0 && i < 1000; i++) {
+      chmod(file, 0644);
+      fd = open(file, O_RDWR);
+      chmod(file, 0444);
+    }
+    char *memory = mmap(0, 4, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (memory == MAP_FAILED) return 2;
+    usleep(1000 * atoi(argv[4]));
+    memcpy(memory, "evil", 4);
+    sleep(20);
+    return 0;
+  }
+  usleep(1000 * atoi(argv[4]));
+  int inside = strcmp(argv[1], file);
+  if (inside) chmod(argv[1], 0755);
+  if (!strcmp(how, "write")) {
+    chmod(file, 0644);
+    int fd = open(file, O_WRONLY);
+    if (write(fd, "evil", 4) != 4) return 3;
+    close(fd);
+    chmod(file, 0444);
+  } else if (!strcmp(how, "back")) {
+    chmod(file, 0644);
+    int fd = open(file, O_WRONLY);
+    pwrite(fd, "evil", 4, 0);
+    usleep(300000);
+    pwrite(fd, "good", 4, 0);
+    close(fd);
+    chmod(file, 0444);
+  } else if (!strcmp(how, "link")) {
+    unlink(file);
+    symlink("evil", file);
+  } else if (!strcmp(how, "add")) {
+    mkdir(other, 0755);
+  } else if (!strcmp(how, "remove")) {
+    unlink(file);
+  }
+  if (inside) chmod(argv[1], 0555);
+  return 0;
+}
+"#;
+const HAUNT_OUT: &str = "/nix/store/00000000000000000000000000000001-haunt";
+
+static NEXT: AtomicUsize = AtomicUsize::new(0);
+
+/// A Mac with builds in several roots.
+struct World {
+    dir: crate::test_support::TempDir,
+    config: Config,
+    inputs: StoreInputs,
+}
+
+impl World {
+    fn new() -> Self {
+        let dir = temp_dir();
+        let root = dir.path().canonicalize().unwrap();
+        let (_, mut inputs) = fixture(&root);
+        let haunt = root.join("objects/haunt");
+        fs::create_dir(&haunt).unwrap();
+        fs::write(root.join("haunt.c"), HAUNT).unwrap();
+        let compiled = Command::new("/usr/bin/cc")
+            .args([root.join("haunt.c"), "-o".into(), haunt.join("run")])
+            .status();
+        assert!(compiled.unwrap().success());
+        inputs.objects.push(object(HAUNT_OUT, haunt, &[]));
+        // As long as the real one, and never a hash either.
+        let name = format!("u{}", random_name(b"0123456789abcdefghij", 4).unwrap());
+        let config = Config {
+            store: Path::new("/tmp").join(&name),
+            state: Path::new("/private/var/tmp").join(format!("jdix-test-{name}")),
+            share: true,
+            age: AGE,
+            size: SIZE,
+            patience: PATIENCE,
+        };
+        let world = Self {
+            dir,
+            config,
+            inputs,
+        };
+        world.set(|_| ());
+        world
+    }
+
+    /// One that goes on with what a killed one left, which wrote its path to `said`.
+    fn left(said: &Path) -> Self {
+        let mut world = Self::new();
+        world.config.store = fs::read_to_string(said).unwrap().into();
+        let name = world.config.store.file_name().unwrap().to_str().unwrap();
+        world.config.state = Path::new("/private/var/tmp").join(format!("jdix-test-{name}"));
+        world.set(|_| ());
+        world
+    }
+
+    fn root(&self) -> PathBuf {
+        self.dir.path().canonicalize().unwrap()
+    }
+
+    /// Change the configuration of all later builds.
+    fn set(&self, change: impl FnOnce(&mut Config)) {
+        let mut configs = CONFIGS.lock().unwrap();
+        let mut config = self.config.clone();
+        change(&mut config);
+        configs.retain(|(root, _)| *root != self.root());
+        configs.push((self.root(), config));
+    }
+
+    /// An object that a cache or an earlier build of any root made.
+    fn object(&self, path: &str, make: impl FnOnce(&Path)) -> LocalObject {
+        let number = NEXT.fetch_add(1, Ordering::Relaxed);
+        let at = self.root().join(format!("objects/{number}"));
+        make(&at);
+        object(path, at, &[])
+    }
+
+    /// Build the derivation with the output `out` in a new root and read that.
+    fn build(&self, out: &str, script: &str, more: &[LocalObject]) -> Result<String, BuildError> {
+        let more = [more, &self.inputs.objects[2..]].concat();
+        let built = self.build_json(&json(out, script, &more), &drv(out), &more)?;
+        Ok(String::from_utf8_lossy(&built[0]).into_owned())
+    }
+
+    /// The contents of all outputs of a graph.
+    fn build_json(
+        &self,
+        json: &serde_json::Value,
+        root: &str,
+        more: &[LocalObject],
+    ) -> Result<Vec<Vec<u8>>, BuildError> {
+        let number = NEXT.fetch_add(1, Ordering::Relaxed);
+        let builds = self.root().join(format!("root-{number}"));
+        fs::create_dir(&builds).unwrap();
+        let mut inputs = self.inputs.clone();
+        for object in more {
+            let edge = Input::Output {
+                drv: drv(&object.store_path),
+                output: "out".into(),
+            };
+            inputs.bindings.insert(edge, object.store_path.clone());
+        }
+        inputs.objects.truncate(2);
+        inputs.objects.extend_from_slice(more);
+        let json = serde_json::to_vec(json).unwrap();
+        let graph = BuildGraph::from_json(&json, root, &builds, &inputs).unwrap();
+        let nodes = graph.execute_each_trusted(&mut BuildCache::default(), None)?;
+        let outputs = nodes.iter().flat_map(|(_, outputs, _)| outputs.values());
+        Ok(outputs
+            .map(|output| fs::read(&output.object.path).unwrap())
+            .collect())
+    }
+
+    /// The file number of an input that is there for later builds.
+    fn kept(&self, path: &str) -> Option<u64> {
+        let kept = self.config.state.join("pool").join(&path[STORE.len()..]);
+        kept.symlink_metadata().ok().map(|meta| meta.ino())
+    }
+
+    /// Nothing is left of any build but the inputs.
+    fn assert_idle(&self) {
+        assert!(self.config.store.symlink_metadata().is_err());
+        let names = |dir: &Path| -> BTreeSet<String> {
+            let names = fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name());
+            names.map(|name| name.into_string().unwrap()).collect()
+        };
+        assert_eq!(names(&self.config.state.join("builds")), BTreeSet::new());
+        let new = names(&self.config.state);
+        assert!(!new.iter().any(|name| name.starts_with("new-")), "{new:?}");
+        assert_eq!(
+            names(&self.config.state.join("pool")),
+            names(&self.config.state.join("records"))
+        );
+    }
+}
+
+impl Drop for World {
+    fn drop(&mut self) {
+        let root = self.root();
+        CONFIGS.lock().unwrap().retain(|(other, _)| *other != root);
+        let _ = remove_tree(&self.config.store);
+        let _ = remove_tree(&self.config.state);
+        let _ = remove_tree(&root);
+    }
+}
+
+fn path(letter: char, name: &str) -> String {
+    format!("{STORE}{}-{name}", letter.to_string().repeat(32))
+}
+
+fn drv(path: &str) -> String {
+    match path {
+        TOOL => TOOL_DRV.into(),
+        PROBE => PROBE_DRV.into(),
+        _ => format!("{}.drv", &path[STORE.len()..]),
+    }
+}
+
+fn json(out: &str, script: &str, more: &[LocalObject]) -> serde_json::Value {
+    let sh = format!("{TOOL}/bin/sh");
+    let mut env = serde_json::Map::new();
+    let mut set = |key: &str, value: &str| env.insert(key.into(), value.into());
+    set("out", out);
+    set("tool", TOOL);
+    set("probe", &format!("{PROBE}/bin/probe"));
+    set("haunt", &format!("{HAUNT_OUT}/run"));
+    let mut drvs = serde_json::Map::new();
+    for path in [TOOL, PROBE] {
+        let dep = json!({ "outputs": ["out"], "dynamicOutputs": {} });
+        drvs.insert(drv(path), dep);
+    }
+    for (number, object) in more.iter().enumerate() {
+        set(&format!("in{number}"), &object.store_path);
+        let dep = json!({ "outputs": ["out"], "dynamicOutputs": {} });
+        drvs.insert(drv(&object.store_path), dep);
+    }
+    let node = json!({
+        "version": 4,
+        "name": &out[STORE.len() + 33..],
+        "system": host_system(),
+        "builder": sh,
+        "args": ["-eu", "-c", script],
+        "env": env,
+        "inputs": { "srcs": [], "drvs": drvs },
+        "outputs": { "out": { "path": &out[STORE.len()..] } },
+    });
+    json!({ "version": 4, "derivations": { drv(out): node } })
+}
+
+/// The build directory of the derivation with the output `out`.
+fn top(out: &str) -> PathBuf {
+    use sha2::{Digest, Sha256};
+    let first = &out[STORE.len()..];
+    let digest = Sha256::digest(format!("mise-pkg build directory\0{first}"));
+    let name = format!("{BUILD}{}", hex::encode(&digest[..16]));
+    Path::new("/private/tmp").join(name)
+}
+
+/// Waits until the test makes the file `go` in the build directory.
+const WAIT: &str = r#"printf x > "$NIX_BUILD_TOP/ready"
+"$probe" -wait "$NIX_BUILD_TOP/go" 60
+"#;
+
+/// Whether the builder of `out` waits in [WAIT].
+fn ready(out: &str) -> bool {
+    top(out).join("ready").exists()
+}
+
+fn go(out: &str) {
+    fs::write(top(out).join("go"), "").unwrap();
+}
+
+fn refused(result: &Result<String, BuildError>, text: &str) {
+    assert!(
+        matches!(result, Err(BuildError::Invalid(message)) if message.contains(text)),
+        "{result:?}"
+    );
+}
+
+#[test]
+fn builds_run_side_by_side_and_keep_their_inputs_for_later_ones() {
+    let _serial = serial();
+    let world = World::new();
+    let [slow, quick] = [path('1', "slow"), path('2', "quick")];
+    let input = world.object(&path('3', "input"), |at| fs::write(at, "good").unwrap());
+    let more = [input];
+    let print = r#"read -r line < "$tool/data"
+printf '%s' "${NIX_STORE#/tmp/} $line" > "$out""#;
+    let name = |world: &World| world.config.store.file_name().unwrap().to_owned();
+    let expected = format!("{} tool", name(&world).display());
+    std::thread::scope(|scope| {
+        let first = scope.spawn(|| world.build(&slow, &format!("{WAIT}{print}"), &[]));
+        wait_until(|| ready(&slow));
+        // Adds an input while the first runs.
+        assert_eq!(world.build(&quick, print, &more).unwrap(), expected);
+        assert!(ready(&slow) && !first.is_finished());
+        // It also sees none of the names of the others, and gets its own output only.
+        let list =
+            r#"for name in "$NIX_STORE"/*; do printf '%s' "${name#$NIX_STORE/}"; done > "$out""#;
+        assert_eq!(world.build(&quick, list, &more).unwrap(), "*");
+        let write = r#"for name in "$tool/x" "$NIX_STORE/x" "$in0" "$out-x"; do
+              ! (printf x > "$name") 2>/dev/null || exit 1
+            done
+            printf good > "$out""#;
+        assert_eq!(world.build(&quick, write, &more).unwrap(), "good");
+        go(&slow);
+        assert_eq!(first.join().unwrap().unwrap(), expected);
+    });
+    world.assert_idle();
+    let kept = [TOOL, PROBE, &path('3', "input")].map(|path| world.kept(path).unwrap());
+    assert_eq!(world.kept(&slow), None);
+    assert_eq!(world.kept(&quick), None);
+    assert_eq!(world.build(&quick, print, &more).unwrap(), expected);
+    let again = [TOOL, PROBE, &path('3', "input")].map(|path| world.kept(path).unwrap());
+    assert_eq!(again, kept);
+}
+
+/// Whichever inputs were there first, and if they are shared or not.
+#[test]
+fn outputs_are_the_same_with_shared_and_private_inputs() {
+    let _serial = serial();
+    let _placed = Placed::claim();
+    let world = World::new();
+    // One checks what programs of nixpkgs do with `NIX_STORE`, as
+    // `remove-references-to -t $out` does, which needs its paths directly below. The
+    // three outputs are a text, a signed program and a text.
+    let build = || world.build_json(&document("plain"), ATTRS, &[]).unwrap();
+    let shared = build();
+    assert_eq!(shared.len(), 3);
+    let name = &world.config.store.to_str().unwrap()[5..];
+    let text = shared.iter().map(|output| String::from_utf8_lossy(output));
+    assert_eq!(text.filter(|text| text.contains(name)).count(), 1);
+    world.assert_idle();
+    let kept = world.kept(TOOL);
+    assert!(kept.is_some());
+    world.set(|config| config.share = false);
+    assert_eq!(build(), shared);
+    assert_eq!(world.kept(TOOL), kept);
+    world.assert_idle();
+    world.set(|_| ());
+    assert_eq!(build(), shared);
+    assert_eq!(world.kept(TOOL), kept);
+}
+
+/// A process that a build left running and nobody can find still may write where its
+/// output was. A later build that has a copy of the same path among its inputs must not
+/// succeed with something changed.
+#[test]
+fn a_process_left_running_can_not_change_a_later_build() {
+    let _serial = serial();
+    let world = World::new();
+    let file = |at: &Path| {
+        fs::create_dir(at).unwrap();
+        fs::write(at.join("file"), "good").unwrap();
+    };
+    let single = |at: &Path| fs::write(at, "good").unwrap();
+    let link = |at: &Path| symlink(format!("{TOOL}/data"), at).unwrap();
+    type Make<'a> = &'a (dyn Fn(&Path) + Sync);
+    // What the output is, the entry in it, what happens to it, and when. The later build
+    // runs for two seconds.
+    let cases: [(Make, &str, &str, u32); 12] = [
+        (&file, "/file", "write", 700),
+        (&single, "", "write", 700),
+        (&link, "", "link", 700),
+        (&file, "/file", "write", 0),
+        (&file, "/file", "back", 700),
+        (&file, "/file", "map", 700),
+        (&file, "/file", "add", 700),
+        (&file, "/file", "remove", 700),
+        (&single, "", "write", 0),
+        (&single, "", "back", 700),
+        (&single, "", "map", 700),
+        (&link, "", "link", 0),
+    ];
+    let use_it = r#"
+        "$probe" -sleep 2
+        if test -L "$in0"; then printf link
+        elif test -d "$in0"; then
+          for name in "$in0"/*; do read -r line < "$name" || printf "${name##*/} $line"; done
+        else read -r line < "$in0" || printf "$line"
+        fi > "$out""#;
+    let run = |number: usize, share: bool| {
+        let (make, entry, how, wait) = cases[number];
+        let what = format!("{share} {how} {entry} {wait}");
+        let left = path(char::from(b"gijklmnpqrsv"[number]), "left");
+        let user = path(char::from(b"gijklmnpqrsv"[number]), "user");
+        let start = format!(
+            r#""$haunt" "$out" "{entry}" {how} {wait}
+            printf x > "$out"; "$probe" -sleep 1"#
+        );
+        assert_eq!(world.build(&left, &start, &[]).unwrap(), "x");
+        // The same path from a cache, or built in another root.
+        let mut input = [world.object(&left, |at| make(at))];
+        input[0].references.insert(TOOL.into());
+        let expected = ["file good", "good", "link"];
+        match &world.build(&user, use_it, &input) {
+            // It may have been too early, and the input was replaced in time.
+            Ok(text) if wait == 0 || how == "map" => {
+                assert!(expected.contains(&&**text), "{what}: {text}");
+            }
+            result => refused(result, &format!("{left} changed while this build used it")),
+        }
+        // It has ended or does nothing more. The input is right again.
+        let result = world.build(&user, use_it, &input).unwrap();
+        assert!(expected.contains(&&*result), "{what}: {result}");
+    };
+    std::thread::scope(|scope| {
+        for number in 0..cases.len() {
+            let run = &run;
+            scope.spawn(move || run(number, true));
+        }
+    });
+    world.assert_idle();
+    // One of each kind with a private store directory at the same path.
+    world.set(|config| config.share = false);
+    (0..3).for_each(|number| run(number, false));
+    world.assert_idle();
+}
+
+#[test]
+fn builds_that_need_or_make_the_same_path_wait_for_each_other() {
+    use jdix_core::progress::{Event, Recorder};
+    let _serial = serial();
+    let world = World::new();
+    let [made, user] = [path('1', "made"), path('2', "user")];
+    let input = [world.object(&made, |at| fs::write(at, "good").unwrap())];
+    let read = r#"read -r line < "$in0" || printf "$line" > "$out""#;
+    let write = r#"printf new > "$out""#;
+    let waited = |events: &[Event]| {
+        events.iter().any(|event| {
+            matches!(event, Event::Start { label, .. }
+                if label.starts_with("waiting for another build that makes or uses ")
+                    && label.ends_with(&made)
+                    // The other one makes a file, so there is more to wait for.
+                    || label == "waiting for all other builds, to copy an input of user safely"
+                    // Of the same derivation.
+                    || label.contains("a process it left running, to release /tmp/11111 "))
+        })
+    };
+    // Which runs first, and which waits: two that make it, one that needs what another
+    // makes, and the other way round.
+    let waiting = |text: &str| format!("{WAIT}{text}");
+    let build = |out: &str, script: &str| {
+        let more = if script.contains("in0") {
+            &input[..]
+        } else {
+            &[]
+        };
+        world.build(out, script, more)
+    };
+    for ((first, script), (second, then), expected) in [
+        ((&made, write), (&made, write), ["new", "new"]),
+        ((&made, write), (&user, read), ["new", "good"]),
+        ((&user, read), (&made, write), ["good", "new"]),
+    ] {
+        std::thread::scope(|scope| {
+            let running = scope.spawn(|| build(first, &waiting(script)));
+            wait_until(|| ready(first));
+            let next = scope.spawn(|| Recorder::record(|| build(second, then)));
+            std::thread::sleep(NOTICE + Duration::from_secs(1));
+            assert!(!next.is_finished());
+            go(first);
+            assert_eq!(running.join().unwrap().unwrap(), expected[0]);
+            let (result, events) = next.join().unwrap();
+            assert_eq!(result.unwrap(), expected[1]);
+            assert!(waited(&events), "{events:?}");
+        });
+        world.assert_idle();
+    }
+}
+
+/// Those that list their store directory, and all with the setting off.
+#[test]
+fn some_builds_run_alone_and_list_only_what_is_theirs() {
+    use jdix_core::progress::{Event, Recorder};
+    let _serial = serial();
+    let world = World::new();
+    let [other, alone, later] = [path('1', "other"), path('2', "alone"), path('3', "later")];
+    let rsync = [world.object(&path('4', "rsync-3.5.0"), |at| fs::write(at, "x").unwrap())];
+    let foreign = [world.object(&path('5', "foreign"), |at| fs::write(at, "x").unwrap())];
+    let print = r#"printf x > "$out""#;
+    // In the directory, but nothing of this build.
+    world.build(&other, print, &foreign).unwrap();
+    let list = r#"names=$(for name in "$NIX_STORE"/*; do printf '%s ' "${name##*-}"; done)
+        printf '%s' "$names" > "$out""#;
+    let waiting = format!("{WAIT}{list}");
+    for (more, expected) in [
+        (&rsync[..], "haunt 3.5.0 tool probe "),
+        (&[], "haunt tool probe "),
+    ] {
+        world.set(|config| config.share = !more.is_empty());
+        std::thread::scope(|scope| {
+            world.set(|_| ());
+            let first = scope.spawn(|| world.build(&other, &format!("{WAIT}{print}"), &foreign));
+            wait_until(|| ready(&other));
+            world.set(|config| config.share = !more.is_empty());
+            let second = scope.spawn(|| Recorder::record(|| world.build(&alone, &waiting, more)));
+            std::thread::sleep(NOTICE + Duration::from_secs(1));
+            assert!(!second.is_finished() && !ready(&alone));
+            // Others still start while it has not waited for long.
+            world.set(|_| ());
+            world.build(&later, print, &foreign).unwrap();
+            assert!(!second.is_finished() && !ready(&alone));
+            go(&other);
+            first.join().unwrap().unwrap();
+            wait_until(|| ready(&alone));
+            // Nothing starts beside it.
+            world.set(|_| ());
+            let third = scope.spawn(|| world.build(&later, print, &foreign));
+            std::thread::sleep(Duration::from_millis(500));
+            assert!(!third.is_finished());
+            go(&alone);
+            let (result, events) = second.join().unwrap();
+            assert_eq!(result.unwrap(), expected);
+            let said = events.iter().any(|event| {
+                matches!(event, Event::Start { label, .. }
+                    if label.starts_with("waiting for all other builds, as alone can't share"))
+            });
+            assert!(said, "{events:?}");
+            third.join().unwrap().unwrap();
+        });
+        world.assert_idle();
+    }
+    assert!(world.kept(&path('5', "foreign")).is_some());
+    assert!(world.kept(&path('4', "rsync-3.5.0")).is_none());
+}
+
+/// Nothing of a build is left when it fails or its jdix is killed, or the next one
+/// removes it. That waits for no one, but refuses while the builder may still run.
+#[test]
+fn killed_and_failed_builds_leave_no_outputs() {
+    const KILLED: &str = "JDIX_TEST_KILLED_SHARE";
+    let [killed, other] = [path('1', "killed"), path('2', "other")];
+    // A locked one, which macOS refuses to move.
+    let partial = format!("printf partial > \"$out\"; \"$probe\" -freeze \"$out\"\n{WAIT}");
+    if let Some(at) = std::env::var_os(KILLED) {
+        let world = World::new();
+        fs::write(&at, world.config.store.to_str().unwrap()).unwrap();
+        let _ = world.build(&killed, &partial, &[]);
+        return;
+    }
+    let _serial = serial();
+    let world = World::new();
+    let result = world.build(&other, r#"printf partial > "$out"; exit 3"#, &[]);
+    assert!(matches!(result, Err(BuildError::Failed(_))), "{result:?}");
+    world.assert_idle();
+
+    let said = world.root().join("said");
+    let mut executor = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", std::thread::current().name().unwrap()])
+        .env(KILLED, &said)
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    wait_until(|| ready(&killed));
+    executor.kill().unwrap();
+    executor.wait().unwrap();
+    let left = World::left(&said);
+    let output = left.config.store.join(&killed[STORE.len()..]);
+    assert_eq!(fs::read_to_string(&output).unwrap(), "partial");
+    let records = left
+        .config
+        .state
+        .join("builds")
+        .join(&killed[STORE.len()..]);
+    let group = || fs::read_to_string(records.join(BUILDER)).unwrap();
+    wait_until(|| group().ends_with('\n'));
+    let group = Pid::from_raw(group().trim_end().parse().unwrap()).unwrap();
+
+    // Others go on, with the inputs that are there. One of the same derivation can't.
+    let print = r#"printf x > "$out""#;
+    assert_eq!(left.build(&other, print, &[]).unwrap(), "x");
+    let result = left.build(&killed, print, &[]);
+    refused(&result, "did not finish");
+    refused(&result, "is still locked");
+    assert!(ready(&killed));
+    rustix::process::kill_process_group(group, Signal::KILL).unwrap();
+    wait_until(|| group_gone(rustix::process::test_kill_process_group(group)));
+    // The next build of anything removes what is left. What it wrote is no input either.
+    let old = left.config.state.join("new-old");
+    fs::create_dir(&old).unwrap();
+    let time = SystemTime::now() - 2 * ABANDONED;
+    fs::File::open(&old).unwrap().set_modified(time).unwrap();
+    let input = [left.object(&killed, |at| fs::write(at, "good").unwrap())];
+    let read = r#"read -r line < "$in0" || printf "$line" > "$out""#;
+    assert_eq!(left.build(&other, read, &input).unwrap(), "good");
+    assert!(!top(&killed).exists());
+    left.assert_idle();
+    assert_eq!(left.build(&killed, print, &[]).unwrap(), "x");
+    assert!(!top(&killed).exists());
+    left.assert_idle();
+}
+
+/// A killed build that was alone left its private directory at the path.
+#[test]
+fn what_is_at_the_path_is_used_replaced_or_left_alone() {
+    let _serial = serial();
+    let world = World::new();
+    let out = path('1', "out");
+    // Restored if it was a whole path.
+    let print = r#"printf '%s' "${NIX_STORE#/tmp/}" > "$out""#;
+    let store = world.config.store.clone();
+    let shared = store.file_name().unwrap().to_str().unwrap();
+    assert_eq!(world.build(&out, print, &[]).unwrap(), shared);
+    let kept = world.kept(TOOL);
+
+    let place = |mode: u32, kind: Option<&[u8]>| {
+        fs::DirBuilder::new().mode(0o700).create(&store).unwrap();
+        fs::write(store.join("x"), "x").unwrap();
+        if let Some(kind) = kind {
+            mark(&store, KIND, kind).unwrap();
+        }
+        fs::set_permissions(&store, fs::Permissions::from_mode(mode)).unwrap();
+    };
+    for alone in [false, true] {
+        world.set(|config| config.share = !alone);
+        place(0o700, Some(PRIVATE));
+        assert_eq!(world.build(&out, print, &[]).unwrap(), shared);
+        world.assert_idle();
+        assert_eq!(world.kept(TOOL), kept);
+        // Another user's, as far as this executor can tell.
+        place(0o700, None);
+        assert_eq!(world.build(&out, print, &[]).unwrap(), "11111");
+        assert_eq!(fs::read_to_string(store.join("x")).unwrap(), "x");
+        fs::remove_dir_all(&store).unwrap();
+        symlink("/tmp", &store).unwrap();
+        assert_eq!(world.build(&out, print, &[]).unwrap(), "11111");
+        fs::remove_file(&store).unwrap();
+        assert_eq!(world.kept(TOOL), kept);
+    }
+    // Its own, changed by someone.
+    world.set(|_| ());
+    for (mode, kind) in [(0o755, POOL), (0o700, b"other")] {
+        place(mode, Some(kind));
+        assert_eq!(world.build(&out, print, &[]).unwrap(), shared);
+        world.assert_idle();
+    }
+    // The records may be of files that the last start of the system lost.
+    let kept = world.kept(TOOL);
+    assert!(kept.is_some());
+    fs::write(world.config.state.join("session"), "other").unwrap();
+    assert_eq!(world.build(&out, print, &[]).unwrap(), shared);
+    assert_ne!(world.kept(TOOL), kept);
+    world.assert_idle();
+    // A state directory that others can enter is not used.
+    let kept = world.kept(TOOL);
+    let open = |mode| fs::set_permissions(&world.config.state, fs::Permissions::from_mode(mode));
+    open(0o755).unwrap();
+    assert_eq!(world.build(&out, print, &[]).unwrap(), "11111");
+    open(0o700).unwrap();
+    assert_eq!(world.kept(TOOL), kept);
+}
+
+#[test]
+fn inputs_that_no_build_uses_go_when_others_are_added() {
+    let _serial = serial();
+    let world = World::new();
+    let out = path('1', "out");
+    let inputs = ['2', '3', '4'].map(|letter| path(letter, "input"));
+    let build = |path: &str| {
+        let input = [world.object(path, |at| fs::write(at, vec![b'x'; 100_000]).unwrap())];
+        world.build(&out, r#"printf x > "$out""#, &input).unwrap();
+        world.assert_idle();
+        [0, 1, 2].map(|number| world.kept(&inputs[number]).is_some())
+    };
+    let old = |path: &str, days: u64| {
+        let record = world
+            .config
+            .state
+            .join("records")
+            .join(&path[STORE.len()..]);
+        let time = SystemTime::now() - Duration::from_secs(days * 24 * 60 * 60);
+        fs::File::open(record).unwrap().set_modified(time).unwrap();
+    };
+    assert_eq!(build(&inputs[0]), [true, false, false]);
+    assert_eq!(build(&inputs[1]), [true, true, false]);
+    old(&inputs[0], 13);
+    old(&inputs[1], 15);
+    // Nothing is added.
+    assert_eq!(build(&inputs[0]), [true, true, false]);
+    assert_eq!(build(&inputs[2]), [true, false, true]);
+    // Those not used for the longest time go first.
+    old(&inputs[0], 1);
+    world.set(|config| {
+        let used = |path: &str| {
+            let record = world
+                .config
+                .state
+                .join("records")
+                .join(&path[STORE.len()..]);
+            StorePool::recorded_size(&record).unwrap()
+        };
+        config.size = [TOOL, PROBE, HAUNT_OUT].map(used).iter().sum::<u64>() + 250_000;
+    });
+    assert_eq!(build(&inputs[1]), [false, true, true]);
+    assert!(world.kept(TOOL).is_some());
+}
+
+#[test]
+fn a_failed_listing_is_explained() {
+    let seen = |parts: &[&str]| {
+        let mut refused = Refused::new(Path::new("/tmp/ujdix"));
+        parts.iter().for_each(|part| refused.read(part.as_bytes()));
+        refused.end();
+        refused.seen
+    };
+    for line in [
+        "ls: /tmp/ujdix: Operation not permitted",
+        "rsync: opendir \"/private/tmp/ujdix\" failed: Operation not permitted (1)",
+        "x\nls: /tmp/ujdix/: Operation not permitted\ny",
+        "Error: opendir: \"/tmp/ujdix/.\": operation not permitted",
+    ] {
+        assert!(seen(&[line]), "{line}");
+        let (start, end) = line.split_at(12);
+        assert!(seen(&[start, end]), "{line}");
+    }
+    for line in [
+        "",
+        "ls: /tmp/ujdix/0123-x: Operation not permitted",
+        "ls: /tmp/other: Operation not permitted",
+        "/tmp/ujdix\nOperation not permitted",
+        "/tmp/ujdix",
+    ] {
+        assert!(!seen(&[line]), "{line}");
+    }
+
+    let _serial = serial();
+    let world = World::new();
+    let fail = r#"echo "ls: $NIX_STORE: Operation not permitted" >&2; exit 1"#;
+    let (result, events) =
+        jdix_core::progress::Recorder::record(|| world.build(&path('1', "out"), fail, &[]));
+    assert!(matches!(result, Err(BuildError::Failed(_))));
+    let hint = format!("{:?}", events);
+    assert!(hint.contains("JDIX_SHARE_BUILD_INPUTS=false"), "{hint}");
+}
+
+/// As [a_process_left_running_can_not_change_a_later_build], but the process looks for its
+/// chance all the time, and many inputs are added together, so that it has some
+/// milliseconds between the first and the last. It keeps the file open for later builds.
+#[test]
+fn a_process_left_running_can_not_open_an_input_unseen() {
+    let _serial = serial();
+    let world = World::new();
+    let many: Vec<_> = (0..60)
+        .map(|number| {
+            let path = format!("{STORE}{}{number:02}-more", "y".repeat(30));
+            world.object(&path, |at| {
+                fs::create_dir(at).unwrap();
+                (0..60).for_each(|file| fs::write(at.join(file.to_string()), "x").unwrap());
+            })
+        })
+        .collect();
+    let run = |letter: char, how: &str| {
+        let [left, user] = [path(letter, "left"), path(letter, "user")];
+        let start = format!(
+            r#""$haunt" "$out" "" {how} 0
+            printf x > "$out"; "$probe" -sleep 1"#
+        );
+        assert_eq!(world.build(&left, &start, &[]).unwrap(), "x");
+        let mut input = many.clone();
+        input.insert(0, world.object(&left, |at| fs::write(at, "good").unwrap()));
+        // Long enough for the process to change the file and change it back.
+        let use_it = r#"seen=good; i=0
+            while test $i -lt 300 && test $seen = good; do
+              read -r line < "$in0" || seen="$line"
+              "$probe" -wait /none 0 || i=$((i+1))
+            done
+            test $seen = good || "$probe" -sleep 2
+            printf "$seen" > "$out""#;
+        for _ in 0..3 {
+            match &world.build(&user, use_it, &input) {
+                Ok(text) => assert_eq!(text, "good", "{how}"),
+                result => {
+                    refused(result, &format!("{left} changed while this build used it"));
+                }
+            }
+        }
+        // The process did have access, or this tests nothing.
+        assert!(top(&left).join("opened").exists(), "{how}");
+        remove_tree(&top(&left)).unwrap();
+    };
+    std::thread::scope(|scope| {
+        for (letter, how) in [('g', "keep"), ('h', "allow")] {
+            let run = &run;
+            scope.spawn(move || run(letter, how));
+        }
+    });
+    world.assert_idle();
+}
+
+/// The bytes of an input that is a file are compared too, should its record miss a change.
+#[test]
+fn a_file_with_other_bytes_is_refused_after_the_build() {
+    let _serial = serial();
+    let world = World::new();
+    let [file, user] = [path('1', "file"), path('2', "user")];
+    let input = [world.object(&file, |at| fs::write(at, "good").unwrap())];
+    let read = r#"read -r line < "$in0" || printf "$line" > "$out""#;
+    assert_eq!(world.build(&user, read, &input).unwrap(), "good");
+    let at = |name: &str| world.config.state.join(name).join(&file[STORE.len()..]);
+    let changed = || {
+        let meta = at("pool").metadata().unwrap();
+        [meta.ctime().to_le_bytes(), meta.ctime_nsec().to_le_bytes()].concat()
+    };
+    let before = changed();
+    let mode = |mode| fs::set_permissions(at("pool"), fs::Permissions::from_mode(mode));
+    let modified = at("pool").metadata().unwrap().modified().unwrap();
+    mode(0o644).unwrap();
+    fs::write(at("pool"), "evil").unwrap();
+    let opened = fs::File::open(at("pool")).unwrap();
+    opened.set_modified(modified).unwrap();
+    mode(0o444).unwrap();
+    let mut record = fs::read(at("records")).unwrap();
+    let start = record.windows(16).position(|part| part == before).unwrap();
+    record.splice(start..start + 16, changed());
+    let _ = fs::remove_file(at("records"));
+    fs::write(at("records"), record).unwrap();
+    fs::set_permissions(at("records"), fs::Permissions::from_mode(0o600)).unwrap();
+    let result = world.build(&user, read, &input);
+    refused(&result, &format!("{file} changed while this build used it"));
+}
+
+/// macOS refuses to move something with a file flag or a list that says so. A process that
+/// a build left running can lock what it makes at its old path.
+#[test]
+fn a_locked_entry_stops_no_other_build() {
+    let _serial = serial();
+    let world = World::new();
+    let print = r#""$probe" -sleep 1; printf x > "$out""#;
+    for (letter, how) in [('1', "lock"), ('2', "deny")] {
+        let left = path(letter, "left");
+        let start = format!(
+            r#""$haunt" "$out" "" {how} 0
+            printf x > "$out"; "$probe" -sleep 1"#
+        );
+        assert_eq!(world.build(&left, &start, &[]).unwrap(), "x");
+        let at = world.config.store.join(&left[STORE.len()..]);
+        let slow = path('3', "slow");
+        let waiting = format!("{WAIT}{print}");
+        // While it is there: another one, and one with this path among its inputs.
+        let input = [world.object(&left, |at| fs::write(at, "good").unwrap())];
+        let read = r#"read -r line < "$in0" || printf "$line" > "$out""#;
+        std::thread::scope(|scope| {
+            let running = scope.spawn(|| world.build(&slow, &waiting, &[]));
+            wait_until(|| at.exists() && ready(&slow));
+            std::thread::sleep(Duration::from_millis(100));
+            assert_eq!(world.build(&path('4', "other"), print, &[]).unwrap(), "x");
+            let user = scope.spawn(|| world.build(&path('5', "user"), read, &input));
+            go(&slow);
+            assert_eq!(running.join().unwrap().unwrap(), "x");
+            assert_eq!(user.join().unwrap().unwrap(), "good");
+        });
+        assert_eq!(world.build(&path('6', "later"), print, &[]).unwrap(), "x");
+        world.assert_idle();
+        // One that locks its own output fails by itself.
+        let own = r#""$probe" -mkdir "$out"; "$probe" -freeze "$out""#;
+        world.build(&path('7', "own"), own, &[]).unwrap_err();
+        assert_eq!(world.build(&path('6', "later"), print, &[]).unwrap(), "x");
+        world.assert_idle();
+    }
+}
+
+/// Every build creates what is missing in the state directory, and the first one after a
+/// start of the system replaces some of that.
+#[test]
+fn the_first_builds_after_a_start_can_run_together() {
+    let _serial = serial();
+    let world = World::new();
+    let print = r#"printf x > "$out""#;
+    world.build(&path('0', "out"), print, &[]).unwrap();
+    for _ in 0..12 {
+        fs::write(world.config.state.join("session"), "other").unwrap();
+        let start = std::sync::Barrier::new(8);
+        std::thread::scope(|scope| {
+            for letter in '1'..='8' {
+                let (world, start) = (&world, &start);
+                scope.spawn(move || {
+                    start.wait();
+                    world.build(&path(letter, "out"), print, &[]).unwrap();
+                });
+            }
+        });
+        world.assert_idle();
+    }
+}
+
+/// jdix 1.8.1 and older build in the private store directory of the derivation, as builds
+/// without a place in the shared one still do. Both use the same build directory.
+#[test]
+fn builds_of_older_versions_and_these_wait_for_and_clean_up_after_each_other() {
+    const KILLED: &str = "JDIX_TEST_KILLED_VERSION";
+    let out = path('1', "out");
+    let print = r#"printf x > "$out""#;
+    let slow = format!("{WAIT}{print}");
+    let set = |world: &World, old: bool| match old {
+        true => CONFIGS
+            .lock()
+            .unwrap()
+            .retain(|(root, _)| *root != world.root()),
+        false => world.set(|_| ()),
+    };
+    if let Some(at) = std::env::var_os(KILLED) {
+        let world = World::new();
+        fs::write(&at, world.config.store.to_str().unwrap()).unwrap();
+        set(&world, Path::new(&at).ends_with("true"));
+        let _ = world.build(&out, &slow, &[]);
+        return;
+    }
+    let _serial = serial();
+    let _placed = Placed::claim();
+    let world = World::new();
+    for old in [true, false] {
+        std::thread::scope(|scope| {
+            set(&world, old);
+            let first = scope.spawn(|| world.build(&out, &slow, &[]));
+            wait_until(|| ready(&out));
+            set(&world, !old);
+            let second = scope.spawn(|| world.build(&out, print, &[]));
+            std::thread::sleep(Duration::from_secs(1));
+            assert!(!first.is_finished() && !second.is_finished());
+            go(&out);
+            assert_eq!(first.join().unwrap().unwrap(), "x");
+            assert_eq!(second.join().unwrap().unwrap(), "x");
+        });
+        world.assert_idle();
+
+        let said = world.root().join(old.to_string());
+        let mut executor = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", std::thread::current().name().unwrap()])
+            .env(KILLED, &said)
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        wait_until(|| ready(&out));
+        executor.kill().unwrap();
+        executor.wait().unwrap();
+        // Its builder still runs.
+        refused(&world.build(&out, print, &[]), "did not finish");
+        go(&out);
+        let group = fs::read_to_string(Path::new("/tmp/11111").join(BUILDER)).unwrap();
+        let group = Pid::from_raw(group.trim_end().parse().unwrap()).unwrap();
+        wait_until(|| group_gone(rustix::process::test_kill_process_group(group)));
+        assert_eq!(world.build(&out, print, &[]).unwrap(), "x");
+        assert!(!top(&out).exists() && !Path::new("/tmp/11111").exists());
+        world.assert_idle();
+        World::left(&said);
+    }
+}
+
+/// A build that is alone may list its store directory, and so may a process that it leaves
+/// running, whatever is at that path by then.
+#[test]
+fn a_process_left_running_can_not_list_a_later_directory() {
+    let _serial = serial();
+    let world = World::new();
+    let [alone, other] = [path('1', "alone"), path('2', "other")];
+    let start = r#""$haunt" "$out" "" list 0; printf x > "$out"; "$probe" -sleep 1"#;
+    world.set(|config| config.share = false);
+    world.build(&alone, start, &[]).unwrap();
+    world.set(|_| ());
+    let foreign = [world.object(&path('5', "foreign"), |at| fs::write(at, "x").unwrap())];
+    let listed = || fs::read_to_string(top(&alone).join("names")).unwrap_or_default();
+    let slow = format!("{WAIT}printf x > \"$out\"");
+    std::thread::scope(|scope| {
+        let running = scope.spawn(|| world.build(&other, &slow, &foreign));
+        wait_until(|| ready(&other) && listed().contains("seen seen seen"));
+        go(&other);
+        running.join().unwrap().unwrap();
+    });
+    let names = listed();
+    let mut names: Vec<_> = names.split_whitespace().collect();
+    names.dedup();
+    assert_eq!(names, ["seen"]);
+    remove_tree(&top(&alone)).unwrap();
+}
+
+/// Such a build has rules that name each input and output, up to a limit.
+#[test]
+fn a_build_with_too_many_names_is_alone() {
+    let _serial = serial();
+    let world = World::new();
+    let many: Vec<_> = (0..500)
+        .map(|number| {
+            let path = format!("{STORE}{}{number:03}-{}", "y".repeat(29), "n".repeat(150));
+            world.object(&path, |at| fs::write(at, "x").unwrap())
+        })
+        .collect();
+    // Only one that is alone can list the directory.
+    let list = r#"count=0; for name in "$NIX_STORE"/*; do count=$((count+1)); done
+        printf $count > "$out""#;
+    assert_eq!(
+        world.build(&path('1', "few"), list, &many[..2]).unwrap(),
+        "1"
+    );
+    assert_eq!(world.build(&path('2', "many"), list, &many).unwrap(), "503");
+    world.assert_idle();
+}
+
+/// The build then has a directory of its own, as with jdix 1.8.1.
+#[test]
+fn a_state_directory_that_others_may_enter_is_not_used() {
+    let _serial = serial();
+    let world = World::new();
+    let build = || {
+        let print = r#"printf '%s' "${NIX_STORE#/tmp/}" > "$out""#;
+        world.build(&path('1', "out"), print, &[]).unwrap()
+    };
+    // In a directory that is not root's.
+    world.set(|config| config.state = world.root().join("state"));
+    assert_eq!(build(), "11111");
+    world.set(|_| ());
+    assert_ne!(build(), "11111");
+    let list = |change: &[&str]| {
+        let mut chmod = Command::new("/bin/chmod");
+        let status = chmod.args(change).arg(&world.config.state).status();
+        assert!(status.unwrap().success());
+    };
+    list(&[
+        "+a",
+        "everyone allow list,search,file_inherit,directory_inherit",
+    ]);
+    assert_eq!(build(), "11111");
+    list(&["-N"]);
+    assert_ne!(build(), "11111");
+}
+
+/// Nothing can open such an input before it is recorded, as it is added where no builder
+/// may write. That needs the whole directory, so no other build may run.
+#[test]
+fn an_input_that_a_process_may_write_to_is_added_while_no_build_runs() {
+    let _serial = serial();
+    let world = World::new();
+    let [made, slow, user] = [path('1', "made"), path('2', "slow"), path('3', "user")];
+    let print = r#"printf good > "$out""#;
+    let read = r#"if test -d "$in0"; then printf good; else read -r line < "$in0" || printf "$line"; fi > "$out""#;
+    let file = || [world.object(&made, |at| fs::write(at, "good").unwrap())];
+    // Whether a build with this input has to wait for the one that runs.
+    let waits = |input: &[LocalObject]| {
+        std::thread::scope(|scope| {
+            let first = scope.spawn(|| world.build(&slow, &format!("{WAIT}{print}"), &[]));
+            wait_until(|| ready(&slow));
+            let second = scope.spawn(|| world.build(&user, read, input).unwrap());
+            std::thread::sleep(Duration::from_secs(2));
+            let waited = !second.is_finished();
+            go(&slow);
+            first.join().unwrap().unwrap();
+            assert_eq!(second.join().unwrap(), "good");
+            waited
+        })
+    };
+    // No build made something with this name.
+    assert!(!waits(&file()));
+    // One that failed counts, too.
+    world.build(&made, "exit 1", &[]).unwrap_err();
+    assert!(waits(&file()));
+    // It stays for later builds.
+    let kept = world.kept(&made);
+    assert!(kept.is_some() && !waits(&file()));
+    assert_eq!(world.kept(&made), kept);
+    // In a directory, a change shows.
+    world.build(&made, print, &[]).unwrap();
+    assert!(!waits(&[
+        world.object(&made, |at| fs::create_dir(at).unwrap())
+    ]));
+    // No process outlives the system.
+    world.build(&made, print, &[]).unwrap();
+    fs::write(world.config.state.join("session"), "other").unwrap();
+    assert!(!waits(&file()));
+}

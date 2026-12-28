@@ -59,6 +59,7 @@ const NOTICE: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 10 });
 /// [fallback_store_name].
 const STORE_CHARS: &[u8] = b"0123456789abcdefghijklmnopqrstuvwxyz";
 
+mod share;
 #[cfg(test)]
 mod tests;
 mod tmp_cleaner;
@@ -163,6 +164,40 @@ pub(super) static FAIL_RECORD: std::sync::Mutex<Option<PathBuf>> = std::sync::Mu
 #[cfg(test)]
 pub(super) static FAIL_REMOVE: std::sync::Mutex<bool> = std::sync::Mutex::new(false);
 
+/// Where a build runs.
+struct Site<'a> {
+    /// The store directory as builders see it, through `/tmp`.
+    store: &'a Path,
+    /// The same, canonically.
+    physical: &'a Path,
+    /// Holds [ALIVE], [BUILDER], [DONE] and the attributes of the build. In a private
+    /// store directory of this build alone, that is the store directory itself.
+    records: &'a Path,
+    /// None in such a directory. Otherwise that is there too, without inputs, and has the
+    /// same records, so that jdix 1.8.1 and older wait for this build and can clean up
+    /// after it, see [StorePlan::reserve].
+    place: Option<(&'a share::Place<'a>, &'a Path)>,
+}
+
+impl Site<'_> {
+    /// Whether objects of other builds are in the store directory.
+    fn shared(&self) -> bool {
+        self.place.is_some_and(|(place, _)| place.shared())
+    }
+
+    /// Set an attribute in all directories that have records of the build.
+    fn mark(&self, name: &str, value: &[u8], flags: rustix::fs::XattrFlags) -> io::Result<()> {
+        for records in self.all_records() {
+            rustix::fs::setxattr(records, name, value, flags)?;
+        }
+        Ok(())
+    }
+
+    fn all_records(&self) -> impl Iterator<Item = &Path> {
+        std::iter::once(self.records).chain(self.place.map(|(_, private)| private))
+    }
+}
+
 impl StorePlan {
     pub(super) fn run(&self) -> Result<Built, BuildError> {
         let host_shell = self.host_shell()?;
@@ -196,27 +231,35 @@ impl StorePlan {
     fn attempt(&self, host_shell: bool) -> Result<Result<Built, &'static str>, BuildError> {
         let (store, lock, build) = self.reserve()?;
         let physical = store.canonicalize()?;
+        let shared = share::Place::take(self).and_then(|place| {
+            let Some(place) = place else {
+                return Ok(None);
+            };
+            let site = Site {
+                store: place.store(),
+                physical: place.physical(),
+                records: &place.records,
+                place: Some((&place, &physical)),
+            };
+            self.attempt_at(&site, place.build.clone(), host_shell)
+                .map(Some)
+        });
+        if let Some(result) = shared.transpose() {
+            // As for the other one, see [share::Place::close].
+            let _ = remove_tree(&physical);
+            drop(lock);
+            return result;
+        }
+        let site = Site {
+            store: &store,
+            physical: &physical,
+            records: &physical,
+            place: None,
+        };
         // Builders can leave read-only directories behind. Remove both
         // directories before unlocking, so that a waiting build of the same
         // derivation starts again in new ones.
-        let result = Marker::place(&physical).map_err(BuildError::from);
-        let result = result.and_then(|marker| {
-            let build = self.build_directory(&physical, build)?;
-            let result = self.run_in(&store, &physical, &build, host_shell);
-            // Before any error counts: what the job removed can be its reason.
-            let touched = marker.touched();
-            let cleanup = remove_tree(&build);
-            if let Some(why) = touched {
-                cleanup?;
-                for name in self.outputs.values() {
-                    remove_tree(&self.directory.join(name))?;
-                }
-                return Ok(Err(why));
-            }
-            let built = result?;
-            cleanup?;
-            Ok(Ok(built))
-        });
+        let result = self.attempt_at(&site, build, host_shell);
         let cleanup = remove_tree(&physical);
         drop(lock);
         let built = result?;
@@ -224,8 +267,34 @@ impl StorePlan {
         Ok(built)
     }
 
-    /// Lock this derivation's private store directory, `/tmp/` and the
-    /// first five characters of its first output's hash: exactly as long as
+    fn attempt_at(
+        &self,
+        site: &Site<'_>,
+        build: String,
+        host_shell: bool,
+    ) -> Result<Result<Built, &'static str>, BuildError> {
+        let marker = Marker::place(site.physical)?;
+        let build = self.build_directory(site, build)?;
+        let result = self.run_in(site, &build, host_shell);
+        // Before any error counts: what the job removed can be its reason.
+        let touched = marker.touched();
+        let cleanup = remove_tree(&build);
+        if let Some(why) = touched {
+            cleanup?;
+            for name in self.outputs.values() {
+                remove_tree(&self.directory.join(name))?;
+            }
+            return Ok(Err(why));
+        }
+        let built = result?;
+        cleanup?;
+        Ok(Ok(built))
+    }
+
+    /// Lock this derivation's private store directory. A build has its inputs there if its
+    /// user can't have [share::Place], since another user has it. jdix 1.8.1 and older
+    /// always do, so the other builds take it too, for its lock and records alone. It is
+    /// `/tmp/` and the first five characters of its first output's hash: exactly as long as
     /// `/nix/store`. Every build of a derivation sees the same directory, so
     /// tools that hash the paths they see, such as linkers computing Mach-O
     /// UUIDs, still produce the same bytes, even through `realpath`. A new
@@ -378,8 +447,8 @@ impl StorePlan {
     }
 
     /// Create the build directory `name`, see [BUILD], next to the
-    /// canonical private store directory, which records the name. The store
-    /// directory's lock covers it, as every build of the derivation takes
+    /// canonical store directory. The build's records have the name. Their
+    /// lock covers it, as every build of the derivation takes
     /// that lock, so a private directory of this user already there was left
     /// by a build that did not finish: fail without touching it. Like the
     /// store directory, the derivation's own name is the same for every
@@ -387,8 +456,9 @@ impl StorePlan {
     /// another user can occupy it. Anything there that this user's executor
     /// did not make, such as another user's directory, is never touched:
     /// record and use a name nobody can predict instead.
-    fn build_directory(&self, physical: &Path, mut name: String) -> Result<PathBuf, BuildError> {
-        let tmp = physical
+    fn build_directory(&self, site: &Site<'_>, mut name: String) -> Result<PathBuf, BuildError> {
+        let tmp = site
+            .physical
             .parent()
             .ok_or_else(|| Invalid("private store directory at the root".into()))?;
         let uid = rustix::process::getuid().as_raw();
@@ -407,24 +477,17 @@ impl StorePlan {
             }
             // Recorded before it exists, so that recovery never misses it.
             name = fallback_build_name()?;
-            rustix::fs::setxattr(
-                physical,
+            site.mark(
                 BUILD_MARKER,
                 name.as_bytes(),
                 rustix::fs::XattrFlags::REPLACE,
-            )
-            .map_err(io::Error::from)?;
+            )?;
         };
-        let build = tmp.join(name);
+        let build = tmp.join(&name);
         let id = id.to_string();
-        if let Err(e) = rustix::fs::setxattr(
-            physical,
-            BUILD_ID,
-            id.as_bytes(),
-            rustix::fs::XattrFlags::empty(),
-        ) {
+        if let Err(e) = site.mark(BUILD_ID, id.as_bytes(), rustix::fs::XattrFlags::empty()) {
             remove_tree(&build)?;
-            return Err(io::Error::from(e).into());
+            return Err(e.into());
         }
         Ok(build)
     }
@@ -442,18 +505,17 @@ impl StorePlan {
         Ok(format!("{BUILD}{}", hex::encode(&digest[..16])))
     }
 
-    fn run_in(
-        &self,
-        store: &Path,
-        physical: &Path,
-        build: &Path,
-        host_shell: bool,
-    ) -> Result<Built, BuildError> {
+    fn run_in(&self, site: &Site<'_>, build: &Path, host_shell: bool) -> Result<Built, BuildError> {
+        let Site {
+            store, physical, ..
+        } = *site;
         let store_text = store
             .to_str()
             .ok_or_else(|| Invalid("non-UTF-8 store directory".into()))?;
-        let trees = relocation_trees(self.closure.values());
-        jdix_relocate::relocate_store(&trees, store)?;
+        if site.place.is_none() {
+            let trees = relocation_trees(self.closure.values());
+            jdix_relocate::relocate_store(&trees, store)?;
+        }
 
         for (file, text) in &self.build_files {
             let path = build.join(file);
@@ -492,6 +554,7 @@ impl StorePlan {
             host_shell,
             configd: self.configd,
             network: self.pin.is_some(),
+            shared: site.shared(),
         };
         let mut sandboxed = sandbox::isolate_store_command(
             &read, &write, store, physical, build, grants, &command,
@@ -509,9 +572,8 @@ impl StorePlan {
         // process's stderr: LLVM tools fail when they cannot inspect their
         // output stream, and a log file outside the sandbox hides it.
         let (log, writer) = io::pipe()?;
-        let alive = alive(physical)?;
-        rustix::fs::setxattr(physical, STATE, STARTED, rustix::fs::XattrFlags::REPLACE)
-            .map_err(io::Error::from)?;
+        let alive = alive(site.all_records())?;
+        site.mark(STATE, STARTED, rustix::fs::XattrFlags::REPLACE)?;
         sandboxed
             .stdin(alive.try_clone()?)
             .stdout(writer.try_clone()?)
@@ -519,7 +581,7 @@ impl StorePlan {
             .process_group(0);
         let mut child = Reap(Some(sandboxed.spawn().map_err(SandboxError::Launch)?));
         let group = child.id();
-        record_group(physical, group)?;
+        record_group(site.all_records(), group)?;
         // Close the parent's write ends so the log ends with the build.
         drop(sandboxed);
         let (finished, logged) = mpsc::channel();
@@ -527,13 +589,22 @@ impl StorePlan {
         // Stop the reader on every return, also an early error while a
         // process that left the group holds the log open.
         let _stop = StopOnDrop(stop.clone());
+        let refused = Arc::new(AtomicBool::new(false));
         let reader = thread::spawn({
             let stop = stop.clone();
+            let refused = refused.clone();
+            let mut listing = share::Refused::new(store);
             move || {
+                let mut watch = |bytes: &[u8]| {
+                    listing.read(bytes);
+                    refused.store(listing.seen, Ordering::Relaxed);
+                };
                 match logger {
-                    Some(logger) => report(log, &stop, &logger),
-                    None => forward(log, &stop),
+                    Some(logger) => report(log, &stop, &logger, &mut watch),
+                    None => forward(log, &stop, &mut watch),
                 }
+                // Its last line may have no end.
+                watch(b"\n");
                 let _ = finished.send(());
             }
         });
@@ -545,7 +616,7 @@ impl StorePlan {
         let _ = Pid::from_raw(group as i32)
             .map(|group| rustix::process::kill_process_group(group, Signal::KILL));
         let outputs: BTreeSet<&str> = self.outputs.values().map(String::as_str).collect();
-        let done = physical.join(DONE);
+        let done = site.records.join(DONE);
         fs::DirBuilder::new().mode(0o700).create(&done)?;
         for name in &outputs {
             let built = physical.join(name);
@@ -580,13 +651,23 @@ impl StorePlan {
         } else {
             let _ = reader.join();
         }
+        // Now that the outputs are out of reach. A failure can come from a changed input, too.
+        if let Some((place, _)) = site.place {
+            place.check()?;
+        }
         if !status.success() {
-            // The last line of the log, unless its reader is stuck.
-            if self.pin.is_some() && !stop.load(Ordering::Relaxed) {
+            let listing = site.shared() && refused.load(Ordering::Relaxed);
+            let hints = [
+                self.pin.is_some().then(|| NETWORK_HINT.to_owned()),
+                listing.then(|| listing_hint(store)),
+            ];
+            for hint in hints.into_iter().flatten() {
+                // The last line of the log, unless its reader is stuck.
                 match &task {
-                    Some(task) => task.logger().log(NETWORK_HINT),
+                    _ if stop.load(Ordering::Relaxed) => (),
+                    Some(task) => task.logger().log(hint),
                     // The log may lack a line break at its end.
-                    None => tell(&format!("\n{NETWORK_HINT}")),
+                    None => tell(&format!("\n{hint}")),
                 }
             }
             return Err(BuildError::Failed(status));
@@ -596,8 +677,13 @@ impl StorePlan {
         }
 
         // The sandbox lets the builder create only its outputs, but check
-        // the directory as Linux does.
-        for entry in fs::read_dir(physical)? {
+        // the directory as Linux does. Other builds use a shared one meanwhile.
+        for entry in (!site.shared())
+            .then(|| fs::read_dir(physical))
+            .transpose()?
+            .into_iter()
+            .flatten()
+        {
             let name = entry?.file_name();
             let known = name.to_str().is_some_and(|name| {
                 [DONE, ALIVE, BUILDER].contains(&name)
@@ -693,7 +779,7 @@ impl Drop for Reap {
 }
 
 /// Write the builder's process group to [BUILDER].
-fn record_group(physical: &Path, group: u32) -> io::Result<()> {
+fn record_group<'a>(records: impl Iterator<Item = &'a Path>, group: u32) -> io::Result<()> {
     #[cfg(test)]
     if let Some(started) = FAIL_RECORD.lock().unwrap_or_else(|e| e.into_inner()).take() {
         for _ in 0..300 {
@@ -706,12 +792,15 @@ fn record_group(physical: &Path, group: u32) -> io::Result<()> {
             rustix::io::Errno::NOSPC.raw_os_error(),
         ));
     }
-    fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(physical.join(BUILDER))?
-        .write_all(format!("{group}\n").as_bytes())
+    for records in records {
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(records.join(BUILDER))?
+            .write_all(format!("{group}\n").as_bytes())?;
+    }
+    Ok(())
 }
 
 /// What a private store directory left by a build that did not finish
@@ -727,11 +816,23 @@ struct Left {
     removing: Option<PathBuf>,
     /// The identity in [BUILD_ID], when valid.
     identity: Option<Identity>,
+    /// The directory that the last two are in, as builders may name it.
+    tmp: PathBuf,
+    /// What the builder knew instead of [Self::store], if that was shared.
+    others: Vec<PathBuf>,
 }
 
 impl Left {
     fn read(store: &Path) -> io::Result<Self> {
         let physical = store.canonicalize()?;
+        let parent = |path: &Path| path.parent().map(Path::to_owned).unwrap_or_default();
+        let (tmp, seen) = (parent(&physical), parent(store));
+        Ok(Self::recorded(store.to_owned(), physical, &tmp, seen))
+    }
+
+    /// Read what the directory `physical` records about a build, whose build directory
+    /// is in `parent`, which builders may call `tmp`.
+    fn recorded(store: PathBuf, physical: PathBuf, parent: &Path, tmp: PathBuf) -> Self {
         let attr = |name: &str| {
             let mut value = [0; 128];
             let len = rustix::fs::lgetxattr(&physical, name, &mut value).ok()?;
@@ -742,36 +843,37 @@ impl Left {
                 digest.len() == 32 && digest.bytes().all(|b| b.is_ascii_hexdigit())
             })
         });
-        let parent = physical.parent();
-        let build = build_name
-            .as_ref()
-            .and_then(|name| parent.map(|parent| parent.join(name)));
+        let build = build_name.as_ref().map(|name| parent.join(name));
         let removing = build_name.as_deref().and_then(|build_name| {
             let name = attr(REMOVING_MARKER)?;
-            is_valid_removing_name(build_name, &name)
-                .then(|| parent.map(|parent| parent.join(&name)))?
+            is_valid_removing_name(build_name, &name).then(|| parent.join(&name))
         });
         let identity = attr(BUILD_ID).and_then(|id| Identity::parse(&id));
-        Ok(Left {
-            store: store.to_owned(),
+        Left {
+            store,
             physical,
             build,
             removing,
             identity,
-        })
+            tmp,
+            others: Vec::new(),
+        }
     }
 
     /// Both directories as a process may name them, through `/tmp` and
     /// canonically: what recovery looks for and the error tells to check.
     fn paths(&self) -> Vec<PathBuf> {
-        let mut paths = vec![self.store.clone(), self.physical.clone()];
+        let mut paths = match self.others.is_empty() {
+            true => vec![self.store.clone(), self.physical.clone()],
+            false => self.others.clone(),
+        };
         for dir in [self.build.as_ref(), self.removing.as_ref()]
             .into_iter()
             .flatten()
         {
             paths.push(dir.clone());
-            if let (Some(tmp), Some(name)) = (self.store.parent(), dir.file_name()) {
-                paths.push(tmp.join(name));
+            if let Some(name) = dir.file_name() {
+                paths.push(self.tmp.join(name));
             }
         }
         paths
@@ -955,7 +1057,13 @@ fn remove_created(
     )
     .map_err(io::Error::from)?;
     // The builder may have taken away the write access to its directory.
-    jdix_core::sealed::rename_noreplace(&parent, Path::new(name), &parent, Path::new(&moved))?;
+    match jdix_core::sealed::rename_noreplace(&parent, Path::new(name), &parent, Path::new(&moved))
+    {
+        // Another jdix found the same build in [share::Place]'s records or in these, and
+        // has just moved the directory to remove it.
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        moved => moved?,
+    }
     let now =
         statat(&parent, moved.as_str(), AtFlags::SYMLINK_NOFOLLOW).map_err(io::Error::from)?;
     if !same(&now) {
@@ -1054,16 +1162,11 @@ fn wait_for(
         if !told && since.elapsed() >= NOTICE {
             told = true;
             *since = Instant::now();
-            let text = format!(
+            task = say(&format!(
                 "waiting for another build, or a process it left running, to release {0} \
                  (`lsof {0}` lists them and any other jdix that waits)",
                 store.display()
-            );
-            if progress::enabled() {
-                task = Some(Task::start(text));
-            } else if !progress::quiet() {
-                tell(&format!("jdix: {text}"));
-            }
+            ));
         }
         thread::sleep(RETRY);
     };
@@ -1071,6 +1174,17 @@ fn wait_for(
         task.finish();
     }
     Ok(lock)
+}
+
+/// Show what a build waits for, with progress until the task is finished.
+fn say(text: &str) -> Option<Task> {
+    if progress::enabled() {
+        return Some(Task::start(text));
+    }
+    if !progress::quiet() {
+        tell(&format!("jdix: {text}"));
+    }
+    None
 }
 
 /// Write a line to stderr, but don't wait for long on a full one.
@@ -1086,10 +1200,12 @@ fn tell(line: &str) {
     }
 }
 
-/// Create [ALIVE] in the private store directory and lock it, to become
-/// the builder's standard input.
-fn alive(physical: &Path) -> io::Result<fs::File> {
-    let path = physical.join(ALIVE);
+/// Create [ALIVE] in the first directory and lock it, to become the builder's standard
+/// input. The others get the same file.
+fn alive<'a>(records: impl IntoIterator<Item = &'a Path>) -> io::Result<fs::File> {
+    let mut records = records.into_iter();
+    let first = records.next().ok_or(io::ErrorKind::NotFound)?;
+    let path = first.join(ALIVE);
     fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -1101,6 +1217,9 @@ fn alive(physical: &Path) -> io::Result<fs::File> {
         .open(&path)?;
     // Nothing else has it open yet.
     file.try_lock().map_err(io::Error::from)?;
+    for other in records {
+        fs::hard_link(&path, other.join(ALIVE))?;
+    }
     Ok(file)
 }
 
@@ -1320,8 +1439,8 @@ impl Drop for StopOnDrop {
 /// `stop` once the builder has, when a process that left its group holds
 /// the pipe open or the caller's stderr is full. `stop` is checked between
 /// writes, not during one. A failed write drops the rest rather than stall
-/// the builder.
-fn forward(log: io::PipeReader, stop: &AtomicBool) {
+/// the builder. `watch` sees all that is read.
+fn forward(log: io::PipeReader, stop: &AtomicBool, watch: &mut impl FnMut(&[u8])) {
     let mut buffer = [0; 8192];
     while wait(&log, PollFlags::IN, stop) {
         let read = match (&log).read(&mut buffer) {
@@ -1330,6 +1449,7 @@ fn forward(log: io::PipeReader, stop: &AtomicBool) {
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(_) => break,
         };
+        watch(&buffer[..read]);
         for chunk in buffer[..read].chunks(512) {
             if !wait(io::stderr(), PollFlags::OUT, stop) || io::stderr().write_all(chunk).is_err() {
                 return;
@@ -1343,8 +1463,24 @@ fn forward(log: io::PipeReader, stop: &AtomicBool) {
 const NETWORK_HINT: &str = "jdix: on macOS, this builder only gets IPv4 TCP connections to other \
      machines: a download over IPv6 or UDP, or from this machine, fails";
 
-/// Report the builder's output as log lines until it ends or `stop` is set.
-fn report(log: io::PipeReader, stop: &AtomicBool, logger: &progress::Logger) {
+/// For a build that failed after it could not list the store directory it shares.
+fn listing_hint(store: &Path) -> String {
+    format!(
+        "jdix: this build shares {} with others and may not list it. If that is why it failed, \
+         build it with {}=false",
+        store.display(),
+        share::SETTING
+    )
+}
+
+/// Report the builder's output as log lines until it ends or `stop` is set. `watch` sees
+/// all that is read.
+fn report(
+    log: io::PipeReader,
+    stop: &AtomicBool,
+    logger: &progress::Logger,
+    watch: &mut impl FnMut(&[u8]),
+) {
     let mut buffer = [0; 8192];
     let mut line = super::log::LineBuffer::default();
     while wait(&log, PollFlags::IN, stop) {
@@ -1354,6 +1490,7 @@ fn report(log: io::PipeReader, stop: &AtomicBool, logger: &progress::Logger) {
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(_) => break,
         };
+        watch(&buffer[..read]);
         line.push(&buffer[..read], |text| logger.log(text));
     }
     line.finish(|text| logger.log(text));
