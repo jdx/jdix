@@ -107,11 +107,11 @@ pub enum ClosureProfile {
     /// For large nixpkgs workloads, allow 8,192 files, 9,216 lookup paths,
     /// 2 MiB and 524,288 tokens per TOML document, 64 MiB of ordinary
     /// source, 6,291,456 tokens, depth 20,480, 8 MiB per ordinary JSON
-    /// document and 3,072 times the basic work budget (capped at
+    /// document and 3,584 times the basic work budget (capped at
     /// `usize::MAX`). The depth is enough for the 10,000 nested calls that Nix
     /// allows. The scoped worker reserves a stack of 160 MiB (1.25 GiB with
     /// debug assertions), which takes memory only as far as it is used. Large
-    /// evaluations can use over 2 GiB of memory. Bound concurrent evaluations
+    /// evaluations can use over 4 GiB of memory. Bound concurrent evaluations
     /// independently. A directory import caches the directory and its
     /// default.nix file as separate paths. The Proxmox system at 42f17a57
     /// used 4,298 paths and about 1.8 GiB of peak RSS on x86_64 Linux.
@@ -161,7 +161,12 @@ impl ClosureProfile {
                 toml_bytes: 2 << 20,
                 // The flox crate2nix shell needs 20.7 billion units and
                 // 2.3 GiB of peak RSS. dune's packages need 18.3 billion.
-                work: eval::WORK_BUDGET.saturating_mul(3072),
+                // Listing the outputs of moq at a37df1a8 needs 26.73 billion and
+                // 4.2 GiB, because the name of a check evaluates NixOS systems.
+                // Official Nix makes as many calls there. Expressions made to use
+                // much memory reached 5.8 GiB with this budget, and 9.7 GiB with
+                // 4,096 times the basic one.
+                work: eval::WORK_BUDGET.saturating_mul(3584),
                 ..standard
             },
         }

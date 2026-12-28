@@ -277,7 +277,7 @@ let
   legacy = @LEGACY@;
   isDrv = v: builtins.isAttrs v && (v.type or null) == "derivation";
   drv = v: if isDrv v then { t = "drv"; name = v.name or ""; description = v.meta.description or ""; } else { t = "unknown"; };
-  app = v: { t = "app"; description = v.meta.description or ""; };
+  app = v: { t = "app"; description = v.meta.description or null; };
   set = children: { t = "set"; inherit children; };
   named = leaf: v: set (builtins.mapAttrs (_: leaf) v);
   systems = leaf: v: set (builtins.mapAttrs (s: per:
@@ -343,8 +343,10 @@ fn leaf_json(node: &Value) -> Value {
     let s = |key: &str| node[key].as_str().unwrap_or_default().to_owned();
     match node["t"].as_str().unwrap_or_default() {
         "drv" => json!({"description": s("description"), "name": s("name"), "type": "derivation"}),
-        "app" if s("description").is_empty() => json!({"type": "app"}),
-        "app" => json!({"description": s("description"), "type": "app"}),
+        "app" if node["description"].is_string() => {
+            json!({"description": s("description"), "type": "app"})
+        }
+        "app" => json!({"type": "app"}),
         "overlay" => json!({"type": "nixpkgs-overlay"}),
         "module" => json!({"type": "nixos-module"}),
         "configuration" => json!({"type": "nixos-configuration"}),

@@ -85,7 +85,7 @@ pub struct Session {
     pub overrides: Vec<(String, String)>,
     /// Resource limits for evaluating every flake this session opens. The
     /// default is [ClosureProfile::Standard]. A NixOS system needs
-    /// [ClosureProfile::Nixpkgs], which can use over 2 GiB of memory.
+    /// [ClosureProfile::Nixpkgs], which can use over 4 GiB of memory.
     pub profile: ClosureProfile,
     // Flake URL and input of each skipped input already reported.
     skipped: RefCell<BTreeSet<(String, String)>>,
