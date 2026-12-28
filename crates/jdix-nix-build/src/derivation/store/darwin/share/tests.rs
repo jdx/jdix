@@ -686,7 +686,7 @@ fn without_a_boot_session_nothing_is_shared_or_forgotten() {
     // Neither is a file that can't be read.
     world.set(|_| ());
     let session = world.config.state.join("session");
-    fs::set_permissions(&session, fs::Permissions::from_mode(0)).unwrap();
+    fs::set_permissions(&session, fs::Permissions::from_mode(0o000)).unwrap();
     assert!(matches!(
         world.build(&third, store, &[]),
         Err(BuildError::Io(_))
@@ -724,7 +724,7 @@ fn links_to_their_own_directory_work_in_shared_inputs() {
         &sdk[STORE.len()..]
     );
     let more = [dep, user];
-    let build = |out| world.build(out, &read, &more).unwrap();
+    let build = |out: &str| world.build(out, &read, &more).unwrap();
     assert_eq!(build(&path('1', "first")), "header header");
     let kept = [world.kept(&curses), world.kept(&sdk)];
     assert!(kept.iter().all(Option::is_some));
@@ -834,6 +834,12 @@ fn what_is_at_the_path_is_used_replaced_or_left_alone() {
         symlink("/tmp", &store).unwrap();
         assert_eq!(world.build(&out, print, &[]).unwrap(), "11111");
         fs::remove_file(&store).unwrap();
+        // It looks like the shared one, but it isn't the one that this executor put there.
+        place(UNLISTED, None);
+        assert_eq!(world.build(&out, print, &[]).unwrap(), "11111");
+        fs::set_permissions(&store, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(fs::read_to_string(store.join("x")).unwrap(), "x");
+        fs::remove_dir_all(&store).unwrap();
         assert_eq!(world.kept(TOOL), kept);
     }
     // Its own, changed by someone.
@@ -1026,6 +1032,37 @@ fn a_file_with_other_bytes_is_refused_after_the_build() {
     fs::set_permissions(at("records"), fs::Permissions::from_mode(0o600)).unwrap();
     let result = world.build(&user, read, &input);
     refused(&result, &format!("{file} changed while this build used it"));
+}
+
+/// The name of an input can become one that a process may write to after the build has
+/// looked for those, but before it adds what is missing. It then waits for the others.
+#[test]
+fn an_input_that_was_just_built_is_not_added_beside_other_builds() {
+    let _serial = serial();
+    let world = World::new();
+    let [file, user, other] = [path('1', "file"), path('2', "user"), path('3', "other")];
+    let input = [world.object(&file, |at| fs::write(at, "good").unwrap())];
+    let read = r#"read -r line < "$in0" || printf "$line" > "$out""#;
+    let slow = format!("{WAIT}printf x > \"$out\"");
+    let state = &world.config.state;
+    let there = || world.config.store.join(&file[STORE.len()..]).exists();
+    std::thread::scope(|scope| {
+        let running = scope.spawn(|| world.build(&other, &slow, &[]));
+        wait_until(|| ready(&other));
+        let adding = fs::File::open(state.join("adding")).unwrap();
+        adding.lock().unwrap();
+        let second = scope.spawn(|| world.build(&user, read, &input));
+        wait_until(|| state.join("builds").join(&user[STORE.len()..]).exists());
+        fs::write(state.join(MADE).join(&file[STORE.len()..]), "").unwrap();
+        drop(adding);
+        std::thread::sleep(Duration::from_secs(2));
+        assert!(!second.is_finished() && !there());
+        go(&other);
+        running.join().unwrap().unwrap();
+        assert_eq!(second.join().unwrap().unwrap(), "good");
+    });
+    world.assert_idle();
+    assert!(world.kept(&file).is_some());
 }
 
 /// macOS refuses to move something with a file flag or a list that says so. A process that
