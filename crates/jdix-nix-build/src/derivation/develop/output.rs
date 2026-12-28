@@ -5,7 +5,7 @@ use crate::{BuildError, SandboxError};
 use rustix::process::{Pid, Signal, WaitId, WaitIdOptions, kill_process, waitid};
 use std::io;
 use std::process::{Command, Output, Stdio};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 /// The most that setup can leave for the hook, the command or a capture: twice the most
 /// that jdix keeps of a captured shell, as it reads some variables that it then leaves
@@ -15,11 +15,13 @@ pub(super) const MAX_BYTES: usize = 64 << 20;
 /// How much of what setup prints to stderr stays for the error if it fails.
 const ERRORS: usize = 64 << 10;
 
-/// Where the stderr of setup goes.
+/// Where the stderr of setup goes, and whether to wait for processes that setup left behind
+/// and that have it or stdout open. On macOS they can live on, as it has no PID namespace
+/// to end them with the command.
 pub(super) enum Errors {
-    /// To the end of the returned one.
+    /// To the end of the returned one. This waits for them.
     Kept,
-    /// To this process's own, as it comes.
+    /// To this process's own, as it comes. This doesn't wait.
     Shown,
 }
 
@@ -42,27 +44,36 @@ pub(super) fn failed(error: io::Error, sandbox: fn(io::Error) -> SandboxError) -
 
 /// Run `command`, which runs setup, and return what it wrote to stdout, up to
 /// [MAX_BYTES]. More than that ends it with an error. Its stdin is empty.
-///
-/// A process that setup left behind can keep both pipes open for as long as it lives:
-/// macOS has no PID namespace to end it with the command.
 pub(super) fn collect(command: &mut Command, errors: Errors) -> io::Result<Output> {
     collect_up_to(MAX_BYTES, command, errors)
+}
+
+/// Shared with the thread that reads stdout, so that whichever of the two is later ends the
+/// command.
+#[derive(Default)]
+struct State {
+    started: Option<Pid>,
+    full: bool,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 fn collect_up_to(max: usize, command: &mut Command, errors: Errors) -> io::Result<Output> {
     let mut relay = Relay::new()?;
     let stdout = Arc::new(Mutex::new(Vec::new()));
     let stderr = Arc::new(Mutex::new(Vec::new()));
-    // Set once the command has started, so whichever of the two is later ends it.
-    let started: Arc<OnceLock<Pid>> = Arc::default();
-    let full: Arc<OnceLock<()>> = Arc::default();
+    let state: Arc<Mutex<State>> = Arc::default();
+    let waits = matches!(errors, Errors::Kept);
     command.stdin(Stdio::null()).stdout(relay.pipe({
-        let (stdout, started, full) = (stdout.clone(), started.clone(), full.clone());
-        move |bytes| {
-            let mut stdout = stdout.lock().unwrap_or_else(PoisonError::into_inner);
+        let (stdout, state) = (stdout.clone(), state.clone());
+        move |bytes: &[u8]| {
+            let mut stdout = lock(&stdout);
             if bytes.len() > max - stdout.len() {
-                let _ = full.set(());
-                started.get().map(|pid| kill_process(*pid, Signal::KILL));
+                let mut state = lock(&state);
+                state.full = true;
+                state.started.map(|pid| kill_process(pid, Signal::KILL));
                 return Err(too_much());
             }
             stdout.extend_from_slice(bytes);
@@ -74,7 +85,7 @@ fn collect_up_to(max: usize, command: &mut Command, errors: Errors) -> io::Resul
         Errors::Kept => relay.pipe({
             let stderr = stderr.clone();
             move |bytes| {
-                let mut stderr = stderr.lock().unwrap_or_else(PoisonError::into_inner);
+                let mut stderr = lock(&stderr);
                 stderr.extend_from_slice(bytes);
                 let more = stderr.len().saturating_sub(ERRORS);
                 stderr.drain(..more);
@@ -83,9 +94,14 @@ fn collect_up_to(max: usize, command: &mut Command, errors: Errors) -> io::Resul
         })?,
     });
     let mut child = command.spawn()?;
-    let _ = started.set(Pid::from_child(&child));
-    if full.get().is_some() {
-        child.kill()?;
+    // It has them now. Here they would keep the pipes open.
+    command.stdout(Stdio::null()).stderr(Stdio::null());
+    {
+        let mut state = lock(&state);
+        state.started = Some(Pid::from_child(&child));
+        if state.full {
+            let _ = child.kill();
+        }
     }
     // Not reaped until nothing can end it any more: its number could be another's then.
     let ended = loop {
@@ -97,15 +113,18 @@ fn collect_up_to(max: usize, command: &mut Command, errors: Errors) -> io::Resul
             ended => break ended,
         }
     };
-    drop(relay);
+    let full = lock(&state).full;
+    if waits && !full && ended.is_ok() {
+        relay.finish();
+    } else {
+        drop(relay);
+    }
     let status = child.wait()?;
     ended?;
-    if full.get().is_some() {
+    if lock(&state).full {
         return Err(too_much());
     }
-    let take = |bytes: &Mutex<Vec<u8>>| {
-        std::mem::take(&mut *bytes.lock().unwrap_or_else(PoisonError::into_inner))
-    };
+    let take = |bytes: &Mutex<Vec<u8>>| std::mem::take(&mut *lock(bytes));
     Ok(Output {
         status,
         stdout: take(&stdout),
@@ -155,10 +174,29 @@ mod tests {
     }
 
     #[test]
-    fn a_process_left_behind_holds_nothing_up() {
+    fn only_kept_errors_wait_for_a_process_left_behind() {
         let started = Instant::now();
-        let output = sh(100, "echo done; sleep 60 & exit 0").unwrap();
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "echo done; sleep 60 & exit 0"]);
+        let output = collect_up_to(100, &mut command, Errors::Shown).unwrap();
         assert_eq!(output.stdout, b"done\n");
+        // Nor does anything wait once there is too much.
+        assert!(sh(2, "sleep 60 & echo more").is_err());
         assert!(started.elapsed() < Duration::from_secs(30));
+
+        let output = sh(100, "(sleep 1; echo late >&2) & echo done").unwrap();
+        assert_eq!(
+            (&*output.stdout, &*output.stderr),
+            (&b"done\n"[..], &b"late\n"[..])
+        );
+    }
+
+    #[test]
+    fn a_limit_reached_while_the_command_starts_ends_it() {
+        let started = Instant::now();
+        for _ in 0..200 {
+            assert!(sh(0, "echo more; trap '' PIPE; exec sleep 60").is_err());
+        }
+        assert!(started.elapsed() < Duration::from_secs(60));
     }
 }

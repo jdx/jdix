@@ -526,9 +526,7 @@ impl DevShellPlan {
         if capture && let Some(hook) = &self.command_hook {
             command.env("shellHook", environment_value(hook, &names)?);
         }
-        if !self.own_store() {
-            command.env("NIX_STORE", &prefix);
-        }
+        command.env("NIX_STORE", &prefix);
         for name in ["PWD", "NIX_BUILD_TOP", "TMP", "TEMP", "TMPDIR", "TEMPDIR"] {
             command.env(name, &work);
         }
@@ -554,13 +552,14 @@ struct Relocated {
 /// What runs after setup.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Run {
-    /// A command, whose output is returned whole.
+    /// A command. It runs in the same shell as setup, so that leaves nothing for jdix to
+    /// read. What both print is returned whole.
     Command,
-    /// The capture for [super::DevShellEnv]. Like the next one, it doesn't wait for
-    /// processes that setup leaves behind.
+    /// The capture for [super::DevShellEnv]. Processes that setup leaves behind can still
+    /// read the inputs, so it waits for them as long as they have its output open.
     Capture,
     /// The capture for [DevEnvironment]. Setup sees the hook, and its stderr is copied to
-    /// ours.
+    /// ours. This doesn't wait for such processes.
     Environment,
 }
 

@@ -444,8 +444,6 @@ impl Derivation {
                 // HOME=/homeless-shelter, and a build with relocated inputs
                 // sets its own.
                 "HOME" if purpose != Purpose::Build => {}
-                // As in Nix, it replaces the shell's own.
-                "NIX_STORE" if purpose == Purpose::DevRoot => {}
                 "requiredSystemFeatures" => {
                     check_system_features(
                         value

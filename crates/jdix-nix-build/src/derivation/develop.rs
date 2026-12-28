@@ -520,12 +520,6 @@ impl DevShellPlan {
         })
     }
 
-    /// Whether the derivation has another `NIX_STORE` than a build gets. As in Nix, setup
-    /// sees that one. Otherwise it is the directory with the inputs.
-    fn own_store(&self) -> bool {
-        (self.plan.env.get("NIX_STORE")).is_some_and(|store| store != STORE.trim_end_matches('/'))
-    }
-
     /// What runs between setup and the hook or the command.
     fn leave(&self) -> String {
         let no_purity = if self.own_purity { "" } else { NO_PURITY };
@@ -946,9 +940,7 @@ impl DevShellPlan {
         for (key, value) in &plan.env {
             env.insert(key.clone(), reuse::environment_value(value, &names)?);
         }
-        if !self.own_store() {
-            env.insert("NIX_STORE".into(), super::physical(inputs)?.to_owned());
-        }
+        env.insert("NIX_STORE".into(), super::physical(inputs)?.to_owned());
         let mut files = Vec::with_capacity(plan.build_files.len());
         for (name, text) in &plan.build_files {
             files.push((name.clone(), reuse::environment_value(text, &names)?));

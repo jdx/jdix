@@ -59,6 +59,13 @@ impl Relay {
         Ok(writer)
     }
 
+    /// Like dropping this, but also wait for every other process that has a pipe open.
+    pub(crate) fn finish(mut self) {
+        for thread in self.threads.drain(..) {
+            let _ = thread.join();
+        }
+    }
+
     /// Like dropping this, but wait no longer than until `deadline` for a
     /// stream that takes nothing. A thread that is not done then goes on by
     /// itself.
