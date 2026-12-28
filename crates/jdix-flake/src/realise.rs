@@ -392,7 +392,8 @@ impl Session {
         crate::flakeref::parse_installable(text, self.settings.home.as_deref())
     }
 
-    /// Where large downloads are kept while they are unpacked.
+    /// Where large downloads are kept while they are unpacked, and large local sources
+    /// while they are used.
     pub fn spool(&self) -> jdix_store::source::Spool {
         self.cache.spool()
     }
@@ -492,7 +493,7 @@ impl Session {
             self.settings.warn_dirty,
             self.settings.offline,
             flake,
-            &remotes,
+            (&remotes, &self.spool()),
             self.sender(),
         )
     }
@@ -4147,6 +4148,41 @@ mod tests {
             Box::new(crate::TrustNothing),
         )
         .unwrap()
+    }
+
+    // The most memory that this process has had so far.
+    #[cfg(target_os = "linux")]
+    fn peak() -> usize {
+        let status = fs::read_to_string("/proc/self/status").unwrap();
+        let line = status.lines().find_map(|line| line.strip_prefix("VmHWM:"));
+        let kib = line.unwrap().trim().trim_end_matches(" kB");
+        kib.parse::<usize>().unwrap() << 10
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_large_project_needs_little_memory() {
+        const SIZE: usize = 256 << 20;
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let project = base.join("project");
+        fs::create_dir(&project).unwrap();
+        fs::write(project.join("flake.nix"), "{ outputs = _: { }; }").unwrap();
+        // It takes no space here, but every byte is read.
+        let large = fs::File::create_new(project.join("large")).unwrap();
+        large.set_len(SIZE as u64).unwrap();
+        let session = offline_session(&base);
+        let local = FlakeRef::Local {
+            path: project,
+            git: None,
+            params: Default::default(),
+        };
+        let before = peak();
+        let flake = session.open_flake(&local).unwrap();
+        let used = peak() - before;
+        // Other tests can run in this process.
+        assert!(used < SIZE / 2, "{used}");
+        assert!(flake.snapshot.source().unwrap().nar_size() > SIZE);
     }
 
     #[test]

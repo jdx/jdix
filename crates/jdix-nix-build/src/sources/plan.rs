@@ -33,7 +33,7 @@ impl LocalFlake {
             trees.verify_selection(self, closure, false)?;
         }
         let fetched = options.plan_sources(self, closure)?;
-        let mut sources = SourceNar::all(&self.plan_sources(closure)?);
+        let mut sources = self.source_nars(closure)?;
         for (path, nar) in fetched {
             sources.entry(path).or_insert(nar);
         }
@@ -86,14 +86,31 @@ impl LocalFlake {
         )
     }
 
+    // As [Self::source_nars], for functions that take bytes. This loads the snapshot if
+    // the closure uses a copy of all of it.
     pub(crate) fn plan_sources<'a>(
         &'a self,
         closure: &'a FlakeClosure,
     ) -> Result<BTreeMap<String, &'a [u8]>, BuildError> {
+        self.source_nars(closure)?
+            .into_iter()
+            .map(|(path, nar)| match nar.bytes() {
+                Some(nar) => Ok((path, nar)),
+                // Only the snapshot can be in a file.
+                None => Ok((path, self.try_nar()?)),
+            })
+            .collect()
+    }
+
+    /// The generated sources of `closure`, and the snapshot for each copy of all of it.
+    pub(crate) fn source_nars<'a>(
+        &'a self,
+        closure: &'a FlakeClosure,
+    ) -> Result<BTreeMap<String, SourceNar<'a>>, BuildError> {
         let mut sources: BTreeMap<_, _> = closure
             .generated_sources
             .iter()
-            .map(|(path, nar)| (path.clone(), nar.as_slice()))
+            .map(|(path, nar)| (path.clone(), SourceNar::from(nar.as_slice())))
             .collect();
         let missing: Vec<_> = closure
             .sources
@@ -116,7 +133,7 @@ impl LocalFlake {
         for path in missing {
             let name = &crate::derivation::store::store_name(path)?[33..];
             if identity::nar(name, digest, &[])? == *path {
-                sources.insert(path.clone(), self.try_nar()?);
+                sources.insert(path.clone(), self.source_nar());
             }
         }
         Ok(sources)

@@ -20,6 +20,8 @@ mod zip;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use spool::SpoolFile;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(super) use spool::{Capped, Spooled};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use spool::{Download, Spool, SpoolError, UnpackedDownload};
 pub use zip::nar_from_zip;
 

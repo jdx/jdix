@@ -48,8 +48,7 @@ fn unprobed<'a>(fetched: &Fetched<'a>, narinfos: &BTreeMap<String, Option<String
 }
 
 // The root's own sources, then fetched trees for paths it does not have.
-fn with_fetched<'a>(own: BTreeMap<String, &'a [u8]>, fetched: &Fetched<'a>) -> Fetched<'a> {
-    let mut sources = SourceNar::all(&own);
+fn with_fetched<'a>(mut sources: Fetched<'a>, fetched: &Fetched<'a>) -> Fetched<'a> {
     for (path, nar) in fetched {
         sources.entry(path.clone()).or_insert(*nar);
     }
@@ -689,7 +688,7 @@ impl RecordedPlan {
             git =
                 Some(trees.verify_selection(root, closure, matches!(target, Target::Source(_)))?);
         }
-        let sources = with_fetched(root.plan_sources(closure)?, fetched);
+        let sources = with_fetched(root.source_nars(closure)?, fetched);
         let goal = if *target == Target::DevShell {
             Goal::DevShell
         } else {
@@ -1404,7 +1403,7 @@ mod tests {
             ("/nix/store/a".to_owned(), SourceNar::Bytes(b"fetched")),
             ("/nix/store/b".to_owned(), SourceNar::Bytes(b"extra")),
         ]);
-        let merged = with_fetched(own, &fetched);
+        let merged = with_fetched(SourceNar::all(&own), &fetched);
         assert!(merged["/nix/store/a"].is(b"own"));
         assert!(merged["/nix/store/b"].is(b"extra"));
         assert_eq!(merged.len(), 2);

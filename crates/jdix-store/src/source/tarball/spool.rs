@@ -12,7 +12,7 @@ use super::{
     Data, Packed, SPOOL_THRESHOLD, TarballLimits, TarballNar, TarballWork, Tree, read_packed,
 };
 use crate::nar;
-use crate::source::{LargeSource, ReadNarError, holds, too_large};
+use crate::source::{LargeSource, PinnedArchive, ReadNarError, holds, too_large};
 use std::fs::File;
 use std::io::{self, BufWriter, Read, Write};
 use std::os::unix::fs::{FileExt, PermissionsExt};
@@ -328,12 +328,7 @@ impl Tree {
         };
         let (top_level, last_modified) = self.finish_to(&mut out)?;
         let SpoolFile { file, dir } = out.inner.into_inner().map_err(|err| err.into_error())?;
-        let archive = limits
-            .read_spooled(file, nar_hash)
-            .map_err(|err| match err {
-                ReadNarError::Read(err) => SpoolError::wrap(&dir, err),
-                ReadNarError::Invalid(err) => err,
-            })?;
+        let archive = limits.read_own_file(file, nar_hash, &dir)?;
         Ok(TarballNar {
             archive,
             top_level,
@@ -342,10 +337,135 @@ impl Tree {
     }
 }
 
+/// A NAR as it is written: in memory while it is small, then in a temporary file.
+/// Without a file, for example on a full disk, all of it stays in memory.
+pub(in crate::source) struct Spooled {
+    spool: Option<Spool>,
+    file: Option<SpoolFile>,
+    // How much of the NAR the file has. The rest is in `bytes`.
+    written: usize,
+    bytes: Vec<u8>,
+    // The most that `bytes` held on the way to a file.
+    #[cfg(test)]
+    held: usize,
+}
+
+impl Spooled {
+    pub(in crate::source) fn new(spool: Option<&Spool>) -> Self {
+        Self {
+            spool: spool.cloned(),
+            file: None,
+            written: 0,
+            bytes: Vec::new(),
+            #[cfg(test)]
+            held: 0,
+        }
+    }
+
+    #[cfg(test)]
+    pub(in crate::source) fn held(&self) -> usize {
+        self.held
+    }
+
+    // Move what is in memory to the file.
+    fn spill(&mut self, spool: &Spool) -> io::Result<()> {
+        let file = match &mut self.file {
+            Some(file) => file,
+            none => none.insert(spool.create()?),
+        };
+        file.write_all(&self.bytes)?;
+        self.written += self.bytes.len();
+        if self.bytes.capacity() > 2 * COPY {
+            self.bytes = Vec::with_capacity(COPY);
+        }
+        self.bytes.clear();
+        Ok(())
+    }
+
+    // Go on in memory, with what the file has.
+    fn unspool(&mut self) -> io::Result<()> {
+        self.spool = None;
+        let Some(file) = self.file.take() else {
+            return Ok(());
+        };
+        let mut all = Vec::with_capacity(self.written + self.bytes.len());
+        SpoolReader::new(&file)
+            .take(self.written as u64)
+            .read_to_end(&mut all)?;
+        if all.len() != self.written {
+            let err = io::ErrorKind::UnexpectedEof.into();
+            return Err(SpoolError::wrap(&file.dir, err));
+        }
+        all.append(&mut self.bytes);
+        self.bytes = all;
+        self.written = 0;
+        Ok(())
+    }
+
+    fn settle(&mut self, most: usize) -> io::Result<()> {
+        if self.bytes.len() > most
+            && let Some(spool) = self.spool.clone()
+            && self.spill(&spool).is_err()
+        {
+            return self.unspool();
+        }
+        Ok(())
+    }
+
+    /// Hash and index the complete NAR of a directory.
+    pub(in crate::source) fn archive(mut self) -> io::Result<PinnedArchive> {
+        let limits = TarballLimits {
+            nar_bytes: LargeSource::MAX_NAR,
+            entries: TarballLimits::MAX_ENTRIES,
+        };
+        if self.file.is_some() {
+            self.settle(0)?;
+        }
+        let Some(SpoolFile { file, dir }) = self.file else {
+            return limits.hash_nar(self.bytes);
+        };
+        limits.read_own_file(file, None, &dir)
+    }
+}
+
+impl Write for Spooled {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.bytes.extend_from_slice(buf);
+        #[cfg(test)]
+        if self.spool.is_some() {
+            self.held = self.held.max(self.bytes.len());
+        }
+        self.settle(match self.file {
+            Some(_) => COPY,
+            None => SPOOL_THRESHOLD,
+        })?;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl TarballLimits {
+    // Hash and index a NAR that was written to a temporary file in `dir`.
+    fn read_own_file(
+        self,
+        file: File,
+        nar_hash: Option<&str>,
+        dir: &Path,
+    ) -> io::Result<PinnedArchive> {
+        self.read_spooled(file, nar_hash).map_err(|err| match err {
+            ReadNarError::Read(err) => SpoolError::wrap(dir, err),
+            ReadNarError::Invalid(err) => err,
+        })
+    }
+}
+
 // Fails once the NAR exceeds its limit, before writing more.
-struct Capped<W> {
-    inner: W,
-    left: usize,
+pub(in crate::source) struct Capped<W> {
+    pub(in crate::source) inner: W,
+    pub(in crate::source) left: usize,
 }
 
 impl<W: Write> Write for Capped<W> {

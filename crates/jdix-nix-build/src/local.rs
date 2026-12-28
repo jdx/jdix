@@ -1,7 +1,10 @@
 //! Bind the local root and its lock to one immutable snapshot.
+use crate::sources::SourceNar;
 use crate::{BuildError, ClosureProfile, FetchedSources, Installable, ResolvedInstallable};
 use jdix_nix_eval::verified::{FlakeClosure, LocalGitRevision, SourceOptions};
-use jdix_store::source::{LargeSource, PinnedArchive, SourceReads, SourceSnapshot, SourceTrace};
+use jdix_store::source::{
+    LargeSource, PinnedArchive, SourceReads, SourceSnapshot, SourceTrace, Spool,
+};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::io::{self, Read};
@@ -10,6 +13,8 @@ use std::sync::{Mutex, PoisonError};
 
 mod contents;
 mod imports;
+#[cfg(test)]
+mod tests;
 mod untracked;
 
 use contents::Contents;
@@ -71,12 +76,22 @@ impl LocalFlake {
         include: impl FnMut(&Path) -> bool,
         gitlinks: &BTreeSet<PathBuf>,
     ) -> Result<Self, BuildError> {
-        let snapshot = SourceSnapshot::capture(root, include, gitlinks)?;
-        Self::from_contents(
-            Contents::Captured(snapshot),
-            flake_dir,
-            !gitlinks.is_empty(),
-        )
+        Self::snapshot_spooled(root, flake_dir, include, gitlinks, None)
+    }
+
+    /// Like [Self::snapshot_at_with_gitlinks], but keep a source of more than 8 MiB in a
+    /// temporary file in `spool`, and not in memory as the other functions do. The file
+    /// has no name, and what is read from it is checked. If it cannot be written, for
+    /// example because the disk is full, the source stays in memory.
+    pub fn snapshot_spooled(
+        root: &Path,
+        flake_dir: &str,
+        include: impl FnMut(&Path) -> bool,
+        gitlinks: &BTreeSet<PathBuf>,
+        spool: Option<&Spool>,
+    ) -> Result<Self, BuildError> {
+        let archive = PinnedArchive::capture(root, include, gitlinks, spool)?;
+        Self::from_contents(Contents::captured(archive), flake_dir, !gitlinks.is_empty())
     }
 
     /// Build a flake snapshot from a verified [PinnedArchive], such as one
@@ -354,20 +369,24 @@ impl LocalFlake {
     /// # Panics
     ///
     /// The source of a remote flake can still be in the file of its
-    /// [ReferenceCache](crate::ReferenceCache), also if `Session` in `jdix-flake` opened
-    /// it. The first call then reads all of it, and panics if the file cannot be read or
-    /// was changed. Prefer [Self::try_nar], which returns that as an error.
+    /// [ReferenceCache](crate::ReferenceCache), and a large local one in a temporary file,
+    /// also if `Session` in `jdix-flake` opened it. The first call then reads all of it,
+    /// and panics if the file cannot be read or was changed. Prefer [Self::try_nar], which returns that as an error.
     pub fn nar(&self) -> &[u8] {
         self.try_nar()
             .expect("the file of a flake's source stays readable and unchanged")
     }
 
     /// Exact bytes for replay or source materialization. The source of a remote flake can
-    /// still be in a file of the cache. The first call then reads all of it into memory,
+    /// still be in a file of the cache, and a large local one in a temporary file. The first call then reads all of it into memory,
     /// and it is an error if the file cannot be read or was changed. To read only some of
     /// its files, use [Self::source].
     pub fn try_nar(&self) -> io::Result<&[u8]> {
         self.snapshot.nar()
+    }
+
+    pub(crate) fn source_nar(&self) -> SourceNar<'_> {
+        self.snapshot.source_nar()
     }
 
     pub(crate) fn nar_digest(&self) -> Result<[u8; 32], BuildError> {

@@ -1,6 +1,8 @@
-use super::{LargeSource, Limited, MAX_PATH, MAX_PATH_BYTES, invalid};
+use super::tarball::{Capped, Spooled};
+use super::{LargeSource, MAX_PATH, MAX_PATH_BYTES, PinnedArchive, Spool, invalid};
 use crate::nar::{MAGIC, MAX_DEPTH, MAX_NODES, MAX_SOURCE_NODES, padding, write_string};
 use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, open, openat, readlinkat, statat};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::fs::File;
@@ -11,6 +13,9 @@ use std::path::{Path, PathBuf};
 const READ: OFlags = OFlags::RDONLY
     .union(OFlags::CLOEXEC)
     .union(OFlags::NOFOLLOW);
+// How much of a file to read at once. The larger buffer only pays off for large files.
+const COPY: usize = 8 << 10;
+const COPY_LARGE: usize = 64 << 10;
 
 /// Capture a local source directory as a canonical, uncompressed Nix archive.
 ///
@@ -36,26 +41,74 @@ pub fn nar_from_directory_with_empty_dirs(
     include: impl FnMut(&Path) -> bool,
     empty_dirs: &BTreeSet<PathBuf>,
 ) -> io::Result<Vec<u8>> {
+    capture_source(root, include, empty_dirs, Vec::new())
+}
+
+/// The SHA-256 SRI of the archive that [nar_from_directory] returns for all of `root`,
+/// without keeping the archive.
+pub fn directory_nar_hash(root: &Path) -> io::Result<String> {
+    let hash = capture_source(root, |_| true, &BTreeSet::new(), Hashing(Sha256::new()))?;
+    Ok(super::sri(&hash.0.finalize().into()))
+}
+
+struct Hashing(Sha256);
+
+impl Write for Hashing {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.update(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl PinnedArchive {
+    /// Capture the same selection as [nar_from_directory_with_empty_dirs]. The hash
+    /// describes the captured bytes and is not an external trust pin.
+    ///
+    /// An archive of more than 8 MiB goes to a temporary file in `spool` and is never in
+    /// memory as a whole. It is read from there on demand, and each block is checked, so
+    /// later changes in `root` have no effect. If the file cannot be made or written, for
+    /// example because the disk is full, the archive stays in memory.
+    pub fn capture(
+        root: &Path,
+        include: impl FnMut(&Path) -> bool,
+        empty_dirs: &BTreeSet<PathBuf>,
+        spool: Option<&Spool>,
+    ) -> io::Result<Self> {
+        capture_source(root, include, empty_dirs, Spooled::new(spool))?.archive()
+    }
+}
+
+// Capture a source, as opposed to the output of a build.
+fn capture_source<W: Write>(
+    root: &Path,
+    include: impl FnMut(&Path) -> bool,
+    empty_dirs: &BTreeSet<PathBuf>,
+    out: W,
+) -> io::Result<W> {
     capture(
         root,
         include,
         empty_dirs,
-        super::large::MAX_LINK_BYTES,
-        MAX_SOURCE_NODES,
+        (super::large::MAX_LINK_BYTES, MAX_SOURCE_NODES),
+        out,
     )
 }
 
-fn capture(
+fn capture<W: Write>(
     root: &Path,
     mut include: impl FnMut(&Path) -> bool,
     empty_dirs: &BTreeSet<PathBuf>,
-    link_bytes: usize,
-    max_nodes: usize,
-) -> io::Result<Vec<u8>> {
+    (link_bytes, max_nodes): (usize, usize),
+    out: W,
+) -> io::Result<W> {
     let mut dir = File::from(open(root, READ | OFlags::DIRECTORY, Mode::empty())?);
-    let mut snapshot = Snapshot::new(empty_dirs, link_bytes, max_nodes)?;
+    let mut snapshot = Snapshot::new(empty_dirs, link_bytes, max_nodes, out)?;
     snapshot.directory(&mut dir, Path::new(""), 0, &mut include)?;
-    Ok(snapshot.out.bytes)
+    Ok(snapshot.out.inner)
 }
 
 /// A derivation may write a single file directly to $out. Never resolve
@@ -69,8 +122,8 @@ pub(super) fn output_nar(root: &Path) -> io::Result<Vec<u8>> {
             root,
             |_| true,
             &BTreeSet::new(),
-            LargeSource::MAX_NAR,
-            MAX_NODES,
+            (LargeSource::MAX_NAR, MAX_NODES),
+            Vec::new(),
         );
     }
     if !kind.is_file() {
@@ -82,23 +135,25 @@ pub(super) fn output_nar(root: &Path) -> io::Result<Vec<u8>> {
         Mode::empty(),
     )?);
     let empty = BTreeSet::new();
-    let mut snapshot = Snapshot::new(&empty, 0, MAX_NODES)?;
+    let mut snapshot = Snapshot::new(&empty, 0, MAX_NODES, Vec::new())?;
     snapshot.regular(file)?;
-    Ok(snapshot.out.bytes)
+    Ok(snapshot.out.inner)
 }
 
-impl<'a> Snapshot<'a> {
+impl<'a, W: Write> Snapshot<'a, W> {
     fn new(
         empty_dirs: &'a BTreeSet<PathBuf>,
         link_bytes: usize,
         max_nodes: usize,
+        out: W,
     ) -> io::Result<Self> {
         let mut snapshot = Self {
             empty_dirs,
-            out: Limited {
-                bytes: Vec::new(),
-                max: LargeSource::MAX_NAR,
+            out: Capped {
+                inner: out,
+                left: LargeSource::MAX_NAR,
             },
+            buf: Vec::new(),
             entries: max_nodes - 1,
             paths: MAX_PATH_BYTES,
             link_bytes,
@@ -108,15 +163,17 @@ impl<'a> Snapshot<'a> {
     }
 }
 
-struct Snapshot<'a> {
+struct Snapshot<'a, W> {
     empty_dirs: &'a BTreeSet<PathBuf>,
-    out: Limited,
+    out: Capped<W>,
+    // For the contents of files, on their way to `out`.
+    buf: Vec<u8>,
     entries: usize,
     paths: usize,
     link_bytes: usize,
 }
 
-impl Snapshot<'_> {
+impl<W: Write> Snapshot<'_, W> {
     fn directory(
         &mut self,
         dir: &mut File,
@@ -208,7 +265,7 @@ impl Snapshot<'_> {
             return Err(invalid("source file changed type"));
         }
         let len = meta.len();
-        if len > (self.out.max - self.out.bytes.len()) as u64 {
+        if len > self.out.left as u64 {
             return Err(invalid("source NAR exceeds size limit"));
         }
         self.tokens(&[b"(", b"type", b"regular"])?;
@@ -217,7 +274,27 @@ impl Snapshot<'_> {
         }
         write_string(&mut self.out, b"contents")?;
         self.out.write_all(&len.to_le_bytes())?;
-        if io::copy(&mut file.take(len + 1), &mut self.out)? != len {
+        let size = match len > COPY_LARGE as u64 {
+            true => COPY_LARGE,
+            false => COPY,
+        };
+        if self.buf.len() < size {
+            self.buf.resize(size, 0);
+        }
+        let mut file = file.take(len + 1);
+        let mut copied = 0;
+        loop {
+            match file.read(&mut self.buf) {
+                Ok(0) => break,
+                Ok(read) => {
+                    self.out.write_all(&self.buf[..read])?;
+                    copied += read as u64;
+                }
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+                Err(err) => return Err(err),
+            }
+        }
+        if copied != len {
             return Err(invalid("source file changed size"));
         }
         self.out.write_all(padding(len))?;
@@ -244,7 +321,10 @@ mod tests {
         std::fs::create_dir(root.join("sub")).unwrap();
         symlink("one", root.join("a")).unwrap();
         symlink("two", root.join("sub/b")).unwrap();
-        let all = |limit| capture(root, |_| true, &BTreeSet::new(), limit, MAX_NODES);
+        let all = |limit| {
+            let limits = (limit, MAX_NODES);
+            capture(root, |_| true, &BTreeSet::new(), limits, Vec::new())
+        };
         assert!(all(6).is_ok());
         assert!(all(5).unwrap_err().to_string().contains("link targets"));
         assert!(
@@ -252,8 +332,8 @@ mod tests {
                 root,
                 |path| path != Path::new("a"),
                 &BTreeSet::new(),
-                3,
-                MAX_NODES
+                (3, MAX_NODES),
+                Vec::new(),
             )
             .is_ok()
         );
@@ -270,5 +350,95 @@ mod tests {
         std::fs::write(deepest.join("bottom"), "found").unwrap();
         let nar = nar_from_directory(dir.path(), |_| true).unwrap();
         assert!(nar.windows(6).any(|w| w == b"bottom"));
+    }
+
+    // More than stays in memory, with every kind of entry.
+    fn large_tree() -> tempfile::TempDir {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("a/empty")).unwrap();
+        std::fs::create_dir(root.join("module")).unwrap();
+        std::fs::write(root.join("module/file"), "left out").unwrap();
+        std::fs::write(root.join("ignored"), "left out").unwrap();
+        for i in 0..40u8 {
+            std::fs::write(root.join(format!("a/{i}")), vec![i; 300_001]).unwrap();
+        }
+        let run = root.join("run");
+        std::fs::write(&run, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&run, std::fs::Permissions::from_mode(0o755)).unwrap();
+        symlink("a/7", root.join("link")).unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_large_source_is_the_same_in_a_file_and_in_memory() {
+        let tree = large_tree();
+        let root = tree.path();
+        let include = |path: &Path| path != Path::new("ignored");
+        let gitlinks = BTreeSet::from([PathBuf::from("module")]);
+        let nar = nar_from_directory_with_empty_dirs(root, include, &gitlinks).unwrap();
+        let hash = crate::source::nar_hash(&nar);
+        let dir = tempfile::tempdir().unwrap();
+        let (spool, missing) = (Spool::new(dir.path()), Spool::new(dir.path().join("no")));
+        // Without the directory, as before there was a file at all.
+        for (spool, resident) in [(None, true), (Some(&missing), true), (Some(&spool), false)] {
+            let archive = PinnedArchive::capture(root, include, &gitlinks, spool).unwrap();
+            assert_eq!(archive.is_resident(), resident);
+            assert_eq!(archive.nar_hash(), hash);
+            assert!(*archive.nar().unwrap() == nar);
+        }
+        // Nobody else can find the file.
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+
+        let archive = PinnedArchive::capture(root, include, &gitlinks, Some(&spool)).unwrap();
+        std::fs::write(root.join("a/7"), "changed later").unwrap();
+        let source = archive.index().unwrap();
+        assert_eq!(source.file("link").unwrap(), [7; 300_001]);
+        assert_eq!(source.read_dir("module").unwrap().count(), 0);
+        assert!(source.file("ignored").is_err());
+    }
+
+    #[test]
+    fn a_large_source_is_never_in_memory_as_a_whole() {
+        let tree = large_tree();
+        let dir = tempfile::tempdir().unwrap();
+        let spool = Spool::new(dir.path());
+        let captured = capture_source(
+            tree.path(),
+            |_| true,
+            &BTreeSet::new(),
+            Spooled::new(Some(&spool)),
+        )
+        .unwrap();
+        assert!(
+            captured.held() <= (8 << 20) + COPY_LARGE,
+            "{}",
+            captured.held()
+        );
+        let archive = captured.archive().unwrap();
+        assert!(archive.nar_size() > 11 << 20);
+        assert_eq!(directory_nar_hash(tree.path()).unwrap(), archive.nar_hash());
+    }
+
+    #[test]
+    fn a_file_in_a_source_has_to_stay_a_regular_file_of_its_size() {
+        // The size of these is 0 until they are read.
+        #[cfg(target_os = "linux")]
+        {
+            let err = PinnedArchive::capture(
+                Path::new("/proc/sys/kernel"),
+                |path| path == Path::new("ostype"),
+                &BTreeSet::new(),
+                None,
+            );
+            let err = err.unwrap_err().to_string();
+            assert_eq!(err, "source file changed size");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let _socket = std::os::unix::net::UnixListener::bind(dir.path().join("s")).unwrap();
+        let err = PinnedArchive::capture(dir.path(), |_| true, &BTreeSet::new(), None);
+        let err = err.unwrap_err().to_string();
+        assert_eq!(err, "unsupported local source file type");
     }
 }

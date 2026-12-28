@@ -233,3 +233,44 @@ fn a_changed_temporary_file_is_noticed() {
     );
     assert!(got.archive.nar().is_err());
 }
+
+// As on a disk that gets full. A project without room for a copy worked before.
+#[test]
+fn a_source_goes_on_in_memory_if_its_file_cannot_grow() {
+    let dir = tempfile::tempdir().unwrap();
+    let files: Vec<_> = (0..60u8)
+        .map(|i| (format!("{i:02}"), [i; 200_000]))
+        .collect();
+    let files = files
+        .iter()
+        .map(|(name, bytes)| (name.as_str(), &bytes[..], false));
+    let nar = crate::source::nar_from_files(files).unwrap();
+    let path = dir.path().join("nar");
+    let spool = Spool::new(dir.path());
+    for full in [
+        SPOOL_THRESHOLD - 1,
+        SPOOL_THRESHOLD + 1,
+        nar.len() - 1,
+        nar.len(),
+    ] {
+        let mut out = Spooled::new(Some(&spool));
+        out.file = Some(SpoolFile {
+            file: File::create_new(&path).unwrap(),
+            dir: dir.path().to_owned(),
+        });
+        for bytes in nar[..full].chunks(10_007) {
+            out.write_all(bytes).unwrap();
+        }
+        // This one can be read, but not written.
+        out.file.as_mut().unwrap().file = File::open(&path).unwrap();
+        for bytes in nar[full..].chunks(10_007) {
+            out.write_all(bytes).unwrap();
+        }
+        let left = out.bytes.len();
+        let archive = out.archive().unwrap();
+        assert_eq!(archive.is_resident(), left > 0, "{full}");
+        assert_eq!(archive.nar_hash(), crate::source::nar_hash(&nar));
+        assert!(*archive.nar().unwrap() == nar);
+        std::fs::remove_file(&path).unwrap();
+    }
+}

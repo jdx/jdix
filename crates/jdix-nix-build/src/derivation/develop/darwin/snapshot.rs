@@ -2,7 +2,7 @@
 //! private Seatbelt write boundary. No checkout path enters the runner.
 
 use crate::{BuildError, BuildError::Invalid, sandbox::snapshot_links};
-use jdix_store::source::{Entry, LargeSource, SourceSnapshot};
+use jdix_store::source::{ContentsReader, Entry, LargeSource, directory_nar_hash};
 use std::ffi::OsStr;
 use std::fs::{self, File, Permissions};
 use std::io::Write;
@@ -26,6 +26,7 @@ impl<'a> Snapshot<'a> {
         // LargeSource indexes canonical paths in parent order. Create
         // everything exclusively, so even names that alias on this volume
         // cannot overwrite an earlier entry. Install links last.
+        let mut reader = ContentsReader::new();
         for (name, entry) in self.source.entries() {
             let path = root.join(OsStr::from_bytes(name));
             match entry {
@@ -38,7 +39,7 @@ impl<'a> Snapshot<'a> {
                     executable,
                 } => {
                     let mut file = File::create_new(&path)?;
-                    file.write_all(contents.bytes()?)?;
+                    reader.each(&contents, |bytes| file.write_all(bytes))?;
                     let mode = if executable { 0o700 } else { 0o600 };
                     file.set_permissions(Permissions::from_mode(mode))?;
                 }
@@ -55,8 +56,7 @@ impl<'a> Snapshot<'a> {
         }
         // Reject lossy name normalization or any other change in the
         // materialized selection before setup can observe the workspace.
-        let staged = SourceSnapshot::capture(root, |_| true, &Default::default())?;
-        if staged.nar_hash() != self.source.nar_hash() {
+        if directory_nar_hash(root)? != self.source.nar_hash() {
             return Err(Invalid(
                 "development snapshot changed during staging".into(),
             ));
