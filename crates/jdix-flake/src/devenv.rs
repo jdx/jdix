@@ -1043,7 +1043,9 @@ fn capture_flake(
     let captured = match saved {
         Some(saved) if current => saved.captured,
         Some(saved) if failed(&saved) && intact(&saved).is_ok() => {
-            session.report.warn("an earlier jdix made this development shell, and some of its programs can show wrong text or not start; it could not be relocated again within the last hour");
+            session.report.warn(&format!(
+                "an earlier jdix made this development shell, and {OUTDATED}; it could not be relocated again within the last hour"
+            ));
             earlier = true;
             saved.captured
         }
@@ -1056,9 +1058,15 @@ fn capture_flake(
                     .and_then(|plan| capture_plan(session, &plan, &closure.drv_path, &runtime))
             });
             // It counts, whatever the attempt stopped at.
-            let captured = captured.map_err(|err| match &refused {
-                Some(first) => err.after(&jdix_nix_build::printable_text(first)),
-                None => err,
+            let captured = captured.map_err(|err| {
+                let err = match session.settings.offline {
+                    true => err.reworded(missing_here),
+                    false => err,
+                };
+                match &refused {
+                    Some(first) => err.after(&jdix_nix_build::printable_text(first)),
+                    None => err,
+                }
             });
             match (captured, saved) {
                 (Ok(captured), _) => captured,
@@ -1079,7 +1087,7 @@ fn capture_flake(
                         let _ = runtime.publish(&saved);
                     }
                     session.report.warn(&format!(
-                        "could not relocate this development shell again, so it stays as an earlier jdix made it, and some of its programs can show wrong text or not start: {err}"
+                        "could not relocate this development shell again, so it stays as an earlier jdix made it, and {OUTDATED}: {err}"
                     ));
                     earlier = true;
                     saved.captured
@@ -1097,6 +1105,21 @@ fn capture_flake(
     session.maybe_auto_gc();
     let captured = with_origin(captured);
     Ok((captured, evaluation.flake))
+}
+
+/// What can be wrong with a shell that an earlier version made, for a warning.
+const OUTDATED: &str = "what that version got wrong stays broken: some programs can show wrong text, fail or not start, and R can fail to load packages";
+
+/// `err` of an attempt without network. "Not in the binary cache" alone sounds as if the
+/// cache had been asked.
+fn missing_here(err: Error) -> Error {
+    let text = err.to_string();
+    match text.contains("not in the binary cache") {
+        true => Error::msg(format!(
+            "{text}\nOffline, jdix only looks on this machine, and files that it needs are missing here"
+        )),
+        false => err,
+    }
 }
 
 /// The recorded capture of `drv_path`, if it is current and all there. The caller has
@@ -1122,9 +1145,9 @@ fn has_old_start(root: &Path, captured: &Captured) -> bool {
     crate::share::has_old_start(root, &root.join(&captured.prefix), hook)
 }
 
-/// Whether kept prefix `id` still holds the capture of `drv_path`, and what it
-/// shares is in its place. After `store gc` removes a prefix, a later one can
-/// reuse its id.
+/// Whether kept prefix `id` still holds the capture of `drv_path` that this version
+/// made, and what it shares is in its place. After `store gc` removes a prefix, a later
+/// one can reuse its id, also one of another version.
 fn kept(root: &Path, id: &str, drv_path: &str) -> bool {
     Prefix::existing(root, id).is_some_and(|prefix| holds(root, &prefix, drv_path))
 }
@@ -1153,7 +1176,9 @@ fn kept_unchanged(session: &Session, saved: &Kept<Captured>, drv_path: &str) -> 
 }
 
 fn holds(root: &Path, prefix: &Prefix, drv_path: &str) -> bool {
-    is_of(prefix, drv_path) && crate::share::in_place(root, &prefix.dir)
+    is_of(prefix, drv_path)
+        && crate::store::is_current(&prefix.dir)
+        && crate::share::in_place(root, &prefix.dir)
 }
 
 fn is_of(prefix: &Prefix, drv_path: &str) -> bool {
@@ -2745,17 +2770,31 @@ eval \"${shellHook:-}\"
         assert!(!kept(&root, "ab", "/nix/store/x.drv"));
         fs::create_dir_all(root.join("ab/r")).unwrap();
         assert!(!kept(&root, "ab", "/nix/store/x.drv"));
-        let marker = Marker {
-            logical: "/nix/store/x.drv".into(),
-            path: root.join("ab/r"),
+        let current = jdix_relocate::TRANSFORM_VERSION;
+        let mark = |version: Option<u32>| {
+            let mut marker = json!({"logical": "/nix/store/x.drv", "path": root.join("ab/r")});
+            if let Some(version) = version {
+                marker["transform_version"] = version.into();
+            }
+            fs::write(root.join("ab").join(MARKER), marker.to_string()).unwrap();
         };
-        fs::write(
-            root.join("ab").join(MARKER),
-            serde_json::to_vec(&marker).unwrap(),
-        )
-        .unwrap();
+        mark(Some(current));
         assert!(kept(&root, "ab", "/nix/store/x.drv"));
         assert!(!kept(&root, "ab", "/nix/store/y.drv"));
+        // Another version made this one. Before jdix 1.5 none said which.
+        for version in [None, Some(current - 1), Some(current + 1)] {
+            mark(version);
+            assert!(!kept(&root, "ab", "/nix/store/x.drv"), "{version:?}");
+        }
+    }
+
+    #[test]
+    fn an_offline_miss_says_that_files_are_missing_here() {
+        let said = |text: &str| missing_here(Error::msg(text)).to_string();
+        let miss = "mirrors list /nix/store/a of b.drv is not in the binary cache";
+        assert!(said(miss).starts_with(miss));
+        assert!(said(miss).ends_with("files that it needs are missing here"));
+        assert_eq!(said("no space"), "no space");
     }
 
     #[test]

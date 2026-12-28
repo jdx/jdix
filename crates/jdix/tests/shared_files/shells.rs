@@ -373,6 +373,22 @@ fn a_shell_of_an_earlier_version_opens_when_its_inputs_cannot_be_had() {
     assert_eq!(stdout(&out), text(&tool));
 }
 
+/// Nobody asked a cache then, so the reason must not sound as if it had nothing.
+#[test]
+fn an_offline_shell_with_a_local_build_says_that_files_are_missing_here() {
+    let Some(fx) = fixture() else { return };
+    let tool = env(&fx, "own").tool;
+    make_earlier(&fx, "own");
+    lose_originals(&fx);
+    let missing = "is not in the binary cache\nOffline, jdix only looks on this machine";
+    for options in [&["--offline"][..], &[]] {
+        let out = env_command(&fx, "own").args(options).output().unwrap();
+        assert_eq!(env_of(&out).tool, tool);
+        let err = stderr(&out);
+        assert_eq!(err.contains(missing), !options.is_empty(), "{err}");
+    }
+}
+
 /// A build by this version has checked them and left its own fingerprints.
 #[test]
 fn a_shell_of_an_earlier_version_opens_after_a_build_checked_its_inputs() {
@@ -885,6 +901,16 @@ fn a_wrong_download_never_opens_a_shell_with_a_local_build() {
 /// What an interrupted download left isn't altered. It is only no use.
 #[test]
 fn an_interrupted_download_does_not_close_the_shell_of_an_earlier_version() {
+    interrupted_download(false);
+}
+
+/// The same if evaluation wanted it, right after something else that it built.
+#[test]
+fn an_interrupted_import_does_not_close_the_shell_of_an_earlier_version() {
+    interrupted_download(true);
+}
+
+fn interrupted_download(import: bool) {
     use sha2::Digest;
     use std::collections::BTreeMap;
     use std::time::{Duration, Instant};
@@ -907,23 +933,36 @@ fn an_interrupted_download_does_not_close_the_shell_of_an_earlier_version() {
     );
     let nix = text(&path)
         .replacen("      own = shellOf", &big, 1)
-        .replacen("{ inherit one; }", "{ inherit one big; }", 1);
-    assert!(nix.contains("{ inherit one big; }"));
+        .replacen("{ inherit one; }", "{ inherit one big; }", 1)
+        .replacen(
+            "      number = 42;",
+            "      number = 42;\n      read = map (file: builtins.stringLength (builtins.readFile file)) [ one big ];",
+            1,
+        );
+    assert!(nix.contains("{ inherit one big; }") && nix.contains("[ one big ]"));
     fs::write(&path, nix).unwrap();
     let ca = fx.base.join("ca.pem");
-    let command = |file: Option<Vec<u8>>| {
+    let serving = |file: Option<Vec<u8>>, mut open: Command| {
         let files = file.map(|file| ("/big", file)).into_iter();
         let proxy = crate::inputs::serve(files.collect::<BTreeMap<_, _>>(), &ca);
-        let mut open = env_command(&fx, "own");
         open.env("SSL_CERT_FILE", &ca).env("https_proxy", proxy);
         open
     };
+    let command = |file| serving(file, env_command(&fx, "own"));
     let tool = env_of(&command(Some(body.clone())).output().unwrap()).tool;
     make_earlier(&fx, "own");
     for path in ["runtime/store", "local"] {
         jdix_relocate::remove_tree(&fx.root.join(path)).unwrap();
     }
-    let half = command(Some([&b"half: "[..], &body].concat()))
+    let first = match import {
+        true => {
+            let mut eval = fx.jdix();
+            eval.args(["eval", "--json", ".#read"]);
+            eval
+        }
+        false => env_command(&fx, "own"),
+    };
+    let half = serving(Some([&b"half: "[..], &body].concat()), first)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn();
@@ -944,6 +983,14 @@ fn an_interrupted_download_does_not_close_the_shell_of_an_earlier_version() {
     }
     half.wait().unwrap();
     assert!(interrupted);
+    if import {
+        // In the same directory as what was finished.
+        let work = |end: &str| {
+            let path = find(&fx.root.join("local"), end).pop().unwrap();
+            path.ancestors().nth(3).unwrap().to_owned()
+        };
+        assert_eq!(work("-one-1"), work("-big"));
+    }
     for options in [&["--offline"][..], &[], &["--offline"]] {
         let out = command(None).args(options).output().unwrap();
         assert_eq!(env_of(&out).tool, tool);
