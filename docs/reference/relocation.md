@@ -111,6 +111,16 @@ Compilers sometimes emit a path string as overlapping 16-byte constants.
 
 - Programs made with `jlink` or `jpackage` from a relocated JDK need the original store path of the C library, so they don't start on a machine without it. The compressed `.jmod` files that these commands read stay unchanged.
 
+### CA certificates on macOS
+
+OpenSSL from nixpkgs looks for certificate authorities in `NIX_SSL_CERT_FILE`, `SSL_CERT_FILE`, `/etc/ssl/certs/ca-certificates.crt` and, last, in Nix's default profile. A Mac without Nix has neither file. Programs that use this OpenSSL, such as Git, curl, Wget and Python, would then refuse every HTTPS server.
+
+On macOS, jdix therefore replaces the last path in relocated programs and libraries with `/etc/ssl/cert.pem`, the file that comes with macOS. The variables and `/etc/ssl/certs/ca-certificates.crt` still come first. No variable is set, so other programs in the shell don't change.
+
+- **Certificates in the keychain:** This OpenSSL doesn't read the keychain. For a company's own certificate authority, set `NIX_SSL_CERT_FILE` to a PEM file that has it together with the public ones.
+- **Macs with Nix:** These programs no longer read the file in Nix's default profile by themselves. They still do where Nix's shell setup sets `NIX_SSL_CERT_FILE`.
+- **Not covered:** Programs that find certificates in another way, such as with GnuTLS, and a store at `/nix/store`, whose files jdix doesn't change. Set `NIX_SSL_CERT_FILE=/etc/ssl/cert.pem` for those that read it.
+
 ### Mach-O files on Linux
 
 Linux can't run or sign Mach-O files, but a project may have some in its sources.

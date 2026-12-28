@@ -6,6 +6,7 @@ mod beam;
 mod beside;
 mod big_endian;
 mod bitcode;
+mod certificates;
 mod clone;
 mod compact;
 mod context;
