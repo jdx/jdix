@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.9.0](https://github.com/jdx/jdix/compare/v1.8.1...v1.9.0) - 2026-12-28
+
+### Added
+
+- *(build)* support builtin:fetchurl and builtin:unpack-channel ([#1207](https://github.com/jdx/jdix/pull/1207))
+
+### Fixed
+
+- *(nix-build)* use NixOS's Bubblewrap where /usr/bin/bwrap is missing ([#1212](https://github.com/jdx/jdix/pull/1212))
+- *(nixpkgs)* install tools without a version attribute, name packages without a program ([#1196](https://github.com/jdx/jdix/pull/1196))
+
+### Other
+
+- *(deps)* update cargo-jdx dependencies ([#1199](https://github.com/jdx/jdix/pull/1199))
+- teach flake workflows with a tested Hello project and command chooser ([#1195](https://github.com/jdx/jdix/pull/1195))
+- organize the jdix site around common developer tasks ([#1193](https://github.com/jdx/jdix/pull/1193))
+
 ## [1.8.1](https://github.com/jdx/jdix/compare/v1.8.0...v1.8.1) - 2026-12-27
 
 ### Fixed

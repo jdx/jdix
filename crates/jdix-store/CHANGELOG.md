@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.9.0](https://github.com/jdx/jdix/compare/jdix-store-v1.8.1...jdix-store-v1.9.0) - 2026-12-28
+
+### Added
+
+- *(build)* support builtin:fetchurl and builtin:unpack-channel ([#1207](https://github.com/jdx/jdix/pull/1207))
+- support asking for failed checks and for missing offline inputs ([#1198](https://github.com/jdx/jdix/pull/1198))
+
+### Fixed
+
+- *(store)* follow a link to the folder that it is in ([#1213](https://github.com/jdx/jdix/pull/1213))
+- *(flake)* use a finished build when the binary cache can't be reached ([#1201](https://github.com/jdx/jdix/pull/1201))
+
+### Other
+
+- *(flake)* keep a large project's source in a file, not in memory ([#1211](https://github.com/jdx/jdix/pull/1211))
+
 ## [1.8.1](https://github.com/jdx/jdix/compare/jdix-store-v1.8.0...jdix-store-v1.8.1) - 2026-12-27
 
 ### Fixed
