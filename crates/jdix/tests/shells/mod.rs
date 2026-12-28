@@ -265,3 +265,73 @@ fn a_collection_leaves_an_open_shell_alone() {
         edit(&fx, "edit = \"second\"", "edit = \"first\"");
     }
 }
+
+/// A terminal from the internet makes macOS label every file that its programs write,
+/// and only a signed app that somebody opened there gets that. This library gives jdix
+/// the same answer for everything in the root. The label says nothing about the file,
+/// so jdix can't reuse it, but every command works.
+#[cfg(target_os = "macos")]
+#[test]
+fn shells_open_where_macos_labels_every_new_file() {
+    const LABEL: &str = r#"
+#include <errno.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/xattr.h>
+// Only jdix itself: the system's programs are arm64e and can't load this.
+__attribute__((constructor)) static void alone(void) { unsetenv("DYLD_INSERT_LIBRARIES"); }
+static ssize_t labeled(const char *path, char *names, size_t size, int options) {
+  static const char label[] = "com.apple.provenance";
+  const char *root = getenv("LABELED_ROOT");
+  if (!root || strncmp(path, root, strlen(root))) return listxattr(path, names, size, options);
+  if (!size) return sizeof label;
+  if (size < sizeof label) return errno = ERANGE, -1;
+  memcpy(names, label, sizeof label);
+  return sizeof label;
+}
+__attribute__((used, section("__DATA,__interpose"))) static const void *pair[] = {
+  (void *)labeled, (void *)listxattr };
+"#;
+    let Some(fx) = fixture("") else { return };
+    let (source, library) = (fx.base.join("label.c"), fx.base.join("label.dylib"));
+    fs::write(&source, LABEL).unwrap();
+    let mut cc = Command::new("cc");
+    cc.args(["-dynamiclib", "-o"]).arg(&library).arg(&source);
+    assert_success(&cc.output().unwrap());
+    let labeled = |args: &[&str]| {
+        let mut command = fx.jdix();
+        command.env("DYLD_INSERT_LIBRARIES", &library);
+        command.env("LABELED_ROOT", fx.canonical_root());
+        let out = command.args(args).output().unwrap();
+        assert_success(&out);
+        out
+    };
+    let shared = fx.canonical_root().join("jdixs");
+    let mut tools = Vec::new();
+    for shell in [".#dev", ".#own", ".#dev"] {
+        let out = labeled(&["-v", "env", "--json", shell]);
+        let err = stderr(&out);
+        let label = "cannot authenticate macOS provenance for reuse";
+        assert!(err.contains(label), "{err}");
+        let tool = value(&out, "TOOL");
+        assert!(Path::new(&tool).is_file(), "{tool}");
+        assert!(!Path::new(&tool).starts_with(&shared), "{tool}");
+        // Each has files of its own.
+        assert!(!tools.contains(&tool), "{tools:?}");
+        tools.push(tool);
+        assert_eq!(fx.prefixes().len(), tools.len());
+    }
+    trust(&fx);
+    let open = ["dev", ".#dev", "--", "/usr/bin/env"];
+    let develop = ["nix", "develop", ".#dev", "-c", "/usr/bin/env"];
+    for args in [&open[..], &develop, &["nix", "print-dev-env", ".#dev"]] {
+        assert!(stdout(&labeled(args)).contains("TOOL"), "{args:?}");
+    }
+    let prefixes = fx.prefixes().len();
+
+    // Without the label, the next shell doesn't take one of those, and is kept.
+    let tool = value(&env(&fx), "TOOL");
+    assert!(Path::new(&tool).starts_with(&shared), "{tool}");
+    assert_eq!(value(&env(&fx), "TOOL"), tool);
+    assert_eq!(fx.prefixes().len(), prefixes + 1);
+}
