@@ -508,6 +508,45 @@ fn reused_inputs_capture_the_setup_environment_as_data() {
     );
 }
 
+/// The Linux tests have the same two cases, for every way to run setup.
+#[test]
+fn a_capture_has_a_limit_and_keeps_the_store_that_the_shell_declares() {
+    let (mut fixture, _) = stage(
+        "export SEEN=\"$NIX_STORE\"\n\
+         if [[ -n ${SIZE-} ]]; then printf -v BIG '%*s' \"$SIZE\" ''; export BIG; fi\n",
+    );
+    let objects = dev_shell_inputs(
+        &fixture.closure,
+        &fixture.client,
+        &fixture.store,
+        &BTreeMap::new(),
+        |key| fixture.fetch(key),
+    )
+    .unwrap();
+    let inputs = fixture.prefix.parent().unwrap().join("i");
+    fs::DirBuilder::new().mode(0o700).create(&inputs).unwrap();
+    let mut capture = |name: &str, value: &str| {
+        let drv_path = fixture.closure.drv_path.clone();
+        let root = fixture.closure.derivations.get_mut(&drv_path).unwrap();
+        root.json["env"][name] = value.into();
+        let plan = DevShellPlan::new(&fixture.closure, &objects).unwrap();
+        plan.capture_env_reused(&inputs, &fixture.prefix)
+    };
+    let relocated = capture("UNRELATED", "1").unwrap();
+    assert_eq!(relocated.variables["SEEN"], inputs.to_str().unwrap());
+    let own = capture("NIX_STORE", "/own/store").unwrap();
+    for name in ["NIX_STORE", "SEEN"] {
+        assert_eq!(own.variables[name], "/own/store");
+    }
+    capture("SIZE", &(33 << 20).to_string()).unwrap();
+    let error = capture("SIZE", &(65 << 20).to_string()).unwrap_err();
+    assert!(
+        error.to_string().contains("leaves more than 64 MiB"),
+        "{error}"
+    );
+    assert_eq!(fixture.prefix.read_dir().unwrap().count(), 0);
+}
+
 /// An attribute that every check for reuse refuses stands in for the label that macOS gives
 /// the files of a downloaded terminal.
 #[test]
