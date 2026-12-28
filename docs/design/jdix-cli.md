@@ -636,6 +636,11 @@ contract in phase 1.
      If the caller has a `builtin` function of their own and `set -a` on, only POSIX mode can
      do that safely. Leaving it turns `inherit_errexit` on, and in a script turns
      `expand_aliases` off.
+- On macOS, jdix adds lines before step 1 and after step 7, which upstream doesn't have.
+  Where the script is loaded, they set `NIX_SSL_CERT_FILE` to macOS's own certificates if
+  nothing else chooses any, and take that back if the hook chose. The script names no file
+  that it doesn't check first, since direnv and others keep it. `--json` can't check, so it
+  has no such value.
 - Left out of the script but kept in `--json`: `HOME`, `NIX_BUILD_TOP`,
   `NIX_ENFORCE_PURITY`, `NIX_LOG_FD`, `TEMP`, `TEMPDIR`, `TERM`, `TMP`, `TMPDIR` and `TZ`.
 - Every occurrence of the shell's own output path in a value or function body is replaced
@@ -718,7 +723,8 @@ jdix develop [installable] [-c|--command cmd args...] [-i|--ignore-environment] 
   `bash --norc` with no environment loaded. This matches upstream's recorded behavior,
   and the test pins it.
 - `-i`, `--ignore-environment`: starts from an empty environment and keeps only what the
-  script sets, plus `--keep <name>` variables.
+  script sets, plus `--keep <name>` variables. The lines for macOS's certificates are left
+  out then.
 - Refused: `--phase`, `--unpack`, `--configure`, `--build`, `--check`, `--install`,
   `--installcheck` and `--redirect`. They are rarely called and need the phase machinery.
 - `--profile` as in `print-dev-env`.

@@ -5346,6 +5346,107 @@ fn env_and_x_leave_out_variables_that_steer_the_users_tools() {
     check(&STEERING);
 }
 
+/// The programs of nixpkgs find no certificates on a Mac without Nix. Other
+/// systems get nothing.
+#[test]
+fn started_programs_find_the_certificates_of_macos() {
+    const NAME: &str = "NIX_SSL_CERT_FILE";
+    const SYSTEM: &str = "/private/etc/ssl/cert.pem";
+    let elsewhere = [
+        "/etc/ssl/certs/ca-certificates.crt",
+        "/nix/var/nix/profiles/default/etc/ssl/certs/ca-bundle.crt",
+    ];
+    let mac = cfg!(target_os = "macos");
+    let needed = Path::new(SYSTEM).exists() && !elsewhere.iter().any(|p| Path::new(p).exists());
+    let ours = (mac && needed).then_some(SYSTEM);
+    let fx = Fixture::new();
+    let env = Node::File(b"#!/bin/sh\nexec /usr/bin/env\n".to_vec(), true);
+    let tree = Node::Dir(vec![("bin", Node::Dir(vec![("hello", env)]))]);
+    fx.publish("hello", &tree, &fx.trusted);
+    let hook = r#"echo "hook=${NIX_SSL_CERT_FILE-none}"; eval "${TEST_HOOK-}""#;
+    keep_dev_shell_of(
+        &fx,
+        serde_json::json!({
+            "PATH": { "type": "exported", "value": "/s/bin" },
+            "shellHook": { "type": "exported", "value": hook },
+        }),
+    );
+    let run = |args: &[&str], caller: &[(&str, &str)]| {
+        let mut command = fx.jdix();
+        for name in [NAME, "SSL_CERT_FILE", "SSL_CERT_DIR"] {
+            command.env_remove(name);
+        }
+        let out = command
+            .args(args)
+            .envs(caller.iter().copied())
+            .output()
+            .unwrap();
+        assert_success(&out);
+        stdout(&out)
+    };
+    let value = |text: &str, name: &str| {
+        let line = text.lines().find_map(|line| line.strip_prefix(name));
+        line.and_then(|rest| rest.strip_prefix('='))
+            .map(str::to_owned)
+    };
+    assert_success(&fx.jdix().arg("trust").output().unwrap());
+    let env = "/usr/bin/env";
+    for args in [
+        &["run", ".#hello"][..],
+        &["x", ".#hello", "--", "hello"],
+        &["x", "--", env],
+        &["x", "--hook", "--", env],
+        &["dev", "--", env],
+        &["dev", "--no-hook", "--", env],
+        &["nix", "run", ".#hello"],
+        &["nix", "shell", ".#hello", "-c", "hello"],
+        &["nix", "develop", "-c", env],
+    ] {
+        let get = |caller: &[(&str, &str)]| value(&run(args, caller), NAME);
+        assert_eq!(get(&[]).as_deref(), ours, "{args:?}");
+        for own in ["/own.pem", "", "/etc/ssl/cert.pem"] {
+            let caller = [(NAME, own), ("SSL_CERT_FILE", "/other.pem")];
+            assert_eq!(get(&caller).as_deref(), Some(own), "{args:?}");
+        }
+        assert_eq!(get(&[("SSL_CERT_FILE", "/own.pem")]), None, "{args:?}");
+        assert_eq!(get(&[("SSL_CERT_DIR", "/own")]), None, "{args:?}");
+        if mac {
+            // Inherited from another jdix, which doesn't make it the user's.
+            let caller = [(NAME, SYSTEM), ("SSL_CERT_FILE", "/own.pem")];
+            assert_eq!(get(&caller), None, "{args:?}");
+        }
+    }
+    let dev = ["dev", "--", env];
+    let seen = value(&run(&dev, &[]), "hook");
+    assert_eq!(seen.as_deref(), Some(ours.unwrap_or("none")));
+    for (code, expected) in [
+        ("export NIX_SSL_CERT_FILE=/hook.pem", Some("/hook.pem")),
+        ("export SSL_CERT_FILE=/hook.pem", None),
+        ("unset NIX_SSL_CERT_FILE", None),
+    ] {
+        let text = run(&dev, &[("TEST_HOOK", code)]);
+        assert_eq!(value(&text, NAME).as_deref(), expected, "{code}");
+    }
+    // Only what the user names comes into an empty environment.
+    let pure = ["nix", "develop", "--ignore-environment", "-c", env];
+    assert_eq!(value(&run(&pure, &[]), NAME), None);
+    // Printed scripts decide where they are loaded. JSON can't.
+    for args in [
+        &["env"][..],
+        &["env", "--zsh"],
+        &["env", "--fish"],
+        &["nix", "print-dev-env"],
+    ] {
+        let text = run(args, &[]);
+        assert_eq!(text.contains(SYSTEM), mac, "{args:?}");
+        let other = [("SSL_CERT_FILE", "/own.pem")];
+        assert_eq!(run(args, &other), text, "{args:?}");
+    }
+    for args in [&["env", "--json"][..], &["nix", "print-dev-env", "--json"]] {
+        assert!(!run(args, &[]).contains(SYSTEM), "{args:?}");
+    }
+}
+
 /// A path of the shell's own output becomes one below the current directory,
 /// so an ordinary value with one can mean something else in the end.
 #[test]

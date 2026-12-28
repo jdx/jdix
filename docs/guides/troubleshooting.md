@@ -85,6 +85,14 @@ jdix run --gpu nixpkgs#alacritty
 
 See [OpenGL and Vulkan programs on Linux](/guides/flakes#opengl-and-vulkan-programs-on-linux) for NVIDIA and environment-variable caveats.
 
+## HTTPS fails on macOS with `unable to get local issuer certificate`
+
+**Symptom:** Git, curl, Python or another program from nixpkgs refuses an HTTPS server that Safari accepts.
+
+**Why:** These programs read a certificate file, not the keychain. jdix gives them the one of macOS, which lacks your company's authority and some newer public ones.
+
+**Fix:** Set `NIX_SSL_CERT_FILE` to a file with the authorities you need. If `SSL_CERT_FILE` or `SSL_CERT_DIR` is set, jdix doesn't supply the file of macOS. See [HTTPS certificates on macOS](/guides/dev-shells#https-certificates-on-macos).
+
 ## Private Go modules or custom `GOPROXY` blocked
 
 **Symptom:** A build stops before fetching Go modules because `GOPRIVATE`, `GONOPROXY`, or `GOPROXY` keeps a module from `proxy.golang.org`.
