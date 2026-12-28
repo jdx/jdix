@@ -72,8 +72,9 @@ A relocated path keeps the name of its package, such as `gcc-16.2.0`, because a 
 - **Native OCaml strings:** read as OCaml 5.5 for Apple silicon writes them, in units named `caml<Unit>$data_begin`. An archive with a store path in any other data is refused.
 - **Debug information:** the strings in `__debug_str` are rewritten. An archive is refused if a path is part of a name in the object's index of names (`__apple_*`, `__debug_names`), because the index has hashes of the names, or if it has a path in another part of the debug information.
 - **Split paths:** in packages built below `/nix`, a DWARF 4 line table names a header as the folder `/nix` and the file `store/<hash>-...`. That can't be relocated in place, so `jdix` replaces the hash with 32 `e`, for every store path named this way. A debugger doesn't find those headers. An archive is refused if such a name is below another folder, in another version of DWARF or anywhere else, or if the hash of a store path that it names whole is left in any other place.
+- **Sources compiled in `/nix/store`:** Clang names those as the folder `/nix/store` and the file or folder `<hash>-...`. An archive with the 32 characters of a store path's hash and a dash, but not after a folder `store/`, is refused, and the error names the hash.
 - Split paths are only looked for in an archive with a store path in `__debug_str` or in OCaml strings. Such an archive is refused if it is over 512 MiB or has bitcode as well.
-- **Known limit:** in any other archive, split paths in line tables go unnoticed and stay.
+- **Known limit:** in any other archive, split paths and the names of such sources in line tables go unnoticed and stay.
 
 ### LLVM bitcode
 

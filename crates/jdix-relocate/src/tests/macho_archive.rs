@@ -182,8 +182,12 @@ fn lines(folders: &[&str], files: &[(&str, u8)]) -> Vec<u8> {
     names.push(0);
     for (file, folder) in files {
         names.extend_from_slice(format!("{file}\0").as_bytes());
+        match folder {
+            0..128 => names.push(*folder),
+            _ => names.extend_from_slice(&[*folder, 1]),
+        }
         // A time and a size, the second in two bytes.
-        names.extend_from_slice(&[*folder, 0, 0x81, 1]);
+        names.extend_from_slice(&[0, 0x81, 1]);
     }
     names.push(0);
     let mut table = 4_u16.to_le_bytes().to_vec();
@@ -428,11 +432,7 @@ fn macho_archive_refuses_split_paths_it_cannot_read() {
         let mut bytes = whole(&debug(ROOT));
         let short = object(&[section("__TEXT", "__text", &[0; 8])], &[Vec::new()]);
         member(&mut bytes, format!("store-{hash}-a.o").as_bytes(), &short);
-        match hash == OTHER {
-            // Nothing says that this is a store path.
-            true => drop(rewritten(bytes)),
-            false => rejected(bytes),
-        }
+        rejected(bytes);
         let mut names = [0_u32.to_le_bytes(), 64_u32.to_le_bytes()].concat();
         names.extend_from_slice(name.as_bytes());
         names.resize(8 + 64, 0);
@@ -441,6 +441,68 @@ fn macho_archive_refuses_split_paths_it_cannot_read() {
         member(&mut bytes, b"first.o", &object(&debug(ROOT), &[Vec::new()]));
         rejected(bytes);
     }
+}
+
+/// Clang names a file of a folder in the store without `/nix/store`, when it
+/// compiles there.
+#[test]
+fn macho_archive_refuses_split_paths_below_the_store() {
+    for hash in [&ROOT[11..43], OTHER] {
+        let file = format!("{hash}-a.c");
+        let folder = format!("{hash}-a/include");
+        let above = format!("../{folder}");
+        let mut text = strings(ROOT);
+        text.extend_from_slice(format!("{file}\0").as_bytes());
+        let mut sections = debug(ROOT);
+        sections[STR].bytes = text;
+        let table = |table: &[u8]| with_lines(ROOT, "__debug_line", table);
+        for mut bytes in [
+            table(&lines(&["/nix/store"], &[(&file, 1)])),
+            table(&lines(&[], &[(&file, 0)])),
+            table(&lines(&["/nix/store", &folder], &[("a.h", 2)])),
+            table(&lines(&[&above], &[("a.h", 1)])),
+            whole(&sections),
+            with_line_tables(
+                super::ocaml_archive::macho_strings(ROOT),
+                &lines(&["/nix/store"], &[(&file, 1)]),
+            ),
+        ] {
+            let old = bytes.clone();
+            let prefix = private();
+            let paths = Paths::new(prefix.path(), &[source()]).unwrap();
+            let error = binary::rewrite(&mut bytes, &paths, &mut Report::default()).unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::Unsupported);
+            let expected = format!("names {hash}-... without its folder");
+            assert!(error.to_string().contains(&expected), "{error}");
+            assert!(bytes == old);
+        }
+    }
+}
+
+/// Every store path has a dash after its hash.
+#[test]
+fn macho_archive_keeps_names_that_only_begin_like_a_hash() {
+    let split = format!("store/{OTHER}.h");
+    let file = format!("{OTHER}.h");
+    let table = lines(&["/usr", "/nix/store"], &[(&split, 1), (&file, 2)]);
+    accepted(|path| with_lines(path, "__debug_line", &table));
+}
+
+/// A folder's number has two bytes from 128 on.
+#[test]
+fn macho_archive_reads_the_numbers_of_many_folders() {
+    let name = |hash: &str| format!("store/{hash}-a/b.h");
+    let table = |first: &str, last: &str, name: &str| {
+        let mut folders = vec!["/usr"; 200];
+        (folders[0], folders[128]) = (first, last);
+        lines(&folders, &[(name, 129)])
+    };
+    accepted(|path| {
+        let hash = if path == ROOT { OTHER } else { REMOVED };
+        with_lines(path, "__debug_line", &table("/usr", "/nix", &name(hash)))
+    });
+    let other = table("/nix", "/usr", &name(OTHER));
+    rejected(with_lines(ROOT, "__debug_line", &other));
 }
 
 /// The hash of a named path without the rest of a name.

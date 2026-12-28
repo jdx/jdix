@@ -138,10 +138,20 @@ struct Checked {
     bitcode: Vec<Range<usize>>,
     /// The hashes of store paths that line tables hold without their folder.
     hashes: Vec<Range<usize>>,
+    /// The hash of a store path without any folder, for which the archive is
+    /// refused.
+    bare: Option<String>,
 }
 
 fn checked(archive: &(impl Source + ?Sized), first: usize) -> io::Result<Checked> {
-    check(archive, first).ok_or_else(refused)
+    let checked = check(archive, first).ok_or_else(refused)?;
+    match checked.bare {
+        Some(hash) => Err(unsupported(format!(
+            "static archive names {hash}-... without its folder, as Clang does \
+             for sources compiled in /nix/store"
+        ))),
+        None => Ok(checked),
+    }
 }
 
 /// Whether `bytes` is an ELF relocatable object, which has no segments for the
@@ -412,9 +422,24 @@ fn check<S: Source + ?Sized>(archive: &S, first: usize) -> Option<Checked> {
         // This needs an archive read whole, and the names in bitcode are found
         // in another way.
         (S::SECTIONS == usize::MAX && checked.bitcode.is_empty()).then_some(())?;
-        checked.hashes = split_hashes(&archive.get(0..archive.size())?, &members)?;
+        let archive = archive.get(0..archive.size())?;
+        checked.bare = bare_hash(&archive);
+        if checked.bare.is_none() {
+            checked.hashes = split_hashes(&archive, &members)?;
+        }
     }
     Some(checked)
+}
+
+// The first hash with a dash that doesn't follow the folder of the store. Clang
+// writes the name of a file in `/nix/store` that way, and the folder apart from
+// it. Those after a folder are for [split_hashes].
+fn bare_hash(archive: &[u8]) -> Option<String> {
+    memchr::memchr_iter(b'-', archive).find_map(|dash| {
+        let hash = dash.checked_sub(32)?;
+        let bare = is_hash(&archive[hash..]) && !archive[..hash].ends_with(b"store/");
+        bare.then(|| String::from_utf8_lossy(&archive[hash..dash]).into_owned())
+    })
 }
 
 // The hashes in an archive that stand in names of line tables, below the folder
