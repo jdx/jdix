@@ -33,7 +33,8 @@ pub struct LocalFlake {
     lock_override: bool,
     // See [Self::accept_replaced_inputs].
     accept_replaced: bool,
-    // See [Self::accept_separate_inputs].
+    // See [Self::accept_separate_inputs]. Clones share the list, and nothing is removed
+    // from it, so an evaluation never hides what another one accepted.
     separate: Option<Arc<SeparateInputs>>,
     flake_dir: String,
     git: Option<LocalGitRevision>,
@@ -268,11 +269,12 @@ impl LocalFlake {
     /// [separate_input_warning](crate::separate_input_warning). An evaluation with such an
     /// input is never saved. [Self::set_lock_override] takes this permission back.
     pub fn accept_separate_inputs(&mut self) {
-        self.separate = Some(Arc::default());
+        self.separate.get_or_insert_default();
     }
 
-    /// The inputs that the evaluations of this flake and its clones used by the permission
-    /// of [Self::accept_separate_inputs]. Empty for most locks.
+    /// The inputs that any evaluation of this flake or its clones has used so far by the
+    /// permission of [Self::accept_separate_inputs], once each. A later evaluation can add
+    /// to them but removes none. Empty for most locks.
     #[must_use = "nothing else tells the user about these inputs"]
     pub fn separate_inputs(&self) -> Vec<crate::SeparateInput> {
         let separate = self.separate.as_ref();
@@ -868,8 +870,8 @@ impl TracedResolution {
         self.imported
     }
 
-    // Whether [LocalFlake::accept_separate_inputs] was needed. A saved result
-    // could not say so.
+    // Whether [LocalFlake::accept_separate_inputs] was needed, here or in another
+    // evaluation of the same flake. A saved result could not say so.
     pub(crate) fn separate(&self) -> bool {
         self.separate
     }

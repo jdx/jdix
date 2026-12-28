@@ -1967,3 +1967,133 @@ fn a_fetching_evaluation_with_a_replaced_input_is_a_miss_until_accepted() {
     assert_eq!(saved, Ok(found.resolved));
     assert_eq!(source.requests(), 1);
 }
+
+/// `mid` has the `lib` of `parent` follow its own, but the lock pins one. Clones of a
+/// flake share what evaluation accepted. One that cannot have `mid` finds nothing, and
+/// must not hide what another one uses, also if it runs in the middle of that.
+#[test]
+fn an_accepted_separate_pin_outlives_an_evaluation_without_it() {
+    struct During<F>(Source, F);
+    impl<F: Fn() + Send + Sync> LockedFetcher for During<F> {
+        fn fetch(&self, request: &LockedFetch) -> Result<FetchedArchive<'_>, String> {
+            (self.1)();
+            self.0.fetch(request)
+        }
+    }
+    let flakes = [
+        ("old", r#"{ outputs = _: { name = "old"; }; }"#),
+        ("new", r#"{ outputs = _: { name = "new"; }; }"#),
+        (
+            "parent",
+            r#"{ inputs.lib.url = "github:o/old"; outputs = { self, lib }: { inherit (lib) name; }; }"#,
+        ),
+        (
+            "mid",
+            r#"{
+  inputs.lib.url = "github:o/new";
+  inputs.parent = { url = "github:o/parent"; inputs.lib.follows = "lib"; };
+  outputs = { self, lib, parent }: { inherit (parent) name; };
+}"#,
+        ),
+    ];
+    let nars = flakes.map(|(_, text)| {
+        let nar = nar_from_files([("flake.nix", text.as_bytes(), false)]).unwrap();
+        (nar_hash(&nar), nar)
+    });
+    let node = |index: usize, inputs: &str| {
+        let (name, hash) = (flakes[index].0, &nars[index].0);
+        format!(
+            r#""{name}":{{"inputs":{{{inputs}}},"original":{{"type":"github","owner":"o","repo":"{name}"}},
+  "locked":{{"type":"github","owner":"o","repo":"{name}","rev":"{REV}","narHash":"{hash}"}}}}"#
+        )
+    };
+    let nodes = [
+        node(0, ""),
+        node(1, ""),
+        node(2, r#""lib":"old""#),
+        node(3, r#""lib":"new","parent":"parent""#),
+    ];
+    let project = Project::new();
+    project.write(
+        "flake.lock",
+        &format!(
+            r#"{{"version":7,"root":"root","nodes":{{"root":{{"inputs":{{"mid":"mid"}}}},{}}}}}"#,
+            nodes.join(",")
+        ),
+    );
+    project.write(
+        "flake.nix",
+        &format!(
+            r#"{{
+  inputs.mid.url = "github:o/mid";
+  outputs = {{ self, mid }}: {{
+    packages.x86_64-linux = let
+      mk = name: args: builtins.derivation {{
+        inherit name args; system = "x86_64-linux"; builder = "/bin/sh";
+      }};
+    in {{
+      plain = mk "plain" [ ];
+      default = mk mid.name [
+        "${{builtins.fetchTree {{ type = "file"; url = "{FETCHED}"; narHash = "{FETCHED_HASH}"; }}}}"
+      ];
+    }};
+  }};
+}}
+"#
+        ),
+    );
+    let mut flake = project.snapshot();
+    flake.accept_separate_inputs();
+    let all = Sources(nars.to_vec());
+    let inputs = flake
+        .fetch_with(&all, |request| no_network(request.url))
+        .unwrap();
+    let without_mid = Sources(nars[..3].to_vec());
+    let plain = |flake: &LocalFlake| {
+        let refuse = |_: &jdix_nix_build::Request<'_>| -> io::Result<io::Empty> {
+            Err(io::Error::other("offline"))
+        };
+        let inputs = flake.fetch_available(&without_mid, refuse).unwrap();
+        let installable = Installable::Package("plain");
+        flake
+            .resolve_installable_traced(&inputs, SYSTEM, installable, None)
+            .unwrap()
+    };
+
+    // Alone, it finds nothing.
+    let mut alone = project.snapshot();
+    alone.accept_separate_inputs();
+    plain(&alone);
+    assert!(alone.separate_inputs().is_empty());
+
+    let clone = flake.clone();
+    let fetcher = During(Source::new(), || {
+        plain(&clone);
+    });
+    let traced = flake
+        .resolve_installable_traced(&inputs, SYSTEM, DEFAULT, Some(&fetcher))
+        .unwrap();
+    assert_eq!(fetcher.0.requests(), 1);
+    let drv = &traced.resolved().closure.drv_path;
+    assert!(drv.ends_with("-old.drv"), "{drv}");
+    let accepted = flake.separate_inputs();
+    assert_eq!(accepted.len(), 1);
+    assert_eq!(accepted[0].input, ["mid", "parent", "lib"]);
+    let key = project.key(DEFAULT, SYSTEM);
+    let stored = project.cache().store(&key, &flake, &traced, b"").unwrap();
+    assert_eq!(stored, Err(Skipped::SeparateInputs));
+
+    // Nor does one afterwards, a repetition or a repeated permission change the list.
+    plain(&clone);
+    flake
+        .resolve_installable_traced(&inputs, SYSTEM, DEFAULT, Some(&fetcher))
+        .unwrap();
+    flake.accept_separate_inputs();
+    for flake in [&flake, &clone] {
+        assert_eq!(flake.separate_inputs(), accepted);
+    }
+
+    // The permission and the list are for one lock.
+    flake.set_lock_override(flake.lock().to_owned(), Vec::new());
+    assert!(flake.separate_inputs().is_empty());
+}

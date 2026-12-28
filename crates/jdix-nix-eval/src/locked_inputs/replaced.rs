@@ -175,21 +175,27 @@ pub fn separate_input_warning(flake: &str, separate: &SeparateInput) -> String {
     separate.line(&format!(" of '{}'", shown_url(&redact::url(flake))))
 }
 
-/// The [SeparateInput]s of a lock that an evaluation accepted. Only the declarations of
+/// The [SeparateInput]s of one lock that evaluations accepted. Only the declarations of
 /// its inputs show them, so they are known once those have been checked.
 #[derive(Debug, Default)]
 pub struct SeparateInputs(std::sync::Mutex<Vec<SeparateInput>>);
 
 impl SeparateInputs {
-    /// What the last check of the declarations accepted, also if the evaluation then
-    /// failed. Empty before it.
+    /// What any check of the declarations has accepted so far, once each, also if the
+    /// evaluation then failed. A later check that accepts less removes nothing, because
+    /// the result of an earlier one can still be in use.
     pub fn list(&self) -> Vec<SeparateInput> {
         self.found().clone()
     }
 
     #[cfg(feature = "verified-sources")]
-    pub(crate) fn set(&self, found: Vec<SeparateInput>) {
-        *self.found() = found;
+    pub(crate) fn add(&self, accepted: Vec<SeparateInput>) {
+        let mut found = self.found();
+        for input in accepted {
+            if !found.contains(&input) {
+                found.push(input);
+            }
+        }
     }
 
     fn found(&self) -> std::sync::MutexGuard<'_, Vec<SeparateInput>> {

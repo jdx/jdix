@@ -525,8 +525,10 @@ impl Session {
         if !self.report.shows_replaced_inputs() {
             return;
         }
-        // [Self::report_separate] says which there are.
-        flake.snapshot.accept_separate_inputs();
+        if self.report.shows_separate_inputs() {
+            // [Self::report_separate] says which there are.
+            flake.snapshot.accept_separate_inputs();
+        }
         let replaced = flake.snapshot.accept_replaced_inputs();
         for line in jdix_nix_build::replaced_input_warnings(&redact::url(&flake.url()), &replaced) {
             report.replaced_input(&line);

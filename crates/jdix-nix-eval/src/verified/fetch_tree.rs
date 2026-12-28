@@ -157,7 +157,7 @@ pub struct AvailableInputs<'a> {
     /// this, such an input is an error, except one in [SourceOptions::overridden_inputs].
     pub accept_replaced: bool,
     /// Accept each [SeparateInput](crate::locked_inputs::SeparateInput) of the lock and
-    /// list it here. Evaluation then uses its pin and says nothing: the caller must show
+    /// add it to this list, which is for one lock but can be for many evaluations. Evaluation then uses its pin and says nothing: the caller must show
     /// the user the list, also if the evaluation fails. With `None`, it is an error. It is
     /// always one in the lock of a flake that `builtins.getFlake` loads.
     pub separate: Option<&'a crate::locked_inputs::SeparateInputs>,

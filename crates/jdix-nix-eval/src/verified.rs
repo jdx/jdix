@@ -779,7 +779,7 @@ fn run_locked(
         )
         .map_err(invalid)?;
         if let Some(separate) = separate {
-            separate.set(checked.separate);
+            separate.add(checked.separate);
         }
         let mut nodes = BTreeMap::new();
         for (label, node) in &graph.nodes {

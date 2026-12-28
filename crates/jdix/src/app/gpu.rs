@@ -278,7 +278,8 @@ fn mesa(ctx: &Context, dir: &Path, source: &Source) -> Result<PathBuf> {
     let reference = match &source.nixpkgs {
         Nixpkgs::Local(reference) => reference.clone(),
         Nixpkgs::Locked(lock) => {
-            // The flake that the lock is from has been evaluated already.
+            // The flake that the lock is from has been evaluated already. That says
+            // nothing about a separate pin here, because this lock has other follows.
             session.report = Box::new(super::Report {
                 replaced_known: true,
                 ..ctx.report()
