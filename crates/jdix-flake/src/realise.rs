@@ -2946,7 +2946,7 @@ impl Session {
     /// check of it fail, as it does where it labels new files (SELinux, or
     /// provenance on macOS). Such a check would cost a full comparison and
     /// then a relocation anyway.
-    fn reusable_prefix(&self, dir: &Prefix) -> Option<String> {
+    pub(crate) fn reusable_prefix(&self, dir: &Prefix) -> Option<String> {
         match jdix_relocate::check_reusable_tree(&dir.path()) {
             Ok(()) => Some(dir.id()),
             Err(err) => {

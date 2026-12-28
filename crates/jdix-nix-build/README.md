@@ -103,7 +103,7 @@ The same lists and limits outside `outputChecks` have no effect. Errors are as f
 
 A path inside a store object exports the whole object. The structured form reads each exported object once more, when the build is about to start. Its NAR must still have the recorded hash, and the same pass gives `narSize`. `ca` is not taken from a cache's metadata. It is present exactly when the object's contents, name and references give its store path as text or as a fixed output. Nix can leave it out for an object that it substituted without that field.
 
-The hashes and sizes always describe the store object, as its signed metadata or its local build recorded it. Where a builder or shell setup sees relocated inputs, in macOS store-path builds and in `DevShellPlan::capture_env_reused`, `path` and `references` name the relocated copies, whose own hash can differ. A macOS build's output names the store paths again, so a graph saved there, as by `closureInfo`, matches the store objects.
+The hashes and sizes always describe the store object, as its signed metadata or its local build recorded it. Where a builder or shell setup sees relocated inputs, in macOS store-path builds and in `DevShellPlan::capture_env_reused` and `capture_env_relocated`, `path` and `references` name the relocated copies, whose own hash can differ. A macOS build's output names the store paths again, so a graph saved there, as by `closureInfo`, matches the store objects.
 
 These are refused, and the error names the attribute:
 
