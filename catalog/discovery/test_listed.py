@@ -115,7 +115,7 @@ class Collected(unittest.TestCase):
 
     def gather(self, *tools):
         def collect(capture, jobs, narinfos, *, expected_source):
-            self.assertEqual((capture, narinfos, expected_source), (self.capture, 128, self.source))
+            self.assertEqual((capture, narinfos, expected_source), (self.capture, listed.collect.MAX_NARINFO, self.source))
             outcome = self.outcomes.get(jobs[0].rpartition(".")[0], {})
             if isinstance(outcome, Exception):
                 raise outcome

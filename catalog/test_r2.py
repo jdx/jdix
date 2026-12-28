@@ -543,7 +543,11 @@ class RowsTest(unittest.TestCase):
                     "store_path": f"/nix/store/{tool}-{system}", "flake": {}, **changes}
 
         def pair(tool, **changes):
-            return compact([pin(tool, "aarch64-darwin", **changes), pin(tool, **changes)])
+            return compact([
+                pin(tool, "aarch64-darwin", **changes),
+                pin(tool, "aarch64-linux", **changes),
+                pin(tool, **changes),
+            ])
 
         base = self.review("base-add", self.tools)
         self.served = dict(self.objects)
