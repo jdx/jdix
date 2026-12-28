@@ -139,6 +139,42 @@ pub struct ActivationSource<'a> {
     pub last_modified: Option<u64>,
 }
 
+impl<'a> ActivationSource<'a> {
+    /// Construct an [ActivationSource] with `git` and `last_modified` unset
+    /// and `archive` set to `false`.
+    #[must_use]
+    pub fn new(include: &'a mut dyn FnMut(&Path) -> bool, gitlinks: &'a BTreeSet<PathBuf>) -> Self {
+        Self {
+            include,
+            gitlinks,
+            git: None,
+            archive: false,
+            last_modified: None,
+        }
+    }
+
+    /// Set [Self::git].
+    #[must_use]
+    pub fn with_git(mut self, git: Option<&'a LocalGitRevision>) -> Self {
+        self.git = git;
+        self
+    }
+
+    /// Set [Self::archive].
+    #[must_use]
+    pub fn with_archive(mut self, archive: bool) -> Self {
+        self.archive = archive;
+        self
+    }
+
+    /// Set [Self::last_modified].
+    #[must_use]
+    pub fn with_last_modified(mut self, last_modified: Option<u64>) -> Self {
+        self.last_modified = last_modified;
+        self
+    }
+}
+
 /// A saved evaluation whose inputs are unchanged. A lookup reads only the
 /// entry's small header. [Self::resolved] reads and decodes the result,
 /// which can be megabytes of derivations, from the same open file.

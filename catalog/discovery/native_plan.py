@@ -10,10 +10,16 @@ from tempfile import TemporaryDirectory
 from catalog import rows
 from catalog.discovery import candidates, native_pages, scheduled
 from catalog.discovery.capture import decode, digest, read
-from catalog.discovery.discover import STORE, require
+from catalog.discovery.discover import STORE, SYSTEMS, require
 from catalog.discovery.release import BASE, RELEASE
 from catalog.discovery.native_worker import BUDGET, costs
 from catalog.r2 import approval_digest
+
+RUNNER = {
+    "x86_64-linux": "ubuntu-latest",
+    "aarch64-linux": "ubuntu-26.04-arm",
+    "aarch64-darwin": "xcode-27",
+}
 
 
 def fetch(run_id, destination):
@@ -130,13 +136,13 @@ def prepare(root, output, page, *, all_rows=False, retry_job="", listed=False):
                             budget=BUDGET, records=jobs, metadata=metadata)
                 path = output / f"{system}-{index}.json"
                 scheduled.daily_scan.document(path, work)
-                matrix.append(dict(system=system, page=index, runner="ubuntu-latest" if system == "x86_64-linux" else "xcode-27",
+                matrix.append(dict(system=system, page=index, runner=RUNNER[system],
                                    digest=digest(path.read_bytes())))
     if listed:
         require(planned == selected, f"no installation check for {', '.join(sorted(selected - planned))}")
     if paired:
-        require(len(matrix) == 2 and len({job["system"] for job in matrix}) == 2,
-                "paired retry requires an eligible job on both platforms")
+        require(len(matrix) == len(SYSTEMS) and len({job["system"] for job in matrix}) == len(SYSTEMS),
+                "paired retry requires an eligible job on all platforms")
     else:
         require(not retry_job or len(matrix) == 1, "retry job not found on this verification page")
     return matrix

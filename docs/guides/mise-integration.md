@@ -7,7 +7,7 @@ description: Use flakes in mise with mise nix and --flake, and see how mise's fl
 
 If you already use [mise](https://mise.jdx.dev), you can run a flake without installing jdix. Choose `mise exec --flake` to work in your checkout or `mise nix` for commands such as build and update.
 
-These examples cover mise 2026.12.18. Check the [mise Nix documentation](https://mise.jdx.dev/dev-tools/backends/nix.html) for later versions. Enable experimental support first.
+Check the [mise Nix documentation](https://mise.jdx.dev/dev-tools/backends/nix.html) for the latest options. Enable experimental support first.
 
 ```sh
 mise settings experimental=true
@@ -79,12 +79,19 @@ mise run test
 
 ### 3. Mixed projects (`flake.nix` + `mise.toml`)
 
-Pass `--flake` to `mise exec` (`mise x`), `mise run` or `mise env` to add a flake's dev shell to the tools, tasks and variables of `mise.toml`:
+You can configure a project's flake persistently in `mise.toml` with a `[flake]` section, set `MISE_FLAKE` in your environment, or pass `--flake` to `mise exec` (`mise x`), `mise run`, `mise env` or `mise shell` to add a flake's dev shell to the tools, tasks and variables of `mise.toml`:
+
+```toml
+# mise.toml
+[flake]
+ref = "."
+```
 
 ```sh
 mise exec --flake -- cargo test
 mise run --flake check
 mise env --flake
+mise shell --flake
 ```
 
 Write another shell or directory after `=`. With a space, `mise` stops with an error:
@@ -94,13 +101,11 @@ mise exec --flake=.#nightly -- cargo test
 mise run --flake=.#ci check
 ```
 
-- Where the flake and `mise.toml` both have a variable or a program, the flake wins.
+- Selection priority increases from `[flake]` in `mise.toml`, through `MISE_FLAKE`, to `--flake` on the command line and a task's own `flake` setting.
+- Persistent `[flake]` sits below project `[tools]` and `[env]`; an explicit `--flake` overrides them so the flake wins.
 - The `shellHook` runs only with `mise exec --flake --hook`.
 - `flake.lock` stays authoritative for flake inputs, `mise.lock` for `[tools]` and `[packages]`. Neither edits the other.
-
-::: warning Not in `mise` yet
-`mise` 2026.12.18 has no `[flake]` section in `mise.toml` and warns about an unknown field. It ignores `MISE_FLAKE`, and `mise shell` and `mise activate` have no `--flake`. `mise activate` never loads a flake. To load a dev shell when you enter a directory, use [direnv with `jdix`](/guides/dev-shells#direnv-use-flake-devenv).
-:::
+- `mise activate` never runs untrusted flake hooks. To load a full dev shell automatically when you enter a directory, you can also use [direnv with `jdix`](/guides/dev-shells#direnv-use-flake-devenv).
 
 ## Trust and stores
 

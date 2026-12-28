@@ -260,7 +260,7 @@ def main():
                       metavar=("INPUT", "INPUT_SHA256", "ZIP", "ZIP_SHA256"))
     args.add_argument("--requests", type=int, default=0, help="public metadata request budget (default offline)")
     opts = args.parse_args()
-    require(0 <= opts.requests <= 256 and len(opts.worker) <= 4, "excessive review batch")
+    require(0 <= opts.requests <= 256 and len(opts.worker) <= 6, "excessive review batch")
     workers = [(native.checked(Path(path), native.digest(key), limit=16 << 20),
                 artifact(Path(zipfile), expected), expected, key) for path, key, zipfile, expected in opts.worker]
     data = report(opts.tree, opts.manifest, workers, Evidence(opts.evidence, opts.requests), int(time.time()))
