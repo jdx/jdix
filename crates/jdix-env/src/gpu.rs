@@ -540,6 +540,15 @@ mod tests {
     }
 
     #[test]
+    fn key_distinguishes_non_utf8_path_bytes() {
+        assert_ne!(
+            key(b"/nix/store/mesa-\xfe/lib/libGLX_mesa.so.0"),
+            key(b"/nix/store/mesa-\xff/lib/libGLX_mesa.so.0"),
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn distinct_non_utf8_mesa_paths_get_distinct_glx_directories() {
         use std::os::unix::ffi::OsStrExt;
 
