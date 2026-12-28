@@ -186,6 +186,46 @@ fn collection_never_follows_a_climbing_link() -> io::Result<()> {
     Ok(())
 }
 
+/// Apple's SDK links to a folder link `.` in ncurses. Cleanup reads the link
+/// again before it removes the object that has it, and only then the folder.
+#[test]
+fn an_object_that_links_to_a_folder_link_is_collected_before_its_dependency() -> io::Result<()> {
+    for target in [format!("{DEP}/link"), format!("{DEP}/link/file")] {
+        for limit in [1, 10] {
+            let tmp = tempfile::tempdir()?;
+            let store = tmp.path().join("store");
+            let registry = Registry::initialize(&store)?;
+            let (root, dep) = (tree("bin", &target), tree("file", "."));
+            let root = Cache::signed(ROOT, DEP, &root, &root);
+            let dep = Cache::signed(DEP, "", &dep, &dep);
+            let fetch = |key: &str| {
+                let is_dep = key.starts_with('1') || dep.info.contains(&format!("URL: {key}\n"));
+                Ok(if is_dep { &dep } else { &root }.fetch(key))
+            };
+            let used = registry.install(&root.client, ROOT, fetch).unwrap();
+            let paths = [store.join(NAME), store.join(&DEP[PREFIX.len()..])];
+            let there = || [paths[0].exists(), paths[1].exists()];
+            let collect = |now| {
+                let reclaimed = registry.reclaim(&root.client, now, 0, limit, || Ok(vec![]))?;
+                Ok::<_, io::Error>(reclaimed.objects)
+            };
+            // Nothing goes while it is in use.
+            assert_eq!(collect(1)?, 0);
+            assert_eq!(there(), [true, true]);
+            drop(used);
+            if limit == 1 {
+                assert_eq!(collect(2)?, 1, "{target}");
+                assert_eq!(there(), [false, true]);
+                assert_eq!(collect(3)?, 1, "{target}");
+            } else {
+                assert_eq!(collect(2)?, 2, "{target}");
+            }
+            assert_eq!(there(), [false, false]);
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn a_recorded_linked_object_is_retained_until_its_prefix_is_removed() -> io::Result<()> {
     let tmp = tempfile::tempdir()?;

@@ -32,7 +32,7 @@ See [store setup and removal](/guides/system-store) before using `mise nix store
 
 `mise nix dev` needs a command, and that command runs without network access. For everyday work in your checkout use `mise exec --flake`. `mise nix` has no `info`, `ls`, `check` or `doctor`: use `jdix` for those.
 
-**Two versions of `mise` with one store:** packages such as gcc, clang and docker, which older versions of `mise` can't install, can stop the cleanup of an older version. Once no tool uses such a package, `mise nix store gc` of the older version ends with `unsupported dependency symlink target` and removes nothing. No package is damaged. Update the older `mise`, or run the cleanup with the newer one.
+**Two versions of `mise` with one store:** packages that older versions of `mise` can't install can stop the cleanup of an older version. Examples are gcc, clang and docker, and on macOS also python3, git and most others that need Apple's SDK. Once no tool uses such a package, `mise nix store gc` of the older version ends with `unsupported dependency symlink target` or `invalid dependency directory`. It then removes nothing, not even other unused packages, and damages nothing. Update the older `mise`, or run the cleanup with the newer one.
 
 ## Three workflows
 
