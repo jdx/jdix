@@ -206,6 +206,7 @@ pub fn fetch_available_pins_with(
     let replaced = Replaced {
         all: accept_replaced,
         overridden: overridden_inputs,
+        separate: false,
     };
     let refused = std::cell::LazyCell::new(|| super::replaced::refusals(&raw));
     let mut found = AvailablePins::default();

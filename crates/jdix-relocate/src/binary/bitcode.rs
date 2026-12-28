@@ -358,7 +358,7 @@ const FOLDER: &[u8] = b"/nix";
 const IN_FOLDER: &[u8] = b"store/";
 /// What nixpkgs puts in place of each character of a hash to remove a
 /// reference. No hash has it.
-const REMOVED: u8 = b'e';
+pub(super) const REMOVED: u8 = b'e';
 
 /// Where the hash is in `text`, if that is the name of a split path.
 fn split_hash(text: &[u8]) -> Option<Range<usize>> {

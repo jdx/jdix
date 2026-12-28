@@ -31,6 +31,7 @@ pub use capture::{DataVariables, DevShellEnv};
 mod environment;
 #[cfg(target_os = "linux")]
 mod libraries;
+mod output;
 #[cfg(target_os = "linux")]
 mod state;
 pub use environment::{DevEnvironment, DevShellOutput, ShellVariable};
@@ -583,7 +584,7 @@ impl DevShellPlan {
             None,
             script(None, "", &self.leave(), capture::CAPTURE)?,
             &[] as &[&OsStr],
-            Command::output,
+            |command| output::collect(command, output::Errors::Kept),
         )?;
         DevShellEnv::parse(
             output,
@@ -680,10 +681,7 @@ impl DevShellPlan {
                 environment::CAPTURE,
             )?,
             &[] as &[&str],
-            |command| {
-                let mut relay = crate::relay::Relay::new()?;
-                command.stderr(relay.to(std::io::stderr())?).output()
-            },
+            |command| output::collect(command, output::Errors::Shown),
         )?;
         if !output.status.success() {
             return Err(BuildError::Failed(output.status));
@@ -952,7 +950,7 @@ impl DevShellPlan {
         // The script, its name and both directories.
         let mut command =
             plan.relocated_dev_command(etc.path(), inputs, &shell, &env, &files, 4)?;
-        let output = command
+        command
             .arg(format!(
                 "{ENTER}{RUN_SETUP}{}{}",
                 self.leave(),
@@ -960,9 +958,9 @@ impl DevShellPlan {
             ))
             .arg("mise-develop")
             .arg("/build")
-            .arg("/workspace")
-            .output()
-            .map_err(SandboxError::Launch)?;
+            .arg("/workspace");
+        let output = output::collect(&mut command, output::Errors::Kept)
+            .map_err(|error| output::failed(error, SandboxError::Launch))?;
         DevShellEnv::parse(
             output,
             self.hook.as_deref(),
@@ -1029,7 +1027,7 @@ impl DevShellPlan {
                 .into());
             }
         }
-        outcome.map_err(|err| SandboxError::Command(err).into())
+        outcome.map_err(|err| output::failed(err, SandboxError::Command))
     }
 }
 
@@ -1074,7 +1072,11 @@ fn run_setup(command: &mut Command, info: &std::fs::File) -> std::io::Result<Set
         // Now it starts setup.
         drop(child.stdin.take());
         let mut state = Vec::new();
-        stdout.read_to_end(&mut state)?;
+        let max = output::MAX_BYTES;
+        stdout.take(max as u64 + 1).read_to_end(&mut state)?;
+        if state.len() > max {
+            return Err(output::too_much());
+        }
         let status = child.wait()?;
         if let Some(setup) = &mut setup {
             setup.wait()?;

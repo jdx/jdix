@@ -22,7 +22,7 @@ const MAX_REST: usize = 1 << 20;
 pub(crate) struct Relay {
     ended: Option<PipeWriter>,
     signal: PipeReader,
-    threads: Vec<JoinHandle<()>>,
+    threads: Vec<JoinHandle<io::Result<()>>>,
 }
 
 impl Relay {
@@ -37,18 +37,37 @@ impl Relay {
 
     /// A pipe to `stream`, for the builder.
     pub(crate) fn to(&mut self, stream: impl AsFd) -> io::Result<PipeWriter> {
-        let stream = File::from(stream.as_fd().try_clone_to_owned()?);
+        let mut stream = File::from(stream.as_fd().try_clone_to_owned()?);
+        self.pipe(move |bytes| write_all(&mut stream, bytes))
+    }
+
+    /// A pipe whose contents go to `write` in order, until that fails.
+    pub(crate) fn pipe(
+        &mut self,
+        write: impl FnMut(&[u8]) -> io::Result<()> + Send + 'static,
+    ) -> io::Result<PipeWriter> {
         let ended = self.signal.try_clone()?;
         let (reader, writer) = io::pipe()?;
         let flags = fcntl_getfl(&reader)?;
         fcntl_setfl(&reader, flags | OFlags::NONBLOCK)?;
         let copy = std::thread::Builder::new()
             .name("jdix-output".into())
-            // If the stream fails, this closes the pipe, and then the builder
+            // If `write` fails, this closes the pipe, and then the builder
             // can't print any more, as if it had the stream itself.
-            .spawn(move || drop(copy(reader, stream, &ended)))?;
+            .spawn(move || copy(reader, write, &ended))?;
         self.threads.push(copy);
         Ok(writer)
+    }
+
+    /// Like dropping this, but also wait for every other process that has a pipe open. That
+    /// goes in the order in which the pipes were made. Once one's `write` has failed, the
+    /// ones after it don't wait for other processes any more.
+    pub(crate) fn finish(mut self) {
+        while !self.threads.is_empty() {
+            if !matches!(self.threads.remove(0).join(), Ok(Ok(()))) {
+                return;
+            }
+        }
     }
 
     /// Like dropping this, but wait no longer than until `deadline` for a
@@ -76,9 +95,13 @@ impl Drop for Relay {
     }
 }
 
-/// Copy until the pipe or the stream ends, or until the pipe is empty after
+/// Copy until the pipe ends or `write` fails, or until the pipe is empty after
 /// the other end of `ended` was closed.
-fn copy(mut from: PipeReader, mut to: File, ended: &PipeReader) -> io::Result<()> {
+fn copy(
+    mut from: PipeReader,
+    mut write: impl FnMut(&[u8]) -> io::Result<()>,
+    ended: &PipeReader,
+) -> io::Result<()> {
     let mut buffer = [0; 16 << 10];
     let mut rest = MAX_REST;
     loop {
@@ -101,7 +124,7 @@ fn copy(mut from: PipeReader, mut to: File, ended: &PipeReader) -> io::Result<()
             }
             Err(error) => return Err(error),
         };
-        write_all(&mut to, &buffer[..count])?;
+        write(&buffer[..count])?;
         if has_ended {
             rest = rest.saturating_sub(count);
             if rest == 0 {

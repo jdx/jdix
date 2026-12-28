@@ -68,6 +68,7 @@ pub fn reconcile_all_with(
     let replaced = Replaced {
         all: accept_replaced,
         overridden: overridden_inputs,
+        separate: false,
     };
     Ok(Prepared::new_with_overrides(root, lock, inputs, replaced)?.graph)
 }
@@ -125,7 +126,7 @@ impl<'a> Prepared<'a> {
             &urls,
             &Unavailable::new(),
             RootTree::Git { submodules: false },
-            replaced.overridden,
+            replaced,
             |id| {
                 prepared
                     .bundle
@@ -184,7 +185,7 @@ pub(crate) fn check_archives(
     let raw = wire::parse(lock)?;
     let graph = super::resolve_available(&raw, unavailable)?;
     let urls = direct_urls(&raw, &graph, unavailable, replaced)?;
-    check_declarations(&raw, &urls, unavailable, tree, replaced.overridden, |id| {
+    check_declarations(&raw, &urls, unavailable, tree, replaced, |id| {
         let (tree, path) = trees.get(id).ok_or(crate::Error::InvalidSourcePath)?;
         bundle.load(*tree, path).map(|(_, expr)| expr)
     })
@@ -247,6 +248,9 @@ pub(crate) struct Checked {
     /// How the `outPath` of each lock label spells its directory.
     #[cfg(feature = "verified-sources")]
     pub spellings: BTreeMap<String, Spelling>,
+    /// Only with [Replaced::separate].
+    #[cfg(feature = "verified-sources")]
+    pub separate: Vec<super::SeparateInput>,
 }
 
 /// How Nix 2.36 spells the directory of an input in its `outPath`. No manual
@@ -330,12 +334,13 @@ fn check_declarations<'e>(
     urls: &BTreeMap<&str, String>,
     unavailable: &Unavailable,
     tree: RootTree,
-    overridden_inputs: &[String],
+    replaced: Replaced<'_>,
     mut load: impl FnMut(&str) -> crate::Result<&'e crate::parse::Expr>,
 ) -> Result<Checked, Error> {
     // direct_urls rejected repeated direct targets. Visit each label
     // along its unique declaration path, never along an alias. Carry
     // input names, not labels, to compare root-relative lock paths.
+    let overridden_inputs = replaced.overridden;
     check_overridden_paths(raw, overridden_inputs)?;
     let root_overridden: BTreeSet<String> = overridden_inputs
         .iter()
@@ -350,6 +355,8 @@ fn check_declarations<'e>(
     let mut spellings = BTreeMap::new();
     let mut visited = 0;
     let mut ignored = BTreeSet::new();
+    let mut separate = BTreeMap::new();
+    let mut accepted = Vec::new();
     while let Some((id, prefix, parent, checked)) = pending.pop() {
         visited += 1;
         let spelled = if id == &raw.root {
@@ -389,11 +396,22 @@ fn check_declarations<'e>(
                 id,
                 prefix: &prefix,
                 loaded: tree.is_loaded(),
+                separate: separate.remove(id).unwrap_or_default(),
             },
             &overridden_by_node,
+            replaced.separate,
             &mut ignored,
         )
         .map_err(|err| at_node(id, err))?;
+        accepted.extend(checked.accepted);
+        for (target_id, inputs) in checked.separate {
+            // Only an ancestor can say something about it, and the closest one to the
+            // root is first. What it says is checked, too.
+            for (name, input) in inputs {
+                let of: &mut BTreeMap<_, _> = separate.entry(target_id.clone()).or_default();
+                of.entry(name).or_insert(input);
+            }
+        }
         if let RootTree::Git { submodules } = tree {
             let options = checked.root_options;
             if options.lfs == Some(true) {
@@ -437,12 +455,18 @@ fn check_declarations<'e>(
     if visited != raw.nodes.len() {
         return Err(Error::Unreachable);
     }
+    // An unavailable flake was not read, so nothing says that it declares such a pin.
+    if let Some(input) = separate.into_values().flatten().next() {
+        return Err(input.1.refused);
+    }
     #[cfg(not(feature = "verified-sources"))]
-    drop((ignored, spellings));
+    drop((ignored, spellings, accepted));
     Ok(Checked {
         #[cfg(feature = "verified-sources")]
         ignored: ignored.into_iter().collect(),
         #[cfg(feature = "verified-sources")]
         spellings,
+        #[cfg(feature = "verified-sources")]
+        separate: accepted,
     })
 }

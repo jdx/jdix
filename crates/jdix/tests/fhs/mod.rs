@@ -226,6 +226,8 @@ fn a_shell_of_an_earlier_version_opens_without_its_originals() {
         command.args(["env", "--json", ".#path"]).args(options);
         let out = command.output().unwrap();
         assert_success(&out);
-        assert!(stderr(&out).contains("wrong text or not start"));
+        let err = stderr(&out);
+        assert!(err.contains("stays broken"), "{err}");
+        assert!(err.contains("R can fail to load packages"), "{err}");
     }
 }

@@ -291,6 +291,10 @@ pub enum Skipped {
     /// the next one has to try again and report on it. See
     /// [FetchedSources::unavailable](crate::FetchedSources::unavailable).
     Inputs,
+    /// An input has a pin of its own although a flake has it follow another one, which
+    /// only [LocalFlake::accept_separate_inputs] allows. The user must hear of it on each
+    /// use, and an entry could not say it.
+    SeparateInputs,
     /// The key or the evaluation does not describe this snapshot.
     Key,
     /// A file the evaluation read changed after the snapshot was taken.
@@ -605,6 +609,9 @@ impl ActivationCache {
         let reads = traced.reads();
         if traced.imported() || !resolved.closure.imported_outputs.is_empty() {
             return Ok(Err(Skipped::Imports));
+        }
+        if traced.separate() {
+            return Ok(Err(Skipped::SeparateInputs));
         }
         if traced.incomplete() {
             return Ok(Err(Skipped::Inputs));

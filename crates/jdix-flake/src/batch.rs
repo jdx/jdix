@@ -31,7 +31,10 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, mpsc};
 use std::thread;
 
 /// What one evaluation is assumed to need when another could start. A small
-/// NixOS system peaks at 1.2 GiB, and larger ones pass 2 GiB.
+/// NixOS system peaks at 1.2 GiB. This is no upper bound: listing the outputs
+/// of a flake with many NixOS systems peaks at 4.2 GiB, so several that large at
+/// once can use more memory than there is. Nothing tells a large evaluation from
+/// a small one when it starts, and assuming 4 GiB makes small ones wait.
 const EVALUATION_MEMORY: u64 = 2 << 30;
 
 /// The most distinct flakes to hold open at once. Each keeps its sources.

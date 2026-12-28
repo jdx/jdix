@@ -10,7 +10,7 @@ use std::io;
 mod file;
 mod reader;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(crate) use file::{Ahead, FileNar};
+pub(crate) use file::{Ahead, FileNar, Recorder};
 pub use reader::ReadNarError;
 
 /// Immutable bytes verified against a caller-supplied pin. No digest or
@@ -261,6 +261,9 @@ impl PinnedArchive {
 
     /// The file with the exact bytes of an archive that is not in memory. Use
     /// positional reads. The archive reads it on demand, so never write to it.
+    ///
+    /// Nothing checks the bytes that you read from the file yourself. Compare all of
+    /// them with [Self::nar_hash], or use [Self::reader], which checks each block.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub fn nar_file(&self) -> Option<&std::fs::File> {
         match &self.data {

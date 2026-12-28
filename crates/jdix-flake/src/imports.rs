@@ -311,6 +311,9 @@ impl<'a> Imports<'a> {
             let got = session.announce_reused(recorded.plan());
             let shared = Shared::new(build_name(work)?, recorded.plan());
             let mut send = session.sender();
+            // An earlier build of this evaluation can have left it. If this one is
+            // interrupted, a half download is no altered one.
+            crate::realise::remove_tree(&work.join(FINISHED))?;
             let (snapshot, built) = session.asking_for_go_modules(self.flake, |ask| {
                 recorded.execute_source_trusted_choosing(builds, |request| send(request), ask)
             })?;
@@ -633,6 +636,8 @@ impl Session {
             ),
             None => snapshot.evaluate_attribute(inputs, &system, request, Some(fetches)),
         };
-        evaluated.map_err(|err| self.evaluation_error(flake, err, imports))
+        let evaluated = evaluated.map_err(|err| self.evaluation_error(flake, err, imports))?;
+        self.report_separate(flake);
+        Ok(evaluated)
     }
 }

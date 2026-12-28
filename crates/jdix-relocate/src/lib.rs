@@ -960,7 +960,8 @@ fn copy_some(
         let target = output.join(name);
         // An existing tree's files are compared on other threads. The first
         // mismatch in walk order is the one reported, as when comparing each
-        // in turn, before any error the walk met later.
+        // in turn, before any error the walk met later. But if this version refuses
+        // a shared object, it can't write another one, so that comes first.
         if state.existing.is_some() {
             state.checks = Some(match shared {
                 None => tree::Checks::new(),
@@ -972,11 +973,35 @@ fn copy_some(
             state.roots = own.roots.clone();
         }
         let names = own.as_ref().map_or(paths, |own| &own.paths);
-        let copied = tree::copy(input, &target, names, &source.store_path, &mut state);
-        let checked = state.checks.take().map_or(Ok(()), tree::Checks::finish);
-        let copied = checked
-            .and(copied)
-            .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", input.display())));
+        let mut copied = tree::copy(input, &target, names, &source.store_path, &mut state);
+        let checks = state.checks.take();
+        let (checked, refused) = checks.map_or((Ok(()), None), tree::Checks::finish);
+        if copied.is_ok()
+            && let Some(refusal) = refused
+        {
+            copied = Err(refusal);
+        }
+        // Without a difference, this comes after the walk.
+        if shared.is_some()
+            && checked.is_err()
+            && copied.is_ok()
+            && let Err(refusal) = state.font_caches.check_alone()
+        {
+            copied = Err(refusal);
+        }
+        let refused = |e: &io::Error| shared.is_some() && e.kind() == ErrorKind::Unsupported;
+        let named = |e: io::Error| io::Error::new(e.kind(), format!("{}: {e}", input.display()));
+        let copied = match (checked, copied) {
+            (Err(difference), Err(refusal)) if refused(&refusal) => {
+                let (refusal, difference) = (named(refusal), named(difference));
+                let both = RefusedDifferent {
+                    refusal,
+                    difference,
+                };
+                Err(io::Error::new(ErrorKind::Unsupported, both))
+            }
+            (checked, copied) => checked.and(copied).map_err(named),
+        };
         match copied {
             Ok(node) => nodes.push(node),
             Err(error) => return state.synced(paths, Err(error)),
@@ -1024,6 +1049,22 @@ fn copy_some(
     task.finish();
     Ok(report)
 }
+
+/// This version refuses a shared object, and the one that is there differs from the part
+/// of it that was compared.
+#[derive(Debug)]
+struct RefusedDifferent {
+    refusal: io::Error,
+    difference: io::Error,
+}
+
+impl std::fmt::Display for RefusedDifferent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.refusal.fmt(f)
+    }
+}
+
+impl std::error::Error for RefusedDifferent {}
 
 fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(ErrorKind::InvalidData, message.into())
