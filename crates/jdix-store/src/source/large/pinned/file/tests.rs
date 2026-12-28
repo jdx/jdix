@@ -383,22 +383,34 @@ fn a_long_walk_returns_the_checked_bytes_in_order() {
     let mut read = Vec::new();
     archive.reader().read_to_end(&mut read).unwrap();
     assert!(read == nar);
-    for mut ahead in [Ahead::default(), Ahead::walk()] {
+    for (mut ahead, refuse) in [
+        (Ahead::default(), false),
+        (Ahead::walk(), false),
+        (Ahead::walk(), true),
+    ] {
+        REFUSE_THREADS.set(refuse);
         // In order with small gaps, back to the start, and far ahead.
         let mut at = 0;
         let mut helped = false;
         while at < nar.len() {
             let to = (at + 700_001).min(nar.len());
             assert!(part(&mut ahead, at, to).unwrap() == nar[at..to]);
-            helped |= ahead.pipe.is_some();
+            if ahead.pipe.is_some() && !helped {
+                helped = true;
+                // Back while threads read ahead.
+                assert!(part(&mut ahead, 3, 50).unwrap() == nar[3..50]);
+            }
             at = to + 9000;
         }
-        assert_eq!(helped, ahead.walk && parallel());
+        // The system can refuse a thread. Not to ask for one is a mistake.
+        assert_eq!(helped || ahead.refused, ahead.walk && parallel());
+        assert!(!(helped && refuse));
         assert!(part(&mut ahead, 3, 50).unwrap() == nar[3..50]);
         assert!(part(&mut ahead, 0, nar.len()).unwrap() == nar);
         let late = nar.len() - 99_999;
         assert!(part(&mut ahead, late, nar.len()).unwrap() == nar[late..]);
     }
+    REFUSE_THREADS.set(false);
     // A thread finds a change, and its reader gets nothing of that chunk.
     let changed = fs::OpenOptions::new()
         .write(true)
@@ -417,4 +429,72 @@ fn a_long_walk_returns_the_checked_bytes_in_order() {
     changed.set_len(at as u64).unwrap();
     let err = archive.reader().read_to_end(&mut Vec::new()).unwrap_err();
     assert!(err.to_string().contains("truncated"), "{err}");
+}
+
+#[test]
+fn a_failed_read_leaves_nothing_for_the_next_one() {
+    let (dir, nar) = tree();
+    let archive = limits()
+        .read_nar_file(write(&dir, &nar), &nar_hash(&nar))
+        .unwrap();
+    let Data::File(file) = &archive.data else {
+        panic!("expected a file")
+    };
+    let changed = fs::OpenOptions::new()
+        .write(true)
+        .open(dir.path().join("input.nar"))
+        .unwrap();
+    let block = BLOCK as u32;
+    changed.write_all_at(&[!nar[BLOCK]], BLOCK as u64).unwrap();
+    let mut ahead = Ahead::default();
+    let mut part = |from: u32| {
+        let mut read = Vec::new();
+        file.each_ahead(&mut ahead, from, 100, from + 100, |bytes| {
+            read.extend_from_slice(bytes);
+            Ok(())
+        })
+        .map(|()| read)
+    };
+    assert_eq!(part(0).unwrap(), nar[..100]);
+    for _ in 0..2 {
+        let err = part(block).unwrap_err();
+        assert!(SourceChanged::is_in(&err), "{err}");
+        // Not the bytes that were refused.
+        assert_eq!(part(0).unwrap(), nar[..100]);
+    }
+}
+
+#[test]
+fn a_block_without_a_digest_is_refused() {
+    let (dir, nar) = tree();
+    let digests = || {
+        let mut blocks = Blocks::default();
+        blocks.feed(&nar);
+        blocks.finish()
+    };
+    let scan = || {
+        Scan::decode(
+            &mut io::Cursor::new(&nar[..]),
+            nar.len(),
+            RootPolicy::Directory,
+            true,
+            1000,
+        )
+    };
+    let new = |blocks| FileNar::new(write(&dir, &nar), blocks, nar.len(), &mut scan().unwrap());
+    assert!(new(digests()).is_ok());
+    let mut more = digests();
+    more.push([0; 32]);
+    assert!(new(more).is_err());
+    let mut fewer = digests();
+    fewer.pop();
+    assert!(new(fewer.clone()).is_err());
+    let checked = Checked {
+        file: write(&dir, &nar),
+        size: nar.len(),
+        blocks: fewer.into(),
+    };
+    let last = nar.len() / BLOCK * BLOCK;
+    assert!(checked.read(0, last, &mut Vec::new()).is_ok());
+    assert!(checked.read(last, nar.len(), &mut Vec::new()).is_err());
 }

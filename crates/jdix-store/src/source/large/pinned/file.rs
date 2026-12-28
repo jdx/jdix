@@ -5,7 +5,8 @@
 use super::{Data, PinnedArchive, ReadNarError};
 use crate::nar::{invalid, too_large};
 use crate::source::{
-    LargeSource, LimitExceeded, Positioned, RootPolicy, Scan, TarballLimits, VerifiedSource,
+    LargeSource, LimitExceeded, Positioned, RootPolicy, Scan, SourceChanged, TarballLimits,
+    VerifiedSource,
 };
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -60,12 +61,17 @@ impl Checked {
             .read_exact_at(buf, from as u64)
             // A file shortened since verification changed too.
             .map_err(|err| match err.kind() {
-                io::ErrorKind::UnexpectedEof => invalid("verified NAR file was truncated"),
+                io::ErrorKind::UnexpectedEof => {
+                    SourceChanged::new("verified NAR file was truncated").into()
+                }
                 _ => err,
             })?;
-        for (block, digest) in buf.chunks(BLOCK).zip(&self.blocks[from / BLOCK..]) {
-            if Sha256::digest(block)[..] != digest[..] {
-                return Err(invalid("cached source NAR changed after verification"));
+        for (i, block) in buf.chunks(BLOCK).enumerate() {
+            let digest = self.blocks.get(from / BLOCK + i);
+            if digest.is_none_or(|digest| Sha256::digest(block)[..] != digest[..]) {
+                return Err(
+                    SourceChanged::new("cached source NAR changed after verification").into(),
+                );
             }
         }
         Ok(())
@@ -73,9 +79,11 @@ impl Checked {
 }
 
 impl FileNar {
-    fn new(file: File, blocks: Vec<[u8; 32]>, size: usize, scan: &mut Scan) -> Self {
-        debug_assert_eq!(blocks.len(), size.div_ceil(BLOCK));
-        Self {
+    fn new(file: File, blocks: Vec<[u8; 32]>, size: usize, scan: &mut Scan) -> io::Result<Self> {
+        if blocks.len() != size.div_ceil(BLOCK) {
+            return Err(io::Error::other("wrong number of source block digests"));
+        }
+        Ok(Self {
             checked: Arc::new(Checked {
                 file,
                 size,
@@ -86,7 +94,7 @@ impl FileNar {
             bodies: (0..scan.files).map(|_| OnceLock::new()).collect(),
             links: scan.links.take().unwrap_or_default().into(),
             digests: Mutex::default(),
-        }
+        })
     }
 
     pub(crate) fn file(&self) -> &File {
@@ -196,6 +204,9 @@ pub(crate) struct Ahead {
     run: usize,
     // Only to stay Sync and UnwindSafe, as public types have this.
     pipe: Option<Mutex<Pipe>>,
+    // Whether the system once refused to start a thread.
+    #[cfg(test)]
+    refused: bool,
 }
 
 impl Ahead {
@@ -236,6 +247,10 @@ impl Ahead {
         let to = if self.walk { checked.size } else { last };
         if self.pipe.is_none() && self.run >= RUN && to.saturating_sub(from) >= RUN && parallel() {
             self.pipe = Pipe::start(checked, from, to).map(Mutex::new);
+            #[cfg(test)]
+            {
+                self.refused |= self.pipe.is_none();
+            }
         }
         while let Some(pipe) = &mut self.pipe {
             let pipe = pipe.get_mut().unwrap_or_else(PoisonError::into_inner);
@@ -271,6 +286,10 @@ struct Reader {
 impl Pipe {
     // None if a thread cannot be started.
     fn start(checked: &Arc<Checked>, from: usize, end: usize) -> Option<Self> {
+        #[cfg(test)]
+        if REFUSE_THREADS.get() {
+            return None;
+        }
         let mut pipe = Self {
             readers: Vec::new(),
             at: from,
@@ -310,6 +329,11 @@ impl Pipe {
         self.at += chunk.len();
         Ok(Some((at, chunk)))
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    static REFUSE_THREADS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 impl Drop for Pipe {
@@ -443,7 +467,7 @@ impl TarballLimits {
         }
         let mut scan = scan.map_err(ReadNarError::Invalid)?;
         let size = size as usize;
-        let nar = FileNar::new(file, blocks, size, &mut scan);
+        let nar = FileNar::new(file, blocks, size, &mut scan).map_err(ReadNarError::Read)?;
         self.pinned(Data::File(nar), scan, size, digest)
             .map_err(ReadNarError::Invalid)
     }
@@ -734,7 +758,7 @@ impl Recorder {
     ) -> io::Result<PinnedArchive> {
         let recorded = self.finish()?;
         let mut scan = recorded.index?;
-        let nar = FileNar::new(file, recorded.blocks, self.size, &mut scan);
+        let nar = FileNar::new(file, recorded.blocks, self.size, &mut scan)?;
         limits.pinned(Data::File(nar), scan, self.size, recorded.whole)
     }
 }
