@@ -5,7 +5,10 @@
 //! directory. So its bytes are the same whichever prefix needs it first.
 use crate::fingerprint::{self, Alone};
 use crate::paths::{self, Paths};
-use crate::{Closure, Report, StoreObject, canonical_object, check_overlap, copy_some, invalid};
+use crate::{
+    Closure, RefusedDifferent, Report, StoreObject, canonical_object, check_overlap, copy_some,
+    invalid,
+};
 use crate::{tree, unsupported};
 use jdix_core::checks;
 use jdix_core::ordered::{self, Ordered};
@@ -177,7 +180,9 @@ impl SharedObjects {
                 }
             }
         }
-        different.extend(self.compare(&existing, &unread)?);
+        let (compared, refused) = self.compare(&existing, &unread);
+        refused.map_or(Ok(()), Err)?;
+        different.extend(compared);
         existing.finish()?;
         Ok(different)
     }
@@ -210,7 +215,7 @@ impl SharedObjects {
             manifests,
             &unread,
             || {
-                let different = self.compare(&existing, &unread)?;
+                let (different, refused) = self.compare(&existing, &unread);
                 let mut old = BTreeSet::new();
                 for alone in &unread {
                     let path = &alone.object.store_path;
@@ -225,8 +230,14 @@ impl SharedObjects {
                         old.insert(path.clone());
                     } else if alone.unchanged() || !alone.unchanged_since_any() {
                         checks::refused(format_args!("shared {path}: {error}"));
+                        if refused.is_some() {
+                            fingerprint::refuse(&alone.manifest);
+                        }
                     }
                 }
+                // Only now, as it is no reason to keep quiet about an altered one. The
+                // other fingerprints stay, as nothing here can be replaced.
+                refused.map_or(Ok(()), Err)?;
                 Ok((different, old))
             },
             |(different, old), object| {
@@ -297,14 +308,15 @@ impl SharedObjects {
     }
 
     /// Compare every byte of `unread`, several objects at once, and return why some
-    /// differ.
+    /// differ. With an error if this version or the host refuses one: then not all of
+    /// them were compared.
     fn compare(
         &self,
         existing: &tree::Existing,
         unread: &[Alone<'_>],
-    ) -> io::Result<BTreeMap<String, io::Error>> {
+    ) -> (BTreeMap<String, io::Error>, Option<io::Error>) {
         if unread.is_empty() {
-            return Ok(BTreeMap::new());
+            return Default::default();
         }
         let cores = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
         let threads = cores.min(ordered::MOST_THREADS);
@@ -333,8 +345,17 @@ impl SharedObjects {
                 done.advance(1);
                 match compared {
                     Ok(_) => Ok(()),
-                    // Of the host, so the other objects need no check.
-                    Err(error) if error.kind() == io::ErrorKind::Unsupported => Err(error),
+                    // Nothing can be replaced, so the other objects need no check.
+                    Err(error) if error.kind() == io::ErrorKind::Unsupported => {
+                        match error.downcast::<RefusedDifferent>() {
+                            Ok(both) => {
+                                let mut different = ordered::lock(&different);
+                                different.insert(object.store_path, both.difference);
+                                Err(both.refusal)
+                            }
+                            Err(error) => Err(error),
+                        }
+                    }
                     Err(error) => {
                         ordered::lock(&different).insert(object.store_path, error);
                         Ok(())
@@ -345,13 +366,13 @@ impl SharedObjects {
                 break;
             }
         }
-        if let Some((_, error)) = jobs.finish() {
-            return Err(error);
-        }
-        if let Some(task) = Arc::into_inner(task) {
+        let refused = jobs.finish().map(|(_, error)| error);
+        if let Some(task) = Arc::into_inner(task)
+            && refused.is_none()
+        {
             task.finish();
         }
-        Ok(std::mem::take(&mut ordered::lock(&different)))
+        (std::mem::take(&mut ordered::lock(&different)), refused)
     }
 
     /// Record the fingerprints of the `wanted` objects, by store path, right after

@@ -605,6 +605,93 @@ fn a_fingerprint_of_another_version_vouches_for_every_file() {
     assert!(!look());
 }
 
+/// Then no new one can be made, so the shells that an earlier version made have to stay.
+/// It is the same wherever the difference and what is refused are in the package.
+#[test]
+fn a_refused_object_keeps_its_fingerprint_whatever_else_differs() {
+    let root = Root::new();
+    if !supports_reuse(&root.at("share")) {
+        return;
+    }
+    let (share, state) = (root.at("share"), root.at("state"));
+    let source = root.tree(LIB);
+    for n in 0..200 {
+        fs::write(source.join(format!("m{n:03}")), "same").unwrap();
+    }
+    fs::create_dir(source.join("dir")).unwrap();
+    symlink("lib", source.join("link")).unwrap();
+    root.publish(&[LIB, TOOL]);
+    let shared = root.shared();
+    let lib = local(&shared, LIB);
+    let manifest = state.join(lib.file_name().unwrap());
+    // As an earlier version recorded it.
+    let mut bytes = fs::read(&manifest).unwrap();
+    let version = crate::fingerprint::MAGIC.len() + 4;
+    bytes[version..version + 4].copy_from_slice(&(TRANSFORM_VERSION - 1).to_le_bytes());
+    let wanted = object(LIB);
+    let unchanged = || SharedObjects::are_unchanged(&share, &state, [(&wanted, lib.clone())]);
+    let check = || jdix_core::checks::watch(|| shared.check(&state, false));
+    let refused = source.join("zz");
+    type Change = fn(&Path);
+    let changes: [(&str, Change); 4] = [
+        ("a file", |lib| fs::write(lib.join("lib"), "other").unwrap()),
+        ("an entry", |lib| {
+            fs::write(lib.join("dir/new"), "").unwrap()
+        }),
+        ("a link", |lib| {
+            fs::remove_file(lib.join("link")).unwrap();
+            symlink("m000", lib.join("link")).unwrap();
+        }),
+        ("a longer file", |lib| {
+            fs::write(lib.join("m001"), "larger").unwrap()
+        }),
+    ];
+    for (what, change) in changes {
+        let restore = || {
+            for (name, text) in [
+                ("lib", format!("self {LIB} not {TOOL}\n")),
+                ("m001", "same".into()),
+            ] {
+                fs::write(source.join(name), text).unwrap();
+            }
+            let _ = fs::remove_file(source.join("dir/new"));
+            fs::remove_file(source.join("link")).unwrap();
+            symlink("lib", source.join("link")).unwrap();
+        };
+        change(&source);
+        // This version would write it differently, and can.
+        fs::write(&manifest, &bytes).unwrap();
+        let (different, noted) = check();
+        let different: Vec<_> = different.unwrap().into_keys().collect();
+        assert_eq!((different, noted), (vec![LIB.to_owned()], None), "{what}");
+        assert!(!unchanged(), "{what}");
+        // It refuses something after it.
+        fs::write(&manifest, &bytes).unwrap();
+        symlink("../../../outside", &refused).unwrap();
+        for _ in 0..3 {
+            let (checked, noted) = check();
+            let error = checked.unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::Unsupported, "{what}: {error}");
+            assert_eq!(noted, None, "{what}");
+            assert!(unchanged(), "{what}");
+        }
+        fs::remove_file(&refused).unwrap();
+        restore();
+    }
+
+    // Somebody altered it. That is a failed check, whatever is refused.
+    symlink("../../../outside", &refused).unwrap();
+    let file = lib.join("lib");
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+    fs::write(&file, "altered").unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o444)).unwrap();
+    fs::write(&manifest, &bytes).unwrap();
+    let (checked, noted) = check();
+    assert_eq!(checked.unwrap_err().kind(), ErrorKind::Unsupported);
+    assert!(noted.unwrap().contains(LIB));
+    assert!(!unchanged());
+}
+
 /// Nothing but the two lines may differ from what this version writes.
 #[test]
 fn only_an_undamaged_old_start_script_is_no_failed_check() {

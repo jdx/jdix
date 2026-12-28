@@ -205,6 +205,8 @@ pub(crate) struct Checks {
     jobs: Ordered,
     /// How many walks share what one may hold in memory.
     walks: usize,
+    /// Whether the walk goes on after a difference, see [Self::of_several].
+    goes_on: bool,
 }
 
 /// With the walks themselves, 32 threads at most.
@@ -212,26 +214,29 @@ const THREADS_OF_A_SHARED_OBJECT: usize = 32 / ordered::MOST_THREADS - 1;
 
 impl Checks {
     pub(crate) fn new() -> Self {
-        Self::with(ordered::MOST_THREADS, 1)
+        Self::with(ordered::MOST_THREADS, 1, false)
     }
 
-    /// For one of up to [ordered::MOST_THREADS] walks at once.
+    /// For one of up to [ordered::MOST_THREADS] walks at once. A difference doesn't
+    /// stop this one, so that it finds out whether this version refuses anything in the
+    /// original.
     pub(crate) fn of_several() -> Self {
-        Self::with(THREADS_OF_A_SHARED_OBJECT, ordered::MOST_THREADS)
+        Self::with(THREADS_OF_A_SHARED_OBJECT, ordered::MOST_THREADS, true)
     }
 
-    fn with(threads: usize, walks: usize) -> Self {
+    fn with(threads: usize, walks: usize, goes_on: bool) -> Self {
         let cores = thread::available_parallelism().map_or(1, std::num::NonZero::get);
         Self {
             jobs: Ordered::new(cores.min(threads), "comparing an existing file"),
             walks,
+            goes_on,
         }
     }
 
     /// Queue a comparison of the existing file at `path` with `expected`,
     /// as [Existing::file] does. Once a queued comparison has failed, this
-    /// returns an error to stop the walk, and [Self::finish] reports the
-    /// failure.
+    /// returns an error to stop the walk, unless that goes on, and
+    /// [Self::finish] reports the failure.
     pub(crate) fn file(
         &mut self,
         existing: Existing,
@@ -241,11 +246,28 @@ impl Checks {
         expected: Vec<u8>,
     ) -> io::Result<()> {
         let (input, path) = (input.to_owned(), path.to_owned());
-        self.jobs.run(
+        let queued = self.jobs.run(
             expected.len().saturating_mul(self.walks),
             ordered::MOST_JOBS,
             Box::new(move |_| existing.file(&input, &path, mode, &expected)),
-        )
+        );
+        match self.goes_on {
+            // It only fails after another one did, which [Self::finish] still reports.
+            true => Ok(()),
+            false => queued,
+        }
+    }
+
+    /// The result of a comparison that the walk made itself. If the walk goes on, a
+    /// difference is only recorded.
+    pub(crate) fn compared(&mut self, result: io::Result<()>) -> io::Result<()> {
+        match result {
+            Err(error) if self.goes_on && error.kind() != io::ErrorKind::Unsupported => {
+                let at = self.reserve();
+                self.fail(at, error).map_or(Ok(()), Err)
+            }
+            result => result,
+        }
     }
 
     /// Take the next number in walk order for a comparison made elsewhere,
@@ -255,9 +277,11 @@ impl Checks {
     }
 
     /// Record the failure of the comparison numbered `at` by [Self::reserve].
-    /// [Self::finish] reports it if nothing earlier in walk order failed.
-    pub(crate) fn fail(&self, at: usize, error: io::Error) -> io::Error {
-        self.jobs.fail(at, error)
+    /// [Self::finish] reports it if nothing earlier in walk order failed. Returns the
+    /// error that stops the walk, or None if that goes on.
+    pub(crate) fn fail(&self, at: usize, error: io::Error) -> Option<io::Error> {
+        let stop = self.jobs.fail(at, error);
+        (!self.goes_on).then_some(stop)
     }
 
     /// Wait for every queued comparison, and report the first failure in

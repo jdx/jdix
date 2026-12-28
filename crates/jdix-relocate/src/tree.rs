@@ -145,6 +145,15 @@ impl CopyState {
         }
     }
 
+    /// The result of a comparison with an existing tree. Unless it is an error, the walk
+    /// goes on.
+    fn compared(&mut self, result: io::Result<()>) -> io::Result<()> {
+        match &mut self.checks {
+            Some(checks) => checks.compared(result),
+            None => result,
+        }
+    }
+
     /// Compare the existing file at `output` with `data`, on the threads of
     /// [Self::checks] when there are any.
     fn compare(
@@ -200,10 +209,11 @@ impl CopyState {
             return Ok(copied);
         }
         // Report it in walk order with the queued comparisons.
-        Err(match (at, &self.checks) {
+        let stop = match (at, &self.checks) {
             (Some(at), Some(checks)) => checks.fail(at, error),
-            _ => error,
-        })
+            _ => Some(error),
+        };
+        stop.map_or_else(|| Ok(Copied::file(executable, &data)), Err)
     }
 
     fn finish_file(
@@ -540,9 +550,22 @@ impl CopyState {
         let (renamed, file) = match &self.existing {
             Some(existing) => {
                 let mode = sealed_mode(executable);
-                let mut compare = existing.compare(input, output, mode, size)?;
-                let renamed = rename_stream(&mut reader, &mut compare, &mut hash, paths)?;
-                (renamed, compare.finish()?)
+                let compared =
+                    existing
+                        .compare(input, output, mode, size)
+                        .and_then(|mut compare| {
+                            let renamed =
+                                rename_stream(&mut reader, &mut compare, &mut hash, paths)?;
+                            Ok((renamed, compare.finish()?))
+                        });
+                match compared {
+                    Ok(compared) => compared,
+                    // The checks below need the whole result, which isn't there.
+                    Err(error) => {
+                        self.compared(Err(error))?;
+                        return Ok(Copied::Ready(hash.finalize().into()));
+                    }
+                }
             }
             None => {
                 let mut options = File::options();
@@ -808,10 +831,13 @@ fn sign_images(children: &mut [Copied], state: &mut CopyState) -> io::Result<()>
                 let compared = existing.file(&reused.input, &reused.output, mode, &bytes);
                 if let Err(error) = compared {
                     // Report it in walk order with the queued comparisons.
-                    return Err(match (reused.at, &state.checks) {
+                    let stop = match (reused.at, &state.checks) {
                         (Some(at), Some(checks)) => checks.fail(at, error),
-                        _ => error,
-                    });
+                        _ => Some(error),
+                    };
+                    if let Some(stop) = stop {
+                        return Err(stop);
+                    }
                 }
                 *child = Copied::file(reused.executable, &bytes);
             }
@@ -1006,7 +1032,8 @@ fn copy_node(
             return Ok(copied);
         }
         if let Some(existing) = &state.existing {
-            existing.directory(output)?;
+            let compared = existing.directory(output);
+            state.compared(compared)?;
         } else {
             fs::create_dir(output)?;
             // Creation modes are filtered through the caller's umask.
@@ -1059,7 +1086,8 @@ fn copy_node(
             state.font_caches.kept(input, &old);
         }
         if let Some(existing) = &state.existing {
-            existing.link(output, &target)?;
+            let compared = existing.link(output, &target);
+            state.compared(compared)?;
         } else {
             symlink(&target, output)?;
             state.created();
@@ -2206,7 +2234,8 @@ fn copy_directory(
         names.sort_by(|a, b| copied_name(renames, a).cmp(copied_name(renames, b)));
     }
     if state.existing.is_some() {
-        existing::names(output, names.iter().map(|name| copied_name(renames, name)))?;
+        let compared = existing::names(output, names.iter().map(|name| copied_name(renames, name)));
+        state.compared(compared)?;
     }
     let mut entries = Vec::with_capacity(names.len());
     #[cfg(target_os = "macos")]

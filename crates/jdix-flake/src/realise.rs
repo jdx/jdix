@@ -3476,8 +3476,8 @@ fn ask_each<T>(
 
 /// The receipt of a finished package build, in its directory.
 pub(crate) const RECEIPT: &str = "receipt.json";
-/// An empty file in the directory of a development shell whose inputs are built. A shell
-/// has no receipt there.
+/// An empty file in the directory of a development shell whose inputs are built, or of what
+/// an evaluation built. Neither has a [RECEIPT] there.
 pub(crate) const FINISHED: &str = "finished";
 /// In the directory of a local build: the builds of earlier attempts, for their downloads,
 /// until one has finished.
@@ -3491,14 +3491,13 @@ pub(crate) const OPENED: &str = "opened";
 /// that never finished can have half of one, which is no reason to warn.
 pub(crate) fn warn_damaged(report: &dyn Reporter, plan: &ClosurePlan) {
     for path in plan.damaged_downloads() {
-        let text = format!(
-            "not using the download in {}: it is incomplete or damaged",
-            path.display()
-        );
+        let text = format!("not using the download in {}: it is", path.display());
         if path.ancestors().nth(2).is_none_or(has_finished) {
-            report.warn(&text);
+            report.warn(&format!("{text} incomplete or damaged"));
         } else {
-            report.debug(&text);
+            report.debug(&format!(
+                "{text} incomplete or damaged, and the build that it is from was interrupted or failed"
+            ));
         }
     }
 }
