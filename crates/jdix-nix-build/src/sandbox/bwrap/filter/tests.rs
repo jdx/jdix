@@ -1,6 +1,6 @@
 use super::super::network::{NetworkHelper, ip};
 use super::super::tests::{FORCED as VIEW, FORCED_SHELL, bubblewrap_arguments, store_plan};
-use super::super::{LAUNCHER, MAX_ARGUMENTS, probe_by, run_probe, sandbox_command};
+use super::super::{MAX_ARGUMENTS, launcher_path, probe_by, run_probe, sandbox_command};
 use super::*;
 use crate::{LocalObject, SandboxCheck, SandboxError, StorePlan};
 use command_fds::CommandFdExt;
@@ -361,7 +361,7 @@ fn bubblewrap_reports_a_filter_the_kernel_refuses() {
     });
     assert!(check.is_ok());
     assert_eq!(filter, Some(false));
-    assert!(Path::new(LAUNCHER).exists());
+    assert!(Path::new(launcher_path()).exists());
 }
 
 #[test]

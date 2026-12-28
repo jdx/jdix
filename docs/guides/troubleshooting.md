@@ -41,7 +41,7 @@ jdix store setup
 
 **Symptom:** Local builds fail to start with a Bubblewrap or user-namespace error.
 
-- **Missing `bwrap`:** Install `bubblewrap` from your distro package manager (`apt-get install -y bubblewrap`, `dnf install -y bubblewrap`, `pacman -S bubblewrap`).
+- **Missing `bwrap`:** Install `bubblewrap` from your distro package manager (`apt-get install -y bubblewrap`, `dnf install -y bubblewrap`, `pacman -S bubblewrap`). On NixOS, add `pkgs.bubblewrap` to `environment.systemPackages` and rebuild. `jdix` never takes a `bwrap` from `PATH`, so `nix shell nixpkgs#bubblewrap` doesn't help.
 - **Ubuntu 24.04+ AppArmor:** When `kernel.apparmor_restrict_unprivileged_userns=1` blocks unprivileged user namespaces, install/enable Ubuntu's `bwrap` AppArmor profile.
 - **Docker / Podman:** Prefer `--no-build` when all outputs are available from binary caches (no sandbox or container privilege changes needed), or rootless Podman / a targeted AppArmor profile where supported. If you must run local builds inside Docker, unprivileged user namespaces and unmasked `/proc` require relaxing the outer container's confinement:
   ```sh

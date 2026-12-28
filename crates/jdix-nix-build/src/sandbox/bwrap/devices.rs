@@ -11,7 +11,7 @@
 //! [nodes] is the other way.
 
 use super::view::{Holder, View};
-use super::{ISOLATION, LAUNCHER, SandboxError, SandboxHint, diagnostic, nodes, shell, view};
+use super::{ISOLATION, SandboxError, SandboxHint, diagnostic, launcher_path, nodes, shell, view};
 use command_fds::{CommandFdExt, FdMapping};
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
@@ -83,7 +83,7 @@ fn owned() -> bool {
 /// Refuse a host without one of the devices. Bubblewrap needs them all.
 pub(super) fn check_present() -> Result<(), SandboxError> {
     // Without Bubblewrap the sandbox can't start, and that error is clearer.
-    if !Path::new(LAUNCHER).exists() {
+    if !Path::new(launcher_path()).exists() {
         return Ok(());
     }
     present(&DEVICES)
@@ -149,7 +149,7 @@ pub(super) fn check_host() -> Result<(), SandboxError> {
 /// none if the devices belong to somebody else.
 fn view() -> Result<Option<View>, SandboxError> {
     // Without Bubblewrap the sandbox can't start, and that error is clearer.
-    if !wanted() || !Path::new(LAUNCHER).exists() {
+    if !wanted() || !Path::new(launcher_path()).exists() {
         return Ok(None);
     }
     static PREPARED: OnceLock<View> = OnceLock::new();
@@ -178,7 +178,7 @@ pub(super) fn mount(holder: &Holder) -> Result<(), SandboxError> {
     check_present()?;
     let run = |options: &str, paths: &[&str]| {
         let output = holder
-            .enter(view::MOUNT)
+            .enter(view::MOUNT.path())
             .args(["-n", "-o", options])
             .args(paths)
             .output()
@@ -251,7 +251,7 @@ echo
 while read -r line; do echo "$line"; done < /proc/self/mountinfo"#;
     let shell = shell().ok_or_else(|| fail("this host has no shell"))?;
     let mut program = shell.to_vec();
-    program.extend(["-c", OUTSIDE, "sh", LAUNCHER, "--clearenv"]);
+    program.extend(["-c", OUTSIDE, "sh", super::launcher_path(), "--clearenv"]);
     let mut command = View::command(&program, false);
     command
         .env_clear()
@@ -332,7 +332,7 @@ fn message(reason: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::{FORCED, store_plan};
+    use super::super::tests::{FORCED, shell_runs_in_fixtures, store_plan};
     use super::*;
     use std::cell::Cell;
 
@@ -350,7 +350,7 @@ mod tests {
 done 2>&1"#;
 
     fn sandbox(view: &View, script: &str) -> String {
-        let mut command = View::command(&[LAUNCHER, "--clearenv"], false);
+        let mut command = View::command(&[launcher_path(), "--clearenv"], false);
         command
             .args(["--ro-bind", "/", "/"])
             .args(ISOLATION)
@@ -424,7 +424,10 @@ done 2>&1"#;
 
     #[test]
     fn devices_work_and_cannot_be_changed() {
-        if crate::check_sandbox().is_err() || view::check_programs().is_err() {
+        if crate::check_sandbox().is_err()
+            || view::check_programs().is_err()
+            || !shell_runs_in_fixtures()
+        {
             return;
         }
         let view = prepare().unwrap();
@@ -450,7 +453,10 @@ done 2>&1"#;
 
     #[test]
     fn builds_of_every_size_get_the_mounts() {
-        if crate::check_sandbox().is_err() || view::check_programs().is_err() {
+        if crate::check_sandbox().is_err()
+            || view::check_programs().is_err()
+            || !shell_runs_in_fixtures()
+        {
             return;
         }
         WANTED.set(None);

@@ -24,6 +24,7 @@ mod view;
 mod watch;
 use super::{SandboxCheck, SandboxError, SandboxHint, diagnostic, launch_failure};
 use crate::{BuildError, BuildPlan, StorePlan};
+use jdix_core::host_program::{self, BUBBLEWRAP, HostProgram};
 use std::ffi::OsStr;
 use std::fs;
 use std::io;
@@ -37,9 +38,59 @@ pub(crate) use umask::start_build;
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) use umask::{hide_shells, own_umask};
 
-pub(super) const LAUNCHER: &str = "/usr/bin/bwrap";
 pub(super) const NAME: &str = "Bubblewrap";
-pub(super) const LAUNCH_ADVICE: &str = " (install Bubblewrap to build locally)";
+
+/// Which Bubblewrap to start. It never comes from `PATH`.
+pub(super) fn launcher_path() -> &'static str {
+    BUBBLEWRAP.path()
+}
+
+/// What to do if it can't be started.
+pub(super) fn launch_advice() -> String {
+    let nixos = host_program::is_nixos().then(|| match launcher_path() {
+        _ if BUBBLEWRAP.is_missing() => OnNixos::Missing,
+        path if path.starts_with(host_program::NIXOS_PROGRAMS) => OnNixos::Used,
+        _ => OnNixos::Hidden,
+    });
+    advice(BUBBLEWRAP.refusal(), nixos)
+}
+
+/// Which Bubblewrap there is on NixOS, unless it is refused.
+#[derive(Clone, Copy)]
+enum OnNixos {
+    Missing,
+    /// That of the system. It is there, so installing it is no advice.
+    Used,
+    /// Something is at the usual path, maybe a link to nothing.
+    Hidden,
+}
+
+fn advice(refusal: Option<String>, nixos: Option<OnNixos>) -> String {
+    match (refusal, nixos) {
+        (Some(refusal), _) => format!(" ({refusal})"),
+        (None, Some(OnNixos::Used)) => String::new(),
+        (None, Some(OnNixos::Hidden)) => {
+            " (the Bubblewrap of NixOS is only used if nothing is at this path)".to_owned()
+        }
+        (None, Some(OnNixos::Missing)) => " (to build locally on NixOS, add pkgs.bubblewrap to \
+                          environment.systemPackages; one from nix shell or a user profile \
+                          is not used)"
+            .to_owned(),
+        (None, None) => " (install Bubblewrap to build locally)".to_owned(),
+    }
+}
+
+/// How to get Bubblewrap `since` or later.
+pub(super) fn update_advice(since: &str) -> String {
+    update_advice_for(launcher_path(), since)
+}
+
+fn update_advice_for(launcher: &str, since: &str) -> String {
+    match launcher.starts_with(host_program::NIXOS_PROGRAMS) {
+        true => format!("Update NixOS to a release with Bubblewrap {since} or later"),
+        false => format!("Install Bubblewrap {since} or later as {launcher}"),
+    }
+}
 
 /// Where a host may keep a shell. A minimal container can have only one of
 /// these. Each knows all that the scripts here use.
@@ -223,7 +274,7 @@ pub(super) fn probe() -> Result<SandboxCheck, SandboxError> {
 fn probe_by(
     run: impl Fn(bool, &str, bool) -> io::Result<std::process::Output>,
 ) -> (Result<SandboxCheck, SandboxError>, Option<bool>) {
-    let host_true = ["/usr/bin/true", "/bin/true"]
+    let host_true = ["/usr/bin/true", "/bin/true", host_program::TRUE.path()]
         .into_iter()
         .find(|path| Path::new(path).is_file());
     // Bubblewrap's message names the call that the kernel refused.
@@ -289,12 +340,14 @@ const NEWER_OPTIONS: [(&str, &str); 7] = [
     ("--tmp-overlay", "0.11.0"),
 ];
 
-/// The file [LAUNCHER] names: device, inode, size and modification time.
-type Identity = (u64, u64, u64, i64, i64);
+/// The file that [launcher_path] names: device, inode, size, and the times of
+/// its last modification and of its last change. All files in a Nix store have
+/// the same modification time.
+type Identity = (u64, u64, u64, [i64; 2], [i64; 2]);
 
-/// A launcher output, kept for as long as [LAUNCHER] is the same file. A run
-/// that gave none says nothing about that file, so it is not kept: on a busy
-/// host the next one can succeed.
+/// A launcher output, kept for as long as [launcher_path] is the same file. A
+/// run that gave none says nothing about that file, so it is not kept: on a
+/// busy host the next one can succeed.
 type Cached = Mutex<Option<(Identity, String)>>;
 
 /// How long a run of Bubblewrap for its help or version may take.
@@ -305,7 +358,7 @@ enum Probe {
     /// Its standard output, or None if it could not run or took longer
     /// than a few seconds.
     Ran(Option<String>),
-    /// [LAUNCHER] was replaced while it ran, so the output may be either
+    /// [launcher_path] was replaced while it ran, so the output may be either
     /// file's: none is kept, and the caller should probe again.
     Replaced,
 }
@@ -358,8 +411,8 @@ fn launcher_identity(path: &Path) -> Option<Identity> {
         meta.dev(),
         meta.ino(),
         meta.size(),
-        meta.mtime(),
-        meta.mtime_nsec(),
+        [meta.mtime(), meta.mtime_nsec()],
+        [meta.ctime(), meta.ctime_nsec()],
     ))
 }
 
@@ -419,7 +472,7 @@ struct Launcher {
 impl Launcher {
     fn ask() -> Self {
         static HELP: Cached = Mutex::new(None);
-        Self::ask_at(Path::new(LAUNCHER), &HELP, PROBE_LIMIT)
+        Self::ask_at(Path::new(launcher_path()), &HELP, PROBE_LIMIT)
     }
 
     fn ask_at(path: &Path, cell: &Cached, limit: Duration) -> Self {
@@ -479,7 +532,7 @@ fn require_options(
     // Name only the version of the file whose help lacked the option. If
     // Bubblewrap was replaced since, the launch reports what happens.
     match launcher_output(
-        Path::new(LAUNCHER),
+        Path::new(launcher_path()),
         "--version",
         |_| true,
         &VERSION,
@@ -501,8 +554,8 @@ fn require_options(
 /// reads through `--args` or that the caller adds later.
 fn count_arguments(command: &Command, more: usize) -> usize {
     let mut args = command.get_args();
-    if command.get_program() != OsStr::new(LAUNCHER) {
-        args.by_ref().find(|arg| *arg == OsStr::new(LAUNCHER));
+    if !BUBBLEWRAP.is(command.get_program()) {
+        args.by_ref().find(|arg| BUBBLEWRAP.is(arg));
     }
     args.count() + more
 }
@@ -556,7 +609,7 @@ fn operands(option: &str) -> Option<usize> {
 /// The first of [NEWER_OPTIONS] among the Bubblewrap options of `command`,
 /// or in `hidden`, that `help` does not list. A command such as
 /// `prlimit … -- bwrap …` starts Bubblewrap through another program; its
-/// arguments start after [LAUNCHER]. Each option's operands are skipped, so
+/// arguments start after [launcher_path]. Each option's operands are skipped, so
 /// `--setenv FLAG --size` passes no `--size`. Options end at `--` or the
 /// sandboxed command, or at an option Bubblewrap doesn't have, whose operands
 /// can't be told apart; Bubblewrap then reports that option itself.
@@ -566,8 +619,8 @@ fn missing_option(
     help: &str,
 ) -> Option<(&'static str, &'static str)> {
     let mut args = command.get_args();
-    if command.get_program() != OsStr::new(LAUNCHER) {
-        args.by_ref().find(|arg| *arg == OsStr::new(LAUNCHER))?;
+    if !BUBBLEWRAP.is(command.get_program()) {
+        args.by_ref().find(|arg| BUBBLEWRAP.is(arg))?;
     }
     let mut options = hidden.to_vec();
     while let Some(option) = args.next().and_then(OsStr::to_str) {
@@ -586,15 +639,24 @@ fn missing_option(
 
 /// util-linux's program that sets a personality.
 #[cfg(target_os = "linux")]
-pub(crate) const SETARCH: &str = "/usr/bin/setarch";
+const SETARCH: HostProgram =
+    HostProgram::new("/usr/bin/setarch", "/run/current-system/sw/bin/setarch");
+
+/// The path of [SETARCH], for tests elsewhere.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn setarch() -> &'static str {
+    SETARCH.path()
+}
 
 /// Whether a command from [linux32] can run here.
 #[cfg(target_os = "linux")]
 pub(crate) fn check_linux32() -> Result<(), BuildError> {
-    if !Path::new(SETARCH).exists() {
+    let setarch = SETARCH.path();
+    if !Path::new(setarch).exists() {
         return Err(BuildError::Unsupported(format!(
-            "system {} without {SETARCH} (install util-linux to build it)",
-            crate::derivation::LINUX32
+            "system {} without {setarch} (install util-linux to build it){}",
+            crate::derivation::LINUX32,
+            host_program::refusals(&[SETARCH])
         )));
     }
     Ok(())
@@ -605,13 +667,13 @@ pub(crate) fn check_linux32() -> Result<(), BuildError> {
 /// process, so its descriptors, process group and parent stay as set here.
 #[cfg(target_os = "linux")]
 pub(crate) fn linux32(program: impl AsRef<OsStr>) -> Command {
-    let mut command = Command::new(SETARCH);
+    let mut command = Command::new(SETARCH.path());
     command.arg("i686").arg(program);
     command
 }
 
 fn sandbox_command() -> Command {
-    guarded_sandbox(Command::new(LAUNCHER))
+    guarded_sandbox(Command::new(launcher_path()))
 }
 
 /// The first descriptor for files and library mounts. Lower ones have fixed
@@ -734,7 +796,7 @@ fn with_filter_if_possible<T>(
     }
 }
 
-/// Bubblewrap started through `program`, which ends with [LAUNCHER].
+/// Bubblewrap started through `program`, which ends with [launcher_path].
 #[cfg(target_os = "linux")]
 fn closure_sandbox(closure: Closure, program: &[&str]) -> Command {
     match closure {
@@ -820,6 +882,13 @@ fn run_probe(system: bool, program: &str, _filter: bool) -> io::Result<std::proc
         for dir in ["/usr", "/bin", "/lib", "/lib64"] {
             command.args(["--ro-bind-try", dir, dir]);
         }
+        // The programs of NixOS are links into its store.
+        if Path::new(program).starts_with(host_program::NIXOS_PROGRAMS) {
+            command
+                .args(["--ro-bind", "/nix/store", "/nix/store", "--symlink"])
+                .arg(fs::read_link(host_program::NIXOS_SYSTEM)?)
+                .arg(host_program::NIXOS_SYSTEM);
+        }
     }
     command
         .args(["--remount-ro", "/", "--", program])
@@ -877,7 +946,7 @@ pub(crate) fn program_command(
         })
         .collect::<Result<Vec<_>, BuildError>>()?;
     launch(&Launcher::ask(), None, &named, |closure| {
-        let mut sandbox = closure_sandbox(closure, &[LAUNCHER]);
+        let mut sandbox = closure_sandbox(closure, &[launcher_path()]);
         sandbox.args([
             "--clearenv",
             "--remount-ro",
@@ -946,6 +1015,10 @@ fn mount_verified_objects(
 }
 
 #[cfg(target_os = "linux")]
+const PRLIMIT: HostProgram =
+    HostProgram::new("/usr/bin/prlimit", "/run/current-system/sw/bin/prlimit");
+
+#[cfg(target_os = "linux")]
 fn vendor_tmpfs_size(limit: u64) -> Result<u64, BuildError> {
     // Linux rounds size up to a page, and a zero size removes the limit.
     let page = rustix::param::page_size() as u64;
@@ -975,12 +1048,17 @@ pub(crate) fn go_vendor_command(
     let marker = Path::new("/output").join(status.path().file_name().unwrap());
     let (reader, release) = io::pipe()?;
     let launcher = &Launcher::ask();
-    let mut limited = Command::new("/usr/bin/prlimit");
+    if let Some(refusal) = PRLIMIT.refusal() {
+        return Err(BuildError::Unsupported(format!(
+            "Go vendoring without prlimit ({refusal})"
+        )));
+    }
+    let mut limited = Command::new(PRLIMIT.path());
     limited
         .arg(format!("--as={}", limits.address_space_bytes))
         .arg(format!("--cpu={}", limits.cpu_seconds))
         .arg(format!("--fsize={}", limits.file_bytes))
-        .args(["--core=0", "--", LAUNCHER]);
+        .args(["--core=0", "--", launcher_path()]);
     let mut sandbox = guarded_sandbox(limited);
     sandbox.args([
         "--clearenv",
@@ -1227,9 +1305,9 @@ impl StorePlan {
         // The personality Nix gives this plan's builder. Bubblewrap and
         // everything it starts inherit it.
         let program: &[&str] = if self.linux32 {
-            &[SETARCH, "i686", LAUNCHER]
+            &[SETARCH.path(), "i686", launcher_path()]
         } else {
-            &[LAUNCHER]
+            &[launcher_path()]
         };
         let mut sandbox = closure_sandbox(closure, program);
         let mut mappings = Vec::new();
@@ -1300,7 +1378,7 @@ impl StorePlan {
         // Stage a large snapshot first, once for either way. Check the overlay
         // options before that, so a refusal leaves nothing behind.
         let launcher = &Launcher::ask();
-        let mut overlay = Command::new(LAUNCHER);
+        let mut overlay = Command::new(launcher_path());
         let mut lower = None;
         if let Some(Workspace::Snapshot(source)) = checkout
             && source.entries().nth(512 + 1).is_some()
@@ -1350,7 +1428,7 @@ impl StorePlan {
         closure: Closure,
     ) -> Result<Launch, BuildError> {
         use command_fds::FdMapping;
-        let mut sandbox = closure_sandbox(closure, &[LAUNCHER]);
+        let mut sandbox = closure_sandbox(closure, &[launcher_path()]);
         sandbox.args(["--tmpfs", "/build", "--dir", "/nix", "--dir", "/nix/store"]);
         chmod(launcher, &mut sandbox, "0700", "/build");
         chmod(launcher, &mut sandbox, "1777", "/dev/shm");
@@ -1639,6 +1717,12 @@ mod tests {
         ]));
     }
 
+    /// Whether the host's `/bin/sh` runs in the sandboxes that tests make up.
+    /// On NixOS it needs the host's store, and they have one of their own.
+    pub(super) fn shell_runs_in_fixtures() -> bool {
+        !fs::canonicalize("/bin/sh").is_ok_and(|shell| shell.starts_with("/nix/store"))
+    }
+
     /// What starts `command`, without the watcher.
     pub(super) fn starter(command: &Command) -> &str {
         let mut args = std::iter::once(command.get_program())
@@ -1656,7 +1740,7 @@ mod tests {
         let args: Vec<_> = std::iter::once(command.get_program())
             .chain(command.get_args())
             .map(|arg| arg.to_str().unwrap())
-            .skip_while(|arg| *arg != LAUNCHER)
+            .skip_while(|arg| *arg != launcher_path())
             .skip(1)
             .collect();
         match args.strip_prefix(&["--clearenv", "--json-status-fd", "7"]) {
@@ -1828,20 +1912,23 @@ mod tests {
                 .unwrap()
         };
         let (native, wrapped) = (command(false), command(true));
-        assert_eq!(starter(&native), LAUNCHER);
-        assert_eq!(starter(&wrapped), SETARCH);
+        assert_eq!(starter(&native), launcher_path());
+        assert_eq!(starter(&wrapped), setarch());
         let args: Vec<_> = wrapped.get_args().collect();
-        assert!(args.windows(2).any(|args| args == ["i686", LAUNCHER]));
+        assert!(
+            args.windows(2)
+                .any(|args| args == ["i686", launcher_path()])
+        );
         assert_eq!(
             bubblewrap_arguments(&native),
             bubblewrap_arguments(&wrapped)
         );
         assert_eq!(wrapped.get_envs().count(), 0);
-        let view = closure_sandbox(Closure::View, &[SETARCH, "i686", LAUNCHER]);
+        let view = closure_sandbox(Closure::View, &[setarch(), "i686", launcher_path()]);
         let view: Vec<_> = view.get_args().collect();
         assert!(
             view.windows(4)
-                .any(|args| args == ["sh", SETARCH, "i686", LAUNCHER])
+                .any(|args| args == ["sh", setarch(), "i686", launcher_path()])
         );
     }
 
@@ -2122,6 +2209,40 @@ mod tests {
     const HELP_LINE: &str = "echo '    --cap-drop CAP    Drop CAP'
         echo '    --chmod OCTAL PATH    Change permissions'";
 
+    /// All files of a Nix store have the same modification time, and two
+    /// releases can have the same size.
+    #[test]
+    fn a_launcher_replaced_with_the_same_size_and_time_is_asked_again() {
+        let stand_in = StandIn::new(HELP_LINE);
+        let cell = Mutex::new(None);
+        let limit = Duration::from_secs(20);
+        assert_eq!(stand_in.ask(&cell, limit).has("--chmod"), Some(true));
+        let path = stand_in.0.path().join("bwrap");
+        let before = launcher_identity(&path).unwrap();
+        // The clock of a file system has coarse steps.
+        std::thread::sleep(Duration::from_millis(50));
+        let other = fs::read_to_string(&path)
+            .unwrap()
+            .replace("--chmod", "--other");
+        let status = Command::new("/bin/sh")
+            .args([
+                "-c",
+                "touch -r bwrap time && printf %s \"$1\" >bwrap && touch -r time bwrap",
+                "sh",
+            ])
+            .arg(other)
+            .current_dir(stand_in.0.path())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let after = launcher_identity(&path).unwrap();
+        assert_eq!(
+            (before.0, before.1, before.2, before.3),
+            (after.0, after.1, after.2, after.3)
+        );
+        assert_eq!(stand_in.ask(&cell, limit).has("--chmod"), Some(false));
+    }
+
     #[test]
     fn a_failed_probe_is_asked_again_by_the_next_command() {
         for failure in [
@@ -2162,7 +2283,7 @@ mod tests {
             let start = Instant::now();
             let launcher = stand_in.ask(&cell, Duration::from_millis(500));
             assert_eq!(modes(&launcher), MODES);
-            let mut newer = Command::new(LAUNCHER);
+            let mut newer = Command::new(launcher_path());
             newer.args(["--clearenv", "--perms", "0700"]);
             assert!(require_options(&launcher, &newer, &[]).is_ok());
             assert!(start.elapsed() < Duration::from_secs(5));
@@ -2292,14 +2413,16 @@ mod tests {
             plain.to_string(),
             "Bubblewrap could not create the build sandbox: bwrap exited with exit status: 1"
         );
-        assert!(
-            SandboxError::Launch(io::ErrorKind::NotFound.into())
-                .to_string()
-                .starts_with(
-                    "could not launch /usr/bin/bwrap for isolated build \
-                     (install Bubblewrap to build locally): "
-                )
-        );
+        let launch = SandboxError::Launch(io::ErrorKind::NotFound.into()).to_string();
+        let (launcher, advice) = match host_program::is_nixos() {
+            true => (launcher_path(), launch_advice()),
+            false => (
+                "/usr/bin/bwrap",
+                " (install Bubblewrap to build locally)".into(),
+            ),
+        };
+        let start = format!("could not launch {launcher} for isolated build{advice}: ");
+        assert!(launch.starts_with(&start), "{launch}");
     }
 
     /// `bwrap --help` lines in the format of every release, without the
@@ -2328,7 +2451,7 @@ mod tests {
     fn missing_options_name_the_release_that_added_them() {
         let mut vendor = Command::new("/usr/bin/prlimit");
         vendor
-            .args(["--core=0", "--", LAUNCHER])
+            .args(["--core=0", "--", launcher_path()])
             .args([
                 "--clearenv",
                 "--disable-userns",
@@ -2372,7 +2495,7 @@ mod tests {
         // Options passed through --args count once the caller names them.
         // Bubblewrap 0.4.0, in Ubuntu 20.04, lacks --perms.
         let focal = help_without(&["--perms", "--clearenv", "--size", "--disable-userns"]);
-        let mut snapshot = Command::new(LAUNCHER);
+        let mut snapshot = Command::new(launcher_path());
         snapshot.args(["--args", "3", "--", "true"]);
         assert_eq!(missing_option(&snapshot, &[], &focal), None);
         assert_eq!(
@@ -2395,10 +2518,55 @@ mod tests {
         };
         assert_eq!(
             error.to_string(),
-            "/usr/bin/bwrap is bubblewrap 0.9.0, which lacks --overlay-src (added in \
-             Bubblewrap 0.11.0). Install Bubblewrap 0.11.0 or later as /usr/bin/bwrap. \
-             Installs from a binary cache need no sandbox"
+            format!(
+                "{} is bubblewrap 0.9.0, which lacks --overlay-src (added in Bubblewrap \
+                 0.11.0). {}. Installs from a binary cache need no sandbox",
+                launcher_path(),
+                update_advice("0.11.0")
+            )
         );
+        assert_eq!(
+            update_advice_for("/usr/bin/bwrap", "0.11.0"),
+            "Install Bubblewrap 0.11.0 or later as /usr/bin/bwrap"
+        );
+        assert_eq!(
+            update_advice_for("/run/current-system/sw/bin/bwrap", "0.11.0"),
+            "Update NixOS to a release with Bubblewrap 0.11.0 or later"
+        );
+    }
+
+    #[test]
+    fn advice_depends_on_the_host() {
+        assert_eq!(advice(None, None), " (install Bubblewrap to build locally)");
+        let install = "add pkgs.bubblewrap to environment.systemPackages;";
+        assert!(advice(None, Some(OnNixos::Missing)).contains(install));
+        assert_eq!(advice(None, Some(OnNixos::Used)), "");
+        assert!(advice(None, Some(OnNixos::Hidden)).contains("nothing is at this path"));
+        for nixos in [None, Some(OnNixos::Missing), Some(OnNixos::Hidden)] {
+            let refusal = "x is not used: others than root can write to /x";
+            assert_eq!(advice(Some(refusal.into()), nixos), format!(" ({refusal})"));
+        }
+    }
+
+    /// Whichever of the two is started, and also if the other one is there by
+    /// the time that the arguments are examined.
+    #[test]
+    fn both_paths_of_bubblewrap_count() {
+        let help = help_without(&["--size"]);
+        for launcher in ["/usr/bin/bwrap", "/run/current-system/sw/bin/bwrap"] {
+            let mut direct = Command::new(launcher);
+            direct.args(["--clearenv", "--size", "1"]);
+            let mut wrapped = Command::new("/usr/bin/prlimit");
+            wrapped.args(["--core=0", "--", launcher, "--clearenv", "--size", "1"]);
+            for command in [direct, wrapped] {
+                assert_eq!(count_arguments(&command, 2), 5, "{command:?}");
+                let missing = missing_option(&command, &[], &help);
+                assert_eq!(missing, Some(("--size", "0.7.0")), "{command:?}");
+            }
+        }
+        // One from `PATH` never is.
+        let other = "/home/user/.nix-profile/bin/bwrap";
+        assert!(!BUBBLEWRAP.is(OsStr::new(other)));
     }
 
     #[test]

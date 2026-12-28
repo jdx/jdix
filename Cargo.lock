@@ -2262,6 +2262,7 @@ name = "jdix-nix-runtime"
 version = "1.8.1"
 dependencies = [
  "agent-bridle-fdguard",
+ "jdix-core",
  "lzma-rust2",
  "rustix",
  "serde_json",

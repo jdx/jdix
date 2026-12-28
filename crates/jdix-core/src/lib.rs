@@ -7,6 +7,10 @@ mod file_lock;
 // Shared by the crates of jdix, no public API.
 #[doc(hidden)]
 pub mod git_error;
+// Shared by the crates of jdix, no public API.
+#[cfg(unix)]
+#[doc(hidden)]
+pub mod host_program;
 mod links;
 // Shared by the crates of jdix, no public API.
 #[doc(hidden)]
