@@ -5,7 +5,7 @@ use super::flakeref::Installable;
 use super::realise::Purpose;
 use super::realise::select_outputs;
 use super::strict::{self, Ask};
-use super::{Context, Error, Result, devenv, gpu, store};
+use super::{Context, Error, Result, certificates, devenv, gpu, store};
 use jdix_nix_build::{AppProgram, Installable as Select};
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
@@ -132,6 +132,7 @@ pub fn run(ctx: &Context, cmd: Run, trailing: Option<Vec<OsString>>, gpu: bool) 
             &gpu::drivers(ctx, source, |name| std::env::var_os(name))?,
         );
     }
+    certificates::inherit(&mut command);
     decide::still(&evaluation.flake)?;
     exec(command, realised.path.as_os_str())
 }
@@ -218,6 +219,7 @@ pub fn shell(ctx: &Context, cmd: Shell, trailing: Option<Vec<OsString>>, gpu: bo
             &gpu::drivers(ctx, source, |name| std::env::var_os(name))?,
         );
     }
+    certificates::inherit(&mut command);
     for (_, evaluation) in &evaluations {
         decide::still(&evaluation.flake)?;
     }
@@ -341,7 +343,10 @@ pub fn enter(ctx: &Context, enter: Enter, argv: Option<Vec<OsString>>) -> Result
         };
         return exec_data(&captured, &cwd, &gcroot, caller, &drivers, argv);
     }
-    let script = captured.script_with(&cwd, hook);
+    let script = match enter.ignore_environment {
+        true => captured.script_with(&cwd, hook),
+        false => certificates::bash(&captured, &cwd, hook),
+    };
     let prompt = prompt(ctx, &session.applied.borrow());
     let user_shell = std::env::var_os("SHELL")
         .filter(|shell| !shell.is_empty())
@@ -415,6 +420,7 @@ fn exec_data(
     if let Some(path) = drivers.library_path(env.get(libraries).map(|path| &**path)) {
         env.insert(libraries.into(), path);
     }
+    certificates::complete(&mut env);
     let temporary = temporary.keep();
     let mut command = Command::new(&argv[0]);
     command.args(&argv[1..]).env_clear().envs(&env);
@@ -563,7 +569,7 @@ pub fn print_dev_env(ctx: &Context, cmd: PrintDevEnv) -> Result<()> {
     } else {
         let cwd = std::env::current_dir()?;
         // Upstream ends the script with an empty line.
-        writeln!(out, "{}", captured.script(&cwd))?;
+        writeln!(out, "{}", certificates::bash(&captured, &cwd, true))?;
     }
     Ok(())
 }
@@ -656,8 +662,14 @@ pub fn env(ctx: &Context, cmd: super::native::Env) -> Result<()> {
             };
             writeln!(out, "{line}")?;
         }
+        let certificates = match cmd.fish {
+            true => certificates::fish(),
+            false => certificates::zsh(),
+        };
+        write!(out, "{certificates}")?;
     } else {
-        write!(out, "{}", captured.script_with(&cwd, hook))?;
+        let script = certificates::bash(&captured, &cwd, hook);
+        write!(out, "{script}")?;
     }
     Ok(())
 }
