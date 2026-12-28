@@ -70,8 +70,10 @@ A relocated path keeps the name of its package, such as `gcc-16.2.0`, because a 
 ### Mach-O objects in static archives
 
 - **Native OCaml strings:** read as OCaml 5.5 for Apple silicon writes them, in units named `caml<Unit>$data_begin`. An archive with a store path in any other data is refused.
-- **Debug information:** the strings in `__debug_str` are rewritten. An archive is refused if a path is part of a name in the object's index of names (`__apple_*`, `__debug_names`), because the index has hashes of the names, or if it is over 512 MiB, has bitcode as well, or has a path in another part of the debug information.
-- **Split paths:** in packages built below `/nix`, a DWARF 4 line table splits the path of a header into the folder `/nix` and the name `store/<hash>-...`. As in bitcode, `jdix` replaces the hash with 32 `e`, so a debugger doesn't find those headers. This only happens in an archive with a store path in `__debug_str`; other archives keep such names unchanged.
+- **Debug information:** the strings in `__debug_str` are rewritten. An archive is refused if a path is part of a name in the object's index of names (`__apple_*`, `__debug_names`), because the index has hashes of the names, or if it has a path in another part of the debug information.
+- **Split paths:** in packages built below `/nix`, a DWARF 4 line table names a header as the folder `/nix` and the file `store/<hash>-...`. That can't be relocated in place, so `jdix` replaces the hash with 32 `e`, for every store path named this way. A debugger doesn't find those headers. An archive is refused if such a name is below another folder, in another version of DWARF or anywhere else, or if the hash of a store path that it names whole is left in any other place.
+- Split paths are only looked for in an archive with a store path in `__debug_str` or in OCaml strings. Such an archive is refused if it is over 512 MiB or has bitcode as well.
+- **Known limit:** in any other archive, split paths in line tables go unnoticed and stay.
 
 ### LLVM bitcode
 

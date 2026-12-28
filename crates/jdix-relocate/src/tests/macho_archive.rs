@@ -1,7 +1,7 @@
 //! Static archives of arm64 Mach-O objects with debug information. The objects
 //! are written here, with only what relocation reads.
 use super::archive::{ROOT, member, rejected, source};
-use super::{Paths, Report, binary, fs, private, relocate_trees};
+use super::{Paths, Report, binary, bitcode, fs, private, relocate_trees, store};
 
 pub(super) const DEBUG: u32 = 0x0200_0000;
 const LITERALS: u32 = 2;
@@ -154,14 +154,14 @@ pub(super) fn survives_damage(original: &[u8]) {
                 continue;
             }
             let store: Vec<_> = memchr::memmem::find_iter(&damaged, "/nix/store/").collect();
-            let split: Vec<_> = memchr::memmem::find_iter(&damaged, "\0store/").collect();
+            let split: Vec<_> = memchr::memmem::find_iter(&damaged, "store/").collect();
             for (i, _) in (damaged.iter().zip(&bytes).enumerate()).filter(|(_, (a, b))| a != b) {
-                let within = |starts: &[usize], len| {
+                let within = |starts: &[usize], part: std::ops::Range<usize>| {
                     let last = starts.partition_point(|&start| start <= i).checked_sub(1);
-                    last.is_some_and(|last| i < starts[last] + len)
+                    last.is_some_and(|last| part.contains(&(i - starts[last])))
                 };
                 assert!(
-                    within(&store, ROOT.len()) || within(&split, 39) && bytes[i] == b'e',
+                    within(&store, 0..ROOT.len()) || within(&split, 6..38) && bytes[i] == b'e',
                     "changed byte {i} after byte {at}"
                 );
             }
@@ -173,12 +173,47 @@ fn strings(path: &str) -> Vec<u8> {
     format!("clang\0main.c\0{path}/SDKs/MacOSX.sdk\0MacOSX.sdk\0{path}\0main\0").into_bytes()
 }
 
-/// The name of a header below the folder `/nix` in a line table. Its hash is
-/// removed when `path` is not the one in the store.
-fn header(path: &str) -> Vec<u8> {
-    let hash = if path == ROOT { &ROOT[11..43] } else { REMOVED };
-    format!("/nix\0\0store/{hash}-test-lib/include/a.h\0\u{1}\0\0").into_bytes()
+/// A DWARF 4 line table with folders, and files with the number of theirs.
+fn lines(folders: &[&str], files: &[(&str, u8)]) -> Vec<u8> {
+    let mut names = Vec::new();
+    for folder in folders {
+        names.extend_from_slice(format!("{folder}\0").as_bytes());
+    }
+    names.push(0);
+    for (file, folder) in files {
+        names.extend_from_slice(format!("{file}\0").as_bytes());
+        // A time and a size, the second in two bytes.
+        names.extend_from_slice(&[*folder, 0, 0x81, 1]);
+    }
+    names.push(0);
+    let mut table = 4_u16.to_le_bytes().to_vec();
+    let header = [&[1, 1, 1, 0xfb, 14, 4, 0, 1, 1][..], &names].concat();
+    table.extend_from_slice(&(header.len() as u32).to_le_bytes());
+    table.extend_from_slice(&header);
+    // The program: the end of a sequence.
+    table.extend_from_slice(&[0, 1, 1]);
+    [&(table.len() as u32).to_le_bytes()[..], &table].concat()
 }
+
+/// Line tables that name headers below the folder `/nix`, one of them of a
+/// package that nothing else names. The hashes are removed when `path` is not
+/// the one in the store.
+pub(super) fn header(path: &str) -> Vec<u8> {
+    let name = |hash: &str, name: &str| {
+        let hash = if path == ROOT { hash } else { REMOVED };
+        format!("store/{hash}-{name}")
+    };
+    let known = name(&ROOT[11..43], "test-lib/include/a.h");
+    let other = name(OTHER, "other/include/b.h");
+    let files = [("main.c", 0), (&*known, 2), ("c.h", 1), (&*other, 2)];
+    [
+        lines(&["../include", "/nix"], &files),
+        lines(&[], &[("main.c", 0)]),
+        lines(&["/nix"], &[(&*other, 1)]),
+    ]
+    .concat()
+}
+const OTHER: &str = "0123456789abcdfghijklmnpqrsvwxyz";
 const REMOVED: &str = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
 
 fn hash(name: &str) -> [u8; 4] {
@@ -208,6 +243,10 @@ const STR: usize = 3;
 const NAMES: usize = 4;
 const LINES: usize = 6;
 
+pub(super) fn with_debug_strings(path: &str) -> Vec<u8> {
+    whole(&debug(path))
+}
+
 fn whole(sections: &[Section]) -> Vec<u8> {
     archive(&object(sections, &[Vec::new()]))
 }
@@ -226,11 +265,12 @@ fn macho_archive_relocates_the_strings_of_debug_information() {
 
 #[test]
 fn macho_archive_refuses_other_debug_information_with_a_path() {
-    let changes: [fn(&mut Vec<Section>); 7] = [
+    let changes: [fn(&mut Vec<Section>); 8] = [
         // A path elsewhere.
         |s| s[INFO].bytes = strings(ROOT),
         |s| (s[INFO].name, s[INFO].bytes) = ("__debug_line", strings(ROOT)),
         |s| s[STR].flags = 0,
+        |s| s[STR].segment = "__TEXT",
         |s| s[STR].flags = DEBUG | LITERALS,
         |s| s[STR].relocations = vec![(0, ADDRESS)],
         // The last string has no end.
@@ -285,49 +325,175 @@ fn macho_archive_refuses_an_indexed_name_with_a_path() {
     rejected(other(ROOT, &[0; 4]));
 }
 
+/// [debug] and a member with line tables, but without a whole path.
+fn with_lines(path: &str, name: &'static str, table: &[u8]) -> Vec<u8> {
+    with_section(whole(&debug(path)), name, table)
+}
+
+pub(super) fn with_line_tables(bytes: Vec<u8>, table: &[u8]) -> Vec<u8> {
+    with_section(bytes, "__debug_line", table)
+}
+
+fn with_section(mut bytes: Vec<u8>, name: &'static str, table: &[u8]) -> Vec<u8> {
+    let sections = [section("__DWARF", name, table)];
+    member(&mut bytes, b"other.o", &object(&sections, &[Vec::new()]));
+    bytes
+}
+
 #[test]
-fn macho_archive_removes_the_hash_of_a_split_path() {
-    // In a member that names no whole path, too.
-    let other = |path: &str| {
-        let sections = [section("__DWARF", "__debug_line", &header(path))];
-        object(&sections, &[Vec::new()])
-    };
-    let both = |path: &str, last: &[u8]| {
-        let mut bytes = whole(&debug(path));
-        member(&mut bytes, b"other.o", last);
-        bytes
-    };
-    accepted(|path| both(path, &other(path)));
-    // Nothing is known about one that isn't named whole.
-    accepted(|path| {
-        let mut sections = debug(path);
-        let unknown = String::from_utf8(header(ROOT))
-            .unwrap()
-            .replace("0000", "0a0a");
-        sections[LINES].bytes = unknown.into_bytes();
-        whole(&sections)
-    });
-    let refused: [&dyn Fn(&mut Section); 5] = [
-        &|section| section.name = "__debug_info",
-        &|section| section.name = "__debug_str",
-        &|section| section.segment = "__DATA",
-        // Not a name of its own.
-        &|section| section.bytes[5] = b'/',
-        &|section| section.bytes[7] = b'x',
-    ];
-    for change in refused {
-        let mut sections = [section("__DWARF", "__debug_line", &header(ROOT))];
-        change(&mut sections[0]);
-        rejected(both(ROOT, &object(&sections, &[Vec::new()])));
-        let mut sections = debug(ROOT);
-        change(&mut sections[LINES]);
-        rejected(whole(&sections));
-    }
-    // Without debug strings, nothing changes but the literals, as before.
+fn macho_archive_removes_the_hashes_of_split_paths() {
+    accepted(|path| with_lines(path, "__debug_line", &header(path)));
+    // Without a path in debug strings, only the literals change, as before.
     accepted(|path| {
         let mut sections = debug(path);
         sections[STR].bytes = b"main\0".to_vec();
         sections[LINES].bytes = header(ROOT);
         whole(&sections)
     });
+    // As nixpkgs removes one.
+    accepted(|path| {
+        with_lines(
+            path,
+            "__debug_str",
+            format!("store/{REMOVED}-a\0").as_bytes(),
+        )
+    });
+}
+
+#[test]
+fn macho_archive_refuses_split_paths_it_cannot_read() {
+    for hash in [&ROOT[11..43], OTHER] {
+        let name = format!("store/{hash}-a/b.h");
+        let good = lines(&["/usr", "/nix"], &[(&name, 2)]);
+        accepted(|path| {
+            let removed = name.replace(hash, REMOVED);
+            let name = if path == ROOT { &name } else { &removed };
+            with_lines(
+                path,
+                "__debug_line",
+                &lines(&["/usr", "/nix"], &[(name, 2)]),
+            )
+        });
+        let with = |at: usize, byte: u8| {
+            let mut table = good.clone();
+            table[at] = byte;
+            table
+        };
+        let tables = [
+            // Below another folder, that of the compilation, and none.
+            lines(&["/usr", "/nix"], &[(&name, 1)]),
+            lines(&["/nix"], &[(&name, 0)]),
+            lines(&["/nix"], &[(&name, 2)]),
+            // A folder, and not from the start of a name.
+            lines(&["/nix", &name], &[("b.h", 2)]),
+            lines(&["/nix"], &[(&format!("x{name}"), 1)]),
+            lines(&["/nix"], &[(&format!("../{name}"), 1)]),
+            // After the table, and in the instructions.
+            [&good, name.as_bytes()].concat(),
+            {
+                let mut table = [&good, name.as_bytes()].concat();
+                table[0] += name.len() as u8;
+                table
+            },
+            // DWARF 2 and 5, another length of the names and of the table.
+            with(4, 2),
+            with(4, 5),
+            with(6, good[6] - 1),
+            with(6, good[6] + 1),
+            with(0, good[0] + 1),
+            with(0, good[0] - 1),
+            with(3, 0xff),
+            // The number of kinds of instructions.
+            with(15, 200),
+            good[..good.len() - 4].to_vec(),
+        ];
+        for table in tables {
+            rejected(with_lines(ROOT, "__debug_line", &table));
+        }
+        for section in ["__debug_info", "__debug_str", "__debug_line_str"] {
+            rejected(with_lines(ROOT, section, &good));
+        }
+        // Outside debug information: a literal, another segment, a member's
+        // name and the table of symbols.
+        let mut sections = debug(ROOT);
+        sections
+            .last_mut()
+            .unwrap()
+            .bytes
+            .extend_from_slice(format!("{name}\0").as_bytes());
+        rejected(whole(&sections));
+        let mut sections = debug(ROOT);
+        sections[LINES].segment = "__DATA";
+        rejected(whole(&sections));
+        let mut bytes = whole(&debug(ROOT));
+        let short = object(&[section("__TEXT", "__text", &[0; 8])], &[Vec::new()]);
+        member(&mut bytes, format!("store-{hash}-a.o").as_bytes(), &short);
+        match hash == OTHER {
+            // Nothing says that this is a store path.
+            true => drop(rewritten(bytes)),
+            false => rejected(bytes),
+        }
+        let mut names = [0_u32.to_le_bytes(), 64_u32.to_le_bytes()].concat();
+        names.extend_from_slice(name.as_bytes());
+        names.resize(8 + 64, 0);
+        let mut bytes = b"!<arch>\n".to_vec();
+        member(&mut bytes, b"__.SYMDEF", &names);
+        member(&mut bytes, b"first.o", &object(&debug(ROOT), &[Vec::new()]));
+        rejected(bytes);
+    }
+}
+
+/// The hash of a named path without the rest of a name.
+#[test]
+fn macho_archive_refuses_a_bare_hash_beside_debug_strings() {
+    let hash = &ROOT[11..43];
+    for text in [
+        format!("{hash}\0"),
+        format!("x{hash}.drv\0"),
+        format!("/nix/store/{hash}\0"),
+    ] {
+        let mut sections = debug(ROOT);
+        sections
+            .last_mut()
+            .unwrap()
+            .bytes
+            .extend_from_slice(text.as_bytes());
+        rejected(whole(&sections));
+        // As before without debug strings.
+        sections[STR].bytes = b"main\0".to_vec();
+        rewritten(whole(&sections));
+    }
+}
+
+fn rewritten(mut bytes: Vec<u8>) -> Vec<u8> {
+    let prefix = private();
+    let paths = Paths::new(prefix.path(), &[source()]).unwrap();
+    binary::rewrite(&mut bytes, &paths, &mut Report::default()).unwrap();
+    bytes
+}
+
+/// Bitcode has split paths too, which are found in another way.
+#[test]
+fn macho_archive_refuses_bitcode_beside_debug_strings() {
+    let with = |path: &str| {
+        let mut bytes = whole(&debug(path));
+        member(&mut bytes, b"code.o", &bitcode::wrap(&bitcode::object()));
+        bytes
+    };
+    rejected(with(ROOT));
+    let mut bytes = archive(&super::archive::object(ROOT));
+    member(&mut bytes, b"code.o", &bitcode::wrap(&bitcode::object()));
+    rewritten(bytes);
+}
+
+/// A build's store has the same length, so nothing else may change there.
+#[test]
+fn a_store_rename_keeps_split_paths() {
+    let store = store::store_dir();
+    let original = whole(&debug(ROOT));
+    let (copy, _) = store::relocate_file(&store, &original).unwrap();
+    let renamed = format!("{}/", store.path().to_str().unwrap());
+    let expected = String::from_utf8_lossy(&original).replace("/nix/store/", &renamed);
+    assert_eq!(String::from_utf8_lossy(&copy), expected);
+    assert!(expected.contains(&format!("store/{OTHER}-other")));
 }

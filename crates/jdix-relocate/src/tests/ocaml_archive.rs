@@ -858,7 +858,7 @@ fn ocaml_archive_changes_strings_in_macho_objects() {
 #[test]
 fn ocaml_archive_refuses_unknown_data_in_macho_objects() {
     type Change = fn(&mut Vec<Section>, &mut Vec<Symbol>);
-    let changes: [Change; 16] = [
+    let changes: [Change; 18] = [
         // Relocations: another type, a shorter one, a relative one, one for a
         // section, one past the end, one before the start and one in a string.
         |s, _| s[1].relocations[0].1 |= 1 << 28,
@@ -887,8 +887,15 @@ fn ocaml_archive_refuses_unknown_data_in_macho_objects() {
                 symbol.name = symbol.name.replace('$', ".");
             }
         },
-        |_, names| names.iter_mut().for_each(|symbol| symbol.section = 1),
+        |_, names| {
+            for symbol in names {
+                // The same address, after the eight bytes of code.
+                (symbol.section, symbol.offset) = (1, symbol.offset + 8);
+            }
+        },
         |_, names| names.iter_mut().for_each(|symbol| symbol.kind = 0x24),
+        |_, names| names.iter_mut().for_each(|symbol| symbol.kind = 0x2e),
+        |_, names| names.iter_mut().for_each(|symbol| symbol.kind = 0x2),
         |_, names| names.retain(|symbol| !symbol.name.ends_with("data_end")),
     ];
     for (i, change) in changes.into_iter().enumerate() {
@@ -913,4 +920,16 @@ fn ocaml_archive_refuses_unknown_data_in_macho_objects() {
             &sections, &tables,
         )));
     }
+}
+
+pub(super) fn macho_strings(path: &str) -> Vec<u8> {
+    macho_library(macho(&macho_unit(path)))
+}
+
+/// C code in a library of OCaml has line tables too.
+#[test]
+fn ocaml_archive_removes_the_hashes_of_split_paths_in_macho_objects() {
+    macho_archive::accepted(|path| {
+        macho_archive::with_line_tables(macho_strings(path), &macho_archive::header(path))
+    });
 }

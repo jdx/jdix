@@ -22,7 +22,7 @@
 use super::bitcode;
 use super::constants::{self, Text};
 use super::openssl_shim;
-use crate::paths::{NAME_AT, Paths, SHORTEST_REFERENCE, STORE, next_reference};
+use crate::paths::{NAME_AT, NIX32, Paths, SHORTEST_REFERENCE, STORE, next_reference};
 use crate::source::Source;
 use crate::unsupported;
 use object::read::elf::{FileHeader, Rel, Rela, SectionHeader, SectionTable, Sym};
@@ -32,6 +32,9 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::io;
 use std::ops::Range;
+
+/// The folder of the store, which line tables name apart from the rest.
+const NIX: &str = "/nix";
 
 pub(super) fn rewrite(bytes: &mut [u8], paths: &Paths) -> io::Result<bool> {
     let Some(first) = next_reference(bytes, 0) else {
@@ -335,7 +338,7 @@ fn members<S: Source + ?Sized>(archive: &S) -> Option<(Style, Vec<Member>)> {
 
 fn check<S: Source + ?Sized>(archive: &S, first: usize) -> Option<Checked> {
     let mut checked = Checked::default();
-    let mut debug = false;
+    let mut split = false;
     let (style, members) = members(archive)?;
     let objects: Vec<usize> = members
         .iter()
@@ -390,7 +393,7 @@ fn check<S: Source + ?Sized>(archive: &S, first: usize) -> Option<Checked> {
             Style::Gnu => elf_strings(data, S::SECTIONS, member.function)?,
             Style::Bsd => {
                 let found = macho_strings(macho_object(data)?, data, S::SECTIONS)?;
-                debug |= found.debug;
+                split |= found.split;
                 Strings {
                     ranges: found.ranges,
                     ..Strings::default()
@@ -405,57 +408,144 @@ fn check<S: Source + ?Sized>(archive: &S, first: usize) -> Option<Checked> {
             checked.texts.push(text);
         }
     }
-    if debug {
-        // Only an archive read whole is rewritten with debug information, and
-        // the names in bitcode are found in another way.
+    if split {
+        // This needs an archive read whole, and the names in bitcode are found
+        // in another way.
         (S::SECTIONS == usize::MAX && checked.bitcode.is_empty()).then_some(())?;
         checked.hashes = split_hashes(&archive.get(0..archive.size())?, &members)?;
     }
     Some(checked)
 }
 
-// The hashes of the store paths named in an archive that stand in names of line
-// tables that start with `store/`. Those hashes may be nowhere else, except in
-// whole paths.
+// The hashes in an archive that stand in names of line tables, below the folder
+// `/nix`. No other name may go on like a path in the store without that folder,
+// and the hash of a store path named in the archive may be nowhere else, except
+// in whole paths.
 fn split_hashes(archive: &[u8], members: &[Member]) -> Option<Vec<Range<usize>>> {
-    let store = STORE.as_bytes();
-    let folder = &store["/nix/".len()..];
-    let mut hashes: Vec<&[u8]> = Vec::new();
-    let mut from = 0;
-    while let Some(found) = next_reference(archive, from) {
-        hashes.push(&archive[found.start + STORE.len()..][..32]);
-        from = found.start + NAME_AT;
+    let (folder, in_folder) = STORE.split_at(NIX.len() + 1);
+    let mut whole = Vec::new();
+    while let Some(found) = next_reference(archive, whole.last().map_or(0, |at| at + 32)) {
+        whole.push(found.start + STORE.len());
     }
-    hashes.sort_unstable();
-    hashes.dedup();
     let mut found = Vec::new();
-    // The line tables of the member that starts at the offset.
-    let mut tables: Option<(usize, Vec<Range<usize>>)> = None;
-    for end in memchr::memchr_iter(b'-', archive) {
-        let Some(at) = end.checked_sub(32) else {
-            continue;
-        };
-        let before = &archive[..at];
-        if hashes.binary_search(&&archive[at..end]).is_err() || before.ends_with(store) {
+    // Where the member starts whose line tables were read, and their hashes.
+    let mut read: Option<(usize, Vec<usize>)> = None;
+    for at in memchr::memmem::find_iter(archive, in_folder) {
+        let hash = at + in_folder.len();
+        if archive[..at].ends_with(folder.as_bytes()) || !is_hash(&archive[hash..]) {
             continue;
         }
-        let name = at.checked_sub(folder.len() + 1)?;
-        (archive[name] == 0 && before.ends_with(folder)).then_some(())?;
         let member = &members[members.partition_point(|m| m.header <= at).checked_sub(1)?];
         let start = member.data.start;
-        if tables.as_ref().is_none_or(|(of, _)| *of != start) {
-            (member.kind == Kind::Object).then_some(())?;
+        if read.as_ref().is_none_or(|(of, _)| *of != start) {
             let data = &archive[member.data.clone()];
-            let strings = macho_strings(macho_object(data)?, data, usize::MAX)?;
-            tables = Some((start, strings.lines));
+            let mut names = Vec::new();
+            for table in macho_strings(macho_object(data)?, data, usize::MAX)?.lines {
+                for name in names_in_nix(&data[table.clone()])? {
+                    names.push(start + table.start + name);
+                }
+            }
+            read = Some((start, names));
         }
-        let (_, lines) = tables.as_ref()?;
-        (lines.iter())
-            .any(|line| start + line.start <= name && end <= start + line.end)
-            .then_some(())?;
-        found.push(at..end);
+        read.as_ref()?.1.binary_search(&at).ok()?;
+        found.push(hash..hash + 32);
+    }
+    let mut hashes: Vec<&[u8]> = whole.iter().map(|&at| &archive[at..at + 32]).collect();
+    hashes.sort_unstable();
+    hashes.dedup();
+    // Most places are no hash, which their first two bytes tell.
+    let mut first = vec![false; 1 << 16];
+    let pair = |bytes: &[u8]| usize::from(bytes[0]) << 8 | usize::from(bytes[1]);
+    for hash in &hashes {
+        first[pair(hash)] = true;
+    }
+    for (at, bytes) in archive.windows(32).enumerate() {
+        if first[pair(bytes)]
+            && hashes.binary_search(&bytes).is_ok()
+            && whole.binary_search(&at).is_err()
+        {
+            found.binary_search_by_key(&at, |hash| hash.start).ok()?;
+        }
     }
     Some(found)
+}
+
+/// Whether bytes go on like the name of a store object.
+fn is_hash(bytes: &[u8]) -> bool {
+    (bytes.split_first_chunk::<32>()).is_some_and(|(hash, rest)| {
+        rest.first() == Some(&b'-') && hash.iter().all(|b| NIX32.contains(b))
+    })
+}
+
+/// Where the names of files directly below the folder `/nix` start in a section
+/// of DWARF 4 line tables, in order. Other versions have other tables.
+fn names_in_nix(section: &[u8]) -> Option<Vec<usize>> {
+    let word = |at: usize| {
+        let word = section.get(at..at.checked_add(4)?)?;
+        usize::try_from(u32::from_le_bytes(word.try_into().ok()?)).ok()
+    };
+    let mut names = Vec::new();
+    let mut start = 0;
+    while start < section.len() {
+        // The length has no table of 64 bits, as 0xffffffff is too long.
+        let end = (start + 4).checked_add(word(start)?)?;
+        (*section.get(start + 4..start + 6)? == [4, 0]).then_some(())?;
+        // The program follows the names.
+        let program = (start + 10).checked_add(word(start + 6)?)?;
+        (program <= end && end <= section.len()).then_some(())?;
+        let table = &section[..program];
+        // Five numbers of one byte, then how many kinds of instructions there
+        // are, counted from one, and the number of operands of each.
+        let mut at = start + 15;
+        at += usize::from(*table.get(at)?).max(1);
+        let text = |at: &mut usize| {
+            let from = *at;
+            let len = memchr::memchr(0, table.get(from..)?)?;
+            *at += len + 1;
+            Some(from..from + len)
+        };
+        let mut folders = Vec::new();
+        loop {
+            let folder = text(&mut at)?;
+            if folder.is_empty() {
+                break;
+            }
+            folders.push(&table[folder] == NIX.as_bytes());
+        }
+        loop {
+            let name = text(&mut at)?;
+            if name.is_empty() {
+                break;
+            }
+            // Its folder, counted from one, its time and its size.
+            let folder = leb128(table, &mut at)?;
+            leb128(table, &mut at)?;
+            leb128(table, &mut at)?;
+            // Zero is the folder of the compilation.
+            if let Some(folder) = folder.checked_sub(1)
+                && *folders.get(folder)?
+            {
+                names.push(name.start);
+            }
+        }
+        (at == program).then_some(())?;
+        start = end;
+    }
+    Some(names)
+}
+
+/// A number in groups of seven bits, the lowest first.
+fn leb128(bytes: &[u8], at: &mut usize) -> Option<usize> {
+    let mut number = 0_u64;
+    for shift in (0..63).step_by(7) {
+        let byte = *bytes.get(*at)?;
+        *at += 1;
+        number |= u64::from(byte & 0x7f) << shift;
+        if byte < 0x80 {
+            return usize::try_from(number).ok();
+        }
+    }
+    None
 }
 
 // Check that each reference in `bytes` that starts before `end`, from `first`
@@ -1181,8 +1271,10 @@ struct MachoStrings {
     /// The literals, the strings of debug information and those of OCaml, sorted
     /// by start.
     ranges: Vec<Range<usize>>,
-    /// Whether the strings of debug information hold a store reference.
-    debug: bool,
+    /// Whether the strings of debug information or those of OCaml hold a store
+    /// reference. Then split paths are looked for. Archives without one were
+    /// accepted before, and changing what they become needs a new version.
+    split: bool,
     /// The line tables, whose names may hold a part of one.
     lines: Vec<Range<usize>>,
 }
@@ -1321,7 +1413,8 @@ fn macho_strings(
     if let Some(debug) = &debug {
         not_indexed(&object[debug.clone()], &indexes, object)?;
     }
-    let mut ranges: Vec<_> = strings.into_iter().chain(debug.clone()).collect();
+    let split = debug.is_some() || ocaml.is_some();
+    let mut ranges: Vec<_> = strings.into_iter().chain(debug).collect();
     if let Some((index, section, range)) = ocaml {
         let [symbols] = symbols[..] else {
             return None;
@@ -1331,7 +1424,7 @@ fn macho_strings(
     ranges.sort_unstable_by_key(|range| range.start);
     Some(MachoStrings {
         ranges,
-        debug: debug.is_some(),
+        split,
         lines,
     })
 }
