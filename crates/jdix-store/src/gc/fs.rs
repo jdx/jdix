@@ -54,6 +54,9 @@ impl FilesystemSupport {
 /// Fails if `store` does not exist, is a symlink, is not a directory, or
 /// cannot be queried.
 pub fn filesystem_support(store: &Path) -> io::Result<FilesystemSupport> {
+    // Trim trailing slashes and `/.` (while preserving `/`) so a trailing
+    // separator does not resolve a final symlink before `O_NOFOLLOW` applies.
+    let store = store.components().as_path();
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     let dir = File::from(open(store, flags, Mode::empty())?);
     let stat = fstatfs(&dir)?;
@@ -185,6 +188,20 @@ mod tests {
         let link = tmp.path().join("link");
         std::os::unix::fs::symlink(tmp.path(), &link)?;
         assert!(filesystem_support(&link).is_err());
+
+        // Trailing slashes and `/.` must not bypass `O_NOFOLLOW` on a symlink
+        // to a directory.
+        for suffix in ["/", "///", "/."] {
+            let mut with_suffix = link.as_os_str().to_os_string();
+            with_suffix.push(suffix);
+            assert!(
+                filesystem_support(Path::new(&with_suffix)).is_err(),
+                "expected symlink with suffix {suffix:?} to be rejected"
+            );
+        }
+
+        // Root `/` remains valid after trailing-separator normalization.
+        let _ = filesystem_support(Path::new("/"))?;
         Ok(())
     }
 }
