@@ -62,6 +62,10 @@ its only package is `mesa`. Fetched inputs, saved evaluations and signature chec
 work as for any local flake, so later runs don't evaluate nixpkgs a second time.
 Only the user's configured caches are used, not those a project was granted.
 
+Inputs of that nixpkgs keep following each other in this lock. The other inputs of the
+project are not in it. An input of nixpkgs that follows one of them gets the same pin,
+which must be what the flake with that input declares. Otherwise the command stops.
+
 ### Variables
 
 | Variable | Value | For |
