@@ -632,11 +632,10 @@ fn detach(root: &Path, name: &str, dir: &Path) -> Result<Option<(PathBuf, FileLo
         .map_err(io::Error::from)?;
     let lock = FileLock::held(opened);
     // Another program can have put its own directory there since the builds were listed.
-    // It still can until the rename, but this leaves it only a moment.
-    if !has_sign(lock.file())? || !is_at(lock.file(), dir)? {
+    if !has_sign(lock.file())? {
         return Ok(None);
     }
-    let Some(detached) = store::detach_prefix(root, dir)? else {
+    let Some(detached) = store::detach_prefix(root, dir, lock.file())? else {
         return Ok(None);
     };
     crate::share::step("detached a build");
@@ -708,16 +707,22 @@ pub(crate) fn remove(root: &Path, dir: &Path) -> Result<()> {
     };
     // Held until it is deleted, so that no collection does that at the same time. Where
     // locks don't work, none is needed, as in [is_replaceable].
-    let _lock = match rustix::fs::flock(&opened, FlockOperation::NonBlockingLockExclusive) {
+    let lock = match rustix::fs::flock(&opened, FlockOperation::NonBlockingLockExclusive) {
         Err(Errno::WOULDBLOCK) => {
             return Err(Error::msg(format!("{} is in use", dir.display())));
         }
         // Given up explicitly, whichever program another thread starts now.
-        lock => lock.is_ok().then(|| FileLock::held(opened)),
+        lock => lock.is_ok().then(|| opened.try_clone()).transpose()?,
     };
-    if let Some(detached) = store::detach_prefix(root, dir)? {
+    let _lock = lock.map(FileLock::held);
+    if let Some(detached) = store::detach_prefix(root, dir, &opened)? {
         crate::share::step("detached an import");
         remove_tree(&detached)?;
+    } else if crate::fs::is_there(dir)? {
+        return Err(Error::msg(format!(
+            "another directory took the place of {}",
+            dir.display()
+        )));
     }
     Ok(())
 }
@@ -726,16 +731,6 @@ pub(crate) fn remove(root: &Path, dir: &Path) -> Result<()> {
 pub(crate) fn build(dir: &Path) -> Option<File> {
     let opened = open(dir).ok().flatten()?;
     has_sign(&opened).unwrap_or(false).then_some(opened)
-}
-
-/// Whether `path` still leads to the opened directory `dir`.
-fn is_at(dir: &File, path: &Path) -> io::Result<bool> {
-    let opened = dir.metadata()?;
-    match path.symlink_metadata() {
-        Ok(there) => Ok((there.dev(), there.ino()) == (opened.dev(), opened.ino())),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(err) => Err(err),
-    }
 }
 
 /// Remove the record of the build `name`. The caller holds the runtime lock.
@@ -1641,13 +1636,35 @@ mod tests {
         );
         assert!(link.is_symlink() && build.exists());
 
-        // One that was opened, and then replaced.
-        let opened = open(&build).unwrap().unwrap();
-        assert!(has_sign(&opened).unwrap() && is_at(&opened, &build).unwrap());
-        fs::rename(&build, root.path.join("moved")).unwrap();
-        assert!(!is_at(&opened, &build).unwrap());
-        root.build("build", 50, &[]);
-        assert!(!is_at(&opened, &build).unwrap());
+        // Nor one that takes the place after the last check.
+        let content = |dir: &Path| fs::read_to_string(dir.join("file")).unwrap();
+        let swap = |dir: &Path, moved: &str| {
+            let (dir, moved) = (dir.to_owned(), root.path.join(moved));
+            store::CHECKED.set(Some(Box::new(move || {
+                fs::rename(&dir, moved).unwrap();
+                fs::create_dir(&dir).unwrap();
+                fs::write(dir.join("file"), "text").unwrap();
+            })));
+        };
+        root.record("build", "{}");
+        swap(&build, "moved");
+        assert!(
+            detach(&root.path, &digest("build"), &build)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(content(&build), "text");
+        assert!(root.has_record("build") && root.path.join("moved/store").exists());
+        assert_eq!(root.left_over(), 0);
+
+        // The same where a new build needs the place, which then can't go there.
+        let import = root.build("import", 50, &[]);
+        swap(&import, "moved-import");
+        let err = remove(&root.path, &import).unwrap_err().to_string();
+        assert!(err.contains("another directory took the place"), "{err}");
+        assert_eq!(content(&import), "text");
+        assert_eq!(root.left_over(), 0);
+        remove(&root.path, &root.path.join("local/none")).unwrap();
     }
 
     #[test]

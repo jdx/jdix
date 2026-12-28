@@ -7,10 +7,12 @@
 use crate::old_builds::Uses;
 use crate::realise::{self, KeptMarker, MARKER, Marker, Realised};
 use crate::{Error, Result};
-use jdix_core::FileLock;
-use rustix::fs::FlockOperation;
+use jdix_core::{FileLock, sealed};
+use rustix::fs::{AtFlags, FlockOperation, Mode, OFlags, fstat, renameat, statat, unlinkat};
+use rustix::io::Errno;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeSet, HashSet};
+use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::os::unix::ffi::OsStrExt;
@@ -570,6 +572,12 @@ thread_local! {
     static LISTED: std::cell::Cell<fn(&Path)> = const { std::cell::Cell::new(|_| ()) };
     /// Then with each that it opened, before it tries to lock it.
     static OPENED: std::cell::Cell<fn(&Path)> = const { std::cell::Cell::new(|_| ()) };
+    /// Called once by [detach_prefix], between its check and the rename.
+    pub(crate) static CHECKED: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+    /// Called once by [rename_opened], before it puts back what it renamed.
+    static PUT_BACK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// Every prefix no live root points into and no process uses, in order.
@@ -626,27 +634,88 @@ pub(crate) fn detached_name(root: &Path, name: &str) -> PathBuf {
 
 /// Detach `dir` to a unique hidden sibling name under `root`, then unlink its
 /// marker. Must be called while holding the exclusive store lock and an
-/// exclusive lock on `dir`. Because the rename runs before unlinking the marker,
+/// exclusive lock on `opened`, which is `dir` as the caller checked it. Because
+/// the rename runs before unlinking the marker,
 /// a failed rename leaves `dir` intact; once renamed, no concurrent reader or
 /// `link_root` can observe or reuse the prefix, so recursive deletion can
 /// proceed after releasing the store lock.
-pub(crate) fn detach_prefix(root: &Path, dir: &Path) -> io::Result<Option<PathBuf>> {
-    let name = dir
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "prefix".to_owned());
-    let beside = dir.parent().unwrap_or(root);
-    let detached = match detach_to(&[root, beside], &name, |to| fs::rename(dir, to)) {
-        Ok((detached, ())) => detached,
+///
+/// Only `opened` itself is detached. None if something else is at `dir`, which then stays
+/// there, or nothing.
+pub(crate) fn detach_prefix(root: &Path, dir: &Path, opened: &File) -> io::Result<Option<PathBuf>> {
+    let (Some(beside), Some(name)) = (dir.parent(), dir.file_name()) else {
+        return Err(io::ErrorKind::InvalidInput.into());
+    };
+    let from = match open_directory(beside) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        from => from?,
+    };
+    if !is_in(opened, &from, name)? {
+        return Ok(None);
+    }
+    #[cfg(test)]
+    if let Some(change) = CHECKED.take() {
+        change();
+    }
+    let detached = detach_to(&[root, beside], &name.to_string_lossy(), |to| {
+        rename_opened(opened, (&from, name), to)
+    });
+    let detached = match detached {
+        Ok((detached, true)) => detached,
+        Ok((_, false)) => return Ok(None),
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(err) => return Err(err),
     };
-    match fs::remove_file(detached.join(MARKER)) {
-        Ok(()) => {}
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-        Err(err) => return Err(err),
+    match unlinkat(opened, MARKER, AtFlags::empty()) {
+        Ok(()) | Err(Errno::NOENT) => Ok(Some(detached)),
+        Err(err) => Err(err.into()),
     }
-    Ok(Some(detached))
+}
+
+/// Rename `name` in `from` to `to`, a free [detached_name], if it is the directory
+/// `opened`. No system call renames an opened directory, so this looks at what it renamed,
+/// and puts back anything else. False if it did that.
+fn rename_opened(opened: &File, (from, name): (&File, &OsStr), to: &Path) -> io::Result<bool> {
+    let (Some(place), Some(new)) = (to.parent(), to.file_name()) else {
+        return Err(io::ErrorKind::InvalidInput.into());
+    };
+    let place_dir = open_directory(place)?;
+    renameat(from, name, &place_dir, new)?;
+    if is_in(opened, &place_dir, new)? {
+        return Ok(true);
+    }
+    #[cfg(test)]
+    if let Some(change) = PUT_BACK.take() {
+        change();
+    }
+    let back = |to_dir: &File, to: &OsStr| {
+        sealed::rename_noreplace(&place_dir, Path::new(new), to_dir, Path::new(to))
+    };
+    let Err(err) = back(from, name) else {
+        return Ok(false);
+    };
+    // The next collection would delete it under this name.
+    let kept = format!("kept{}", new.to_string_lossy());
+    let kept = back(&place_dir, OsStr::new(&kept)).map_or(to.to_owned(), |()| place.join(kept));
+    Err(io::Error::other(format!(
+        "another directory took its place, which is now {}: {err}",
+        kept.display()
+    )))
+}
+
+fn open_directory(dir: &Path) -> io::Result<File> {
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+    Ok(rustix::fs::open(dir, flags, Mode::empty())?.into())
+}
+
+/// Whether `name` in the opened directory `parent` is the opened directory `dir`.
+fn is_in(dir: &File, parent: &File, name: &OsStr) -> io::Result<bool> {
+    let opened = fstat(dir)?;
+    match statat(parent, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(there) => Ok((there.st_dev, there.st_ino) == (opened.st_dev, opened.st_ino)),
+        Err(Errno::NOENT) => Ok(false),
+        Err(err) => Err(err.into()),
+    }
 }
 
 /// Whether `dir` is on the file system of `root`, whose free space a collection measures.
@@ -744,7 +813,7 @@ pub fn delete(garbage: &Garbage) -> Result<Option<u64>> {
         if !uses.note(&garbage.dir) {
             return Ok(None);
         }
-        detach_prefix(&garbage.root, &garbage.dir)?
+        detach_prefix(&garbage.root, &garbage.dir, garbage.lock.file())?
     };
     let Some(detached) = detached else {
         return Ok(Some(0));
@@ -1002,7 +1071,7 @@ fn auto_gc_and(
                 uses.errors().iter().filter(|_| due).for_each(warn);
                 continue;
             }
-            match detach_prefix(root, &dir)? {
+            match detach_prefix(root, &dir, lock.file())? {
                 Some(path) => (path, lock),
                 None => continue,
             }
@@ -1370,6 +1439,36 @@ mod tests {
         });
         assert_eq!(failed.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
         assert_eq!(tried.get(), 1);
+    }
+
+    /// A directory that takes the place of a prefix after the check, while something else
+    /// takes the place of that.
+    #[test]
+    fn a_directory_that_cannot_be_put_back_is_kept() {
+        let (_dir, root) = private_root();
+        let prefix = root.join("ab");
+        fs::create_dir(&prefix).unwrap();
+        let opened = File::open(&prefix).unwrap();
+        fs::rename(&prefix, root.join("moved")).unwrap();
+        fs::create_dir(&prefix).unwrap();
+        fs::write(prefix.join("file"), "text").unwrap();
+        let from = File::open(&root).unwrap();
+        // It stays where it is if it can go back.
+        let to = detached_name(&root, "ab");
+        assert!(!rename_opened(&opened, (&from, OsStr::new("ab")), &to).unwrap());
+        assert!(prefix.join("file").exists() && !to.exists());
+
+        let old = root.join("old");
+        fs::create_dir(&old).unwrap();
+        let gone = File::open(&old).unwrap();
+        fs::rename(&prefix, old.join("ab")).unwrap();
+        let taken = old.join("ab");
+        PUT_BACK.set(Some(Box::new(move || fs::create_dir(taken).unwrap())));
+        let err = rename_opened(&opened, (&gone, OsStr::new("ab")), &to).unwrap_err();
+        let kept = root.join(format!("kept{}", to.file_name().unwrap().to_str().unwrap()));
+        assert!(err.to_string().contains(kept.to_str().unwrap()), "{err}");
+        sweep_detached(&root);
+        assert_eq!(fs::read_to_string(kept.join("file")).unwrap(), "text");
     }
 
     fn records(root: &Path) -> usize {
