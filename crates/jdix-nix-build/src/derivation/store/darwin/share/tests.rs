@@ -194,6 +194,7 @@ impl World {
             age: AGE,
             size: SIZE,
             patience: PATIENCE,
+            rounds: ROUNDS,
             session: session(),
         };
         let world = Self {
@@ -250,6 +251,17 @@ impl World {
         root: &str,
         more: &[LocalObject],
     ) -> Result<Vec<Vec<u8>>, BuildError> {
+        self.build_known(json, root, more, &[])
+    }
+
+    /// The same, where the paths `derived` are known to be of input-addressed derivations.
+    fn build_known(
+        &self,
+        json: &serde_json::Value,
+        root: &str,
+        more: &[LocalObject],
+        derived: &[&str],
+    ) -> Result<Vec<Vec<u8>>, BuildError> {
         let number = NEXT.fetch_add(1, Ordering::Relaxed);
         let builds = self.root().join(format!("root-{number}"));
         fs::create_dir(&builds).unwrap();
@@ -264,7 +276,10 @@ impl World {
         inputs.objects.truncate(2);
         inputs.objects.extend_from_slice(more);
         let json = serde_json::to_vec(json).unwrap();
-        let graph = BuildGraph::from_json(&json, root, &builds, &inputs).unwrap();
+        let derived = derived.iter().map(|path| path[STORE.len()..].to_owned());
+        let graph = BuildGraph::from_json(&json, root, &builds, &inputs)
+            .unwrap()
+            .with_input_addressed(derived);
         let nodes = graph.execute_each_trusted(&mut BuildCache::default(), None)?;
         let outputs = nodes.iter().flat_map(|(_, outputs, _)| outputs.values());
         Ok(outputs
@@ -434,7 +449,7 @@ fn outputs_are_the_same_with_shared_and_private_inputs() {
     world.assert_idle();
     let kept = world.kept(TOOL);
     assert!(kept.is_some());
-    world.set(|config| config.share = false);
+    world.set(|config| config.rounds = 0);
     assert_eq!(build(), shared);
     assert_eq!(world.kept(TOOL), kept);
     world.assert_idle();
@@ -513,7 +528,7 @@ fn a_process_left_running_can_not_change_a_later_build() {
     });
     world.assert_idle();
     // One of each kind with a private store directory at the same path.
-    world.set(|config| config.share = false);
+    world.set(|config| config.rounds = 0);
     (0..3).for_each(|number| run(number, false));
     world.assert_idle();
 }
@@ -570,9 +585,9 @@ fn builds_that_need_or_make_the_same_path_wait_for_each_other() {
     }
 }
 
-/// All with the setting off.
+/// All for builds whose inputs can't be added to the shared directory.
 #[test]
-fn builds_with_sharing_off_run_alone_and_list_only_what_is_theirs() {
+fn builds_that_fail_to_share_run_alone_and_list_only_what_is_theirs() {
     use jdix_core::progress::{Event, Recorder};
     let _serial = serial();
     let world = World::new();
@@ -587,7 +602,7 @@ fn builds_with_sharing_off_run_alone_and_list_only_what_is_theirs() {
     std::thread::scope(|scope| {
         let first = scope.spawn(|| world.build(&other, &format!("{WAIT}{print}"), &foreign));
         wait_until(|| ready(&other));
-        world.set(|config| config.share = false);
+        world.set(|config| config.rounds = 0);
         let second = scope.spawn(|| Recorder::record(|| world.build(&alone, &waiting, &[])));
         std::thread::sleep(NOTICE + Duration::from_secs(1));
         assert!(!second.is_finished() && !ready(&alone));
@@ -659,6 +674,84 @@ fn builds_that_list_their_store_never_wait() {
             .join(&lists[STORE.len()..])
             .exists()
     );
+}
+
+/// With sharing turned off, all builds have store directories of their own, as in jdix 1.8.1,
+/// and run side by side, also beside those that share.
+#[test]
+fn builds_with_sharing_off_have_their_own_directories_and_never_wait() {
+    let _serial = serial();
+    let world = World::new();
+    let outs = [path('1', "first"), path('2', "second"), path('3', "third")];
+    let [first, second, third] = &outs;
+    let store = r#"printf '%s' "${NIX_STORE#/tmp/}" > "$out""#;
+    let waiting = format!("{WAIT}{store}");
+    let shared = world.config.store.file_name().unwrap().to_str().unwrap();
+    std::thread::scope(|scope| {
+        let sharing = scope.spawn(|| world.build(first, &waiting, &[]));
+        wait_until(|| ready(first));
+        world.set(|config| config.share = false);
+        let off = scope.spawn(|| world.build(second, &waiting, &[]));
+        wait_until(|| ready(second));
+        assert_eq!(world.build(third, store, &[]).unwrap(), "33333");
+        assert!(!sharing.is_finished() && !off.is_finished());
+        go(first);
+        go(second);
+        assert_eq!(sharing.join().unwrap().unwrap(), shared);
+        assert_eq!(off.join().unwrap().unwrap(), "22222");
+    });
+    world.assert_idle();
+    let made = |out: &String| world.config.state.join(MADE).join(&out[STORE.len()..]);
+    assert_eq!(
+        outs.each_ref().map(|out| made(out).exists()),
+        [true, false, false]
+    );
+}
+
+/// Adding a single file that was built here takes waiting until no build runs. So a build
+/// with one that a derivation made has a store directory of its own, also if the file came
+/// from a cache, was never built here, or is there already.
+#[test]
+fn builds_with_a_derived_file_have_their_own_directory_and_never_wait() {
+    let _serial = serial();
+    let world = World::new();
+    let [file, tree, user] = [path('4', "file"), path('5', "tree"), path('2', "user")];
+    let [other, slow] = [path('1', "other"), path('3', "slow")];
+    let more = |object: LocalObject| [&[object], &world.inputs.objects[2..]].concat();
+    let input = more(world.object(&file, |at| fs::write(at, "good").unwrap()));
+    let directory = more(world.object(&tree, |at| fs::create_dir(at).unwrap()));
+    let store = r#"printf '%s' "${NIX_STORE#/tmp/}" > "$out""#;
+    let shared = world.config.store.file_name().unwrap().to_str().unwrap();
+    let built = |more: &[LocalObject], derived: &[&str]| {
+        let built = world.build_known(&json(&user, store, more), &drv(&user), more, derived);
+        String::from_utf8(built.unwrap().remove(0)).unwrap()
+    };
+    // From a cache: a source or a download with a known hash, and the output of a build.
+    assert_eq!(built(&input, &[]), shared);
+    assert!(world.kept(&file).is_some());
+    assert_eq!(built(&input, &[&file]), "22222");
+    // Directories don't need it.
+    assert_eq!(built(&directory, &[&tree]), shared);
+
+    std::thread::scope(|scope| {
+        let running = scope.spawn(|| world.build(&slow, &format!("{WAIT}{store}"), &[]));
+        wait_until(|| ready(&slow));
+        // Built here, just before.
+        let mut graph = json(&user, store, &input);
+        let made = json(&file, r#"printf good > "$out""#, &world.inputs.objects[2..]);
+        graph["derivations"][drv(&file)] = made["derivations"][drv(&file)].clone();
+        let nodes = world.build_json(&graph, &drv(&user), &world.inputs.objects[2..]);
+        assert_eq!(nodes.unwrap(), [&b"good"[..], b"22222"]);
+        assert_eq!(built(&input, &[&file]), "22222");
+        // One that nobody said this about still waits, in the shared directory.
+        let waits = scope.spawn(|| world.build(&other, store, &input[..1]));
+        std::thread::sleep(Duration::from_secs(2));
+        assert!(!waits.is_finished() && !running.is_finished());
+        go(&slow);
+        assert_eq!(running.join().unwrap().unwrap(), shared);
+        assert_eq!(waits.join().unwrap().unwrap(), shared);
+    });
+    world.assert_idle();
 }
 
 /// If the system does not say when it started, nothing is taken for a restart: the names
@@ -821,7 +914,7 @@ fn what_is_at_the_path_is_used_replaced_or_left_alone() {
         fs::set_permissions(&store, fs::Permissions::from_mode(mode)).unwrap();
     };
     for alone in [false, true] {
-        world.set(|config| config.share = !alone);
+        world.set(|config| config.rounds = if alone { 0 } else { ROUNDS });
         place(0o700, Some(PRIVATE));
         assert_eq!(world.build(&out, print, &[]).unwrap(), shared);
         world.assert_idle();
@@ -1200,7 +1293,7 @@ fn a_process_left_running_can_not_list_a_later_directory() {
     let world = World::new();
     let [alone, other] = [path('1', "alone"), path('2', "other")];
     let start = r#""$haunt" "$out" "" list 0; printf x > "$out"; "$probe" -sleep 1"#;
-    world.set(|config| config.share = false);
+    world.set(|config| config.rounds = 0);
     world.build(&alone, start, &[]).unwrap();
     world.set(|_| ());
     let foreign = [world.object(&path('5', "foreign"), |at| fs::write(at, "x").unwrap())];

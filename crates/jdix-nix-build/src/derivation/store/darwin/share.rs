@@ -24,8 +24,8 @@
 //! another path, and no build waits for them. That depends on the plan alone and not on
 //! what else runs, so the outputs of a build are the same every time.
 //!
-//! With sharing turned off, or if an input can't be shared, a build waits until no other
-//! runs and gets a private directory at the same path with copies of its inputs.
+//! With sharing turned off that is so for all builds. If an input can't be shared, a build
+//! waits until no other runs and gets a private directory at the path of the shared one.
 //!
 //! The locks, in the order in which a build takes them:
 //! - The private store directory of the derivation, see [StorePlan::reserve]. It holds
@@ -84,11 +84,13 @@ const ABANDONED: Duration = Duration::from_secs(60);
 pub(super) struct Config {
     pub(super) store: PathBuf,
     pub(super) state: PathBuf,
-    /// Without, every build is alone.
+    /// Without, every build is [apart].
     pub(super) share: bool,
     pub(super) age: Duration,
     pub(super) size: u64,
     pub(super) patience: Duration,
+    /// See [ROUNDS].
+    pub(super) rounds: usize,
     /// The [session], or None if the system doesn't say.
     pub(super) session: Option<String>,
 }
@@ -112,13 +114,14 @@ impl Config {
             age: AGE,
             size: SIZE,
             patience: PATIENCE,
+            rounds: ROUNDS,
             session: session(),
         })
     }
 
     #[cfg(test)]
     fn of(plan: &StorePlan) -> Option<Self> {
-        let _ = (STORE_DIR, STATE, AGE, SIZE, PATIENCE);
+        let _ = (STORE_DIR, STATE, AGE, SIZE, PATIENCE, ROUNDS);
         let configs = CONFIGS.lock().unwrap_or_else(|e| e.into_inner());
         let mut configs = configs.iter();
         let found = configs.find(|(root, _)| plan.directory.starts_with(root))?;
@@ -167,9 +170,23 @@ fn lists_its_store(plan: &StorePlan) -> bool {
         })
 }
 
+/// Whether an input is a single file that a derivation made, other than a download with a
+/// known hash. Adding one that was built here to the shared directory can take waiting for
+/// all other builds, see [State::add_apart]. Where the file came from does not count: it
+/// can be from a cache on the next Mac, and the outputs depend on the path.
+fn has_derived_file(plan: &StorePlan) -> bool {
+    let objects = plan
+        .derived
+        .iter()
+        .filter_map(|name| plan.closure.get(name));
+    let mut kinds = objects.filter_map(|object| object.path.symlink_metadata().ok());
+    kinds.any(|meta| meta.is_file())
+}
+
 /// Whether this build has a store directory of its own, see [StorePlan::reserve]: it may
-/// list it, or has too many inputs for rules with their whole names. Nothing about the
-/// other builds counts here, and neither does [SETTING], as the outputs depend on the path.
+/// list it, has too many inputs for rules with their whole names, or [has_derived_file].
+/// Nothing about the other builds or earlier ones counts here, as the outputs depend on
+/// the path.
 fn apart(plan: &StorePlan, physical: &Path) -> bool {
     let paths = |names: Vec<&String>| -> Vec<_> {
         let paths = names.into_iter().map(|name| physical.join(name));
@@ -177,7 +194,10 @@ fn apart(plan: &StorePlan, physical: &Path) -> bool {
     };
     let read = paths(plan.closure.keys().collect());
     let write = paths(plan.outputs.values().collect());
-    lists_its_store(plan) || !tested_system() || !sandbox::whole_names_fit(&read, &write, physical)
+    lists_its_store(plan)
+        || has_derived_file(plan)
+        || !tested_system()
+        || !sandbox::whole_names_fit(&read, &write, physical)
 }
 
 /// Waits a little longer each time, and says what for after [NOTICE], as [wait_for] does.
@@ -804,13 +824,13 @@ pub(super) struct Place<'a> {
 
 impl<'a> Place<'a> {
     /// None if the path of the store directory is not free for this user, or if the build
-    /// is [apart]. It then uses one of its own, see [StorePlan::reserve].
+    /// is [apart] or sharing is turned off. It then uses one of its own, see [StorePlan::reserve].
     pub(super) fn take(plan: &'a StorePlan) -> Result<Option<Self>, BuildError> {
         let Some(config) = Config::of(plan) else {
             return Ok(None);
         };
         // Before anything of the state is touched.
-        if config.session.is_none() {
+        if !config.share || config.session.is_none() {
             return Ok(None);
         }
         let Some(state) = State::open(config.clone())? else {
@@ -820,19 +840,17 @@ impl<'a> Place<'a> {
             return Ok(None);
         }
         let mut waiting = Waiting::default();
-        if config.share {
-            let mut altered = BTreeSet::new();
-            for _ in 0..ROUNDS {
-                let place = Self::enter(plan, &config, None, &altered, &mut waiting)?;
-                let Some(mut place) = place else {
-                    return Ok(None);
-                };
-                match place.provide(&mut waiting) {
-                    Ok(failed) if failed.is_empty() => return Ok(Some(place)),
-                    Ok(failed) => altered = failed,
-                    // Private copies may still work, and have an error of their own if not.
-                    Err(_) => break,
-                }
+        let mut altered = BTreeSet::new();
+        for _ in 0..config.rounds {
+            let place = Self::enter(plan, &config, None, &altered, &mut waiting)?;
+            let Some(mut place) = place else {
+                return Ok(None);
+            };
+            match place.provide(&mut waiting) {
+                Ok(failed) if failed.is_empty() => return Ok(Some(place)),
+                Ok(failed) => altered = failed,
+                // Private copies may still work, and have an error of their own if not.
+                Err(_) => break,
             }
         }
         // Copied before it waits for the others to end.

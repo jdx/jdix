@@ -121,7 +121,7 @@ extra-trusted-public-keys = my-team.cachix.org-1:BASE64_KEY=
 | `JDIX_EXTRA_TRUSTED_PUBLIC_KEYS` | Comma-separated Ed25519 keys appended after `trusted-public-keys`. Not for `jdix nix` |
 | `JDIX_TRUST_DIR` | Override the directory holding the trust store. It must be an absolute path: with any other, `jdix` starts no program of a project, since it could not tell whether you ignore it |
 | `JDIX_STRICT_TRUST` | Set to `1` or `true` to turn on [strict trust](/architecture/security#strict-trust). It can't turn off `strict-trust` in `config.toml` |
-| `JDIX_SHARE_BUILD_INPUTS` | macOS only. Set to `false` or `0` to give every local build private copies of its inputs, instead of [sharing them](/architecture/security#macos-seatbelt) between builds. Such builds run one at a time. Also works in `mise` |
+| `JDIX_SHARE_BUILD_INPUTS` | macOS only. Set to `false` or `0` to give every local build its own directory with private copies of its inputs, instead of [sharing them](/architecture/security#macos-seatbelt) between builds. Changing this can change linker IDs in what is built. Also works in `mise` |
 | `JDIX_PROMPT` | Set to `false` to never ask a question, even on a terminal (`MISE_PROMPT=false` works too). Commands that need a confirmation fail with the `--yes` command to run instead |
 | `JDIX_PROGRESS` | Set to `false` to show no progress at all, for scripts that read stderr. Builder output still goes to stderr |
 | `GOPRIVATE`, `GONOPROXY`, `GOPROXY`, `GOENV`, `GONOSUMDB`, `GOSUMDB` | Your Go settings. They can keep Go modules from the public proxy, and the last two only matter for builders with network access, see [Go modules](../architecture/security.md#go-modules) |

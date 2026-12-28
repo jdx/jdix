@@ -117,6 +117,10 @@ pub struct StorePlan {
     pub(crate) checks: BTreeMap<String, OutputChecks>,
     /// Mounted objects by base name, closed under references.
     pub(crate) closure: BTreeMap<String, LocalObject>,
+    /// Those of [Self::closure] known to be outputs of input-addressed derivations,
+    /// whether they were built here or downloaded.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub(crate) derived: BTreeSet<String>,
     /// Sandbox path and the resolved private source.
     pub(crate) sandbox_paths: Vec<(String, PathBuf)>,
     /// Outputs that are already valid, such as a cached `dev` of a
@@ -697,20 +701,21 @@ impl StorePlan {
             mut build_paths,
         } = Variables::new(drv, &owned, &placeholders, built)?;
         env.extend(own);
+        let known = &context.pool.input_addressed;
+        let derived: BTreeSet<String> = closure
+            .keys()
+            .filter(|name| known.contains(*name))
+            .cloned()
+            .collect();
         let mut structured_graphs = None;
         if let Some(attrs) = &drv.structured_attrs {
             let graphs = references::parse_structured(attrs)?;
             if !graphs.is_empty() {
                 references::check(&graphs, &closure, inputs)?;
-                let known = &context.pool.input_addressed;
                 structured_graphs = Some(StructuredGraphs {
                     attrs: attrs.clone(),
                     graphs,
-                    input_addressed: closure
-                        .keys()
-                        .filter(|name| known.contains(*name))
-                        .cloned()
-                        .collect(),
+                    input_addressed: derived.clone(),
                 });
                 // Written with the graphs by `render_graphs`.
                 build_files.clear();
@@ -748,6 +753,7 @@ impl StorePlan {
             build_paths,
             checks,
             closure,
+            derived,
             sandbox_paths,
             kept: BTreeSet::new(),
             kept_closure: BTreeMap::new(),
