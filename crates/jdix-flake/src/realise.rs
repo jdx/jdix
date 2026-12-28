@@ -801,7 +801,7 @@ impl Session {
     pub fn substitute(&self, key: &str) -> io::Result<Box<dyn Read>> {
         let result = self.substitute_reporting(&*self.report, &self.substituters.borrow(), key);
         match result {
-            Err(err) if self.settings.offline && err.kind() == io::ErrorKind::NotFound => {
+            Err(err) if self.backend().offline() && err.kind() == io::ErrorKind::NotFound => {
                 kept_narinfo(&Narinfos::new(&self.root), &self.client.borrow(), key)
             }
             result => result,
