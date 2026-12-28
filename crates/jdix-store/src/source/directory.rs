@@ -70,15 +70,24 @@ impl PinnedArchive {
     ///
     /// An archive of more than 8 MiB goes to a temporary file in `spool` and is never in
     /// memory as a whole. It is read from there on demand, and each block is checked, so
-    /// later changes in `root` have no effect. If the file cannot be made or written, for
-    /// example because the disk is full, the archive stays in memory.
+    /// later changes in `root` have no effect. The archive stays in memory if the file
+    /// cannot be made or written, for example because the disk is full, or if this process
+    /// may not write a file of [LargeSource::MAX_NAR] bytes. [Self::kept_in_memory] then
+    /// says why.
     pub fn capture(
         root: &Path,
         include: impl FnMut(&Path) -> bool,
         empty_dirs: &BTreeSet<PathBuf>,
         spool: Option<&Spool>,
     ) -> io::Result<Self> {
-        capture_source(root, include, empty_dirs, Spooled::new(spool))?.archive()
+        let out = match spool {
+            Some(spool) if spool.would_change(root) => Spooled::stay(format!(
+                "making {} would change the source",
+                spool.dir().display()
+            )),
+            spool => Spooled::new(spool),
+        };
+        capture_source(root, include, empty_dirs, out)?.archive()
     }
 }
 
@@ -419,6 +428,53 @@ mod tests {
         let archive = captured.archive().unwrap();
         assert!(archive.nar_size() > 11 << 20);
         assert_eq!(directory_nar_hash(tree.path()).unwrap(), archive.nar_hash());
+    }
+
+    // Going over the limit would kill the process.
+    #[test]
+    fn a_large_source_stays_in_memory_under_a_limit_for_files() {
+        if !crate::dirs::with_limit(rustix::process::Resource::Fsize, 1 << 20) {
+            return;
+        }
+        let tree = large_tree();
+        let dir = tempfile::tempdir().unwrap();
+        let spool = Spool::new(dir.path());
+        let none = BTreeSet::new();
+        let archive = PinnedArchive::capture(tree.path(), |_| true, &none, Some(&spool)).unwrap();
+        assert!(archive.is_resident());
+        let reason = archive.kept_in_memory().unwrap();
+        assert!(reason.contains("1048576 bytes"), "{reason}");
+    }
+
+    #[test]
+    fn a_directory_for_files_is_made_only_if_one_is_needed() {
+        let tree = large_tree();
+        let root = tree.path();
+        let none = BTreeSet::new();
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("cache/inputs");
+        let spool = Spool::made_on_use(&dir);
+        let small = |path: &Path| path == Path::new("run");
+        let archive = PinnedArchive::capture(root, small, &none, Some(&spool)).unwrap();
+        assert!(archive.is_resident() && archive.kept_in_memory().is_none());
+        assert!(!tmp.path().join("cache").exists());
+        let archive = PinnedArchive::capture(root, |_| true, &none, Some(&spool)).unwrap();
+        assert!(!archive.is_resident() && archive.kept_in_memory().is_none());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+
+        // Not in the source itself, and not if others could change it.
+        let hash = archive.nar_hash();
+        let inside = Spool::made_on_use(root.join("run.cache/inputs"));
+        let shared = tmp.path().join("shared");
+        std::fs::create_dir(&shared).unwrap();
+        let mode = std::os::unix::fs::PermissionsExt::from_mode(0o777);
+        std::fs::set_permissions(&shared, mode).unwrap();
+        for spool in [inside, Spool::made_on_use(shared)] {
+            let archive = PinnedArchive::capture(root, |_| true, &none, Some(&spool)).unwrap();
+            assert!(archive.is_resident() && archive.kept_in_memory().is_some());
+            assert_eq!(archive.nar_hash(), hash);
+        }
+        assert!(!root.join("run.cache").exists());
     }
 
     #[test]

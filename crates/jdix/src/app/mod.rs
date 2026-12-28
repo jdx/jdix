@@ -179,12 +179,11 @@ impl Context {
         }
     }
 
-    /// Where a command without a session keeps a large source. None if the cache can't
-    /// be used, which such a command can do without.
+    /// Where a command without a session keeps a large source. Nothing is made there
+    /// for a small one.
     pub fn spool(&self) -> Option<jdix_store::source::Spool> {
         let dir = dirs::cache_from(self.config.cache_dir.as_deref()).ok()?;
-        let cache = jdix_flake::cache::Cache::open(&dir).ok()?;
-        Some(cache.spool())
+        Some(jdix_flake::cache::Cache::spool_in(&dir))
     }
 
     /// A session over jdix's store, caches and settings.

@@ -44,6 +44,13 @@ impl Contents {
         Self::Captured(Arc::new(Archive::new(archive)))
     }
 
+    pub(super) fn kept_in_memory(&self) -> Option<&str> {
+        match self {
+            Self::Loaded(_) => None,
+            Self::Captured(archive) | Self::Archive(archive) => archive.archive.kept_in_memory(),
+        }
+    }
+
     pub(super) fn is_archive(&self) -> bool {
         !matches!(self, Self::Captured(_))
     }

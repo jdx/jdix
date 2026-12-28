@@ -82,7 +82,8 @@ impl LocalFlake {
     /// Like [Self::snapshot_at_with_gitlinks], but keep a source of more than 8 MiB in a
     /// temporary file in `spool`, and not in memory as the other functions do. The file
     /// has no name, and what is read from it is checked. If it cannot be written, for
-    /// example because the disk is full, the source stays in memory.
+    /// example because the disk is full, the source stays in memory, and
+    /// [Self::kept_in_memory] says why.
     pub fn snapshot_spooled(
         root: &Path,
         flake_dir: &str,
@@ -383,6 +384,11 @@ impl LocalFlake {
     /// its files, use [Self::source].
     pub fn try_nar(&self) -> io::Result<&[u8]> {
         self.snapshot.nar()
+    }
+
+    /// Why [Self::snapshot_spooled] kept a large source in memory, for a log.
+    pub fn kept_in_memory(&self) -> Option<&str> {
+        self.snapshot.kept_in_memory()
     }
 
     pub(crate) fn source_nar(&self) -> SourceNar<'_> {

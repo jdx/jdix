@@ -4163,6 +4163,20 @@ mod tests {
     #[test]
     fn a_large_project_needs_little_memory() {
         const SIZE: usize = 256 << 20;
+        const CHILD: &str = "JDIX_TEST_PEAK";
+        // The peak is that of a whole process, so use one without other tests.
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .env(CHILD, "1")
+                .args(["--exact", "--test-threads=1"])
+                .arg(std::thread::current().name().unwrap())
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(stdout.contains("1 passed"), "{stdout}");
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
         let base = dir.path().canonicalize().unwrap();
         let project = base.join("project");
@@ -4180,7 +4194,6 @@ mod tests {
         let before = peak();
         let flake = session.open_flake(&local).unwrap();
         let used = peak() - before;
-        // Other tests can run in this process.
         assert!(used < SIZE / 2, "{used}");
         assert!(flake.snapshot.source().unwrap().nar_size() > SIZE);
     }

@@ -536,6 +536,11 @@ pub fn open_spooled(
         ..check_params(flake)?
     };
     let flake = open_local(report, warn_dirty, flake, &options)?;
+    if let Some(reason) = flake.snapshot.kept_in_memory() {
+        report.debug(&format!(
+            "the source of the flake is in memory and not in a temporary file: {reason}"
+        ));
+    }
     // Before anything in the source is used.
     if let Some(expected) = options.nar_hash {
         let found = flake.snapshot.nar_hash();

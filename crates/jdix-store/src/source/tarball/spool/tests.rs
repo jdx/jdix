@@ -274,3 +274,41 @@ fn a_source_goes_on_in_memory_if_its_file_cannot_grow() {
         std::fs::remove_file(&path).unwrap();
     }
 }
+
+// Each file is written in full, and something else is in it when it is read back.
+#[test]
+fn a_file_that_changed_since_it_was_written_is_refused() {
+    let nar = crate::source::nar_from_files([("a", &body(BIG)[..], false)]).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("nar");
+    // Finish in the file, or go on in memory after the last write to it failed.
+    for falls_back in [false, true] {
+        let mut out = Spooled::new(Some(&Spool::new(dir.path())));
+        out.file = Some(SpoolFile {
+            file: File::options()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .open(&path)
+                .unwrap(),
+            dir: dir.path().to_owned(),
+        });
+        let (first, rest) = nar.split_at(nar.len() - COPY - 1);
+        for bytes in first.chunks(10_007) {
+            out.write_all(bytes).unwrap();
+        }
+        // In the contents of the file, so it is still a valid NAR.
+        let file = &mut out.file.as_mut().unwrap().file;
+        file.write_all_at(b"!", 5 << 20).unwrap();
+        let result = if falls_back {
+            *file = File::open(&path).unwrap();
+            out.write_all(rest)
+        } else {
+            out.write_all(rest).unwrap();
+            out.archive().map(drop)
+        };
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains("SHA-256 mismatch"), "{falls_back}: {err}");
+        std::fs::remove_file(&path).unwrap();
+    }
+}
