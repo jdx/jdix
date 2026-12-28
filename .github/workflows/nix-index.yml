@@ -133,12 +133,14 @@ jobs:
       - name: Verify the bumped outputs without executing them
         env:
           REVIEW: ${{ needs.discover.outputs.review }}
+          RUNNER: ${{ matrix.runner }}
         run: |
           printf '%s\n' "$REVIEW" >catalog/review.json
-          if [[ "${{ matrix.runner }}" == "ubuntu-26.04-arm" ]]; then
+          if [[ "$RUNNER" == "ubuntu-26.04-arm" ]]; then
             cli=$(python3 -B -m catalog.build)
             python3 -B -m catalog.rows fetch "$cli" >"$RUNNER_TEMP/approved.json"
-            if [[ "$(python3 -B -m catalog.select host-rows "$RUNNER_TEMP/approved.json")" == "0" ]]; then
+            host_rows=$(python3 -B -m catalog.select host-rows "$RUNNER_TEMP/approved.json")
+            if [[ "$host_rows" == "0" ]]; then
               echo "No approved aarch64-linux outputs yet; skipping native install check."
               exit 0
             fi
@@ -232,7 +234,8 @@ jobs:
         run: |
           cli=$(python3 -B -m catalog.build)
           python3 -B -m catalog.rows fetch "$cli" >"$RUNNER_TEMP/approved.json"
-          if [[ "$(python3 -B -m catalog.select host-rows "$RUNNER_TEMP/approved.json")" == "0" ]]; then
+          host_rows=$(python3 -B -m catalog.select host-rows "$RUNNER_TEMP/approved.json")
+          if [[ "$host_rows" == "0" ]]; then
             echo "No approved aarch64-linux outputs yet; skipping native install check."
             echo 'left-out=[]' >>"$GITHUB_OUTPUT"
             exit 0

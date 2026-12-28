@@ -112,6 +112,24 @@ class Order(unittest.TestCase):
         self.assertEqual(names[16:18], [a, a])
         self.assertEqual(set(names[18:22]), {b, c})
 
+    def test_three_system_groups_are_promoted_within_page_limits(self):
+        systems = ("aarch64-darwin", "aarch64-linux", "x86_64-linux")
+        attrs = [attr for _, attr in sorted((schedule.bucket_for(f"tool{i}"), f"tool{i}") for i in range(18))]
+        queue = [(schedule.bucket_for(attr), attr, system) for attr in attrs for system in systems]
+        first_urgent, second_urgent = attrs[-2], attrs[-1]
+        raw = schedule.freeze({}, queue, {first_urgent, second_urgent})
+        anchors = schedule.restore(raw, digest(raw), {})
+        # Five ordinary 3-system tools (15 jobs) precede each promoted 3-system tool
+        # so each page stays within the 20-job and 4-preferred-job limits.
+        self.assertEqual(anchors, {first_urgent: attrs[4], second_urgent: attrs[9]})
+        ordered = schedule.ordered(queue, anchors)
+        pages = list(schedule.pages(ordered, anchors, limit=20))
+        self.assertTrue(all(len(page) <= 20 for page in pages))
+        self.assertEqual(len(pages[0]), 18)
+        self.assertEqual([attr for _, attr, _ in pages[0][-3:]], [first_urgent] * 3)
+        self.assertEqual(len(pages[1]), 18)
+        self.assertEqual([attr for _, attr, _ in pages[1][-3:]], [second_urgent] * 3)
+
     def test_checkpoint_binding(self):
         source = {"evaluation": 88}
         raw = schedule.freeze(source, [], set())

@@ -161,8 +161,10 @@ def main(argv):
     # such as Python running under Rosetta on an Apple Silicon Mac.
     if host is None:
         sys.exit(f"unsupported catalog check host: {platform.system()} {platform.machine()}")
+    from catalog import rows
+
     with open(argv[1]) as file:
-        print(sum(row["system"] == host for row in json.load(file)))
+        print(sum(rows.resolution(row)["system"] == host for row in json.load(file)))
 
 
 if __name__ == "__main__":

@@ -7,7 +7,7 @@ import re
 
 from catalog.discovery import registry_hints
 from catalog.discovery.capture import decode, digest, read
-from catalog.discovery.discover import require
+from catalog.discovery.discover import SYSTEMS, require
 from catalog.discovery.release import TOKEN
 
 
@@ -25,20 +25,20 @@ def groups(queue):
 
 
 def freeze(source, queue, preferred):
-    # Protect the first 15–16 ordinary slots. Only promote intact host pairs,
-    # and only forward: a pair already ahead of its slot keeps its place.
+    # Protect the first 15–16 ordinary slots. Only promote intact multi-platform
+    # groups, and only forward: a group already ahead of its slot keeps its place.
     urgent = []
     ordinary = []
     for attr, jobs in groups(queue):
-        if attr in preferred and len(jobs) == 2:
-            urgent.append((attr, len(ordinary)))
+        if attr in preferred and 2 <= len(jobs) <= len(SYSTEMS):
+            urgent.append((attr, len(ordinary), len(jobs)))
         else:
             ordinary.append((attr, jobs))
     anchors = {}
     start = 0
-    used = 2
-    for name, before in urgent:
-        if used == 2:
+    used = 4
+    for name, before, size in urgent:
+        if used + size > 4:
             count = 0
             while start < len(ordinary) and count + len(ordinary[start][1]) <= 16:
                 count += len(ordinary[start][1])
@@ -49,9 +49,9 @@ def freeze(source, queue, preferred):
             boundary = ordinary[start - 1][0]
         if before > start:
             anchors[name] = boundary
-            used += 1
+            used += size
         elif before == start:
-            # Already at the insertion point. Later pairs follow it.
+            # Already at the insertion point. Later groups follow it.
             boundary = name
     encoded = dict(order=FORMAT, source=source, registry=registry_hints.REVISION, anchors=anchors)
     raw = json.dumps(encoded, sort_keys=True, separators=(",", ":")).encode()
