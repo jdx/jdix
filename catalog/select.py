@@ -61,6 +61,7 @@ def owned(head, chosen, index, count):
 def host_system():
     """This machine's Nix system, or None where the check does not run."""
     return {("Linux", "x86_64"): "x86_64-linux",
+            ("Linux", "aarch64"): "aarch64-linux",
             ("Darwin", "arm64"): "aarch64-darwin"}.get((platform.system(), platform.machine()))
 
 
@@ -160,8 +161,10 @@ def main(argv):
     # such as Python running under Rosetta on an Apple Silicon Mac.
     if host is None:
         sys.exit(f"unsupported catalog check host: {platform.system()} {platform.machine()}")
+    from catalog import rows
+
     with open(argv[1]) as file:
-        print(sum(row["system"] == host for row in json.load(file)))
+        print(sum(rows.resolution(row)["system"] == host for row in json.load(file)))
 
 
 if __name__ == "__main__":

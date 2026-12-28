@@ -144,8 +144,13 @@ class ShardTest(unittest.TestCase):
                 self.assertTrue(all(r in covered for r in partial))
 
     def test_host_rows_counts_this_hosts_rows(self):
-        rows = [row("a"), row("b", system="aarch64-darwin"), row("c", system="x86_64-darwin")]
-        for host, expected in (("x86_64-linux", 1), ("aarch64-darwin", 1), ("aarch64-linux", 0)):
+        rows = [
+            row("a"),
+            {"preferred": row("a", version="2")},
+            {"preferred": row("b", system="aarch64-darwin")},
+            row("c", system="x86_64-darwin"),
+        ]
+        for host, expected in (("x86_64-linux", 2), ("aarch64-darwin", 1), ("aarch64-linux", 0)):
             stdout = io.StringIO()
             with tempfile.NamedTemporaryFile("w", suffix=".json") as file, \
                     patch("catalog.select.host_system", return_value=host), \
@@ -154,6 +159,16 @@ class ShardTest(unittest.TestCase):
                 file.flush()
                 select.main(["host-rows", file.name])
             self.assertEqual(int(stdout.getvalue()), expected)
+
+    def test_host_system_recognizes_supported_platforms(self):
+        for pair, expected in (
+            (("Linux", "x86_64"), "x86_64-linux"),
+            (("Linux", "aarch64"), "aarch64-linux"),
+            (("Darwin", "arm64"), "aarch64-darwin"),
+            (("Darwin", "x86_64"), None),
+        ):
+            with patch("platform.system", return_value=pair[0]), patch("platform.machine", return_value=pair[1]):
+                self.assertEqual(select.host_system(), expected)
 
     def test_host_rows_fails_on_an_unsupported_host(self):
         stderr = io.StringIO()

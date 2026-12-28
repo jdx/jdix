@@ -5,8 +5,8 @@
 //! single request with a short limit, and one that failed is not asked for another such
 //! output in the same session. Only if the source fails as well do the caches get their
 //! usual attempts, and once at most.
-use crate::http::Http;
 use crate::realise::{is_missing, local_cache_file};
+use crate::transport::Backend;
 use jdix_core::redact;
 use std::collections::BTreeMap;
 use std::io::{self, Read};
@@ -90,7 +90,7 @@ impl Shortcut {
     pub(crate) fn ask(
         &self,
         substituters: &[String],
-        http: &Http,
+        backend: &Backend,
         key: &str,
         mut on_error: impl FnMut(&io::Error, String),
     ) -> io::Result<Box<dyn Read>> {
@@ -108,7 +108,7 @@ impl Shortcut {
                 failed.get_or_insert(reason);
                 continue;
             }
-            match self.ask_one(base, http, key, narinfo) {
+            match self.ask_one(base, backend, key, narinfo) {
                 Ok(body) => return Ok(body),
                 Err(err) if is_missing(&err) => {}
                 Err(err) => {
@@ -134,14 +134,14 @@ impl Shortcut {
     fn ask_one(
         &self,
         base: &str,
-        http: &Http,
+        backend: &Backend,
         key: &str,
         narinfo: bool,
     ) -> io::Result<Box<dyn Read>> {
         let body: Box<dyn Read> = match base.strip_prefix("file://") {
             Some(dir) => Box::new(local_cache_file(Path::new(dir), key)?),
-            None if http.offline => return Err(io::ErrorKind::NotFound.into()),
-            None => Box::new(http.get_within(&format!("{base}/{key}"), LIMIT)?),
+            None if backend.offline() => return Err(io::ErrorKind::NotFound.into()),
+            None => backend.get_within(&format!("{base}/{key}"), LIMIT)?,
         };
         if !narinfo {
             return Ok(Box::new(Archive {
@@ -167,9 +167,7 @@ impl Shortcut {
     /// Don't ask `base` again.
     fn failed(&self, base: &str, err: &io::Error) -> String {
         // Other errors name the address.
-        let status = err
-            .get_ref()
-            .is_some_and(|err| err.is::<jdix_http::Status>());
+        let status = crate::transport::status_code(err).is_some();
         let reason = match status {
             true => format!("{}: {err}", redact::url(base)),
             false => err.to_string(),

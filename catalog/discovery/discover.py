@@ -15,6 +15,7 @@ from urllib.parse import quote
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
+from catalog import SYSTEMS as CATALOG_SYSTEMS
 from catalog.rows import resolution
 
 HYDRA = "hydra.nixos.org"
@@ -122,7 +123,7 @@ PROJECTS = {
     "yq-go": ("mikefarah/yq", "v", "out"),
 }
 NIXPKGS = {"type": "github", "owner": "NixOS", "repo": "nixpkgs"}
-SYSTEMS = {"x86_64-linux", "aarch64-darwin"}
+SYSTEMS = set(CATALOG_SYSTEMS)
 ROW_FIELDS = {"tool", "attr", "system", "version", "output", "store_path"}
 BASE32 = "[0123456789abcdfghijklmnpqrsvwxyz]"
 STORE = re.compile(r"/nix/store/(" + BASE32 + r"{32})-[a-zA-Z0-9+._?=-]{1,211}")

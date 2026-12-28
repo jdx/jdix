@@ -487,6 +487,45 @@ class CaptureTests(unittest.TestCase):
                 refresh.refresh(Path(tmp), True, None)
             capture.assert_not_called()
 
+    def test_publishing_merges_linux_arm64_left_out_and_checks_linux_arm64_archives(self):
+        arm_row = {
+            "tool": "t", "version": "1", "system": "aarch64-linux",
+            "store_path": "/nix/store/" + "0" * 32 + "-t",
+        }
+        other_rows = [
+            {
+                "tool": f"k{i}", "version": "1", "system": "x86_64-linux",
+                "store_path": f"/nix/store/{i:032d}-k{i}",
+            }
+            for i in range(100)
+        ]
+        all_rows = [arm_row, *other_rows]
+        checked_systems = []
+
+        def fake_without_archive(linux_rows, staging, check):
+            checked_systems.extend(r["system"] for r in linux_rows)
+            return []
+
+        with (
+            TemporaryDirectory() as tmp,
+            patch.dict("os.environ", {
+                "LEFT_OUT": "[]",
+                "LEFT_OUT_LINUX_ARM64": json.dumps([{"row": arm_row, "reason": "cache 404"}]),
+            }),
+            patch.object(refresh, "approved", return_value=json.dumps(all_rows).encode()),
+            patch.object(refresh, "capture", return_value=[]),
+            patch.object(refresh, "without_archive", side_effect=fake_without_archive),
+            patch.object(refresh, "confirm") as confirm,
+            patch.object(refresh, "report"),
+            patch.object(refresh, "check_build", side_effect=RuntimeError("stop-before-sign")),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "stop-before-sign"):
+                refresh.refresh(Path(tmp), True, None)
+        self.assertIn("aarch64-linux", checked_systems)
+        self.assertIn("x86_64-linux", checked_systems)
+        confirm.assert_called_once()
+        self.assertEqual(confirm.call_args.args[1], arm_row)
+
     def test_only_an_object_the_cache_does_not_deliver_is_unavailable(self):
         class Connection:
             def __init__(self, *_, **__):

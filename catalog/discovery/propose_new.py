@@ -31,7 +31,7 @@ from catalog.rows import resolution
 from tools import native_batches as native
 
 WORKFLOW = ".github/workflows/nix-native.yml"
-WORKER = re.compile(r"native-(x86_64-linux|aarch64-darwin)-([0-9]+)-1")
+WORKER = re.compile(r"native-(x86_64-linux|aarch64-linux|aarch64-darwin)-([0-9]+)-1")
 MAX_ARTIFACT = 64 << 20
 DOCUMENTS = ("summary", "plan", "policy", "receipts")
 # Receipts expire a day after the check, so older runs cannot contribute.
@@ -221,7 +221,7 @@ def select(found, approved):
         if tool in existing:
             skipped[tool] = "already approved"
         elif None in jobs:
-            skipped[tool] = "passed on one platform only"
+            skipped[tool] = "did not pass on all platforms"
         elif len({(j["resolution"]["version"], j["resolution"]["attr"], json.dumps(j["resolution"]["flake"], sort_keys=True))
                   for j in jobs}) != 1:
             skipped[tool] = "platforms differ in version, attribute or source"
@@ -449,11 +449,11 @@ def body(report, before, after):
     repo = "https://github.com/" + scheduled.REPO
     verification = ", ".join(f"[{run}]({repo}/actions/runs/{run})" for run in report["verification_runs"])
     lines = [
-        f"Adds **{len(report['added'])} tools** on Linux x64 and Apple Silicon. "
+        f"Adds **{len(report['added'])} tools** on Linux (x64, ARM64) and Apple Silicon. "
         f"The [current rows](https://nix.jdx.dev/rows/roots/{before}.json) ({report['approved_rows']}) stay unchanged in the "
         f"[proposed rows](https://nix.jdx.dev/rows/roots/{after}.json) ({report['proposed_rows']}).",
         "",
-        f"Selected from verification runs {verification}. Each tool passed the hosted install check on both "
+        f"Selected from verification runs {verification}. Each tool passed the hosted install check on all "
         "platforms. Those receipts are unauthenticated and only chose the candidates.",
         "",
         "| Tool | Version | Recipe | Homepage | Source |",
