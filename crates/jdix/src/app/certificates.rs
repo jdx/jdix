@@ -7,6 +7,7 @@
 //! with it.
 //!
 //! A shell script decides where it is loaded, so its text holds for any machine.
+use super::devenv::Captured;
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::path::Path;
@@ -74,19 +75,28 @@ pub fn complete(env: &mut BTreeMap<OsString, OsString>) {
     };
 }
 
-/// The Bash `script` of a dev shell, with the lines that decide before it. If it
+/// The Bash script of a dev shell, with the lines that decide before it. If it
 /// runs the shell's `hook`, lines after it take jdix's file back if the hook chose
 /// another. Without one, nothing may follow the script: it defines the shell's
 /// functions, and one of them could have the name of any command.
-pub fn bash(script: String, hook: bool) -> String {
+pub fn bash(captured: &Captured, cwd: &Path, hook: bool) -> String {
+    let script = captured.script_with(cwd, hook);
     if !cfg!(target_os = "macos") {
         return script;
     }
-    around(&script, hook, SYSTEM, &ELSEWHERE)
+    let exported = captured.exported(cwd);
+    if exported
+        .iter()
+        .any(|(name, _)| CHOSEN_BY.contains(&&**name))
+    {
+        return around(&take_back("[[ 1 ]]", SYSTEM), &script, hook, SYSTEM);
+    }
+    around(&first(SYSTEM, &ELSEWHERE), &script, hook, SYSTEM)
 }
 
-fn around(script: &str, hook: bool, system: &str, elsewhere: &[&str]) -> String {
-    let before = format!(
+/// The lines before a script that doesn't choose certificates itself.
+fn first(system: &str, elsewhere: &[&str]) -> String {
+    format!(
         "if [[ ${{{NAME}-{system}}} == {system} ]]; then\nif {}; then\n{}\
          elif [[ -n ${{{NAME}+x}} ]]; then\n{}fi\nfi\n",
         unchosen(system, elsewhere),
@@ -95,9 +105,20 @@ fn around(script: &str, hook: bool, system: &str, elsewhere: &[&str]) -> String 
             &format!("${{{NAME}-}} == {system}")
         ),
         remove(),
-    );
+    )
+}
+
+/// The lines that remove jdix's file if `condition` holds.
+fn take_back(condition: &str, system: &str) -> String {
+    format!(
+        "if {condition} && [[ ${{{NAME}-}} == {system} ]]; then\n{}fi\n",
+        remove()
+    )
+}
+
+fn around(before: &str, script: &str, hook: bool, system: &str) -> String {
     if !hook {
-        return before + script;
+        return format!("{before}{script}");
     }
     let newline = if script.ends_with('\n') { "" } else { "\n" };
     // The hook can also have removed the variable, so this never sets it. The
@@ -105,10 +126,8 @@ fn around(script: &str, hook: bool, system: &str, elsewhere: &[&str]) -> String 
     // `set -e` from ending a shell that the hook didn't end.
     format!(
         "{before}{script}{newline}nix_saved_status=$?\n\
-         if [[ -n {} && ${{{NAME}-}} == {system} ]]; then\n{}fi\n\
-         (POSIXLY_CORRECT=1; \\exit \"$nix_saved_status\") && [[ 1 ]]\n",
-        chosen(),
-        remove()
+         {}(POSIXLY_CORRECT=1; \\exit \"$nix_saved_status\") && [[ 1 ]]\n",
+        take_back(&format!("[[ -n {} ]]", chosen()), system)
     )
 }
 
@@ -291,15 +310,27 @@ mod tests {
                 let expected = expected.unwrap_or("none").replace('@', from);
                 let elsewhere = [elsewhere.as_str(), "/nonexistent/ca.crt"];
                 for (shell, text) in [
-                    ("bash", around("set -eu", true, from, &elsewhere)),
-                    ("bash", around("set -eu", false, from, &elsewhere)),
                     (
                         "bash",
-                        format!("{FUNCTIONS}{}", around("", false, from, &elsewhere)),
+                        around(&first(from, &elsewhere), "set -eu", true, from),
                     ),
                     (
                         "bash",
-                        format!("set -o posix\n{}", around("", true, from, &elsewhere)),
+                        around(&first(from, &elsewhere), "set -eu", false, from),
+                    ),
+                    (
+                        "bash",
+                        format!(
+                            "{FUNCTIONS}{}",
+                            around(&first(from, &elsewhere), "", false, from)
+                        ),
+                    ),
+                    (
+                        "bash",
+                        format!(
+                            "set -o posix\n{}",
+                            around(&first(from, &elsewhere), "", true, from)
+                        ),
                     ),
                     ("zsh", format!("set -eu\n{}", zsh_with(from, &elsewhere))),
                     ("zsh", format!("{FUNCTIONS}{}", zsh_with(from, &elsewhere))),
@@ -320,7 +351,12 @@ mod tests {
         let system = dir.path().join("cert.pem").display().to_string();
         std::fs::write(&system, "").unwrap();
         let after = |hook: &str| {
-            let text = around(hook, true, &system, &["/nonexistent/ca.crt"]);
+            let text = around(
+                &first(&system, &["/nonexistent/ca.crt"]),
+                hook,
+                true,
+                &system,
+            );
             load("bash", &text, &[]).unwrap()
         };
         assert_eq!(after("export() { false; }; unset() { false; }"), system);
@@ -334,7 +370,7 @@ mod tests {
         assert_eq!(after(both), "/b.pem");
         assert_eq!(after("(exit 3)\n"), system);
         let status = |hook: &str| {
-            let text = around(hook, true, &system, &[]) + "echo $?";
+            let text = around(&first(&system, &[]), hook, true, &system) + "echo $?";
             let out = Command::new("bash").arg("-c").arg(text).output().unwrap();
             String::from_utf8(out.stdout).unwrap()
         };
@@ -361,7 +397,7 @@ mod tests {
                     format!("{choice}{names}(\\return 3 2>/dev/null; /bin/sh -c 'exit 3')\n");
                 let print = "/bin/sh -c 'echo \"$1 ${NIX_SSL_CERT_FILE-none}\"' sh \"$?\"\n\
                      [[ -o posix || -n ${POSIXLY_CORRECT+x} ]] && echo posix";
-                let text = around(&hook, true, &system, &[]) + print;
+                let text = around(&first(&system, &[]), &hook, true, &system) + print;
                 let mut command = Command::new("bash");
                 command.args(["--noprofile", "--norc", "-c", &text]);
                 for name in [NAME, FILE, DIR, "POSIXLY_CORRECT"] {
@@ -374,10 +410,33 @@ mod tests {
         }
     }
 
+    /// The script itself exports it only later.
+    #[test]
+    fn a_script_that_chooses_gets_no_file() {
+        let _watchdog = crate::app::watchdog::Watchdog::start();
+        let system = "/system.pem";
+        let before = take_back("[[ 1 ]]", system);
+        for (caller, expected) in [
+            (None, "none"),
+            (Some(system), "none"),
+            (Some("/own"), "/own"),
+        ] {
+            let env: Vec<_> = caller.iter().map(|v| (NAME, (*v).to_owned())).collect();
+            for hook in [true, false] {
+                let text = around(&before, "export SSL_CERT_DIR=/project", hook, system);
+                let text = format!("{FUNCTIONS}{text}");
+                assert_eq!(load("bash", &text, &env).unwrap(), expected, "{hook}");
+            }
+        }
+    }
+
     /// Then the shell's functions exist, and nobody agreed to run them.
     #[test]
     fn nothing_follows_a_script_without_a_hook() {
         let script = "exit () { false; }\n";
-        assert!(around(script, false, SYSTEM, &ELSEWHERE).ends_with(&format!("fi\n{script}")));
+        assert!(
+            around(&first(SYSTEM, &ELSEWHERE), script, false, SYSTEM)
+                .ends_with(&format!("fi\n{script}"))
+        );
     }
 }

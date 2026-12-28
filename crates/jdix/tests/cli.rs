@@ -5479,6 +5479,76 @@ fn started_programs_find_the_certificates_of_macos() {
     }
 }
 
+/// A trusted project's choice counts in every form, also for a jdix in the
+/// shell of another.
+#[test]
+fn a_dev_shell_that_chooses_certificates_gets_none_of_jdix() {
+    const NAME: &str = "NIX_SSL_CERT_FILE";
+    const SYSTEM: &str = "/private/etc/ssl/cert.pem";
+    let fx = Fixture::new();
+    keep_dev_shell_of(
+        &fx,
+        serde_json::json!({
+            "PATH": { "type": "exported", "value": "/usr/bin:/bin" },
+            "SSL_CERT_DIR": { "type": "exported", "value": "/project" },
+            "shellHook": { "type": "exported", "value": "echo hook=${NIX_SSL_CERT_FILE-none}" },
+        }),
+    );
+    assert_success(&fx.jdix().arg("trust").output().unwrap());
+    let env = "/usr/bin/env";
+    let inherited = cfg!(target_os = "macos").then_some(SYSTEM);
+    for caller in [None, inherited] {
+        let clean = |mut command: std::process::Command| {
+            for name in [NAME, "SSL_CERT_FILE", "SSL_CERT_DIR"] {
+                command.env_remove(name);
+            }
+            let out = command.envs(caller.map(|v| (NAME, v))).output().unwrap();
+            assert_success(&out);
+            stdout(&out)
+        };
+        let check = |text: &str, what: &[&str]| {
+            assert!(text.contains("SSL_CERT_DIR=/project\n"), "{what:?}: {text}");
+            assert!(!text.contains(SYSTEM), "{what:?}: {text}");
+        };
+        for args in [
+            &["dev", "--", env][..],
+            &["dev", "--no-hook", "--", env],
+            &["x", "--", env],
+            &["x", "--hook", "--", env],
+            &["nix", "develop", "-c", env],
+        ] {
+            let mut command = fx.jdix();
+            command.args(args);
+            check(&clean(command), args);
+        }
+        for (shell, args) in [
+            ("bash", &["env"][..]),
+            ("bash", &["env", "--hook"]),
+            ("bash", &["nix", "print-dev-env"]),
+            ("zsh", &["env", "--zsh"]),
+            ("fish", &["env", "--fish"]),
+        ] {
+            let mut command = fx.jdix();
+            command.args(args);
+            let script = fx.base.join("script");
+            fs::write(&script, clean(command)).unwrap();
+            let options = match shell {
+                "bash" => &["--noprofile", "--norc"][..],
+                "zsh" => &["-f"],
+                _ => &["--no-config"],
+            };
+            let mut command = fx.command(shell);
+            let load = format!("source '{}'; {env}", script.display());
+            command.args(options).args(["-c", &load]);
+            // Not every machine has zsh and fish.
+            if shell != "bash" && command.output().is_err() {
+                continue;
+            }
+            check(&clean(command), args);
+        }
+    }
+}
+
 /// A path of the shell's own output becomes one below the current directory,
 /// so an ordinary value with one can mean something else in the end.
 #[test]

@@ -638,7 +638,7 @@ contract in phase 1.
      `expand_aliases` off.
 - On macOS, jdix adds lines before step 1, which upstream doesn't have. Where the script is
   loaded, they set `NIX_SSL_CERT_FILE` to macOS's own certificates if nothing else chooses
-  any. The script names no file that it doesn't check first, since direnv and others keep
+  any, such as an `SSL_CERT_DIR` that the shell itself exports. The script names no file that it doesn't check first, since direnv and others keep
   it. `--json` can't check, so it has no such value. With a hook, lines after step 7 take
   the value back if the hook chose. They work whatever functions and aliases the hook
   leaves, also one named `builtin`: then they use POSIX mode for a moment, with the effects
