@@ -598,7 +598,7 @@ pub(crate) fn fetch_input(
     declared: &str,
     input_outputs: &BTreeMap<Input, String>,
     public_go_proxy: Option<&PublicGoProxy>,
-    recorded: Option<Known>,
+    recorded: Option<Present<'_>>,
 ) -> Result<Result<Download, Refusal>, BuildError> {
     let mut fixed = planned_fixed(drv, json, declared, input_outputs)?;
     if let Some(known) = recorded {
@@ -635,6 +635,8 @@ pub(crate) fn fetch_input(
 pub(crate) struct Recorded<'a> {
     pub(crate) drvs: BTreeSet<&'a str>,
     pub(crate) known: Known,
+    /// The answers of the binary cache in the receipt to replay.
+    pub(crate) narinfos: Option<&'a BTreeMap<String, Option<String>>>,
 }
 
 /// Which of the [Recorded] outputs without a native fetcher count.
@@ -647,10 +649,20 @@ pub(crate) enum Known {
     All,
 }
 
-impl Recorded<'_> {
-    pub(crate) fn get(&self, drv: &str) -> Option<Known> {
-        self.drvs.contains(drv).then_some(self.known)
+impl<'a> Recorded<'a> {
+    pub(crate) fn get(&self, drv: &str) -> Option<Present<'a>> {
+        self.drvs.contains(drv).then_some(Present {
+            known: self.known,
+            narinfos: self.narinfos,
+        })
     }
+}
+
+/// What is known about one of the [Recorded] outputs.
+#[derive(Clone, Copy)]
+pub(crate) struct Present<'a> {
+    known: Known,
+    narinfos: Option<&'a BTreeMap<String, Option<String>>>,
 }
 
 /// Why an output found in an earlier build can't be used.
@@ -1049,8 +1061,13 @@ impl Fixed {
         mut self,
         text: &str,
         input_outputs: &BTreeMap<Input, String>,
-        known: Known,
+        Present { known, narinfos }: Present<'_>,
     ) -> Result<Self, BuildError> {
+        if let (Ok(recipe), Some(narinfos)) = (&mut self.recipe, narinfos)
+            && let Kind::GoModules(modules) = &mut recipe.kind
+        {
+            modules.keep_recorded_patches(narinfos);
+        }
         // No release fetched an output with a legacy hash.
         if self.recipe.is_ok() || matches!(self.hash, Hash::Sha1(_) | Hash::Md5(_)) {
             return Ok(self);

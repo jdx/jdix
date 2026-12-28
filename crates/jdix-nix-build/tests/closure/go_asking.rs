@@ -1,6 +1,6 @@
 //! One question about every Go module before the public Go proxy hears of any.
 use super::go_modules::{APP_MOD, GO_SRC, LIB, LIST, MOD_URL, ZIP_URL, cache, modules};
-use super::go_modules::{get, siblings, source};
+use super::go_modules::{get, patched, siblings, source, without_lib};
 use super::go_proxy::{FETCH, WRAPPER};
 use super::*;
 use jdix_nix_build::{BuildGraph, Fetcher, GoProxyRequest, PublicGoProxy, StoreInputs};
@@ -84,8 +84,16 @@ fn run(
     policy: &PublicGoProxy,
     answers: &[bool],
 ) -> (Result<usize, String>, Asked, Vec<String>) {
+    run_with(cache(LIB), closure, policy, answers)
+}
+
+fn run_with(
+    mut cache: FakeCache,
+    closure: &FlakeClosure,
+    policy: &PublicGoProxy,
+    answers: &[bool],
+) -> (Result<usize, String>, Asked, Vec<String>) {
     let (root, _) = super::replay::package("root\n");
-    let mut cache = cache(LIB);
     populate(&mut cache, b"not executed", &[TOOL]);
     cache.add(FILE, Node::File(Vec::new(), false), &[]);
     let dirs = Dirs::new();
@@ -402,4 +410,17 @@ fn a_go_sum_approves_what_it_lists() {
     );
     assert!(PublicGoProxy::from_go_sum(b"\xff").is_err());
     assert!(PublicGoProxy::from_go_sum(APP_MOD.as_bytes()).is_err());
+}
+
+/// The source has no go.sum. The question is about the one that a patch adds.
+#[test]
+fn asks_about_the_modules_of_the_patched_files() {
+    let (source, patch) = without_lib(LIB);
+    let (mut closure, cache) = patched(modules(GO_SRC), source, &patch);
+    closure.drv_path = ROOT_DRV.into();
+    let policy = PublicGoProxy::undecided();
+    let (result, asked, urls) = run_with(cache, &closure, &policy, &[true]);
+    result.unwrap();
+    assert_eq!(asked, [[lib_request()]]);
+    assert_eq!(urls, [MOD_URL, ZIP_URL]);
 }

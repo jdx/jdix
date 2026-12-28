@@ -839,16 +839,16 @@ fn parse_filter_flags<'a>(input: &'a str, flag: &str) -> Option<(Vec<String>, &'
     }
 }
 
-struct Section<'a> {
+pub(super) struct Section<'a> {
     /// The `diff` command and Git's extended headers right before the names.
     headers: Vec<&'a [u8]>,
-    old_path: &'a [u8],
+    pub(super) old_path: &'a [u8],
     /// What follows the path in its line: `--clean` keeps timestamps. A carriage
     /// return right after the path belongs to it.
     old_time: &'a [u8],
-    new_path: &'a [u8],
+    pub(super) new_path: &'a [u8],
     new_time: &'a [u8],
-    hunks: Vec<Hunk<'a>>,
+    pub(super) hunks: Vec<Hunk<'a>>,
 }
 
 impl<'a> Section<'a> {
@@ -872,9 +872,9 @@ impl<'a> Section<'a> {
     }
 }
 
-struct Hunk<'a> {
-    header: Vec<u8>,
-    lines: Vec<&'a [u8]>,
+pub(super) struct Hunk<'a> {
+    pub(super) header: Vec<u8>,
+    pub(super) lines: Vec<&'a [u8]>,
 }
 
 /// The name that `lsdiff` prints for a file and that filters match: the one
@@ -942,7 +942,7 @@ fn section_headers<'b, 'a>(before: &'b [&'a [u8]]) -> &'b [&'a [u8]] {
     }
 }
 
-fn parse_unified_sections<'a>(lines: &[&'a [u8]]) -> Result<Vec<Section<'a>>, String> {
+pub(super) fn parse_unified_sections<'a>(lines: &[&'a [u8]]) -> Result<Vec<Section<'a>>, String> {
     let mut sections = Vec::new();
     let mut i = 0;
     // Where the last section ended.
