@@ -77,6 +77,15 @@ const ENV: &str = "/usr/bin/env";
 /// it cover `file-test-existence`. Home directories and other volumes are of no use to
 /// a build, so it may ask there only for what it can read, see [HIDDEN]. Elsewhere a
 /// refusal would hide that a file is missing, which programs look for in `/etc`.
+///
+/// No build, with or without a store directory of its own, may ask for the names that the
+/// executor keeps of others, in both spellings that the kernel gives a path of the data
+/// volume:
+/// - all below `/private/var/tmp/jdix-builds-<uid>`, where the records are;
+/// - in the shared store directory, see [shared_store], each name of 33 or more bytes, and
+///   what is below it. So long are the hash of an object and the `-`, in any other spelling
+///   of the letters, too. Programs look for short names in every directory above their own,
+///   such as `package.json`, and those have to look missing.
 const BASE: &str = r#"(version 1)
 (deny default)
 (deny syscall-unix (syscall-number 217) (syscall-number 427))
@@ -84,7 +93,9 @@ const BASE: &str = r#"(version 1)
   (subpath "/Users")
   (subpath "/Volumes")
   (subpath "/System/Volumes/Data/Users")
-  (subpath "/System/Volumes/Data/Volumes"))
+  (subpath "/System/Volumes/Data/Volumes")
+  (regex #"^(/System/Volumes/Data)?/private/var/tmp/jdix-builds-")
+  (regex #"^(/System/Volumes/Data)?/private/tmp/u[^/][^/][^/][^/]/[^/][^/][^/][^/][^/][^/][^/][^/][^/][^/][^/][^/][^/][^/][^/][^/][^/][^/][^/][^/][^/][^/][^/][^/][^/][^/][^/][^/][^/][^/][^/][^/][^/]"))
 (allow process-fork)
 (deny process-info*)
 (allow process-info* (target same-sandbox))
@@ -114,6 +125,15 @@ const HIDDEN: [&str; 4] = [
     "/System/Volumes/Data/Users",
     "/System/Volumes/Data/Volumes",
 ];
+
+/// Whether `directory` is one where [BASE] hides the names of objects: `/private/tmp/ujdix`.
+/// Tests have others, with any four characters after the `u`, which is in no hash of a
+/// store path. So this is never the store directory that a build has for itself.
+fn shared_store(directory: &Path) -> bool {
+    let name = directory.file_name().and_then(OsStr::to_str);
+    directory.parent() == Some(Path::new("/private/tmp"))
+        && name.is_some_and(|name| name.len() == 5 && name.starts_with('u'))
+}
 
 /// What a rule for `path` has to allow beside its other operations.
 fn existence(path: &Path) -> &'static str {
@@ -181,8 +201,9 @@ const TEXT_LIMIT: usize = 900;
 const INPUT: &str = "process-exec file-read*";
 
 /// How many characters of the hash tell a build's own objects from those of others, for
-/// questions whether a path exists. A match by chance would only answer that.
-const OWN_START: usize = 8;
+/// questions whether a path exists. They are 80 bits, as with [Compare::Starts]. Fewer
+/// could be matched on purpose, with a derivation made for the package to ask about.
+const OWN_START: usize = 16;
 
 /// What the rules for store objects among the inputs compare. A build in a private store
 /// that jdix made for it gets the first of these whose profile fits, since nothing else
@@ -342,21 +363,10 @@ impl Profile {
             .chain([OsStr::new("-p"), OsStr::new(&self.text)])
     }
 
-    /// Don't let a build ask whether objects of others are in the store directory
-    /// `shared`. Names beside its `own` objects that start with the same hash are not
-    /// there, and programs look for them, as GHC does for `Setup.hie` beside an input
-    /// `Setup.hs`. So are names without a hash, such as `package.json`, which programs
-    /// look for in every directory above their own.
-    fn refuse_existence(&mut self, shared: &Path, own: &[&PathBuf]) {
-        let name = self.param(shared);
-        let hash = "[0-9a-z]".repeat(32);
-        self.text.push_str(&format!(
-            "(deny file-test-existence (require-all (subpath (param \"{name}\")) \
-             (regex #\"/{hash}-\")))\n"
-        ));
-        self.count_directory(shared);
-        // Measured.
-        self.size += 32 * 6;
+    /// Let a build ask for names beside its `own` objects in the directory `shared` that
+    /// start with the same hash. They are not there, and programs look for them, as GHC
+    /// does for `Setup.hie` beside an input `Setup.hs`. [BASE] refuses the names of others.
+    fn allow_beside(&mut self, shared: &Path, own: &[&PathBuf]) {
         let own = own.iter().filter(|path| path.parent() == Some(shared));
         let starts: BTreeSet<_> = own
             .filter_map(|path| {
@@ -603,8 +613,8 @@ fn profile(read: &[PathBuf], write: &[PathBuf], compare: Compare) -> Profile {
     store_profile(read, write, None, compare)
 }
 
-/// [profile] for a build whose paths are in the directory `shared` with those of others.
-/// It may not even ask whether they are there, see [Profile::refuse_existence].
+/// [profile] for a build whose store directory is the one of all builds, `shared`, see
+/// [shared_store] and [Profile::allow_beside].
 fn store_profile(
     read: &[PathBuf],
     write: &[PathBuf],
@@ -620,7 +630,7 @@ fn store_profile(
     if let Some(shared) = shared {
         // Before the rules for paths, as later ones win.
         let own: Vec<_> = read.iter().chain(write).collect();
-        profile.refuse_existence(shared, &own);
+        profile.allow_beside(shared, &own);
     }
     profile.allow_inputs(read, compare);
     for path in write {
@@ -717,7 +727,14 @@ pub(crate) fn isolate_store_command(
     }
     let others = grants.shared || read.iter().any(|path| path.starts_with(STORE));
     let comparisons = &Compare::ALL[..if others { 1 } else { 3 }];
-    let shared = grants.shared.then_some(physical);
+    // Also if this build is alone in it for now: the next ones share it again.
+    let shared = shared_store(physical).then_some(physical);
+    if grants.shared && shared.is_none() {
+        return Err(BuildError::Invalid(format!(
+            "{} is no store directory for several builds",
+            physical.display()
+        )));
+    }
     let profile = fitting(read, comparisons, |compare| {
         let mut profile = store_profile(read, write, shared, compare);
         for path in store.ancestors().skip(1).filter(|p| p.parent().is_some()) {
@@ -2482,7 +2499,9 @@ int main(int argc, char **argv) {
     /// outputs. It can neither list the directory nor ask for the name of another object.
     #[test]
     fn builds_find_only_their_own_objects_in_a_shared_store_directory() {
-        let store = tempfile::Builder::new().tempdir_in("/private/tmp").unwrap();
+        let mut store = tempfile::Builder::new();
+        let store = store.prefix("u").rand_bytes(4);
+        let store = store.tempdir_in("/private/tmp").unwrap();
         let physical = store.path();
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().canonicalize().unwrap();
@@ -2492,12 +2511,20 @@ int main(int argc, char **argv) {
         let [input, other, output, foreign, missing] = ["0", "1", "2", "3", "4"].map(object);
         // Starts like an input. Only whole names count here.
         let longer = physical.join("0123456789abcdfghijklmnpqrsvwxyz-x2");
-        for path in [&input, &other, &output, &foreign, &longer] {
+        let near = physical.join("0123456789abcdfhijklmnpqrsvwxyz0-near");
+        for path in [&input, &other, &output, &foreign, &longer, &near] {
             fs::create_dir(path).unwrap();
             fs::write(path.join("file"), "").unwrap();
         }
         let through =
             |path: &Path| Path::new("/tmp").join(path.strip_prefix("/private/tmp").unwrap());
+        let data =
+            |path: &Path| Path::new("/System/Volumes/Data").join(path.strip_prefix("/").unwrap());
+        let respell = |path: &Path, change: &dyn Fn(&str) -> String| {
+            path.with_file_name(change(path.file_name().unwrap().to_str().unwrap()))
+        };
+        let upper = |path: &Path| respell(path, &str::to_uppercase);
+        let kelvin = |path: &Path| respell(path, &|name| name.replace('k', "\u{212a}"));
         const REFUSED: &str = "Operation not permitted";
         let cases = [
             (input.join("file"), "exists"),
@@ -2507,8 +2534,21 @@ int main(int argc, char **argv) {
             (foreign.clone(), REFUSED),
             (through(&foreign.join("file")), REFUSED),
             (missing.join("01234567"), REFUSED),
-            (missing, REFUSED),
+            (missing.clone(), REFUSED),
             (foreign.join("file/01234567"), REFUSED),
+            // Neither in the other spelling of the volume nor in other letters.
+            (data(&foreign), REFUSED),
+            (data(&missing), REFUSED),
+            (upper(&foreign), REFUSED),
+            (upper(&missing), REFUSED),
+            (kelvin(&foreign), REFUSED),
+            (kelvin(&missing), REFUSED),
+            // Others that start like an input, but not with 16 characters.
+            (near.clone(), REFUSED),
+            (
+                physical.join("0123456789abcdfzhijklmnpqrsvwxy0-near"),
+                REFUSED,
+            ),
             // It can't be read, but it can't be there in a real store either.
             (longer.clone(), "exists"),
             // Missing, as in a directory without others.
@@ -2565,7 +2605,7 @@ int main(int argc, char **argv) {
             .map(|n| physical.join(format!("{n:032}-package-with-a-name-1.0")))
             .collect();
         assert!(!whole_names_fit(&many, &write, physical));
-        // The calculation holds, as in the test of the other rules, and 850
+        // The calculation holds, as in the test of the other rules, and 750
         // inputs with names of a usual length fit.
         use crate::derivation::store::nix32;
         use sha2::{Digest, Sha256};
@@ -2574,12 +2614,14 @@ int main(int argc, char **argv) {
             let name = |n| physical.join(format!("{}-package-name-1.0", hash(n)));
             (0..count).map(name).collect()
         };
-        assert!(whole_names_fit(&usual(850), &write, physical));
+        assert!(whole_names_fit(&usual(750), &write, physical));
         let profile = store_profile(&usual(2000), &write, Some(physical), Compare::Names);
         let Check::TooLarge(real) = profile.check().unwrap() else {
             panic!("{} fits", profile.size)
         };
         println!("{}, really {real}", profile.size);
+        let most = (0..2000).take_while(|n| whole_names_fit(&usual(*n), &write, physical));
+        println!("{} usual inputs fit", most.count());
         assert!(real <= profile.size + (PROFILE_LIMIT - FITS), "{real}");
     }
 

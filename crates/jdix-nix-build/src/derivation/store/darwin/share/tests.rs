@@ -15,6 +15,7 @@ use std::sync::atomic::AtomicUsize;
 /// Changes the path `argv[1]` once it is there, or the file `argv[2]` in it, long after
 /// the build that started it has ended: it leaves the process group and closes its
 /// standard streams, so nobody finds it. It waits `argv[4]` ms before the change.
+/// With `ask`, it only prints the error number for each path, or 0 if that is there.
 const HAUNT: &str = r#"
 #include <dirent.h>
 #include <errno.h>
@@ -45,6 +46,10 @@ static int listed(const char *file, acl_tag_t tag, acl_perm_t perm) {
 int main(int argc, char **argv) {
   char file[2048], other[2048];
   struct stat found;
+  if (!strcmp(argv[1], "ask")) {
+    for (int i = 2; i < argc; i++) printf("%d ", lstat(argv[i], &found) ? errno : 0);
+    return 0;
+  }
   snprintf(file, sizeof file, "%s%s", argv[1], argv[2]);
   snprintf(other, sizeof other, "%s/more", argv[1]);
   const char *how = argv[3];
@@ -189,7 +194,7 @@ impl World {
         let name = format!("u{}", random_name(b"0123456789abcdefghij", 4).unwrap());
         let config = Config {
             store: Path::new("/tmp").join(&name),
-            state: Path::new("/private/var/tmp").join(format!("jdix-test-{name}")),
+            state: format!("{STATE}test-{name}").into(),
             share: true,
             age: AGE,
             size: SIZE,
@@ -211,7 +216,7 @@ impl World {
         let mut world = Self::new();
         world.config.store = fs::read_to_string(said).unwrap().into();
         let name = world.config.store.file_name().unwrap().to_str().unwrap();
-        world.config.state = Path::new("/private/var/tmp").join(format!("jdix-test-{name}"));
+        world.config.state = format!("{STATE}test-{name}").into();
         world.set(|_| ());
         world
     }
@@ -1335,6 +1340,90 @@ fn a_build_with_too_many_names_has_its_own_directory() {
         world.build(&path('2', "many"), list, &many).unwrap(),
         "own 503"
     );
+    world.assert_idle();
+}
+
+/// Not even whether an exact name is there: neither in the store directory nor in the
+/// records, whether the build shares or not and whether others run or not.
+#[test]
+fn no_build_learns_the_names_of_others() {
+    // What the rules are for. The tests have other names that they match, too.
+    assert!(STORE_DIR.starts_with("/tmp/u") && STORE_DIR.len() == STORE.len() - 1);
+    let _serial = serial();
+    let world = World::new();
+    let input = path('5', "foreign");
+    let inputs = [world.object(&input, |at| fs::write(at, "x").unwrap())];
+    let rsync = [world.object(&path('6', "rsync-3.5.0"), |at| fs::write(at, "x").unwrap())];
+    let other = path('1', "other");
+    let missing = path('4', "missing");
+    let [input, other_name, missing] = [&input, &other, &missing].map(|path| &path[STORE.len()..]);
+
+    let state = &world.config.state;
+    let physical = Path::new("/private/tmp").join(world.config.store.file_name().unwrap());
+    let volume = |path: &Path| Path::new("/System/Volumes/Data").join(&path.to_str().unwrap()[1..]);
+    let through = |path: &Path| PathBuf::from(&path.to_str().unwrap()["/private".len()..]);
+    // Where a name is while another build runs, and while none does.
+    let store = (physical.clone(), input, true, false);
+    let pool = (state.join("pool"), input, false, true);
+    let records = (state.join("records"), input, true, true);
+    let made = (state.join(MADE), other_name, true, true);
+    let builds = (state.join("builds"), other_name, true, false);
+    let places = [store, pool, records, made, builds];
+    let mut asked = Vec::new();
+    for (dir, name, _, _) in &places {
+        for dir in [dir.clone(), volume(dir), through(dir)] {
+            for name in [name, missing] {
+                asked.push(dir.join(name));
+                asked.push(dir.join(name.to_uppercase()));
+                asked.push(dir.join(name).join("below"));
+            }
+        }
+    }
+    let words: Vec<_> = asked.iter().map(|p| format!("'{}'", p.display())).collect();
+    let ask = format!("\"$haunt\" ask {} > \"$out\"", words.join(" "));
+    let refused = "1 ".repeat(asked.len());
+    let there = |others: bool| {
+        for (dir, name, with, without) in &places {
+            let found = dir.join(name).symlink_metadata().is_ok();
+            assert_eq!(found, if others { *with } else { *without }, "{dir:?}");
+            assert!(dir.join(missing).symlink_metadata().is_err());
+        }
+    };
+
+    let script = format!("{WAIT}printf x > \"$out\"");
+    std::thread::scope(|scope| {
+        let running = scope.spawn(|| world.build(&other, &script, &inputs));
+        wait_until(|| ready(&other));
+        there(true);
+        let shared = world.build(&path('2', "shared"), &ask, &[]);
+        let own = world.build(&path('3', "own"), &ask, &rsync);
+        world.set(|config| config.share = false);
+        let off = world.build(&path('7', "off"), &ask, &[]);
+        world.set(|_| ());
+        there(true);
+        go(&other);
+        running.join().unwrap().unwrap();
+        for answer in [shared, own, off] {
+            assert_eq!(answer.unwrap(), refused, "{asked:?}");
+        }
+    });
+    there(false);
+    let own = world.build(&path('3', "own"), &ask, &rsync);
+    world.set(|config| config.share = false);
+    let off = world.build(&path('7', "off"), &ask, &[]);
+    there(false);
+    for answer in [own, off] {
+        assert_eq!(answer.unwrap(), refused, "{asked:?}");
+    }
+    // Names beside its own inputs and short ones look missing (2), as programs look for
+    // files there, also in a private directory at the shared path.
+    let ask =
+        format!("{ask}; \"$haunt\" ask \"$tool.lock\" \"$NIX_STORE/package.json\" >> \"$out\"");
+    for rounds in [ROUNDS, 0] {
+        world.set(|config| config.rounds = rounds);
+        let answer = world.build(&path('8', "alone"), &ask, &[]).unwrap();
+        assert_eq!(answer, format!("{refused}2 2 "), "{asked:?}");
+    }
     world.assert_idle();
 }
 
