@@ -282,6 +282,12 @@ impl Registry {
         Ok(Self { store })
     }
 
+    /// The canonical store directory managed by this registry.
+    #[must_use]
+    pub fn store(&self) -> &Path {
+        &self.store
+    }
+
     /// Lease a verified identity before installation or use. A live lease
     /// for a still-missing object prevents a complete plan. If inventory
     /// evidence exists, the lease must match its signed identity. After

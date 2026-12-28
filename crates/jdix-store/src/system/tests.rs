@@ -39,6 +39,32 @@ fn opens_a_store_set_up_for_this_user() {
 }
 
 #[test]
+fn system_store_initializes_and_opens_its_registry_with_fresh_admission() {
+    let root = store_root();
+    let store = SystemStore::open_in(root.path()).unwrap();
+    assert_eq!(
+        store.open_registry().err().unwrap().kind(),
+        io::ErrorKind::NotFound
+    );
+    let registry = store.initialize_registry().unwrap();
+    assert_eq!(registry.store(), store.path().as_path());
+    let reopened = store.open_registry().unwrap();
+    assert_eq!(reopened.store(), store.path().as_path());
+
+    // If a Nix installation appears later, fresh admission fails closed.
+    let evidence = root.path().join("nix/receipt.json");
+    fs::write(&evidence, "").unwrap();
+    assert_eq!(
+        store.open_registry().err().unwrap().kind(),
+        io::ErrorKind::PermissionDenied
+    );
+    assert_eq!(
+        store.initialize_registry().err().unwrap().kind(),
+        io::ErrorKind::PermissionDenied
+    );
+}
+
+#[test]
 fn refuses_any_sign_of_a_nix_installation() {
     for evidence in [
         "nix/var/nix/db",
