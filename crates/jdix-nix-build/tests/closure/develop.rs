@@ -537,6 +537,10 @@ fn a_recorded_shell_fetches_an_uncached_input_then_restores_offline() {
         })
     };
     let (place, aside) = (dirs.store.join(base(TOOL)), dirs.store.join("aside"));
+    // macOS 15 moves a directory only if it is writable.
+    let mode = |path, mode| fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    let sealed = fs::metadata(&place).unwrap().permissions().mode();
+    mode(&place, 0o755);
     fs::rename(&place, &aside).unwrap();
     let (gone, refused) = restore_from(&receipt);
     match gone.err() {
@@ -555,6 +559,7 @@ fn a_recorded_shell_fetches_an_uncached_input_then_restores_offline() {
     assert!(refused.unwrap().starts_with(TOOL));
     fs::remove_file(&place).unwrap();
     fs::rename(&aside, &place).unwrap();
+    mode(&place, sealed);
     let mut less: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     let narinfos = less["inputs"]["narinfos"].as_object_mut().unwrap();
     narinfos.remove(&narinfo_key(TOOL)).unwrap();
