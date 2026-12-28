@@ -20,7 +20,7 @@ use crate::source::{
 use std::fs::File;
 use std::io::{self, BufWriter, Read, Write};
 use std::os::unix::fs::{FileExt, PermissionsExt};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::mpsc::{Receiver, SyncSender, channel, sync_channel};
 use std::thread::{self, JoinHandle};
 
@@ -94,6 +94,10 @@ impl Spool {
         let (Ok(root), Ok(dir)) = (root.canonicalize(), std::path::absolute(&self.dir)) else {
             return true;
         };
+        // Where `..` leads isn't known before what precedes it is made.
+        if dir.components().any(|part| part == Component::ParentDir) {
+            return true;
+        }
         dir.ancestors()
             .find_map(|dir| dir.canonicalize().ok())
             .is_none_or(|dir| dir.starts_with(root))

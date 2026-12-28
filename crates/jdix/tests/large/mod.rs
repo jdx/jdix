@@ -27,10 +27,17 @@ fn info_makes_the_cache_only_for_a_large_project() {
     // One in the project would be a part of what it shows.
     let inside = fx.flake.join("new-cache");
     let first = info(&fx, &inside).output().unwrap();
-    assert_success(&first);
-    assert!(!inside.exists());
-    let text = stderr(&first);
-    assert!(text.contains("would change the source"), "{text}");
+    let around = fx
+        .base
+        .join("missing/..")
+        .join(inside.strip_prefix(&fx.base).unwrap());
+    for out in [&first, &info(&fx, &around).output().unwrap()] {
+        assert_success(out);
+        assert!(!inside.exists());
+        assert_eq!(stdout(out), stdout(&first));
+        let text = stderr(out);
+        assert!(text.contains("would change the source"), "{text}");
+    }
 
     let out = info(&fx, &cache).output().unwrap();
     assert_success(&out);

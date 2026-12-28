@@ -1641,7 +1641,8 @@ fn an_archive_that_a_caller_gave_does_not_need_its_file() {
 #[test]
 fn a_large_project_is_saved_and_compared_like_a_small_one() {
     let project = Project::new();
-    let whole = (Installable::Package("whole"), SYSTEM, &b"test"[..]);
+    let whole = Installable::Package("whole");
+    let whole = (whole, SYSTEM, project.key(whole, SYSTEM).salt);
     let reuse = || resolve(&project, &project.snapshot(), whole).1;
     project.write("large", &"x".repeat(9 << 20));
     assert_eq!(reuse(), Reuse::Stored(Miss::Absent));
