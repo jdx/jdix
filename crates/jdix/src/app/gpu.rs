@@ -366,7 +366,8 @@ fn key(text: &str) -> String {
 
 /// Substitute the Mesa of `nixpkgs`. It is never built here: that takes
 /// hours, and starting a program should not.
-fn mesa(ctx: &Context, dir: &Path, source: &Source) -> Result<PathBuf> {
+/// The path of Mesa, and the root that has jdix's store.
+fn mesa(ctx: &Context, dir: &Path, source: &Source) -> Result<(PathBuf, PathBuf)> {
     // Without the overrides, which the lock already has.
     let mut session = ctx.session_for_lock()?;
     session.no_build = true;
@@ -421,7 +422,7 @@ fn mesa(ctx: &Context, dir: &Path, source: &Source) -> Result<PathBuf> {
         // store paths, recorded for the flake that `mesa` comes from.
         strict::check(ctx, &evaluation.flake, &evaluation.resolved)?;
     }
-    Ok(realised.path)
+    Ok((realised.path, session.root))
 }
 
 /// Say more about an input that the lock check refuses, and not how to lock the flake in
@@ -501,9 +502,9 @@ pub fn drivers(
         );
     }
     let dir = dirs::cache_from(ctx.config.cache_dir.as_deref())?.join("gpu");
-    let mesa = mesa(ctx, &dir, &source()?)?;
-    let libraries = glx_directory(&dir, &mesa)?;
-    let (variables, kept) = variables(&mesa, host, current)?;
+    let (mesa, root) = mesa(ctx, &dir, &source()?)?;
+    let libraries = glx_directory(&dir, &mesa, &root)?;
+    let (variables, kept) = variables(&mesa, &root, host, current)?;
     if !kept.is_empty() {
         ctx.warn(&format!(
             "--gpu leaves {} as it is; programs may not find Mesa",
@@ -518,23 +519,43 @@ pub fn drivers(
 
 /// Whether Mesa's `lib` leads to the libraries of the user's own system, as the links of
 /// nixpkgs' `buildFHSEnv` do. Also by way of another package.
-fn has_the_hosts_libraries(mesa: &Path) -> bool {
-    jdix_core::is_fhs_directory_link(mesa, "lib")
-        || mesa.join("lib").canonicalize().is_ok_and(|real| {
-            ["lib", "lib32", "lib64"].iter().any(|name| {
-                let host = Path::new("/usr").join(name).canonicalize();
-                host.is_ok_and(|host| real.starts_with(host))
-            })
-        })
+fn has_the_hosts_libraries(mesa: &Path, root: &Path) -> bool {
+    jdix_core::is_fhs_directory_link(mesa, "lib") || on_the_host(&mesa.join("lib"), root).is_some()
+}
+
+/// Where `path` leads if that is in the user's own `/usr`. `root` has jdix's store, which
+/// can be in `/usr` itself.
+fn on_the_host(path: &Path, root: &Path) -> Option<PathBuf> {
+    let real = path.canonicalize().ok()?;
+    let below = |dir: &Path| dir.canonicalize().is_ok_and(|dir| real.starts_with(dir));
+    let host = !below(root)
+        && !below(Path::new("/nix/store"))
+        && ["", "lib", "lib32", "lib64"]
+            .iter()
+            .any(|name| below(&Path::new("/usr").join(name)));
+    host.then_some(real)
+}
+
+/// Refuse a part of Mesa that is a link to the user's own system.
+fn check_own(path: &Path, root: &Path) -> Result<()> {
+    match on_the_host(path, root) {
+        Some(real) => Err(Error::msg(format!(
+            "--gpu cannot use this Mesa: '{}' leads to '{}', which is not the package's",
+            path.display(),
+            real.display()
+        ))),
+        None => Ok(()),
+    }
 }
 
 /// A directory with a link to Mesa's GLX library and nothing else, because
 /// every program searches `LD_LIBRARY_PATH` first for every library.
-fn glx_directory(dir: &Path, mesa: &Path) -> Result<Option<PathBuf>> {
+fn glx_directory(dir: &Path, mesa: &Path, root: &Path) -> Result<Option<PathBuf>> {
     let library = mesa.join("lib").join(GLX_LIBRARY);
-    if has_the_hosts_libraries(mesa) || !library.exists() {
+    if has_the_hosts_libraries(mesa, root) || !library.exists() {
         return Ok(None);
     }
+    check_own(&library, root)?;
     let dir = dir.join(format!("glx-{}", key(&library.display().to_string())));
     if dir.as_os_str().as_encoded_bytes().contains(&b':') {
         return Err(Error::msg(format!(
@@ -582,12 +603,13 @@ type Variables = Vec<(&'static str, OsString)>;
 /// than its, and go on to the next.
 fn variables(
     mesa: &Path,
+    root: &Path,
     host: &Path,
     current: impl Fn(&str) -> Option<OsString>,
 ) -> Result<(Variables, Vec<&'static str>)> {
     let mut egl = json_files(&mesa.join("share/glvnd/egl_vendor.d"));
     // With `lib` a link to `/usr/lib`, the drivers would be the host's.
-    if egl.is_empty() || has_the_hosts_libraries(mesa) {
+    if egl.is_empty() || has_the_hosts_libraries(mesa, root) {
         return Err(Error::msg(format!(
             "--gpu found no EGL driver in {}",
             mesa.display()
@@ -596,12 +618,16 @@ fn variables(
     for dir in ["etc/glvnd/egl_vendor.d", "usr/share/glvnd/egl_vendor.d"] {
         egl.extend(json_files(&host.join(dir)));
     }
-    let libraries = |name: &str| -> Vec<PathBuf> {
-        let own = Some(mesa.join("lib").join(name)).filter(|dir| dir.is_dir());
-        own.into_iter()
-            .flat_map(|own| [Some(own), host_libraries(host, name)])
+    let libraries = |name: &str| -> Result<Vec<PathBuf>> {
+        let own = mesa.join("lib").join(name);
+        if !own.is_dir() {
+            return Ok(Vec::new());
+        }
+        check_own(&own, root)?;
+        Ok([Some(own), host_libraries(host, name)]
+            .into_iter()
             .flatten()
-            .collect()
+            .collect())
     };
     // Newer releases load every driver from libgallium by its own path.
     let gallium = fs::read_dir(mesa.join("lib"))?.flatten().any(|entry| {
@@ -613,13 +639,13 @@ fn variables(
     let dri = if gallium {
         Vec::new()
     } else {
-        libraries("dri")
+        libraries("dri")?
     };
     let mut set = Vec::new();
     let mut kept = Vec::new();
     for (name, instead, paths) in [
         (EGL, &["__EGL_VENDOR_LIBRARY_DIRS"][..], egl),
-        (GBM, &[], libraries("gbm")),
+        (GBM, &[], libraries("gbm")?),
         // The loader adds these to the host's drivers, unless one of the
         // others replaces the whole list.
         (
@@ -675,7 +701,7 @@ mod tests {
         host: &Path,
         current: &[(&str, &str)],
     ) -> (Vec<(&'static str, String)>, Vec<&'static str>) {
-        let (set, kept) = variables(mesa, host, |name| {
+        let (set, kept) = variables(mesa, mesa, host, |name| {
             let found = current.iter().find(|(set, _)| *set == name);
             found.map(|(_, value)| OsString::from(value))
         })
@@ -760,7 +786,7 @@ mod tests {
     fn a_mesa_without_drivers_is_an_error() {
         let mesa = tree(&["lib/libother.so"]);
         let host = tree(&[]);
-        assert!(variables(mesa.path(), host.path(), |_| None).is_err());
+        assert!(variables(mesa.path(), mesa.path(), host.path(), |_| None).is_err());
     }
 
     #[test]
@@ -771,8 +797,11 @@ mod tests {
             std::os::unix::fs::symlink(lib, mesa.path().join("lib")).unwrap();
             std::os::unix::fs::symlink(lib64, mesa.path().join("lib64")).unwrap();
             let host = tree(&[]);
-            assert!(variables(mesa.path(), host.path(), |_| None).is_err());
-            assert_eq!(glx_directory(host.path(), mesa.path()).unwrap(), None);
+            assert!(variables(mesa.path(), mesa.path(), host.path(), |_| None).is_err());
+            assert_eq!(
+                glx_directory(host.path(), mesa.path(), mesa.path()).unwrap(),
+                None
+            );
         }
         // By way of another package.
         let other = tree(&[]);
@@ -780,8 +809,38 @@ mod tests {
         let mesa = tree(&MESA[..1]);
         std::os::unix::fs::symlink(other.path().join("lib"), mesa.path().join("lib")).unwrap();
         let host = tree(&[]);
-        assert!(variables(mesa.path(), host.path(), |_| None).is_err());
-        assert_eq!(glx_directory(host.path(), mesa.path()).unwrap(), None);
+        assert!(variables(mesa.path(), mesa.path(), host.path(), |_| None).is_err());
+        assert_eq!(
+            glx_directory(host.path(), mesa.path(), mesa.path()).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn a_part_that_leads_to_the_host_is_refused() {
+        let host = tree(&[]);
+        let fails = |mesa: &Path, name: &str| {
+            let error = variables(mesa, mesa, host.path(), |_| None).unwrap_err();
+            let says = format!("/lib/{name}' leads to '/usr");
+            assert!(error.to_string().contains(&says), "{error}");
+        };
+        let glx = [&MESA[..1], &["lib/libgallium-1.so"]].concat();
+        for name in ["gbm", "dri"] {
+            let mesa = tree(&[MESA[0], "lib/libother.so"]);
+            std::os::unix::fs::symlink("/usr/lib", mesa.path().join("lib").join(name)).unwrap();
+            fails(mesa.path(), name);
+        }
+        // Mesa doesn't load anything from an old `dri` next to libgallium.
+        let mesa = tree(&glx);
+        std::os::unix::fs::symlink("/usr/lib", mesa.path().join("lib/dri")).unwrap();
+        assert!(variables(mesa.path(), mesa.path(), host.path(), |_| None).is_ok());
+
+        let mesa = tree(&glx);
+        std::os::unix::fs::symlink("/usr/bin/env", mesa.path().join("lib").join(GLX_LIBRARY))
+            .unwrap();
+        let cache = tree(&[]);
+        assert!(glx_directory(cache.path(), mesa.path(), mesa.path()).is_err());
+        assert_eq!(fs::read_dir(cache.path()).unwrap().count(), 0);
     }
 
     #[test]
@@ -789,7 +848,9 @@ mod tests {
         let mesa = tree(MESA);
         let cache = tree(&[]);
         for _ in 0..2 {
-            let dir = glx_directory(cache.path(), mesa.path()).unwrap().unwrap();
+            let dir = glx_directory(cache.path(), mesa.path(), mesa.path())
+                .unwrap()
+                .unwrap();
             let names: Vec<_> = fs::read_dir(&dir)
                 .unwrap()
                 .map(|entry| entry.unwrap().file_name())
@@ -801,7 +862,10 @@ mod tests {
             );
         }
         let bare = tree(&["lib/libother.so"]);
-        assert_eq!(glx_directory(cache.path(), bare.path()).unwrap(), None);
+        assert_eq!(
+            glx_directory(cache.path(), bare.path(), bare.path()).unwrap(),
+            None
+        );
 
         let drivers = Drivers {
             variables: Vec::new(),
