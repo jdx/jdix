@@ -868,12 +868,14 @@ impl TracedResolution {
         self.imported
     }
 
-    // Whether a locked input could not be had. The result does not depend on
-    // it, but a later evaluation could have it and refuse its contents.
+    // Whether [LocalFlake::accept_separate_inputs] was needed. A saved result
+    // could not say so.
     pub(crate) fn separate(&self) -> bool {
         self.separate
     }
 
+    // Whether a locked input could not be had. The result does not depend on
+    // it, but a later evaluation could have it and refuse its contents.
     pub(crate) fn incomplete(&self) -> bool {
         self.incomplete
     }
