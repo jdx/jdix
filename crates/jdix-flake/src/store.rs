@@ -2130,22 +2130,11 @@ mod tests {
     }
 
     fn test_session(root: &Path, cache_dir: &Path, policy: AutoGcPolicy) -> realise::Session {
-        realise::Session::new(
-            crate::Settings {
-                root: root.to_path_buf(),
-                cache_dir: cache_dir.to_path_buf(),
-                substituters: Vec::new(),
-                trusted_public_keys: Vec::new(),
-                offline: true,
-                connect_timeout: 0,
-                system: None,
-                warn_dirty: false,
-                proxy: None,
-                home: None,
-                cores: None,
-                access_tokens: Vec::new(),
-                auto_gc: policy,
-            },
+        let mut settings = crate::Settings::new(root.to_path_buf(), cache_dir.to_path_buf());
+        settings.offline = true;
+        settings.auto_gc = policy;
+        realise::test_session(
+            settings,
             Box::new(crate::Quiet),
             Box::new(crate::TrustNothing),
         )

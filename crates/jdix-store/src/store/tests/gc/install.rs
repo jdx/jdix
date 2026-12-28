@@ -564,3 +564,335 @@ fn dependency_has_its_proof_before_the_next_transport_call() {
     drop(install);
     assert_eq!(registry.objects(&root.client).unwrap().len(), 2);
 }
+
+#[test]
+fn system_store_registry_installs_and_reclaims_verbatim_objects() {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            crate::system::TEST_SYSTEM_STORE.with(|slot| *slot.borrow_mut() = None);
+        }
+    }
+
+    // A NAR containing an absolute /nix/store symlink that only the verbatim
+    // layout allows (a regular private store rejects it).
+    let link_nar = nar(&[
+        "(",
+        "type",
+        "directory",
+        "entry",
+        "(",
+        "name",
+        "bin",
+        "node",
+        "(",
+        "type",
+        "symlink",
+        "target",
+        "/nix/store/00000000000000000000000000000000-external/bin",
+        ")",
+        ")",
+        ")",
+    ]);
+    let cache = Cache::new(&link_nar, &link_nar);
+
+    // Fail-closed: a regular non-system store still refuses the absolute link.
+    let regular_tmp = tempfile::tempdir().unwrap();
+    let regular_store = regular_tmp.path().join("store");
+    let regular_registry = Registry::initialize(&regular_store).unwrap();
+    assert_eq!(regular_registry.store(), regular_store.as_path());
+    assert!(
+        regular_registry
+            .install(&cache.client, ROOT, |key| Ok(cache.fetch(key)))
+            .is_err()
+    );
+    assert!(
+        regular_registry
+            .install_concurrent(&cache.client, ROOT, 4, |key| Ok(cache.fetch(key)))
+            .is_err()
+    );
+
+    // On the system store, both sequential and concurrent Registry installs
+    // use the verbatim layout, record signed proofs, and allow GC reclamation.
+    for concurrent in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let store = temp.path().join("store");
+        fs::DirBuilder::new().mode(0o700).create(&store).unwrap();
+        let store = std::path::absolute(&store).unwrap();
+        let _reset = Reset;
+        crate::system::TEST_SYSTEM_STORE.with(|slot| *slot.borrow_mut() = Some(store.clone()));
+
+        let registry = Registry::initialize(&store).unwrap();
+        assert_eq!(registry.store(), store.as_path());
+        let installed = if concurrent {
+            registry
+                .install_concurrent(&cache.client, ROOT, 4, |key| Ok(cache.fetch(key)))
+                .unwrap()
+        } else {
+            registry
+                .install(&cache.client, ROOT, |key| Ok(cache.fetch(key)))
+                .unwrap()
+        };
+        assert_eq!(installed.objects().len(), 1);
+        drop(installed);
+
+        let objects = registry.objects(&cache.client).unwrap();
+        assert_eq!(objects, [identity(&cache)]);
+
+        // Reclaim verifies the verbatim object and removes it once past grace.
+        let first = registry
+            .reclaim(&cache.client, 100, 10, 10, || Ok(vec![]))
+            .unwrap();
+        assert_eq!(first.objects, 0);
+        let second = registry
+            .reclaim(&cache.client, 111, 10, 10, || Ok(vec![]))
+            .unwrap();
+        assert_eq!(second.objects, 1);
+        assert!(registry.objects(&cache.client).unwrap().is_empty());
+    }
+}
+
+#[test]
+fn system_store_registry_rejects_signed_proof_omitting_local_references() {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            crate::system::TEST_SYSTEM_STORE.with(|slot| *slot.borrow_mut() = None);
+        }
+    }
+
+    let bytes = nar(&["(", "type", "regular", "contents", "data", ")"]);
+    let dep_cache = Cache::signed(DEP, "", &bytes, &bytes);
+    let dep_object = dep_cache
+        .client
+        .resolve(DEP, |key| Ok(dep_cache.fetch(key)))
+        .unwrap()
+        .remove(0);
+
+    // Same bytes at ROOT: signed cache omits DEP, while matching cache keeps DEP.
+    let omitting_cache = Cache::signed(ROOT, "", &bytes, &bytes);
+    let matching_cache = Cache::signed(ROOT, DEP, &bytes, &bytes);
+    let root_nar_hash = omitting_cache
+        .client
+        .resolve(ROOT, |key| Ok(omitting_cache.fetch(key)))
+        .unwrap()
+        .remove(0)
+        .nar_hash;
+
+    for concurrent in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let store = temp.path().join("store");
+        fs::DirBuilder::new().mode(0o700).create(&store).unwrap();
+        let store = std::path::absolute(&store).unwrap();
+        let _reset = Reset;
+        crate::system::TEST_SYSTEM_STORE.with(|slot| *slot.borrow_mut() = Some(store.clone()));
+
+        let registry = Registry::initialize(&store).unwrap();
+
+        // Install DEP via the registry so it is a signed object in the store.
+        drop(
+            registry
+                .install(&dep_cache.client, DEP, |key| Ok(dep_cache.fetch(key)))
+                .unwrap(),
+        );
+
+        // Import ROOT as a local build output with local reference R_local = {DEP}.
+        crate::store::import_verbatim(
+            &store,
+            || Ok(()),
+            ROOT,
+            (bytes.len() as u64, &root_nar_hash),
+            &[DEP.to_owned()],
+            &bytes[..],
+        )
+        .unwrap();
+
+        // Installing ROOT with a signed proof whose references omit DEP must fail
+        // closed rather than replacing the local record's retention edges.
+        let result = if concurrent {
+            registry.install_concurrent(&omitting_cache.client, ROOT, 4, |key| {
+                Ok(omitting_cache.fetch(key))
+            })
+        } else {
+            registry.install(&omitting_cache.client, ROOT, |key| {
+                Ok(omitting_cache.fetch(key))
+            })
+        };
+        let err = result.err().expect("conflicting signed proof must fail");
+        assert!(
+            err.to_string()
+                .contains("conflicting local inventory metadata"),
+            "{err}"
+        );
+
+        // With ROOT rooted by the build owner, GC must keep DEP as well.
+        let root_ref = Root {
+            kind: RootKind::Receipt,
+            store_path: ROOT,
+            nar_hash: &root_nar_hash,
+        };
+        for now in [100, 200] {
+            let reclaimed = registry
+                .reclaim(&dep_cache.client, now, 10, 10, || Ok(vec![root_ref]))
+                .unwrap();
+            assert_eq!(reclaimed.objects, 0);
+        }
+        assert!(store.join(DEP.strip_prefix(PREFIX).unwrap()).exists());
+        assert_eq!(registry.objects(&dep_cache.client).unwrap().len(), 2);
+
+        // A signed proof with the exact same references (including DEP) succeeds,
+        // and GC still retains DEP when ROOT is rooted.
+        let fetch_matching = |key: &str| {
+            Ok(if key.starts_with('1') {
+                dep_cache.fetch(key)
+            } else {
+                matching_cache.fetch(key)
+            })
+        };
+        let installed = if concurrent {
+            registry
+                .install_concurrent(&matching_cache.client, ROOT, 4, fetch_matching)
+                .unwrap()
+        } else {
+            registry
+                .install(&matching_cache.client, ROOT, fetch_matching)
+                .unwrap()
+        };
+        drop(installed);
+        assert_eq!(dep_object.store_path, DEP);
+        for now in [300, 400] {
+            let reclaimed = registry
+                .reclaim(&matching_cache.client, now, 10, 10, || Ok(vec![root_ref]))
+                .unwrap();
+            assert_eq!(reclaimed.objects, 0);
+        }
+        assert!(store.join(DEP.strip_prefix(PREFIX).unwrap()).exists());
+    }
+}
+
+#[test]
+fn system_store_import_nar_rejects_extra_references_omitted_by_existing_signed_proof() {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            crate::system::TEST_SYSTEM_STORE.with(|slot| *slot.borrow_mut() = None);
+        }
+    }
+
+    let bytes = nar(&["(", "type", "regular", "contents", "data", ")"]);
+    let dep_cache = Cache::signed(DEP, "", &bytes, &bytes);
+    let root_no_refs = Cache::signed(ROOT, "", &bytes, &bytes);
+    let root_nar_hash = root_no_refs
+        .client
+        .resolve(ROOT, |key| Ok(root_no_refs.fetch(key)))
+        .unwrap()
+        .remove(0)
+        .nar_hash;
+
+    let temp = tempfile::tempdir().unwrap();
+    let store = temp.path().join("store");
+    fs::DirBuilder::new().mode(0o700).create(&store).unwrap();
+    let store = std::path::absolute(&store).unwrap();
+    let _reset = Reset;
+    crate::system::TEST_SYSTEM_STORE.with(|slot| *slot.borrow_mut() = Some(store.clone()));
+
+    let registry = Registry::initialize(&store).unwrap();
+
+    // Install DEP and ROOT first via the registry, where ROOT's signed proof
+    // has no references (R_signed = {}).
+    drop(
+        registry
+            .install(&dep_cache.client, DEP, |key| Ok(dep_cache.fetch(key)))
+            .unwrap(),
+    );
+    drop(
+        registry
+            .install(
+                &root_no_refs.client,
+                ROOT,
+                |key| Ok(root_no_refs.fetch(key)),
+            )
+            .unwrap(),
+    );
+
+    // Importing the same path + matching NAR size/hash with an extra reference
+    // DEP not covered by the existing signed proof must fail closed rather than
+    // silently dropping DEP from GC retention.
+    let err = crate::store::import_verbatim(
+        &store,
+        || Ok(()),
+        ROOT,
+        (bytes.len() as u64, &root_nar_hash),
+        &[DEP.to_owned()],
+        &bytes[..],
+    )
+    .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{err}");
+    assert!(
+        err.to_string()
+            .contains("conflicting signed inventory metadata"),
+        "{err}"
+    );
+
+    // Importing with references already covered by the signed proof (here none)
+    // succeeds cleanly.
+    crate::store::import_verbatim(
+        &store,
+        || Ok(()),
+        ROOT,
+        (bytes.len() as u64, &root_nar_hash),
+        &[],
+        &bytes[..],
+    )
+    .unwrap();
+
+    // Finding 1 (atomic pre-publication check): after ROOT is reclaimed, its
+    // signed proof survives while the name is vacant. Importing matching bytes
+    // with extra reference DEP must fail BEFORE publishing the tree.
+    assert_eq!(
+        registry
+            .reclaim(&root_no_refs.client, 100, 0, 10, || Ok(vec![]))
+            .unwrap()
+            .objects,
+        2
+    );
+    let root_entry = store.join(ROOT.strip_prefix(PREFIX).unwrap());
+    assert!(!root_entry.exists());
+    let err = crate::store::import_verbatim(
+        &store,
+        || Ok(()),
+        ROOT,
+        (bytes.len() as u64, &root_nar_hash),
+        &[DEP.to_owned()],
+        &bytes[..],
+    )
+    .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{err}");
+    assert!(
+        !root_entry.exists(),
+        "rejected import must not publish tree before checking references"
+    );
+
+    // Finding 2 (interrupted reclaim journal): with an active reclaim-v1
+    // journal, importing DIFFERENT bytes at the vacant name with declared
+    // references must fail closed (WouldBlock) before publishing rather than
+    // silently dropping the replacement's local references.
+    let journal = store.join(".mise-pkg-roots-v1").join("reclaim-v1");
+    fs::DirBuilder::new().mode(0o700).create(&journal).unwrap();
+    let other_bytes = nar(&["(", "type", "regular", "contents", "different", ")"]);
+    let other_hash = nix_hash(&Sha256::digest(&other_bytes).into());
+    let err = crate::store::import_verbatim(
+        &store,
+        || Ok(()),
+        ROOT,
+        (other_bytes.len() as u64, &other_hash),
+        &[DEP.to_owned()],
+        &other_bytes[..],
+    )
+    .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::WouldBlock, "{err}");
+    assert!(
+        !root_entry.exists(),
+        "blocked import during active reclaim journal must not publish tree"
+    );
+}

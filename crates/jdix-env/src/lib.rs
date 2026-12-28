@@ -7,6 +7,8 @@
 //! Activation itself never runs a command or changes the process environment.
 
 mod devshell;
+#[cfg(unix)]
+pub mod gpu;
 mod outputs;
 #[cfg(unix)]
 mod pkgconfig;

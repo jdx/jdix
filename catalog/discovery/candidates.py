@@ -8,7 +8,7 @@ import re
 import subprocess
 
 from catalog.discovery.capture import Capture, Missing, decode, digest, read
-from catalog.discovery.discover import HYDRA, NIXPKGS, STORE, cache_record, require, validate_shape
+from catalog.discovery.discover import HYDRA, NIXPKGS, STORE, SYSTEMS, cache_record, require, validate_shape
 from catalog.discovery.release import package_hint, packages, release_inputs, store_paths
 from catalog.rows import resolution
 
@@ -185,7 +185,7 @@ def export(dest, source, inputs, hints, excluded, rows, objects):
     summary = dict(
         attributes=len(hints) + len(excluded), eligible=len(hints),
         eligible_rows=len(rows), signed_rows=sum(complete.values()), signed_tools=len(complete),
-        signed_both=sum(count == 2 for count in complete.values()), signed_objects=len(objects),
+        signed_both=sum(count == len(SYSTEMS) for count in complete.values()), signed_objects=len(objects),
         stages=Counter(row["stage"] for row in rows),
         stops=Counter(row["stage"] + "/" + row["reason"] for row in rows if "reason" in row),
         signed_comparison={name: len(paths) for name, paths in compare.items()},

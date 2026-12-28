@@ -310,6 +310,82 @@ pub struct FlakeClosure {
 }
 
 impl FlakeClosure {
+    /// Construct a [FlakeClosure] with empty optional maps and sets.
+    #[must_use]
+    pub fn new(
+        attribute: impl Into<String>,
+        drv_path: impl Into<String>,
+        derivations: BTreeMap<String, ClosureDerivation>,
+    ) -> Self {
+        Self {
+            attribute: attribute.into(),
+            drv_path: drv_path.into(),
+            output_name: None,
+            derivations,
+            sources: BTreeSet::new(),
+            generated_sources: BTreeMap::new(),
+            generated_texts: BTreeMap::new(),
+            generated_text_references: BTreeMap::new(),
+            source_derivations: BTreeMap::new(),
+            imported_outputs: BTreeMap::new(),
+        }
+    }
+
+    /// Set [Self::output_name].
+    #[must_use]
+    pub fn with_output_name(mut self, output_name: Option<String>) -> Self {
+        self.output_name = output_name;
+        self
+    }
+
+    /// Set [Self::sources].
+    #[must_use]
+    pub fn with_sources(mut self, sources: BTreeSet<String>) -> Self {
+        self.sources = sources;
+        self
+    }
+
+    /// Set [Self::generated_sources].
+    #[must_use]
+    pub fn with_generated_sources(mut self, generated_sources: BTreeMap<String, Vec<u8>>) -> Self {
+        self.generated_sources = generated_sources;
+        self
+    }
+
+    /// Set [Self::generated_texts].
+    #[must_use]
+    pub fn with_generated_texts(
+        mut self,
+        generated_texts: BTreeMap<String, GeneratedText>,
+    ) -> Self {
+        self.generated_texts = generated_texts;
+        self
+    }
+
+    /// Set [Self::generated_text_references].
+    #[must_use]
+    pub fn with_generated_text_references(
+        mut self,
+        generated_text_references: BTreeMap<String, BTreeSet<String>>,
+    ) -> Self {
+        self.generated_text_references = generated_text_references;
+        self
+    }
+
+    /// Set [Self::source_derivations].
+    #[must_use]
+    pub fn with_source_derivations(mut self, source_derivations: BTreeMap<String, String>) -> Self {
+        self.source_derivations = source_derivations;
+        self
+    }
+
+    /// Set [Self::imported_outputs].
+    #[must_use]
+    pub fn with_imported_outputs(mut self, imported_outputs: BTreeMap<String, String>) -> Self {
+        self.imported_outputs = imported_outputs;
+        self
+    }
+
     /// The package's own output paths.
     pub fn outputs(&self) -> &BTreeMap<String, String> {
         &self.derivations[&self.drv_path].outputs

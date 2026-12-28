@@ -24,6 +24,11 @@ pub use auto::{
 };
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+mod fs;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use fs::{FilesystemSupport, filesystem_support};
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod registry;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use registry::{

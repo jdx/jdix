@@ -209,26 +209,13 @@ impl Setup {
         let root = base.join("root");
         crate::fs::private_dir(&root).unwrap();
         let log = Log::default();
-        let session = Session::new(
-            Settings {
-                root,
-                cache_dir: base.join("cache"),
-                substituters: vec!["file:///configured".into()],
-                trusted_public_keys: Vec::new(),
-                offline: true,
-                connect_timeout: 0,
-                system: None,
-                warn_dirty: true,
-                proxy: None,
-                home: None,
-                cores: None,
-                access_tokens: Vec::new(),
-                auto_gc: crate::store::AutoGcPolicy::default(),
-            },
-            Box::new(log.clone()),
-            Box::new(log.clone()),
-        )
-        .unwrap();
+        let mut settings = Settings::new(root, base.join("cache"));
+        settings.substituters = vec!["file:///configured".into()];
+        settings.offline = true;
+        settings.warn_dirty = true;
+        let session =
+            crate::realise::test_session(settings, Box::new(log.clone()), Box::new(log.clone()))
+                .unwrap();
         Self {
             _dir: dir,
             base,
