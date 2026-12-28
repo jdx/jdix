@@ -238,12 +238,12 @@ fn a_command_repairs_the_lock_of_an_input_of_an_input() {
     // An input that no longer follows another one.
     project.write(&input("app", "app"), "app");
     project.lock();
-    let lost = |nodes: &mut Value| {
-        nodes["other"] =
-            json!({"locked": nodes["x"]["locked"], "original": nodes["x"]["original"]});
+    let lost = |nodes: &mut Value, source: &str| {
+        let source = &nodes[source];
+        nodes["other"] = json!({"locked": source["locked"], "original": source["original"]});
         nodes["dep"]["inputs"]["x"] = json!("other");
     };
-    project.edit(lost);
+    project.edit(|nodes| lost(nodes, "x"));
     let says = r#"input "app/dep/x" does not match its lock declaration: the flake.nix of "app" has follows "app/x", but flake.lock has "HOST/b.tar.gz""#;
     project.repaired(says, "update app", "b");
 
@@ -261,7 +261,7 @@ fn a_command_repairs_the_lock_of_an_input_of_an_input() {
     // The update keeps what the flakes above override: `top` gives `a` to `app`.
     project.write(&input("top", "top"), "top");
     project.lock();
-    project.edit(lost);
+    project.edit(|nodes| lost(nodes, "mid"));
     project.repaired(
         r#"the flake.nix of "top/app" has follows "top/app/x""#,
         "update top/app",

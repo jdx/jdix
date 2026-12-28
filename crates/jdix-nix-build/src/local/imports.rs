@@ -190,7 +190,7 @@ impl LocalFlake {
                         realizer: Some(&realizer),
                         ..self.source_options()
                     },
-                    self.accept_replaced,
+                    self.accepted(),
                 )
                 .map_err(|err| match err {
                     BuildError::Eval(err) => BuildError::Eval(self.explain(&trace, err)),
@@ -223,7 +223,7 @@ impl LocalFlake {
                     realizer: Some(&realizer),
                     ..self.source_options()
                 },
-                self.accept_replaced,
+                self.accepted(),
                 |err| self.explain(trace, err),
             )
         })
@@ -344,7 +344,7 @@ impl LocalFlake {
                     fetcher,
                     ..self.source_options()
                 },
-                self.accept_replaced,
+                self.accepted(),
                 |err| err,
             );
         }
@@ -391,7 +391,8 @@ impl LocalFlake {
                     root,
                     &self.flake_dir,
                     AvailableInputs::new(sources, inputs.unavailable())
-                        .accept_replaced(self.accept_replaced),
+                        .accept_replaced(self.accept_replaced)
+                        .accept_separate(self.separate.as_deref()),
                     system,
                     installable,
                     SourceOptions {

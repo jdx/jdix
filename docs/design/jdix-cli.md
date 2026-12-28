@@ -948,6 +948,13 @@ jdix flake update [input...] [--flake <flake-ref>]
   project covers whatever it contains, so it covers another locked source too, but the
   warning still appears. With `strict-trust`, a yes is to the exact code, so code from
   another source asks again.
+- A flake below the root can have an input of its dependency follow another one, while the
+  lock has a pin there. Overriding the dependency leaves one in Nix 2.36.0 and jdix. Like
+  Nix, commands use the pin, and they print one warning with the `jdix update` command that
+  locks the `follows`. This needs a complete pin whose `original` is what the dependency
+  itself declares. If the dependency can't be read, or the root's `flake.nix` has the
+  `follows`, the lock is refused. Only the declarations of the inputs show such a pin, so
+  the evaluation is never saved. The library refuses it until its caller accepts it.
 - A dirty Git tree prints the dirty warning first.
 - The flake directory is locked (`flock`) from reading `flake.lock` to replacing it. The
   new file is written to a temporary file, synced and renamed over the old one, keeping its

@@ -1,5 +1,6 @@
 //! Locked inputs without a verified archive.
 use super::*;
+use jdix_nix_eval::locked_inputs::SeparateInputs;
 use jdix_nix_eval::verified::{
     AvailableInputs, FetchedArchive, LockedFetch, LockedFetcher, SourceOptions,
     resolve_installable_with_available,
@@ -879,4 +880,111 @@ fn an_input_below_a_missing_flake_keeps_its_hash_too() {
     assert!(err.contains("narHash mismatch"), "{err}");
     same["nodes"]["child"]["locked"]["narHash"] = json!(data.lib.hash);
     assert_eq!(names(&run(&same).unwrap()), [REV]);
+}
+
+/// `mid` has the `lib` of `parent` follow its own, but the lock pins one.
+#[test]
+fn a_separate_pin_needs_the_declaration_of_the_flake_that_has_the_input() {
+    let named = |name: &str| {
+        archive(&[(
+            "flake.nix",
+            &*format!("{{ outputs = _: {{ name = \"{name}\"; }}; }}"),
+        )])
+    };
+    let [old, new] = ["old", "new"].map(named);
+    let parent = archive(&[(
+        "flake.nix",
+        r#"{ inputs.lib.url = "github:example/old"; outputs = { self, lib }: { inherit (lib) name; }; }"#,
+    )]);
+    let mid = archive(&[(
+        "flake.nix",
+        r#"{
+          inputs.lib.url = "github:example/new";
+          inputs.parent = { url = "github:example/parent"; inputs.lib.follows = "lib"; };
+          outputs = { self, lib, parent }: { inherit lib parent; };
+        }"#,
+    )]);
+    let with = |mut node: Value, inputs: Value| {
+        node["inputs"] = inputs;
+        node
+    };
+    let lock = lock(
+        json!({
+            "old": github("old", &old.hash),
+            "new": github("new", &new.hash),
+            "parent": with(github("parent", &parent.hash), json!({ "lib": "old" })),
+            "mid": with(github("mid", &mid.hash), json!({ "lib": "new", "parent": "parent" })),
+        }),
+        json!({ "mid": "mid" }),
+    );
+    let all = [
+        ("old", &old),
+        ("new", &new),
+        ("parent", &parent),
+        ("mid", &mid),
+    ];
+    // What evaluation of `name` returns without one of the inputs, and what it lists.
+    let run = |name: &str, missing: &[&str], accept: bool| {
+        let flake = format!(
+            r#"{{ inputs.mid.url = "github:example/mid"; outputs = {{ self, mid }}: {{
+              packages.x86_64-linux.default = derivation {{
+                name = {name}; system = "x86_64-linux"; builder = "/never";
+              }}; }}; }}"#
+        );
+        let root = archive(&[("flake.nix", &flake), ("flake.lock", &lock)]);
+        let root = LargeSource::verify(&root.nar, &root.hash).unwrap();
+        let there = all.iter().filter(|(label, _)| !missing.contains(label));
+        let verified: Vec<_> = there
+            .map(|(label, a)| (*label, LargeSource::verify(&a.nar, &a.hash).unwrap()))
+            .collect();
+        let inputs = verified.iter().map(|(l, s)| (l.to_string(), s)).collect();
+        let gone = missing.iter();
+        let gone = gone.map(|label| (label.to_string(), "host is gone".into()));
+        let gone = gone.collect();
+        let found = SeparateInputs::default();
+        let inputs = AvailableInputs::new(&inputs, &gone).accept_separate(accept.then_some(&found));
+        let result = resolve_installable_with_available(
+            &lock,
+            &root,
+            "",
+            inputs,
+            SYSTEM,
+            Installable::Package("default"),
+            SourceOptions::default(),
+        );
+        let result = result.map(|found| found.closure.drv_path);
+        let lines: Vec<_> = found.list().iter().map(|input| input.to_string()).collect();
+        (result, lines)
+    };
+    let rev = REV;
+    let line = format!(
+        "input 'mid/parent/lib' is locked to 'github:example/old/{rev}', but the flake.nix of 'mid' has it follow 'mid/lib'"
+    );
+    let refused = |result: Result<String, Error>| {
+        let text = result.unwrap_err().to_string();
+        let says = "the flake.nix of \"mid\" has follows \"mid/lib\", but flake.lock has \"github:example/old\"";
+        assert!(text.contains(says), "{text}");
+    };
+
+    let (result, lines) = run("mid.parent.name", &[], true);
+    assert!(result.unwrap().ends_with("-old.drv"));
+    assert_eq!(lines, std::slice::from_ref(&line));
+    let (result, lines) = run("mid.parent.name", &[], false);
+    refused(result);
+    assert!(lines.is_empty());
+
+    // Also if the evaluation fails, or never needs the pin.
+    let (result, lines) = run("throw \"x\"", &[], true);
+    assert!(result.is_err());
+    assert_eq!(lines, std::slice::from_ref(&line));
+    let (result, lines) = run("mid.lib.name", &["old"], true);
+    assert!(result.unwrap().ends_with("-new.drv"));
+    assert_eq!(lines, [line]);
+
+    // Without `parent`, nothing says what it declares.
+    for missing in [&["parent"][..], &["parent", "old"]] {
+        let (result, lines) = run("mid.lib.name", missing, true);
+        refused(result);
+        assert!(lines.is_empty());
+    }
 }

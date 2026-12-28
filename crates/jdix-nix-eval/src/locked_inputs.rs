@@ -50,7 +50,10 @@ pub(crate) use fetch::{KeptHash, KeptSource, kept_hashes};
 pub use forge::{ForeignHost, forge_host, forge_path};
 pub use mismatch::{InputMismatch, InputSource};
 pub use release::nixos_release_path;
-pub use replaced::{ReplacedInput, replaced_input_warnings, replaced_inputs};
+pub use replaced::{
+    ReplacedInput, SeparateInput, SeparateInputs, replaced_input_warnings, replaced_inputs,
+    separate_input_warning,
+};
 #[cfg(feature = "verified-sources")]
 pub(crate) use source::sha256_sri as valid_nar_hash;
 pub use source::{Forge, Source, flake_directory};

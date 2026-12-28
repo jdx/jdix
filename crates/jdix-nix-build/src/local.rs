@@ -1,6 +1,7 @@
 //! Bind the local root and its lock to one immutable snapshot.
-use crate::sources::SourceNar;
+use crate::sources::{Accepted, SourceNar};
 use crate::{BuildError, ClosureProfile, FetchedSources, Installable, ResolvedInstallable};
+use jdix_nix_eval::locked_inputs::SeparateInputs;
 use jdix_nix_eval::verified::{FlakeClosure, LocalGitRevision, SourceOptions};
 use jdix_store::source::{
     LargeSource, PinnedArchive, SourceReads, SourceSnapshot, SourceTrace, Spool,
@@ -9,7 +10,7 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
 
 mod contents;
 mod imports;
@@ -32,6 +33,8 @@ pub struct LocalFlake {
     lock_override: bool,
     // See [Self::accept_replaced_inputs].
     accept_replaced: bool,
+    // See [Self::accept_separate_inputs].
+    separate: Option<Arc<SeparateInputs>>,
     flake_dir: String,
     git: Option<LocalGitRevision>,
     last_modified: Option<u64>,
@@ -154,6 +157,7 @@ impl LocalFlake {
             overridden_inputs: Vec::new(),
             lock_override: false,
             accept_replaced: false,
+            separate: None,
             flake_dir: flake_dir.to_owned(),
             git: None,
             last_modified: None,
@@ -231,6 +235,7 @@ impl LocalFlake {
         self.overridden_inputs = overridden_inputs;
         self.lock_override = true;
         self.accept_replaced = false;
+        self.separate = None;
     }
 
     /// Let evaluation use inputs that the lock has from another source than their flake
@@ -249,6 +254,36 @@ impl LocalFlake {
     pub fn accept_replaced_inputs(&mut self) -> Vec<crate::ReplacedInput> {
         self.accept_replaced = true;
         self.replaced_inputs()
+    }
+
+    /// Let evaluation use a pin of its own in the lock for an input that a flake below
+    /// the root has follow another one, as Nix does. An override in an earlier
+    /// `jdix lock` or `nix flake lock` leaves such pins. Without this call, they are an
+    /// error. The pin must be complete and what the flake with that input declares, and
+    /// anything that the root's `flake.nix` says must still match the lock.
+    ///
+    /// **Nothing else tells the user.** Only the declarations of the inputs show them, so
+    /// the caller must show what [Self::separate_inputs] returns after each evaluation,
+    /// also one that failed, for example with
+    /// [separate_input_warning](crate::separate_input_warning). An evaluation with such an
+    /// input is never saved. [Self::set_lock_override] takes this permission back.
+    pub fn accept_separate_inputs(&mut self) {
+        self.separate = Some(Arc::default());
+    }
+
+    /// The inputs that the evaluations of this flake and its clones used by the permission
+    /// of [Self::accept_separate_inputs]. Empty for most locks.
+    #[must_use = "nothing else tells the user about these inputs"]
+    pub fn separate_inputs(&self) -> Vec<crate::SeparateInput> {
+        let separate = self.separate.as_ref();
+        separate.map_or_else(Vec::new, |separate| separate.list())
+    }
+
+    fn accepted(&self) -> Accepted<'_> {
+        Accepted {
+            replaced: self.accept_replaced,
+            separate: self.separate.as_deref(),
+        }
     }
 
     fn replaced_inputs(&self) -> Vec<crate::ReplacedInput> {
@@ -582,7 +617,7 @@ impl LocalFlake {
             system,
             installable,
             self.source_options(),
-            self.accept_replaced,
+            self.accepted(),
             |err| self.explain(&trace, err),
         )
     }
@@ -622,7 +657,7 @@ impl LocalFlake {
                 environment,
                 ..self.source_options()
             },
-            self.accept_replaced,
+            self.accepted(),
             |err| self.explain(&trace, err),
         )
     }
@@ -649,7 +684,7 @@ impl LocalFlake {
                     fetcher,
                     ..self.source_options()
                 },
-                self.accept_replaced,
+                self.accepted(),
             )
             .map_err(|err| match err {
                 BuildError::Eval(err) => BuildError::Eval(self.explain(&trace, err)),
@@ -682,7 +717,7 @@ impl LocalFlake {
                         fetcher,
                         ..self.source_options()
                     },
-                    self.accept_replaced,
+                    self.accepted(),
                     |err| self.explain(trace, err),
                 )
             },
@@ -736,6 +771,7 @@ impl LocalFlake {
                 fetches.unwrap_or_else(PoisonError::into_inner)
             }),
             imported: false,
+            separate: !self.separate_inputs().is_empty(),
             incomplete: !inputs.unavailable().is_empty(),
         })
     }
@@ -783,6 +819,7 @@ pub struct TracedResolution {
     overridden: bool,
     fetches: Vec<TracedFetch>,
     imported: bool,
+    separate: bool,
     incomplete: bool,
 }
 
@@ -833,6 +870,10 @@ impl TracedResolution {
 
     // Whether a locked input could not be had. The result does not depend on
     // it, but a later evaluation could have it and refuse its contents.
+    pub(crate) fn separate(&self) -> bool {
+        self.separate
+    }
+
     pub(crate) fn incomplete(&self) -> bool {
         self.incomplete
     }

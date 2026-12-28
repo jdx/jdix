@@ -40,6 +40,7 @@ mod cache;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod declarations;
 mod eval;
+pub(crate) use eval::Accepted;
 mod failure;
 mod git;
 #[cfg(any(target_os = "linux", target_os = "macos"))]

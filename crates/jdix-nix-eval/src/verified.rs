@@ -664,6 +664,7 @@ fn run_locked(
         sources: inputs,
         unavailable,
         accept_replaced,
+        separate,
     } = inputs;
     let graph = locked_inputs::resolve_without(lock, unavailable).map_err(invalid)?;
     let withheld = locked_inputs::withheld(lock, unavailable).map_err(invalid)?;
@@ -772,10 +773,14 @@ fn run_locked(
             locked_inputs::Replaced {
                 all: accept_replaced,
                 overridden: options.overridden_inputs,
+                separate: separate.is_some(),
             },
             unavailable,
         )
         .map_err(invalid)?;
+        if let Some(separate) = separate {
+            separate.set(checked.separate);
+        }
         let mut nodes = BTreeMap::new();
         for (label, node) in &graph.nodes {
             if withheld.contains_key(label) {
