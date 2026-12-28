@@ -898,6 +898,27 @@ fn request_retrying(
     }
 }
 
+/// The length that the body has to have. It can be repeated, but only with one value
+/// (RFC 9110, section 8.6). A Transfer-Encoding overrides it (RFC 9112, section 6.3).
+fn content_length(response: &HttpResponse) -> io::Result<Option<u64>> {
+    if response.header("transfer-encoding").is_some() {
+        return Ok(None);
+    }
+    let mut length = None;
+    let values = response.headers_named("content-length");
+    for value in values.flat_map(|values| values.split(',')) {
+        let value = value.trim().parse::<u64>().ok();
+        if value.is_none() || length.is_some_and(|length| Some(length) != value) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "the response has an invalid Content-Length",
+            ));
+        }
+        length = value;
+    }
+    Ok(length)
+}
+
 fn send_request(
     transport: &dyn Transport,
     url: &str,
@@ -981,11 +1002,7 @@ fn send_request(
         links = response.headers_named("link").map(str::to_owned).collect();
     }
     let link = (!links.is_empty()).then(|| links.join("\n"));
-    // A Transfer-Encoding overrides the length (RFC 9112, section 6.3).
-    let content_length = response
-        .header("content-length")
-        .filter(|_| response.header("transfer-encoding").is_none())
-        .and_then(|value| value.trim().parse::<u64>().ok());
+    let content_length = content_length(&response)?;
     // The fragment of a redirect is not a part of what was requested.
     if let Some(fragment) = at.find('#') {
         at.truncate(fragment);
@@ -1097,6 +1114,19 @@ mod tests {
         assert_eq!(kind("100", b"hello"), Err(io::ErrorKind::UnexpectedEof));
         assert_eq!(kind("1", b""), Err(io::ErrorKind::UnexpectedEof));
         assert_eq!(kind("4", b"hello"), Err(io::ErrorKind::InvalidData));
+        assert_eq!(kind("5, 5", b"hello"), Ok(5));
+        assert_eq!(kind("5, 5", b"hel"), Err(io::ErrorKind::UnexpectedEof));
+        for invalid in ["5, 6", "", "-1", "five", "5,", "99999999999999999999"] {
+            assert_eq!(kind(invalid, b"hello"), Err(io::ErrorKind::InvalidData));
+        }
+        let twice = |second| {
+            read_body(
+                &[("content-length", "5"), ("Content-Length", second)],
+                b"hello",
+            )
+        };
+        assert_eq!(twice("5").unwrap(), b"hello");
+        assert!(twice("6").is_err());
         assert_eq!(read_body(&[], b"hello").unwrap(), b"hello");
         let chunked = [("content-length", "100"), ("transfer-encoding", "chunked")];
         assert_eq!(read_body(&chunked, b"hello").unwrap(), b"hello");
