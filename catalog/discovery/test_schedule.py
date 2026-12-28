@@ -130,6 +130,21 @@ class Order(unittest.TestCase):
         self.assertEqual(len(pages[1]), 18)
         self.assertEqual([attr for _, attr, _ in pages[1][-3:]], [second_urgent] * 3)
 
+    def test_mixed_ordinary_group_sizes_do_not_stop_promotion(self):
+        three = ("aarch64-darwin", "aarch64-linux", "x86_64-linux")
+        two = ("aarch64-darwin", "x86_64-linux")
+        attrs = [attr for _, attr in sorted((schedule.bucket_for(f"mix{i}"), f"mix{i}") for i in range(12))]
+        # Ordinary group sizes: 3, 3, 3, 3, 2 (=14), then 3, 3, ... so 14 + 3 > 16.
+        sizes = {attrs[4]: two}
+        queue = [(schedule.bucket_for(attr), attr, system) for attr in attrs for system in sizes.get(attr, three)]
+        urgent = attrs[-1]
+        raw = schedule.freeze({}, queue, {urgent})
+        anchors = schedule.restore(raw, digest(raw), {})
+        self.assertEqual(anchors, {urgent: attrs[4]})
+        pages = list(schedule.pages(schedule.ordered(queue, anchors), anchors, limit=20))
+        self.assertTrue(all(len(page) <= 20 for page in pages))
+        self.assertIn(urgent, [attr for _, attr, _ in pages[0]])
+
     def test_checkpoint_binding(self):
         source = {"evaluation": 88}
         raw = schedule.freeze(source, [], set())

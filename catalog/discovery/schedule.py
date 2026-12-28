@@ -43,7 +43,7 @@ def freeze(source, queue, preferred):
             while start < len(ordinary) and count + len(ordinary[start][1]) <= 16:
                 count += len(ordinary[start][1])
                 start += 1
-            if count < 15:
+            if count == 0 or (count < 15 and start == len(ordinary)):
                 break
             used = 0
             boundary = ordinary[start - 1][0]
