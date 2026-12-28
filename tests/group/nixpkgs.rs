@@ -5,7 +5,8 @@ use super::{SYSTEM, base64, fresh_root, nar_tokens, private_dir, signed_cache};
 use jdix_lib::group::{Error, Local};
 use jdix_lib::nix::nixpkgs::{
     ArchiveProfile, LargeSource, Output, SelectError, install_group, select, select_library,
-    select_library_locked, select_library_with_profile, select_tool_with_profile,
+    select_library_locked, select_library_locked_with_profile, select_library_with_profile,
+    select_locked_with_profile, select_tool_locked_with_profile, select_tool_with_profile,
     select_with_profile,
 };
 use jdix_lib::nix::{Client, InstallError};
@@ -331,4 +332,74 @@ fn select_helpers_support_explicit_archive_profile() {
     let tool = select_tool_with_profile(&source, SYSTEM, "demo", ArchiveProfile::Nixpkgs).unwrap();
     assert_eq!(tool.record().main_program, "demo");
     assert_eq!(tool.output().record(), out.record());
+
+    // Locked replay helpers match under the same profile and fail closed on mismatch.
+    let replayed_out = select_locked_with_profile(
+        &source,
+        SYSTEM,
+        "demo",
+        "out",
+        out.record(),
+        ArchiveProfile::Nixpkgs,
+    )
+    .unwrap();
+    assert_eq!(replayed_out.record(), out.record());
+
+    let lib_records: Vec<_> = lib.iter().map(|o| o.record().clone()).collect();
+    let replayed_lib = select_library_locked_with_profile(
+        &source,
+        SYSTEM,
+        "demo",
+        &lib_records,
+        ArchiveProfile::Nixpkgs,
+    )
+    .unwrap();
+    assert_eq!(replayed_lib.len(), 2);
+
+    let tool_record = tool.record();
+    let replayed_tool = select_tool_locked_with_profile(
+        &source,
+        SYSTEM,
+        "demo",
+        &tool_record,
+        ArchiveProfile::Nixpkgs,
+    )
+    .unwrap();
+    assert_eq!(replayed_tool.record(), tool_record);
+
+    let mut bad_record = out.record().clone();
+    bad_record.store_path.push('x');
+    assert!(matches!(
+        select_locked_with_profile(
+            &source,
+            SYSTEM,
+            "demo",
+            "out",
+            &bad_record,
+            ArchiveProfile::Nixpkgs,
+        ),
+        Err(SelectError::LockMismatch)
+    ));
+    assert!(matches!(
+        select_library_locked_with_profile(
+            &source,
+            SYSTEM,
+            "demo",
+            &lib_records[..1],
+            ArchiveProfile::Nixpkgs,
+        ),
+        Err(SelectError::LockMismatch)
+    ));
+    let mut bad_tool = tool_record.clone();
+    bad_tool.main_program.push('x');
+    assert!(matches!(
+        select_tool_locked_with_profile(
+            &source,
+            SYSTEM,
+            "demo",
+            &bad_tool,
+            ArchiveProfile::Nixpkgs,
+        ),
+        Err(SelectError::LockMismatch)
+    ));
 }

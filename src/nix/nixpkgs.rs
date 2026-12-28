@@ -30,7 +30,7 @@ mod tool;
 
 pub use tool::{
     Tool, ToolError, ToolRecord, select_tool, select_tool_explained, select_tool_locked,
-    select_tool_with_profile,
+    select_tool_locked_with_profile, select_tool_with_profile,
 };
 
 use super::{Client, InstallError, Object, Report};
@@ -149,7 +149,29 @@ pub fn select_library_locked(
     attr: &str,
     locked: &[Record],
 ) -> Result<Vec<Output>, SelectError> {
-    let outputs = select_library(source, system, attr)?;
+    select_library_locked_with_profile(
+        source,
+        system,
+        attr,
+        locked,
+        ArchiveProfile::NixpkgsSelection,
+    )
+}
+
+/// Like [select_library_locked], with an explicit [ArchiveProfile].
+///
+/// Full `nixpkgs` package selection requires [ArchiveProfile::NixpkgsSelection]
+/// (after the caller has pinned or explicitly trusted the source); tighter
+/// profiles such as [ArchiveProfile::Nixpkgs] (512 files / 1,024 paths) are
+/// intended only for smaller expressions or minimal package sets.
+pub fn select_library_locked_with_profile(
+    source: &LargeSource<'_>,
+    system: &str,
+    attr: &str,
+    locked: &[Record],
+    profile: ArchiveProfile,
+) -> Result<Vec<Output>, SelectError> {
+    let outputs = select_library_with_profile(source, system, attr, profile)?;
     if !outputs.iter().map(Output::record).eq(locked) {
         return Err(SelectError::LockMismatch);
     }
@@ -366,7 +388,31 @@ pub fn select_locked(
     output: &str,
     locked: &Record,
 ) -> Result<Output, SelectError> {
-    let selected = select(source, system, attr, output)?;
+    select_locked_with_profile(
+        source,
+        system,
+        attr,
+        output,
+        locked,
+        ArchiveProfile::NixpkgsSelection,
+    )
+}
+
+/// Like [select_locked], with an explicit [ArchiveProfile].
+///
+/// Full `nixpkgs` package selection requires [ArchiveProfile::NixpkgsSelection]
+/// (after the caller has pinned or explicitly trusted the source); tighter
+/// profiles such as [ArchiveProfile::Nixpkgs] (512 files / 1,024 paths) are
+/// intended only for smaller expressions or minimal package sets.
+pub fn select_locked_with_profile(
+    source: &LargeSource<'_>,
+    system: &str,
+    attr: &str,
+    output: &str,
+    locked: &Record,
+    profile: ArchiveProfile,
+) -> Result<Output, SelectError> {
+    let selected = select_with_profile(source, system, attr, output, profile)?;
     if selected.record() != locked {
         return Err(SelectError::LockMismatch);
     }

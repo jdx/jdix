@@ -152,7 +152,29 @@ pub fn select_tool_locked(
     attr: &str,
     locked: &ToolRecord,
 ) -> Result<Tool, SelectError> {
-    let tool = select_tool(source, system, attr)?;
+    select_tool_locked_with_profile(
+        source,
+        system,
+        attr,
+        locked,
+        ArchiveProfile::NixpkgsSelection,
+    )
+}
+
+/// Like [select_tool_locked], with an explicit [ArchiveProfile].
+///
+/// Full `nixpkgs` package selection requires [ArchiveProfile::NixpkgsSelection]
+/// (after the caller has pinned or explicitly trusted the source); tighter
+/// profiles such as [ArchiveProfile::Nixpkgs] (512 files / 1,024 paths) are
+/// intended only for smaller expressions or minimal package sets.
+pub fn select_tool_locked_with_profile(
+    source: &LargeSource<'_>,
+    system: &str,
+    attr: &str,
+    locked: &ToolRecord,
+    profile: ArchiveProfile,
+) -> Result<Tool, SelectError> {
+    let tool = select_tool_with_profile(source, system, attr, profile)?;
     if tool.output.record() != &locked.selection || tool.main_program != locked.main_program {
         return Err(SelectError::LockMismatch);
     }
