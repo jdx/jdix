@@ -600,7 +600,7 @@ fn write_with(
 }
 
 /// Leave a manifest at `path` that matches nothing.
-pub(crate) fn refuse(path: &Path) {
+fn refuse(path: &Path) {
     let cut = || {
         // On a full disk.
         let file = File::options().write(true).open(path)?;

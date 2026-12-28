@@ -689,7 +689,78 @@ fn a_refused_object_keeps_its_fingerprint_whatever_else_differs() {
     let (checked, noted) = check();
     assert_eq!(checked.unwrap_err().kind(), ErrorKind::Unsupported);
     assert!(noted.unwrap().contains(LIB));
-    assert!(!unchanged());
+    assert!(!unchanged() && !SharedObjects::are_in_place(&state, [(&wanted, lib.clone())]));
+    // Nothing else tells whoever may not write.
+    let error = shared.check_only().unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Unsupported, "{error}");
+}
+
+/// What is only refused after the walk comes before a difference, too.
+#[test]
+fn a_refused_link_to_a_font_cache_keeps_the_fingerprint() {
+    let root = Root::new();
+    if !supports_reuse(&root.at("share")) {
+        return;
+    }
+    root.publish(&[LIB, TOOL]);
+    let (shared, state) = (root.shared(), root.at("state"));
+    let cache = "dir/0123456789abcdef0123456789abcdef-le64.cache-9";
+    symlink(cache, root.tree(LIB).join("zz")).unwrap();
+    let manifest = state.join(local(&shared, LIB).file_name().unwrap());
+    let mut bytes = fs::read(&manifest).unwrap();
+    let version = crate::fingerprint::MAGIC.len() + 4;
+    bytes[version..version + 4].copy_from_slice(&(TRANSFORM_VERSION - 1).to_le_bytes());
+    fs::write(&manifest, &bytes).unwrap();
+    let (checked, noted) = jdix_core::checks::watch(|| shared.check(&state, true));
+    assert_eq!(checked.unwrap_err().kind(), ErrorKind::Unsupported);
+    assert_eq!(noted, None);
+    assert_eq!(fs::read(&manifest).unwrap(), bytes);
+}
+
+/// They are all compared, however early the refused one is.
+#[test]
+fn an_altered_object_is_reported_beside_a_refused_one() {
+    let root = Root::new();
+    if !supports_reuse(&root.at("share")) {
+        return;
+    }
+    let (share, state) = (root.at("share"), root.at("state"));
+    let path = |at: usize| format!("/nix/store/{at:0>32}-many");
+    let objects = (0..200).map(|at| {
+        let tree = root.tree(&path(at));
+        fs::create_dir(&tree).unwrap();
+        fs::write(tree.join("f"), "text").unwrap();
+        SharedObject::new(object(&path(at)), tree, BTreeSet::new())
+    });
+    let shared = SharedObjects::new(&share, objects.collect()).unwrap();
+    let all: BTreeSet<_> = (0..200).map(path).collect();
+    let stage = root.private("stage");
+    shared.relocate(&all, &stage).unwrap();
+    for (_, to) in shared.objects() {
+        jdix_core::sealed::rename(&stage.join(to.file_name().unwrap()), to).unwrap();
+    }
+    shared.record(&all, &state).unwrap();
+    symlink("../../../outside", root.tree(&path(0)).join("zz")).unwrap();
+    // The link is new in the original, so an earlier version made this one.
+    let manifest = state.join(local(&shared, &path(0)).file_name().unwrap());
+    let mut bytes = fs::read(&manifest).unwrap();
+    let version = crate::fingerprint::MAGIC.len() + 4;
+    bytes[version..version + 4].copy_from_slice(&(TRANSFORM_VERSION - 1).to_le_bytes());
+    fs::write(&manifest, bytes).unwrap();
+    let file = local(&shared, &path(199)).join("f");
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+    fs::write(&file, "evil").unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o444)).unwrap();
+    let (checked, noted) = jdix_core::checks::watch(|| shared.check(&state, true));
+    assert_eq!(checked.unwrap_err().kind(), ErrorKind::Unsupported);
+    assert!(noted.unwrap().contains(&path(199)));
+    for at in 0..200 {
+        let (wanted, there) = (object(&path(at)), local(&shared, &path(at)));
+        let unchanged = SharedObjects::are_unchanged(&share, &state, [(&wanted, there.clone())]);
+        assert_eq!(unchanged, at != 199, "{at}");
+        let in_place = SharedObjects::are_in_place(&state, [(&wanted, there)]);
+        assert_eq!(in_place, at != 199 && at != 0, "{at}");
+    }
 }
 
 /// Nothing but the two lines may differ from what this version writes.

@@ -145,6 +145,13 @@ impl CopyState {
         }
     }
 
+    /// Whether what follows is [Existing::skipped].
+    fn skip(&mut self, skipped: bool) {
+        if let Some(existing) = &mut self.existing {
+            existing.skipped = skipped;
+        }
+    }
+
     /// The result of a comparison with an existing tree. Unless it is an error, the walk
     /// goes on.
     fn compared(&mut self, result: io::Result<()>) -> io::Result<()> {
@@ -1031,9 +1038,14 @@ fn copy_node(
         if let Some(copied) = state.clone_unchanged_entry(input, output)? {
             return Ok(copied);
         }
+        let mut skipped = false;
         if let Some(existing) = &state.existing {
             let compared = existing.directory(output);
+            skipped = existing.skipped;
+            let failed = |e: &io::Error| e.kind() != io::ErrorKind::Unsupported;
+            let skip = compared.as_ref().is_err_and(failed);
             state.compared(compared)?;
+            state.skip(skipped || skip);
         } else {
             fs::create_dir(output)?;
             // Creation modes are filtered through the caller's umask.
@@ -1049,7 +1061,7 @@ fn copy_node(
             renames.map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", input.display())))?;
         state.font_caches.renamed(&fonts);
         renames.extend(fonts);
-        copy_directory(
+        let copied = copy_directory(
             input,
             output,
             depth,
@@ -1066,7 +1078,9 @@ fn copy_node(
                     depth + 1,
                 )
             },
-        )
+        );
+        state.skip(skipped);
+        copied
     } else if meta.is_symlink() {
         let link = || {
             check_linked_python_cache(input, depth, paths, source, &state.roots)?;
@@ -1184,7 +1198,8 @@ impl FileCopy<'_> {
             })
         } else {
             // An earlier result decides how R's databases are compressed.
-            let existing = state.existing.is_some().then_some(output);
+            let existing = state.existing.as_ref().filter(|there| !there.skipped);
+            let existing = existing.map(|_| output);
             let work = (existing, Some(&*state.r_work));
             let report = &mut state.report;
             rewrite_whole(input, &mut data, depth, paths, source, report, work).and_then(
@@ -2233,7 +2248,7 @@ fn copy_directory(
         names.retain(|name| renames.get(name) != Some(&None));
         names.sort_by(|a, b| copied_name(renames, a).cmp(copied_name(renames, b)));
     }
-    if state.existing.is_some() {
+    if state.existing.as_ref().is_some_and(|there| !there.skipped) {
         let compared = existing::names(output, names.iter().map(|name| copied_name(renames, name)));
         state.compared(compared)?;
     }

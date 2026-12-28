@@ -973,8 +973,22 @@ fn copy_some(
             state.roots = own.roots.clone();
         }
         let names = own.as_ref().map_or(paths, |own| &own.paths);
-        let copied = tree::copy(input, &target, names, &source.store_path, &mut state);
-        let checked = state.checks.take().map_or(Ok(()), tree::Checks::finish);
+        let mut copied = tree::copy(input, &target, names, &source.store_path, &mut state);
+        let checks = state.checks.take();
+        let (checked, refused) = checks.map_or((Ok(()), None), tree::Checks::finish);
+        if copied.is_ok()
+            && let Some(refusal) = refused
+        {
+            copied = Err(refusal);
+        }
+        // Without a difference, this comes after the walk.
+        if shared.is_some()
+            && checked.is_err()
+            && copied.is_ok()
+            && let Err(refusal) = state.font_caches.check_alone()
+        {
+            copied = Err(refusal);
+        }
         let refused = |e: &io::Error| shared.is_some() && e.kind() == ErrorKind::Unsupported;
         let named = |e: io::Error| io::Error::new(e.kind(), format!("{}: {e}", input.display()));
         let copied = match (checked, copied) {

@@ -54,6 +54,24 @@ pub struct SharedObjects {
     paths: Arc<Paths>,
 }
 
+/// What [SharedObjects::compare] found, by store path. An object can be in both.
+#[derive(Default)]
+struct Compared {
+    /// Why it is not what this version would write.
+    different: BTreeMap<String, io::Error>,
+    /// Why this version or the host refuses it.
+    refused: BTreeMap<String, io::Error>,
+}
+
+impl Compared {
+    fn first_refusal(&self) -> io::Result<()> {
+        match self.refused.values().next() {
+            Some(refusal) => Err(io::Error::new(refusal.kind(), refusal.to_string())),
+            None => Ok(()),
+        }
+    }
+}
+
 impl SharedObjects {
     /// `dir` is a private directory (0700) of the user's, spelled canonically.
     /// `Unsupported` if its path is too long for names from digests, which
@@ -180,9 +198,9 @@ impl SharedObjects {
                 }
             }
         }
-        let (compared, refused) = self.compare(&existing, &unread);
-        refused.map_or(Ok(()), Err)?;
-        different.extend(compared);
+        let compared = self.compare(&existing, &unread)?;
+        compared.first_refusal()?;
+        different.extend(compared.different);
         existing.finish()?;
         Ok(different)
     }
@@ -215,13 +233,18 @@ impl SharedObjects {
             manifests,
             &unread,
             || {
-                let (different, refused) = self.compare(&existing, &unread);
+                let compared = self.compare(&existing, &unread)?;
+                // Whose fingerprints stay.
                 let mut old = BTreeSet::new();
                 for alone in &unread {
                     let path = &alone.object.store_path;
                     // Another version can write it differently. Whatever else is different
                     // was altered, also if the caller repairs it.
-                    let Some(error) = different.get(path) else {
+                    let refused = compared.refused.contains_key(path);
+                    let Some(error) = compared.different.get(path) else {
+                        if refused {
+                            old.insert(path.clone());
+                        }
                         continue;
                     };
                     if alone.unchanged() && self.is_old_start(alone)? {
@@ -230,23 +253,23 @@ impl SharedObjects {
                         old.insert(path.clone());
                     } else if alone.unchanged() || !alone.unchanged_since_any() {
                         checks::refused(format_args!("shared {path}: {error}"));
-                        if refused.is_some() {
-                            fingerprint::refuse(&alone.manifest);
-                        }
+                    } else if !compared.refused.is_empty() {
+                        // Nothing here can be replaced then.
+                        old.insert(path.clone());
                     }
                 }
-                // Only now, as it is no reason to keep quiet about an altered one. The
-                // other fingerprints stay, as nothing here can be replaced.
-                refused.map_or(Ok(()), Err)?;
-                Ok((different, old))
+                Ok((compared, old))
             },
-            |(different, old), object| {
+            |(compared, old), object| {
                 let path = &object.store_path;
-                (!old.contains(path)).then(|| !different.contains_key(path))
+                (!old.contains(path)).then(|| !compared.different.contains_key(path))
             },
         )?;
+        let compared = compared.0;
+        // Only now, as it is no reason to keep quiet about an altered one.
+        compared.first_refusal()?;
         existing.finish()?;
-        different.extend(compared.0);
+        different.extend(compared.different);
         Ok(different)
     }
 
@@ -307,16 +330,10 @@ impl SharedObjects {
                 .all(|object| object.path.parent() == Some(dir) && object.unchanged_since_any())
     }
 
-    /// Compare every byte of `unread`, several objects at once, and return why some
-    /// differ. With an error if this version or the host refuses one: then not all of
-    /// them were compared.
-    fn compare(
-        &self,
-        existing: &tree::Existing,
-        unread: &[Alone<'_>],
-    ) -> (BTreeMap<String, io::Error>, Option<io::Error>) {
+    /// Compare every byte of `unread`, several objects at once.
+    fn compare(&self, existing: &tree::Existing, unread: &[Alone<'_>]) -> io::Result<Compared> {
         if unread.is_empty() {
-            return Default::default();
+            return Ok(Compared::default());
         }
         let cores = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
         let threads = cores.min(ordered::MOST_THREADS);
@@ -326,14 +343,14 @@ impl SharedObjects {
         let needed = memory(&trees, threads);
         let mut jobs = Ordered::new(threads, "comparing a shared object");
         let task = Arc::new(Task::counted("verifying store paths", unread.len() as u64));
-        let different = Arc::new(Mutex::new(BTreeMap::new()));
+        let found = Arc::new(Mutex::new(Compared::default()));
         #[cfg(test)]
         let labeled = tree::LABELED.get();
         for (Alone { object, .. }, needed) in unread.iter().zip(needed) {
             let shared = self.clone();
             let existing = existing.clone();
             let object = (*object).clone();
-            let (done, different) = (Arc::clone(&task), Arc::clone(&different));
+            let (done, found) = (Arc::clone(&task), Arc::clone(&found));
             task.message(object.store_path.clone());
             let work = move |_| {
                 #[cfg(test)]
@@ -343,36 +360,41 @@ impl SharedObjects {
                 let source = [(&object, shared.objects[&object.store_path].tree.clone())];
                 let compared = copy_some(&source, &shared.paths, &shared.dir, state, Some(&shared));
                 done.advance(1);
-                match compared {
-                    Ok(_) => Ok(()),
-                    // Nothing can be replaced, so the other objects need no check.
-                    Err(error) if error.kind() == io::ErrorKind::Unsupported => {
-                        match error.downcast::<RefusedDifferent>() {
-                            Ok(both) => {
-                                let mut different = ordered::lock(&different);
-                                different.insert(object.store_path, both.difference);
-                                Err(both.refusal)
-                            }
-                            Err(error) => Err(error),
+                let Err(error) = compared else {
+                    return Ok(());
+                };
+                let path = object.store_path;
+                let mut found = ordered::lock(&found);
+                // The others are still compared: one of them can be altered.
+                if error.kind() != io::ErrorKind::Unsupported {
+                    found.different.insert(path, error);
+                } else {
+                    let refusal = match error.downcast::<RefusedDifferent>() {
+                        Ok(both) => {
+                            found.different.insert(path.clone(), both.difference);
+                            both.refusal
                         }
-                    }
-                    Err(error) => {
-                        ordered::lock(&different).insert(object.store_path, error);
-                        Ok(())
-                    }
+                        Err(refusal) => refusal,
+                    };
+                    found.refused.insert(path, refusal);
                 }
+                Ok(())
             };
             if jobs.run(needed, 2 * threads, Box::new(work)).is_err() {
                 break;
             }
         }
-        let refused = jobs.finish().map(|(_, error)| error);
+        // One that panicked. Then not all of them were compared.
+        if let Some((_, error)) = jobs.finish() {
+            return Err(error);
+        }
+        let found = std::mem::take(&mut *ordered::lock(&found));
         if let Some(task) = Arc::into_inner(task)
-            && refused.is_none()
+            && found.refused.is_empty()
         {
             task.finish();
         }
-        (std::mem::take(&mut ordered::lock(&different)), refused)
+        Ok(found)
     }
 
     /// Record the fingerprints of the `wanted` objects, by store path, right after
