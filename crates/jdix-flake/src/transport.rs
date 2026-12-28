@@ -622,9 +622,13 @@ fn has_uri_scheme(s: &str) -> bool {
 }
 
 fn resolve_redirect_url(base: &str, location: &str) -> io::Result<String> {
-    if location.is_empty() {
+    if location.is_empty()
+        || location.bytes().any(|b| b.is_ascii_control())
+        || location.starts_with('\\')
+        || location.starts_with("/\\")
+    {
         return Err(io::Error::other(format!(
-            "unable to download '{}': empty redirect location",
+            "unable to download '{}': invalid redirect location",
             redact::url(base)
         )));
     }
@@ -642,6 +646,12 @@ fn resolve_redirect_url(base: &str, location: &str) -> io::Result<String> {
     })?;
     let rest = &base[scheme_end..];
     let path_start = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    if rest[..path_start].contains('\\') {
+        return Err(io::Error::other(format!(
+            "unable to download '{}': invalid redirect base URL",
+            redact::url(base)
+        )));
+    }
     let origin = &base[..scheme_end + path_start];
     if location.starts_with('/') {
         return Ok(format!("{origin}{location}"));
@@ -658,40 +668,113 @@ fn resolve_redirect_url(base: &str, location: &str) -> io::Result<String> {
     Ok(format!("{origin}{dir}{location}"))
 }
 
+fn is_valid_userinfo(user: &str) -> bool {
+    user.bytes().all(|b| {
+        b.is_ascii_alphanumeric()
+            || matches!(
+                b,
+                b'-' | b'.'
+                    | b'_'
+                    | b'~'
+                    | b'%'
+                    | b'!'
+                    | b'$'
+                    | b'&'
+                    | b'\''
+                    | b'('
+                    | b')'
+                    | b'*'
+                    | b'+'
+                    | b','
+                    | b';'
+                    | b'='
+                    | b':'
+            )
+    })
+}
+
+fn is_valid_hostname(host: &str) -> bool {
+    !host.is_empty()
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.'))
+}
+
+fn is_valid_ipv6_literal(host: &str) -> bool {
+    let Some(inner) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')) else {
+        return false;
+    };
+    !inner.is_empty()
+        && inner
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() || matches!(b, b':' | b'.'))
+}
+
+fn parse_port(port_str: &str) -> Option<u16> {
+    if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    port_str.parse::<u16>().ok()
+}
+
 fn parse_https_host_port(at: &str) -> Option<(&str, u16)> {
     if !is_https_url(at) {
         return None;
     }
+    // Reject ASCII control/whitespace anywhere in the URL so WHATWG parsers
+    // (which strip tabs/newlines) cannot disagree with our authority boundary.
+    if at
+        .bytes()
+        .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return None;
+    }
     let rest = &at[8..];
     let authority = rest.split(['/', '?', '#']).next()?;
-    let hostport = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
+    // Reject backslashes in authority: WHATWG URL parsers treat `\` as a path
+    // delimiter for `https://`, so `https://evil.com\@allowed.com/` would be
+    // sent to `evil.com` if allowed.
+    if authority.is_empty() || authority.contains('\\') {
+        return None;
+    }
+    let hostport = match authority.split_once('@') {
+        Some((user, hp)) => {
+            // Reject multiple `@` or malformed userinfo to prevent cross-parser
+            // host smuggling.
+            if hp.contains('@') || !is_valid_userinfo(user) {
+                return None;
+            }
+            hp
+        }
+        None => authority,
+    };
     if hostport.is_empty() {
         return None;
     }
-    let (host, port) = if hostport.starts_with('[') {
+    if hostport.starts_with('[') {
         let end = hostport.find(']')?;
         let host = &hostport[..=end];
+        if !is_valid_ipv6_literal(host) {
+            return None;
+        }
         let tail = &hostport[end + 1..];
         let port = if tail.is_empty() {
             443
         } else {
-            tail.strip_prefix(':')?.parse::<u16>().ok()?
+            parse_port(tail.strip_prefix(':')?)?
         };
-        (host, port)
+        Some((host, port))
     } else if let Some((host, port_str)) = hostport.split_once(':') {
-        let port = port_str.parse::<u16>().ok()?;
-        (host, port)
+        if !is_valid_hostname(host) {
+            return None;
+        }
+        Some((host, parse_port(port_str)?))
     } else {
-        (hostport, 443)
-    };
-    if host.is_empty()
-        || host
-            .bytes()
-            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
-    {
-        return None;
+        if !is_valid_hostname(hostport) {
+            return None;
+        }
+        Some((hostport, 443))
     }
-    Some((host, port))
 }
 
 fn check_host(hosts: &[&str], url: &str, at: &str) -> io::Result<()> {
@@ -1088,6 +1171,101 @@ mod tests {
         assert!(err.to_string().contains("other.example.com:443"));
         // Second hop was never sent.
         assert_eq!(transport.recorded().len(), 1);
+    }
+
+    #[test]
+    fn host_allowlist_rejects_backslash_and_userinfo_smuggling() {
+        for smuggled in [
+            "https://evil.com\\@allowed.example.com/",
+            "https://evil.com\\@allowed.example.com/mod",
+            "https://allowed.example.com\\@evil.com/",
+            "https://evil.com\\path",
+            "https://a@b@allowed.example.com/",
+            "https://evil.com\t@allowed.example.com/",
+            "https://evil.com\n@allowed.example.com/",
+            "https://allowed.example.com:+443/",
+            "https://user:pass@evil.com\\@allowed.example.com/",
+        ] {
+            assert_eq!(
+                parse_https_host_port(smuggled),
+                None,
+                "expected parse_https_host_port to reject {smuggled:?}"
+            );
+            let transport = Arc::new(MockTransport::new(vec![]));
+            let err = send_request(
+                transport.as_ref(),
+                smuggled,
+                CallOptions {
+                    connect_timeout: None,
+                    timeout: None,
+                    headers: &[],
+                    body: None,
+                    policy: RedirectPolicy::Within(&["allowed.example.com"]),
+                },
+                &mut None,
+            )
+            .unwrap_err();
+            assert_eq!(
+                err.kind(),
+                io::ErrorKind::InvalidInput,
+                "{smuggled:?}: {err}"
+            );
+            assert!(
+                transport.recorded().is_empty(),
+                "must not send {smuggled:?}"
+            );
+        }
+
+        // Redirect Location using WHATWG backslash scheme-relative tricks must be rejected.
+        for bad_location in [
+            "https://evil.com\\@allowed.example.com/mod",
+            "//evil.com\\@allowed.example.com/mod",
+            "/\\evil.com/mod",
+            "\\\\evil.com/mod",
+            "\\evil.com/mod",
+        ] {
+            let transport = Arc::new(MockTransport::new(vec![Ok(HttpResponse::new(
+                302,
+                vec![("Location".into(), bad_location.into())],
+                Box::new(Cursor::new(Vec::new())),
+            ))]));
+            let err = send_request(
+                transport.as_ref(),
+                "https://allowed.example.com/start",
+                CallOptions {
+                    connect_timeout: None,
+                    timeout: None,
+                    headers: &[],
+                    body: None,
+                    policy: RedirectPolicy::Within(&["allowed.example.com"]),
+                },
+                &mut None,
+            )
+            .unwrap_err();
+            assert_eq!(
+                transport.recorded().len(),
+                1,
+                "redirect to {bad_location:?} must not be followed (err: {err})"
+            );
+        }
+
+        // Valid HTTPS URLs with normal host, port, IPv6, and clean userinfo still parse.
+        assert_eq!(
+            parse_https_host_port("https://allowed.example.com/mod"),
+            Some(("allowed.example.com", 443))
+        );
+        assert_eq!(
+            parse_https_host_port("https://allowed.example.com:8443/mod"),
+            Some(("allowed.example.com", 8443))
+        );
+        assert_eq!(
+            parse_https_host_port("https://[::1]:8443/mod"),
+            Some(("[::1]", 8443))
+        );
+        assert_eq!(
+            parse_https_host_port("https://user:pass@allowed.example.com/mod"),
+            Some(("allowed.example.com", 443))
+        );
     }
 
     #[test]

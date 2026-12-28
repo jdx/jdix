@@ -3811,14 +3811,26 @@ fn parse_access_tokens(entries: &[String]) -> Vec<AccessToken> {
     parsed
 }
 
-/// Extract the exact `(host, port)` from an `https://` URL, stripping any
-/// userinfo component before the last `@`. Non-HTTPS URLs return `None`.
+/// Extract the exact `(host, port)` from an `https://` URL, stripping a
+/// single valid userinfo component. Rejects ambiguous authorities (such as
+/// backslashes, multiple `@`, or control/whitespace characters) so WHATWG URL
+/// parsers cannot route a bearer token to a different host.
 fn url_authority(url: &str) -> Option<(String, u16)> {
+    if url
+        .bytes()
+        .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return None;
+    }
     let rest = url.strip_prefix("https://")?;
     let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     let authority = &rest[..end];
-    let host_port = match authority.rfind('@') {
-        Some(at) => &authority[at + 1..],
+    if authority.contains('\\') {
+        return None;
+    }
+    let host_port = match authority.split_once('@') {
+        Some((_, hp)) if hp.contains('@') => return None,
+        Some((_, hp)) => hp,
         None => authority,
     };
     parse_authority(host_port)
@@ -5652,5 +5664,11 @@ mod tests {
             "bearer auth must not be forwarded across redirects: {:?}",
             cdn_req.headers
         );
+
+        // Backslash and multi-@ smuggling must never match access_tokens.
+        let tokens = parse_access_tokens(&["api.example=TOKEN123".into()]);
+        assert!(matching_access_token(&tokens, "https://evil.example\\@api.example/x").is_none());
+        assert!(matching_access_token(&tokens, "https://a@b@api.example/x").is_none());
+        assert!(matching_access_token(&tokens, "https://evil.example\t@api.example/x").is_none());
     }
 }
