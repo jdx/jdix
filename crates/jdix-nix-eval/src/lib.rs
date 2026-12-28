@@ -351,8 +351,9 @@ pub enum Error {
     },
     /// A `builtins` attribute this evaluator does not implement, by name.
     UnsupportedBuiltin(String),
-    /// An error raised while evaluating the binding defined at a source
-    /// position. `file` is the module's logical store path.
+    /// An error raised while evaluating the code at a source position: a
+    /// binding, or the use of a name that isn't there, in the user's own flake
+    /// or in an [Expression]. `file` is the module's logical store path.
     At {
         file: String,
         line: u32,
@@ -498,7 +499,7 @@ impl fmt::Display for Error {
                 error,
             } => write!(
                 f,
-                "{error}\n  while evaluating the binding at {}:{line}:{column}",
+                "{error}\n  while evaluating the code at {}:{line}:{column}",
                 printable_text(file)
             ),
         }

@@ -548,7 +548,7 @@ fn a_throw_keeps_its_lines() {
     use jdix_nix_eval::Error;
     let throw = || Error::Throw("Too old.\nerror: \u{1b}[2Jrun x\r\n\n\ty\rz\u{202e}\n".into());
     let shown = "Too old.\n    error: \\u{1b}[2Jrun x\n    \n    \ty\\u{d}z\\u{202e}";
-    let position = "\n  while evaluating the binding at f\\u{a}error: x:1:2";
+    let position = "\n  while evaluating the code at f\\u{a}error: x:1:2";
     let select = |err| FetchedSources::selection_error(Installable::Package("x"), err).to_string();
     let start = "invalid build input: flake package: ";
     assert_eq!(select(throw()), format!("{start}{shown}"));
@@ -628,7 +628,7 @@ fn one_name_through_every_way_out() {
     assert_eq!(show(missing()), text);
     assert_eq!(
         show(at(missing())),
-        format!("{text}\n  while evaluating the binding at f\\u{{a}}error: x:1:2")
+        format!("{text}\n  while evaluating the code at f\\u{{a}}error: x:1:2")
     );
     assert_clean(&format!("{:?}", BuildError::Eval(missing())));
     let untracked = |path: &str, repository: &str| Error::UntrackedSource {
@@ -715,7 +715,7 @@ fn a_flake_cannot_choose_the_prefix() {
     assert_eq!(
         error(at(Error::Inputs(Box::new(other)))),
         "invalid build input: flake package: checking flake inputs: flake node \"github:o/r/x\": \
-         invalid flake lock structure\n  while evaluating the binding at f\\u{a}error: x:1:2"
+         invalid flake lock structure\n  while evaluating the code at f\\u{a}error: x:1:2"
     );
     // Only the output of a shell's setup keeps its lines.
     let setup = "development shell setup failed (exit status: 1): a";

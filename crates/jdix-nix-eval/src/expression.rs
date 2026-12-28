@@ -77,7 +77,9 @@ impl CompatibilityTarget {
     /// budgets of the [Expression::profile]. Each call starts one scoped
     /// worker and waits for it. Bindings and functions in the expression
     /// record positions, so an error in a binding is wrapped in
-    /// [crate::Error::At] with the [Expression::file] name.
+    /// [crate::Error::At] with the [Expression::file] name. So is one about a
+    /// name that the expression uses and that isn't there. Match on
+    /// [crate::Error::root] to find the error with or without a position.
     pub fn evaluate_printed(self, expression: &Expression<'_>) -> Result<Printed> {
         self.print_within(expression, &expression.profile.limits())
     }
