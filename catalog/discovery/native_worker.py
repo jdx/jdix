@@ -184,15 +184,20 @@ def reason(result):
 
 
 def sandbox(system, checker, cache, work):
-    if system == "x86_64-linux":
-        return [
+    if system in ("x86_64-linux", "aarch64-linux"):
+        command = [
             "/usr/bin/bwrap", "--unshare-all", "--die-with-parent", "--new-session", "--clearenv",
-            "--ro-bind", "/usr/lib", "/usr/lib", "--ro-bind", "/usr/lib64", "/usr/lib64",
-            "--symlink", "usr/lib", "lib", "--symlink", "usr/lib64", "lib64", "--dev", "/dev",
+            "--ro-bind", "/usr/lib", "/usr/lib",
+        ]
+        if Path("/usr/lib64").is_dir():
+            command += ["--ro-bind", "/usr/lib64", "/usr/lib64", "--symlink", "usr/lib64", "lib64"]
+        command += [
+            "--symlink", "usr/lib", "lib", "--dev", "/dev",
             "--ro-bind", checker, "/check", "--ro-bind", cache, "/cache", "--bind", work, "/work",
             "--chdir", "/work", "--setenv", "HOME", "/work", "--setenv", "TMPDIR", "/work",
             "--", "/check", "/work", "/cache",
         ]
+        return command
     if system != "aarch64-darwin":
         raise ValueError("unknown native sandbox")
     return [
@@ -220,8 +225,12 @@ def check(system, checker, cache, rows, timeout=TIMEOUT):
 def verify(work, checker, output, image, *, started):
     cutoff = time.monotonic() + INSTALL_CUTOFF - max(0, time.time() - started)
     system = work["system"]
-    host = {"Linux": "x86_64-linux", "Darwin": "aarch64-darwin"}[platform.system()]
-    if system != host or platform.machine() != {"x86_64-linux": "x86_64", "aarch64-darwin": "arm64"}[host]:
+    host = {
+        ("Linux", "x86_64"): "x86_64-linux",
+        ("Linux", "aarch64"): "aarch64-linux",
+        ("Darwin", "arm64"): "aarch64-darwin",
+    }.get((platform.system(), platform.machine()))
+    if system != host:
         raise ValueError("wrong native host")
     policy = dict(system=system, image=image, kernel=platform.release(), timeout=POLICY_TIMEOUT, workers=WORKERS,
                   budget=BUDGET, fetcher=native.sha(FETCHER.read_bytes()), runner=native.sha(Path(__file__).read_bytes()),

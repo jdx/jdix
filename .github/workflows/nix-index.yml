@@ -111,14 +111,18 @@ jobs:
         run: bash catalog/propose.sh
 
   verify-bump:
-    # Buildkite verifies only the Linux rows of a proposal. A bad Apple
-    # Silicon row on main would be left out of the index or stop publishing,
-    # so check it before merging.
+    # Buildkite verifies only the Linux x64 rows of a proposal. A bad Apple
+    # Silicon or Linux ARM64 row on main would be left out of the index or stop
+    # publishing, so check them before merging.
     # This runs main's code and takes only the review descriptor, the one file
     # a proposal changes, so it never executes code from the PR's branch.
     needs: discover
     if: needs.discover.outputs.bump != ''
-    runs-on: xcode-27
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [xcode-27, ubuntu-26.04-arm]
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 25
     permissions:
       contents: read
@@ -126,11 +130,21 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Verify the bumped Apple Silicon outputs without executing them
+      - name: Verify the bumped outputs without executing them
         env:
           REVIEW: ${{ needs.discover.outputs.review }}
+          RUNNER: ${{ matrix.runner }}
         run: |
           printf '%s\n' "$REVIEW" >catalog/review.json
+          if [[ "$RUNNER" == "ubuntu-26.04-arm" ]]; then
+            cli=$(python3 -B -m catalog.build)
+            python3 -B -m catalog.rows fetch "$cli" >"$RUNNER_TEMP/approved.json"
+            host_rows=$(python3 -B -m catalog.select host-rows "$RUNNER_TEMP/approved.json")
+            if [[ "$host_rows" == "0" ]]; then
+              echo "No approved aarch64-linux outputs yet; skipping native install check."
+              exit 0
+            fi
+          fi
           bash catalog/check-platform.sh --since "$GITHUB_SHA"
 
   merge-bump:
@@ -199,8 +213,38 @@ jobs:
           bash catalog/check-platform.sh --left-out "$RUNNER_TEMP/left-out.json"
           printf 'left-out=%s\n' "$(cat "$RUNNER_TEMP/left-out.json")" >>"$GITHUB_OUTPUT"
 
+  verify-linux-arm64:
+    # Verify every approved Linux ARM64 row before publishing, rather than on
+    # every Buildkite build. Skip cleanly while no aarch64-linux rows exist yet.
+    if: >-
+      github.repository == 'jdx/jdix' &&
+      (github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-26.04-arm
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    outputs:
+      left-out: ${{ steps.verify.outputs.left-out }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Verify approved Linux ARM64 outputs without executing them
+        id: verify
+        run: |
+          cli=$(python3 -B -m catalog.build)
+          python3 -B -m catalog.rows fetch "$cli" >"$RUNNER_TEMP/approved.json"
+          host_rows=$(python3 -B -m catalog.select host-rows "$RUNNER_TEMP/approved.json")
+          if [[ "$host_rows" == "0" ]]; then
+            echo "No approved aarch64-linux outputs yet; skipping native install check."
+            echo 'left-out=[]' >>"$GITHUB_OUTPUT"
+            exit 0
+          fi
+          bash catalog/check-platform.sh --left-out "$RUNNER_TEMP/left-out.json"
+          printf 'left-out=%s\n' "$(cat "$RUNNER_TEMP/left-out.json")" >>"$GITHUB_OUTPUT"
+
   publish:
-    needs: [rehearse, verify-macos]
+    needs: [rehearse, verify-macos, verify-linux-arm64]
     if: >-
       github.repository == 'jdx/jdix' && github.ref == 'refs/heads/main' &&
       vars.NIX_INDEX_ENABLED == 'true' && (github.event_name == 'schedule' || inputs.publish)
@@ -228,6 +272,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           LEFT_OUT: ${{ needs.verify-macos.outputs.left-out }}
+          LEFT_OUT_LINUX_ARM64: ${{ needs.verify-linux-arm64.outputs.left-out }}
           INDEX_SIGNING_SEED: ${{ secrets.INDEX_SIGNING_SEED }}
           R2_ACCOUNT_ID: ${{ vars.R2_ACCOUNT_ID }}
           AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}

@@ -1,10 +1,12 @@
 //! Builds that see verified, unrelocated inputs at their original store paths.
 
+#[cfg(feature = "runtime")]
+use super::Document;
 use super::OutputChecks;
 use super::channel::{self, Channel};
 use super::references::{self, Graphs};
 use super::structured;
-use super::{Derivation, Document, STORE, check_name, name_byte};
+use super::{Derivation, STORE, check_name, name_byte};
 use crate::{BuildError, Input, check_sandbox};
 use BuildError::{Invalid, Unsupported};
 use jdix_store::system;
@@ -538,6 +540,7 @@ impl StorePlan {
     /// store path, and creates each output at its original path. The
     /// output appears under `builds`, an existing canonical private directory.
     /// No code runs during this step.
+    #[cfg(feature = "runtime")]
     pub fn from_runtime(
         plan: &jdix_nix_runtime::DerivationPlan,
         builds: &Path,

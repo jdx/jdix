@@ -50,6 +50,74 @@ pub enum Location {
     },
 }
 
+impl Location {
+    /// Construct a [Location::Git] with `shallow` and `submodules` set to
+    /// `false` and `last_modified` and `rev_count` unset.
+    #[must_use]
+    pub fn git(url: impl Into<String>, rev: impl Into<String>) -> Self {
+        Self::Git {
+            url: url.into(),
+            rev: rev.into(),
+            shallow: false,
+            submodules: false,
+            last_modified: None,
+            rev_count: None,
+        }
+    }
+
+    /// Set `shallow` on [Location::Git]. Has no effect on other variants.
+    #[must_use]
+    pub fn with_shallow(mut self, shallow: bool) -> Self {
+        if let Self::Git {
+            shallow: ref mut field,
+            ..
+        } = self
+        {
+            *field = shallow;
+        }
+        self
+    }
+
+    /// Set `submodules` on [Location::Git]. Has no effect on other variants.
+    #[must_use]
+    pub fn with_submodules(mut self, submodules: bool) -> Self {
+        if let Self::Git {
+            submodules: ref mut field,
+            ..
+        } = self
+        {
+            *field = submodules;
+        }
+        self
+    }
+
+    /// Set `last_modified` on [Location::Git]. Has no effect on other variants.
+    #[must_use]
+    pub fn with_last_modified(mut self, last_modified: Option<u64>) -> Self {
+        if let Self::Git {
+            last_modified: ref mut field,
+            ..
+        } = self
+        {
+            *field = last_modified;
+        }
+        self
+    }
+
+    /// Set `rev_count` on [Location::Git]. Has no effect on other variants.
+    #[must_use]
+    pub fn with_rev_count(mut self, rev_count: Option<u64>) -> Self {
+        if let Self::Git {
+            rev_count: ref mut field,
+            ..
+        } = self
+        {
+            *field = rev_count;
+        }
+        self
+    }
+}
+
 /// The download location and expected NAR hash of one locked node.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FetchPin {

@@ -107,6 +107,65 @@ pub struct Source {
 }
 
 impl Source {
+    /// Construct a locked source pin with optional fields unset and
+    /// `submodules` set to `false`.
+    #[must_use]
+    pub fn new(
+        forge: Forge,
+        owner: impl Into<String>,
+        repo: impl Into<String>,
+        rev: impl Into<String>,
+        nar_hash: impl Into<String>,
+    ) -> Self {
+        Self {
+            forge,
+            host: None,
+            owner: owner.into(),
+            repo: repo.into(),
+            rev: rev.into(),
+            nar_hash: nar_hash.into(),
+            dir: None,
+            last_modified: None,
+            rev_count: None,
+            submodules: false,
+        }
+    }
+
+    /// Set [Self::host].
+    #[must_use]
+    pub fn with_host(mut self, host: impl Into<String>) -> Self {
+        self.host = Some(host.into());
+        self
+    }
+
+    /// Set [Self::dir].
+    #[must_use]
+    pub fn with_dir(mut self, dir: impl Into<String>) -> Self {
+        self.dir = Some(dir.into());
+        self
+    }
+
+    /// Set [Self::last_modified].
+    #[must_use]
+    pub fn with_last_modified(mut self, last_modified: u64) -> Self {
+        self.last_modified = Some(last_modified);
+        self
+    }
+
+    /// Set [Self::rev_count].
+    #[must_use]
+    pub fn with_rev_count(mut self, rev_count: u64) -> Self {
+        self.rev_count = Some(rev_count);
+        self
+    }
+
+    /// Set [Self::submodules].
+    #[must_use]
+    pub fn with_submodules(mut self, submodules: bool) -> Self {
+        self.submodules = submodules;
+        self
+    }
+
     #[cfg(feature = "verified-sources")]
     pub(crate) fn is_github_tree(&self) -> bool {
         self.forge == Forge::Github

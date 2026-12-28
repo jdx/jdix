@@ -230,15 +230,32 @@ pub fn is_not_found(err: &io::Error) -> bool {
         .is_some_and(|s| s.0 == 404)
 }
 
+enum BodySource {
+    Ureq(BodyReader<'static>),
+    // Mutex preserves Body: Sync while Read::read uses get_mut() with no locking overhead.
+    Boxed(Mutex<Box<dyn Read + Send>>),
+}
+
 /// A response body, read from the connection as the caller reads it.
 pub struct Body {
-    reader: BodyReader<'static>,
+    reader: BodySource,
     url: String,
     link: Option<String>,
     task: Option<Task>,
 }
 
 impl Body {
+    /// Construct a body from an arbitrary streaming reader, final URL, and
+    /// optional `Link` header lines. Used by custom transports.
+    pub fn from_reader(reader: Box<dyn Read + Send>, url: String, link: Option<String>) -> Self {
+        Self {
+            reader: BodySource::Boxed(Mutex::new(reader)),
+            url,
+            link,
+            task: None,
+        }
+    }
+
     /// The `Link` headers of the response that answered, one per line. After
     /// [Http::send_retrying_with_links], those of each redirect before it come
     /// first, in the order they came.
@@ -265,7 +282,14 @@ enum Redirects<'a> {
 
 impl Read for Body {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        match self.reader.read(buf) {
+        let result = match &mut self.reader {
+            BodySource::Ureq(reader) => reader.read(buf),
+            BodySource::Boxed(reader) => reader
+                .get_mut()
+                .unwrap_or_else(PoisonError::into_inner)
+                .read(buf),
+        };
+        match result {
             Ok(n) => {
                 if let Some(task) = &self.task {
                     task.advance(n as u64);
@@ -904,7 +928,7 @@ fn request(
         body.content_length(),
     );
     Ok(Body {
-        reader: body.into_reader(),
+        reader: BodySource::Ureq(body.into_reader()),
         url: final_url,
         link,
         task: Some(task),

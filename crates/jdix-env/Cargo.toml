@@ -9,6 +9,9 @@ description = "Scoped native dependency discovery and build flags for mise"
 [dependencies]
 jdix-core.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+sha2 = "0.11"
+
 [dev-dependencies]
 tempfile = "3"
 

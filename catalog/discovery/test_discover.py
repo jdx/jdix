@@ -310,7 +310,7 @@ class Discovery(unittest.TestCase):
         for row in (
             dict(self.old, attr="jq-custom"),
             dict(self.old, output="out", store_path=output("0", "jq-1.8.2")),
-            dict(self.old, system="aarch64-linux"),
+            dict(self.old, system="x86_64-darwin"),
         ):
             with self.subTest(row=row):
                 self.assertEqual(d.discover([row]), [row])

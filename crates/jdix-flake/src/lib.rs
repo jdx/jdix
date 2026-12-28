@@ -17,6 +17,7 @@ mod failure;
 pub mod flakeref;
 pub mod fs;
 mod imports;
+#[cfg(feature = "http")]
 pub use jdix_http as http;
 mod memory;
 pub use jdix_nix_build::MaxJobs;
@@ -35,6 +36,7 @@ mod shared_inputs;
 mod shortcut;
 pub mod source;
 pub mod store;
+pub mod transport;
 mod waiting;
 
 use jdix_core::redact;
@@ -113,6 +115,7 @@ pub struct Settings {
     pub warn_dirty: bool,
     /// Tunnel downloads through this proxy. The crate reads no proxy
     /// variables itself.
+    #[cfg(feature = "http")]
     pub proxy: Option<http::Proxy>,
     /// The directory `~/` in a flake reference names. `None` refuses `~/`.
     pub home: Option<PathBuf>,
@@ -130,20 +133,47 @@ pub struct Settings {
     pub auto_gc: store::AutoGcPolicy,
 }
 
+impl Settings {
+    /// Default settings for `root` and `cache_dir` with no configured
+    /// substituters, keys, proxy, or access tokens.
+    ///
+    /// Using this constructor instead of a struct literal keeps callers
+    /// compatible whether or not the `http` feature is enabled.
+    pub fn new(root: PathBuf, cache_dir: PathBuf) -> Self {
+        Self {
+            root,
+            cache_dir,
+            substituters: Vec::new(),
+            trusted_public_keys: Vec::new(),
+            offline: false,
+            connect_timeout: 0,
+            system: None,
+            warn_dirty: false,
+            #[cfg(feature = "http")]
+            proxy: None,
+            home: None,
+            cores: None,
+            access_tokens: Vec::new(),
+            auto_gc: store::AutoGcPolicy::default(),
+        }
+    }
+}
+
 impl fmt::Debug for Settings {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let substituters: Vec<_> = self.substituters.iter().map(|s| redact::url(s)).collect();
-        f.debug_struct("Settings")
-            .field("root", &self.root)
+        let mut s = f.debug_struct("Settings");
+        s.field("root", &self.root)
             .field("cache_dir", &self.cache_dir)
             .field("substituters", &substituters)
             .field("trusted_public_keys", &self.trusted_public_keys)
             .field("offline", &self.offline)
             .field("connect_timeout", &self.connect_timeout)
             .field("system", &self.system)
-            .field("warn_dirty", &self.warn_dirty)
-            .field("proxy", &self.proxy)
-            .field("home", &self.home)
+            .field("warn_dirty", &self.warn_dirty);
+        #[cfg(feature = "http")]
+        s.field("proxy", &self.proxy);
+        s.field("home", &self.home)
             .field("cores", &self.cores)
             .field("access_tokens", &self.access_tokens.len())
             .field("auto_gc", &self.auto_gc)
