@@ -337,6 +337,8 @@ pub(super) fn names<'a>(dir: &Path, expected: impl Iterator<Item = &'a OsStr>) -
 fn checked_mount(path: &Path, labels: &Labels) -> io::Result<u64> {
     use rustix::fs::{AtFlags, CWD, StatxFlags, statx};
 
+    #[cfg(test)]
+    refused_for_tests(path)?;
     let id = StatxFlags::MNT_ID;
     let info = statx(CWD, path, AtFlags::SYMLINK_NOFOLLOW, id)?;
     if info.stx_mask & id.bits() == 0 {
@@ -502,6 +504,8 @@ fn distinguishes_platform_limits_from_unexpected_metadata() {
 // relocation sets none.
 #[cfg(target_os = "macos")]
 fn checked_mount(path: &Path, labels: &Labels) -> io::Result<u64> {
+    #[cfg(test)]
+    refused_for_tests(path)?;
     let info = rustix::fs::lstat(path)?;
     if info.st_flags != 0 {
         return Err(invalid("unexpected relocated file flags"));
@@ -600,6 +604,23 @@ thread_local! {
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 fn labeled_for_tests() -> bool {
     LABELED.get()
+}
+
+/// The host refuses to say anything about a file with this name while [HOST_REFUSES] is
+/// set, on whichever thread it is compared. Only one test has such a file.
+#[cfg(test)]
+pub(crate) const REFUSED_BY_HOST: &str = "refused-by-the-host";
+#[cfg(test)]
+pub(crate) static HOST_REFUSES: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+fn refused_for_tests(path: &Path) -> io::Result<()> {
+    let refuses = HOST_REFUSES.load(std::sync::atomic::Ordering::SeqCst);
+    match refuses && path.ends_with(REFUSED_BY_HOST) {
+        true => Err(unsupported("the host refuses to look at it")),
+        false => Ok(()),
+    }
 }
 
 fn mismatch(path: &Path) -> io::Error {

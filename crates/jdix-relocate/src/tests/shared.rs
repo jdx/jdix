@@ -695,6 +695,45 @@ fn a_refused_object_keeps_its_fingerprint_whatever_else_differs() {
     assert_eq!(error.kind(), ErrorKind::Unsupported, "{error}");
 }
 
+/// Nothing in it differs as far as it was compared, but that isn't all of it. So it keeps
+/// the fingerprint that it had, and gets no new one.
+#[test]
+fn a_partly_compared_object_gets_no_new_fingerprint() {
+    for by_host in [false, true] {
+        let root = Root::new();
+        if !supports_reuse(&root.at("share")) {
+            return;
+        }
+        let source = root.tree(LIB);
+        let link = source.join("zz");
+        match by_host {
+            true => fs::write(source.join(crate::tree::REFUSED_BY_HOST), "same").unwrap(),
+            false => symlink("lib", &link).unwrap(),
+        }
+        root.publish(&[LIB, TOOL]);
+        let (shared, state) = (root.shared(), root.at("state"));
+        let lib = local(&shared, LIB);
+        let manifest = state.join(lib.file_name().unwrap());
+        let mut bytes = fs::read(&manifest).unwrap();
+        let version = crate::fingerprint::MAGIC.len() + 4;
+        bytes[version..version + 4].copy_from_slice(&(TRANSFORM_VERSION - 1).to_le_bytes());
+        fs::write(&manifest, &bytes).unwrap();
+        crate::tree::HOST_REFUSES.store(by_host, std::sync::atomic::Ordering::SeqCst);
+        if !by_host {
+            // This version refuses it, and the link that is there isn't compared.
+            fs::remove_file(&link).unwrap();
+            symlink("../../../outside", &link).unwrap();
+        }
+        for every_byte in [false, true] {
+            let (checked, noted) = jdix_core::checks::watch(|| shared.check(&state, every_byte));
+            let error = checked.unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::Unsupported, "{by_host}: {error}");
+            assert_eq!(noted, None, "{by_host}");
+            assert_eq!(fs::read(&manifest).unwrap(), bytes, "{by_host}");
+        }
+    }
+}
+
 /// What is only refused after the walk comes before a difference, too.
 #[test]
 fn a_refused_link_to_a_font_cache_keeps_the_fingerprint() {

@@ -22,9 +22,9 @@ mod clone;
 mod context;
 mod existing;
 mod fontconfig;
-#[cfg(test)]
-pub(crate) use existing::LABELED;
 pub(crate) use existing::{Checks, Existing, check_host};
+#[cfg(test)]
+pub(crate) use existing::{HOST_REFUSES, LABELED, REFUSED_BY_HOST};
 pub(crate) use fontconfig::directory_time;
 #[cfg(target_os = "linux")]
 mod beside;
