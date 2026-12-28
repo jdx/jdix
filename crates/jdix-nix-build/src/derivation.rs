@@ -18,6 +18,7 @@ pub use develop::{
     DevShellProgram, HookExports, ShellVariable,
 };
 
+mod channel;
 mod fixed;
 mod go_builder;
 mod graph;
@@ -29,6 +30,7 @@ mod relocated;
 pub(crate) mod store;
 mod structured;
 
+pub(crate) use channel::Channel;
 pub(crate) use fixed::downloadable;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) use fixed::{
@@ -351,12 +353,17 @@ impl Derivation {
         if !name.ends_with(".drv") || self.version != 4 {
             return Err(Unsupported("expected v4 .drv".into()));
         }
+        // Checks what it reads.
+        let channel = match purpose {
+            Purpose::StoreBuild => Channel::new(self)?,
+            _ => None,
+        };
         let valid_builder = if self.builder.starts_with(STORE) {
             !Path::new(&self.builder)
                 .components()
                 .any(|part| part == Component::ParentDir)
         } else {
-            self.builder == "/bin/sh" && purpose == Purpose::StoreBuild
+            channel.is_some() || (self.builder == "/bin/sh" && purpose == Purpose::StoreBuild)
         };
         if !valid_builder {
             return Err(Unsupported(format!("builder {}", self.builder)));
@@ -366,7 +373,7 @@ impl Derivation {
         let host = host_system();
         let buildable = match purpose {
             Purpose::Build => self.system == host,
-            Purpose::StoreBuild => builds_on(&host, &self.system),
+            Purpose::StoreBuild => channel.is_some() || builds_on(&host, &self.system),
             Purpose::DevRoot if self.system != host => {
                 return Err(Unsupported(format!(
                     "development shell for system {} on {host}",
@@ -933,6 +940,11 @@ pub(crate) fn check_fixed_builder(path: &str, name: &str, text: &str) -> Result<
 /// A variable of the host, for a builder.
 fn host_value(name: &str) -> Option<String> {
     Some(std::env::var_os(name)?.to_string_lossy().into_owned())
+}
+
+/// Whether building this derivation runs a program. If not, it is done here.
+pub(crate) fn runs_program(json: &serde_json::Value) -> bool {
+    json["builder"] != channel::BUILDER
 }
 
 /// Whether the builder of a fixed-output derivation can run, or why not.

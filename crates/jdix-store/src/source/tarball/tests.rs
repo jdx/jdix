@@ -1303,3 +1303,68 @@ fn old_fetchzip_scripts_refuse_names_that_echo_takes_as_options() {
         }
     }
 }
+
+/// `builtin:unpack-channel`: the lone top-level entry gets another name.
+#[test]
+fn renames_the_one_top_level_entry() {
+    let limits = TarballLimits::default();
+    let archive = gzip(|tar| {
+        raw(tar, "top/", EntryType::Directory, 0o755, b"");
+        raw(tar, "top/a", EntryType::Regular, 0o644, b"a");
+    });
+    let renamed = limits.unpack_renamed(&archive, "go").unwrap();
+    let same = gzip(|tar| raw(tar, "root/go/a", EntryType::Regular, 0o644, b"a"));
+    assert_eq!(renamed.nar().unwrap(), nar_of(&same).as_slice());
+    // The new root is an entry too.
+    let exact = |entries| TarballLimits { entries, ..limits };
+    assert!(exact(3).unpack_renamed(&archive, "go").is_ok());
+    let error = exact(2).unpack_renamed(&archive, "go").unwrap_err();
+    assert!(error.to_string().contains("entry limit"), "{error}");
+    let small = TarballLimits {
+        nar_bytes: renamed.nar_size() - 1,
+        ..limits
+    };
+    assert!(small.unpack_renamed(&archive, "go").is_err());
+    for name in ["", ".", "..", "a/b", "/a", "a/", "a\0b"] {
+        assert!(limits.unpack_renamed(&archive, name).is_err(), "{name:?}");
+    }
+
+    let none = gzip(|_| {});
+    let two = gzip(|tar| {
+        raw(tar, "a", EntryType::Regular, 0o644, b"a");
+        raw(tar, ".b", EntryType::Regular, 0o644, b"b");
+    });
+    for archive in [none, two] {
+        assert!(limits.unpack_renamed(&archive, "go").is_err());
+    }
+}
+
+fn nar_of(archive: &[u8]) -> Vec<u8> {
+    let limits = TarballLimits::default();
+    read(archive, limits).unwrap().finish().unwrap().0
+}
+
+#[test]
+fn reads_a_downloaded_nar_within_the_limits() {
+    let limits = TarballLimits::default();
+    let nar = nar_of(&github_style());
+    let mut writer =
+        lzma_rust2::XzWriter::new(Vec::new(), lzma_rust2::XzOptions::with_preset(1)).unwrap();
+    writer.write_all(&nar).unwrap();
+    let packed = writer.finish().unwrap();
+    let small = TarballLimits {
+        nar_bytes: nar.len() - 1,
+        ..limits
+    };
+    for (download, xz) in [(&nar, false), (&packed, true)] {
+        let read = limits.unpack_nar(download.clone(), xz).unwrap();
+        assert_eq!(read.nar().unwrap(), nar);
+        assert!(small.unpack_nar(download.clone(), xz).is_err());
+        assert!(limits.unpack_nar(download.clone(), !xz).is_err());
+        let cut = download[..download.len() - 8].to_vec();
+        assert!(limits.unpack_nar(cut, xz).is_err());
+    }
+    // Trailing bytes are not part of a NAR.
+    let long = [&nar[..], b"\0\0\0\0\0\0\0\0"].concat();
+    assert!(limits.unpack_nar(long, false).is_err());
+}

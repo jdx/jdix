@@ -1779,6 +1779,7 @@ mod tests {
             host_variables: Vec::new(),
             go: None,
             downloader: None,
+            channel: None,
             #[cfg(target_os = "linux")]
             network: None,
         }

@@ -300,6 +300,9 @@ enum Kind {
     /// fetchzip: unpack a tarball, or a ZIP archive if its temporary name
     /// ends in `.zip`, and strip its lone top-level directory.
     Unpack(Fetchzip),
+    /// `builtin:fetchurl` with `unpack`: the NAR of the output, compressed
+    /// with xz if the URL ends in `.xz`.
+    Nar { xz: bool },
     /// fetchNupkg: remove the signature from a NuGet package.
     Unsign,
     /// fetchpatch and fetchpatch2: normalize and filter a unified diff.
@@ -546,6 +549,8 @@ pub(super) struct Fixed {
     pub(super) inputs: BTreeSet<Input>,
     /// The reason it cannot be realized natively. A cache hit still works.
     recipe: Result<Recipe, String>,
+    /// Its builder is part of Nix, so there is no program to run instead.
+    builtin: bool,
 }
 
 /// Whether a derivation's outputs carry a hash. Anything that does not parse
@@ -619,7 +624,7 @@ pub(crate) fn fetch_input(
         }),
         Err(reason) => Err(Refusal {
             reason: format!("fixed-output derivation {drv}: {reason}"),
-            runnable: true,
+            runnable: !fixed.builtin,
         }),
     })
 }
@@ -964,6 +969,13 @@ impl Fixed {
         })?;
         let recipe = if matches!(hash, Hash::Sha1(_) | Hash::Md5(_)) {
             Err(format!("unsupported local download for {algo} output hash"))
+        } else if let Some(recipe) = builtin_fetchurl(&json, method, &inputs) {
+            recipe
+        } else if json.builder.starts_with("builtin:") {
+            Err(format!(
+                "{} for a fixed output is unsupported",
+                json.builder
+            ))
         } else {
             match &json.structured_attrs {
                 Some(Attrs(attrs)) => {
@@ -1023,6 +1035,7 @@ impl Fixed {
             hash,
             inputs,
             recipe,
+            builtin: json.builder.starts_with("builtin:"),
         })
     }
 
@@ -1626,16 +1639,8 @@ impl Fixed {
                 let Hash::Sha256(_) = self.hash else {
                     unreachable!("recipe requires SHA-256 for unpacked outputs")
                 };
-                let limits = TarballLimits {
-                    nar_bytes: LargeSource::MAX_NAR,
-                    ..TarballLimits::default()
-                };
-                // The decoder's own budget: contents, plus up to 4 KiB of
-                // headers, extension records and padding per entry. A plain
-                // tar of small files can be several times its NAR. Allow
-                // 1/64 more and 1 MiB for incompressible blocks.
-                let decoded = limits.nar_bytes + limits.entries * (4 << 10) + (64 << 10);
-                let max = decoded + decoded / 64 + (1 << 20);
+                let limits = TarballLimits::default();
+                let max = max_archive(limits);
                 let mut archive = Vec::new();
                 body.take(max as u64 + 1).read_to_end(&mut archive)?;
                 if archive.len() > max {
@@ -1659,6 +1664,21 @@ impl Fixed {
                 // Check what landed on disk, not only the archive.
                 self.verify(&path)
                     .map_err(|_| BuildError::Output(path.clone()))?;
+            }
+            Kind::Nar { xz } => {
+                let limits = TarballLimits::default();
+                let mut nar = Vec::new();
+                body.take(limits.nar_bytes as u64 + 1)
+                    .read_to_end(&mut nar)?;
+                let archive = limits
+                    .unpack_nar(nar, *xz)
+                    .map_err(|err| self.failed(&err.to_string()))?;
+                let tree = archive
+                    .index()
+                    .map_err(|err| self.failed(&err.to_string()))?;
+                materialize(&tree, &path)?;
+                crate::output::canonicalize(&path)?;
+                self.verify(&path)?;
             }
             Kind::Patch(patch) => {
                 let mut raw = Vec::new();
@@ -1946,11 +1966,21 @@ fn set_mode(path: &Path, mode: u32) -> io::Result<()> {
     }
 }
 
+/// Most bytes of a compressed or plain archive that unpacks within `limits`.
+pub(super) fn max_archive(limits: TarballLimits) -> usize {
+    // The decoder's own budget: contents, plus up to 4 KiB of headers,
+    // extension records and padding per entry. A plain tar of small files can
+    // be several times its NAR. Allow 1/64 more and 1 MiB for incompressible
+    // blocks.
+    let decoded = limits.nar_bytes + limits.entries * (4 << 10) + (64 << 10);
+    decoded + decoded / 64 + (1 << 20)
+}
+
 /// Write a verified tree below `root`. Names and link targets come from the
 /// archive and are used as raw bytes. Links are created, never followed.
 /// The index only holds canonical names, never `.`, `..` or an empty name.
 /// The caller canonicalizes the whole output once it is complete.
-fn materialize(tree: &LargeSource<'_>, root: &Path) -> Result<(), BuildError> {
+pub(super) fn materialize(tree: &LargeSource<'_>, root: &Path) -> Result<(), BuildError> {
     use jdix_store::source::Entry;
     #[cfg(unix)]
     fn os(bytes: &[u8]) -> Result<&std::ffi::OsStr, BuildError> {
@@ -2445,6 +2475,61 @@ fn recipe(
         mirrors,
         kind,
         fallback: false,
+    })
+}
+
+/// Recognize Nix's own downloader, which `<nix/fetchurl.nix>` and pinning tools
+/// use. It gets the variables of the derivation, of which it reads `url`,
+/// `unpack` and `executable`, where only `1` means yes. Others, such as `urls`,
+/// change nothing (seen with Nix 2.36). It has no program that could run.
+fn builtin_fetchurl(
+    json: &Json,
+    method: Method,
+    inputs: &BTreeSet<Input>,
+) -> Option<Result<Recipe, String>> {
+    (json.builder == "builtin:fetchurl").then(|| {
+        let unsupported = |what: &str| Err(format!("builtin:fetchurl {what} is unsupported"));
+        if json.system != "builtin" {
+            return unsupported("for another system than builtin");
+        }
+        if json.structured_attrs.is_some() {
+            return unsupported("with structured attributes");
+        }
+        if !json.args.is_empty() || !inputs.is_empty() {
+            return unsupported("with arguments or inputs");
+        }
+        let env = &json.env;
+        for key in ["impure", "__impure", "passAsFile"] {
+            if env.get(key).is_some_and(|value| !value.is_empty()) {
+                return unsupported(&format!("with {key}"));
+            }
+        }
+        let flag = |key: &str| match env.get(key).map(String::as_str) {
+            None | Some("") => Ok(false),
+            Some("1") => Ok(true),
+            Some(_) => Err(format!("{key} is not a boolean")),
+        };
+        let (unpack, executable) = (flag("unpack")?, flag("executable")?);
+        if method == Method::Flat && (unpack || executable) {
+            return Err("a flat output cannot be executable or unpacked".into());
+        }
+        // Never a mirror or a cache of downloads that the derivation doesn't name.
+        let url = env.get("url").map_or("", String::as_str);
+        if !downloadable(url) {
+            return Err("no HTTPS URL to download".into());
+        }
+        Ok(Recipe {
+            urls: vec![url.to_owned()],
+            mirrors: None,
+            kind: match unpack {
+                // A NAR has its own executable bits.
+                true => Kind::Nar {
+                    xz: url.ends_with(".xz"),
+                },
+                false => Kind::File { executable },
+            },
+            fallback: false,
+        })
     })
 }
 
