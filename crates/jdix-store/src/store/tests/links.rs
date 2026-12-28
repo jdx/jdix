@@ -71,6 +71,8 @@ fn a_link_leads_on_only_within_the_references_of_each_dependency() {
         // Through a folder that is a link itself.
         "folder/z".into(),
         format!("{up}/folder/x"),
+        // The folder of the link, but no other way to write it.
+        ".".into(),
     ];
     let refused = [
         // Not among the references of the dependency.
@@ -80,7 +82,13 @@ fn a_link_leads_on_only_within_the_references_of_each_dependency() {
         // Out of the object or the store, or not in the form of a store link.
         "../..".into(),
         "..".into(),
-        ".".into(),
+        "./.".into(),
+        "./".into(),
+        "../.".into(),
+        "sub/.".into(),
+        "folder/.".into(),
+        "y/.".into(),
+        "missing/.".into(),
         "../lib/..".into(),
         "../lib/.".into(),
         "../../../x".into(),
@@ -232,6 +240,156 @@ fn a_folder_on_the_way_can_be_a_link_within_the_references() {
             (Ok(()), Ok(())) => {}
             (Err(error), Err(part)) if error.to_string().contains(part) => {}
             (result, _) => panic!("{target}, {path}: {result:?}, not {expected:?}"),
+        }
+    }
+}
+
+/// Apple's SDK links to `include/ncurses` of ncurses, which is a link to `.`.
+#[test]
+fn a_followed_link_can_be_the_folder_that_it_is_in() {
+    let up = format!("../../{B}");
+    let deep = |count: usize, end: &str| format!("include/{}{end}", "nc/".repeat(count));
+    let cases = [
+        ("include/nc".to_owned(), Ok(())),
+        ("include/nc/x.h".to_owned(), Ok(())),
+        ("include/nc/sub/y.h".to_owned(), Ok(())),
+        // At the top it is all of the object.
+        ("top".to_owned(), Ok(())),
+        ("top/include/nc/x.h".to_owned(), Ok(())),
+        // Through other links, also into an object that is referred to.
+        ("chain".to_owned(), Ok(())),
+        ("chain/x.h".to_owned(), Ok(())),
+        ("include/other".to_owned(), Ok(())),
+        ("include/other/z.h".to_owned(), Ok(())),
+        // What follows still has to exist, below a real folder.
+        ("include/nc/missing".to_owned(), Err("No such file")),
+        (
+            "include/nc/x.h/y".to_owned(),
+            Err("invalid dependency directory"),
+        ),
+        // It doesn't hide a link that is refused on its own.
+        ("include/nc/bad/x".to_owned(), Err("unverified object")),
+        ("include/nc/parent".to_owned(), Err("unsupported")),
+        ("include/nc/self".to_owned(), Err("in a circle")),
+        ("include/nc/slash".to_owned(), Err("unsupported")),
+        // Each time counts.
+        (deep(17, "x.h"), Ok(())),
+        (deep(18, "x.h"), Err("more than 17")),
+    ];
+    let entries = [
+        (format!("{A}/include/x.h"), ""),
+        (format!("{A}/include/sub/y.h"), ""),
+        (format!("{A}/include/nc"), "."),
+        (format!("{A}/include/other"), &*format!("{up}/include/nc")),
+        (format!("{A}/include/bad"), &*format!("../../{C}/nc")),
+        (format!("{A}/include/parent"), ".."),
+        (format!("{A}/include/self"), "self"),
+        (format!("{A}/include/slash"), "nc/."),
+        (format!("{A}/top"), "."),
+        (format!("{A}/chain"), "include/nc"),
+        (format!("{B}/include/z.h"), ""),
+        (format!("{B}/include/nc"), "."),
+        (format!("{C}/nc"), "."),
+        (format!("{C}/x"), ""),
+    ];
+    let store = store_of(&entries);
+    for (path, expected) in cases {
+        match (check_in(store.path(), &format!("{A}/{path}")), expected) {
+            (Ok(()), Ok(())) => {}
+            (Err(error), Err(part)) if error.to_string().contains(part) => {}
+            (result, _) => panic!("{path}: {result:?}, not {expected:?}"),
+        }
+    }
+
+    // An object can't be such a link itself.
+    assert!(check(&[(A.to_owned(), ".")], A).is_err());
+    assert!(check(&[(A.to_owned(), ".")], &format!("{A}/x")).is_err());
+}
+
+/// The same with signed archives: install, check again and repair.
+#[test]
+fn a_link_to_a_folder_link_installs_and_repairs_as_signed() {
+    let dep = tree("file", ".");
+    let install = |target: &str, dep: &[u8], concurrent: bool, store: &Path| {
+        let root = tree("bin", target);
+        let caches = [
+            Cache::signed(ROOT, DEP, &root, &root),
+            Cache::signed(DEP, "", dep, dep),
+        ];
+        let registry = Registry::initialize(store).unwrap();
+        registry.enable_links().unwrap();
+        let fetch = |key: &str| {
+            let mut all = caches.iter();
+            let found = all.find(|cache| {
+                let name = cache.info.lines().next().unwrap();
+                name.contains(&format!("/{}", key.trim_end_matches(".narinfo")))
+                    || cache.info.contains(&format!("URL: {key}\n"))
+            });
+            Ok(found.unwrap().fetch(key))
+        };
+        let client = &caches[0].client;
+        match concurrent {
+            false => registry.install(client, ROOT, fetch),
+            true => registry.install_concurrent(client, ROOT, 4, fetch),
+        }
+        .map(|installed| {
+            let objects = installed.objects().iter();
+            objects.map(|o| o.object.clone()).collect::<Vec<_>>()
+        })
+    };
+    let dep_name = &DEP[PREFIX.len()..];
+    for concurrent in [false, true] {
+        for (target, stored) in [
+            (format!("{DEP}/link"), format!("../{dep_name}/link")),
+            (
+                format!("../{dep_name}/link"),
+                format!("./../{dep_name}/link"),
+            ),
+            (
+                format!("{DEP}/link/file"),
+                format!("../{dep_name}/link/file"),
+            ),
+            // The spelling stays, as in any link.
+            (
+                format!("{DEP}/link/./file"),
+                format!("../{dep_name}/link/./file"),
+            ),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let store = temp.path().canonicalize().unwrap().join("store");
+            let objects = install(&target, &dep, concurrent, &store).unwrap();
+            let link = store.join(NAME).join("link");
+            assert_eq!(fs::read_link(&link).unwrap(), Path::new(&stored));
+            assert!(
+                link.canonicalize()
+                    .unwrap()
+                    .starts_with(store.join(dep_name))
+            );
+            let kept = fs::read_link(store.join(dep_name).join("link")).unwrap();
+            assert_eq!(kept, Path::new("."));
+            // Again, from the store.
+            assert_eq!(install(&target, &dep, concurrent, &store).unwrap(), objects);
+            let registry = Registry::initialize(&store).unwrap();
+            for object in &objects {
+                crate::store::verify_inventory_object(&store, object).unwrap();
+                registry.repair(object).unwrap();
+                assert!(link.exists());
+            }
+        }
+        for (target, dep) in [
+            (format!("{DEP}/link/missing"), &dep),
+            (format!("{DEP}/link/file/x"), &dep),
+            (format!("{DEP}/link/."), &dep),
+            (format!("{DEP}/link"), &tree("file", "./.")),
+            (format!("{DEP}/link"), &tree("file", "..")),
+            (format!("{DEP}/link/file"), &tree("file", "..")),
+            (format!("{DEP}/link"), &tree("file", "file/.")),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let store = temp.path().canonicalize().unwrap().join("store");
+            let result = install(&target, dep, concurrent, &store);
+            assert!(result.is_err(), "{target}");
+            assert!(!store.join(NAME).exists(), "{target}");
         }
     }
 }
@@ -553,6 +711,9 @@ fn links_of_a_staged_object_lead_through_itself() {
         ("bin/m", format!("../../{B}/y")),
     ])
     .unwrap();
+    let own = format!("../../{A}/bin/m/x");
+    stage(&[("bin/l", own.clone()), ("bin/m", ".".into())]).unwrap();
+    assert!(stage(&[("bin/l", own), ("bin/m", "..".into())]).is_err());
     for bad in [
         format!("../../{C}/z"),
         format!("../../{B}/x"),
