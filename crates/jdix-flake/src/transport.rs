@@ -139,20 +139,9 @@ impl HttpResponse {
 
 impl fmt::Debug for HttpResponse {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let headers: Vec<(&str, &str)> = self
-            .headers
-            .iter()
-            .map(|(k, v)| {
-                (
-                    k.as_str(),
-                    if is_sensitive_header(k) || k.eq_ignore_ascii_case("set-cookie") {
-                        "***"
-                    } else {
-                        v.as_str()
-                    },
-                )
-            })
-            .collect();
+        // Omit header values altogether so URL-bearing or credential-bearing
+        // headers (Location, Link, Set-Cookie, etc.) are never exposed in logs.
+        let headers: Vec<&str> = self.headers.iter().map(|(k, _)| k.as_str()).collect();
         let final_url = self.final_url.as_deref().map(redact::url);
         f.debug_struct("HttpResponse")
             .field("status", &self.status)
@@ -1406,5 +1395,29 @@ mod tests {
         let shown = format!("{req:?}");
         assert!(!shown.contains("SECRET"), "{shown}");
         assert!(shown.contains("text/plain"), "{shown}");
+    }
+
+    #[test]
+    fn debug_redacts_secrets_in_response() {
+        let resp = HttpResponse::new(
+            302,
+            vec![
+                (
+                    "Location".into(),
+                    "https://user:LOCSECRET@cdn.example.com/file?sig=SIGSECRET".into(),
+                ),
+                (
+                    "Link".into(),
+                    "<https://cdn.example.com/archive?token=LINKSECRET>; rel=\"immutable\"".into(),
+                ),
+                ("Set-Cookie".into(), "session=COOKIESECRET".into()),
+            ],
+            Box::new(Cursor::new(Vec::new())),
+        )
+        .with_final_url("https://user:FINALSECRET@origin.example.com/p?k=QUERYSECRET");
+        let shown = format!("{resp:?}");
+        assert!(!shown.contains("SECRET"), "{shown}");
+        assert!(shown.contains("Location"), "{shown}");
+        assert!(shown.contains("Link"), "{shown}");
     }
 }
