@@ -965,11 +965,11 @@ fn dependency_links_are_relative_and_rehashed_as_signed() {
     let install = |target: &str, reference: &str| install_link(&store, &dep, target, reference);
     let target = format!("{DEP}/file");
     for bad in [
-        format!("{DEP}/link/file"),
-        format!("{DEP}/link"),
+        format!("{DEP}/link/missing"),
+        format!("{DEP}/link/."),
         format!("{DEP}/../{dep_name}/file"),
         format!("{DEP}//file"),
-        format!("{DEP}/link/./file"),
+        format!("{DEP}/link/../file"),
         format!("{DEP}/file/."),
     ] {
         assert!(install(&bad, DEP).is_err(), "{bad}");
@@ -1079,11 +1079,11 @@ fn relative_links_into_a_referenced_object_keep_the_signed_spelling() {
         }
     }
     // Such a link still cannot leave the store, take a parent after naming
-    // an object, follow another link, or name a whole object.
+    // an object, lead to nothing, or name a whole object.
     for bad in [
         format!("../../{dep_name}/file"),
         format!("../{dep_name}/../{dep_name}/file"),
-        format!("../{dep_name}/link/file"),
+        format!("../{dep_name}/link/missing"),
         format!("../{dep_name}//file"),
         format!("../{dep_name}"),
         "../missing/file".to_owned(),

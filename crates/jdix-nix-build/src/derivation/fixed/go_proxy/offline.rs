@@ -285,9 +285,9 @@ impl crate::LocalFlake {
     /// pin computed automatically from the project. Approving this list for
     /// public proxy access discloses all its names, including metadata-only pins.
     pub fn reviewed_go_modules(&self, expected: [u8; 32]) -> Result<Vec<String>, BuildError> {
-        use jdix_store::source::{Entry, LargeSource};
+        use jdix_store::source::Entry;
 
-        let source = LargeSource::verify(self.try_nar()?, self.nar_hash())?;
+        let source = self.source()?;
         let Some((_, Entry::Regular { contents, .. })) =
             source.read_dir("")?.find(|(name, _)| *name == b"go.sum")
         else {

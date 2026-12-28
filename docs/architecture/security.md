@@ -316,7 +316,7 @@ On Linux and macOS, sandboxed builders and the setup of a development shell writ
 
 ### Linux (Bubblewrap)
 
-Every local build runs under `/usr/bin/bwrap` with:
+Every local build runs under `/usr/bin/bwrap` with the options below. If that file doesn't exist, as on NixOS, `jdix` runs `/run/current-system/sw/bin/bwrap`, but only if root alone can change what that path leads to and the program gets no extra rights (setuid, setgid, file capabilities or `/run/wrappers`). It never takes one from `PATH`.
 
 - `--unshare-all --unshare-user --uid 1000 --gid 100 --hostname localhost`
 - `--die-with-parent --new-session --cap-drop ALL`

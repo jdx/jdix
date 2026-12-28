@@ -8,7 +8,7 @@ use jdix_nix_build::{
     LockedFetcher, ResolvedInstallable, SourceCache, TracedResolution,
 };
 use jdix_nix_eval::verified::{Attribute, AttributeRequest};
-use jdix_store::source::{TarballLimits, nar_from_files, nar_hash};
+use jdix_store::source::{Spool, TarballLimits, nar_from_files, nar_hash};
 use std::collections::BTreeSet;
 use std::fs;
 use std::io;
@@ -133,11 +133,12 @@ impl Project {
 
     fn snapshot(&self) -> LocalFlake {
         let untracked = &self.untracked;
-        let flake = LocalFlake::snapshot_at_with_gitlinks(
+        let flake = LocalFlake::snapshot_spooled(
             &self.root,
             "",
             |path| !untracked.contains(path),
             &self.gitlinks,
+            Some(&Spool::new(self.cache_dir.path())),
         )
         .unwrap();
         let flake = if self.archive {
@@ -1634,6 +1635,22 @@ fn an_archive_that_a_caller_gave_does_not_need_its_file() {
     assert_eq!(lock.bytes().unwrap(), LOCK.as_bytes());
     let evaluated = |flake| traced(flake, SYSTEM, DEFAULT).into_resolved();
     assert_eq!(evaluated(&flake), evaluated(&captured));
+}
+
+/// Its files are read one by one, and not from memory.
+#[test]
+fn a_large_project_is_saved_and_compared_like_a_small_one() {
+    let project = Project::new();
+    let whole = Installable::Package("whole");
+    let whole = (whole, SYSTEM, project.key(whole, SYSTEM).salt);
+    let reuse = || resolve(&project, &project.snapshot(), whole).1;
+    project.write("large", &"x".repeat(9 << 20));
+    assert_eq!(reuse(), Reuse::Stored(Miss::Absent));
+    assert!(matches!(project.lookup(whole.0, SYSTEM), Lookup::Hit(_)));
+    assert_eq!(reuse(), Reuse::Hit);
+    project.write("large", &format!("{}y", "x".repeat((9 << 20) - 1)));
+    assert_eq!(reuse(), Reuse::Stored(changed("large")));
+    assert_eq!(reuse(), Reuse::Hit);
 }
 
 /// Even if a caller names a directory with the same files.

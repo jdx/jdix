@@ -14,6 +14,7 @@
 
 use super::view::Holder;
 use super::{BuildError, SandboxError, SandboxHint, diagnostic, shell};
+use jdix_core::host_program::{HostProgram, refusals};
 use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fs;
@@ -22,11 +23,12 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
-const HOST_PASTA: &str = "/usr/bin/pasta";
-/// Where distributions have the `ip` of iproute2.
-const IP: [&str; 4] = ["/usr/sbin/ip", "/usr/bin/ip", "/sbin/ip", "/bin/ip"];
-
-const BASH: [&str; 2] = ["/bin/bash", "/usr/bin/bash"];
+const HOST_PASTA: HostProgram =
+    HostProgram::new("/usr/bin/pasta", "/run/current-system/sw/bin/pasta");
+/// Where distributions have the `ip` of iproute2, besides [IP].
+const IPS: [&str; 3] = ["/usr/sbin/ip", "/usr/bin/ip", "/sbin/ip"];
+const IP: HostProgram = HostProgram::new("/bin/ip", "/run/current-system/sw/bin/ip");
+const BASH: HostProgram = HostProgram::new("/bin/bash", "/run/current-system/sw/bin/bash");
 
 /// The name of the interface that `pasta` makes, whatever the host's is.
 const INTERFACE: &str = "eth0";
@@ -108,7 +110,7 @@ impl NetworkHelper {
     /// The host's own. [Self::check_host] refuses a build if there is none.
     pub(crate) fn from_host() -> Self {
         Self {
-            program: HOST_PASTA.into(),
+            program: HOST_PASTA.path().into(),
             args: Vec::new(),
             stand_in: false,
         }
@@ -180,7 +182,9 @@ fn check_needs(builds: &[String], pasta: &Path, device: &Path, ip: bool) -> Resu
     let mut needs = Vec::new();
     if !pasta.exists() {
         needs.push(format!(
-            "pasta, which neither the binary cache nor {HOST_PASTA} has (install passt)"
+            "pasta, which neither the binary cache nor {} has (install passt){}",
+            HOST_PASTA.path(),
+            refusals(&[HOST_PASTA])
         ));
     }
     // Opening it changes nothing: an interface takes another call.
@@ -196,11 +200,11 @@ fn check_needs(builds: &[String], pasta: &Path, device: &Path, ip: bool) -> Resu
         ));
     }
     if !ip {
-        needs.push(
+        needs.push(format!(
             "ip from iproute2, which is not installed here (install the package iproute2, on \
-             Fedora iproute)"
-                .to_owned(),
-        );
+             Fedora iproute){}",
+            refusals(&[IP])
+        ));
     }
     if needs.is_empty() {
         return Ok(());
@@ -331,7 +335,7 @@ fn multicast_leaves(holder: &Holder) -> Result<bool, BuildError> {
     const SCRIPT: &str = "(: > /dev/udp/127.0.0.1/9) || exit 0
 (: > /dev/udp/224.0.0.251/9) && exit 9
 exit 0";
-    let Some(bash) = BASH.iter().find(|bash| Path::new(bash).exists()) else {
+    let Some(bash) = bash() else {
         return Ok(false);
     };
     let output = run_script(holder, &[bash], SCRIPT, &[])?;
@@ -340,6 +344,12 @@ exit 0";
         Some(9) => Ok(true),
         _ => Err(failed(&"could not check the kernel's policies")),
     }
+}
+
+fn bash() -> Option<&'static str> {
+    [BASH.path(), "/usr/bin/bash"]
+        .into_iter()
+        .find(|bash| Path::new(bash).exists())
 }
 
 fn run_script(
@@ -380,7 +390,7 @@ fn ip_failed(program: &str, stderr: &str) -> BuildError {
 /// The host's `ip`, if it is the one of iproute2. BusyBox has another one,
 /// which lacks options.
 pub(super) fn ip() -> Option<&'static str> {
-    IP.into_iter().find(|ip| {
+    IPS.into_iter().chain([IP.path()]).find(|ip| {
         Command::new(ip)
             .arg("-V")
             .env_clear()
@@ -677,7 +687,7 @@ Main:
             .enter_network(test.to_str().unwrap())
             .args(["--exact", "--nocapture"])
             .arg(std::thread::current().name().unwrap())
-            .env(INSIDE, "1")
+            .env(INSIDE, ip().unwrap())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -697,7 +707,7 @@ Main:
             // Some networks are set up with this one.
             range("255.255.255.255", 32),
         ]);
-        let bash = BASH.iter().any(|bash| Path::new(bash).exists());
+        let bash = bash().is_some();
         assert_eq!(multicast_leaves(&holder).unwrap(), bash);
         close_off(&holder, &host, &broadcasts).unwrap();
         assert!(!multicast_leaves(&holder).unwrap());
@@ -706,8 +716,10 @@ Main:
         assert!(child.wait().unwrap().success(), "{rest:#?}");
     }
 
+    /// With the program chosen outside: in there nothing belongs to root, so
+    /// one of NixOS would be refused.
     fn run_ip(arguments: &str) {
-        let status = Command::new(ip().unwrap())
+        let status = Command::new(std::env::var_os(INSIDE).unwrap())
             .args(arguments.split(' '))
             .status()
             .unwrap();

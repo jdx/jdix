@@ -9,7 +9,7 @@
 
 use super::view::{INSTALL, MOUNT, NSENTER, check_programs};
 use super::watch::become_program;
-use super::{ISOLATION, LAUNCHER, SandboxError, SandboxHint, devices, diagnostic, shell};
+use super::{ISOLATION, SandboxError, SandboxHint, devices, diagnostic, launcher_path, shell};
 use rustix::fs::{CWD, FileType, Mode, RenameFlags, mknodat, renameat_with};
 use std::ffi::{OsStr, OsString};
 use std::fs;
@@ -55,14 +55,17 @@ fn prepared() -> io::Result<()> {
 /// without them doesn't start, and its own error doesn't say why.
 pub(super) fn check_files() -> Result<(), SandboxError> {
     // Without Bubblewrap the sandbox can't start, and that error is clearer.
-    if !needed() || !Path::new(LAUNCHER).exists() {
+    if !needed() || !Path::new(launcher_path()).exists() {
         return Ok(());
     }
     prepared().map_err(|error| SandboxError::Setup {
         hint: SandboxHint::Unknown,
         message: format!(
-            "{INSTALL}. A user who owns the device files, such as root, needs {NSENTER} and \
-             {MOUNT} to protect them, and jdix can't use device files of its own: {error}"
+            "{INSTALL}. A user who owns the device files, such as root, needs {} and {} to \
+             protect them{}, and jdix can't use device files of its own: {error}",
+            NSENTER.path(),
+            MOUNT.path(),
+            jdix_core::host_program::refusals(&[NSENTER, MOUNT])
         ),
     })
 }
@@ -71,7 +74,7 @@ pub(super) fn check_files() -> Result<(), SandboxError> {
 /// they work here. A good result holds for the whole process.
 pub(super) fn check() -> Result<(), SandboxError> {
     static CHECKED: OnceLock<()> = OnceLock::new();
-    if !Path::new(LAUNCHER).exists() {
+    if !Path::new(launcher_path()).exists() {
         return Ok(());
     }
     devices::keep(&CHECKED, || {
@@ -226,7 +229,7 @@ done
 echo
 while read -r line; do echo "$line"; done < /proc/self/mountinfo"#;
     let shell = shell().ok_or_else(|| devices::fail("this host has no shell"))?;
-    let mut sandbox = Command::new(LAUNCHER);
+    let mut sandbox = Command::new(launcher_path());
     sandbox
         .args(["--ro-bind", "/", "/"])
         .args(ISOLATION)
@@ -308,7 +311,7 @@ mod tests {
         assert!(check_with(&[], &directory).is_err());
 
         let run = |script: &str| {
-            let mut sandbox = Command::new(LAUNCHER);
+            let mut sandbox = Command::new(launcher_path());
             sandbox
                 .args(["--clearenv", "--ro-bind", "/", "/"])
                 .args(ISOLATION)

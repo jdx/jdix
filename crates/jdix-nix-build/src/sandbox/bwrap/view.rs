@@ -17,10 +17,11 @@
 
 use super::network::{Network, NetworkHelper};
 use super::{
-    BuildError, LAUNCHER, SandboxError, SandboxHint, devices, diagnostic, shell,
+    BuildError, SandboxError, SandboxHint, devices, diagnostic, launcher_path, shell,
     watch::become_program,
 };
 use command_fds::FdMapping;
+use jdix_core::host_program::{HostProgram, refusals};
 use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
@@ -30,8 +31,11 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
-pub(super) const NSENTER: &str = "/usr/bin/nsenter";
-pub(super) const MOUNT: &str = "/bin/mount";
+pub(super) const NSENTER: HostProgram =
+    HostProgram::new("/usr/bin/nsenter", "/run/current-system/sw/bin/nsenter");
+/// On NixOS this is not the setuid one of `/run/wrappers/bin`.
+pub(super) const MOUNT: HostProgram =
+    HostProgram::new("/bin/mount", "/run/current-system/sw/bin/mount");
 
 /// How to get both.
 pub(super) const INSTALL: &str =
@@ -55,11 +59,15 @@ const SPARE_NAMESPACES: u64 = 1000;
 
 /// Whether the host has the programs that prepare a view.
 pub(super) fn check_programs() -> Result<(), String> {
-    let mut missing = vec![NSENTER, MOUNT];
+    let programs = [NSENTER, MOUNT];
+    let mut missing = programs.map(|program| program.path()).to_vec();
     missing.retain(|program| !Path::new(program).exists());
     match missing.join(" and ") {
         missing if missing.is_empty() => Ok(()),
-        missing => Err(format!("{INSTALL}, as this host has no {missing}")),
+        missing => Err(format!(
+            "{INSTALL}, as this host has no {missing}{}",
+            refusals(&programs)
+        )),
     }
 }
 
@@ -251,7 +259,7 @@ impl View {
     /// variables of its own, so Bubblewrap must clear the environment.
     /// With `network`, that of [Self::networked].
     pub(super) fn command(program: &[impl AsRef<OsStr>], network: bool) -> Command {
-        let mut command = Command::new(NSENTER);
+        let mut command = Command::new(NSENTER.path());
         command
             .arg(format!("--user=/proc/self/fd/{USER_FD}"))
             .arg(format!("--mount=/proc/self/fd/{MOUNT_FD}"));
@@ -295,7 +303,7 @@ pub(super) struct Holder {
 
 impl Holder {
     pub(super) fn start(scratch: bool, network: bool) -> Result<Self, String> {
-        let mut command = Command::new(LAUNCHER);
+        let mut command = Command::new(launcher_path());
         // Root there is this user, which lets `mount` work and gives no
         // rights over the host.
         command.args(["--die-with-parent", "--unshare-user", "--uid", "0"]);
@@ -350,7 +358,7 @@ impl Holder {
     }
 
     fn enter_namespaces(&self, namespaces: &[(&str, &str)], program: &str) -> Command {
-        let mut command = Command::new(NSENTER);
+        let mut command = Command::new(NSENTER.path());
         for (option, entry) in namespaces {
             let mut option = OsString::from(option);
             option.push(self.proc(entry));
@@ -369,7 +377,7 @@ impl Holder {
     /// Bubblewrap's.
     pub(super) fn check_nesting(&self) -> io::Result<Result<(), String>> {
         let output = self
-            .enter(LAUNCHER)
+            .enter(launcher_path())
             .args(super::ISOLATION)
             .args(["--ro-bind", "/", "/", "--"])
             .args(shell().unwrap_or(super::SHELLS[0]))
@@ -392,7 +400,7 @@ impl Holder {
         file.rewind()?;
         // Without --no-canonicalize, `mount` compares every entry with all
         // earlier ones. --no-mtab keeps it from writing state to /run/mount.
-        self.enter(MOUNT)
+        self.enter(MOUNT.path())
             .args(["--all", "--no-canonicalize", "--no-mtab"])
             .args(["--fstab", "/proc/self/fd/0"])
             .stdin(file)
@@ -486,7 +494,10 @@ fn unescape(field: &[u8]) -> PathBuf {
 mod tests {
     use super::super::{
         MAX_ARGUMENTS, VIEW_PATHS, Workspace, check_arguments, program_command,
-        tests::{FORCED, OpenFiles, bubblewrap_arguments, shell_data, starter, store_plan},
+        tests::{
+            FORCED, OpenFiles, bubblewrap_arguments, shell_data, shell_runs_in_fixtures, starter,
+            store_plan,
+        },
     };
     use super::*;
     use crate::{DevShellLibraries, LocalObject, StorePlan};
@@ -578,7 +589,9 @@ mod tests {
     }
 
     fn unavailable() -> bool {
-        let unavailable = crate::check_sandbox().is_err() || !Path::new(NSENTER).exists();
+        let unavailable = crate::check_sandbox().is_err()
+            || !Path::new(NSENTER.path()).exists()
+            || !shell_runs_in_fixtures();
         if unavailable {
             eprintln!("skipped: no sandbox here");
         }
@@ -653,7 +666,7 @@ mod tests {
             let plan = plan(host.path(), count);
             FORCED.set(Some(false));
             let mut command = plan.isolate(store, build, etc).unwrap();
-            let direct = starter(&command) == LAUNCHER;
+            let direct = starter(&command) == launcher_path();
             assert_eq!(direct, count <= most, "{count} of at most {most} paths");
             let output = command.stdin(Stdio::null()).output().unwrap();
             let [stdout, stderr] = [output.stdout, output.stderr]
@@ -740,7 +753,7 @@ mod tests {
                 let [store, build, etc] = build_dirs(host.path(), name);
                 FORCED.set(Some(view));
                 let mut command = plan.isolate(&store, &build, &etc).unwrap();
-                assert_eq!(starter(&command) == NSENTER, view);
+                assert_eq!(starter(&command) == NSENTER.path(), view);
                 let output = command.stdin(Stdio::null()).output().unwrap();
                 assert_eq!(output.status.code(), Some(7), "{output:?}");
                 let own = format!("{}/", host.path().join(name).display());
@@ -776,7 +789,10 @@ mod tests {
             return;
         }
         let host = tempfile::tempdir().unwrap();
-        for (count, starts) in [(VIEW_PATHS - 1, LAUNCHER), (VIEW_PATHS, NSENTER)] {
+        for (count, starts) in [
+            (VIEW_PATHS - 1, launcher_path()),
+            (VIEW_PATHS, NSENTER.path()),
+        ] {
             let mut plan = plan(host.path(), count);
             let [store, build, etc] = build_dirs(host.path(), &count.to_string());
             let command = plan.isolate(&store, &build, &etc).unwrap();
@@ -785,10 +801,10 @@ mod tests {
             let (shell, _) = plan
                 .dev_command(&etc, None, Default::default(), None, 1)
                 .unwrap();
-            assert_eq!(starter(&shell), LAUNCHER);
+            assert_eq!(starter(&shell), launcher_path());
             let objects: Vec<_> = std::mem::take(&mut plan.closure).into_values().collect();
             let program = program_command(Path::new("/x"), &objects, &["x"]).unwrap();
-            assert_eq!(starter(&program), LAUNCHER);
+            assert_eq!(starter(&program), launcher_path());
         }
     }
 
@@ -838,8 +854,8 @@ mod tests {
             return;
         }
         for (limit, starts) in [
-            (SPARE_NAMESPACES - 1, LAUNCHER),
-            (SPARE_NAMESPACES, NSENTER),
+            (SPARE_NAMESPACES - 1, launcher_path()),
+            (SPARE_NAMESPACES, NSENTER.path()),
         ] {
             // The limit only holds in the namespaces of this holder.
             let holder = Holder::start(true, false).unwrap();
@@ -994,7 +1010,7 @@ mod tests {
         let [store, build, etc] = build_dirs(host.path(), "late");
         File::create(store.join(FILE)).unwrap();
         let command = plan.isolate(&store, &build, &etc).unwrap();
-        assert_eq!(starter(&command), LAUNCHER);
+        assert_eq!(starter(&command), launcher_path());
         assert_eq!(fs::read_dir(&store).unwrap().count(), 1);
         let (stdout, stderr) = output(command);
         assert!(stdout.starts_with(&format!("{VIEW_PATHS}\n")), "{stderr}");
@@ -1019,7 +1035,7 @@ mod tests {
             },
         );
         let command = plan.isolate(&store, &build, &etc).unwrap();
-        assert_eq!(starter(&command), LAUNCHER);
+        assert_eq!(starter(&command), launcher_path());
         let (stdout, stderr) = output(command);
         assert!(
             stdout.starts_with(&format!("{}\n", VIEW_PATHS + 1)),
@@ -1105,7 +1121,7 @@ mod tests {
         for count in [objects.len(), 3] {
             objects.truncate(count);
             let command = program_command(&executable, &objects, &["argument"]).unwrap();
-            assert_eq!(starter(&command) == LAUNCHER, count == 3);
+            assert_eq!(starter(&command) == launcher_path(), count == 3);
             let (_, stderr) = output(command);
             assert!(stderr.contains("execvp"), "{stderr}");
         }
@@ -1168,10 +1184,10 @@ mod tests {
         let fixed = bubblewrap_arguments(&command(0).unwrap()).len() + hidden;
         let most = MAX_ARGUMENTS - fixed;
         let direct = command(most).unwrap();
-        assert_eq!(starter(&direct), LAUNCHER);
+        assert_eq!(starter(&direct), launcher_path());
         assert_eq!(bubblewrap_arguments(&direct).len() + hidden, MAX_ARGUMENTS);
         let view = command(most + 1).unwrap();
-        assert_eq!(starter(&view), NSENTER);
+        assert_eq!(starter(&view), NSENTER.path());
         // Bubblewrap agrees with the count, and both show the same.
         let (direct, view) = (output(direct), output(view));
         assert!(direct.0.contains("ran"), "{direct:?}");
@@ -1215,7 +1231,7 @@ mod tests {
         let executable = Path::new("/nix/store").join(name(0)).join("ran");
         let program = |more| program_command(&executable, &objects, &vec!["x"; more]);
         let most = MAX_ARGUMENTS - bubblewrap_arguments(&program(0).unwrap()).len();
-        for (more, launcher) in [(most, LAUNCHER), (most + 1, NSENTER)] {
+        for (more, launcher) in [(most, launcher_path()), (most + 1, NSENTER.path())] {
             let command = program(more).unwrap();
             assert_eq!(starter(&command), launcher);
             let (_, stderr) = output(command);
@@ -1312,7 +1328,7 @@ mod tests {
         plan.env
             .extend((0..2200).map(|index| (format!("VARIABLE{index}"), "value".to_owned())));
         let (command, _lower) = shell(&plan, &large, None, 0).unwrap();
-        assert_eq!(starter(&command), LAUNCHER);
+        assert_eq!(starter(&command), launcher_path());
         assert!(output(command).0.ends_with("ran\n"));
     }
 

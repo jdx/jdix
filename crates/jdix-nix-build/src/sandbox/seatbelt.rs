@@ -36,9 +36,22 @@ use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::{fs, io};
 
-pub(super) const LAUNCHER: &str = "/usr/bin/sandbox-exec";
+const LAUNCHER: &str = "/usr/bin/sandbox-exec";
 pub(super) const NAME: &str = "sandbox-exec";
-pub(super) const LAUNCH_ADVICE: &str = "";
+
+pub(super) fn launcher_path() -> &'static str {
+    LAUNCHER
+}
+
+/// What to do if it can't be started: every macOS has it.
+pub(super) fn launch_advice() -> &'static str {
+    ""
+}
+
+/// Only Bubblewrap is ever too old.
+pub(super) fn update_advice(since: &str) -> String {
+    format!("Install {NAME} {since} or later as {LAUNCHER}")
+}
 
 /// Applies the derivation environment inside the sandbox. dyld removes
 /// `DYLD_*` variables from SIP-protected programs such as `sandbox-exec`, and

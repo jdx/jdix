@@ -392,7 +392,8 @@ impl Session {
         crate::flakeref::parse_installable(text, self.settings.home.as_deref())
     }
 
-    /// Where large downloads are kept while they are unpacked.
+    /// Where large downloads are kept while they are unpacked, and large local sources
+    /// while they are used.
     pub fn spool(&self) -> jdix_store::source::Spool {
         self.cache.spool()
     }
@@ -492,7 +493,7 @@ impl Session {
             self.settings.warn_dirty,
             self.settings.offline,
             flake,
-            &remotes,
+            (&remotes, &self.spool()),
             self.sender(),
         )
     }
@@ -3204,7 +3205,8 @@ fn require_sandbox() -> Result<()> {
 }
 
 /// The check doesn't say why it couldn't start its program. A full table of open files is the
-/// one reason that comes from jdix itself, and that the user can change.
+/// one reason that comes from jdix itself, and that the user can change. On NixOS jdix can also
+/// have refused the program.
 pub(crate) fn unverified_sandbox() -> Error {
     // Starting a program opens about as many.
     let opened: io::Result<Vec<_>> = (0..8).map(|_| fs::File::open("/dev/null")).collect();
@@ -3212,7 +3214,7 @@ pub(crate) fn unverified_sandbox() -> Error {
         Err(err) if err.raw_os_error() == Some(rustix::io::Errno::MFILE.raw_os_error()) => {
             format!(": {err}")
         }
-        _ => String::new(),
+        _ => jdix_core::host_program::refusals(&[jdix_core::host_program::TRUE]),
     };
     Error::msg(format!("could not verify the build sandbox{why}"))
 }
@@ -4147,6 +4149,54 @@ mod tests {
             Box::new(crate::TrustNothing),
         )
         .unwrap()
+    }
+
+    // The most memory that this process has had so far.
+    #[cfg(target_os = "linux")]
+    fn peak() -> usize {
+        let status = fs::read_to_string("/proc/self/status").unwrap();
+        let line = status.lines().find_map(|line| line.strip_prefix("VmHWM:"));
+        let kib = line.unwrap().trim().trim_end_matches(" kB");
+        kib.parse::<usize>().unwrap() << 10
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_large_project_needs_little_memory() {
+        const SIZE: usize = 256 << 20;
+        const CHILD: &str = "JDIX_TEST_PEAK";
+        // The peak is that of a whole process, so use one without other tests.
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .env(CHILD, "1")
+                .args(["--exact", "--test-threads=1"])
+                .arg(std::thread::current().name().unwrap())
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(stdout.contains("1 passed"), "{stdout}");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let project = base.join("project");
+        fs::create_dir(&project).unwrap();
+        fs::write(project.join("flake.nix"), "{ outputs = _: { }; }").unwrap();
+        // It takes no space here, but every byte is read.
+        let large = fs::File::create_new(project.join("large")).unwrap();
+        large.set_len(SIZE as u64).unwrap();
+        let session = offline_session(&base);
+        let local = FlakeRef::Local {
+            path: project,
+            git: None,
+            params: Default::default(),
+        };
+        let before = peak();
+        let flake = session.open_flake(&local).unwrap();
+        let used = peak() - before;
+        assert!(used < SIZE / 2, "{used}");
+        assert!(flake.snapshot.source().unwrap().nar_size() > SIZE);
     }
 
     #[test]

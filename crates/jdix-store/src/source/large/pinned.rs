@@ -24,10 +24,12 @@ pub struct PinnedArchive {
     data: Data,
     // Sorted by raw path, the root first.
     index: Vec<Node>,
-    digest: [u8; 32],
+    pub(in crate::source) digest: [u8; 32],
     nar_size: usize,
     // Total link target bytes, checked against the evaluation limit on use.
     link_bytes: usize,
+    // Why it is in memory although there was a place for its file.
+    pub(in crate::source) unspooled: Option<String>,
 }
 
 enum Data {
@@ -167,6 +169,7 @@ impl TarballLimits {
             digest,
             nar_size,
             link_bytes: scan.link_bytes_used,
+            unspooled: None,
         })
     }
 }
@@ -188,6 +191,12 @@ fn encode_file_nar(bytes: &[u8]) -> io::Result<Vec<u8>> {
 }
 
 impl PinnedArchive {
+    /// Why [Self::capture] kept a large source in memory although it got a
+    /// [Spool](crate::source::Spool), for a log.
+    pub fn kept_in_memory(&self) -> Option<&str> {
+        self.unspooled.as_deref()
+    }
+
     /// Exact canonical bytes, for publication or sharing across labels.
     /// An archive read from a file is read again and checked block by block.
     pub fn nar(&self) -> io::Result<Cow<'_, [u8]>> {

@@ -214,6 +214,52 @@ fn a_link_to_a_whole_object_follows_its_new_name() {
     }
 }
 
+/// Apple's SDK links to `include/ncurses` of ncurses, which is a link to `.`.
+/// The folder stays the one in the relocated package.
+#[test]
+fn a_link_to_a_folder_link_leads_into_the_relocated_object() {
+    for len in [25, 50] {
+        let objects = jq();
+        let source = private();
+        for object in &objects {
+            fs::create_dir(input(source.path(), object)).unwrap();
+        }
+        let (dep, bin) = (&objects[3], &objects[5]);
+        let include = input(source.path(), dep).join("include");
+        fs::create_dir(&include).unwrap();
+        fs::write(include.join("x.h"), b"header").unwrap();
+        symlink(".", include.join("nc")).unwrap();
+        symlink(".", input(source.path(), dep).join("top")).unwrap();
+        let root = input(source.path(), bin);
+        fs::create_dir(root.join("a")).unwrap();
+        let up = format!("../../{}", name(&dep.store_path));
+        symlink(format!("{up}/include/nc"), root.join("a/absolute")).unwrap();
+        symlink(format!("./{up}/include/nc"), root.join("a/relative")).unwrap();
+        symlink(format!("{up}/top"), root.join("a/top")).unwrap();
+        let prefix = private_prefix(len);
+        let report = relocate(source.path(), prefix.path(), prefix.path(), &objects).unwrap();
+        let new = report.objects[3].path.canonicalize().unwrap();
+        assert_eq!(
+            fs::read_link(new.join("include/nc")).unwrap(),
+            Path::new(".")
+        );
+        for (link, target) in [
+            ("absolute", "include"),
+            ("relative", "include"),
+            ("top", ""),
+        ] {
+            let link = report.objects[5].path.join("a").join(link);
+            let expected = new.join(target).canonicalize().unwrap();
+            assert_eq!(link.canonicalize().unwrap(), expected);
+        }
+        #[cfg(target_os = "linux")]
+        assert_eq!(
+            crate::verify_relocated(source.path(), prefix.path(), &objects).unwrap(),
+            report
+        );
+    }
+}
+
 /// The .NET SDK names its own package in a link, lvm2 with a relative one that
 /// the private store marks with `./`.
 #[test]

@@ -2,7 +2,7 @@
 //! writable host directory or pass checkout paths through launcher argv.
 use super::{BuildError, Command, dev_file};
 use command_fds::FdMapping;
-use jdix_store::source::{Entry, LargeSource};
+use jdix_store::source::{ContentsReader, Entry, LargeSource};
 
 mod overlay;
 pub(super) use overlay::{Lower, overlay};
@@ -22,6 +22,7 @@ pub(super) fn mount(
     // one, for snapshot bodies.
     let mut args = b"--tmpfs\0/workspace\0".to_vec();
     let mut perms = false;
+    let mut reader = ContentsReader::new();
     // LargeSource contains canonical relative NAR paths in parent
     // order. Links are leaves, never parents of later destinations.
     for (path, entry) in source.entries().skip(1) {
@@ -39,7 +40,7 @@ pub(super) fn mount(
                 perms = true;
                 let mode = if executable { "0700" } else { "0600" };
                 args.extend_from_slice(format!("--perms\0{mode}\0--file\0{fd}\0").as_bytes());
-                mappings.push(dev_file(fd, contents.bytes()?, false)?);
+                mappings.push(dev_file(fd, &reader.read(&contents)?, false)?);
                 fd = fd
                     .checked_add(1)
                     .ok_or_else(|| BuildError::Unsupported("too many development files".into()))?;

@@ -233,3 +233,82 @@ fn a_changed_temporary_file_is_noticed() {
     );
     assert!(got.archive.nar().is_err());
 }
+
+// As on a disk that gets full. A project without room for a copy worked before.
+#[test]
+fn a_source_goes_on_in_memory_if_its_file_cannot_grow() {
+    let dir = tempfile::tempdir().unwrap();
+    let files: Vec<_> = (0..60u8)
+        .map(|i| (format!("{i:02}"), [i; 200_000]))
+        .collect();
+    let files = files
+        .iter()
+        .map(|(name, bytes)| (name.as_str(), &bytes[..], false));
+    let nar = crate::source::nar_from_files(files).unwrap();
+    let path = dir.path().join("nar");
+    let spool = Spool::new(dir.path());
+    for full in [
+        SPOOL_THRESHOLD - 1,
+        SPOOL_THRESHOLD + 1,
+        nar.len() - 1,
+        nar.len(),
+    ] {
+        let mut out = Spooled::new(Some(&spool));
+        out.file = Some(SpoolFile {
+            file: File::create_new(&path).unwrap(),
+            dir: dir.path().to_owned(),
+        });
+        for bytes in nar[..full].chunks(10_007) {
+            out.write_all(bytes).unwrap();
+        }
+        // This one can be read, but not written.
+        out.file.as_mut().unwrap().file = File::open(&path).unwrap();
+        for bytes in nar[full..].chunks(10_007) {
+            out.write_all(bytes).unwrap();
+        }
+        let left = out.bytes.len();
+        let archive = out.archive().unwrap();
+        assert_eq!(archive.is_resident(), left > 0, "{full}");
+        assert_eq!(archive.nar_hash(), crate::source::nar_hash(&nar));
+        assert!(*archive.nar().unwrap() == nar);
+        std::fs::remove_file(&path).unwrap();
+    }
+}
+
+// Each file is written in full, and something else is in it when it is read back.
+#[test]
+fn a_file_that_changed_since_it_was_written_is_refused() {
+    let nar = crate::source::nar_from_files([("a", &body(BIG)[..], false)]).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("nar");
+    // Finish in the file, or go on in memory after the last write to it failed.
+    for falls_back in [false, true] {
+        let mut out = Spooled::new(Some(&Spool::new(dir.path())));
+        out.file = Some(SpoolFile {
+            file: File::options()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .open(&path)
+                .unwrap(),
+            dir: dir.path().to_owned(),
+        });
+        let (first, rest) = nar.split_at(nar.len() - COPY - 1);
+        for bytes in first.chunks(10_007) {
+            out.write_all(bytes).unwrap();
+        }
+        // In the contents of the file, so it is still a valid NAR.
+        let file = &mut out.file.as_mut().unwrap().file;
+        file.write_all_at(b"!", 5 << 20).unwrap();
+        let result = if falls_back {
+            *file = File::open(&path).unwrap();
+            out.write_all(rest)
+        } else {
+            out.write_all(rest).unwrap();
+            out.archive().map(drop)
+        };
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains("SHA-256 mismatch"), "{falls_back}: {err}");
+        std::fs::remove_file(&path).unwrap();
+    }
+}

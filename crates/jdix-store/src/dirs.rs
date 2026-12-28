@@ -91,14 +91,20 @@ pub(crate) fn nest(top: &std::path::Path, depth: usize) -> std::path::PathBuf {
 /// whether this is that child, which runs the test's body.
 #[cfg(test)]
 pub(crate) fn with_descriptor_limit(limit: u64) -> bool {
-    use rustix::process::{Resource, Rlimit, setrlimit};
-    const CHILD: &str = "MISE_TEST_DESCRIPTOR_LIMIT";
+    with_limit(rustix::process::Resource::Nofile, limit)
+}
+
+/// As [with_descriptor_limit], for any limit of a process.
+#[cfg(test)]
+pub(crate) fn with_limit(resource: rustix::process::Resource, limit: u64) -> bool {
+    use rustix::process::{Rlimit, setrlimit};
+    const CHILD: &str = "MISE_TEST_LIMIT";
     if std::env::var_os(CHILD).is_some() {
         let limit = Rlimit {
             current: Some(limit),
             maximum: Some(limit),
         };
-        setrlimit(Resource::Nofile, limit).unwrap();
+        setrlimit(resource, limit).unwrap();
         return true;
     }
     let output = std::process::Command::new(std::env::current_exe().unwrap())
