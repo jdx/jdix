@@ -1964,7 +1964,9 @@ fn current_caches(ctx: &Context, project: &Project) -> Result<Vec<(NixConfig, Ni
     let mut sets = Vec::new();
     let within = || start.ancestors().take_while(|dir| dir.starts_with(root));
     if within().any(|dir| dir.join("flake.nix").is_file()) {
-        let flake = source::open(&ctx.report(), false, &project.flake(start))?;
+        let spool = ctx.spool();
+        let flake =
+            source::open_spooled(&ctx.report(), false, &project.flake(start), spool.as_ref())?;
         sets.extend(flake_caches(&nix_config::read(&flake))?);
     }
     let home = std::env::var_os("HOME")

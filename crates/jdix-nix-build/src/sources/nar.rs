@@ -74,6 +74,15 @@ impl<'a> SourceNar<'a> {
         }
     }
 
+    /// Whether this is in a file and has this SHA-256 SRI.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn is_archive_of(self, hash: &str) -> bool {
+        match self {
+            Self::Bytes(_) => false,
+            Self::Archive(archive) | Self::Input(archive) => archive.nar_hash() == hash,
+        }
+    }
+
     /// Materialize the source at `path` of a private store, or only check it if it
     /// has to be `present`.
     pub(crate) fn install(

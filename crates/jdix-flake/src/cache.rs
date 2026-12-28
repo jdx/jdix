@@ -48,6 +48,12 @@ impl Cache {
         Ok(cache)
     }
 
+    /// As [Self::spool] for the cache in `cache_dir`, without a cache: its directory is
+    /// only made if a source needs it.
+    pub fn spool_in(cache_dir: &Path) -> Spool {
+        Spool::made_on_use(cache_dir.join("inputs"))
+    }
+
     /// The private directory for the temporary files of large inputs.
     pub fn spool(&self) -> Spool {
         Spool::new(&self.dir)

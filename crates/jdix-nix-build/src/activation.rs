@@ -48,7 +48,7 @@ use jdix_core::{FileLock, redact};
 use jdix_nix_eval::locked_inputs::ignored_setting;
 use jdix_nix_eval::verified::{ClosureDerivation, FlakeClosure, GeneratedText, LocalGitRevision};
 use jdix_store::derivation::FixedHash;
-use jdix_store::source::{Entry, LargeSource, SourceReads};
+use jdix_store::source::{Contents, ContentsReader, Entry, LargeSource, SourceReads};
 use rustix::fs::{AtFlags, Dir, FileType, FlockOperation, Mode, OFlags, Stat};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -1262,6 +1262,7 @@ fn record(
     }
     let mut host = root.map(Tree::open).transpose()?;
     let mut facts = Facts::default();
+    let mut reader = ContentsReader::new();
     for (path, entry) in nodes {
         let Ok(text) = std::str::from_utf8(path) else {
             return Ok(Err(Skipped::Path));
@@ -1274,9 +1275,8 @@ fn record(
                 contents,
                 executable,
             }) => {
-                let bytes = contents.bytes()?;
-                let size = bytes.len() as u64;
-                let sha256 = hex(&Sha256::digest(bytes));
+                let size = contents.len() as u64;
+                let sha256 = digest(&mut reader, &contents)?;
                 let stat = match &mut host {
                     Some(host) => match fingerprint(host, path, executable, size, &sha256)? {
                         Some(stat) => (!stat.racy()).then_some(stat),
@@ -1316,6 +1316,16 @@ fn record(
     Ok(Ok(facts))
 }
 
+// The SHA-256 of a file, in hexadecimal.
+fn digest<'a>(reader: &mut ContentsReader<'a>, contents: &Contents<'a>) -> io::Result<String> {
+    let mut hash = Sha256::new();
+    reader.each(contents, |bytes| {
+        hash.update(bytes);
+        Ok(())
+    })?;
+    Ok(hex(&hash.finalize()))
+}
+
 // Every directory's children in a snapshot, in path order.
 fn children<'i>(index: &BTreeMap<&'i [u8], Entry<'_>>) -> HashMap<&'i [u8], Vec<(&'i [u8], Kind)>> {
     let mut children: HashMap<&[u8], Vec<(&[u8], Kind)>> = HashMap::new();
@@ -1339,6 +1349,7 @@ fn check_snapshot(facts: &Facts, flake: &LocalFlake) -> Result<(), Miss> {
     }
     let source = flake.source().map_err(host_error)?;
     let index: BTreeMap<&[u8], Entry<'_>> = source.entries().collect();
+    let mut reader = ContentsReader::new();
     for (path, node) in &facts.nodes {
         let same = match (node, index.get(path.as_bytes())) {
             (Node::Absent, None) | (Node::Directory, Some(Entry::Directory)) => true,
@@ -1355,10 +1366,9 @@ fn check_snapshot(facts: &Facts, flake: &LocalFlake) -> Result<(), Miss> {
                     executable,
                 }),
             ) => {
-                let bytes = contents.bytes().map_err(host_error)?;
                 saved == executable
-                    && *size == bytes.len() as u64
-                    && *sha256 == hex(&Sha256::digest(bytes))
+                    && *size == contents.len() as u64
+                    && *sha256 == digest(&mut reader, contents).map_err(host_error)?
             }
             _ => false,
         };

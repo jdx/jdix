@@ -8,15 +8,21 @@ mod stream;
 pub(super) use stream::Pieces;
 pub use stream::UnpackedDownload;
 
+use sha2::{Digest, Sha256};
+
 use super::{
     Data, Packed, SPOOL_THRESHOLD, TarballLimits, TarballNar, TarballWork, Tree, read_packed,
 };
 use crate::nar;
-use crate::source::{LargeSource, ReadNarError, holds, too_large};
+use crate::source::{
+    LargeSource, PinnedArchive, ReadNarError, VerifiedSource, holds, sri, too_large,
+};
 use std::fs::File;
 use std::io::{self, BufWriter, Read, Write};
 use std::os::unix::fs::{FileExt, PermissionsExt};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+use std::sync::mpsc::{Receiver, SyncSender, channel, sync_channel};
+use std::thread::{self, JoinHandle};
 
 /// A download up to this size stays in memory. That is more than an archive of
 /// nixpkgs.
@@ -33,12 +39,26 @@ const COPY: usize = 256 << 10;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Spool {
     dir: PathBuf,
+    // Make the directory when a file needs it.
+    make: bool,
 }
 
 impl Spool {
     /// Use an existing directory that only the current user can change.
     pub fn new(dir: impl Into<PathBuf>) -> Self {
-        Self { dir: dir.into() }
+        Self {
+            dir: dir.into(),
+            make: false,
+        }
+    }
+
+    /// Make the directory, with mode 0700, once a source is large enough to need it.
+    /// If it is there by then, it has to be one that only the current user can use.
+    pub fn made_on_use(dir: impl Into<PathBuf>) -> Self {
+        Self {
+            dir: dir.into(),
+            make: true,
+        }
     }
 
     pub fn dir(&self) -> &Path {
@@ -46,7 +66,12 @@ impl Spool {
     }
 
     pub(super) fn create(&self) -> io::Result<SpoolFile> {
-        let file = tempfile::tempfile_in(&self.dir)
+        let made = match self.make {
+            true => crate::store::create_private(&self.dir).map(drop),
+            false => Ok(()),
+        };
+        let file = made
+            .and_then(|()| tempfile::tempfile_in(&self.dir))
             .and_then(|file| {
                 // A cache may later give this file a name.
                 file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
@@ -57,6 +82,37 @@ impl Spool {
             file,
             dir: self.dir.clone(),
         })
+    }
+}
+
+impl Spool {
+    /// Whether making the directory would change what is in `root`.
+    pub(in crate::source) fn would_change(&self, root: &Path) -> bool {
+        if !self.make || self.dir.exists() {
+            return false;
+        }
+        let (Ok(root), Ok(dir)) = (root.canonicalize(), std::path::absolute(&self.dir)) else {
+            return true;
+        };
+        // Where `..` leads isn't known before what precedes it is made.
+        if dir.components().any(|part| part == Component::ParentDir) {
+            return true;
+        }
+        dir.ancestors()
+            .find_map(|dir| dir.canonicalize().ok())
+            .is_none_or(|dir| dir.starts_with(root))
+    }
+
+    // As [Self::create], for a source that may get as large as allowed. A process that
+    // goes over its own limit for the size of a file is killed, so don't start then.
+    fn create_for_source(&self) -> io::Result<SpoolFile> {
+        use rustix::process::{Resource, getrlimit};
+        match getrlimit(Resource::Fsize).current {
+            Some(limit) if limit < LargeSource::MAX_NAR as u64 => Err(io::Error::other(format!(
+                "this process may only write files of up to {limit} bytes (ulimit -f)"
+            ))),
+            _ => self.create(),
+        }
     }
 }
 
@@ -328,12 +384,7 @@ impl Tree {
         };
         let (top_level, last_modified) = self.finish_to(&mut out)?;
         let SpoolFile { file, dir } = out.inner.into_inner().map_err(|err| err.into_error())?;
-        let archive = limits
-            .read_spooled(file, nar_hash)
-            .map_err(|err| match err {
-                ReadNarError::Read(err) => SpoolError::wrap(&dir, err),
-                ReadNarError::Invalid(err) => err,
-            })?;
+        let archive = limits.read_own_file(file, nar_hash, &dir)?;
         Ok(TarballNar {
             archive,
             top_level,
@@ -342,10 +393,237 @@ impl Tree {
     }
 }
 
+/// A NAR as it is written: in memory while it is small, then in a temporary file.
+/// Without a file, for example on a full disk, all of it stays in memory.
+pub(in crate::source) struct Spooled {
+    spool: Option<Spool>,
+    file: Option<SpoolFile>,
+    // How much of the NAR the file has. The rest is in `bytes`.
+    written: usize,
+    // Of what the file has, but taken from memory: what is read back has to match.
+    digest: Digester,
+    bytes: Vec<u8>,
+    unspooled: Option<String>,
+    // The most that `bytes` held on the way to a file.
+    #[cfg(test)]
+    held: usize,
+}
+
+impl Spooled {
+    pub(in crate::source) fn new(spool: Option<&Spool>) -> Self {
+        Self {
+            spool: spool.cloned(),
+            file: None,
+            written: 0,
+            digest: Digester::default(),
+            bytes: Vec::new(),
+            unspooled: None,
+            #[cfg(test)]
+            held: 0,
+        }
+    }
+
+    #[cfg(test)]
+    pub(in crate::source) fn held(&self) -> usize {
+        self.held
+    }
+
+    // Move what is in memory to the file.
+    fn spill(&mut self, spool: &Spool) -> io::Result<()> {
+        let file = match &mut self.file {
+            Some(file) => file,
+            none => {
+                let file = none.insert(spool.create_for_source()?);
+                self.digest = Digester::start();
+                file
+            }
+        };
+        file.write_all(&self.bytes)?;
+        self.written += self.bytes.len();
+        self.bytes = self.digest.feed(std::mem::take(&mut self.bytes))?;
+        if self.bytes.capacity() > 2 * COPY {
+            self.bytes = Vec::with_capacity(COPY + (64 << 10));
+        }
+        Ok(())
+    }
+
+    // Go on in memory, with what the file has.
+    fn unspool(&mut self, reason: String) -> io::Result<()> {
+        self.spool = None;
+        self.unspooled = Some(reason);
+        let Some(file) = self.file.take() else {
+            return Ok(());
+        };
+        let mut all = Vec::with_capacity(self.written + self.bytes.len());
+        SpoolReader::new(&file)
+            .take(self.written as u64)
+            .read_to_end(&mut all)?;
+        if all.len() != self.written {
+            let err = io::ErrorKind::UnexpectedEof.into();
+            return Err(SpoolError::wrap(&file.dir, err));
+        }
+        VerifiedSource::check_pin(Sha256::digest(&all).into(), &sri(&self.digest.finish()?))?;
+        all.append(&mut self.bytes);
+        self.bytes = all;
+        self.written = 0;
+        Ok(())
+    }
+
+    fn settle(&mut self, most: usize) -> io::Result<()> {
+        if self.bytes.len() > most
+            && let Some(spool) = self.spool.clone()
+            && let Err(err) = self.spill(&spool)
+        {
+            return self.unspool(err.to_string());
+        }
+        Ok(())
+    }
+
+    /// Hash and index the complete NAR of a directory.
+    pub(in crate::source) fn archive(mut self) -> io::Result<PinnedArchive> {
+        let limits = TarballLimits {
+            nar_bytes: LargeSource::MAX_NAR,
+            entries: TarballLimits::MAX_ENTRIES,
+        };
+        if self.file.is_some() {
+            self.settle(0)?;
+        }
+        let Some(SpoolFile { file, dir }) = self.file else {
+            let mut archive = limits.hash_nar(self.bytes)?;
+            // A small one belongs there.
+            archive.unspooled = self
+                .unspooled
+                .filter(|_| archive.nar_size() > SPOOL_THRESHOLD);
+            return Ok(archive);
+        };
+        // The last buffers can still be hashed meanwhile.
+        let archive = limits.read_own_file(file, None, &dir)?;
+        VerifiedSource::check_pin(archive.digest, &sri(&self.digest.finish()?))?;
+        Ok(archive)
+    }
+
+    /// Keep everything in memory.
+    pub(in crate::source) fn stay(reason: String) -> Self {
+        Self {
+            unspooled: Some(reason),
+            ..Self::new(None)
+        }
+    }
+}
+
+impl Write for Spooled {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.bytes.extend_from_slice(buf);
+        #[cfg(test)]
+        if self.spool.is_some() {
+            self.held = self.held.max(self.bytes.len());
+        }
+        self.settle(match self.file {
+            Some(_) => COPY,
+            None => SPOOL_THRESHOLD,
+        })?;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The SHA-256 of buffers in order, taken on another thread if one can be started.
+#[derive(Default)]
+struct Digester {
+    here: Sha256,
+    worker: Option<Worker>,
+}
+
+struct Worker {
+    buffers: SyncSender<Vec<u8>>,
+    // Those that were hashed, to be used again.
+    spare: Receiver<Vec<u8>>,
+    thread: JoinHandle<Sha256>,
+}
+
+impl Digester {
+    fn start() -> Self {
+        let mut digester = Self::default();
+        if thread::available_parallelism().is_ok_and(|n| n.get() > 1) {
+            // Hashing can be slower than writing. Up to about 8 MiB may wait, so that a
+            // source that just needs a file is written without a pause.
+            let (buffers, full) = sync_channel::<Vec<u8>>(SPOOL_THRESHOLD / COPY);
+            let (empty, spare) = channel();
+            let hash = move || {
+                let mut hash = Sha256::new();
+                for bytes in full {
+                    hash.update(&bytes);
+                    let _ = empty.send(bytes);
+                }
+                hash
+            };
+            if let Ok(thread) = thread::Builder::new().spawn(hash) {
+                digester.worker = Some(Worker {
+                    buffers,
+                    spare,
+                    thread,
+                });
+            }
+        }
+        digester
+    }
+
+    // Returns an empty buffer for what comes next.
+    fn feed(&mut self, mut bytes: Vec<u8>) -> io::Result<Vec<u8>> {
+        if let Some(worker) = &self.worker {
+            worker
+                .buffers
+                .send(bytes)
+                .map_err(|_| io::Error::other("source digest worker stopped"))?;
+            bytes = worker.spare.try_recv().unwrap_or_default();
+        } else {
+            self.here.update(&bytes);
+        }
+        bytes.clear();
+        Ok(bytes)
+    }
+
+    fn finish(&mut self) -> io::Result<[u8; 32]> {
+        if let Some(worker) = self.worker.take() {
+            drop(worker.buffers);
+            self.here = worker
+                .thread
+                .join()
+                .map_err(|_| io::Error::other("source digest worker panicked"))?;
+        }
+        Ok(std::mem::take(&mut self.here).finalize().into())
+    }
+}
+
+impl Drop for Digester {
+    // No thread outlives a capture that failed.
+    fn drop(&mut self) {
+        let _ = self.finish();
+    }
+}
+
+impl TarballLimits {
+    // Hash and index a NAR that was written to a temporary file in `dir`.
+    fn read_own_file(
+        self,
+        file: File,
+        nar_hash: Option<&str>,
+        dir: &Path,
+    ) -> io::Result<PinnedArchive> {
+        self.read_spooled(file, nar_hash).map_err(|err| match err {
+            ReadNarError::Read(err) => SpoolError::wrap(dir, err),
+            ReadNarError::Invalid(err) => err,
+        })
+    }
+}
+
 // Fails once the NAR exceeds its limit, before writing more.
-struct Capped<W> {
-    inner: W,
-    left: usize,
+pub(in crate::source) struct Capped<W> {
+    pub(in crate::source) inner: W,
+    pub(in crate::source) left: usize,
 }
 
 impl<W: Write> Write for Capped<W> {

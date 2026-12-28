@@ -253,10 +253,10 @@ impl LocalFlake {
         {
             return Err(unsupported());
         }
-        let sources = self.plan_sources(closure)?;
+        let sources = self.source_nars(closure)?;
         let source_nar = sources
             .get(source)
-            .map(|nar| SourceNar::from(*nar))
+            .copied()
             .or_else(|| extra_sources.get(source).copied())
             .ok_or_else(unsupported)?;
 

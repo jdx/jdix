@@ -8,7 +8,8 @@ use gix::index::entry::Flags;
 use jdix_core::{git_error, redact};
 use jdix_nix_build::LocalFlake;
 use jdix_nix_build::checkout::{self, Folders, Found};
-use jdix_store::source::Entry;
+use jdix_store::source::{ContentsReader, Entry, Spool};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
@@ -243,11 +244,11 @@ pub(crate) fn open_kept<R: std::io::Read>(
     warn_dirty: bool,
     offline: bool,
     flake: &FlakeRef,
-    remotes: &dyn jdix_nix_build::ReferenceCache,
+    (remotes, spool): (&dyn jdix_nix_build::ReferenceCache, &Spool),
     send: impl FnMut(&jdix_nix_build::Request<'_>) -> std::io::Result<R>,
 ) -> Result<Flake> {
     let Some(remote_url) = flake.remote_url()? else {
-        return open(report, warn_dirty, flake);
+        return open_spooled(report, warn_dirty, flake, Some(spool));
     };
     let found = jdix_nix_build::fetch_flake_with(&remote_url, remotes, offline, send)?;
     let name = jdix_nix_build::printable_text(&jdix_core::redact::url(&remote_url));
@@ -449,6 +450,8 @@ struct Options {
     nar_hash: Option<String>,
     last_modified: Option<u64>,
     shallow: bool,
+    // Not a parameter: where a large source goes.
+    spool: Option<Spool>,
 }
 
 // Every parameter is used or refused here.
@@ -517,8 +520,27 @@ fn read_params(flake: &FlakeRef) -> Result<Options> {
 
 /// Snapshot a local flake. `warn_dirty` reports a dirty Git tree.
 pub fn open(report: &dyn Reporter, warn_dirty: bool, flake: &FlakeRef) -> Result<Flake> {
-    let options = check_params(flake)?;
+    open_spooled(report, warn_dirty, flake, None)
+}
+
+/// Like [open], but keep a large source in a temporary file in `spool`, and not in
+/// memory. See [LocalFlake::snapshot_spooled].
+pub fn open_spooled(
+    report: &dyn Reporter,
+    warn_dirty: bool,
+    flake: &FlakeRef,
+    spool: Option<&Spool>,
+) -> Result<Flake> {
+    let options = Options {
+        spool: spool.cloned(),
+        ..check_params(flake)?
+    };
     let flake = open_local(report, warn_dirty, flake, &options)?;
+    if let Some(reason) = flake.snapshot.kept_in_memory() {
+        report.debug(&format!(
+            "the source of the flake is in memory and not in a temporary file: {reason}"
+        ));
+    }
     // Before anything in the source is used.
     if let Some(expected) = options.nar_hash {
         let found = flake.snapshot.nar_hash();
@@ -651,7 +673,14 @@ fn open_directory(root: PathBuf, dir: &Path, options: &Options) -> Result<Flake>
         .and_then(Path::to_str)
         .ok_or_else(|| Error::msg("flake directory is not UTF-8"))?
         .to_owned();
-    let mut snapshot = LocalFlake::snapshot_at(&root, &flake_dir, |_| true)?.with_archive_source();
+    let mut snapshot = LocalFlake::snapshot_spooled(
+        &root,
+        &flake_dir,
+        |_| true,
+        &BTreeSet::new(),
+        options.spool.as_ref(),
+    )?
+    .with_archive_source();
     let last_modified = match options.last_modified {
         Some(time) => {
             snapshot = snapshot.with_last_modified(time);
@@ -789,11 +818,12 @@ fn open_git(
         .to_str()
         .ok_or_else(|| Error::msg("flake directory is not UTF-8"))?
         .to_owned();
-    let snapshot = LocalFlake::snapshot_at_with_gitlinks(
+    let snapshot = LocalFlake::snapshot_spooled(
         root,
         &flake_dir_text,
         |relative| tracked.contains(relative),
         &gitlinks,
+        options.spool.as_ref(),
     )?
     .with_checkout(root.to_owned());
 
@@ -833,6 +863,7 @@ fn open_git(
     let source = snapshot.source()?;
     // From the snapshot, which is what evaluation gets.
     let files: BTreeMap<&[u8], Entry<'_>> = source.entries().collect();
+    let reader = RefCell::new(ContentsReader::new());
     let find = |path: &[u8]| {
         Ok(match files.get(path) {
             Some(Entry::Symlink { target }) => Some(Found::Link((*target).into())),
@@ -842,9 +873,9 @@ fn open_git(
             }) => Some(Found::File {
                 size: contents.len() as u64,
                 executable: *executable,
-                read: Box::new(|| match contents.bytes() {
-                    Ok(bytes) => Ok(bytes.into()),
-                    Err(err) => Err(err.to_string()),
+                read: Box::new(|| {
+                    let mut reader = reader.borrow_mut();
+                    reader.read(contents).map_err(|err| err.to_string())
                 }),
             }),
             _ => None,

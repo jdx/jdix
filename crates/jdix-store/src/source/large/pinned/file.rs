@@ -49,6 +49,11 @@ impl FileNar {
         &self.links[range]
     }
 
+    // A body that [Self::contents] has loaded.
+    pub(crate) fn loaded(&self, slot: u32) -> Option<&[u8]> {
+        self.bodies[slot as usize].get().map(|body| &**body)
+    }
+
     pub(crate) fn contents(&self, offset: u32, len: u32, slot: u32) -> io::Result<&[u8]> {
         let cell = &self.bodies[slot as usize];
         if let Some(body) = cell.get() {

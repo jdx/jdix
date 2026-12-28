@@ -1,7 +1,6 @@
 use super::offline;
 use crate::closure::SharedTransport;
 use crate::closure::develop::{stage, stage_with_transport};
-use crate::sources::SourceNar;
 use crate::{BuildError, DevShellPlan, LocalFlake, LocalObject};
 use jdix_nix_eval::verified::FlakeClosure;
 use jdix_store::Client;
@@ -44,7 +43,7 @@ impl LocalFlake {
         store: &Path,
         fetch: impl FnMut(&str) -> io::Result<R>,
     ) -> Result<(DevShellPlan, DevShellReceipt), BuildError> {
-        let sources = SourceNar::all(&self.plan_sources(closure)?);
+        let sources = self.source_nars(closure)?;
         let (cache, local) = stage(closure, client, store, &sources, fetch)?;
         let plan = shell(closure, cache.objects, &local)?;
         let receipt = DevShellReceipt {
@@ -64,7 +63,7 @@ impl LocalFlake {
         store: &Path,
         fetch: impl Fn(&str) -> io::Result<R> + Sync,
     ) -> Result<(DevShellPlan, DevShellReceipt), BuildError> {
-        let sources = SourceNar::all(&self.plan_sources(closure)?);
+        let sources = self.source_nars(closure)?;
         let (cache, local) = stage_with_transport(
             closure,
             client,
@@ -105,7 +104,7 @@ impl DevShellReceipt {
                 "receipt does not match the selected development shell".into(),
             ));
         }
-        let sources = SourceNar::all(&root.plan_sources(closure)?);
+        let sources = root.source_nars(closure)?;
         let (cache, local) = stage(closure, client, store, &sources, |key| {
             offline(&self.narinfos, key)
         })?;
