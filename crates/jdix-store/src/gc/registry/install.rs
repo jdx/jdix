@@ -22,6 +22,12 @@ impl Registry {
     /// prefixes. Keep one trust anchor per regular store. Signed narinfos
     /// are retained for offline [Self::objects] even after all owners retire.
     /// Never publish a prefix when this returns an error.
+    ///
+    /// On [crate::system::STORE], verbatim installs root and lease only the
+    /// declared signed closure (the root object and its signed narinfo
+    /// references). If a verbatim tree contains a symlink to a store path
+    /// outside that signed closure, the lease does not protect that external
+    /// target from GC unless the caller roots it independently.
     pub fn install<R: Read>(
         &self,
         client: &Client,
@@ -37,7 +43,10 @@ impl Registry {
     /// [crate::DEFAULT_CONCURRENCY]). `fetch` runs on worker threads.
     ///
     /// Output order, trust requirements, limits, root checks and proofs match
-    /// [Self::install]. Objects are published in the same order, dependencies
+    /// [Self::install], including the verbatim closure-leasing rule on
+    /// [crate::system::STORE] (only the declared signed closure is leased;
+    /// symlink targets outside it must be rooted independently). Objects are
+    /// published in the same order, dependencies
     /// first, and a failure still leaves every object before the failed one
     /// installed with its proof. On Linux filesystems that report lost writes
     /// themselves, such as ext4, XFS and Btrfs, a batch of objects shares one

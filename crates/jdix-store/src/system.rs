@@ -178,6 +178,13 @@ impl SystemStore {
     ///
     /// Performs a fresh admission check before opening. Returns
     /// [io::ErrorKind::NotFound] if no registry has been initialized yet.
+    ///
+    /// Note that verbatim installs through [crate::gc::Registry::install] or
+    /// [crate::gc::Registry::install_concurrent] into [STORE] root and lease
+    /// only the declared signed closure (the object and its signed narinfo
+    /// references); if a verbatim tree contains a symlink to a store path
+    /// outside that signed closure, the lease does not protect that external
+    /// target from GC unless the caller roots it independently.
     pub fn open_registry(&self) -> io::Result<crate::gc::Registry> {
         Self::open_for(&self.root, self.user)?;
         crate::gc::Registry::open(&self.path())
@@ -186,7 +193,10 @@ impl SystemStore {
     /// Initialize (or open an existing) GC [crate::gc::Registry] for this
     /// system store.
     ///
-    /// Performs a fresh admission check before initializing.
+    /// Performs a fresh admission check before initializing. As with
+    /// [Self::open_registry], verbatim installs into [STORE] root and lease
+    /// only the declared signed closure; symlink targets outside that signed
+    /// closure must be rooted independently to be protected from GC.
     pub fn initialize_registry(&self) -> io::Result<crate::gc::Registry> {
         Self::open_for(&self.root, self.user)?;
         crate::gc::Registry::initialize(&self.path())
