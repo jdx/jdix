@@ -3,7 +3,7 @@
 //! `libSystem.Security.Cryptography.Native.OpenSsl.a` has the array
 //! `<openssl>/lib/libssl.so.` with 33 NULs in its `opensslshim.c.o`. The function
 //! `OpenLibraryOnce` copies it to the stack, appends the version that the user
-//! set in `CLR_OPENSSL_VERSION_OVERRIDE`, and loads that library.
+//! set in `DOTNET_OPENSSL_VERSION_OVERRIDE`, and loads that library.
 //!
 //! An array that code copies is refused elsewhere, because an instruction can
 //! hold a part of its text. So this knows the whole function, as Clang compiles
