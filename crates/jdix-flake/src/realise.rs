@@ -335,6 +335,12 @@ impl Session {
     /// is enabled, allowing embedders such as `mise` to compile `jdix-flake`
     /// with `default-features = false` and plug in their own HTTP/TLS stack.
     ///
+    /// Callers must ensure `transport` performs strict TLS server certificate
+    /// and hostname verification (e.g. against the system's root certificates)
+    /// for all HTTPS requests, as requests may carry `Authorization` or
+    /// `Private-Token` credentials before response hashes or signatures are
+    /// checked. See [`Transport`] for the full contract.
+    ///
     /// `settings.root` must already be a private directory.
     pub fn with_transport(
         settings: Settings,
@@ -801,7 +807,10 @@ impl Session {
     pub fn substitute(&self, key: &str) -> io::Result<Box<dyn Read>> {
         let result = self.substitute_reporting(&*self.report, &self.substituters.borrow(), key);
         match result {
-            Err(err) if self.backend().offline() && err.kind() == io::ErrorKind::NotFound => {
+            Err(err)
+                if (self.settings.offline || self.backend().offline())
+                    && err.kind() == io::ErrorKind::NotFound =>
+            {
                 kept_narinfo(&Narinfos::new(&self.root), &self.client.borrow(), key)
             }
             result => result,
@@ -5747,5 +5756,19 @@ mod tests {
         let err = session.substitute("b.narinfo").err().unwrap();
         assert_eq!(err.kind(), io::ErrorKind::NotFound);
         assert_eq!(transport.timeouts.lock().unwrap().len(), 1);
+
+        // Kept-narinfo fallback also runs when settings.offline is set while
+        // session.http.offline remains false (with a local cache miss).
+        #[cfg(feature = "http")]
+        {
+            let empty_cache = base.join("empty-cache");
+            fs::create_dir(&empty_cache).unwrap();
+            session.http.offline = false;
+            session.settings.offline = true;
+            *session.substituters.borrow_mut() = vec![format!("file://{}", empty_cache.display())];
+            let err = session.substitute("c.narinfo").err().unwrap();
+            assert_eq!(err.kind(), io::ErrorKind::NotFound);
+            assert_eq!(transport.timeouts.lock().unwrap().len(), 1);
+        }
     }
 }

@@ -183,6 +183,13 @@ impl std::error::Error for HttpStatus {}
 ///
 /// # Contract
 ///
+/// - Implementations **must** perform strict TLS server certificate and
+///   hostname verification (for example, against the system's root
+///   certificates) for every HTTPS request. Requests may carry
+///   `Authorization` or `Private-Token` credentials before response signatures
+///   or pinned hashes are verified, so disabling certificate or hostname
+///   verification would expose credentials and private requests to MITM
+///   attackers.
 /// - Implementations must be blocking, thread-safe (`Send + Sync`), and
 ///   perform a single HTTP request **without** following redirects
 ///   automatically: return 3xx responses with their `Location` header so
@@ -655,6 +662,10 @@ fn resolve_redirect_url(base: &str, location: &str) -> io::Result<String> {
     let origin = &base[..scheme_end + path_start];
     if location.starts_with('/') {
         return Ok(format!("{origin}{location}"));
+    }
+    if location.starts_with('#') {
+        let without_fragment = base.split('#').next().unwrap_or(base);
+        return Ok(format!("{without_fragment}{location}"));
     }
     let base_path = rest[path_start..].split(['?', '#']).next().unwrap_or("");
     if location.starts_with('?') {
@@ -1265,6 +1276,22 @@ mod tests {
         assert_eq!(
             parse_https_host_port("https://user:pass@allowed.example.com/mod"),
             Some(("allowed.example.com", 443))
+        );
+    }
+
+    #[test]
+    fn resolve_redirect_url_preserves_path_and_query_for_fragment_only_location() {
+        assert_eq!(
+            resolve_redirect_url("https://example.com/dir/file?rev=1", "#result").unwrap(),
+            "https://example.com/dir/file?rev=1#result"
+        );
+        assert_eq!(
+            resolve_redirect_url("https://example.com/dir/file?rev=1#old", "#new").unwrap(),
+            "https://example.com/dir/file?rev=1#new"
+        );
+        assert_eq!(
+            resolve_redirect_url("https://example.com", "#top").unwrap(),
+            "https://example.com#top"
         );
     }
 
