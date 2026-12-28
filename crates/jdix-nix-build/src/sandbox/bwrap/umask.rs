@@ -74,7 +74,7 @@ pub(crate) fn hide_shells() {
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::{FORCED, FORCED_SHELL, store_plan};
+    use super::super::tests::{FORCED, FORCED_SHELL, shell_runs_in_fixtures, store_plan};
     use super::super::{SHELLS, can_run};
     use super::*;
     use crate::{LocalObject, StorePlan};
@@ -126,7 +126,7 @@ mod tests {
 
     #[test]
     fn builds_get_the_umask_of_nix_with_any_shell_and_with_none() {
-        if crate::check_sandbox().is_err() {
+        if crate::check_sandbox().is_err() || !shell_runs_in_fixtures() {
             return;
         }
         let root = tempfile::tempdir().unwrap();
@@ -156,7 +156,9 @@ mod tests {
                         assert_eq!(command.get_program(), first);
                         // A view needs a shell. A host may refuse one anyway, but
                         // then with every shell.
-                        let used = command.get_args().any(|arg| arg == "/usr/bin/nsenter");
+                        let used = command
+                            .get_args()
+                            .any(|arg| arg == super::super::view::NSENTER.path());
                         if view && shell.is_some() {
                             assert_eq!(used, *views.get_or_insert(used), "{shell:?}");
                         } else {
@@ -180,7 +182,7 @@ mod tests {
 
     #[test]
     fn a_build_that_nobody_waits_for_ends() {
-        if crate::check_sandbox().is_err() {
+        if crate::check_sandbox().is_err() || !shell_runs_in_fixtures() {
             return;
         }
         hide_shells();

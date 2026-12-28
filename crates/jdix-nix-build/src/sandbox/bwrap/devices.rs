@@ -332,7 +332,7 @@ fn message(reason: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::{FORCED, store_plan};
+    use super::super::tests::{FORCED, shell_runs_in_fixtures, store_plan};
     use super::*;
     use std::cell::Cell;
 
@@ -424,7 +424,10 @@ done 2>&1"#;
 
     #[test]
     fn devices_work_and_cannot_be_changed() {
-        if crate::check_sandbox().is_err() || view::check_programs().is_err() {
+        if crate::check_sandbox().is_err()
+            || view::check_programs().is_err()
+            || !shell_runs_in_fixtures()
+        {
             return;
         }
         let view = prepare().unwrap();
@@ -450,7 +453,10 @@ done 2>&1"#;
 
     #[test]
     fn builds_of_every_size_get_the_mounts() {
-        if crate::check_sandbox().is_err() || view::check_programs().is_err() {
+        if crate::check_sandbox().is_err()
+            || view::check_programs().is_err()
+            || !shell_runs_in_fixtures()
+        {
             return;
         }
         WANTED.set(None);

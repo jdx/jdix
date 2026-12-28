@@ -2,6 +2,7 @@
 //! Fails when a check that every build depends on fails.
 use super::{Context, Error, Result, dirs, gpu, update_check};
 use console::Style;
+use jdix_core::host_program::{TRUE, refusals};
 use jdix_nix_build::{SandboxCheck, check_sandbox};
 use jdix_ui::Situation;
 use serde::Serialize;
@@ -53,7 +54,10 @@ pub fn collect(ctx: &Context) -> DoctorReport {
         Ok(SandboxCheck::Unverified) => push(
             Status::Warn,
             "build sandbox",
-            "started, but the probe did not run; builds may fail".into(),
+            format!(
+                "started, but the probe did not run; builds may fail{}",
+                refusals(&[TRUE])
+            ),
         ),
         Err(err) => push(Status::Fail, "build sandbox", err.to_string()),
     }

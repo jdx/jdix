@@ -15,7 +15,7 @@
 
 use super::{ISOLATION, Launcher, MAX_ARGUMENTS, Shell, count_arguments, shell};
 use command_fds::{CommandFdExt, FdMapping};
-use jdix_core::host_program::{BUBBLEWRAP, HostProgram, NIXOS_PROGRAMS};
+use jdix_core::host_program::{BUBBLEWRAP, HostProgram};
 use std::ffi::OsStr;
 use std::io;
 use std::os::fd::AsRawFd;
@@ -32,6 +32,10 @@ const OPTIONS: [&str; 3] = ["--clearenv", "--json-status-fd", "7"];
 
 const SETSID: HostProgram =
     HostProgram::new("/usr/bin/setsid", "/run/current-system/sw/bin/setsid");
+/// What [WATCH] starts. Without one of these it kills nothing.
+const HEAD: HostProgram = HostProgram::new("/usr/bin/head", "/run/current-system/sw/bin/head");
+const READLINK: HostProgram =
+    HostProgram::new("/usr/bin/readlink", "/run/current-system/sw/bin/readlink");
 
 /// A script that becomes the program in its arguments, without descriptors
 /// that `closed` closes. It passes on none of the variables that shells export:
@@ -124,9 +128,9 @@ while read -r line; do
   case $line in *'"exit-code"'*) exit;; esac
 done
 if [ -z "$known" ]; then
-  [ "$(readlink "/proc/$inner/ns/pid")" = "pid:[$n]" ] || exit
+  [ "$("$readlink" "/proc/$inner/ns/pid")" = "pid:[$n]" ] || exit
   # Shells drop the zero bytes. Some read thousands of arguments slowly.
-  line=$(head -c "$length" "/proc/$inner/cmdline")
+  line=$("$head" -c "$length" "/proc/$inner/cmdline")
   case $line in "$start"*) ;; *) exit;; esac
   read -r child <"/proc/$inner/stat" || exit
   case $child in "$inner (bwrap) "*) ;; *) exit;; esac
@@ -149,12 +153,8 @@ fn watch(launcher: &str) -> String {
     let start = words.clone().collect::<String>();
     // With the zero byte after each.
     let length = start.len() + words.count();
-    // Without `PATH`, the shell of NixOS finds neither `head` nor `readlink`.
-    let path = match launcher.starts_with(NIXOS_PROGRAMS) {
-        true => format!("PATH={NIXOS_PROGRAMS}\n"),
-        false => String::new(),
-    };
-    format!("{path}start={start} length={length}{WATCH}")
+    let (head, readlink) = (HEAD.in_shell(), READLINK.in_shell());
+    format!("start={start} length={length} head={head} readlink={readlink}{WATCH}")
 }
 
 /// `sandbox`, which starts Bubblewrap, with `mappings` attached and a watcher
@@ -241,8 +241,10 @@ fn can_watch(launcher: &Launcher, command: &Command, more: usize) -> bool {
 #[cfg(test)]
 mod tests {
     use super::super::tests::{
-        FORCED, FORCED_SHELL, OpenFiles, bubblewrap_arguments, starter, store_plan,
+        FORCED, FORCED_SHELL, OpenFiles, bubblewrap_arguments, shell_runs_in_fixtures, starter,
+        store_plan,
     };
+    use super::super::view::NSENTER;
     use super::super::{
         SHELLS, Workspace, can_run, go_vendor_command, launcher_path, program_command,
     };
@@ -426,7 +428,7 @@ mod tests {
     }
 
     fn unavailable() -> bool {
-        let unavailable = crate::check_sandbox().is_err();
+        let unavailable = crate::check_sandbox().is_err() || !shell_runs_in_fixtures();
         if unavailable {
             eprintln!("skipped: no sandbox here");
         }
@@ -665,7 +667,7 @@ mod tests {
     /// Whether the closure is mounted one by one, or through a view.
     fn sizes(kind: &str) -> &'static [usize] {
         // Vendoring has no view: its closure is small.
-        let view = Path::new("/usr/bin/nsenter").exists();
+        let view = Path::new(NSENTER.path()).exists();
         if kind == "build/view" {
             if view { &[SMALL] } else { &[] }
         } else if kind == "vendor" || !view {
@@ -1030,7 +1032,7 @@ mod tests {
                     (command.unwrap(), Box::new(()) as Box<dyn Any>)
                 };
                 if view && ["build", "shell", "program"].contains(&kind) {
-                    assert_eq!(starter(&command), "/usr/bin/nsenter", "{case}");
+                    assert_eq!(starter(&command), NSENTER.path(), "{case}");
                 }
                 command
                     .stdin(Stdio::null())
@@ -1129,7 +1131,7 @@ mod tests {
                         .to_str()
                         .unwrap();
                     assert!(script.contains(&format!("$s {} -c", shell.join(" "))));
-                    let used = command.get_args().any(|arg| arg == "/usr/bin/nsenter");
+                    let used = command.get_args().any(|arg| arg == NSENTER.path());
                     assert_eq!(shells, 1 + usize::from(used));
                     // A host may refuse a view, which is then left out.
                     assert!(view || !used);
@@ -1145,7 +1147,7 @@ mod tests {
         }
         let root = tempfile::tempdir().unwrap();
         let mut command = build(root.path(), LARGE, "wc -c </proc/1/environ");
-        assert_eq!(starter(&command), "/usr/bin/nsenter");
+        assert_eq!(starter(&command), NSENTER.path());
         let output = command.output().unwrap();
         assert_eq!(String::from_utf8(output.stdout).unwrap().trim(), "0");
     }
@@ -1242,11 +1244,6 @@ mod tests {
     fn a_watcher_knows_bubblewrap_at_either_path() {
         for launcher in ["/usr/bin/bwrap", "/run/current-system/sw/bin/bwrap"] {
             let script = watch(launcher);
-            let mut lines = script.lines();
-            let on_nixos = launcher.starts_with(NIXOS_PROGRAMS);
-            if on_nixos {
-                assert_eq!(lines.next(), Some("PATH=/run/current-system/sw/bin"));
-            }
             let words = [
                 launcher,
                 "--clearenv",
@@ -1255,8 +1252,8 @@ mod tests {
                 "--die-with-parent",
             ];
             let command = words.map(|word| format!("{word}\0")).concat();
-            let expected = format!("start={} length={}", words.concat(), command.len());
-            assert_eq!(lines.next(), Some(expected.as_str()));
+            let expected = format!("start={} length={} ", words.concat(), command.len());
+            assert!(script.starts_with(&expected), "{script}");
         }
     }
 

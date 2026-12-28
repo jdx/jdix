@@ -21,7 +21,7 @@ use super::{
     watch::become_program,
 };
 use command_fds::FdMapping;
-use jdix_core::host_program::HostProgram;
+use jdix_core::host_program::{HostProgram, refusals};
 use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
@@ -59,11 +59,15 @@ const SPARE_NAMESPACES: u64 = 1000;
 
 /// Whether the host has the programs that prepare a view.
 pub(super) fn check_programs() -> Result<(), String> {
-    let mut missing = vec![NSENTER.path(), MOUNT.path()];
+    let programs = [NSENTER, MOUNT];
+    let mut missing = programs.map(|program| program.path()).to_vec();
     missing.retain(|program| !Path::new(program).exists());
     match missing.join(" and ") {
         missing if missing.is_empty() => Ok(()),
-        missing => Err(format!("{INSTALL}, as this host has no {missing}")),
+        missing => Err(format!(
+            "{INSTALL}, as this host has no {missing}{}",
+            refusals(&programs)
+        )),
     }
 }
 
@@ -490,7 +494,10 @@ fn unescape(field: &[u8]) -> PathBuf {
 mod tests {
     use super::super::{
         MAX_ARGUMENTS, VIEW_PATHS, Workspace, check_arguments, program_command,
-        tests::{FORCED, OpenFiles, bubblewrap_arguments, shell_data, starter, store_plan},
+        tests::{
+            FORCED, OpenFiles, bubblewrap_arguments, shell_data, shell_runs_in_fixtures, starter,
+            store_plan,
+        },
     };
     use super::*;
     use crate::{DevShellLibraries, LocalObject, StorePlan};
@@ -582,7 +589,9 @@ mod tests {
     }
 
     fn unavailable() -> bool {
-        let unavailable = crate::check_sandbox().is_err() || !Path::new(NSENTER.path()).exists();
+        let unavailable = crate::check_sandbox().is_err()
+            || !Path::new(NSENTER.path()).exists()
+            || !shell_runs_in_fixtures();
         if unavailable {
             eprintln!("skipped: no sandbox here");
         }

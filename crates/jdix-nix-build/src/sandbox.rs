@@ -18,7 +18,7 @@ mod signed;
 #[cfg(target_os = "macos")]
 use seatbelt as backend;
 
-use backend::{NAME, launch_advice, launcher_path};
+use backend::{NAME, launch_advice, launcher_path, update_advice};
 #[cfg(target_os = "linux")]
 pub(crate) use bwrap::network::{NetworkHelper, is_local_address, name_servers};
 #[cfg(target_os = "linux")]
@@ -57,9 +57,10 @@ pub enum SandboxError {
     /// Only Linux reports it.
     #[error(
         "{launcher} is {version}, which lacks {option} (added in Bubblewrap {since}). \
-         Install Bubblewrap {since} or later as {launcher}. Installs from a binary \
+         {update}. Installs from a binary \
          cache need no sandbox",
         launcher = launcher_path(),
+        update = update_advice(since),
         version = printable_text(version)
     )]
     Outdated {

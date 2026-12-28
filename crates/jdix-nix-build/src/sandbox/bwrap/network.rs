@@ -14,7 +14,7 @@
 
 use super::view::Holder;
 use super::{BuildError, SandboxError, SandboxHint, diagnostic, shell};
-use jdix_core::host_program::HostProgram;
+use jdix_core::host_program::{HostProgram, refusals};
 use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fs;
@@ -182,8 +182,9 @@ fn check_needs(builds: &[String], pasta: &Path, device: &Path, ip: bool) -> Resu
     let mut needs = Vec::new();
     if !pasta.exists() {
         needs.push(format!(
-            "pasta, which neither the binary cache nor {} has (install passt)",
-            HOST_PASTA.path()
+            "pasta, which neither the binary cache nor {} has (install passt){}",
+            HOST_PASTA.path(),
+            refusals(&[HOST_PASTA])
         ));
     }
     // Opening it changes nothing: an interface takes another call.
@@ -199,11 +200,11 @@ fn check_needs(builds: &[String], pasta: &Path, device: &Path, ip: bool) -> Resu
         ));
     }
     if !ip {
-        needs.push(
+        needs.push(format!(
             "ip from iproute2, which is not installed here (install the package iproute2, on \
-             Fedora iproute)"
-                .to_owned(),
-        );
+             Fedora iproute){}",
+            refusals(&[IP])
+        ));
     }
     if needs.is_empty() {
         return Ok(());
@@ -686,7 +687,7 @@ Main:
             .enter_network(test.to_str().unwrap())
             .args(["--exact", "--nocapture"])
             .arg(std::thread::current().name().unwrap())
-            .env(INSIDE, "1")
+            .env(INSIDE, ip().unwrap())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -715,8 +716,10 @@ Main:
         assert!(child.wait().unwrap().success(), "{rest:#?}");
     }
 
+    /// With the program chosen outside: in there nothing belongs to root, so
+    /// one of NixOS would be refused.
     fn run_ip(arguments: &str) {
-        let status = Command::new(ip().unwrap())
+        let status = Command::new(std::env::var_os(INSIDE).unwrap())
             .args(arguments.split(' '))
             .status()
             .unwrap();

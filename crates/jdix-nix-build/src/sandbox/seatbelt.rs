@@ -48,6 +48,11 @@ pub(super) fn launch_advice() -> &'static str {
     ""
 }
 
+/// Only Bubblewrap is ever too old.
+pub(super) fn update_advice(since: &str) -> String {
+    format!("Install {NAME} {since} or later as {LAUNCHER}")
+}
+
 /// Applies the derivation environment inside the sandbox. dyld removes
 /// `DYLD_*` variables from SIP-protected programs such as `sandbox-exec`, and
 /// derivation variables must never configure the launcher anyway. They travel

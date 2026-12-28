@@ -62,9 +62,10 @@ pub(super) fn check_files() -> Result<(), SandboxError> {
         hint: SandboxHint::Unknown,
         message: format!(
             "{INSTALL}. A user who owns the device files, such as root, needs {} and {} to \
-             protect them, and jdix can't use device files of its own: {error}",
+             protect them{}, and jdix can't use device files of its own: {error}",
             NSENTER.path(),
-            MOUNT.path()
+            MOUNT.path(),
+            jdix_core::host_program::refusals(&[NSENTER, MOUNT])
         ),
     })
 }

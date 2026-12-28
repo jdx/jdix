@@ -47,17 +47,48 @@ pub(super) fn launcher_path() -> &'static str {
 
 /// What to do if it can't be started.
 pub(super) fn launch_advice() -> String {
-    advice(BUBBLEWRAP.refusal(), host_program::is_nixos())
+    let nixos = host_program::is_nixos().then(|| match launcher_path() {
+        _ if BUBBLEWRAP.is_missing() => OnNixos::Missing,
+        path if path.starts_with(host_program::NIXOS_PROGRAMS) => OnNixos::Used,
+        _ => OnNixos::Hidden,
+    });
+    advice(BUBBLEWRAP.refusal(), nixos)
 }
 
-fn advice(refusal: Option<String>, nixos: bool) -> String {
-    match refusal {
-        Some(refusal) => format!(" ({refusal})"),
-        None if nixos => " (to build locally on NixOS, add pkgs.bubblewrap to \
+/// Which Bubblewrap there is on NixOS, unless it is refused.
+#[derive(Clone, Copy)]
+enum OnNixos {
+    Missing,
+    /// That of the system. It is there, so installing it is no advice.
+    Used,
+    /// Something is at the usual path, maybe a link to nothing.
+    Hidden,
+}
+
+fn advice(refusal: Option<String>, nixos: Option<OnNixos>) -> String {
+    match (refusal, nixos) {
+        (Some(refusal), _) => format!(" ({refusal})"),
+        (None, Some(OnNixos::Used)) => String::new(),
+        (None, Some(OnNixos::Hidden)) => {
+            " (the Bubblewrap of NixOS is only used if nothing is at this path)".to_owned()
+        }
+        (None, Some(OnNixos::Missing)) => " (to build locally on NixOS, add pkgs.bubblewrap to \
                           environment.systemPackages; one from nix shell or a user profile \
                           is not used)"
             .to_owned(),
-        None => " (install Bubblewrap to build locally)".to_owned(),
+        (None, None) => " (install Bubblewrap to build locally)".to_owned(),
+    }
+}
+
+/// How to get Bubblewrap `since` or later.
+pub(super) fn update_advice(since: &str) -> String {
+    update_advice_for(launcher_path(), since)
+}
+
+fn update_advice_for(launcher: &str, since: &str) -> String {
+    match launcher.starts_with(host_program::NIXOS_PROGRAMS) {
+        true => format!("Update NixOS to a release with Bubblewrap {since} or later"),
+        false => format!("Install Bubblewrap {since} or later as {launcher}"),
     }
 }
 
@@ -232,10 +263,6 @@ pub(super) fn probe() -> Result<SandboxCheck, SandboxError> {
     check
 }
 
-/// The `true` for the probe on NixOS.
-const NIXOS_TRUE: HostProgram =
-    HostProgram::new("/usr/bin/true", "/run/current-system/sw/bin/true");
-
 /// Probe with `run`, which gets whether to mount the system directories, a
 /// program, and whether to add the filter for system calls. Also returns
 /// whether that filter works here, or None if these runs can't tell.
@@ -247,7 +274,7 @@ const NIXOS_TRUE: HostProgram =
 fn probe_by(
     run: impl Fn(bool, &str, bool) -> io::Result<std::process::Output>,
 ) -> (Result<SandboxCheck, SandboxError>, Option<bool>) {
-    let host_true = ["/usr/bin/true", "/bin/true", NIXOS_TRUE.path()]
+    let host_true = ["/usr/bin/true", "/bin/true", host_program::TRUE.path()]
         .into_iter()
         .find(|path| Path::new(path).is_file());
     // Bubblewrap's message names the call that the kernel refused.
@@ -627,8 +654,9 @@ pub(crate) fn check_linux32() -> Result<(), BuildError> {
     let setarch = SETARCH.path();
     if !Path::new(setarch).exists() {
         return Err(BuildError::Unsupported(format!(
-            "system {} without {setarch} (install util-linux to build it)",
-            crate::derivation::LINUX32
+            "system {} without {setarch} (install util-linux to build it){}",
+            crate::derivation::LINUX32,
+            host_program::refusals(&[SETARCH])
         )));
     }
     Ok(())
@@ -1020,6 +1048,11 @@ pub(crate) fn go_vendor_command(
     let marker = Path::new("/output").join(status.path().file_name().unwrap());
     let (reader, release) = io::pipe()?;
     let launcher = &Launcher::ask();
+    if let Some(refusal) = PRLIMIT.refusal() {
+        return Err(BuildError::Unsupported(format!(
+            "Go vendoring without prlimit ({refusal})"
+        )));
+    }
     let mut limited = Command::new(PRLIMIT.path());
     limited
         .arg(format!("--as={}", limits.address_space_bytes))
@@ -1684,6 +1717,12 @@ mod tests {
         ]));
     }
 
+    /// Whether the host's `/bin/sh` runs in the sandboxes that tests make up.
+    /// On NixOS it needs the host's store, and they have one of their own.
+    pub(super) fn shell_runs_in_fixtures() -> bool {
+        !fs::canonicalize("/bin/sh").is_ok_and(|shell| shell.starts_with("/nix/store"))
+    }
+
     /// What starts `command`, without the watcher.
     pub(super) fn starter(command: &Command) -> &str {
         let mut args = std::iter::once(command.get_program())
@@ -2170,6 +2209,40 @@ mod tests {
     const HELP_LINE: &str = "echo '    --cap-drop CAP    Drop CAP'
         echo '    --chmod OCTAL PATH    Change permissions'";
 
+    /// All files of a Nix store have the same modification time, and two
+    /// releases can have the same size.
+    #[test]
+    fn a_launcher_replaced_with_the_same_size_and_time_is_asked_again() {
+        let stand_in = StandIn::new(HELP_LINE);
+        let cell = Mutex::new(None);
+        let limit = Duration::from_secs(20);
+        assert_eq!(stand_in.ask(&cell, limit).has("--chmod"), Some(true));
+        let path = stand_in.0.path().join("bwrap");
+        let before = launcher_identity(&path).unwrap();
+        // The clock of a file system has coarse steps.
+        std::thread::sleep(Duration::from_millis(50));
+        let other = fs::read_to_string(&path)
+            .unwrap()
+            .replace("--chmod", "--other");
+        let status = Command::new("/bin/sh")
+            .args([
+                "-c",
+                "touch -r bwrap time && printf %s \"$1\" >bwrap && touch -r time bwrap",
+                "sh",
+            ])
+            .arg(other)
+            .current_dir(stand_in.0.path())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let after = launcher_identity(&path).unwrap();
+        assert_eq!(
+            (before.0, before.1, before.2, before.3),
+            (after.0, after.1, after.2, after.3)
+        );
+        assert_eq!(stand_in.ask(&cell, limit).has("--chmod"), Some(false));
+    }
+
     #[test]
     fn a_failed_probe_is_asked_again_by_the_next_command() {
         for failure in [
@@ -2340,14 +2413,16 @@ mod tests {
             plain.to_string(),
             "Bubblewrap could not create the build sandbox: bwrap exited with exit status: 1"
         );
-        assert!(
-            SandboxError::Launch(io::ErrorKind::NotFound.into())
-                .to_string()
-                .starts_with(
-                    "could not launch /usr/bin/bwrap for isolated build \
-                     (install Bubblewrap to build locally): "
-                )
-        );
+        let launch = SandboxError::Launch(io::ErrorKind::NotFound.into()).to_string();
+        let (launcher, advice) = match host_program::is_nixos() {
+            true => (launcher_path(), launch_advice()),
+            false => (
+                "/usr/bin/bwrap",
+                " (install Bubblewrap to build locally)".into(),
+            ),
+        };
+        let start = format!("could not launch {launcher} for isolated build{advice}: ");
+        assert!(launch.starts_with(&start), "{launch}");
     }
 
     /// `bwrap --help` lines in the format of every release, without the
@@ -2443,20 +2518,31 @@ mod tests {
         };
         assert_eq!(
             error.to_string(),
-            "/usr/bin/bwrap is bubblewrap 0.9.0, which lacks --overlay-src (added in \
-             Bubblewrap 0.11.0). Install Bubblewrap 0.11.0 or later as /usr/bin/bwrap. \
-             Installs from a binary cache need no sandbox"
+            format!(
+                "{} is bubblewrap 0.9.0, which lacks --overlay-src (added in Bubblewrap \
+                 0.11.0). {}. Installs from a binary cache need no sandbox",
+                launcher_path(),
+                update_advice("0.11.0")
+            )
+        );
+        assert_eq!(
+            update_advice_for("/usr/bin/bwrap", "0.11.0"),
+            "Install Bubblewrap 0.11.0 or later as /usr/bin/bwrap"
+        );
+        assert_eq!(
+            update_advice_for("/run/current-system/sw/bin/bwrap", "0.11.0"),
+            "Update NixOS to a release with Bubblewrap 0.11.0 or later"
         );
     }
 
     #[test]
     fn advice_depends_on_the_host() {
-        assert_eq!(
-            advice(None, false),
-            " (install Bubblewrap to build locally)"
-        );
-        assert!(advice(None, true).contains("add pkgs.bubblewrap to environment.systemPackages;"));
-        for nixos in [false, true] {
+        assert_eq!(advice(None, None), " (install Bubblewrap to build locally)");
+        let install = "add pkgs.bubblewrap to environment.systemPackages;";
+        assert!(advice(None, Some(OnNixos::Missing)).contains(install));
+        assert_eq!(advice(None, Some(OnNixos::Used)), "");
+        assert!(advice(None, Some(OnNixos::Hidden)).contains("nothing is at this path"));
+        for nixos in [None, Some(OnNixos::Missing), Some(OnNixos::Hidden)] {
             let refusal = "x is not used: others than root can write to /x";
             assert_eq!(advice(Some(refusal.into()), nixos), format!(" ({refusal})"));
         }

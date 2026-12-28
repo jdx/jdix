@@ -3204,7 +3204,8 @@ fn require_sandbox() -> Result<()> {
 }
 
 /// The check doesn't say why it couldn't start its program. A full table of open files is the
-/// one reason that comes from jdix itself, and that the user can change.
+/// one reason that comes from jdix itself, and that the user can change. On NixOS jdix can also
+/// have refused the program.
 pub(crate) fn unverified_sandbox() -> Error {
     // Starting a program opens about as many.
     let opened: io::Result<Vec<_>> = (0..8).map(|_| fs::File::open("/dev/null")).collect();
@@ -3212,7 +3213,7 @@ pub(crate) fn unverified_sandbox() -> Error {
         Err(err) if err.raw_os_error() == Some(rustix::io::Errno::MFILE.raw_os_error()) => {
             format!(": {err}")
         }
-        _ => String::new(),
+        _ => jdix_core::host_program::refusals(&[jdix_core::host_program::TRUE]),
     };
     Error::msg(format!("could not verify the build sandbox{why}"))
 }
