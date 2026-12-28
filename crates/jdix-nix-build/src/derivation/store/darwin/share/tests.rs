@@ -194,6 +194,7 @@ impl World {
             age: AGE,
             size: SIZE,
             patience: PATIENCE,
+            session: session(),
         };
         let world = Self {
             dir,
@@ -569,14 +570,13 @@ fn builds_that_need_or_make_the_same_path_wait_for_each_other() {
     }
 }
 
-/// Those that list their store directory, and all with the setting off.
+/// All with the setting off.
 #[test]
-fn some_builds_run_alone_and_list_only_what_is_theirs() {
+fn builds_with_sharing_off_run_alone_and_list_only_what_is_theirs() {
     use jdix_core::progress::{Event, Recorder};
     let _serial = serial();
     let world = World::new();
     let [other, alone, later] = [path('1', "other"), path('2', "alone"), path('3', "later")];
-    let rsync = [world.object(&path('4', "rsync-3.5.0"), |at| fs::write(at, "x").unwrap())];
     let foreign = [world.object(&path('5', "foreign"), |at| fs::write(at, "x").unwrap())];
     let print = r#"printf x > "$out""#;
     // In the directory, but nothing of this build.
@@ -584,45 +584,153 @@ fn some_builds_run_alone_and_list_only_what_is_theirs() {
     let list = r#"names=$(for name in "$NIX_STORE"/*; do printf '%s ' "${name##*-}"; done)
         printf '%s' "$names" > "$out""#;
     let waiting = format!("{WAIT}{list}");
-    for (more, expected) in [
-        (&rsync[..], "haunt 3.5.0 tool probe "),
-        (&[], "haunt tool probe "),
-    ] {
-        world.set(|config| config.share = !more.is_empty());
-        std::thread::scope(|scope| {
-            world.set(|_| ());
-            let first = scope.spawn(|| world.build(&other, &format!("{WAIT}{print}"), &foreign));
-            wait_until(|| ready(&other));
-            world.set(|config| config.share = !more.is_empty());
-            let second = scope.spawn(|| Recorder::record(|| world.build(&alone, &waiting, more)));
-            std::thread::sleep(NOTICE + Duration::from_secs(1));
-            assert!(!second.is_finished() && !ready(&alone));
-            // Others still start while it has not waited for long.
-            world.set(|_| ());
-            world.build(&later, print, &foreign).unwrap();
-            assert!(!second.is_finished() && !ready(&alone));
-            go(&other);
-            first.join().unwrap().unwrap();
-            wait_until(|| ready(&alone));
-            // Nothing starts beside it.
-            world.set(|_| ());
-            let third = scope.spawn(|| world.build(&later, print, &foreign));
-            std::thread::sleep(Duration::from_millis(500));
-            assert!(!third.is_finished());
-            go(&alone);
-            let (result, events) = second.join().unwrap();
-            assert_eq!(result.unwrap(), expected);
-            let said = events.iter().any(|event| {
-                matches!(event, Event::Start { label, .. }
-                    if label.starts_with("waiting for all other builds, as alone can't share"))
-            });
-            assert!(said, "{events:?}");
-            third.join().unwrap().unwrap();
+    std::thread::scope(|scope| {
+        let first = scope.spawn(|| world.build(&other, &format!("{WAIT}{print}"), &foreign));
+        wait_until(|| ready(&other));
+        world.set(|config| config.share = false);
+        let second = scope.spawn(|| Recorder::record(|| world.build(&alone, &waiting, &[])));
+        std::thread::sleep(NOTICE + Duration::from_secs(1));
+        assert!(!second.is_finished() && !ready(&alone));
+        // Others still start while it has not waited for long.
+        world.set(|_| ());
+        world.build(&later, print, &foreign).unwrap();
+        assert!(!second.is_finished() && !ready(&alone));
+        go(&other);
+        first.join().unwrap().unwrap();
+        wait_until(|| ready(&alone));
+        // Nothing starts beside it.
+        world.set(|_| ());
+        let third = scope.spawn(|| world.build(&later, print, &foreign));
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(!third.is_finished());
+        go(&alone);
+        let (result, events) = second.join().unwrap();
+        assert_eq!(result.unwrap(), "haunt tool probe ");
+        let said = events.iter().any(|event| {
+            matches!(event, Event::Start { label, .. }
+                if label.starts_with("waiting for all other builds, as alone can't share"))
         });
-        world.assert_idle();
-    }
+        assert!(said, "{events:?}");
+        third.join().unwrap().unwrap();
+    });
+    world.assert_idle();
     assert!(world.kept(&path('5', "foreign")).is_some());
+}
+
+/// A build that lists its store directory has one of its own, whatever else runs, and
+/// neither waits for others nor holds them up. Its path never depends on that.
+#[test]
+fn builds_that_list_their_store_never_wait() {
+    let _serial = serial();
+    let world = World::new();
+    let [other, lists, later] = [path('1', "other"), path('2', "lists"), path('3', "later")];
+    let rsync = [world.object(&path('4', "rsync-3.5.0"), |at| fs::write(at, "x").unwrap())];
+    let print = r#"printf x > "$out""#;
+    let list = r#"names=$(for name in "$NIX_STORE"/*; do printf '%s ' "${name##*-}"; done)
+        printf '%s' "${NIX_STORE#/tmp/} $names" > "$out""#;
+    let waiting = format!("{WAIT}{list}");
+    let expected = "22222 haunt 3.5.0 tool probe ";
+    for share in [true, false] {
+        world.set(|config| config.share = share);
+        assert_eq!(world.build(&lists, list, &rsync).unwrap(), expected);
+    }
+    world.set(|_| ());
+    std::thread::scope(|scope| {
+        let first = scope.spawn(|| world.build(&other, &format!("{WAIT}{print}"), &[]));
+        wait_until(|| ready(&other));
+        assert_eq!(world.build(&lists, list, &rsync).unwrap(), expected);
+        let second = scope.spawn(|| world.build(&lists, &waiting, &rsync));
+        wait_until(|| ready(&lists));
+        // Others start and end beside both.
+        world.build(&later, print, &[]).unwrap();
+        assert!(!first.is_finished() && !second.is_finished());
+        go(&other);
+        first.join().unwrap().unwrap();
+        go(&lists);
+        assert_eq!(second.join().unwrap().unwrap(), expected);
+    });
+    world.assert_idle();
     assert!(world.kept(&path('4', "rsync-3.5.0")).is_none());
+    assert!(
+        !world
+            .config
+            .state
+            .join("made")
+            .join(&lists[STORE.len()..])
+            .exists()
+    );
+}
+
+/// If the system does not say when it started, nothing is taken for a restart: the names
+/// of outputs that a process may still write to stay.
+#[test]
+fn without_a_boot_session_nothing_is_shared_or_forgotten() {
+    let _serial = serial();
+    let world = World::new();
+    let [first, second, third] = [path('1', "first"), path('2', "second"), path('3', "third")];
+    let store = r#"printf '%s' "${NIX_STORE#/tmp/}" > "$out""#;
+    let shared = world.build(&first, store, &[]).unwrap();
+    assert_eq!(
+        shared,
+        world.config.store.file_name().unwrap().to_str().unwrap()
+    );
+    let made = world.config.state.join("made").join(&first[STORE.len()..]);
+    let tool = world.kept(TOOL).unwrap();
+    assert!(made.exists());
+
+    world.set(|config| config.session = None);
+    assert_eq!(world.build(&second, store, &[]).unwrap(), "22222");
+    assert!(made.exists());
+    assert_eq!(world.kept(TOOL), Some(tool));
+
+    // Neither is a file that can't be read.
+    world.set(|_| ());
+    let session = world.config.state.join("session");
+    fs::set_permissions(&session, fs::Permissions::from_mode(0)).unwrap();
+    assert!(matches!(
+        world.build(&third, store, &[]),
+        Err(BuildError::Io(_))
+    ));
+    assert!(made.exists());
+    assert_eq!(world.kept(TOOL), Some(tool));
+    fs::set_permissions(&session, fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(world.build(&third, store, &[]).unwrap(), shared);
+    assert_eq!(world.kept(TOOL), Some(tool));
+    world.assert_idle();
+}
+
+/// An input can have links to the directory that they are in, as ncurses does. They lead
+/// into the shared copy, also through a link in another input.
+#[test]
+fn links_to_their_own_directory_work_in_shared_inputs() {
+    use std::os::unix::fs::symlink;
+    let _serial = serial();
+    let world = World::new();
+    let [curses, sdk] = [path('4', "curses"), path('5', "sdk")];
+    let dep = world.object(&curses, |at| {
+        fs::create_dir_all(at.join("include")).unwrap();
+        fs::write(at.join("include/x.h"), "header").unwrap();
+        symlink(".", at.join("include/nc")).unwrap();
+    });
+    let mut user = world.object(&sdk, |at| {
+        fs::create_dir(at).unwrap();
+        symlink(format!("{curses}/include/nc"), at.join("nc")).unwrap();
+    });
+    user.references = BTreeSet::from([curses.clone()]);
+    let read = format!(
+        r#"read a < "$NIX_STORE/{0}/include/nc/nc/x.h" || :; read b < "$NIX_STORE/{1}/nc/x.h" || :
+        printf '%s' "$a $b" > "$out""#,
+        &curses[STORE.len()..],
+        &sdk[STORE.len()..]
+    );
+    let more = [dep, user];
+    let build = |out| world.build(out, &read, &more).unwrap();
+    assert_eq!(build(&path('1', "first")), "header header");
+    let kept = [world.kept(&curses), world.kept(&sdk)];
+    assert!(kept.iter().all(Option::is_some));
+    assert_eq!(build(&path('2', "second")), "header header");
+    assert_eq!([world.kept(&curses), world.kept(&sdk)], kept);
+    world.assert_idle();
 }
 
 /// Nothing of a build is left when it fails or its jdix is killed, or the next one
@@ -1074,9 +1182,9 @@ fn a_process_left_running_can_not_list_a_later_directory() {
     remove_tree(&top(&alone)).unwrap();
 }
 
-/// Such a build has rules that name each input and output, up to a limit.
+/// The rules for the shared directory name each input and output, up to a limit.
 #[test]
-fn a_build_with_too_many_names_is_alone() {
+fn a_build_with_too_many_names_has_its_own_directory() {
     let _serial = serial();
     let world = World::new();
     let many: Vec<_> = (0..500)
@@ -1085,14 +1193,18 @@ fn a_build_with_too_many_names_is_alone() {
             world.object(&path, |at| fs::write(at, "x").unwrap())
         })
         .collect();
-    // Only one that is alone can list the directory.
+    // Only its own directory can be listed.
     let list = r#"count=0; for name in "$NIX_STORE"/*; do count=$((count+1)); done
-        printf $count > "$out""#;
+        [ "$NIX_STORE" != /tmp/22222 ] || count="own $count"
+        printf '%s' "$count" > "$out""#;
     assert_eq!(
         world.build(&path('1', "few"), list, &many[..2]).unwrap(),
         "1"
     );
-    assert_eq!(world.build(&path('2', "many"), list, &many).unwrap(), "503");
+    assert_eq!(
+        world.build(&path('2', "many"), list, &many).unwrap(),
+        "own 503"
+    );
     world.assert_idle();
 }
 

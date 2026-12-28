@@ -20,8 +20,12 @@
 //! that was built since the system started is added while no build runs and the store
 //! directory is in [State], where no builder may write, see [State::add_apart].
 //!
-//! Some builds can't share the directory, see [alone]. They wait until no other runs, and
-//! get a private directory at the same path with copies of their inputs.
+//! Some builds never use the directory, see [apart]. They have one of their own, at
+//! another path, and no build waits for them. That depends on the plan alone and not on
+//! what else runs, so the outputs of a build are the same every time.
+//!
+//! With sharing turned off, or if an input can't be shared, a build waits until no other
+//! runs and gets a private directory at the same path with copies of its inputs.
 //!
 //! The locks, in the order in which a build takes them:
 //! - The private store directory of the derivation, see [StorePlan::reserve]. It holds
@@ -85,6 +89,8 @@ pub(super) struct Config {
     pub(super) age: Duration,
     pub(super) size: u64,
     pub(super) patience: Duration,
+    /// The [session], or None if the system doesn't say.
+    pub(super) session: Option<String>,
 }
 
 /// Tests share only for the plans whose directory is in one of these.
@@ -106,6 +112,7 @@ impl Config {
             age: AGE,
             size: SIZE,
             patience: PATIENCE,
+            session: session(),
         })
     }
 
@@ -131,7 +138,7 @@ fn tested_system() -> bool {
 mod tests;
 
 /// Changes with every start of the system, whose crash can lose what was written.
-fn session() -> Option<&'static str> {
+fn session() -> Option<String> {
     static SESSION: OnceLock<Option<String>> = OnceLock::new();
     let ask = || {
         let output = Command::new("/usr/sbin/sysctl")
@@ -143,7 +150,7 @@ fn session() -> Option<&'static str> {
         let text = String::from_utf8(output.stdout).ok()?.trim().to_owned();
         (output.status.success() && text.len() == 36).then_some(text)
     };
-    SESSION.get_or_init(ask).as_deref()
+    SESSION.get_or_init(ask).clone()
 }
 
 /// Whether the builder probably opens its store directory for listing, which shows the
@@ -160,23 +167,17 @@ fn lists_its_store(plan: &StorePlan) -> bool {
         })
 }
 
-/// Whether this build can't share the store directory with others.
-fn alone(plan: &StorePlan, config: &Config, physical: &Path) -> bool {
-    let read: Vec<_> = plan
-        .closure
-        .keys()
-        .map(|name| physical.join(name))
-        .collect();
-    let write: Vec<_> = plan
-        .outputs
-        .values()
-        .map(|name| physical.join(name))
-        .collect();
-    !config.share
-        || lists_its_store(plan)
-        || !tested_system()
-        || session().is_none()
-        || !sandbox::whole_names_fit(&read, &write, physical)
+/// Whether this build has a store directory of its own, see [StorePlan::reserve]: it may
+/// list it, or has too many inputs for rules with their whole names. Nothing about the
+/// other builds counts here, and neither does [SETTING], as the outputs depend on the path.
+fn apart(plan: &StorePlan, physical: &Path) -> bool {
+    let paths = |names: Vec<&String>| -> Vec<_> {
+        let paths = names.into_iter().map(|name| physical.join(name));
+        paths.collect()
+    };
+    let read = paths(plan.closure.keys().collect());
+    let write = paths(plan.outputs.values().collect());
+    lists_its_store(plan) || !tested_system() || !sandbox::whole_names_fit(&read, &write, physical)
 }
 
 /// Waits a little longer each time, and says what for after [NOTICE], as [wait_for] does.
@@ -431,9 +432,15 @@ impl State {
     /// is damaged. The caller has `gate`, and this waits for all builds to end. None can
     /// run if the system has started again.
     fn renew(&self, waiting: &mut Waiting) -> Result<(), BuildError> {
-        let session = session().unwrap_or_default();
-        let last = fs::read_to_string(self.at("session")).unwrap_or_default();
-        if last == session && self.found()? != Found::Damaged {
+        // Without an answer, `made` has to stay: see [State::add_apart].
+        let session = self.config.session.as_deref();
+        let session = session.ok_or_else(|| Invalid("no boot session".into()))?;
+        let last = match fs::read_to_string(self.at("session")) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            last => Some(last?),
+        };
+        let last = last.as_deref();
+        if last == Some(session) && self.found()? != Found::Damaged {
             return Ok(());
         }
         let _running = self.lock("running", false, waiting, "all other builds")?;
@@ -444,7 +451,7 @@ impl State {
         self.discard(&self.at("pool"), &old)?;
         self.discard(&self.at("records"), &old)?;
         self.directory("records")?;
-        if last != session {
+        if last != Some(session) {
             for entry in fs::read_dir(self.at("builds"))? {
                 let path = entry?.path();
                 let left = self.left(&path);
@@ -796,17 +803,24 @@ pub(super) struct Place<'a> {
 }
 
 impl<'a> Place<'a> {
-    /// None if the path of the store directory is not free for this user. The build
-    /// then uses one of its own, see [StorePlan::reserve].
+    /// None if the path of the store directory is not free for this user, or if the build
+    /// is [apart]. It then uses one of its own, see [StorePlan::reserve].
     pub(super) fn take(plan: &'a StorePlan) -> Result<Option<Self>, BuildError> {
         let Some(config) = Config::of(plan) else {
             return Ok(None);
         };
+        // Before anything of the state is touched.
+        if config.session.is_none() {
+            return Ok(None);
+        }
         let Some(state) = State::open(config.clone())? else {
             return Ok(None);
         };
+        if apart(plan, &state.physical) {
+            return Ok(None);
+        }
         let mut waiting = Waiting::default();
-        if !alone(plan, &config, &state.physical) {
+        if config.share {
             let mut altered = BTreeSet::new();
             for _ in 0..ROUNDS {
                 let place = Self::enter(plan, &config, None, &altered, &mut waiting)?;
