@@ -174,6 +174,24 @@ impl SystemStore {
         self.root.join(STORE.trim_start_matches('/'))
     }
 
+    /// Open an existing GC [crate::gc::Registry] for this system store.
+    ///
+    /// Performs a fresh admission check before opening. Returns
+    /// [io::ErrorKind::NotFound] if no registry has been initialized yet.
+    pub fn open_registry(&self) -> io::Result<crate::gc::Registry> {
+        Self::open_for(&self.root, self.user)?;
+        crate::gc::Registry::open(&self.path())
+    }
+
+    /// Initialize (or open an existing) GC [crate::gc::Registry] for this
+    /// system store.
+    ///
+    /// Performs a fresh admission check before initializing.
+    pub fn initialize_registry(&self) -> io::Result<crate::gc::Registry> {
+        Self::open_for(&self.root, self.user)?;
+        crate::gc::Registry::initialize(&self.path())
+    }
+
     /// Publish a local object that has no signed narinfo, such as a build
     /// output, at its original path from its uncompressed NAR. The archive
     /// must hash to `nar_size` and `nar_hash` (`sha256:<nix32>`), checked on
@@ -240,6 +258,10 @@ pub use crate::store::Claim;
 /// Whether `path` spells the system store, [STORE]. It says nothing about
 /// whether that store may be used: see [SystemStore::open].
 pub fn is_system_store(path: &Path) -> bool {
+    #[cfg(test)]
+    if TEST_SYSTEM_STORE.with(|slot| slot.borrow().as_deref() == Some(path)) {
+        return true;
+    }
     path.as_os_str() == STORE
 }
 
@@ -247,6 +269,8 @@ pub fn is_system_store(path: &Path) -> bool {
 thread_local! {
     /// How often [guard] still admits a store in this thread, if limited.
     pub(crate) static ADMITTED: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    /// Optional path treated as the system store in tests on this thread.
+    pub(crate) static TEST_SYSTEM_STORE: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
 }
 
 /// For an installer handed `store`: refuse every path under `/nix` except a
@@ -257,6 +281,10 @@ pub(crate) fn guard(store: &Path) -> io::Result<bool> {
     match ADMITTED.get() {
         Some(0) => return Err(io::Error::other("not admitted")),
         left => ADMITTED.set(left.map(|left| left - 1)),
+    }
+    #[cfg(test)]
+    if TEST_SYSTEM_STORE.with(|slot| slot.borrow().as_deref() == Some(store)) {
+        return Ok(true);
     }
     if !store.starts_with("/nix") {
         // Another spelling of /nix, as on a case-insensitive file system,

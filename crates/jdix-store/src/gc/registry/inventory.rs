@@ -513,11 +513,12 @@ impl Registry {
     ) -> Result<Vec<Installed>, Error> {
         let infos = Infos::default();
         let mut recorder = Recorder::new(self, client, &infos);
+        let verbatim = crate::system::is_system_store(&self.store);
         let installed = client.install_roots(
             &[root],
             &self.store,
             |key| infos.keep(key, fetch(key)?),
-            false,
+            verbatim,
             |event| recorder.event(event),
         )?;
         recorder.finish()?;
@@ -533,10 +534,12 @@ impl Registry {
     ) -> Result<Vec<Installed>, Error> {
         let infos = Infos::default();
         let mut recorder = Recorder::new(self, client, &infos);
+        let verbatim = crate::system::is_system_store(&self.store);
         let installed = client.install_concurrent(
             root,
             &self.store,
             max_in_flight,
+            verbatim,
             |key| infos.keep(key, fetch(key)?),
             |event| recorder.event(event),
         )?;

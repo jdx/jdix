@@ -14,7 +14,9 @@ pub struct LeasedInstall<'a> {
 
 impl Registry {
     /// Install an authenticated cache selection using [Client::install]'s
-    /// layout and trust requirements. The first object is the selected root.
+    /// layout and trust requirements (or [Client::install_verbatim]'s layout
+    /// when this registry manages [crate::system::STORE]). The first object is
+    /// the selected root.
     /// A snapshot cannot slip between installation and root registration.
     /// Concurrent installers may share this store but must reserve separate
     /// prefixes. Keep one trust anchor per regular store. Signed narinfos

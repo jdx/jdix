@@ -564,3 +564,90 @@ fn dependency_has_its_proof_before_the_next_transport_call() {
     drop(install);
     assert_eq!(registry.objects(&root.client).unwrap().len(), 2);
 }
+
+#[test]
+fn system_store_registry_installs_and_reclaims_verbatim_objects() {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            crate::system::TEST_SYSTEM_STORE.with(|slot| *slot.borrow_mut() = None);
+        }
+    }
+
+    // A NAR containing an absolute /nix/store symlink that only the verbatim
+    // layout allows (a regular private store rejects it).
+    let link_nar = nar(&[
+        "(",
+        "type",
+        "directory",
+        "entry",
+        "(",
+        "name",
+        "bin",
+        "node",
+        "(",
+        "type",
+        "symlink",
+        "target",
+        "/nix/store/00000000000000000000000000000000-external/bin",
+        ")",
+        ")",
+        ")",
+    ]);
+    let cache = Cache::new(&link_nar, &link_nar);
+
+    // Fail-closed: a regular non-system store still refuses the absolute link.
+    let regular_tmp = tempfile::tempdir().unwrap();
+    let regular_store = regular_tmp.path().join("store");
+    let regular_registry = Registry::initialize(&regular_store).unwrap();
+    assert_eq!(regular_registry.store(), regular_store.as_path());
+    assert!(
+        regular_registry
+            .install(&cache.client, ROOT, |key| Ok(cache.fetch(key)))
+            .is_err()
+    );
+    assert!(
+        regular_registry
+            .install_concurrent(&cache.client, ROOT, 4, |key| Ok(cache.fetch(key)))
+            .is_err()
+    );
+
+    // On the system store, both sequential and concurrent Registry installs
+    // use the verbatim layout, record signed proofs, and allow GC reclamation.
+    for concurrent in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let store = temp.path().join("store");
+        fs::DirBuilder::new().mode(0o700).create(&store).unwrap();
+        let store = std::path::absolute(&store).unwrap();
+        let _reset = Reset;
+        crate::system::TEST_SYSTEM_STORE.with(|slot| *slot.borrow_mut() = Some(store.clone()));
+
+        let registry = Registry::initialize(&store).unwrap();
+        assert_eq!(registry.store(), store.as_path());
+        let installed = if concurrent {
+            registry
+                .install_concurrent(&cache.client, ROOT, 4, |key| Ok(cache.fetch(key)))
+                .unwrap()
+        } else {
+            registry
+                .install(&cache.client, ROOT, |key| Ok(cache.fetch(key)))
+                .unwrap()
+        };
+        assert_eq!(installed.objects().len(), 1);
+        drop(installed);
+
+        let objects = registry.objects(&cache.client).unwrap();
+        assert_eq!(objects, [identity(&cache)]);
+
+        // Reclaim verifies the verbatim object and removes it once past grace.
+        let first = registry
+            .reclaim(&cache.client, 100, 10, 10, || Ok(vec![]))
+            .unwrap();
+        assert_eq!(first.objects, 0);
+        let second = registry
+            .reclaim(&cache.client, 111, 10, 10, || Ok(vec![]))
+            .unwrap();
+        assert_eq!(second.objects, 1);
+        assert!(registry.objects(&cache.client).unwrap().is_empty());
+    }
+}

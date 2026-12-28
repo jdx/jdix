@@ -1183,15 +1183,15 @@ impl Client {
         )
     }
 
-    /// Like [Self::install_roots] with the regular layout, downloading and
-    /// staging on up to `max_in_flight` workers. `check` runs only on the
-    /// calling thread, in the order of a sequential install, for a batch of
-    /// objects at a time.
+    /// Like [Self::install_roots], downloading and staging on up to
+    /// `max_in_flight` workers. `check` runs only on the calling thread, in
+    /// the order of a sequential install, for a batch of objects at a time.
     pub(crate) fn install_concurrent<R: Read>(
         &self,
         root: &str,
         store: &Path,
         max_in_flight: usize,
+        verbatim: bool,
         fetch: impl Fn(&str) -> io::Result<R> + Sync,
         check: impl FnMut(InstallEvent<'_>) -> io::Result<()>,
     ) -> Result<Vec<Installed>, Error> {
@@ -1202,7 +1202,7 @@ impl Client {
                 &[root],
                 store,
                 InstallCaches::Concurrent(&caches, max_in_flight),
-                (false, &mut VerifiedObjects::default()),
+                (verbatim, &mut VerifiedObjects::default()),
                 |_| Ok(()),
                 check,
             )?,
