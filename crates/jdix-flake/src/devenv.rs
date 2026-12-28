@@ -1464,11 +1464,16 @@ fn capture_plan(
     keepable(&captured).map_err(Failure::harmless)?;
     crate::share::space()?;
     prefix.retain_with(drv_path, &prefix.path(), shared)?;
-    runtime.try_publish(&Kept {
-        captured: &captured,
-        transform_version: jdix_relocate::TRANSFORM_VERSION,
-        unavailable: None,
-    })?;
+    // In a terminal from the internet, macOS labels every file that jdix writes, and
+    // nothing can tell such a file from one that was changed later. The shell opens,
+    // but the next one gets new files.
+    if shared || cfg!(target_os = "linux") || session.reusable_prefix(&prefix).is_some() {
+        runtime.try_publish(&Kept {
+            captured: &captured,
+            transform_version: jdix_relocate::TRANSFORM_VERSION,
+            unavailable: None,
+        })?;
+    }
     Ok(captured)
 }
 
@@ -1521,7 +1526,11 @@ fn capture_environment(
             }
             env
         }
-        None => plan.environment_reused_trusted(&prefix.path(), &scratch)?,
+        None => {
+            let path = prefix.path();
+            let own = plan.relocate_inputs(&path, &path)?;
+            plan.environment_relocated_trusted(&own, &path, &scratch)?
+        }
     };
     crate::realise::remove_tree(&scratch)?;
     Ok((env, prefix, shared.is_some()))

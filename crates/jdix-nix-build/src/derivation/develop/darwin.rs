@@ -208,6 +208,23 @@ impl DevShellPlan {
         self.environment(scratch, Inputs::Placed(&placed, store))
     }
 
+    /// Like [Self::environment_reused_trusted], for inputs that
+    /// [Self::relocate_inputs] has just put into `prefix`, with its report as `own`.
+    /// This doesn't ask whether a later run could verify them, so it also works where
+    /// macOS labels every new file. Before using them for another capture, ask
+    /// [jdix_relocate::check_reusable_tree].
+    pub fn environment_relocated_trusted(
+        &self,
+        own: &Report,
+        prefix: &Path,
+        scratch: &Path,
+    ) -> Result<DevEnvironment, BuildError> {
+        let placed: BTreeMap<_, _> = (own.objects.iter())
+            .map(|object| (&*object.source.store_path, &*object.path))
+            .collect();
+        self.environment(scratch, Inputs::Placed(&placed, prefix))
+    }
+
     fn environment(
         &self,
         scratch: &Path,
