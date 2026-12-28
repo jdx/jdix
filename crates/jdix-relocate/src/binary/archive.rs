@@ -43,8 +43,8 @@ pub(super) fn rewrite(bytes: &mut [u8], paths: &Paths) -> io::Result<bool> {
     let checked = checked(&*bytes, first.start)?;
     if checked.bitcode.is_empty() {
         let changed = rewrite_texts(bytes, paths, checked.texts)?;
-        for hash in &checked.hashes {
-            bytes[hash.clone()].fill(bitcode::REMOVED);
+        for &hash in &checked.hashes {
+            bytes[hash..hash + 32].fill(bitcode::REMOVED);
         }
         return Ok(changed || !checked.hashes.is_empty());
     }
@@ -136,8 +136,9 @@ struct Checked {
     texts: Vec<Text>,
     /// The members with LLVM bitcode, which [bitcode] checks.
     bitcode: Vec<Range<usize>>,
-    /// The hashes of store paths that line tables hold without their folder.
-    hashes: Vec<Range<usize>>,
+    /// Where the hashes of store paths start that line tables hold without their
+    /// folder.
+    hashes: Vec<usize>,
     /// The hash of a store path without any folder, for which the archive is
     /// refused.
     bare: Option<String>,
@@ -442,19 +443,20 @@ fn bare_hash(archive: &[u8]) -> Option<String> {
     })
 }
 
-// The hashes in an archive that stand in names of line tables, below the folder
-// `/nix`. No other name may go on like a path in the store without that folder,
+// Where the hashes in an archive start that stand in names of line tables, below
+// the folder `/nix`. No other name may go on like a path in the store without that folder,
 // and the hash of a store path named in the archive may be nowhere else, except
-// in whole paths.
-fn split_hashes(archive: &[u8], members: &[Member]) -> Option<Vec<Range<usize>>> {
+// in whole paths. An archive can have a hundred million entries, so only those
+// that count are kept.
+fn split_hashes(archive: &[u8], members: &[Member]) -> Option<Vec<usize>> {
     let (folder, in_folder) = STORE.split_at(NIX.len() + 1);
     let mut whole = Vec::new();
     while let Some(found) = next_reference(archive, whole.last().map_or(0, |at| at + 32)) {
         whole.push(found.start + STORE.len());
     }
     let mut found = Vec::new();
-    // Where the member starts whose line tables were read, and their hashes.
-    let mut read: Option<(usize, Vec<usize>)> = None;
+    // Where the member starts whose line tables were read last.
+    let mut read = None;
     for at in memchr::memmem::find_iter(archive, in_folder) {
         let hash = at + in_folder.len();
         if archive[..at].ends_with(folder.as_bytes()) || !is_hash(&archive[hash..]) {
@@ -462,34 +464,32 @@ fn split_hashes(archive: &[u8], members: &[Member]) -> Option<Vec<Range<usize>>>
         }
         let member = &members[members.partition_point(|m| m.header <= at).checked_sub(1)?];
         let start = member.data.start;
-        if read.as_ref().is_none_or(|(of, _)| *of != start) {
+        if read != Some(start) {
             let data = &archive[member.data.clone()];
-            let mut names = Vec::new();
             for table in macho_strings(macho_object(data)?, data, usize::MAX)?.lines {
-                for name in names_in_nix(&data[table.clone()])? {
-                    names.push(start + table.start + name);
-                }
+                split_names(&data[table.clone()], start + table.start, &mut found)?;
             }
-            read = Some((start, names));
+            read = Some(start);
         }
-        read.as_ref()?.1.binary_search(&at).ok()?;
-        found.push(hash..hash + 32);
+        found.binary_search(&hash).ok()?;
     }
-    let mut hashes: Vec<&[u8]> = whole.iter().map(|&at| &archive[at..at + 32]).collect();
+    let mut hashes: Vec<&[u8; 32]> = (whole.iter())
+        .filter_map(|&at| archive[at..].first_chunk())
+        .collect();
     hashes.sort_unstable();
     hashes.dedup();
     // Most places are no hash, which their first two bytes tell.
     let mut first = vec![false; 1 << 16];
     let pair = |bytes: &[u8]| usize::from(bytes[0]) << 8 | usize::from(bytes[1]);
     for hash in &hashes {
-        first[pair(hash)] = true;
+        first[pair(&hash[..])] = true;
     }
     for (at, bytes) in archive.windows(32).enumerate() {
         if first[pair(bytes)]
-            && hashes.binary_search(&bytes).is_ok()
+            && hashes.binary_search_by(|hash| hash[..].cmp(bytes)).is_ok()
             && whole.binary_search(&at).is_err()
         {
-            found.binary_search_by_key(&at, |hash| hash.start).ok()?;
+            found.binary_search(&at).ok()?;
         }
     }
     Some(found)
@@ -502,14 +502,15 @@ fn is_hash(bytes: &[u8]) -> bool {
     })
 }
 
-/// Where the names of files directly below the folder `/nix` start in a section
-/// of DWARF 4 line tables, in order. Other versions have other tables.
-fn names_in_nix(section: &[u8]) -> Option<Vec<usize>> {
+/// Add where the hash starts in each name `store/<hash>-...` of a file in the
+/// folder `/nix`, in order. `section` has DWARF 4 line tables and starts at
+/// `base`. Other versions have other tables.
+fn split_names(section: &[u8], base: usize, found: &mut Vec<usize>) -> Option<()> {
+    let in_folder = &STORE.as_bytes()[NIX.len() + 1..];
     let word = |at: usize| {
         let word = section.get(at..at.checked_add(4)?)?;
         usize::try_from(u32::from_le_bytes(word.try_into().ok()?)).ok()
     };
-    let mut names = Vec::new();
     let mut start = 0;
     while start < section.len() {
         // The length has no table of 64 bits, as 0xffffffff is too long.
@@ -529,13 +530,20 @@ fn names_in_nix(section: &[u8]) -> Option<Vec<usize>> {
             *at += len + 1;
             Some(from..from + len)
         };
-        let mut folders = Vec::new();
+        // Whether each folder is `/nix`, a bit for each.
+        let mut folders: Vec<u64> = Vec::new();
+        let mut count = 0;
         loop {
             let folder = text(&mut at)?;
             if folder.is_empty() {
                 break;
             }
-            folders.push(&table[folder] == NIX.as_bytes());
+            if count % 64 == 0 {
+                folders.push(0);
+            }
+            let nix = &table[folder] == NIX.as_bytes();
+            *folders.last_mut()? |= u64::from(nix) << (count % 64);
+            count += 1;
         }
         loop {
             let name = text(&mut at)?;
@@ -547,16 +555,22 @@ fn names_in_nix(section: &[u8]) -> Option<Vec<usize>> {
             leb128(table, &mut at)?;
             leb128(table, &mut at)?;
             // Zero is the folder of the compilation.
-            if let Some(folder) = folder.checked_sub(1)
-                && *folders.get(folder)?
+            let Some(folder) = folder.checked_sub(1) else {
+                continue;
+            };
+            (folder < count).then_some(())?;
+            let hash = name.start + in_folder.len();
+            if folders[folder / 64] >> (folder % 64) & 1 == 1
+                && table[name].starts_with(in_folder)
+                && is_hash(&table[hash..])
             {
-                names.push(name.start);
+                found.push(base + hash);
             }
         }
         (at == program).then_some(())?;
         start = end;
     }
-    Some(names)
+    Some(())
 }
 
 /// A number in groups of seven bits, the lowest first.

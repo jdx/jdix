@@ -503,6 +503,14 @@ fn macho_archive_reads_the_numbers_of_many_folders() {
     });
     let other = table("/nix", "/usr", &name(OTHER));
     rejected(with_lines(ROOT, "__debug_line", &other));
+    // The first number without a folder, for a name that doesn't count.
+    let end = |folder| {
+        let split = name(OTHER);
+        lines(&["/nix"; 200], &[(&split, 1), ("b.h", folder)])
+    };
+    let good = with_lines(ROOT, "__debug_line", &end(200));
+    assert!(memchr::memmem::find(&rewritten(good), OTHER.as_bytes()).is_none());
+    rejected(with_lines(ROOT, "__debug_line", &end(201)));
 }
 
 /// The hash of a named path without the rest of a name.
@@ -555,7 +563,12 @@ fn a_store_rename_keeps_split_paths() {
     let original = whole(&debug(ROOT));
     let (copy, _) = store::relocate_file(&store, &original).unwrap();
     let renamed = format!("{}/", store.path().to_str().unwrap());
-    let expected = String::from_utf8_lossy(&original).replace("/nix/store/", &renamed);
-    assert_eq!(String::from_utf8_lossy(&copy), expected);
-    assert!(expected.contains(&format!("store/{OTHER}-other")));
+    let mut expected = original.clone();
+    for at in memchr::memmem::find_iter(&original, "/nix/store/") {
+        expected[at..at + renamed.len()].copy_from_slice(renamed.as_bytes());
+    }
+    assert!(expected != original);
+    assert!(copy == expected);
+    let split = format!("\0store/{OTHER}-other");
+    assert!(memchr::memmem::find(&copy, split.as_bytes()).is_some());
 }
