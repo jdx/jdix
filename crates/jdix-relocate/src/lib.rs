@@ -28,7 +28,7 @@ use std::path::{Path, PathBuf};
 pub use fhs::{IsObject, adapted as adapted_fhs_start, is_old as is_old_fhs_start};
 pub use fingerprint::Check;
 pub use restore::{Restored, restore_store};
-pub use shared::{SharedObject, SharedObjects};
+pub use shared::{SharedObject, SharedObjects, refused_trees};
 
 /// Maximum byte length of a relocation prefix guaranteed to fit every valid
 /// store path, including any dangling reference (`/nix/store/<32>-x`).
@@ -920,6 +920,8 @@ fn copy_some(
     {
         state.stage = output.to_owned();
     }
+    // Go on after a difference, to find out whether an object is refused.
+    let goes_on = shared.is_some() || state.only_refusals;
     let sealing = state.existing.is_none();
     // Only a copy that writes probes how to sync. Checking an existing
     // installation reads it and syncs nothing.
@@ -934,11 +936,11 @@ fn copy_some(
         tree::clear_acl(output)?;
     }
     let count = sources.len() as u64;
-    let task = match (sealing, shared) {
+    let task = match (sealing, goes_on) {
         (true, _) => Task::counted("relocating store paths", count),
-        (false, None) => Task::counted("verifying store paths", count),
+        (false, false) => Task::counted("verifying store paths", count),
         // One of several at once, which the caller reports.
-        (false, Some(_)) => Task::none(),
+        (false, true) => Task::none(),
     };
     let mut nodes = Vec::with_capacity(sources.len());
     for (source, input) in sources {
@@ -963,9 +965,9 @@ fn copy_some(
         // in turn, before any error the walk met later. But if this version refuses
         // a shared object, it can't write another one, so that comes first.
         if state.existing.is_some() {
-            state.checks = Some(match shared {
-                None => tree::Checks::new(),
-                Some(_) => tree::Checks::of_several(),
+            state.checks = Some(match goes_on {
+                false => tree::Checks::new(),
+                true => tree::Checks::of_several(),
             });
         }
         let own = shared.map(|shared| shared.closure(source)).transpose()?;
@@ -989,7 +991,7 @@ fn copy_some(
         {
             copied = Err(refusal);
         }
-        let refused = |e: &io::Error| shared.is_some() && e.kind() == ErrorKind::Unsupported;
+        let refused = |e: &io::Error| goes_on && e.kind() == ErrorKind::Unsupported;
         let named = |e: io::Error| io::Error::new(e.kind(), format!("{}: {e}", input.display()));
         let copied = match (checked, copied) {
             (Err(difference), Err(refusal)) if refused(&refusal) => {

@@ -2837,6 +2837,7 @@ impl Session {
         self.warn_refused_by(recorded.plan(), None);
         self.allow_builds(flake, recorded.plan())?;
         let got = self.announce_reused(recorded.plan());
+        self.warn_unrelocatable(recorded.plan(), closure, &dir.path());
         let shared = Shared::new(key, recorded.plan());
         let mut send = self.sender();
         let (package, receipt) = self.asking_for_go_modules(flake, |ask| {
@@ -2888,6 +2889,42 @@ impl Session {
                 self.warn_refused(output, reason, true);
             }
         }
+    }
+
+    /// Before a build, say which of its dependencies jdix can't relocate. If the result
+    /// refers to one, that would only show once everything is built. `prefix` is the
+    /// one for the result.
+    fn warn_unrelocatable(&self, plan: &ClosurePlan, closure: &FlakeClosure, prefix: &Path) {
+        let refused = |prefix: &Path| plan.unrelocatable_inputs(closure, prefix);
+        let mut found = match refused(prefix) {
+            Ok(found) => found,
+            Err(err) => {
+                self.report
+                    .debug(&format!("checking the dependencies of the build: {err}"));
+                return;
+            }
+        };
+        // Shared ones have other names, with which it can work.
+        if !found.is_empty()
+            && !self.self_contained
+            && let Ok(shared) = refused(&self.root.join(crate::share::DIR))
+        {
+            found.retain(|path, _| shared.contains_key(path));
+        }
+        let Some((path, reason)) = found.first_key_value() else {
+            return;
+        };
+        let others = match found.len() - 1 {
+            0 => String::new(),
+            1 => " (and one more)".into(),
+            more => format!(" (and {more} more)"),
+        };
+        self.report.warn(&printable_text(&format!(
+            "jdix can't relocate {}{others}, a dependency from the binary cache ({reason}). If {} \
+             refers to it, the build will fail at the end",
+            short_name(path),
+            short_name(&closure.drv_path).trim_end_matches(".drv"),
+        )));
     }
 
     /// Run `install`, which installs signed objects into the shared `store`. If

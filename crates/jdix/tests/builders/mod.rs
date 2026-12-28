@@ -138,3 +138,76 @@ fn go_can_download_nothing_if_names_are_private() {
         }
     }
 }
+
+/// A build whose dependency `firmware` is cached, but has a reference where jdix can't
+/// change it.
+fn write_firmware(fx: &Fixture, script: &str, attrs: &str) -> bool {
+    let Some(shell) = crate::sandbox_shell() else {
+        return false;
+    };
+    let path = fx.flake.join("flake.nix");
+    let text = fs::read_to_string(&path).unwrap();
+    let packages = format!(
+        r#"      sh = mk "sh-${{hello.name}}" {{ }};
+      stdenv = mk "stdenv-${{hello.name}}" {{ shell = "${{sh}}/bin/sh"; }};
+      firmware = mk "firmware-${{hello.name}}" {{ }};
+      image = mk "image-${{hello.name}}" {{
+        inherit stdenv;
+        builder = "${{sh}}/bin/sh";
+        args = [ "-c" ''{script}'' ];
+        {attrs}
+      }};
+      fail = mk"#
+    );
+    let text = text.replacen("      fail = mk", &packages, 1).replacen(
+        "inherit hello fail;",
+        "inherit hello sh stdenv firmware image;",
+        1,
+    );
+    fs::write(&path, text).unwrap();
+    let sh = Node::Dir(vec![("sh", Node::File(shell, true))]);
+    fx.publish("sh", &Node::Dir(vec![("bin", sh)]), &fx.trusted);
+    fx.publish("stdenv", &Node::Dir(vec![]), &fx.trusted);
+    let itself = fx.out_path("firmware");
+    let bytes = [b"\x01\x00\xff", itself.as_bytes(), b"\x00\xff\x02"].concat();
+    let rom = Node::Dir(vec![("rom", Node::File(bytes, false))]);
+    fx.publish("firmware", &rom, &fx.trusted);
+    true
+}
+
+#[test]
+fn says_before_a_build_what_can_not_be_relocated() {
+    const WARNING: &str = "jdix can't relocate firmware-";
+    let run = |script: &str, attrs: &str| {
+        let fx = Fixture::new();
+        if !write_firmware(&fx, script, attrs) {
+            return None;
+        }
+        let out = fx.jdix().args(["build", ".#image"]).output().unwrap();
+        let text = stderr(&out);
+        if text.contains("jdix needs") {
+            skipped(&format!("no builder can start: {text}"));
+            return None;
+        }
+        Some((out.status.success(), text))
+    };
+    let firmware = r#"buildInputs = [ firmware ];"#;
+    // It says so even if the build does not get far.
+    let Some((built, text)) = run("exit 7", firmware) else {
+        return;
+    };
+    assert!(!built && text.contains(WARNING), "{text}");
+    assert!(
+        text.contains("(rom: store reference in an unsupported binary format)"),
+        "{text}"
+    );
+    let (built, text) = run("echo $buildInputs > $out", firmware).unwrap();
+    assert!(!built && text.contains(WARNING), "{text}");
+    // Only what the build makes shows whether it refers to that. This one works.
+    let (built, text) = run("echo done > $out", firmware).unwrap();
+    assert!(built && text.contains(WARNING), "{text}");
+    // Nobody is told about a tool of the build.
+    let tool = r#"nativeBuildInputs = [ firmware ];"#;
+    let (built, text) = run("echo done > $out", tool).unwrap();
+    assert!(built && !text.contains(WARNING), "{text}");
+}
