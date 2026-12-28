@@ -1994,6 +1994,7 @@ pub(super) fn materialize(tree: &LargeSource<'_>, root: &Path) -> Result<(), Bui
             .map_err(|_| Unsupported("non-UTF-8 name in an unpacked source".into()))
     }
     // Entries come in byte order, so every parent directory exists first.
+    let mut reader = jdix_store::source::ContentsReader::new();
     for (relative, entry) in tree.entries() {
         let path = if relative.is_empty() {
             root.to_owned()
@@ -2006,7 +2007,9 @@ pub(super) fn materialize(tree: &LargeSource<'_>, root: &Path) -> Result<(), Bui
                 contents,
                 executable,
             } => {
-                fs::File::create_new(&path)?.write_all(contents.bytes()?)?;
+                let mut file = fs::File::create_new(&path)?;
+                reader.each(&contents, |bytes| file.write_all(bytes))?;
+                drop(file);
                 set_mode(&path, if executable { 0o555 } else { 0o444 })?;
             }
             Entry::Symlink { target } => {

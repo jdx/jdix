@@ -1033,6 +1033,7 @@ impl Client {
     /// directories, regular files or further links, and a directory on the way
     /// can be a link too. That makes at most 17 links in a row. Each of those
     /// stays in its object or leads into one that the object refers to itself.
+    /// One can be `.`, the directory that it is in, but not end in `/.` or `..`.
     /// Relative root symlinks and targets containing `..` after a named
     /// component are unsupported.
     /// A link to one of the few files of the system that NixOS links to
@@ -1686,7 +1687,7 @@ fn unrecorded(name: &str) -> io::Error {
     io::Error::other(format!("the references of {PREFIX}{name} aren't recorded"))
 }
 
-fn create_private(path: &Path) -> io::Result<File> {
+pub(crate) fn create_private(path: &Path) -> io::Result<File> {
     fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)

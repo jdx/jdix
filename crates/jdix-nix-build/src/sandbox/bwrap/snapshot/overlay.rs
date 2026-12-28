@@ -5,6 +5,7 @@ use crate::sandbox::snapshot_links as links;
 use jdix_core::FileLock;
 
 use super::{BuildError, Command, Entry, LargeSource};
+use jdix_store::source::ContentsReader;
 use rustix::fs::{
     AtFlags, Mode, OFlags, ResolveFlags, fstatfs, mkdirat, openat, openat2, symlinkat, unlinkat,
 };
@@ -155,6 +156,7 @@ struct Contents {
 
 impl Contents {
     fn populate(&mut self, source: &LargeSource<'_>) -> io::Result<()> {
+        let mut reader = ContentsReader::new();
         for (raw, node) in source.entries().skip(1) {
             let path = Path::new(OsStr::from_bytes(raw));
             let (dir, name) = parent(&self.root, path)?;
@@ -182,7 +184,8 @@ impl Contents {
                         },
                     )?;
                     self.entries.push((path.to_owned(), AtFlags::empty()));
-                    File::from(fd).write_all(contents.bytes()?)?;
+                    let mut file = File::from(fd);
+                    reader.each(&contents, |bytes| file.write_all(bytes))?;
                     continue;
                 }
                 Entry::Symlink { target } => {

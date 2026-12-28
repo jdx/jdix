@@ -179,6 +179,13 @@ impl Context {
         }
     }
 
+    /// Where a command without a session keeps a large source. Nothing is made there
+    /// for a small one.
+    pub fn spool(&self) -> Option<jdix_store::source::Spool> {
+        let dir = dirs::cache_from(self.config.cache_dir.as_deref()).ok()?;
+        Some(jdix_flake::cache::Cache::spool_in(&dir))
+    }
+
     /// A session over jdix's store, caches and settings.
     pub fn session(&self) -> Result<realise::Session> {
         self.evaluating(self.session_for_lock()?)

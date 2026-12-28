@@ -13,8 +13,9 @@
 //! was about to start when jdix died can still run for some milliseconds in its
 //! sandbox, until this has ended it.
 
-use super::{LAUNCHER, Launcher, MAX_ARGUMENTS, Shell, count_arguments, shell};
+use super::{ISOLATION, Launcher, MAX_ARGUMENTS, Shell, count_arguments, shell};
 use command_fds::{CommandFdExt, FdMapping};
+use jdix_core::host_program::{BUBBLEWRAP, HostProgram};
 use std::ffi::OsStr;
 use std::io;
 use std::os::fd::AsRawFd;
@@ -28,6 +29,13 @@ const WRITE_FD: i32 = 7;
 /// The options a watched Bubblewrap gets. The shell may export variables of
 /// its own, so Bubblewrap clears the environment.
 const OPTIONS: [&str; 3] = ["--clearenv", "--json-status-fd", "7"];
+
+const SETSID: HostProgram =
+    HostProgram::new("/usr/bin/setsid", "/run/current-system/sw/bin/setsid");
+/// What [WATCH] starts. Without one of these it kills nothing.
+const HEAD: HostProgram = HostProgram::new("/usr/bin/head", "/run/current-system/sw/bin/head");
+const READLINK: HostProgram =
+    HostProgram::new("/usr/bin/readlink", "/run/current-system/sw/bin/readlink");
 
 /// A script that becomes the program in its arguments, without descriptors
 /// that `closed` closes. It passes on none of the variables that shells export:
@@ -52,6 +60,7 @@ pub(super) fn become_program(closed: &str) -> String {
 fn start(umask: &str, shell: Shell) -> String {
     let shell = shell.join(" ");
     let program = become_program("5<&- 6<&-");
+    let setsid = SETSID.path();
     format!(
         r#"
 {umask}
@@ -67,7 +76,7 @@ shift 2
 trap 'run "$@"' EXIT
 exec 5</proc/self/stat
 trap '' HUP INT QUIT TERM
-s=/usr/bin/setsid; [ -x $s ] || s=
+s={setsid}; [ -x $s ] || s=
 $s {shell} -c "$watch" sh "$jdix" "$$" <&6 >/dev/null 2>&1 3<&- 4<&- 6<&- 7<&- 8<&- 9<&- &
 run "$@"
 "#
@@ -119,10 +128,10 @@ while read -r line; do
   case $line in *'"exit-code"'*) exit;; esac
 done
 if [ -z "$known" ]; then
-  [ "$(readlink "/proc/$inner/ns/pid")" = "pid:[$n]" ] || exit
+  [ "$("$readlink" "/proc/$inner/ns/pid")" = "pid:[$n]" ] || exit
   # Shells drop the zero bytes. Some read thousands of arguments slowly.
-  line=$(head -c 62 "/proc/$inner/cmdline")
-  case $line in /usr/bin/bwrap--clearenv--json-status-fd7--die-with-parent*) ;; *) exit;; esac
+  line=$("$head" -c "$length" "/proc/$inner/cmdline")
+  case $line in "$start"*) ;; *) exit;; esac
   read -r child <"/proc/$inner/stat" || exit
   case $child in "$inner (bwrap) "*) ;; *) exit;; esac
   child=${child##*) }
@@ -135,6 +144,18 @@ if [ -z "$known" ]; then
 fi
 read -r child <&4 && kill -9 "$inner"
 "#;
+
+/// [WATCH] for a Bubblewrap that was started as `launcher`.
+fn watch(launcher: &str) -> String {
+    let words = std::iter::once(launcher)
+        .chain(OPTIONS)
+        .chain([ISOLATION[0]]);
+    let start = words.clone().collect::<String>();
+    // With the zero byte after each.
+    let length = start.len() + words.count();
+    let (head, readlink) = (HEAD.in_shell(), READLINK.in_shell());
+    format!("start={start} length={length} head={head} readlink={readlink}{WATCH}")
+}
 
 /// `sandbox`, which starts Bubblewrap, with `mappings` attached and a watcher
 /// beside it if that is possible. The process it starts still becomes
@@ -153,16 +174,23 @@ pub(super) fn watched(
     let mut command = sandbox;
     let shell = shell();
     if let Some(shell) = shell.filter(|_| can_watch(launcher, &command, more)) {
+        let words = || std::iter::once(command.get_program()).chain(command.get_args());
+        let launcher = words()
+            .find(|word| BUBBLEWRAP.is(word))
+            .and_then(OsStr::to_str)
+            .unwrap_or_else(|| BUBBLEWRAP.path());
         let mut watched = Command::new(shell[0]);
-        watched
-            .env_clear()
-            .args(&shell[1..])
-            .args(["-c", &start(umask, shell), "sh", WATCH]);
+        watched.env_clear().args(&shell[1..]).args([
+            "-c",
+            &start(umask, shell),
+            "sh",
+            &watch(launcher),
+        ]);
         watched.arg(std::process::id().to_string());
         let mut found = false;
-        for arg in std::iter::once(command.get_program()).chain(command.get_args()) {
+        for arg in words() {
             watched.arg(arg);
-            if !found && arg == OsStr::new(LAUNCHER) {
+            if !found && BUBBLEWRAP.is(arg) {
                 found = true;
                 watched.args(OPTIONS);
             }
@@ -213,9 +241,13 @@ fn can_watch(launcher: &Launcher, command: &Command, more: usize) -> bool {
 #[cfg(test)]
 mod tests {
     use super::super::tests::{
-        FORCED, FORCED_SHELL, OpenFiles, bubblewrap_arguments, starter, store_plan,
+        FORCED, FORCED_SHELL, OpenFiles, bubblewrap_arguments, shell_runs_in_fixtures, starter,
+        store_plan,
     };
-    use super::super::{SHELLS, Workspace, can_run, go_vendor_command, program_command};
+    use super::super::view::NSENTER;
+    use super::super::{
+        SHELLS, Workspace, can_run, go_vendor_command, launcher_path, program_command,
+    };
     use super::*;
     use crate::{LocalObject, StorePlan};
     use rustix::process::{
@@ -396,7 +428,7 @@ mod tests {
     }
 
     fn unavailable() -> bool {
-        let unavailable = crate::check_sandbox().is_err();
+        let unavailable = crate::check_sandbox().is_err() || !shell_runs_in_fixtures();
         if unavailable {
             eprintln!("skipped: no sandbox here");
         }
@@ -635,7 +667,7 @@ mod tests {
     /// Whether the closure is mounted one by one, or through a view.
     fn sizes(kind: &str) -> &'static [usize] {
         // Vendoring has no view: its closure is small.
-        let view = Path::new("/usr/bin/nsenter").exists();
+        let view = Path::new(NSENTER.path()).exists();
         if kind == "build/view" {
             if view { &[SMALL] } else { &[] }
         } else if kind == "vendor" || !view {
@@ -786,7 +818,8 @@ mod tests {
         all().into_iter().find(|pid| {
             let line = fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
             let args: Vec<_> = line.split(|byte| *byte == 0).collect();
-            args.get(2) == Some(&WATCH.as_bytes()) && args.get(5) == Some(&outer.as_bytes())
+            args.get(2) == Some(&watch(launcher_path()).as_bytes())
+                && args.get(5) == Some(&outer.as_bytes())
         })
     }
 
@@ -883,10 +916,10 @@ mod tests {
                       tr '\\0' '\\n' </proc/1/cmdline; exit 7";
         let first = build(root.path(), 10, script);
         assert_eq!(first.get_program(), SHELL);
-        assert_eq!(starter(&first), LAUNCHER);
+        assert_eq!(starter(&first), launcher_path());
         let mut plain = Command::new(SHELL);
         plain
-            .args(["-c", "umask 022; exec env -i \"$@\"", "sh", LAUNCHER])
+            .args(["-c", "umask 022; exec env -i \"$@\"", "sh", launcher_path()])
             .args(bubblewrap_arguments(&first));
         // As jdix does.
         agent_bridle_fdguard::deny_inherited_fds(&mut plain);
@@ -908,11 +941,12 @@ mod tests {
         let processes = "\n/proc/1 bwrap\n/proc/2 sh\ninput";
         assert!(expected.0.contains(processes), "{}", expected.0);
         // Only Bubblewrap's own arguments differ, as `/proc/1/cmdline` shows.
-        let options = format!("{LAUNCHER}\n{}\n", OPTIONS.join("\n"));
+        let launcher = launcher_path();
+        let options = format!("{launcher}\n{}\n", OPTIONS.join("\n"));
         let check = |command: Command, name: &str| {
             let (stdout, stderr) = run(command);
             assert!(stdout.contains(&options), "{name}: {stdout}");
-            let stdout = stdout.replace(&options, &format!("{LAUNCHER}\n"));
+            let stdout = stdout.replace(&options, &format!("{launcher}\n"));
             assert_eq!((stdout, stderr), expected, "{name}");
         };
         let tools = tempfile::tempdir().unwrap();
@@ -998,7 +1032,7 @@ mod tests {
                     (command.unwrap(), Box::new(()) as Box<dyn Any>)
                 };
                 if view && ["build", "shell", "program"].contains(&kind) {
-                    assert_eq!(starter(&command), "/usr/bin/nsenter", "{case}");
+                    assert_eq!(starter(&command), NSENTER.path(), "{case}");
                 }
                 command
                     .stdin(Stdio::null())
@@ -1035,7 +1069,7 @@ mod tests {
             return;
         }
         // Without a watcher no shell comes before a development shell.
-        if !can_watch(&Launcher::ask(), &Command::new(LAUNCHER), 0) {
+        if !can_watch(&Launcher::ask(), &Command::new(launcher_path()), 0) {
             eprintln!("skipped: no watcher here");
             return;
         }
@@ -1080,7 +1114,7 @@ mod tests {
                     // The ones inside find the file through the user database.
                     let mut args = std::iter::once(command.get_program())
                         .chain(command.get_args())
-                        .take_while(|arg| *arg != OsStr::new(LAUNCHER));
+                        .take_while(|arg| *arg != OsStr::new(launcher_path()));
                     let mut shells = 0;
                     while let Some(arg) = args.next() {
                         if arg == shell[0] {
@@ -1097,7 +1131,7 @@ mod tests {
                         .to_str()
                         .unwrap();
                     assert!(script.contains(&format!("$s {} -c", shell.join(" "))));
-                    let used = command.get_args().any(|arg| arg == "/usr/bin/nsenter");
+                    let used = command.get_args().any(|arg| arg == NSENTER.path());
                     assert_eq!(shells, 1 + usize::from(used));
                     // A host may refuse a view, which is then left out.
                     assert!(view || !used);
@@ -1113,7 +1147,7 @@ mod tests {
         }
         let root = tempfile::tempdir().unwrap();
         let mut command = build(root.path(), LARGE, "wc -c </proc/1/environ");
-        assert_eq!(starter(&command), "/usr/bin/nsenter");
+        assert_eq!(starter(&command), NSENTER.path());
         let output = command.output().unwrap();
         assert_eq!(String::from_utf8(output.stdout).unwrap().trim(), "0");
     }
@@ -1134,7 +1168,13 @@ mod tests {
             for (jdix, expected) in [(std::process::id(), "[a b][c]"), (1, "")] {
                 let mut command = Command::new("/usr/bin/prlimit");
                 command.args(["--nproc=1", "--"]).arg(&shell);
-                command.args(["-c", &start("", &[SHELL]), "sh", WATCH, &jdix.to_string()]);
+                command.args([
+                    "-c",
+                    &start("", &[SHELL]),
+                    "sh",
+                    &watch(launcher_path()),
+                    &jdix.to_string(),
+                ]);
                 command.args(["/usr/bin/printf", "[%s]", "a b", "c"]);
                 attach(&mut command);
                 let output = command.output().unwrap();
@@ -1174,7 +1214,13 @@ mod tests {
         writeln!(writer, "{status}").unwrap();
         drop(writer);
         let mut command = Command::new(shell);
-        command.args(["-c", WATCH, "sh", &jdix.to_string(), &outer.to_string()]);
+        command.args([
+            "-c",
+            &watch(launcher_path()),
+            "sh",
+            &jdix.to_string(),
+            &outer.to_string(),
+        ]);
         command.stdin(reader).stderr(Stdio::null());
         let fds = vec![FdMapping {
             parent_fd: stat.into(),
@@ -1190,6 +1236,25 @@ mod tests {
         }
         let ended = stand_in.0.try_wait().unwrap().is_some();
         assert_eq!(ended, state != Outer::Ending, "{shell:?} {state:?}");
+    }
+
+    /// A late watcher recognizes Bubblewrap by how its command starts, which
+    /// depends on the path.
+    #[test]
+    fn a_watcher_knows_bubblewrap_at_either_path() {
+        for launcher in ["/usr/bin/bwrap", "/run/current-system/sw/bin/bwrap"] {
+            let script = watch(launcher);
+            let words = [
+                launcher,
+                "--clearenv",
+                "--json-status-fd",
+                "7",
+                "--die-with-parent",
+            ];
+            let command = words.map(|word| format!("{word}\0")).concat();
+            let expected = format!("start={} length={} ", words.concat(), command.len());
+            assert!(script.starts_with(&expected), "{script}");
+        }
     }
 
     #[test]
@@ -1209,7 +1274,7 @@ mod tests {
             let command = build(root.path(), SMALL, "echo started; exec sleep 300");
             let start = |dir: &str| {
                 // Without a watcher of its own, but with its arguments.
-                let mut other = Command::new(LAUNCHER);
+                let mut other = Command::new(launcher_path());
                 other.env_clear().args(OPTIONS);
                 let store = root.path().join(dir);
                 fs::create_dir(&store).unwrap();

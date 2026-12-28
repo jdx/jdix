@@ -316,7 +316,9 @@ impl Links<'_> {
             return Ok((next.to_owned(), suffix.map(parts).unwrap_or_default()));
         }
         nar::check_link(raw.as_bytes(), depth).map_err(|_| unsupported())?;
-        if matches!(raw.rsplit('/').next(), Some("." | "..")) {
+        // Only `.` alone, the folder of the link, which is a real one that was
+        // passed on the way. After a name, it would need that to be a folder.
+        if raw != "." && matches!(raw.rsplit('/').next(), Some("." | "..")) {
             return Err(unsupported());
         }
         // Every `..` comes before the first name, and the folders that it
