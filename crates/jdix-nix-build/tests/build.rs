@@ -490,6 +490,7 @@ fn rejects_alias_outside_closure_even_when_final_target_is_allowed() {
     assert!(f.plan().is_err());
 }
 
+#[cfg(feature = "runtime")]
 #[test]
 fn runtime_plan_checks_metadata_and_keeps_isolation_distinct() {
     let f = Fixture::new("exit 1");
