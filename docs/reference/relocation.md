@@ -30,7 +30,7 @@ If `jdix doctor` reports a long prefix, check the [path budget](#prefix-length-n
 | **ELF binaries** | 64-bit, plus 32-bit x86 and little-endian ARM; streamed up to 4 GiB. |
 | **ELF relocatable objects (`.o`)** | Standalone `.o` files (such as DMD's `libphobos2.so` companion object) follow the same rules and 512 MiB limit as `ar` archive members. |
 | **Mach-O binaries** | Single-arch and universal binaries (up to 512 MiB), re-signed in-process in Rust and verified with `codesign --verify --strict --all-architectures`. On Linux, only files that name no object of the installation (see [Mach-O files on Linux](#mach-o-files-on-linux)). |
-| **GNU/BSD `ar` static archives** | String literals (including native OCaml strings/source file names and DMD strings on Linux, plus named read-only character arrays in ELF objects) in x86-64, AArch64, and i386 ELF or arm64 Mach-O objects. |
+| **GNU/BSD `ar` static archives** | String literals (including native OCaml strings/source file names and DMD strings on Linux, plus named read-only character arrays in ELF objects and the strings of debug information in Mach-O objects) in x86-64, AArch64, and i386 ELF or arm64 Mach-O objects. |
 | **LLVM bitcode** | In static archives (`clang -flto`, such as PostgreSQL's `libpgcommon.a` on Linux and macOS) and loose files (such as PostGIS' `.bc` files for PostgreSQL's JIT): string constants and the strings of debug information, stored in 7 or 8 bits a character. |
 | **Compiled packages of Go 1.16 to 1.19** | The store paths that nixpkgs compiles into `mime`, `net`, `time`, `internal/buildcfg` and `runtime/cgo`, with the hashes Go records for them. |
 | **CPython `.pyc` bytecode** | CPython 3.10 to 3.15 bytecode, updating source hashes automatically (see [timestamp-based caches](#timestamp-based-cpython-caches)). |
@@ -66,6 +66,15 @@ A relocated path keeps the name of its package, such as `gcc-16.2.0`, because a 
 
 - Compressed sections (such as GCC's LTO bytecode) are not read in either standalone `.o` files or static archive members: store paths inside them stay unchanged, and linking with that bytecode compiles the original `/nix/store` paths in. Use `/nix/store` mode for packages that depend on such paths.
 - A signed Linux kernel module that names a store path is refused.
+
+### Mach-O objects in static archives
+
+- **Native OCaml strings:** read as OCaml 5.5 for Apple silicon writes them, in units named `caml<Unit>$data_begin`. An archive with a store path in any other data is refused.
+- **Debug information:** the strings in `__debug_str` are rewritten. An archive is refused if a path is part of a name in the object's index of names (`__apple_*`, `__debug_names`), because the index has hashes of the names, or if it has a path in another part of the debug information.
+- **Split paths:** in packages built below `/nix`, a DWARF 4 line table names a header as the folder `/nix` and the file `store/<hash>-...`. That can't be relocated in place, so `jdix` replaces the hash with 32 `e`, for every store path named this way. A debugger doesn't find those headers. An archive is refused if such a name is below another folder, in another version of DWARF or anywhere else, or if the hash of a store path that it names whole is left in any other place.
+- **Sources compiled in `/nix/store`:** Clang names those as the folder `/nix/store` and the file or folder `<hash>-...`. An archive with the 32 characters of a store path's hash and a dash, but not after a folder `store/`, is refused, and the error names the hash.
+- Split paths are only looked for in an archive with a store path in `__debug_str` or in OCaml strings. Such an archive is refused if it is over 512 MiB or has bitcode as well.
+- **Known limit:** in any other archive, split paths and the names of such sources in line tables go unnoticed and stay.
 
 ### LLVM bitcode
 

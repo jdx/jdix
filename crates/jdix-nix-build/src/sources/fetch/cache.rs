@@ -52,6 +52,9 @@ pub trait SourceCache {
     /// file over [LargeSource::MAX_NAR](jdix_store::source::LargeSource::MAX_NAR)
     /// with [io::ErrorKind::FileTooLarge]. Such an input is then left out if nothing
     /// needs it, as with a full disk.
+    ///
+    /// Nothing checks the bytes that you read from the file. A cache need not do that
+    /// for jdix, which checks an entry in full against its hash before using it.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn store_file(&self, nar_hash: &str, nar: &File) -> io::Result<()> {
         use std::os::unix::fs::FileExt;
