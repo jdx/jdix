@@ -1,5 +1,6 @@
 use super::{
-    Client, InstallError, LargeSource, Output, Program, Record, Report, SelectError, evaluate,
+    ArchiveProfile, Client, InstallError, LargeSource, Output, Program, Record, Report,
+    SelectError, evaluate_with_profile,
 };
 use crate::nix::invalid;
 use serde::{Deserialize, Serialize};
@@ -104,7 +105,22 @@ pub fn select_tool_explained(
     system: &str,
     attr: &str,
 ) -> Result<Tool, ToolError> {
-    let (output, program) = evaluate(source, system, attr, None)?;
+    select_tool_with_profile(source, system, attr, ArchiveProfile::NixpkgsSelection)
+}
+
+/// Like [select_tool_explained], with an explicit [ArchiveProfile].
+///
+/// Use [ArchiveProfile::Nixpkgs] when evaluating against a nixpkgs source
+/// chosen by a project (such as a flake's locked `nixpkgs` input), and
+/// [ArchiveProfile::NixpkgsSelection] only for a caller-pinned or explicitly
+/// trusted source.
+pub fn select_tool_with_profile(
+    source: &LargeSource<'_>,
+    system: &str,
+    attr: &str,
+    profile: ArchiveProfile,
+) -> Result<Tool, ToolError> {
+    let (output, program) = evaluate_with_profile(source, system, attr, None, profile)?;
     let Program {
         name: main_program,
         declared,

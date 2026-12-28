@@ -4,7 +4,9 @@ mod tool;
 use super::{SYSTEM, base64, fresh_root, nar_tokens, private_dir, signed_cache};
 use jdix_lib::group::{Error, Local};
 use jdix_lib::nix::nixpkgs::{
-    LargeSource, Output, SelectError, install_group, select, select_library, select_library_locked,
+    ArchiveProfile, LargeSource, Output, SelectError, install_group, select, select_library,
+    select_library_locked, select_library_with_profile, select_tool_with_profile,
+    select_with_profile,
 };
 use jdix_lib::nix::{Client, InstallError};
 use sha2::{Digest, Sha256};
@@ -306,4 +308,27 @@ fn a_bad_signature_on_the_second_output_fails_the_group() {
     writable(&store);
     assert!(matches!(error, Error::NixInstall(InstallError::Cache(_))));
     assert_eq!(root.join("1").read_dir().unwrap().count(), 0);
+}
+
+#[test]
+fn select_helpers_support_explicit_archive_profile() {
+    let nar = directory(&[("default.nix", SOURCE)]);
+    let pin = format!("sha256-{}", base64(&Sha256::digest(&nar)));
+    let source = LargeSource::verify(&nar, &pin).unwrap();
+
+    let out = select_with_profile(&source, SYSTEM, "demo", "out", ArchiveProfile::Nixpkgs).unwrap();
+    assert_eq!(
+        out.record(),
+        select(&source, SYSTEM, "demo", "out").unwrap().record()
+    );
+
+    let lib =
+        select_library_with_profile(&source, SYSTEM, "demo", ArchiveProfile::Nixpkgs).unwrap();
+    assert_eq!(lib.len(), 2);
+    assert_eq!(lib[0].record().output, "dev");
+    assert_eq!(lib[1].record().output, "out");
+
+    let tool = select_tool_with_profile(&source, SYSTEM, "demo", ArchiveProfile::Nixpkgs).unwrap();
+    assert_eq!(tool.record().main_program, "demo");
+    assert_eq!(tool.output().record(), out.record());
 }

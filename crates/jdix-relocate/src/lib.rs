@@ -208,6 +208,24 @@ pub struct Report {
 }
 
 impl Report {
+    /// Create a report with the given transform version and relocated objects,
+    /// with all change counts zeroed and no dangling paths.
+    #[must_use]
+    pub fn new(transform_version: u32, objects: Vec<RelocatedObject>) -> Self {
+        Self {
+            transform_version,
+            objects,
+            ..Self::default()
+        }
+    }
+
+    /// Set [Self::dangling].
+    #[must_use]
+    pub fn with_dangling(mut self, dangling: BTreeSet<String>) -> Self {
+        self.dangling = dangling;
+        self
+    }
+
     /// Add the counts of `other`, the report of one file or object.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn add(&mut self, other: &Self) {
