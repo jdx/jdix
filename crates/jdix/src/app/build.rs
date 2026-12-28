@@ -302,7 +302,7 @@ fn build_one(session: &Session, target: Target<'_>) -> Result<Built> {
 pub(super) fn warn_outdated(session: &Session, path: &str, realised: &Realised) {
     if store::is_outdated(&session.root, realised) {
         super::warn(&format!(
-            "an earlier jdix relocated '{path}', and some of its programs can show wrong text; build it from its flake again"
+            "an earlier jdix relocated '{path}', and what that version got wrong stays broken: some programs can show wrong text, fail or not start, and R can fail to load packages; build it from its flake again"
         ));
     }
 }
