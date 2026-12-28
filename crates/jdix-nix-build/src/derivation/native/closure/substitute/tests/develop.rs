@@ -508,6 +508,37 @@ fn reused_inputs_capture_the_setup_environment_as_data() {
     );
 }
 
+/// The Linux tests have the same for every way to run setup.
+#[test]
+fn a_capture_has_a_limit() {
+    let (mut fixture, _) =
+        stage("if [[ -n ${SIZE-} ]]; then printf -v BIG '%*s' \"$SIZE\" ''; export BIG; fi\n");
+    let objects = dev_shell_inputs(
+        &fixture.closure,
+        &fixture.client,
+        &fixture.store,
+        &BTreeMap::new(),
+        |key| fixture.fetch(key),
+    )
+    .unwrap();
+    let inputs = fixture.prefix.parent().unwrap().join("i");
+    fs::DirBuilder::new().mode(0o700).create(&inputs).unwrap();
+    let mut capture = |size: usize| {
+        let drv_path = fixture.closure.drv_path.clone();
+        let root = fixture.closure.derivations.get_mut(&drv_path).unwrap();
+        root.json["env"]["SIZE"] = size.to_string().into();
+        let plan = DevShellPlan::new(&fixture.closure, &objects).unwrap();
+        plan.capture_env_reused(&inputs, &fixture.prefix)
+    };
+    capture(63 << 20).unwrap();
+    let error = capture(64 << 20).unwrap_err();
+    assert!(
+        error.to_string().contains("leaves more than 64 MiB"),
+        "{error}"
+    );
+    assert_eq!(fixture.prefix.read_dir().unwrap().count(), 0);
+}
+
 /// An attribute that every check for reuse refuses stands in for the label that macOS gives
 /// the files of a downloaded terminal.
 #[test]
