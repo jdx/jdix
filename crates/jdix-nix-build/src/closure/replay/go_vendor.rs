@@ -12,7 +12,7 @@ use crate::{
 use jdix_nix_eval::verified::FlakeClosure;
 use jdix_store::{
     Client,
-    source::{Entry, LargeSource, nar_hash},
+    source::{ContentsReader, Entry, LargeSource, nar_hash},
 };
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
@@ -143,13 +143,16 @@ impl<'a> GoVendorPackage<'a> {
         let go = Path::new(toolchain).join("bin/go");
         let empty = BTreeMap::new();
         let recipe = root.vendor_recipe_with_sources(closure, drv, &go, &empty)?;
-        let source = LargeSource::verify(root.try_nar()?, root.nar_hash())?;
+        let source = root.source()?;
         if !package.outputs.contains_key(name)
             || package.json["env"]["goModules"].as_str() != Some(recipe.output)
             || package.json["env"]["src"].as_str() != Some(recipe.source)
             || !match recipe.source_nar.bytes() {
-                Some(nar) => nar == root.try_nar()? || is_filtered_root_subset(&source, nar)?,
-                None => false,
+                Some(nar) => {
+                    nar_hash(nar) == root.nar_hash() || is_filtered_root_subset(&source, nar)?
+                }
+                // Not a fetched tree, only the snapshot itself.
+                None => recipe.source_nar.is_archive_of(root.nar_hash()),
             }
             || !package.json["inputs"]["drvs"][store_name(drv)?]["outputs"]
                 .as_array()
@@ -492,6 +495,7 @@ fn is_filtered_root_subset(
     let hash = nar_hash(filtered_nar);
     let filtered = LargeSource::verify(filtered_nar, &hash)?;
     let mut root_entries = root.entries();
+    let mut reader = ContentsReader::new();
     let mut saw_go_mod = false;
     let mut saw_go_sum = false;
     for (path, entry) in filtered.entries() {
@@ -517,7 +521,7 @@ fn is_filtered_root_subset(
                     contents: b,
                     executable: eb,
                 },
-            ) => ea == eb && a.len() == b.len() && a.bytes()? == b.bytes()?,
+            ) => ea == eb && a.len() == b.len() && a.bytes()? == &*reader.read(b)?,
             _ => false,
         };
         if !same {

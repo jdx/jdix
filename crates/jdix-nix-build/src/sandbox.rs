@@ -18,7 +18,7 @@ mod signed;
 #[cfg(target_os = "macos")]
 use seatbelt as backend;
 
-use backend::{LAUNCH_ADVICE, LAUNCHER, NAME};
+use backend::{NAME, launch_advice, launcher_path, update_advice};
 #[cfg(target_os = "linux")]
 pub(crate) use bwrap::network::{NetworkHelper, is_local_address, name_servers};
 #[cfg(target_os = "linux")]
@@ -27,7 +27,7 @@ pub(crate) use bwrap::{
     start_build,
 };
 #[cfg(all(test, target_os = "linux"))]
-pub(crate) use bwrap::{SETARCH, hide_shells, own_umask};
+pub(crate) use bwrap::{hide_shells, own_umask, setarch};
 
 /// Whether `address` is one of this machine, besides the loopback addresses. A
 /// socket can only be bound to such an address.
@@ -46,19 +46,21 @@ pub(crate) enum Workspace<'a> {
 /// requires: Bubblewrap on Linux, `sandbox-exec` (Seatbelt) on macOS.
 #[derive(Debug, thiserror::Error)]
 pub enum SandboxError {
-    #[error("could not launch {LAUNCHER} for isolated build{LAUNCH_ADVICE}: {}", printable_lines(&.0.to_string()))]
+    #[error("could not launch {} for isolated build{}: {}", launcher_path(), launch_advice(), printable_lines(&.0.to_string()))]
     Launch(#[source] io::Error),
     /// A development command was started, or may have been: its sandbox
     /// and arguments were ready, and then starting it or waiting for it
     /// failed. Unlike [Self::Launch], it may still be running.
-    #[error("could not run or wait for the development command in {LAUNCHER}: {}", printable_lines(&.0.to_string()))]
+    #[error("could not run or wait for the development command in {}: {}", launcher_path(), printable_lines(&.0.to_string()))]
     Command(#[source] io::Error),
     /// The host's sandbox tool is too old for an option this sandbox needs.
     /// Only Linux reports it.
     #[error(
-        "{LAUNCHER} is {version}, which lacks {option} (added in Bubblewrap {since}). \
-         Install Bubblewrap {since} or later as {LAUNCHER}. Installs from a binary \
+        "{launcher} is {version}, which lacks {option} (added in Bubblewrap {since}). \
+         {update}. Installs from a binary \
          cache need no sandbox",
+        launcher = launcher_path(),
+        update = update_advice(since),
         version = printable_text(version)
     )]
     Outdated {

@@ -26,7 +26,13 @@ fn open_flake(ctx: &Context, text: Option<&str>) -> Result<Flake> {
     if flake.remote_url()?.is_some() {
         Ok(ctx.session_for_lock()?.open_flake(&flake)?)
     } else {
-        Ok(source::open(&ctx.report(), ctx.config.warn_dirty, &flake)?)
+        let spool = ctx.spool();
+        Ok(source::open_spooled(
+            &ctx.report(),
+            ctx.config.warn_dirty,
+            &flake,
+            spool.as_ref(),
+        )?)
     }
 }
 
@@ -515,7 +521,12 @@ fn relock(
     // of this flake waits and then starts from this one's result.
     let guard = lock_dir(&dir)?;
     // Opening the source warns about a dirty Git tree, as upstream does.
-    let flake = source::open(&ctx.report(), ctx.config.warn_dirty, &reference)?;
+    let flake = source::open_spooled(
+        &ctx.report(),
+        ctx.config.warn_dirty,
+        &reference,
+        Some(&session.spool()),
+    )?;
     let lock_path = dir.join("flake.lock");
     let (flake_nix, old) = flake_files(&dir, &reference, &flake)?;
     let mut locker = update(jdix_nix_build::FlakeLocker::new(&flake_nix, old.as_deref()));

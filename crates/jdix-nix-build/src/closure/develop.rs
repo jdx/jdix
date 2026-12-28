@@ -151,7 +151,7 @@ impl LocalFlake {
             trees.verify_selection(self, closure, false)?;
         }
         let fetched = options.plan_sources(self, closure)?;
-        let mut sources = SourceNar::all(&self.plan_sources(closure)?);
+        let mut sources = self.source_nars(closure)?;
         for (path, nar) in fetched {
             sources.entry(path).or_insert(nar);
         }

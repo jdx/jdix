@@ -1687,7 +1687,7 @@ fn unrecorded(name: &str) -> io::Error {
     io::Error::other(format!("the references of {PREFIX}{name} aren't recorded"))
 }
 
-fn create_private(path: &Path) -> io::Result<File> {
+pub(crate) fn create_private(path: &Path) -> io::Result<File> {
     fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)

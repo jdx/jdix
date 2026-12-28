@@ -43,7 +43,7 @@ If you only need a prebuilt tool, you can [run your first package](/getting-star
 ### Linux
 
 - **Substituted packages and catalog tools:** No extra dependencies. Works on any modern Linux distribution with a filesystem supporting extended attributes (`xattr`), file locks, and atomic rename.
-- **Sandboxed local builds & isolated shells:** Requires [Bubblewrap](https://github.com/containers/bubblewrap) (`/usr/bin/bwrap`) with unprivileged user namespaces enabled.
+- **Sandboxed local builds & isolated shells:** Requires [Bubblewrap](https://github.com/containers/bubblewrap) (`/usr/bin/bwrap`, or on NixOS the one in `environment.systemPackages`) with unprivileged user namespaces enabled. `jdix` never uses a `bwrap` from `PATH`.
 
 ::: tabs
 == Ubuntu / Debian
@@ -57,6 +57,11 @@ sudo dnf install -y bubblewrap
 == Arch Linux
 ```sh
 sudo pacman -S bubblewrap
+```
+== NixOS
+```nix
+# In your configuration, then run: sudo nixos-rebuild switch
+environment.systemPackages = [ pkgs.bubblewrap ];
 ```
 :::
 

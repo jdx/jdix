@@ -9,7 +9,7 @@
 //! a program makes itself inherits the mounts and can't change them, and the
 //! kernel then refuses it another `/proc` too.
 
-use super::{ISOLATION, LAUNCHER, SandboxError, SandboxHint, diagnostic, shell};
+use super::{ISOLATION, SandboxError, SandboxHint, diagnostic, launcher_path, shell};
 use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fs;
@@ -42,7 +42,7 @@ pub(super) fn check() -> Result<(), SandboxError> {
     }
     // Unit tests also assemble commands on a host where none can start.
     #[cfg(test)]
-    if !Path::new(LAUNCHER).exists() {
+    if !Path::new(launcher_path()).exists() {
         return Ok(());
     }
     check_with(options())?;
@@ -96,7 +96,7 @@ while read -r line; do echo "$line"; done < /proc/self/mountinfo"#;
         }
     };
     let shell = shell().ok_or_else(|| fail("this host has no shell"))?;
-    let mut command = Command::new(LAUNCHER);
+    let mut command = Command::new(launcher_path());
     command
         .env_clear()
         // Before the options that mount /proc on top.
@@ -202,7 +202,7 @@ mod tests {
         if crate::check_sandbox().is_err() {
             return;
         }
-        let output = Command::new(LAUNCHER)
+        let output = Command::new(launcher_path())
             .args(["--ro-bind", "/", "/"])
             .args(ISOLATION)
             .args(mounts().unwrap())

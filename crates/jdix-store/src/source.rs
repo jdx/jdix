@@ -15,14 +15,17 @@
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod directory;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub use directory::{nar_from_directory, nar_from_directory_with_empty_dirs};
+pub use directory::{directory_nar_hash, nar_from_directory, nar_from_directory_with_empty_dirs};
 mod closure;
+mod contents;
 mod large;
 mod limit;
 mod tarball;
 pub use closure::{
     ClosureEntry, ClosureFiles, ClosureLocation, ClosureObject, ClosureSize, ClosureVisit,
 };
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use contents::ContentsReader;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use large::SourceSnapshot;
 pub use large::{LargeSource, PinnedArchive, ReadNarError, SourceIndex, SourceReads, SourceTrace};
