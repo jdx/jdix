@@ -104,7 +104,8 @@ pub fn drivers(
 ///
 /// Both `cache_dir` and `mesa` must be absolute paths so neither the generated
 /// symlink nor the `LD_LIBRARY_PATH` entry depends on the current working
-/// directory.
+/// directory. The cache subdirectory name is keyed on the exact path bytes of
+/// `mesa/lib/libGLX_mesa.so.0`.
 pub fn glx_directory(cache_dir: &Path, mesa: &Path, root: &Path) -> io::Result<Option<PathBuf>> {
     if !cache_dir.is_absolute() {
         return Err(io::Error::new(
@@ -129,7 +130,10 @@ pub fn glx_directory(cache_dir: &Path, mesa: &Path, root: &Path) -> io::Result<O
         return Ok(None);
     }
     check_own(&library, root)?;
-    let dir = cache_dir.join(format!("glx-{}", key(&library.display().to_string())));
+    let dir = cache_dir.join(format!(
+        "glx-{}",
+        key(library.as_os_str().as_encoded_bytes())
+    ));
     if dir.as_os_str().as_encoded_bytes().contains(&b':') {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -228,8 +232,8 @@ pub fn variables(
     Ok((set, kept))
 }
 
-fn key(text: &str) -> String {
-    let digest = Sha256::digest(text);
+fn key(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
     let mut out = String::with_capacity(32);
     for byte in &digest[..16] {
         let _ = write!(&mut out, "{byte:02x}");
@@ -533,6 +537,36 @@ mod tests {
         let mesa = tree(MESA);
         let err = glx_directory(Path::new("cache/gpu"), mesa.path(), mesa.path()).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn distinct_non_utf8_mesa_paths_get_distinct_glx_directories() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let base = tree(&[]);
+        let cache = tree(&[]);
+        let mesa_a = base.path().join(OsStr::from_bytes(b"mesa-\xfe"));
+        let mesa_b = base.path().join(OsStr::from_bytes(b"mesa-\xff"));
+        for mesa in [&mesa_a, &mesa_b] {
+            let lib = mesa.join("lib").join(GLX_LIBRARY);
+            fs::create_dir_all(lib.parent().unwrap()).unwrap();
+            fs::write(&lib, "").unwrap();
+        }
+        let dir_a = glx_directory(cache.path(), &mesa_a, base.path())
+            .unwrap()
+            .unwrap();
+        let dir_b = glx_directory(cache.path(), &mesa_b, base.path())
+            .unwrap()
+            .unwrap();
+        assert_ne!(dir_a, dir_b);
+        assert_eq!(
+            fs::read_link(dir_a.join(GLX_LIBRARY)).unwrap(),
+            mesa_a.join("lib").join(GLX_LIBRARY)
+        );
+        assert_eq!(
+            fs::read_link(dir_b.join(GLX_LIBRARY)).unwrap(),
+            mesa_b.join("lib").join(GLX_LIBRARY)
+        );
     }
 
     #[test]
