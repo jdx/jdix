@@ -618,11 +618,46 @@ fn an_input_of_nixpkgs_that_follows_one_of_the_project_must_be_what_it_declares(
     assert!(log.contains(says), "{log}");
 }
 
+/// `program` with a `/usr` of its own, which `add` can add to. Only Bubblewrap can do that
+/// without root.
+fn bwrap(fx: &Fixture, program: &str, add: impl Fn(&mut Command)) -> Command {
+    let mut command = fx.command("/usr/bin/bwrap");
+    command.args(["--unshare-user", "--proc", "/proc", "--dev", "/dev"]);
+    command.args(["--dir", "/usr"]);
+    for dir in [
+        "/usr/bin",
+        "/usr/lib",
+        "/usr/lib64",
+        "/etc",
+        "/bin",
+        "/lib",
+        "/lib64",
+    ] {
+        command.args(["--ro-bind-try", dir, dir]);
+    }
+    let binary = Path::new(env!("CARGO_BIN_EXE_jdix"));
+    command.arg("--ro-bind").args([binary, binary]);
+    command.arg("--bind").args([&fx.base, &fx.base]);
+    add(&mut command);
+    command.args(["--", program]);
+    command
+}
+
+/// Whether Bubblewrap can start a program here.
+fn starts(mut command: Command) -> bool {
+    let started = command.output();
+    let works = started.as_ref().is_ok_and(|out| out.status.success());
+    if !works {
+        crate::support::skipped(&format!("no Bubblewrap: {started:?}"));
+    }
+    works
+}
+
 /// A package can have a link to the host's `/usr/lib64`, and its Mesa another one to that.
 #[test]
 fn a_driver_directory_that_leads_to_the_host_is_refused() {
-    if has_drivers() || !Path::new("/usr/lib64").is_dir() {
-        crate::support::skipped("this system has its own drivers, or no /usr/lib64");
+    if has_drivers() {
+        crate::support::skipped("this system has its own drivers");
         return;
     }
     let fx = pkgs();
@@ -635,7 +670,20 @@ fn a_driver_directory_that_leads_to_the_host_is_refused() {
     lib[0] = ("gbm", Node::Link("../lib64"));
     tree.insert(1, ("lib64", Node::Link("/usr/lib64")));
     fx.publish("mesa", &Node::Dir(tree), &fx.trusted);
-    let out = fx.jdix().args(["run", "--gpu", ".#hello"]).output();
+    let mut jdix = fx.jdix();
+    if !Path::new("/usr/lib64").is_dir() {
+        // As on Ubuntu for ARM.
+        let own = |program: &str| {
+            bwrap(&fx, program, |command| {
+                command.args(["--dir", "/usr/lib64"]);
+            })
+        };
+        if !starts(own("/usr/bin/env")) {
+            return;
+        }
+        jdix = own(env!("CARGO_BIN_EXE_jdix"));
+    }
+    let out = jdix.args(["run", "--gpu", ".#hello"]).output();
     let out = out.unwrap();
     assert_eq!((out.status.code(), stdout(&out)), (Some(1), String::new()));
     let log = stderr(&out);
@@ -657,36 +705,17 @@ fn a_store_below_the_hosts_libraries_has_its_own_mesa() {
     let store = fx.base.join("store");
     fs::create_dir(&store).unwrap();
     fs::set_permissions(&store, fs::Permissions::from_mode(0o755)).unwrap();
-    let bwrap = |program: &str| {
-        // Only Bubblewrap can put the store there without root.
-        let mut command = fx.command("/usr/bin/bwrap");
-        command.args(["--unshare-user", "--proc", "/proc", "--dev", "/dev"]);
-        command.args(["--dir", "/usr"]);
-        for dir in [
-            "/usr/bin",
-            "/usr/lib",
-            "/usr/lib64",
-            "/etc",
-            "/bin",
-            "/lib",
-            "/lib64",
-        ] {
-            command.args(["--ro-bind-try", dir, dir]);
-        }
-        let binary = Path::new(env!("CARGO_BIN_EXE_jdix"));
-        command.arg("--ro-bind").args([binary, binary]);
-        command.arg("--bind").args([&fx.base, &fx.base]);
-        command.arg("--bind").arg(&store);
-        command.args(["/usr/lib32", "--", program]);
+    let own = |program: &str| {
+        let mut command = bwrap(&fx, program, |command| {
+            command.arg("--bind").arg(&store).arg("/usr/lib32");
+        });
         command.env("JDIX_ROOT", "/usr/lib32/jdix");
         command
     };
-    let started = bwrap("/usr/bin/env").output();
-    if !started.as_ref().is_ok_and(|out| out.status.success()) {
-        crate::support::skipped(&format!("no Bubblewrap: {started:?}"));
+    if !starts(own("/usr/bin/env")) {
         return;
     }
-    let out = bwrap(env!("CARGO_BIN_EXE_jdix"))
+    let out = own(env!("CARGO_BIN_EXE_jdix"))
         .args(["run", "--gpu", ".#hello"])
         .output()
         .unwrap();
