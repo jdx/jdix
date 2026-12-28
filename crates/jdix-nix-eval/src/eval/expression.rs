@@ -2,6 +2,8 @@
 use super::builtins;
 use super::{Env, Eval, Frame, Head, StringBuffer, Thunk, attributes::Access};
 use crate::parse::{Comparison, Expr};
+#[cfg(feature = "verified-sources")]
+use crate::parse::{Name, uses};
 use crate::{Error, Result};
 
 impl<'a> Eval<'a> {
@@ -150,7 +152,17 @@ impl<'a> Eval<'a> {
                     let mode = fallback
                         .as_deref()
                         .map_or(Access::Required, Access::Fallback);
-                    self.access(head, path, mode, env, depth)
+                    let value = self.access(head, path, mode, env, depth);
+                    #[cfg(feature = "verified-sources")]
+                    if let Err(Error::Missing(missing)) = &value
+                        && path.iter().any(|name| match name {
+                            Name::Static(name) => name == missing,
+                            Name::Dynamic(_) => true,
+                        })
+                    {
+                        self.locate_use(uses::selection(path));
+                    }
+                    value
                 }
                 Expr::Lambda(lambda) => Ok(Head::Closure(lambda, env.clone())),
                 Expr::Call(func, args) => {
