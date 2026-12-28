@@ -3,6 +3,7 @@ use crate::derivation::check_name;
 use crate::{BuildError, ResolvedInstallable, paths};
 use BuildError::Invalid;
 use jdix_relocate::Report;
+use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
@@ -140,11 +141,28 @@ impl<'a> AppProgram<'a> {
             .map(|o| o.path.clone())
             .chain(shared.iter().cloned())
             .collect::<Vec<_>>();
-        let target = paths::resolve(&path, &roots)?;
+        let target = paths::resolve(&path, &roots).map_err(|err| self.missing(&path, err))?;
         let meta = target.symlink_metadata()?;
         if !meta.is_file() || meta.permissions().mode() & 0o100 == 0 {
             return Err(Invalid("expected an executable app file".into()));
         }
         Ok(path)
+    }
+
+    /// Say that the package has no file at `path`, or only a broken link, and
+    /// which one was expected. Any other error stays as it is.
+    fn missing(&self, path: &Path, err: io::Error) -> BuildError {
+        use io::ErrorKind::{NotADirectory, NotFound};
+        if !matches!(err.kind(), NotFound | NotADirectory) {
+            return err.into();
+        }
+        let expected = match self.relative {
+            Some(relative) => format!("{}/{relative}", self.store_path),
+            None => self.store_path.to_owned(),
+        };
+        Invalid(match path.is_symlink() {
+            true => format!("the package's program is a link to a missing file: {expected}"),
+            false => format!("the package has no program to run: {expected} does not exist"),
+        })
     }
 }

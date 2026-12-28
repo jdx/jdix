@@ -2934,6 +2934,45 @@ fn native_run_and_x() {
     );
 }
 
+#[test]
+fn run_says_which_program_a_package_lacks() {
+    let text = || Node::File(b"text\n".to_vec(), false);
+    let none = "the package has no program to run: ";
+    let cases = [
+        // A library, a package with a program of another name, and a plain file.
+        (Node::Dir(vec![("lib", Node::Dir(vec![]))]), none),
+        (
+            Node::Dir(vec![("bin", Node::Dir(vec![("other", text())]))]),
+            none,
+        ),
+        (text(), none),
+        (
+            Node::Dir(vec![(
+                "bin",
+                Node::Dir(vec![("hello", Node::Link("../lib/hello"))]),
+            )]),
+            "the package's program is a link to a missing file: ",
+        ),
+    ];
+    for (tree, reason) in cases {
+        let fx = Fixture::new();
+        fx.publish("hello", &tree, &fx.trusted);
+        let path = fx.out_path("hello");
+        // Also the second time, when the package is there already.
+        for _ in 0..2 {
+            let out = fx.jdix().args(["run", ".#hello"]).output().unwrap();
+            assert_eq!(out.status.code(), Some(1));
+            assert_eq!(stdout(&out), "");
+            let error = stderr(&out);
+            assert!(
+                error.contains(&format!("error: {reason}{path}/bin/hello")),
+                "{error}"
+            );
+            assert!(!error.contains("private build I/O"), "{error}");
+        }
+    }
+}
+
 // nixpkgs' `buildFHSEnv` links `bin` to `/usr/bin`. Such a package has no programs.
 #[test]
 fn a_bin_folder_that_links_to_usr_bin_stays_out_of_path() {
