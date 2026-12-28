@@ -1,7 +1,8 @@
 //! Static archives of objects written by OCaml's native compiler, which keeps
 //! string literals in the writable data section.
-use super::archive::{ROOT, source};
+use super::archive::{ROOT, rejected, source};
 use super::gnu_archive::{gnu, put, refused};
+use super::macho_archive::{self, ADDRESS, Section, Symbol};
 use super::{Paths, Report, binary, private};
 
 const DATA: usize = 1;
@@ -809,4 +810,107 @@ fn ocaml_archive_refuses_references_outside_whole_strings() {
     let first = u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap()) as usize;
     put(&mut bytes, first + 8, 2, 4); // R_X86_64_PC32
     refused("relocation type", gnu(&[("config.o", bytes)]));
+}
+
+/// The sections and symbols of an arm64 Mach-O object from OCaml 5.5, which has
+/// names of C symbols and puts a `$` before the name of a part.
+fn macho(data: &Data) -> (Vec<Section>, Vec<Symbol>) {
+    let mut section = macho_archive::section("__DATA", "__data", &data.bytes);
+    section.align = 3;
+    section.relocations = data.filled.iter().map(|&at| (at as u32, ADDRESS)).collect();
+    let symbol = |name: &str, offset| Symbol {
+        name: name.into(),
+        kind: 0xf,
+        section: 2,
+        offset,
+    };
+    let mut symbols = vec![symbol("ltmp1", 0)];
+    symbols.extend((data.symbols.iter()).map(|(name, at)| symbol(&format!("_{name}"), *at)));
+    let code = macho_archive::section("__TEXT", "__text", &[0x1f; 8]);
+    (vec![code, section], symbols)
+}
+
+fn macho_unit(path: &str) -> Data {
+    let mut data = Data::default();
+    data.unit("Config", "$", path);
+    let file = format!("{path}/lib/config.ml");
+    frames(&mut data, "Config", "$", &file, None);
+    data
+}
+
+fn macho_library((sections, symbols): (Vec<Section>, Vec<Symbol>)) -> Vec<u8> {
+    macho_archive::archive(&macho_archive::object(&sections, &[symbols]))
+}
+
+#[test]
+fn ocaml_archive_changes_strings_in_macho_objects() {
+    macho_archive::accepted(|path| macho_library(macho(&macho_unit(path))));
+    // The linker adds an address to what a word of the frame table holds.
+    macho_archive::accepted(|path| {
+        let mut data = macho_unit(path);
+        let word = *data.filled.last().unwrap() as usize;
+        data.bytes[word] = 64;
+        macho_library(macho(&data))
+    });
+    macho_archive::survives_damage(&macho_library(macho(&macho_unit(ROOT))));
+}
+
+#[test]
+fn ocaml_archive_refuses_unknown_data_in_macho_objects() {
+    type Change = fn(&mut Vec<Section>, &mut Vec<Symbol>);
+    let changes: [Change; 16] = [
+        // Relocations: another type, a shorter one, a relative one, one for a
+        // section, one past the end, one before the start and one in a string.
+        |s, _| s[1].relocations[0].1 |= 1 << 28,
+        |s, _| s[1].relocations[0].1 = 1 << 27 | 2 << 25,
+        |s, _| s[1].relocations[0].1 |= 1 << 24,
+        |s, _| s[1].relocations[0].1 = 3 << 25,
+        |s, _| s[1].relocations[0].0 = s[1].bytes.len() as u32 - 7,
+        |s, _| s[1].relocations[0].0 = u32::MAX,
+        |s, _| {
+            let at = memchr::memmem::find(&s[1].bytes, ROOT.as_bytes()).unwrap();
+            s[1].relocations.push((at as u32 + 8, ADDRESS));
+        },
+        // The section.
+        |s, _| s[1].align = 2,
+        |s, _| s[1].flags = 5,
+        |s, _| s[1].name = "__const",
+        |s, _| s[1].segment = "__TEXT",
+        |s, _| {
+            let copy = macho(&macho_unit(ROOT)).0.pop().unwrap();
+            s.push(copy);
+        },
+        // Symbols: names of another system, of another section, for a debugger
+        // and one missing.
+        |_, names| {
+            for symbol in names {
+                symbol.name = symbol.name.replace('$', ".");
+            }
+        },
+        |_, names| names.iter_mut().for_each(|symbol| symbol.section = 1),
+        |_, names| names.iter_mut().for_each(|symbol| symbol.kind = 0x24),
+        |_, names| names.retain(|symbol| !symbol.name.ends_with("data_end")),
+    ];
+    for (i, change) in changes.into_iter().enumerate() {
+        let (mut sections, mut symbols) = macho(&macho_unit(ROOT));
+        change(&mut sections, &mut symbols);
+        println!("change {i}");
+        rejected(macho_library((sections, symbols)));
+    }
+    // The first block says that it is longer.
+    let mut data = macho_unit(ROOT);
+    data.bytes[1] += 4;
+    rejected(macho_library(macho(&data)));
+    // A path between a unit and its frame table.
+    let mut data = Data::default();
+    data.unit("Config", "$", ROOT);
+    data.bytes.extend_from_slice(format!("{ROOT}\0").as_bytes());
+    rejected(macho_library(macho(&data)));
+    // Without symbols, or with two tables of them.
+    let (sections, symbols) = macho(&macho_unit(ROOT));
+    for tables in [vec![], vec![symbols.clone(), symbols]] {
+        rejected(macho_archive::archive(&macho_archive::object(
+            &sections, &tables,
+        )));
+    }
 }
