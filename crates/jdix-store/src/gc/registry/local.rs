@@ -441,7 +441,7 @@ pub(crate) fn record(
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e),
     }
-    if inventory::supersede(&registry, store_path, (nar_size, nar_hash))? {
+    if inventory::supersede(&registry, store_path, (nar_size, nar_hash), references)? {
         return Ok(());
     }
     let name = store_path
@@ -544,7 +544,7 @@ pub(crate) fn clear(store: &Path, store_path: &str, nar: (u64, &str)) -> io::Res
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(e),
     }
-    inventory::supersede(&registry, store_path, nar)?;
+    inventory::supersede(&registry, store_path, nar, &[])?;
     let directory = registry.join(DIRECTORY);
     match fs::remove_file(directory.join(key(store_path)?)) {
         Ok(()) => super::sync_directory(&store::open_private(&directory)?),

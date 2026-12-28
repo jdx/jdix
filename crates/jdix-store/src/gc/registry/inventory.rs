@@ -107,13 +107,25 @@ pub(super) fn has_record(registry: &Path, path: &str) -> io::Result<bool> {
 
 /// Remove the proof for `path` if it signs other contents than `nar`, the NAR
 /// size and hash of the local output published there, whose references it
-/// doesn't know. Returns whether a proof is left. The caller holds the
-/// registry's exclusive lock.
-pub(super) fn supersede(registry: &Path, path: &str, nar: (u64, &str)) -> io::Result<bool> {
+/// doesn't know. If a matching proof stays, every reference in `references`
+/// must already be covered by it, or this fails closed so GC cannot drop a
+/// dependency the caller relies on. Returns whether a proof is left. The
+/// caller holds the registry's exclusive lock.
+pub(super) fn supersede(
+    registry: &Path,
+    path: &str,
+    nar: (u64, &str),
+    references: &[String],
+) -> io::Result<bool> {
     let directory = registry.join(DIRECTORY);
     match recorded(&directory, path) {
         Ok(None) => return Ok(false),
-        Ok(Some(object)) if (object.nar_size, object.nar_hash.as_str()) == nar => return Ok(true),
+        Ok(Some(object)) if (object.nar_size, object.nar_hash.as_str()) == nar => {
+            if !references.iter().all(|r| object.references.contains(r)) {
+                return Err(invalid("conflicting signed inventory metadata"));
+            }
+            return Ok(true);
+        }
         Ok(Some(_)) => {}
         // GC refuses a damaged proof, which only a repair may replace.
         Err(e) if e.kind() == io::ErrorKind::InvalidData => return Ok(true),

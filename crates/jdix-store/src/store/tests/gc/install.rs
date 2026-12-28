@@ -769,3 +769,80 @@ fn system_store_registry_rejects_signed_proof_omitting_local_references() {
         assert!(store.join(DEP.strip_prefix(PREFIX).unwrap()).exists());
     }
 }
+
+#[test]
+fn system_store_import_nar_rejects_extra_references_omitted_by_existing_signed_proof() {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            crate::system::TEST_SYSTEM_STORE.with(|slot| *slot.borrow_mut() = None);
+        }
+    }
+
+    let bytes = nar(&["(", "type", "regular", "contents", "data", ")"]);
+    let dep_cache = Cache::signed(DEP, "", &bytes, &bytes);
+    let root_no_refs = Cache::signed(ROOT, "", &bytes, &bytes);
+    let root_nar_hash = root_no_refs
+        .client
+        .resolve(ROOT, |key| Ok(root_no_refs.fetch(key)))
+        .unwrap()
+        .remove(0)
+        .nar_hash;
+
+    let temp = tempfile::tempdir().unwrap();
+    let store = temp.path().join("store");
+    fs::DirBuilder::new().mode(0o700).create(&store).unwrap();
+    let store = std::path::absolute(&store).unwrap();
+    let _reset = Reset;
+    crate::system::TEST_SYSTEM_STORE.with(|slot| *slot.borrow_mut() = Some(store.clone()));
+
+    let registry = Registry::initialize(&store).unwrap();
+
+    // Install DEP and ROOT first via the registry, where ROOT's signed proof
+    // has no references (R_signed = {}).
+    drop(
+        registry
+            .install(&dep_cache.client, DEP, |key| Ok(dep_cache.fetch(key)))
+            .unwrap(),
+    );
+    drop(
+        registry
+            .install(
+                &root_no_refs.client,
+                ROOT,
+                |key| Ok(root_no_refs.fetch(key)),
+            )
+            .unwrap(),
+    );
+
+    // Importing the same path + matching NAR size/hash with an extra reference
+    // DEP not covered by the existing signed proof must fail closed rather than
+    // silently dropping DEP from GC retention.
+    let err = crate::store::import_verbatim(
+        &store,
+        || Ok(()),
+        ROOT,
+        (bytes.len() as u64, &root_nar_hash),
+        &[DEP.to_owned()],
+        &bytes[..],
+    )
+    .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{err}");
+    assert!(
+        err.to_string()
+            .contains("conflicting signed inventory metadata"),
+        "{err}"
+    );
+
+    // Importing with references already covered by the signed proof (here none)
+    // succeeds cleanly.
+    crate::store::import_verbatim(
+        &store,
+        || Ok(()),
+        ROOT,
+        (bytes.len() as u64, &root_nar_hash),
+        &[],
+        &bytes[..],
+    )
+    .unwrap();
+}
