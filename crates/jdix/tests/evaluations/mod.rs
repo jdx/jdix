@@ -1,6 +1,7 @@
 //! Commands reuse the evaluation of an unchanged flake, and evaluate again
 //! after any change that the evaluation could see.
 mod replaced;
+mod separate;
 
 use super::inputs::{Requests, archive, serve_as, sri};
 use super::support::{Fixture, Node, assert_success, hello_tree, nar, stderr, stdout, system};

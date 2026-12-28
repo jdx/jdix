@@ -9,6 +9,7 @@ mod retry;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod shallow;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) use fetch::Accepted;
 pub(crate) use fetch::GitDemands;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) use fetch::check_downloaded_lock;

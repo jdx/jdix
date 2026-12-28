@@ -383,3 +383,67 @@ fn a_replaced_nixpkgs_is_named_once() {
     );
     assert!(log.contains(&line), "{log}");
 }
+
+/// Mesa is evaluated with a lock made from the project's. Nothing shows a separate pin in
+/// that one, so it is refused.
+#[test]
+fn mesa_does_not_use_a_separate_pin() {
+    if has_drivers() {
+        crate::support::skipped("this system has its own drivers");
+        return;
+    }
+    let fx = with_mesa();
+    let repo = |name: &str, text: &str| {
+        let dir = fx.base.join(name);
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("flake.nix"), text).unwrap();
+        commit(&dir);
+    };
+    let url = |name: &str| format!("git+file://{}", fx.base.join(name).display());
+    for lib in ["old", "new"] {
+        repo(lib, "{ outputs = _: { }; }");
+    }
+    repo(
+        "overlay",
+        &format!(
+            "{{ inputs.lib.url = \"{}\"; outputs = _: {{ }}; }}",
+            url("old")
+        ),
+    );
+    let path = fx.flake.join("flake.nix");
+    let text = fs::read_to_string(&path).unwrap();
+    let inputs = format!(
+        "{{\n  inputs.lib.url = \"{}\";\n  inputs.overlay = {{ url = \"{}\"; inputs.lib.follows = \"lib\"; }};\n",
+        url("new"),
+        url("overlay")
+    );
+    let text = text
+        .replacen("{\n", &inputs, 1)
+        .replacen("{ self }:", "{ self, ... }:", 1);
+    fs::write(&path, text).unwrap();
+    let dir = project(&fx);
+
+    // The pin that `overlay` itself has, as a removed override leaves it.
+    let lock_of = |dir: &Path| -> serde_json::Value {
+        serde_json::from_slice(&fs::read(dir.join("flake.lock")).unwrap()).unwrap()
+    };
+    let overlay = fx.base.join("overlay");
+    assert_success(&jdix(&fx, &overlay, &["lock"]).output().unwrap());
+    let mut lock = lock_of(&dir);
+    lock["nodes"]["separate"] = lock_of(&overlay)["nodes"]["lib"].clone();
+    lock["nodes"]["overlay"]["inputs"]["lib"] = "separate".into();
+    fs::write(dir.join("flake.lock"), lock.to_string()).unwrap();
+    let out = jdix(&fx, &dir, &["run"]).output().unwrap();
+    assert_success(&out);
+    let warning = "has it follow 'nixpkgs/lib'";
+    assert_eq!(stderr(&out).matches(warning).count(), 1, "{}", stderr(&out));
+
+    let out = jdix(&fx, &dir, &["run", "--gpu"]).output().unwrap();
+    assert_eq!((out.status.code(), stdout(&out)), (Some(1), String::new()));
+    let log = stderr(&out);
+    assert_eq!(log.matches(warning).count(), 1, "{log}");
+    let refused = "--gpu could not get Mesa from the program's nixpkgs: ";
+    let line = log.lines().find(|line| line.contains(refused));
+    let line = line.unwrap_or_else(|| panic!("{log}"));
+    assert!(line.contains("has follows \"nixpkgs/lib\""), "{log}");
+}

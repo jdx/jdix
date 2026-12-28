@@ -114,7 +114,8 @@ use std::collections::{BTreeMap, BTreeSet};
 /// Input names start with an ASCII letter followed by ASCII letters, digits,
 /// single internal dots, underscores or hyphens. Direct edges require distinct nodes.
 /// An explicit `inputs.NAME.follows`
-/// must reproduce the exact root-relative input path in the lock.
+/// must reproduce the exact root-relative input path in the lock. A caller of
+/// [crate::verified] can accept one exception, a [super::SeparateInput].
 /// Empty components of that path are ignored, so at the root both `""` and
 /// `"/"` name the root itself. When a
 /// parent replaces an input, the target determines its flake status even
@@ -158,8 +159,10 @@ pub fn reconcile(source: &str, lock: &str) -> Result<Graph, Error> {
             id: &raw.root,
             prefix: &[],
             loaded: false,
+            separate: BTreeMap::new(),
         },
         &BTreeMap::new(),
+        false,
         &mut BTreeSet::new(),
     )
     .map_err(|err| match err {
@@ -229,9 +232,24 @@ pub(super) struct Declaring<'a> {
     /// Whether `builtins.getFlake` loads the root, so that nothing applies its
     /// settings.
     pub loaded: bool,
+    /// Inputs of this flake that another one has follow something, but that the lock
+    /// pins. Each is the error unless this flake declares exactly that pin.
+    pub separate: BTreeMap<String, Separate>,
+}
+
+/// A `follows` for which the lock has a pin of its own.
+pub(super) struct Separate {
+    pub input: super::SeparateInput,
+    /// Why the lock is refused if the pin isn't acceptable.
+    pub refused: Error,
 }
 
 pub(super) struct CheckedInputs {
+    /// What still has to be compared with the declarations of the flake that has these
+    /// inputs, by its label and their names.
+    pub separate: BTreeMap<String, BTreeMap<String, Separate>>,
+    /// The entries of [Declaring::separate], which this flake does declare.
+    pub accepted: Vec<super::SeparateInput>,
     pub overrides: BTreeMap<String, BTreeSet<String>>,
     /// The options that apply to the root tree. Only the root flake sets them.
     pub root_options: SelfOptions,
@@ -242,14 +260,21 @@ pub(super) fn check_inputs(
     urls: &BTreeMap<&str, String>,
     flake: Declaring<'_>,
     overridden_by_node: &BTreeMap<String, BTreeSet<String>>,
+    accept_separate: bool,
     ignored: &mut BTreeSet<&'static str>,
 ) -> Result<CheckedInputs, Error> {
-    let Declaring { id, prefix, loaded } = flake;
+    let Declaring {
+        id,
+        prefix,
+        loaded,
+        mut separate,
+    } = flake;
     let node = &raw.nodes[id];
     let empty_overridden = BTreeSet::new();
     let overridden = overridden_by_node.get(id).unwrap_or(&empty_overridden);
     let edges = &node.inputs;
-    let mut children = BTreeMap::new();
+    let mut children = Overridden::default();
+    let mut accepted = Vec::new();
     let empty = Fields::default();
     let root = literal_fields(expr)?;
     let inputs = declared_inputs(root, prefix.is_empty(), loaded, ignored)?.unwrap_or(&empty);
@@ -279,7 +304,11 @@ pub(super) fn check_inputs(
         }
     }
     for (name, edge) in edges {
+        let pinned = separate.remove(name);
         let Some(binding) = inputs.get(name) else {
+            if let Some(pinned) = pinned {
+                return Err(pinned.refused);
+            }
             // Only an outputs argument can introduce a dependency. As in Nix, a
             // default changes nothing: the argument gets the input.
             // A direct edge needs the same bare indirect ID as the argument.
@@ -304,6 +333,19 @@ pub(super) fn check_inputs(
             return Err(Error::InputMismatch(Box::new(undeclared)));
         };
         let declaration = nested_fields(value(binding)?)?;
+        if let Some(pinned) = pinned {
+            let declared = match edge {
+                Input::Direct(id) => {
+                    !direct::names_no_source(declaration)?
+                        && direct_declaration(declaration, urls, id, &raw.nodes[id], prefix)?
+                }
+                Input::Follows(_) => false,
+            };
+            if !declared {
+                return Err(pinned.refused);
+            }
+            accepted.push(pinned.input);
+        }
         let matches = match edge {
             Input::Direct(id) => {
                 let flake = raw.nodes[id].flake;
@@ -316,6 +358,7 @@ pub(super) fn check_inputs(
                         prefix,
                         root_input: name,
                         ancestor_overrides: overridden_by_node,
+                        accept_separate,
                     };
                     if !flake {
                         return Err(ctx.mismatch(&[name]));
@@ -347,12 +390,21 @@ pub(super) fn check_inputs(
         check_params(&lambda.param, edges)?;
     }
     Ok(CheckedInputs {
-        overrides: children,
+        separate: children.separate,
+        accepted,
+        overrides: children.replaced,
         root_options,
     })
 }
 
 const MAX_OVERRIDE_DEPTH: usize = 16;
+
+/// What a flake says about the inputs of others, by their label.
+#[derive(Default)]
+struct Overridden {
+    replaced: BTreeMap<String, BTreeSet<String>>,
+    separate: BTreeMap<String, BTreeMap<String, Separate>>,
+}
 
 struct OverrideContext<'a> {
     raw: &'a Lock,
@@ -361,11 +413,44 @@ struct OverrideContext<'a> {
     prefix: &'a [&'a str],
     root_input: &'a str,
     ancestor_overrides: &'a BTreeMap<String, BTreeSet<String>>,
+    accept_separate: bool,
 }
 
 impl OverrideContext<'_> {
     fn mismatch(&self, path: &[&str]) -> Error {
         Error::InputMismatch(Box::new(InputMismatch::new(self.prefix, path)))
+    }
+
+    /// The input at `path` if a flake other than the root only has it follow another
+    /// one, but the lock has a complete pin there. It is not accepted yet: the flake
+    /// that has this input must declare what the pin's `original` says.
+    fn separate(
+        &self,
+        fields: &Fields,
+        id: &str,
+        path: &[&str],
+    ) -> Result<Option<super::SeparateInput>, Error> {
+        let node = &self.raw.nodes[id];
+        if !self.accept_separate
+            || self.prefix.is_empty()
+            || !only(fields, "follows")?
+            || !follows_path(literal(fields, "follows")?)
+            || node.relative().is_some()
+            || super::unhashed(node).is_some()
+            || !self.urls.contains_key(id)
+        {
+            return Ok(None);
+        }
+        let Some(locked) = &node.locked else {
+            return Ok(None);
+        };
+        let follows = literal(fields, "follows")?;
+        Ok(Some(super::SeparateInput::new(
+            self.prefix,
+            path,
+            follows,
+            locked,
+        )))
     }
 }
 
@@ -374,7 +459,7 @@ fn check_input_overrides(
     ctx: &OverrideContext<'_>,
     target_id: &str,
     overrides: &Fields,
-    children: &mut BTreeMap<String, BTreeSet<String>>,
+    children: &mut Overridden,
     path: &[&str],
 ) -> Result<(), Error> {
     let depth = path.len();
@@ -409,6 +494,7 @@ fn check_input_overrides(
         match edge {
             Some(Input::Follows(target)) if follows(fields, ctx.prefix, target)? => {
                 children
+                    .replaced
                     .entry(target_id.to_owned())
                     .or_default()
                     .insert(dep.clone());
@@ -425,7 +511,15 @@ fn check_input_overrides(
                 } else {
                     let node = &ctx.raw.nodes[dep_id];
                     if !direct_declaration(fields, ctx.urls, dep_id, node, ctx.prefix)? {
-                        return Err(differs());
+                        let Some(input) = ctx.separate(fields, dep_id, path)? else {
+                            return Err(differs());
+                        };
+                        let refused = differs();
+                        let separate = Separate { input, refused };
+                        let of = children.separate.entry(target_id.to_owned()).or_default();
+                        // Not an override: the target's own declaration has to match.
+                        of.insert(dep.clone(), separate);
+                        continue;
                     }
                     if let Some(nested_binding) = fields.get("inputs") {
                         if !ctx.raw.nodes[dep_id].flake {
@@ -435,6 +529,7 @@ fn check_input_overrides(
                         check_input_overrides(ctx, dep_id, nested, children, path)?;
                     }
                     children
+                        .replaced
                         .entry(target_id.to_owned())
                         .or_default()
                         .insert(dep.clone());
@@ -1084,6 +1179,8 @@ pub(crate) struct Replaced<'a> {
     pub all: bool,
     /// The input paths that the user has just given another source.
     pub overridden: &'a [String],
+    /// Whether the caller also shows the user each [super::SeparateInput].
+    pub separate: bool,
 }
 
 impl Replaced<'_> {

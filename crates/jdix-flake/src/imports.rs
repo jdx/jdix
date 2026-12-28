@@ -636,6 +636,8 @@ impl Session {
             ),
             None => snapshot.evaluate_attribute(inputs, &system, request, Some(fetches)),
         };
-        evaluated.map_err(|err| self.evaluation_error(flake, err, imports))
+        let evaluated = evaluated.map_err(|err| self.evaluation_error(flake, err, imports))?;
+        self.report_separate(flake);
+        Ok(evaluated)
     }
 }

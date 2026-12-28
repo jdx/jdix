@@ -1,9 +1,18 @@
 //! Evaluate using a single verified index for each distinct input.
 use super::{FetchedSources, evaluation_text};
 use crate::{BuildError, Installable, ResolvedInstallable};
+use jdix_nix_eval::locked_inputs::SeparateInputs;
 use jdix_nix_eval::verified::{self, AvailableInputs, FlakeClosure, SourceOptions};
 use jdix_store::source::LargeSource;
 use std::collections::{BTreeMap, btree_map::Entry};
+
+/// The differences between a lock and its flakes that the caller shows the user, as in
+/// [AvailableInputs].
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Accepted<'a> {
+    pub replaced: bool,
+    pub separate: Option<&'a SeparateInputs>,
+}
 
 impl FetchedSources {
     /// Evaluate `packages.<system>.<package>` of the root flake, or
@@ -77,7 +86,14 @@ impl FetchedSources {
         let root = LargeSource::verify(root_nar, root_nar_hash)
             .map_err(|err| BuildError::Invalid(format!("root source: {err}")))?;
         let options = SourceOptions::default();
-        self.resolve_installable_at((&root, ""), system, installable, options, false, |err| err)
+        self.resolve_installable_at(
+            (&root, ""),
+            system,
+            installable,
+            options,
+            Accepted::default(),
+            |err| err,
+        )
     }
 
     /// `root_dir` is the directory of the flake in `root`.
@@ -87,7 +103,7 @@ impl FetchedSources {
         system: &str,
         installable: Installable<'_>,
         options: SourceOptions<'_>,
-        accept_replaced: bool,
+        accepted: Accepted<'_>,
         explain: impl FnOnce(jdix_nix_eval::Error) -> jdix_nix_eval::Error,
     ) -> Result<ResolvedInstallable, BuildError> {
         self.with_sources(|sources| {
@@ -95,7 +111,9 @@ impl FetchedSources {
                 &self.lock,
                 root,
                 root_dir,
-                AvailableInputs::new(sources, &self.unavailable).accept_replaced(accept_replaced),
+                AvailableInputs::new(sources, &self.unavailable)
+                    .accept_replaced(accepted.replaced)
+                    .accept_separate(accepted.separate),
                 system,
                 installable,
                 options,
@@ -111,14 +129,16 @@ impl FetchedSources {
         system: &str,
         request: verified::AttributeRequest<'_>,
         options: SourceOptions<'_>,
-        accept_replaced: bool,
+        accepted: Accepted<'_>,
     ) -> Result<verified::EvaluatedAttribute, BuildError> {
         self.with_sources(|sources| {
             verified::evaluate_attribute_with_available(
                 &self.lock,
                 root,
                 root_dir,
-                AvailableInputs::new(sources, &self.unavailable).accept_replaced(accept_replaced),
+                AvailableInputs::new(sources, &self.unavailable)
+                    .accept_replaced(accepted.replaced)
+                    .accept_separate(accepted.separate),
                 system,
                 request,
                 options,

@@ -89,6 +89,8 @@ pub struct Session {
     pub profile: ClosureProfile,
     // Flake URL and input of each skipped input already reported.
     skipped: RefCell<BTreeSet<(String, String)>>,
+    // The lines of [Self::report_separate].
+    separate: RefCell<BTreeSet<String>>,
     // Derivations that this session fetched, built or took from earlier builds.
     seen: RefCell<BTreeSet<String>>,
     // Why an output that evaluation read could not be had, by the key of
@@ -347,6 +349,7 @@ impl Session {
             overrides: Vec::new(),
             profile: ClosureProfile::default(),
             skipped: RefCell::default(),
+            separate: RefCell::default(),
             seen: RefCell::default(),
             failed_imports: RefCell::default(),
             finished: RefCell::default(),
@@ -522,9 +525,29 @@ impl Session {
         if !self.report.shows_replaced_inputs() {
             return;
         }
+        if self.report.shows_separate_inputs() {
+            // [Self::report_separate] says which there are.
+            flake.snapshot.accept_separate_inputs();
+        }
         let replaced = flake.snapshot.accept_replaced_inputs();
         for line in jdix_nix_build::replaced_input_warnings(&redact::url(&flake.url()), &replaced) {
             report.replaced_input(&line);
+        }
+    }
+
+    /// Say which inputs the evaluations of this flake took from a pin of their own,
+    /// although a flake has them follow another input. Once each. Only an evaluation
+    /// finds them, and it is not saved then, so this also says it the next time.
+    pub(crate) fn report_separate(&self, flake: &Flake) {
+        for separate in flake.snapshot.separate_inputs() {
+            let mut line =
+                jdix_nix_build::separate_input_warning(&redact::url(&flake.url()), &separate);
+            if let Some(command) = self.update_command(flake, &separate.flake) {
+                line = format!("{line}. {command}");
+            }
+            if self.separate.borrow_mut().insert(line.clone()) {
+                self.report.replaced_input(&line);
+            }
         }
     }
 
@@ -761,6 +784,7 @@ impl Session {
     /// Say a missing attribute as upstream does, naming the flake, and for a
     /// lock that disagrees with a flake.nix, how to lock the input again.
     pub fn flake_error(&self, flake: &Flake, err: jdix_nix_build::BuildError) -> Error {
+        self.report_separate(flake);
         if self.settings.offline {
             // Nothing was fetched again.
             self.cache.take_damaged();
@@ -794,7 +818,21 @@ impl Session {
         let InputsError::InputMismatch(mismatch) = &**error else {
             return None;
         };
-        if !mismatch.relock || flake.is_remote() || !self.overrides.is_empty() {
+        if !mismatch.relock {
+            return None;
+        }
+        // The locker sees that the root no longer overrides such an input, and
+        // keeps the revision of the flake above it.
+        let released = mismatch.flake.len() == 1
+            && matches!(&mismatch.locked, Some(InputSource::Follows(path))
+                if !path.starts_with(&mismatch.flake));
+        self.update_command(flake, if released { &[] } else { &mismatch.flake })
+    }
+
+    /// How to lock what the flake at this path declares, or the root's `flake.nix` if it
+    /// is empty. Only for the lock file of a local flake.
+    fn update_command(&self, flake: &Flake, input: &[String]) -> Option<String> {
+        if flake.is_remote() || !self.overrides.is_empty() {
             return None;
         }
         let dir = flake.root.join(&flake.flake_dir);
@@ -804,15 +842,10 @@ impl Session {
         // Any other character could be part of the syntax of a reference.
         let plain = |c: char| c.is_ascii_alphanumeric() || "/._-+".contains(c);
         let place = dir.to_str().filter(|dir| dir.chars().all(plain));
-        // The locker sees that the root no longer overrides such an input, and
-        // keeps the revision of the flake above it.
-        let released = mismatch.flake.len() == 1
-            && matches!(&mismatch.locked, Some(InputSource::Follows(path))
-                if !path.starts_with(&mismatch.flake));
-        let (what, command, option) = if mismatch.flake.is_empty() || released {
+        let (what, command, option) = if input.is_empty() {
             ("To lock it as declared".to_owned(), "lock".to_owned(), "")
         } else {
-            let input = mismatch.flake.join("/");
+            let input = input.join("/");
             if !input.chars().all(plain) {
                 return None;
             }
@@ -857,6 +890,7 @@ impl Session {
     /// succeeded, and so did without them. [Self::resolve] does it itself.
     /// After a reused evaluation, the plan of a local build shows it instead.
     pub fn warn_skipped(&self, flake: &Flake, inputs: &FetchedSources) {
+        self.report_separate(flake);
         // Of sources that the evaluation itself fetched.
         self.warn_damaged_inputs(&*self.report);
         for (input, warning) in inputs.warnings() {

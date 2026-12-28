@@ -161,6 +161,13 @@ pub trait Reporter {
     fn shows_replaced_inputs(&self) -> bool {
         false
     }
+    /// Whether [Self::replaced_input] also shows an input with a pin of its own that a
+    /// flake below the root has follow another one. Only evaluation finds these, so what
+    /// the user has seen about another lock doesn't cover them. Without this, such a lock
+    /// is refused. Asked only with [Self::shows_replaced_inputs], which is the default.
+    fn shows_separate_inputs(&self) -> bool {
+        self.shows_replaced_inputs()
+    }
     /// An input that a lock has from another source than its flake declares, or their
     /// number. Evaluation uses it, and nothing else tells the user. Called only with
     /// [Self::shows_replaced_inputs]. The default is [Self::warn].
