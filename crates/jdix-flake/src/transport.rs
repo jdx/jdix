@@ -195,8 +195,13 @@ impl std::error::Error for HttpStatus {}
 ///   with its `Content-Length` itself, but only the transport sees a chunked
 ///   response that is cut short.
 /// - Implementations should honor `request.connect_timeout` and
-///   `request.timeout` when set, and must never include credentials from URLs
-///   or headers in error messages.
+///   `request.timeout` when set. Most requests have no `timeout`, because a
+///   download can take long, so a transport needs a limit of its own for a
+///   server that stops sending.
+/// - A proxy is up to the transport. `Settings::proxy` is only for the built-in
+///   client.
+/// - Error messages must never include credentials from URLs or headers. A
+///   `request.url` can end in a `#fragment`, which must not be sent.
 pub trait Transport: std::marker::Send + Sync {
     /// Execute a single HTTP request and return the response.
     fn send(&self, request: &HttpRequest<'_>) -> io::Result<HttpResponse>;
