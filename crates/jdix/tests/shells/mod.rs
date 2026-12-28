@@ -278,6 +278,8 @@ fn shells_open_where_macos_labels_every_new_file() {
 #include <stdlib.h>
 #include <string.h>
 #include <sys/xattr.h>
+// Only jdix itself: the system's programs are arm64e and can't load this.
+__attribute__((constructor)) static void alone(void) { unsetenv("DYLD_INSERT_LIBRARIES"); }
 static ssize_t labeled(const char *path, char *names, size_t size, int options) {
   static const char label[] = "com.apple.provenance";
   const char *root = getenv("LABELED_ROOT");
