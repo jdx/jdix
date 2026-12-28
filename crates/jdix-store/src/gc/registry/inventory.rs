@@ -132,10 +132,19 @@ pub(super) fn supersede(
         Err(e) => return Err(e),
     }
     // The journal of an interrupted removal may need the proof to finish.
-    // GC notices that the entry has other contents: see
-    // [Observation::superseded].
+    // GC notices that the entry has other contents (see [Observation::superseded]),
+    // which scans file contents for references, so if the caller also declared
+    // explicit references we cannot safely drop them while the old proof stays.
     match registry.join(super::reclaim::DIRECTORY).symlink_metadata() {
-        Ok(_) => return Ok(true),
+        Ok(_) => {
+            if !references.is_empty() {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "unfinished reclamation journal prevents recording local references over an existing signed proof",
+                ));
+            }
+            return Ok(true);
+        }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(e),
     }

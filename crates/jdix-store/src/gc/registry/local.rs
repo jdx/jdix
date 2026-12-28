@@ -534,7 +534,12 @@ pub(super) fn forget(
 /// the NAR size and hash `nar` of the output. The caller holds the name's
 /// publication lock, through writing the new record, so no concurrent
 /// import's record is dropped.
-pub(crate) fn clear(store: &Path, store_path: &str, nar: (u64, &str)) -> io::Result<()> {
+pub(crate) fn clear(
+    store: &Path,
+    store_path: &str,
+    nar: (u64, &str),
+    references: &[String],
+) -> io::Result<()> {
     let registry = store.join(super::DIRECTORY);
     let name = store_path
         .strip_prefix(metadata::PREFIX)
@@ -544,7 +549,7 @@ pub(crate) fn clear(store: &Path, store_path: &str, nar: (u64, &str)) -> io::Res
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(e),
     }
-    inventory::supersede(&registry, store_path, nar, &[])?;
+    inventory::supersede(&registry, store_path, nar, references)?;
     let directory = registry.join(DIRECTORY);
     match fs::remove_file(directory.join(key(store_path)?)) {
         Ok(()) => super::sync_directory(&store::open_private(&directory)?),

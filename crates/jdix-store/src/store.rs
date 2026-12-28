@@ -976,7 +976,7 @@ pub(crate) fn import_verbatim<R: Read>(
     let open = || Ok(BufReader::with_capacity(COPY_BUF_LEN, nar));
     // A stale record goes under the name's publication lock, held until
     // the new record is written below.
-    let admit = || crate::gc::clear_local(store, store_path, expected);
+    let admit = || crate::gc::clear_local(store, store_path, expected, references);
     let publication = install_archive(&path, &links, expected, &never_linked, None, admit, open)?;
     if let Publication::Reused = publication {
         crate::gc::check_reuse(store, basename)?;

@@ -845,4 +845,54 @@ fn system_store_import_nar_rejects_extra_references_omitted_by_existing_signed_p
         &bytes[..],
     )
     .unwrap();
+
+    // Finding 1 (atomic pre-publication check): after ROOT is reclaimed, its
+    // signed proof survives while the name is vacant. Importing matching bytes
+    // with extra reference DEP must fail BEFORE publishing the tree.
+    assert_eq!(
+        registry
+            .reclaim(&root_no_refs.client, 100, 0, 10, || Ok(vec![]))
+            .unwrap()
+            .objects,
+        2
+    );
+    let root_entry = store.join(ROOT.strip_prefix(PREFIX).unwrap());
+    assert!(!root_entry.exists());
+    let err = crate::store::import_verbatim(
+        &store,
+        || Ok(()),
+        ROOT,
+        (bytes.len() as u64, &root_nar_hash),
+        &[DEP.to_owned()],
+        &bytes[..],
+    )
+    .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{err}");
+    assert!(
+        !root_entry.exists(),
+        "rejected import must not publish tree before checking references"
+    );
+
+    // Finding 2 (interrupted reclaim journal): with an active reclaim-v1
+    // journal, importing DIFFERENT bytes at the vacant name with declared
+    // references must fail closed (WouldBlock) before publishing rather than
+    // silently dropping the replacement's local references.
+    let journal = store.join(".mise-pkg-roots-v1").join("reclaim-v1");
+    fs::DirBuilder::new().mode(0o700).create(&journal).unwrap();
+    let other_bytes = nar(&["(", "type", "regular", "contents", "different", ")"]);
+    let other_hash = nix_hash(&Sha256::digest(&other_bytes).into());
+    let err = crate::store::import_verbatim(
+        &store,
+        || Ok(()),
+        ROOT,
+        (other_bytes.len() as u64, &other_hash),
+        &[DEP.to_owned()],
+        &other_bytes[..],
+    )
+    .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::WouldBlock, "{err}");
+    assert!(
+        !root_entry.exists(),
+        "blocked import during active reclaim journal must not publish tree"
+    );
 }
