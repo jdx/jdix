@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.9.0](https://github.com/jdx/jdix/compare/jdix-core-v1.8.1...jdix-core-v1.9.0) - 2026-12-28
+
+### Added
+
+- support asking for failed checks and for missing offline inputs ([#1198](https://github.com/jdx/jdix/pull/1198))
+
+### Fixed
+
+- *(nix-build)* use NixOS's Bubblewrap where /usr/bin/bwrap is missing ([#1212](https://github.com/jdx/jdix/pull/1212))
+
 ## [1.8.1](https://github.com/jdx/jdix/compare/jdix-core-v1.8.0...jdix-core-v1.8.1) - 2026-12-27
 
 ### Fixed

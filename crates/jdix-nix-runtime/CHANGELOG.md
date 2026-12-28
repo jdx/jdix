@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.9.0](https://github.com/jdx/jdix/compare/jdix-nix-runtime-v1.8.1...jdix-nix-runtime-v1.9.0) - 2026-12-28
+
+### Fixed
+
+- *(nix-build)* use NixOS's Bubblewrap where /usr/bin/bwrap is missing ([#1212](https://github.com/jdx/jdix/pull/1212))
+
 ## [1.7.0](https://github.com/jdx/jdix/compare/jdix-nix-runtime-v1.6.0...jdix-nix-runtime-v1.7.0) - 2026-12-26
 
 ### Fixed
