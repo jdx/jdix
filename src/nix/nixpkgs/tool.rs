@@ -66,6 +66,9 @@ pub enum ToolError {
     /// This says which condition failed.
     #[error("cannot select this nixpkgs package: {0}")]
     Invalid(&'static str),
+    /// Only from [select_tool_allowing]: the caller did not allow this package.
+    #[error("{} is unfree ({})", .0.name, .0.licenses.join(", "))]
+    Unfree(Unfree),
 }
 
 impl From<jdix_nix_eval::Error> for ToolError {
@@ -86,7 +89,7 @@ impl From<ToolError> for SelectError {
             ToolError::Invalid(NO_VERSION) => {
                 Self::Evaluation(jdix_nix_eval::Error::InvalidPackage(NO_VERSION))
             }
-            ToolError::Invalid(_) => Self::InvalidOutput,
+            ToolError::Invalid(_) | ToolError::Unfree(_) => Self::InvalidOutput,
         }
     }
 }
@@ -104,7 +107,107 @@ pub fn select_tool_explained(
     system: &str,
     attr: &str,
 ) -> Result<Tool, ToolError> {
-    let (output, program) = evaluate(source, system, attr, None)?;
+    select_with(source, system, attr, "{}")
+}
+
+/// An unfree package that nixpkgs only evaluates if it is allowed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Unfree {
+    /// The name without its version, as nixpkgs' `lib.getName` returns it.
+    pub name: String,
+    /// The full names of its licenses, or whatever short text nixpkgs has instead.
+    pub licenses: Vec<String>,
+}
+
+/// How many unfree packages one tool may need, itself included.
+const MAX_UNFREE: usize = 8;
+/// Starts the error of the predicate, before the package as JSON.
+const UNFREE: &str = "jdix: unfree package ";
+
+/// Like [select_tool_explained], but `allow` decides about each unfree package that
+/// the tool needs, itself included, instead of nixpkgs refusing them all. It is called
+/// once for each. The result has those that were allowed, in the order they were found.
+/// Anything else that nixpkgs refuses, as a broken or insecure package, stays refused.
+///
+/// This sets `config.allowUnfreePredicate` to the exact names and never
+/// `config.allowUnfree`, which some packages read to change what they build. So a
+/// package is the same derivation as for others who allow it. Each unfree package costs
+/// one more evaluation. The binary cache rarely has one, so a tool usually has to be
+/// built, with the same predicate.
+pub fn select_tool_allowing(
+    source: &LargeSource<'_>,
+    system: &str,
+    attr: &str,
+    mut allow: impl FnMut(&Unfree) -> bool,
+) -> Result<(Tool, Vec<Unfree>), ToolError> {
+    let mut allowed: Vec<Unfree> = Vec::new();
+    loop {
+        let names: Vec<_> = allowed.iter().map(|p| format!("\"{}\"", p.name)).collect();
+        // `throw` takes a string, which has to survive the evaluator's error.
+        let config = format!(
+            r#"{{
+              allowUnfreePredicate = pkg:
+                let
+                  name = pkg.pname or (builtins.parseDrvName pkg.name).name;
+                  licenses = pkg.meta.license or [ ];
+                  text = license: if builtins.isString license then license
+                    else license.fullName or (license.shortName or "unknown");
+                in builtins.elem name [ {} ] || throw ("{UNFREE}" + builtins.toJSON [
+                  name
+                  (builtins.map text (if builtins.isList licenses then licenses else [ licenses ]))
+                ]);
+            }}"#,
+            names.join(" ")
+        );
+        let error = match select_with(source, system, attr, &config) {
+            Ok(tool) => return Ok((tool, allowed)),
+            Err(error) => error,
+        };
+        let Some(unfree) = unfree(&error) else {
+            return Err(error);
+        };
+        let plain = |b: u8| b.is_ascii_alphanumeric() || b"_+-.".contains(&b);
+        if unfree.name.is_empty() || !unfree.name.bytes().all(plain) {
+            return Err(ToolError::Invalid("an unfree package has an invalid name"));
+        }
+        if allowed.iter().any(|p| p.name == unfree.name) {
+            return Err(ToolError::Invalid("an allowed unfree package is refused"));
+        }
+        if allowed.len() == MAX_UNFREE {
+            return Err(ToolError::Invalid("it needs more than 8 unfree packages"));
+        }
+        if !allow(&unfree) {
+            return Err(ToolError::Unfree(unfree));
+        }
+        allowed.push(unfree);
+    }
+}
+
+/// The package that the predicate of [select_tool_allowing] refused.
+fn unfree(error: &ToolError) -> Option<Unfree> {
+    let ToolError::Refused(error) = error else {
+        return None;
+    };
+    let jdix_nix_eval::Error::Throw(message) = error.root() else {
+        return None;
+    };
+    let (name, mut licenses): (_, Vec<String>) =
+        serde_json::from_str(message.strip_prefix(UNFREE)?).ok()?;
+    // For a terminal.
+    for license in &mut licenses {
+        license.retain(|c| !c.is_control());
+    }
+    Some(Unfree { name, licenses })
+}
+
+fn select_with(
+    source: &LargeSource<'_>,
+    system: &str,
+    attr: &str,
+    config: &str,
+) -> Result<Tool, ToolError> {
+    let (output, program) = evaluate(source, system, attr, None, config)?;
     let Program {
         name: main_program,
         declared,

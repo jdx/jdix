@@ -3,8 +3,8 @@ use super::{
     signed_cache, writable,
 };
 use jdix_lib::nix::nixpkgs::{
-    LargeSource, SelectError, ToolError, ToolRecord, select, select_library, select_tool,
-    select_tool_explained, select_tool_locked,
+    LargeSource, SelectError, ToolError, ToolRecord, Unfree, select, select_library, select_tool,
+    select_tool_allowing, select_tool_explained, select_tool_locked,
 };
 use jdix_lib::nix::{Client, InstallError};
 use sha2::{Digest, Sha256};
@@ -87,6 +87,87 @@ fn a_package_can_carry_the_attributes_of_another_one() {
     assert_eq!(wrapper.selection.drv_path, text.selection.drv_path);
     assert_eq!(wrapper.selection.store_path, text.selection.store_path);
     assert_eq!(text.selection.version, "4.0.10");
+}
+
+// nixpkgs' check-meta asks the predicate about each unfree package, and checks the rest itself.
+const UNFREE: &str = r#"{ system, config, ... }:
+  assert !(config ? allowUnfree);
+  let
+    mk = name: extra: derivation ({ inherit system name; builder = "/never-run"; } // extra);
+    check = pkg:
+      if !((config.allowUnfreePredicate or (_: false)) pkg) then throw "${pkg.name} has an unfree license"
+      else pkg;
+    bsl = { fullName = "Business Source License 1.1"; };
+    unfree = pname: extra: check (mk "${pname}-1.0" extra
+      // { inherit pname; version = "1.0"; meta.license = [ bsl { shortName = "eula"; } ]; });
+    chain = builtins.foldl' (dep: i: unfree "p${toString i}" { inherit dep; }) null;
+  in {
+    tool = unfree "tool" { };
+    named = check (mk "old-2.0" { } // { meta.license = "mine"; });
+    dependent = unfree "dependent" { dep = unfree "driver" { }; };
+    free = mk "free-1.0" { };
+    broken = throw "broken-1.0 is marked as broken";
+    odd = unfree "a b" { };
+    many = chain [ 1 2 3 4 5 6 7 8 ];
+    more = chain [ 1 2 3 4 5 6 7 8 9 ];
+  }"#;
+
+#[test]
+fn the_caller_allows_unfree_packages_by_name() {
+    let nar = archive(UNFREE);
+    let source = source(&nar);
+    let select = |attr| select_tool_allowing(&source, SYSTEM, attr, |_| true);
+    let names = |attr| {
+        let (_, unfree) = select(attr).unwrap();
+        let names: Vec<_> = unfree.into_iter().map(|p| p.name).collect();
+        names.join(" ")
+    };
+    let (tool, unfree) = select("tool").unwrap();
+    assert_eq!(tool.record().selection.version, "1.0");
+    assert_eq!(unfree[0].licenses, ["Business Source License 1.1", "eula"]);
+    assert_eq!(names("tool"), "tool");
+    assert_eq!(names("named"), "old");
+    assert_eq!(names("dependent"), "dependent driver");
+    assert_eq!(names("many"), "p1 p2 p3 p4 p5 p6 p7 p8");
+    // The same package as for everybody, and no question about a free one.
+    let free = select_tool_allowing(&source, SYSTEM, "free", |_| unreachable!()).unwrap();
+    let plain = select_tool(&source, SYSTEM, "free").unwrap();
+    assert_eq!(free.0.record(), plain.record());
+
+    for (attr, reason) in [
+        (
+            "broken",
+            "nixpkgs stops with an error: broken-1.0 is marked as broken",
+        ),
+        (
+            "odd",
+            "cannot select this nixpkgs package: an unfree package has an invalid name",
+        ),
+        (
+            "more",
+            "cannot select this nixpkgs package: it needs more than 8 unfree packages",
+        ),
+    ] {
+        assert_eq!(select(attr).unwrap_err().to_string(), reason);
+    }
+}
+
+#[test]
+fn an_unfree_package_that_nobody_allows_stays_refused() {
+    let nar = archive(UNFREE);
+    let source = source(&nar);
+    let only_the_tool = |unfree: &Unfree| unfree.name == "dependent";
+    let error = select_tool_allowing(&source, SYSTEM, "dependent", only_the_tool).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "driver is unfree (Business Source License 1.1, eula)"
+    );
+    // Without a caller that decides, nothing changed.
+    let error = select_tool_explained(&source, SYSTEM, "tool").unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "nixpkgs stops with an error: tool-1.0 has an unfree license"
+    );
 }
 
 #[test]

@@ -9,7 +9,8 @@
 //! For tools use [select_tool] and [select_tool_locked] to bind the output
 //! and main program to the same evaluation. For a specific output name use
 //! [select] and [select_locked]. For development libraries use
-//! [select_library] and [select_library_locked].
+//! [select_library] and [select_library_locked]. nixpkgs refuses unfree packages;
+//! [select_tool_allowing] lets the caller allow them by name.
 //!
 //! ```no_run
 //! use jdix_lib::nix::{Client, nixpkgs};
@@ -29,7 +30,8 @@
 mod tool;
 
 pub use tool::{
-    Tool, ToolError, ToolRecord, select_tool, select_tool_explained, select_tool_locked,
+    Tool, ToolError, ToolRecord, Unfree, select_tool, select_tool_allowing, select_tool_explained,
+    select_tool_locked,
 };
 
 use super::{Client, InstallError, Object, Report};
@@ -84,7 +86,7 @@ pub fn select(
     attr: &str,
     output: &str,
 ) -> Result<Output, SelectError> {
-    Ok(evaluate(source, system, attr, Some(output))?.0)
+    Ok(evaluate(source, system, attr, Some(output), "{}")?.0)
 }
 
 /// Select a library in discovery order from one evaluation. Require `out`
@@ -96,7 +98,7 @@ pub fn select_library(
     system: &str,
     attr: &str,
 ) -> Result<Vec<Output>, SelectError> {
-    Ok(evaluate_outputs(source, system, attr, Request::Library)?.0)
+    Ok(evaluate_outputs(source, system, attr, Request::Library, "{}")?.0)
 }
 
 /// Re-evaluate the library independently of the lock. Require the exact
@@ -132,9 +134,10 @@ fn evaluate(
     system: &str,
     attr: &str,
     requested: Option<&str>,
+    config: &str,
 ) -> Result<(Output, Option<Program>), ToolError> {
     let request = requested.map_or(Request::Tool, Request::Named);
-    let (outputs, program) = evaluate_outputs(source, system, attr, request)?;
+    let (outputs, program) = evaluate_outputs(source, system, attr, request, config)?;
     let [output] = outputs
         .try_into()
         .map_err(|_| ToolError::Invalid("it has several outputs"))?;
@@ -146,6 +149,7 @@ fn evaluate_outputs(
     system: &str,
     attr: &str,
     request: Request<'_>,
+    config: &str,
 ) -> Result<(Vec<Output>, Option<Program>), ToolError> {
     // Interpolate only bounded literal components, always double quoted.
     // In particular, no escapes, quotes or Nix interpolation markers.
@@ -188,7 +192,7 @@ fn evaluate_outputs(
     // packages have only a name. Say whether the version is its own, for the error.
     let expr = format!(
         r#"let
-          pkgs = import ./. {{ system = "{system}"; config = {{}}; overlays = []; }};
+          pkgs = import ./. {{ system = "{system}"; config = {config}; overlays = []; }};
           pkg = pkgs."{attr_path}";
           declared = pkg.outputs or [ "out" ];
           has = name: builtins.elem name declared;
