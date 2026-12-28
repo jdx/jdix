@@ -1,6 +1,7 @@
 //! Builds that see verified, unrelocated inputs at their original store paths.
 
 use super::OutputChecks;
+use super::channel::{self, Channel};
 use super::references::{self, Graphs};
 use super::structured;
 use super::{Derivation, Document, STORE, check_name, name_byte};
@@ -138,6 +139,8 @@ pub struct StorePlan {
     pub(crate) go: Option<super::go_builder::GoBuilder>,
     /// What such a builder downloads with, if it may not use proxies.
     pub(crate) downloader: Option<super::proxy::Downloader>,
+    /// What to unpack here instead of running a builder.
+    pub(crate) channel: Option<Channel>,
     /// Gives such a builder its network.
     #[cfg(target_os = "linux")]
     pub(crate) network: Option<crate::sandbox::NetworkHelper>,
@@ -335,7 +338,14 @@ pub(super) fn check_references(
     allowed: impl Fn(&str) -> bool,
     sandbox_shell: bool,
 ) -> Result<(), BuildError> {
-    if drv.builder == "/bin/sh" {
+    if let Some(channel) = Channel::new(drv)? {
+        if drv.outputs.values().any(|o| o.path == channel.src) || !allowed(&channel.src) {
+            return Err(Invalid(format!(
+                "archive outside the closure: {STORE}{}",
+                channel.src
+            )));
+        }
+    } else if drv.builder == "/bin/sh" {
         if !sandbox_shell {
             return Err(Unsupported(
                 "builder /bin/sh requires sandbox /bin/sh".into(),
@@ -605,8 +615,15 @@ impl StorePlan {
             }
             inputs.push(name);
         }
+        let channel = Channel::new(drv)?;
+        // Without a builder, nothing sees these.
+        let no_paths = BTreeMap::new();
+        let paths = match channel {
+            Some(_) => &no_paths,
+            None => context.sandbox_paths,
+        };
         let mut roots = inputs.clone();
-        for source in context.sandbox_paths.values() {
+        for source in paths.values() {
             roots.push(mounts::split_source(source)?.0);
         }
         let closure = context.pool.closure(roots)?;
@@ -616,10 +633,10 @@ impl StorePlan {
         check_references(
             drv,
             |name| outputs.values().any(|out| *out == name) || closure.contains_key(name),
-            !context.sandboxed || context.sandbox_paths.contains_key("/bin/sh"),
+            !context.sandboxed || paths.contains_key("/bin/sh"),
         )?;
         let mut sandbox_paths = Vec::new();
-        for (target, source) in context.sandbox_paths {
+        for (target, source) in paths {
             sandbox_paths.push((target.clone(), mounts::resolve(source, &closure)?));
         }
 
@@ -632,10 +649,12 @@ impl StorePlan {
             POLICY,
             &identities,
             bindings.iter().collect::<Vec<_>>(),
-            context.sandbox_paths,
+            paths,
         ))?);
         hash.update(identity);
-        if !context.sandboxed {
+        if channel.is_some() {
+            hash.update(channel::POLICY);
+        } else if !context.sandboxed {
             hash.update(b"\0mise-pkg-nix-build-unsandboxed-v1");
         }
         let id = hex::encode(hash.finalize());
@@ -744,6 +763,7 @@ impl StorePlan {
                 .collect(),
             go: super::go_builder::GoBuilder::new(&drv.name, drv),
             downloader: super::proxy::Downloader::new(drv),
+            channel,
             #[cfg(target_os = "linux")]
             network: None,
         })
@@ -861,6 +881,9 @@ impl StorePlan {
     }
 
     pub(crate) fn execute_built(mut self) -> Result<Built, BuildError> {
+        if let Some(channel) = self.channel.take() {
+            return self.reserved(|plan| plan.unpack(&channel));
+        }
         check_sandbox()?;
         #[cfg(target_os = "linux")]
         if self.linux32 {
@@ -887,13 +910,36 @@ impl StorePlan {
                 self.env.insert((*name).into(), (*value).into());
             }
         }
+        self.reserved(|plan| {
+            plan.render_graphs()?;
+            plan.run()
+        })
+    }
+
+    /// Unpack the archive of [Self::channel] to the one output.
+    fn unpack(&self, channel: &Channel) -> Result<Built, BuildError> {
+        let archive = self
+            .closure
+            .get(&channel.src)
+            .ok_or_else(|| Invalid(format!("missing archive {STORE}{}", channel.src)))?;
+        for output in self.outputs.values() {
+            channel.unpack(archive, &self.directory.join(output))?;
+        }
+        self.audit()
+    }
+
+    /// Fill the build directory with `build`, unless it is there already.
+    fn reserved(
+        mut self,
+        build: impl FnOnce(&mut Self) -> Result<Built, BuildError>,
+    ) -> Result<Built, BuildError> {
         match fs::create_dir(&self.directory) {
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
                 return Err(BuildError::Occupied(self.directory));
             }
             result => result?,
         }
-        let result = self.render_graphs().and_then(|()| self.run());
+        let result = build(&mut self);
         if result.is_err() {
             // Only clean a reservation this invocation created. A cleanup
             // failure leaves the directory occupied, never a cache hit.

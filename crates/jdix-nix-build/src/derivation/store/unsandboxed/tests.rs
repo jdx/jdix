@@ -112,6 +112,7 @@ impl Fixture {
             host_variables: Vec::new(),
             go: None,
             downloader: None,
+            channel: None,
             network: None,
         }
     }

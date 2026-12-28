@@ -2223,6 +2223,7 @@ dependencies = [
  "jdix-nix-runtime",
  "jdix-relocate",
  "jdix-store",
+ "lzma-rust2",
  "md-5",
  "memchr",
  "nix",

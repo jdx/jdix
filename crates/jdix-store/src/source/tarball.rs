@@ -186,6 +186,42 @@ impl Fetchzip {
     }
 }
 
+impl TarballLimits {
+    /// Unpack a gzip, bzip2, xz or uncompressed tar archive like
+    /// [nar_from_tarball], but keep its one top-level entry, a directory or
+    /// not, as the only entry `name` of the result. Nix's
+    /// `builtin:unpack-channel` does this. An archive with no or several
+    /// top-level entries is refused, and so is a `name` that is not a plain
+    /// file name. No hash is compared: the caller has to trust the archive.
+    pub fn unpack_renamed(self, archive: &[u8], name: &str) -> io::Result<super::PinnedArchive> {
+        if matches!(components(name.as_bytes())?[..], [part] if part == name.as_bytes()) {
+            let nar = read(archive, self)?.finish_renamed(name)?;
+            let hash = super::nar_hash(&nar);
+            return self.verify_nar(nar, &hash);
+        }
+        Err(invalid(
+            "the new name of the top-level entry is no file name",
+        ))
+    }
+
+    /// Read a downloaded NAR of a directory, compressed with xz if `xz` is
+    /// set. No hash is compared: the caller has to check the result.
+    pub fn unpack_nar(self, download: Vec<u8>, xz: bool) -> io::Result<super::PinnedArchive> {
+        let nar = if xz {
+            let max = self.nar_bytes.min(super::LargeSource::MAX_NAR);
+            let reader = XzReader::new_mem_limit(&download[..], true, crate::XZ_MEMORY_KIB);
+            let mut nar = Vec::new();
+            reader.take(max as u64 + 1).read_to_end(&mut nar)?;
+            nar
+        } else {
+            download
+        };
+        let hash = super::nar_hash(&nar);
+        // Refuses one over the limit.
+        self.verify_nar(nar, &hash)
+    }
+}
+
 /// Whether bash's `echo` takes a word as options instead of printing it.
 fn is_echo_option(word: &[u8]) -> bool {
     word.strip_prefix(b"-")
@@ -815,6 +851,28 @@ impl Tree {
         write_string(out, MAGIC)?;
         encode(out, &Node::Directory(root), &self.data)?;
         Ok((top_level, self.last_modified))
+    }
+
+    // Keep the lone top-level entry, as `name`.
+    fn finish_renamed(self, name: &str) -> io::Result<Vec<u8>> {
+        let mut top = self.root;
+        let entry = match top.pop_first() {
+            Some((_, entry)) if top.is_empty() => entry,
+            Some(_) => return Err(invalid("archive has more than one top-level entry")),
+            None => return Err(invalid("archive is empty")),
+        };
+        // The archive root is an additional node.
+        if self.entries >= self.limits.entries {
+            return Err(too_large("source archive exceeds entry limit"));
+        }
+        let root = BTreeMap::from([(name.as_bytes().to_vec(), entry)]);
+        let mut out = Limited {
+            bytes: Vec::new(),
+            max: self.limits.nar_bytes,
+        };
+        write_string(&mut out, MAGIC)?;
+        encode(&mut out, &Node::Directory(root), &self.data)?;
+        Ok(out.bytes)
     }
 
     fn add<R: Read>(&mut self, mut entry: tar::Entry<'_, R>, ext: Extensions) -> io::Result<()> {

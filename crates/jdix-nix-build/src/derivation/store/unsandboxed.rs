@@ -98,6 +98,10 @@ impl StorePlan {
         mut self,
         open: &dyn Fn() -> io::Result<SystemStore>,
     ) -> Result<Built, BuildError> {
+        if self.channel.is_some() {
+            // Nothing runs, so there is nothing to hide either.
+            return self.execute_built();
+        }
         if self.linux32 {
             crate::sandbox::check_linux32()?;
         }

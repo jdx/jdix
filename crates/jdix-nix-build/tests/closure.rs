@@ -5,6 +5,8 @@
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 #![cfg_attr(target_os = "macos", allow(dead_code, unused_imports))]
 
+#[path = "closure/builtin.rs"]
+mod builtin;
 #[path = "closure/develop.rs"]
 mod develop;
 #[cfg(target_os = "linux")]

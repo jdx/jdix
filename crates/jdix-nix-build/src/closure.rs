@@ -3,7 +3,7 @@
 use crate::derivation::store::{private_dir, relocate_objects, store_dir, store_name};
 use crate::derivation::{
     Download, InlineMirrors, Known, Recorded, Refusal, check_fixed_builder, check_signed,
-    fetch_input, supplied_nar_hash, validate_fixed_build_json,
+    fetch_input, runs_program, supplied_nar_hash, validate_fixed_build_json,
 };
 #[cfg(target_os = "linux")]
 use crate::sandbox::NetworkHelper;
@@ -990,7 +990,9 @@ impl ClosurePlan {
         let shell = match needs_sandbox_shell(
             output.is_none(),
             sandboxed,
-            local.iter().any(|drv| !fixed.contains_key(drv)),
+            local.iter().any(|drv| {
+                !fixed.contains_key(drv) && runs_program(&closure.derivations[*drv].json)
+            }),
         ) {
             true => Some(derivations.shell(root)?),
             false => None,
