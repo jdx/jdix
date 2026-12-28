@@ -49,6 +49,31 @@ pub struct GroupLock {
     pub pins: Pins,
 }
 
+/// Opaque placeholder for pins belonging to a provider whose Cargo feature is
+/// disabled. Deserializing a saved lock for a disabled provider succeeds so
+/// [lock] can ignore it for another explicit provider or changed requests,
+/// while replaying, installing, or re-serializing it fails closed.
+#[cfg(not(all(feature = "brew", feature = "conda")))]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DisabledPins(());
+
+#[cfg(not(all(feature = "brew", feature = "conda")))]
+impl<'de> Deserialize<'de> for DisabledPins {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        serde::de::IgnoredAny::deserialize(deserializer)?;
+        Ok(Self(()))
+    }
+}
+
+#[cfg(not(all(feature = "brew", feature = "conda")))]
+impl Serialize for DisabledPins {
+    fn serialize<S: serde::Serializer>(&self, _serializer: S) -> Result<S::Ok, S::Error> {
+        Err(serde::ser::Error::custom(
+            "cannot serialize a lock for a provider that is disabled at compile time",
+        ))
+    }
+}
+
 /// Provider-specific pins for the whole group.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "provider", content = "lock", rename_all = "lowercase")]
@@ -57,8 +82,12 @@ pub enum Pins {
     Nix(Vec<catalog::InstallRecord>),
     #[cfg(feature = "brew")]
     Brew(brew::GroupLock),
+    #[cfg(not(feature = "brew"))]
+    Brew(DisabledPins),
     #[cfg(feature = "conda")]
     Conda(conda::GroupLock),
+    #[cfg(not(feature = "conda"))]
+    Conda(DisabledPins),
 }
 
 impl Pins {
@@ -66,9 +95,7 @@ impl Pins {
     pub fn provider(&self) -> Provider {
         match self {
             Self::Nix(_) => Provider::Nix,
-            #[cfg(feature = "brew")]
             Self::Brew(_) => Provider::Brew,
-            #[cfg(feature = "conda")]
             Self::Conda(_) => Provider::Conda,
         }
     }
@@ -478,6 +505,8 @@ fn compatible(
                 return Err(Error::LockMismatch(Provider::Brew));
             }
         }
+        #[cfg(not(feature = "brew"))]
+        Pins::Brew(_) => return Err(Error::MissingSource(Provider::Brew)),
         #[cfg(feature = "conda")]
         Pins::Conda(pins) => {
             let source = sources
@@ -490,6 +519,8 @@ fn compatible(
             locked.sort();
             pins.platform == source.platform && locked == wanted
         }
+        #[cfg(not(feature = "conda"))]
+        Pins::Conda(_) => return Err(Error::MissingSource(Provider::Conda)),
     };
     Ok(same_target)
 }
@@ -556,6 +587,8 @@ fn verify<'a>(sources: &Sources<'a>, lock: &GroupLock) -> Result<Verified<'a>, E
                 .map_err(Error::Brew)?;
             Ok(Verified::Brew(plan, manifests))
         }
+        #[cfg(not(feature = "brew"))]
+        Pins::Brew(_) => Err(Error::MissingSource(Provider::Brew)),
         #[cfg(feature = "conda")]
         Pins::Conda(pins) => {
             let source = sources
@@ -570,6 +603,8 @@ fn verify<'a>(sources: &Sources<'a>, lock: &GroupLock) -> Result<Verified<'a>, E
             )?;
             Ok(Verified::Conda)
         }
+        #[cfg(not(feature = "conda"))]
+        Pins::Conda(_) => Err(Error::MissingSource(Provider::Conda)),
     }
 }
 
@@ -716,5 +751,103 @@ mod tests {
         );
         let err = read_bottle(&mut Bottles(u64::MAX), &bottle).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+}
+
+#[cfg(all(test, not(feature = "brew"), not(feature = "conda")))]
+mod disabled_provider_tests {
+    use super::*;
+
+    fn sample_lock(provider: &str, name: &str, version: &str) -> GroupLock {
+        let json = serde_json::json!({
+            "requests": [
+                { "name": name, "version": version, "outputs": [] }
+            ],
+            "pins": {
+                "provider": provider,
+                "lock": { "arbitrary": [1, 2, 3], "nested": { "ok": true } }
+            }
+        });
+        serde_json::from_value(json).expect("disabled provider lock should deserialize")
+    }
+
+    #[test]
+    fn disabled_provider_locks_deserialize_and_follow_policy() {
+        let shards = HashMap::new();
+        let client = nix::Client::default();
+        let sources = Sources {
+            nix: Some(NixSource {
+                system: "x86_64-linux",
+                shards: &shards,
+                client: &client,
+                store: Path::new("/nonexistent"),
+            }),
+        };
+        let req = PackageRequest {
+            name: "demo".into(),
+            version: "1.0".into(),
+            outputs: vec![],
+        };
+        let changed = PackageRequest {
+            name: "demo".into(),
+            version: "2.0".into(),
+            outputs: vec![],
+        };
+
+        for (name, provider) in [("brew", Provider::Brew), ("conda", Provider::Conda)] {
+            let saved = sample_lock(name, "demo", "1.0");
+            assert_eq!(saved.pins.provider(), provider);
+            assert!(
+                serde_json::to_string(&saved).is_err(),
+                "disabled provider lock must not re-serialize"
+            );
+
+            // Explicit Nix policy ignores the saved Brew/Conda lock and runs a fresh solve.
+            let explicit_nix = GroupPolicy {
+                explicit: Some(Provider::Nix),
+                preference: &[],
+            };
+            let (reason, selection) = lock(
+                std::slice::from_ref(&req),
+                &explicit_nix,
+                Some(saved.clone()),
+                &sources,
+            )
+            .unwrap();
+            assert_eq!(reason, SelectionReason::Explicit);
+            assert_eq!(selection.selected, None);
+            assert_eq!(selection.skipped.len(), 1);
+            assert_eq!(selection.skipped[0].0, Provider::Nix);
+
+            // Changed requests make the saved Brew/Conda lock obsolete so a fresh solve runs.
+            let prefer_nix = GroupPolicy {
+                explicit: None,
+                preference: &[Provider::Nix],
+            };
+            let (reason, selection) = lock(
+                std::slice::from_ref(&changed),
+                &prefer_nix,
+                Some(saved.clone()),
+                &sources,
+            )
+            .unwrap();
+            assert_eq!(reason, SelectionReason::Preference);
+            assert_eq!(selection.selected, None);
+            assert_eq!(selection.skipped.len(), 1);
+            assert_eq!(selection.skipped[0].0, Provider::Nix);
+
+            // Unchanged requests with automatic policy fail closed instead of silently switching.
+            let err = lock(
+                std::slice::from_ref(&req),
+                &prefer_nix,
+                Some(saved),
+                &sources,
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, Error::MissingSource(p) if p == provider),
+                "unexpected error for {name}: {err:?}"
+            );
+        }
     }
 }
