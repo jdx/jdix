@@ -92,7 +92,8 @@ On Linux, everything that installs from a binary cache works as an
 unprivileged user without user namespaces: `nix:` tools, `[packages]`,
 cached flake packages and cached flake apps run without `--sandbox`. These
 never start a sandbox. Local builds, development shells and sandboxed apps
-run in Bubblewrap (`/usr/bin/bwrap`) and need an unprivileged user namespace.
+run in Bubblewrap (`/usr/bin/bwrap`, on NixOS that of
+`environment.systemPackages`) and need an unprivileged user namespace.
 They work without root on hosts that allow one, including Ubuntu 25.04 and
 later, whose AppArmor policy ships a profile for `/usr/bin/bwrap`. They are
 refused with the cause and a fix where user namespaces are restricted: stock

@@ -131,7 +131,7 @@ fn an_i686_plan_sets_the_personality_before_its_builder() {
     plan.linux32 = true;
     let wrapped = plan.host_command(&fixture.builds, &[]).unwrap();
     assert_eq!(native.get_program(), "/bin/sh");
-    assert_eq!(wrapped.get_program(), crate::sandbox::SETARCH);
+    assert_eq!(wrapped.get_program(), crate::sandbox::setarch());
     let mut args = wrapped.get_args();
     assert_eq!(args.next().unwrap(), "i686");
     assert_eq!(args.next().unwrap(), "/bin/sh");
@@ -148,9 +148,9 @@ fn an_i686_builder_sees_an_i686_machine() {
         let mut plan = fixture.plan(r#"uname -m > "$out""#);
         plan.linux32 = linux32;
         let built = plan.execute_unsandboxed_in(&|| fixture.open());
-        if linux32 && !Path::new(crate::sandbox::SETARCH).exists() {
+        if linux32 && !Path::new(crate::sandbox::setarch()).exists() {
             let error = built.err().unwrap().to_string();
-            assert!(error.contains(crate::sandbox::SETARCH), "{error}");
+            assert!(error.contains(crate::sandbox::setarch()), "{error}");
             assert!(!fixture.builds.join("fixture").exists());
             continue;
         }

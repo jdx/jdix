@@ -152,7 +152,7 @@ mod tests {
                         fs::remove_dir_all(&store).unwrap();
                         fs::create_dir(&store).unwrap();
                         let command = command(&plan, root.path());
-                        let first = shell.map_or(super::super::LAUNCHER, |shell| shell[0]);
+                        let first = shell.map_or(super::super::launcher_path(), |shell| shell[0]);
                         assert_eq!(command.get_program(), first);
                         // A view needs a shell. A host may refuse one anyway, but
                         // then with every shell.

@@ -12,7 +12,7 @@ pub(super) fn evaluate(
     package: &str,
     recursive: bool,
 ) -> io::Result<Vec<u8>> {
-    let mut command = Command::new("/usr/bin/bwrap");
+    let mut command = Command::new(jdix_core::host_program::BUBBLEWRAP.path());
     command.args(["--die-with-parent", "--unshare-all", "--new-session"]);
     for dir in ["/usr", "/bin", "/lib", "/lib64"] {
         command.args(["--ro-bind-try", dir, dir]);
