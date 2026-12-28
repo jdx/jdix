@@ -3,8 +3,8 @@ use super::{
     signed_cache, writable,
 };
 use jdix_lib::nix::nixpkgs::{
-    LargeSource, SelectError, ToolError, ToolRecord, select, select_library, select_tool,
-    select_tool_explained, select_tool_locked,
+    LargeSource, SelectError, Suggestions, ToolError, ToolRecord, select, select_library,
+    select_tool, select_tool_explained, select_tool_locked, select_tool_suggesting,
 };
 use jdix_lib::nix::{Client, InstallError};
 use sha2::{Digest, Sha256};
@@ -146,6 +146,30 @@ fn a_package_without_a_version_has_the_one_in_its_name() {
     }
     let error = select_tool_explained(&source, SYSTEM, "broken").unwrap_err();
     assert!(matches!(error, ToolError::Refused(_)), "{error}");
+}
+
+#[test]
+fn a_wrong_name_gets_a_suggestion() {
+    let module = r#"{ system, ... }:
+      let tool = derivation { name = "a-1"; inherit system; builder = "/never-run"; };
+      in { hello = tool; ripgrep = throw "not evaluated"; sets.numpy = tool; }"#;
+    let nar = archive(module);
+    let source = source(&nar);
+    let suggestions = Suggestions::default();
+    for (attr, expected) in [
+        ("helllo", Some("did you mean hello?")),
+        ("ripgerp", Some("did you mean ripgrep?")),
+        // Only the part that is wrong.
+        ("sets.nunpy", Some("did you mean numpy?")),
+        ("unrelated", None),
+    ] {
+        let error = select_tool_suggesting(&source, SYSTEM, attr, &suggestions).unwrap_err();
+        // The error is the one without suggestions.
+        let plain = select_tool_explained(&source, SYSTEM, attr).unwrap_err();
+        assert_eq!(error.to_string(), plain.to_string());
+        let found = suggestions.find(&error.to_string());
+        assert_eq!(found.map(|found| found.to_string()).as_deref(), expected);
+    }
 }
 
 #[test]

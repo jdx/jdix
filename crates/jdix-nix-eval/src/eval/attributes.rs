@@ -83,13 +83,17 @@ impl<'a> Eval<'a> {
         depth: usize,
     ) -> Result<Head<'a>> {
         let name = name.as_ref();
-        self.try_select(&set, name, depth)?
-            .ok_or_else(|| match set {
-                Head::Set(_) | Head::Builtins | Head::FlakeSelf(_) | Head::Raw(..) => {
-                    Error::Missing(String::from_utf8_lossy(name).into_owned())
-                }
-                _ => Error::Type("attribute set"),
-            })
+        if let Some(value) = self.try_select(&set, name, depth)? {
+            return Ok(value);
+        }
+        #[cfg(feature = "verified-sources")]
+        self.missed(&set);
+        Err(match set {
+            Head::Set(_) | Head::Builtins | Head::FlakeSelf(_) | Head::Raw(..) => {
+                Error::Missing(String::from_utf8_lossy(name).into_owned())
+            }
+            _ => Error::Type("attribute set"),
+        })
     }
 
     // Only failure to traverse the path permits a fallback. Forcing an existing

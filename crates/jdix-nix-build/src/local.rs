@@ -3,6 +3,7 @@ use crate::sources::{Accepted, SourceNar};
 use crate::{BuildError, ClosureProfile, FetchedSources, Installable, ResolvedInstallable};
 use jdix_nix_eval::locked_inputs::SeparateInputs;
 use jdix_nix_eval::verified::{FlakeClosure, LocalGitRevision, SourceOptions};
+use jdix_nix_eval::{Suggestion, Suggestions};
 use jdix_store::source::{
     LargeSource, PinnedArchive, SourceReads, SourceSnapshot, SourceTrace, Spool,
 };
@@ -36,6 +37,8 @@ pub struct LocalFlake {
     // See [Self::accept_separate_inputs]. Clones share the list, and nothing is removed
     // from it, so an evaluation never hides what another one accepted.
     separate: Option<Arc<SeparateInputs>>,
+    // Clones share it, as they share the names in the flake.
+    suggestions: Arc<Suggestions>,
     flake_dir: String,
     git: Option<LocalGitRevision>,
     last_modified: Option<u64>,
@@ -159,6 +162,7 @@ impl LocalFlake {
             lock_override: false,
             accept_replaced: false,
             separate: None,
+            suggestions: Arc::default(),
             flake_dir: flake_dir.to_owned(),
             git: None,
             last_modified: None,
@@ -281,10 +285,20 @@ impl LocalFlake {
         separate.map_or_else(Vec::new, |separate| separate.list())
     }
 
+    /// What to say about a name that isn't there, such as `did you mean hello?`, if that
+    /// is why an evaluation of this snapshot failed with `error`. It is one line without control
+    /// characters, and the message of `error` doesn't have it. Only names that the
+    /// evaluation had already seen are compared, so this neither evaluates nor fetches
+    /// anything.
+    pub fn suggestion(&self, error: &BuildError) -> Option<Suggestion> {
+        self.suggestions.find(&error.to_string())
+    }
+
     fn accepted(&self) -> Accepted<'_> {
         Accepted {
             replaced: self.accept_replaced,
             separate: self.separate.as_deref(),
+            suggestions: Some(&self.suggestions),
         }
     }
 

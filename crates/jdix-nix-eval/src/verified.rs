@@ -665,6 +665,7 @@ fn run_locked(
         unavailable,
         accept_replaced,
         separate,
+        suggestions,
     } = inputs;
     let graph = locked_inputs::resolve_without(lock, unavailable).map_err(invalid)?;
     let withheld = locked_inputs::withheld(lock, unavailable).map_err(invalid)?;
@@ -828,6 +829,7 @@ fn run_locked(
             fetcher: options.fetcher,
             realize: realize.as_ref().map(|realize| realize as Realize<'_>),
             environment: options.environment,
+            suggestions,
         };
         let (installable, plan_imports) = match job {
             Job::Closure {

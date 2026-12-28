@@ -1,5 +1,6 @@
 use super::{
-    Client, InstallError, LargeSource, Output, Program, Record, Report, SelectError, evaluate,
+    Client, InstallError, LargeSource, Output, Program, Record, Report, SelectError, Suggestions,
+    evaluate,
 };
 use crate::nix::invalid;
 use serde::{Deserialize, Serialize};
@@ -104,7 +105,42 @@ pub fn select_tool_explained(
     system: &str,
     attr: &str,
 ) -> Result<Tool, ToolError> {
-    let (output, program) = evaluate(source, system, attr, None)?;
+    select(source, system, attr, None)
+}
+
+/// Like [select_tool_explained]. If nixpkgs has no package `attr`, this also adds what to
+/// say about that to `suggestions`. Get it with [Suggestions::find] and the text of the
+/// error. It has up to three names like the missing one, which is a part of `attr` between dots.
+/// None of them is evaluated, so one can be a package that nixpkgs refuses.
+///
+/// ```no_run
+/// use jdix_lib::nix::nixpkgs::{LargeSource, Suggestions, select_tool_suggesting};
+/// # fn example(source: &LargeSource<'_>) {
+/// let suggestions = Suggestions::default();
+/// if let Err(err) = select_tool_suggesting(source, "x86_64-linux", "helllo", &suggestions) {
+///     eprintln!("{err}");
+///     if let Some(suggestion) = suggestions.find(&err.to_string()) {
+///         eprintln!("{suggestion}"); // did you mean hello?
+///     }
+/// }
+/// # }
+/// ```
+pub fn select_tool_suggesting(
+    source: &LargeSource<'_>,
+    system: &str,
+    attr: &str,
+    suggestions: &Suggestions,
+) -> Result<Tool, ToolError> {
+    select(source, system, attr, Some(suggestions))
+}
+
+fn select(
+    source: &LargeSource<'_>,
+    system: &str,
+    attr: &str,
+    suggestions: Option<&Suggestions>,
+) -> Result<Tool, ToolError> {
+    let (output, program) = evaluate(source, system, attr, None, suggestions)?;
     let Program {
         name: main_program,
         declared,

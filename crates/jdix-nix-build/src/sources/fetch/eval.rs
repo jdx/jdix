@@ -1,6 +1,7 @@
 //! Evaluate using a single verified index for each distinct input.
 use super::{FetchedSources, evaluation_text};
 use crate::{BuildError, Installable, ResolvedInstallable};
+use jdix_nix_eval::Suggestions;
 use jdix_nix_eval::locked_inputs::SeparateInputs;
 use jdix_nix_eval::verified::{self, AvailableInputs, FlakeClosure, SourceOptions};
 use jdix_store::source::LargeSource;
@@ -12,6 +13,8 @@ use std::collections::{BTreeMap, btree_map::Entry};
 pub(crate) struct Accepted<'a> {
     pub replaced: bool,
     pub separate: Option<&'a SeparateInputs>,
+    /// Where to add what to say about a name that isn't there.
+    pub suggestions: Option<&'a Suggestions>,
 }
 
 impl FetchedSources {
@@ -113,7 +116,8 @@ impl FetchedSources {
                 root_dir,
                 AvailableInputs::new(sources, &self.unavailable)
                     .accept_replaced(accepted.replaced)
-                    .accept_separate(accepted.separate),
+                    .accept_separate(accepted.separate)
+                    .suggest(accepted.suggestions),
                 system,
                 installable,
                 options,
@@ -138,7 +142,8 @@ impl FetchedSources {
                 root_dir,
                 AvailableInputs::new(sources, &self.unavailable)
                     .accept_replaced(accepted.replaced)
-                    .accept_separate(accepted.separate),
+                    .accept_separate(accepted.separate)
+                    .suggest(accepted.suggestions),
                 system,
                 request,
                 options,

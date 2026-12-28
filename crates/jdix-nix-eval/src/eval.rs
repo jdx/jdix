@@ -36,6 +36,8 @@ mod position;
 mod print;
 mod replace;
 mod sets;
+#[cfg(feature = "verified-sources")]
+mod similar;
 mod split;
 mod strings;
 mod toml;
@@ -261,6 +263,9 @@ struct Eval<'a> {
     // The innermost binding with a known position whose evaluation failed.
     // Cleared again when tryEval or a fallback catches the error.
     error_at: Option<crate::parse::Position>,
+    /// For an error about a name that isn't there. Nothing catches that one.
+    #[cfg(feature = "verified-sources")]
+    miss: Option<similar::Miss<'a>>,
 }
 
 const GLOBAL_FETCHERS: [&str; 4] = ["fetchGit", "fetchTarball", "fetchTree", "fetchMercurial"];
@@ -312,7 +317,7 @@ pub(crate) fn archive<'a>(
     target: crate::CompatibilityTarget,
     limits: &crate::archive::Limits,
 ) -> Result<Value> {
-    archive_with_derivations(expr, bundle, target, limits).map(|found| found.value)
+    archive_with_derivations(expr, bundle, target, limits, None).map(|found| found.value)
 }
 
 /// Like [archive], and return the derivations that the value names.
@@ -322,10 +327,13 @@ pub(crate) fn archive_with_derivations<'a>(
     bundle: &'a Bundle<'a>,
     target: crate::CompatibilityTarget,
     limits: &crate::archive::Limits,
+    suggestions: Option<&crate::Suggestions>,
 ) -> Result<crate::ArchiveEvaluation> {
     let (mut eval, globals) = Eval::new_archive(expr, bundle, target, limits)?;
-    let head = eval.evaluate(expr, &globals, 0)?;
-    let value = eval.materialize(head, &mut Vec::new())?;
+    let value = eval
+        .evaluate(expr, &globals, 0)
+        .and_then(|head| eval.materialize(head, &mut Vec::new()))
+        .inspect_err(|error| eval.suggest(error, suggestions))?;
     let derivations = eval.identities.named_in(&value);
     Ok(crate::ArchiveEvaluation { value, derivations })
 }
@@ -462,6 +470,8 @@ impl<'a> Eval<'a> {
             catching: 0,
             unwind: Vec::new(),
             error_at: None,
+            #[cfg(feature = "verified-sources")]
+            miss: None,
         };
         let numeric = |op| Thunk::Done(Head::Primitive(Primitive::Numeric(op, None)));
         let bitwise = |op| Thunk::Done(Head::Primitive(Primitive::Bitwise(op, None)));

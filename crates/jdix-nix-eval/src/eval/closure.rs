@@ -77,6 +77,7 @@ pub(crate) struct Inputs<'s, 'a> {
     pub fetcher: Option<&'a dyn crate::verified::LockedFetcher>,
     pub realize: Option<crate::verified::Realize<'a>>,
     pub environment: Option<&'a BTreeMap<String, String>>,
+    pub suggestions: Option<&'s crate::Suggestions>,
 }
 
 pub(crate) enum Selection {
@@ -108,6 +109,7 @@ pub(crate) fn evaluate<'a>(
     match eval.locked_package(&inputs, system, installable) {
         Ok(found) => Ok(Selection::Ready(found)),
         Err(error) => {
+            eval.suggest(&error, inputs.suggestions);
             let reason = eval.located(error);
             let Error::UnrealizedOutput { drv_path, output } = reason.root() else {
                 return Err(reason);
@@ -158,7 +160,10 @@ pub(crate) fn print<'a>(
         request.apply,
         request.output,
     )
-    .map_err(|error| eval.located(error))
+    .map_err(|error| {
+        eval.suggest(&error, inputs.suggestions);
+        eval.located(error)
+    })
 }
 
 // Move a value out of the evaluator's state, or copy it if evaluation goes on.
@@ -182,7 +187,8 @@ impl<'a> Eval<'a> {
         installable: Installable<'_>,
     ) -> Result<Evaluated> {
         let flake = self.locked_root(inputs)?;
-        let (attribute, value) = self.installable(flake, system, installable)?;
+        let (attribute, value) =
+            self.installable(flake, system, installable, inputs.suggestions)?;
         if matches!(installable, Installable::App(_)) {
             let (drv_path, program, output) = self.app(&attribute, value)?;
             return self.closure(attribute, drv_path, (Some(output), Some(program)), false);
@@ -246,9 +252,12 @@ impl<'a> Eval<'a> {
             Attribute::Outputs => (None, outputs),
             Attribute::Fragment(fragment) => {
                 let candidates = selector::candidates(system, Installable::Package(fragment))?;
-                let (path, value) = self
-                    .search(outputs, &candidates)?
-                    .ok_or(Error::MissingAttribute(candidates))?;
+                let Some((path, value)) = self.search(outputs.clone(), &candidates)? else {
+                    let error = Error::MissingAttribute(candidates);
+                    let named = (system, Some(fragment));
+                    self.suggest_attribute(&error, &outputs, named, inputs.suggestions);
+                    return Err(error);
+                };
                 (Some(path), value)
             }
         };

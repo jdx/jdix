@@ -471,6 +471,12 @@ every path it tried, for example:
 error: flake 'git+file:///work/fx' does not provide attribute 'packages.x86_64-linux.nope', 'legacyPackages.x86_64-linux.nope' or 'nope'
 ```
 
+One more line follows if the flake has something like it. It names up to three similar
+attributes (`did you mean hello?`), or the systems that do have it (`hello exists only for
+aarch64-darwin`). An error about a name in the flake's own code can have that line too.
+jdix compares only the names that evaluation had already found, so this evaluates and
+fetches nothing.
+
 The flake URL in that message is the resolved URL, not what the user typed.
 
 ## Nix shim commands

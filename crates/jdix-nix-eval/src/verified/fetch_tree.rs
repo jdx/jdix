@@ -161,6 +161,9 @@ pub struct AvailableInputs<'a> {
     /// the user the list, also if the evaluation fails. With `None`, it is an error. It is
     /// always one in the lock of a flake that `builtins.getFlake` loads.
     pub separate: Option<&'a crate::locked_inputs::SeparateInputs>,
+    /// Where to add what to say if evaluation stops at a name that isn't there. `None`
+    /// looks for nothing.
+    pub suggestions: Option<&'a crate::Suggestions>,
 }
 
 impl<'a> AvailableInputs<'a> {
@@ -173,6 +176,7 @@ impl<'a> AvailableInputs<'a> {
             unavailable,
             accept_replaced: false,
             separate: None,
+            suggestions: None,
         }
     }
 
@@ -190,6 +194,13 @@ impl<'a> AvailableInputs<'a> {
         found: Option<&'a crate::locked_inputs::SeparateInputs>,
     ) -> Self {
         self.separate = found;
+        self
+    }
+
+    /// Set [Self::suggestions].
+    #[must_use]
+    pub fn suggest(mut self, suggestions: Option<&'a crate::Suggestions>) -> Self {
+        self.suggestions = suggestions;
         self
     }
 }

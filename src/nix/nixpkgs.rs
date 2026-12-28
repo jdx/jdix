@@ -30,11 +30,13 @@ mod tool;
 
 pub use tool::{
     Tool, ToolError, ToolRecord, select_tool, select_tool_explained, select_tool_locked,
+    select_tool_suggesting,
 };
 
 use super::{Client, InstallError, Object, Report};
 use crate::group;
 use jdix_nix_eval::{ArchiveProfile, CompatibilityTarget, Value};
+pub use jdix_nix_eval::{Suggestion, Suggestions};
 pub use jdix_store::source::LargeSource;
 use serde::{Deserialize, Serialize};
 use std::io::{self, Read};
@@ -84,7 +86,7 @@ pub fn select(
     attr: &str,
     output: &str,
 ) -> Result<Output, SelectError> {
-    Ok(evaluate(source, system, attr, Some(output))?.0)
+    Ok(evaluate(source, system, attr, Some(output), None)?.0)
 }
 
 /// Select a library in discovery order from one evaluation. Require `out`
@@ -96,7 +98,7 @@ pub fn select_library(
     system: &str,
     attr: &str,
 ) -> Result<Vec<Output>, SelectError> {
-    Ok(evaluate_outputs(source, system, attr, Request::Library)?.0)
+    Ok(evaluate_outputs(source, system, attr, Request::Library, None)?.0)
 }
 
 /// Re-evaluate the library independently of the lock. Require the exact
@@ -132,9 +134,10 @@ fn evaluate(
     system: &str,
     attr: &str,
     requested: Option<&str>,
+    suggestions: Option<&Suggestions>,
 ) -> Result<(Output, Option<Program>), ToolError> {
     let request = requested.map_or(Request::Tool, Request::Named);
-    let (outputs, program) = evaluate_outputs(source, system, attr, request)?;
+    let (outputs, program) = evaluate_outputs(source, system, attr, request, suggestions)?;
     let [output] = outputs
         .try_into()
         .map_err(|_| ToolError::Invalid("it has several outputs"))?;
@@ -146,6 +149,7 @@ fn evaluate_outputs(
     system: &str,
     attr: &str,
     request: Request<'_>,
+    suggestions: Option<&Suggestions>,
 ) -> Result<(Vec<Output>, Option<Program>), ToolError> {
     // Interpolate only bounded literal components, always double quoted.
     // In particular, no escapes, quotes or Nix interpolation markers.
@@ -216,10 +220,11 @@ fn evaluate_outputs(
           (if matches then {program} else null)
         ]"#
     );
-    let found = CompatibilityTarget::Nix2_36.evaluate_archive_with_derivations(
+    let found = CompatibilityTarget::Nix2_36.evaluate_archive_suggesting(
         &expr,
         source,
         ArchiveProfile::NixpkgsSelection,
+        suggestions,
     )?;
     let invalid = |reason| Err(ToolError::Invalid(reason));
     let Value::List(fields) = &found.value else {
