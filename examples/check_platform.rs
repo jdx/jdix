@@ -178,6 +178,10 @@ mod native {
                     header.starts_with(b"\x7fELF\x02\x01")
                         && matches!(header[16..20], [2 | 3, 0, 62, 0]) // ET_EXEC or ET_DYN, EM_X86_64
                 }
+                "aarch64-linux" => {
+                    header.starts_with(b"\x7fELF\x02\x01")
+                        && matches!(header[16..20], [2 | 3, 0, 183, 0]) // ET_EXEC or ET_DYN, EM_AARCH64
+                }
                 "aarch64-darwin" => {
                     header.starts_with(b"\xcf\xfa\xed\xfe\x0c\0\0\x01")
                         && header[12..16] == 2_u32.to_le_bytes() // MH_EXECUTE
@@ -286,9 +290,9 @@ mod native {
         let found = mentions(&mut file, prefix)?;
         // An executable that mentions no store path needs no relocation and
         // loads nothing from its closure. On Linux it must also be static.
-        let self_contained = !found.prefix
-            && !found.store
-            && (row.system != "x86_64-linux" || !has_interpreter(&mut file)?);
+        let is_linux = matches!(row.system.as_str(), "x86_64-linux" | "aarch64-linux");
+        let self_contained =
+            !found.prefix && !found.store && (!is_linux || !has_interpreter(&mut file)?);
         if !found.prefix && !self_contained {
             return Err(
                 format!("expected relocated native executable at {}", bin.display()).into(),
@@ -614,6 +618,7 @@ mod native {
     pub fn check() -> Result<()> {
         let system = match (env::consts::OS, env::consts::ARCH) {
             ("linux", "x86_64") => "x86_64-linux",
+            ("linux", "aarch64") => "aarch64-linux",
             ("macos", "aarch64") => "aarch64-darwin",
             _ => return Err("unsupported catalog check platform".into()),
         };
@@ -1156,8 +1161,12 @@ mod native {
             elf[..6].copy_from_slice(b"\x7fELF\x02\x01");
             elf[16..].copy_from_slice(&[3, 0, 62, 0]);
             assert!(executable("x86_64-linux", &elf));
+            assert!(!executable("aarch64-linux", &elf));
             elf[18] = 183; // EM_AARCH64
             assert!(!executable("x86_64-linux", &elf));
+            assert!(executable("aarch64-linux", &elf));
+            elf[16] = 1; // ET_REL
+            assert!(!executable("aarch64-linux", &elf));
 
             let mut macho = [0; 20];
             macho[..8].copy_from_slice(b"\xcf\xfa\xed\xfe\x0c\0\0\x01");

@@ -124,7 +124,7 @@ jobs:
         with:
           persist-credentials: false
       - run: /usr/bin/python3 -c 'import cryptography' || sudo apt-get install -y python3-cryptography
-      - name: Select new tools that passed on both platforms
+      - name: Select new tools that passed on all platforms
         id: select
         env:
           GH_TOKEN: ${{ github.token }}
@@ -216,7 +216,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [ubuntu-latest, xcode-27]
+        runner: [ubuntu-latest, ubuntu-26.04-arm, xcode-27]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     permissions:
@@ -316,7 +316,7 @@ jobs:
             [$jobs[0].jobs[] | select(.name == "recheck" or (.name | startswith("reinstall (")))] as $own
             | [$final[0].check_runs[]
                | select(.app.id == 805657 and .name == "final" and .head_sha == env.HEAD)] as $build
-            | if ($own | length) == 3 and ($build | length) == 1
+            | if ($own | length) == 4 and ($build | length) == 1
                  and all(($own + $build)[]; .conclusion == "success")
               then [($own + $build)[].completed_at | fromdate] | min else 0 end')
           fresh() { (($(date +%s) < oldest + 3600)) || stay "a check is missing or over an hour old"; }

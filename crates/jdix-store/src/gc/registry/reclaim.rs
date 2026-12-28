@@ -122,8 +122,11 @@ impl Registry {
     /// and their dependencies are deferred. Signed proofs survive reclamation.
     ///
     /// Require a private store with persistent inode numbers across restarts
-    /// for the store directory and all its contents. Do not enable reclamation
-    /// on an overlay or other filesystem without that guarantee. Also require
+    /// for the store directory and all its contents (such as ext4, XFS, Btrfs,
+    /// ZFS, or APFS; ephemeral `tmpfs` also satisfies this within its mount
+    /// lifetime because no state survives a reboot). Do not rely on
+    /// cross-restart reclamation recovery on an overlay or other filesystem
+    /// without that guarantee; see [crate::gc::filesystem_support]. Also require
     /// trusted registry and parents, a trustworthy clock, and participation
     /// by *all* writers and consumers.
     /// Readers must register before lookup, recheck presence and hold leases

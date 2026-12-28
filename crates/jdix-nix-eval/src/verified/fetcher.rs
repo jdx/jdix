@@ -65,6 +65,46 @@ pub enum LockedFetch {
 }
 
 impl LockedFetch {
+    /// Construct a [LockedFetch::Git] with `nar_hash` unset and `submodules`
+    /// set to `false`.
+    #[must_use]
+    pub fn git(url: impl Into<String>, rev: impl Into<String>) -> Self {
+        Self::Git {
+            url: url.into(),
+            rev: rev.into(),
+            nar_hash: None,
+            submodules: false,
+        }
+    }
+
+    /// Set `nar_hash` on [LockedFetch::Git] or [LockedFetch::GitHub]. Has no
+    /// effect on other variants.
+    #[must_use]
+    pub fn with_nar_hash(mut self, nar_hash: Option<String>) -> Self {
+        match &mut self {
+            Self::Git {
+                nar_hash: field, ..
+            }
+            | Self::GitHub {
+                nar_hash: field, ..
+            } => *field = nar_hash,
+            _ => {}
+        }
+        self
+    }
+
+    /// Set `submodules` on [LockedFetch::Git]. Has no effect on other variants.
+    #[must_use]
+    pub fn with_submodules(mut self, submodules: bool) -> Self {
+        if let Self::Git {
+            submodules: field, ..
+        } = &mut self
+        {
+            *field = submodules;
+        }
+        self
+    }
+
     /// The SHA-256 SRI NAR hash the expression pinned, if any.
     pub fn nar_hash(&self) -> Option<&str> {
         match self {

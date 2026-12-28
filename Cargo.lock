@@ -2026,6 +2026,7 @@ dependencies = [
  "gix",
  "hex",
  "jdix-core",
+ "jdix-env",
  "jdix-flake",
  "jdix-nix-build",
  "jdix-nix-eval",
@@ -2130,6 +2131,7 @@ name = "jdix-env"
 version = "1.9.0"
 dependencies = [
  "jdix-core",
+ "sha2",
  "tempfile",
 ]
 
