@@ -45,7 +45,10 @@ pub(super) fn link(input: &Path, depth: usize, paths: &Paths, source: &str) -> O
     if depth != Path::new(ROOT).components().count() || !input.ends_with(ROOT) {
         return None;
     }
-    if paths.renames_store() || !compiled(input, source) {
+    let object = input
+        .ancestors()
+        .nth(Path::new(ROOT).components().count())?;
+    if paths.renames_store() || !compiled(object, source) {
         return None;
     }
     let local = paths.by_source.get(source)?;
@@ -69,10 +72,18 @@ pub(super) fn link(input: &Path, depth: usize, paths: &Paths, source: &str) -> O
     })
 }
 
-/// Whether the directory `root` has compiled files for the object `source`.
-fn compiled(root: &Path, source: &str) -> bool {
-    let below = root.join(&source[1..]);
-    below.symlink_metadata().is_ok_and(|meta| meta.is_dir())
+/// Whether the tree `object` has compiled files for the object `source`, all in
+/// directories of its own.
+///
+/// A link on the way could lead to another object. Whether that is found depends on where
+/// the inputs are, and a copy has to be the same for all of those places.
+fn compiled(object: &Path, source: &str) -> bool {
+    let mut path = object.to_owned();
+    let below = Path::new(ROOT).join(&source[1..]);
+    below.components().all(|part| {
+        path.push(part);
+        path.symlink_metadata().is_ok_and(|meta| meta.is_dir())
+    })
 }
 
 impl Link {
@@ -126,7 +137,7 @@ impl Link {
 /// their own by path and time, and a local name that is not from a digest can stand
 /// for another object later.
 pub(crate) fn set_times(object: &Path, source: &str) -> io::Result<()> {
-    match compiled(&object.join(ROOT), source) {
+    match compiled(object, source) {
         true => set_store_times(object),
         false => Ok(()),
     }

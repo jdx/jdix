@@ -179,6 +179,161 @@ fn other_directories_get_no_link() {
     }
 }
 
+/// The modification time of a file that every copy writes, as its text changes.
+fn written_time(copy: &Path) -> i64 {
+    copy.join("etc/racket/config.rktd")
+        .metadata()
+        .unwrap()
+        .mtime()
+}
+
+fn allow_writes(dir: &Path) {
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// A directory on the way to the compiled files can be a link to another object. That
+/// one is found or not depending on where the inputs are, which must not matter.
+#[test]
+fn a_link_on_the_way_to_the_compiled_files_counts_as_none() {
+    let racket = racket();
+    let other = StoreObject {
+        store_path: format!("/nix/store/{}-other", "s".repeat(32)),
+        nar_hash: racket.nar_hash.clone(),
+    };
+    let objects = [racket, other];
+    let [name, other_name] =
+        (objects.each_ref()).map(|object| object.store_path.strip_prefix("/nix/store/").unwrap());
+    let way: Vec<_> = (ROOT.split('/')).chain(["nix", "store", name]).collect();
+    for (at, absolute) in (0..way.len()).flat_map(|at| [(at, false), (at, true)]) {
+        let store = match absolute {
+            true => "/nix/store/".to_owned(),
+            false => "../".repeat(at + 1),
+        };
+        let fill = |root: &Path, other: &Path| {
+            let dir = root.join(way[..at].join("/"));
+            fs::create_dir_all(&dir).unwrap();
+            symlink(format!("{store}{other_name}/there"), dir.join(way[at])).unwrap();
+            let config = root.join("etc/racket/config.rktd");
+            fs::create_dir_all(config.parent().unwrap()).unwrap();
+            fs::write(config, format!("/nix/store/{name}\n")).unwrap();
+            let there = other.join("there").join(way[at + 1..].join("/"));
+            fs::create_dir_all(&there).unwrap();
+            fs::write(there.join("main_rkt.zo"), "zo\n").unwrap();
+            stored(root);
+            stored(other);
+        };
+        let prefix = private();
+        let check = |report: &Report| {
+            report.verify_at(prefix.path()).unwrap();
+            let copy = &report.objects[0].path;
+            assert_ne!(written_time(copy), 1, "{at} {absolute}");
+            let entries = |dir: &str| copy.join(dir).read_dir().unwrap().count();
+            assert_eq!(entries(&way[..at].join("/")), if at == 0 { 2 } else { 1 });
+        };
+
+        // Both in one folder, as in a store.
+        let together = private();
+        let [root, there] = objects.each_ref().map(|o| input(together.path(), o));
+        fill(&root, &there);
+        let first = relocate(together.path(), prefix.path(), prefix.path(), &objects).unwrap();
+        check(&first);
+
+        // Each in a folder of its own.
+        let apart = private();
+        let trees = [("a", &objects[0]), ("b", &objects[1])]
+            .map(|(dir, object)| (object.clone(), input(&apart.path().join(dir), object)));
+        fill(&trees[0].1, &trees[1].1);
+        assert_eq!(
+            crate::verify_relocated_trees(&trees, prefix.path()).unwrap(),
+            first
+        );
+        for object in &first.objects {
+            crate::remove_tree(&object.path).unwrap();
+        }
+        let second = relocate_trees(&trees, prefix.path(), prefix.path()).unwrap();
+        check(&second);
+        assert_eq!(second, first, "{at} {absolute}");
+        assert_eq!(
+            crate::verify_relocated(together.path(), prefix.path(), &objects).unwrap(),
+            first
+        );
+    }
+}
+
+#[test]
+fn another_file_beside_the_link_is_a_difference() {
+    let (source, root) = extracted(&racket());
+    let trees = [(racket(), root)];
+    let prefix = private();
+    let report = relocated(prefix.path(), source.path());
+    let copy = &report.objects[0].path;
+    let added = copy.strip_prefix("/").unwrap();
+    // Every directory that the copy has only for the link.
+    let dirs: Vec<_> = added.ancestors().skip(1).collect();
+    assert!(dirs.len() > 2);
+    for dir in dirs.iter().filter(|dir| !dir.as_os_str().is_empty()) {
+        let dir = copy.join(ROOT).join(dir);
+        allow_writes(&dir);
+        fs::write(dir.join("extra"), "").unwrap();
+        fs::set_permissions(dir.join("extra"), fs::Permissions::from_mode(0o444)).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).unwrap();
+        assert!(report.verify_at(prefix.path()).is_err());
+        assert!(crate::verify_relocated_trees(&trees, prefix.path()).is_err());
+
+        allow_writes(&dir);
+        fs::remove_file(dir.join("extra")).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).unwrap();
+        report.verify_at(prefix.path()).unwrap();
+        assert_eq!(
+            crate::verify_relocated_trees(&trees, prefix.path()).unwrap(),
+            report
+        );
+    }
+}
+
+/// Only the folder at the top of the object is the one that Racket's settings name.
+#[test]
+fn a_deeper_folder_of_that_name_gets_no_link() {
+    let object = racket();
+    let source = private();
+    let below = format!("share/{ROOT}");
+    let root = input(source.path(), &object).join(&below);
+    fs::create_dir_all(root.join(&object.store_path[1..])).unwrap();
+    let prefix = private();
+    let copy = relocated(prefix.path(), source.path()).objects[0]
+        .path
+        .join(below);
+    assert_eq!(copy.read_dir().unwrap().count(), 1);
+}
+
+/// A hard link shares its time with the input, which must not change.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_time_of_a_hard_linked_input_stays() {
+    let object = racket();
+    let (source, root) = extracted(&object);
+    let file = root.join("share/racket/collects/demo/same.rkt");
+    let other = UNIX_EPOCH + Duration::from_secs(5);
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+    fs::File::open(&file).unwrap().set_modified(other).unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o444)).unwrap();
+    let prefix = private();
+    crate::tree::CLONES.set(0);
+    crate::tree::LINKS.set(0);
+    let report = crate::relocate_linked(
+        source.path(),
+        prefix.path(),
+        prefix.path(),
+        std::slice::from_ref(&object),
+        &[&object.store_path],
+    )
+    .unwrap();
+    // A filesystem that clones never needs a link.
+    assert!(crate::tree::CLONES.get() + crate::tree::LINKS.get() > 0);
+    assert_eq!(file.metadata().unwrap().modified().unwrap(), other);
+    assert_eq!(written_time(&report.objects[0].path), 1);
+}
+
 #[test]
 fn an_entry_with_the_name_of_the_link_stays() {
     let (source, root) = extracted(&racket());
@@ -198,7 +353,7 @@ fn an_entry_with_the_name_of_the_link_stays() {
 
 // Every name stays the same in a store for a build.
 #[test]
-fn a_renamed_store_gets_no_link() {
+fn a_renamed_store_gets_no_link_and_no_times() {
     let (_source, root) = extracted(&racket());
     let store = store::store_dir();
     let report = crate::relocate_store(&[(racket(), root)], store.path()).unwrap();
@@ -206,4 +361,5 @@ fn a_renamed_store_gets_no_link() {
         .path()
         .join(report.objects[0].path.file_name().unwrap());
     assert_eq!(copy.join(ROOT).read_dir().unwrap().count(), 1);
+    assert_ne!(written_time(&copy), 1);
 }

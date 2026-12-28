@@ -451,6 +451,9 @@ pub fn relocate(
 /// linked. Files relocation changed, signed images and anything on another
 /// filesystem are written. Only the objects named in `linkable`, by store
 /// path, are linked. Other platforms copy as [relocate] does.
+///
+/// Pass inputs whose files have the modification time 1, as in a Nix store: a linked file
+/// keeps the time of its input, also where a copy would get that of the store.
 pub fn relocate_linked(
     extracted: &Path,
     output: &Path,
