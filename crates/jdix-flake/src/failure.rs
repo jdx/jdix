@@ -1,5 +1,5 @@
 //! Whether something failed that was checked, or it just couldn't be done.
-use crate::{Error, http, realise::InputError};
+use crate::{Error, realise::InputError};
 use jdix_core::unavailable::is_unavailable;
 use jdix_nix_build::BuildError;
 use std::fmt;
@@ -115,9 +115,8 @@ pub(crate) fn is_harmless_build(err: &BuildError) -> bool {
 /// Everything else, such as a wrong certificate, a refused login or an answer that ends
 /// early, is no outage.
 pub(crate) fn is_outage(err: &io::Error) -> bool {
-    let status = err.get_ref().and_then(|err| err.downcast_ref());
-    let busy = |status: &http::Status| matches!(status.0, 408 | 429 | 500..=599);
-    is_unavailable(err) || status.is_some_and(busy)
+    let busy = |code: u16| matches!(code, 408 | 429 | 500..=599);
+    is_unavailable(err) || crate::transport::status_code(err).is_some_and(busy)
 }
 
 /// Whether the caches could not be asked if they have a package. If one said that it does
@@ -144,7 +143,7 @@ pub(crate) fn is_harmless(err: &io::Error) -> bool {
         err.kind(),
         ErrorKind::StorageFull | ErrorKind::QuotaExceeded | ErrorKind::ReadOnlyFilesystem
     );
-    let status = err.get_ref().is_some_and(|err| err.is::<http::Status>());
+    let status = crate::transport::status_code(err).is_some();
     kind || status || is_unavailable(err)
 }
 
@@ -179,12 +178,19 @@ mod tests {
         let fetch = |source| fetch_key("a.narinfo", source);
         assert!(!fetch_key("nar/a.nar", ErrorKind::TimedOut.into()));
         for (status, outage) in [(401, false), (403, false), (429, true), (500, true)] {
-            assert_eq!(fetch(io::Error::other(http::Status(status))), outage);
+            assert_eq!(
+                fetch(io::Error::other(crate::transport::HttpStatus(status))),
+                outage
+            );
+            #[cfg(feature = "http")]
+            assert_eq!(fetch(io::Error::other(crate::http::Status(status))), outage);
         }
         assert!(!fetch(ErrorKind::UnexpectedEof.into()));
         assert!(!fetch(ErrorKind::StorageFull.into()));
         assert!(fetch(ErrorKind::TimedOut.into()));
-        assert!(fetch(io::Error::other(http::Status(503))));
+        assert!(fetch(io::Error::other(crate::transport::HttpStatus(503))));
+        #[cfg(feature = "http")]
+        assert!(fetch(io::Error::other(crate::http::Status(503))));
         assert!(!fetch(ErrorKind::InvalidData.into()));
         // Such as a wrong certificate.
         assert!(!fetch(io::Error::other("invalid peer certificate")));
@@ -208,7 +214,7 @@ mod tests {
         };
         for source in [
             || ErrorKind::TimedOut.into(),
-            || io::Error::other(http::Status(503)),
+            || io::Error::other(crate::transport::HttpStatus(503)),
             || jdix_core::unavailable::error(ErrorKind::Other, "offline"),
             || ErrorKind::StorageFull.into(),
         ] {

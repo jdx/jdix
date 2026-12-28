@@ -238,24 +238,29 @@ class Replay(unittest.TestCase):
         checkpoint, result = self.native_checkpoint()
         checkpoint.write_bytes(encode(dict(result=result, signed_jobs=["new." + self.system])))
         self.stack.enter_context(patch.object(native_plan, "approval_digest", return_value=self.approved_hash))
-        with self.assertRaisesRegex(ValueError, "both platforms"):
+        with self.assertRaisesRegex(ValueError, "all platforms"):
             native_plan.prepare(self.root, self.root / "single", 0, retry_job="new.both")
         with self.assertRaisesRegex(ValueError, "page zero"):
             native_plan.prepare(self.root, self.root / "bad-page", 1, retry_job="new.both")
         original = native_pages.eligible_pages
 
         def split(tree, manifest, selected):
-            _, linux, = sorted(original(tree, manifest, selected))
+            _, _, linux = sorted(original(tree, manifest, selected))
             row, = linux[2][0]
             apple = dict(row, resolution=dict(row["resolution"], system="aarch64-darwin"))
+            arm64 = dict(row, resolution=dict(row["resolution"], system="aarch64-linux"))
             other = dict(apple, resolution=dict(apple["resolution"], attr="first"))
             yield linux
+            yield "aarch64-linux", 1, [[arm64]], dict(pages=1, oversized=[])
             yield "aarch64-darwin", 2, [[other], [apple]], dict(pages=2, oversized=[])
 
         out = self.root / "paired"
         with patch.object(native_pages, "eligible_pages", split):
             matrix = native_plan.prepare(self.root, out, 0, retry_job="new.both")
-        self.assertEqual({w["system"]: w["page"] for w in matrix}, {self.system: 0, "aarch64-darwin": 1})
+        self.assertEqual({w["system"]: w["page"] for w in matrix},
+                         {self.system: 0, "aarch64-linux": 0, "aarch64-darwin": 1})
+        self.assertEqual({w["system"]: w["runner"] for w in matrix},
+                         {self.system: "ubuntu-latest", "aarch64-linux": "ubuntu-26.04-arm", "aarch64-darwin": "xcode-27"})
         for worker in matrix:
             work = json.loads((out / f"{worker['system']}-{worker['page']}.json").read_bytes())
             self.assertEqual(work["origin"], {"run": 123})

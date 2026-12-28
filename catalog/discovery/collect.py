@@ -39,7 +39,7 @@ PATHS = {
     RELEASE_HOST: re.compile(rf"/nixpkgs/{RELEASE.pattern}(?:/(?:{'|'.join(map(re.escape, RELEASE_FILES))}))?"),
 }
 MAX_JOBS = 20
-MAX_NARINFO = 128
+MAX_NARINFO = 192
 
 
 def update_observation(path, query):

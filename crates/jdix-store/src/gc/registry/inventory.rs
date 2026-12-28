@@ -42,6 +42,22 @@ fn read_record(path: &Path) -> io::Result<String> {
     Ok(read_private_record(path, HEADER + MAX_INFO)?.1)
 }
 
+fn check_live_local(registry: &Path, store: &Path, object: &Object) -> io::Result<()> {
+    let name = &object.store_path[metadata::PREFIX.len()..];
+    let meta = match store.join(name).symlink_metadata() {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    let Some(local) = super::local::current(registry, &object.store_path, &meta)? else {
+        return Ok(());
+    };
+    if identity(&local)? != identity(object)? {
+        return Err(invalid("conflicting local inventory metadata"));
+    }
+    Ok(())
+}
+
 // Return the directory of a matching proof so a durable claimant can
 // sync its name under the same lock before making the root permanent.
 pub(super) fn check_identity(registry: &Path, object: &Object) -> io::Result<Option<fs::File>> {
@@ -91,23 +107,44 @@ pub(super) fn has_record(registry: &Path, path: &str) -> io::Result<bool> {
 
 /// Remove the proof for `path` if it signs other contents than `nar`, the NAR
 /// size and hash of the local output published there, whose references it
-/// doesn't know. Returns whether a proof is left. The caller holds the
-/// registry's exclusive lock.
-pub(super) fn supersede(registry: &Path, path: &str, nar: (u64, &str)) -> io::Result<bool> {
+/// doesn't know. If a matching proof stays, every reference in `references`
+/// must already be covered by it, or this fails closed so GC cannot drop a
+/// dependency the caller relies on. Returns whether a proof is left. The
+/// caller holds the registry's exclusive lock.
+pub(super) fn supersede(
+    registry: &Path,
+    path: &str,
+    nar: (u64, &str),
+    references: &[String],
+) -> io::Result<bool> {
     let directory = registry.join(DIRECTORY);
     match recorded(&directory, path) {
         Ok(None) => return Ok(false),
-        Ok(Some(object)) if (object.nar_size, object.nar_hash.as_str()) == nar => return Ok(true),
+        Ok(Some(object)) if (object.nar_size, object.nar_hash.as_str()) == nar => {
+            if !references.iter().all(|r| object.references.contains(r)) {
+                return Err(invalid("conflicting signed inventory metadata"));
+            }
+            return Ok(true);
+        }
         Ok(Some(_)) => {}
         // GC refuses a damaged proof, which only a repair may replace.
         Err(e) if e.kind() == io::ErrorKind::InvalidData => return Ok(true),
         Err(e) => return Err(e),
     }
     // The journal of an interrupted removal may need the proof to finish.
-    // GC notices that the entry has other contents: see
-    // [Observation::superseded].
+    // GC notices that the entry has other contents (see [Observation::superseded]),
+    // which scans file contents for references, so if the caller also declared
+    // explicit references we cannot safely drop them while the old proof stays.
     match registry.join(super::reclaim::DIRECTORY).symlink_metadata() {
-        Ok(_) => return Ok(true),
+        Ok(_) => {
+            if !references.is_empty() {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "unfinished reclamation journal prevents recording local references over an existing signed proof",
+                ));
+            }
+            return Ok(true);
+        }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(e),
     }
@@ -415,7 +452,9 @@ impl<'a> Recorder<'a> {
         let objects = selection.iter().map(|item| &item.object);
         self.registry.check_objects(objects.clone())?;
         for object in objects {
-            has_proof(&self.directory, self.client, object)?;
+            if !has_proof(&self.directory, self.client, object)? {
+                check_live_local(&self.parent, &self.registry.store, object)?;
+            }
             super::links::recorded(&self.registry.store, object)?;
         }
         Ok(())
@@ -461,6 +500,10 @@ impl<'a> Recorder<'a> {
         if publication.is_none() {
             self.registry.check_objects([object])?;
         }
+        // A live recorded local output commits to its identity, including its
+        // references. Never overwrite its retention edges with a conflicting
+        // first signed proof.
+        check_live_local(&self.parent, &self.registry.store, object)?;
         // A link record is a commitment too. Both are written
         // under this registry lock, so neither can contradict
         // the other.
@@ -513,11 +556,12 @@ impl Registry {
     ) -> Result<Vec<Installed>, Error> {
         let infos = Infos::default();
         let mut recorder = Recorder::new(self, client, &infos);
+        let verbatim = crate::system::is_system_store(&self.store);
         let installed = client.install_roots(
             &[root],
             &self.store,
             |key| infos.keep(key, fetch(key)?),
-            false,
+            verbatim,
             |event| recorder.event(event),
         )?;
         recorder.finish()?;
@@ -533,10 +577,12 @@ impl Registry {
     ) -> Result<Vec<Installed>, Error> {
         let infos = Infos::default();
         let mut recorder = Recorder::new(self, client, &infos);
+        let verbatim = crate::system::is_system_store(&self.store);
         let installed = client.install_concurrent(
             root,
             &self.store,
             max_in_flight,
+            verbatim,
             |key| infos.keep(key, fetch(key)?),
             |event| recorder.event(event),
         )?;
