@@ -6,12 +6,16 @@ license.workspace = true
 repository.workspace = true
 description = "Flake orchestration for jdix: open, fetch, resolve, realise and dev shells"
 
+[features]
+default = ["http"]
+http = ["dep:jdix-http"]
+
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 base64 = "0.23"
 gix = { version = "0.91", default-features = false, features = ["sha1", "index", "excludes", "revision"] }
 hex = "0.4"
 jdix-core.workspace = true
-jdix-http = { version = "=1.9.0", path = "../jdix-http" }
+jdix-http = { version = "=1.9.0", path = "../jdix-http", optional = true }
 jdix-nix-build = { version = "=1.9.0", path = "../jdix-nix-build" }
 jdix-nix-eval = { version = "=1.9.0", path = "../jdix-nix-eval", features = ["verified-sources"] }
 jdix-relocate = { version = "=1.9.0", path = "../jdix-relocate" }
