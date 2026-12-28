@@ -399,10 +399,14 @@ impl Session {
 
     pub(crate) fn backend(&self) -> Backend {
         if let Some(transport) = &self.transport {
+            #[cfg(feature = "http")]
+            let (offline, connect_timeout) = (self.http.offline, self.http.connect_timeout);
+            #[cfg(not(feature = "http"))]
+            let (offline, connect_timeout) = (self.settings.offline, self.settings.connect_timeout);
             return Backend::Custom {
                 transport: Arc::clone(transport),
-                offline: self.settings.offline,
-                connect_timeout: self.settings.connect_timeout,
+                offline,
+                connect_timeout,
             };
         }
         #[cfg(feature = "http")]
@@ -5594,9 +5598,10 @@ mod tests {
         }
 
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().join("root");
+        let base = dir.path().canonicalize().unwrap();
+        let root = base.join("root");
         crate::fs::private_dir(&root).unwrap();
-        let mut settings = Settings::new(root, dir.path().join("cache"));
+        let mut settings = Settings::new(root, base.join("cache"));
         settings.substituters = vec!["https://cache.example".into()];
         settings.access_tokens = vec!["api.example=TOKEN123".into()];
         let transport = Arc::new(Scripted {
@@ -5670,5 +5675,77 @@ mod tests {
         assert!(matching_access_token(&tokens, "https://evil.example\\@api.example/x").is_none());
         assert!(matching_access_token(&tokens, "https://a@b@api.example/x").is_none());
         assert!(matching_access_token(&tokens, "https://evil.example\t@api.example/x").is_none());
+    }
+
+    #[test]
+    fn custom_transport_honors_post_construction_offline_and_connect_timeout() {
+        use crate::transport::{HttpRequest, HttpResponse};
+        use std::io::Cursor;
+
+        struct Recording {
+            timeouts: Mutex<Vec<Option<Duration>>>,
+        }
+
+        impl Transport for Recording {
+            fn send(&self, request: &HttpRequest<'_>) -> io::Result<HttpResponse> {
+                self.timeouts.lock().unwrap().push(request.connect_timeout);
+                Ok(HttpResponse::new(
+                    200,
+                    Vec::new(),
+                    Box::new(Cursor::new(b"StorePath: /nix/store/abc-pkg\n".to_vec())),
+                ))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let root = base.join("root");
+        crate::fs::private_dir(&root).unwrap();
+        let mut settings = Settings::new(root, base.join("cache"));
+        settings.substituters = vec!["https://cache.example".into()];
+        settings.connect_timeout = 5;
+        let transport = Arc::new(Recording {
+            timeouts: Mutex::new(Vec::new()),
+        });
+        let mut session = Session::with_transport(
+            settings,
+            Box::new(crate::Quiet),
+            Box::new(crate::TrustNothing),
+            transport.clone(),
+        )
+        .unwrap();
+
+        // Update connect_timeout after construction and verify it reaches Transport.
+        #[cfg(feature = "http")]
+        {
+            session.http.connect_timeout = 42;
+        }
+        #[cfg(not(feature = "http"))]
+        {
+            session.settings.connect_timeout = 42;
+        }
+        let mut out = String::new();
+        session
+            .substitute("a.narinfo")
+            .unwrap()
+            .read_to_string(&mut out)
+            .unwrap();
+        assert_eq!(
+            *transport.timeouts.lock().unwrap(),
+            vec![Some(Duration::from_secs(42))]
+        );
+
+        // Toggle offline after construction and verify no further network requests occur.
+        #[cfg(feature = "http")]
+        {
+            session.http.offline = true;
+        }
+        #[cfg(not(feature = "http"))]
+        {
+            session.settings.offline = true;
+        }
+        let err = session.substitute("b.narinfo").err().unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        assert_eq!(transport.timeouts.lock().unwrap().len(), 1);
     }
 }
