@@ -1,9 +1,14 @@
-use crate::{BuildError, BuildPlan, StagedInput};
+#[cfg(feature = "runtime")]
+use crate::BuildPlan;
+use crate::{BuildError, StagedInput};
+#[cfg(feature = "runtime")]
 use jdix_nix_runtime::DerivationPlan;
+#[cfg(feature = "runtime")]
 use std::path::Path;
 
 /// Nix v4 uses base names inside the derivation and full paths in the
 /// evaluator's public result. Require these two views to agree.
+#[cfg(feature = "runtime")]
 pub(crate) fn document(plan: &DerivationPlan) -> Result<Vec<u8>, BuildError> {
     let name = plan
         .drv_path
@@ -32,6 +37,7 @@ pub(crate) fn document(plan: &DerivationPlan) -> Result<Vec<u8>, BuildError> {
     }))?)
 }
 
+#[cfg(feature = "runtime")]
 impl BuildPlan {
     /// Plan an isolated Linux or macOS build from a trusted official runtime
     /// evaluation. The caller must authenticate the input graph and bind every

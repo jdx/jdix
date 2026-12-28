@@ -21,17 +21,22 @@
 //! - Conda accepts Conda version expressions such as `>=1,<2`.
 
 use crate::nix::{self, catalog};
+#[cfg(feature = "brew")]
 use jdix_brew as brew;
+#[cfg(feature = "conda")]
 use jdix_conda as conda;
 use jdix_core::{Availability, PackageEnvironment, PackageRequest, Provider, Selection};
 pub use jdix_core::{GroupPolicy, SelectionReason};
+#[cfg(feature = "conda")]
 pub use rattler_conda_types::{GenericVirtualPackage, RepoDataRecord, Subdir};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
 use std::io::{self, Read};
 use std::os::unix::fs::DirBuilderExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(any(feature = "brew", feature = "conda"))]
+use std::path::PathBuf;
 
 /// A portable lock for one group. It holds upstream identities only and
 /// never local paths. Store it with the project and pass it back to [lock].
@@ -50,7 +55,9 @@ pub struct GroupLock {
 pub enum Pins {
     /// One signed catalog record per requested output, in request order.
     Nix(Vec<catalog::InstallRecord>),
+    #[cfg(feature = "brew")]
     Brew(brew::GroupLock),
+    #[cfg(feature = "conda")]
     Conda(conda::GroupLock),
 }
 
@@ -59,7 +66,9 @@ impl Pins {
     pub fn provider(&self) -> Provider {
         match self {
             Self::Nix(_) => Provider::Nix,
+            #[cfg(feature = "brew")]
             Self::Brew(_) => Provider::Brew,
+            #[cfg(feature = "conda")]
             Self::Conda(_) => Provider::Conda,
         }
     }
@@ -71,7 +80,9 @@ impl Pins {
 #[derive(Default)]
 pub struct Sources<'a> {
     pub nix: Option<NixSource<'a>>,
+    #[cfg(feature = "brew")]
     pub brew: Option<BrewSource<'a>>,
+    #[cfg(feature = "conda")]
     pub conda: Option<CondaSource<'a>>,
 }
 
@@ -88,6 +99,7 @@ pub struct NixSource<'a> {
     pub store: &'a Path,
 }
 
+#[cfg(feature = "brew")]
 pub struct BrewSource<'a> {
     /// A trusted formula snapshot. Keep the snapshot used to lock a group
     /// for later replays: newer stable versions make the old lock unavailable.
@@ -99,6 +111,7 @@ pub struct BrewSource<'a> {
     pub manifest: &'a dyn Fn(&brew::Bottle) -> io::Result<brew::PinnedManifest<'a>>,
 }
 
+#[cfg(feature = "conda")]
 pub struct CondaSource<'a> {
     pub platform: Subdir,
     /// The target's virtual packages. No host detection occurs.
@@ -119,12 +132,14 @@ pub trait Artifacts {
 
     /// Read the gzipped bottle tarball. Its SHA-256 is checked before use, and
     /// at most [`brew::MAX_ARCHIVE`] bytes are read before it is refused.
+    #[cfg(feature = "brew")]
     fn brew(&mut self, bottle: &brew::Bottle) -> io::Result<Box<dyn Read>> {
         Err(missing_artifacts(Provider::Brew, &bottle.name))
     }
 
     /// Return the archive bytes for a locked package from the configured
     /// channel. Its SHA-256 is checked before use.
+    #[cfg(feature = "conda")]
     fn conda(&mut self, package: &conda::LockedPackage) -> io::Result<Vec<u8>> {
         Err(missing_artifacts(Provider::Conda, &package.filename))
     }
@@ -155,13 +170,13 @@ pub enum Local {
     Nix(Vec<nix::Report>),
     /// Keep the receipt digest separately from the prefix and pass both to
     /// [brew::GroupLock::validate] to check the installation later.
+    #[cfg(feature = "brew")]
     Brew {
         prefix: PathBuf,
         receipt_sha256: String,
     },
-    Conda {
-        prefix: PathBuf,
-    },
+    #[cfg(feature = "conda")]
+    Conda { prefix: PathBuf },
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -176,10 +191,13 @@ pub enum Error {
     NixCatalog(#[from] catalog::SelectError),
     #[error(transparent)]
     NixInstall(#[from] nix::InstallError),
+    #[cfg(feature = "brew")]
     #[error("Homebrew group failed")]
     Brew(#[source] io::Error),
+    #[cfg(feature = "conda")]
     #[error(transparent)]
     Conda(#[from] conda::Error),
+    #[cfg(feature = "conda")]
     #[error(transparent)]
     CondaInstall(#[from] conda::MaterializeError),
     #[error("cannot prepare the group installation")]
@@ -244,6 +262,7 @@ pub fn install(
                 })
             })
         }
+        #[cfg(feature = "brew")]
         (Verified::Brew(plan, manifests), Pins::Brew(pins)) => {
             let source = sources
                 .brew
@@ -292,6 +311,7 @@ pub fn install(
                 },
             })
         }
+        #[cfg(feature = "conda")]
         (Verified::Conda, Pins::Conda(pins)) => {
             let source = sources
                 .conda
@@ -312,6 +332,7 @@ pub fn install(
                 },
             })
         }
+        #[cfg(any(feature = "brew", feature = "conda"))]
         _ => unreachable!("verification follows the pinned provider"),
     }
 }
@@ -365,6 +386,7 @@ pub(crate) fn install_nix_outputs<T>(
 }
 
 /// Buffer one bottle, refusing more bytes than any manifest may declare.
+#[cfg(feature = "brew")]
 fn read_bottle(artifacts: &mut dyn Artifacts, bottle: &brew::Bottle) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     artifacts
@@ -394,8 +416,14 @@ fn check_root(root: &Path) -> io::Result<()> {
 fn eligible(sources: &Sources<'_>, provider: Provider) -> Availability<()> {
     let configured = match provider {
         Provider::Nix => sources.nix.is_some(),
+        #[cfg(feature = "brew")]
         Provider::Brew => sources.brew.is_some(),
+        #[cfg(not(feature = "brew"))]
+        Provider::Brew => false,
+        #[cfg(feature = "conda")]
         Provider::Conda => sources.conda.is_some(),
+        #[cfg(not(feature = "conda"))]
+        Provider::Conda => false,
     };
     if configured {
         Availability::Available(())
@@ -430,6 +458,7 @@ fn compatible(
             }
             first.is_none_or(|system| system == source.system)
         }
+        #[cfg(feature = "brew")]
         Pins::Brew(pins) => {
             let source = sources
                 .brew
@@ -449,6 +478,7 @@ fn compatible(
                 return Err(Error::LockMismatch(Provider::Brew));
             }
         }
+        #[cfg(feature = "conda")]
         Pins::Conda(pins) => {
             let source = sources
                 .conda
@@ -467,7 +497,9 @@ fn compatible(
 enum Verified<'a> {
     Nix(Vec<catalog::Output<'a>>),
     /// The plan and the manifests its verification used, in plan order.
+    #[cfg(feature = "brew")]
     Brew(Vec<brew::Bottle>, Vec<brew::PinnedManifest<'a>>),
+    #[cfg(feature = "conda")]
     Conda,
 }
 
@@ -507,6 +539,7 @@ fn verify<'a>(sources: &Sources<'a>, lock: &GroupLock) -> Result<Verified<'a>, E
             }
             Ok(Verified::Nix(outputs))
         }
+        #[cfg(feature = "brew")]
         Pins::Brew(pins) => {
             let source = sources
                 .brew
@@ -523,6 +556,7 @@ fn verify<'a>(sources: &Sources<'a>, lock: &GroupLock) -> Result<Verified<'a>, E
                 .map_err(Error::Brew)?;
             Ok(Verified::Brew(plan, manifests))
         }
+        #[cfg(feature = "conda")]
         Pins::Conda(pins) => {
             let source = sources
                 .conda
@@ -546,6 +580,7 @@ fn solve(
 ) -> Result<Availability<GroupLock>, Error> {
     let pins = match provider {
         Provider::Nix => solve_nix(sources.nix.as_ref(), requests)?,
+        #[cfg(feature = "brew")]
         Provider::Brew => {
             let source = sources
                 .brew
@@ -557,6 +592,9 @@ fn solve(
                 .map_err(Error::Brew)?
                 .map(Pins::Brew)
         }
+        #[cfg(not(feature = "brew"))]
+        Provider::Brew => return Err(Error::MissingSource(Provider::Brew)),
+        #[cfg(feature = "conda")]
         Provider::Conda => {
             let source = sources
                 .conda
@@ -577,6 +615,8 @@ fn solve(
                 result => result?.map(Pins::Conda),
             }
         }
+        #[cfg(not(feature = "conda"))]
+        Provider::Conda => return Err(Error::MissingSource(Provider::Conda)),
     };
     Ok(pins.map(|pins| GroupLock {
         requests: requests.to_vec(),
@@ -644,7 +684,7 @@ impl<T> MapAvailable<T> for Availability<T> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "brew"))]
 mod tests {
     use super::*;
 
