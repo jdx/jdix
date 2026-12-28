@@ -27,6 +27,8 @@ pub use closure::{
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use contents::ContentsReader;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+use large::Recorder;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use large::SourceSnapshot;
 pub use large::{LargeSource, PinnedArchive, ReadNarError, SourceIndex, SourceReads, SourceTrace};
 pub use limit::LimitExceeded;

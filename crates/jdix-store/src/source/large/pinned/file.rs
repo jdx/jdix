@@ -13,22 +13,30 @@ use std::fs::File;
 use std::io::{self, Read};
 use std::ops::Range;
 use std::os::unix::fs::FileExt;
-use std::sync::mpsc::{SyncSender, sync_channel};
+use std::sync::mpsc::{Receiver, Sender, SyncSender, channel, sync_channel};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
-use std::thread::{self, Scope, ScopedJoinHandle};
+use std::thread::{self, JoinHandle, Scope, ScopedJoinHandle};
 
 // Small blocks keep the bytes read and hashed for one source file low.
 // 256 MiB of NAR needs 512 KiB of digests.
 const BLOCK: usize = 16 << 10;
 // Read and hand off this much at a time. A multiple of BLOCK.
 const CHUNK: usize = 64 * BLOCK;
+// After this much was read in order, threads read and check what follows.
+const RUN: usize = 4 * CHUNK;
+const READERS: usize = 2;
+
+// Whether threads can run at the same time. Finding out reads several files.
+fn parallel() -> bool {
+    static PARALLEL: OnceLock<bool> = OnceLock::new();
+    *PARALLEL.get_or_init(|| thread::available_parallelism().is_ok_and(|n| n.get() > 1))
+}
 
 /// A verified NAR file with the digest of each block. Bodies loaded for
 /// evaluation are kept so borrows can outlive a single lookup.
 pub(crate) struct FileNar {
-    file: File,
+    checked: Arc<Checked>,
     size: u32,
-    blocks: Box<[[u8; 32]]>,
     bodies: Box<[OnceLock<Box<[u8]>>]>,
     links: Box<[u8]>,
     // Standalone NAR digests of copied nodes, by node offset. Evaluation
@@ -36,9 +44,53 @@ pub(crate) struct FileNar {
     digests: Mutex<HashMap<u32, [u8; 32]>>,
 }
 
+// What every read of the file goes through.
+struct Checked {
+    file: File,
+    size: usize,
+    blocks: Box<[[u8; 32]]>,
+}
+
+impl Checked {
+    // Fill `buf` with the bytes up to `to`. `from` is the start of a block, and `to` the
+    // end of one or of the file.
+    fn read(&self, from: usize, to: usize, buf: &mut Vec<u8>) -> io::Result<()> {
+        buf.resize(to - from, 0);
+        self.file
+            .read_exact_at(buf, from as u64)
+            // A file shortened since verification changed too.
+            .map_err(|err| match err.kind() {
+                io::ErrorKind::UnexpectedEof => invalid("verified NAR file was truncated"),
+                _ => err,
+            })?;
+        for (block, digest) in buf.chunks(BLOCK).zip(&self.blocks[from / BLOCK..]) {
+            if Sha256::digest(block)[..] != digest[..] {
+                return Err(invalid("cached source NAR changed after verification"));
+            }
+        }
+        Ok(())
+    }
+}
+
 impl FileNar {
+    fn new(file: File, blocks: Vec<[u8; 32]>, size: usize, scan: &mut Scan) -> Self {
+        debug_assert_eq!(blocks.len(), size.div_ceil(BLOCK));
+        Self {
+            checked: Arc::new(Checked {
+                file,
+                size,
+                blocks: blocks.into(),
+            }),
+            // Scan::decode has bounded the size by u32::MAX.
+            size: size as u32,
+            bodies: (0..scan.files).map(|_| OnceLock::new()).collect(),
+            links: scan.links.take().unwrap_or_default().into(),
+            digests: Mutex::default(),
+        }
+    }
+
     pub(crate) fn file(&self) -> &File {
-        &self.file
+        &self.checked.file
     }
 
     pub(crate) fn size(&self) -> u32 {
@@ -115,23 +167,7 @@ impl FileNar {
         let limit = (limit as usize).clamp(end, size);
         while start < end {
             if !(ahead.from..ahead.from + ahead.buf.len()).contains(&start) {
-                let from = start / BLOCK * BLOCK;
-                let to = (from + CHUNK).min(limit.next_multiple_of(BLOCK)).min(size);
-                ahead.buf.resize(to - from, 0);
-                let checked = self
-                    .file
-                    .read_exact_at(&mut ahead.buf, from as u64)
-                    // A file shortened since verification changed too.
-                    .map_err(|err| match err.kind() {
-                        io::ErrorKind::UnexpectedEof => invalid("verified NAR file was truncated"),
-                        _ => err,
-                    })
-                    .and_then(|()| self.check(from, &ahead.buf));
-                if let Err(err) = checked {
-                    ahead.buf.clear();
-                    return Err(err);
-                }
-                ahead.from = from;
+                ahead.refill(&self.checked, start, limit)?;
             }
             let stop = end.min(ahead.from + ahead.buf.len());
             f(&ahead.buf[start - ahead.from..stop - ahead.from])?;
@@ -143,19 +179,9 @@ impl FileNar {
     pub(crate) fn reader(&self) -> FileReader<'_> {
         FileReader {
             nar: self,
-            ahead: Ahead::default(),
+            ahead: Ahead::walk(),
             at: 0,
         }
-    }
-
-    // `bytes` starts at a block boundary and ends at one or at the end.
-    fn check(&self, from: usize, bytes: &[u8]) -> io::Result<()> {
-        for (i, block) in bytes.chunks(BLOCK).enumerate() {
-            if Sha256::digest(block)[..] != self.blocks[from / BLOCK + i] {
-                return Err(invalid("cached source NAR changed after verification"));
-            }
-        }
-        Ok(())
     }
 }
 
@@ -164,6 +190,136 @@ impl FileNar {
 pub(crate) struct Ahead {
     from: usize,
     buf: Vec<u8>,
+    // Read to the end of the archive if reads go on in order.
+    walk: bool,
+    // How much was read in order.
+    run: usize,
+    // Only to stay Sync and UnwindSafe, as public types have this.
+    pipe: Option<Mutex<Pipe>>,
+}
+
+impl Ahead {
+    /// For a walk over most of an archive in its order.
+    pub(crate) fn walk() -> Self {
+        Self {
+            walk: true,
+            ..Self::default()
+        }
+    }
+
+    // Hold the block of `start`, and what follows it up to about `limit`.
+    fn refill(&mut self, checked: &Arc<Checked>, start: usize, limit: usize) -> io::Result<()> {
+        let from = start / BLOCK * BLOCK;
+        let end = self.from + self.buf.len();
+        let result = self.fill(checked, from, limit, end);
+        if result.is_err() {
+            self.buf.clear();
+            self.pipe = None;
+            self.run = 0;
+        }
+        result
+    }
+
+    fn fill(
+        &mut self,
+        checked: &Arc<Checked>,
+        from: usize,
+        limit: usize,
+        end: usize,
+    ) -> io::Result<()> {
+        // Names between two files can fill a block that nobody asks for.
+        if from < end || from > end + BLOCK {
+            self.pipe = None;
+            self.run = 0;
+        }
+        let last = limit.next_multiple_of(BLOCK).min(checked.size);
+        let to = if self.walk { checked.size } else { last };
+        if self.pipe.is_none() && self.run >= RUN && to.saturating_sub(from) >= RUN && parallel() {
+            self.pipe = Pipe::start(checked, from, to).map(Mutex::new);
+        }
+        while let Some(pipe) = &mut self.pipe {
+            let pipe = pipe.get_mut().unwrap_or_else(PoisonError::into_inner);
+            let Some((at, buf)) = pipe.next()? else {
+                self.pipe = None;
+                break;
+            };
+            if from < at + buf.len() {
+                (self.from, self.buf) = (at, buf);
+                return Ok(());
+            }
+        }
+        let to = (from + CHUNK).min(last);
+        checked.read(from, to, &mut self.buf)?;
+        self.from = from;
+        self.run += to - from;
+        Ok(())
+    }
+}
+
+/// Threads that read and check the chunks from `at` to `end`, which are used in order.
+struct Pipe {
+    readers: Vec<Reader>,
+    at: usize,
+    end: usize,
+}
+
+struct Reader {
+    chunks: Receiver<io::Result<Vec<u8>>>,
+    thread: JoinHandle<()>,
+}
+
+impl Pipe {
+    // None if a thread cannot be started.
+    fn start(checked: &Arc<Checked>, from: usize, end: usize) -> Option<Self> {
+        let mut pipe = Self {
+            readers: Vec::new(),
+            at: from,
+            end,
+        };
+        for i in 0..READERS {
+            // Each has one chunk ready while it reads another.
+            let (send, chunks) = sync_channel(1);
+            let checked = Arc::clone(checked);
+            let read = move || {
+                for at in (from + i * CHUNK..end).step_by(READERS * CHUNK) {
+                    let mut buf = Vec::new();
+                    let result = checked.read(at, (at + CHUNK).min(end), &mut buf);
+                    let failed = result.is_err();
+                    if send.send(result.map(|()| buf)).is_err() || failed {
+                        break;
+                    }
+                }
+            };
+            let thread = thread::Builder::new().spawn(read).ok()?;
+            pipe.readers.push(Reader { chunks, thread });
+        }
+        Some(pipe)
+    }
+
+    // The next chunk and where it starts, or None at the end.
+    fn next(&mut self) -> io::Result<Option<(usize, Vec<u8>)>> {
+        let at = self.at;
+        if at >= self.end {
+            return Ok(None);
+        }
+        let chunk = self.readers[0]
+            .chunks
+            .recv()
+            .map_err(|_| io::Error::other("source reader stopped"))??;
+        self.readers.rotate_left(1);
+        self.at += chunk.len();
+        Ok(Some((at, chunk)))
+    }
+}
+
+impl Drop for Pipe {
+    // No thread outlives the walk.
+    fn drop(&mut self) {
+        let threads: Vec<_> = self.readers.drain(..).map(|reader| reader.thread).collect();
+        for thread in threads {
+            let _ = thread.join();
+        }
+    }
 }
 
 /// All checked bytes of a [FileNar] in order, a chunk at a time.
@@ -229,8 +385,7 @@ impl TarballLimits {
         nar_hash: Option<&str>,
     ) -> Result<PinnedArchive, ReadNarError> {
         self.nar_bytes = self.nar_bytes.min(most);
-        let parallel = thread::available_parallelism().is_ok_and(|n| n.get() > 1);
-        self.read_nar_file_with(file, nar_hash, parallel)
+        self.read_nar_file_with(file, nar_hash, parallel())
     }
 
     fn read_nar_file_with(
@@ -287,17 +442,9 @@ impl TarballLimits {
             VerifiedSource::check_pin(digest, nar_hash).map_err(ReadNarError::Invalid)?;
         }
         let mut scan = scan.map_err(ReadNarError::Invalid)?;
-        // Scan::decode has bounded the size by u32::MAX.
-        let size = size as u32;
-        let nar = FileNar {
-            file,
-            size,
-            blocks: blocks.into(),
-            bodies: (0..scan.files).map(|_| OnceLock::new()).collect(),
-            links: scan.links.take().unwrap_or_default().into(),
-            digests: Mutex::default(),
-        };
-        self.pinned(Data::File(nar), scan, size as usize, digest)
+        let size = size as usize;
+        let nar = FileNar::new(file, blocks, size, &mut scan);
+        self.pinned(Data::File(nar), scan, size, digest)
             .map_err(ReadNarError::Invalid)
     }
 }
@@ -422,23 +569,251 @@ impl Fold for Whole {
     }
 }
 
-// Chunks other than the last are whole blocks, so blocks stay aligned.
+// The digest of each block. Chunks can end anywhere.
 #[derive(Default)]
-struct Blocks(Vec<[u8; 32]>);
+struct Blocks {
+    done: Vec<[u8; 32]>,
+    // The start of a block that goes on in the next chunk.
+    open: Sha256,
+    len: usize,
+}
 
 impl Fold for Blocks {
     type Out = Vec<[u8; 32]>;
 
-    fn feed(&mut self, chunk: &[u8]) {
-        self.0.extend(
-            chunk
-                .chunks(BLOCK)
+    fn feed(&mut self, mut chunk: &[u8]) {
+        if self.len > 0 {
+            let (rest, next) = chunk.split_at(chunk.len().min(BLOCK - self.len));
+            self.open.update(rest);
+            self.len += rest.len();
+            chunk = next;
+            if self.len < BLOCK {
+                return;
+            }
+            self.done.push(self.open.finalize_reset().into());
+            self.len = 0;
+        }
+        let (blocks, rest) = chunk.as_chunks::<BLOCK>();
+        self.open.update(rest);
+        self.len = rest.len();
+        self.done.extend(
+            blocks
+                .iter()
                 .map(|block| <[u8; 32]>::from(Sha256::digest(block))),
         );
     }
 
-    fn finish(self) -> Vec<[u8; 32]> {
-        self.0
+    fn finish(mut self) -> Vec<[u8; 32]> {
+        if self.len > 0 {
+            self.done.push(self.open.finalize().into());
+        }
+        self.done
+    }
+}
+
+/// Hashes and indexes a NAR from memory while its writer puts the same bytes into a file.
+/// The file is not read for that. Whatever is read from it later is checked against the
+/// digests of these bytes.
+pub(crate) struct Recorder {
+    // None after a failure, or once it is finished.
+    threads: Option<Threads>,
+    size: usize,
+}
+
+struct Threads {
+    whole: Folding<[u8; 32]>,
+    blocks: Folding<Vec<[u8; 32]>>,
+    index: Folding<io::Result<Scan>>,
+    // Buffers that every thread is done with, to be used again.
+    spare: Receiver<Vec<u8>>,
+}
+
+struct Folding<T> {
+    buffers: SyncSender<Arc<Vec<u8>>>,
+    thread: JoinHandle<T>,
+}
+
+impl<T: Send + 'static> Folding<T> {
+    fn start(
+        queue: usize,
+        spare: &Sender<Vec<u8>>,
+        fold: impl FnOnce(&mut Buffers) -> T + Send + 'static,
+    ) -> io::Result<Self> {
+        let (buffers, full) = sync_channel(queue);
+        let mut input = Buffers {
+            full,
+            spare: spare.clone(),
+            buffer: Arc::default(),
+            at: 0,
+            base: 0,
+        };
+        let thread = thread::Builder::new().spawn(move || {
+            let out = fold(&mut input);
+            // The others can need more than this one.
+            while input.next() {}
+            out
+        })?;
+        Ok(Self { buffers, thread })
+    }
+
+    fn finish(self) -> io::Result<T> {
+        drop(self.buffers);
+        self.thread
+            .join()
+            .map_err(|_| io::Error::other("source digest worker panicked"))
+    }
+}
+
+impl Recorder {
+    /// Up to `queue` buffers wait for each thread. None if threads cannot run or help.
+    pub(crate) fn start(limits: TarballLimits, queue: usize) -> Option<Self> {
+        if !parallel() {
+            return None;
+        }
+        Self::spawn(limits, queue).ok()
+    }
+
+    pub(crate) fn spawn(limits: TarballLimits, queue: usize) -> io::Result<Self> {
+        let (empty, spare) = channel();
+        let whole = Folding::start(queue, &empty, fold::<Whole>)?;
+        let blocks = Folding::start(queue, &empty, fold::<Blocks>)?;
+        let index = Folding::start(queue, &empty, move |input| {
+            let policy = RootPolicy::Directory;
+            Scan::decode(input, limits.nar_bytes, policy, true, limits.max_nodes())
+        })?;
+        Ok(Self {
+            threads: Some(Threads {
+                whole,
+                blocks,
+                index,
+                spare,
+            }),
+            size: 0,
+        })
+    }
+
+    /// Take what follows, and return an empty buffer for the next bytes.
+    pub(crate) fn feed(&mut self, bytes: Vec<u8>) -> io::Result<Vec<u8>> {
+        let stopped = || io::Error::other("source digest worker stopped");
+        let threads = self.threads.as_ref().ok_or_else(stopped)?;
+        self.size += bytes.len();
+        let bytes = Arc::new(bytes);
+        let send = |buffers: &SyncSender<_>, bytes| buffers.send(bytes).map_err(|_| stopped());
+        send(&threads.whole.buffers, Arc::clone(&bytes))?;
+        send(&threads.blocks.buffers, Arc::clone(&bytes))?;
+        send(&threads.index.buffers, bytes)?;
+        let mut next = threads.spare.try_recv().unwrap_or_default();
+        next.clear();
+        Ok(next)
+    }
+
+    // Wait for all threads, also if one failed.
+    fn finish(&mut self) -> io::Result<Recorded> {
+        let threads = self.threads.take();
+        let threads = threads.ok_or_else(|| io::Error::other("source digest worker stopped"))?;
+        let whole = threads.whole.finish();
+        let blocks = threads.blocks.finish();
+        let index = threads.index.finish();
+        Ok(Recorded {
+            whole: whole?,
+            blocks: blocks?,
+            index: index?,
+        })
+    }
+
+    /// The SHA-256 of all bytes.
+    pub(crate) fn digest(mut self) -> io::Result<[u8; 32]> {
+        Ok(self.finish()?.whole)
+    }
+
+    /// The archive in `file`, which has to hold the same bytes.
+    pub(crate) fn archive(
+        mut self,
+        limits: TarballLimits,
+        file: File,
+    ) -> io::Result<PinnedArchive> {
+        let recorded = self.finish()?;
+        let mut scan = recorded.index?;
+        let nar = FileNar::new(file, recorded.blocks, self.size, &mut scan);
+        limits.pinned(Data::File(nar), scan, self.size, recorded.whole)
+    }
+}
+
+impl Drop for Recorder {
+    // No thread outlives a capture that failed.
+    fn drop(&mut self) {
+        let _ = self.finish();
+    }
+}
+
+struct Recorded {
+    whole: [u8; 32],
+    blocks: Vec<[u8; 32]>,
+    index: io::Result<Scan>,
+}
+
+fn fold<F: Fold>(input: &mut Buffers) -> F::Out {
+    let mut fold = F::default();
+    while input.next() {
+        fold.feed(&input.buffer);
+    }
+    fold.finish()
+}
+
+// The bytes given to a [Recorder], for one of its threads.
+struct Buffers {
+    full: Receiver<Arc<Vec<u8>>>,
+    spare: Sender<Vec<u8>>,
+    buffer: Arc<Vec<u8>>,
+    at: usize,
+    // Where `buffer` starts in the archive.
+    base: u64,
+}
+
+impl Buffers {
+    // Go to the next buffer. False at the end.
+    fn next(&mut self) -> bool {
+        let next = self.full.recv();
+        self.base += self.buffer.len() as u64;
+        self.at = 0;
+        let ended = next.is_err();
+        let done = std::mem::replace(&mut self.buffer, next.unwrap_or_default());
+        if let Some(done) = Arc::into_inner(done).filter(|done| done.capacity() > 0) {
+            let _ = self.spare.send(done);
+        }
+        !ended
+    }
+}
+
+impl Read for Buffers {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        while self.at == self.buffer.len() {
+            if !self.next() {
+                return Ok(0);
+            }
+        }
+        let n = buf.len().min(self.buffer.len() - self.at);
+        buf[..n].copy_from_slice(&self.buffer[self.at..self.at + n]);
+        self.at += n;
+        Ok(n)
+    }
+}
+
+impl Positioned for Buffers {
+    fn position(&self) -> u64 {
+        self.base + self.at as u64
+    }
+
+    fn skip(&mut self, mut len: u64) -> io::Result<()> {
+        while len > 0 {
+            if self.at == self.buffer.len() && !self.next() {
+                return Err(invalid("truncated NAR file"));
+            }
+            let n = len.min((self.buffer.len() - self.at) as u64);
+            self.at += n as usize;
+            len -= n;
+        }
+        Ok(())
     }
 }
 
