@@ -500,6 +500,24 @@ mod tests {
     }
 
     #[test]
+    fn a_narinfo_without_a_stated_transfer_is_kept_for_offline_use() {
+        let hash = "0".repeat(32);
+        let (client, all) = signed(&[&hash]);
+        let (key, both) = &all[0];
+        for left_out in [&["FileHash"][..], &["FileSize"], &["FileHash", "FileSize"]] {
+            let root = tempfile::tempdir().unwrap();
+            let narinfos = Narinfos::new(root.path());
+            install(&narinfos, &hash);
+            let there = |line: &&str| !left_out.iter().any(|name| line.starts_with(name));
+            let lines = both.lines().filter(there);
+            let text: String = lines.map(|line| format!("{line}\n")).collect();
+            let new = [(key.clone(), text.clone())];
+            narinfos.keep(&client, bytes(&new)).unwrap();
+            assert_eq!(narinfos.read(&client, key).unwrap(), Some(text));
+        }
+    }
+
+    #[test]
     fn a_file_that_cannot_be_read_now_is_not_called_damaged() {
         let busy = io::Error::from(rustix::io::Errno::MFILE);
         let err = unusable(Path::new("/x.narinfo"), busy).to_string();
