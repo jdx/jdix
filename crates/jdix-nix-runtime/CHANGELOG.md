@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.11.0](https://github.com/jdx/jdix/compare/jdix-nix-runtime-v1.10.0...jdix-nix-runtime-v1.11.0) - 2026-12-29
+
+### Other
+
+- *(nix-runtime)* depend on jdix-core only on Linux ([#1243](https://github.com/jdx/jdix/pull/1243))
+
 ## [1.9.0](https://github.com/jdx/jdix/compare/jdix-nix-runtime-v1.8.1...jdix-nix-runtime-v1.9.0) - 2026-12-28
 
 ### Fixed
