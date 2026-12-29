@@ -15,6 +15,7 @@ console = "0.16"
 flate2 = "1"
 gix = { version = "0.91", default-features = false, features = ["sha1", "index", "revision"] }
 base64 = "0.23"
+agent-bridle-fdguard = "=0.8.0-rc.8"
 hex = "0.4"
 jiff = "0.2"
 mimalloc = "0.1.52"

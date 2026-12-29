@@ -162,6 +162,8 @@ waiting for another jdix to finish: jdix build in /home/me/project (process 4242
 
 `jdix` tracks every active prefix, build result, and running shell/app with **shared leases and live roots**, so garbage collection never deletes objects in use by another terminal or background build.
 
+A server that a program or shell leaves running in the background is protected too, if `jdix` can tell that it uses the packages. It can't if the server only has a file of them open. On Linux it also misses a server that starts to use them more than a second after the program or shell has ended, or one that hides what it runs, as `ssh-agent` does. On macOS it misses a program of Apple, such as `/bin/sh`, that has the packages only in its environment. To be safe, keep the packages with a `result` link or a profile.
+
 **Automatic garbage collection** is enabled by default across both standalone `jdix` and `mise`:
 
 - **Throttled & non-blocking:** Routine collection checks at most once every 24 hours (`gc-interval-hours`) and skips silently if another process is using the store. Only if the collection of old local builds is more than a day overdue, a build waits up to 10 seconds for its turn when it is done. Low-space collection triggered when free space drops below `min-free` bypasses `gc-interval-hours`.

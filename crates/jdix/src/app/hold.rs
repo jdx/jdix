@@ -1,8 +1,8 @@
 //! Keep the prefixes a program uses safe from `store gc` after jdix execs
 //! it. The program could close a lock it inherited, so a detached helper
 //! takes its own shared locks on the same prefixes and holds them until the
-//! process jdix became exits, and what it left running. The program gets no extra
-//! descriptors.
+//! process jdix became exits, and what [left] finds that it left running. The program
+//! gets no extra descriptors.
 mod left;
 use super::store;
 #[cfg(target_os = "macos")]
@@ -44,15 +44,25 @@ pub fn before_exec() {
 }
 
 fn start(held: &[PathBuf]) -> std::io::Result<()> {
-    let mut child = Command::new(std::env::current_exe()?)
-        .arg(ARG)
-        .arg("spawn")
-        .arg(std::process::id().to_string())
-        .args(held)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()?;
+    let exe = std::env::current_exe()?;
+    let command = || {
+        let mut command = Command::new(&exe);
+        command
+            .arg(ARG)
+            .arg("spawn")
+            .arg(std::process::id().to_string())
+            .args(held)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        command
+    };
+    // Someone may wait for the end of a pipe that jdix inherited, so the helper must not
+    // have it open.
+    let mut closed = command();
+    agent_bridle_fdguard::deny_inherited_fds(&mut closed);
+    // Linux before 5.11 can't close them this way. The protection matters more.
+    let mut child = closed.spawn().or_else(|_| command().spawn())?;
     let mut line = String::new();
     if let Some(stdout) = child.stdout.take() {
         BufReader::new(stdout).read_line(&mut line)?;
@@ -104,6 +114,8 @@ pub fn main(args: &[OsString]) -> ExitCode {
 fn hold(pid: Pid, prefixes: &[OsString]) -> std::io::Result<()> {
     let prefixes: Vec<PathBuf> = prefixes.iter().map(PathBuf::from).collect();
     store::hold_prefixes(&prefixes)?;
+    // Don't keep the file system of the current directory busy. The prefixes are absolute.
+    std::env::set_current_dir("/")?;
     // Opened while jdix still waits, so the pid can't be another process's yet.
     let exit = Exit::of(pid);
     let mut stdout = std::io::stdout().lock();

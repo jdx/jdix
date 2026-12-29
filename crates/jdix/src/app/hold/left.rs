@@ -1,5 +1,10 @@
 //! What a program leaves running, such as a server that a development shell started. It
 //! still needs the prefixes after the program has ended.
+//!
+//! This finds most of them, not all. It misses a process that only has a file of a prefix
+//! open. On Linux it misses one that starts to use a prefix after the first two looks, and
+//! one that hides what it runs, as ssh-agent does. On macOS it misses a program of Apple
+//! that has the prefix only in its environment, which the system doesn't show.
 use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -12,7 +17,7 @@ const SHARED: &str = "jdixs";
 const PAUSE: Duration = Duration::from_secs(10);
 
 /// How often in a row the system may fail to list its processes.
-const MAX_FAILURES: u32 = 360;
+const MAX_FAILURES: u32 = 3;
 
 /// A process, without those that have ended.
 struct Process {
@@ -115,9 +120,6 @@ impl Places {
 
     #[cfg(target_os = "linux")]
     fn used_by(&self, process: &Process) -> bool {
-        use rustix::process::geteuid;
-        use std::os::unix::fs::MetadataExt;
-
         let dir = PathBuf::from(format!("/proc/{}", process.pid));
         let read = |name: &str| {
             std::fs::read(dir.join(name)).map(|text| String::from_utf8_lossy(&text).into_owned())
@@ -129,18 +131,8 @@ impl Places {
         match dir.join("exe").read_link() {
             Ok(program) if self.have(&program.to_string_lossy()) => return true,
             Ok(_) => {}
-            // A process of this user can hide what it runs, as ssh-agent does. It may be one
-            // from the prefixes.
-            Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
-                let user = read("status").ok().and_then(|text| {
-                    let line = text.lines().find_map(|line| line.strip_prefix("Uid:"))?;
-                    line.split_whitespace().next()?.parse().ok()
-                });
-                return user == Some(geteuid().as_raw())
-                    || dir
-                        .metadata()
-                        .is_ok_and(|dir| dir.uid() == geteuid().as_raw());
-            }
+            // It hides what it runs, or has ended. Most that hide it have nothing to do
+            // with the program.
             Err(_) => return false,
         }
         read("environ").is_ok_and(|text| self.named_in(&text))
