@@ -18,7 +18,7 @@ const MOST: usize = 4;
 /// 8 GB Mac has room for that beside the build and what else runs.
 const ROOM: usize = 512 << 20;
 /// Trees are walked recursively, as deep as on the threads that run builds.
-const STACK: usize = 8 << 20;
+pub(crate) const STACK: usize = 8 << 20;
 
 /// What a job takes.
 #[derive(Clone, Copy, Default)]
