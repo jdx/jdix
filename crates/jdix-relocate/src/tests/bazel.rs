@@ -176,13 +176,29 @@ fn a_class_with_the_hash_code_of_a_path_is_refused() {
     // Characters with one to three bytes.
     for text in [path.clone(), format!("\u{e9}\u{20ac}={path}/bin")] {
         let error = refused("hash code", &program(&text, hash_code(&text)));
-        assert!(error.contains("hash code"), "{error}");
+        assert!(error.contains("hash codes"), "{error}");
         let other = program(&text, hash_code(&text) ^ 1);
         Installed::new(&other).relocate().unwrap();
     }
     // One of a text that stays.
     let file = program(path, hash_code("PATH"));
     Installed::new(&file).relocate().unwrap();
+    // A `tableswitch` doesn't have those between its lowest and highest, but
+    // the class calls the method.
+    let with = |strings: &[&str]| {
+        let mut code = vec![0xaa, 0, 0, 0, 0, 0, 0, 0];
+        for value in [hash_code(path) - 1, hash_code(path) + 1] {
+            code.extend(value.to_be_bytes());
+        }
+        let mut server = server();
+        server[1].contents = class(strings, &code);
+        self::program(server).build()
+    };
+    let error = refused("tableswitch", &with(&[path, "hashCode"]));
+    assert!(error.contains("hash codes"), "{error}");
+    Installed::new(&with(&[path, "hashCodes"]))
+        .relocate()
+        .unwrap();
 }
 
 /// The key in Bazel's program, the last member.
@@ -304,12 +320,13 @@ fn bazel_with_a_reference_that_cannot_be_changed_is_refused() {
     let mut unusual = archive(vec![member("a\0b", path.repeat(3), true)]).build();
     // No header that looks like one, but the end record.
     unusual[4] = 64;
-    let kinds: [(&str, Vec<u8>); 10] = [
+    let kinds: [(&str, Vec<u8>); 11] = [
         ("text", path.clone().into()),
-        ("UTF-16", wide),
+        ("UTF-16", wide.clone()),
         ("gzip", gzip.clone()),
         ("static library", library(path.as_bytes())),
         ("compressed file in a library", library(&gzip)),
+        ("UTF-16 in a library", library(&wide)),
         ("cut library", library(b"abcdef")[..70].to_vec()),
         ("compressed member", compressed.clone()),
         ("archive in a file", [b"x", &compressed[..]].concat()),
