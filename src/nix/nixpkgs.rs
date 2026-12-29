@@ -192,6 +192,9 @@ struct Program {
     declared: bool,
     /// The output that the attribute names, if it is not the selected one.
     ignored_output: Option<String>,
+    /// The output that the attribute stands for, if it is not the selected one and is
+    /// not for something else than programs.
+    named: Option<Output>,
     /// The output `man`, if the package wants users to have it.
     man: Option<Output>,
 }
@@ -267,6 +270,9 @@ fn evaluate_outputs(
                        names = pkg.meta.outputsToInstall or null;
                      in builtins.isList names && builtins.elem "man" names);
                    in asked.success && asked.value)
+                   (let
+                     specified = builtins.tryEval (pkg.outputSpecified or false == true);
+                   in specified.success && specified.value)
                  ]
                else null"#,
         ),
@@ -391,10 +397,23 @@ fn evaluate_outputs(
         .collect();
     let program = match (request, program) {
         (Request::Tool, Value::List(fields)) => match fields.as_slice() {
-            [Value::Bool(declared), Value::String(name), Value::Bool(man)] => Some(Program {
+            [
+                Value::Bool(declared),
+                Value::String(name),
+                Value::Bool(man),
+                Value::Bool(specified),
+            ] => Some(Program {
                 name: name.clone(),
                 declared: *declared,
                 ignored_output: ignored_output(attr, default_name, &outputs[0].0.output),
+                // Only from the derivation, as `man`.
+                named: match default_name {
+                    Value::String(name) if *specified && can_have_programs(name) => {
+                        let store_path = derivation.outputs.get(name);
+                        store_path.map(|store_path| output(name, store_path))
+                    }
+                    _ => None,
+                },
                 // Only from the derivation: what the package has as `man` can be anything.
                 man: (derivation.outputs.get("man"))
                     .filter(|_| *man)
@@ -413,6 +432,33 @@ fn evaluate_outputs(
 fn ignored_output(attr: &str, default: &Value, selected: &str) -> Option<String> {
     let (_, last) = attr.rsplit_once('.')?;
     (is(default, last) && last != selected).then(|| last.to_owned())
+}
+
+/// Whether an attribute with the output `name` can stand for a tool of its own. `bin` and
+/// `out` are what a tool has anyway. The others are those that nixpkgs' manual has for other
+/// files (under "File type groups", and `debug` under `separateDebugInfo`), and common ones
+/// that have no program in any package that cache.nixos.org has of nixpkgs dd3cfcafd316.
+fn can_have_programs(name: &str) -> bool {
+    !matches!(
+        name,
+        "bin"
+            | "out"
+            | "dev"
+            | "lib"
+            | "doc"
+            | "devdoc"
+            | "man"
+            | "devman"
+            | "info"
+            | "debug"
+            | "data"
+            | "dist"
+            | "libgcc"
+            | "static"
+            | "terminfo"
+            | "udev"
+            | "webfont"
+    )
 }
 
 fn is(value: &Value, text: &str) -> bool {

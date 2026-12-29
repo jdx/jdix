@@ -16,9 +16,9 @@ use std::path::Path;
 #[serde(deny_unknown_fields)]
 pub struct ToolRecord {
     pub selection: Record,
-    /// One filename under the selected output's `bin` directory. If the package
-    /// doesn't declare its main program this is a guess, and the file may be
-    /// missing: see [Tool::install].
+    /// One filename under the selected output's `bin` directory. The file may be
+    /// missing, above all if the package doesn't declare its main program and this
+    /// is a guess: see [Tool::install].
     pub main_program: String,
 }
 
@@ -30,6 +30,7 @@ pub struct Tool {
     /// Whether the package itself names the main program.
     declared: bool,
     ignored_output: Option<String>,
+    named: Option<Output>,
     man: Option<Output>,
 }
 
@@ -37,8 +38,8 @@ pub struct Tool {
 /// derivation's `bin` output, otherwise require `out`. The program name is
 /// `meta.mainProgram`, then `pname`, then the unversioned derivation name.
 /// The name is a prediction until [Tool::install] looks for the actual file.
-/// This doesn't change if the attribute names another output, as `openssl.dev` does:
-/// see [Tool::ignored_output].
+/// This doesn't change if the attribute names another output, as `openssl.dev` and
+/// `netcat` do: see [Tool::ignored_output] and [Tool::named_output].
 ///
 /// Only opt into this source on an explicit lookup miss. A failed signature,
 /// network request or lock replay must not trigger a new selection.
@@ -195,7 +196,8 @@ const UNFREE: &str = "jdix: unfree package ";
 /// [select_tool_locked] allows no unfree package, so it refuses such a tool. To replay a
 /// lock, save the names of the result beside the [ToolRecord], call this function again
 /// with the same source, system and attribute, allow only those names, and require that
-/// [Tool::record] equals the saved one before you use the tool.
+/// [Tool::record] equals the saved one before you use the tool. If it doesn't, the saved
+/// one can be that of [Tool::named_output].
 ///
 /// This sets `config.allowUnfreePredicate` to the exact names and never
 /// `config.allowUnfree`, which some packages read to change what they build. So a
@@ -289,6 +291,7 @@ fn select_with(
         name: main_program,
         declared,
         ignored_output,
+        named,
         man,
     } = program.ok_or(ToolError::Invalid("it has no main program"))?;
     if matches!(main_program.as_str(), "" | "." | "..")
@@ -305,12 +308,14 @@ fn select_with(
         main_program,
         declared,
         ignored_output,
+        named,
         man,
     })
 }
 
 /// Re-evaluate the caller's independently requested tool and compare every
-/// field, including the source hash, output choice and program name.
+/// field, including the source hash, output choice and program name. A lock made from
+/// [Tool::named_output] gives that tool again.
 pub fn select_tool_locked(
     source: &LargeSource<'_>,
     system: &str,
@@ -342,10 +347,12 @@ pub fn select_tool_locked_with_profile(
     profile: ArchiveProfile,
 ) -> Result<Tool, SelectError> {
     let tool = select_tool_with_profile(source, system, attr, profile)?;
-    if tool.output.record() != &locked.selection || tool.main_program != locked.main_program {
-        return Err(SelectError::LockMismatch);
+    if &tool.record() == locked {
+        return Ok(tool);
     }
-    Ok(tool)
+    tool.named_output()
+        .filter(|named| &named.record() == locked)
+        .ok_or(SelectError::LockMismatch)
 }
 
 impl Tool {
@@ -364,6 +371,41 @@ impl Tool {
         self.ignored_output.as_deref()
     }
 
+    /// The tool that the attribute stands for, if it is another output than [Self::output].
+    /// nixpkgs' `netcat` is the output `nc` of libressl, and `dnsutils` an output of bind.
+    /// [Self::output] has the `openssl` of the one and none of the programs of the other.
+    ///
+    /// Use this for a new selection. To replay a lock, use the one whose [Self::record] is
+    /// the saved one, as [select_tool_locked] does: a lock from before 1.12 has the other
+    /// output. Versions before 1.12 refuse a lock with this one, since they select the other.
+    ///
+    /// An output that nixpkgs doesn't use for programs, such as `dev`, `lib`, `man` or
+    /// `static`, isn't offered: see [Self::ignored_output]. Nor is one that nobody asked
+    /// for, such as `dev`, the first output of lz4. An unusual one, such as `apparmor`, can
+    /// still have no program. Then [Self::install] says so, and a new selection can use
+    /// [Self::output] instead, as before.
+    pub fn named_output(&self) -> Option<Self> {
+        let output = Output(self.named.as_ref()?.record().clone());
+        Some(Self {
+            output,
+            main_program: self.main_program.clone(),
+            declared: self.declared,
+            ignored_output: None,
+            named: None,
+            // Belongs to the package, and the attribute names only one output of it.
+            man: None,
+        })
+    }
+
+    /// The main program that the package declares, if the installed package doesn't have it.
+    /// `report` is that of [Self::install], which accepts another program then. Tell the user:
+    /// nixpkgs' cargo-edit declares `cargo-edit`, but has `cargo-add` and others.
+    pub fn missing_program(&self, report: &Report) -> Option<&str> {
+        let package = &report.objects.first()?.path;
+        let program = package.join("bin").join(&self.main_program);
+        (self.declared && is_missing(&program)).then_some(&self.main_program)
+    }
+
     /// The output with the man pages, if the package has one of its own and lists it in
     /// `meta.outputsToInstall`. [Self::install] doesn't include it, and [Self::record]
     /// doesn't name it. Install it with [Output::install], which makes the same checks,
@@ -380,9 +422,10 @@ impl Tool {
 
     /// Substitute using [Output::install] and require an executable regular
     /// file at `bin/<main_program>` within the verified closure. Never execute it.
-    /// If the package doesn't declare its main program and has no file of the
-    /// guessed name, any other program in `bin` is enough: postgresql has many,
-    /// and none of that name.
+    /// If there is no file of that name, any other program in `bin` is enough:
+    /// postgresql has many, and none of that name. If the package declares the missing
+    /// program, [Self::missing_program] tells. The install still fails if there is a
+    /// [Self::named_output], since the declared program is probably in that one.
     /// If the program is missing and `bin` has no other one, as in a library, the
     /// error says that the package has no program.
     /// Keep the prefix private until this succeeds. A failed executable check
@@ -401,20 +444,22 @@ impl Tool {
         }
         let bin = report.objects[0].path.join("bin");
         let program = bin.join(&self.main_program);
-        let missing =
-            matches!(program.symlink_metadata(), Err(e) if e.kind() == io::ErrorKind::NotFound);
-        if missing {
+        if is_missing(&program) {
             if !has_program(&report, &bin)? {
                 let reason = no_program(&self.output.0.attr);
                 return Err(io::Error::new(io::ErrorKind::NotFound, reason).into());
             }
-            if !self.declared {
+            if !self.declared || self.named.is_none() {
                 return Ok(report);
             }
         }
         check_program(&report, &program)?;
         Ok(report)
     }
+}
+
+fn is_missing(program: &Path) -> bool {
+    matches!(program.symlink_metadata(), Err(e) if e.kind() == io::ErrorKind::NotFound)
 }
 
 fn no_program(attr: &str) -> String {
