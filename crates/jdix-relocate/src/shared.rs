@@ -332,69 +332,21 @@ impl SharedObjects {
 
     /// Compare every byte of `unread`, several objects at once.
     fn compare(&self, existing: &tree::Existing, unread: &[Alone<'_>]) -> io::Result<Compared> {
-        if unread.is_empty() {
-            return Ok(Compared::default());
-        }
-        let cores = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
-        let threads = cores.min(ordered::MOST_THREADS);
-        let trees: Vec<_> = (unread.iter())
-            .map(|alone| &*self.objects[&alone.object.store_path].tree)
+        let sources = (unread.iter())
+            .map(|alone| {
+                let shared = &self.objects[&alone.object.store_path];
+                (alone.object.clone(), shared.tree.clone())
+            })
             .collect();
-        let needed = memory(&trees, threads);
-        let mut jobs = Ordered::new(threads, "comparing a shared object");
-        let task = Arc::new(Task::counted("verifying store paths", unread.len() as u64));
-        let found = Arc::new(Mutex::new(Compared::default()));
-        #[cfg(test)]
-        let labeled = tree::LABELED.get();
-        for (Alone { object, .. }, needed) in unread.iter().zip(needed) {
-            let shared = self.clone();
-            let existing = existing.clone();
-            let object = (*object).clone();
-            let (done, found) = (Arc::clone(&task), Arc::clone(&found));
-            task.message(object.store_path.clone());
-            let work = move |_| {
-                #[cfg(test)]
-                tree::LABELED.set(labeled);
-                let mut state = tree::CopyState::default();
-                state.existing = Some(existing);
-                let source = [(&object, shared.objects[&object.store_path].tree.clone())];
-                let compared = copy_some(&source, &shared.paths, &shared.dir, state, Some(&shared));
-                done.advance(1);
-                let Err(error) = compared else {
-                    return Ok(());
-                };
-                let path = object.store_path;
-                let mut found = ordered::lock(&found);
-                // The others are still compared: one of them can be altered.
-                if error.kind() != io::ErrorKind::Unsupported {
-                    found.different.insert(path, error);
-                } else {
-                    let refusal = match error.downcast::<RefusedDifferent>() {
-                        Ok(both) => {
-                            found.different.insert(path.clone(), both.difference);
-                            both.refusal
-                        }
-                        Err(refusal) => refusal,
-                    };
-                    found.refused.insert(path, refusal);
-                }
-                Ok(())
-            };
-            if jobs.run(needed, 2 * threads, Box::new(work)).is_err() {
-                break;
-            }
-        }
-        // One that panicked. Then not all of them were compared.
-        if let Some((_, error)) = jobs.finish() {
-            return Err(error);
-        }
-        let found = std::mem::take(&mut *ordered::lock(&found));
-        if let Some(task) = Arc::into_inner(task)
-            && found.refused.is_empty()
-        {
-            task.finish();
-        }
-        Ok(found)
+        let (shared, existing) = (self.clone(), existing.clone());
+        compare_each(
+            sources,
+            "verifying store paths",
+            move |source, mut state| {
+                state.existing = Some(existing.clone());
+                copy_some(&[source], &shared.paths, &shared.dir, state, Some(&shared))
+            },
+        )
     }
 
     /// Record the fingerprints of the `wanted` objects, by store path, right after
@@ -522,6 +474,109 @@ fn memory(trees: &[&Path], threads: usize) -> Vec<usize> {
         };
         parts.into_iter().flat_map(part).collect()
     })
+}
+
+/// Compare each of `sources` with what is there, several at once. `copy` does that for one.
+fn compare_each(
+    sources: Vec<(StoreObject, PathBuf)>,
+    task: &'static str,
+    copy: impl Fn((&StoreObject, PathBuf), tree::CopyState) -> io::Result<Report>
+    + Send
+    + Sync
+    + 'static,
+) -> io::Result<Compared> {
+    if sources.is_empty() {
+        return Ok(Compared::default());
+    }
+    let cores = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+    let threads = cores.min(ordered::MOST_THREADS);
+    let trees: Vec<_> = sources.iter().map(|(_, tree)| &**tree).collect();
+    let needed = memory(&trees, threads);
+    let mut jobs = Ordered::new(threads, "comparing a shared object");
+    let task = Arc::new(Task::counted(task, sources.len() as u64));
+    let found = Arc::new(Mutex::new(Compared::default()));
+    let copy = Arc::new(copy);
+    #[cfg(test)]
+    let labeled = tree::LABELED.get();
+    for ((object, tree), needed) in sources.into_iter().zip(needed) {
+        let copy = Arc::clone(&copy);
+        let (done, found) = (Arc::clone(&task), Arc::clone(&found));
+        task.message(object.store_path.clone());
+        let work = move |_| {
+            #[cfg(test)]
+            tree::LABELED.set(labeled);
+            let compared = copy((&object, tree), tree::CopyState::default());
+            done.advance(1);
+            let Err(error) = compared else {
+                return Ok(());
+            };
+            let path = object.store_path;
+            let mut found = ordered::lock(&found);
+            // The others are still compared: one of them can be altered.
+            if error.kind() != io::ErrorKind::Unsupported {
+                found.different.insert(path, error);
+            } else {
+                let refusal = match error.downcast::<RefusedDifferent>() {
+                    Ok(both) => {
+                        found.different.insert(path.clone(), both.difference);
+                        both.refusal
+                    }
+                    Err(refusal) => refusal,
+                };
+                found.refused.insert(path, refusal);
+            }
+            Ok(())
+        };
+        if jobs.run(needed, 2 * threads, Box::new(work)).is_err() {
+            break;
+        }
+    }
+    // One that panicked. Then not all of them were compared.
+    if let Some((_, error)) = jobs.finish() {
+        return Err(error);
+    }
+    let found = std::mem::take(&mut *ordered::lock(&found));
+    if let Some(task) = Arc::into_inner(task)
+        && found.refused.is_empty()
+    {
+        task.finish();
+    }
+    Ok(found)
+}
+
+/// Which of `objects` [crate::relocate_trees] would refuse to relocate into the empty
+/// `prefix`, by store path, with the reason. They are a whole closure, or several.
+/// This does what a relocation does, but writes nothing, so it can run before a long
+/// build that uses the objects.
+///
+/// The files that relocation reads in chunks are left out, which are larger than
+/// 512 MiB, and so is what only shows with all objects together. An object
+/// that is not in the result can still be refused.
+pub fn refused_trees(
+    objects: &[(StoreObject, PathBuf)],
+    prefix: &Path,
+) -> io::Result<BTreeMap<String, io::Error>> {
+    let existing = tree::Existing::within(prefix)?;
+    let closure: Vec<_> = objects.iter().map(|(object, _)| object.clone()).collect();
+    let paths = Paths::new(prefix, &closure)?;
+    let sources = (objects.iter())
+        .map(|(object, tree)| {
+            let tree = canonical_object(tree)?;
+            check_overlap(&tree, prefix, prefix)?;
+            Ok((object.clone(), tree))
+        })
+        .collect::<io::Result<Vec<_>>>()?;
+    let roots: BTreeMap<_, _> = (sources.iter())
+        .map(|(object, tree)| (object.store_path.clone(), tree.clone()))
+        .collect();
+    let (roots, prefix) = (Arc::new(roots), prefix.to_owned());
+    let compared = compare_each(sources, "checking store paths", move |source, mut state| {
+        state.existing = Some(existing.clone());
+        state.only_refusals = true;
+        state.roots = Arc::clone(&roots);
+        copy_some(&[source], &paths, &prefix, state, None)
+    })?;
+    Ok(compared.refused)
 }
 
 /// More than the budget, so nothing else runs beside it. Small enough to add to.
