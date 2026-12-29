@@ -25,6 +25,9 @@ pub const CHILD: &str = "__jdix-mcp-tool";
 /// How long a cancelled command and what it started, such as Git, have to clean up.
 const GRACE: Duration = Duration::from_secs(2);
 
+/// How many tool calls can wait for their turn. A client could fill the memory otherwise.
+const MAX_WAITING: usize = 1000;
+
 static MARK: OnceLock<String> = OnceLock::new();
 
 /// Take the mark from stdin, in a command with [CHILD]. The server keeps stdin open, so its
@@ -182,6 +185,12 @@ impl<W: Write> Server<'_, W> {
             Ok(Message::Cancel(id)) => self.waiting.retain(|line| {
                 !matches!(line.as_deref().map(read), Ok(Message::Call(other, _)) if other == id)
             }),
+            Ok(Message::Call(id, _)) if self.waiting.len() >= MAX_WAITING => {
+                let message = format!(
+                    "{MAX_WAITING} tool calls are waiting already; send this one again later"
+                );
+                self.send(json_error(id, -32000, message))?;
+            }
             Ok(Message::Call(..)) | Err(_) => self.waiting.push_back(line),
         }
         Ok(false)
@@ -778,6 +787,46 @@ mod tests {
             cancel(1);
             line(json!({"id": 8, "method": "ping"}));
         }
+    }
+
+    #[test]
+    fn only_so_many_calls_wait() {
+        let ctx = test_ctx();
+        let (sender, events) = channel();
+        let mut server = Server {
+            ctx: &ctx,
+            writer: Vec::new(),
+            events,
+            sender,
+            waiting: VecDeque::new(),
+            ended: false,
+            started: 0,
+        };
+        let running = json!("running");
+        let call = |id: usize| {
+            let call = json!({"id": id, "method": "tools/call", "params": {"name": "ls"}});
+            Ok(call.to_string())
+        };
+        for id in 0..MAX_WAITING {
+            assert!(!server.meanwhile(call(id), &running).unwrap());
+        }
+        assert!(server.writer.is_empty());
+        assert!(!server.meanwhile(call(MAX_WAITING), &running).unwrap());
+        let answer: Value = serde_json::from_slice(&server.writer).unwrap();
+        assert_eq!(answer["id"], MAX_WAITING);
+        assert_eq!(answer["error"]["code"], -32000);
+
+        // One that is cancelled makes room, and the call that runs can still be cancelled.
+        server.writer.clear();
+        let cancel = |id: Value| {
+            let params = json!({"requestId": id});
+            Ok(json!({"method": "notifications/cancelled", "params": params}).to_string())
+        };
+        assert!(!server.meanwhile(cancel(json!(0)), &running).unwrap());
+        assert!(!server.meanwhile(call(MAX_WAITING), &running).unwrap());
+        assert!(server.writer.is_empty());
+        assert_eq!(server.waiting.len(), MAX_WAITING);
+        assert!(server.meanwhile(cancel(running.clone()), &running).unwrap());
     }
 
     /// A client that sends another request for each answer.
