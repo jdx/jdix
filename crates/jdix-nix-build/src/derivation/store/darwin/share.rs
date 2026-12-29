@@ -201,6 +201,7 @@ fn apart(plan: &StorePlan, physical: &Path) -> bool {
 }
 
 /// Waits a little longer each time, and says what for after [NOTICE], as [wait_for] does.
+/// Fails once the builds are to stop.
 #[derive(Default)]
 struct Waiting {
     since: Option<Instant>,
@@ -210,7 +211,8 @@ struct Waiting {
 }
 
 impl Waiting {
-    fn pause(&mut self, what: &str) {
+    fn pause(&mut self, what: &str) -> io::Result<()> {
+        stop::check()?;
         let since = self.since.get_or_insert_with(Instant::now);
         if since.elapsed() >= NOTICE && self.said != what {
             *since = Instant::now();
@@ -222,6 +224,7 @@ impl Waiting {
         }
         self.pause = (self.pause * 2).clamp(Duration::from_millis(2), RETRY);
         thread::sleep(self.pause);
+        Ok(())
     }
 
     /// What it waited for is over.
@@ -365,7 +368,7 @@ impl State {
                 return Ok(lock);
             }
             let text = format!("{what} (`lsof {}` lists them)", self.at(name).display());
-            waiting.pause(&text);
+            waiting.pause(&text)?;
         }
     }
 
@@ -842,6 +845,7 @@ impl<'a> Place<'a> {
         let mut waiting = Waiting::default();
         let mut altered = BTreeSet::new();
         for _ in 0..config.rounds {
+            stop::check()?;
             let place = Self::enter(plan, &config, None, &altered, &mut waiting)?;
             let Some(mut place) = place else {
                 return Ok(None);
@@ -853,6 +857,7 @@ impl<'a> Place<'a> {
                 Err(_) => break,
             }
         }
+        stop::check()?;
         // Copied before it waits for the others to end.
         let beside = state.temporary()?;
         let [store, records] = ["store", "records"].map(|name| beside.0.join(name));
@@ -899,7 +904,7 @@ impl<'a> Place<'a> {
                     drop(gate);
                     // The others need `gate`, too.
                     waiting.pause = pause;
-                    waiting.pause(&what);
+                    waiting.pause(&what)?;
                     pause = waiting.pause;
                     continue;
                 };
@@ -909,7 +914,7 @@ impl<'a> Place<'a> {
             };
             if let Some(name) = state.conflict(plan, altered)? {
                 drop((running, gate));
-                waiting.pause(&format!("another build that makes or uses {STORE}{name}"));
+                waiting.pause(&format!("another build that makes or uses {STORE}{name}"))?;
                 continue;
             }
             if !state.arrange(alone || apart)? {
@@ -942,7 +947,7 @@ impl<'a> Place<'a> {
             };
             let Some((records, build, lock)) = Self::claim(plan, &state)? else {
                 drop((running, gate));
-                waiting.pause("another build of the same derivation to end");
+                waiting.pause("another build of the same derivation to end")?;
                 continue;
             };
             let place = Self {

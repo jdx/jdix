@@ -4,7 +4,7 @@ use crate::{Error, Result};
 use std::cell::Cell;
 use std::cmp::Ordering;
 
-fn frames<'s, 'a>(env: &'s Env<'a>) -> impl Iterator<Item = &'s Scope<'a>> {
+pub(super) fn frames<'s, 'a>(env: &'s Env<'a>) -> impl Iterator<Item = &'s Scope<'a>> {
     std::iter::successors(Some(env.as_ref()), |scope| scope.parent.as_deref())
 }
 
@@ -202,7 +202,10 @@ impl<'a> Eval<'a> {
             }
         }
         #[cfg(feature = "verified-sources")]
-        self.locate_use(crate::parse::uses::variable(name));
+        {
+            self.locate_use(crate::parse::uses::variable(name));
+            self.miss = Some(super::similar::Miss::Variable(env.clone()));
+        }
         Err(Error::Undefined(name.into()))
     }
 }

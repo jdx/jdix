@@ -637,3 +637,42 @@ fn a_damaged_tree_in_the_cache_is_fetched_again() {
         assert_eq!(*cache.records.lock().unwrap(), records);
     }
 }
+
+#[test]
+fn local_flake_suggestions_are_those_of_the_last_evaluation() {
+    let (_dir, root) = snapshot(
+        r#"{ outputs = _: let
+          sets = { x86_64-linux = { hello = 1; }; aarch64-linux = { }; };
+          get = system: { default = sets.${system}.helllo; };
+        in { packages.x86_64-linux = get "x86_64-linux"; packages.aarch64-linux = get "aarch64-linux"; }; }"#,
+    );
+    let inputs = root
+        .fetch(|_: &str| -> io::Result<io::Empty> { panic!("no inputs") })
+        .unwrap();
+    let ask = |root: &LocalFlake, system: &str, name: &str| {
+        let package = Installable::Package(name);
+        let error = root
+            .resolve_installable(&inputs, system, package)
+            .unwrap_err();
+        let said = root.suggestion(&error).map(|s| s.to_string());
+        (error.to_string(), said)
+    };
+    let hello = Some("did you mean hello?".to_owned());
+    let other = root.clone();
+    let mut texts = Vec::new();
+    for (root, system, expected) in [
+        (&root, "aarch64-linux", None),
+        (&root, "x86_64-linux", hello.clone()),
+        (&root, "aarch64-linux", None),
+        (&other, "x86_64-linux", hello.clone()),
+        (&root, "aarch64-linux", None),
+    ] {
+        let (text, said) = ask(root, system, "default");
+        assert_eq!(said, expected, "{system}: {text}");
+        texts.push(text);
+    }
+    texts.dedup();
+    assert_eq!(texts.len(), 1, "the errors read the same: {texts:?}");
+    let (_, said) = ask(&root, "x86_64-linux", "defalt");
+    assert_eq!(said.as_deref(), Some("did you mean default?"));
+}

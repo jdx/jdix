@@ -23,7 +23,7 @@ All five tools declare `readOnlyHint: true`, `destructiveHint: false`, `idempote
 | `eval` | `target?: string`, `expr?: string`, `apply?: string`, `raw?: boolean` | Evaluated flake attribute or pure Nix expression |
 | `store_info` | `refs?: string[]`, `recursive?: boolean` | Store status (when `refs` is omitted) or verified metadata / closure info for store paths or flake references |
 
-The server runs one tool at a time and has no time limit for it. Waiting for another `jdix`, a slow download or a large project can take minutes. Meanwhile it still answers requests that need no tool, such as `ping`. If the client cancels a tool call (`notifications/cancelled`), as many do after their own time limit, the server ends it and goes on with the next one. A tool also ends with the server.
+The server runs one tool at a time and has no time limit for it. Up to 1000 more calls can wait for their turn. It refuses others with an error. Waiting for another `jdix`, a slow download or a large project can take minutes. Meanwhile it still answers requests that need no tool, such as `ping`. If the client cancels a tool call (`notifications/cancelled`), as many do after their own time limit, the server ends it and goes on with the next one. A tool also ends with the server.
 
 ### Client configuration
 

@@ -89,6 +89,12 @@ pub(super) fn fixture(dir: &Path) -> (PathBuf, StoreInputs) {
                  setsid();\n\
                  return sleep(atoi(argv[2]));\n\
                }}\n\
+               if (argc == 3 && !strcmp(argv[1], \"-zombie\")) {{\n\
+                 if (fork()) return 0;\n\
+                 if (!fork()) return 0;\n\
+                 setsid();\n\
+                 return sleep(atoi(argv[2]));\n\
+               }}\n\
                if (argc == 4 && !strcmp(argv[1], \"-hold\")) {{\n\
                  int fd = open(argv[2], O_SEARCH);\n\
                  if (fd < 0) return 5;\n\
@@ -1910,6 +1916,96 @@ fn builders_are_stopped_when_the_build_fails_after_starting_them() {
         .unwrap();
     assert_eq!(status.code(), Some(1));
     assert!(!Path::new(MULTI_STORE).exists() && !Path::new(&build_top()).exists());
+}
+
+/// Run the rest of this test in a process of its own, as builds can't be started again
+/// after [super::stop::stop_builds]. Returns whether this is that process.
+fn alone() -> bool {
+    const ALONE: &str = "JDIX_TEST_STOPS_BUILDS";
+    if std::env::var_os(ALONE).is_some() {
+        return true;
+    }
+    let _serial = serial();
+    let _placed = Placed::claim();
+    let test = std::thread::current().name().unwrap().to_owned();
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", &test, "--nocapture"])
+        .env(ALONE, "1")
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{text}");
+    false
+}
+
+/// Whether a process of this user names the store directory of [MULTI].
+fn named() -> bool {
+    super::mentioned(&[MULTI_STORE.into()], rustix::process::getuid().as_raw()).unwrap()
+}
+
+/// A builder that ignores signals, has a child and never ends.
+const DEAF: &str = r#"trap '' INT TERM HUP
+"$probe/bin/probe" -sleep 300 &
+printf x > "$NIX_BUILD_TOP/started"
+while :; do :; done"#;
+
+#[test]
+fn stopped_builds_end_with_their_groups_and_remove_their_directories() {
+    use super::stop::{is_stopped, stop_builds};
+    if !alone() {
+        return;
+    }
+    let top = build_top();
+    let long = std::time::Duration::from_secs(60);
+    std::thread::scope(|scope| {
+        let running = scope.spawn(|| build_multi(&multi(Some(DEAF))));
+        wait_until(|| Path::new(&top).join("started").exists());
+        // Waits for the first one.
+        let waiting = scope.spawn(|| build_multi(&multi(Some(DEAF))));
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        // Without any time, it still kills the builder.
+        assert!(!stop_builds(std::time::Duration::ZERO));
+        assert!(stop_builds(long));
+        assert!(!named());
+        assert!(!Path::new(MULTI_STORE).exists() && !Path::new(&top).exists());
+        for build in [running, waiting] {
+            let error = build.join().unwrap().unwrap_err();
+            assert!(is_stopped(&error), "{error}");
+        }
+    });
+    // None starts any more.
+    let error = build_multi(&multi(Some(RECORD))).unwrap_err();
+    assert!(is_stopped(&error), "{error}");
+    assert!(stop_builds(std::time::Duration::ZERO));
+}
+
+/// Here the group keeps a process that has ended, as its parent has left the group and
+/// doesn't wait for it.
+#[test]
+fn a_stopped_build_keeps_its_directories_until_its_group_is_gone() {
+    use super::stop::{is_stopped, stop_builds};
+    if !alone() {
+        return;
+    }
+    let top = build_top();
+    let script = format!("\"$probe/bin/probe\" -zombie 60\n{DEAF}");
+    std::thread::scope(|scope| {
+        let build = scope.spawn(|| build_multi(&multi(Some(&script))));
+        wait_until(|| Path::new(&top).join("started").exists());
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        assert!(!stop_builds(std::time::Duration::from_secs(2)));
+        assert!(Path::new(MULTI_STORE).exists() && Path::new(&top).exists());
+        let uid = rustix::process::getuid().as_raw().to_string();
+        let pattern = format!("^{MULTI_STORE}/.*probe -zombie");
+        let killed = Command::new("/usr/bin/pkill")
+            .args(["-KILL", "-U", &uid, "-f", &pattern])
+            .status()
+            .unwrap();
+        assert!(killed.success());
+        assert!(stop_builds(std::time::Duration::from_secs(60)));
+        assert!(!Path::new(MULTI_STORE).exists() && !Path::new(&top).exists());
+        assert!(is_stopped(&build.join().unwrap().unwrap_err()));
+    });
 }
 
 /// Record `build` in [MULTI_STORE] as the build directory its build

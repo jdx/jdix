@@ -119,6 +119,8 @@ pub use derivation::DEV_SHELL_SANDBOX_ONLY;
 #[cfg(target_os = "linux")]
 pub use derivation::DevShellLibraries;
 pub use derivation::PublicGoProxy;
+#[cfg(target_os = "macos")]
+pub use derivation::stop_builds;
 pub use derivation::{
     BuildCache, BuildGraph, Fetcher, LocalObject, LockedFlake, LockedFlakeBundle, MaxJobs,
     RelocatedBuildCache, RelocatedBuildGraph, StagedBuilder, StoreInputs, StoreOutput,
@@ -132,6 +134,7 @@ pub use derivation::{
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use derivation::{GoProxyInput, GoProxyLimits, GoProxyRequest};
 pub use go_settings::{GoRefusal, GoSettings};
+pub use jdix_nix_eval::Suggestion;
 pub use jdix_nix_eval::locked_inputs::{
     FetchPin, Location as FetchLocation, ReplacedInput, SeparateInput, nixos_release_path,
     replaced_input_warnings, replaced_inputs, separate_input_warning,

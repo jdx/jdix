@@ -15,6 +15,8 @@ mod go_proxy;
 mod gpu;
 mod ifd;
 mod inputs;
+#[cfg(target_os = "macos")]
+mod interrupt;
 mod large;
 mod many;
 mod mcp;
@@ -311,6 +313,159 @@ fn build_and_run_name_missing_attributes() {
              'packages.{sys}.nope', 'legacyPackages.{sys}.nope' or 'nope'\n"
         )
     );
+}
+
+/// Run `command` in a flake with these outputs. The last line of its message.
+fn suggestion(outputs: &str, command: &[&str]) -> Option<String> {
+    let fx = Fixture::new();
+    let (this, other) = match system().contains("darwin") {
+        true => (system(), "x86_64-linux".to_owned()),
+        false => (system(), "aarch64-darwin".to_owned()),
+    };
+    let outputs = outputs.replace("@THIS@", &this).replace("@OTHER@", &other);
+    let flake = format!(
+        r#"{{ outputs = {{ self }}: let
+          tool = derivation {{ name = "tool"; system = "{this}"; builder = "/none"; }};
+          pkgs = {{ hello = tool; helm = tool; "a.b" = tool; inner.jq = tool; }};
+          each = f: builtins.listToAttrs (map (name: {{ inherit name; value = f name; }})
+            [ "{other}" ]);
+          stop = throw "evaluated for a suggestion";
+        in {{ {outputs} }}; }}"#
+    );
+    fs::write(fx.flake.join("flake.nix"), flake).unwrap();
+    let command: Vec<_> = (command.iter())
+        .map(|word| word.replace("@THIS@", &this))
+        .collect();
+    let out = fx.jdix().args(&command).output().unwrap();
+    assert_eq!(
+        (out.status.code(), stdout(&out)),
+        (Some(1), String::new()),
+        "{command:?}"
+    );
+    let text = stderr(&out);
+    assert!(!text.contains("evaluated for a suggestion"), "{text}");
+    let last = text.lines().last()?.strip_prefix("  ")?.trim_start();
+    Some(last.replace(&other, "OTHER").replace(&this, "THIS"))
+}
+
+#[test]
+fn a_wrong_name_gets_a_suggestion() {
+    let here = "packages.@THIS@ = pkgs // { broken = stop; };";
+    let both = "packages.@THIS@ = pkgs; packages.@OTHER@ = { mac-only = stop; };
+        devShells.@THIS@ = { ci = tool; };";
+    let made = "packages = each (_: stop);";
+    let cases: &[(&str, &[&str], Option<&str>)] = &[
+        (
+            here,
+            &["build", ".#helo"],
+            Some("did you mean hello or helm?"),
+        ),
+        (here, &["build", ".#helllo"], Some("did you mean hello?")),
+        (
+            here,
+            &["build", "--json", ".#helllo"],
+            Some("did you mean hello?"),
+        ),
+        (here, &["eval", ".#helllo"], Some("did you mean hello?")),
+        (here, &["run", ".#helllo"], Some("did you mean hello?")),
+        (here, &["build", ".#brokn"], Some("did you mean broken?")),
+        (
+            here,
+            &["build", ".#inner.jqq"],
+            Some("did you mean inner.jq?"),
+        ),
+        (
+            here,
+            &["build", ".#inne.jq"],
+            Some("did you mean inner.jq?"),
+        ),
+        (here, &["build", ".#\"a.c\""], Some("did you mean \"a.b\"?")),
+        (
+            here,
+            &["build", ".#package.@THIS@.hello"],
+            Some("did you mean packages.THIS.hello?"),
+        ),
+        (here, &["build", ".#unrelated"], None),
+        (both, &["develop", ".#cj"], None),
+        (both, &["develop", ".#helllo"], Some("did you mean hello?")),
+        (
+            both,
+            &["build", ".#mac-only"],
+            Some("mac-only exists only for OTHER"),
+        ),
+        // Another one could have it too, but isn't evaluated.
+        (
+            "packages.@OTHER@ = { mac-only = stop; }; packages.riscv64-linux = stop;",
+            &["build", ".#mac-only"],
+            Some("mac-only exists for OTHER"),
+        ),
+        // Neither can one that jdix doesn't know be ruled out.
+        (
+            "packages.@OTHER@.hi1 = stop; packages.aarch64_be-linux.hi1 = stop;",
+            &["build", ".#hi1"],
+            Some("hi1 exists for OTHER"),
+        ),
+        (
+            "packages.@OTHER@.zz = stop; packages.x86_64-solaris.hi1 = stop;",
+            &["build", ".#hi1"],
+            None,
+        ),
+        // The groups have different systems.
+        (
+            "packages.@OTHER@.zz = stop; legacyPackages.riscv64-linux.yy = stop;",
+            &["build", ".#hi1"],
+            None,
+        ),
+        // That is no system.
+        ("packages.foo-bar = { x = stop; };", &["build", ".#x"], None),
+        ("packages.foo-bar = stop;", &["build", ".#x"], None),
+        (
+            "packages.@OTHER@.default = stop;",
+            &["build"],
+            Some("the default exists only for OTHER"),
+        ),
+        // Not evaluated for the other system, so only the systems are known.
+        (
+            made,
+            &["build", ".#hello"],
+            Some("the flake has packages only for OTHER"),
+        ),
+        // A name in the flake itself.
+        (
+            "packages.@THIS@.default = pkgs.helllo;",
+            &["build"],
+            Some("did you mean hello?"),
+        ),
+        (
+            "packages.@THIS@.default = with pkgs; helllo;",
+            &["build"],
+            Some("did you mean hello?"),
+        ),
+        (
+            "packages.@THIS@.default = let mytool = tool; in with pkgs; mytol;",
+            &["build"],
+            Some("did you mean mytool?"),
+        ),
+        (
+            "packages.@THIS@.default = with pkgs; ({ mytool }: mytol) { mytool = stop; };",
+            &["build"],
+            Some("did you mean mytool?"),
+        ),
+        (
+            "packages.@THIS@ = { inherit (pkgs) helllo; };",
+            &["build", ".#helllo"],
+            Some("did you mean hello?"),
+        ),
+        (
+            "packages.@THIS@.default = (pkgs // { ${builtins.fromJSON ''\"hell\\u001bo\"''} = 1; }).hellxo;",
+            &["build"],
+            Some("did you mean hello?"),
+        ),
+    ];
+    for (outputs, command, expected) in cases {
+        let found = suggestion(outputs, command);
+        assert_eq!(found.as_deref(), *expected, "{outputs} {command:?}");
+    }
 }
 
 #[test]

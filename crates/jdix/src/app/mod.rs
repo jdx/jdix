@@ -23,6 +23,8 @@ mod gc;
 mod go_proxy;
 mod gpu;
 mod hold;
+#[cfg(target_os = "macos")]
+mod interrupt;
 mod mcp;
 mod native;
 mod nix_config;
@@ -209,6 +211,10 @@ impl Context {
     fn evaluating(&self, mut session: realise::Session) -> Result<realise::Session> {
         // The tools for agents only read, and evaluation can start a build.
         session.no_build |= self.globals.no_build || mcp::mark().is_some();
+        #[cfg(target_os = "macos")]
+        if !session.no_build {
+            interrupt::install();
+        }
         session.self_contained = self.globals.self_contained;
         session.overrides = self.globals.overrides.clone();
         if self.globals.impure {
@@ -413,6 +419,8 @@ pub fn main() -> ExitCode {
         }
         None => (Program::Jdix, native::run(&argv[1..])),
     };
+    #[cfg(target_os = "macos")]
+    interrupt::wait_if_ending();
     jdix_ui::progress::stop();
     match result {
         Ok(()) => ExitCode::SUCCESS,

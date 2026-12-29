@@ -228,10 +228,22 @@ impl CompatibilityTarget {
         source: &LargeSource<'_>,
         profile: ArchiveProfile,
     ) -> Result<ArchiveEvaluation> {
+        self.evaluate_archive_suggesting(expression, source, profile, None)
+    }
+
+    /// Like [Self::evaluate_archive_with_derivations]. If evaluation stops at a name that
+    /// isn't there, add what to say about it to `suggestions`.
+    pub fn evaluate_archive_suggesting(
+        self,
+        expression: &str,
+        source: &LargeSource<'_>,
+        profile: ArchiveProfile,
+        suggestions: Option<&crate::Suggestions>,
+    ) -> Result<ArchiveEvaluation> {
         let limits = profile.limits();
         on_worker(&limits, || {
             let (bundle, expr) = bundle::Bundle::from_archive(expression, source, &limits)?;
-            eval::archive_with_derivations(&expr, &bundle, self, &limits)
+            eval::archive_with_derivations(&expr, &bundle, self, &limits, suggestions)
         })
     }
 }

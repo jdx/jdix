@@ -31,12 +31,13 @@ mod tool;
 
 pub use tool::{
     Tool, ToolError, ToolRecord, Unfree, select_tool, select_tool_allowing, select_tool_explained,
-    select_tool_locked, select_tool_locked_with_profile, select_tool_with_profile,
+    select_tool_locked, select_tool_locked_with_profile, select_tool_suggesting,
+    select_tool_with_profile,
 };
 
 use super::{Client, InstallError, Object, Report};
 use crate::group;
-pub use jdix_nix_eval::ArchiveProfile;
+pub use jdix_nix_eval::{ArchiveProfile, Suggestion, Suggestions};
 use jdix_nix_eval::{CompatibilityTarget, Value};
 pub use jdix_store::source::LargeSource;
 use serde::{Deserialize, Serialize};
@@ -113,7 +114,7 @@ pub fn select_with_profile(
     output: &str,
     profile: ArchiveProfile,
 ) -> Result<Output, SelectError> {
-    Ok(evaluate_with_profile(source, system, attr, Some(output), profile, "{}")?.0)
+    Ok(evaluate_with_profile(source, system, attr, Some(output), profile, "{}", None)?.0)
 }
 
 /// Select a library in discovery order from one evaluation. Require `out`
@@ -142,7 +143,7 @@ pub fn select_library_with_profile(
     attr: &str,
     profile: ArchiveProfile,
 ) -> Result<Vec<Output>, SelectError> {
-    Ok(evaluate_outputs(source, system, attr, Request::Library, profile, "{}")?.0)
+    Ok(evaluate_outputs(source, system, attr, Request::Library, profile, "{}", None)?.0)
 }
 
 /// Re-evaluate the library independently of the lock. Require the exact
@@ -208,9 +209,11 @@ fn evaluate_with_profile(
     requested: Option<&str>,
     profile: ArchiveProfile,
     config: &str,
+    suggestions: Option<&Suggestions>,
 ) -> Result<(Output, Option<Program>), ToolError> {
     let request = requested.map_or(Request::Tool, Request::Named);
-    let (outputs, program) = evaluate_outputs(source, system, attr, request, profile, config)?;
+    let (outputs, program) =
+        evaluate_outputs(source, system, attr, request, profile, config, suggestions)?;
     let [output] = outputs
         .try_into()
         .map_err(|_| ToolError::Invalid("it has several outputs"))?;
@@ -224,6 +227,7 @@ fn evaluate_outputs(
     request: Request<'_>,
     profile: ArchiveProfile,
     config: &str,
+    suggestions: Option<&Suggestions>,
 ) -> Result<(Vec<Output>, Option<Program>), ToolError> {
     // Interpolate only bounded literal components, always double quoted.
     // In particular, no escapes, quotes or Nix interpolation markers.
@@ -299,8 +303,12 @@ fn evaluate_outputs(
           (if matches then {program} else null)
         ]"#
     );
-    let found =
-        CompatibilityTarget::Nix2_36.evaluate_archive_with_derivations(&expr, source, profile)?;
+    let found = CompatibilityTarget::Nix2_36.evaluate_archive_suggesting(
+        &expr,
+        source,
+        profile,
+        suggestions,
+    )?;
     let invalid = |reason| Err(ToolError::Invalid(reason));
     let Value::List(fields) = &found.value else {
         return invalid("it is not a derivation");

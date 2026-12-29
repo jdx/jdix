@@ -905,6 +905,91 @@ fn killed_and_failed_builds_leave_no_outputs() {
     left.assert_idle();
 }
 
+/// As after Ctrl-C in one of two terminals. The builds to stop are in a process of their
+/// own, as none can start in it after that.
+#[test]
+fn stopped_builds_leave_the_directory_and_its_inputs_to_others() {
+    use super::super::stop::{is_stopped, stop_builds};
+    const STOPPED: &str = "JDIX_TEST_STOPPED_SHARE";
+    let [other, stopped, waiting] = [
+        path('1', "other"),
+        path('2', "stopped"),
+        path('3', "waiting"),
+    ];
+    let [both, more] = [path('4', "both"), path('5', "more")];
+    let objects = |world: &World| {
+        [&both, &more].map(|path| world.object(path, |at| fs::write(at, "good").unwrap()))
+    };
+    if let Some(at) = std::env::var_os(STOPPED) {
+        // The other process still needs what dropping this removes.
+        let world = std::mem::ManuallyDrop::new(World::left(Path::new(&at)));
+        let inputs = objects(&world);
+        let partial = format!("printf partial > \"$out\"\n{WAIT}");
+        let made = [world.object(&other, |at| fs::write(at, "good").unwrap())];
+        std::thread::scope(|scope| {
+            let running = scope.spawn(|| world.build(&stopped, &partial, &inputs));
+            wait_until(|| ready(&stopped));
+            // Can't start, as the other process makes its input.
+            let blocked = scope.spawn(|| world.build(&waiting, WAIT, &made));
+            thread::sleep(Duration::from_secs(1));
+            assert!(!blocked.is_finished() && !ready(&waiting));
+            assert!(stop_builds(Duration::from_secs(60)));
+            let error = running.join().unwrap().unwrap_err();
+            assert!(is_stopped(&error), "{error}");
+            let error = blocked.join().unwrap().unwrap_err();
+            assert!(is_stopped(&error), "{error}");
+        });
+        remove_tree(&world.root()).unwrap();
+        return;
+    }
+    let _serial = serial();
+    let world = World::new();
+    let inputs = objects(&world);
+    let said = world.root().join("said");
+    fs::write(&said, world.config.store.to_str().unwrap()).unwrap();
+    let read = r#"read -r line < "$in0" || test "$line" = good || exit 1
+        read -r line < "$tool/data"
+        printf "$line" > "$out""#;
+    let there = |path: &str| {
+        let path = world.config.store.join(&path[STORE.len()..]);
+        path.symlink_metadata().ok().map(|meta| meta.ino())
+    };
+    std::thread::scope(|scope| {
+        let build = scope.spawn(|| world.build(&other, &format!("{WAIT}{read}"), &inputs[..1]));
+        wait_until(|| ready(&other));
+        let before = [TOOL, PROBE, &both].map(|path| there(path).unwrap());
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", std::thread::current().name().unwrap()])
+            .env(STOPPED, &said)
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{text}");
+        assert!(ready(&other) && !build.is_finished());
+        // Only what the stopped build made is gone. The input that it added can stay.
+        let after = [TOOL, PROBE, &both].map(|path| there(path).unwrap());
+        assert_eq!(after, before);
+        assert_eq!(there(&stopped), None);
+        assert!(there(&more).is_some());
+        assert!(!top(&stopped).exists());
+        let builds = fs::read_dir(world.config.state.join("builds")).unwrap();
+        let builds: Vec<_> = builds.map(|build| build.unwrap().file_name()).collect();
+        assert_eq!(builds, [&other[STORE.len()..]]);
+        // Nothing of it stops the next ones either, also of the same derivation.
+        for out in [&stopped, &waiting] {
+            assert_eq!(world.build(out, read, &inputs).unwrap(), "tool");
+        }
+        go(&other);
+        assert_eq!(build.join().unwrap().unwrap(), "tool");
+    });
+    world.assert_idle();
+    assert!(
+        [TOOL, &both, &more]
+            .iter()
+            .all(|path| world.kept(path).is_some())
+    );
+}
+
 /// A killed build that was alone left its private directory at the path.
 #[test]
 fn what_is_at_the_path_is_used_replaced_or_left_alone() {
