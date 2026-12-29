@@ -2036,6 +2036,7 @@ dependencies = [
  "jdix-ui",
  "jiff 0.2.46",
  "mimalloc",
+ "nix",
  "rcgen",
  "rustix",
  "rustls",

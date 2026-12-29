@@ -4783,6 +4783,80 @@ fn native_self_update_offline_fails_closed() {
     assert!(stderr(&out).contains("offline"), "stderr: {}", stderr(&out));
 }
 
+/// Start the helper that keeps `prefix` from `store gc` while `program` runs. The receiver
+/// gets a message when the helper ends.
+fn start_helper(fx: &Fixture, program: u32, prefix: &Path) -> std::sync::mpsc::Receiver<()> {
+    use std::io::{BufRead, BufReader, Read};
+
+    let mut starter = fx
+        .jdix()
+        .args(["__jdix-hold-prefixes", "spawn", &program.to_string()])
+        .arg(prefix)
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    // The helper has it open until it ends.
+    let mut helper = BufReader::new(starter.stdout.take().unwrap());
+    let mut line = String::new();
+    helper.read_line(&mut line).unwrap();
+    assert_eq!(line, "ready\n");
+    assert!(starter.wait().unwrap().success());
+    let (send, ended) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        helper.read_to_end(&mut Vec::new()).unwrap();
+        let _ = send.send(());
+    });
+    ended
+}
+
+/// The helper ends with the program, also if the program's parent never waits for it. It
+/// stays for what the program becomes, and for what it leaves running.
+#[test]
+fn the_helper_of_a_program_stays_as_long_as_it_is_needed() {
+    use std::process::{Command, Stdio};
+    use std::time::Duration;
+
+    let fx = Fixture::new();
+    let prefix = fx.base.join("prefix");
+    fs::create_dir(&prefix).unwrap();
+    let fifo = prefix.join("fifo");
+    assert!(
+        Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    for (script, waits) in [
+        ("read x", false),
+        // Opening it waits for a writer.
+        ("read x; exec cat \"$0\"", true),
+        ("read x; cat \"$0\" &", true),
+    ] {
+        let mut program = Command::new("/bin/sh")
+            .args(["-c", script])
+            .arg(&fifo)
+            // As in a development shell.
+            .env("PATH", format!("{}/bin:/usr/bin:/bin", prefix.display()))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let ended = start_helper(&fx, program.id(), &prefix);
+        let early = ended.recv_timeout(Duration::from_secs(2));
+        assert!(early.is_err(), "{script}: ended before the program");
+        drop(program.stdin.take());
+        if waits {
+            let early = ended.recv_timeout(Duration::from_secs(6));
+            assert!(early.is_err(), "{script}: ended too early");
+            fs::write(&fifo, "").unwrap();
+        }
+        let after = ended.recv_timeout(Duration::from_secs(60));
+        program.wait().unwrap();
+        assert!(after.is_ok(), "{script}: the helper stayed");
+    }
+}
+
 #[test]
 fn native_mcp_stdio_round_trip() {
     use std::io::Write;
