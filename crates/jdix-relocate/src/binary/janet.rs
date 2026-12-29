@@ -13,6 +13,8 @@ use std::ops::Range;
 
 /// The name of the array.
 pub(super) const ARRAY: &[u8] = b"janet_core_image_bytes";
+/// The name of the number of its bytes, in a word of eight bytes.
+pub(super) const SIZE: &[u8] = b"janet_core_image_size";
 const STRING: u8 = 206;
 
 /// The strings of an image that start with a store reference. `None` if

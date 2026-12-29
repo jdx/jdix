@@ -1489,7 +1489,7 @@ fn macho_strings(
                 && section.flags.get(LE) == macho::S_REGULAR.to_flags()
                 && relocations == 0)
                 .then_some(())?;
-            image = Some((index, section, offset..limit));
+            image = Some(index);
         }
     }
     let mut symbols = Vec::new();
@@ -1532,11 +1532,11 @@ fn macho_strings(
         };
         ranges.extend(macho_ocaml(object, index, section, &range, symbols, most)?);
     }
-    if let Some((index, section, range)) = image {
+    if let Some(index) = image {
         let [symbols] = symbols[..] else {
             return None;
         };
-        ranges.extend(macho_image(object, index, section, range, symbols, most)?);
+        ranges.extend(macho_image(object, sections, index, start, symbols, most)?);
     }
     ranges.sort_unstable_by_key(|range| range.start);
     Some(MachoStrings {
@@ -1638,47 +1638,74 @@ fn macho_ocaml(
     data.strings(marks, referenced(&object[..range.end], range.start), most)
 }
 
-// The strings of [janet]'s array in `__const`, the section at `index`. A symbol has
-// no size here, so the array ends where the next one starts.
+// The strings of [janet]'s array in `__const`, the section at `index`. `start` is where
+// the segment starts in the object. A symbol has no size here, so the array ends
+// where the library's own number of its bytes says.
 fn macho_image(
     object: &[u8],
+    sections: &[macho::Section64<LE>],
     index: usize,
-    section: &macho::Section64<LE>,
-    range: Range<usize>,
+    start: usize,
     symbols: &macho::SymtabCommand<LE>,
     most: usize,
 ) -> Option<Vec<Range<usize>>> {
     let table = symbols
         .symbols::<macho::MachHeader64<LE>, _>(LE, object)
         .ok()?;
-    let inside = || {
-        table.iter().filter(|symbol| {
-            !symbol.is_stab()
-                && symbol.n_type.typ() == macho::N_SECT
-                && usize::from(symbol.n_sect) == index + 1
-        })
+    let defined = || {
+        (table.iter()).filter(|symbol| !symbol.is_stab() && symbol.n_type.typ() == macho::N_SECT)
     };
-    // C symbols start with `_`.
-    let is_image = |symbol: &&macho::Nlist64<LE>| {
-        (symbol.name(LE, table.strings()).ok())
-            .is_some_and(|name| name.strip_prefix(b"_") == Some(janet::ARRAY))
+    // The section and address of the only symbol with a name. C symbols start
+    // with `_`.
+    let find = |name: &[u8]| {
+        let mut named = defined().filter(|symbol| {
+            (symbol.name(LE, table.strings()).ok())
+                .is_some_and(|symbol| symbol.strip_prefix(b"_") == Some(name))
+        });
+        let symbol = named.next()?;
+        named.next().is_none().then_some(())?;
+        let section = usize::from(symbol.n_sect).checked_sub(1)?;
+        Some((section, symbol.n_value.get(LE)))
     };
-    let mut images = inside().filter(is_image);
-    let first = images.next()?.n_value.get(LE);
-    images.next().is_none().then_some(())?;
-    let next = inside()
-        .map(|symbol| symbol.n_value.get(LE))
-        .filter(|&at| at > first)
-        .min();
-    let place = |at: u64| {
-        let at = usize::try_from(at.checked_sub(section.addr.get(LE))?).ok()?;
-        range.start.checked_add(at).filter(|&at| at <= range.end)
+    // Where `len` bytes at an address of a section are in the object. The caller
+    // checked that addresses count from `start`.
+    let place = |section: usize, at: u64, len: u64| {
+        let section = sections.get(section)?;
+        let zero_fill = matches!(
+            section.flags.get(LE).typ(),
+            macho::S_ZEROFILL | macho::S_THREAD_LOCAL_ZEROFILL
+        );
+        let end = at.checked_add(len)?;
+        let first = section.addr.get(LE);
+        let last = first.checked_add(section.size.get(LE))?;
+        (!zero_fill && first <= at && end <= last).then_some(())?;
+        let place = |address| start.checked_add(usize::try_from(address).ok()?);
+        Some(place(at)?..place(end)?)
     };
-    let (start, end) = (place(first)?, next.map_or(Some(range.end), place)?);
-    let strings = janet::strings(&object[start..end], most)?;
+
+    let (section, at) = find(janet::SIZE)?;
+    let word = place(section, at, 8)?;
+    // The linker would write another number there.
+    let relocations = sections[section].relocations(LE, object).ok()?;
+    let offset = at - sections[section].addr.get(LE);
+    let moves = |relocation: &macho::Relocation<LE>| {
+        let at = u64::from(relocation.r_word0.get(LE));
+        at < offset + 8 && offset < at + 8
+    };
+    (!relocations.iter().any(moves)).then_some(())?;
+    let size = u64::from_le_bytes(object[word].try_into().ok()?);
+
+    let (section, first) = find(janet::ARRAY)?;
+    (section == index).then_some(())?;
+    let range = place(section, first, size)?;
+    let inside = |at: u64| first < at && at - first < size;
+    let shared = defined()
+        .any(|symbol| usize::from(symbol.n_sect) == index + 1 && inside(symbol.n_value.get(LE)));
+    (!shared).then_some(())?;
+    let strings = janet::strings(&object[range.clone()], most)?;
     Some(
         (strings.iter())
-            .map(|s| start + s.start..start + s.end)
+            .map(|s| range.start + s.start..range.start + s.end)
             .collect(),
     )
 }

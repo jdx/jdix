@@ -130,6 +130,10 @@ struct Module {
     records: Vec<(u64, String)>,
     /// The name of the source file, and the bits of each character.
     source: Option<(u64, String)>,
+    /// Records of symbols: whether each has a definition, its code and values.
+    named: Vec<(bool, u64, Vec<u64>)>,
+    /// The table of symbols, as numbers of 32 bits.
+    symbols: Vec<u32>,
     names: String,
     /// Of the module's contents, and whether they are zeros of that width.
     hashes: Vec<Vec<u64>>,
@@ -198,6 +202,15 @@ impl Module {
         for module in modules {
             module.block(&mut bits);
         }
+        if !modules[0].symbols.is_empty() {
+            let symbols = modules[0].symbols.iter();
+            let symbols: Vec<_> = symbols.flat_map(|n| n.to_le_bytes()).collect();
+            bits.block(2, 25, |bits| {
+                bits.define(1, &[(5, None)]);
+                bits.fixed(4, 4);
+                bits.bytes(&symbols);
+            });
+        }
         bits.block(2, 23, |bits| {
             bits.define(1, &[(5, None)]);
             bits.fixed(4, 4);
@@ -224,6 +237,17 @@ impl Module {
                 bits.variable(6, name.len() as u64);
                 name.bytes()
                     .for_each(|byte| bits.fixed(*width as usize, byte.into()));
+            }
+            let mut definition = 4 + u64::from(self.source.is_some());
+            for (defined, code, values) in &self.named {
+                if *defined {
+                    bits.define(*code, &vec![(1, Some(32)); values.len()]);
+                    bits.fixed(4, definition);
+                    values.iter().for_each(|value| bits.fixed(32, *value));
+                    definition += 1;
+                } else {
+                    bits.record(*code, values);
+                }
             }
             bits.block(4, 11, |bits| Self::constants(bits, &self.constants));
             bits.block(4, 15, |bits| bits.strings(&self.debug));
@@ -950,6 +974,141 @@ fn bitcode_relocates_the_name_of_the_source_file() {
     for width in [7, 8] {
         assert!(!holds(&new, &ROOT[..43], width));
     }
+}
+
+/// Where the name of the source file is in the table of [compiled], as the place
+/// and length that symbols refer to text with.
+fn source_in_table(module: &Module) -> [u64; 2] {
+    let len = module.source.as_ref().unwrap().1.len();
+    [module.names.len() - len, len].map(|n| n as u64)
+}
+
+/// Ranges that share text with the name at `[start, len]`: all of it, more, a part
+/// inside, and one byte at each end.
+fn shared([start, len]: [u64; 2]) -> [[u64; 2]; 5] {
+    [
+        [start, len],
+        [0, start + len],
+        [start + 20, 4],
+        [start - 3, 4],
+        [start + len - 1, 1],
+    ]
+}
+
+#[test]
+fn bitcode_refuses_a_symbol_named_like_a_part_of_the_source_file() {
+    // Where the name of the symbol and that of its partition are.
+    for (code, partition) in [
+        (7, Some(16)),
+        (8, Some(19)),
+        (9, Some(10)),
+        (12, None),
+        (14, Some(11)),
+        (18, Some(8)),
+    ] {
+        for (defined, at) in [false, true]
+            .into_iter()
+            .flat_map(|defined| [(defined, Some(0)), (defined, partition)])
+        {
+            let Some(at) = at else { continue };
+            let module = |[start, len]: [u64; 2]| {
+                let mut values = vec![0; 21];
+                values[at] = start;
+                values[at + 1] = len;
+                let mut module = compiled(8);
+                module.named = vec![(defined, 8, vec![0, 5]), (defined, code, values)];
+                module
+            };
+            let source = source_in_table(&compiled(8));
+            accepted(&module([5, 5]));
+            accepted(&module([source[0] - 3, 3]));
+            accepted(&module([source[0] + 5, 0]));
+            for range in shared(source) {
+                let case = format!("record {code}, value {at}, {range:?}");
+                refused(&case, gnu(&[("a.o", module(range).bytes())]));
+            }
+            refused(
+                "too far",
+                gnu(&[("a.o", module([1, u64::from(u32::MAX)]).bytes())]),
+            );
+        }
+    }
+    // The second of two modules has it.
+    let mut second = compiled(7);
+    let source = source_in_table(&second);
+    second.named = vec![(false, 8, source.to_vec())];
+    let both = Module::file(&[&compiled(8), &second]);
+    refused("another module", gnu(&[("a.o", both)]));
+    // Without a path in the name of a source file, nothing there changes.
+    let mut module = compiled(8);
+    let source = source_in_table(&module);
+    module.source = Some((8, "a.c".into()));
+    module.names = module.names.replace(ROOT, &"x".repeat(ROOT.len()));
+    module.named = vec![(false, 8, source.to_vec())];
+    accepted(&module.visible());
+}
+
+/// The table of symbols: a header of 19 numbers, then a group, a symbol, what
+/// few symbols have, and a library.
+fn symbols([start, len]: [u64; 2]) -> Vec<u32> {
+    let [start, len] = [start, len].map(|n| n as u32);
+    let target = TARGET.len() as u32;
+    let mut table = vec![3, 10, 6, 76, 1, 88, 1, 100, 1, 124, 1];
+    table.extend([start - target, target, start, len, 0, 0, 148, 1]);
+    table.extend([0, 1, 0]); // The module.
+    table.extend([0, 5, 0]);
+    table.extend([0, 5, 5, 5, 0, 9217]);
+    table.extend([0, 0, 0, 0, 0, 5]);
+    table.extend([5, 5]);
+    table
+}
+
+#[test]
+fn bitcode_refuses_a_table_of_symbols_that_shares_the_source_files_name() {
+    let source = source_in_table(&compiled(8));
+    let module = |change: &dyn Fn(&mut Vec<u32>)| {
+        let mut module = compiled(8);
+        module.symbols = symbols(source);
+        change(&mut module.symbols);
+        module
+    };
+    accepted(&module(&|_| ()));
+    let refused = |case: &str, change: &dyn Fn(&mut Vec<u32>)| {
+        refused(case, gnu(&[("a.o", module(change).bytes())]));
+    };
+    // The producer, options for the linker, and all texts in the lists.
+    for at in [1, 15, 22, 25, 27, 33, 35, 37] {
+        for range in shared(source) {
+            refused(&format!("number {at}, {range:?}"), &|table| {
+                table[at..at + 2].copy_from_slice(&range.map(|n| n as u32));
+            });
+        }
+    }
+    refused("another place of the source file", &|table| table[13] += 1);
+    refused("another length of the source file", &|table| table[14] -= 1);
+    refused("another target", &|table| table[12] -= 1);
+    refused("another header", &|table| table[3] += 4);
+    refused("a short header", &|table| table.truncate(15));
+    refused("a list after the end", &|table| table[8] = 9);
+    refused("a list without an end", &|table| table[8] = u32::MAX);
+}
+
+#[test]
+fn bitcode_refuses_a_long_name_of_the_target() {
+    let module = |len: usize| {
+        let mut module = compiled(8);
+        let target = "t".repeat(len);
+        module.names = module.names.replace(TARGET, &target);
+        module.records = vec![(2, target)];
+        module
+    };
+    accepted(&module(256));
+    refused("257 characters", gnu(&[("a.o", module(257).bytes())]));
+    // It only counts for the name of a source file with a store path.
+    let mut module = module(5000);
+    module.source = Some((8, "a.c".into()));
+    module.names.clear();
+    accepted(&module.visible());
 }
 
 #[test]

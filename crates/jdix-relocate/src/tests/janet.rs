@@ -33,7 +33,8 @@ fn elf(string: &[u8]) -> Object {
     object
 }
 
-/// `__const` with the array between two others, and the symbols of the three.
+/// `__const` with the array between two others, `__data` with the number of its
+/// bytes, and the symbols of the four.
 fn parts(string: &[u8]) -> (Vec<Section>, Vec<Symbol>) {
     let mut bytes = vec![7; 8];
     let start = bytes.len();
@@ -50,10 +51,19 @@ fn parts(string: &[u8]) -> (Vec<Section>, Vec<Symbol>) {
         symbol("_after", end),
         symbol("_janet_core_image_bytes", start),
         symbol("ltmp1", 0),
+        Symbol {
+            name: "_janet_core_image_size".into(),
+            kind: 15, // The same, for other objects.
+            section: 3,
+            offset: 8,
+        },
     ];
+    let mut data = vec![0; 8];
+    data.extend_from_slice(&((end - start) as u64).to_le_bytes());
     let sections = vec![
         section("__TEXT", "__text", &[0; 8]),
         section("__TEXT", "__const", &bytes),
+        section("__DATA", "__data", &data),
     ];
     (sections, symbols)
 }
@@ -146,12 +156,35 @@ fn only_janets_own_array_is_read_as_an_image() {
     refuse(&|sections, _| sections[1].flags = 1);
     refuse(&|sections, _| sections[1].name = "__const2");
     refuse(&|sections, _| sections.push(section("__TEXT", "__const", &image(&good))));
+    // The number of its bytes.
+    refuse(&|_, symbols| symbols[3].name = "_janet_core_image".into());
+    refuse(&|_, symbols| symbols[3].kind = 1); // In another object.
+    refuse(&|_, symbols| symbols[3].offset = 9);
+    refuse(&|_, symbols| symbols.push(symbols[3].clone()));
+    refuse(&|sections, _| sections[2].relocations.push((8, macho_archive::ADDRESS)));
+    refuse(&|sections, _| sections[2].bytes[8] += 1);
+    refuse(&|sections, _| sections[2].bytes[8] -= 8);
+    refuse(&|sections, _| sections[2].bytes[15] = 0xff);
     let (sections, symbols) = parts(&good);
     rejected(archive(&macho_archive::object(&sections, &[])));
     rejected(archive(&macho_archive::object(
         &sections,
         &[symbols.clone(), symbols],
     )));
+}
+
+#[test]
+fn a_constant_behind_janets_image_is_refused() {
+    // No symbol tells it from the array. It reads like one of its strings.
+    let behind = |array: &str, constant: &str| {
+        let (mut sections, mut symbols) = parts(&string(array));
+        symbols.remove(0);
+        sections[1].bytes.extend_from_slice(&string(constant));
+        archive(&object(&sections, &[symbols]))
+    };
+    rejected(behind(ROOT, ROOT));
+    rejected(behind("/usr", ROOT));
+    macho_archive::accepted(|path| behind(path, "/usr"));
 }
 
 #[test]
