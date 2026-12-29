@@ -2745,10 +2745,14 @@ fn verify_there(
     }
     match verify() {
         Err(e) if e.kind() == io::ErrorKind::InvalidData => {
-            // Its own error doesn't say more than the first one.
-            if restore_link_times(path, links, expected, linked).is_err() {
-                return Err(e);
-            }
+            restore_link_times(path, links, expected, linked).map_err(|failed| {
+                // Something else is wrong too, and the first error says more.
+                // But one of the system says why the times stay as they are.
+                match failed.kind() {
+                    io::ErrorKind::InvalidData => e,
+                    _ => failed,
+                }
+            })?;
             verify()?;
         }
         result => result?,
@@ -2765,7 +2769,9 @@ fn verify_there(
 /// is wrong is an error, and nothing is changed.
 ///
 /// Another install can have set them since the caller looked. That one may not
-/// have synced them yet, so this does it in any case.
+/// have synced them yet, so this syncs even if it finds nothing to set. An
+/// install that finds the right times at once doesn't get here. If the power is
+/// cut before the other one's sync, the next install sets them again.
 fn restore_link_times(
     path: &Path,
     links: &nar::Links,

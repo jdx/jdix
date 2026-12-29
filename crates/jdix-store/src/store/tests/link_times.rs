@@ -98,6 +98,22 @@ fn an_install_restores_the_times_of_links() {
     }
 }
 
+/// The checks of a plain install.
+fn strict(store: &Path) -> nar::Links<'_> {
+    nar::Links {
+        store,
+        max_nodes: crate::nar::MAX_NODES,
+        dependencies: HashSet::new(),
+        own: None,
+        references: &nar::no_references,
+        verbatim: false,
+        check_root_reference: true,
+        fingerprinted: false,
+        deferred: None,
+        tree_check: None,
+    }
+}
+
 /// Whenever another install does it, this one succeeds too.
 #[test]
 fn another_install_can_restore_the_times_of_links_meanwhile() {
@@ -121,18 +137,7 @@ fn another_install_can_restore_the_times_of_links_meanwhile() {
             }
             Ok(false)
         };
-        let links = nar::Links {
-            store: &store,
-            max_nodes: crate::nar::MAX_NODES,
-            dependencies: HashSet::new(),
-            own: None,
-            references: &nar::no_references,
-            verbatim: false,
-            check_root_reference: true,
-            fingerprinted: false,
-            deferred: None,
-            tree_check: None,
-        };
+        let links = strict(&store);
         DEVICE_FLUSHES.set(0);
         let expected = (bytes.len() as u64, hash.as_str());
         let there = verify_there(&path, &links, expected, &linked);
@@ -142,6 +147,37 @@ fn another_install_can_restore_the_times_of_links_meanwhile() {
     }
     // Only one that found nothing wrong has nothing to sync.
     assert_eq!(restored, [0, 1, 1, 1]);
+}
+
+#[test]
+fn an_error_of_the_system_during_the_repair_is_reported() {
+    let bytes = object();
+    let cache = Cache::new(&bytes, &bytes);
+    let hash = nix_hash(&Sha256::digest(&bytes).into());
+    let temp = tempfile::tempdir().unwrap();
+    let store = temp.path().canonicalize().unwrap().join("store");
+    install(&cache, &store, "linked").unwrap();
+    let path = store.join(NAME);
+    touch(&path.join("outer"));
+    let links = strict(&store);
+    let expected = (bytes.len() as u64, hash.as_str());
+    for (kind, reported) in [
+        (io::ErrorKind::StorageFull, "failed"),
+        (io::ErrorKind::InvalidData, "modification time"),
+    ] {
+        let calls = std::cell::Cell::new(0);
+        // Asked for twice by the check that finds the damage.
+        let linked = || {
+            calls.set(calls.get() + 1);
+            match calls.get() {
+                1 | 2 => Ok(false),
+                _ => Err(io::Error::new(kind, "failed")),
+            }
+        };
+        let error = verify_there(&path, &links, expected, &linked).unwrap_err();
+        assert_eq!(error.kind(), kind);
+        assert!(error.to_string().contains(reported), "{error}");
+    }
 }
 
 #[test]
