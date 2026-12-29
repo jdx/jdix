@@ -96,7 +96,7 @@ jdix-env = { version = "=1.11.0", path = "crates/jdix-env" }
 jdix-nix-eval = { version = "=1.11.0", path = "crates/jdix-nix-eval", optional = true, features = ["verified-sources"] }
 jdix-store = { version = "=1.11.0", path = "crates/jdix-store" }
 jdix-relocate = { version = "=1.11.0", path = "crates/jdix-relocate" }
-rattler_conda_types = { version = "0.58", optional = true }
+rattler_conda_types = { version = "0.61", optional = true }
 rustix = { version = "1", features = ["fs", "process"] }
 serde.workspace = true
 serde_json = { version = "1", optional = true }
