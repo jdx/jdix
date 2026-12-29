@@ -5,9 +5,11 @@
 // <mach-o/nlist.h> and <mach-o/reloc.h>, and from the objects in nixpkgs' packages.
 //
 // An address then says nothing about a place in the file, except through the section
-// that has it. Nothing here is rewritten: this checks that no address in the object
-// lies in a gap, in no section or in another one than the object names for it, so that
-// a linker takes no other bytes for a section than those that relocation checked.
+// that has it. Nothing here is rewritten. This checks the addresses of symbols, of
+// relocations and what those without a symbol point to, of linker hints and of data in
+// code: none may lie in a gap, in no section or in another one than the object names for
+// it. Not checked are the numbers that a relocation adds to a symbol, and distances
+// without a relocation, as `__eh_frame` can have. Relocation reads neither.
 
 use super::archive::leb128;
 use object::read::macho::{MachHeader, Nlist, Section};

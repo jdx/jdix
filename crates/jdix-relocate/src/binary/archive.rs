@@ -1385,7 +1385,9 @@ fn macho_strings(
             return None;
         }
         let gap = section.addr.get(LE).checked_sub((offset - start) as u64)?;
-        // So no address falls, and no two sections share one.
+        // So no address falls, and no two sections share one. This also refuses
+        // sections that are further apart in the file than their addresses are,
+        // which `strip` doesn't write.
         (gap >= skipped).then_some(())?;
         skipped = gap;
         previous = limit;
@@ -1466,7 +1468,18 @@ fn macho_strings(
     }
     let split = debug.is_some() || ocaml.is_some();
     let mut ranges: Vec<_> = strings.into_iter().chain(debug).collect();
-    let plain = ranges.len();
+    if skipped != 0 {
+        super::gaps::check(header, sections, object)?;
+        // Symbols say where the strings of a language's own data are, which is only
+        // read without gaps. A store path there is then in none of the ranges, and
+        // refused.
+        ranges.sort_unstable_by_key(|range| range.start);
+        return Some(MachoStrings {
+            ranges,
+            split,
+            lines,
+        });
+    }
     if let Some((index, section, range)) = ocaml {
         let [symbols] = symbols[..] else {
             return None;
@@ -1474,12 +1487,6 @@ fn macho_strings(
         ranges.extend(macho_ocaml(object, index, section, &range, symbols, most)?);
     }
     ranges.sort_unstable_by_key(|range| range.start);
-    if skipped != 0 {
-        // Symbols say where the strings of a language's own data are, which counts
-        // only without gaps.
-        (ranges.len() == plain).then_some(())?;
-        super::gaps::check(header, sections, object)?;
-    }
     Some(MachoStrings {
         ranges,
         split,
