@@ -1411,8 +1411,12 @@ fn macho_strings(
             .then_some(())
     };
     let mut previous = start;
+    // How much further the addresses are along than the places in the file. A
+    // gap adds to it, see [gaps].
+    let mut skipped = 0;
     // Zero-fill entries may be interleaved with ordinary sections in the
     // table. Their virtual ranges follow the entire file-backed segment.
+    let mut zero_fill = None;
     let mut zero_fill_end = segment.filesize.get(LE);
     let mut strings = None;
     let mut debug = None;
@@ -1433,14 +1437,21 @@ fn macho_strings(
             if cstring || offset != 0 || relocations != 0 || addr < zero_fill_end {
                 return None;
             }
+            zero_fill.get_or_insert(addr);
             zero_fill_end = addr.checked_add(section.size.get(LE))?;
             (zero_fill_end <= segment.vmsize.get(LE)).then_some(())?;
             continue;
         }
         let limit = offset.checked_add(usize::try_from(section.size.get(LE)).ok()?)?;
-        if offset < previous || limit > end || section.addr.get(LE) != (offset - start) as u64 {
+        if offset < previous || limit > end {
             return None;
         }
+        let gap = section.addr.get(LE).checked_sub((offset - start) as u64)?;
+        // So no address falls, and no two sections share one. This also refuses
+        // sections that are further apart in the file than their addresses are,
+        // which `strip` doesn't write.
+        (gap >= skipped).then_some(())?;
+        skipped = gap;
         previous = limit;
         outside(section.reloff.get(LE), u64::from(relocations) * 8)?;
         if cstring {
@@ -1492,6 +1503,9 @@ fn macho_strings(
             image = Some(index);
         }
     }
+    // The last of the addresses with contents, which are the highest.
+    let last = ((previous - start) as u64).checked_add(skipped)?;
+    (last <= zero_fill.unwrap_or(segment.vmsize.get(LE))).then_some(())?;
     let mut symbols = Vec::new();
     let mut used = first.cmdsize();
     while let Some(command) = commands.next().ok()? {
@@ -1526,6 +1540,18 @@ fn macho_strings(
     }
     let split = debug.is_some() || ocaml.is_some() || image.is_some();
     let mut ranges: Vec<_> = strings.into_iter().chain(debug).collect();
+    if skipped != 0 {
+        super::gaps::check(header, sections, object)?;
+        // Symbols say where the strings of a language's own data are, which is only
+        // read without gaps. A store path there is then in none of the ranges, and
+        // refused.
+        ranges.sort_unstable_by_key(|range| range.start);
+        return Some(MachoStrings {
+            ranges,
+            split,
+            lines,
+        });
+    }
     if let Some((index, section, range)) = ocaml {
         let [symbols] = symbols[..] else {
             return None;

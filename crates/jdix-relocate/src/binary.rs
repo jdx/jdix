@@ -10,6 +10,7 @@ mod constants;
 mod dart;
 mod fat;
 pub(crate) mod fontconfig;
+mod gaps;
 mod go;
 mod info;
 mod janet;
