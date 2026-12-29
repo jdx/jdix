@@ -60,6 +60,8 @@ Every substituted object passes four checks before entering the store:
 3. **Signed contents:** The unpacked archive must match the signed `NarHash` and `NarSize`. The compressed download is not compared with `FileHash` and `FileSize`, which nobody signs, and which some caches leave out or state wrongly. It is limited in size instead.
 4. **Atomic publication:** Objects extract into a private staging directory, verify, sync, and publish atomically. Any mismatch fails closed and leaves nothing behind.
 
+`jdix` 1.10.0 and earlier need `FileHash` and `FileSize`, and stop with `missing narinfo field` if a cache such as `cache.numtide.com` leaves them out. They can't use such a package offline either, after a newer `jdix` installed it.
+
 ### Trusting `flake.nix` `nixConfig`
 
 Flakes can suggest custom `extra-substituters` and `extra-trusted-public-keys` in `nixConfig`. `jdix` **never** trusts them silently:

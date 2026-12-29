@@ -34,8 +34,6 @@ See [store setup and removal](/guides/system-store) before using `mise nix store
 
 **Two versions of `mise` with one store:** packages that older versions of `mise` can't install can stop the cleanup of an older version. Examples are gcc, clang and docker, and on macOS also python3, git and most others that need Apple's SDK. Once no tool uses such a package, `mise nix store gc` of the older version ends with `unsupported dependency symlink target` or `invalid dependency directory`. It then removes nothing, not even other unused packages, and damages nothing. Update the older `mise`, or run the cleanup with the newer one.
 
-The same goes for packages from a cache that doesn't state the hash and size of its downloads (`FileHash` and `FileSize`), such as `cache.numtide.com`. Older versions of `mise` and `jdix` stop with `missing narinfo field` when they clean up a store that has one, or use it offline.
-
 ## Three workflows
 
 ### 1. Flake-only projects
