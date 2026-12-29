@@ -20,6 +20,24 @@ fn install(registry: &Registry, cache: &Cache) -> Object {
 }
 
 #[test]
+fn an_object_of_a_cache_without_file_fields_is_kept_and_reclaimed() -> io::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let store = tmp.path().join("store");
+    let registry = Registry::initialize(&store)?;
+    let cache = package().without_file_fields();
+    let object = install(&registry, &cache);
+    // What the store kept of the narinfo can be read again.
+    let lease = registry.lease(&object)?;
+    let reclaim = |now| registry.reclaim(&cache.client, now, 0, 1, || Ok(vec![]));
+    assert_eq!(reclaim(1)?.objects, 0);
+    drop(lease);
+    assert_eq!(registry.objects(&cache.client)?, [object]);
+    assert_eq!(reclaim(2)?.objects, 1);
+    assert!(!store.join(NAME).try_exists()?);
+    Ok(())
+}
+
+#[test]
 fn committed_prefix_preserves_unrelated_ages_and_rechecks_consumers() -> io::Result<()> {
     let tmp = tempfile::tempdir()?;
     let store = tmp.path().join("store");

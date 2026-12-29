@@ -95,7 +95,9 @@ pub struct Object {
     pub references: Vec<String>,
     pub url: String,
     pub compression: Compression,
+    /// The hash of the transfer. Empty if the cache doesn't state one.
     pub file_hash: String,
+    /// The size of the transfer. 0 if the cache doesn't state one.
     pub file_size: u64,
 }
 
@@ -173,7 +175,8 @@ impl Client {
     /// compressed or not. Its transfer may be up to 1 GiB, or 1/64 larger
     /// than the NAR if that is more. Signed NAR sizes are limited to 16 GiB per
     /// closure. The unsigned FileSize total is only an estimate checked
-    /// against the same 16 GiB here: installation counts the bytes actually
+    /// against the same 16 GiB here, and an object whose cache doesn't state its
+    /// size counts as 0: installation counts the bytes actually
     /// transferred. Installation streams to temporary files in the store.
     /// Allow space for both the NAR and its extracted tree.
     pub fn resolve<R: Read>(
