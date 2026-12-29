@@ -237,6 +237,33 @@ fn the_caller_allows_unfree_packages_by_name() {
 }
 
 #[test]
+fn an_unfree_tool_is_replayed_by_allowing_the_same_names() {
+    let nar = archive(UNFREE);
+    let source = source(&nar);
+    let (tool, unfree) = select_tool_allowing(&source, SYSTEM, "dependent", |_| true).unwrap();
+    let lock = serde_json::to_string(&tool.record()).unwrap();
+    let lock: ToolRecord = serde_json::from_str(&lock).unwrap();
+    let names: Vec<_> = unfree.iter().map(|package| package.name.as_str()).collect();
+    let replay = |names: &[&str]| {
+        select_tool_allowing(&source, SYSTEM, "dependent", |package| {
+            names.contains(&package.name.as_str())
+        })
+    };
+    let (again, same) = replay(&names).unwrap();
+    assert_eq!(again.record(), lock);
+    assert_eq!(same, unfree);
+    // A name that is missing is refused, and one that isn't needed changes nothing.
+    assert!(matches!(replay(&names[..1]), Err(ToolError::Unfree(p)) if p.name == "driver"));
+    let more = replay(&["driver", "dependent", "tool"]).unwrap();
+    assert_eq!((more.0.record(), more.1), (lock.clone(), unfree));
+    // The function without names stays strict.
+    assert!(matches!(
+        select_tool_locked(&source, SYSTEM, "dependent", &lock),
+        Err(SelectError::Evaluation(_))
+    ));
+}
+
+#[test]
 fn an_unfree_package_that_nobody_allows_stays_refused() {
     let nar = archive(UNFREE);
     let source = source(&nar);

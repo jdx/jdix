@@ -10,7 +10,8 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
 /// Portable tool lock. Authenticate the snapshot independently and replay
-/// with [select_tool_locked] before substituting the selected output.
+/// with [select_tool_locked] before substituting the selected output. For a tool from
+/// [select_tool_allowing] see there.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ToolRecord {
@@ -153,6 +154,15 @@ const UNFREE: &str = "jdix: unfree package ";
 /// the tool needs, itself included, instead of nixpkgs refusing them all. It is called
 /// once for each. The result has those that were allowed, in the order they were found.
 /// Anything else that nixpkgs refuses, as a broken or insecure package, stays refused.
+///
+/// As in nixpkgs, a name stands for every package that has it. If the tool needs a
+/// second package of an allowed name, `allow` isn't asked again and the result doesn't
+/// have it, even if its licenses are others.
+///
+/// [select_tool_locked] allows no unfree package, so it refuses such a tool. To replay a
+/// lock, save the names of the result beside the [ToolRecord], call this function again
+/// with the same source, system and attribute, allow only those names, and require that
+/// [Tool::record] equals the saved one before you use the tool.
 ///
 /// This sets `config.allowUnfreePredicate` to the exact names and never
 /// `config.allowUnfree`, which some packages read to change what they build. So a
