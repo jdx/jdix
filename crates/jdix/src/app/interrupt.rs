@@ -8,8 +8,8 @@ use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 use signal_hook::iterator::Signals;
 use signal_hook::low_level::emulate_default_handler;
 use std::process::{Command, Stdio};
-use std::sync::Once;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Once, mpsc};
 use std::thread;
 use std::time::Duration;
 
@@ -29,11 +29,17 @@ pub fn install() {
         if signals.is_empty() {
             return;
         }
-        let _ = Signals::new(signals).and_then(|signals| {
-            thread::Builder::new()
-                .name("jdix-signals".into())
-                .spawn(move || watch(signals))
-        });
+        // The thread first: once a signal is handled, it can't get its default back, so
+        // without the thread nothing would end jdix.
+        let (registered, wait) = mpsc::channel();
+        let watching = thread::Builder::new()
+            .name("jdix-signals".into())
+            .spawn(move || wait.recv().map(watch));
+        if watching.is_ok()
+            && let Ok(signals) = Signals::new(signals)
+        {
+            let _ = registered.send(signals);
+        }
     });
 }
 

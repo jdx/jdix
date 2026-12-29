@@ -898,6 +898,9 @@ impl StorePlan {
     }
 
     pub(crate) fn execute_built(mut self) -> Result<Built, BuildError> {
+        // Until everything that a stopped build has to remove is gone.
+        #[cfg(target_os = "macos")]
+        let _running = darwin::stop::begin()?;
         if let Some(channel) = self.channel.take() {
             return self.reserved(|plan| plan.unpack(&channel));
         }
@@ -927,9 +930,6 @@ impl StorePlan {
                 self.env.insert((*name).into(), (*value).into());
             }
         }
-        // Until everything that a stopped build has to remove is gone.
-        #[cfg(target_os = "macos")]
-        let _running = darwin::stop::begin()?;
         self.reserved(|plan| {
             plan.render_graphs()?;
             plan.run()
@@ -945,6 +945,8 @@ impl StorePlan {
         for output in self.outputs.values() {
             channel.unpack(archive, &self.directory.join(output))?;
         }
+        #[cfg(target_os = "macos")]
+        darwin::stop::check()?;
         self.audit()
     }
 

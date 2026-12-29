@@ -523,7 +523,7 @@ impl StorePlan {
             .stdout(writer.try_clone()?)
             .stderr(writer)
             .process_group(0);
-        let mut child = Reap::new(sandboxed.spawn().map_err(SandboxError::Launch)?);
+        let mut child = Reap(Some(stop::Builder::spawn(&mut sandboxed)?));
         let group = child.id();
         record_group(physical, group)?;
         // Close the parent's write ends so the log ends with the build.
@@ -677,10 +677,6 @@ impl StorePlan {
 struct Reap(Option<(stop::Builder, std::process::Child)>);
 
 impl Reap {
-    fn new(child: std::process::Child) -> Self {
-        Reap(Some((stop::Builder::new(Pid::from_child(&child)), child)))
-    }
-
     fn id(&self) -> u32 {
         self.0.as_ref().map_or(0, |(_, child)| child.id())
     }

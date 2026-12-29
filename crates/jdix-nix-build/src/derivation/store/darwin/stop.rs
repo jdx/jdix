@@ -1,8 +1,9 @@
 //! Stop the builds of this process, see [stop_builds].
 
-use crate::BuildError;
+use crate::{BuildError, SandboxError};
 use rustix::process::{Pid, Signal};
 use std::io;
+use std::process::{Child, Command};
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -82,7 +83,7 @@ pub(super) fn requested() -> bool {
 }
 
 /// Fail once [stop_builds] was called.
-pub(super) fn check() -> io::Result<()> {
+pub(in crate::derivation::store) fn check() -> io::Result<()> {
     if requested() {
         return Err(io::Error::other(Stopped));
     }
@@ -123,13 +124,17 @@ impl Drop for Running {
 pub(super) struct Builder(Pid);
 
 impl Builder {
-    pub(super) fn new(pid: Pid) -> Self {
+    /// Start the builder, unless [stop_builds] was called. That waits meanwhile, so
+    /// no builder runs that it doesn't know.
+    pub(super) fn spawn(command: &mut Command) -> Result<(Self, Child), BuildError> {
         let mut state = state();
-        state.builders.push(pid);
         if state.stopped {
-            kill(pid);
+            return Err(io::Error::other(Stopped).into());
         }
-        Builder(pid)
+        let child = command.spawn().map_err(SandboxError::Launch)?;
+        let pid = Pid::from_child(&child);
+        state.builders.push(pid);
+        Ok((Builder(pid), child))
     }
 }
 
