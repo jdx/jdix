@@ -276,10 +276,8 @@ fn a_kept_file_that_cannot_be_read_is_named() {
     let f = Fixture::with(&tree("bin", "bin"));
     f.build(TOP, "top");
     let _lease = f.registry.lease(&f.install(ROOT)).unwrap();
-    let mut file = f.store().join(NAME);
-    while file.is_dir() {
-        file = fs::read_dir(&file).unwrap().next().unwrap().unwrap().path();
-    }
+    // Not the link to it, which a directory can list first.
+    let file = f.store().join(NAME).join("bin");
     let mode = fs::metadata(&file).unwrap().permissions();
     fs::set_permissions(&file, fs::Permissions::from_mode(0o000)).unwrap();
     let error = f.reclaim(101, 0, 10).unwrap_err().to_string();

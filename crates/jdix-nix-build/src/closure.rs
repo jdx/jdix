@@ -27,6 +27,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 
 mod develop;
+mod doubts;
 mod execute;
 mod options;
 pub(crate) mod pins;

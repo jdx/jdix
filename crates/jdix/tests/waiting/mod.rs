@@ -134,11 +134,15 @@ fn listing(dir: &Path) -> BTreeMap<PathBuf, (u64, i64, i64, u32)> {
 }
 
 /// The directories of the root that have a prefix.
-fn prefixes(fx: &Fixture) -> usize {
+fn prefix_dirs(fx: &Fixture) -> impl Iterator<Item = PathBuf> {
     let entries = fs::read_dir(&fx.root).unwrap();
     entries
-        .filter(|entry| entry.as_ref().unwrap().path().join("marker.json").exists())
-        .count()
+        .map(|entry| entry.unwrap().path())
+        .filter(|dir| dir.join("marker.json").exists())
+}
+
+fn prefixes(fx: &Fixture) -> usize {
+    prefix_dirs(fx).count()
 }
 
 /// Its package `local` is a program that prints the source's line and the data of a
@@ -332,7 +336,12 @@ fn a_finished_result_is_not_used_against_no_build() {
 fn a_program_that_did_not_wait_keeps_its_files() {
     let Some(fx) = program() else { return };
     assert_success(&run(&fx, "local").output().unwrap());
-    let _held = hold(&fx);
+    // What held the prefix for this run ends a moment later. Wait for it, so that only
+    // the next run keeps the prefix.
+    for dir in prefix_dirs(&fx) {
+        drop(FileLock::exclusive(File::open(dir).unwrap()).unwrap());
+    }
+    let held = hold(&fx);
     let mut command = run(&fx, "local");
     command.args(["--", "wait"]);
     command.stdin(Stdio::piped()).stdout(Stdio::piped());
@@ -343,8 +352,13 @@ fn a_program_that_did_not_wait_keeps_its_files() {
     assert_eq!(line, "started\n");
     let mut gc = fx.shim();
     gc.args(["store", "gc"]);
-    #[cfg(debug_assertions)]
-    gc.env("JDIX_TEST_GC_WAITS", "0");
+    if cfg!(debug_assertions) {
+        gc.env("JDIX_TEST_GC_WAITS", "0");
+    } else {
+        // A released jdix waits a minute for the build, longer than this test may take.
+        // Without one, it collects at once, and has to keep the prefix all the same.
+        drop(held);
+    }
     assert_success(&gc.output().unwrap());
     let kept = prefixes(&fx);
     std::io::Write::write_all(&mut child.stdin.take().unwrap(), b"go\n").unwrap();
