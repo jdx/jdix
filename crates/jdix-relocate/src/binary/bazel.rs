@@ -367,6 +367,9 @@ fn rewrite_member(
     if contents.starts_with(b"PK\x03\x04") {
         return rewrite_archive(contents, paths, seen, depth);
     }
+    if zipapp::has_wide_reference(contents) {
+        return Err(unsupported("store reference in UTF-16 in Bazel's archive"));
+    }
     seen.digests.read(contents);
     let reference = paths::next_reference(contents, 0).is_some();
     if contents.starts_with(b"!<arch>\n") {
@@ -383,9 +386,6 @@ fn rewrite_member(
     };
     if hidden || zipapp::has_archive(contents) {
         return Err(unsupported("compressed file in Bazel's archive"));
-    }
-    if zipapp::has_wide_reference(contents) {
-        return Err(unsupported("store reference in UTF-16 in Bazel's archive"));
     }
     if !reference {
         return Ok(None);
@@ -488,8 +488,11 @@ const CLASS: [u8; 4] = [0xca, 0xfe, 0xba, 0xbe];
 /// of its constant pool. Strings have their length in front, which stays.
 ///
 /// Compilers turn a `switch` on strings into one on their hash codes, which
-/// the documentation of Java's `String` defines. So a class that also has
-/// the hash code of a string that changes is refused.
+/// the documentation of Java's `String` defines. A `tableswitch` only has the
+/// lowest and the highest, so they can't all be found. But the code must get
+/// the hash code of its own string, so a class that changes and names a
+/// `hashCode` method is refused. So is one with the hash code of a string that
+/// changes, which code may compare with one it got in another way.
 fn rewrite_class(bytes: &mut [u8], paths: &Paths) -> io::Result<()> {
     let strings = class_strings(bytes).ok_or_else(|| unsupported("damaged Java class file"))?;
     let mut offset = 0;
@@ -503,6 +506,9 @@ fn rewrite_class(bytes: &mut [u8], paths: &Paths) -> io::Result<()> {
             return Err(unsupported("store reference in the code of a Java class"));
         }
     }
+    let hashes = strings
+        .iter()
+        .any(|string| bytes[string.clone()] == *b"hashCode");
     let mut codes = BTreeSet::new();
     for string in strings {
         let string = &mut bytes[string];
@@ -519,10 +525,8 @@ fn rewrite_class(bytes: &mut [u8], paths: &Paths) -> io::Result<()> {
         }
         codes.insert(code.to_be_bytes());
     }
-    if !codes.is_empty() && bytes.windows(4).any(|word| codes.contains(word)) {
-        return Err(unsupported(
-            "hash code of a string with a store path in a Java class",
-        ));
+    if !codes.is_empty() && (hashes || bytes.windows(4).any(|word| codes.contains(word))) {
+        return Err(unsupported("hash codes in a Java class with a store path"));
     }
     Ok(())
 }
