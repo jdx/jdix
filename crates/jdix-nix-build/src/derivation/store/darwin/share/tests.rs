@@ -325,8 +325,36 @@ impl Drop for World {
     }
 }
 
+/// Has [salt] for a process that a test starts to do a part of it.
+const SALT: &str = "JDIX_TEST_SHARE_SALT";
+
+/// Part of the hash of all outputs here, as directories in `/tmp` have names after them, and
+/// cargo-nextest runs tests in processes of their own, for which [serial] does nothing.
+fn salt() -> &'static str {
+    static OWN: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        let new = || random_name(b"0123456789abcdfghijklmnpqrsvwxyz", 4).unwrap();
+        std::env::var(SALT).unwrap_or_else(|_| new())
+    });
+    &OWN
+}
+
 fn path(letter: char, name: &str) -> String {
-    format!("{STORE}{}-{name}", letter.to_string().repeat(32))
+    let rest = letter.to_string().repeat(27);
+    format!("{STORE}{letter}{}{rest}-{name}", salt())
+}
+
+/// The name in `/tmp` of the private store directory of a build with the output `out`.
+fn private(out: &str) -> &str {
+    &out[STORE.len()..][..5]
+}
+
+/// This test in another process, which finds `value` in the variable `key`.
+fn again(key: &str, value: &Path) -> Command {
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command
+        .args(["--exact", std::thread::current().name().unwrap()])
+        .envs([(key, value.as_os_str()), (SALT, salt().as_ref())]);
+    command
 }
 
 fn drv(path: &str) -> String {
@@ -563,7 +591,7 @@ fn builds_that_need_or_make_the_same_path_wait_for_each_other() {
                     // The other one makes a file, so there is more to wait for.
                     || label == "waiting for all other builds, to copy an input of user safely"
                     // Of the same derivation.
-                    || label.contains("a process it left running, to release /tmp/11111 "))
+                    || label.contains(&format!("to release /tmp/{} ", private(&made))))
         })
     };
     // Which runs first, and which waits: two that make it, one that needs what another
@@ -657,7 +685,7 @@ fn builds_that_list_their_store_never_wait() {
     let list = r#"names=$(for name in "$NIX_STORE"/*; do printf '%s ' "${name##*-}"; done)
         printf '%s' "${NIX_STORE#/tmp/} $names" > "$out""#;
     let waiting = format!("{WAIT}{list}");
-    let expected = "22222 haunt 3.5.0 tool probe ";
+    let expected = format!("{} haunt 3.5.0 tool probe ", private(&lists));
     for share in [true, false] {
         world.set(|config| config.share = share);
         assert_eq!(world.build(&lists, list, &rsync).unwrap(), expected);
@@ -706,12 +734,12 @@ fn builds_with_sharing_off_have_their_own_directories_and_never_wait() {
         world.set(|config| config.share = false);
         let off = scope.spawn(|| world.build(second, &waiting, &[]));
         wait_until(|| ready(second));
-        assert_eq!(world.build(third, store, &[]).unwrap(), "33333");
+        assert_eq!(world.build(third, store, &[]).unwrap(), private(third));
         assert!(!sharing.is_finished() && !off.is_finished());
         go(first);
         go(second);
         assert_eq!(sharing.join().unwrap().unwrap(), shared);
-        assert_eq!(off.join().unwrap().unwrap(), "22222");
+        assert_eq!(off.join().unwrap().unwrap(), private(second));
     });
     world.assert_idle();
     let made = |out: &String| world.config.state.join(MADE).join(&out[STORE.len()..]);
@@ -742,7 +770,7 @@ fn builds_with_a_derived_file_have_their_own_directory_and_never_wait() {
     // From a cache: a source or a download with a known hash, and the output of a build.
     assert_eq!(built(&input, &[]), shared);
     assert!(world.kept(&file).is_some());
-    assert_eq!(built(&input, &[&file]), "22222");
+    assert_eq!(built(&input, &[&file]), private(&user));
     // Directories don't need it.
     assert_eq!(built(&directory, &[&tree]), shared);
 
@@ -754,8 +782,8 @@ fn builds_with_a_derived_file_have_their_own_directory_and_never_wait() {
         let made = json(&file, r#"printf good > "$out""#, &world.inputs.objects[2..]);
         graph["derivations"][drv(&file)] = made["derivations"][drv(&file)].clone();
         let nodes = world.build_json(&graph, &drv(&user), &world.inputs.objects[2..]);
-        assert_eq!(nodes.unwrap(), [&b"good"[..], b"22222"]);
-        assert_eq!(built(&input, &[&file]), "22222");
+        assert_eq!(nodes.unwrap(), [&b"good"[..], private(&user).as_bytes()]);
+        assert_eq!(built(&input, &[&file]), private(&user));
         // One that nobody said this about still waits, in the shared directory.
         let waits = scope.spawn(|| world.build(&other, store, &input[..1]));
         std::thread::sleep(Duration::from_secs(2));
@@ -785,7 +813,7 @@ fn without_a_boot_session_nothing_is_shared_or_forgotten() {
     assert!(made.exists());
 
     world.set(|config| config.session = None);
-    assert_eq!(world.build(&second, store, &[]).unwrap(), "22222");
+    assert_eq!(world.build(&second, store, &[]).unwrap(), private(&second));
     assert!(made.exists());
     assert_eq!(world.kept(TOOL), Some(tool));
 
@@ -860,9 +888,7 @@ fn killed_and_failed_builds_leave_no_outputs() {
     world.assert_idle();
 
     let said = world.root().join("said");
-    let mut executor = Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", std::thread::current().name().unwrap()])
-        .env(KILLED, &said)
+    let mut executor = again(KILLED, &said)
         .stdout(std::process::Stdio::null())
         .spawn()
         .unwrap();
@@ -958,11 +984,7 @@ fn stopped_builds_leave_the_directory_and_its_inputs_to_others() {
         let build = scope.spawn(|| world.build(&other, &format!("{WAIT}{read}"), &inputs[..1]));
         wait_until(|| ready(&other));
         let before = [TOOL, PROBE, &both].map(|path| there(path).unwrap());
-        let output = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", std::thread::current().name().unwrap()])
-            .env(STOPPED, &said)
-            .output()
-            .unwrap();
+        let output = again(STOPPED, &said).output().unwrap();
         let text = String::from_utf8_lossy(&output.stdout);
         assert!(output.status.success(), "{text}");
         assert!(ready(&other) && !build.is_finished());
@@ -1019,15 +1041,15 @@ fn what_is_at_the_path_is_used_replaced_or_left_alone() {
         assert_eq!(world.kept(TOOL), kept);
         // Another user's, as far as this executor can tell.
         place(0o700, None);
-        assert_eq!(world.build(&out, print, &[]).unwrap(), "11111");
+        assert_eq!(world.build(&out, print, &[]).unwrap(), private(&out));
         assert_eq!(fs::read_to_string(store.join("x")).unwrap(), "x");
         fs::remove_dir_all(&store).unwrap();
         symlink("/tmp", &store).unwrap();
-        assert_eq!(world.build(&out, print, &[]).unwrap(), "11111");
+        assert_eq!(world.build(&out, print, &[]).unwrap(), private(&out));
         fs::remove_file(&store).unwrap();
         // It looks like the shared one, but it isn't the one that this executor put there.
         place(UNLISTED, None);
-        assert_eq!(world.build(&out, print, &[]).unwrap(), "11111");
+        assert_eq!(world.build(&out, print, &[]).unwrap(), private(&out));
         fs::set_permissions(&store, fs::Permissions::from_mode(0o700)).unwrap();
         assert_eq!(fs::read_to_string(store.join("x")).unwrap(), "x");
         fs::remove_dir_all(&store).unwrap();
@@ -1051,7 +1073,7 @@ fn what_is_at_the_path_is_used_replaced_or_left_alone() {
     let kept = world.kept(TOOL);
     let open = |mode| fs::set_permissions(&world.config.state, fs::Permissions::from_mode(mode));
     open(0o755).unwrap();
-    assert_eq!(world.build(&out, print, &[]).unwrap(), "11111");
+    assert_eq!(world.build(&out, print, &[]).unwrap(), private(&out));
     open(0o700).unwrap();
     assert_eq!(world.kept(TOOL), kept);
 }
@@ -1350,7 +1372,6 @@ fn builds_of_older_versions_and_these_wait_for_and_clean_up_after_each_other() {
         return;
     }
     let _serial = serial();
-    let _placed = Placed::claim();
     let world = World::new();
     for old in [true, false] {
         std::thread::scope(|scope| {
@@ -1368,9 +1389,7 @@ fn builds_of_older_versions_and_these_wait_for_and_clean_up_after_each_other() {
         world.assert_idle();
 
         let said = world.root().join(old.to_string());
-        let mut executor = Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", std::thread::current().name().unwrap()])
-            .env(KILLED, &said)
+        let mut executor = again(KILLED, &said)
             .stdout(std::process::Stdio::null())
             .spawn()
             .unwrap();
@@ -1380,11 +1399,12 @@ fn builds_of_older_versions_and_these_wait_for_and_clean_up_after_each_other() {
         // Its builder still runs.
         refused(&world.build(&out, print, &[]), "did not finish");
         go(&out);
-        let group = fs::read_to_string(Path::new("/tmp/11111").join(BUILDER)).unwrap();
+        let store = Path::new("/tmp").join(private(&out));
+        let group = fs::read_to_string(store.join(BUILDER)).unwrap();
         let group = Pid::from_raw(group.trim_end().parse().unwrap()).unwrap();
         wait_until(|| group_gone(rustix::process::test_kill_process_group(group)));
         assert_eq!(world.build(&out, print, &[]).unwrap(), "x");
-        assert!(!top(&out).exists() && !Path::new("/tmp/11111").exists());
+        assert!(!top(&out).exists() && !store.exists());
         world.assert_idle();
         World::left(&said);
     }
@@ -1429,18 +1449,14 @@ fn a_build_with_too_many_names_has_its_own_directory() {
             world.object(&path, |at| fs::write(at, "x").unwrap())
         })
         .collect();
+    let [few, lots] = [path('1', "few"), path('2', "many")];
     // Only its own directory can be listed.
     let list = r#"count=0; for name in "$NIX_STORE"/*; do count=$((count+1)); done
-        [ "$NIX_STORE" != /tmp/22222 ] || count="own $count"
+        [ "$NIX_STORE" != "/tmp/$own" ] || count="own $count"
         printf '%s' "$count" > "$out""#;
-    assert_eq!(
-        world.build(&path('1', "few"), list, &many[..2]).unwrap(),
-        "1"
-    );
-    assert_eq!(
-        world.build(&path('2', "many"), list, &many).unwrap(),
-        "own 503"
-    );
+    let list = &format!("own={}; {list}", private(&lots));
+    assert_eq!(world.build(&few, list, &many[..2]).unwrap(), "1");
+    assert_eq!(world.build(&lots, list, &many).unwrap(), "own 503");
     world.assert_idle();
 }
 
@@ -1533,15 +1549,16 @@ fn no_build_learns_the_names_of_others() {
 fn a_state_directory_that_others_may_enter_is_not_used() {
     let _serial = serial();
     let world = World::new();
+    let out = path('1', "out");
     let build = || {
         let print = r#"printf '%s' "${NIX_STORE#/tmp/}" > "$out""#;
-        world.build(&path('1', "out"), print, &[]).unwrap()
+        world.build(&out, print, &[]).unwrap()
     };
     // In a directory that is not root's.
     world.set(|config| config.state = world.root().join("state"));
-    assert_eq!(build(), "11111");
+    assert_eq!(build(), private(&out));
     world.set(|_| ());
-    assert_ne!(build(), "11111");
+    assert_ne!(build(), private(&out));
     let list = |change: &[&str]| {
         let mut chmod = Command::new("/bin/chmod");
         let status = chmod.args(change).arg(&world.config.state).status();
@@ -1551,9 +1568,9 @@ fn a_state_directory_that_others_may_enter_is_not_used() {
         "+a",
         "everyone allow list,search,file_inherit,directory_inherit",
     ]);
-    assert_eq!(build(), "11111");
+    assert_eq!(build(), private(&out));
     list(&["-N"]);
-    assert_ne!(build(), "11111");
+    assert_ne!(build(), private(&out));
 }
 
 /// Nothing can open such an input before it is recorded, as it is added where no builder
@@ -1566,36 +1583,41 @@ fn an_input_that_a_process_may_write_to_is_added_while_no_build_runs() {
     let print = r#"printf good > "$out""#;
     let read = r#"if test -d "$in0"; then printf good; else read -r line < "$in0" || printf "$line"; fi > "$out""#;
     let file = || [world.object(&made, |at| fs::write(at, "good").unwrap())];
-    // Whether a build with this input has to wait for the one that runs.
-    let waits = |input: &[LocalObject]| {
+    // A build with this input waits for the one that runs if that is `expected`.
+    let build = |input: &[LocalObject], expected: bool| {
         std::thread::scope(|scope| {
             let first = scope.spawn(|| world.build(&slow, &format!("{WAIT}{print}"), &[]));
             wait_until(|| ready(&slow));
             let second = scope.spawn(|| world.build(&user, read, input).unwrap());
-            std::thread::sleep(Duration::from_secs(2));
-            let waited = !second.is_finished();
+            if expected {
+                std::thread::sleep(Duration::from_secs(2));
+                assert!(!second.is_finished());
+            } else {
+                // However slow this machine is.
+                wait_until(|| second.is_finished());
+                assert!(!first.is_finished());
+            }
             go(&slow);
             first.join().unwrap().unwrap();
             assert_eq!(second.join().unwrap(), "good");
-            waited
-        })
+        });
     };
     // No build made something with this name.
-    assert!(!waits(&file()));
+    build(&file(), false);
     // One that failed counts, too.
     world.build(&made, "exit 1", &[]).unwrap_err();
-    assert!(waits(&file()));
+    build(&file(), true);
     // It stays for later builds.
     let kept = world.kept(&made);
-    assert!(kept.is_some() && !waits(&file()));
+    assert!(kept.is_some());
+    build(&file(), false);
     assert_eq!(world.kept(&made), kept);
     // In a directory, a change shows.
     world.build(&made, print, &[]).unwrap();
-    assert!(!waits(&[
-        world.object(&made, |at| fs::create_dir(at).unwrap())
-    ]));
+    let directory = world.object(&made, |at| fs::create_dir(at).unwrap());
+    build(&[directory], false);
     // No process outlives the system.
     world.build(&made, print, &[]).unwrap();
     fs::write(world.config.state.join("session"), "other").unwrap();
-    assert!(!waits(&file()));
+    build(&file(), false);
 }

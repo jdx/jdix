@@ -32,12 +32,12 @@ use crate::threads::{self, Job};
 use crate::{RelocatedObject, Report, StoreObject, TRANSFORM_VERSION, invalid, unsupported};
 use jdix_core::sealed;
 use rustix::fs::{Mode, OFlags};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 /// How reuse checks an existing prefix.
@@ -324,8 +324,16 @@ pub(crate) fn made(dir: &Path, objects: &[Made<'_>], rename: bool) -> io::Result
     let walks: Vec<_> = (before.into_iter().zip(after))
         .map(|(before, after)| if rename { after } else { Some(before) })
         .collect();
-    if let Some(newest) = walks.iter().flatten().max_by_key(|walk| walk.newest) {
-        settle(dir, newest)?;
+    // One wait for each device and kind of probe is enough.
+    let mut newest = BTreeMap::new();
+    for walk in walks.iter().flatten() {
+        let last = newest.entry((walk.dev, walk.directory)).or_insert(walk);
+        if walk.newest > last.newest {
+            *last = walk;
+        }
+    }
+    for walk in newest.values() {
+        settle(dir, walk)?;
     }
     threads::each(&none, |at| {
         let Made {
@@ -449,16 +457,20 @@ struct Walk {
     paths: Vec<PathBuf>,
     /// The prefix's device.
     dev: u64,
+    /// Whether the prefix is a directory, and not an object that is a file or a link.
+    directory: bool,
     /// The newest change time of any entry, in seconds and nanoseconds.
     newest: (i64, i64),
     with_paths: bool,
 }
 
 fn walk(prefix: &Path, with_paths: bool) -> io::Result<Walk> {
+    let meta = prefix.symlink_metadata()?;
     let mut walk = Walk {
         bytes: Vec::new(),
         paths: Vec::new(),
-        dev: prefix.symlink_metadata()?.dev(),
+        dev: meta.dev(),
+        directory: meta.is_dir(),
         newest: (i64::MIN, 0),
         with_paths,
     };
@@ -635,18 +647,27 @@ fn settle(dir: &Path, walk: &Walk) -> io::Result<()> {
     let name = dir.join(format!(".settle.{}.{probe}.tmp", std::process::id()));
     // Created afresh, never over something else at that name: one left by
     // an earlier process of this pid only skips recording this time.
-    // A directory, like the prefix: overlayfs over layers on different
-    // filesystems gives files their layer's device but directories its own.
-    fs::DirBuilder::new().mode(0o700).create(&name)?;
+    // A directory if the prefix is one, and else a file: overlayfs over layers on
+    // different filesystems gives files their layer's device but directories its own.
+    if walk.directory {
+        fs::DirBuilder::new().mode(0o700).create(&name)?;
+    } else {
+        let mut new = fs::OpenOptions::new();
+        new.write(true).create_new(true).mode(0o600).open(&name)?;
+    }
     // The umask may have left it unreadable.
     let settled = fs::set_permissions(&name, fs::Permissions::from_mode(0o700))
         .and_then(|_| settle_with(&name, walk));
-    let _ = fs::remove_dir(&name);
+    let _ = match walk.directory {
+        true => fs::remove_dir(&name),
+        false => fs::remove_file(&name),
+    };
     settled
 }
 
 fn settle_with(probe: &Path, walk: &Walk) -> io::Result<()> {
-    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let mut flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    flags.set(OFlags::DIRECTORY, walk.directory);
     let probe = File::from(rustix::fs::open(probe, flags, Mode::empty())?);
     let start = std::time::Instant::now();
     for mode in [0o500, 0o700].into_iter().cycle() {
@@ -982,6 +1003,11 @@ mod settle_tests {
         let walked = walk(dir.path(), false).unwrap();
         settle(dir.path(), &walked).unwrap();
         // Nothing is left behind.
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        // For an object that is a file, the probe is one, too.
+        let single = walk(&dir.path().join("file"), false).unwrap();
+        assert!(walked.directory && !single.directory);
+        settle(dir.path(), &single).unwrap();
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
         // A change after settling has a newer ctime than any recorded.
         std::fs::write(dir.path().join("file"), b"x").unwrap();
