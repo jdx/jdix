@@ -3,12 +3,10 @@
 use super::archive::{ROOT, source};
 use super::gnu_archive::{gnu, put, refused};
 use super::{Paths, Report, binary, private};
-use crate::binary::openssl_shim::{
-    BLOCK, BLOCK_FIELDS, HEAD, HEAD_FIELDS, LAST, LOADS, SIZE, TAIL, TAIL_FIELD,
-};
+use crate::binary::openssl_shim::{Part, form};
+use object::elf;
 
-const PC32: u64 = 2;
-const PLT32: u64 = 4;
+const MACHINES: [elf::Machine; 2] = [elf::EM_X86_64, elf::EM_AARCH64];
 const CODE: u16 = 1;
 const ARRAY: u16 = 2;
 const LOCAL: u8 = 0;
@@ -22,7 +20,7 @@ const DLOPEN: u64 = 4;
 
 #[derive(Clone)]
 struct Object {
-    machine: u64,
+    machine: elf::Machine,
     array: Vec<u8>,
     code: Vec<u8>,
     code_flags: u64,
@@ -37,32 +35,34 @@ struct Object {
 }
 
 /// As Clang writes it, with a library for each of `versions`.
-fn shim(path: &str, versions: usize) -> Object {
+fn shim(machine: elf::Machine, path: &str, versions: usize) -> Object {
     let mut array = format!("{path}/lib/libssl.so.").into_bytes();
     array.resize(array.len() + 33, 0);
-    let len = array.len();
-    let mut code = HEAD.to_vec();
-    code[LAST] = (len as u8).wrapping_sub(0xa0);
-    code[SIZE] = len as u8;
-    let mut relocations: Vec<_> = (LOADS.into_iter().enumerate())
-        .map(|(i, at)| match i {
-            0 => (at as u64, PC32, PATH, len as i64 - 20),
-            _ => (at as u64, PC32, PATH, 0x60 - 16 * i as i64 - 4),
-        })
-        .collect();
-    relocations.extend(HEAD_FIELDS.map(|at| match at {
-        0xad => (at as u64, PLT32, STRCAT, -4),
-        0xba => (at as u64, PLT32, DLOPEN, -4),
-        _ => (at as u64, PC32, OTHER, -4),
-    }));
+    let form = form(machine, array.len()).unwrap();
+    let mut code = Vec::new();
+    let mut relocations = Vec::new();
+    let mut add = |part: &Part, symbol: &dyn Fn(usize) -> (u64, i64)| {
+        for &(at, types) in &part.fields {
+            let (symbol, addend) = symbol(at);
+            relocations.push(((code.len() + at) as u64, types[0].0.into(), symbol, addend));
+        }
+        code.extend(&part.code);
+    };
+    let other = |_| (OTHER, form.start);
+    add(&form.head, &|at| {
+        let array = form.uses.iter().find(|(field, _)| *field == at);
+        match form.calls.iter().position(|call| *call == at) {
+            Some(0) => (STRCAT, form.start),
+            Some(_) => (DLOPEN, form.start),
+            None => array.map_or(other(at), |&(_, addend)| (PATH, addend)),
+        }
+    });
     for _ in 0..versions {
-        relocations.extend(BLOCK_FIELDS.map(|at| ((code.len() + at) as u64, PC32, OTHER, -4)));
-        code.extend(BLOCK);
+        add(&form.block, &other);
     }
-    relocations.push(((code.len() + TAIL_FIELD) as u64, PLT32, OTHER, -4));
-    code.extend(TAIL);
+    add(&form.tail, &other);
     Object {
-        machine: 62,
+        machine,
         array,
         code,
         code_flags: 6,
@@ -134,7 +134,7 @@ impl Object {
         bytes.resize(bytes.len().next_multiple_of(16), 0);
         for (at, value, width) in [
             (16, 1, 2), // ET_REL
-            (18, self.machine, 2),
+            (18, self.machine.0.into(), 2),
             (20, 1, 4),
             (40, bytes.len() as u64, 8),
             (52, 64, 2),
@@ -157,15 +157,15 @@ impl Object {
 fn the_path_is_rewritten_and_nothing_else() {
     let prefix = private();
     let paths = Paths::new(prefix.path(), &[source()]).unwrap();
-    for versions in [1, 3, 5, 6] {
-        let old = shim(ROOT, versions);
+    for (machine, versions) in MACHINES.iter().flat_map(|&m| [1, 3, 5, 6].map(|n| (m, n))) {
+        let old = shim(machine, ROOT, versions);
         let mut bytes = old.library();
         binary::rewrite(&mut bytes, &paths, &mut Report::default()).unwrap();
         let mut new = old.clone();
         assert!(paths.rewrite(&mut new.array).unwrap());
         assert!(new.array.ends_with(&old.array[ROOT.len()..]));
         assert!(!new.array.starts_with(b"/nix/store/"));
-        assert!(bytes == new.library(), "{versions}");
+        assert!(bytes == new.library(), "{machine:?} {versions}");
     }
 }
 
@@ -178,23 +178,35 @@ fn every_length_is_accepted_whose_constants_reach_all_of_the_array() {
         while path.len() < len {
             path.push('x');
         }
-        let object = shim(&path, 5);
         let store = crate::StoreObject {
-            store_path: path,
+            store_path: path.clone(),
             ..source()
         };
         let paths = Paths::new(prefix.path(), &[store]).unwrap();
-        let result = binary::rewrite(&mut object.library(), &paths, &mut Report::default());
-        assert_eq!(result.is_ok(), (49..=64).contains(&len), "{len}");
+        for machine in MACHINES {
+            let object = shim(machine, &path, 5);
+            let result = binary::rewrite(&mut object.library(), &paths, &mut Report::default());
+            assert_eq!(
+                result.is_ok(),
+                (49..=64).contains(&len),
+                "{machine:?} {len}"
+            );
+        }
     }
 }
 
 #[test]
 fn any_other_code_is_refused() {
-    let object = shim(ROOT, 2);
+    MACHINES.into_iter().for_each(any_other_code_is_refused_for);
+}
+
+fn any_other_code_is_refused_for(machine: elf::Machine) {
+    let object = shim(machine, ROOT, 2);
+    // A relocation for x86-64 writes all of its field. One for AArch64 keeps the
+    // instruction around it, so there every byte counts.
     let written = |at: usize| {
         let mut fields = object.relocations.iter().map(|r| r.0 as usize);
-        fields.any(|field| (field..field + 4).contains(&at))
+        machine == elf::EM_X86_64 && fields.any(|field| (field..field + 4).contains(&at))
     };
     for at in 0..object.code.len() {
         if !written(at) {
@@ -209,7 +221,7 @@ fn any_other_code_is_refused() {
     for change in [
         |code: &mut Vec<u8>| code.push(0x90),
         |code: &mut Vec<u8>| code.truncate(code.len() - 1),
-        |code: &mut Vec<u8>| code.extend(TAIL),
+        |code: &mut Vec<u8>| code.extend(code.clone()),
         |code: &mut Vec<u8>| code.clear(),
     ] {
         let mut other = object.clone();
@@ -217,12 +229,18 @@ fn any_other_code_is_refused() {
         refused(other.code.len(), other.library());
     }
     assert_eq!(object.code.len(), size);
-    refused("no fixed version", shim(ROOT, 0).library());
+    refused("no fixed version", shim(machine, ROOT, 0).library());
 }
 
 #[test]
 fn any_other_relocation_is_refused() {
-    let object = shim(ROOT, 2);
+    MACHINES
+        .into_iter()
+        .for_each(any_other_relocation_is_refused_for);
+}
+
+fn any_other_relocation_is_refused_for(machine: elf::Machine) {
+    let object = shim(machine, ROOT, 2);
     for i in 0..object.relocations.len() {
         type Relocation = (u64, u64, u64, i64);
         let changes: [fn(&mut Relocation); 3] = [|r| r.0 += 1, |r| r.0 = 1 << 63, |r| r.1 = 1];
@@ -251,7 +269,13 @@ fn any_other_relocation_is_refused() {
 
 #[test]
 fn an_array_that_something_else_could_use_is_refused() {
-    let object = shim(ROOT, 2);
+    MACHINES
+        .into_iter()
+        .for_each(an_array_that_something_else_could_use_is_refused_for);
+}
+
+fn an_array_that_something_else_could_use_is_refused_for(machine: elf::Machine) {
+    let object = shim(machine, ROOT, 2);
     let case = |name: &str, change: fn(&mut Object)| {
         let mut other = object.clone();
         change(&mut other);
@@ -268,14 +292,16 @@ fn an_array_that_something_else_could_use_is_refused() {
     case("its own loader", |o| o.symbols[3].2 = CODE);
     case("a fixed address", |o| o.symbols[3].2 = 0xfff1);
     case("code that can change", |o| o.code_flags = 7);
-    case("AArch64", |o| o.machine = 183);
+    case("another machine", |o| {
+        o.machine = MACHINES[usize::from(o.machine == MACHINES[0])];
+    });
     case("no addends", |o| o.table.0 = 9);
     case("relocations for the array", |o| o.table.1 = ARRAY.into());
     case("symbols of another section", |o| o.link = 5);
     for call in [STRCAT, DLOPEN] {
         let mut other = object.clone();
         let mut calls = other.relocations.iter_mut();
-        calls.find(|r| r.2 == call).unwrap().3 = -5;
+        calls.find(|r| r.2 == call).unwrap().3 -= 1;
         refused(("not the start of a call", call), other.library());
     }
     case("fewer NULs", |o| {

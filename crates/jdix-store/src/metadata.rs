@@ -220,8 +220,7 @@ impl Client {
         if field("StorePath")? != path {
             return Err("store path mismatch");
         }
-        let size = |key, limit, refused| {
-            let value = field(key)?;
+        let size = |value: &str, limit, refused| {
             let size = value.parse::<u64>().map_err(|_| "invalid size")?;
             if !(1..=limit).contains(&size) || size.to_string() != value {
                 return Err(refused);
@@ -232,7 +231,11 @@ impl Client {
             field("NarHash")?,
             "expected a SHA-256 hash in Nix base32 or lowercase hex",
         )?;
-        let nar_size = size("NarSize", MAX_NAR_SIZE, "invalid or excessive NarSize")?;
+        let nar_size = size(
+            field("NarSize")?,
+            MAX_NAR_SIZE,
+            "invalid or excessive NarSize",
+        )?;
         let mut references = Vec::new();
         for name in fields
             .get("References")
@@ -280,15 +283,23 @@ impl Client {
             references,
             url: url.into(),
             compression,
-            file_hash: sha256_hash(
-                field("FileHash")?,
-                "expected a SHA-256 file hash in Nix base32 or lowercase hex",
-            )?,
-            file_size: size(
-                "FileSize",
-                transfer_limit(nar_size),
-                "invalid or excessive FileSize",
-            )?,
+            // Some caches don't state these. They are unsigned, and the signed fields
+            // decide what is installed.
+            file_hash: match field("FileHash") {
+                Ok(hash) => sha256_hash(
+                    hash,
+                    "expected a SHA-256 file hash in Nix base32 or lowercase hex",
+                )?,
+                Err(_) => String::new(),
+            },
+            file_size: match field("FileSize") {
+                Ok(value) => size(
+                    value,
+                    transfer_limit(nar_size),
+                    "invalid or excessive FileSize",
+                )?,
+                Err(_) => 0,
+            },
         })
     }
 }
@@ -419,6 +430,51 @@ mod tests {
             client.parse(path, &hex_signed),
             Err("no valid trusted signature")
         );
+    }
+
+    #[test]
+    fn a_cache_can_leave_out_the_hash_and_size_of_the_transfer() {
+        let path = "/nix/store/00000000000000000000000000000000-example";
+        let hash = format!("sha256:{}", "0".repeat(52));
+        let (file_hash, file_size) = (format!("FileHash: {hash}\n"), "FileSize: 45\n");
+        let rest = format!(
+            "StorePath: {path}\nURL: nar/{}.nar.zst\nCompression: zstd\n\
+             NarHash: {hash}\nNarSize: 123\n",
+            &hash[7..]
+        );
+        let parse = |text: &str| Client::parse_recorded(path, text);
+        let stated = parse(&format!("{rest}{file_hash}{file_size}")).unwrap();
+        assert_eq!((&*stated.file_hash, stated.file_size), (&*hash, 45));
+        for (fields, hash, size) in [(&*file_hash, &*hash, 0), (file_size, "", 45), ("", "", 0)] {
+            let object = parse(&format!("{rest}{fields}")).unwrap();
+            assert_eq!((&*object.file_hash, object.file_size), (hash, size));
+            // All else is as with both.
+            let expected = Object {
+                file_hash: hash.into(),
+                file_size: size,
+                ..stated.clone()
+            };
+            assert_eq!(object, expected);
+        }
+        // One that is there is still checked, whether or not the other one is.
+        for bad in ["FileSize: 0\n", "FileSize: 045\n", "FileSize: \n"] {
+            for other in ["", &*file_hash] {
+                assert!(parse(&format!("{rest}{other}{bad}")).is_err(), "{bad}");
+            }
+        }
+        for bad in ["FileHash: \n", "FileHash: sha256:0\n"] {
+            for other in ["", file_size] {
+                assert!(parse(&format!("{rest}{other}{bad}")).is_err(), "{bad}");
+            }
+        }
+        // Nothing else can be left out, and here nobody signed it.
+        for name in ["StorePath", "URL", "Compression", "NarHash", "NarSize"] {
+            let lines = rest.lines().filter(|line| !line.starts_with(name));
+            let text: String = lines.map(|line| format!("{line}\n")).collect();
+            assert_eq!(parse(&text), Err("missing narinfo field"), "{name}");
+        }
+        let client = Client::from_keys(Vec::new());
+        assert_eq!(client.parse(path, &rest), Err("no valid trusted signature"));
     }
 
     #[test]

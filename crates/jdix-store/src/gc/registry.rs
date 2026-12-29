@@ -22,8 +22,10 @@ mod inventory;
 mod links;
 mod local;
 
+#[cfg(test)]
+pub(crate) use local::INODE;
 pub use local::UnrecordedLease;
-pub(crate) use local::{clear as clear_local, record as record_local};
+pub(crate) use local::{clear as clear_local, forget_missing, record as record_local};
 mod reclaim;
 pub use install::LeasedInstall;
 pub(crate) use links::recorded as linked;
