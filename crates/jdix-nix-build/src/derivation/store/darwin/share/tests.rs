@@ -1194,7 +1194,9 @@ fn a_process_left_running_can_not_open_an_input_unseen() {
     });
     // Not before both are done: a build of one also brings back the input of the other,
     // whose process may only see it then.
-    cases.map(|(letter, _)| forget(&path(letter, "left")));
+    for (letter, _) in cases {
+        forget(&path(letter, "left"));
+    }
     world.assert_idle();
 }
 
