@@ -1180,6 +1180,67 @@ fn inputs_that_no_build_uses_go_when_others_are_added() {
     assert!(!world.config.state.join(ADDED).exists());
 }
 
+/// Another build can have the lock of the new file then. This one waits for `running`
+/// meanwhile, and has the old one of `gate`.
+#[test]
+fn a_build_fails_if_a_lock_is_replaced_while_it_waits_for_the_next() {
+    let _serial = serial();
+    let world = World::new();
+    let [made, slow, user] = [path('1', "made"), path('2', "slow"), path('3', "user")];
+    let print = r#"printf x > "$out""#;
+    let input = [world.object(&made, |at| fs::write(at, "good").unwrap())];
+    // It then waits until no other runs, and lets no more start.
+    world.build(&made, print, &[]).unwrap();
+    world.set(|config| config.patience = Duration::ZERO);
+    std::thread::scope(|scope| {
+        let first = scope.spawn(|| world.build(&slow, &format!("{WAIT}{print}"), &[]));
+        wait_until(|| ready(&slow));
+        let (waits, said) = recorded(scope, || world.build(&user, print, &input));
+        let label = "waiting for all other builds, to copy an input of user safely (`lsof ";
+        let said = || said.labels().iter().any(|said| said.starts_with(label));
+        wait_until(|| waits.is_finished() || said());
+        assert!(!waits.is_finished());
+        let gate = world.config.state.join("gate");
+        fs::remove_file(&gate).unwrap();
+        fs::write(&gate, "").unwrap();
+        go(&slow);
+        first.join().unwrap().unwrap();
+        let error = waits.join().unwrap().unwrap_err().to_string();
+        assert!(error.contains("/gate was removed or replaced"), "{error}");
+    });
+    assert_eq!(world.build(&user, print, &input).unwrap(), "x");
+    world.assert_idle();
+}
+
+/// Others don't see the names of such a build, and what is there now may be another's.
+#[test]
+fn a_build_fails_if_its_records_are_replaced_and_leaves_the_new_ones() {
+    let _serial = serial();
+    let world = World::new();
+    let slow = path('1', "slow");
+    let print = r#"printf x > "$out""#;
+    let records = world.config.state.join("builds").join(&slow[STORE.len()..]);
+    std::thread::scope(|scope| {
+        let running = scope.spawn(|| world.build(&slow, &format!("{WAIT}{print}"), &[]));
+        // As in the test below.
+        let recorded = || fs::read(records.join(BUILDER)).is_ok_and(|text| !text.is_empty());
+        wait_until(|| ready(&slow) && recorded());
+        remove_tree(&records).unwrap();
+        fs::create_dir(&records).unwrap();
+        fs::write(records.join("new"), "").unwrap();
+        go(&slow);
+        let error = running.join().unwrap().unwrap_err().to_string();
+        assert!(
+            error.contains("-slow was removed or replaced while a build used it"),
+            "{error}"
+        );
+    });
+    assert!(records.join("new").exists());
+    remove_tree(&records).unwrap();
+    assert_eq!(world.build(&slow, print, &[]).unwrap(), "x");
+    world.assert_idle();
+}
+
 /// Builds that start then know nothing of one that runs, so that one may not succeed.
 #[test]
 fn a_build_fails_if_the_state_directory_is_removed_meanwhile() {

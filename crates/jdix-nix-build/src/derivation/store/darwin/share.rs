@@ -363,18 +363,7 @@ impl State {
     /// Fail if `lock` is no longer on the file `name`: somebody removed the directory, so
     /// builds that start now know nothing of the one that has this.
     fn still_holds(&self, name: &str, lock: &FileLock) -> io::Result<()> {
-        let path = self.at(name);
-        let held = lock.file().metadata()?;
-        match path.symlink_metadata() {
-            Ok(there) if (there.dev(), there.ino()) == (held.dev(), held.ino()) => Ok(()),
-            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
-            _ => Err(io::Error::other(format!(
-                "{} was removed or replaced while a build used it. Only delete {} while no \
-                 build runs. Restart the Mac, then build again.",
-                path.display(),
-                self.config.state.display()
-            ))),
-        }
+        still_leads_to(&self.at(name), lock, &self.config.state)
     }
 
     fn lock(
@@ -476,7 +465,7 @@ impl State {
     /// Forget everything if the system has started again since, or the store directory
     /// is damaged. The caller has `gate`, and this waits for all builds to end. None can
     /// run if the system has started again.
-    fn renew(&self, waiting: &mut Waiting) -> Result<(), BuildError> {
+    fn renew(&self, gate: &FileLock, waiting: &mut Waiting) -> Result<(), BuildError> {
         // Without an answer, `made` has to stay: see [State::add_apart].
         let session = self.config.session.as_deref();
         let session = session.ok_or_else(|| Invalid("no boot session".into()))?;
@@ -489,6 +478,7 @@ impl State {
             return Ok(());
         }
         let _running = self.lock("running", false, waiting, "all other builds")?;
+        self.still_holds("gate", gate)?;
         let old = self.temporary()?;
         if matches!(self.found()?, Found::Pool | Found::Private | Found::Damaged) {
             self.discard(&self.physical, &old)?;
@@ -647,12 +637,13 @@ impl State {
     fn tidy(&self) -> io::Result<()> {
         let old = self.temporary()?;
         {
-            let Some(_gate) = self.try_lock("gate", false)? else {
+            let Some(gate) = self.try_lock("gate", false)? else {
                 return Ok(());
             };
             let Some(_running) = self.try_lock("running", false)? else {
                 return Ok(());
             };
+            self.still_holds("gate", &gate)?;
             let pool = self.at("pool");
             match self.found()? {
                 Found::Pool => {
@@ -781,6 +772,21 @@ struct Temporary(PathBuf, Option<FileLock>);
 impl Drop for Temporary {
     fn drop(&mut self) {
         let _ = remove_tree(&self.0);
+    }
+}
+
+/// Fail if `lock` is no longer on what is at `path`, below the directory `state`.
+fn still_leads_to(path: &Path, lock: &FileLock, state: &Path) -> io::Result<()> {
+    let held = lock.file().metadata()?;
+    match path.symlink_metadata() {
+        Ok(there) if (there.dev(), there.ino()) == (held.dev(), held.ino()) => Ok(()),
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+        _ => Err(io::Error::other(format!(
+            "{} was removed or replaced while a build used it. Only delete {} while no \
+             build runs. Restart the Mac, then build again.",
+            path.display(),
+            state.display()
+        ))),
     }
 }
 
@@ -917,7 +923,7 @@ impl<'a> Place<'a> {
         let (begun, mut pause) = (Instant::now(), Duration::ZERO);
         loop {
             let gate = state.lock("gate", false, waiting, "another build to start")?;
-            state.renew(waiting)?;
+            state.renew(&gate, waiting)?;
             let exposed = match alone {
                 true => BTreeSet::new(),
                 false => state.exposed(plan)?,
@@ -942,6 +948,8 @@ impl<'a> Place<'a> {
             } else {
                 state.lock("running", !alone && !apart, waiting, &what)?
             };
+            // Or this has the old one and another build the new one.
+            state.still_holds("gate", &gate)?;
             if let Some(name) = state.conflict(plan, altered)? {
                 drop((running, gate));
                 waiting.pause(&format!("another build that makes or uses {STORE}{name}"))?;
@@ -959,6 +967,7 @@ impl<'a> Place<'a> {
                 // Nobody takes it in between without `gate`.
                 drop(running);
                 running = state.lock("running", true, waiting, &what)?;
+                state.still_holds("gate", &gate)?;
             }
             let old = state.temporary()?;
             if !alone {
@@ -1063,6 +1072,7 @@ impl<'a> Place<'a> {
         if !missing.is_empty() {
             let what = "another build to copy its inputs";
             let _adding = self.state.lock("adding", false, waiting, what)?;
+            self.is_known()?;
             // Another build may have added them.
             missing = self.inputs.missing()?;
             let exposed = &self.state.exposed(self.plan)? & &missing;
@@ -1095,12 +1105,17 @@ impl<'a> Place<'a> {
         self.private.is_none()
     }
 
-    /// Fail if other builds no longer see that this one runs.
+    /// Fail if other builds no longer see that this one runs, or its names.
     pub(super) fn is_known(&self) -> io::Result<()> {
         match &self.locks {
-            Some([_, running]) => self.state.still_holds("running", running),
+            Some(locks) => self.sees(locks),
             None => Ok(()),
         }
+    }
+
+    fn sees(&self, [records, running]: &[FileLock; 2]) -> io::Result<()> {
+        self.state.still_holds("running", running)?;
+        still_leads_to(&self.records, records, &self.state.config.state)
     }
 
     /// Fail if an input is not what it was when the build started. The caller has moved
@@ -1121,19 +1136,24 @@ impl<'a> Place<'a> {
     /// that says anything about the build's result, and what stays because of an error is
     /// never used: the next build removes it, or fails if it needs that path itself.
     fn close(&mut self) {
-        let Some([lock, running]) = self.locks.take() else {
+        let Some(locks) = self.locks.take() else {
             return;
         };
+        // Otherwise what is there can be another build's. The next one removes the rest.
+        let known = self.sees(&locks).is_ok();
+        let [lock, running] = locks;
         // Removed after the locks are free, as that can take a while.
         let old = self.state.temporary();
-        if self.shared() {
+        if known && self.shared() {
             for name in self.plan.outputs.values() {
                 let _ = remove_tree(&self.state.physical.join(name));
             }
-        } else if let (Ok(Found::Private), Ok(old)) = (self.state.found(), &old) {
+        } else if known && let (Ok(Found::Private), Ok(old)) = (self.state.found(), &old) {
             let _ = self.state.discard(&self.state.physical, old);
         }
-        let _ = remove_tree(&self.records);
+        if known {
+            let _ = remove_tree(&self.records);
+        }
         drop(lock);
         drop(running);
         let _ = self.state.tidy();

@@ -220,7 +220,8 @@ fn an_ignored_signal_does_not_end_the_builds() {
 
 /// Leaves the builder's group a process that has ended but that nothing waits for, so
 /// that a stopped build can't end before this does. The builder goes on only once this has
-/// left the group, or stopping the build would end this, too.
+/// left the group, or stopping the build would end this, too. By then it has said its
+/// number, which [started] needs before the builder's.
 const KEEPER: &str = r#"#include <stdio.h>
 #include <unistd.h>
 int main(void) {
@@ -233,9 +234,9 @@ int main(void) {
   }
   if (!fork()) return 0;
   setsid();
-  write(left[1], "", 1);
   printf("keeper %d\n", getpid());
   fflush(stdout);
+  write(left[1], "", 1);
   return sleep(60);
 }"#;
 
