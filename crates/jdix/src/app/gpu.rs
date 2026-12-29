@@ -48,8 +48,8 @@ enum Nixpkgs {
     /// A lock whose only root input, `nixpkgs`, is that nixpkgs, and which inputs in it
     /// follow one outside of it in the project's lock.
     Locked(Value, Vec<Outside>),
-    /// The local flake itself, which has no `nixpkgs` input.
-    Local(FlakeRef),
+    /// The local flake itself, which has no `nixpkgs` input, and whether it has others.
+    Local(FlakeRef, bool),
 }
 
 impl Nixpkgs {
@@ -77,16 +77,16 @@ pub struct Source {
 }
 
 /// [nixpkgs] of an open flake, and whose choice it is.
-pub fn source(reference: &FlakeRef, flake: &Flake) -> Result<Source> {
+pub fn source(ctx: &Context, reference: &FlakeRef, flake: &Flake) -> Result<Source> {
     Ok(Source {
-        nixpkgs: nixpkgs(reference, flake)?,
+        nixpkgs: nixpkgs(ctx, reference, flake)?,
         project: !flake.is_remote(),
     })
 }
 
 /// The nixpkgs of an open flake: its locked input of that name, after any
 /// `--override-input`, or else the flake itself.
-fn nixpkgs(reference: &FlakeRef, flake: &Flake) -> Result<Nixpkgs> {
+fn nixpkgs(ctx: &Context, reference: &FlakeRef, flake: &Flake) -> Result<Nixpkgs> {
     let text = flake.snapshot.lock();
     let lock: Value = if text.trim().is_empty() {
         Value::Null
@@ -96,11 +96,16 @@ fn nixpkgs(reference: &FlakeRef, flake: &Flake) -> Result<Nixpkgs> {
     if let Some((lock, outside)) = locked_nixpkgs(&lock)? {
         return Ok(Nixpkgs::Locked(lock, outside));
     }
+    let has_inputs = root_inputs(&lock).is_some_and(|inputs| !inputs.is_empty());
     let Some(remote) = &flake.remote else {
-        return Ok(Nixpkgs::Local(reference.clone()));
+        return Ok(Nixpkgs::Local(reference.clone(), has_inputs));
     };
-    if root_inputs(&lock).is_some_and(|inputs| !inputs.is_empty()) {
-        return Err(none_found());
+    if has_inputs {
+        return Err(Error::msg(format!(
+            "--gpu takes Mesa from the program's nixpkgs, but the flake has no input named \
+             'nixpkgs'. To run the program without Mesa, {}",
+            off(ctx)
+        )));
     }
     let node = json!({ "locked": remote.locked, "original": remote.resolved });
     let lock = lock_of(
@@ -110,9 +115,27 @@ fn nixpkgs(reference: &FlakeRef, flake: &Flake) -> Result<Nixpkgs> {
     Ok(Nixpkgs::Locked(lock, Vec::new()))
 }
 
-pub fn none_found() -> Error {
-    Error::msg(
-        "--gpu takes Mesa from the program's nixpkgs, but the flake has no input named 'nixpkgs'",
+/// A store path is all that the user named.
+pub fn store_path(ctx: &Context) -> Error {
+    Error::msg(format!(
+        "--gpu takes Mesa from the program's nixpkgs, which a store path does not name. Name \
+         the program by its flake, or {}",
+        off(ctx)
+    ))
+}
+
+/// What to say if a local flake without an input `nixpkgs` has no `mesa` either.
+fn no_nixpkgs(has_inputs: bool, off: &str) -> String {
+    let follow = if has_inputs {
+        "If its nixpkgs is an input with another name, add 'inputs.nixpkgs.follows = \"NAME\";' \
+         with that name to flake.nix, let its outputs function accept 'nixpkgs' or '...', and \
+         run 'jdix lock'. "
+    } else {
+        ""
+    };
+    format!(
+        "--gpu takes Mesa from the program's nixpkgs, but the flake has no input named \
+         'nixpkgs' and no package 'mesa'. {follow}To run the program without Mesa, {off}"
     )
 }
 
@@ -358,7 +381,7 @@ fn mesa(ctx: &Context, dir: &Path, source: &Source) -> Result<(PathBuf, PathBuf)
     let mut session = ctx.session_for_lock()?;
     session.no_build = true;
     let reference = match &source.nixpkgs {
-        Nixpkgs::Local(reference) => reference.clone(),
+        Nixpkgs::Local(reference, _) => reference.clone(),
         Nixpkgs::Locked(lock, _) => {
             // The flake that the lock is from has been evaluated already. That says
             // nothing about a separate pin here: an input that follows one outside of
@@ -383,8 +406,17 @@ fn mesa(ctx: &Context, dir: &Path, source: &Source) -> Result<(PathBuf, PathBuf)
     let off = off(ctx);
     let failed = |err: &dyn std::fmt::Display| {
         let mut text = err.to_string();
-        if let Nixpkgs::Locked(_, outside) = &source.nixpkgs {
-            explain(&mut text, outside, off);
+        match &source.nixpkgs {
+            Nixpkgs::Locked(_, outside) => explain(&mut text, outside, off),
+            Nixpkgs::Local(_, has_inputs) => {
+                let none = format!(
+                    "' does not provide attribute 'packages.{}.mesa'",
+                    session.system()
+                );
+                if text.contains(&none) {
+                    return Error::msg(no_nixpkgs(*has_inputs, off));
+                }
+            }
         }
         // Without where the flake that jdix wrote throws it.
         let missing = no_mesa(&session.system());
@@ -468,8 +500,8 @@ fn not_cached(text: &mut String, offline: bool, off: &str) {
 pub fn choose(ctx: &Context, evaluations: &[(FlakeRef, Evaluation)]) -> Result<Source> {
     let mut found = evaluations
         .iter()
-        .map(|(reference, evaluation)| source(reference, &evaluation.flake));
-    let first = found.next().unwrap_or_else(|| Err(none_found()))?;
+        .map(|(reference, evaluation)| source(ctx, reference, &evaluation.flake));
+    let first = found.next().unwrap_or_else(|| Err(store_path(ctx)))?;
     // One without a nixpkgs has no Mesa to disagree about.
     if found
         .flatten()
