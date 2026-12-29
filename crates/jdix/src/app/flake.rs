@@ -80,7 +80,7 @@ fn local_time(seconds: u64) -> String {
     let Ok(ts) = jiff::Timestamp::from_second(seconds as i64) else {
         return seconds.to_string();
     };
-    ts.to_zoned(jiff::tz::TimeZone::system())
+    ts.to_zoned_datetime(jiff::tz::TimeZone::system())
         .strftime("%Y-%m-%d %H:%M:%S")
         .to_string()
 }
