@@ -116,3 +116,12 @@ pub fn remove_prefix(path: &Path) -> io::Result<()> {
         fs::remove_file(path)
     }
 }
+
+// Filesystems known to lack reflinks, where unchanged files must be linked.
+#[cfg(target_os = "linux")]
+pub fn links_expected(path: &Path) -> bool {
+    const EXT4: u64 = 0xEF53;
+    const TMPFS: u64 = 0x0102_1994;
+    let kind = rustix::fs::statfs(path).unwrap().f_type as u64;
+    matches!(kind, EXT4 | TMPFS)
+}

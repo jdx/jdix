@@ -138,6 +138,14 @@ fn install_use_and_remove(linked: bool) -> Result<(), Box<dyn Error>> {
     let report = install("c")?;
     let text = fs::read_to_string(report.objects[0].path.join(SAME))?;
     assert_eq!(text, "(define x 1)\n");
+    #[cfg(target_os = "linux")]
+    if linked {
+        use std::os::unix::fs::MetadataExt;
+        let [original, copy] = [&object, &report.objects[0].path].map(|root| root.join(SAME));
+        let (original, copy) = (original.metadata()?, copy.metadata()?);
+        let links = (original.dev(), original.ino()) == (copy.dev(), copy.ino());
+        assert!(links || !cache::links_expected(&parent));
+    }
 
     for name in ["a", "b", "c"] {
         remove_prefix(&parent.join(name))?;
@@ -146,6 +154,9 @@ fn install_use_and_remove(linked: bool) -> Result<(), Box<dyn Error>> {
     assert!(!object.try_exists()?);
     // Nothing is left that stops a new install.
     install("a")?;
+    // The folder can't be removed with read-only folders in it.
+    remove_prefix(&parent.join("a"))?;
+    remove_prefix(&store)?;
     Ok(())
 }
 

@@ -5,7 +5,7 @@
 
 mod cache;
 
-use cache::{Cache, remove_prefix};
+use cache::{Cache, links_expected, remove_prefix};
 use jdix_lib::nix::{gc::Registry, install};
 use std::fs;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
@@ -54,14 +54,6 @@ fn nar() -> Vec<u8> {
         bytes.resize(bytes.len().next_multiple_of(8), 0);
     }
     bytes
-}
-
-// Filesystems known to lack reflinks, where unchanged files must be linked.
-fn links_expected(path: &Path) -> bool {
-    const EXT4: u64 = 0xEF53;
-    const TMPFS: u64 = 0x0102_1994;
-    let kind = rustix::fs::statfs(path).unwrap().f_type as u64;
-    matches!(kind, EXT4 | TMPFS)
 }
 
 #[test]
