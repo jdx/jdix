@@ -4,7 +4,8 @@
 //! This finds most of them, not all. It misses a process that only has a file of a prefix
 //! open. On Linux it can miss one that starts to use a prefix after the first two looks,
 //! and one that hides what it runs, as ssh-agent does. On macOS it misses a program of Apple
-//! that has the prefix only in its environment, which the system doesn't show.
+//! that has the prefix only in its environment, which the system doesn't show, and what that
+//! program starts.
 use rustix::process::{Pid, getppid, test_kill_process};
 use std::collections::BTreeMap;
 use std::io;
@@ -24,6 +25,8 @@ const MAX_FAILURES: u32 = 3;
 struct Process {
     pid: u32,
     parent: u32,
+    /// Its session. On macOS its own pid, as `ps` doesn't show it.
+    session: u32,
     /// Tells it from an earlier process with the same pid.
     start: String,
     /// Whether it started after this one.
@@ -78,7 +81,8 @@ fn exists(pid: u32) -> bool {
 /// The pid and start of those of `left` that still run, and of what they started. The
 /// `first` time also of any other that started late enough. When one has ended, what it
 /// started last may be below `orphans` now. Not of any other then: under load that uses the
-/// same prefixes, one has always ended.
+/// same prefixes, one has always ended. In a container, `orphans` can be a script that starts
+/// commands itself. Those are in its session, so nothing in that counts either.
 fn remaining(
     left: &BTreeMap<u32, String>,
     found: &[Process],
@@ -90,9 +94,11 @@ fn remaining(
     let own = std::process::id();
     let running = found.iter().filter(|process| known(process)).count();
     let ended = running < left.len();
-    let started = |process: &Process| {
-        left.contains_key(&process.parent) || ended && process.parent == orphans
-    };
+    let above = found.iter().find(|process| process.pid == orphans);
+    let session = above.map(|process| process.session);
+    let orphan = |process: &Process| process.parent == orphans && Some(process.session) != session;
+    let started =
+        |process: &Process| left.contains_key(&process.parent) || ended && orphan(process);
     found
         .iter()
         .filter(|process| {
@@ -184,7 +190,7 @@ fn processes() -> io::Result<Vec<Process>> {
         parse_stat(&String::from_utf8_lossy(&text))
             .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData))
     };
-    let (_, _, own) = stat("self")?;
+    let (.., own) = stat("self")?;
     let mut found = Vec::new();
     for entry in std::fs::read_dir("/proc")? {
         let name = entry?.file_name();
@@ -192,7 +198,7 @@ fn processes() -> io::Result<Vec<Process>> {
             continue;
         };
         // One that is gone already is none.
-        let Ok((state, parent, start)) = stat(&format!("{pid}")) else {
+        let Ok((state, parent, session, start)) = stat(&format!("{pid}")) else {
             continue;
         };
         if matches!(state, 'Z' | 'X') {
@@ -201,6 +207,7 @@ fn processes() -> io::Result<Vec<Process>> {
         found.push(Process {
             pid,
             parent,
+            session,
             start: start.to_string(),
             later: start >= own,
         });
@@ -208,14 +215,16 @@ fn processes() -> io::Result<Vec<Process>> {
     Ok(found)
 }
 
-/// The state, the parent and the start time in the format of proc_pid_stat(5).
+/// The state, the parent, the session and the start time in the format of proc_pid_stat(5).
 #[cfg(any(target_os = "linux", test))]
-fn parse_stat(text: &str) -> Option<(char, u32, u64)> {
+fn parse_stat(text: &str) -> Option<(char, u32, u32, u64)> {
     // The name of the program before it can have spaces and parentheses.
     let mut fields = text.rsplit_once(')')?.1.split_whitespace();
     let state = fields.next()?.chars().next()?;
     let parent = fields.next()?.parse().ok()?;
-    Some((state, parent, fields.nth(17)?.parse().ok()?))
+    // One that began outside of the container is 0.
+    let session = fields.nth(1)?.parse().ok()?;
+    Some((state, parent, session, fields.nth(15)?.parse().ok()?))
 }
 
 #[cfg(target_os = "macos")]
@@ -277,6 +286,7 @@ fn parse_ps(list: &str, programs: &str, own: u32) -> Option<Vec<Process>> {
             Process {
                 pid,
                 parent,
+                session: pid,
                 start,
                 later: false,
                 text,
@@ -310,6 +320,7 @@ mod tests {
         Process {
             pid,
             parent,
+            session: pid,
             start: start.into(),
             later,
             #[cfg(target_os = "macos")]
@@ -356,6 +367,21 @@ mod tests {
     }
 
     #[test]
+    fn commands_of_a_script_that_is_the_first_process_are_not_waited_for() {
+        let own = std::process::id();
+        let left = BTreeMap::from([(own + 1, "6".to_owned())]);
+        let in_session = |session, process| Process { session, ..process };
+        let found = [
+            in_session(1, process(1, 0, "1", false)),
+            in_session(1, process(own + 2, 1, "9", true)),
+            // It made a session of its own, as servers do.
+            process(own + 3, 1, "9", true),
+        ];
+        let left = remaining(&left, &found, false, 1, |_| true);
+        assert_eq!(left.into_keys().collect::<Vec<_>>(), [own + 3]);
+    }
+
+    #[test]
     fn a_prefix_is_named_with_or_without_a_slash() {
         let places = Places {
             prefixes: vec!["/r/p/".into()],
@@ -371,8 +397,8 @@ mod tests {
 
     #[test]
     fn a_stat_line_can_have_any_name() {
-        let line = "7 (a) R 1 (b) S 42 7 7 0 -1 4194560 1 0 0 0 0 0 0 0 20 0 1 0 9876 1 2";
-        assert_eq!(parse_stat(line), Some(('S', 42, 9876)));
+        let line = "7 (a) R 1 (b) S 42 7 8 0 -1 4194560 1 0 0 0 0 0 0 0 20 0 1 0 9876 1 2";
+        assert_eq!(parse_stat(line), Some(('S', 42, 8, 9876)));
         assert_eq!(parse_stat("7 (a"), None);
     }
 
