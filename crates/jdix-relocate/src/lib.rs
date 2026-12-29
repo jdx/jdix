@@ -439,7 +439,7 @@ impl Report {
 /// is found, can't be changed and is kept anyway: `file:///nix/store/<hash>-pub-<name>/`
 /// and the path of a `.dart` file, as a whole string of the heap or the name of a source
 /// file in the kernel. They only name libraries, for example in the debugger. With any other
-/// store path it is refused.
+/// store path it is refused. Only [`relocate_store`] renames them.
 /// Unrecognized binaries without store references are copied unchanged.
 /// In a ConTeXt cache that nixpkgs' TeX Live wrote into `share/texmf-var`, the
 /// configuration's directory and the file databases in it are named after the

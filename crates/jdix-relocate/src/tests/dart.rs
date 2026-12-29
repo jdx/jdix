@@ -196,6 +196,29 @@ fn an_address_in_another_place_is_refused() {
 }
 
 #[test]
+fn an_address_with_wide_characters_is_refused() {
+    let good = snapshot(&[], &[&source()]);
+    for text in [source(), format!("/nix/store/{HASH}-openssl-3/bin/openssl")] {
+        for bytes in [u16::to_le_bytes, u16::to_be_bytes] {
+            let wide = text.encode_utf16().flat_map(bytes);
+            assert!(!accepts(
+                &good.iter().copied().chain(wide).collect::<Vec<_>>()
+            ));
+        }
+    }
+}
+
+#[test]
+fn the_number_of_source_files_has_a_limit() {
+    let text = source();
+    let mut sources = vec![""; 65_535];
+    sources.push(&text);
+    assert!(accepts(&snapshot(&[kernel(&sources, b"")], &[])));
+    sources.push("");
+    assert!(!accepts(&snapshot(&[kernel(&sources, b"")], &[])));
+}
+
+#[test]
 fn a_changed_string_of_the_heap_is_refused() {
     let text = source();
     let good = snapshot(&[], &[&text]);

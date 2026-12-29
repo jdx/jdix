@@ -1,7 +1,8 @@
 // The snapshots of Dart's VM, such as `flutter_tools.snapshot`: a program that was
 // compiled while it ran once. One has the address of every source file it was made
 // from, and with nixpkgs those are in the packages of the store that had the sources.
-// They stay as they are, the only store paths that relocation keeps on purpose:
+// They stay as they are, the only store paths that relocation keeps on purpose (only
+// `relocate_store`, which gives the whole store another place, renames them too):
 //
 // - They are only names. The VM shows them in its debugger and finds a library by one.
 //   The sources aren't needed to run the program, and Flutter's own are named by a
@@ -23,8 +24,8 @@
 //
 // A store path anywhere else, or in any other text, is refused.
 
+use super::zipapp::has_wide_reference;
 use crate::{paths, unsupported};
-use memchr::memmem;
 use std::collections::HashMap;
 use std::io;
 use std::ops::Range;
@@ -33,9 +34,11 @@ const SNAPSHOT: &[u8] = &[0xdc, 0xdc, 0xf6, 0xf6];
 const KERNEL: &[u8] = &[0x90, 0xab, 0xcd, 0xef];
 const SCHEME: &[u8] = b"file://";
 
-/// How many bytes that look like the start of a kernel are followed. A snapshot of Flutter
-/// has two kernels.
+/// How many kernels are read. A snapshot of Flutter has two.
 const MAX_KERNELS: usize = 16;
+
+/// How many source files a kernel can have. Flutter's have up to 2,442.
+const MAX_SOURCES: usize = 65_536;
 
 /// How many parts a kernel names, or more. Versions 122 to 141 have up to ten.
 const PARTS: usize = 12;
@@ -47,6 +50,15 @@ pub(super) fn is_snapshot(head: &[u8]) -> bool {
 /// Refuses a snapshot with a store path that is not in the address of a Dart source file
 /// of a package.
 pub(super) fn check(bytes: &[u8]) -> io::Result<()> {
+    let refused = || {
+        unsupported(
+            "store path in a Dart snapshot that is not the address of a package's source file",
+        )
+    };
+    // Dart also has strings with two bytes for each character.
+    if has_wide_reference(bytes) {
+        return Err(refused());
+    }
     let mut sources = None;
     let mut offset = 0;
     while let Some(found) = paths::next_reference(bytes, offset) {
@@ -58,9 +70,7 @@ pub(super) fn check(bytes: &[u8]) -> io::Result<()> {
             })
         });
         if !text.is_some_and(|text| is_source(&bytes[text])) {
-            return Err(unsupported(
-                "store path in a Dart snapshot that is not the address of a package's source file",
-            ));
+            return Err(refused());
         }
     }
     Ok(())
@@ -120,28 +130,19 @@ fn hash_of(text: &[u8]) -> u32 {
 
 /// Where the address of each source file in the kernels starts and ends.
 fn sources_of(bytes: &[u8]) -> HashMap<usize, usize> {
-    let mut found = HashMap::new();
-    let mut at = 0;
-    for _ in 0..MAX_KERNELS {
-        let Some(start) = memmem::find(&bytes[at..], KERNEL).map(|n| at + n) else {
-            break;
-        };
-        at = start + KERNEL.len();
-        // Other bytes can look like the size, but then no part has the source files.
-        let kernel = &bytes[start..];
-        let mut ends = (KERNEL.len()..=kernel.len()).filter(|end| {
-            u32::try_from(*end).is_ok_and(|size| kernel[..*end].ends_with(&size.to_be_bytes()))
-        });
-        if let Some((end, sources)) = ends
-            .by_ref()
-            .take(MAX_KERNELS)
-            .find_map(|end| Some((end, sources(&kernel[..end])?)))
-        {
-            found.extend(sources.iter().map(|it| (start + it.start, start + it.end)));
-            at = start + end;
-        }
-    }
-    found
+    // Other bytes can look like the size, but then no part has the source files.
+    (KERNEL.len()..=bytes.len())
+        .filter_map(|end| {
+            let start = end.checked_sub(number(bytes, end - 4)?)?;
+            let kernel = &bytes[start..end];
+            kernel.starts_with(KERNEL).then_some((start, kernel))
+        })
+        .take(MAX_KERNELS)
+        .filter_map(|(start, kernel)| Some((start, sources(kernel)?)))
+        .flat_map(|(start, sources)| {
+            (sources.into_iter()).map(move |it| (start + it.start, start + it.end))
+        })
+        .collect()
 }
 
 /// The addresses of the source files of `kernel`, or None if it doesn't add up.
@@ -159,7 +160,7 @@ fn sources(kernel: &[u8]) -> Option<Vec<Range<usize>>> {
         let count = number(kernel, start)?;
         let index = end.checked_sub(count.checked_mul(4)?)?;
         // The first one directly follows the number of files.
-        if count == 0 || number(kernel, index)? != start + 4 {
+        if count == 0 || count > MAX_SOURCES || number(kernel, index)? != start + 4 {
             return None;
         }
         let mut last = start;
