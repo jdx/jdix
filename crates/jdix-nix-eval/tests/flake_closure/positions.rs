@@ -174,7 +174,7 @@ fn a_name_that_is_not_there_is_named_where_the_users_flake_has_it() {
           legacyPackages.x86_64-linux = rec {
             tool = mk { packages = [ ]; };
             broken = mk { packages = [ inner.absent ]; };
-            inner = { };
+            inner = { }; bad = _: inner.absent;
             mk = { packages }: derivation {
               name = \"shell\"; system = \"x86_64-linux\";
               builder = \"/bin/sh\";
@@ -206,6 +206,7 @@ fn a_name_that_is_not_there_is_named_where_the_users_flake_has_it() {
         ("pkgs.inner.fdd", Error::Missing("fdd".into()), 9),
         ("pkgs.\"fdd\"", Error::Missing("fdd".into()), 9),
         ("fdd", Error::Undefined("fdd".into()), 9),
+        ("(fdd)", Error::Undefined("fdd".into()), 10),
         ("(with pkgs; fdd)", Error::Undefined("fdd".into()), 21),
     ] {
         let error = match evaluate(package) {
@@ -225,11 +226,15 @@ fn a_name_that_is_not_there_is_named_where_the_users_flake_has_it() {
         assert_eq!((line, found, *error), (8, column, missing), "{package}");
     }
     // An error inside of a package keeps the place in the package's own source.
-    let error = evaluate("pkgs.broken").err().unwrap();
-    let Error::At { line, error, .. } = error else {
-        panic!("{error:?}");
-    };
-    assert_eq!((line, *error), (9, Error::Missing("absent".into())));
+    // So does one inside of a fallback, even for the name that the flake looked for.
+    for package in ["pkgs.broken", "(pkgs.absent or (pkgs.bad null))"] {
+        let error = evaluate(package).err().unwrap();
+        let Error::At { line, error, .. } = error else {
+            panic!("{package}: {error:?}");
+        };
+        let missing = Error::Missing("absent".into());
+        assert_eq!((line, *error), (9, missing), "{package}");
+    }
     // Found names and fallbacks evaluate as always.
     assert!(evaluate("(pkgs.fdd or pkgs.tool)").is_ok());
     assert!(evaluate("pkgs.tool").is_ok());

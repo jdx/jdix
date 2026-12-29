@@ -847,6 +847,9 @@ impl<'a> Parser<'a> {
         }
         #[cfg(feature = "verified-sources")]
         let start = (self.uses.is_some()).then(|| self.position()).flatten();
+        // A name in parentheses has its own position already.
+        #[cfg(feature = "verified-sources")]
+        let parenthesized = self.peek(0) == "(";
         let value = match self.peek(0) {
             "[" => {
                 self.take();
@@ -907,7 +910,9 @@ impl<'a> Parser<'a> {
             _ => return Err(self.syntax("expression")),
         };
         #[cfg(feature = "verified-sources")]
-        if let (Expr::Var(name, _), Some(start)) = (&value, &start) {
+        if let (Expr::Var(name, _), Some(start)) = (&value, &start)
+            && !parenthesized
+        {
             self.note_use(uses::variable(name), start);
         }
         // Without an attribute path, a following `or` is no fallback but an

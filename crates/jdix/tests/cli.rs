@@ -17,6 +17,7 @@ mod ifd;
 mod inputs;
 mod large;
 mod many;
+mod mcp;
 mod offline;
 mod pinned;
 mod rebuilds;
