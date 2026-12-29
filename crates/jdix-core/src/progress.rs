@@ -47,7 +47,8 @@
 //! A host with one status line per operation, as mise has, can fold the
 //! stream into it: show the label or latest message of the innermost
 //! running task, count [Event::Advance] against [Event::Total] as items or
-//! bytes by [Unit], and show [Event::Log] lines as process output.
+//! bytes by [Unit], and show [Event::Log] lines as process output. To get all
+//! of a very long line, it implements [Sink::log_piece] too.
 use crate::checks::Watch;
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -93,7 +94,8 @@ pub enum Event {
     /// What the task is on now, as in the derivation being built.
     Message { id: TaskId, message: String },
     /// A line of a child process's output, such as a builder's log. Hosts
-    /// show it only when asked to; the work reports it either way.
+    /// show it only when asked to; the work reports it either way. A line
+    /// that is too long to report at once goes to [Sink::log_piece] instead.
     Log { id: TaskId, line: String },
     /// The task ended. Nothing else is reported for it.
     Finish { id: TaskId, outcome: Outcome },
@@ -107,6 +109,61 @@ pub enum Event {
 /// Receives progress events. See the [module documentation](self).
 pub trait Sink: Send + Sync {
     fn event(&self, event: &Event);
+
+    /// Receives a piece of a line of a child process's output that is too
+    /// long to report at once. Such a line has a [LinePart::Start], any
+    /// number of [LinePart::Middle] and a [LinePart::End]. The texts of its
+    /// pieces, put together, are the line. No character is split between two
+    /// pieces.
+    ///
+    /// For a builder, an [Event::Log] line and a piece each have at most
+    /// 64 KiB of its output, plus up to 3 bytes so that a character that
+    /// begins within them stays whole. So a line that is only these bytes
+    /// longer is still an [Event::Log]. The text can be longer than that if
+    /// the output is not valid UTF-8, because U+FFFD replaces what is not.
+    ///
+    /// The default passes the first piece to [Sink::event] as an [Event::Log]
+    /// and drops the others. A sink that implements this gets no [Event::Log]
+    /// for the line.
+    ///
+    /// - **Other events can come between two pieces**, also lines and pieces of
+    ///   other tasks. Keep what you need by [LogPiece::id].
+    /// - **A line can lack its end.** If the task finishes first, as when a
+    ///   build is stopped, the line ends there. Ignore a piece that comes
+    ///   after that.
+    /// - **A secret can be split between two pieces.** A host that redacts
+    ///   secrets must look for them across pieces: hold back the end of each
+    ///   piece until it knows the next one, or that the line has ended.
+    /// - **A sink that wraps another one must pass this call on**, as it does
+    ///   with [Sink::event]. With the default, the inner sink gets only the
+    ///   first piece.
+    fn log_piece(&self, piece: &LogPiece<'_>) {
+        if piece.part == LinePart::Start {
+            self.event(&Event::Log {
+                id: piece.id,
+                line: piece.text.to_owned(),
+            });
+        }
+    }
+}
+
+/// A piece of a long line. See [Sink::log_piece].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub struct LogPiece<'a> {
+    pub id: TaskId,
+    pub part: LinePart,
+    pub text: &'a str,
+}
+
+/// Where in its line a [LogPiece] is.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LinePart {
+    /// The first piece. At least one more follows, unless the task finishes.
+    Start,
+    Middle,
+    /// The last piece: the line is complete.
+    End,
 }
 
 static GLOBAL: OnceLock<Arc<dyn Sink>> = OnceLock::new();
@@ -339,6 +396,14 @@ impl Task {
         }
     }
 
+    /// Report a piece of a long line, see [Sink::log_piece].
+    pub fn log_piece(&self, part: LinePart, text: &str) {
+        if let Some((sink, state)) = &self.inner {
+            let id = state.id;
+            sink.log_piece(&LogPiece { id, part, text });
+        }
+    }
+
     /// A handle that reports log lines for this task from anywhere, such
     /// as a thread reading a child's output.
     pub fn logger(&self) -> Logger {
@@ -405,6 +470,14 @@ impl Logger {
             });
         }
     }
+
+    /// Report a piece of a long line, see [Sink::log_piece].
+    pub fn log_piece(&self, part: LinePart, text: &str) {
+        if let Some((sink, id)) = &self.inner {
+            let id = *id;
+            sink.log_piece(&LogPiece { id, part, text });
+        }
+    }
 }
 
 impl std::fmt::Debug for Logger {
@@ -438,7 +511,8 @@ impl Drop for Paused {
     }
 }
 
-/// A sink that keeps every event, for tests of what work reports.
+/// A sink that keeps every event, for tests of what work reports. Of a line
+/// that comes in pieces, it keeps the first one.
 #[derive(Default)]
 pub struct Recorder {
     events: std::sync::Mutex<Vec<Event>>,
@@ -666,6 +740,56 @@ mod tests {
         });
         assert!(matches!(&events[1], Event::Log { line, .. } if line == "make: done"));
         Task::none().logger().log("nobody hears this");
+    }
+
+    #[test]
+    fn a_sink_without_log_piece_gets_the_first_piece_as_a_line() {
+        let ((), events) = Recorder::record(|| {
+            let task = Task::start("building");
+            task.log_piece(LinePart::Start, "one ");
+            task.logger().log_piece(LinePart::Middle, "long ");
+            task.log_piece(LinePart::End, "line");
+            task.log("next");
+            task.finish();
+        });
+        let lines: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                Event::Log { line, .. } => Some(line.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(lines, ["one ", "next"]);
+        Task::none().log_piece(LinePart::Start, "nobody hears this");
+    }
+
+    #[test]
+    fn a_sink_with_log_piece_gets_every_piece_and_no_line() {
+        #[derive(Default)]
+        struct Pieces(std::sync::Mutex<Vec<(TaskId, LinePart, String)>>);
+        impl Sink for Pieces {
+            fn event(&self, event: &Event) {
+                assert!(!matches!(event, Event::Log { .. }), "{event:?}");
+            }
+            fn log_piece(&self, piece: &LogPiece<'_>) {
+                let mut pieces = self.0.lock().unwrap();
+                pieces.push((piece.id, piece.part, piece.text.to_owned()));
+            }
+        }
+        let sink = Arc::new(Pieces::default());
+        let id = scoped(sink.clone(), || {
+            let task = Task::start("building");
+            task.log_piece(LinePart::Start, "a");
+            task.log_piece(LinePart::Middle, "b");
+            task.logger().log_piece(LinePart::End, "c");
+            task.id().unwrap()
+        });
+        let expected = [
+            (id, LinePart::Start, "a".to_owned()),
+            (id, LinePart::Middle, "b".to_owned()),
+            (id, LinePart::End, "c".to_owned()),
+        ];
+        assert_eq!(*sink.0.lock().unwrap(), expected);
     }
 
     #[test]

@@ -1524,9 +1524,9 @@ fn report(
             Err(_) => break,
         };
         watch(&buffer[..read]);
-        line.push(&buffer[..read], |text| logger.log(text));
+        line.push(&buffer[..read], logger);
     }
-    line.finish(|text| logger.log(text));
+    line.finish(logger);
 }
 
 /// Wait until `fd` is ready for `events`, checking `stop` every 100 ms.

@@ -1979,6 +1979,36 @@ fn stopped_builds_end_with_their_groups_and_remove_their_directories() {
     assert!(stop_builds(std::time::Duration::ZERO));
 }
 
+/// The reader of the output can be slower than the end of the task, so the line
+/// can end before it, after it or not at all.
+#[test]
+fn a_long_line_of_a_stopped_build_ends_at_most_once() {
+    use super::stop::{is_stopped, stop_builds};
+    use crate::derivation::store::log::tests::Pieces;
+    use jdix_core::progress::{LinePart, scoped};
+    if !alone() {
+        return;
+    }
+    let sink = std::sync::Arc::new(Pieces::default());
+    let script = format!("printf %0100000d 0\n{DEAF}");
+    std::thread::scope(|scope| {
+        let build = scope.spawn(|| scoped(sink.clone(), || build_multi(&multi(Some(&script)))));
+        wait_until(|| sink.so_far().iter().any(|(part, _)| part.is_some()));
+        assert!(stop_builds(std::time::Duration::from_secs(60)));
+        assert!(is_stopped(&build.join().unwrap().unwrap_err()));
+    });
+    let reported = sink.so_far();
+    assert!(reported.contains(&(None, "Failed".to_owned())));
+    let parts: Vec<_> = reported.iter().filter_map(|(part, _)| *part).collect();
+    assert!(
+        matches!(
+            parts[..],
+            [LinePart::Start] | [LinePart::Start, LinePart::End]
+        ),
+        "{parts:?}"
+    );
+}
+
 /// Here the group keeps a process that has ended, as its parent has left the group and
 /// doesn't wait for it.
 #[test]
@@ -2060,6 +2090,46 @@ fn builder_output_is_reported_line_by_line() {
         })
         .collect();
     assert_eq!(lines, ["one", "two", "three"]);
+}
+
+#[test]
+fn a_long_line_ends_with_the_build() {
+    use super::report;
+    use crate::derivation::store::log::{MAX_LINE_BYTES, tests::Pieces};
+    use jdix_core::progress::LinePart::{End, Start};
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+    use std::io::{self, Write};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    // The builder closes its output, or something still holds it open when the
+    // build is stopped.
+    for stopped in [false, true] {
+        let pieces = Pieces::of(|logger| {
+            let (log, mut writer) = io::pipe().unwrap();
+            let unread = log.try_clone().unwrap();
+            let stop = AtomicBool::new(false);
+            std::thread::scope(|scope| {
+                let reader = scope.spawn(|| report(log, &stop, logger, &mut |_| ()));
+                writer.write_all(&[b'a'; 100_000]).unwrap();
+                if stopped {
+                    // Until the reader has all of it. It reports that before
+                    // it looks whether to stop.
+                    wait_until(|| {
+                        let mut left = [PollFd::new(&unread, PollFlags::IN)];
+                        poll(&mut left, Some(&Timespec::default())).unwrap() == 0
+                    });
+                    stop.store(true, Ordering::Relaxed);
+                    reader.join().unwrap();
+                }
+                drop(writer);
+            });
+        });
+        let lengths: Vec<_> = pieces
+            .iter()
+            .map(|(part, text)| (*part, text.len()))
+            .collect();
+        let rest = 100_000 - MAX_LINE_BYTES;
+        assert_eq!(lengths, [(Some(Start), MAX_LINE_BYTES), (Some(End), rest)]);
+    }
 }
 
 /// `cp -r` of a store path leaves an output its owner can't write to, and
