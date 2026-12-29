@@ -134,7 +134,8 @@ fn library() -> Vec<u8> {
 fn boot_disk(wide: bool) -> (Disk, usize) {
     let mut disk = Disk::new(wide);
     let efi = disk.directory(disk.root, b"EFI        ");
-    // A part of a long name, and a deleted entry.
+    // The disk's name, a part of a long name, and a deleted entry.
+    disk.entry(disk.root, b"BOOT DISK  ", 0x08, 0, 0);
     disk.entry(efi, b"Along name ", 0x0f, 0, 0);
     disk.entry(efi, b"\xe5LD        ", 0x20, 9, 77);
     let boot = disk.directory(efi, b"BOOT       ");
@@ -212,9 +213,12 @@ fn a_boot_disk_with_another_reference_is_refused() {
 
     let (disk, at) = boot_disk(false);
     let write = |what: &str, at: usize| {
-        let mut bytes = disk.bytes.clone();
-        bytes[at..at + path.len()].copy_from_slice(&path);
-        refused(what, &bytes);
+        for text in [&path, &wide] {
+            let at = at.min(disk.bytes.len() - text.len());
+            let mut bytes = disk.bytes.clone();
+            bytes[at..at + text.len()].copy_from_slice(text);
+            refused(what, &bytes);
+        }
     };
     write("boot sector", 100);
     write("root directory", disk.root + 100 * 32);
@@ -282,14 +286,17 @@ fn a_damaged_boot_disk_is_refused() {
         let efi = disk.place(2);
         disk.entry(efi, b"SELF       ", 0x10, 2, 0);
     });
+    case("a label with a cluster", &|disk| {
+        let first = disk.append(b"\x1f\x8b\x08 gzip");
+        disk.entry(disk.root, b"INITRD     ", 0x28, first, 8);
+    });
     case("an empty file with a cluster", &|disk| {
         disk.entry(disk.root, b"NONE       ", 0x20, disk.next, 0);
     });
     // The library is found, but its program headers are outside it.
     let mut damaged = disk.bytes;
     damaged[at + 28..at + 32].fill(0xff);
-    let error = binary::rewrite(&mut damaged, &paths(), &mut Report::default()).unwrap_err();
-    assert_eq!(error.kind(), ErrorKind::InvalidData, "{error}");
+    refused("damaged library", &damaged);
 }
 
 /// Whatever a byte of the tables is, no reference stays.

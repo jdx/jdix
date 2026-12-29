@@ -119,6 +119,123 @@ fn other_portable_executables_are_refused() {
     case("text behind the path", end, b"\"");
     let wide: Vec<u8> = (jq()[0].store_path.bytes()).flat_map(|b| [b, 0]).collect();
     case("UTF-16", SECTION + 0x100, &wide);
+    let mut kernel = uefi();
+    put(&mut kernel, SECTIONS + 20, &0x210_u32.to_le_bytes());
+    rewritten(&kernel);
+    put(&mut kernel, 0x202, b"HdrS");
+    refused("Linux kernel", &kernel);
+}
+
+#[test]
+fn a_path_at_the_start_of_a_section_is_rewritten() {
+    let mut file = uefi();
+    put(&mut file, SECTIONS + 20, &(PATH as u32).to_le_bytes());
+    put(&mut file, PATH - 1, b"x");
+    let mut expected = file.clone();
+    assert!(paths().rewrite(&mut expected).unwrap());
+    assert_eq!(rewritten(&file), expected);
+}
+
+/// The constants with which a compiler copies `path`, 16 bytes each. The last
+/// one overlaps the one before it.
+fn pieces(path: &[u8]) -> Vec<u8> {
+    let cut = (path.len() - 1) / 16 * 16;
+    [&path[..cut], &path[path.len() - 16..]].concat()
+}
+
+#[test]
+fn a_path_in_pieces_is_rewritten_or_refused() {
+    let mut whole = format!("{}/lib", jq()[0].store_path).into_bytes();
+    let mut file = uefi();
+    file[PATH..].fill(0);
+    put(&mut file, PATH, &pieces(&whole));
+    let mut expected = file.clone();
+    paths().rewrite(&mut whole).unwrap();
+    put(&mut expected, PATH, &pieces(&whole));
+    assert_eq!(rewritten(&file), expected);
+    // Compilers align them, so elsewhere it isn't sure what they are.
+    let constants = file[PATH..PATH + 80].to_vec();
+    file[PATH..].fill(0);
+    put(&mut file, PATH + 8, &constants);
+    refused("not aligned", &file);
+}
+
+/// Two characters that are the same where a constant could start.
+#[test]
+fn a_whole_path_is_not_in_pieces() {
+    let mut object = jq()[0].clone();
+    // The 32nd and 33rd byte of the path.
+    let digits = "0123456789abcdfghijj".to_owned() + "kkllmmnnppqq";
+    object.store_path = format!("/nix/store/{digits}-tool-1.0");
+    let paths = Paths::new(Path::new("/home/user/.p"), std::slice::from_ref(&object)).unwrap();
+    let mut file = uefi();
+    file[PATH..].fill(0);
+    put(&mut file, PATH, object.store_path.as_bytes());
+    binary::rewrite(&mut file, &paths, &mut Report::default()).unwrap();
+}
+
+/// With a long prefix, the end of a name is lost. Code or data that uses it
+/// as another string is found.
+#[test]
+fn a_string_that_shares_the_end_of_a_path_is_kept_or_refused() {
+    let path = jq()[0].store_path.clone();
+    let tail = PATH + path.len() - 5;
+    let base = 0x4000_0000_u64;
+    let address = |at: usize| (0x1000 + at - SECTION) as u64;
+    let image = |machine: u16| {
+        let mut file = uefi();
+        file[PATH..].fill(0);
+        put(&mut file, PATH, path.as_bytes());
+        put(&mut file, PE + 4, &machine.to_le_bytes());
+        put(&mut file, OPTIONAL + 24, &base.to_le_bytes());
+        put(
+            &mut file,
+            SECTIONS + 12,
+            &address(SECTION).to_le_bytes()[..4],
+        );
+        file
+    };
+    let relocated = |prefix: usize, file: &[u8]| {
+        let prefix = format!("/{}", "p".repeat(prefix - 1));
+        let paths = Paths::new(Path::new(&prefix), &jq()).unwrap();
+        let mut file = file.to_vec();
+        binary::rewrite(&mut file, &paths, &mut Report::default()).map(|_| file)
+    };
+    let (x86, arm) = (image(0x8664), image(0xaa64));
+    for file in [&x86, &arm] {
+        let new = relocated(50, file).unwrap();
+        assert_ne!(new[tail..tail + 5], file[tail..tail + 5]);
+    }
+    let code = SECTION + 0x10;
+    let mut lea = x86.clone();
+    put(&mut lea, code, b"\x48\x8d\x3d");
+    let distance = (address(tail) - address(code + 7)) as u32;
+    put(&mut lea, code + 3, &distance.to_le_bytes());
+    let mut pointer = x86.clone();
+    put(&mut pointer, code + 3, &address(tail).to_le_bytes());
+    let mut linked = arm.clone();
+    put(&mut linked, code, &(base + address(tail)).to_le_bytes());
+    // adr x0, tail
+    let mut adr = arm.clone();
+    let distance = (address(tail) - address(code)) as u32;
+    let word = 0x1000_0000 | (distance & 3) << 29 | (distance >> 2) << 5;
+    put(&mut adr, code, &word.to_le_bytes());
+    for (what, file) in [
+        ("lea", lea),
+        ("pointer", pointer),
+        ("linked pointer", linked),
+        ("adr", adr),
+    ] {
+        let new = relocated(40, &file).unwrap();
+        assert_eq!(new[tail..tail + 5], file[tail..tail + 5], "{what}");
+        let error = relocated(50, &file).expect_err(what);
+        assert_eq!(error.kind(), ErrorKind::Unsupported, "{what}: {error}");
+        assert!(error.to_string().contains("shares the end"), "{error}");
+    }
+    // Code for other processors isn't read.
+    relocated(40, &image(0x14c)).unwrap();
+    let error = relocated(50, &image(0x14c)).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Unsupported, "{error}");
 }
 
 #[test]
@@ -129,6 +246,12 @@ fn a_library_in_a_dos_program_is_rewritten() {
     let contents = [&library[..], b"between", &library].concat();
     let expected = [&local[..], b"between", &local].concat();
     assert_eq!(rewritten(&dos(&contents)), dos(&expected));
+    // Data that looks like the start of another file.
+    let (mut library, mut local) = (library, local);
+    for file in [&mut library, &mut local] {
+        put(file, 0x34 + 3 * 32, b"\x7fELF\x01\x01");
+    }
+    assert_eq!(rewritten(&dos(&library)), dos(&local));
 }
 
 #[test]
@@ -151,6 +274,8 @@ fn other_dos_programs_are_refused() {
     case("no sections", 700 + 48, &[0]);
     case("header table behind the end", 700 + 33, &[0xff]);
     case("64 bits", 700 + 4, &[2]);
+    // The table is where it was, but its library is said to end before.
+    case("bytes before the headers", table + 40 + 20, &[0, 0]);
     let mut newer = dos(&library());
     put(&mut newer, 0x3c, &100_u32.to_le_bytes());
     put(&mut newer, 100, b"NE");

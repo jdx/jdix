@@ -190,9 +190,10 @@ ConTeXt locates files via databases under `share/texmf-var/*-cache/context`, nam
 
 SYSLINUX and iPXE from nixpkgs have files for computers that start from a disk or the network. Their build tools leave store paths in some, which nothing reads at boot. `jdix` rewrites them at the same length:
 
-- **Disk images** with a FAT12 or FAT16 file system, such as `ipxe-efi.usb`: store paths in ELF files on the disk are rewritten. The install stops if there is one anywhere else, such as in a text file or deleted data, if the file isn't in one piece, or if the file system is damaged or has an archive or compressed file that `jdix` recognizes by its first bytes.
-- **UEFI programs**, such as `syslinux.efi`: store paths that are whole strings are rewritten, unless the file is signed or has a checksum. Programs for Windows are refused.
-- **DOS programs**, such as `syslinux.com`: store paths in ELF files inside the program are rewritten, others are refused.
+- **Disk images** with a FAT12 or FAT16 file system, such as `ipxe-efi.usb`: store paths in ELF files on the disk are rewritten. The install stops if there is one anywhere else, such as in a text file or deleted data, if one is in UTF-16, if the file isn't in one piece, or if the file system is damaged or has an archive or compressed file that `jdix` recognizes by its first bytes. A disk without a visible store path isn't checked and stays unchanged, also if a compressed file on it has one.
+- **UEFI programs**, such as `syslinux.efi`: store paths that are whole strings in a section are rewritten, unless the file is signed or has a checksum. A store path anywhere else stops the install, and so do programs for Windows and Linux kernels for x86, which have a checksum at their end.
+  - With a prefix that is too long to [keep the whole name](#prefix-length-names-shared-strings) of the package in the path, `jdix` checks that nothing in the program uses the end of that name as another string. It can do that for x86-64 and ARM64. Programs for other processors, such as 32-bit x86, are refused with such a prefix.
+- **DOS programs**, such as `syslinux.com`: store paths in little-endian 32-bit ELF files inside the program are rewritten if the file ends with its section headers, directly behind its sections. Others are refused.
 - **Not covered:** FAT32, disks with partitions, and other file systems such as ISO 9660. They stop the install if they have a visible store path. As in other files, a path in compressed data of a boot program isn't noticed.
 
 ### Checksummed archives & embedded ZIPs

@@ -27,7 +27,8 @@ const LONG_NAME_MASK: u8 = 0x3f;
 /// The image must be a whole file in which every cluster of a file or
 /// directory belongs only to that, and all copies of the table are the same.
 /// A file with a reference must be in one piece. No file may be an archive or
-/// compressed, or have a reference in UTF-16, where it would go unseen.
+/// compressed, and no reference may be in UTF-16 anywhere, where one would go
+/// unseen.
 pub(super) fn rewrite(
     bytes: &mut [u8],
     mut program: impl FnMut(&mut [u8]) -> io::Result<bool>,
@@ -44,7 +45,11 @@ pub(super) fn rewrite(
 
 /// Where the ELF files with store references are, if the image has no other.
 fn programs(bytes: &[u8]) -> Option<Vec<Range<usize>>> {
-    let mut files = Image::new(bytes)?.files()?;
+    let image = Image::new(bytes)?;
+    if has_wide_reference(bytes) {
+        return None;
+    }
+    let mut files = image.files()?;
     files.sort_unstable_by_key(|file| file.start);
     let mut programs: Vec<Range<usize>> = Vec::new();
     let mut offset = 0;
@@ -143,11 +148,18 @@ impl<'a> Image<'a> {
                     0xe5 => continue,
                     _ => {}
                 }
-                if attributes & LONG_NAME_MASK == LONG_NAME || attributes & VOLUME != 0 {
+                if attributes & LONG_NAME_MASK == LONG_NAME {
                     continue;
                 }
                 let first = short(entry, 26);
                 let size = u32::from_le_bytes(entry[28..].try_into().unwrap()) as usize;
+                if attributes & VOLUME != 0 {
+                    // Only a name.
+                    if first != 0 || size != 0 {
+                        return None;
+                    }
+                    continue;
+                }
                 if attributes & DIRECTORY != 0 {
                     // The directory itself and the one above.
                     if !matches!(&entry[..11], b".          " | b"..         ") {
@@ -162,7 +174,7 @@ impl<'a> Image<'a> {
                     continue;
                 }
                 let (place, mut contents) = self.read(first)?;
-                if contents.len() != size.next_multiple_of(self.cluster) {
+                if contents.len() / self.cluster != size.div_ceil(self.cluster) {
                     return None;
                 }
                 contents.truncate(size);

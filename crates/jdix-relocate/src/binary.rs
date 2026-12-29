@@ -300,7 +300,10 @@ fn relocate(bytes: &mut [u8], paths: &Paths, report: &mut Report) -> io::Result<
     }
     // The caller refuses a change if the image is also an archive.
     let mut inner = |program: &mut [u8]| {
-        let rewritten = rewrite_file(program, paths, report, || Ok(None))?;
+        // A damaged one is a kind of file that can't be changed, like any other
+        // on the disk.
+        let rewritten = rewrite_file(program, paths, report, || Ok(None))
+            .map_err(|error| unsupported(error.to_string()))?;
         if !rewritten.checksums.is_empty() {
             return Err(unsupported("V8 startup snapshot in a disk image"));
         }
