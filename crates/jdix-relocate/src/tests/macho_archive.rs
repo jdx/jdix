@@ -174,7 +174,7 @@ fn strings(path: &str) -> Vec<u8> {
 }
 
 /// A DWARF 4 line table with folders, and files with the number of theirs.
-fn lines(folders: &[&str], files: &[(&str, u8)]) -> Vec<u8> {
+pub(super) fn lines(folders: &[&str], files: &[(&str, u8)]) -> Vec<u8> {
     let mut names = Vec::new();
     for folder in folders {
         names.extend_from_slice(format!("{folder}\0").as_bytes());

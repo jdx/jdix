@@ -407,7 +407,10 @@ impl Report {
 /// table after such a unit, when the table points at them; in BSD archives,
 /// the C string section of unsigned arm64 Mach-O objects. One text is also
 /// changed that GCC copies from constants of 16 bytes: Clang's resource
-/// directory, in its function `GetResourcesPath`. These members are
+/// directory, in its function `GetResourcesPath`. In Janet's `libjanet.a`, the
+/// strings of the image `janet_core_image_bytes` change, on Linux and macOS. A
+/// GNU archive read whole can also hold WebAssembly objects, in which only the
+/// folders and files of DWARF 4 line tables change. These members are
 /// linker inputs and are never individually signed. Compressed sections, including GCC's LTO
 /// bytecode in fat objects, keep the original paths: a link that uses that
 /// bytecode compiles them in. An ELF relocatable object outside an archive
