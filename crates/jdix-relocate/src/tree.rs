@@ -1231,11 +1231,11 @@ impl FileCopy<'_> {
 }
 
 /// Rewrite `data`, the whole file at `input` in the object `source`. For the
-/// databases of R, with an earlier result to verify, and what was done for the
-/// package so far.
+/// databases of R and for Bazel, with an earlier result to verify, and what was
+/// done for the package so far.
 fn rewrite_whole(
     input: &Path,
-    data: &mut [u8],
+    data: &mut Vec<u8>,
     depth: usize,
     paths: &Paths,
     source: &str,
@@ -1257,6 +1257,17 @@ fn rewrite_whole(
             }
             report.archives_changed += usize::from(changed);
             return Ok(binary::Rewritten::changed(changed));
+        }
+    }
+    if !paths.renames_store() {
+        let existing = || {
+            let path = existing?;
+            let whole = path.symlink_metadata().ok()?.is_file();
+            whole.then(|| read_file(path, input_limit()).ok()).flatten()
+        };
+        if let Some(program) = binary::bazel::rewrite(data, paths, report, existing)? {
+            *data = program;
+            return Ok(binary::Rewritten::changed(true));
         }
     }
     binary::rewrite_file(data, paths, report, || {

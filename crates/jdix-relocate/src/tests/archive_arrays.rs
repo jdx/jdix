@@ -22,7 +22,7 @@ pub(super) struct Object {
     machine: u64,
     /// The type of the relocations.
     kind: u64,
-    relocations: Vec<usize>,
+    pub(super) relocations: Vec<usize>,
     /// The name of the array with the text.
     pub(super) name: &'static [u8],
 }
@@ -30,6 +30,10 @@ pub(super) struct Object {
 impl Object {
     /// Number tables around an array that holds `text`.
     pub(super) fn new(text: &str) -> Self {
+        Self::with(text.as_bytes())
+    }
+
+    pub(super) fn with(text: &[u8]) -> Self {
         let mut object = Self {
             wide: true,
             flags: 2, // SHF_ALLOC
@@ -41,7 +45,7 @@ impl Object {
             name: b"tzdirslash",
         };
         object.add(&[0x6d, 1, 0, 0, 0x6e, 1, 0, 0]);
-        object.add(text.as_bytes());
+        object.add(text);
         object.add(b"-00\0");
         object
     }
@@ -55,7 +59,7 @@ impl Object {
     }
 
     /// Where the array with the text lies.
-    fn text(&self) -> Range<usize> {
+    pub(super) fn text(&self) -> Range<usize> {
         let (start, size, ..) = self.symbols[2];
         start..start + size
     }
@@ -135,13 +139,13 @@ impl Object {
         data
     }
 
-    fn library(&self) -> Vec<u8> {
+    pub(super) fn library(&self) -> Vec<u8> {
         gnu(&[("localtime.o", self.bytes())])
     }
 }
 
 #[track_caller]
-fn accepted(case: &str, make: impl Fn(&str) -> Object) {
+pub(super) fn accepted(case: &str, make: impl Fn(&str) -> Object) {
     let input = private();
     let file = input.path().join("libtz.a");
     fs::write(&file, make(ROOT).library()).unwrap();
