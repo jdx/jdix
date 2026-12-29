@@ -3,6 +3,7 @@ pub(crate) mod adhoc;
 mod archive;
 mod beam;
 mod bitcode;
+mod certificates;
 mod constants;
 pub(crate) mod fontconfig;
 mod go;
@@ -318,6 +319,9 @@ fn relocate(bytes: &mut [u8], paths: &Paths, report: &mut Report) -> io::Result<
         // closure can be a package for macOS, which must not lose its
         // signature unnoticed, so signing fails for it, as for one that is
         // cut off.
+        if !foreign {
+            certificates::rewrite(bytes);
+        }
         return Ok(Rewritten {
             changed: true,
             sign: !foreign || !is_whole(bytes),
