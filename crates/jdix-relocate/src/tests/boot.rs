@@ -204,6 +204,37 @@ fn a_part_of_a_hash_is_refused() {
     rewritten(&file);
 }
 
+/// The first constants show a whole path, the last one starts in its hash.
+#[test]
+fn the_end_of_a_hash_is_refused() {
+    let digits = "0123456789abcdfghijklmnpqrsvwxyz";
+    for (name, size, lengths) in [("tool-1.0", 32, 68..=74), ("ab", 16, 52..=58)] {
+        let mut object = jq()[0].clone();
+        object.store_path = format!("/nix/store/{digits}-{name}");
+        let paths = Paths::new(Path::new("/home/user/.p"), &[object.clone()]).unwrap();
+        for length in lengths {
+            let mut text = format!("{}/lib/", object.store_path);
+            text.extend(std::iter::repeat_n('x', length - text.len()));
+            let last = &text.as_bytes()[length - size..];
+            assert!((1..8).contains(&(43 - (length - size))));
+            // Without the last constant, it is a path like any other.
+            let mut file = uefi();
+            file[PATH..].fill(0);
+            let shown = (length - 1) / size * size;
+            put(&mut file, PATH, &text.as_bytes()[..shown]);
+            let mut other = file.clone();
+            put(&mut other, PATH + 0x100, format!("y-{name}/lib").as_bytes());
+            for file in [&mut file, &mut other] {
+                binary::rewrite(&mut file.clone(), &paths, &mut Report::default()).unwrap();
+                put(file, PATH + 0x80, last);
+                let error = binary::rewrite(file, &paths, &mut Report::default());
+                let error = error.expect_err(&format!("{name}, {length} bytes"));
+                assert_eq!(error.kind(), ErrorKind::Unsupported);
+            }
+        }
+    }
+}
+
 /// Two characters that are the same where a constant could start.
 #[test]
 fn a_whole_path_is_not_in_pieces() {
