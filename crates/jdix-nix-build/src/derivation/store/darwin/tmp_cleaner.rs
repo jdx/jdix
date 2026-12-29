@@ -10,6 +10,7 @@
 //! the build, but not the marker yet, so nothing may be concluded before it has ended.
 //! And what launchd prints is not a stable interface.
 
+use super::stop;
 use std::fs;
 use std::io::{self, Read};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
@@ -195,7 +196,7 @@ impl Marker {
                     marker.runs = Ok(job.runs);
                     return Ok(marker);
                 }
-                Ok(_) if started.elapsed() < LIMIT => thread::sleep(RETRY),
+                Ok(_) if started.elapsed() < LIMIT && !stop::requested() => thread::sleep(RETRY),
                 job => {
                     marker.runs = Err(if job.is_ok() { TOO_LONG } else { UNKNOWN });
                     return Ok(marker);
@@ -227,7 +228,7 @@ impl Marker {
                         _ => Some(UNKNOWN),
                     };
                 }
-                Ok(_) if started.elapsed() < LIMIT => thread::sleep(RETRY),
+                Ok(_) if started.elapsed() < LIMIT && !stop::requested() => thread::sleep(RETRY),
                 Ok(_) => return Some(TOO_LONG),
                 Err(_) => return Some(UNKNOWN),
             }

@@ -32,15 +32,17 @@ pub const ARG: &str = "__jdix-hold-prefixes";
 /// until it holds them. Best effort: if no helper starts, the program
 /// still runs, without that protection, after a warning.
 pub fn before_exec() {
+    #[cfg(target_os = "macos")]
+    super::interrupt::wait_if_ending();
     let held = store::held_prefixes();
-    if held.is_empty() {
-        return;
-    }
-    if start(&held).is_err() {
+    if !held.is_empty() && start(&held).is_err() {
         super::warn(
             "could not keep the prefixes this program uses locked; garbage collection may remove them while it runs",
         );
     }
+    // The signal can have come while the helper started, and the program would not get it.
+    #[cfg(target_os = "macos")]
+    super::interrupt::wait_if_ending();
 }
 
 fn start(held: &[PathBuf]) -> std::io::Result<()> {

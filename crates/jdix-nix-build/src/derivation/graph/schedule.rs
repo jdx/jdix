@@ -6,7 +6,7 @@
 
 use super::{BUILDING, BuildCache, BuildGraph, Limits, MaxJobs, Node, Recipe, edge};
 use crate::derivation::fixed::{Fetcher, Fixed, FixedSource};
-use crate::derivation::store::{Built, Context, Pool, StoreOutputs, StorePlan, nix32};
+use crate::derivation::store::{Built, Context, Pool, StoreOutputs, StorePlan, is_stopped, nix32};
 use crate::derivation::{Derivation, STORE};
 use crate::output::nar_digest;
 use crate::{BuildError, Input, LocalObject};
@@ -395,8 +395,9 @@ impl BuildGraph {
                     let earlier = cache.receipts.get(&directory).cloned();
                     let (outputs, receipt) =
                         build(node, drv, plan, earlier.as_ref(), recording, &mut execute)
-                            .inspect_err(|_| {
-                                if label == BUILDING || only.is_some() {
+                            .inspect_err(|error| {
+                                let shown = label == BUILDING || only.is_some();
+                                if shown && !is_stopped(error) {
                                     report_failure(&task, node);
                                 }
                             })?;
@@ -581,6 +582,7 @@ fn is_gone(error: &BuildError, directory: &std::path::Path) -> bool {
 /// could not be had, built or supported isn't. `gone` is from [is_gone].
 fn note_failed_check(name: &str, error: &BuildError, gone: bool) {
     match error {
+        _ if is_stopped(error) => {}
         BuildError::Io(source) if gone => {
             checks::missing(format_args!("{STORE}{name}: {source}"));
         }
@@ -869,6 +871,7 @@ impl<'g> Queue<'g> {
                 }
             }
             Err(error) => {
+                let stopped = is_stopped(&error);
                 // Before another node's failure can hide it.
                 let name = &self.nodes[at].name;
                 let gone = lock(&self.gone).contains(name);
@@ -879,7 +882,7 @@ impl<'g> Queue<'g> {
                 state.stopped |= !gone;
                 drop(state);
                 self.changed.notify_all();
-                if self.builds && matches!(self.nodes[at].recipe, Recipe::Build(_)) {
+                if self.builds && !stopped && matches!(self.nodes[at].recipe, Recipe::Build(_)) {
                     report_failure(self.task, &self.nodes[at]);
                 }
                 return;

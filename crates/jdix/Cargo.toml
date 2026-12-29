@@ -41,6 +41,7 @@ usage-rs = { version = "7.7", features = ["completions", "config", "diagnostics"
 [target.'cfg(target_os = "macos")'.dependencies]
 # Reports the end of a process that is not a child, which rustix does only in unsafe code.
 nix = { version = "0.32", default-features = false, features = ["event"] }
+signal-hook = { version = "0.4.6", default-features = false, features = ["iterator"] }
 
 [dev-dependencies]
 ed25519-dalek = { version = "3", default-features = false }

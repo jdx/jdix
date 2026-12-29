@@ -15,6 +15,8 @@ mod go_proxy;
 mod gpu;
 mod ifd;
 mod inputs;
+#[cfg(target_os = "macos")]
+mod interrupt;
 mod large;
 mod many;
 mod mcp;

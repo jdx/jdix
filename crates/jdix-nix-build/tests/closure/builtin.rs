@@ -441,6 +441,29 @@ fn unpack_channel_renames_the_one_entry_like_nix() {
     }
 }
 
+/// In a process of its own, as no build can start in it any more.
+#[cfg(target_os = "macos")]
+#[test]
+fn unpack_channel_does_not_start_after_a_stop() {
+    const ALONE: &str = "JDIX_TEST_STOPS_BUILDS";
+    if std::env::var_os(ALONE).is_none() {
+        let test = std::thread::current().name().unwrap().to_owned();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &test])
+            .env(ALONE, "1")
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{text}");
+        return;
+    }
+    let closure = flake(&flat(&plain()), "").closure("channel");
+    realize(&closure, &plain()).unwrap();
+    assert!(jdix_nix_build::stop_builds(std::time::Duration::ZERO));
+    let error = realize(&closure, &plain()).unwrap_err();
+    assert!(error.contains("the build was stopped"), "{error}");
+}
+
 #[test]
 fn unpack_channel_refuses_unsafe_archives() {
     let top = ("top", DIR, 0o755, "");

@@ -10,7 +10,7 @@ use crate::{SandboxError, output, sandbox};
 use jdix_core::FileLock;
 use jdix_core::progress::{self, Task};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
-use rustix::process::{Pid, Signal};
+use rustix::process::{Pid, Signal, WaitId, WaitIdOptions, waitid};
 use std::collections::BTreeSet;
 use std::fs;
 use std::io::{self, Read, Write};
@@ -59,6 +59,7 @@ const NOTICE: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 10 });
 /// [fallback_store_name].
 const STORE_CHARS: &[u8] = b"0123456789abcdefghijklmnopqrstuvwxyz";
 
+pub(super) mod stop;
 #[cfg(test)]
 mod tests;
 mod tmp_cleaner;
@@ -170,6 +171,8 @@ impl StorePlan {
             Ok(built) => return Ok(built),
             Err(why) => why,
         };
+        // Not a reason to build again, and nothing to tell the user.
+        stop::check()?;
         let text = format!(
             "building {} again, because its result can be incomplete: {why}",
             super::log::display_name(self.outputs.values().map(String::as_str))
@@ -201,6 +204,7 @@ impl StorePlan {
         // derivation starts again in new ones.
         let result = Marker::place(&physical).map_err(BuildError::from);
         let result = result.and_then(|marker| {
+            stop::check()?;
             let build = self.build_directory(&physical, build)?;
             let result = self.run_in(&store, &physical, &build, host_shell);
             // Before any error counts: what the job removed can be its reason.
@@ -260,6 +264,7 @@ impl StorePlan {
         let uid = fs::metadata(&self.directory)?.uid();
         let mut last_said = None;
         loop {
+            stop::check()?;
             let fresh = tempfile::Builder::new()
                 .prefix("mise-pkg-store-")
                 .permissions(fs::Permissions::from_mode(0o700))
@@ -454,6 +459,7 @@ impl StorePlan {
             .ok_or_else(|| Invalid("non-UTF-8 store directory".into()))?;
         let trees = relocation_trees(self.closure.values());
         jdix_relocate::relocate_store(&trees, store)?;
+        stop::check()?;
 
         for (file, text) in &self.build_files {
             let path = build.join(file);
@@ -517,7 +523,7 @@ impl StorePlan {
             .stdout(writer.try_clone()?)
             .stderr(writer)
             .process_group(0);
-        let mut child = Reap(Some(sandboxed.spawn().map_err(SandboxError::Launch)?));
+        let mut child = Reap(Some(stop::Builder::spawn(&mut sandboxed)?));
         let group = child.id();
         record_group(physical, group)?;
         // Close the parent's write ends so the log ends with the build.
@@ -537,7 +543,11 @@ impl StorePlan {
                 let _ = finished.send(());
             }
         });
-        let status = child.wait()?;
+        let (status, stopped) = child.wait()?;
+        if stopped {
+            // Nothing of the group is left. After a later stop, the build just ends.
+            stop::check()?;
+        }
         // Stop what the builder left running in its process group, then
         // move the outputs out of reach of anything that left the group
         // before waiting for the rest of the log, which such a process may
@@ -662,31 +672,49 @@ impl StorePlan {
 
 /// The builder, owned from its start: if the build returns before waiting
 /// for it, as on an error, kill its process group and wait for it, so that
-/// it no longer runs when the directories are removed.
-struct Reap(Option<std::process::Child>);
+/// it no longer runs when the directories are removed. Until then,
+/// [stop::stop_builds] can kill it.
+struct Reap(Option<(stop::Builder, std::process::Child)>);
 
 impl Reap {
     fn id(&self) -> u32 {
-        self.0.as_ref().map_or(0, std::process::Child::id)
+        self.0.as_ref().map_or(0, |(_, child)| child.id())
     }
 
-    fn wait(&mut self) -> Result<std::process::ExitStatus, BuildError> {
-        let status = self.0.as_mut().map(std::process::Child::wait);
-        match status {
-            Some(Ok(status)) => {
-                self.0 = None;
-                Ok(status)
-            }
-            Some(Err(e)) => Err(SandboxError::Launch(e).into()),
-            None => Err(Invalid("builder already waited for".into())),
+    /// Wait for the builder. If the builds were stopped by then, also wait until
+    /// every process of its group is gone. Returns whether they were.
+    fn wait(&mut self) -> Result<(std::process::ExitStatus, bool), BuildError> {
+        let pid = match &self.0 {
+            Some((_, child)) => Pid::from_child(child),
+            None => return Err(Invalid("builder already waited for".into())),
+        };
+        // Leaves the builder's number and group its own.
+        let ended = WaitIdOptions::EXITED | WaitIdOptions::NOWAIT;
+        rustix::io::retry_on_intr(|| waitid(WaitId::Pid(pid), ended))
+            .map_err(|e| SandboxError::Launch(e.into()))?;
+        let stopped = stop::requested();
+        if stopped {
+            stop::end_group(pid);
         }
+        let Some((builder, mut child)) = self.0.take() else {
+            return Err(Invalid("builder already waited for".into()));
+        };
+        drop(builder);
+        let status = child.wait().map_err(SandboxError::Launch)?;
+        if stopped {
+            stop::wait_for_group(pid);
+        }
+        Ok((status, stopped))
     }
 }
 
 impl Drop for Reap {
     fn drop(&mut self) {
-        if let Some(mut child) = self.0.take() {
+        if let Some((builder, mut child)) = self.0.take() {
             let _ = rustix::process::kill_process_group(Pid::from_child(&child), Signal::KILL);
+            // It can have moved itself to another group.
+            let _ = child.kill();
+            drop(builder);
             let _ = child.wait();
         }
     }
@@ -1041,6 +1069,7 @@ fn wait_for(
     let mut task = None;
     let mut told = false;
     let lock = loop {
+        stop::check()?;
         match directory.try_lock() {
             Ok(()) => break Some(FileLock::held(directory)),
             Err(fs::TryLockError::WouldBlock) => (),

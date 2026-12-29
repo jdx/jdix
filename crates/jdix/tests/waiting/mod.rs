@@ -21,7 +21,7 @@ pub(crate) fn hold(fx: &Fixture) -> FileLock {
 }
 
 /// Kills what a failed test leaves waiting.
-pub(crate) struct Running(Child, Receiver<String>);
+pub(crate) struct Running(pub(crate) Child, pub(crate) Receiver<String>);
 
 impl Drop for Running {
     fn drop(&mut self) {
