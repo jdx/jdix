@@ -1121,6 +1121,24 @@ fn inputs_that_no_build_uses_go_when_others_are_added() {
     });
     assert_eq!(build(&inputs[1]), [false, true, true]);
     assert!(world.kept(TOOL).is_some());
+
+    // The build that adds one ends before another, which adds nothing.
+    world.set(|_| ());
+    old(&inputs[1], 15);
+    let slow = path('5', "slow");
+    std::thread::scope(|scope| {
+        let first = scope.spawn(|| world.build(&slow, &format!("{WAIT}printf x > $out"), &[]));
+        wait_until(|| ready(&slow));
+        let input = [world.object(&inputs[0], |at| fs::write(at, "x").unwrap())];
+        world.build(&out, r#"printf x > "$out""#, &input).unwrap();
+        assert!(world.config.state.join(ADDED).exists());
+        go(&slow);
+        first.join().unwrap().unwrap();
+    });
+    world.assert_idle();
+    let kept = [0, 1, 2].map(|number| world.kept(&inputs[number]).is_some());
+    assert_eq!(kept, [true, false, true]);
+    assert!(!world.config.state.join(ADDED).exists());
 }
 
 #[test]

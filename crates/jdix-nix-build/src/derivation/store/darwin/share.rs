@@ -262,6 +262,7 @@ enum Found {
 /// - `builds`, one for each build that runs or did not finish, see [Place::claim];
 /// - `made`, an empty file for each output that a build may have made in the store
 ///   directory since the system started, also one that failed;
+/// - `added`, while inputs were added since [State::evict] last ran;
 /// - directories that a build is writing or removing, see [Temporary].
 struct State {
     config: Config,
@@ -573,6 +574,7 @@ impl State {
             self.discard(&self.at("records").join(name), &old)?;
         }
         let stage = self.temporary()?;
+        fs::write(self.at(ADDED), "")?;
         let inputs = pool(plan, self, &self.at("records"))?.held_at(&held);
         // Those that failed are still missing.
         inputs.add(wanted, &stage.0).map(|_| ())
@@ -619,8 +621,9 @@ impl State {
     }
 
     /// Put the store directory away if no build runs, and remove what killed builds left,
-    /// and old inputs if some were `added`. Another build that starts now does it later.
-    fn tidy(&self, added: bool) -> io::Result<()> {
+    /// and old inputs if some were [ADDED], by this or an earlier build. Another build that
+    /// starts now does it later.
+    fn tidy(&self) -> io::Result<()> {
         let old = self.temporary()?;
         {
             let Some(_gate) = self.try_lock("gate", false)? else {
@@ -635,8 +638,10 @@ impl State {
             self.put_away(&old)?;
             let pool = self.at("pool");
             self.remove_left(&pool, &old)?;
-            if added {
+            let added = self.at(ADDED);
+            if added.try_exists()? {
                 self.evict(&pool, &old)?;
+                fs::remove_file(added)?;
             }
         }
         // Without the locks, as this can take a while.
@@ -771,6 +776,7 @@ fn identity(path: &Path) -> io::Result<Option<String>> {
 /// See [State].
 const MADE: &str = "made";
 const PLACED: &str = "placed";
+const ADDED: &str = "added";
 
 /// In the directory of a build: its [Names].
 const NAMES: &str = "names";
@@ -821,7 +827,6 @@ pub(super) struct Place<'a> {
     /// None if the inputs are shared.
     private: Option<Private>,
     inputs: StorePool,
-    added: bool,
     locks: Option<[FileLock; 2]>,
 }
 
@@ -847,7 +852,7 @@ impl<'a> Place<'a> {
         for _ in 0..config.rounds {
             stop::check()?;
             let place = Self::enter(plan, &config, None, &altered, &mut waiting)?;
-            let Some(mut place) = place else {
+            let Some(place) = place else {
                 return Ok(None);
             };
             match place.provide(&mut waiting) {
@@ -957,7 +962,6 @@ impl<'a> Place<'a> {
                 build,
                 private,
                 inputs,
-                added: apart,
                 locks: Some([lock, running]),
             };
             if let Some(private) = &place.private
@@ -1017,7 +1021,7 @@ impl<'a> Place<'a> {
     /// Add the inputs that are missing. Returns the names of those that this may not add
     /// now: some are there but not as they were recorded and have to go first, and
     /// others are for [State::add_apart].
-    fn provide(&mut self, waiting: &mut Waiting) -> io::Result<BTreeSet<String>> {
+    fn provide(&self, waiting: &mut Waiting) -> io::Result<BTreeSet<String>> {
         let names = |paths: BTreeSet<String>| -> BTreeSet<String> {
             let names = paths.iter().filter_map(|path| path.strip_prefix(STORE));
             names.map(str::to_owned).collect()
@@ -1040,8 +1044,8 @@ impl<'a> Place<'a> {
             altered = &there(&names(missing.clone())) | &names(exposed);
             if altered.is_empty() && !missing.is_empty() {
                 let stage = self.state.temporary()?;
+                fs::write(self.state.at(ADDED), "")?;
                 altered = names(self.inputs.add(&missing, &stage.0)?);
-                self.added = true;
             }
         }
         // For [State::evict].
@@ -1098,7 +1102,7 @@ impl<'a> Place<'a> {
         let _ = remove_tree(&self.records);
         drop(lock);
         drop(running);
-        let _ = self.state.tidy(self.added);
+        let _ = self.state.tidy();
     }
 }
 

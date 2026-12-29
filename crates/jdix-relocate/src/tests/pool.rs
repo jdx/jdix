@@ -133,6 +133,28 @@ fn a_pool_holds_what_a_private_store_directory_would() {
     assert_eq!(fs::read(pool.at(TOOL).join("bin/run")).unwrap(), run);
 }
 
+/// Fontconfig's caches keep their names in a store directory, so links to them do, too.
+/// Where the names change, one object can't tell: see
+/// [shared::a_refused_link_to_a_font_cache_keeps_the_fingerprint].
+#[test]
+fn a_link_to_a_font_cache_can_be_shared() {
+    let pool = Pool::new();
+    let cache = "0123456789abcdef0123456789abcdef-le64.cache-";
+    for (target, version) in [
+        (format!("{cache}9"), 8),
+        (format!("{TOOL}/lib/{cache}9"), 7),
+    ] {
+        let link = pool.objects()[1].tree.join(format!("{cache}{version}"));
+        symlink(target, link).unwrap();
+    }
+    assert_eq!(pool.add(&[LIB]).unwrap(), set(&[]));
+    let link = |version: u32| fs::read_link(pool.at(LIB).join(format!("{cache}{version}")));
+    assert_eq!(link(8).unwrap(), Path::new(&format!("{cache}9")));
+    let other = link(7).unwrap();
+    assert!(other.ends_with(Path::new(name(TOOL)).join(format!("lib/{cache}9"))));
+    assert!(!other.starts_with("/nix/store"));
+}
+
 #[test]
 fn an_object_with_other_contents_is_missing() {
     let pool = Pool::new();

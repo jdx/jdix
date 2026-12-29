@@ -857,7 +857,7 @@ fn copy_apart(
     // A link can lead to a cache in any of the objects.
     match shared {
         None => font_caches.check()?,
-        Some(_) => font_caches.check_alone()?,
+        Some(_) => font_caches.check_alone(paths)?,
     }
     let copy = |at: usize| output.join(report.objects[at].path.file_name().unwrap());
     if font_caches.has_caches() {
@@ -1041,7 +1041,7 @@ fn copy_some(
             let caches = &state.font_caches;
             // The rest of a closure can still show more, but here nothing that is fine.
             let checked = match shared {
-                Some(_) => caches.check_alone(),
+                Some(_) => caches.check_alone(paths),
                 None => caches.check(),
             };
             if let Err(refusal) = checked {
@@ -1078,7 +1078,7 @@ fn copy_some(
         object.tree_sha256 = node.digest()?;
     }
     match alone {
-        true => state.font_caches.check_alone()?,
+        true => state.font_caches.check_alone(paths)?,
         false => state.font_caches.check()?,
     }
     state.report.dangling = paths.dangling();
