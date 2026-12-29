@@ -9,13 +9,15 @@
 //! contents if the fields for one are zero. A Linux kernel for x86 can also be
 //! an UEFI image, and has a CRC-32 at its end, so it is none here.
 //!
-//! Another UEFI image may use its paths, so it gets the checks of an ELF
-//! program: for paths in 16-byte pieces ([split]) and for strings that share
-//! the end of one ([shared]).
+//! Another UEFI image may use its paths. So paths that are copied in 16-byte
+//! pieces are rewritten as in an ELF program ([split]), or refused. A string
+//! can share the end of a path, which a long prefix loses. Where the numbers
+//! in an image that point to it count from depends on the linker and the
+//! program, so such a prefix is refused.
 
+use super::split;
 use super::zipapp::has_wide_reference;
-use super::{shared, split};
-use crate::paths::{Paths, name_byte, next_reference};
+use crate::paths::{NAME_AT, Paths, name_byte, next_reference};
 use crate::unsupported;
 use memchr::memmem;
 use std::io;
@@ -38,7 +40,12 @@ pub(super) fn rewrite(
         if !has_only_strings(bytes, &sections) {
             return Ok(None);
         }
-        shared::check_uefi(bytes, paths, &sections)?;
+        if !paths.keeps_names() {
+            return Err(unsupported(format!(
+                "this prefix has no room to keep the names of packages in an UEFI program (at most {} bytes keep them), use a shorter prefix",
+                paths.longest_prefix_keeping_names()
+            )));
+        }
         let split = split::rewrite(bytes, paths);
         if has_pieces(bytes, paths)? {
             return Err(unsupported("store path in pieces in an UEFI image"));
@@ -57,12 +64,11 @@ pub(super) fn rewrite(
 
 /// Whether every store reference starts a string of a section that ends with a
 /// zero.
-fn has_only_strings(bytes: &[u8], sections: &shared::Sections) -> bool {
+fn has_only_strings(bytes: &[u8], sections: &[Range<usize>]) -> bool {
     let mut offset = 0;
     while let Some(found) = next_reference(bytes, offset) {
         offset = found.end;
-        let mut places = sections.places.iter().map(|(place, _)| place);
-        let Some(section) = places.find(|place| place.contains(&found.start)) else {
+        let Some(section) = (sections.iter()).find(|section| section.contains(&found.start)) else {
             return false;
         };
         let rest = &bytes[found.end.min(section.end)..section.end];
@@ -77,45 +83,45 @@ fn has_only_strings(bytes: &[u8], sections: &shared::Sections) -> bool {
 
 /// Whether a store reference looks like the first pieces of a path that is
 /// copied with 16-byte constants, after [split::rewrite] did those it is sure
-/// about: its name is not that of the object with its hash, or a constant
-/// behind it repeats something that a rewrite changes.
+/// about: its name is not that of the object with its hash, or the constant
+/// behind the hash repeats something that a rewrite changes. That must keep
+/// names, so it changes nothing further back.
 fn has_pieces(bytes: &[u8], paths: &Paths) -> io::Result<bool> {
     const CONSTANT: usize = 16;
+    const BEHIND_HASH: usize = NAME_AT.next_multiple_of(CONSTANT);
     let mut offset = 0;
     while let Some(found) = next_reference(bytes, offset) {
         offset = found.end;
         let old = &bytes[found.clone()];
         let key = std::str::from_utf8(old).expect("ASCII store path");
-        let object = paths.object(key).map(|(path, _)| path.len());
-        if object.is_none() && paths.with_hash_of(key).next().is_some() {
+        if paths.object(key).is_none() && paths.with_hash_of(key).next().is_some() {
             return Ok(true);
         }
         let new = paths.replacement(key)?;
         let Some(last) = (0..old.len()).rfind(|&at| old[at] != new[at]) else {
             continue;
         };
-        // The object's name is whole, so only a constant behind it can be a
-        // piece, and it must reach back to what changes.
-        let whole = object.unwrap_or(old.len()).next_multiple_of(CONSTANT);
-        for cut in (whole..last + CONSTANT).step_by(CONSTANT) {
-            let at = found.start + cut;
-            let Some(constant) = bytes.get(at..at + CONSTANT) else {
-                break;
-            };
-            let least = cut - last;
-            if (least..CONSTANT).any(|n| bytes[at - n..at] == constant[..n]) {
-                return Ok(true);
-            }
+        let at = found.start + BEHIND_HASH;
+        let Some(constant) = bytes.get(at..at + CONSTANT) else {
+            continue;
+        };
+        // It must reach back to what changes.
+        let least = BEHIND_HASH.saturating_sub(last).max(1);
+        if (least..CONSTANT).any(|n| bytes[at - n..at] == constant[..n]) {
+            return Ok(true);
         }
     }
     Ok(false)
 }
 
 /// The sections of an image for UEFI, if it has no checksum and no signature.
-fn uefi_sections(bytes: &[u8]) -> Option<shared::Sections> {
+fn uefi_sections(bytes: &[u8]) -> Option<Vec<Range<usize>>> {
     /// The signature and the COFF header.
     const COFF: usize = 24;
     const SECTION: usize = 40;
+    /// The PE specification's limit of Windows' loader. Each store reference
+    /// is looked for in all of them.
+    const MOST_SECTIONS: usize = 96;
     /// The directory of certificates, by its place.
     const SECURITY: usize = 4;
     let start = word(bytes, 0x3c)?;
@@ -125,12 +131,9 @@ fn uefi_sections(bytes: &[u8]) -> Option<shared::Sections> {
     }
     let optional = image.get(COFF..COFF + short(image, 20)?)?;
     // Where the number of directories is, before the first one.
-    let (count, base) = match short(optional, 0)? {
-        0x10b => (92, word(optional, 28)? as u64),
-        0x20b => (
-            108,
-            u64::from_le_bytes(optional.get(24..32)?.try_into().ok()?),
-        ),
+    let count = match short(optional, 0)? {
+        0x10b => 92,
+        0x20b => 108,
         _ => return None,
     };
     let checksum = word(optional, 64)?;
@@ -142,20 +145,18 @@ fn uefi_sections(bytes: &[u8]) -> Option<shared::Sections> {
         return None;
     }
     let table = COFF + optional.len();
-    let headers = start + table + SECTION * short(image, 6)?;
-    let places = (0..short(image, 6)?).map(|n| {
+    let sections = short(image, 6)?;
+    if sections > MOST_SECTIONS {
+        return None;
+    }
+    let headers = start + table + SECTION * sections;
+    let places = (0..sections).map(|n| {
         let section = image.get(table + n * SECTION..table + (n + 1) * SECTION)?;
         let (size, start) = (word(section, 16)?, word(section, 20)?);
         let end = start.checked_add(size)?;
-        let address = word(section, 12)? as u64;
-        let inside = size == 0 || start >= headers && end <= bytes.len();
-        inside.then_some((if size == 0 { 0..0 } else { start..end }, address))
+        (size == 0 || start >= headers && end <= bytes.len()).then_some(start..end)
     });
-    Some(shared::Sections {
-        machine: short(image, 4)?,
-        base,
-        places: places.collect::<Option<_>>()?,
-    })
+    places.collect()
 }
 
 /// Where the ELF files with store references in a DOS program are, if all

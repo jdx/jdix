@@ -124,6 +124,18 @@ fn other_portable_executables_are_refused() {
     rewritten(&kernel);
     put(&mut kernel, 0x202, b"HdrS");
     refused("Linux kernel", &kernel);
+    // All but the first are empty.
+    let mut many = uefi();
+    many.splice(SECTION..SECTION, vec![0; 0x1000]);
+    put(
+        &mut many,
+        SECTIONS + 20,
+        &(SECTION as u32 + 0x1000).to_le_bytes(),
+    );
+    put(&mut many, PE + 6, &[96, 0]);
+    rewritten(&many);
+    put(&mut many, PE + 6, &[97, 0]);
+    refused("too many sections", &many);
 }
 
 #[test]
@@ -174,68 +186,37 @@ fn a_whole_path_is_not_in_pieces() {
     binary::rewrite(&mut file, &paths, &mut Report::default()).unwrap();
 }
 
-/// With a long prefix, the end of a name is lost. Code or data that uses it
-/// as another string is found.
+/// The first piece ends in the name, and the next one starts with the
+/// character that is missing there. So the name looks whole.
 #[test]
-fn a_string_that_shares_the_end_of_a_path_is_kept_or_refused() {
-    let path = jq()[0].store_path.clone();
-    let tail = PATH + path.len() - 5;
-    let base = 0x4000_0000_u64;
-    let address = |at: usize| (0x1000 + at - SECTION) as u64;
-    let image = |machine: u16| {
-        let mut file = uefi();
-        file[PATH..].fill(0);
-        put(&mut file, PATH, path.as_bytes());
-        put(&mut file, PE + 4, &machine.to_le_bytes());
-        put(&mut file, OPTIONAL + 24, &base.to_le_bytes());
-        put(
-            &mut file,
-            SECTIONS + 12,
-            &address(SECTION).to_le_bytes()[..4],
-        );
-        file
-    };
-    let relocated = |prefix: usize, file: &[u8]| {
+fn a_piece_that_continues_a_name_by_chance_is_refused() {
+    let mut object = jq()[0].clone();
+    object.store_path = "/nix/store/nc3r8hmyxzqxpdrihd13pcis1bdi9aki-a.bba".into();
+    let paths = Paths::new(Path::new("/home/user/.p"), std::slice::from_ref(&object)).unwrap();
+    let path = format!("{}/bin/sh", object.store_path);
+    let mut file = uefi();
+    file[PATH..].fill(0);
+    put(&mut file, PATH, &pieces(path.as_bytes()));
+    assert!(file[PATH..].starts_with(object.store_path.as_bytes()));
+    let error = binary::rewrite(&mut file, &paths, &mut Report::default()).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Unsupported, "{error}");
+    assert!(error.to_string().contains("in pieces"), "{error}");
+}
+
+/// Another string can be the end of a path.
+#[test]
+fn a_prefix_that_keeps_no_names_is_refused() {
+    let relocated = |prefix: usize| {
         let prefix = format!("/{}", "p".repeat(prefix - 1));
         let paths = Paths::new(Path::new(&prefix), &jq()).unwrap();
-        let mut file = file.to_vec();
+        let mut file = uefi();
         binary::rewrite(&mut file, &paths, &mut Report::default()).map(|_| file)
     };
-    let (x86, arm) = (image(0x8664), image(0xaa64));
-    for file in [&x86, &arm] {
-        let new = relocated(50, file).unwrap();
-        assert_ne!(new[tail..tail + 5], file[tail..tail + 5]);
-    }
-    let code = SECTION + 0x10;
-    let mut lea = x86.clone();
-    put(&mut lea, code, b"\x48\x8d\x3d");
-    let distance = (address(tail) - address(code + 7)) as u32;
-    put(&mut lea, code + 3, &distance.to_le_bytes());
-    let mut pointer = x86.clone();
-    put(&mut pointer, code + 3, &address(tail).to_le_bytes());
-    let mut linked = arm.clone();
-    put(&mut linked, code, &(base + address(tail)).to_le_bytes());
-    // adr x0, tail
-    let mut adr = arm.clone();
-    let distance = (address(tail) - address(code)) as u32;
-    let word = 0x1000_0000 | (distance & 3) << 29 | (distance >> 2) << 5;
-    put(&mut adr, code, &word.to_le_bytes());
-    for (what, file) in [
-        ("lea", lea),
-        ("pointer", pointer),
-        ("linked pointer", linked),
-        ("adr", adr),
-    ] {
-        let new = relocated(40, &file).unwrap();
-        assert_eq!(new[tail..tail + 5], file[tail..tail + 5], "{what}");
-        let error = relocated(50, &file).expect_err(what);
-        assert_eq!(error.kind(), ErrorKind::Unsupported, "{what}: {error}");
-        assert!(error.to_string().contains("shares the end"), "{error}");
-    }
-    // Code for other processors isn't read.
-    relocated(40, &image(0x14c)).unwrap();
-    let error = relocated(50, &image(0x14c)).unwrap_err();
+    let tail = PATH + jq()[0].store_path.len() - 5;
+    assert_eq!(relocated(41).unwrap()[tail..], uefi()[tail..]);
+    let error = relocated(42).unwrap_err();
     assert_eq!(error.kind(), ErrorKind::Unsupported, "{error}");
+    assert!(error.to_string().contains("at most 41 bytes"), "{error}");
 }
 
 #[test]
