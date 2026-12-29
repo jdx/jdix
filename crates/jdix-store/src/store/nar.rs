@@ -494,7 +494,9 @@ impl<R: Read> Sink<R> for Extraction<'_> {
         let target = Path::new(OsStr::from_bytes(&target));
         let path = self.path(path);
         symlink(self.links.local(&path, target, depth)?, &path)?;
-        normalize_mtime(&path)
+        normalize_mtime(&path)?;
+        self.syncs.link();
+        Ok(())
     }
 }
 
@@ -529,26 +531,39 @@ pub(super) fn check_root(path: &Path, shared: bool) -> io::Result<()> {
 // Reproduce the canonical NAR stream for an existing object. A path, marker,
 // or matching file size alone does not authenticate the cached contents.
 // Files of a `shared` object, one recorded before a managed prefix linked
-// it, may have extra links. Their contents are hashed all the same.
+// it, may have extra links. Their contents are hashed all the same. With
+// `stale`, symbolic links with another time are added to it, not refused.
 pub(super) fn encode(
     path: &Path,
     out: &mut impl Write,
     links: &Links,
     shared: bool,
+    stale: Option<&mut Vec<PathBuf>>,
 ) -> io::Result<()> {
     jdix_core::sealed::wait_until_sealed(path);
     string(out, MAGIC)?;
-    let mut remaining = MAX_SOURCE_NODES - 1;
-    encode_node(path, out, 0, &mut remaining, links, shared)
+    let mut tree = Encoding {
+        remaining: MAX_SOURCE_NODES - 1,
+        links,
+        shared,
+        stale,
+    };
+    encode_node(path, out, 0, &mut tree)
+}
+
+struct Encoding<'a> {
+    /// How many more entries it may have.
+    remaining: usize,
+    links: &'a Links<'a>,
+    shared: bool,
+    stale: Option<&'a mut Vec<PathBuf>>,
 }
 
 fn encode_node(
     path: &Path,
     out: &mut impl Write,
     depth: usize,
-    remaining: &mut usize,
-    links: &Links,
-    shared: bool,
+    tree: &mut Encoding,
 ) -> io::Result<()> {
     if depth > MAX_DEPTH {
         return Err(invalid("stored tree exceeds depth limit"));
@@ -556,7 +571,10 @@ fn encode_node(
     let meta = path.symlink_metadata()?;
     check_owner(path, &meta)?;
     if meta.mtime() != STORE_MTIME.tv_sec || meta.mtime_nsec() != STORE_MTIME.tv_nsec {
-        return Err(invalid("noncanonical store modification time"));
+        match &mut tree.stale {
+            Some(stale) if meta.is_symlink() => stale.push(path.to_owned()),
+            _ => return Err(invalid("noncanonical store modification time")),
+        }
     }
     let mode = meta.mode() & 0o7777;
     string(out, b"(")?;
@@ -565,7 +583,8 @@ fn encode_node(
         string(out, b"directory")?;
         let mut names = Vec::new();
         for entry in fs::read_dir(path)? {
-            *remaining = remaining
+            tree.remaining = tree
+                .remaining
                 .checked_sub(1)
                 .ok_or_else(|| invalid("too many entries"))?;
             names.push(entry?.file_name());
@@ -577,10 +596,11 @@ fn encode_node(
             string(out, b"name")?;
             string(out, name.as_bytes())?;
             string(out, b"node")?;
-            encode_node(&path.join(name), out, depth + 1, remaining, links, shared)?;
+            encode_node(&path.join(name), out, depth + 1, tree)?;
             string(out, b")")?;
         }
-    } else if meta.is_file() && matches!(mode, 0o444 | 0o555) && (shared || meta.nlink() == 1) {
+    } else if meta.is_file() && matches!(mode, 0o444 | 0o555) && (tree.shared || meta.nlink() == 1)
+    {
         string(out, b"regular")?;
         if mode == 0o555 {
             string(out, b"executable")?;
@@ -591,7 +611,7 @@ fn encode_node(
         super::copy_buffered(File::open(path)?, &mut *out)?;
         out.write_all(padding(meta.len()))?;
     } else if meta.is_symlink() {
-        let target = links.upstream(path, &fs::read_link(path)?, depth)?;
+        let target = tree.links.upstream(path, &fs::read_link(path)?, depth)?;
         string(out, b"symlink")?;
         string(out, b"target")?;
         string(out, target.as_os_str().as_bytes())?;
