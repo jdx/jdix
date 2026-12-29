@@ -392,7 +392,8 @@ impl LocalFlake {
                     &self.flake_dir,
                     AvailableInputs::new(sources, inputs.unavailable())
                         .accept_replaced(self.accept_replaced)
-                        .accept_separate(self.separate.as_deref()),
+                        .accept_separate(self.separate.as_deref())
+                        .suggest(Some(&self.suggestions)),
                     system,
                     installable,
                     SourceOptions {

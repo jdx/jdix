@@ -1,6 +1,6 @@
 use super::{
     ArchiveProfile, Client, InstallError, LargeSource, Output, Program, Record, Report,
-    SelectError, evaluate_with_profile,
+    SelectError, Suggestions, evaluate_with_profile,
 };
 use crate::nix::invalid;
 use serde::{Deserialize, Serialize};
@@ -132,7 +132,40 @@ pub fn select_tool_with_profile(
     attr: &str,
     profile: ArchiveProfile,
 ) -> Result<Tool, ToolError> {
-    select_with(source, system, attr, profile, "{}")
+    select_with(source, system, attr, profile, "{}", None)
+}
+
+/// Like [select_tool_explained]. If nixpkgs has no package `attr`, this also adds what to
+/// say about that to `suggestions`. Get it with [Suggestions::find] and the text of the
+/// error. It has up to three names like the missing one, which is a part of `attr` between dots.
+/// None of them is evaluated, so one can be a package that nixpkgs refuses.
+///
+/// ```no_run
+/// use jdix_lib::nix::nixpkgs::{LargeSource, Suggestions, select_tool_suggesting};
+/// # fn example(source: &LargeSource<'_>) {
+/// let suggestions = Suggestions::default();
+/// if let Err(err) = select_tool_suggesting(source, "x86_64-linux", "helllo", &suggestions) {
+///     eprintln!("{err}");
+///     if let Some(suggestion) = suggestions.find(&err.to_string()) {
+///         eprintln!("{suggestion}"); // did you mean hello?
+///     }
+/// }
+/// # }
+/// ```
+pub fn select_tool_suggesting(
+    source: &LargeSource<'_>,
+    system: &str,
+    attr: &str,
+    suggestions: &Suggestions,
+) -> Result<Tool, ToolError> {
+    select_with(
+        source,
+        system,
+        attr,
+        ArchiveProfile::NixpkgsSelection,
+        "{}",
+        Some(suggestions),
+    )
 }
 
 /// An unfree package that nixpkgs only evaluates if it is allowed.
@@ -200,6 +233,7 @@ pub fn select_tool_allowing(
             attr,
             ArchiveProfile::NixpkgsSelection,
             &config,
+            None,
         ) {
             Ok(tool) => return Ok((tool, allowed)),
             Err(error) => error,
@@ -247,8 +281,10 @@ fn select_with(
     attr: &str,
     profile: ArchiveProfile,
     config: &str,
+    suggestions: Option<&Suggestions>,
 ) -> Result<Tool, ToolError> {
-    let (output, program) = evaluate_with_profile(source, system, attr, None, profile, config)?;
+    let (output, program) =
+        evaluate_with_profile(source, system, attr, None, profile, config, suggestions)?;
     let Program {
         name: main_program,
         declared,

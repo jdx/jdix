@@ -132,6 +132,7 @@ pub use derivation::{
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use derivation::{GoProxyInput, GoProxyLimits, GoProxyRequest};
 pub use go_settings::{GoRefusal, GoSettings};
+pub use jdix_nix_eval::Suggestion;
 pub use jdix_nix_eval::locked_inputs::{
     FetchPin, Location as FetchLocation, ReplacedInput, SeparateInput, nixos_release_path,
     replaced_input_warnings, replaced_inputs, separate_input_warning,

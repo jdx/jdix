@@ -235,6 +235,10 @@ mod parse;
 mod plan;
 mod print;
 #[cfg(feature = "verified-sources")]
+mod suggestions;
+#[cfg(feature = "verified-sources")]
+pub use suggestions::{Suggestion, Suggestions};
+#[cfg(feature = "verified-sources")]
 pub mod verified;
 
 pub use locked_inputs::FlakeInput;

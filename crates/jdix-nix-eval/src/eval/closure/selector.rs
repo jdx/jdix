@@ -6,15 +6,22 @@ impl<'a> Eval<'a> {
         flake: Head<'a>,
         system: &str,
         installable: Installable<'_>,
+        suggestions: Option<&crate::Suggestions>,
     ) -> Result<(String, Head<'a>)> {
         // Search the actual outputs, excluding the call-flake metadata
         // overlay (including its synthetic `inputs` and `outputs`).
         let outputs = self.select(flake, "outputs", 0)?;
         let candidates = candidates(system, installable)?;
-        if let Some(found) = self.search(outputs, &candidates)? {
+        if let Some(found) = self.search(outputs.clone(), &candidates)? {
             return Ok(found);
         }
-        Err(Error::MissingAttribute(candidates))
+        let error = Error::MissingAttribute(candidates);
+        let typed = match installable {
+            Installable::Package(name) => Some(name),
+            Installable::DevShell(name) | Installable::App(name) => name,
+        };
+        self.suggest_attribute(&error, &outputs, (system, typed), suggestions);
+        Err(error)
     }
 }
 

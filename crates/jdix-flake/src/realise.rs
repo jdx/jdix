@@ -848,7 +848,16 @@ impl Session {
 
     /// Say a missing attribute as upstream does, naming the flake, and for a
     /// lock that disagrees with a flake.nix, how to lock the input again.
+    /// For a name that isn't there, also say which one could be meant.
     pub fn flake_error(&self, flake: &Flake, err: jdix_nix_build::BuildError) -> Error {
+        let suggestion = flake.snapshot.suggestion(&err);
+        match (self.explained_error(flake, err), suggestion) {
+            (Error::Msg(text), Some(suggestion)) => Error::msg(format!("{text}\n  {suggestion}")),
+            (error, _) => error,
+        }
+    }
+
+    fn explained_error(&self, flake: &Flake, err: jdix_nix_build::BuildError) -> Error {
         self.report_separate(flake);
         if self.settings.offline {
             // Nothing was fetched again.
