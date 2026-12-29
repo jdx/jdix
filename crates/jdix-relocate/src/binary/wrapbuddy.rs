@@ -52,6 +52,43 @@ pub(crate) fn rewrite(input: &Path, bytes: &mut [u8], paths: &Paths) -> io::Resu
     paths.rewrite(&mut bytes[HEADER..config.code])
 }
 
+/// Rewrite `bytes`, the file at `input` in the object `source`, if it is what wrap-buddy
+/// makes the stubs from: `lib/wrap-buddy/stub.bin` in its own object, or `stub32.bin`. That
+/// is code without any format, and at its end the path of the loader beside it with a NUL.
+/// Only wrap-buddy reads it, when it patches a program. False, with nothing changed, if it
+/// isn't one.
+pub(crate) fn rewrite_stub(
+    input: &Path,
+    source: &str,
+    bytes: &mut [u8],
+    paths: &Paths,
+) -> io::Result<bool> {
+    let loader = match input.file_name().and_then(|name| name.to_str()) {
+        Some("stub.bin") => "loader.bin",
+        Some("stub32.bin") => "loader32.bin",
+        _ => return Ok(false),
+    };
+    let own = format!("{source}/lib/wrap-buddy/{loader}\0");
+    let Some(code) = bytes.len().checked_sub(own.len()) else {
+        return Ok(false);
+    };
+    let same = bytes.len() <= MAX_STUB
+        && input
+            .parent()
+            .is_some_and(|dir| dir.ends_with("lib/wrap-buddy"))
+        && bytes.ends_with(own.as_bytes())
+        && paths::next_reference(bytes, 0).is_some_and(|found| found.start == code);
+    let beside = || match input.with_file_name(loader).symlink_metadata() {
+        Ok(meta) => Ok(meta.is_file()),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    };
+    if !same || super::archive_in(bytes)?.is_some() || !beside()? {
+        return Ok(false);
+    }
+    paths.rewrite(&mut bytes[code..])
+}
+
 /// The program that the file at `input` is for, by its name.
 fn program(input: &Path) -> Option<PathBuf> {
     let name = input.file_name()?.to_str()?;

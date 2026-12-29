@@ -313,3 +313,104 @@ fn any_bytes_are_read_without_a_panic() {
         let _ = wrapbuddy::rewrite(&file, &mut good[..at].to_vec(), &paths).unwrap();
     }
 }
+
+/// The code that wrap-buddy makes the stubs from, in its own object.
+#[test]
+fn only_the_template_of_the_stub_is_rewritten() {
+    let relocated = |path: &str, bytes: &[u8], loader: &str| {
+        let source = private();
+        let objects = objects();
+        for object in &objects {
+            let folder = input(source.path(), object).join("lib/wrap-buddy");
+            fs::create_dir_all(folder.join("lib/wrap-buddy")).unwrap();
+        }
+        let own = input(source.path(), &objects[1]);
+        for folder in ["lib/wrap-buddy", "lib/wrap-buddy/lib/wrap-buddy"] {
+            fs::write(own.join(folder).join(loader), "").unwrap();
+        }
+        fs::write(own.join(path), bytes).unwrap();
+        let prefix = private();
+        let report = relocate(source.path(), prefix.path(), prefix.path(), &objects)?;
+        report.verify_at(prefix.path()).unwrap();
+        fs::read(report.objects[1].path.join(path))
+    };
+    let code = [&[0x90; 319][..], b"\0"].concat();
+    let file = |end: &str| [&code, end.as_bytes()].concat();
+    let own = |name: &str| file(&format!("{LOADER}/lib/wrap-buddy/{name}\0"));
+    for (name, loader) in [("stub.bin", "loader.bin"), ("stub32.bin", "loader32.bin")] {
+        let (before, path) = (own(loader), format!("lib/wrap-buddy/{name}"));
+        let after = relocated(&path, &before, loader).unwrap();
+        assert_eq!(after.len(), before.len());
+        assert!(after.starts_with(&code) && !after[code.len()..].starts_with(b"/nix/store/"));
+        assert!(after.ends_with(format!("/lib/wrap-buddy/{loader}\0").as_bytes()));
+    }
+    let (stub, good) = ("lib/wrap-buddy/stub.bin", own("loader.bin"));
+    let second = [LIBC.as_bytes(), b"\0", &good].concat();
+    // The limit is for the whole file.
+    let most = [&vec![0x90; 4096 - good.len()][..], &good].concat();
+    assert_eq!(relocated(stub, &most, "loader.bin").unwrap().len(), 4096);
+    let long = [&[0x90][..], &most].concat();
+    for (what, path, bytes, loader) in [
+        (
+            "another name",
+            "lib/wrap-buddy/stub2.bin",
+            good.clone(),
+            "loader.bin",
+        ),
+        (
+            "another directory",
+            "lib/stub.bin",
+            good.clone(),
+            "loader.bin",
+        ),
+        ("no loader", stub, good.clone(), "other.bin"),
+        ("another loader", stub, own("loader32.bin"), "loader.bin"),
+        (
+            "a deeper directory",
+            "lib/wrap-buddy/lib/wrap-buddy/stub.bin",
+            good.clone(),
+            "loader.bin",
+        ),
+        (
+            "a loader elsewhere",
+            stub,
+            file(&format!("{LIBC}/lib/wrap-buddy/loader.bin\0")),
+            "loader.bin",
+        ),
+        (
+            "no end",
+            stub,
+            good[..good.len() - 1].to_vec(),
+            "loader.bin",
+        ),
+        (
+            "more after it",
+            stub,
+            [&good[..], b"\0"].concat(),
+            "loader.bin",
+        ),
+        ("two paths", stub, second, "loader.bin"),
+        ("too much code", stub, long, "loader.bin"),
+    ] {
+        let error = relocated(path, &bytes, loader).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Unsupported, "{what}: {error}");
+    }
+}
+
+/// Not followed, as it can lead anywhere.
+#[test]
+fn a_link_is_not_the_loader_of_the_stub() {
+    let source = private();
+    let objects = objects();
+    for object in &objects {
+        fs::create_dir_all(input(source.path(), object).join("lib/wrap-buddy")).unwrap();
+    }
+    let folder = input(source.path(), &objects[1]).join("lib/wrap-buddy");
+    let stub = format!("\u{1}\0{LOADER}/lib/wrap-buddy/loader.bin\0");
+    fs::write(folder.join("stub.bin"), stub).unwrap();
+    fs::write(folder.join("real.bin"), "").unwrap();
+    symlink("real.bin", folder.join("loader.bin")).unwrap();
+    let prefix = private();
+    let error = relocate(source.path(), prefix.path(), prefix.path(), &objects).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Unsupported);
+}

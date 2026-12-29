@@ -43,7 +43,7 @@ If `jdix doctor` reports a long prefix, check the [path budget](#prefix-length-n
 | **Compiled Erlang & Elixir (`.beam`)** | Rewritten in uncompressed chunks (see [Erlang & Elixir caveats](#erlang-and-elixir-modules)). |
 | **TeX / Metafont dumps** | File names in uncompressed dumps (`tex.fmt`, `mf.base`). |
 | **Dart snapshots** | Kept as they are, with the addresses of the source files they were made from (see [Dart snapshots](#dart-snapshots)). |
-| **wrap-buddy files** | The dynamic linker and library path in the `.<program>.wrapbuddy` file beside a program for x86-64 or 64-bit ARM Linux (see [wrap-buddy](#programs-patched-by-wrap-buddy)). |
+| **wrap-buddy files** | The dynamic linker and library path in the `.<program>.wrapbuddy` file beside a program for x86-64 or 64-bit ARM Linux and the path of the loader in wrap-buddy's own `stub.bin` and `stub32.bin` (see [wrap-buddy](#programs-patched-by-wrap-buddy)). |
 | **ConTeXt & Fontconfig caches** | Rehashed for the private store paths (see below). |
 
 Unchanged files are deduplicated via reflinks (`FICLONE` / `clonefile`) or hard links from the private store.
@@ -149,6 +149,7 @@ A snapshot of Dart's VM, such as Flutter's `flutter_tools.snapshot`, has the add
 
 - **Rewritten:** the dynamic linker and the library path. Every path keeps its length, so the sizes in the file stay right.
 - **Checked first:** the file has no format mark, so all of its sizes, paths and names have to add up, and the program beside it has to start at the recorded address with code that names a `loader.bin` in a store object. Any other binary file with a store path is refused as before, and so are files for 32-bit x86.
+- **`stub.bin` and `stub32.bin`:** the package of wrap-buddy itself has the code that it puts into programs. This is machine code without any format, so `jdix` can't check what the code does with the path. It changes only `lib/wrap-buddy/stub.bin` and `lib/wrap-buddy/stub32.bin`, and only if the file has at most 4 KB, its one store path is that of the matching loader in the same package, at the very end, and that loader is a regular file. The path keeps its length. If a later wrap-buddy uses the path in another way but keeps this layout, `jdix` doesn't notice, and programs that it patches might not start.
 
 ### Java's `jlink` and `jpackage`
 

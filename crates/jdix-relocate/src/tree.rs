@@ -1266,6 +1266,12 @@ fn rewrite_whole(
     if depth > 0 && !paths.renames_store() && binary::wrapbuddy::rewrite(input, data, paths)? {
         return Ok(binary::Rewritten::changed(true));
     }
+    if depth == 3
+        && !paths.renames_store()
+        && binary::wrapbuddy::rewrite_stub(input, source, data, paths)?
+    {
+        return Ok(binary::Rewritten::changed(true));
+    }
     if !paths.renames_store() {
         let existing = || {
             let path = existing?;
