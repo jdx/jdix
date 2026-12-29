@@ -7,8 +7,10 @@
 //! [Walk] reads it as <https://llvm.org/docs/BitCodeFormat.html> describes.
 //! Text is stored in 8 or 7 bits a character and can start at any bit.
 //!
-//! Two kinds of text may name the store: strings of constants, and those of
-//! debug information. [scan] looks for store paths at every bit without
+//! Three kinds of text may name the store: strings of constants, those of
+//! debug information and, in a member of an archive, the name of the source
+//! file. That is in a record of the module and once more in the file's table of
+//! strings, right after the name of the target. [scan] looks for store paths at every bit without
 //! knowing the format, so a path anywhere else is noticed and refused. Nothing
 //! moves, as each character keeps its width. Afterwards [scan] and
 //! [has_piece], which know nothing about records either, must not find any
@@ -108,7 +110,7 @@ fn relocate(
     let refused = || unsupported("unsupported LLVM bitcode or store reference outside its strings");
     let Walk {
         texts, names, hash, ..
-    } = Walk::read(data, hashes).ok_or_else(refused)?;
+    } = Walk::read(data, hashes, !clear).ok_or_else(refused)?;
     if !clear && hash.is_some() {
         return Err(refused());
     }
@@ -399,9 +401,19 @@ const FUNCTION: u64 = 12;
 const METADATA: u64 = 15;
 /// In an index: the names of modules, and their hashes.
 const MODULE_NAMES: u64 = 19;
+/// The table with the names of symbols, which their place and length refer to.
+const STRING_TABLE: u64 = 23;
 /// A record of a [MODULE]: a SHA-1 of its contents, as numbers of 32 bits.
 const HASH: u64 = 17;
+/// Records of a [MODULE]: the name of the target, and that of the source file.
+/// LLVM derives the identifiers of local symbols from the second when it
+/// reads a file. An index in another file can hold those, so only a member
+/// of an archive may change.
+const TARGET: u64 = 2;
+const SOURCE: u64 = 16;
 const HASH_LEN: usize = 5;
+/// The record of a [STRING_TABLE].
+const TABLE: u64 = 1;
 /// Records of [CONSTANTS].
 const INTEGER: u64 = 4;
 const WIDE_INTEGER: u64 = 5;
@@ -419,6 +431,9 @@ const STRINGS: u64 = 35;
 /// bits.
 const FIELDS: usize = 64;
 const SHAPES: usize = 256;
+/// The most names of source files with a store path. The table of strings is
+/// searched for each. Clang writes at most two modules in a file.
+const SOURCES: usize = 8;
 /// Modules hold functions, which hold constants and metadata.
 const DEPTH: usize = 16;
 
@@ -444,14 +459,22 @@ struct Walk<'a> {
     folder: bool,
     /// The bits of the module's hash.
     hash: Option<Range<usize>>,
+    /// Whether the name of a source file may have a store path.
+    may_name: bool,
+    /// The name of the module's target.
+    target: Vec<u8>,
+    /// How long that is, and it with the name of the source file after it, for
+    /// each module that has a store path in the second.
+    sources: Vec<(usize, Vec<u8>)>,
 }
 
 impl<'a> Walk<'a> {
     /// Read a whole file, and sort the strings with a store path by position.
     /// `None` for a file that isn't understood to its end, has several hashes
     /// of its modules or those of other modules, or has a part of one of
-    /// `hashes` in numbers.
-    fn read(data: &'a [u8], hashes: &[[u8; 32]]) -> Option<Self> {
+    /// `hashes` in numbers. The names of source files only count if they `may_name`
+    /// a store path.
+    fn read(data: &'a [u8], hashes: &[[u8; 32]], may_name: bool) -> Option<Self> {
         data.starts_with(MAGIC).then_some(())?;
         let mut pieces: Vec<_> = hashes
             .iter()
@@ -473,6 +496,9 @@ impl<'a> Walk<'a> {
             names: Vec::new(),
             folder: false,
             hash: None,
+            may_name,
+            target: Vec::new(),
+            sources: Vec::new(),
         };
         while walk.at < data.len() * 8 {
             // Outside of blocks, codes have two bits.
@@ -481,6 +507,7 @@ impl<'a> Walk<'a> {
             // Each module has its own.
             walk.shapes.clear();
             walk.folder = false;
+            walk.target.clear();
         }
         walk.texts.sort_unstable_by_key(|text| text.at);
         Some(walk)
@@ -665,6 +692,9 @@ impl<'a> Walk<'a> {
                     };
                     self.strings(block, start..end, count, offset)?;
                 }
+                if block == [STRING_TABLE] && code == TABLE {
+                    self.source_copies(start..end);
+                }
                 Some(())
             }
         }
@@ -695,6 +725,30 @@ impl<'a> Walk<'a> {
             self.hash = Some(start..self.at);
             return Some(());
         }
+        if block == [MODULE] && code == TARGET && values.is_empty() {
+            self.target.clear();
+            for _ in 0..count {
+                let byte = self.value(field)?.try_into();
+                self.target.push(byte.unwrap_or_default());
+            }
+            return Some(());
+        }
+        if let Field::Fixed(width @ (7 | 8)) = field
+            && self.may_name
+            && block == [MODULE]
+            && code == SOURCE
+            && values.is_empty()
+        {
+            let at = self.at;
+            let name = self.characters(count, width)?;
+            if next_reference(&name, 0).is_some() {
+                (self.sources.len() < SOURCES).then_some(())?;
+                let source = [&self.target[..], &name].concat();
+                self.sources.push((self.target.len(), source));
+            }
+            self.keep(at, width, name);
+            return Some(());
+        }
         if block.last() != Some(&CONSTANTS) {
             return self.skip(count, field);
         }
@@ -703,13 +757,7 @@ impl<'a> Walk<'a> {
                 if values.is_empty() && Self::is_known(block) =>
             {
                 let at = self.at;
-                // Checked before anything of this size is allocated.
-                let len = count.checked_mul(width)?;
-                (len <= self.data.len() * 8 - at).then_some(())?;
-                let mut bytes = Vec::with_capacity(count);
-                for _ in 0..count {
-                    bytes.push(self.fixed(width)? as u8);
-                }
+                let bytes = self.characters(count, width)?;
                 self.keep(at, width, bytes);
                 Some(())
             }
@@ -728,6 +776,36 @@ impl<'a> Walk<'a> {
                 Some(())
             }
             _ => self.skip(count, field),
+        }
+    }
+
+    /// The next `count` characters of up to eight bits.
+    fn characters(&mut self, count: usize, width: usize) -> Option<Vec<u8>> {
+        // Checked before anything of this size is allocated.
+        let len = count.checked_mul(width)?;
+        (len <= self.data.len() * 8 - self.at).then_some(())?;
+        let mut bytes = Vec::with_capacity(count);
+        for _ in 0..count {
+            bytes.push(self.fixed(width)? as u8);
+        }
+        Some(bytes)
+    }
+
+    /// Keep the copies of the names of source files in the table of strings at the
+    /// bytes `range`. No symbol has such a name, so none shares the text.
+    fn source_copies(&mut self, range: Range<usize>) {
+        for (target, source) in std::mem::take(&mut self.sources) {
+            let copies: Vec<_> = memmem::find_iter(&self.data[range.clone()], &source).collect();
+            // LLVM writes each once.
+            if let [at] = copies[..]
+                && target > 0
+            {
+                self.keep(
+                    (range.start + at + target) * 8,
+                    8,
+                    source[target..].to_vec(),
+                );
+            }
         }
     }
 

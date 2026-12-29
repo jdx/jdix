@@ -28,6 +28,7 @@ mod ghc_pkg_db;
 mod gnu_archive;
 mod go;
 mod info;
+mod janet;
 mod jimage;
 mod large;
 #[cfg(target_os = "linux")]
@@ -61,6 +62,7 @@ mod terminfo;
 mod tex;
 mod typelib;
 mod universal;
+mod wasm;
 mod zipapp;
 mod zsh;
 

@@ -128,6 +128,8 @@ struct Module {
     local_debug: Vec<String>,
     /// Records of the module: code and text.
     records: Vec<(u64, String)>,
+    /// The name of the source file, and the bits of each character.
+    source: Option<(u64, String)>,
     names: String,
     /// Of the module's contents, and whether they are zeros of that width.
     hashes: Vec<Vec<u64>>,
@@ -216,6 +218,13 @@ impl Module {
                 let text: Vec<_> = text.bytes().map(u64::from).collect();
                 bits.record(*code, &text);
             }
+            if let Some((width, name)) = &self.source {
+                bits.define(16, &[(3, None), (1, Some(*width))]);
+                bits.fixed(4, 4);
+                bits.variable(6, name.len() as u64);
+                name.bytes()
+                    .for_each(|byte| bits.fixed(*width as usize, byte.into()));
+            }
             bits.block(4, 11, |bits| Self::constants(bits, &self.constants));
             bits.block(4, 15, |bits| bits.strings(&self.debug));
             bits.block(4, 12, |bits| {
@@ -248,6 +257,10 @@ impl Module {
             *text = new(text);
         }
         for text in module.debug.iter_mut().chain(&mut module.local_debug) {
+            *text = String::from_utf8(new(text.as_bytes())).unwrap();
+        }
+        let source = module.source.iter_mut().map(|(_, name)| name);
+        for text in source.chain([&mut module.names]) {
             *text = String::from_utf8(new(text.as_bytes())).unwrap();
         }
         module
@@ -908,6 +921,72 @@ fn bitcode_names_a_path_outside_the_closure_like_other_files() {
     for width in [7, 8] {
         assert!(!holds(&new, &gone[..43], width));
     }
+}
+
+const TARGET: &str = "wasm32-unknown-emscripten";
+
+/// A module compiled from a source file in the store. LLVM repeats its name
+/// after that of the target.
+fn compiled(width: u64) -> Module {
+    let name = format!("{ROOT}/lib/_exit.c");
+    Module {
+        records: vec![(2, TARGET.into())],
+        names: format!("_exit_Exit22.1.8{TARGET}{name}"),
+        source: Some((width, name)),
+        ..Module::default()
+    }
+}
+
+#[test]
+fn bitcode_relocates_the_name_of_the_source_file() {
+    for width in [7, 8] {
+        accepted(&compiled(width));
+        accepted(&compiled(width).visible());
+    }
+    // Two modules in a file have one table.
+    let prefix = private();
+    let bitcode = Module::file(&[&compiled(8), &compiled(7)]);
+    let new = rewritten(prefix.path(), &gnu(&[("a.o", bitcode)])).unwrap();
+    for width in [7, 8] {
+        assert!(!holds(&new, &ROOT[..43], width));
+    }
+}
+
+#[test]
+fn bitcode_refuses_the_name_of_a_source_file_it_cannot_place() {
+    let refused = |case: &str, change: &dyn Fn(&mut Module)| {
+        let mut module = compiled(8);
+        change(&mut module);
+        refused(case, gnu(&[("a.o", module.bytes())]));
+    };
+    refused("only in the table", &|module| module.source = None);
+    refused("another name in the module", &|module| {
+        module.source = Some((8, "../lib/_exit.c".into()));
+    });
+    refused("another name in the table", &|module| {
+        module.names = module.names.replace("_exit.c", "_exit.d");
+    });
+    refused("after another target", &|module| {
+        module.names = module.names.replace("wasm32", "wasm64");
+    });
+    refused("no target", &|module| module.records.clear());
+    refused("twice in the table", &|module| {
+        module.names = module.names.repeat(2);
+    });
+    refused("also in a symbol", &|module| {
+        module.names.insert_str(0, ROOT);
+    });
+    refused("in a record without a definition", &|module| {
+        let (_, name) = module.source.take().unwrap();
+        module.records.push((16, name));
+    });
+    // Each one is looked for in the whole table.
+    let module = compiled(8);
+    let many = |count| gnu(&[("a.o", Module::file(&vec![&module; count]))]);
+    rewritten(private().path(), &many(8)).unwrap();
+    super::gnu_archive::refused("nine modules", many(9));
+    // An index in another file could have identifiers made from the name.
+    refused_alone("a file of its own", &compiled(8));
 }
 
 #[test]
