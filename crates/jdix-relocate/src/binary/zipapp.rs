@@ -405,6 +405,21 @@ impl<'a> Archive<'a> {
         at == self.central
     }
 
+    /// Whether a name, comment or extra field of this archive, which is in
+    /// `bytes`, has a header or the end of another one.
+    pub(super) fn has_another(&self, bytes: &[u8]) -> bool {
+        let mut local = self.members.iter().map(|member| {
+            let descriptor = if member.streamed { DESCRIPTOR } else { 0 };
+            member.start + LOCAL..member.end - descriptor - member.data.len()
+        });
+        let directory = &bytes[self.central..self.end];
+        local.any(|place| has_archive(&bytes[place]))
+            || headers(directory)
+                .any(|at| self.headers.binary_search(&(self.central + at)).is_err())
+            || has_end_record(directory, 0)
+            || has_archive(&bytes[self.end + END..self.range.end])
+    }
+
     /// The archive of the last end record.
     pub(super) fn find(bytes: &'a [u8]) -> Option<Self> {
         let tail = bytes.len().saturating_sub(END + usize::from(u16::MAX));

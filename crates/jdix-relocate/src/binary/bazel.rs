@@ -12,7 +12,7 @@
 //! `install_base_key`, and doesn't unpack again if it is there. Runs of
 //! nixpkgs' Bazel showed this. So changed members need another key: with the
 //! old one, two prefixes, or one and a Bazel in `/nix/store`, would run each
-//! other's files.
+//! other's files. The new one is a digest of all members.
 //!
 //! Which bytes a compressor writes depends on its version, which a program
 //! that uses this library chooses. So an existing file is right if its members
@@ -26,7 +26,7 @@ use flate2::{Compression, Crc, Decompress, FlushDecompress, Status, write::Defla
 use memchr::memmem;
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
 
 const KEY: &[u8] = b"install_base_key";
@@ -72,7 +72,6 @@ pub(crate) fn rewrite(
     {
         return Ok(None);
     }
-    let old_key = member.data;
 
     let mut file = bytes[..archive.range.start].to_vec();
     if zipapp::has_archive(&file) {
@@ -86,18 +85,24 @@ pub(crate) fn rewrite(
         digests: Digests::default(),
     };
     seen.digests.read(&bytes[..archive.range.start]);
-    let mut changes = members(bytes, &archive, paths, &mut seen, DEPTH)?;
+    let mut digest = Sha256::new();
+    let mut changes = members(
+        bytes,
+        &archive,
+        paths,
+        &mut seen,
+        DEPTH,
+        |name, contents| {
+            digest.update(Sha256::digest(name));
+            digest.update(Sha256::digest(contents));
+        },
+    )?;
     if let Some(name) = seen.digests.stale() {
         return Err(unsupported(format!(
             "{name}: store reference in a file whose checksum is in Bazel's program"
         )));
     }
     if !changes.is_empty() {
-        let mut digest = Sha256::new_with_prefix(old_key);
-        for (&at, contents) in &changes {
-            digest.update(Sha256::digest(archive.members[at].name));
-            digest.update(Sha256::digest(contents));
-        }
         let mut new = data_encoding::HEXLOWER.encode(&digest.finalize());
         new.truncate(KEY_LEN);
         changes.insert(key, new.into_bytes());
@@ -240,7 +245,8 @@ struct Seen {
 }
 
 /// Read every member of `archive`, which is in `bytes`, and rewrite those with
-/// store references.
+/// store references. Calls `each` with the name and new contents of every
+/// member.
 ///
 /// The archive must be accounted for to its last byte, and must have no
 /// reference in its headers.
@@ -250,10 +256,16 @@ fn members(
     paths: &Paths,
     seen: &mut Seen,
     depth: usize,
+    mut each: impl FnMut(&[u8], &[u8]),
 ) -> io::Result<Changes> {
     let whole = &bytes[archive.range.clone()];
     if zipapp::has_wide_reference(whole) {
         return Err(unsupported("store reference in UTF-16 in Bazel's archive"));
+    }
+    if archive.has_another(bytes) {
+        return Err(unsupported(
+            "another ZIP archive in a header of Bazel's archive",
+        ));
     }
     let mut offset = archive.range.start;
     while let Some(found) = paths::next_reference(bytes, offset) {
@@ -279,7 +291,12 @@ fn members(
         seen.left = (seen.left.checked_sub(u64::from(member.size)))
             .ok_or_else(|| unsupported("Bazel's archive has too much to unpack"))?;
         // A descriptor behind the data would need the new sizes too.
-        if member.start != at || member.streamed {
+        if member.streamed {
+            return Err(named(unsupported(
+                "member of Bazel's archive that was written as a stream",
+            )));
+        }
+        if member.start != at {
             return Err(damaged());
         }
         at = member.end;
@@ -291,7 +308,9 @@ fn members(
             return Err(damaged());
         }
         signed |= is_signature(&name, &contents);
-        if let Some(new) = rewrite_member(&contents, paths, seen, depth).map_err(named)? {
+        let new = rewrite_member(&contents, paths, seen, depth).map_err(named)?;
+        each(member.name, new.as_deref().unwrap_or(&contents));
+        if let Some(new) = new {
             seen.digests.change(&name, &contents);
             changes.insert(n, new);
         }
@@ -374,7 +393,9 @@ fn rewrite_member(
     let mut contents = contents.to_vec();
     if contents.starts_with(b"\x7fELF") {
         // Counted with the program it is in.
-        rewrite_elf(&mut contents, paths, &mut Report::default())?;
+        // A damaged one is a file that can't be changed, like any other here.
+        rewrite_elf(&mut contents, paths, &mut Report::default())
+            .map_err(|error| unsupported(error.to_string()))?;
     } else if contents.starts_with(&CLASS) {
         rewrite_class(&mut contents, paths)?;
     } else if is_text(&contents) {
@@ -404,7 +425,7 @@ fn rewrite_archive(
         return Err(refused());
     }
     let mut patches = Vec::new();
-    for (n, new) in members(contents, &archive, paths, seen, depth)? {
+    for (n, new) in members(contents, &archive, paths, seen, depth, |_, _| ())? {
         let member = &archive.members[n];
         if member.deflated {
             return Err(unsupported(
@@ -465,6 +486,10 @@ const CLASS: [u8; 4] = [0xca, 0xfe, 0xba, 0xbe];
 /// Rewrite the store references in a class file, as chapter 4 of the Java
 /// Virtual Machine Specification describes it. Every one must be in a string
 /// of its constant pool. Strings have their length in front, which stays.
+///
+/// Compilers turn a `switch` on strings into one on their hash codes, which
+/// the documentation of Java's `String` defines. So a class that also has
+/// the hash code of a string that changes is refused.
 fn rewrite_class(bytes: &mut [u8], paths: &Paths) -> io::Result<()> {
     let strings = class_strings(bytes).ok_or_else(|| unsupported("damaged Java class file"))?;
     let mut offset = 0;
@@ -478,17 +503,48 @@ fn rewrite_class(bytes: &mut [u8], paths: &Paths) -> io::Result<()> {
             return Err(unsupported("store reference in the code of a Java class"));
         }
     }
+    let mut codes = BTreeSet::new();
     for string in strings {
         let string = &mut bytes[string];
+        let code = hash_code(string);
         // The strings differ from UTF-8 only in zeros, which no path has, and
         // characters that UTF-8 writes with four bytes.
-        if paths.rewrite(string)? && string.iter().any(|&byte| byte >= 0xf0) {
+        if !paths.rewrite(string)? {
+            continue;
+        }
+        if string.iter().any(|&byte| byte >= 0xf0) {
             return Err(unsupported(
                 "characters outside Unicode's basic plane in a path of a Java class",
             ));
         }
+        codes.insert(code.to_be_bytes());
+    }
+    if !codes.is_empty() && bytes.windows(4).any(|word| codes.contains(word)) {
+        return Err(unsupported(
+            "hash code of a string with a store path in a Java class",
+        ));
     }
     Ok(())
+}
+
+/// What Java's `String.hashCode` returns for a string of a class file, whose
+/// characters have at most three bytes.
+fn hash_code(string: &[u8]) -> u32 {
+    let mut code = 0_u32;
+    let mut unit = 0;
+    for (at, &byte) in string.iter().enumerate() {
+        unit = match byte {
+            0x80..=0xbf => unit << 6 | u32::from(byte & 0x3f),
+            0xc0..=0xdf => u32::from(byte & 0x1f),
+            0xe0.. => u32::from(byte & 0x0f),
+            _ => u32::from(byte),
+        };
+        // The last byte of a character.
+        if string.get(at + 1).is_none_or(|next| next & 0xc0 != 0x80) {
+            code = code.wrapping_mul(31).wrapping_add(unit);
+        }
+    }
+    code
 }
 
 /// Where the strings in a class file's constant pool are.
