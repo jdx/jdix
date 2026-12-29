@@ -105,6 +105,7 @@ impl Fixture {
             checks: Default::default(),
             closure: Default::default(),
             sandbox_paths: Vec::new(),
+            derived: Default::default(),
             kept: Default::default(),
             kept_closure: Default::default(),
             configd: false,

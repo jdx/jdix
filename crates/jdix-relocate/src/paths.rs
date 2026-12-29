@@ -408,10 +408,11 @@ impl Paths {
     }
 
     /// The same names for the objects of `closure` alone, which are the ones
-    /// [Self::new] gives them: only for names from digests. An object outside
+    /// [Self::new] or [Self::store_at] gives them: only for names from digests or under
+    /// a store directory. An object outside
     /// it is as absent as one outside the closure.
     pub fn only<'a>(&self, closure: impl Iterator<Item = &'a String>) -> io::Result<Self> {
-        if !self.hashed {
+        if !self.hashed && self.store.is_none() {
             return Err(unsupported("local names depend on the whole closure"));
         }
         let by_source = closure

@@ -232,18 +232,17 @@ fn a_builder_reaches_only_its_own_inputs() {
                 .replacen(' ', "", 1)
         })
         .collect();
-    // Its inputs, and the output, which the shell made already.
-    let mut names = BTreeSet::from(["sh", "stdenv", "local"].map(|attr| name_of(&fx, attr)));
-    let source = seen_names.iter().find(|name| name.ends_with("-secret"));
-    names.insert(source.unwrap_or_else(|| panic!("{seen}")).clone());
-    // A pattern that matches nothing stays, and on macOS the directory also
-    // has two files of jdix.
-    let hidden: &[&str] = if cfg!(target_os = "macos") {
-        &[".alive", ".builder"]
+    // A pattern that matches nothing stays. On macOS other builds share the directory,
+    // so none may list it.
+    let mut names = BTreeSet::from([".[!.]*".to_owned()]);
+    if cfg!(target_os = "macos") {
+        names.insert("*".to_owned());
     } else {
-        &[".[!.]*"]
-    };
-    names.extend(hidden.iter().map(|name| (*name).to_owned()));
+        // Its inputs, and the output, which the shell made already.
+        names.extend(["sh", "stdenv", "local"].map(|attr| name_of(&fx, attr)));
+        let source = seen_names.iter().find(|name| name.ends_with("-secret"));
+        names.insert(source.unwrap_or_else(|| panic!("{seen}")).clone());
+    }
     assert_eq!(seen_names, names);
     assert_eq!(fs::read(&sh_path).unwrap(), before);
     assert_eq!(

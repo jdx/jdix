@@ -77,6 +77,15 @@ const ENV: &str = "/usr/bin/env";
 /// it cover `file-test-existence`. Home directories and other volumes are of no use to
 /// a build, so it may ask there only for what it can read, see [HIDDEN]. Elsewhere a
 /// refusal would hide that a file is missing, which programs look for in `/etc`.
+///
+/// No build, with or without a store directory of its own, may ask for the names that the
+/// executor keeps of others, in both spellings that the kernel gives a path of the data
+/// volume:
+/// - all below `/private/var/tmp/jdix-builds-<uid>`, where the records are;
+/// - in the shared store directory, see [shared_store], each name of 33 or more bytes, and
+///   what is below it. So long are the hash of an object and the `-`, in any other spelling
+///   of the letters, too. Programs look for short names in every directory above their own,
+///   such as `package.json`, and those have to look missing.
 const BASE: &str = r#"(version 1)
 (deny default)
 (deny syscall-unix (syscall-number 217) (syscall-number 427))
@@ -84,7 +93,9 @@ const BASE: &str = r#"(version 1)
   (subpath "/Users")
   (subpath "/Volumes")
   (subpath "/System/Volumes/Data/Users")
-  (subpath "/System/Volumes/Data/Volumes"))
+  (subpath "/System/Volumes/Data/Volumes")
+  (regex #"^(/System/Volumes/Data)?/private/var/tmp/jdix-builds-")
+  (regex #"^(/System/Volumes/Data)?/private/tmp/u[^/][^/][^/][^/]/[^/][^/][^/][^/][^/][^/][^/][^/][^/][^/][^/][^/][^/][^/][^/][^/][^/][^/][^/][^/][^/][^/][^/][^/][^/][^/][^/][^/][^/][^/][^/][^/][^/]"))
 (allow process-fork)
 (deny process-info*)
 (allow process-info* (target same-sandbox))
@@ -114,6 +125,17 @@ const HIDDEN: [&str; 4] = [
     "/System/Volumes/Data/Users",
     "/System/Volumes/Data/Volumes",
 ];
+
+/// Whether `directory` is one where [BASE] hides the names of objects: `/private/tmp/ujdix`.
+/// Tests have others, with any four characters after the `u`. No hash of a store path has a
+/// `u`, so this is not a directory named after one. The random name that a build gets
+/// if that directory can't be used may start with it. Then the names in there are
+/// hidden too, except for the build's own, see [Profile::allow_beside].
+fn shared_store(directory: &Path) -> bool {
+    let name = directory.file_name().and_then(OsStr::to_str);
+    directory.parent() == Some(Path::new("/private/tmp"))
+        && name.is_some_and(|name| name.len() == 5 && name.starts_with('u'))
+}
 
 /// What a rule for `path` has to allow beside its other operations.
 fn existence(path: &Path) -> &'static str {
@@ -179,6 +201,11 @@ const FITS: usize = 60_000;
 const TEXT_LIMIT: usize = 900;
 
 const INPUT: &str = "process-exec file-read*";
+
+/// How many characters of the hash tell a build's own objects from those of others, for
+/// questions whether a path exists. They are 80 bits, as with [Compare::Starts]. Fewer
+/// could be matched on purpose, with a derivation made for the package to ask about.
+const OWN_START: usize = 16;
 
 /// What the rules for store objects among the inputs compare. A build in a private store
 /// that jdix made for it gets the first of these whose profile fits, since nothing else
@@ -338,14 +365,44 @@ impl Profile {
             .chain([OsStr::new("-p"), OsStr::new(&self.text)])
     }
 
-    fn allow(&mut self, operations: &str, filter: &str, path: &Path) {
-        let existence = existence(path);
-        self.size += path.file_name().map_or(0, OsStr::len) + 9;
-        self.count_directory(path.parent().unwrap_or(path));
+    /// Let a build ask for names beside its `own` objects in the directory `shared` that
+    /// start with the same hash. They are not there, and programs look for them, as GHC
+    /// does for `Setup.hie` beside an input `Setup.hs`. [BASE] refuses the names of others.
+    fn allow_beside(&mut self, shared: &Path, own: &[&PathBuf]) {
+        let own = own.iter().filter(|path| path.parent() == Some(shared));
+        let starts: BTreeSet<_> = own
+            .filter_map(|path| {
+                let (directory, name) = store_object(path)?;
+                Some((plain_text(directory), name.get(..OWN_START)?))
+            })
+            .collect();
+        let starts: Vec<_> = starts.into_iter().collect();
+        for group in starts.chunks(TEXT_LIMIT / 2 / (OWN_START + 1)) {
+            // Below the name of another object, the answer could tell what that is.
+            let directory = &group[0].0;
+            let group: Vec<_> = group.iter().map(|(_, start)| *start).collect();
+            let group = group.join("|");
+            self.text.push_str(&format!(
+                "(allow file-test-existence (regex #\"^{directory}/({group})\"))\n"
+            ));
+            self.size += group.len() + 20;
+        }
+    }
+
+    /// Give `path` to the profile and return its name there.
+    fn param(&mut self, path: &Path) -> String {
         let name = format!("P{}", self.params.len());
         let mut param = OsString::from(format!("{name}="));
         param.push(path);
         self.params.push(param);
+        name
+    }
+
+    fn allow(&mut self, operations: &str, filter: &str, path: &Path) {
+        let existence = existence(path);
+        self.size += path.file_name().map_or(0, OsStr::len) + 9;
+        self.count_directory(path.parent().unwrap_or(path));
+        let name = self.param(path);
         self.text.push_str(&format!(
             "(allow {operations}{existence} ({filter} (param \"{name}\")))\n"
         ));
@@ -555,12 +612,28 @@ fn fitting(
 
 /// What a build may write always has a rule for each path.
 fn profile(read: &[PathBuf], write: &[PathBuf], compare: Compare) -> Profile {
+    store_profile(read, write, None, compare)
+}
+
+/// [profile] for a build whose store directory is the one of all builds, `shared`, see
+/// [shared_store] and [Profile::allow_beside].
+fn store_profile(
+    read: &[PathBuf],
+    write: &[PathBuf],
+    shared: Option<&Path>,
+    compare: Compare,
+) -> Profile {
     let mut profile = Profile {
         text: format!("{BASE}(allow process-exec file-read* (literal \"{ENV}\"))\n"),
         params: Vec::new(),
         directories: BTreeSet::new(),
         size: 0,
     };
+    if let Some(shared) = shared {
+        // Before the rules for paths, as later ones win.
+        let own: Vec<_> = read.iter().chain(write).collect();
+        profile.allow_beside(shared, &own);
+    }
     profile.allow_inputs(read, compare);
     for path in write {
         profile.allow("process-exec file-read* file-write*", "subpath", path);
@@ -589,6 +662,15 @@ pub(crate) struct StoreGrants {
     pub configd: bool,
     /// See [NETWORK] and [NETWORK_SERVICES].
     pub network: bool,
+    /// The store directory also has objects of other builds, so this one may neither
+    /// list it nor learn what else is in it.
+    pub shared: bool,
+}
+
+/// Whether the rules for a build that shares its store directory with others fit: they
+/// compare whole names, as others are beside those of its own.
+pub(crate) fn whole_names_fit(read: &[PathBuf], write: &[PathBuf], physical: &Path) -> bool {
+    store_profile(read, write, Some(physical), Compare::Names).size <= FITS
 }
 
 pub(super) fn isolate(plan: &BuildPlan, builder: &Command) -> Result<Command, BuildError> {
@@ -613,10 +695,10 @@ pub(crate) fn isolate_command(
 /// and with `configd`, the system configuration service. Without `network`,
 /// it may follow the link `/etc`, see [ETC_LINK], and list `/private` and
 /// `/tmp`, see [PARENT_NAMES], and `physical`, the
-/// canonical private store directory. That one is made for this build and
-/// holds `read`, the outputs and two files of the executor, which stay closed.
-/// The rule is for the path, so a process that outlives its build could also
-/// list the directory of a later build there.
+/// canonical private store directory, unless that is `shared`. A private one is made for
+/// this build and holds `read`, the outputs and perhaps two files of the executor, which
+/// stay closed. The rule is for the path, so a process that outlives its build could also
+/// list the directory of later builds there.
 pub(crate) fn isolate_store_command(
     read: &[PathBuf],
     write: &[PathBuf],
@@ -645,15 +727,23 @@ pub(crate) fn isolate_store_command(
         rules.push_str(PARENT_NAMES);
         rules.push_str(ETC_LINK);
     }
-    let shared = read.iter().any(|path| path.starts_with(STORE));
-    let comparisons = &Compare::ALL[..if shared { 1 } else { 3 }];
+    let others = grants.shared || read.iter().any(|path| path.starts_with(STORE));
+    let comparisons = &Compare::ALL[..if others { 1 } else { 3 }];
+    // Also if this build is alone in it for now: the next ones share it again.
+    let shared = shared_store(physical).then_some(physical);
+    if grants.shared && shared.is_none() {
+        return Err(BuildError::Invalid(format!(
+            "{} is no store directory for several builds",
+            physical.display()
+        )));
+    }
     let profile = fitting(read, comparisons, |compare| {
-        let mut profile = profile(read, write, compare);
+        let mut profile = store_profile(read, write, shared, compare);
         for path in store.ancestors().skip(1).filter(|p| p.parent().is_some()) {
             profile.allow("file-read-metadata", "literal", path);
         }
         profile.text.push_str(&rules);
-        if !grants.network {
+        if !grants.network && !grants.shared {
             profile.allow("file-read-data", "literal", physical);
         }
         profile
@@ -1116,6 +1206,7 @@ pub(crate) mod tests {
             host_shell: true,
             configd: true,
             network: true,
+            shared: false,
         };
         let write = std::slice::from_ref(&build);
         let usual = "a-package-with-a-usual-name-1.0";
@@ -2398,11 +2489,142 @@ int main(int argc, char **argv) {
                 host_shell: true,
                 configd,
                 network,
+                shared: false,
             };
             let write = std::slice::from_ref(&build);
             let command = isolate_store_command(&[], write, &build, &dir, &build, grants, &builder);
             assert_eq!(run(command.unwrap()), "done\n", "{network} {configd}");
         }
+    }
+
+    /// In a store directory that others use too, a build finds its own inputs and
+    /// outputs. It can neither list the directory nor ask for the name of another object.
+    #[test]
+    fn builds_find_only_their_own_objects_in_a_shared_store_directory() {
+        let mut store = tempfile::Builder::new();
+        let store = store.prefix("u").rand_bytes(4);
+        let store = store.tempdir_in("/private/tmp").unwrap();
+        let physical = store.path();
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().canonicalize().unwrap();
+        let build = dir.join("build");
+        let names = names(&dir, &build);
+        let object = |name: &str| physical.join(format!("{name}123456789abcdfghijklmnpqrsvwxyz-x"));
+        let [input, other, output, foreign, missing] = ["0", "1", "2", "3", "4"].map(object);
+        // Starts like an input. Only whole names count here.
+        let longer = physical.join("0123456789abcdfghijklmnpqrsvwxyz-x2");
+        let near = physical.join("0123456789abcdfhijklmnpqrsvwxyz0-near");
+        for path in [&input, &other, &output, &foreign, &longer, &near] {
+            fs::create_dir(path).unwrap();
+            fs::write(path.join("file"), "").unwrap();
+        }
+        let through =
+            |path: &Path| Path::new("/tmp").join(path.strip_prefix("/private/tmp").unwrap());
+        let data =
+            |path: &Path| Path::new("/System/Volumes/Data").join(path.strip_prefix("/").unwrap());
+        let respell = |path: &Path, change: &dyn Fn(&str) -> String| {
+            path.with_file_name(change(path.file_name().unwrap().to_str().unwrap()))
+        };
+        let upper = |path: &Path| respell(path, &str::to_uppercase);
+        let kelvin = |path: &Path| respell(path, &|name| name.replace('k', "\u{212a}"));
+        const REFUSED: &str = "Operation not permitted";
+        let cases = [
+            (input.join("file"), "exists"),
+            (through(&other.join("file")), "exists"),
+            (output.join("file"), "exists"),
+            (output.join("missing"), "No such file or directory"),
+            (foreign.clone(), REFUSED),
+            (through(&foreign.join("file")), REFUSED),
+            (missing.join("01234567"), REFUSED),
+            (missing.clone(), REFUSED),
+            (foreign.join("file/01234567"), REFUSED),
+            // Neither in the other spelling of the volume nor in other letters.
+            (data(&foreign), REFUSED),
+            (data(&missing), REFUSED),
+            (upper(&foreign), REFUSED),
+            (upper(&missing), REFUSED),
+            (kelvin(&foreign), REFUSED),
+            (kelvin(&missing), REFUSED),
+            // Others that start like an input, but not with 16 characters.
+            (near.clone(), REFUSED),
+            (
+                physical.join("0123456789abcdfzhijklmnpqrsvwxy0-near"),
+                REFUSED,
+            ),
+            // It can't be read, but it can't be there in a real store either.
+            (longer.clone(), "exists"),
+            // Missing, as in a directory without others.
+            (
+                physical.join("0123456789abcdfghijklmnpqrsvwxyz-x.hie"),
+                "No such file or directory",
+            ),
+            (
+                through(&physical.join("package.json")),
+                "No such file or directory",
+            ),
+            (physical.join("node_modules/a"), "No such file or directory"),
+        ];
+        let read = [input, other];
+        let write = [output, build.clone()];
+        let run = |shared: bool, network: bool, builder: &Command| {
+            let grants = StoreGrants {
+                network,
+                shared,
+                ..StoreGrants::default()
+            };
+            let store = through(physical);
+            isolate_store_command(&read, &write, &store, physical, &build, grants, builder)
+                .unwrap()
+                .output()
+                .unwrap()
+        };
+        let mut asks = Command::new(&names);
+        asks.env_clear()
+            .args([build.as_os_str(), OsStr::new("1")])
+            .args(cases.iter().map(|(path, _)| path));
+        let ls = build.join("ls");
+        fs::write(&ls, signed_copy("/bin/ls")).unwrap();
+        fs::set_permissions(&ls, fs::Permissions::from_mode(0o755)).unwrap();
+        let mut list = Command::new(&ls);
+        list.env_clear().arg(physical);
+        for network in [false, true] {
+            let answer = run(true, network, &asks);
+            assert!(answer.status.success(), "{answer:?}");
+            let answer = String::from_utf8(answer.stdout).unwrap();
+            let expected: String = (cases.iter().map(|(_, answer)| *answer))
+                .chain(["done"])
+                .map(|line| format!("{line}\n"))
+                .collect();
+            assert_eq!(answer, expected);
+            let listed = run(true, network, &list);
+            assert!(!listed.status.success() && listed.stdout.is_empty());
+        }
+        // The same directory made for one build.
+        assert!(run(false, false, &list).status.success());
+
+        assert!(whole_names_fit(&read, &write, physical));
+        let many: Vec<_> = (0..3000)
+            .map(|n| physical.join(format!("{n:032}-package-with-a-name-1.0")))
+            .collect();
+        assert!(!whole_names_fit(&many, &write, physical));
+        // The calculation holds, as in the test of the other rules, and 750
+        // inputs with names of a usual length fit.
+        use crate::derivation::store::nix32;
+        use sha2::{Digest, Sha256};
+        let hash = |n: u64| nix32(&Sha256::digest(n.to_le_bytes()).into())[7..39].to_owned();
+        let usual = |count: u64| -> Vec<_> {
+            let name = |n| physical.join(format!("{}-package-name-1.0", hash(n)));
+            (0..count).map(name).collect()
+        };
+        assert!(whole_names_fit(&usual(750), &write, physical));
+        let profile = store_profile(&usual(2000), &write, Some(physical), Compare::Names);
+        let Check::TooLarge(real) = profile.check().unwrap() else {
+            panic!("{} fits", profile.size)
+        };
+        println!("{}, really {real}", profile.size);
+        let most = (0..2000).take_while(|n| whole_names_fit(&usual(*n), &write, physical));
+        println!("{} usual inputs fit", most.count());
+        assert!(real <= profile.size + (PROFILE_LIMIT - FITS), "{real}");
     }
 
     /// Below `/Users` a build finds what it may read, and can't tell whether
@@ -2482,6 +2704,7 @@ int main(int argc, char **argv) {
                 host_shell: true,
                 configd,
                 network,
+                shared: false,
             };
             let write = std::slice::from_ref(&build);
             let command =
@@ -2520,6 +2743,7 @@ int main(int argc, char **argv) {
                     host_shell: true,
                     configd,
                     network,
+                    shared: false,
                 };
                 let write = std::slice::from_ref(&build);
                 isolate_store_command(&[], write, &build, &dir, &build, grants, &builder).unwrap()
