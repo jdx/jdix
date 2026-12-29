@@ -3,8 +3,8 @@ use super::{
     signed_cache, writable,
 };
 use jdix_lib::nix::nixpkgs::{
-    LargeSource, SelectError, Suggestions, ToolError, ToolRecord, select, select_library,
-    select_tool, select_tool_explained, select_tool_locked, select_tool_suggesting,
+    LargeSource, SelectError, Suggestion, Suggestions, ToolError, ToolRecord, select,
+    select_library, select_tool, select_tool_explained, select_tool_locked, select_tool_suggesting,
 };
 use jdix_lib::nix::{Client, InstallError};
 use sha2::{Digest, Sha256};
@@ -169,6 +169,18 @@ fn a_wrong_name_gets_a_suggestion() {
         assert_eq!(error.to_string(), plain.to_string());
         let found = suggestions.find(&error.to_string());
         assert_eq!(found.map(|found| found.to_string()).as_deref(), expected);
+    }
+    // The same text as before, but for a set that has nothing like it.
+    for (attr, expected) in [
+        ("sets.helllo", None),
+        (
+            "helllo",
+            Some(Suggestion::SimilarNames(vec!["hello".into()])),
+        ),
+        ("sets.helllo", None),
+    ] {
+        let error = select_tool_suggesting(&source, SYSTEM, attr, &suggestions).unwrap_err();
+        assert_eq!(suggestions.find(&error.to_string()), expected, "{attr}");
     }
 }
 

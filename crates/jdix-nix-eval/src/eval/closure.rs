@@ -109,8 +109,8 @@ pub(crate) fn evaluate<'a>(
     match eval.locked_package(&inputs, system, installable) {
         Ok(found) => Ok(Selection::Ready(found)),
         Err(error) => {
-            eval.suggest(&error, inputs.suggestions);
             let reason = eval.located(error);
+            eval.suggest(&reason, inputs.suggestions);
             let Error::UnrealizedOutput { drv_path, output } = reason.root() else {
                 return Err(reason);
             };
@@ -161,8 +161,9 @@ pub(crate) fn print<'a>(
         request.output,
     )
     .map_err(|error| {
+        let error = eval.located(error);
         eval.suggest(&error, inputs.suggestions);
-        eval.located(error)
+        error
     })
 }
 

@@ -390,6 +390,15 @@ fn a_wrong_name_gets_a_suggestion() {
             &["build", ".#mac-only"],
             Some("mac-only exists only for OTHER"),
         ),
+        // Another one could have it too, but isn't evaluated.
+        (
+            "packages.@OTHER@ = { mac-only = stop; }; packages.riscv64-linux = stop;",
+            &["build", ".#mac-only"],
+            Some("mac-only exists for OTHER"),
+        ),
+        // That is no system.
+        ("packages.foo-bar = { x = stop; };", &["build", ".#x"], None),
+        ("packages.foo-bar = stop;", &["build", ".#x"], None),
         (
             "packages.@OTHER@.default = stop;",
             &["build"],

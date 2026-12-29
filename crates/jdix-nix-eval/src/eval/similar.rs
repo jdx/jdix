@@ -4,7 +4,7 @@
 use super::{Env, Eval, Fields, Frame, Head, Id, Rc, Thunk};
 use crate::Error;
 use crate::parse::{Binding, Bindings, Expr};
-use crate::suggestions::{Similar, Suggestion, Suggestions, is_plain};
+use crate::suggestions::{Similar, Suggestion, Suggestions, is_system};
 
 /// Where a name was looked up last without finding it.
 pub(super) enum Miss<'a> {
@@ -31,13 +31,13 @@ enum Value<'a> {
 struct Elsewhere {
     /// Those that have the attribute.
     systems: Vec<String>,
+    /// Whether others can have it too, which only evaluating them would tell.
+    maybe_more: bool,
     /// The first group without this system, with those that it has.
     group: Option<(String, Vec<String>)>,
     /// Whether a group has this system.
     here: bool,
 }
-
-const MAX_SYSTEMS: usize = 16;
 
 impl<'a> Eval<'a> {
     pub(super) fn missed(&mut self, set: &Head<'a>) {
@@ -46,7 +46,8 @@ impl<'a> Eval<'a> {
         }
     }
 
-    /// Add a suggestion for `error`, which ended the evaluation, if there is one.
+    /// Add what there is to suggest for `error`, which ended the evaluation. It needs its
+    /// position, which callers see too. Not for an error of [Self::suggest_attribute].
     pub(super) fn suggest(&self, error: &Error, suggestions: Option<&Suggestions>) {
         let Some(suggestions) = suggestions else {
             return;
@@ -86,11 +87,9 @@ impl<'a> Eval<'a> {
                     }
                 }
             }
-            _ => return,
+            _ => {}
         }
-        if let Some(found) = similar.finish() {
-            suggestions.add(root, found);
-        }
+        suggestions.add(error, similar.finish().map(Suggestion::SimilarNames));
     }
 
     /// Without those that Nix might not have.
@@ -110,9 +109,8 @@ impl<'a> Eval<'a> {
         (system, typed): (&str, Option<&str>),
         suggestions: Option<&Suggestions>,
     ) {
-        if let (Some(suggestions), Error::MissingAttribute(candidates)) = (suggestions, error)
-            && let Some(found) = self.like(outputs, system, typed, candidates)
-        {
+        if let (Some(suggestions), Error::MissingAttribute(candidates)) = (suggestions, error) {
+            let found = self.like(outputs, system, typed, candidates);
             suggestions.add(error, found);
         }
     }
@@ -146,9 +144,14 @@ impl<'a> Eval<'a> {
             };
             if let ([group, of, rest @ ..], 1..) = (&path[..], own)
                 && *of == system
-                && let Some(Value::Set(names)) = self.field(&Names::Known(outputs.clone()), group)
             {
-                self.elsewhere(&names, (group, system), rest, &mut elsewhere);
+                match self.field(&Names::Known(outputs.clone()), group) {
+                    Some(Value::Set(names)) => {
+                        self.elsewhere(&names, (group, system), rest, &mut elsewhere);
+                    }
+                    Some(Value::Unknown) => elsewhere.maybe_more = true,
+                    None => {}
+                }
             }
             let mut names = Names::Known(outputs.clone());
             for (i, part) in path.iter().enumerate() {
@@ -177,10 +180,11 @@ impl<'a> Eval<'a> {
             return Some(Suggestion::OtherSystems {
                 name: typed.unwrap_or("the default").to_owned(),
                 systems: elsewhere.systems,
+                only: !elsewhere.maybe_more,
             });
         }
         if let Some(found) = similar.and_then(|(_, best)| best.finish()) {
-            return Some(found);
+            return Some(Suggestion::SimilarPaths(found));
         }
         let (group, systems) = elsewhere.group.filter(|_| !elsewhere.here)?;
         Some(Suggestion::NotForSystem { group, systems })
@@ -224,27 +228,26 @@ impl<'a> Eval<'a> {
         if self.field(names, system).is_some() {
             found.here = true;
         }
-        // Only names that look like one: `packages` can have anything.
-        let is_system =
-            |name: &str| name != system && name.len() <= 64 && name.contains('-') && is_plain(name);
+        let is_other = |name: &str| name != system && is_system(name);
         let systems: Vec<String> = match names {
             Names::Known(fields) => (fields.iter())
                 .filter_map(|(name, _)| name.as_str())
-                .filter(|name| is_system(name))
-                .take(MAX_SYSTEMS)
+                .filter(|name| is_other(name))
                 .map(str::to_owned)
                 .collect(),
             Names::Source(bindings) => (bindings.named.keys())
-                .filter(|name| is_system(name))
-                .take(MAX_SYSTEMS)
+                .filter(|name| is_other(name))
                 .cloned()
                 .collect(),
         };
-        let has = |other: &&String| {
+        for other in &systems {
             let path = std::iter::once(other.as_str()).chain(rest.iter().copied());
-            self.has(names, path) == Some(true)
-        };
-        found.systems.extend(systems.iter().filter(has).cloned());
+            match self.has(names, path) {
+                Some(true) => found.systems.push(other.clone()),
+                Some(false) => {}
+                None => found.maybe_more = true,
+            }
+        }
         if found.group.is_none() && !systems.is_empty() {
             found.group = Some((group.to_owned(), systems));
         }
