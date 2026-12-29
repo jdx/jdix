@@ -290,6 +290,8 @@ pub struct PlanOptions<'a> {
     pub(crate) fixed_builders: FixedBuilders,
     /// What the receipt to replay lists as fetched.
     pub(crate) recorded: &'a [crate::FetchedOutput],
+    /// The answers of the binary cache in that receipt.
+    pub(crate) narinfos: Option<&'a BTreeMap<String, Option<String>>>,
     pub(crate) signed_store: Option<&'a Path>,
     pub(crate) shared_inputs: Option<&'a Path>,
     pub(crate) present: bool,
@@ -314,6 +316,7 @@ impl<'a> PlanOptions<'a> {
             max_jobs: None,
             fixed_builders: FixedBuilders::Refuse,
             recorded: &[],
+            narinfos: None,
             signed_store: None,
             shared_inputs: None,
             present: false,

@@ -36,6 +36,8 @@ mod gomod;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod loader;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+mod patches;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod source;
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod tests;
@@ -252,12 +254,15 @@ const PHASES: [Phases; 11] = [
 /// compared with what is written here.
 const OLDEST_GO: u32 = 16;
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct GoModules {
     command: Command,
     src: SourceInput,
     /// The main module's directory in `src`, `""` for its root.
     dir: String,
+    /// Patches for the source, which are applied in its directory `patch_dir`.
+    patches: Vec<SourceInput>,
+    patch_dir: String,
     /// `deleteVendor`: ignore the `vendor` directory in the source.
     delete_vendor: bool,
     /// Whether `GOWORK=off` is set.
@@ -271,7 +276,18 @@ pub(super) struct GoModules {
 
 impl GoModules {
     pub(super) fn sources(&self) -> Vec<&SourceInput> {
-        vec![&self.src]
+        std::iter::once(&self.src).chain(&self.patches).collect()
+    }
+
+    /// For an output that a receipt lists. jdix 1.9 and earlier read no patch, so
+    /// their plans did not ask the binary cache for one, and a replay can't. Nothing
+    /// is patched again. Keep those that were asked for, as the inputs of a replay
+    /// have to be those of its receipt.
+    pub(super) fn keep_recorded_patches(&mut self, narinfos: &BTreeMap<String, Option<String>>) {
+        self.patches.retain(|patch| {
+            let hash = patch.name.split_once('-').map(|(hash, _)| hash);
+            hash.is_some_and(|hash| narinfos.contains_key(&format!("{hash}.narinfo")))
+        });
     }
 
     /// Whether some of the output has no hash of its own.
@@ -371,15 +387,22 @@ fn parse(
         .ok_or_else(|| format!("{HOOK} requires src among the inputs"))?;
     let root = attrs.get("sourceRoot")?;
     let source_root = source_root(&root, &src).ok_or_else(|| unsupported("sourceRoot"))?;
-    let mut dir = Vec::new();
-    for part in source_root.split('/').chain(mod_root.split('/')) {
-        match part {
-            "" | "." => {}
-            ".." => return Err(unsupported("modRoot")),
-            part if part.contains(['$', '`', '\\', '"']) => return Err(unsupported("modRoot")),
-            part => dir.push(part),
+    let add = |mut dir: Vec<String>, path: &str| {
+        for part in path.split('/') {
+            match part {
+                "" | "." => {}
+                ".." => return Err(unsupported("modRoot")),
+                part if part.contains(['$', '`', '\\', '"']) => {
+                    return Err(unsupported("modRoot"));
+                }
+                part => dir.push(part.to_owned()),
+            }
         }
-    }
+        Ok(dir)
+    };
+    // Patches are applied before the builder goes to `modRoot`.
+    let patch_dir = add(Vec::new(), source_root)?;
+    let dir = add(patch_dir.clone(), &mod_root)?;
     if mod_root.starts_with('/') {
         return Err(unsupported("modRoot"));
     }
@@ -397,8 +420,12 @@ fn parse(
     if go.is_none() && (!phases.certificates || phases.command == Command::Download) {
         return Err(format!("{HOOK} with an unknown version of Go"));
     }
+    let patches = patch_inputs(attrs, inputs, input_outputs)?;
     let mut hooks = Vec::new();
     for key in STDENV_HOOKS {
+        if key == "patches" && patches.is_some() {
+            continue;
+        }
         if !matches!(key, "configurePhase" | "installPhase" | "sourceRoot")
             && !attrs.get(key)?.trim().is_empty()
         {
@@ -409,11 +436,48 @@ fn parse(
         command: phases.command,
         src,
         dir: dir.join("/"),
+        patches: patches.unwrap_or_default(),
+        patch_dir: patch_dir.join("/"),
         delete_vendor,
         ignore_workspace,
         go,
         hooks,
     })
+}
+
+/// The patches that stdenv applies itself, or `None` if they are something that is
+/// left out here: compressed ones, those with other flags than `-p1`, or if the
+/// package changes how it unpacks or patches.
+fn patch_inputs(
+    attrs: &Attributes<'_>,
+    inputs: &BTreeSet<Input>,
+    input_outputs: &BTreeMap<Input, String>,
+) -> Result<Option<Vec<SourceInput>>, String> {
+    for key in [
+        "dontPatch",
+        "patchPhase",
+        "unpackPhase",
+        "setSourceRoot",
+        "phases",
+        "prePhases",
+    ] {
+        if !attrs.get(key)?.trim().is_empty() {
+            return Ok(None);
+        }
+    }
+    if !matches!(attrs.get("patchFlags")?.trim(), "" | "-p1") {
+        return Ok(None);
+    }
+    let compressed = |path: &str| {
+        [".gz", ".bz2", ".xz", ".lzma"]
+            .iter()
+            .any(|end| path.ends_with(end))
+    };
+    Ok(attrs
+        .get("patches")?
+        .split_ascii_whitespace()
+        .map(|path| source_input(path, inputs, input_outputs).filter(|_| !compressed(path)))
+        .collect())
 }
 
 /// A phase with one space for all blanks, except that a comment keeps the end of
@@ -503,6 +567,10 @@ pub(super) fn go_sum(modules: &GoModules, pool: &Pool) -> Option<Vec<u8>> {
     if !std::fs::symlink_metadata(source).ok()?.is_dir() {
         return None;
     }
+    let patched = patches::apply(modules, source, pool).ok()?;
+    if let Some(text) = patched.get(&embed::join(&modules.dir, "go.sum")) {
+        return text.map(<[u8]>::to_vec);
+    }
     let budget = std::rc::Rc::new(budget::Budget::new());
     let tree = tree::Directory::new(source, &modules.dir, &budget).ok()??;
     let tree = tree::Tree::Directory(tree);
@@ -521,9 +589,18 @@ pub(super) fn required(modules: &GoModules, pool: &Pool) -> Option<BTreeSet<Stri
         return None;
     }
     let source = &pool.get(&modules.src.name)?.path;
+    let patched = patches::apply(modules, source, pool).ok()?;
+    if patched.partial {
+        return None;
+    }
     let budget = std::rc::Rc::new(budget::Budget::new());
-    let tree = tree::Directory::new(source, &modules.dir, &budget).ok()??;
-    let text = tree::Tree::Directory(tree).read("go.mod").ok()?;
+    let text = match patched.get(&embed::join(&modules.dir, "go.mod")) {
+        Some(text) => text?.to_vec(),
+        None => {
+            let tree = tree::Directory::new(source, &modules.dir, &budget).ok()??;
+            tree::Tree::Directory(tree).read("go.mod").ok()?
+        }
+    };
     let main = gomod::GoMod::parse(&text, &budget).ok()?;
     let paths = main.require.iter().filter_map(|module| {
         match main.replacement(module) {
@@ -553,21 +630,37 @@ pub(super) fn realize(
     if !std::fs::symlink_metadata(&src.path)?.is_dir() {
         return Err(context.unsupported("requires a directory src"));
     }
-    let unpinned = match modules.command {
-        Command::Vendor => {
-            vendor::vendor(modules, &src.path, out_path, policy, upstream).map(|()| None)
-        }
-        Command::Download => download::download(modules, &src.path, out_path, policy, upstream)
-            .map(|modules| Some(download::unpinned(&modules))),
-    };
-    let unpinned = unpinned.map_err(|stop| match stop {
+    let reason = |stop| match stop {
         Stop::Reason(reason) => context.failed(format!("{HOOK}: {reason}")),
         Stop::Limit(reason) => context.unsupported(&reason),
         Stop::Unapproved(module) => context.unsupported(&format!(
             "requires host approval to get {module} from the public Go proxy"
         )),
         Stop::Error(error) => error,
-    })?;
+    };
+    let patched = patches::apply(modules, &src.path, pool).map_err(reason)?;
+    let mut modules = modules.clone();
+    if patched.partial {
+        modules.hooks.push("patches");
+    }
+    let modules = &modules;
+    let scratch;
+    let source = if patched.is_empty() {
+        &src.path
+    } else {
+        scratch = tempfile::tempdir_in(out_path.parent().unwrap_or(out_path))?;
+        let source = scratch.path().join("source");
+        patched.write(&src.path, &source)?;
+        &source.clone()
+    };
+    let unpinned = match modules.command {
+        Command::Vendor => {
+            vendor::vendor(modules, source, out_path, policy, upstream).map(|()| None)
+        }
+        Command::Download => download::download(modules, source, out_path, policy, upstream)
+            .map(|modules| Some(download::unpinned(&modules))),
+    };
+    let unpinned = unpinned.map_err(reason)?;
     let notes: Vec<_> = modules.ignored().into_iter().chain(unpinned).collect();
     Ok((!notes.is_empty()).then(|| notes.join("; ")))
 }

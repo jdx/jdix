@@ -839,16 +839,18 @@ fn parse_filter_flags<'a>(input: &'a str, flag: &str) -> Option<(Vec<String>, &'
     }
 }
 
-struct Section<'a> {
+pub(super) struct Section<'a> {
+    /// Its lines from `---` on, by their places in the patch.
+    pub(super) lines: std::ops::Range<usize>,
     /// The `diff` command and Git's extended headers right before the names.
     headers: Vec<&'a [u8]>,
-    old_path: &'a [u8],
+    pub(super) old_path: &'a [u8],
     /// What follows the path in its line: `--clean` keeps timestamps. A carriage
     /// return right after the path belongs to it.
-    old_time: &'a [u8],
-    new_path: &'a [u8],
-    new_time: &'a [u8],
-    hunks: Vec<Hunk<'a>>,
+    pub(super) old_time: &'a [u8],
+    pub(super) new_path: &'a [u8],
+    pub(super) new_time: &'a [u8],
+    pub(super) hunks: Vec<Hunk<'a>>,
 }
 
 impl<'a> Section<'a> {
@@ -872,9 +874,9 @@ impl<'a> Section<'a> {
     }
 }
 
-struct Hunk<'a> {
-    header: Vec<u8>,
-    lines: Vec<&'a [u8]>,
+pub(super) struct Hunk<'a> {
+    pub(super) header: Vec<u8>,
+    pub(super) lines: Vec<&'a [u8]>,
 }
 
 /// The name that `lsdiff` prints for a file and that filters match: the one
@@ -942,7 +944,7 @@ fn section_headers<'b, 'a>(before: &'b [&'a [u8]]) -> &'b [&'a [u8]] {
     }
 }
 
-fn parse_unified_sections<'a>(lines: &[&'a [u8]]) -> Result<Vec<Section<'a>>, String> {
+pub(super) fn parse_unified_sections<'a>(lines: &[&'a [u8]]) -> Result<Vec<Section<'a>>, String> {
     let mut sections = Vec::new();
     let mut i = 0;
     // Where the last section ended.
@@ -956,6 +958,7 @@ fn parse_unified_sections<'a>(lines: &[&'a [u8]]) -> Result<Vec<Section<'a>>, St
             && let Some((new_path, new_time)) = parse_header_line(lines[i + 1], b"+++ ")
         {
             let headers = section_headers(&lines[end..i]).to_vec();
+            let start = i;
             i += 2;
             let mut hunks = Vec::new();
             while i < lines.len() && lines[i].starts_with(b"@@ ") {
@@ -1010,6 +1013,7 @@ fn parse_unified_sections<'a>(lines: &[&'a [u8]]) -> Result<Vec<Section<'a>>, St
             }
             end = i;
             sections.push(Section {
+                lines: start..end,
                 headers,
                 old_path,
                 old_time,

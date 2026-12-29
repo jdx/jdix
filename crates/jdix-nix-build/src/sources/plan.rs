@@ -52,6 +52,7 @@ impl LocalFlake {
                 max_jobs: options.max_jobs,
                 fixed_builders: options.fixed_builders,
                 recorded: &[],
+                narinfos: None,
                 signed_store: options.signed_store,
                 shared_inputs: options.shared_inputs,
                 present: options.present,
