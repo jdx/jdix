@@ -6,6 +6,7 @@ mod beam;
 mod beside;
 mod big_endian;
 mod bitcode;
+mod boot;
 mod certificates;
 mod clone;
 mod compact;
@@ -17,6 +18,7 @@ mod elf32;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod elf_segments;
 mod existing;
+mod fat;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod fhs;
 mod fingerprint;

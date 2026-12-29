@@ -3,9 +3,11 @@ pub(crate) mod adhoc;
 mod archive;
 mod beam;
 mod bitcode;
+mod boot;
 mod certificates;
 mod constants;
 mod dart;
+mod fat;
 pub(crate) mod fontconfig;
 mod go;
 mod info;
@@ -294,6 +296,20 @@ fn relocate(bytes: &mut [u8], paths: &Paths, report: &mut Report) -> io::Result<
     }
     if let Some(changed) = phar::rewrite(bytes, paths)? {
         report.phar_files_changed += usize::from(changed);
+        return Ok(Rewritten::changed(changed));
+    }
+    // The caller refuses a change if the image is also an archive.
+    let mut inner = |program: &mut [u8]| {
+        let rewritten = rewrite_file(program, paths, report, || Ok(None))?;
+        if !rewritten.checksums.is_empty() {
+            return Err(unsupported("V8 startup snapshot in a disk image"));
+        }
+        Ok(rewritten.changed)
+    };
+    if let Some(changed) = fat::rewrite(bytes, &mut inner)? {
+        return Ok(Rewritten::changed(changed));
+    }
+    if let Some(changed) = boot::rewrite(bytes, paths, &mut inner)? {
         return Ok(Rewritten::changed(changed));
     }
     let text = !bytes.starts_with(b"\x7fELF")

@@ -429,6 +429,9 @@ impl Report {
 /// compressed data in a member is not read. So is an ELF image that has one ZIP
 /// in its data or after it, if every store path is outside that archive. It is
 /// refused if a member is an archive or compressed itself.
+/// In a FAT12 or FAT16 disk image, ELF files in one piece are rewritten, and so
+/// are ELF files in a DOS program and the strings of an unsigned UEFI image
+/// without a checksum. A store path anywhere else in one is refused.
 /// The names of files in the uncompressed dumps of TeX and Metafont in TeX Live
 /// are rewritten. The formats of its other engines are compressed and keep the
 /// original names.

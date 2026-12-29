@@ -205,7 +205,7 @@ pub(super) fn has_wide_reference(bytes: &[u8]) -> bool {
 }
 
 /// Whether contents that start with `head` are an archive or compressed.
-fn is_packed(head: &[u8]) -> bool {
+pub(super) fn is_packed(head: &[u8]) -> bool {
     let magic: [&[u8]; 19] = [
         b"\x1f\x8b",           // gzip
         b"\x1f\x9d",           // compress

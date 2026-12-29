@@ -186,6 +186,15 @@ ConTeXt locates files via databases under `share/texmf-var/*-cache/context`, nam
 - With a longer prefix or a collision, a shorter relocated name could be reused by a different package later; `jdix` drops the prebuilt cache so Fontconfig builds its own cache in the user-owned cache directory instead.
 - Supports Fontconfig 2.13–2.18 caches for 64-bit little-endian hosts. Unknown versions, mismatched cache names, and symlinks to caches from elsewhere or through another symlink stop the install.
 
+### Boot disks and boot programs
+
+SYSLINUX and iPXE from nixpkgs have files for computers that start from a disk or the network. Their build tools leave store paths in some, which nothing reads at boot. `jdix` rewrites them at the same length:
+
+- **Disk images** with a FAT12 or FAT16 file system, such as `ipxe-efi.usb`: store paths in ELF files on the disk are rewritten. The install stops if there is one anywhere else, such as in a text file or deleted data, if the file isn't in one piece, or if the file system is damaged or has an archive or compressed file that `jdix` recognizes by its first bytes.
+- **UEFI programs**, such as `syslinux.efi`: store paths that are whole strings are rewritten, unless the file is signed or has a checksum. Programs for Windows are refused.
+- **DOS programs**, such as `syslinux.com`: store paths in ELF files inside the program are rewritten, others are refused.
+- **Not covered:** FAT32, disks with partitions, and other file systems such as ISO 9660. They stop the install if they have a visible store path. As in other files, a path in compressed data of a boot program isn't noticed.
+
 ### Checksummed archives & embedded ZIPs
 
 - Checksummed archives (ZIP, JAR, tar) whose checksums would break under byte rewriting are detected and refused rather than silently corrupted.
