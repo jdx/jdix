@@ -33,6 +33,15 @@ pub fn wanted(ctx: &Context, flag: bool) -> Result<bool> {
     }
 }
 
+/// How to turn it off. It is on without the flag, too, if the user's settings say so.
+fn off(ctx: &Context) -> &'static str {
+    if ctx.config.gpu {
+        "set JDIX_GPU=false and leave out --gpu"
+    } else {
+        "leave out --gpu"
+    }
+}
+
 /// The nixpkgs a flake's programs come from.
 #[derive(Debug, PartialEq)]
 enum Nixpkgs {
@@ -278,6 +287,11 @@ fn nix_string(text: &str) -> String {
     format!("\"{text}\"")
 }
 
+/// What the flake of [mesa_flake] throws if that nixpkgs has none.
+fn no_mesa(system: &str) -> String {
+    format!("it has no package 'mesa' for {system}")
+}
+
 /// A flake whose only package is the `mesa` of the locked nixpkgs. As a
 /// local flake with a lock, it shares fetched inputs, saved evaluations and
 /// signature checks with every other flake.
@@ -311,11 +325,12 @@ fn mesa_flake(lock: &Value, system: &str) -> Result<String> {
         let url = jdix_nix_build::locked_flake_url(&lock["nodes"][name]["original"]);
         format!(" url = {};", nix_string(&url))
     };
+    let missing = nix_string(&no_mesa(system));
     let system = nix_string(system);
     Ok(format!(
         "{{\n  inputs.nixpkgs = {{{input} }};\n  outputs = {{ self, nixpkgs }}: {{\n    \
          packages.{system}.mesa =\n      nixpkgs.legacyPackages.{system}.mesa or \
-         nixpkgs.packages.{system}.mesa;\n  }};\n}}\n"
+         nixpkgs.packages.{system}.mesa or\n      (throw {missing});\n  }};\n}}\n"
     ))
 }
 
@@ -365,11 +380,18 @@ fn mesa(ctx: &Context, dir: &Path, source: &Source) -> Result<(PathBuf, PathBuf)
             }
         }
     };
+    let off = off(ctx);
     let failed = |err: &dyn std::fmt::Display| {
         let mut text = err.to_string();
         if let Nixpkgs::Locked(_, outside) = &source.nixpkgs {
-            explain(&mut text, outside);
+            explain(&mut text, outside, off);
         }
+        // Without where the flake that jdix wrote throws it.
+        let missing = no_mesa(&session.system());
+        if text.contains(&missing) {
+            text = format!("{missing}. To run the program without Mesa, {off}");
+        }
+        not_cached(&mut text, session.settings.offline, off);
         Error::msg(format!(
             "--gpu could not get Mesa from the program's nixpkgs: {text}"
         ))
@@ -398,7 +420,7 @@ fn mesa(ctx: &Context, dir: &Path, source: &Source) -> Result<(PathBuf, PathBuf)
 
 /// Say more about an input that the lock check refuses, and not how to lock the flake in
 /// jdix's cache again.
-fn explain(text: &mut String, outside: &[Outside]) {
+fn explain(text: &mut String, outside: &[Outside], off: &str) {
     const REFUSED: &str = " does not match its lock declaration";
     if !text.contains(REFUSED) {
         return;
@@ -415,6 +437,30 @@ fn explain(text: &mut String, outside: &[Outside]) {
             shown(target)
         ));
     }
+    text.push_str(&format!("\nTo run the program without Mesa, {off}"));
+}
+
+/// Say what to do if no cache has Mesa. The options that the usual error names have
+/// nothing to do with it.
+fn not_cached(text: &mut String, offline: bool, off: &str) {
+    let Some(rest) = text.strip_prefix("refusing to build '") else {
+        return;
+    };
+    let Some((derivation, _)) = rest.split_once("' locally (") else {
+        return;
+    };
+    *text = if offline {
+        format!(
+            "'{derivation}' has not been downloaded yet. Run the command once with \
+             network access, or {off}"
+        )
+    } else {
+        format!(
+            "none of your binary caches has '{derivation}', and --gpu never builds it, which \
+             can take hours. Update the flake's nixpkgs to a revision that a cache has, or \
+             {off}"
+        )
+    };
 }
 
 /// The nixpkgs of the first flake, with a warning when others differ: one

@@ -136,6 +136,7 @@ pub(crate) fn parse(
             shared: shared.map(|module| module.sets.iter()),
             read: Vec::new(),
         }),
+        uses: None,
         stop: tokens.len().saturating_sub(FIELD_TOKENS),
         cursor: Some(Cursor::new(file, source, Some(&origin))),
         origin: Some(origin),
@@ -466,6 +467,7 @@ impl Part {
             return Err(Error::Limit);
         }
         let mut parser = Parser {
+            uses: None,
             compact: None,
             stop: 0,
             cursor: Some(Cursor::resume(&body.source, position(&self.file, body.at))),

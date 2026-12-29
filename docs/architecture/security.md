@@ -398,6 +398,6 @@ The hook, and anything else outside of the sandbox, still needs your yes.
 
 ## Signed binary caches & catalog
 
-- **Binary caches:** Every `.narinfo` is checked against pinned Ed25519 public keys, and both compressed transfer hashes and uncompressed NAR hashes are verified while streaming.
+- **Binary caches:** Every `.narinfo` is checked against pinned Ed25519 public keys, and the unpacked archive must match the signed `NarHash` and `NarSize` before anything is installed. The hash and size of the compressed download (`FileHash` and `FileSize`) are not signed, so `jdix` only checks their form. The download is limited in size instead.
 - **Hosted catalog (`nix.jdx.dev`):** Clients pin the publisher's Ed25519 key and a monotonic rollback floor (`sequence` + snapshot digest). Every level of the bucketed tree (`snapshot → root → bucket → shard`) is bounded in size and hash-verified before parsing. Signing happens only from green `main` in an isolated GitHub Actions environment.
 - **FileVault `/nix/store` on macOS:** On FileVault-enabled Macs, setup refuses unencrypted volumes, generates a 256-bit passphrase stored in `/Library/Keychains/System.keychain` scoped to `diskutil` and `security`, and installs a `root:wheel` (`0644`) boot unlock LaunchDaemon whose permissions and targets are audited by `jdix store status`.

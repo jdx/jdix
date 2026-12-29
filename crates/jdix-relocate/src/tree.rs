@@ -76,6 +76,8 @@ pub struct CopyState {
     pub(crate) existing: Option<Existing>,
     /// Comparisons with an existing tree, run while the walk goes on.
     pub(crate) checks: Option<Checks>,
+    /// Only what this version refuses is of interest, as for [crate::refused_trees].
+    pub(crate) only_refusals: bool,
     pub(crate) font_caches: fontconfig::Links,
     /// For the current object.
     pub(crate) r_work: std::sync::Arc<binary::rdb::Work>,
