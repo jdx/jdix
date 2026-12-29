@@ -1002,12 +1002,16 @@ fn copy_some(
             copied = Err(refusal);
         }
         // Without a difference, this comes after the walk.
-        if shared.is_some()
-            && checked.is_err()
-            && copied.is_ok()
-            && let Err(refusal) = state.font_caches.check_alone()
-        {
-            copied = Err(refusal);
+        if goes_on && checked.is_err() && copied.is_ok() {
+            let caches = &state.font_caches;
+            // The rest of a closure can still show more, but here nothing that is fine.
+            let checked = match shared {
+                Some(_) => caches.check_alone(),
+                None => caches.check(),
+            };
+            if let Err(refusal) = checked {
+                copied = Err(refusal);
+            }
         }
         let refused = |e: &io::Error| goes_on && e.kind() == ErrorKind::Unsupported;
         let named = |e: io::Error| io::Error::new(e.kind(), format!("{}: {e}", input.display()));

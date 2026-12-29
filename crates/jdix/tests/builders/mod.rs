@@ -217,6 +217,7 @@ fn says_before_a_build_what_can_not_be_relocated() {
     assert!(built && !text.contains(WARNING), "{text}");
     // It can work where files are shared. If nobody can tell, nothing is said.
     let damage = |root: &std::path::Path| fs::write(root.join("jdixs"), "").unwrap();
-    let (built, text) = run_with("exit 7", firmware, &damage).unwrap();
+    let (built, text) = run_with("echo it runs >&2; exit 7", firmware, &damage).unwrap();
     assert!(!built && !text.contains(WARNING), "{text}");
+    assert!(text.contains("it runs"), "{text}");
 }

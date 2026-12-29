@@ -132,10 +132,23 @@ fn read(path: &Path) -> Option<Known> {
     serde_json::from_slice(&text).ok()
 }
 
-fn write(path: &Path, known: &Known) -> io::Result<()> {
+/// Without the oldest of `known` if they are more than [read] reads, and not at all if the
+/// newest alone is.
+fn write(path: &Path, known: &[(String, BTreeMap<String, String>)]) -> io::Result<()> {
+    let mut known = known;
+    let text = loop {
+        let text = serde_json::to_vec(known)?;
+        if text.len() as u64 <= MAX_KNOWN_BYTES {
+            break text;
+        }
+        known = &known[..known.len() - 1];
+        if known.is_empty() {
+            return Ok(());
+        }
+    };
     let dir = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
     let mut file = tempfile::NamedTempFile::new_in(dir)?;
-    file.write_all(&serde_json::to_vec(known)?)?;
+    file.write_all(&text)?;
     file.persist(path).map_err(|err| err.error)?;
     Ok(())
 }
@@ -205,4 +218,28 @@ fn texts(json: &Value) -> Vec<&str> {
         }
     }
     texts
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_is_kept_can_be_read_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("known.json");
+        let set = |n: usize, bytes: usize| {
+            let reason = "x".repeat(bytes);
+            let found = BTreeMap::from([("path".to_owned(), reason)]);
+            (n.to_string(), found)
+        };
+        let many: Known = (0..MAX_KNOWN).map(|n| set(n, 30_000)).collect();
+        write(&path, &many).unwrap();
+        let kept = read(&path).unwrap();
+        assert!((30..MAX_KNOWN).contains(&kept.len()), "{}", kept.len());
+        assert_eq!(kept, many[..kept.len()]);
+        // One that is too large leaves the others.
+        write(&path, &[set(0, 2 << 20)]).unwrap();
+        assert_eq!(read(&path).unwrap(), kept);
+    }
 }
