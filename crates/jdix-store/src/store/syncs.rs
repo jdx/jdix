@@ -26,6 +26,7 @@ pub(super) struct Syncs {
     batched: bool,
     /// How many were synced in turn.
     alone: usize,
+    links: bool,
     // Before `held`: its threads end before their places are free again.
     threads: Option<Ordered>,
     held: Option<Held>,
@@ -38,6 +39,7 @@ impl Syncs {
         Self {
             batched,
             alone: 0,
+            links: false,
             threads: None,
             held: None,
             #[cfg(test)]
@@ -61,6 +63,18 @@ impl Syncs {
             return Ok(());
         }
         self.sync(File::open(dir)?, |dir| Ok(rustix::fs::fsync(dir)?))
+    }
+
+    /// Note a symbolic link. It can't be opened to be synced, and syncing its
+    /// directory saves the link itself, but not on every filesystem the time
+    /// that it got since. Only the publisher's sync of the filesystem does.
+    pub(super) fn link(&mut self) {
+        self.links = true;
+    }
+
+    /// Whether [Self::link] was called.
+    pub(super) fn has_links(&self) -> bool {
+        self.links
     }
 
     fn sync(&mut self, file: File, how: fn(&File) -> io::Result<()>) -> io::Result<()> {

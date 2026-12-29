@@ -9,7 +9,8 @@
 //! For tools use [select_tool] and [select_tool_locked] to bind the output
 //! and main program to the same evaluation. For a specific output name use
 //! [select] and [select_locked]. For development libraries use
-//! [select_library] and [select_library_locked].
+//! [select_library] and [select_library_locked]. nixpkgs refuses unfree packages;
+//! [select_tool_allowing] lets the caller allow them by name.
 //!
 //! ```no_run
 //! use jdix_lib::nix::{Client, nixpkgs};
@@ -29,8 +30,9 @@
 mod tool;
 
 pub use tool::{
-    Tool, ToolError, ToolRecord, select_tool, select_tool_explained, select_tool_locked,
-    select_tool_locked_with_profile, select_tool_suggesting, select_tool_with_profile,
+    Tool, ToolError, ToolRecord, Unfree, select_tool, select_tool_allowing, select_tool_explained,
+    select_tool_locked, select_tool_locked_with_profile, select_tool_suggesting,
+    select_tool_with_profile,
 };
 
 use super::{Client, InstallError, Object, Report};
@@ -112,7 +114,7 @@ pub fn select_with_profile(
     output: &str,
     profile: ArchiveProfile,
 ) -> Result<Output, SelectError> {
-    Ok(evaluate_with_profile(source, system, attr, Some(output), profile, None)?.0)
+    Ok(evaluate_with_profile(source, system, attr, Some(output), profile, "{}", None)?.0)
 }
 
 /// Select a library in discovery order from one evaluation. Require `out`
@@ -141,7 +143,7 @@ pub fn select_library_with_profile(
     attr: &str,
     profile: ArchiveProfile,
 ) -> Result<Vec<Output>, SelectError> {
-    Ok(evaluate_outputs(source, system, attr, Request::Library, profile, None)?.0)
+    Ok(evaluate_outputs(source, system, attr, Request::Library, profile, "{}", None)?.0)
 }
 
 /// Re-evaluate the library independently of the lock. Require the exact
@@ -190,6 +192,8 @@ struct Program {
     declared: bool,
     /// The output that the attribute names, if it is not the selected one.
     ignored_output: Option<String>,
+    /// The output `man`, if the package wants users to have it.
+    man: Option<Output>,
 }
 
 enum Request<'a> {
@@ -204,10 +208,12 @@ fn evaluate_with_profile(
     attr: &str,
     requested: Option<&str>,
     profile: ArchiveProfile,
+    config: &str,
     suggestions: Option<&Suggestions>,
 ) -> Result<(Output, Option<Program>), ToolError> {
     let request = requested.map_or(Request::Tool, Request::Named);
-    let (outputs, program) = evaluate_outputs(source, system, attr, request, profile, suggestions)?;
+    let (outputs, program) =
+        evaluate_outputs(source, system, attr, request, profile, config, suggestions)?;
     let [output] = outputs
         .try_into()
         .map_err(|_| ToolError::Invalid("it has several outputs"))?;
@@ -220,6 +226,7 @@ fn evaluate_outputs(
     attr: &str,
     request: Request<'_>,
     profile: ArchiveProfile,
+    config: &str,
     suggestions: Option<&Suggestions>,
 ) -> Result<(Vec<Output>, Option<Program>), ToolError> {
     // Interpolate only bounded literal components, always double quoted.
@@ -255,6 +262,11 @@ fn evaluate_outputs(
                  [
                    (pkg ? meta.mainProgram)
                    (pkg.meta.mainProgram or (pkg.pname or (builtins.parseDrvName pkg.name).name))
+                   (let
+                     asked = builtins.tryEval (let
+                       names = pkg.meta.outputsToInstall or null;
+                     in builtins.isList names && builtins.elem "man" names);
+                   in asked.success && asked.value)
                  ]
                else null"#,
         ),
@@ -263,7 +275,7 @@ fn evaluate_outputs(
     // packages have only a name. Say whether the version is its own, for the error.
     let expr = format!(
         r#"let
-          pkgs = import ./. {{ system = "{system}"; config = {{}}; overlays = []; }};
+          pkgs = import ./. {{ system = "{system}"; config = {config}; overlays = []; }};
           pkg = pkgs."{attr_path}";
           declared = pkg.outputs or [ "out" ];
           has = name: builtins.elem name declared;
@@ -363,7 +375,7 @@ fn evaluate_outputs(
         },
         _ => return invalid("its version is not a printable string"),
     };
-    let outputs = store_paths.into_iter().map(|(name, store_path)| {
+    let output = |name: &str, store_path: &str| {
         Output(Record {
             source_nar_hash: source.nar_hash().into(),
             system: system.into(),
@@ -371,16 +383,22 @@ fn evaluate_outputs(
             output: name.into(),
             version: version.clone(),
             drv_path: drv_path.clone(),
-            store_path: store_path.clone(),
+            store_path: store_path.into(),
         })
-    });
-    let outputs: Vec<_> = outputs.collect();
+    };
+    let outputs: Vec<_> = (store_paths.iter())
+        .map(|(name, store_path)| output(name, store_path))
+        .collect();
     let program = match (request, program) {
         (Request::Tool, Value::List(fields)) => match fields.as_slice() {
-            [Value::Bool(declared), Value::String(name)] => Some(Program {
+            [Value::Bool(declared), Value::String(name), Value::Bool(man)] => Some(Program {
                 name: name.clone(),
                 declared: *declared,
                 ignored_output: ignored_output(attr, default_name, &outputs[0].0.output),
+                // Only from the derivation: what the package has as `man` can be anything.
+                man: (derivation.outputs.get("man"))
+                    .filter(|_| *man)
+                    .map(|store_path| output("man", store_path)),
             }),
             _ => return invalid("its main program is not a string"),
         },

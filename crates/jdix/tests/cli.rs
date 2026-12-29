@@ -4937,6 +4937,169 @@ fn native_self_update_offline_fails_closed() {
     assert!(stderr(&out).contains("offline"), "stderr: {}", stderr(&out));
 }
 
+/// Start the helper that keeps `prefix` from `store gc` while `program` runs. The receiver
+/// gets a message when the helper ends.
+fn start_helper(fx: &Fixture, program: u32, prefix: &Path) -> std::sync::mpsc::Receiver<()> {
+    use std::io::{BufRead, BufReader, Read};
+
+    let mut starter = fx
+        .jdix()
+        .args(["__jdix-hold-prefixes", "spawn", &program.to_string()])
+        .arg(prefix)
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    // The helper has it open until it ends.
+    let mut helper = BufReader::new(starter.stdout.take().unwrap());
+    let mut line = String::new();
+    helper.read_line(&mut line).unwrap();
+    assert_eq!(line, "ready\n");
+    assert!(starter.wait().unwrap().success());
+    let (send, ended) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        helper.read_to_end(&mut Vec::new()).unwrap();
+        let _ = send.send(());
+    });
+    ended
+}
+
+/// The helper ends with the program, also if the program's parent never waits for it. It
+/// stays for what the program becomes, and for what it leaves running.
+#[test]
+fn the_helper_of_a_program_stays_as_long_as_it_is_needed() {
+    use std::process::{Command, Stdio};
+    use std::time::Duration;
+
+    let fx = Fixture::new();
+    let prefix = fx.base.join("prefix");
+    fs::create_dir(&prefix).unwrap();
+    let fifo = prefix.join("fifo");
+    assert!(
+        Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    for (script, waits) in [
+        ("read x", false),
+        // Opening it waits for a writer.
+        ("read x; exec cat \"$0\"", true),
+        ("read x; cat \"$0\" &", true),
+    ] {
+        let mut program = Command::new("/bin/sh")
+            .args(["-c", script])
+            .arg(&fifo)
+            // As in a development shell.
+            .env("PATH", format!("{}/bin:/usr/bin:/bin", prefix.display()))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let ended = start_helper(&fx, program.id(), &prefix);
+        let early = ended.recv_timeout(Duration::from_secs(2));
+        assert!(early.is_err(), "{script}: ended before the program");
+        drop(program.stdin.take());
+        if waits {
+            let early = ended.recv_timeout(Duration::from_secs(6));
+            assert!(early.is_err(), "{script}: ended too early");
+            fs::write(&fifo, "").unwrap();
+        }
+        let after = ended.recv_timeout(Duration::from_secs(60));
+        program.wait().unwrap();
+        assert!(after.is_ok(), "{script}: the helper stayed");
+    }
+}
+
+/// A process that hides what it runs is usually not one that the program left, but
+/// something like an ssh-agent.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_helper_does_not_stay_for_a_process_that_hides_what_it_runs() {
+    use std::process::{Command, Stdio};
+    use std::time::Duration;
+
+    let fx = Fixture::new();
+    let prefix = fx.base.join("prefix");
+    fs::create_dir(&prefix).unwrap();
+    // The system hides a process whose program can't be read.
+    let hidden = fx.base.join("sh");
+    fs::copy("/bin/sh", &hidden).unwrap();
+    fs::set_permissions(&hidden, fs::Permissions::from_mode(0o111)).unwrap();
+    let mut program = Command::new("/bin/sh")
+        .args(["-c", "read x"])
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let ended = start_helper(&fx, program.id(), &prefix);
+    let mut other = Command::new(&hidden)
+        .args(["-c", "read x"])
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let shown = fs::read_link(format!("/proc/{}/exe", other.id()));
+    drop(program.stdin.take());
+    program.wait().unwrap();
+    let after = ended.recv_timeout(Duration::from_secs(30));
+    let runs = other.try_wait().unwrap().is_none();
+    drop(other.stdin.take());
+    other.wait().unwrap();
+    // Root sees it anyway.
+    assert!(shown.is_err() || rustix::process::geteuid().is_root());
+    assert!(runs, "the other process ended too early");
+    assert!(after.is_ok(), "the helper stayed");
+}
+
+/// The helper has no file open that jdix inherited, and is not in the directory that jdix
+/// started in.
+#[test]
+fn the_helper_keeps_nothing_of_its_caller_busy() {
+    use std::io::Read;
+    use std::process::Stdio;
+    use std::time::Duration;
+
+    let fx = Fixture::cached();
+    // Only the program and what jdix leaves have the pipe, and the program closes it.
+    let script = "exec \"$0\" x .#hello -- /bin/sh -c 'exec 3>&-; read x; :' 3>&1 >/dev/null";
+    let mut program = fx
+        .command("/bin/sh")
+        .args(["-c", script, env!("CARGO_BIN_EXE_jdix")])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut pipe = program.stdout.take().unwrap();
+    let (send, closed) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        pipe.read_to_end(&mut Vec::new()).unwrap();
+        let _ = send.send(());
+    });
+    let closed = closed.recv_timeout(Duration::from_secs(60));
+    let runs = program.try_wait().unwrap().is_none();
+    #[cfg(target_os = "linux")]
+    let helpers: Vec<_> = {
+        let id = program.id().to_string();
+        let is_helper = |dir: &Path| {
+            fs::read(dir.join("cmdline")).is_ok_and(|line| {
+                let line = String::from_utf8_lossy(&line).into_owned();
+                let args: Vec<_> = line.split('\0').skip(1).take(3).collect();
+                args == ["__jdix-hold-prefixes", "hold", &id]
+            })
+        };
+        let dirs = fs::read_dir("/proc").unwrap();
+        dirs.map(|entry| entry.unwrap().path())
+            .filter(|dir| is_helper(dir))
+            .map(|dir| fs::read_link(dir.join("cwd")).unwrap())
+            .collect()
+    };
+    drop(program.stdin.take());
+    assert_success(&program.wait_with_output().unwrap());
+    assert!(closed.is_ok(), "the pipe stayed open");
+    assert!(runs, "the program ended too early");
+    #[cfg(target_os = "linux")]
+    assert_eq!(helpers, [Path::new("/")]);
+}
+
 #[test]
 fn native_mcp_stdio_round_trip() {
     use std::io::Write;

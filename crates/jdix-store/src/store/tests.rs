@@ -9,6 +9,7 @@ use std::sync::{Arc, Barrier};
 
 mod compression;
 mod fingerprint;
+mod link_times;
 mod links;
 #[cfg(target_os = "linux")]
 mod syncs;
@@ -96,6 +97,13 @@ impl Cache {
             name = reference.trim_start_matches(PREFIX)
         );
         Self { client, info, file }
+    }
+
+    /// As from a cache that doesn't state the hash and size of the transfer.
+    fn without_file_fields(mut self) -> Self {
+        let lines = self.info.lines().filter(|line| !line.starts_with("File"));
+        self.info = lines.map(|line| format!("{line}\n")).collect();
+        self
     }
 
     fn fetch(&self, key: &str) -> &[u8] {
@@ -392,6 +400,12 @@ fn source_mtimes_are_normalized_and_verified_on_reuse() {
             AtFlags::SYMLINK_NOFOLLOW,
         )
         .unwrap();
+        if path == &link {
+            // A power cut can do that on ZFS, so an install sets it again.
+            install_source(&store, &identity, &source).unwrap();
+            assert_eq!(path.symlink_metadata().unwrap().mtime(), 1);
+            continue;
+        }
         let error = install_source(&store, &identity, &source).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
         assert!(error.to_string().contains("modification time"));
@@ -605,13 +619,44 @@ fn unsigned_transfer_fields_may_be_stale() {
 }
 
 #[test]
+fn a_transfer_without_a_stated_hash_and_size_is_checked_as_any_other() {
+    let temp = tempfile::tempdir().unwrap();
+    let bytes = tree("bin", "bin");
+    let cache = Cache::new(&bytes, &bytes).without_file_fields();
+    assert!(!cache.info.contains("File"), "{}", cache.info);
+    let installed = cache.install(&temp.path().join("store")).unwrap();
+    assert_eq!(fs::read(installed[0].path.join("bin")).unwrap(), b"data");
+    assert_eq!(installed[0].object.file_size, 0);
+    let mut cut = Cache::new(&bytes, &bytes);
+    cut.file.truncate(cut.file.len() / 2);
+    let store = temp.path().join("other");
+    for (cache, reason) in [
+        (cut, "private store"),
+        (Cache::new(&bytes, &tree("bad", "bad")), "SHA-256 mismatch"),
+        (Cache::new(&bytes, &[0; 65536]), "size exceeded"),
+        (Cache::new(&bytes, b"short"), "size mismatch"),
+    ] {
+        let cache = cache.without_file_fields();
+        let error = cache.install(&store).unwrap_err().to_string();
+        assert!(error.contains(reason), "{error}");
+        assert_eq!(fs::read_dir(&store).unwrap().count(), 0);
+    }
+}
+
+#[test]
 fn transferred_bytes_count_against_the_closure_budget() {
     // FileSize no longer bounds a transfer, so the closure limit counts
     // the bytes actually read, and an object over the NAR limit is never
     // transferred, whoever made it.
+    let cache = || Cache::new(&tree("bin", "bin"), &tree("bin", "bin"));
+    for cache in [cache(), cache().without_file_fields()] {
+        transferred_bytes_count(&cache);
+    }
+}
+
+fn transferred_bytes_count(cache: &Cache) {
     let temp = tempfile::tempdir().unwrap();
     let store = temp.path();
-    let cache = Cache::new(&tree("bin", "bin"), &tree("bin", "bin"));
     let object = cache
         .client
         .resolve(ROOT, |key| Ok(cache.fetch(key)))
@@ -1579,6 +1624,12 @@ fn verbatim_roots_share_the_path_limit_before_fetching() {
             panic!("excessive roots should fail before fetching")
         });
     assert!(matches!(result, Err(Error::Limit)));
+}
+
+#[cfg(target_os = "linux")]
+thread_local! {
+    /// What [batched_sync] says on this thread, in place of the filesystem.
+    pub(super) static BATCHED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
