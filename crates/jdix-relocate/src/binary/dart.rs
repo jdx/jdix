@@ -90,11 +90,11 @@ fn is_source(text: &[u8]) -> bool {
     };
     let mut parts = name.split(|b| *b == b'/');
     let package = parts.next().and_then(|name| name.strip_prefix(b"-pub-"));
-    let parts: Vec<_> = parts.collect();
+    let file = parts.next_back();
     hash.iter().all(|b| paths::NIX32.contains(b))
         && package.is_some_and(plain)
-        && parts.iter().all(|part| plain(part))
-        && (parts.last()).is_some_and(|file| file.len() > 5 && file.ends_with(b".dart"))
+        && parts.all(plain)
+        && file.is_some_and(|file| plain(file) && file.len() > 5 && file.ends_with(b".dart"))
 }
 
 /// The string of the heap that starts at `start`, if there is one.
