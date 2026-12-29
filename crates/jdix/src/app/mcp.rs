@@ -255,6 +255,8 @@ impl<W: Write> Server<'_, W> {
                     .events
                     .recv()
                     .map_err(|_| RecvTimeoutError::Disconnected),
+                // It would still return what the client keeps sending.
+                Some(at) if at <= Instant::now() => Err(RecvTimeoutError::Timeout),
                 Some(at) => {
                     (self.events).recv_timeout(at.saturating_duration_since(Instant::now()))
                 }
@@ -776,6 +778,58 @@ mod tests {
             cancel(1);
             line(json!({"id": 8, "method": "ping"}));
         }
+    }
+
+    /// A client that sends another request for each answer.
+    struct Busy(Sender<Event>, Instant);
+
+    impl Write for Busy {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            // Otherwise a failure would never end.
+            if self.1.elapsed() < 5 * GRACE {
+                let ping = json!({"id": 2, "method": "ping"}).to_string();
+                self.0.send(Event::Line(Ok(ping))).unwrap();
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_busy_client_does_not_keep_a_cancelled_command() {
+        let ctx = test_ctx();
+        let (sender, events) = channel();
+        let started = Instant::now();
+        let mut server = Server {
+            ctx: &ctx,
+            writer: Busy(sender.clone(), started),
+            events,
+            sender: sender.clone(),
+            waiting: VecDeque::new(),
+            ended: false,
+            started: 0,
+        };
+        let child = Command::new("/bin/sh")
+            .args(["-c", "trap '' TERM; echo; while :; do sleep 1; done"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .process_group(0)
+            .spawn();
+        let mut child = child.unwrap();
+        // It ignores the signal from here on.
+        let stdout = child.stdout.as_mut().unwrap();
+        stdout.read_exact(&mut [0]).unwrap();
+        let cancel = json!({"method": "notifications/cancelled", "params": {"requestId": 1}});
+        sender.send(Event::Line(Ok(cancel.to_string()))).unwrap();
+        server.writer.flush().unwrap();
+        assert!(server.output(child, &json!(1)).unwrap().is_none());
+        assert!(started.elapsed() < 4 * GRACE);
+        // The last request still gets its answer.
+        assert!(server.next().unwrap().unwrap().contains("ping"));
     }
 
     #[test]
