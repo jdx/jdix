@@ -654,6 +654,46 @@ fn builds_that_need_or_make_the_same_path_wait_for_each_other() {
     }
 }
 
+/// Two caches can have different contents for a path. Builds that wait to replace such an
+/// input run side by side once one of them has, as it is the right one for both.
+#[test]
+fn builds_that_wait_to_replace_the_same_input_run_side_by_side() {
+    let _serial = serial();
+    let world = World::new();
+    let [first, second, third] = [path('1', "first"), path('2', "second"), path('3', "third")];
+    let input = |text: &str| {
+        [world.object(&path('4', "input"), |at| {
+            fs::create_dir(at).unwrap();
+            fs::write(at.join("data"), text).unwrap();
+        })]
+    };
+    let (old, mut new) = (input("old\n"), input("new\n"));
+    // That of [object] only depends on the path.
+    new[0].nar_hash = object(&second, PathBuf::new(), &[]).nar_hash;
+    let script = format!(r#"{WAIT}read -r line < "$in0/data"; printf "$line" > "$out""#);
+    std::thread::scope(|scope| {
+        let running = scope.spawn(|| world.build(&first, &script, &old));
+        wait_until(|| ready(&first));
+        let others = [&second, &third].map(|out| {
+            let (world, script, new) = (&world, &script, &new);
+            scope.spawn(move || world.build(out, script, new))
+        });
+        // Both have seen by then that the input is not theirs.
+        std::thread::sleep(Duration::from_secs(1));
+        assert!(!ready(&second) && !ready(&third));
+        go(&first);
+        assert_eq!(running.join().unwrap().unwrap(), "old");
+        // Neither ends before the other has started.
+        wait_until(|| ready(&second) && ready(&third));
+        go(&second);
+        go(&third);
+        for other in others {
+            assert_eq!(other.join().unwrap().unwrap(), "new");
+        }
+    });
+    world.assert_idle();
+}
+
 /// All for builds whose inputs can't be added to the shared directory.
 #[test]
 fn builds_that_fail_to_share_run_alone_and_list_only_what_is_theirs() {
