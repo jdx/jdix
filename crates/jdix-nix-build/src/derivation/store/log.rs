@@ -4,42 +4,89 @@
 //! caller's stderr, see [crate::relay]. With one, both of its streams go through
 //! another pipe and each line becomes an [Event::Log](jdix_core::progress::Event::Log)
 //! of a `building <name>` task, which the host shows or keeps as it
-//! chooses. macOS builds read their own pipe and report through
+//! chooses. A line over [MAX_LINE_BYTES] goes out in pieces. macOS builds read their own pipe and report through
 //! [jdix_core::progress::Logger] the same way.
+use jdix_core::progress::{LinePart, Logger};
 #[cfg(target_os = "linux")]
 pub(super) use linux::Capture;
 #[cfg(not(target_os = "macos"))]
 pub(super) use linux::run;
 
-/// Maximum bytes kept for a single builder output line without a newline,
-/// bounding memory when a builder emits binary data or `\r`-only progress.
+/// How much of a line without a newline is kept before it is reported, bounding
+/// memory when a builder emits binary data or `\r`-only progress. A character
+/// that begins within it is kept whole, with up to 3 bytes more.
 pub(super) const MAX_LINE_BYTES: usize = 64 << 10;
 
-/// Accumulates bytes into `\n`-delimited lines, truncating any line longer
-/// than [MAX_LINE_BYTES] until the next newline.
+/// Splits a builder's output into lines, and a line longer than
+/// [MAX_LINE_BYTES] into pieces.
 #[derive(Default)]
 pub(super) struct LineBuffer {
     bytes: Vec<u8>,
+    /// Whether pieces of the current line are already reported.
+    started: bool,
 }
 
 impl LineBuffer {
-    pub(super) fn push(&mut self, bytes: &[u8], mut emit: impl FnMut(String)) {
+    pub(super) fn push(&mut self, bytes: &[u8], logger: &Logger) {
         for &byte in bytes {
             if byte == b'\n' {
-                emit(String::from_utf8_lossy(&self.bytes).into_owned());
-                self.bytes.clear();
-            } else if self.bytes.len() < MAX_LINE_BYTES {
-                self.bytes.push(byte);
+                self.end(logger);
+                continue;
             }
+            if self.bytes.len() >= MAX_LINE_BYTES {
+                if continues_character(&self.bytes, byte) {
+                    // Without this, the buffer would double.
+                    self.bytes.reserve_exact(1);
+                } else {
+                    // The line goes on, so its last piece is never empty.
+                    let part = match self.started {
+                        false => LinePart::Start,
+                        true => LinePart::Middle,
+                    };
+                    logger.log_piece(part, &String::from_utf8_lossy(&self.bytes));
+                    self.bytes.clear();
+                    self.started = true;
+                }
+            }
+            self.bytes.push(byte);
         }
     }
 
-    pub(super) fn finish(&mut self, mut emit: impl FnMut(String)) {
+    /// Report what is left once the output has ended.
+    pub(super) fn finish(&mut self, logger: &Logger) {
         if !self.bytes.is_empty() {
-            emit(String::from_utf8_lossy(&self.bytes).into_owned());
-            self.bytes.clear();
+            self.end(logger);
         }
     }
+
+    fn end(&mut self, logger: &Logger) {
+        let text = String::from_utf8_lossy(&self.bytes);
+        match self.started {
+            false => logger.log(text),
+            true => logger.log_piece(LinePart::End, &text),
+        }
+        self.bytes.clear();
+        self.started = false;
+    }
+}
+
+/// Whether `bytes` end with the beginning of a UTF-8 character that `next`
+/// goes on with.
+fn continues_character(bytes: &[u8], next: u8) -> bool {
+    (1..=3).any(|len| {
+        let Some(start) = bytes.len().checked_sub(len) else {
+            return false;
+        };
+        let mut end = [0; 4];
+        end[..len].copy_from_slice(&bytes[start..]);
+        end[len] = next;
+        // No error length means that only more bytes are missing.
+        let begins = |text: &[u8]| {
+            std::str::from_utf8(text)
+                .is_err_and(|error| error.valid_up_to() == 0 && error.error_len().is_none())
+        };
+        begins(&end[..len]) && (begins(&end[..=len]) || std::str::from_utf8(&end[..=len]).is_ok())
+    })
 }
 
 /// The name a build is shown by: its first output's store name without the
@@ -169,13 +216,13 @@ mod linux {
                 }
                 wait_readable(&self.reader, left.min(POLL));
             }
-            self.line.finish(|text| self.task.log(text));
+            self.line.finish(&self.task.logger());
             Ok(())
         }
 
         fn flush_pending(&mut self) {
             if !self.pending.is_empty() {
-                self.line.push(&self.pending, |text| self.task.log(text));
+                self.line.push(&self.pending, &self.task.logger());
                 self.pending.clear();
             }
         }
@@ -229,7 +276,7 @@ mod linux {
                 Err(e) => return Err(e),
             }
         }
-        line.push(&pending, |text| task.log(text));
+        line.push(&pending, &task.logger());
         Ok(eof)
     }
 
@@ -243,8 +290,10 @@ mod linux {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
+    use jdix_core::progress::{Event, LogPiece, Recorder, Sink, Task, scoped};
+    use std::sync::{Arc, Mutex};
 
     #[test]
     fn names_drop_the_hash() {
@@ -254,26 +303,191 @@ mod tests {
         assert_eq!(display_name(std::iter::empty()), "");
     }
 
-    #[test]
-    fn overlong_lines_are_bounded() {
-        let mut buffer = LineBuffer::default();
-        let mut lines = Vec::new();
-        let chunk = vec![b'a'; 32 << 10];
-        for _ in 0..8 {
-            buffer.push(&chunk, |line| lines.push(line));
+    // What a sink gets, by task. `None` is a whole line.
+    #[derive(Default)]
+    pub(crate) struct Pieces(Mutex<Vec<(Option<LinePart>, String)>>);
+
+    impl Sink for Pieces {
+        fn event(&self, event: &Event) {
+            match event {
+                Event::Log { line, .. } => self.0.lock().unwrap().push((None, line.clone())),
+                // Shows whether the end of a line came before the task's.
+                Event::Finish { outcome, .. } => {
+                    self.0.lock().unwrap().push((None, format!("{outcome:?}")));
+                }
+                _ => {}
+            }
         }
-        assert!(lines.is_empty());
-        buffer.push(b"\ntail", |line| lines.push(line));
-        buffer.finish(|line| lines.push(line));
+
+        fn log_piece(&self, piece: &LogPiece<'_>) {
+            let piece = (Some(piece.part), piece.text.to_owned());
+            self.0.lock().unwrap().push(piece);
+        }
+    }
+
+    impl Pieces {
+        /// What `f` reports, without the task's end.
+        pub(crate) fn of(f: impl FnOnce(&Logger)) -> Vec<(Option<LinePart>, String)> {
+            let mut pieces = Self::record(|| {
+                let task = Task::start("building x");
+                f(&task.logger());
+                task.finish();
+            });
+            assert_eq!(pieces.pop(), Some((None, "Done".to_owned())));
+            pieces
+        }
+
+        /// What `f` reports, with the end of each task.
+        pub(crate) fn record(f: impl FnOnce()) -> Vec<(Option<LinePart>, String)> {
+            let sink = Arc::new(Self::default());
+            scoped(sink.clone(), f);
+            sink.so_far()
+        }
+
+        pub(crate) fn so_far(&self) -> Vec<(Option<LinePart>, String)> {
+            self.0.lock().unwrap().clone()
+        }
+    }
+
+    // Report `output` in reads of `size` bytes, and check what holds for every
+    // output: the same lines, the memory limit and the order of the parts.
+    fn reported(output: &[u8], size: usize) -> Vec<(Option<LinePart>, String)> {
+        let pieces = Pieces::of(|logger| {
+            let mut buffer = LineBuffer::default();
+            for read in output.chunks(size) {
+                buffer.push(read, logger);
+                assert!(buffer.bytes.capacity() <= MAX_LINE_BYTES + 3);
+            }
+            buffer.finish(logger);
+        });
+        let mut lines = vec![String::new()];
+        let mut last = None;
+        for (part, text) in &pieces {
+            let open = matches!(last, Some(LinePart::Start | LinePart::Middle));
+            assert_eq!(
+                open,
+                matches!(part, Some(LinePart::Middle | LinePart::End)),
+                "{part:?} after {last:?}"
+            );
+            if matches!(part, Some(LinePart::Start | LinePart::Middle)) {
+                assert!(text.len() >= MAX_LINE_BYTES);
+            }
+            assert!(!text.is_empty() || part.is_none());
+            lines.last_mut().unwrap().push_str(text);
+            if matches!(part, None | Some(LinePart::End)) {
+                lines.push(String::new());
+            }
+            last = *part;
+        }
+        assert_eq!(lines.pop().as_deref(), Some(""), "a line has no end");
+        let text = String::from_utf8_lossy(output);
+        let expected: Vec<_> = text.lines().collect();
+        assert!(lines == expected, "the lines differ");
+        pieces
+    }
+
+    #[test]
+    fn long_lines_are_reported_in_pieces() {
+        use LinePart::{End, Middle, Start};
+        const MAX: usize = MAX_LINE_BYTES;
+        let line = |len: usize| {
+            let digits = b"0123456789abcdef".iter().copied();
+            digits.cycle().take(len).collect::<Vec<u8>>()
+        };
+        for (len, expected) in [
+            (0, vec![(None, 0)]),
+            (MAX - 1, vec![(None, MAX - 1)]),
+            // Not cut, so not in pieces.
+            (MAX, vec![(None, MAX)]),
+            (MAX + 1, vec![(Some(Start), MAX), (Some(End), 1)]),
+            (2 * MAX, vec![(Some(Start), MAX), (Some(End), MAX)]),
+            (
+                200 << 10,
+                vec![
+                    (Some(Start), MAX),
+                    (Some(Middle), MAX),
+                    (Some(Middle), MAX),
+                    (Some(End), 8 << 10),
+                ],
+            ),
+        ] {
+            for size in [1, 7, 8192] {
+                let lengths = |pieces: &[(Option<LinePart>, String)]| {
+                    let lengths = pieces.iter().map(|(part, text)| (*part, text.len()));
+                    lengths.collect::<Vec<_>>()
+                };
+                let mut output = line(len);
+                if len > 0 {
+                    assert_eq!(lengths(&reported(&output, size)), expected);
+                }
+                output.extend_from_slice(b"\ntail");
+                let mut expected = expected.clone();
+                expected.push((None, 4));
+                assert_eq!(lengths(&reported(&output, size)), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn pieces_split_no_character() {
+        let characters: [&[u8]; 9] = [
+            "é".as_bytes(),
+            "€".as_bytes(),
+            "🦀".as_bytes(),
+            // Not UTF-8: no beginning, only a beginning, one that something
+            // else follows, too large, half of a UTF-16 pair and no byte of it.
+            b"\x80\x80\x80\x80",
+            b"\xf0\x9f\xa6",
+            b"\xf0\x9f\xc3\xa9",
+            b"\xf4\x90\x80\x80",
+            b"\xed\xa0\x80",
+            b"\xff\xfe",
+        ];
+        for character in characters {
+            for before in 0..5 {
+                let mut output = vec![b'a'; MAX_LINE_BYTES - before];
+                output.extend_from_slice(character);
+                output.extend_from_slice(b"rest");
+                for size in [1, 7, 8192] {
+                    let pieces = reported(&output, size);
+                    // Valid text gets no replacement character.
+                    let valid = std::str::from_utf8(character).is_ok();
+                    let replaced = pieces.iter().any(|(_, text)| text.contains('\u{fffd}'));
+                    assert_eq!(valid, !replaced);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_host_that_ignores_pieces_gets_the_beginning_of_a_long_line() {
+        let ((), events) = Recorder::record(|| {
+            let task = Task::start("building x");
+            let mut buffer = LineBuffer::default();
+            // The limit is within the last character of the first piece.
+            let line = format!("a{}\nnext\n", "€".repeat(50_000));
+            buffer.push(line.as_bytes(), &task.logger());
+            task.finish();
+        });
+        let lines: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                Event::Log { line, .. } => Some(line.as_str()),
+                _ => None,
+            })
+            .collect();
         assert_eq!(lines.len(), 2);
-        assert_eq!(lines[0].len(), MAX_LINE_BYTES);
-        assert_eq!(lines[1], "tail");
+        // mise takes a line of this length for a cut one.
+        assert!(lines[0].len() >= MAX_LINE_BYTES);
+        assert!(lines[0].ends_with('€'));
+        assert_eq!(lines[1], "next");
     }
 }
 
 #[cfg(all(test, not(target_os = "macos")))]
 mod linux_tests {
-    use super::linux::run;
+    use super::linux::{Capture, run};
+    use super::{LinePart, MAX_LINE_BYTES, tests::Pieces};
     use jdix_core::progress::{Event, Outcome, Recorder, outcomes};
     use std::process::Command;
     use std::time::{Duration, Instant};
@@ -344,6 +558,56 @@ mod linux_tests {
             outcomes(&events),
             [("building x".to_owned(), Outcome::Failed)]
         );
+    }
+
+    // Prints 100,000 bytes and no newline.
+    const LONG: &str = "head -c 100000 /dev/zero | tr '\\0' a";
+
+    fn lengths(pieces: &[(Option<LinePart>, String)]) -> Vec<(Option<LinePart>, usize)> {
+        let lengths = pieces.iter().map(|(part, text)| (*part, text.len()));
+        lengths.collect()
+    }
+
+    #[test]
+    fn a_long_line_ends_with_the_builder() {
+        let long = [
+            (Some(LinePart::Start), MAX_LINE_BYTES),
+            (Some(LinePart::End), 100_000 - MAX_LINE_BYTES),
+        ];
+        // The end of the output, an error and a signal, as after Ctrl-C.
+        for (end, success, outcome) in [
+            ("", true, "Done"),
+            ("; exit 3", false, "Failed"),
+            ("; kill -KILL $$", false, "Failed"),
+        ] {
+            let mut pieces = Pieces::record(|| {
+                let status = run(sh(&format!("{LONG}{end}")), "x").unwrap();
+                assert_eq!(status.success(), success);
+            });
+            assert_eq!(pieces.pop(), Some((None, outcome.to_owned())), "{end}");
+            assert_eq!(lengths(&pieces), long, "{end}");
+        }
+    }
+
+    #[test]
+    fn a_long_line_without_an_end_is_over_when_its_task_is() {
+        // As when reading the output fails: what is buffered is dropped.
+        let mut pieces = Pieces::record(|| {
+            let mut command = sh(&format!("{LONG}; sleep 30"));
+            let mut capture = Capture::attach(&mut command, "x").unwrap().unwrap();
+            let mut child = command.spawn().unwrap();
+            drop(command);
+            let pid = rustix::process::Pid::from_child(&child);
+            std::thread::scope(|scope| {
+                scope.spawn(move || {
+                    std::thread::sleep(Duration::from_secs(1));
+                    rustix::process::kill_process(pid, rustix::process::Signal::KILL).unwrap();
+                });
+                assert!(!capture.wait_running(&mut child).unwrap().success());
+            });
+        });
+        assert_eq!(pieces.pop(), Some((None, "Failed".to_owned())));
+        assert_eq!(lengths(&pieces), [(Some(LinePart::Start), MAX_LINE_BYTES)]);
     }
 
     #[test]

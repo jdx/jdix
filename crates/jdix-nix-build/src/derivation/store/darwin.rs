@@ -1383,9 +1383,9 @@ fn report(log: io::PipeReader, stop: &AtomicBool, logger: &progress::Logger) {
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(_) => break,
         };
-        line.push(&buffer[..read], |text| logger.log(text));
+        line.push(&buffer[..read], logger);
     }
-    line.finish(|text| logger.log(text));
+    line.finish(logger);
 }
 
 /// Wait until `fd` is ready for `events`, checking `stop` every 100 ms.
