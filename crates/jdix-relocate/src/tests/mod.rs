@@ -11,6 +11,7 @@ mod clone;
 mod compact;
 mod context;
 mod dangling;
+mod dart;
 mod deep;
 mod elf32;
 #[cfg(any(target_os = "linux", target_os = "macos"))]

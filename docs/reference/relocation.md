@@ -41,6 +41,7 @@ If `jdix doctor` reports a long prefix, check the [path budget](#prefix-length-n
 | **Compiled OCaml files** | Typed trees, interfaces, native and bytecode libraries, and bytecode programs. |
 | **Compiled Erlang & Elixir (`.beam`)** | Rewritten in uncompressed chunks (see [Erlang & Elixir caveats](#erlang-and-elixir-modules)). |
 | **TeX / Metafont dumps** | File names in uncompressed dumps (`tex.fmt`, `mf.base`). |
+| **Dart snapshots** | Kept as they are, with the addresses of the source files they were made from (see [Dart snapshots](#dart-snapshots)). |
 | **ConTeXt & Fontconfig caches** | Rehashed for the private store paths (see below). |
 
 Unchanged files are deduplicated via reflinks (`FICLONE` / `clonefile`) or hard links from the private store.
@@ -115,6 +116,15 @@ Compilers sometimes emit a path string as overlapping 16-byte constants.
 - Store paths in records that are compressed with bzip2 or xz stay unchanged **without an error**, and so do those in an `.rdb` file over 512 MiB. R packages use them for large data sets.
 - An `.rdb` file is only read with an `.rdx` file of the same name beside it. If it is a link to a file with another extension, or to one without an `.rdx` beside it, compressed store paths in that file stay unchanged **without an error**.
 - Checking an existing installation compares the contents of the changed records, not their compressed bytes, as these can differ between versions of `jdix`.
+
+### Dart snapshots
+
+A snapshot of Dart's VM, such as Flutter's `flutter_tools.snapshot`, has the address of every source file it was made from: `file:///nix/store/<hash>-pub-<name>/<path>.dart`. `jdix` leaves these addresses and the file as they are. This is an exception to the rule that a visible store path is either rewritten or refused:
+
+- **Why they can stay:** they are only names. Dart shows them in its debugger and finds libraries by them. In tests with Flutter 3.29 and 3.50 on Linux, no command opened a file through such an address.
+- **Why they aren't rewritten:** Dart's table of symbols is in the order of the hashes of its strings, and the rest of the file refers to them by their place in it.
+- **What you can notice:** the debugger shows paths that don't exist on a computer without `/nix/store`. On one with Nix, such a path can lead to the original source file. It never leads into the private store.
+- **Refused:** any other store path in a snapshot, such as another scheme, a package whose name doesn't start with `pub-`, a file that doesn't end in `.dart`, or an address in another place than a whole string or the snapshot's list of source files. So is a kernel file (`.dill`) with store paths. Flutter 3.29 is refused because it has addresses in `dart-sdk-_macros`.
 
 ### Java's `jlink` and `jpackage`
 

@@ -5,6 +5,7 @@ mod beam;
 mod bitcode;
 mod certificates;
 mod constants;
+mod dart;
 pub(crate) mod fontconfig;
 mod go;
 mod info;
@@ -255,6 +256,10 @@ fn relocate(bytes: &mut [u8], paths: &Paths, report: &mut Report) -> io::Result<
         return Ok(Rewritten::changed(changed));
     }
     if paths::next_reference(bytes, 0).is_none() {
+        return Ok(Rewritten::UNCHANGED);
+    }
+    if dart::is_snapshot(bytes) {
+        dart::check(bytes)?;
         return Ok(Rewritten::UNCHANGED);
     }
     if fontconfig::is_cache(bytes) {
