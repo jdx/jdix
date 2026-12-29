@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.10.0](https://github.com/jdx/jdix/compare/jdix-store-v1.9.0...jdix-store-v1.10.0) - 2026-12-29
+
+### Added
+
+- *(store)* support verbatim Registry installs on SystemStore and add GC filesystem probe ([#1234](https://github.com/jdx/jdix/pull/1234))
+
+### Other
+
+- *(store)* say that direct reads of a NAR file are not checked ([#1218](https://github.com/jdx/jdix/pull/1218))
+- *(store)* hash and index a large source while it is written ([#1216](https://github.com/jdx/jdix/pull/1216))
+
 ## [1.9.0](https://github.com/jdx/jdix/compare/jdix-store-v1.8.1...jdix-store-v1.9.0) - 2026-12-28
 
 ### Added
