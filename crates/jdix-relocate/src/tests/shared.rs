@@ -1,6 +1,6 @@
 use super::existing::supports_reuse;
 use super::*;
-use crate::{SharedObject, SharedObjects, remove_tree};
+use crate::{SharedObject, SharedObjects, refused_trees, relocate_trees, remove_tree};
 use std::collections::BTreeSet;
 
 const APP: &str = "/nix/store/11111111111111111111111111111111-app";
@@ -866,4 +866,30 @@ fn only_an_undamaged_old_start_script_is_no_failed_check() {
     // Somebody changed it since it was recorded, also if it looks right.
     write(&old);
     assert_eq!(checked(), (different, true));
+}
+
+/// What a relocation into the same prefix refuses, and nothing else, without writing.
+#[test]
+fn finds_what_a_relocation_would_refuse() {
+    let root = Root::new();
+    if !supports_reuse(&root.at("share")) {
+        return;
+    }
+    let trees = || [APP, TOOL, LIB].map(|path| (object(path), root.tree(path)));
+    let prefix = root.private("p");
+    let refused = || refused_trees(&trees(), &prefix).unwrap();
+    assert!(refused().is_empty());
+    let rom = root.tree(TOOL).join("rom");
+    fs::write(
+        &rom,
+        [b"\x01\x00\xff", LIB.as_bytes(), b"\x00\xff"].concat(),
+    )
+    .unwrap();
+    fs::write(root.tree(LIB).join("rom"), b"\x01\x00\xff").unwrap();
+    let found = refused();
+    assert_eq!(found.keys().collect::<Vec<_>>(), [TOOL]);
+    assert_eq!(fs::read_dir(&prefix).unwrap().count(), 0);
+    let error = relocate_trees(&trees(), &prefix, &prefix).unwrap_err();
+    assert_eq!(error.to_string(), found[TOOL].to_string());
+    assert_eq!(error.kind(), found[TOOL].kind());
 }
