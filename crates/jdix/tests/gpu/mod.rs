@@ -217,11 +217,19 @@ fn a_program_does_not_start_without_the_mesa_it_asked_for() {
     let run = |args: &[&str]| jdix(&fx, &dir, args).output().unwrap();
     let out = run(&["run", "--gpu"]);
     assert!(!stderr(&out).contains("--no-build"), "{}", stderr(&out));
+    assert!(stderr(&out).contains("or leave out --gpu"));
     refused(out, "none of your binary caches has '/nix/store/");
     refused(
         run(&["--offline", "run", "--gpu"]),
         "has not been downloaded yet",
     );
+
+    // The advice also works if the user's settings turn it on.
+    fs::create_dir_all(fx.config.join("jdix")).unwrap();
+    fs::write(fx.config.join("jdix/config.toml"), "gpu = true\n").unwrap();
+    refused(run(&["run"]), "or set JDIX_GPU=false and leave out --gpu");
+    let mut without = jdix(&fx, &dir, &["run"]);
+    assert_success(&without.env("JDIX_GPU", "false").output().unwrap());
 
     // An override replaces the nixpkgs that Mesa comes from.
     let fx = with_mesa();
@@ -611,7 +619,7 @@ fn an_input_of_nixpkgs_that_follows_one_of_the_project_must_be_what_it_declares(
         let log = stderr(&out);
         let says = "the project has 'nixpkgs/lib' follow 'mine'";
         assert!(log.contains(says), "{log}");
-        assert!(log.contains("can run without --gpu"), "{log}");
+        assert!(log.contains("without Mesa, leave out --gpu"), "{log}");
         // Not how to update the flake in the cache.
         assert!(!log.contains("run: jdix"), "{log}");
     }

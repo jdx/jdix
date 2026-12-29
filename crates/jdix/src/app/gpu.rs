@@ -371,17 +371,22 @@ fn mesa(ctx: &Context, dir: &Path, source: &Source) -> Result<(PathBuf, PathBuf)
             }
         }
     };
+    // It is on without the flag, too, if the user's settings say so.
+    let off = match ctx.config.gpu {
+        true => "set JDIX_GPU=false and leave out --gpu",
+        false => "leave out --gpu",
+    };
     let failed = |err: &dyn std::fmt::Display| {
         let mut text = err.to_string();
         if let Nixpkgs::Locked(_, outside) = &source.nixpkgs {
-            explain(&mut text, outside);
+            explain(&mut text, outside, off);
         }
         // Without where the flake that jdix wrote throws it.
         let missing = no_mesa(&session.system());
         if text.contains(&missing) {
             text = missing;
         }
-        not_cached(&mut text, session.settings.offline);
+        not_cached(&mut text, session.settings.offline, off);
         Error::msg(format!(
             "--gpu could not get Mesa from the program's nixpkgs: {text}"
         ))
@@ -410,7 +415,7 @@ fn mesa(ctx: &Context, dir: &Path, source: &Source) -> Result<(PathBuf, PathBuf)
 
 /// Say more about an input that the lock check refuses, and not how to lock the flake in
 /// jdix's cache again.
-fn explain(text: &mut String, outside: &[Outside]) {
+fn explain(text: &mut String, outside: &[Outside], off: &str) {
     const REFUSED: &str = " does not match its lock declaration";
     if !text.contains(REFUSED) {
         return;
@@ -427,12 +432,12 @@ fn explain(text: &mut String, outside: &[Outside]) {
             shown(target)
         ));
     }
-    text.push_str("\nThe program can run without --gpu");
+    text.push_str(&format!("\nTo run the program without Mesa, {off}"));
 }
 
 /// Say what to do if no cache has Mesa. The options that the usual error names have
 /// nothing to do with it.
-fn not_cached(text: &mut String, offline: bool) {
+fn not_cached(text: &mut String, offline: bool, off: &str) {
     let Some(rest) = text.strip_prefix("refusing to build '") else {
         return;
     };
@@ -442,13 +447,13 @@ fn not_cached(text: &mut String, offline: bool) {
     *text = if offline {
         format!(
             "'{derivation}' has not been downloaded yet. Run the command once with \
-             network access, or turn --gpu off"
+             network access, or {off}"
         )
     } else {
         format!(
             "none of your binary caches has '{derivation}', and --gpu never builds it, which \
              can take hours. Update the flake's nixpkgs to a revision that a cache has, or \
-             turn --gpu off"
+             {off}"
         )
     };
 }
