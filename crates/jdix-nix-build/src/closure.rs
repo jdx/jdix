@@ -137,6 +137,8 @@ pub(crate) struct LocalInputs<'a> {
     pub(crate) fixed_builders: FixedBuilders,
     /// What the receipt to replay lists as fetched. None is fetched again.
     pub(crate) recorded: &'a [FetchedOutput],
+    /// The answers of the binary cache in that receipt.
+    pub(crate) narinfos: Option<&'a BTreeMap<String, Option<String>>>,
     /// See [PlanOptions::with_signed_store].
     pub(crate) signed_store: Option<&'a Path>,
     /// See [PlanOptions::with_shared_inputs].
@@ -328,6 +330,7 @@ impl ClosurePlan {
                 max_jobs: options.max_jobs,
                 fixed_builders: options.fixed_builders,
                 recorded: &[],
+                narinfos: None,
                 signed_store: None,
                 shared_inputs: None,
                 present: false,
@@ -374,6 +377,7 @@ impl ClosurePlan {
             max_jobs,
             fixed_builders,
             recorded,
+            narinfos,
             signed_store,
             shared_inputs,
             present,
@@ -439,6 +443,7 @@ impl ClosurePlan {
                 FixedBuilders::Refuse => Known::Earlier,
                 _ => Known::All,
             },
+            narinfos,
         };
         let expected = pins::Expected::new(closure, output);
         let client = expected.client(closure, client);

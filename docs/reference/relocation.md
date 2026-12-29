@@ -120,6 +120,16 @@ Compilers sometimes emit a path string as overlapping 16-byte constants.
 
 - Programs made with `jlink` or `jpackage` from a relocated JDK need the original store path of the C library, so they don't start on a machine without it. The compressed `.jmod` files that these commands read stay unchanged.
 
+### CA certificates on macOS
+
+OpenSSL from nixpkgs looks for certificate authorities in `NIX_SSL_CERT_FILE`, `SSL_CERT_FILE`, `/etc/ssl/certs/ca-certificates.crt` and, last, in Nix's default profile. A Mac without Nix has neither file. Programs that use this OpenSSL, such as Git, curl, Wget and Python, would then refuse every HTTPS server.
+
+On macOS, jdix therefore replaces the last path in relocated programs and libraries with `/etc/ssl/cert.pem`, the file that comes with macOS. The variables and `/etc/ssl/certs/ca-certificates.crt` still come first. No variable is set, so other programs in the shell don't change.
+
+- **Certificates in the keychain:** This OpenSSL doesn't read the keychain. For a company's own certificate authority, set `NIX_SSL_CERT_FILE` to a PEM file that has it together with the public ones.
+- **Macs with Nix:** These programs no longer read the file in Nix's default profile by themselves. They still do where Nix's shell setup sets `NIX_SSL_CERT_FILE`.
+- **Not covered:** Programs that find certificates in another way, such as with GnuTLS, and a store at `/nix/store`, whose files jdix doesn't change. Set `NIX_SSL_CERT_FILE=/etc/ssl/cert.pem` for those that read it.
+
 ### Mach-O files on Linux
 
 Linux can't run or sign Mach-O files, but a project may have some in its sources.
@@ -133,6 +143,14 @@ A `.pyc` file that records its source's modification time and size, instead of a
 
 - If relocation copied the source, the copy has a newer modification time. Python then ignores the cache and compiles the module in memory each time it starts.
 - If the source is unchanged and still has the store's modification time, Python loads the relocated cache.
+
+### Racket's compiled files
+
+`racket` and `racket-minimal` from nixpkgs keep compiled files in `lib/racket/compiled`, below the full path of their sources in `/nix/store`. Racket would not find them after relocation, and would compile the modules in memory at every start.
+
+- `jdix` adds a relative link there, from the new path to the old one. Nothing else in the package is added or renamed.
+- Everything in the copied package gets the modification time that it has in a Nix store, since Racket ignores a compiled file that is older than its source.
+- **Not covered:** a build on macOS that runs Racket. Its inputs keep the names that they have in the store, so Racket starts slowly there.
 
 ### Linked CPython caches
 

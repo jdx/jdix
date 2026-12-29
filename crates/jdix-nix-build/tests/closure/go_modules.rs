@@ -342,13 +342,14 @@ fn vendors_only_approved_modules_from_a_cached_source() {
     assert_eq!(report.fetched[0].nar_hash, node_nar_hash(&expected()));
 }
 
-/// The metadata has no hash of its own, so nothing is left of an output with
-/// other metadata than that of the pinned one.
-#[test]
-fn downloads_modules_with_the_metadata_that_is_pinned() {
-    const INFO_URL: &str = "https://proxy.golang.org/example.org/lib/@v/v1.2.3.info";
-    let info =
-        |day: u32| format!("{{\"Version\":\"v1.2.3\",\"Time\":\"2024-01-0{day}T00:00:00Z\"}}");
+const INFO_URL: &str = "https://proxy.golang.org/example.org/lib/@v/v1.2.3.info";
+
+fn info(day: u32) -> String {
+    format!("{{\"Version\":\"v1.2.3\",\"Time\":\"2024-01-0{day}T00:00:00Z\"}}")
+}
+
+/// Of what `proxyVendor` has, with the metadata of the first day.
+fn downloaded_hash() -> FixedHash {
     let text = |url: &str| -> Vec<u8> { get(url, LIB).unwrap().into_inner() };
     let zip = text(ZIP_URL);
     let hash = h1(&[
@@ -375,7 +376,14 @@ fn downloads_modules_with_the_metadata_that_is_pinned() {
     let mut nar = Vec::new();
     token(&mut nar, b"nix-archive-1");
     encode(&mut nar, &expected);
-    let hash = FixedHash::Nar(Sha256::digest(&nar).into());
+    FixedHash::Nar(Sha256::digest(&nar).into())
+}
+
+/// The metadata has no hash of its own, so nothing is left of an output with
+/// other metadata than that of the pinned one.
+#[test]
+fn downloads_modules_with_the_metadata_that_is_pinned() {
+    let hash = downloaded_hash();
     let (out, drv) = proxy_modules(&hash);
     let run = |day: u32, proxy: &PublicGoProxy| {
         let mut closure = siblings(drv.clone(), drv.clone());
@@ -494,4 +502,206 @@ fn a_mismatch_names_the_hooks_that_did_not_run() {
             "{error}"
         );
     }
+}
+
+const PATCH: &str = "/nix/store/77777777777777777777777777777777-lib.patch";
+
+/// `drv` with the patch `text` as well, and the cache that has it.
+pub(super) fn patched(mut drv: Value, source: Node, text: &str) -> (FlakeClosure, FakeCache) {
+    drv["env"]["patches"] = json!(PATCH);
+    let sources = drv["inputs"]["srcs"].as_array_mut().unwrap();
+    sources.push(json!(base(PATCH)));
+    let out = drv["env"]["out"].as_str().unwrap().to_owned();
+    let mut closure = siblings(drv.clone(), drv);
+    for name in [SRC_DRV, SRC2_DRV] {
+        let entry = closure.derivations.get_mut(name).unwrap();
+        entry.outputs.insert("out".into(), out.clone());
+    }
+    closure.drv_path = SRC_DRV.into();
+    closure.sources.insert(PATCH.into());
+    let mut cache = FakeCache::new();
+    populate(&mut cache, b"", &[BUSYBOX, BUILDER, STDENV]);
+    cache.add(GO_SRC, source, &[]);
+    cache.add(PATCH, file(text), &[]);
+    (closure, cache)
+}
+
+/// Without the module in `go.mod` and `go.sum`, and the patch that adds it.
+pub(super) fn without_lib(lib: &str) -> (Node, String) {
+    let Node::Dir(mut files) = source(lib) else {
+        unreachable!()
+    };
+    let Node::File(sums, _) = &files[1].1 else {
+        unreachable!()
+    };
+    let sums = String::from_utf8(sums.clone()).unwrap();
+    let mut lines = sums.lines();
+    let patch = format!(
+        "--- a/go.mod
++++ b/go.mod
+@@ -1,3 +1,5 @@
+ module example.org/app
+ 
+ go 1.24
++
++require example.org/lib v1.2.3
+--- /dev/null
++++ b/go.sum
+@@ -0,0 +1,2 @@
++{}
++{}
+",
+        lines.next().unwrap(),
+        lines.next().unwrap()
+    );
+    files.remove(1);
+    files[0].1 = file("module example.org/app\n\ngo 1.24\n");
+    (Node::Dir(files), patch)
+}
+
+/// The patched files decide what is downloaded, and it is held to them.
+#[test]
+fn vendors_what_the_patched_files_list() {
+    let (source, patch) = without_lib(LIB);
+    let (closure, cache) = patched(modules(GO_SRC), source, &patch);
+    let run = |served: &'static str, policy: &PublicGoProxy| {
+        let dirs = Dirs::new();
+        let mut urls = Vec::new();
+        let result = plan(&dirs, &closure, &cache, policy)
+            .unwrap()
+            .execute_trusted(
+                &mut BuildCache::default(),
+                |url| {
+                    urls.push(url.to_owned());
+                    get(url, served)
+                },
+                &dirs.prefix,
+                &dirs.prefix,
+            )
+            .map_err(|error| error.to_string());
+        // Nor is anything left of the patched copy of the source.
+        let copies = walk_names(&dirs.builds);
+        assert!(!copies.contains("main.go"), "{copies:?}");
+        (
+            result.map(|report| report.fetched[0].nar_hash.clone()),
+            urls,
+        )
+    };
+    let (hash, urls) = run(LIB, &approved());
+    assert_eq!(hash.unwrap(), node_nar_hash(&expected()));
+    assert_eq!(urls, [MOD_URL, ZIP_URL]);
+
+    let (error, _) = run("package lib // other\n", &approved());
+    let error = error.unwrap_err();
+    assert!(
+        error.contains("does not match its hash in go.sum"),
+        "{error}"
+    );
+
+    let other = PublicGoProxy::new([("example.org/other", "v1.0.0")]).unwrap();
+    let (error, urls) = run(LIB, &other);
+    let error = error.unwrap_err();
+    assert!(
+        error.contains("requires host approval to get example.org/lib@v1.2.3"),
+        "{error}"
+    );
+    assert!(urls.is_empty());
+}
+
+fn walk_names(dir: &std::path::Path) -> std::collections::BTreeSet<String> {
+    let mut names = std::collections::BTreeSet::new();
+    let mut dirs = vec![dir.to_owned()];
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            names.insert(entry.file_name().into_string().unwrap());
+            if entry.file_type().unwrap().is_dir() {
+                dirs.push(entry.path());
+            }
+        }
+    }
+    names
+}
+
+/// jdix 1.9 did not read the patches, so its receipts do not say whether the binary
+/// cache has them. What it built stays usable without a network.
+#[test]
+fn receipts_from_before_patches_were_read_still_restore() {
+    use jdix_nix_build::{LocalBuildReceipt, LocalFlake, PlanOptions};
+    // A patch without a meaning for the modules, as it built nothing else.
+    let text =
+        "--- a/main.go\n+++ b/main.go\n@@ -4,2 +4,2 @@\n \n-func main() {}\n+func main() { }\n";
+    let (closure, cache) = patched(modules(GO_SRC), source(LIB), text);
+    let dirs = Dirs::new();
+    let flake = dirs.tmp.path().join("flake.nix");
+    std::fs::write(flake, "{ outputs = { self }: {}; }").unwrap();
+    let is_flake = |path: &std::path::Path| path == std::path::Path::new("flake.nix");
+    let root = LocalFlake::snapshot(dirs.tmp.path(), is_flake).unwrap();
+    let client = cache.client();
+    let policy = approved();
+    let options = || PlanOptions::new().with_public_go_proxy(&policy);
+    let plan = root.plan_recorded(
+        &closure,
+        "out",
+        &client,
+        dirs.build_dirs(),
+        options(),
+        |key| cache.fetch(key),
+    );
+    let (_, receipt) = plan
+        .unwrap()
+        .execute_trusted_with_downloads(|url| get(url, LIB), &dirs.prefix, &dirs.prefix)
+        .unwrap();
+    let path = dirs.tmp.path().join("receipt.json");
+    receipt.publish(&path).unwrap();
+    let written: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let key = "77777777777777777777777777777777.narinfo";
+    assert!(!written["inputs"]["narinfos"][key].is_null());
+    let mut old = written.clone();
+    let narinfos = old["inputs"]["narinfos"].as_object_mut().unwrap();
+    narinfos.remove(key).unwrap();
+    for (name, receipt) in [("new", written), ("old", old)] {
+        let bytes = serde_json::to_vec(&receipt).unwrap();
+        let path = dirs.tmp.path().join(name);
+        std::fs::write(&path, &bytes).unwrap();
+        let receipt = LocalBuildReceipt::open(&path, Sha256::digest(&bytes).into()).unwrap();
+        let restored = receipt.restore_package(
+            &root,
+            &closure,
+            "out",
+            &client,
+            dirs.build_dirs(),
+            options(),
+        );
+        if let Err(error) = restored {
+            panic!("{name}: {error}");
+        }
+    }
+}
+
+#[test]
+fn downloads_what_the_patched_files_list() {
+    let (source, patch) = without_lib(LIB);
+    let hash = downloaded_hash();
+    let (out, drv) = proxy_modules(&hash);
+    let (closure, cache) = patched(drv, source, &patch);
+    let dirs = Dirs::new();
+    let mut urls = Vec::new();
+    let report = plan(&dirs, &closure, &cache, &approved())
+        .unwrap()
+        .execute_trusted(
+            &mut BuildCache::default(),
+            |url| {
+                urls.push(url.to_owned());
+                if url == INFO_URL {
+                    return Ok(Cursor::new(info(1).into()));
+                }
+                get(url, LIB)
+            },
+            &dirs.prefix,
+            &dirs.prefix,
+        )
+        .unwrap();
+    assert_eq!(report.fetched[0].store_path, out);
+    assert_eq!(urls, [MOD_URL, ZIP_URL, INFO_URL]);
 }

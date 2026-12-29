@@ -10,6 +10,7 @@ use std::rc::Rc;
 use zip::{ZipWriter, write::SimpleFileOptions};
 
 mod download;
+mod patches;
 
 /// The files of every module, each after a line with its version and path.
 const MODULES: &str = r#"
@@ -390,6 +391,8 @@ impl Case {
                     name: String::new(),
                 },
                 dir: String::new(),
+                patches: Vec::new(),
+                patch_dir: String::new(),
                 delete_vendor: false,
                 ignore_workspace: false,
                 go: Some(minor),
@@ -1302,7 +1305,11 @@ runHook postConfigure
         env: &env,
         structured: None,
     };
-    let inputs = BTreeSet::from([Input::Source(SRC["/nix/store/".len()..].into())]);
+    let patches = env.get("patches").map(String::as_str).unwrap_or_default();
+    let inputs = std::iter::once(SRC)
+        .chain(patches.split_whitespace())
+        .map(|path| Input::Source(path["/nix/store/".len()..].into()))
+        .collect();
     parse(&attrs, Method::Nar, &inputs, &BTreeMap::new())
 }
 
