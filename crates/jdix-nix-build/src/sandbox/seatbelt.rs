@@ -127,8 +127,10 @@ const HIDDEN: [&str; 4] = [
 ];
 
 /// Whether `directory` is one where [BASE] hides the names of objects: `/private/tmp/ujdix`.
-/// Tests have others, with any four characters after the `u`, which is in no hash of a
-/// store path. So this is never the store directory that a build has for itself.
+/// Tests have others, with any four characters after the `u`. No hash of a store path has a
+/// `u`, so this is not a directory named after one. The random name that a build gets
+/// if that directory can't be used may start with it. Then the names in there are
+/// hidden too, except for the build's own, see [Profile::allow_beside].
 fn shared_store(directory: &Path) -> bool {
     let name = directory.file_name().and_then(OsStr::to_str);
     directory.parent() == Some(Path::new("/private/tmp"))
