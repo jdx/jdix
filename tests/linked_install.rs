@@ -3,48 +3,16 @@
 //! while a prefix links it, and an edit through a prefix is repaired.
 #![cfg(target_os = "linux")]
 
-use ed25519_dalek::{Signer, SigningKey};
-use jdix_lib::nix::{Client, gc::Registry, install};
-use sha2::{Digest, Sha256};
+mod cache;
+
+use cache::{Cache, remove_prefix};
+use jdix_lib::nix::{gc::Registry, install};
 use std::fs;
-use std::io::{self, Cursor};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::Path;
 
 const ROOT: &str = "/nix/store/11111111111111111111111111111111-linked";
 const PLAIN: &[u8] = b"no store paths here";
-
-fn nix32(bytes: &[u8]) -> String {
-    const ALPHABET: &[u8] = b"0123456789abcdfghijklmnpqrsvwxyz";
-    let len = (bytes.len() * 8 - 1) / 5 + 1;
-    (0..len)
-        .rev()
-        .map(|n| {
-            let (i, j) = (n * 5 / 8, n * 5 % 8);
-            let high = bytes.get(i + 1).map_or(0, |b| (*b as u16) << (8 - j));
-            ALPHABET[(((bytes[i] as u16) >> j | high) & 0x1f) as usize] as char
-        })
-        .collect()
-}
-
-fn base64(bytes: &[u8]) -> String {
-    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::new();
-    for chunk in bytes.chunks(3) {
-        let n = chunk
-            .iter()
-            .enumerate()
-            .fold(0u32, |n, (i, b)| n | (*b as u32) << (16 - 8 * i));
-        for i in 0..4 {
-            out.push(if i <= chunk.len() {
-                ALPHABET[(n >> (18 - 6 * i) & 0x3f) as usize] as char
-            } else {
-                '='
-            });
-        }
-    }
-    out
-}
 
 fn nar() -> Vec<u8> {
     let mut bytes = Vec::new();
@@ -88,78 +56,6 @@ fn nar() -> Vec<u8> {
     bytes
 }
 
-struct Cache {
-    client: Client,
-    info: String,
-    nar: Vec<u8>,
-}
-
-impl Cache {
-    fn new() -> Self {
-        let signer = SigningKey::from_bytes(&[9; 32]);
-        let key = format!("test:{}", base64(signer.verifying_key().as_bytes()));
-        let nar = nar();
-        let hash = format!("sha256:{}", nix32(&Sha256::digest(&nar)));
-        let size = nar.len();
-        let signature = signer.sign(format!("1;{ROOT};{hash};{size};").as_bytes());
-        let info = format!(
-            "StorePath: {ROOT}\nReferences: \nNarHash: {hash}\nNarSize: {size}\n\
-             FileSize: {size}\nFileHash: {hash}\nCompression: none\n\
-             URL: nar/{}.nar\nSig: test:{}\n",
-            &hash[7..],
-            base64(&signature.to_bytes())
-        );
-        Self {
-            client: Client::new(&key).unwrap(),
-            info,
-            nar,
-        }
-    }
-
-    fn fetch(&self, key: &str) -> io::Result<Cursor<Vec<u8>>> {
-        Ok(Cursor::new(if key.starts_with("nar/") {
-            self.nar.clone()
-        } else {
-            self.info.clone().into_bytes()
-        }))
-    }
-
-    // As mise does: lease and prove the closure through the registry, then
-    // publish the prefix.
-    fn install(
-        &self,
-        registry: &Registry,
-        store: &Path,
-        prefix: &Path,
-    ) -> Result<jdix_lib::nix::Report, String> {
-        let _lease = registry
-            .install(&self.client, ROOT, |key| self.fetch(key))
-            .map_err(|e| e.to_string())?;
-        // A failed install leaves its reserved prefix empty for a retry.
-        if !prefix.exists() {
-            fs::DirBuilder::new()
-                .mode(0o700)
-                .create(prefix)
-                .map_err(|e| e.to_string())?;
-        }
-        install(&self.client, ROOT, store, prefix, |key| self.fetch(key)).map_err(|e| e.to_string())
-    }
-}
-
-// Restore owner access to directories only. Linked files are shared with
-// the store and keep their mode.
-fn remove_prefix(path: &Path) -> io::Result<()> {
-    if path.symlink_metadata()?.is_dir() {
-        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
-        for entry in fs::read_dir(path)? {
-            remove_prefix(&entry?.path())?;
-        }
-        fs::remove_dir(path)
-    } else {
-        fs::remove_file(path)
-    }
-}
-
 // Filesystems known to lack reflinks, where unchanged files must be linked.
 fn links_expected(path: &Path) -> bool {
     const EXT4: u64 = 0xEF53;
@@ -179,7 +75,7 @@ fn linked_prefixes_keep_their_object_and_damage_is_repaired()
     let store = parent.join("store");
     let registry = Registry::initialize(&store)?;
     registry.enable_links()?;
-    let cache = Cache::new();
+    let cache = Cache::new(ROOT, nar());
     let gc = |now| {
         registry
             .reclaim(&cache.client, now, 0, 10, || Ok(vec![]))
@@ -248,7 +144,7 @@ fn an_unusable_registry_falls_back_to_copies() -> Result<(), Box<dyn std::error:
     let store = parent.join("store");
     let registry = Registry::initialize(&store)?;
     registry.enable_links()?;
-    let cache = Cache::new();
+    let cache = Cache::new(ROOT, nar());
     cache.install(&registry, &store, &parent.join("warm"))?;
     remove_prefix(&parent.join("warm"))?;
     let object = store.join(&ROOT["/nix/store/".len()..]).join("plain");
