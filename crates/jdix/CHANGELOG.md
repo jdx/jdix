@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.10.0](https://github.com/jdx/jdix/compare/jdix-v1.9.0...jdix-v1.10.0) - 2026-12-29
+
+### Added
+
+- polish library APIs and docs for mise integration ([#1237](https://github.com/jdx/jdix/pull/1237))
+
+### Fixed
+
+- *(env)* leave out a project's own NIX_STORE until it is trusted ([#1228](https://github.com/jdx/jdix/pull/1228))
+- *(gpu)* tell Mesa's own files from the host's ([#1229](https://github.com/jdx/jdix/pull/1229))
+- *(cli)* show an empty description of an app in ls --json ([#1227](https://github.com/jdx/jdix/pull/1227))
+- *(gpu)* keep follows between the inputs of nixpkgs ([#1226](https://github.com/jdx/jdix/pull/1226))
+- *(lock)* use a separate pin where an input declares follows ([#1224](https://github.com/jdx/jdix/pull/1224))
+- *(cli)* let nixpkgs programs find the certificates of macOS ([#1223](https://github.com/jdx/jdix/pull/1223))
+- *(shell)* keep an older version's shell if its files are only refused ([#1220](https://github.com/jdx/jdix/pull/1220))
+
+### Other
+
+- *(trust)* check variable names instead of substrings in agent env test ([#1238](https://github.com/jdx/jdix/pull/1238))
+
 ## [1.9.0](https://github.com/jdx/jdix/compare/jdix-v1.8.1...jdix-v1.9.0) - 2026-12-28
 
 ### Fixed
