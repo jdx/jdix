@@ -569,7 +569,7 @@ fn check_present(
             deferred: None,
             tree_check: None,
         };
-        verify_existing(&path, &links, nar_size, nar_hash, false)?;
+        verify_existing(&path, &links, nar_size, nar_hash, false, None)?;
     }
     crate::gc::check_reuse(store, basename)?;
     Ok(path)
@@ -775,7 +775,7 @@ fn replace_object<R: Read>(
     let batched = batched_sync(&store_dir)?;
     let budget = TransferBudget::new(MAX_CLOSURE_SIZE);
     let staged = stage_one(object, name, &links, fetch, &budget, batched)?;
-    flush_device(&store_dir, batched)?;
+    flush_device(&store_dir, batched, staged.links)?;
 
     fingerprint::forget_one(store, name)?;
     let new = staged.tree.symlink_metadata()?;
@@ -1916,7 +1916,7 @@ fn flush_staged_batch<'a, E: From<Error>>(
     let mut batch = std::mem::take(batch).into_iter();
     let objects: Vec<_> = batch.as_slice().iter().map(|entry| entry.0).collect();
     check(InstallEvent::Staged(&objects)).map_err(store_error)?;
-    if let Err(source) = flush_device(store_dir, true) {
+    if let Err(source) = flush_device(store_dir, true, true) {
         // Nor can a later sync vouch for the renames waiting on one.
         unsynced.clear();
         return Err(store_error(source).into());
@@ -2186,7 +2186,7 @@ impl<'a> CommitState<'a, '_, '_> {
             path: object.store_path.clone(),
             source,
         };
-        flush_device(self.store_dir, false).map_err(local)?;
+        flush_device(self.store_dir, false, staged.links).map_err(local)?;
         let publication = publish_staged(
             staged,
             &item.path,
@@ -2650,6 +2650,9 @@ struct Staged {
     /// Links into dependencies and the object itself that [rename_staged] has
     /// yet to check.
     deferred: BTreeSet<String>,
+    /// Whether it has symbolic links, whose times no sync of its files and
+    /// directories makes durable.
+    links: bool,
 }
 
 fn restore_writable(directories: &[PathBuf]) -> io::Result<()> {
@@ -2715,23 +2718,79 @@ fn check_there(
     // A build writing this name in place owns whatever is there. The
     // caller's store lock keeps claims from changing until this returns.
     claim::refuse_claimed(links.store, basename)?;
-    let (nar_size, nar_hash) = (object.nar_size, object.nar_hash.as_str());
-    let verify = |tree: &Path| verify_linkable(tree, links, (nar_size, nar_hash), linked);
     // Refuse a link record for other contents even if there is no tree yet.
     linked()?;
-    match path.symlink_metadata() {
+    let expected = (object.nar_size, object.nar_hash.as_str());
+    let there = verify_there(path, links, expected, linked)?;
+    Ok(there.then_some(Publication::Reused))
+}
+
+/// Verify what is at `path`, or return false if nothing is. Links that lost
+/// their time get it back first, see [restore_link_times].
+fn verify_there(
+    path: &Path,
+    links: &nar::Links,
+    expected: (u64, &str),
+    linked: &Linked,
+) -> io::Result<bool> {
+    let verify = || match links.verbatim {
         // Prefixes never link a verbatim object, so its fingerprint covers
         // every link to its files. One that matched before the walk is
         // reused at once.
-        Ok(_) if links.verbatim && links.fingerprinted => Ok(Some(Publication::Reused)),
-        Ok(_) if links.verbatim => {
-            fingerprint::verify(links.store, path, (nar_size, nar_hash), || verify(path))
-                .map(|()| Some(Publication::Reused))
-        }
-        Ok(_) => verify(path).map(|()| Some(Publication::Reused)),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e),
+        true if links.fingerprinted => Ok(()),
+        true => fingerprint::verify(links.store, path, expected, || {
+            verify_linkable(path, links, expected, linked)
+        }),
+        false => verify_linkable(path, links, expected, linked),
+    };
+    match path.symlink_metadata() {
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
     }
+    match verify() {
+        Err(e) if e.kind() == io::ErrorKind::InvalidData => {
+            restore_link_times(path, links, expected, linked).map_err(|failed| {
+                // Something else is wrong too, and the first error says more.
+                // But one of the system says why the times stay as they are.
+                match failed.kind() {
+                    io::ErrorKind::InvalidData => e,
+                    _ => failed,
+                }
+            })?;
+            verify()?;
+        }
+        result => result?,
+    }
+    Ok(true)
+}
+
+/// Set the times of an object's symbolic links again if they are all that is
+/// wrong with it. A power cut could leave them so on ZFS, see [flush_device],
+/// and no install accepts the object then.
+///
+/// Everything else is checked first as always: the owner, modes, other times
+/// and the signed hash, which covers where each link leads. Anything else that
+/// is wrong is an error, and nothing is changed.
+///
+/// Another install can have set them since the caller looked. That one may not
+/// have synced them yet, so this syncs even if it finds nothing to set. An
+/// install that finds the right times at once doesn't get here. If the power is
+/// cut before the other one's sync, the next install sets them again.
+fn restore_link_times(
+    path: &Path,
+    links: &nar::Links,
+    (nar_size, nar_hash): (u64, &str),
+    linked: &Linked,
+) -> io::Result<()> {
+    let mut stale = Vec::new();
+    let found = Some(&mut stale);
+    verify_existing(path, links, nar_size, nar_hash, linked()?, found)?;
+    let store_dir = File::open(links.store)?;
+    for link in &stale {
+        nar::normalize_mtime(link)?;
+    }
+    flush_device(&store_dir, false, true)
 }
 
 /// Fetch and stage an object whose dependencies may not be published yet.
@@ -2789,6 +2848,7 @@ fn stage_archive<R: Read>(
         tree,
         fingerprint: None,
         deferred: BTreeSet::new(),
+        links: syncs.has_links(),
     };
     // Extraction records directories in postorder. Seal them after the
     // files and children, before publishing the root.
@@ -2825,7 +2885,7 @@ fn verify_staged(
         );
     }
     // Nothing links a tree that has not been published yet.
-    verify_existing(&staged.tree, links, nar_size, nar_hash, false)?;
+    verify_existing(&staged.tree, links, nar_size, nar_hash, false, None)?;
     match links.tree_check {
         Some(check) => check(&format!("{PREFIX}{basename}"), &staged.tree),
         None => Ok(()),
@@ -2963,23 +3023,10 @@ fn install_archive<R: Read>(
     // A build writing this name in place owns whatever is there. The
     // caller's store lock keeps claims from changing until this returns.
     claim::refuse_claimed(links.store, basename)?;
-    let verify = |tree: &Path| verify_linkable(tree, links, (nar_size, nar_hash), linked);
     // Refuse a link record for other contents even if there is no tree yet.
     linked()?;
-    match path.symlink_metadata() {
-        // Prefixes never link a verbatim object, so its fingerprint covers
-        // every link to its files. One that matched before the walk is
-        // reused at once.
-        Ok(_) if links.verbatim && links.fingerprinted => return Ok(Publication::Reused),
-        Ok(_) if links.verbatim => {
-            return fingerprint::verify(links.store, path, (nar_size, nar_hash), || verify(path))
-                .map(|()| Publication::Reused);
-        }
-        Ok(_) => {
-            return verify(path).map(|()| Publication::Reused);
-        }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e),
+    if verify_there(path, links, (nar_size, nar_hash), linked)? {
+        return Ok(Publication::Reused);
     }
     // Open before extraction: on Linux, syncing through this descriptor
     // reports any writeback error on the filesystem since this point. The
@@ -2995,7 +3042,7 @@ fn install_archive<R: Read>(
     let batched = batched_sync(store_dir)?;
     let staged = stage_archive(links, basename, (nar_size, nar_hash), batched, open)?;
     // Make the whole object durable before the rename can publish it.
-    flush_device(store_dir, batched)?;
+    flush_device(store_dir, batched, staged.links)?;
     publish_staged(
         staged,
         path,
@@ -3021,9 +3068,13 @@ fn sync_store(dir: &File) -> io::Result<()> {
 /// filesystem. It reports any writeback error on the filesystem since `dir`
 /// was opened, which was before extraction, so a lost write still fails
 /// the installation. An unrelated writer's error fails it too.
+///
+/// Without it each file and directory is synced already. If the object has
+/// symbolic `links`, their times are still missing. On ZFS a power cut
+/// right after the installation reset them to the time of the extraction.
 #[cfg(target_os = "linux")]
-fn flush_device(dir: &File, batched: bool) -> io::Result<()> {
-    if !batched {
+fn flush_device(dir: &File, batched: bool, links: bool) -> io::Result<()> {
+    if !batched && !links {
         return Ok(());
     }
     #[cfg(test)]
@@ -3041,6 +3092,10 @@ fn flush_device(dir: &File, batched: bool) -> io::Result<()> {
 /// filesystem that records errors on its own superblock qualify.
 #[cfg(target_os = "linux")]
 pub(crate) fn batched_sync(dir: &File) -> io::Result<bool> {
+    #[cfg(test)]
+    if let Some(batched) = tests::BATCHED.get() {
+        return Ok(batched);
+    }
     static KERNEL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let kernel = *KERNEL
         .get_or_init(|| reports_writeback_errors(rustix::system::uname().release().to_bytes()));
@@ -3081,7 +3136,7 @@ fn records_own_errors(magic: u32) -> bool {
 /// F_FULLFSYNC on any descriptor flushes all of it. Extraction syncs each
 /// file and directory, so one request covers the whole staged object.
 #[cfg(target_os = "macos")]
-fn flush_device(dir: &File, _: bool) -> io::Result<()> {
+fn flush_device(dir: &File, _: bool, _: bool) -> io::Result<()> {
     #[cfg(test)]
     tests::DEVICE_FLUSHES.with(|n| n.set(n.get() + 1));
     Ok(rustix::io::retry_on_intr(|| {
@@ -3091,7 +3146,7 @@ fn flush_device(dir: &File, _: bool) -> io::Result<()> {
 
 /// Elsewhere the per-node syncs already reach stable storage.
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn flush_device(_: &File, _: bool) -> io::Result<()> {
+fn flush_device(_: &File, _: bool, _: bool) -> io::Result<()> {
     Ok(())
 }
 
@@ -3177,7 +3232,7 @@ fn verify_linkable(
     linked: &Linked,
 ) -> io::Result<()> {
     let verify = |shared| {
-        verify_existing(path, links, nar_size, nar_hash, shared)
+        verify_existing(path, links, nar_size, nar_hash, shared, None)
             .map_err(|e| damaged(path, shared, e))
     };
     let shared = linked()?;
@@ -3236,12 +3291,13 @@ fn verify_existing(
     nar_size: u64,
     nar_hash: &str,
     shared: bool,
+    stale: Option<&mut Vec<PathBuf>>,
 ) -> io::Result<()> {
     // Ownership is settled over the whole tree before any shape or hash
     // check, so another user's tree is always refused as such.
     owner::ownership(path, false)?.require_own()?;
     let mut hash = CheckedWriter::new(io::sink(), nar_size);
-    nar::encode(path, &mut hash, links, shared)?;
+    nar::encode(path, &mut hash, links, shared, stale)?;
     hash.finish(nar_hash)
 }
 

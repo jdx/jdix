@@ -9,6 +9,7 @@ use std::sync::{Arc, Barrier};
 
 mod compression;
 mod fingerprint;
+mod link_times;
 mod links;
 #[cfg(target_os = "linux")]
 mod syncs;
@@ -399,6 +400,12 @@ fn source_mtimes_are_normalized_and_verified_on_reuse() {
             AtFlags::SYMLINK_NOFOLLOW,
         )
         .unwrap();
+        if path == &link {
+            // A power cut can do that on ZFS, so an install sets it again.
+            install_source(&store, &identity, &source).unwrap();
+            assert_eq!(path.symlink_metadata().unwrap().mtime(), 1);
+            continue;
+        }
         let error = install_source(&store, &identity, &source).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
         assert!(error.to_string().contains("modification time"));
@@ -1617,6 +1624,12 @@ fn verbatim_roots_share_the_path_limit_before_fetching() {
             panic!("excessive roots should fail before fetching")
         });
     assert!(matches!(result, Err(Error::Limit)));
+}
+
+#[cfg(target_os = "linux")]
+thread_local! {
+    /// What [batched_sync] says on this thread, in place of the filesystem.
+    pub(super) static BATCHED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
