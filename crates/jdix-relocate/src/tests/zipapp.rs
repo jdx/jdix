@@ -15,26 +15,28 @@ use std::time::UNIX_EPOCH;
 
 /// A ZIP, with the parts a test may damage.
 #[derive(Default)]
-struct Zip {
-    script: Vec<u8>,
-    members: Vec<Member>,
-    comment: Vec<u8>,
+pub(super) struct Zip {
+    pub(super) script: Vec<u8>,
+    pub(super) members: Vec<Member>,
+    pub(super) comment: Vec<u8>,
     /// Count offsets from the start of the archive, as Erlang does, not of
     /// the file, as Python's zipapp does.
-    own_offsets: bool,
+    pub(super) own_offsets: bool,
+    /// Compress less.
+    pub(super) fast: bool,
 }
 
-struct Member {
-    name: Vec<u8>,
-    contents: Vec<u8>,
-    deflated: bool,
+pub(super) struct Member {
+    pub(super) name: Vec<u8>,
+    pub(super) contents: Vec<u8>,
+    pub(super) deflated: bool,
     /// Extra fields of the local header.
-    extra: Vec<u8>,
+    pub(super) extra: Vec<u8>,
     /// Written as a stream: the checksum and sizes follow the data.
-    streamed: bool,
+    pub(super) streamed: bool,
 }
 
-fn member(name: &str, contents: impl Into<Vec<u8>>, deflated: bool) -> Member {
+pub(super) fn member(name: &str, contents: impl Into<Vec<u8>>, deflated: bool) -> Member {
     Member {
         name: name.into(),
         contents: contents.into(),
@@ -55,10 +57,11 @@ impl Zip {
             ],
             comment: b"a comment".to_vec(),
             own_offsets: true,
+            fast: false,
         }
     }
 
-    fn build(&self) -> Vec<u8> {
+    pub(super) fn build(&self) -> Vec<u8> {
         let mut zip = self.script.clone();
         let base = if self.own_offsets { zip.len() } else { 0 };
         let mut central = Vec::new();
@@ -66,7 +69,12 @@ impl Zip {
             let mut crc = Crc::new();
             crc.update(&member.contents);
             let data = if member.deflated {
-                let mut encoder = DeflateEncoder::new(Vec::new(), Compression::default());
+                let level = if self.fast {
+                    Compression::fast()
+                } else {
+                    Compression::default()
+                };
+                let mut encoder = DeflateEncoder::new(Vec::new(), level);
                 encoder.write_all(&member.contents).unwrap();
                 encoder.finish().unwrap()
             } else {

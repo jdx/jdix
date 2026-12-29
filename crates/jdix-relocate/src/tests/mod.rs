@@ -1,6 +1,7 @@
 mod archive;
 mod archive_arrays;
 mod archive_constants;
+mod bazel;
 mod beam;
 #[cfg(target_os = "linux")]
 mod beside;

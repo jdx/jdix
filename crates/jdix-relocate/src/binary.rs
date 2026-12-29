@@ -1,6 +1,7 @@
 #[cfg(any(target_os = "macos", feature = "fuzzing", test))]
 pub(crate) mod adhoc;
 mod archive;
+pub(crate) mod bazel;
 mod beam;
 mod bitcode;
 mod certificates;
@@ -56,7 +57,8 @@ pub fn rewrite(bytes: &mut [u8], paths: &Paths, report: &mut Report) -> io::Resu
 /// a rewrite could make look like an archive. Only a script before a ZIP
 /// ([zipapp::script]) and an ELF image around one ([zipapp::in_elf]) are
 /// outside its checksums. Those of texts in a NuGet package
-/// ([zipapp::nuget]) are recorded again. The checksum of a V8 startup snapshot in a program
+/// ([zipapp::nuget]) are recorded again. [bazel::rewrite] comes before this,
+/// as it changes the length of the file. The checksum of a V8 startup snapshot in a program
 /// is recorded again.
 pub(crate) fn rewrite_file(
     bytes: &mut [u8],
