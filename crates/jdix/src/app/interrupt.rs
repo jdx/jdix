@@ -25,7 +25,11 @@ static ENDING: AtomicBool = AtomicBool::new(false);
 pub fn install() {
     static INSTALLED: Once = Once::new();
     INSTALLED.call_once(|| {
-        let _ = Signals::new(not_ignored()).and_then(|signals| {
+        let signals = not_ignored();
+        if signals.is_empty() {
+            return;
+        }
+        let _ = Signals::new(signals).and_then(|signals| {
             thread::Builder::new()
                 .name("jdix-signals".into())
                 .spawn(move || watch(signals))
@@ -35,18 +39,21 @@ pub fn install() {
 
 /// The signals that aren't ignored. `nohup` ignores one, and a script the interrupt of
 /// what it starts in the background, and then a build has to go on. Only unsafe code
-/// can ask the system, but another program inherits it, and a shell can't trap a signal
-/// that was ignored when it started.
+/// can ask the system, but another program inherits it, and bash can't trap a signal that
+/// was ignored when it started. Not `/bin/sh`: an administrator can make that zsh, which
+/// can. Without a clear answer, none is handled, and jdix ends as without this module.
 fn not_ignored() -> Vec<i32> {
     const ASK: &str = "for s in INT TERM HUP; do trap \"echo $s\" $s; kill -$s $$; done";
-    let answer = Command::new("/bin/sh")
+    let answer = Command::new("/bin/bash")
         .env_clear()
         .args(["-c", ASK])
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output();
-    let answer = answer.map(|output| output.stdout).unwrap_or_default();
-    String::from_utf8_lossy(&answer)
+    let Some(answer) = answer.ok().filter(|output| output.status.success()) else {
+        return Vec::new();
+    };
+    String::from_utf8_lossy(&answer.stdout)
         .lines()
         .filter_map(|name| match name {
             "INT" => Some(SIGINT),
