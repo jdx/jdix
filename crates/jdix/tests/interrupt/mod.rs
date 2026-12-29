@@ -219,29 +219,29 @@ fn an_ignored_signal_does_not_end_the_builds() {
 }
 
 /// Leaves the builder's group a process that has ended but that nothing waits for, so
-/// that a stopped build can't end before this does. Returns once it has said its number.
+/// that a stopped build can't end before this does. The builder goes on only once this has
+/// left the group, or stopping the build would end this, too.
 const KEEPER: &str = r#"#include <stdio.h>
 #include <unistd.h>
 int main(void) {
-  int said[2];
-  char end;
-  if (pipe(said)) return 1;
+  int left[2];
+  char byte;
+  if (pipe(left)) return 1;
   if (fork()) {
-    close(said[1]);
-    return read(said[0], &end, 1) != 0;
+    close(left[1]);
+    return read(left[0], &byte, 1) != 1;
   }
   if (!fork()) return 0;
   setsid();
+  write(left[1], "", 1);
   printf("keeper %d\n", getpid());
   fflush(stdout);
-  close(said[0]);
-  close(said[1]);
   return sleep(60);
 }"#;
 
 #[test]
 fn a_second_signal_does_not_wait_for_the_builds() {
-    let Some(fx) = fixture(&format!("\"$src\"\n{DEAF}")) else {
+    let Some(fx) = fixture(&format!("\"$src\" || exit 1\n{DEAF}")) else {
         return;
     };
     let source = fx.base.join("keeper.c");

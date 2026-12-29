@@ -93,7 +93,7 @@ impl DevShellPlan {
         scratch: &Path,
         source: Inputs<'_>,
     ) -> Result<super::DevShellEnv, BuildError> {
-        let (output, _) = self.launch_relocated(
+        let (output, relocated) = self.launch_relocated(
             ("", super::capture::CAPTURE),
             Run::Capture,
             scratch,
@@ -104,7 +104,7 @@ impl DevShellPlan {
         let private = physical(scratch)?;
         super::DevShellEnv::parse(
             output,
-            self.hook.as_deref(),
+            relocated.hook.as_deref(),
             private,
             self.plan.outputs.keys().map(String::as_str),
         )
@@ -497,7 +497,10 @@ impl DevShellPlan {
             let path = work.join(slot);
             outputs.insert(name.clone(), physical(&path)?.to_owned());
         }
-        let relocated = Relocated { outputs };
+        let relocated = Relocated {
+            outputs,
+            hook: self.host_hook(&names),
+        };
         for (name, store_name) in &plan.outputs {
             names.insert(store_name.as_str(), relocated.outputs[name].as_str());
         }
@@ -547,6 +550,8 @@ impl DevShellPlan {
 struct Relocated {
     /// The shell's outputs in the build directory.
     outputs: BTreeMap<String, String>,
+    /// [DevShellPlan::host_hook] with the inputs of this invocation.
+    hook: Option<String>,
 }
 
 /// What runs after setup.

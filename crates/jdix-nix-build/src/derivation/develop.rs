@@ -526,6 +526,12 @@ impl DevShellPlan {
         format!("{LEAVE}{no_purity}")
     }
 
+    /// The hook for a host where the inputs are at `names`.
+    fn host_hook(&self, names: &BTreeMap<&str, &str>) -> Option<String> {
+        let hook = self.hook.as_deref()?;
+        Some(reuse::relocated_hook(hook, names))
+    }
+
     /// The derivation's original hook, for inspection only.
     pub fn shell_hook(&self) -> Option<&str> {
         self.hook.as_deref()
@@ -963,7 +969,7 @@ impl DevShellPlan {
             .map_err(|error| output::failed(error, SandboxError::Launch))?;
         DevShellEnv::parse(
             output,
-            self.hook.as_deref(),
+            self.host_hook(&names).as_deref(),
             "/build",
             self.plan.outputs.keys().map(String::as_str),
         )
