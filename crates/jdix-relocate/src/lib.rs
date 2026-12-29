@@ -434,6 +434,12 @@ impl Report {
 /// store, which the caches record. Not if the local names are numbers: a later
 /// prefix can use such a name for something else. Fontconfig then reads the
 /// fonts without the cache.
+/// A snapshot of Dart's VM, such as `flutter_tools.snapshot`, stays as it is, with the
+/// addresses of the source files it was made from. They are the one kind of store path that
+/// is found, can't be changed and is kept anyway: `file:///nix/store/<hash>-pub-<name>/`
+/// and the path of a `.dart` file, as a whole string of the heap or the name of a source
+/// file in the kernel. They only name libraries, for example in the debugger. With any other
+/// store path it is refused.
 /// Unrecognized binaries without store references are copied unchanged.
 /// In a ConTeXt cache that nixpkgs' TeX Live wrote into `share/texmf-var`, the
 /// configuration's directory and the file databases in it are named after the
