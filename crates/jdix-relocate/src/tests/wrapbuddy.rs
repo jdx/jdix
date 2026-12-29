@@ -1,0 +1,315 @@
+//! Synthetic programs and files with the layout that wrap-buddy gives them.
+use super::*;
+use crate::binary::wrapbuddy;
+
+const ENTRY: u64 = 0x40_1040;
+const STUB: usize = 416;
+const CODE: usize = 0x1040;
+const LOADER: &str = "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-wrap-buddy-1.0.0";
+const LIBC: &str = "/nix/store/cccccccccccccccccccccccccccccccc-glibc-2.44";
+const PROGRAM: &str = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-agent-1.0";
+
+/// A program with the stub at its entry address, and without a dynamic linker.
+fn program(machine: u16) -> Vec<u8> {
+    let mut bytes = b"\x7fELF\x02\x01\x01".to_vec();
+    bytes.resize(16, 0);
+    for half in [2, machine] {
+        bytes.extend(half.to_le_bytes());
+    }
+    bytes.extend(1_u32.to_le_bytes());
+    for word in [ENTRY, 64, 0] {
+        bytes.extend(word.to_le_bytes());
+    }
+    bytes.extend(0_u32.to_le_bytes());
+    for half in [64_u16, 56, 3, 0, 0, 0] {
+        bytes.extend(half.to_le_bytes());
+    }
+    // PT_PHDR, PT_NULL where the dynamic linker was, and PT_LOAD.
+    let size = 0x1000;
+    for (kind, flags, words) in [
+        (6_u32, 4_u32, [64, 0x40_0040, 0x40_0040, 168, 168, 8]),
+        (0, 4, [0x200, 0x40_0200, 0x40_0200, 28, 28, 1]),
+        (1, 5, [0x1000, 0x40_1000, 0x40_1000, size, size, 0x1000]),
+    ] {
+        bytes.extend(kind.to_le_bytes());
+        bytes.extend(flags.to_le_bytes());
+        for word in words {
+            bytes.extend((word as u64).to_le_bytes());
+        }
+    }
+    bytes.resize(CODE, 0);
+    bytes.resize(CODE + 320, 0x90);
+    bytes.extend(format!("{LOADER}/lib/wrap-buddy/loader.bin").bytes());
+    bytes.resize(CODE + STUB, 0);
+    bytes.resize(0x2000, 0xcc);
+    bytes
+}
+
+#[derive(Clone)]
+struct Config {
+    entry: u64,
+    linker: String,
+    libraries: String,
+    code: Vec<u8>,
+    needed: Vec<u8>,
+}
+
+impl Config {
+    fn new() -> Self {
+        Self {
+            entry: ENTRY,
+            linker: format!("{LIBC}/lib/ld-linux-x86-64.so.2"),
+            libraries: format!("{LIBC}/lib:$ORIGIN/../lib:{PROGRAM}/lib"),
+            code: (0..STUB).map(|n| n as u8).collect(),
+            needed: b"libstdc++.so.6\0libm.so.6\0".to_vec(),
+        }
+    }
+
+    fn bytes(&self) -> Vec<u8> {
+        let mut bytes = self.entry.to_le_bytes().to_vec();
+        bytes.extend((self.code.len() as u64).to_le_bytes());
+        for len in [self.linker.len() + 1, self.libraries.len() + 1] {
+            bytes.extend((len as u16).to_le_bytes());
+        }
+        bytes.extend((self.needed.len() as u16).to_le_bytes());
+        for text in [&self.linker, &self.libraries] {
+            bytes.extend(text.bytes());
+            bytes.push(0);
+        }
+        bytes.extend(&self.code);
+        bytes.extend(&self.needed);
+        bytes
+    }
+}
+
+fn objects() -> Vec<StoreObject> {
+    [PROGRAM, LOADER, LIBC]
+        .map(|path| StoreObject {
+            store_path: path.into(),
+            nar_hash: format!("sha256:{}", "0".repeat(52)),
+        })
+        .into()
+}
+
+/// The three objects, with `program` and `config` under these names.
+fn extracted(files: &[(&str, &[u8])]) -> Temp {
+    let source = private();
+    for object in &objects() {
+        let root = input(source.path(), object);
+        fs::create_dir_all(root.join("bin")).unwrap();
+        if object.store_path == PROGRAM {
+            for (name, bytes) in files {
+                fs::write(root.join("bin").join(name), bytes).unwrap();
+            }
+        }
+    }
+    source
+}
+
+fn relocated(files: &[(&str, &[u8])]) -> std::io::Result<(Temp, PathBuf)> {
+    let source = extracted(files);
+    let prefix = private();
+    let objects = objects();
+    let report = relocate(source.path(), prefix.path(), prefix.path(), &objects)?;
+    report.verify_at(prefix.path()).unwrap();
+    let verified = crate::verify_relocated(source.path(), prefix.path(), &objects).unwrap();
+    assert_eq!(verified, report);
+    let bin = report.objects[0].path.join("bin");
+    Ok((prefix, bin))
+}
+
+fn assert_refused(files: &[(&str, &[u8])], what: &str) {
+    match relocated(files) {
+        Ok(_) => panic!("{what} was accepted"),
+        Err(error) => {
+            assert_eq!(error.kind(), ErrorKind::Unsupported, "{what}: {error}");
+            let text = "store reference in an unsupported binary format";
+            assert!(error.to_string().contains(text), "{what}: {error}");
+        }
+    }
+}
+
+#[test]
+fn both_paths_are_rewritten_and_nothing_else() {
+    for (machine, name) in [(62, "agent"), (183, ".agent-wrapped")] {
+        let config = Config::new();
+        let file = format!(".{name}.wrapbuddy");
+        let before = config.bytes();
+        let files: [(&str, &[u8]); 2] = [(name, &program(machine)), (&file, &before)];
+        let (prefix, bin) = relocated(&files).unwrap();
+        let after = fs::read(bin.join(&file)).unwrap();
+        assert_eq!(after.len(), before.len());
+        let texts = 22..22 + config.linker.len() + config.libraries.len() + 2;
+        assert_eq!(after[..texts.start], before[..texts.start]);
+        assert_eq!(after[texts.end..], before[texts.end..]);
+
+        let texts = std::str::from_utf8(&after[texts]).unwrap();
+        let root = prefix.path().to_str().unwrap();
+        let mut texts = texts.split_terminator('\0');
+        let linker = texts.next().unwrap();
+        assert!(linker.starts_with(root) && linker.ends_with("/lib/ld-linux-x86-64.so.2"));
+        let libraries: Vec<_> = texts.next().unwrap().split(':').collect();
+        assert_eq!(libraries.len(), 3);
+        assert_eq!(libraries[1], "$ORIGIN/../lib");
+        // They lead to the objects.
+        for (path, object) in [(libraries[0], LIBC), (libraries[2], PROGRAM)] {
+            let real = Path::new(path).parent().unwrap().canonicalize().unwrap();
+            let name = real.file_name().unwrap().to_str().unwrap();
+            assert!(name.ends_with(&object[object.len() - 4..]), "{path} {name}");
+        }
+
+        let program = fs::read(bin.join(name)).unwrap();
+        let stub = &program[CODE..CODE + STUB];
+        let path = stub[320..].split(|b| *b == 0).next().unwrap();
+        assert!(path.starts_with(root.as_bytes()) && path.ends_with(b"/loader.bin"));
+    }
+}
+
+/// What wrap-buddy writes without other libraries to load, and by hand without any.
+#[test]
+fn texts_can_be_empty() {
+    let mut config = Config::new();
+    config.needed.clear();
+    let agent = program(62);
+    relocated(&[("agent", &agent), (".agent.wrapbuddy", &config.bytes())]).unwrap();
+    config.libraries.clear();
+    relocated(&[("agent", &agent), (".agent.wrapbuddy", &config.bytes())]).unwrap();
+}
+
+#[test]
+fn a_file_with_another_layout_is_refused() {
+    let agent = program(62);
+    let refused = |bytes: &[u8], what: &str| {
+        assert_refused(&[("agent", &agent), (".agent.wrapbuddy", bytes)], what);
+    };
+    type Change = fn(&mut Config);
+    let changes: [(&str, Change); 14] = [
+        ("another entry", |c| c.entry += 16),
+        ("no code", |c| c.code.clear()),
+        ("an odd size", |c| c.code.push(0)),
+        ("too much code", |c| c.code.resize(4112, 0)),
+        ("a store path in the code", |c| {
+            c.code[16..16 + LIBC.len()].copy_from_slice(LIBC.as_bytes());
+        }),
+        ("a relative linker", |c| c.linker = format!("x{}", c.linker)),
+        ("two linkers", |c| c.linker = format!("{LIBC}/a:{LIBC}/b")),
+        ("a NUL in the linker", |c| c.linker.push('\0')),
+        ("a store path within a path", |c| {
+            c.libraries = format!("/opt{LIBC}/lib");
+        }),
+        ("two store paths in one", |c| {
+            c.libraries = format!("{LIBC}{LIBC}");
+        }),
+        ("an empty directory", |c| c.libraries.push(':')),
+        ("a control character", |c| c.libraries.push('\n')),
+        ("a name without an end", |c| c.needed.push(b'x')),
+        ("a store path as a name", |c| {
+            c.needed.extend(format!("{LIBC}/lib/libm.so.6\0").bytes());
+        }),
+    ];
+    for (what, change) in changes {
+        let mut config = Config::new();
+        change(&mut config);
+        refused(&config.bytes(), what);
+    }
+    let bytes = Config::new().bytes();
+    refused(&bytes[..bytes.len() - 1], "a cut file");
+    refused(&[&bytes[..], b"\0"].concat(), "a longer file");
+    // Each size in the header.
+    for at in [8, 16, 18, 20] {
+        let mut bytes = bytes.clone();
+        bytes[at] ^= 16;
+        refused(&bytes, &format!("another size at {at}"));
+    }
+    refused(&then_zip(bytes), "an archive");
+}
+
+#[test]
+fn a_file_without_its_program_is_refused() {
+    let config = Config::new().bytes();
+    let good = program(62);
+    let file = (".agent.wrapbuddy", &config[..]);
+    assert_refused(&[file], "a missing program");
+    assert_refused(&[("other", &good), file], "a program with another name");
+    for name in [
+        "agent.wrapbuddy",
+        "..wrapbuddy.x",
+        ".wrapbuddy",
+        ".agent.conf",
+    ] {
+        assert_refused(&[("agent", &good), (name, &config)], name);
+    }
+    let refused = |what: &str, change: &dyn Fn(&mut Vec<u8>)| {
+        let mut agent = good.clone();
+        change(&mut agent);
+        assert_refused(&[("agent", &agent), file], what);
+    };
+    refused("a cut program", &|p| p.truncate(CODE + 100));
+    refused("a cut header", &|p| p.truncate(40));
+    refused("no program", &|p| p[0] = b'#');
+    refused("another machine", &|p| p[18] = 243);
+    refused("a dynamic linker", &|p| p[120] = 3);
+    refused("code that does not run", &|p| p[180] = 4);
+    refused("code that is not loaded", &|p| p[176] = 4);
+    refused("a segment that ends in the stub", &|p| {
+        p[208..216].copy_from_slice(&0x100_u64.to_le_bytes());
+    });
+    refused("a stub without a loader", &|p| {
+        p[CODE + 320..CODE + STUB].fill(0);
+    });
+    refused("a stub with another path", &|p| {
+        let end = CODE + 320 + LOADER.len() + "/lib/wrap-buddy/loader".len();
+        p[end] = b'-';
+    });
+}
+
+/// Not followed, as it can lead anywhere.
+#[test]
+fn a_link_is_not_the_program() {
+    let source = extracted(&[
+        ("real", &program(62)),
+        (".agent.wrapbuddy", &Config::new().bytes()),
+    ]);
+    let bin = input(source.path(), &objects()[0]).join("bin");
+    symlink("real", bin.join("agent")).unwrap();
+    let prefix = private();
+    let error = relocate(source.path(), prefix.path(), prefix.path(), &objects()).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Unsupported);
+}
+
+/// Text stays text, whatever its name.
+#[test]
+fn a_text_with_the_name_is_rewritten_as_before() {
+    let text = format!("see {LIBC}/lib\n");
+    let (prefix, bin) = relocated(&[(".agent.wrapbuddy", text.as_bytes())]).unwrap();
+    let text = fs::read_to_string(bin.join(".agent.wrapbuddy")).unwrap();
+    assert!(text.contains(prefix.path().to_str().unwrap()));
+}
+
+/// Nothing to change, so nothing is checked: what the file can be with relative paths.
+#[test]
+fn a_file_without_store_paths_stays() {
+    let mut config = Config::new();
+    config.linker = "../lib/ld-linux-x86-64.so.2".into();
+    config.libraries = "$ORIGIN/../lib".into();
+    let bytes = config.bytes();
+    let (_prefix, bin) = relocated(&[(".agent.wrapbuddy", &bytes)]).unwrap();
+    assert_eq!(fs::read(bin.join(".agent.wrapbuddy")).unwrap(), bytes);
+}
+
+#[test]
+fn any_bytes_are_read_without_a_panic() {
+    let source = extracted(&[("agent", &program(62))]);
+    let file = input(source.path(), &objects()[0]).join("bin/.agent.wrapbuddy");
+    let paths = Paths::new(Path::new("/tmp/prefix-for-a-test"), &objects()).unwrap();
+    let good = Config::new().bytes();
+    for at in 0..good.len() {
+        for value in [0, 1, 0x7f, 0xff] {
+            let mut bytes = good.clone();
+            bytes[at] = value;
+            let _ = wrapbuddy::rewrite(&file, &mut bytes, &paths).unwrap();
+            assert_eq!(bytes.len(), good.len());
+        }
+        let _ = wrapbuddy::rewrite(&file, &mut good[..at].to_vec(), &paths).unwrap();
+    }
+}

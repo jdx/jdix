@@ -1262,6 +1262,10 @@ fn rewrite_whole(
             return Ok(binary::Rewritten::changed(changed));
         }
     }
+    // What is beside an object that is a file itself belongs to other objects.
+    if depth > 0 && !paths.renames_store() && binary::wrapbuddy::rewrite(input, data, paths)? {
+        return Ok(binary::Rewritten::changed(true));
+    }
     if !paths.renames_store() {
         let existing = || {
             let path = existing?;
