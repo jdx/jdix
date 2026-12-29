@@ -389,7 +389,8 @@ impl Tool {
         Some(Self {
             output,
             main_program: self.main_program.clone(),
-            declared: self.declared,
+            // It is that of the whole package: `kubectl` for kubectl-convert.
+            declared: false,
             ignored_output: None,
             named: None,
             // Belongs to the package, and the attribute names only one output of it.
@@ -400,6 +401,9 @@ impl Tool {
     /// The main program that the package declares, if the installed package doesn't have it.
     /// `report` is that of [Self::install], which accepts another program then. Tell the user:
     /// nixpkgs' cargo-edit declares `cargo-edit`, but has `cargo-add` and others.
+    ///
+    /// Always `None` for a [Self::named_output]. nixpkgs declares one program for the whole
+    /// package, so it is often in another output: `kubectl` for kubectl-convert.
     pub fn missing_program(&self, report: &Report) -> Option<&str> {
         let package = &report.objects.first()?.path;
         let program = package.join("bin").join(&self.main_program);

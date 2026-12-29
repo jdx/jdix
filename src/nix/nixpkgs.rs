@@ -271,8 +271,11 @@ fn evaluate_outputs(
                      in builtins.isList names && builtins.elem "man" names);
                    in asked.success && asked.value)
                    (let
-                     specified = builtins.tryEval (pkg.outputSpecified or false == true);
-                   in specified.success && specified.value)
+                     path = builtins.tryEval (
+                       if pkg.outputSpecified or false == true && builtins.isString pkg.outPath
+                       then pkg.outPath else null
+                     );
+                   in if path.success then path.value else null)
                  ]
                else null"#,
         ),
@@ -401,17 +404,18 @@ fn evaluate_outputs(
                 Value::Bool(declared),
                 Value::String(name),
                 Value::Bool(man),
-                Value::Bool(specified),
+                specified,
             ] => Some(Program {
                 name: name.clone(),
                 declared: *declared,
                 ignored_output: ignored_output(attr, default_name, &outputs[0].0.output),
-                // Only from the derivation, as `man`.
+                // Only from the derivation, as `man`, and only if the attribute has the same
+                // path. A selection of the other output goes on working without that.
                 named: match default_name {
-                    Value::String(name) if *specified && can_have_programs(name) => {
-                        let store_path = derivation.outputs.get(name);
-                        store_path.map(|store_path| output(name, store_path))
-                    }
+                    Value::String(name) if can_have_programs(name) => (derivation.outputs)
+                        .get(name)
+                        .filter(|store_path| is(specified, store_path))
+                        .map(|store_path| output(name, store_path)),
                     _ => None,
                 },
                 // Only from the derivation: what the package has as `man` can be anything.
@@ -437,7 +441,8 @@ fn ignored_output(attr: &str, default: &Value, selected: &str) -> Option<String>
 /// Whether an attribute with the output `name` can stand for a tool of its own. `bin` and
 /// `out` are what a tool has anyway. The others are those that nixpkgs' manual has for other
 /// files (under "File type groups", and `debug` under `separateDebugInfo`), and common ones
-/// that have no program in any package that cache.nixos.org has of nixpkgs dd3cfcafd316.
+/// that had no program in the top-level packages of nixpkgs dd3cfcafd316 that were looked at in
+/// cache.nixos.org. For `dist` that was a sample.
 fn can_have_programs(name: &str) -> bool {
     !matches!(
         name,

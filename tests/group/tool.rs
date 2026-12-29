@@ -157,10 +157,14 @@ const NAMED: &str = r#"{ system, ... }:
         outputSpecified = true;
       }; }) outputs;
     in common;
-    split = mk [ "bin" "dev" "lib" "out" "man" "nc" "udev" ] { meta.outputsToInstall = [ "bin" "man" ]; };
+    split = mk [
+      "bin" "data" "debug" "dev" "devdoc" "devman" "dist" "doc" "info" "lib" "libgcc" "man" "nc"
+      "out" "static" "terminfo" "udev" "webfont"
+    ] { meta.outputsToInstall = [ "bin" "man" ]; };
     server = mk [ "out" "tools" ] { };
+    kubectl = mk [ "out" "convert" ] { meta.mainProgram = "kubectl"; };
   in {
-    inherit split server;
+    inherit split server kubectl;
     nc = split.nc // { meta = split.meta // { mainProgram = "nc"; }; };
     tools = server.tools;
     first = mk [ "libs" "bin" "out" ] { };
@@ -169,6 +173,9 @@ const NAMED: &str = r#"{ system, ... }:
     text = server.tools // { outputSpecified = "yes"; };
     throws = server.tools // { outputSpecified = throw "no"; };
     unknown = server.tools // { outputName = "other"; };
+    moved = server.tools // { inherit (split) outPath; };
+    pathless = server.tools // { outPath = throw "no"; };
+    list = server.tools // { outPath = [ server.tools.outPath ]; };
   }"#;
 
 #[test]
@@ -184,10 +191,6 @@ fn an_attribute_that_stands_for_an_output_offers_it() {
         ("split", "bin", None),
         ("split.bin", "bin", None),
         ("split.out", "bin", None),
-        ("split.dev", "bin", None),
-        ("split.lib", "bin", None),
-        ("split.man", "bin", None),
-        ("split.udev", "bin", None),
         ("server", "out", None),
         ("server.out", "out", None),
         // Nobody asked for the first output, as glibc's `libs` and lz4's `dev`.
@@ -197,6 +200,10 @@ fn an_attribute_that_stands_for_an_output_offers_it() {
         ("text", "out", None),
         ("throws", "out", None),
         ("unknown", "out", None),
+        // Its path is not that of the output.
+        ("moved", "out", None),
+        ("pathless", "out", None),
+        ("list", "out", None),
     ] {
         let tool = select_tool(&source, SYSTEM, attr).unwrap();
         // Callers compare this with their locks, so it stays as it was.
@@ -212,6 +219,17 @@ fn an_attribute_that_stands_for_an_output_offers_it() {
         });
         assert_eq!(found, expected, "{attr}");
     }
+    for name in [
+        "data", "debug", "dev", "devdoc", "devman", "dist", "doc", "info", "lib", "libgcc", "man",
+        "static", "terminfo", "udev", "webfont",
+    ] {
+        let tool = select_tool(&source, SYSTEM, &format!("split.{name}")).unwrap();
+        assert!(tool.named_output().is_none(), "{name}");
+        assert_eq!(tool.ignored_output(), Some(name));
+    }
+    let tool = select_tool(&source, SYSTEM, "split.nc").unwrap();
+    assert_eq!(tool.ignored_output(), Some("nc"));
+    assert_eq!(tool.named_output().unwrap().ignored_output(), None);
     let tool = select_tool(&source, SYSTEM, "nc").unwrap();
     assert!(tool.man_output().is_some());
     let named = tool.named_output().unwrap();
@@ -300,6 +318,10 @@ fn a_declared_program_can_be_missing_unless_another_output_was_named() {
         error.to_string().contains("has no program to run"),
         "{error}"
     );
+    // nixpkgs' kubectl-convert has the main program of the whole package.
+    let named = select("kubectl.convert").named_output().unwrap();
+    let files = [("bin/kubectl-convert", "inert")];
+    assert_eq!(install(&named, &files).unwrap(), None);
     // The name is a guess here, so an old lock goes on installing what it did.
     let tool = select("tools");
     assert_eq!(install(&tool, &[("bin/serve", "inert")]).unwrap(), None);
