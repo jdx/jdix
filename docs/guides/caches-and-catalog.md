@@ -57,7 +57,7 @@ Every substituted object passes four checks before entering the store:
 
 1. **Keyed Ed25519 signature:** The `.narinfo` signature must verify against one of your trusted public keys.
 2. **Exact path binding:** The signed `StorePath` and `References` must match the requested derivation output.
-3. **Compressed + uncompressed digests:** Both `FileHash`/`FileSize` and `NarHash`/`NarSize` are verified while streaming.
+3. **Signed contents:** The unpacked archive must match the signed `NarHash` and `NarSize`. The compressed download is not compared with `FileHash` and `FileSize`, which nobody signs and which some caches state wrongly. It is limited in size instead.
 4. **Atomic publication:** Objects extract into a private staging directory, verify, sync, and publish atomically. Any mismatch fails closed and leaves nothing behind.
 
 ### Trusting `flake.nix` `nixConfig`

@@ -431,6 +431,19 @@ fn locate_errors_in_expression_bindings() {
         matches!(&error, Error::At { file, line: 1, column: 3, .. } if file == "«string»"),
         "{error:?}"
     );
+    // Also a name that is not there, at the place that uses it.
+    let used = [
+        ("let a = { }; in a.fdd", Error::Missing("fdd".into()), 17),
+        ("with { }; fdd", Error::Undefined("fdd".into()), 11),
+    ];
+    for (source, missing, column) in used {
+        let error = expr(source).unwrap_err();
+        assert_eq!(error.root(), &missing);
+        assert_eq!(
+            error.to_string(),
+            format!("{missing}\n  while evaluating the code at «string»:1:{column}")
+        );
+    }
     // In display mode, failing attributes print inline instead of aborting.
     assert_eq!(show(r#"{ a = throw "boom"; }"#), "{ a = «error: boom»; }");
     // Relative paths need a verified source tree.
