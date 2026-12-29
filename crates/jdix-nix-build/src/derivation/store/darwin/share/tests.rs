@@ -604,22 +604,20 @@ fn a_process_left_running_can_not_change_a_later_build() {
 
 #[test]
 fn builds_that_need_or_make_the_same_path_wait_for_each_other() {
-    use jdix_core::progress::Event;
     let _serial = serial();
     let world = World::new();
     let [made, user] = [path('1', "made"), path('2', "user")];
     let input = [world.object(&made, |at| fs::write(at, "good").unwrap())];
     let read = r#"read -r line < "$in0" || printf "$line" > "$out""#;
     let write = r#"printf new > "$out""#;
-    let waited = |events: &[Event]| {
-        events.iter().any(|event| {
-            matches!(event, Event::Start { label, .. }
-                if label.starts_with("waiting for another build that makes or uses ")
-                    && label.ends_with(&made)
-                    // The other one makes a file, so there is more to wait for.
-                    || label == "waiting for all other builds, to copy an input of user safely"
-                    // Of the same derivation.
-                    || label.contains(&format!("to release /tmp/{} ", private(&made))))
+    let waited = |said: &Recorder| {
+        said.labels().iter().any(|label| {
+            label.starts_with("waiting for another build that makes or uses ")
+                && label.ends_with(&made)
+                // The other one makes a file, so there is more to wait for.
+                || label == "waiting for all other builds, to copy an input of user safely"
+                // Of the same derivation.
+                || label.contains(&format!("to release /tmp/{} ", private(&made)))
         })
     };
     // Which runs first, and which waits: two that make it, one that needs what another
@@ -641,23 +639,66 @@ fn builds_that_need_or_make_the_same_path_wait_for_each_other() {
         std::thread::scope(|scope| {
             let running = scope.spawn(|| build(first, &waiting(script)));
             wait_until(|| ready(first));
-            let next = scope.spawn(|| Recorder::record(|| build(second, then)));
-            std::thread::sleep(NOTICE + Duration::from_secs(1));
+            let (next, said) = recorded(scope, || build(second, then));
+            wait_until(|| next.is_finished() || waited(&said));
             assert!(!next.is_finished());
             go(first);
             assert_eq!(running.join().unwrap().unwrap(), expected[0]);
-            let (result, events) = next.join().unwrap();
-            assert_eq!(result.unwrap(), expected[1]);
-            assert!(waited(&events), "{events:?}");
+            assert_eq!(next.join().unwrap().unwrap(), expected[1]);
         });
         world.assert_idle();
     }
 }
 
+/// Two caches can have different contents for a path. Builds that wait to replace such an
+/// input run side by side once one of them has, as it is the right one for both.
+#[test]
+fn builds_that_wait_to_replace_the_same_input_run_side_by_side() {
+    let _serial = serial();
+    let world = World::new();
+    let [first, second, third] = [path('1', "first"), path('2', "second"), path('3', "third")];
+    let input = |text: &str| {
+        [world.object(&path('4', "input"), |at| {
+            fs::create_dir(at).unwrap();
+            fs::write(at.join("data"), text).unwrap();
+        })]
+    };
+    let (old, mut new) = (input("old\n"), input("new\n"));
+    // That of [object] only depends on the path.
+    new[0].nar_hash = object(&second, PathBuf::new(), &[]).nar_hash;
+    let script = format!(r#"{WAIT}read -r line < "$in0/data"; printf "$line" > "$out""#);
+    std::thread::scope(|scope| {
+        let running = scope.spawn(|| world.build(&first, &script, &old));
+        wait_until(|| ready(&first));
+        let others = [&second, &third].map(|out| {
+            let (world, script, new) = (&world, &script, &new);
+            recorded(scope, move || world.build(out, script, new))
+        });
+        // Both have seen that the input is not theirs.
+        let replaces = format!(
+            "waiting for another build that makes or uses {}",
+            path('4', "input")
+        );
+        for (other, said) in &others {
+            wait_until(|| other.is_finished() || said.labels().contains(&replaces));
+        }
+        assert!(!ready(&second) && !ready(&third));
+        go(&first);
+        assert_eq!(running.join().unwrap().unwrap(), "old");
+        // Neither ends before the other has started.
+        wait_until(|| ready(&second) && ready(&third));
+        go(&second);
+        go(&third);
+        for (other, _) in others {
+            assert_eq!(other.join().unwrap().unwrap(), "new");
+        }
+    });
+    world.assert_idle();
+}
+
 /// All for builds whose inputs can't be added to the shared directory.
 #[test]
 fn builds_that_fail_to_share_run_alone_and_list_only_what_is_theirs() {
-    use jdix_core::progress::Event;
     let _serial = serial();
     let world = World::new();
     let [other, alone, later] = [path('1', "other"), path('2', "alone"), path('3', "later")];
@@ -672,8 +713,11 @@ fn builds_that_fail_to_share_run_alone_and_list_only_what_is_theirs() {
         let first = scope.spawn(|| world.build(&other, &format!("{WAIT}{print}"), &foreign));
         wait_until(|| ready(&other));
         world.set(|config| config.rounds = 0);
-        let second = scope.spawn(|| Recorder::record(|| world.build(&alone, &waiting, &[])));
-        std::thread::sleep(NOTICE + Duration::from_secs(1));
+        let (second, said) = recorded(scope, || world.build(&alone, &waiting, &[]));
+        let waits = |label: &String| {
+            label.starts_with("waiting for all other builds, as alone can't share")
+        };
+        wait_until(|| second.is_finished() || said.labels().iter().any(waits));
         assert!(!second.is_finished() && !ready(&alone));
         // Others still start while it has not waited for long.
         world.set(|_| ());
@@ -688,13 +732,7 @@ fn builds_that_fail_to_share_run_alone_and_list_only_what_is_theirs() {
         std::thread::sleep(Duration::from_millis(500));
         assert!(!third.is_finished());
         go(&alone);
-        let (result, events) = second.join().unwrap();
-        assert_eq!(result.unwrap(), "haunt tool probe ");
-        let said = events.iter().any(|event| {
-            matches!(event, Event::Start { label, .. }
-                if label.starts_with("waiting for all other builds, as alone can't share"))
-        });
-        assert!(said, "{events:?}");
+        assert_eq!(second.join().unwrap().unwrap(), "haunt tool probe ");
         third.join().unwrap().unwrap();
     });
     world.assert_idle();
