@@ -896,7 +896,7 @@ fn only_nixpkgs_selection_limits_copies_and_thunks() {
             .unwrap()
             .0
     };
-    const COPIES: usize = 640 << 20;
+    const COPIES: usize = 768 << 20;
     // One long copy counts without the fixed part of a step's cost. The bytes
     // of an append all count, so many short pieces are no way around it.
     let mut eval = new(ArchiveProfile::NixpkgsSelection);
@@ -935,6 +935,12 @@ fn only_nixpkgs_selection_limits_copies_and_thunks() {
 // The bytes that count as copies in an evaluation of this expression.
 #[cfg(test)]
 fn copied_bytes(text: &str) -> usize {
+    try_copied_bytes(text).unwrap()
+}
+
+// The same for an expression that can reach a limit of a package selection.
+#[cfg(test)]
+fn try_copied_bytes(text: &str) -> Result<usize> {
     use jdix_store::source::{LargeSource, nar_from_files, nar_hash};
 
     let archive = nar_from_files([("default.nix", b"1".as_slice(), false)]).unwrap();
@@ -943,8 +949,26 @@ fn copied_bytes(text: &str) -> usize {
     let limits = crate::archive::ArchiveProfile::NixpkgsSelection.limits();
     let (bundle, root) = Bundle::from_archive(text, &source, &limits).unwrap();
     let (mut eval, globals) = Eval::new_archive(&root, &bundle, target, &limits).unwrap();
-    eval.evaluate(&root, &globals, 0).unwrap();
-    limits.bulk - eval.bulk
+    eval.evaluate(&root, &globals, 0)?;
+    Ok(limits.bulk - eval.bulk)
+}
+
+// aider-chat copies 749 MiB for aarch64-darwin.
+#[test]
+fn a_selection_can_copy_749_mib_and_stops_at_768() {
+    // Each step copies a string of 1 MiB, which counts as 3 MiB, and drops it.
+    let copy = |steps: usize| {
+        try_copied_bytes(&format!(
+            r#"let
+              double = text: n: if n == 0 then text else double (text + text) (n - 1);
+              text = double "0123456789abcdef" 16;
+              length = i: builtins.stringLength (builtins.substring i (-1) text);
+            in builtins.foldl' (sum: i: sum + length i) 0 (builtins.genList (i: i) {steps})"#
+        ))
+    };
+    assert!(copy(249).unwrap() > 749 << 20);
+    assert!(copy(255).unwrap() > 767 << 20);
+    assert!(matches!(copy(256), Err(Error::Limit)));
 }
 
 // Finishing one of these holds its buffer and the result at the same time.
