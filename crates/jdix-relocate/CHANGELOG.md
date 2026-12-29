@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.10.0](https://github.com/jdx/jdix/compare/jdix-relocate-v1.9.0...jdix-relocate-v1.10.0) - 2026-12-29
+
+### Added
+
+- polish library APIs and docs for mise integration ([#1237](https://github.com/jdx/jdix/pull/1237))
+- *(relocate)* relocate OCaml and Racket on macOS ([#1215](https://github.com/jdx/jdix/pull/1215))
+
+### Fixed
+
+- *(shell)* keep an older version's shell if its files are only refused ([#1220](https://github.com/jdx/jdix/pull/1220))
+
 ## [1.9.0](https://github.com/jdx/jdix/compare/jdix-relocate-v1.8.1...jdix-relocate-v1.9.0) - 2026-12-28
 
 ### Added
