@@ -151,7 +151,7 @@ pub mod fuzzing {
 /// Change when the naming scheme or transformation changes. The start scripts of
 /// `buildFHSEnv`, which jdix 1.8.1 and earlier left as they were, are the exception: whoever
 /// reuses files without comparing them asks [is_old_fhs_start].
-pub const TRANSFORM_VERSION: u32 = 28;
+pub const TRANSFORM_VERSION: u32 = 29;
 
 /// Original identity from verified cache metadata, independent of this host.
 #[derive(Clone, Debug, Eq, PartialEq)]
