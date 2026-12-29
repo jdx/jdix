@@ -185,7 +185,8 @@ fn verify_and_publish(
             .path
             .file_name()
             .ok_or_else(|| invalid("missing relocated name"))?;
-        verify_names(&source, &stage.tree.join(local))?;
+        let added = jdix_relocate::added_link(&source, object);
+        verify_names(&source, &stage.tree.join(local), added.as_ref())?;
     }
     // Keep a descriptor open so a replacement cannot reuse the same inode.
     // Rename also refuses to replace a nonempty directory.
