@@ -48,6 +48,8 @@ use output_checks::OutputChecks;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) use references::decode_nix32;
 pub use relocated::{RelocatedBuildCache, RelocatedBuildGraph};
+#[cfg(target_os = "macos")]
+pub use store::stop_builds;
 pub use store::{LocalObject, StoreInputs, StoreOutput, StoreOutputs, StorePlan};
 
 pub(crate) const STORE: &str = "/nix/store/";

@@ -26,6 +26,8 @@ pub(super) mod mounts;
 mod unsandboxed;
 mod variables;
 
+#[cfg(target_os = "macos")]
+pub use darwin::stop::stop_builds;
 pub(crate) use jdix_store::identity::placeholder;
 pub(crate) use mounts::check_sandbox_paths;
 use variables::Variables;
@@ -86,6 +88,18 @@ pub struct StoreInputs {
     /// the available CPUs between the builds it runs at once, and a single
     /// [StorePlan] gets `1`. Not part of the recipe ID or build directory.
     pub cores: Option<u32>,
+}
+
+/// Whether a build failed only because the host stopped it, which says nothing about
+/// the build.
+pub(super) fn is_stopped(error: &BuildError) -> bool {
+    #[cfg(target_os = "macos")]
+    return darwin::stop::is_stopped(error);
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = error;
+        false
+    }
 }
 
 /// One isolated build that sees its inputs at their original store paths:
@@ -913,6 +927,9 @@ impl StorePlan {
                 self.env.insert((*name).into(), (*value).into());
             }
         }
+        // Until everything that a stopped build has to remove is gone.
+        #[cfg(target_os = "macos")]
+        let _running = darwin::stop::begin()?;
         self.reserved(|plan| {
             plan.render_graphs()?;
             plan.run()

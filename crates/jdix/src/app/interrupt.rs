@@ -1,0 +1,80 @@
+//! End running builds before a signal ends jdix, on macOS.
+//!
+//! On Linux a build ends with jdix, as its sandbox does. macOS has nothing like it: a
+//! builder has a process group of its own, which Ctrl-C in the terminal doesn't reach,
+//! and it goes on after jdix is gone, in private directories that nobody removes.
+
+use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
+use signal_hook::iterator::Signals;
+use signal_hook::low_level::emulate_default_handler;
+use std::process::{Command, Stdio};
+use std::sync::Once;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::Duration;
+
+/// How long the builds have to end. The user can always send another signal.
+const LIMIT: Duration = Duration::from_secs(10);
+
+/// A signal is about to end jdix.
+static ENDING: AtomicBool = AtomicBool::new(false);
+
+/// Handle the signals that would end jdix, for a command that can build. Another
+/// program that jdix becomes or starts gets the default again. If this fails, they
+/// end jdix at once, as without it.
+pub fn install() {
+    static INSTALLED: Once = Once::new();
+    INSTALLED.call_once(|| {
+        let _ = Signals::new(not_ignored()).and_then(|signals| {
+            thread::Builder::new()
+                .name("jdix-signals".into())
+                .spawn(move || watch(signals))
+        });
+    });
+}
+
+/// The signals that aren't ignored. `nohup` ignores one, and a script the interrupt of
+/// what it starts in the background, and then a build has to go on. Only unsafe code
+/// can ask the system, but another program inherits it, and a shell can't trap a signal
+/// that was ignored when it started.
+fn not_ignored() -> Vec<i32> {
+    const ASK: &str = "for s in INT TERM HUP; do trap \"echo $s\" $s; kill -$s $$; done";
+    let answer = Command::new("/bin/sh")
+        .env_clear()
+        .args(["-c", ASK])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output();
+    let answer = answer.map(|output| output.stdout).unwrap_or_default();
+    String::from_utf8_lossy(&answer)
+        .lines()
+        .filter_map(|name| match name {
+            "INT" => Some(SIGINT),
+            "TERM" => Some(SIGTERM),
+            "HUP" => Some(SIGHUP),
+            _ => None,
+        })
+        .collect()
+}
+
+fn watch(mut signals: Signals) {
+    for signal in signals.forever() {
+        let end = move || {
+            jdix_nix_build::stop_builds(LIMIT);
+            let _ = emulate_default_handler(signal);
+        };
+        // The second one doesn't wait for the builds, but still kills their builders.
+        if ENDING.swap(true, Ordering::Relaxed) || thread::Builder::new().spawn(end).is_err() {
+            jdix_nix_build::stop_builds(Duration::ZERO);
+            let _ = emulate_default_handler(signal);
+        }
+    }
+}
+
+/// Wait for the end if a signal is about to end jdix, so that nobody gets to see the
+/// error of a build that was stopped, or an exit status for it.
+pub fn wait_if_ending() {
+    while ENDING.load(Ordering::Relaxed) {
+        thread::park();
+    }
+}

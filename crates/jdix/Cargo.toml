@@ -37,6 +37,9 @@ tempfile = "3"
 usage-config = { version = "7.7", features = ["toml"] }
 usage-rs = { version = "7.7", features = ["completions", "config", "diagnostics"] }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+signal-hook = { version = "0.4.6", default-features = false, features = ["iterator"] }
+
 [dev-dependencies]
 ed25519-dalek = { version = "3", default-features = false }
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring"] }

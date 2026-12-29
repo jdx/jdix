@@ -17,6 +17,8 @@ pub const ARG: &str = "__jdix-hold-prefixes";
 /// until it holds them. Best effort: if no helper starts, the program
 /// still runs, without that protection, after a warning.
 pub fn before_exec() {
+    #[cfg(target_os = "macos")]
+    super::interrupt::wait_if_ending();
     let held = store::held_prefixes();
     if held.is_empty() {
         return;
