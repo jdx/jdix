@@ -96,14 +96,15 @@ impl Links {
     }
 
     /// [Self::check] for a copy of some objects of a closure only, which can't
-    /// tell the caches of the others that got a new name.
-    pub(crate) fn check_alone(&self) -> io::Result<()> {
+    /// tell the caches of the others that got a new name. None does if only the store
+    /// directory changes: see [renames].
+    pub(crate) fn check_alone(&self, paths: &Paths) -> io::Result<()> {
         match self.kept.first() {
-            Some((input, _)) => Err(unsupported(format!(
+            Some((input, _)) if !paths.renames_store() => Err(unsupported(format!(
                 "{}: symlink that can lead to a Fontconfig cache of another object",
                 input.display()
             ))),
-            None => Ok(()),
+            _ => Ok(()),
         }
     }
 

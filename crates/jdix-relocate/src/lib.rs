@@ -8,6 +8,7 @@ mod binary;
 mod fhs;
 mod fingerprint;
 mod paths;
+mod pool;
 mod restore;
 mod shared;
 mod shell;
@@ -27,6 +28,7 @@ use std::path::{Path, PathBuf};
 #[doc(hidden)]
 pub use fhs::{IsObject, adapted as adapted_fhs_start, is_old as is_old_fhs_start};
 pub use fingerprint::Check;
+pub use pool::StorePool;
 pub use restore::{Restored, restore_store};
 pub use shared::{SharedObject, SharedObjects, refused_trees};
 #[doc(hidden)]
@@ -742,10 +744,25 @@ pub fn relocate_store(objects: &[(StoreObject, PathBuf)], store: &Path) -> io::R
         check_overlap(&tree, &physical, &physical)?;
         sources.push((source, tree));
     }
+    copy_store(&sources, &paths, &physical, None)
+}
+
+/// Copy `sources` into the directory `physical`, whose files embed the names of `paths`,
+/// and check the copies against the returned report. Those of `shared` are copied each
+/// with its own closure.
+fn copy_store(
+    sources: &[(&StoreObject, PathBuf)],
+    paths: &paths::Paths,
+    physical: &Path,
+    shared: Option<&SharedObjects>,
+) -> io::Result<Report> {
     #[cfg(target_os = "macos")]
-    let report = copy_apart(&sources, &paths, &physical)?;
+    let report = copy_apart(sources, paths, physical, shared)?;
     #[cfg(not(target_os = "macos"))]
-    let report = copy_all(&sources, &paths, &physical, tree::CopyState::default())?;
+    let report = match shared {
+        None => copy_all(sources, paths, physical, tree::CopyState::default())?,
+        Some(_) => copy_some(sources, paths, physical, tree::CopyState::default(), shared)?,
+    };
     let copies: Vec<_> = (report.objects.iter())
         .map(|object| physical.join(object.path.file_name().unwrap()))
         .collect();
@@ -753,6 +770,9 @@ pub fn relocate_store(objects: &[(StoreObject, PathBuf)], store: &Path) -> io::R
     COPIED.with_borrow_mut(|then| then.iter_mut().for_each(|then| then(&copies)));
     // Renaming streams files of any size.
     let digests = tree::digests(&copies, u64::MAX)?;
+    if digests.len() != report.objects.len() {
+        return Err(io::Error::other("a relocated object was not read again"));
+    }
     let failed = report
         .objects
         .iter()
@@ -793,6 +813,7 @@ fn copy_apart(
     sources: &[(&StoreObject, PathBuf)],
     paths: &paths::Paths,
     output: &Path,
+    shared: Option<&SharedObjects>,
 ) -> io::Result<Report> {
     let roots: std::sync::Arc<std::collections::BTreeMap<_, _>> = (sources.iter())
         .map(|(source, input)| (source.store_path.clone(), input.clone()))
@@ -815,9 +836,11 @@ fn copy_apart(
         let mut state = tree::CopyState::default();
         state.scratch = true;
         state.stage = output.to_owned();
-        state.roots = roots.clone();
+        let own = shared.map(|shared| shared.closure(source)).transpose()?;
+        state.roots = own.as_ref().map_or(&roots, |own| &own.roots).clone();
+        let names = own.as_ref().map_or(paths, |own| &own.paths);
         let target = output.join(name);
-        let object = tree::copy(input, &target, paths, &source.store_path, &mut state)
+        let object = tree::copy(input, &target, names, &source.store_path, &mut state)
             .and_then(tree::Copied::digest)
             .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", input.display())))?;
         let font_caches = std::mem::take(&mut state.font_caches);
@@ -842,7 +865,10 @@ fn copy_apart(
         });
     }
     // A link can lead to a cache in any of the objects.
-    font_caches.check()?;
+    match shared {
+        None => font_caches.check()?,
+        Some(_) => font_caches.check_alone(paths)?,
+    }
     let copy = |at: usize| output.join(report.objects[at].path.file_name().unwrap());
     if font_caches.has_caches() {
         let time = tree::directory_time(paths);
@@ -1025,7 +1051,7 @@ fn copy_some(
             let caches = &state.font_caches;
             // The rest of a closure can still show more, but here nothing that is fine.
             let checked = match shared {
-                Some(_) => caches.check_alone(),
+                Some(_) => caches.check_alone(paths),
                 None => caches.check(),
             };
             if let Err(refusal) = checked {
@@ -1062,7 +1088,7 @@ fn copy_some(
         object.tree_sha256 = node.digest()?;
     }
     match alone {
-        true => state.font_caches.check_alone()?,
+        true => state.font_caches.check_alone(paths)?,
         false => state.font_caches.check()?,
     }
     state.report.dangling = paths.dangling();
