@@ -70,6 +70,9 @@ repository.workspace = true
 include = ["/src/**", "/README.md", "/LICENSE", "/Cargo.toml", "/Cargo.lock"]
 
 [features]
+default = ["brew", "conda"]
+brew = ["dep:jdix-brew"]
+conda = ["dep:jdix-conda", "dep:rattler_conda_types"]
 nix-eval = ["dep:jdix-nix-eval", "dep:serde_json"]
 
 [dependencies]
@@ -87,17 +90,21 @@ tar = { version = "0.4", default-features = false }
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 getrandom = "0.4"
-jdix-brew = { version = "=1.9.0", path = "crates/jdix-brew" }
-jdix-conda = { version = "=1.9.0", path = "crates/jdix-conda" }
+jdix-brew = { version = "=1.9.0", path = "crates/jdix-brew", optional = true }
+jdix-conda = { version = "=1.9.0", path = "crates/jdix-conda", optional = true }
 jdix-env = { version = "=1.9.0", path = "crates/jdix-env" }
 jdix-nix-eval = { version = "=1.9.0", path = "crates/jdix-nix-eval", optional = true, features = ["verified-sources"] }
 jdix-store = { version = "=1.9.0", path = "crates/jdix-store" }
 jdix-relocate = { version = "=1.9.0", path = "crates/jdix-relocate" }
-rattler_conda_types = "0.58"
+rattler_conda_types = { version = "0.58", optional = true }
 rustix = { version = "1", features = ["fs", "process"] }
 serde.workspace = true
 serde_json = { version = "1", optional = true }
 tempfile = "3"
+
+[[test]]
+name = "group"
+required-features = ["brew", "conda"]
 
 [lints]
 workspace = true

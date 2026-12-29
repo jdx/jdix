@@ -84,6 +84,47 @@ pub struct Node {
     pub flake: bool,
 }
 
+impl Node {
+    /// Construct a lock node with no inputs, source or relative path.
+    #[must_use]
+    pub fn new(flake: bool) -> Self {
+        Self {
+            inputs: BTreeMap::new(),
+            source: None,
+            relative: None,
+            flake,
+        }
+    }
+
+    /// Set [Self::inputs].
+    #[must_use]
+    pub fn with_inputs(mut self, inputs: BTreeMap<String, String>) -> Self {
+        self.inputs = inputs;
+        self
+    }
+
+    /// Set [Self::source].
+    #[must_use]
+    pub fn with_source(mut self, source: Option<Source>) -> Self {
+        self.source = source;
+        self
+    }
+
+    /// Set [Self::relative].
+    #[must_use]
+    pub fn with_relative(mut self, relative: Option<RelativePath>) -> Self {
+        self.relative = relative;
+        self
+    }
+
+    /// Set [Self::flake].
+    #[must_use]
+    pub fn with_flake(mut self, flake: bool) -> Self {
+        self.flake = flake;
+        self
+    }
+}
+
 /// A `path:./sub` input. It shares the NAR of the flake that declared it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RelativePath {

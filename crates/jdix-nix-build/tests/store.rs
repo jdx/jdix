@@ -2,8 +2,10 @@
 //! store shebang, a reference to another input and relocation afterwards.
 #![cfg(target_os = "linux")]
 
+#[cfg(feature = "runtime")]
+use jdix_nix_build::StorePlan;
 use jdix_nix_build::{
-    BuildCache, BuildError, BuildGraph, Input, LocalObject, StoreInputs, StoreOutput, StorePlan,
+    BuildCache, BuildError, BuildGraph, Input, LocalObject, StoreInputs, StoreOutput,
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -314,6 +316,7 @@ fn for_system(system: &str) -> Vec<u8> {
     serde_json::to_vec(&job).unwrap()
 }
 
+#[cfg(feature = "runtime")]
 #[test]
 fn only_x86_64_linux_also_builds_for_i686_linux() {
     let tmp = tempfile::tempdir().unwrap();
@@ -508,6 +511,7 @@ fn reference_lists_of_ordinary_derivations_are_enforced() {
     ));
 }
 
+#[cfg(feature = "runtime")]
 #[test]
 fn runtime_plans_do_not_depend_on_private_locations() {
     let plan = |shell: &[u8], extra: Option<&str>| {

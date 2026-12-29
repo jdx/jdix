@@ -783,6 +783,7 @@ fn proofs_before_a_failed_report_are_made_durable() {
             &path(0),
             &store,
             8,
+            false,
             |key| chain.fetch(key),
             |event| {
                 match event {

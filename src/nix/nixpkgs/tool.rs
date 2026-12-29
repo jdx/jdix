@@ -1,5 +1,6 @@
 use super::{
-    Client, InstallError, LargeSource, Output, Program, Record, Report, SelectError, evaluate,
+    ArchiveProfile, Client, InstallError, LargeSource, Output, Program, Record, Report,
+    SelectError, evaluate_with_profile,
 };
 use crate::nix::invalid;
 use serde::{Deserialize, Serialize};
@@ -107,7 +108,26 @@ pub fn select_tool_explained(
     system: &str,
     attr: &str,
 ) -> Result<Tool, ToolError> {
-    select_with(source, system, attr, "{}")
+    select_tool_with_profile(source, system, attr, ArchiveProfile::NixpkgsSelection)
+}
+
+/// Like [select_tool_explained], with an explicit [ArchiveProfile].
+///
+/// Full `nixpkgs` package selection opens roughly 2,000 files and 3,000 paths,
+/// so it requires [ArchiveProfile::NixpkgsSelection] (after the caller has
+/// pinned or explicitly trusted the project's locked `nixpkgs` source).
+/// [ArchiveProfile::Nixpkgs] (512 files / 1,024 paths) and
+/// [ArchiveProfile::Standard] lower file, path, token and work limits (while
+/// [ArchiveProfile::NixpkgsSelection] also enforces explicit copied-data and
+/// thunk ceilings); they are suitable only for smaller expressions or minimal
+/// package sets, and will hit resource limits on full `nixpkgs`.
+pub fn select_tool_with_profile(
+    source: &LargeSource<'_>,
+    system: &str,
+    attr: &str,
+    profile: ArchiveProfile,
+) -> Result<Tool, ToolError> {
+    select_with(source, system, attr, profile, "{}")
 }
 
 /// An unfree package that nixpkgs only evaluates if it is allowed.
@@ -160,7 +180,13 @@ pub fn select_tool_allowing(
             }}"#,
             names.join(" ")
         );
-        let error = match select_with(source, system, attr, &config) {
+        let error = match select_with(
+            source,
+            system,
+            attr,
+            ArchiveProfile::NixpkgsSelection,
+            &config,
+        ) {
             Ok(tool) => return Ok((tool, allowed)),
             Err(error) => error,
         };
@@ -205,9 +231,10 @@ fn select_with(
     source: &LargeSource<'_>,
     system: &str,
     attr: &str,
+    profile: ArchiveProfile,
     config: &str,
 ) -> Result<Tool, ToolError> {
-    let (output, program) = evaluate(source, system, attr, None, config)?;
+    let (output, program) = evaluate_with_profile(source, system, attr, None, profile, config)?;
     let Program {
         name: main_program,
         declared,
@@ -236,7 +263,31 @@ pub fn select_tool_locked(
     attr: &str,
     locked: &ToolRecord,
 ) -> Result<Tool, SelectError> {
-    let tool = select_tool(source, system, attr)?;
+    select_tool_locked_with_profile(
+        source,
+        system,
+        attr,
+        locked,
+        ArchiveProfile::NixpkgsSelection,
+    )
+}
+
+/// Like [select_tool_locked], with an explicit [ArchiveProfile].
+///
+/// Full `nixpkgs` package selection requires [ArchiveProfile::NixpkgsSelection]
+/// (after the caller has pinned or explicitly trusted the source); profiles
+/// such as [ArchiveProfile::Nixpkgs] (512 files / 1,024 paths) lower file,
+/// path, token and work limits (while [ArchiveProfile::NixpkgsSelection] also
+/// enforces explicit copied-data and thunk ceilings) and are intended only for
+/// smaller expressions or minimal package sets.
+pub fn select_tool_locked_with_profile(
+    source: &LargeSource<'_>,
+    system: &str,
+    attr: &str,
+    locked: &ToolRecord,
+    profile: ArchiveProfile,
+) -> Result<Tool, SelectError> {
+    let tool = select_tool_with_profile(source, system, attr, profile)?;
     if tool.output.record() != &locked.selection || tool.main_program != locked.main_program {
         return Err(SelectError::LockMismatch);
     }
