@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.11.0](https://github.com/jdx/jdix/compare/jdix-trust-v1.10.0...jdix-trust-v1.11.0) - 2026-12-29
+
+### Other
+
+- *(trust)* don't wait for the disk in the exhaustive tests ([#1244](https://github.com/jdx/jdix/pull/1244))
+
 ## [1.8.0](https://github.com/jdx/jdix/compare/jdix-trust-v1.7.0...jdix-trust-v1.8.0) - 2026-12-27
 
 ### Fixed
