@@ -374,7 +374,7 @@ fn relocate(bytes: &mut [u8], paths: &Paths, report: &mut Report) -> io::Result<
 /// its tables afterwards.
 fn rewrite_program(bytes: &mut [u8], paths: &Paths) -> io::Result<bool> {
     shared::check(&*bytes, paths)?;
-    let split = split::rewrite(bytes, paths);
+    let split = !split::rewrite(bytes, paths).is_empty();
     Ok(paths.rewrite(bytes)? || split)
 }
 

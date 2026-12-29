@@ -208,12 +208,18 @@ fn a_part_of_a_hash_is_refused() {
 #[test]
 fn the_end_of_a_hash_is_refused() {
     let digits = "0123456789abcdfghijklmnpqrsvwxyz";
-    for (name, size, lengths) in [("tool-1.0", 32, 68..=74), ("ab", 16, 52..=58)] {
+    for (name, more, size, lengths) in [
+        ("tool-1.0", "/lib/", 32, 68..=74),
+        // The second constant ends with the name.
+        ("a-name-that-is-long-", "/", 32, 68..=74),
+        ("ab", "/lib/", 16, 52..=58),
+        ("abcd", "-debug/", 16, 55..=58),
+    ] {
         let mut object = jq()[0].clone();
         object.store_path = format!("/nix/store/{digits}-{name}");
         let paths = Paths::new(Path::new("/home/user/.p"), &[object.clone()]).unwrap();
         for length in lengths {
-            let mut text = format!("{}/lib/", object.store_path);
+            let mut text = format!("{}{more}", object.store_path);
             text.extend(std::iter::repeat_n('x', length - text.len()));
             let last = &text.as_bytes()[length - size..];
             assert!((1..8).contains(&(43 - (length - size))));
@@ -223,7 +229,11 @@ fn the_end_of_a_hash_is_refused() {
             let shown = (length - 1) / size * size;
             put(&mut file, PATH, &text.as_bytes()[..shown]);
             let mut other = file.clone();
-            put(&mut other, PATH + 0x100, format!("y-{name}/lib").as_bytes());
+            put(
+                &mut other,
+                PATH + 0x100,
+                format!("y-{name}{more}").as_bytes(),
+            );
             for file in [&mut file, &mut other] {
                 binary::rewrite(&mut file.clone(), &paths, &mut Report::default()).unwrap();
                 put(file, PATH + 0x80, last);
@@ -233,6 +243,29 @@ fn the_end_of_a_hash_is_refused() {
             }
         }
     }
+}
+
+/// The new path can have the same character before its name.
+#[test]
+fn a_rewritten_end_of_a_hash_is_no_part() {
+    let mut same = 0;
+    for number in 100..500 {
+        let mut object = jq()[0].clone();
+        object.store_path = format!("/nix/store/0123456789abcdfghijklmnpqrsvw{number}-jq-1.7");
+        let paths = Paths::new(Path::new("/home/user/.p"), &[object.clone()]).unwrap();
+        let text = format!("{}/lib/x", object.store_path);
+        let mut new = text.clone().into_bytes();
+        paths.rewrite(&mut new).unwrap();
+        same += usize::from(new[42] == text.as_bytes()[42]);
+        let mut file = uefi();
+        file[PATH..].fill(0);
+        let mut expected = file.clone();
+        put(&mut file, PATH, &pieces(text.as_bytes()));
+        put(&mut expected, PATH, &pieces(&new));
+        binary::rewrite(&mut file, &paths, &mut Report::default()).unwrap();
+        assert_eq!(file, expected, "{number}");
+    }
+    assert!(same > 0);
 }
 
 /// Two characters that are the same where a constant could start.

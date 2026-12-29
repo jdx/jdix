@@ -45,22 +45,22 @@ pub(super) fn rewrite(
         if !has_only_strings(bytes, &sections) {
             return Ok(None);
         }
-        let Some(ends) = hash_ends(bytes, paths) else {
-            return Ok(None);
-        };
         if !paths.keeps_names() {
             return Err(unsupported(format!(
                 "this prefix has no room to keep the names of packages in an UEFI program (at most {} bytes keep them), use a shorter prefix",
                 paths.longest_prefix_keeping_names()
             )));
         }
+        let parts = hash_parts(bytes, paths);
         let split = split::rewrite(bytes, paths);
-        // An end that [split::rewrite] knew has changed.
-        let left = (ends.iter()).any(|(at, end)| bytes[*at..].starts_with(end));
+        let left = parts.iter().any(|&part| {
+            let patch = split.range(..=part).next_back();
+            patch.is_none_or(|(at, new)| part >= at + new.len())
+        });
         if left || has_pieces(bytes, paths)? {
             return Err(unsupported("store path in pieces in an UEFI image"));
         }
-        return Ok(Some(paths.rewrite(bytes)? || split));
+        return Ok(Some(paths.rewrite(bytes)? || !split.is_empty()));
     }
     let Some(programs) = in_dos(bytes) else {
         return Ok(None);
@@ -91,50 +91,57 @@ fn has_only_strings(bytes: &[u8], sections: &[Range<usize>]) -> bool {
     true
 }
 
-/// The last character of a hash with the start of the name behind it, wherever
-/// that is outside of a store reference. `None` if a longer part of a hash is.
-/// The hash can be one of the closure's or of a reference in `bytes`.
+/// Where a part of a hash is outside of a store reference: several characters,
+/// or the last one with the start of the name behind it. The hash can be one of
+/// the closure's or of a reference in `bytes`.
 ///
-/// Constants of 16 bytes or more that hold a path have one of both, wherever
+/// Constants of 16 bytes or more that hold a path have such a part, wherever
 /// the path starts in them.
-fn hash_ends(bytes: &[u8], paths: &Paths) -> Option<Vec<(usize, Vec<u8>)>> {
+fn hash_parts(bytes: &[u8], paths: &Paths) -> Vec<usize> {
     /// Fewer characters could be there by chance.
     const PART: usize = 8;
     let mut found = Vec::new();
     let mut offset = 0;
-    while let Some(reference) = next_reference(bytes, offset) {
+    while let Some(mut reference) = next_reference(bytes, offset) {
         offset = reference.end;
+        let key = std::str::from_utf8(&bytes[reference.clone()]).expect("ASCII store path");
+        // The next constant can look like more of the name.
+        if let Some((source, _)) = paths.object(key) {
+            reference.end = reference.start + source.len();
+        }
         found.push(reference);
     }
-    let mut parts = HashSet::new();
+    let mut hashes = HashSet::new();
     let mut ends = HashSet::new();
     let sources = paths.by_source.keys().map(|path| path.as_bytes());
     for path in sources.chain(found.iter().map(|range| &bytes[range.clone()])) {
-        parts.extend(path[STORE.len()..NAME_AT].windows(PART));
+        hashes.extend(path[STORE.len()..NAME_AT].windows(PART));
         ends.insert(&path[NAME_AT - 1..path.len().min(NAME_AT - 1 + PART)]);
     }
-    let mut left = Vec::new();
+    let mut parts = Vec::new();
     let mut start = 0;
     let between = found.iter().map(|range| (range.start, range.end));
     for (end, next) in between.chain([(bytes.len(), 0)]) {
         let text = &bytes[start..end];
+        let mut at = start;
         // Most places have a character that no hash has.
-        let hashes = text.split(|byte| !NIX32.contains(byte));
-        if (hashes.flat_map(|hash| hash.windows(PART))).any(|part| parts.contains(part)) {
-            return None;
+        for hash in text.split(|byte| !NIX32.contains(byte)) {
+            let windows = hash.windows(PART).enumerate();
+            parts.extend(windows.filter_map(|(n, part)| hashes.contains(part).then_some(at + n)));
+            at += hash.len() + 1;
         }
         for at in memchr::memchr_iter(b'-', text).filter_map(|dash| dash.checked_sub(1)) {
             let end = &text[at..text.len().min(at + PART)];
-            // A short name is a whole one.
-            let name = end[2..].iter().take_while(|&&byte| name_byte(byte));
-            let end = &end[..2 + name.count()];
-            if ends.contains(end) {
-                left.push((start + at, end.to_vec()));
+            // All of a short name, which other text can continue.
+            let short = (3..end.len())
+                .any(|len| !end[len].is_ascii_alphanumeric() && ends.contains(&end[..len]));
+            if short || ends.contains(end) {
+                parts.push(start + at);
             }
         }
         start = next;
     }
-    Some(left)
+    parts
 }
 
 /// Whether a store reference looks like the first pieces of a path that is
