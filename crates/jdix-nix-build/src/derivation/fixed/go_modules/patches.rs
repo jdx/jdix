@@ -19,6 +19,10 @@ use std::io::{self, Read};
 use std::path::Path;
 use std::rc::Rc;
 
+/// Most lines in a patch, and in a file that one changes. Each takes tens of bytes
+/// besides its text, so a text of short lines would need far more memory than its size.
+pub(super) const MAX_LINES: usize = 1 << 20;
+
 /// The changed files by their paths in the source.
 #[derive(Debug, Default)]
 pub(super) struct Patched {
@@ -62,6 +66,19 @@ fn read(path: &Path, left: &mut u64) -> io::Result<Vec<u8>> {
     Ok(text)
 }
 
+/// The lines of a text with their ends, unless there are over [MAX_LINES].
+fn split(text: &[u8]) -> Result<Vec<&[u8]>, Skip> {
+    let lines = || text.split_inclusive(|b| *b == b'\n');
+    // Before any of them is stored.
+    let count = lines().take(MAX_LINES + 1).count();
+    if count > MAX_LINES {
+        return Err(Skip);
+    }
+    let mut split = Vec::with_capacity(count);
+    split.extend(lines());
+    Ok(split)
+}
+
 /// Apply the patches in `dir` of `source`.
 pub(super) fn apply_texts(source: &Path, dir: &str, texts: &[Vec<u8>]) -> Result<Patched, Stop> {
     let mut patched = Patched::default();
@@ -76,7 +93,10 @@ pub(super) fn apply_texts(source: &Path, dir: &str, texts: &[Vec<u8>]) -> Result
     // Files with a part that was left out stay as they are.
     let mut skipped = BTreeSet::new();
     for text in texts {
-        let lines: Vec<_> = text.split_inclusive(|b| *b == b'\n').collect();
+        let Ok(lines) = split(text) else {
+            patched.partial = true;
+            continue;
+        };
         let sections = match parse_unified_sections(&lines) {
             Ok(sections) if !sections.is_empty() => sections,
             _ => {
@@ -102,8 +122,11 @@ pub(super) fn apply_texts(source: &Path, dir: &str, texts: &[Vec<u8>]) -> Result
             let [Some(name)] = names[..] else {
                 // GNU patch chooses one of two, or refuses the path.
                 patched.partial = true;
-                let names = names.iter().flatten();
-                skipped.extend(names.map(|name| super::embed::join(dir, name)));
+                for name in names.into_iter().flatten() {
+                    let path = super::embed::join(dir, name);
+                    patched.files.remove(&path);
+                    skipped.insert(path);
+                }
                 continue;
             };
             let path = super::embed::join(dir, name);
@@ -370,6 +393,11 @@ impl<'a> Change<'a> {
             if line.starts_with(b"\\") {
                 continue;
             }
+            // The patch ends in the middle of this line. GNU patch refuses a change there,
+            // and ignores context.
+            if !line.ends_with(b"\n") {
+                return None;
+            }
             let (sign, mut text) = match line {
                 [b' ' | b'-' | b'+', text @ ..] => (line[0], text),
                 // An empty line whose space is gone.
@@ -427,7 +455,7 @@ fn change(
         return Err(Skip);
     }
     let text = old.unwrap_or_default();
-    let lines: Vec<_> = text.split_inclusive(|b| *b == b'\n').collect();
+    let lines = split(&text)?;
     let mut result = Vec::with_capacity(text.len());
     // Up to where the file is done, and how far the last hunk was from its place.
     let (mut done, mut offset) = (0, 0_i128);

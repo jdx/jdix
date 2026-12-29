@@ -1,5 +1,5 @@
 //! Which patches are applied, and that all others leave the source as it is.
-use super::super::patches::{Patched, apply_texts};
+use super::super::patches::{MAX_LINES, Patched, apply_texts};
 use super::*;
 
 const TEXT: &str = "1\n2\n3\n4\n5\n6\n7\n8\n9\n";
@@ -105,6 +105,9 @@ fn leaves_out_what_does_not_fit_or_is_unknown() {
             "a",
             "@@ -2,3 +2,3 @@\n 2\n 3\n-4\n+x\n\\ No newline at end of file\n",
         ),
+        // The patch ends in the middle of a line.
+        patch("a", "@@ -9 +9 @@\n-9\n+x"),
+        patch("a", "@@ -8,2 +8 @@\n 8\n-9"),
         // More context after the change than before it: only at the start.
         patch("a", "@@ -1,3 +1,4 @@\n+x\n 4\n 5\n 6\n"),
         format!(
@@ -122,6 +125,43 @@ fn leaves_out_what_does_not_fit_or_is_unknown() {
     let patched = apply("", &[&two]);
     assert!(patched.partial && patched.get("a").is_none());
     assert!(patched.get("cmd/a").is_some());
+}
+
+#[test]
+fn a_file_that_is_skipped_keeps_nothing_of_an_earlier_patch() {
+    let first = patch("a", "@@ -1 +1 @@\n-1\n+x\n");
+    let hunk = "@@ -9 +9 @@\n-9\n+y\n";
+    // Which of the two is it?
+    let second = format!("--- a/a\n+++ b/cmd/a\n{hunk}");
+    let third = patch("cmd/a", hunk);
+    let patched = apply("", &[&first, &second, &third]);
+    assert!(patched.partial && patched.is_empty(), "{patched:?}");
+}
+
+/// Each line takes more memory than the two bytes that it has at least.
+#[test]
+fn leaves_out_texts_with_too_many_lines() {
+    let new = |count: usize| {
+        let lines = "+\n".repeat(count);
+        format!("--- /dev/null\n+++ b/new\n@@ -0,0 +1,{count} @@\n{lines}")
+    };
+    // With the three lines before them.
+    let most = MAX_LINES - 3;
+    assert_changed(&apply("", &[&new(most)]), "new", &"\n".repeat(most));
+    let good = patch("a", "@@ -1 +1 @@\n-1\n+x\n");
+    let patched = apply("", &[&new(most + 1), &good]);
+    assert!(patched.partial && patched.get("new").is_none());
+    assert!(patched.get("a").is_some());
+
+    // The same for the file.
+    let source = source();
+    let first = [patch("a", "@@ -1 +1 @@\n-1\n+x\n").into_bytes()];
+    for (count, partial) in [(MAX_LINES, false), (MAX_LINES + 1, true)] {
+        let text = format!("1\n{}", "\n".repeat(count - 1));
+        fs::write(source.path().join("a"), text).unwrap();
+        let patched = apply_texts(source.path(), "", &first).ok().unwrap();
+        assert_eq!((patched.partial, patched.is_empty()), (partial, partial));
+    }
 }
 
 /// A header can name any line. Only the file's own lines are looked at.
