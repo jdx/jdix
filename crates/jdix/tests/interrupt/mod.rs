@@ -2,7 +2,7 @@
 use crate::sharing::{COPY, build, command, edit, fixture};
 use crate::support::{Fixture, assert_success};
 use crate::waiting::{Running, start};
-use rustix::process::{Pid, Signal, kill_process_group, test_kill_process_group};
+use rustix::process::{Pid, Signal, kill_process, kill_process_group, test_kill_process_group};
 use std::fs;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
@@ -31,6 +31,9 @@ struct Builder {
     /// What it alone uses: its build directory, and its store directory or, in the one
     /// that builds share, its output.
     dirs: [PathBuf; 2],
+    /// The process of [KEEPER], which is in no group of the builder. Always killed, as
+    /// jdix builds nothing at these paths as long as it runs.
+    keeper: Option<Pid>,
 }
 
 impl Builder {
@@ -50,6 +53,9 @@ impl Drop for Builder {
         if std::thread::panicking() {
             let _ = kill_process_group(self.group, Signal::KILL);
         }
+        if let Some(keeper) = self.keeper {
+            let _ = kill_process(keeper, Signal::KILL);
+        }
     }
 }
 
@@ -60,10 +66,14 @@ fn started(mut command: Command, count: usize) -> (Running, Vec<Builder>) {
     let running = start(command);
     let mut builders = Vec::new();
     let mut seen = Vec::new();
+    let mut keeper = None;
     while builders.len() < count {
         let Ok(line) = running.1.recv_timeout(LONG) else {
             panic!("no builder: {seen:#?}");
         };
+        if let Some((_, pid)) = line.split_once("keeper ") {
+            keeper = Pid::from_raw(pid.parse().unwrap());
+        }
         // With more than one, the name of the build comes first.
         if let Some((_, said)) = line.split_once("builder ") {
             let words: Vec<&str> = said.split(' ').collect();
@@ -78,6 +88,7 @@ fn started(mut command: Command, count: usize) -> (Running, Vec<Builder>) {
                 builders.push(Builder {
                     group: Pid::from_raw(pid).unwrap(),
                     dirs: [store.into(), top.into()],
+                    keeper: keeper.take(),
                 });
             }
         }
@@ -208,15 +219,23 @@ fn an_ignored_signal_does_not_end_the_builds() {
 }
 
 /// Leaves the builder's group a process that has ended but that nothing waits for, so
-/// that a stopped build can't end before this does.
+/// that a stopped build can't end before this does. Returns once it has said its number.
 const KEEPER: &str = r#"#include <stdio.h>
 #include <unistd.h>
 int main(void) {
-  if (fork()) return 0;
+  int said[2];
+  char end;
+  if (pipe(said)) return 1;
+  if (fork()) {
+    close(said[1]);
+    return read(said[0], &end, 1) != 0;
+  }
   if (!fork()) return 0;
   setsid();
   printf("keeper %d\n", getpid());
   fflush(stdout);
+  close(said[0]);
+  close(said[1]);
   return sleep(60);
 }"#;
 
@@ -243,6 +262,7 @@ fn a_second_signal_does_not_wait_for_the_builds() {
     let (status, said) = ended(running);
     assert_eq!(status.signal(), Some(Signal::INT.as_raw()), "{said:#?}");
     assert!(second.elapsed() < Duration::from_secs(5));
+    assert!(builders[0].keeper.is_some());
     // The builder is gone, and its directories wait for the next build.
     assert!(!builders[0].is_running());
     for dir in &builders[0].dirs {
