@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.10.0](https://github.com/jdx/jdix/compare/jdix-flake-v1.9.0...jdix-flake-v1.10.0) - 2026-12-29
+
+### Added
+
+- *(flake)* make jdix-http optional with pluggable HTTP Transport ([#1235](https://github.com/jdx/jdix/pull/1235))
+
+### Fixed
+
+- *(flake)* refuse a cut-off response of a custom transport ([#1239](https://github.com/jdx/jdix/pull/1239))
+- *(env)* leave out a project's own NIX_STORE until it is trusted ([#1228](https://github.com/jdx/jdix/pull/1228))
+- *(eval)* allow projects 17% more evaluation work ([#1225](https://github.com/jdx/jdix/pull/1225))
+- *(lock)* use a separate pin where an input declares follows ([#1224](https://github.com/jdx/jdix/pull/1224))
+- *(gc)* delete only the local build that was checked ([#1222](https://github.com/jdx/jdix/pull/1222))
+- *(shell)* keep an older version's shell if its files are only refused ([#1220](https://github.com/jdx/jdix/pull/1220))
+
+### Other
+
+- say that parallel evaluations can need more than 2 GiB each ([#1230](https://github.com/jdx/jdix/pull/1230))
+
 ## [1.9.0](https://github.com/jdx/jdix/compare/jdix-flake-v1.8.1...jdix-flake-v1.9.0) - 2026-12-28
 
 ### Fixed

@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.10.0](https://github.com/jdx/jdix/compare/jdix-http-v1.9.0...jdix-http-v1.10.0) - 2026-12-29
+
+### Added
+
+- *(flake)* make jdix-http optional with pluggable HTTP Transport ([#1235](https://github.com/jdx/jdix/pull/1235))
+
 ## [1.9.0](https://github.com/jdx/jdix/compare/jdix-http-v1.8.1...jdix-http-v1.9.0) - 2026-12-28
 
 ### Fixed

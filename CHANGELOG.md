@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.10.0](https://github.com/jdx/jdix/compare/v1.9.0...v1.10.0) - 2026-12-29
+
+### Added
+
+- polish library APIs and docs for mise integration ([#1237](https://github.com/jdx/jdix/pull/1237))
+- *(deps)* feature-gate brew, conda, and nix-runtime for slimmer embedding ([#1236](https://github.com/jdx/jdix/pull/1236))
+
 ## [1.9.0](https://github.com/jdx/jdix/compare/v1.8.1...v1.9.0) - 2026-12-28
 
 ### Added
