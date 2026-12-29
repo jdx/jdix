@@ -502,6 +502,23 @@ fn a_preview_gets_past_what_a_killed_install_left() {
     assert_eq!(f.there(), [ROOT, DEP, LONE]);
 }
 
+/// Until this drops, every entry has the same inode number on this thread,
+/// which can run other tests later.
+struct SameInode;
+
+impl SameInode {
+    fn new() -> Self {
+        INODE.set(Some(7));
+        Self
+    }
+}
+
+impl Drop for SameInode {
+    fn drop(&mut self) {
+        INODE.set(None);
+    }
+}
+
 /// Delete the entry of [ROOT] by hand.
 fn delete(f: &Fixture) {
     fs::remove_file(f.store().join(NAME)).unwrap();
@@ -509,7 +526,7 @@ fn delete(f: &Fixture) {
 
 #[test]
 fn an_object_at_the_inode_of_a_deleted_output_is_installed() {
-    INODE.set(Some(7));
+    let _same = SameInode::new();
     let f = Fixture::new();
     f.remove_root();
     f.build(ROOT, LONE);
@@ -527,7 +544,7 @@ fn an_object_at_the_inode_of_a_deleted_output_is_installed() {
 /// Without a proof, only the record could say what the new entry needs.
 #[test]
 fn an_unrecorded_object_at_the_inode_of_a_deleted_output_keeps_what_it_needs() {
-    INODE.set(Some(7));
+    let _same = SameInode::new();
     let bytes = nar(&["(", "type", "regular", "contents", DEP, ")"]);
     let mut f = Fixture::with(&bytes);
     f.caches
@@ -558,7 +575,7 @@ fn an_unrecorded_object_at_the_inode_of_a_deleted_output_keeps_what_it_needs() {
 /// Each way to publish an entry in a store with a registry.
 #[test]
 fn every_install_drops_the_record_of_a_deleted_output() {
-    INODE.set(Some(7));
+    let _same = SameInode::new();
     type Install = fn(&Fixture) -> bool;
     let ways: [(&str, Install); 6] = [
         ("registry", |f| f.try_install(ROOT).is_ok()),
@@ -621,7 +638,7 @@ fn every_install_drops_the_record_of_a_deleted_output() {
 
 #[test]
 fn an_install_leaves_the_record_of_an_output_published_meanwhile() {
-    INODE.set(Some(7));
+    let _same = SameInode::new();
     let f = Fixture::new();
     f.remove_root();
     f.build(ROOT, LONE);
@@ -643,6 +660,7 @@ fn an_install_leaves_the_record_of_an_output_published_meanwhile() {
 
 #[test]
 fn an_import_and_an_install_at_once_leave_the_record_of_what_is_there() {
+    let _same = SameInode::new();
     for _ in 0..50 {
         let f = Fixture::new();
         f.remove_root();
@@ -655,12 +673,11 @@ fn an_import_and_an_install_at_once_leave_the_record_of_what_is_there() {
         let start = std::sync::Barrier::new(2);
         let imported = std::thread::scope(|scope| {
             let import = scope.spawn(|| {
-                INODE.set(Some(7));
+                let _same = SameInode::new();
                 start.wait();
                 let expected = (bytes.len() as u64, hash.as_str());
                 import_verbatim(&store, || Ok(()), ROOT, expected, &[], &bytes[..]).is_ok()
             });
-            INODE.set(Some(7));
             start.wait();
             let installed = client.install(ROOT, &store, |key| Ok(f.fetch(key))).is_ok();
             let imported = import.join().unwrap();
