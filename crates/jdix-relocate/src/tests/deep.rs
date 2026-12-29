@@ -131,8 +131,19 @@ fn relocates_and_seals_deep_trees_with_few_descriptors() {
     assert_eq!(mode & 0o7777, 0o444);
 }
 
+// Trees are walked recursively. Without optimizations, this one needs more than the 2 MiB
+// that a test gets on macOS. A release build needs up to 512 KiB there.
 #[test]
 fn the_deepest_tree_relocation_accepts_is_reusable() {
+    std::thread::Builder::new()
+        .stack_size(crate::threads::STACK)
+        .spawn(relocates_and_reuses_the_deepest_tree)
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+fn relocates_and_reuses_the_deepest_tree() {
     let object = StoreObject {
         store_path: format!("/nix/store/{}-deepest", "6".repeat(32)),
         nar_hash: format!("sha256:{}", "0".repeat(52)),
