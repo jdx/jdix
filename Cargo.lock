@@ -2035,7 +2035,7 @@ dependencies = [
  "jdix-store",
  "jdix-trust",
  "jdix-ui",
- "jiff 0.2.46",
+ "jiff 1.1.1",
  "mimalloc",
  "nix",
  "rcgen",
