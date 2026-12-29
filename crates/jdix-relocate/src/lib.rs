@@ -430,10 +430,11 @@ impl Report {
 /// in its data or after it, if every store path is outside that archive. It is
 /// refused if a member is an archive or compressed itself.
 /// Bazel's program on Linux is one with store paths inside the archive. Those in
-/// ELF files, and in ELF and Java class files of an unsigned JAR file in it,
+/// ELF files and texts, and in Java class files of an unsigned JAR file in it,
 /// are rewritten, the members that change are compressed again, and the key
 /// that names the directory Bazel unpacks to is replaced by one for the new
-/// contents.
+/// contents. It is refused if a file that changes has a checksum or signature
+/// in the archive, or if a store path is cut into parts that can't be found.
 /// The names of files in the uncompressed dumps of TeX and Metafont in TeX Live
 /// are rewritten. The formats of its other engines are compressed and keep the
 /// original names.

@@ -1,8 +1,8 @@
 //! Bazel's program on Linux: an ELF launcher with a ZIP archive behind it,
 //! read as PKWARE's published APPNOTE describes ZIP files. The archive has
 //! what the launcher unpacks to the user's cache and runs from there: Bazel's
-//! server, a JAR file, and tools written in C++. Nixpkgs builds them, so they
-//! name their loader, libraries and shell in the store.
+//! server, a JAR file, and tools: C++ programs, scripts and rules. Nixpkgs
+//! builds them, so they name their loader, libraries and shell in the store.
 //!
 //! Every member is read, also those in archives in it, and changed as the
 //! file it is. A changed member is compressed again, with its new CRC-32, and
@@ -19,8 +19,9 @@
 //! have the right contents, however they are compressed.
 
 use super::zipapp::{self, Archive, Member};
+use super::{digests::Digests, qcow2};
 use crate::tree::input_limit;
-use crate::{Report, paths, paths::Paths, unsupported};
+use crate::{Report, paths, paths::NAME_AT, paths::Paths, unsupported};
 use flate2::{Compression, Crc, Decompress, FlushDecompress, Status, write::DeflateEncoder};
 use memchr::memmem;
 use sha2::{Digest, Sha256};
@@ -77,15 +78,20 @@ pub(crate) fn rewrite(
     if zipapp::has_archive(&file) {
         return Err(unsupported("another ZIP archive in Bazel's program"));
     }
-    let rewritten = super::rewrite_file(&mut file, paths, report, || Ok(None))?;
-    if !rewritten.checksums.is_empty() {
-        return Err(unsupported("V8 startup snapshot in Bazel's program"));
-    }
-    if !rewritten.changed {
+    if !rewrite_elf(&mut file, paths, report)? {
         report.elf_files_changed += 1;
     }
-    let mut left = input_limit();
-    let mut changes = members(bytes, &archive, paths, &mut left, DEPTH)?;
+    let mut seen = Seen {
+        left: input_limit(),
+        digests: Digests::default(),
+    };
+    seen.digests.read(&bytes[..archive.range.start]);
+    let mut changes = members(bytes, &archive, paths, &mut seen, DEPTH)?;
+    if let Some(name) = seen.digests.stale() {
+        return Err(unsupported(format!(
+            "{name}: store reference in a file whose checksum is in Bazel's program"
+        )));
+    }
     if !changes.is_empty() {
         let mut digest = Sha256::new_with_prefix(old_key);
         for (&at, contents) in &changes {
@@ -98,6 +104,39 @@ pub(crate) fn rewrite(
     }
     append(&mut file, bytes, &archive, &changes, existing().as_deref())?;
     Ok(Some(file))
+}
+
+/// Rewrite the store references in the ELF file `file`. Returns whether there
+/// were any.
+///
+/// A compiler can cut a path into constants, with the end of the name in the
+/// code. Unlike [rewrite_file](super::rewrite_file) for other files, this
+/// refuses one that was not put together again. The launcher has the path of
+/// its settings, and wouldn't find Java without them.
+fn rewrite_elf(file: &mut [u8], paths: &Paths, report: &mut Report) -> io::Result<bool> {
+    let mut cut = Vec::new();
+    let mut offset = 0;
+    while let Some(found) = paths::next_reference(file, offset) {
+        offset = found.end;
+        let key = String::from_utf8_lossy(&file[found.clone()]).into_owned();
+        if paths.object(&key).is_none() && paths.with_hash_of(&key).next().is_some() {
+            cut.push((found.start, key));
+        }
+    }
+    let rewritten = super::rewrite_file(file, paths, report, || Ok(None))?;
+    if !rewritten.checksums.is_empty() {
+        return Err(unsupported("V8 startup snapshot in Bazel's program"));
+    }
+    for (start, key) in cut {
+        let mut objects = paths.with_hash_of(&key).peekable();
+        let named = objects.peek().map_or("", |(source, _)| source);
+        if !objects.any(|(_, local)| file[start..].starts_with(&local[..NAME_AT])) {
+            return Err(unsupported(format!(
+                "store path cut into parts in Bazel's program: {named}"
+            )));
+        }
+    }
+    Ok(rewritten.changed)
 }
 
 /// Add the archive in `bytes` to `file`, which has everything before it, with
@@ -193,8 +232,15 @@ fn inflate(member: &Member<'_>) -> Option<Vec<u8>> {
     whole.then_some(contents)
 }
 
+/// What was read so far of the program and all archives in it.
+struct Seen {
+    /// How much more may be unpacked.
+    left: u64,
+    digests: Digests,
+}
+
 /// Read every member of `archive`, which is in `bytes`, and rewrite those with
-/// store references. Counts what it unpacks towards `left`.
+/// store references.
 ///
 /// The archive must be accounted for to its last byte, and must have no
 /// reference in its headers.
@@ -202,7 +248,7 @@ fn members(
     bytes: &[u8],
     archive: &Archive<'_>,
     paths: &Paths,
-    left: &mut u64,
+    seen: &mut Seen,
     depth: usize,
 ) -> io::Result<Changes> {
     let whole = &bytes[archive.range.clone()];
@@ -230,7 +276,7 @@ fn members(
         let name = String::from_utf8_lossy(member.name);
         let named = |error: io::Error| io::Error::new(error.kind(), format!("{name}: {error}"));
         let damaged = || named(unsupported("damaged member of Bazel's archive"));
-        *left = (left.checked_sub(u64::from(member.size)))
+        seen.left = (seen.left.checked_sub(u64::from(member.size)))
             .ok_or_else(|| unsupported("Bazel's archive has too much to unpack"))?;
         // A descriptor behind the data would need the new sizes too.
         if member.start != at || member.streamed {
@@ -245,7 +291,8 @@ fn members(
             return Err(damaged());
         }
         signed |= is_signature(&name, &contents);
-        if let Some(new) = rewrite_member(contents, paths, left, depth).map_err(named)? {
+        if let Some(new) = rewrite_member(&contents, paths, seen, depth).map_err(named)? {
+            seen.digests.change(&name, &contents);
             changes.insert(n, new);
         }
     }
@@ -255,8 +302,24 @@ fn members(
     if signed && !changes.is_empty() {
         return Err(unsupported("store reference in a signed JAR file"));
     }
+    for &n in changes.keys() {
+        let name = archive.members[n].name;
+        let signature = |member: &Member<'_>| {
+            let kind = member.name.strip_prefix(name);
+            kind.is_some_and(|kind| SIGNATURES.contains(&kind))
+        };
+        if archive.members.iter().any(signature) {
+            let name = String::from_utf8_lossy(name);
+            return Err(unsupported(format!(
+                "{name}: store reference in a signed file"
+            )));
+        }
+    }
     Ok(changes)
 }
+
+/// What the name of a file with a signature adds to that of the signed file.
+const SIGNATURES: [&[u8]; 5] = [b".asc", b".minisig", b".p7s", b".sig", b".sign"];
 
 /// Whether a member of a JAR file has digests of others, as the JAR File
 /// Specification describes them.
@@ -277,41 +340,47 @@ fn is_signature(name: &str, contents: &[u8]) -> bool {
 /// The new contents of a member, as long as the old ones, or `None` if it has
 /// no store reference. Refused if one could go unseen.
 fn rewrite_member(
-    contents: Cow<'_, [u8]>,
+    contents: &[u8],
     paths: &Paths,
-    left: &mut u64,
+    seen: &mut Seen,
     depth: usize,
 ) -> io::Result<Option<Vec<u8>>> {
     if contents.starts_with(b"PK\x03\x04") {
-        return rewrite_archive(contents, paths, left, depth);
+        return rewrite_archive(contents, paths, seen, depth);
     }
-    let reference = paths::next_reference(&contents, 0).is_some();
+    seen.digests.read(contents);
+    let reference = paths::next_reference(contents, 0).is_some();
     if contents.starts_with(b"!<arch>\n") {
         // Its members are in it as they are.
-        return match !reference && is_plain_library(&contents) {
+        return match !reference && is_plain_library(contents) {
             true => Ok(None),
             false => Err(unsupported("static library in Bazel's archive")),
         };
     }
-    if zipapp::is_packed(&contents) || zipapp::has_archive(&contents) {
+    // The header of a disk image looks like one of LZMA.
+    let hidden = match contents.starts_with(qcow2::MAGIC) {
+        true => !qcow2::is_plain(contents),
+        false => zipapp::is_packed(contents),
+    };
+    if hidden || zipapp::has_archive(contents) {
         return Err(unsupported("compressed file in Bazel's archive"));
     }
-    if zipapp::has_wide_reference(&contents) {
+    if zipapp::has_wide_reference(contents) {
         return Err(unsupported("store reference in UTF-16 in Bazel's archive"));
     }
     if !reference {
         return Ok(None);
     }
-    let mut contents = contents.into_owned();
+    let mut contents = contents.to_vec();
     if contents.starts_with(b"\x7fELF") {
         // Counted with the program it is in.
-        let report = &mut Report::default();
-        let rewritten = super::rewrite_file(&mut contents, paths, report, || Ok(None))?;
-        if !rewritten.checksums.is_empty() {
-            return Err(unsupported("V8 startup snapshot in Bazel's archive"));
-        }
+        rewrite_elf(&mut contents, paths, &mut Report::default())?;
     } else if contents.starts_with(&CLASS) {
         rewrite_class(&mut contents, paths)?;
+    } else if is_text(&contents) {
+        // No line gets longer, so none exceeds the kernel's limit for the
+        // line that names a script's interpreter.
+        paths.rewrite(&mut contents)?;
     } else {
         return Err(unsupported(
             "store reference in an unsupported file in Bazel's archive",
@@ -323,19 +392,19 @@ fn rewrite_member(
 /// [rewrite_member] for one that is an archive itself. Members that change
 /// must be stored, so nothing moves in it.
 fn rewrite_archive(
-    contents: Cow<'_, [u8]>,
+    contents: &[u8],
     paths: &Paths,
-    left: &mut u64,
+    seen: &mut Seen,
     depth: usize,
 ) -> io::Result<Option<Vec<u8>>> {
     let refused = || unsupported("ZIP archive that can't be read in Bazel's archive");
     let depth = depth.checked_sub(1).ok_or_else(refused)?;
-    let archive = Archive::find(&contents).ok_or_else(refused)?;
+    let archive = Archive::find(contents).ok_or_else(refused)?;
     if archive.range != (0..contents.len()) {
         return Err(refused());
     }
     let mut patches = Vec::new();
-    for (n, new) in members(&contents, &archive, paths, left, depth)? {
+    for (n, new) in members(contents, &archive, paths, seen, depth)? {
         let member = &archive.members[n];
         if member.deflated {
             return Err(unsupported(
@@ -350,11 +419,20 @@ fn rewrite_archive(
     if patches.is_empty() {
         return Ok(None);
     }
-    let mut contents = contents.into_owned();
+    let mut contents = contents.to_vec();
     for (at, new) in patches {
         contents[at..at + new.len()].copy_from_slice(&new);
     }
     Ok(Some(contents))
+}
+
+/// Whether `contents` are a text: UTF-8, without control characters other than
+/// tabs and ends of lines, and without a signature of itself.
+fn is_text(contents: &[u8]) -> bool {
+    std::str::from_utf8(contents).is_ok_and(|text| {
+        !text.contains(|c: char| c.is_control() && !matches!(c, '\t' | '\n' | '\r'))
+            && !text.contains("-----BEGIN PGP SIGN")
+    })
 }
 
 /// Whether every member of a static library can be found, and none is an

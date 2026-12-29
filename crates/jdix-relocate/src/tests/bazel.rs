@@ -2,8 +2,12 @@
 //! archive behind it.
 
 use super::zipapp::{Member, Zip, member};
-use super::{Temp, input, jq, private, relocate, support};
+use super::{Temp, input, jq, private, qcow2, relocate, support};
 use crate::{Report, StoreObject, binary, paths::Paths, tree, verify_relocated};
+use data_encoding::{BASE64, HEXLOWER, HEXUPPER};
+use md5::{Digest, Md5};
+use sha1::Sha1;
+use sha2::{Sha256, Sha512};
 use std::fs;
 use std::io::{ErrorKind, Result};
 use std::os::unix::fs::PermissionsExt;
@@ -58,6 +62,19 @@ fn class(strings: &[&str], rest: &[u8]) -> Vec<u8> {
     class
 }
 
+/// A script with a store path in the line that names its interpreter, and in
+/// others.
+fn script() -> String {
+    let path = &jq()[0].store_path;
+    format!("#!{path}/bin/sh\n# über\r\nPATH=$PATH:{path}/bin:{path}/sbin\n\texit 1\n")
+}
+
+/// Rules in Bazel's language.
+fn rules() -> String {
+    let path = &jq()[0].store_path;
+    format!("STUB = \"#!{path}/bin/python3\"\n")
+}
+
 fn archive(members: Vec<Member>) -> Zip {
     Zip {
         members,
@@ -85,7 +102,10 @@ fn library(contents: &[u8]) -> Vec<u8> {
 /// The server's members. The archive in it has Bazel's built-in rules.
 fn server() -> Vec<Member> {
     let path = &jq()[0].store_path;
-    let rules = archive(vec![member("rules.bzl", "def rule(): pass", false)]);
+    let rules = archive(vec![
+        member("rules.bzl", "def rule(): pass", false),
+        member("python.bzl", rules(), false),
+    ]);
     vec![
         member("META-INF/MANIFEST.MF", "Manifest-Version: 1.0\r\n", false),
         member(
@@ -97,7 +117,13 @@ fn server() -> Vec<Member> {
         member("libnetty.a", library(b"\x7fELF and more"), false),
         member("builtins_bzl.zip", rules.build(), false),
         member("deflated", vec![5; 9000], true),
+        member("stub.txt", script(), false),
     ]
+}
+
+/// An archive with an empty disk image.
+fn disk(image: Vec<u8>) -> Vec<u8> {
+    archive(vec![member("snapshots.img", image, true)]).build()
 }
 
 fn program(server: Vec<Member>) -> Zip {
@@ -110,6 +136,8 @@ fn program(server: Vec<Member>) -> Zip {
             member("process-wrapper", tool(), true),
             member("stored-tool", tool(), false),
             member("install_base_key", KEY, false),
+            member("tools/setup.sh", script(), true),
+            member("tools/snapshots.img.zip", disk(qcow2::empty()), false),
         ])
     }
 }
@@ -156,9 +184,9 @@ impl Installed {
     }
 }
 
-/// The key in Bazel's program, the last member.
+/// The key in Bazel's program.
 fn key(file: &[u8]) -> String {
-    let central = memchr::memmem::rfind(file, b"PK\x01\x02").unwrap();
+    let central = memchr::memmem::rfind(file, b"install_base_key").unwrap();
     let name = memchr::memmem::rfind(&file[..central], b"install_base_key").unwrap() + 16;
     String::from_utf8(file[name..name + 32].to_vec()).unwrap()
 }
@@ -173,6 +201,14 @@ fn expected(mut zip: Zip, mut server: Vec<Member>, paths: &Paths, key: &str) -> 
     change(&mut server[2].contents);
     change(&mut zip.members[3].contents);
     change(&mut zip.members[4].contents);
+    change(&mut server[6].contents);
+    let mut rules = archive(vec![
+        member("rules.bzl", "def rule(): pass", false),
+        member("python.bzl", rules(), false),
+    ]);
+    change(&mut rules.members[1].contents);
+    server[4].contents = rules.build();
+    change(&mut zip.members[6].contents);
     zip.members[0].contents = archive(server).build();
     zip.members[5].contents = key.into();
     zip
@@ -259,8 +295,17 @@ fn bazel_with_a_reference_that_cannot_be_changed_is_refused() {
     let mut unusual = archive(vec![member("a\0b", path.repeat(3), true)]).build();
     // No header that looks like one, but the end record.
     unusual[4] = 64;
-    let kinds: [(&str, Vec<u8>); 10] = [
-        ("text", path.clone().into()),
+    let text = |more: &[u8]| [path.as_bytes(), more].concat();
+    let kinds: [(&str, Vec<u8>); 15] = [
+        ("text with a zero", text(b"\0")),
+        ("text with another control character", text(b"\x1b[0m")),
+        ("text with one of Latin-1", text("\u{85}".as_bytes())),
+        ("text in another encoding", text(b"\n\xfcber\n")),
+        (
+            "signed text",
+            text(b"\n-----BEGIN PGP SIGNATURE-----\n\nx\n-----END PGP SIGNATURE-----\n"),
+        ),
+        ("disk image", disk(qcow2::with(path.as_bytes()))),
         ("UTF-16", wide),
         ("gzip", gzip.clone()),
         ("static library", library(path.as_bytes())),
@@ -366,6 +411,88 @@ fn a_damaged_bazel_is_refused() {
     tree::with_input_limit(file.len() as u64 + 5000, || refused("limit", &file));
 }
 
+/// A path in constants of 16 bytes, in the launcher and in a tool. If the last
+/// one repeats the end of the one before, it can be rewritten. If the end of
+/// the name is in the code, the launcher would look for another path.
+#[test]
+fn a_cut_path_in_bazel_is_rewritten_or_refused() {
+    let path = &jq()[0].store_path;
+    let cut = (path.len() - 1) / 16 * 16;
+    assert!(cut > 45);
+    let with = |rest: &str| {
+        let mut file = tool();
+        assert!(file.len().is_multiple_of(16));
+        file.extend(format!("{}{rest}", &path[..cut]).into_bytes());
+        file
+    };
+    let last = &path[path.len() - 16..];
+    let fine = format!("{last}src/main.cc\0");
+    let missing = "src/main.cc\0";
+
+    let mut zip = program(server());
+    zip.script = with(&fine);
+    zip.members[3].contents = with(&fine);
+    let installed = Installed::new(&zip.build());
+    installed.relocate().unwrap();
+    let file = fs::read(installed.program()).unwrap();
+    let local = &installed.paths().by_source[path];
+    let local = local.to_str().unwrap();
+    let expected = format!("{}{}", &local[..cut], &local[path.len() - 16..]);
+    let at = tool().len();
+    assert_eq!(&file[at..at + cut + 16], expected.as_bytes());
+
+    let mut zip = program(server());
+    zip.script = with(missing);
+    let error = refused("launcher", &zip.build());
+    assert!(error.contains("cut into parts"), "{error}");
+    let mut zip = program(server());
+    zip.members[3].contents = with(missing);
+    let error = refused("tool", &zip.build());
+    assert!(error.contains("process-wrapper"), "{error}");
+}
+
+/// A digest or a signature of a file that changes would be wrong then.
+#[test]
+fn a_checksum_of_a_file_that_changes_is_refused() {
+    let script = script();
+    let digests = [
+        HEXLOWER.encode(&Md5::digest(&script)),
+        HEXLOWER.encode(&Sha1::digest(&script)),
+        HEXUPPER.encode(&Sha256::digest(&script)),
+        format!("sha512/{}", HEXLOWER.encode(&Sha512::digest(&script))),
+        BASE64.encode(&Md5::digest(&script)),
+        BASE64.encode(&Sha1::digest(&script)),
+        format!("sha256-{}", BASE64.encode(&Sha256::digest(&script))),
+        format!("sha512-{}", BASE64.encode(&Sha512::digest(&script))),
+    ];
+    for digest in digests {
+        let lock = || member("lock.json", format!("{{\"tool\": \"{digest}\"}}"), true);
+        let mut zip = program(server());
+        zip.members.insert(1, lock());
+        let error = refused(&digest, &zip.build());
+        assert!(error.contains("checksum"), "{error}");
+        // The list is in the server, and before the file.
+        let mut server = server();
+        server.insert(0, lock());
+        let error = refused(&digest, &program(server).build());
+        assert!(error.contains("checksum"), "{error}");
+        // A digest of something else.
+        let mut zip = program(self::server());
+        zip.members.insert(
+            1,
+            member("lock.json", digest.replace(['1', 'a', 'A'], "b"), true),
+        );
+        Installed::new(&zip.build()).relocate().unwrap();
+    }
+    for kind in ["asc", "minisig", "p7s", "sig", "sign"] {
+        let mut zip = program(server());
+        let name = format!("tools/setup.sh.{kind}");
+        zip.members.insert(1, member(&name, "x", true));
+        let error = refused(kind, &zip.build());
+        assert!(error.contains("signed"), "{error}");
+    }
+}
+
 /// The rewrite is only for programs that would be refused.
 #[test]
 fn bazel_that_needs_no_new_archive_keeps_it() {
@@ -381,7 +508,9 @@ fn bazel_that_needs_no_new_archive_keeps_it() {
     // Only the program itself has one. The server's archives are fine too.
     let mut plain = server();
     plain.drain(1..3);
+    plain.truncate(2);
     let mut zip = program(plain);
+    zip.members.truncate(6);
     zip.members.drain(3..5);
     let file = zip.build();
     let installed = Installed::new(&file);

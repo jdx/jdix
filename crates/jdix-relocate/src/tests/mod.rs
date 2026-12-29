@@ -43,6 +43,7 @@ mod openssl_shim;
 mod phar;
 mod pool;
 mod pycache;
+mod qcow2;
 mod racket;
 mod rdb;
 mod sealed;
