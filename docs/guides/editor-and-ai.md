@@ -9,7 +9,7 @@ Use [MCP](#mcp-server-for-ai-assistants-jdix-mcp) to inspect projects from an as
 
 ## MCP server for AI assistants (`jdix mcp`)
 
-`jdix mcp` starts a synchronous, **strictly read-only** [Model Context Protocol](https://modelcontextprotocol.io/) server over stdio (JSON-RPC 2.0, protocol `2024-11-05`). It lets AI assistants inspect flakes, evaluate pure expressions, check store metadata, and diagnose environment issues without modifying files, building derivations, or mutating locks.
+`jdix mcp` starts a **strictly read-only** [Model Context Protocol](https://modelcontextprotocol.io/) server over stdio (JSON-RPC 2.0, protocol `2024-11-05`). It lets AI assistants inspect flakes, evaluate pure expressions, check store metadata, and diagnose environment issues without modifying files, building derivations, or mutating locks.
 
 ### Available tools
 
@@ -22,6 +22,8 @@ All five tools declare `readOnlyHint: true`, `destructiveHint: false`, `idempote
 | `ls` | `flake?: string`, `all_systems?: boolean` | Flake outputs as JSON (`jdix ls --json`) |
 | `eval` | `target?: string`, `expr?: string`, `apply?: string`, `raw?: boolean` | Evaluated flake attribute or pure Nix expression |
 | `store_info` | `refs?: string[]`, `recursive?: boolean` | Store status (when `refs` is omitted) or verified metadata / closure info for store paths or flake references |
+
+The server runs one tool at a time and has no time limit for it. Waiting for another `jdix`, a slow download or a large project can take minutes. Meanwhile it still answers requests that need no tool, such as `ping`. If the client cancels a tool call (`notifications/cancelled`), as many do after their own time limit, the server ends it and goes on with the next one. A tool also ends with the server.
 
 ### Client configuration
 

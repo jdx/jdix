@@ -1,10 +1,17 @@
-//! `jdix mcp`: synchronous stdio JSON-RPC 2.0 MCP server exposing read-only jdix tools.
+//! `jdix mcp`: stdio JSON-RPC 2.0 MCP server exposing read-only jdix tools. It runs one
+//! tool at a time. Meanwhile it answers what needs no tool, and ends one that is cancelled.
 use super::{Context, Result, doctor};
+use rustix::process::{Pid, Signal, getpgrp, getpid, kill_process_group};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::io::{self, BufRead, Write};
-use std::process::{Command, Stdio};
+use std::collections::VecDeque;
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::os::unix::process::CommandExt;
+use std::process::{Child, Command, Output, Stdio};
 use std::sync::OnceLock;
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::thread;
+use std::time::{Duration, Instant};
 
 const PROTOCOL_VERSION: &str = "2024-11-05";
 
@@ -15,15 +22,27 @@ const PROTOCOL_VERSION: &str = "2024-11-05";
 /// that a flake throws can't have it.
 pub const CHILD: &str = "__jdix-mcp-tool";
 
+/// How long a cancelled command and what it started, such as Git, have to clean up.
+const GRACE: Duration = Duration::from_secs(2);
+
 static MARK: OnceLock<String> = OnceLock::new();
 
-/// Take the mark from stdin, in a command with [CHILD].
+/// Take the mark from stdin, in a command with [CHILD]. The server keeps stdin open, so its
+/// end means that the server is gone and nobody wants the answer.
 pub fn read_mark() {
     let mut line = String::new();
     if io::stdin().read_line(&mut line).is_ok() && line.ends_with('\n') {
         line.pop();
         // Nothing else sets it.
         let _ = MARK.set(line);
+        thread::spawn(|| {
+            let _ = io::copy(&mut io::stdin(), &mut io::sink());
+            // The server makes a group for each command. One started by hand is in another.
+            if getpgrp() == getpid() {
+                let _ = kill_process_group(getpid(), Signal::TERM);
+            }
+            std::process::exit(1);
+        });
     }
 }
 
@@ -65,33 +84,245 @@ struct Request {
 
 /// Run the stdio JSON-RPC 2.0 MCP server until stdin reaches EOF.
 pub fn run(ctx: &Context) -> Result<()> {
-    let stdin = io::stdin();
-    let stdout = io::stdout();
-    serve(ctx, stdin.lock(), stdout.lock())
+    serve(ctx, BufReader::new(io::stdin()), io::stdout().lock())
 }
 
-fn serve<R: BufRead, W: Write>(ctx: &Context, reader: R, mut writer: W) -> Result<()> {
-    for line in reader.lines() {
-        let line = line?;
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
+/// What the server waits for.
+enum Event {
+    Line(io::Result<String>),
+    /// The client sends nothing more.
+    End,
+    /// Both output streams of the command with this number.
+    Output(u64, io::Result<[Vec<u8>; 2]>),
+}
+
+struct Server<'a, W> {
+    ctx: &'a Context,
+    writer: W,
+    events: Receiver<Event>,
+    sender: Sender<Event>,
+    /// Lines that came while a tool ran and need one too.
+    waiting: VecDeque<io::Result<String>>,
+    ended: bool,
+    /// How many commands were started.
+    started: u64,
+}
+
+fn serve<R, W>(ctx: &Context, reader: R, writer: W) -> Result<()>
+where
+    R: BufRead + Send + 'static,
+    W: Write,
+{
+    let (sender, events) = channel();
+    let lines = sender.clone();
+    thread::spawn(move || {
+        for line in reader.lines() {
+            let failed = line.is_err();
+            if lines.send(Event::Line(line)).is_err() || failed {
+                return;
+            }
         }
-        if let Some(response) = handle_line(ctx, trimmed) {
-            writeln!(writer, "{}", super::sorted(response))?;
-            writer.flush()?;
-        }
+        let _ = lines.send(Event::End);
+    });
+    let mut server = Server {
+        ctx,
+        writer,
+        events,
+        sender,
+        waiting: VecDeque::new(),
+        ended: false,
+        started: 0,
+    };
+    while let Some(line) = server.next()? {
+        server.answer(&line)?;
     }
     Ok(())
 }
 
-/// Process a single JSON-RPC 2.0 line and return the response object, or `None`
-/// for notifications (requests without an `id`).
-pub(crate) fn handle_line(ctx: &Context, line: &str) -> Option<Value> {
-    let req: Request = match serde_json::from_str(line) {
+impl<W: Write> Server<'_, W> {
+    fn next(&mut self) -> io::Result<Option<String>> {
+        loop {
+            if let Some(line) = self.waiting.pop_front() {
+                return line.map(Some);
+            }
+            if self.ended {
+                return Ok(None);
+            }
+            match self.events.recv() {
+                Ok(Event::Line(line)) => return line.map(Some),
+                Ok(Event::End) | Err(_) => self.ended = true,
+                // Of a command that was cancelled.
+                Ok(Event::Output(..)) => {}
+            }
+        }
+    }
+
+    fn send(&mut self, response: Value) -> io::Result<()> {
+        writeln!(self.writer, "{}", super::sorted(response))?;
+        self.writer.flush()
+    }
+
+    fn answer(&mut self, line: &str) -> io::Result<()> {
+        let response = match read(line) {
+            Message::Nothing | Message::Cancel(_) => None,
+            Message::Answer(response) => Some(response),
+            Message::Call(id, params) => self.call(id, &params)?,
+        };
+        response.map_or(Ok(()), |response| self.send(response))
+    }
+
+    /// Take a line that comes while the tool for the request `running` runs. Whether it
+    /// cancels that request.
+    fn meanwhile(&mut self, line: io::Result<String>, running: &Value) -> io::Result<bool> {
+        let message = line.as_deref().map(read);
+        match message {
+            Ok(Message::Nothing) => {}
+            Ok(Message::Answer(response)) => self.send(response)?,
+            Ok(Message::Cancel(id)) if id == *running => return Ok(true),
+            Ok(Message::Cancel(id)) => self.waiting.retain(|line| {
+                !matches!(line.as_deref().map(read), Ok(Message::Call(other, _)) if other == id)
+            }),
+            Ok(Message::Call(..)) | Err(_) => self.waiting.push_back(line),
+        }
+        Ok(false)
+    }
+
+    /// The response to a tool call. None if it was cancelled.
+    fn call(&mut self, id: Value, params: &Value) -> io::Result<Option<Value>> {
+        let Some(name) = params.get("name").and_then(Value::as_str) else {
+            let message = "missing tool 'name'".to_owned();
+            return Ok(Some(json_error(id, -32602, message)));
+        };
+        let none = json!({});
+        let args = params.get("arguments").unwrap_or(&none);
+        let command = match name {
+            "doctor" => return Ok(Some(tool_result(id, call_doctor(self.ctx).into()))),
+            "info" => info(args),
+            "ls" => ls(args),
+            "eval" => eval(args),
+            "store_info" => store_info(args),
+            unknown => {
+                let message = format!("unknown tool '{unknown}'");
+                return Ok(Some(json_error(id, -32602, message)));
+            }
+        };
+        let mark = new_mark();
+        let answer = match start(self.ctx, &command, &mark) {
+            Ok(child) => match self.output(child, &id)? {
+                Some(output) => output.map(|output| answer(&output, &mark)),
+                None => return Ok(None),
+            },
+            Err(err) => Err(err),
+        };
+        let answer = answer.unwrap_or_else(|err| Err(format!("failed to run jdix: {err}")).into());
+        Ok(Some(tool_result(id, answer)))
+    }
+
+    /// Wait for the command of the request `id`. None if it was cancelled.
+    fn output(&mut self, mut child: Child, id: &Value) -> io::Result<Option<io::Result<Output>>> {
+        // Until this function ends, or the command would.
+        let _stdin = child.stdin.take();
+        self.started += 1;
+        let number = self.started;
+        let streams = (child.stdout.take(), child.stderr.take());
+        let sender = self.sender.clone();
+        thread::spawn(move || sender.send(Event::Output(number, read_both(streams))));
+
+        let mut kill_at: Option<Instant> = None;
+        let result = loop {
+            let event = match kill_at {
+                None => self
+                    .events
+                    .recv()
+                    .map_err(|_| RecvTimeoutError::Disconnected),
+                Some(at) => {
+                    (self.events).recv_timeout(at.saturating_duration_since(Instant::now()))
+                }
+            };
+            match event {
+                Ok(Event::Output(of, output)) if of == number => break output,
+                Ok(Event::Output(..)) => {}
+                Ok(Event::End) => self.ended = true,
+                Ok(Event::Line(line)) => match self.meanwhile(line, id) {
+                    Ok(false) => {}
+                    Ok(true) => {
+                        kill_at.get_or_insert_with(|| Instant::now() + GRACE);
+                        stop(&child, Signal::TERM);
+                    }
+                    Err(err) => {
+                        stop(&child, Signal::TERM);
+                        return Err(err);
+                    }
+                },
+                // What still has the output open isn't worth more time.
+                Err(_) => {
+                    stop(&child, Signal::KILL);
+                    break Ok(Default::default());
+                }
+            }
+        };
+        // Only now can another process get its id.
+        let status = child.wait();
+        if kill_at.is_some() {
+            return Ok(None);
+        }
+        Ok(Some(result.and_then(|[stdout, stderr]| {
+            Ok(Output {
+                status: status?,
+                stdout,
+                stderr,
+            })
+        })))
+    }
+}
+
+/// Signal a command that has not been waited for, and what it started.
+fn stop(child: &Child, signal: Signal) {
+    let _ = kill_process_group(Pid::from_child(child), signal);
+}
+
+fn read_both(
+    (stdout, stderr): (Option<impl Read>, Option<impl Read + Send>),
+) -> io::Result<[Vec<u8>; 2]> {
+    fn all(stream: Option<impl Read>) -> io::Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        if let Some(mut stream) = stream {
+            stream.read_to_end(&mut bytes)?;
+        }
+        Ok(bytes)
+    }
+    thread::scope(|scope| {
+        let stderr = scope.spawn(|| all(stderr));
+        let stdout = all(stdout)?;
+        let stderr = stderr
+            .join()
+            .map_err(|_| io::Error::other("could not read the errors"))??;
+        Ok([stdout, stderr])
+    })
+}
+
+/// What a line from the client asks for.
+enum Message {
+    /// A notification that changes nothing, or an empty line.
+    Nothing,
+    /// The client no longer wants the answer to the request with this id.
+    Cancel(Value),
+    /// A request that needs no tool, with its response.
+    Answer(Value),
+    /// A tool call, with its id and parameters.
+    Call(Value, Value),
+}
+
+/// Read a single JSON-RPC 2.0 line.
+fn read(line: &str) -> Message {
+    let line = line.trim();
+    if line.is_empty() {
+        return Message::Nothing;
+    }
+    let mut req: Request = match serde_json::from_str(line) {
         Ok(req) => req,
         Err(err) => {
-            return Some(json_error(
+            return Message::Answer(json_error(
                 Value::Null,
                 -32700,
                 format!("parse error: {err}"),
@@ -100,9 +331,14 @@ pub(crate) fn handle_line(ctx: &Context, line: &str) -> Option<Value> {
     };
 
     // Notifications carry no `id` and expect no reply.
-    let id = req.id?;
+    let Some(id) = req.id else {
+        return match req.params.get_mut("requestId").map(Value::take) {
+            Some(id) if req.method == "notifications/cancelled" => Message::Cancel(id),
+            _ => Message::Nothing,
+        };
+    };
 
-    let response = match req.method.as_str() {
+    Message::Answer(match req.method.as_str() {
         "initialize" => json_ok(
             id,
             json!({
@@ -118,10 +354,9 @@ pub(crate) fn handle_line(ctx: &Context, line: &str) -> Option<Value> {
         ),
         "ping" => json_ok(id, json!({})),
         "tools/list" => json_ok(id, json!({ "tools": tool_definitions() })),
-        "tools/call" => handle_tool_call(ctx, id, &req.params),
+        "tools/call" => return Message::Call(id, req.params),
         method => json_error(id, -32601, format!("method not found: {method}")),
-    };
-    Some(response)
+    })
 }
 
 fn tool_definitions() -> Value {
@@ -226,26 +461,7 @@ fn tool_definitions() -> Value {
     ])
 }
 
-fn handle_tool_call(ctx: &Context, id: Value, params: &Value) -> Value {
-    let Some(name) = params.get("name").and_then(Value::as_str) else {
-        return json_error(id, -32602, "missing tool 'name'".to_owned());
-    };
-    let args = params
-        .get("arguments")
-        .cloned()
-        .unwrap_or_else(|| json!({}));
-
-    let result = match name {
-        "doctor" => call_doctor(ctx).into(),
-        "info" => call_info(ctx, &args),
-        "ls" => call_ls(ctx, &args),
-        "eval" => call_eval(ctx, &args),
-        "store_info" => call_store_info(ctx, &args),
-        unknown => {
-            return json_error(id, -32602, format!("unknown tool '{unknown}'"));
-        }
-    };
-
+fn tool_result(id: Value, result: Answer) -> Value {
     let failed = result.text.is_err();
     let (Ok(text) | Err(text)) = result.text;
     let mut answer = json!({
@@ -272,15 +488,15 @@ fn call_doctor(ctx: &Context) -> std::result::Result<String, String> {
     serde_json::to_string_pretty(&report).map_err(|err| err.to_string())
 }
 
-fn call_info(ctx: &Context, args: &Value) -> Answer {
+fn info(args: &Value) -> Vec<String> {
     let mut cli_args = vec!["info".to_owned(), "--json".to_owned()];
     if let Some(flake) = args.get("flake").and_then(Value::as_str) {
         cli_args.push(flake.to_owned());
     }
-    run_self(ctx, &cli_args)
+    cli_args
 }
 
-fn call_ls(ctx: &Context, args: &Value) -> Answer {
+fn ls(args: &Value) -> Vec<String> {
     let mut cli_args = vec!["ls".to_owned(), "--json".to_owned()];
     if args
         .get("all_systems")
@@ -292,10 +508,10 @@ fn call_ls(ctx: &Context, args: &Value) -> Answer {
     if let Some(flake) = args.get("flake").and_then(Value::as_str) {
         cli_args.push(flake.to_owned());
     }
-    run_self(ctx, &cli_args)
+    cli_args
 }
 
-fn call_eval(ctx: &Context, args: &Value) -> Answer {
+fn eval(args: &Value) -> Vec<String> {
     let mut cli_args = vec!["eval".to_owned()];
     let raw = args.get("raw").and_then(Value::as_bool).unwrap_or(false);
     if raw {
@@ -314,10 +530,10 @@ fn call_eval(ctx: &Context, args: &Value) -> Answer {
     if let Some(target) = args.get("target").and_then(Value::as_str) {
         cli_args.push(target.to_owned());
     }
-    run_self(ctx, &cli_args)
+    cli_args
 }
 
-fn call_store_info(ctx: &Context, args: &Value) -> Answer {
+fn store_info(args: &Value) -> Vec<String> {
     let refs: Vec<String> = args
         .get("refs")
         .and_then(Value::as_array)
@@ -329,7 +545,7 @@ fn call_store_info(ctx: &Context, args: &Value) -> Answer {
         .unwrap_or_default();
 
     if refs.is_empty() {
-        return run_self(ctx, &["store".to_owned(), "status".to_owned()]);
+        return vec!["store".to_owned(), "status".to_owned()];
     }
 
     let mut cli_args = vec!["store".to_owned(), "info".to_owned(), "--json".to_owned()];
@@ -341,18 +557,14 @@ fn call_store_info(ctx: &Context, args: &Value) -> Answer {
         cli_args.push("--recursive".to_owned());
     }
     cli_args.extend(refs);
-    run_self(ctx, &cli_args)
+    cli_args
 }
 
-fn run_self(ctx: &Context, args: &[String]) -> Answer {
-    let mark = new_mark();
-    let output = match child(ctx, args, &mark) {
-        Ok(output) => output,
-        Err(err) => return Err(err).into(),
-    };
+/// What a command with this mark that has ended answers.
+fn answer(output: &Output, mark: &str) -> Answer {
     let stderr = String::from_utf8_lossy(&output.stderr);
     let (warnings, errors): (Vec<_>, Vec<_>) =
-        stderr.lines().partition(|line| line.starts_with(&mark));
+        stderr.lines().partition(|line| line.starts_with(mark));
     let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
     let errors = errors.join("\n").trim().to_owned();
     let text = if output.status.success() {
@@ -364,19 +576,16 @@ fn run_self(ctx: &Context, args: &[String]) -> Answer {
     } else {
         Err(format!("jdix exited with {}", output.status))
     };
-    let warnings = warnings.iter().filter_map(|line| line.strip_prefix(&mark));
+    let warnings = warnings.iter().filter_map(|line| line.strip_prefix(mark));
     Answer {
         text,
         warnings: warnings.map(str::to_owned).collect(),
     }
 }
 
-fn child(
-    ctx: &Context,
-    args: &[String],
-    mark: &str,
-) -> std::result::Result<std::process::Output, String> {
-    let exe = std::env::current_exe().map_err(|err| format!("cannot locate jdix: {err}"))?;
+/// Start a jdix command in its own process group.
+fn start(ctx: &Context, args: &[String], mark: &str) -> io::Result<Child> {
+    let exe = std::env::current_exe()?;
     let mut cmd = Command::new(exe);
     cmd.arg(CHILD).arg("-q");
     if ctx.globals.offline {
@@ -391,15 +600,13 @@ fn child(
     cmd.args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut run = || {
-        let mut child = cmd.spawn()?;
-        if let Some(mut stdin) = child.stdin.take() {
-            writeln!(stdin, "{mark}")?;
-        }
-        child.wait_with_output()
-    };
-    run().map_err(|err: io::Error| format!("failed to run jdix: {err}"))
+        .stderr(Stdio::piped())
+        .process_group(0);
+    let mut child = cmd.spawn()?;
+    if let Some(stdin) = &mut child.stdin {
+        writeln!(stdin, "{mark}")?;
+    }
+    Ok(child)
 }
 
 fn json_ok(id: Value, result: Value) -> Value {
@@ -435,6 +642,13 @@ mod tests {
             builders: Default::default(),
             said: Default::default(),
         }
+    }
+
+    /// The answer to one line.
+    fn handle_line(ctx: &Context, line: &'static str) -> Option<Value> {
+        let mut out = Vec::new();
+        serve(ctx, line.as_bytes(), &mut out).unwrap();
+        (!out.is_empty()).then(|| serde_json::from_slice(&out).unwrap())
     }
 
     #[test]
