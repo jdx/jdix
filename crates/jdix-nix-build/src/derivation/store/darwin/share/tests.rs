@@ -391,6 +391,14 @@ fn go(out: &str) {
     fs::write(top(out).join("go"), "").unwrap();
 }
 
+/// Remove the build directory of `out`, which [HAUNT] can make again. A run of the test
+/// that failed can have left it, and then no other would get to its checks.
+fn forget(out: &str) {
+    if top(out).symlink_metadata().is_ok() {
+        remove_tree(&top(out)).unwrap();
+    }
+}
+
 fn refused(result: &Result<String, BuildError>, text: &str) {
     assert!(
         matches!(result, Err(BuildError::Invalid(message)) if message.contains(text)),
@@ -1068,6 +1076,7 @@ fn a_process_left_running_can_not_open_an_input_unseen() {
             r#""$haunt" "$out" "" {how} 0
             printf x > "$out"; "$probe" -sleep 1"#
         );
+        forget(&left);
         assert_eq!(world.build(&left, &start, &[]).unwrap(), "x");
         let mut input = many.clone();
         input.insert(0, world.object(&left, |at| fs::write(at, "good").unwrap()));
@@ -1089,14 +1098,18 @@ fn a_process_left_running_can_not_open_an_input_unseen() {
         }
         // The process did have access, or this tests nothing.
         assert!(top(&left).join("opened").exists(), "{how}");
-        remove_tree(&top(&left)).unwrap();
     };
+    // No other test has these letters.
+    let cases = [('w', "keep"), ('x', "allow")];
     std::thread::scope(|scope| {
-        for (letter, how) in [('g', "keep"), ('h', "allow")] {
+        for (letter, how) in cases {
             let run = &run;
             scope.spawn(move || run(letter, how));
         }
     });
+    // Not before both are done: a build of one also brings back the input of the other,
+    // whose process may only see it then.
+    cases.map(|(letter, _)| forget(&path(letter, "left")));
     world.assert_idle();
 }
 
@@ -1299,6 +1312,7 @@ fn a_process_left_running_can_not_list_a_later_directory() {
     let [alone, other] = [path('1', "alone"), path('2', "other")];
     let start = r#""$haunt" "$out" "" list 0; printf x > "$out"; "$probe" -sleep 1"#;
     world.set(|config| config.rounds = 0);
+    forget(&alone);
     world.build(&alone, start, &[]).unwrap();
     world.set(|_| ());
     let foreign = [world.object(&path('5', "foreign"), |at| fs::write(at, "x").unwrap())];
@@ -1314,7 +1328,7 @@ fn a_process_left_running_can_not_list_a_later_directory() {
     let mut names: Vec<_> = names.split_whitespace().collect();
     names.dedup();
     assert_eq!(names, ["seen"]);
-    remove_tree(&top(&alone)).unwrap();
+    forget(&alone);
 }
 
 /// The rules for the shared directory name each input and output, up to a limit.
