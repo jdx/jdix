@@ -396,6 +396,23 @@ fn a_wrong_name_gets_a_suggestion() {
             &["build", ".#mac-only"],
             Some("mac-only exists for OTHER"),
         ),
+        // Neither can one that jdix doesn't know be ruled out.
+        (
+            "packages.@OTHER@.hi1 = stop; packages.aarch64_be-linux.hi1 = stop;",
+            &["build", ".#hi1"],
+            Some("hi1 exists for OTHER"),
+        ),
+        (
+            "packages.@OTHER@.zz = stop; packages.x86_64-solaris.hi1 = stop;",
+            &["build", ".#hi1"],
+            None,
+        ),
+        // The groups have different systems.
+        (
+            "packages.@OTHER@.zz = stop; legacyPackages.riscv64-linux.yy = stop;",
+            &["build", ".#hi1"],
+            None,
+        ),
         // That is no system.
         ("packages.foo-bar = { x = stop; };", &["build", ".#x"], None),
         ("packages.foo-bar = stop;", &["build", ".#x"], None),

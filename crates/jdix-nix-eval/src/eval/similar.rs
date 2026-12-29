@@ -37,6 +37,9 @@ struct Elsewhere {
     group: Option<(String, Vec<String>)>,
     /// Whether a group has this system.
     here: bool,
+    /// Whether there is more than `group` can say: a group with other systems, or a name that
+    /// may be one of a system.
+    unclear: bool,
 }
 
 impl<'a> Eval<'a> {
@@ -186,7 +189,8 @@ impl<'a> Eval<'a> {
         if let Some(found) = similar.and_then(|(_, best)| best.finish()) {
             return Some(Suggestion::SimilarPaths(found));
         }
-        let (group, systems) = elsewhere.group.filter(|_| !elsewhere.here)?;
+        let clear = !elsewhere.here && !elsewhere.unclear;
+        let (group, systems) = elsewhere.group.filter(|_| clear)?;
         Some(Suggestion::NotForSystem { group, systems })
     }
 
@@ -228,8 +232,9 @@ impl<'a> Eval<'a> {
         if self.field(names, system).is_some() {
             found.here = true;
         }
-        let is_other = |name: &str| name != system && is_system(name);
-        let systems: Vec<String> = match names {
+        // Every system has a dash in its name, also those that [is_system] doesn't know.
+        let is_other = |name: &str| name != system && name.contains('-');
+        let others: Vec<String> = match names {
             Names::Known(fields) => (fields.iter())
                 .filter_map(|(name, _)| name.as_str())
                 .filter(|name| is_other(name))
@@ -240,6 +245,12 @@ impl<'a> Eval<'a> {
                 .cloned()
                 .collect(),
         };
+        let (systems, unknown): (Vec<_>, Vec<_>) =
+            others.into_iter().partition(|name| is_system(name));
+        if !unknown.is_empty() {
+            found.maybe_more = true;
+            found.unclear = true;
+        }
         for other in &systems {
             let path = std::iter::once(other.as_str()).chain(rest.iter().copied());
             match self.has(names, path) {
@@ -248,8 +259,10 @@ impl<'a> Eval<'a> {
                 None => found.maybe_more = true,
             }
         }
-        if found.group.is_none() && !systems.is_empty() {
-            found.group = Some((group.to_owned(), systems));
+        match &found.group {
+            _ if systems.is_empty() => {}
+            None => found.group = Some((group.to_owned(), systems)),
+            Some((_, first)) => found.unclear |= systems != *first,
         }
     }
 
