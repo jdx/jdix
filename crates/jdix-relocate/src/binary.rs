@@ -7,6 +7,7 @@ mod certificates;
 mod constants;
 mod dart;
 pub(crate) mod fontconfig;
+mod gaps;
 mod go;
 mod info;
 mod jimage;
