@@ -437,6 +437,9 @@ impl Report {
 /// are rewritten, the members that change are compressed again, and the key
 /// that names the directory Bazel unpacks to is replaced by one for the new
 /// contents.
+/// In a FAT12 or FAT16 disk image, ELF files in one piece are rewritten, and so
+/// are ELF files in a DOS program and the strings of an unsigned UEFI image
+/// without a checksum. A store path anywhere else in one is refused.
 /// The names of files in the uncompressed dumps of TeX and Metafont in TeX Live
 /// are rewritten. The formats of its other engines are compressed and keep the
 /// original names.
