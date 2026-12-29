@@ -126,7 +126,7 @@ pub fn run(ctx: &Context, cmd: Run, trailing: Option<Vec<OsString>>, gpu: bool) 
     let mut command = Command::new(&realised.path);
     command.args(&args);
     if gpu {
-        let source = || gpu::source(&flake, &evaluation.flake);
+        let source = || gpu::source(ctx, &flake, &evaluation.flake);
         supply(
             &mut command,
             &gpu::drivers(ctx, source, |name| std::env::var_os(name))?,
@@ -305,8 +305,8 @@ pub fn enter(ctx: &Context, enter: Enter, argv: Option<Vec<OsString>>) -> Result
     let drivers = if enter.gpu {
         let shell: BTreeMap<String, String> = captured.exported(&cwd).into_iter().collect();
         let source = || match session.installable(reference.unwrap_or("."))? {
-            Installable::Flake { flake: from, .. } => gpu::source(&from, &flake),
-            Installable::StorePath(_) => Err(gpu::none_found()),
+            Installable::Flake { flake: from, .. } => gpu::source(ctx, &from, &flake),
+            Installable::StorePath(_) => Err(gpu::store_path(ctx)),
         };
         gpu::drivers(ctx, source, |name| {
             shell

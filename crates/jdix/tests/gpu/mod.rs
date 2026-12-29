@@ -259,7 +259,100 @@ fn a_program_does_not_start_without_the_mesa_it_asked_for() {
             .args(["run", "--gpu", ".#hello"])
             .output()
             .unwrap(),
-        "--gpu could not get Mesa",
+        "error: --gpu takes Mesa from the program's nixpkgs, but the flake has no input named \
+         'nixpkgs' and no package 'mesa'. To run the program without Mesa, leave out --gpu\n",
+    );
+}
+
+/// The nixpkgs of a flake can have any name. Following the advice gives the program Mesa.
+#[test]
+fn a_nixpkgs_with_another_name_can_be_followed() {
+    if has_drivers() {
+        crate::support::skipped("this system has its own drivers");
+        return;
+    }
+    let fx = with_mesa();
+    let dir = project(&fx);
+    let path = dir.join("flake.nix");
+    let write = |text: &str| {
+        fs::write(&path, text).unwrap();
+        fs::remove_file(dir.join("flake.lock")).unwrap();
+        assert_success(&jdix(&fx, &dir, &["lock"]).output().unwrap());
+    };
+    let text = fs::read_to_string(&path).unwrap();
+    let text = text.replace("nixpkgs", "unstable");
+    write(&text);
+    for args in [&["run", "--gpu"][..], &["x", "--gpu", ".", "--", "hello"]] {
+        let out = jdix(&fx, &dir, args).output().unwrap();
+        assert_eq!(out.status.code(), Some(1));
+        assert_eq!(stdout(&out), "");
+        assert_eq!(
+            stderr(&out),
+            "error: --gpu takes Mesa from the program's nixpkgs, but the flake has no input \
+             named 'nixpkgs' and no package 'mesa'. If its nixpkgs is an input with another \
+             name, add 'inputs.nixpkgs.follows = \"NAME\";' with that name to flake.nix, let \
+             its outputs function accept 'nixpkgs' or '...', and run 'jdix lock'. To run the \
+             program without Mesa, leave out --gpu\n"
+        );
+    }
+
+    let follows = "  inputs.nixpkgs.follows = \"unstable\";\n  outputs = { self, unstable, ... }";
+    write(&text.replace("  outputs = { self, unstable }", follows));
+    let out = jdix(&fx, &dir, &["run", "--gpu"]).output().unwrap();
+    assert_mesa(&fx, &values(&out));
+}
+
+/// Nobody can change a downloaded flake, and a store path has no flake.
+#[test]
+fn a_program_without_a_known_nixpkgs_can_run_without_mesa() {
+    if has_drivers() {
+        crate::support::skipped("this system has its own drivers");
+        return;
+    }
+    let fx = with_mesa();
+    let ca = fx.base.join("ca.pem");
+    let system = system();
+    let pkgs = fs::read_to_string(fx.flake.join("flake.nix")).unwrap();
+    let flake = format!(
+        "{{\n  inputs.unstable.url = \"https://src.example/pkgs.tar.gz\";\n  \
+         outputs = {{ self, unstable }}: {{\n    \
+         packages.{system}.hello = unstable.packages.{system}.hello;\n  }};\n}}\n"
+    );
+    let pkgs = archive(&[("flake.nix", &pkgs)]);
+    let own = fx.base.join("own");
+    fs::create_dir(&own).unwrap();
+    fs::write(own.join("flake.nix"), &flake).unwrap();
+    let proxy = serve(BTreeMap::from([("/pkgs.tar.gz", pkgs.clone())]), &ca);
+    let online = |proxy: &str, args: &[&str]| {
+        let mut command = jdix(&fx, &own, args);
+        command
+            .env("SSL_CERT_FILE", &ca)
+            .env("https_proxy", proxy)
+            .output()
+            .unwrap()
+    };
+    assert_success(&online(&proxy, &["lock"]));
+    let lock = fs::read_to_string(own.join("flake.lock")).unwrap();
+    let tool = archive(&[("flake.nix", &flake), ("flake.lock", &lock)]);
+    let files = BTreeMap::from([("/pkgs.tar.gz", pkgs), ("/tool.tar.gz", tool)]);
+    let proxy = serve(files, &ca);
+
+    let tool = "https://src.example/tool.tar.gz#hello";
+    let out = online(&proxy, &["x", "--gpu", tool, "--", "hello"]);
+    assert_eq!(out.status.code(), Some(1));
+    let says = "error: --gpu takes Mesa from the program's nixpkgs, but the flake has no input \
+                named 'nixpkgs'. To run the program without Mesa, leave out --gpu\n";
+    assert!(stderr(&out).ends_with(says), "{}", stderr(&out));
+
+    let out = online(&proxy, &["nix", "path-info", tool]);
+    assert_success(&out);
+    let path = stdout(&out).trim().to_owned();
+    let out = online(&proxy, &["x", "--gpu", &path, "--", "hello"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(
+        stderr(&out),
+        "error: --gpu takes Mesa from the program's nixpkgs, which a store path does not name. \
+         Name the program by its flake, or leave out --gpu\n"
     );
 }
 

@@ -135,6 +135,12 @@ jdix dev --gpu
 
 `jdix` takes Mesa from the same nixpkgs as the program: the flake's locked `nixpkgs` input, or the flake itself for `nixpkgs#...`. The first use downloads about 250 MB from your binary caches. Mesa is never built locally. If it cannot be had, the program does not start.
 
+If your flake's nixpkgs input has another name, let `nixpkgs` follow it. The `outputs` function must accept the new input, by name or with `...`. Then run `jdix lock`.
+
+```nix
+inputs.nixpkgs.follows = "nixpkgs-unstable";
+```
+
 To turn it on for every `run`, `x` and `dev`, use your own configuration. A project's `jdix.toml` cannot set it.
 
 ```sh
