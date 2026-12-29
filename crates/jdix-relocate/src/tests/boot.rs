@@ -172,6 +172,38 @@ fn a_path_in_pieces_is_rewritten_or_refused() {
     refused("not aligned", &file);
 }
 
+/// Beside a whole path, one in pieces that show no whole path.
+#[test]
+fn a_part_of_a_hash_is_refused() {
+    let path = jq()[0].store_path.clone();
+    let other = PATH + 0x100;
+    let case = |what: &str, constants: &[u8]| {
+        let mut file = uefi();
+        put(&mut file, other, constants);
+        refused(what, &file);
+    };
+    // The string starts in the middle of a constant.
+    let text = format!("prefix={path}/lib/file");
+    let mut apart = Vec::new();
+    for piece in text.as_bytes().chunks(16) {
+        apart.extend(piece);
+        apart.resize(apart.len().next_multiple_of(32), 0);
+    }
+    case("cut in the store directory", &apart);
+    let mut wide = path.as_bytes()[..32].to_vec();
+    wide.extend([0; 32]);
+    wide.extend(&path.as_bytes()[32..]);
+    case("32 bytes each", &wide);
+    // A name of one character: the last constant overlaps the one before it.
+    let short = [&path.as_bytes()[..32], &path.as_bytes()[29..45]].concat();
+    case("a short string", &short);
+    // Other text of the characters that a hash can have.
+    let mut file = uefi();
+    put(&mut file, other, &path.as_bytes()[11..18]);
+    put(&mut file, other + 0x20, b"0123456789abcdfghijklmnpqrsvwxyz");
+    rewritten(&file);
+}
+
 /// Two characters that are the same where a constant could start.
 #[test]
 fn a_whole_path_is_not_in_pieces() {

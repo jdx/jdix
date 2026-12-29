@@ -10,9 +10,9 @@
 //! an UEFI image, and has a CRC-32 at its end, so it is none here.
 //!
 //! Another UEFI image may use its paths. So paths that are copied in 16-byte
-//! pieces are rewritten as in an ELF program ([split]), or refused, if a store
-//! path is still visible in the first pieces. One that isn't stays as it was,
-//! and so can one in larger pieces.
+//! pieces are rewritten as in an ELF program ([split]), or refused. In other
+//! pieces, a part of the path's hash is outside of a whole path, which is
+//! refused too. An image without any whole path isn't read here.
 //!
 //! A string can share the end of a path, which a long prefix loses. Where the
 //! numbers in an image that point to it count from depends on the linker and
@@ -20,7 +20,7 @@
 
 use super::split;
 use super::zipapp::has_wide_reference;
-use crate::paths::{NAME_AT, Paths, name_byte, next_reference};
+use crate::paths::{NAME_AT, NIX32, Paths, STORE, name_byte, next_reference};
 use crate::unsupported;
 use memchr::memmem;
 use std::io;
@@ -40,7 +40,7 @@ pub(super) fn rewrite(
         return Ok(None);
     }
     if let Some(sections) = uefi_sections(bytes) {
-        if !has_only_strings(bytes, &sections) {
+        if !has_only_strings(bytes, &sections) || has_hash_parts(bytes, paths) {
             return Ok(None);
         }
         if !paths.keeps_names() {
@@ -82,6 +82,39 @@ fn has_only_strings(bytes: &[u8], sections: &[Range<usize>]) -> bool {
         }
     }
     true
+}
+
+/// Whether a part of a hash is outside of a store reference. It can be one of
+/// the closure's or of a reference in `bytes`. Constants of 16 bytes or more
+/// that hold a path have such a part, wherever the path starts in them.
+fn has_hash_parts(bytes: &[u8], paths: &Paths) -> bool {
+    /// Fewer characters could be there by chance.
+    const PART: usize = 8;
+    let mut found = Vec::new();
+    let mut offset = 0;
+    while let Some(reference) = next_reference(bytes, offset) {
+        offset = reference.end;
+        found.push(reference);
+    }
+    let hash = |path: &[u8]| path[STORE.len()..NAME_AT].to_vec();
+    let mut hashes: Vec<Vec<u8>> = (paths.by_source.keys())
+        .map(|path| hash(path.as_bytes()))
+        .chain(found.iter().map(|range| hash(&bytes[range.clone()])))
+        .collect();
+    hashes.sort_unstable();
+    hashes.dedup();
+    let mut parts: Vec<&[u8]> = hashes.iter().flat_map(|hash| hash.windows(PART)).collect();
+    parts.sort_unstable();
+    let mut start = 0;
+    let ends = found.iter().map(|range| (range.start, range.end));
+    ends.chain([(bytes.len(), 0)]).any(|(end, next)| {
+        let between = &bytes[start..end];
+        start = next;
+        // Most places have a character that no hash has.
+        (between.split(|byte| !NIX32.contains(byte)))
+            .flat_map(|text| text.windows(PART))
+            .any(|part| parts.binary_search(&part).is_ok())
+    })
 }
 
 /// Whether a store reference looks like the first pieces of a path that is
