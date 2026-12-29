@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.11.0](https://github.com/jdx/jdix/compare/v1.10.0...v1.11.0) - 2026-12-29
+
+### Added
+
+- *(nix-build)* end builds on macOS when jdix is interrupted ([#1258](https://github.com/jdx/jdix/pull/1258))
+- *(cli)* suggest a similar name for a missing attribute ([#1262](https://github.com/jdx/jdix/pull/1262))
+- *(nixpkgs)* let callers allow unfree packages by name ([#1254](https://github.com/jdx/jdix/pull/1254))
+- *(nixpkgs)* offer the man pages of a tool that are in an output of their own ([#1252](https://github.com/jdx/jdix/pull/1252))
+- *(nixpkgs)* report a tool's named output that is not the installed one ([#1250](https://github.com/jdx/jdix/pull/1250))
+
+### Fixed
+
+- *(nix)* install Racket through the library again ([#1268](https://github.com/jdx/jdix/pull/1268))
+- *(run)* end the helper process when the program has ended ([#1251](https://github.com/jdx/jdix/pull/1251))
+
 ## [1.10.0](https://github.com/jdx/jdix/compare/v1.9.0...v1.10.0) - 2026-12-29
 
 ### Added

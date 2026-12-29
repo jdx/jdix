@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.11.0](https://github.com/jdx/jdix/compare/jdix-nix-eval-v1.10.0...jdix-nix-eval-v1.11.0) - 2026-12-29
+
+### Added
+
+- *(cli)* suggest a similar name for a missing attribute ([#1262](https://github.com/jdx/jdix/pull/1262))
+
+### Fixed
+
+- *(eval)* name the user's own flake line for a missing attribute ([#1248](https://github.com/jdx/jdix/pull/1248))
+
 ## [1.10.0](https://github.com/jdx/jdix/compare/jdix-nix-eval-v1.9.0...jdix-nix-eval-v1.10.0) - 2026-12-29
 
 ### Added
