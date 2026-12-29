@@ -44,7 +44,8 @@ use std::path::{Path, PathBuf};
 
 // 2: captures have `NIX_LDFLAGS`, and no `NIX_ENFORCE_PURITY` from stdenv. A
 // record from before is a miss, so the shell is captured again over its inputs.
-const FORMAT: u32 = 2;
+// 3: the hook names the relocated inputs, as the variables do.
+const FORMAT: u32 = 3;
 const DOMAIN: &[u8] = b"jdix-capture-cache-v1\0";
 const MAX_RECORD: u64 = 16 << 20;
 const FILL_BYTES: usize = 16;

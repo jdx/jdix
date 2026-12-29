@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.11.0](https://github.com/jdx/jdix/compare/jdix-nix-build-v1.10.0...jdix-nix-build-v1.11.0) - 2026-12-29
+
+### Added
+
+- *(nixpkgs)* download Go modules as a package's patches list them ([#1259](https://github.com/jdx/jdix/pull/1259))
+- *(nix-build)* end builds on macOS when jdix is interrupted ([#1258](https://github.com/jdx/jdix/pull/1258))
+- *(cli)* suggest a similar name for a missing attribute ([#1262](https://github.com/jdx/jdix/pull/1262))
+- *(cli)* say before a build which dependency can't be relocated ([#1245](https://github.com/jdx/jdix/pull/1245))
+
+### Fixed
+
+- *(eval)* name the user's own flake line for a missing attribute ([#1248](https://github.com/jdx/jdix/pull/1248))
+
+### Other
+
+- *(nix-build)* measure the memory for long input names in a separate process ([#1240](https://github.com/jdx/jdix/pull/1240))
+
 ## [1.10.0](https://github.com/jdx/jdix/compare/jdix-nix-build-v1.9.0...jdix-nix-build-v1.10.0) - 2026-12-29
 
 ### Added

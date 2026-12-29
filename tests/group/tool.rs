@@ -3,7 +3,7 @@ use super::{
     signed_cache, writable,
 };
 use jdix_lib::nix::nixpkgs::{
-    LargeSource, SelectError, Suggestion, Suggestions, ToolError, ToolRecord, Unfree, select,
+    LargeSource, SelectError, Suggestion, Suggestions, Tool, ToolError, ToolRecord, Unfree, select,
     select_library, select_tool, select_tool_allowing, select_tool_explained, select_tool_locked,
     select_tool_suggesting,
 };
@@ -143,6 +143,190 @@ fn a_named_output_that_is_not_selected_is_reported() {
         // A lock goes on working.
         assert!(select_tool_locked(&source, SYSTEM, attr, &tool.record()).is_ok());
     }
+}
+
+// As nixpkgs' `lib.extendDerivation` does, each output of a package is the whole package with
+// `outputSpecified`. `nc` stands for `netcat`, which is `libressl.nc` with another `meta`.
+const NAMED: &str = r#"{ system, ... }:
+  let
+    mk = outputs: extra: let
+      drv = derivation { name = "demo-tool-2.0"; inherit system outputs; builder = "/never-run"; };
+      common = drv // builtins.listToAttrs list // extra;
+      list = map (name: { inherit name; value = common // {
+        inherit (drv.${name}) outputName outPath;
+        outputSpecified = true;
+      }; }) outputs;
+    in common;
+    split = mk [
+      "bin" "data" "debug" "dev" "devdoc" "devman" "dist" "doc" "info" "lib" "libgcc" "man" "nc"
+      "out" "static" "terminfo" "udev" "webfont"
+    ] { meta.outputsToInstall = [ "bin" "man" ]; };
+    server = mk [ "out" "tools" ] { };
+    kubectl = mk [ "out" "convert" ] { meta.mainProgram = "kubectl"; };
+  in {
+    inherit split server kubectl;
+    nc = split.nc // { meta = split.meta // { mainProgram = "nc"; }; };
+    tools = server.tools;
+    first = mk [ "libs" "bin" "out" ] { };
+    lz4 = mk [ "dev" "lib" "man" "out" ] { meta.mainProgram = "lz4"; };
+    gone = mk [ "out" ] { meta.mainProgram = "gone"; };
+    text = server.tools // { outputSpecified = "yes"; };
+    throws = server.tools // { outputSpecified = throw "no"; };
+    unknown = server.tools // { outputName = "other"; };
+    moved = server.tools // { inherit (split) outPath; };
+    pathless = server.tools // { outPath = throw "no"; };
+    list = server.tools // { outPath = [ server.tools.outPath ]; };
+  }"#;
+
+#[test]
+fn an_attribute_that_stands_for_an_output_offers_it() {
+    let nar = archive(NAMED);
+    let source = source(&nar);
+    for (attr, output, named) in [
+        ("nc", "bin", Some("nc")),
+        ("split.nc", "bin", Some("nc")),
+        ("tools", "out", Some("tools")),
+        ("server.tools", "out", Some("tools")),
+        // The usual outputs, and those that are not for programs.
+        ("split", "bin", None),
+        ("split.bin", "bin", None),
+        ("split.out", "bin", None),
+        ("server", "out", None),
+        ("server.out", "out", None),
+        // Nobody asked for the first output, as glibc's `libs` and lz4's `dev`.
+        ("first", "bin", None),
+        ("lz4", "out", None),
+        ("gone", "out", None),
+        ("text", "out", None),
+        ("throws", "out", None),
+        ("unknown", "out", None),
+        // Its path is not that of the output.
+        ("moved", "out", None),
+        ("pathless", "out", None),
+        ("list", "out", None),
+    ] {
+        let tool = select_tool(&source, SYSTEM, attr).unwrap();
+        // Callers compare this with their locks, so it stays as it was.
+        assert_eq!(tool.output().record().output, output, "{attr}");
+        let found = tool.named_output();
+        let found = found.as_ref().map(|tool| tool.record());
+        let expected = named.map(|name| ToolRecord {
+            selection: select(&source, SYSTEM, attr, name)
+                .unwrap()
+                .record()
+                .clone(),
+            main_program: tool.record().main_program,
+        });
+        assert_eq!(found, expected, "{attr}");
+    }
+    for name in [
+        "data", "debug", "dev", "devdoc", "devman", "dist", "doc", "info", "lib", "libgcc", "man",
+        "static", "terminfo", "udev", "webfont",
+    ] {
+        let tool = select_tool(&source, SYSTEM, &format!("split.{name}")).unwrap();
+        assert!(tool.named_output().is_none(), "{name}");
+        assert_eq!(tool.ignored_output(), Some(name));
+    }
+    let tool = select_tool(&source, SYSTEM, "split.nc").unwrap();
+    assert_eq!(tool.ignored_output(), Some("nc"));
+    assert_eq!(tool.named_output().unwrap().ignored_output(), None);
+    let tool = select_tool(&source, SYSTEM, "nc").unwrap();
+    assert!(tool.man_output().is_some());
+    let named = tool.named_output().unwrap();
+    assert!(named.man_output().is_none() && named.named_output().is_none());
+    assert_eq!(named.record().main_program, "nc");
+}
+
+#[test]
+fn a_lock_replays_the_output_it_has() {
+    let nar = archive(NAMED);
+    let source = source(&nar);
+    for attr in ["nc", "tools", "server.tools"] {
+        let tool = select_tool(&source, SYSTEM, attr).unwrap();
+        let named = tool.named_output().unwrap().record();
+        // The first is what 1.11 wrote, field by field.
+        for lock in [tool.record(), named.clone()] {
+            let text = serde_json::to_string(&lock).unwrap();
+            let read: ToolRecord = serde_json::from_str(&text).unwrap();
+            let again = select_tool_locked(&source, SYSTEM, attr, &read).unwrap();
+            assert_eq!(again.record(), lock, "{attr}");
+        }
+        // Nothing but these two.
+        let mut forged = [named.clone(), named.clone(), named];
+        forged[0].main_program = "other".into();
+        forged[1].selection.output = tool.record().selection.output;
+        forged[2].selection.store_path = tool.record().selection.store_path;
+        for lock in forged {
+            assert!(matches!(
+                select_tool_locked(&source, SYSTEM, attr, &lock),
+                Err(SelectError::LockMismatch)
+            ));
+        }
+    }
+    // An output that isn't offered isn't accepted from a lock either.
+    let mut lock = select_tool(&source, SYSTEM, "split.dev").unwrap().record();
+    lock.selection = select(&source, SYSTEM, "split.dev", "dev")
+        .unwrap()
+        .record()
+        .clone();
+    assert!(matches!(
+        select_tool_locked(&source, SYSTEM, "split.dev", &lock),
+        Err(SelectError::LockMismatch)
+    ));
+}
+
+#[test]
+fn a_declared_program_can_be_missing_unless_another_output_was_named() {
+    let nar = archive(NAMED);
+    let source = source(&nar);
+    let install = |tool: &Tool, files: &[(&str, &str)]| {
+        let object = &tool.output().record().store_path;
+        let parent = private_dir();
+        let store = parent.path().join("store");
+        let prefix = fresh_root(parent.path(), "tool");
+        let bytes = directory_with_mode(files, true);
+        let (client, cache) = signed_cache(&[(object, bytes, &[])]);
+        let result = tool.install(&client, &store, &prefix, |key| Ok(&cache[key][..]));
+        writable(&store);
+        result.map(|report| {
+            assert_eq!(&report.objects[0].source.store_path, object);
+            tool.missing_program(&report).map(str::to_owned)
+        })
+    };
+    let select = |attr| select_tool(&source, SYSTEM, attr).unwrap();
+    // nixpkgs' cargo-edit declares `cargo-edit`, and has `cargo-add` and others.
+    let gone = select("gone");
+    let other = [("bin/gone-add", "inert")];
+    assert_eq!(install(&gone, &other).unwrap().as_deref(), Some("gone"));
+    assert_eq!(install(&gone, &[("bin/gone", "inert")]).unwrap(), None);
+    let error = install(&gone, &[("lib/gone", "inert")]).unwrap_err();
+    assert!(
+        error.to_string().contains("has no program to run"),
+        "{error}"
+    );
+    // `bin` has no `nc`, so this must not pass for netcat.
+    let tool = select("nc");
+    let error = install(&tool, &[("bin/openssl", "inert")]).unwrap_err();
+    assert!(
+        error.to_string().contains("cannot resolve tool program"),
+        "{error}"
+    );
+    let named = tool.named_output().unwrap();
+    assert_eq!(install(&named, &[("bin/nc", "inert")]).unwrap(), None);
+    let error = install(&named, &[("share/nc", "inert")]).unwrap_err();
+    assert!(
+        error.to_string().contains("has no program to run"),
+        "{error}"
+    );
+    // nixpkgs' kubectl-convert has the main program of the whole package.
+    let named = select("kubectl.convert").named_output().unwrap();
+    let files = [("bin/kubectl-convert", "inert")];
+    assert_eq!(install(&named, &files).unwrap(), None);
+    // The name is a guess here, so an old lock goes on installing what it did.
+    let tool = select("tools");
+    assert_eq!(install(&tool, &[("bin/serve", "inert")]).unwrap(), None);
+    let named = tool.named_output().unwrap();
+    assert_eq!(install(&named, &[("bin/ask", "inert")]).unwrap(), None);
 }
 
 // nixpkgs' nodejs takes over the attributes of nodejs-slim, drvAttrs and all
@@ -528,7 +712,7 @@ fn checks_signed_contents_and_requires_an_executable_without_running_it() {
 }
 
 #[test]
-fn a_guessed_program_that_is_missing_does_not_fail_the_install() {
+fn a_missing_main_program_does_not_fail_the_install() {
     let nar = archive(MODULE);
     let source = source(&nar);
     let install_nar = |attr: &str, bytes: Vec<u8>| {
@@ -548,9 +732,7 @@ fn a_guessed_program_that_is_missing_does_not_fail_the_install() {
     // `single` only has its name, `alias` a pname, and the package declares the
     // program of `nested.demo`.
     for attr in ["single", "alias", "python3Packages.demo", "nested.demo"] {
-        if attr != "nested.demo" {
-            assert_eq!(install(attr, &[("bin/psql", "inert")], true).unwrap(), 1);
-        }
+        assert_eq!(install(attr, &[("bin/psql", "inert")], true).unwrap(), 1);
         for (files, executable) in [
             // No program at all, as in a library.
             (&[("lib/psql", "inert")][..], true),
@@ -616,10 +798,4 @@ fn a_guessed_program_that_is_missing_does_not_fail_the_install() {
         let error = install_nar(attr, nar_tokens(&tokens)).unwrap_err();
         assert!(error.to_string().contains("has no programs"), "{error}");
     }
-    // A declared program has to exist, even if there is another one.
-    let error = install("nested.demo", &[("bin/psql", "inert")], true).unwrap_err();
-    assert!(
-        error.to_string().contains("cannot resolve tool program"),
-        "{error}"
-    );
 }

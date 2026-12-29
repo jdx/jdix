@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.11.0](https://github.com/jdx/jdix/compare/jdix-v1.10.0...jdix-v1.11.0) - 2026-12-29
+
+### Added
+
+- *(nix-build)* end builds on macOS when jdix is interrupted ([#1258](https://github.com/jdx/jdix/pull/1258))
+- *(cli)* suggest a similar name for a missing attribute ([#1262](https://github.com/jdx/jdix/pull/1262))
+- *(cli)* say before a build which dependency can't be relocated ([#1245](https://github.com/jdx/jdix/pull/1245))
+
+### Fixed
+
+- *(gpu)* say what to do when no input is named nixpkgs ([#1264](https://github.com/jdx/jdix/pull/1264))
+- *(mcp)* limit how many tool calls can wait ([#1260](https://github.com/jdx/jdix/pull/1260))
+- *(run)* end the helper process when the program has ended ([#1251](https://github.com/jdx/jdix/pull/1251))
+- *(mcp)* end a tool call that the client cancels ([#1247](https://github.com/jdx/jdix/pull/1247))
+- *(gpu)* say what to do when Mesa can't be had ([#1242](https://github.com/jdx/jdix/pull/1242))
+
+### Other
+
+- let the overdue collection get its turn on every run ([#1261](https://github.com/jdx/jdix/pull/1261))
+- make the daily Linux tests pass and go on after a failure ([#1241](https://github.com/jdx/jdix/pull/1241))
+
 ## [1.10.0](https://github.com/jdx/jdix/compare/jdix-v1.9.0...jdix-v1.10.0) - 2026-12-29
 
 ### Added

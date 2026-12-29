@@ -271,6 +271,9 @@ phaseFunction() { :; }
         .unwrap()
         .outputs["out"]
         .clone();
+    let hook = |tool: &str| format!("PATH={tool}/bin:$PATH # '{tool}'\ncat \"{tool}\"/x");
+    closure.derivations.get_mut(&closure.drv_path).unwrap().json["env"]["shellHook"] =
+        json!(hook(&tool));
     let plan = DevShellPlan::new(&closure, &objects).unwrap();
     // Relocation needs a private chain of directories.
     fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700)).unwrap();
@@ -286,6 +289,8 @@ phaseFunction() { :; }
     // Relocation keeps every path the same length.
     assert_eq!(path.len(), format!("{tool}/bin").len());
     assert!(Path::new(path).is_dir(), "{path}");
+    // The hook runs on the host too, so it names the same directory.
+    assert_eq!(env.hook, Some(hook(path.strip_suffix("/bin").unwrap())));
     assert_eq!(env.variables["NIX_STORE"], prefix);
     assert_eq!(env.variables["FROM_FILE"], "literal $(exit 77)");
     assert!(env.functions.contains("phaseFunction"));
@@ -303,6 +308,8 @@ phaseFunction() { :; }
     let other = plan.capture_env_relocated(&fresh).unwrap();
     assert_eq!(other.variables["NIX_STORE"], fresh.to_str().unwrap());
     assert_eq!(other.variables.len(), env.variables.len());
+    let path = &other.variables["PATH"];
+    assert_eq!(other.hook, Some(hook(path.strip_suffix("/bin").unwrap())));
     assert!(!fresh.with_file_name(".mise-pkg-fingerprint-f").exists());
     // The inputs cannot overlap a shell input.
     assert!(matches!(
