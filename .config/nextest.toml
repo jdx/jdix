@@ -19,5 +19,9 @@ fail-fast = false
 darwin-private-store = { max-threads = 1 }
 
 [[profile.default.overrides]]
-filter = 'package(jdix-nix-build) & test(/^derivation::store::darwin::tests::/)'
+filter = '''
+package(jdix-nix-build) & (
+  test(/^derivation::store::darwin::tests::/)
+  + test(=derivation::store::darwin::share::tests::outputs_are_the_same_with_shared_and_private_inputs)
+)'''
 test-group = 'darwin-private-store'

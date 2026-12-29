@@ -15,14 +15,14 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Mutex, MutexGuard};
 
-const TOOL: &str = "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-tool";
-const TOOL_DRV: &str = "ffffffffffffffffffffffffffffffff-tool.drv";
-const PROBE: &str = "/nix/store/cccccccccccccccccccccccccccccccc-probe";
-const PROBE_DRV: &str = "dddddddddddddddddddddddddddddddd-probe.drv";
+pub(super) const TOOL: &str = "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-tool";
+pub(super) const TOOL_DRV: &str = "ffffffffffffffffffffffffffffffff-tool.drv";
+pub(super) const PROBE: &str = "/nix/store/cccccccccccccccccccccccccccccccc-probe";
+pub(super) const PROBE_DRV: &str = "dddddddddddddddddddddddddddddddd-probe.drv";
 const MULTI: &str = "11111111111111111111111111111111-multi.drv";
 const OUT: &str = "/nix/store/77777777777777777777777777777777-multi";
 const DEV: &str = "/nix/store/88888888888888888888888888888888-multi-dev";
-const ATTRS: &str = "22222222222222222222222222222222-attrs.drv";
+pub(super) const ATTRS: &str = "22222222222222222222222222222222-attrs.drv";
 const ATTRS_OUT: &str = "/nix/store/99999999999999999999999999999999-attrs";
 
 /// `/tmp/88888`, the private store directory of [MULTI], named after its
@@ -36,7 +36,7 @@ pub(super) fn serial() -> MutexGuard<'static, ()> {
     SERIAL.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn object(store_path: &str, path: PathBuf, references: &[&str]) -> LocalObject {
+pub(super) fn object(store_path: &str, path: PathBuf, references: &[&str]) -> LocalObject {
     LocalObject {
         store_path: store_path.into(),
         nar_hash: nix32(&Sha256::digest(store_path).into()),
@@ -47,7 +47,7 @@ fn object(store_path: &str, path: PathBuf, references: &[&str]) -> LocalObject {
 
 /// The tool and the probe as verified objects, and an empty build directory.
 /// With two arguments, the probe copies a file, which `dash` cannot.
-fn fixture(dir: &Path) -> (PathBuf, StoreInputs) {
+pub(super) fn fixture(dir: &Path) -> (PathBuf, StoreInputs) {
     let tool = dir.join("objects/tool");
     fs::create_dir_all(tool.join("bin")).unwrap();
     fs::write(tool.join("bin/sh"), crate::sandbox::test_shell()).unwrap();
@@ -205,7 +205,7 @@ esac
 printf '%s\n' "$json" > "$NIX_STORE/99999999999999999999999999999999-attrs"
 "#;
 
-fn document(extra: &str) -> Value {
+pub(super) fn document(extra: &str) -> Value {
     let system = host_system();
     let sh = format!("{TOOL}/bin/sh");
     let dep = |outputs: &[&str]| json!({ "outputs": outputs, "dynamicOutputs": {} });
@@ -862,10 +862,10 @@ fn build_top() -> String {
 /// test that builds [MULTI] holds one. Only [Placed::claim] makes one,
 /// after taking a lock file no other test run holds and finding nothing at
 /// the path.
-struct Placed(PathBuf);
+pub(super) struct Placed(PathBuf);
 
 impl Placed {
-    fn claim() -> Self {
+    pub(super) fn claim() -> Self {
         let lock = PathBuf::from(format!("{MULTI_STORE}.lock"));
         fs::OpenOptions::new()
             .write(true)
@@ -1125,7 +1125,7 @@ impl Drop for StopHolder {
 }
 
 /// Longer than a builder waits in these tests, so that its error is shown.
-fn wait_until(mut done: impl FnMut() -> bool) {
+pub(super) fn wait_until(mut done: impl FnMut() -> bool) {
     let started = std::time::Instant::now();
     while !done() {
         assert!(started.elapsed().as_secs() < 90, "waited for too long");
@@ -1525,7 +1525,7 @@ fn stale_store_directories_are_recovered_only_when_their_builder_is_gone() {
 
     // Killed while its builder runs and keeps the lock.
     leave();
-    let mut builder = sleeper(super::alive(store).unwrap().into());
+    let mut builder = sleeper(super::alive([store]).unwrap().into());
     group(builder.id());
     // The error says the lock is held, and how to find who holds it.
     let result = build_multi(&json);
@@ -1550,7 +1550,7 @@ fn stale_store_directories_are_recovered_only_when_their_builder_is_gone() {
 
     // Power loss: nothing runs, and the build directory is left too.
     leave();
-    drop(super::alive(store).unwrap());
+    drop(super::alive([store]).unwrap());
     let mut gone = Command::new("/usr/bin/true")
         .process_group(0)
         .spawn()
@@ -1574,7 +1574,7 @@ fn stale_store_directories_are_recovered_only_when_their_builder_is_gone() {
         format!("/tmp/{ours}/daemon"),
     ] {
         leave();
-        drop(super::alive(store).unwrap());
+        drop(super::alive([store]).unwrap());
         group(gone.id());
         let mut daemon = detached(&named);
         refused(build_multi(&json));
@@ -1585,7 +1585,7 @@ fn stale_store_directories_are_recovered_only_when_their_builder_is_gone() {
 
     // Unreadable process group: left as it is.
     leave();
-    drop(super::alive(store).unwrap());
+    drop(super::alive([store]).unwrap());
     started();
     fs::write(store.join(super::BUILDER), "?\n").unwrap();
     refused(build_multi(&json));
@@ -2079,7 +2079,7 @@ fn builder_output_is_reported_line_by_line() {
         let (log, mut writer) = io::pipe().unwrap();
         writer.write_all(b"one\ntwo\nthree").unwrap();
         drop(writer);
-        report(log, &AtomicBool::new(false), &task.logger());
+        report(log, &AtomicBool::new(false), &task.logger(), &mut |_| ());
         task.finish();
     });
     let lines: Vec<_> = events
@@ -2108,7 +2108,7 @@ fn a_long_line_ends_with_the_build() {
             let unread = log.try_clone().unwrap();
             let stop = AtomicBool::new(false);
             std::thread::scope(|scope| {
-                let reader = scope.spawn(|| report(log, &stop, logger));
+                let reader = scope.spawn(|| report(log, &stop, logger, &mut |_| ()));
                 writer.write_all(&[b'a'; 100_000]).unwrap();
                 if stopped {
                     // Until the reader has all of it. It reports that before

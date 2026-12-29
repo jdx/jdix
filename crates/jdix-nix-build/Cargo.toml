@@ -54,6 +54,9 @@ tempfile = "3"
 nix = { version = "0.32", default-features = false, features = ["net", "sched", "socket"] }
 rustix = { version = "1", features = ["pty"] }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+rustix = { version = "1", features = ["system"] }
+
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 rustix = { version = "1", features = ["net", "pty"] }
 

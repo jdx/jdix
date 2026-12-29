@@ -1856,6 +1856,7 @@ mod tests {
             )]
             .into(),
             sandbox_paths: vec![("/bin/sh".into(), "/private/objects/tool/bin/sh".into())],
+            derived: Default::default(),
             kept: Default::default(),
             kept_closure: Default::default(),
             configd: false,

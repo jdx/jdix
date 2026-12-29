@@ -448,6 +448,59 @@ fn closure_hashes_lexical_patch_names_without_authorizing_new_reads() {
     }
 }
 
+// nixpkgs 25.11 and 26.05 name LLVM's patches so, and nixpkgs is evaluated directly for a tool.
+#[test]
+fn direct_evaluation_hashes_lexical_patch_names_too() {
+    let mut nar = Vec::new();
+    tokens(&mut nar, &[b"nix-archive-1", b"(", b"type", b"directory"]);
+    link(&mut nar, "alias", b"patches");
+    file(&mut nar, "flake.nix", b"1");
+    link(&mut nar, "link", b"patches/example.patch");
+    entry(&mut nar, "patches", b"directory");
+    file(&mut nar, "example.patch", b"example");
+    tokens(&mut nar, &[b")", b")", b")"]);
+    let source = LargeSource::verify(&nar, &nar_hash(&nar)).unwrap();
+    let eval = |expr: &str| Nix2_36.evaluate_archive(expr, &source);
+    // The names that Nix 2.36.0 gave in the test above.
+    let expr = r#"let
+      dir = toString ./patches;
+      file = "example.patch";
+      src = builtins.path { name = baseNameOf file; path = "${dir}/${file}"; };
+    in src == "/nix/store/jlxqpznn87pbs20bm26gz7pg11lm8mhn-example.patch"
+      && src == "${./patches/example.patch}"
+      && builtins.getContext src == builtins.getContext "${./patches/example.patch}"
+      && builtins.path { name = "renamed"; path = dir + "/" + file; }
+        == "/nix/store/4q4ck4rhz7p7fhn6wq99g8bqj0b2wij1-renamed""#;
+    assert_eq!(eval(expr), Ok(Value::Bool(true)));
+    for path in [
+        "toString ./.",
+        "toString ./patches",
+        "toString ./link",
+        "toString ./alias/example.patch",
+        "toString ./patches/missing",
+        r#"toString ./patches + "/../flake.nix""#,
+        r#"toString ./. + "-other/flake.nix""#,
+        r#""flake.nix""#,
+        r#""/etc/passwd""#,
+        r#""/nix/store/jlxqpznn87pbs20bm26gz7pg11lm8mhn-example.patch""#,
+        "toString ./flake.nix; filter = _: _: true",
+    ] {
+        assert!(
+            eval(&format!("builtins.path {{ path = {path}; }}")).is_err(),
+            "{path}"
+        );
+    }
+    // Hashing a file does not let anything read it by that name.
+    for op in ["import", "builtins.readFile", "builtins.readDir"] {
+        for path in [
+            "toString ./flake.nix",
+            "builtins.path { path = toString ./flake.nix; }",
+        ] {
+            assert!(eval(&format!("{op} ({path})")).is_err(), "{op} {path}");
+        }
+    }
+}
+
 #[test]
 fn filter_callbacks_can_query_archive_paths_and_keep_confinement() {
     let mut nar = Vec::new();
