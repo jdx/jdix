@@ -334,7 +334,8 @@ fn chain(last: Value) -> (Value, String) {
     (lock, path)
 }
 
-// The most memory that this process has had so far.
+// The most memory that this process has had so far, other tests in it included.
+// So a test that uses it needs [crate::test_support::alone].
 #[cfg(target_os = "linux")]
 fn peak() -> usize {
     let status = std::fs::read_to_string("/proc/self/status").unwrap();
@@ -468,8 +469,11 @@ fn long_input(below: &str, lock: Option<&Value>) -> (tempfile::TempDir, String) 
 #[cfg(target_os = "linux")]
 #[test]
 fn inputs_below_a_long_name_need_little_memory() {
-    // Other tests can run in this process.
-    const LIMIT: usize = 1 << 30;
+    // Other tests in this process would add theirs.
+    if !crate::test_support::alone() {
+        return;
+    }
+    const LIMIT: usize = 512 << 20;
     let resolve = |flake: &str| {
         let locker = FlakeLocker::new(flake, None);
         let outcome = locker.resolve(|_| -> io::Result<io::Empty> { panic!("asked") });
