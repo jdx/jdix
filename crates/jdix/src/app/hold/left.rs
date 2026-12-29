@@ -5,7 +5,7 @@
 //! open. On Linux it can miss one that starts to use a prefix after the first two looks,
 //! and one that hides what it runs, as ssh-agent does. On macOS it misses a program of Apple
 //! that has the prefix only in its environment, which the system doesn't show.
-use rustix::process::{Pid, test_kill_process};
+use rustix::process::{Pid, getppid, test_kill_process};
 use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -47,7 +47,12 @@ pub fn wait(prefixes: &[PathBuf]) {
         match processes() {
             Ok(found) => {
                 failures = 0;
-                left = remaining(&left, &found, first, |process| places.used_by(process));
+                // Whoever started this helper has ended, so it has the parent that takes over
+                // such processes.
+                let orphans = getppid().map_or(0, |pid| pid.as_raw_nonzero().get().unsigned_abs());
+                left = remaining(&left, &found, first, orphans, |process| {
+                    places.used_by(process)
+                });
                 looks += u32::from(first);
                 if left.is_empty() && looks == 2 {
                     return;
@@ -71,25 +76,30 @@ fn exists(pid: u32) -> bool {
 }
 
 /// The pid and start of those of `left` that still run, and of what they started. The
-/// `first` time also of any other that started late enough, and so when one has ended: what
-/// it started last has another parent now.
+/// `first` time also of any other that started late enough. When one has ended, what it
+/// started last may be below `orphans` now. Not of any other then: under load that uses the
+/// same prefixes, one has always ended.
 fn remaining(
     left: &BTreeMap<u32, String>,
     found: &[Process],
     first: bool,
+    orphans: u32,
     used_by: impl Fn(&Process) -> bool,
 ) -> BTreeMap<u32, String> {
     let known = |process: &Process| left.get(&process.pid) == Some(&process.start);
     let own = std::process::id();
     let running = found.iter().filter(|process| known(process)).count();
-    let any = first || running < left.len();
+    let ended = running < left.len();
+    let started = |process: &Process| {
+        left.contains_key(&process.parent) || ended && process.parent == orphans
+    };
     found
         .iter()
         .filter(|process| {
             known(process)
                 || process.pid != own
                     && process.later
-                    && (any || left.contains_key(&process.parent))
+                    && (first || started(process))
                     && used_by(process)
         })
         .map(|process| (process.pid, process.start.clone()))
@@ -319,7 +329,7 @@ mod tests {
             process(old, 1, "4", false),
             process(unrelated, 1, "6", true),
         ];
-        let left = remaining(&BTreeMap::new(), &found, true, uses);
+        let left = remaining(&BTreeMap::new(), &found, true, 1, uses);
         assert_eq!(pids(&left), [daemon]);
 
         let found = [
@@ -327,7 +337,7 @@ mod tests {
             process(new, 1, "9", true),
             process(child, daemon, "9", true),
         ];
-        let left = remaining(&left, &found, false, uses);
+        let left = remaining(&left, &found, false, 1, uses);
         assert_eq!(pids(&left), [daemon, child]);
 
         // The daemon has ended, and an unrelated process has its pid. What the daemon
@@ -337,10 +347,12 @@ mod tests {
             process(daemon, 1, "12", false),
             process(child, 1, "9", true),
             process(last, 1, "11", true),
+            // Of another shell.
+            process(last + 1, unrelated, "11", true),
         ];
-        let left = remaining(&left, &found, false, uses);
+        let left = remaining(&left, &found, false, 1, uses);
         assert_eq!(pids(&left), [child, last]);
-        assert!(remaining(&left, &[], false, uses).is_empty());
+        assert!(remaining(&left, &[], false, 1, uses).is_empty());
     }
 
     #[test]
