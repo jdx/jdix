@@ -83,6 +83,8 @@ jdix build path:.
 jdix run --gpu nixpkgs#alacritty
 ```
 
+If none of your binary caches has the Mesa of that nixpkgs, update the flake's nixpkgs (`jdix update nixpkgs`) to a revision that has one. `jdix` never builds Mesa for `--gpu`.
+
 See [OpenGL and Vulkan programs on Linux](/guides/flakes#opengl-and-vulkan-programs-on-linux) for NVIDIA and environment-variable caveats.
 
 ## HTTPS fails on macOS with `unable to get local issuer certificate`

@@ -214,9 +214,13 @@ fn a_program_does_not_start_without_the_mesa_it_asked_for() {
     // Mesa is in no cache. It is not built instead.
     let fx = pkgs();
     let dir = project(&fx);
+    let run = |args: &[&str]| jdix(&fx, &dir, args).output().unwrap();
+    let out = run(&["run", "--gpu"]);
+    assert!(!stderr(&out).contains("--no-build"), "{}", stderr(&out));
+    refused(out, "none of your binary caches has '/nix/store/");
     refused(
-        jdix(&fx, &dir, &["run", "--gpu"]).output().unwrap(),
-        "refusing to build",
+        run(&["--offline", "run", "--gpu"]),
+        "has not been downloaded yet",
     );
 
     // An override replaces the nixpkgs that Mesa comes from.
@@ -230,10 +234,14 @@ fn a_program_does_not_start_without_the_mesa_it_asked_for() {
     commit(&other);
     let other = format!("git+file://{}", other.display());
     let args = ["run", "--gpu", "--override-input", "nixpkgs", &other];
-    refused(
-        jdix(&fx, &dir, &args).output().unwrap(),
-        "--gpu could not get Mesa from the program's nixpkgs",
+    let out = jdix(&fx, &dir, &args).output().unwrap();
+    // Not where the flake that jdix makes for it is.
+    assert!(!stderr(&out).contains("flake.nix"), "{}", stderr(&out));
+    let says = format!(
+        "--gpu could not get Mesa from the program's nixpkgs: it has no package 'mesa' for {}",
+        system()
     );
+    refused(out, &says);
 
     // A flake that has neither an input `nixpkgs` nor a `mesa`.
     let fx = Fixture::cached();
@@ -603,6 +611,7 @@ fn an_input_of_nixpkgs_that_follows_one_of_the_project_must_be_what_it_declares(
         let log = stderr(&out);
         let says = "the project has 'nixpkgs/lib' follow 'mine'";
         assert!(log.contains(says), "{log}");
+        assert!(log.contains("can run without --gpu"), "{log}");
         // Not how to update the flake in the cache.
         assert!(!log.contains("run: jdix"), "{log}");
     }
