@@ -5,14 +5,15 @@ use crate::waiting::{Running, start};
 use rustix::process::{Pid, Signal, kill_process_group, test_kill_process_group};
 use std::fs;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
 use std::time::{Duration, Instant};
 
 /// Ignores signals, has a child that does, too, and never ends.
 const DEAF: &str = r#"trap '' INT TERM HUP
+printf x > "$out"
 "$tool/bin/sh" -c 'while :; do :; done' &
-echo "builder $$ $NIX_STORE $NIX_BUILD_TOP"
+echo "builder $$ $out $NIX_BUILD_TOP"
 while :; do :; done"#;
 
 /// [DEAF] for one test. The same builder would be the same derivation, and the builds of
@@ -27,6 +28,8 @@ const LONG: Duration = Duration::from_secs(60);
 /// What a builder of [DEAF] says about itself. Kills it if the test fails.
 struct Builder {
     group: Pid,
+    /// What it alone uses: its build directory, and its store directory or, in the one
+    /// that builds share, its output.
     dirs: [PathBuf; 2],
 }
 
@@ -64,9 +67,14 @@ fn started(mut command: Command, count: usize) -> (Running, Vec<Builder>) {
         // With more than one, the name of the build comes first.
         if let Some((_, said)) = line.split_once("builder ") {
             let words: Vec<&str> = said.split(' ').collect();
-            if let [pid, store, top] = words[..]
+            if let [pid, out, top] = words[..]
                 && let Ok(pid) = pid.parse()
             {
+                let store = Path::new(out).parent().unwrap();
+                let store = match store.ends_with("ujdix") {
+                    true => Path::new(out),
+                    false => store,
+                };
                 builders.push(Builder {
                     group: Pid::from_raw(pid).unwrap(),
                     dirs: [store.into(), top.into()],
