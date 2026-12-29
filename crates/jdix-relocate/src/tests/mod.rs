@@ -1,6 +1,7 @@
 mod archive;
 mod archive_arrays;
 mod archive_constants;
+mod bazel;
 mod beam;
 #[cfg(target_os = "linux")]
 mod beside;
@@ -30,6 +31,7 @@ mod ghc_pkg_db;
 mod gnu_archive;
 mod go;
 mod info;
+mod janet;
 mod jimage;
 mod large;
 #[cfg(target_os = "linux")]
@@ -63,6 +65,7 @@ mod terminfo;
 mod tex;
 mod typelib;
 mod universal;
+mod wasm;
 mod zipapp;
 mod zsh;
 

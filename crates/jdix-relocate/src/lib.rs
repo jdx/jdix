@@ -407,7 +407,10 @@ impl Report {
 /// table after such a unit, when the table points at them; in BSD archives,
 /// the C string section of unsigned arm64 Mach-O objects. One text is also
 /// changed that GCC copies from constants of 16 bytes: Clang's resource
-/// directory, in its function `GetResourcesPath`. These members are
+/// directory, in its function `GetResourcesPath`. In Janet's `libjanet.a`, the
+/// strings of the image `janet_core_image_bytes` change, on Linux and macOS. A
+/// GNU archive read whole can also hold WebAssembly objects, in which only the
+/// folders and files of DWARF 4 line tables change. These members are
 /// linker inputs and are never individually signed. Compressed sections, including GCC's LTO
 /// bytecode in fat objects, keep the original paths: a link that uses that
 /// bytecode compiles them in. An ELF relocatable object outside an archive
@@ -429,6 +432,11 @@ impl Report {
 /// compressed data in a member is not read. So is an ELF image that has one ZIP
 /// in its data or after it, if every store path is outside that archive. It is
 /// refused if a member is an archive or compressed itself.
+/// Bazel's program on Linux is one with store paths inside the archive. Those in
+/// ELF files, and in ELF and Java class files of an unsigned JAR file in it,
+/// are rewritten, the members that change are compressed again, and the key
+/// that names the directory Bazel unpacks to is replaced by one for the new
+/// contents.
 /// In a FAT12 or FAT16 disk image, ELF files in one piece are rewritten, and so
 /// are ELF files in a DOS program and the strings of an unsigned UEFI image
 /// without a checksum. A store path anywhere else in one is refused.
