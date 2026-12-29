@@ -10,10 +10,13 @@
 //! an UEFI image, and has a CRC-32 at its end, so it is none here.
 //!
 //! Another UEFI image may use its paths. So paths that are copied in 16-byte
-//! pieces are rewritten as in an ELF program ([split]), or refused. A string
-//! can share the end of a path, which a long prefix loses. Where the numbers
-//! in an image that point to it count from depends on the linker and the
-//! program, so such a prefix is refused.
+//! pieces are rewritten as in an ELF program ([split]), or refused, if a store
+//! path is still visible in the first pieces. One that isn't stays as it was,
+//! and so can one in larger pieces.
+//!
+//! A string can share the end of a path, which a long prefix loses. Where the
+//! numbers in an image that point to it count from depends on the linker and
+//! the program, so such a prefix is refused.
 
 use super::split;
 use super::zipapp::has_wide_reference;
