@@ -289,6 +289,11 @@ pub struct DevShellEnv {
     /// Names of the captured functions as reported by Bash (`declare -F`),
     /// rather than scanned from [Self::functions].
     pub function_names: Vec<String>,
+    /// The derivation's `shellHook`. Store paths of the shell's inputs appear as in
+    /// [Self::variables]: the original ones from `capture_env` on Linux, and those of the
+    /// relocated inputs from the other captures, so that the hook finds them on the host.
+    /// Other store paths and all other text are as in the derivation, also a hook in which
+    /// a relocated path and the text after it would name another input.
     pub hook: Option<String>,
     /// Variables left out because they name the sandbox's private build
     /// directory or are setup's control variables. Callers may report them.

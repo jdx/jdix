@@ -202,6 +202,45 @@ pub(super) fn environment_value(
     Ok(result)
 }
 
+/// `hook` with each path of an input in its relocated place, as the variables and
+/// functions of the shell have them, and every other byte as it is. A hook that
+/// [environment_value] refuses stays as it is: it may never run, and should not keep the
+/// shell from opening.
+pub(super) fn relocated_hook(hook: &str, names: &BTreeMap<&str, &str>) -> String {
+    environment_value(hook, names).unwrap_or_else(|_| hook.to_owned())
+}
+
+#[test]
+fn a_hook_changes_only_the_paths_of_inputs() {
+    let tool = format!("{STORE}{}-tool", "b".repeat(32));
+    let source = format!("{STORE}{}-source", "c".repeat(32));
+    // Such as another output of a package, of which the shell has none.
+    let outside = format!("{STORE}{}-tool-man", "d".repeat(32));
+    let hook = |tool: &str, source: &str| {
+        format!(
+            "# {tool}.\n\tcat '{source}/my notes' \"{tool}\"/share\\ x\r\n\
+             export PATH={tool}/bin:$PATH:{source}:{outside}/bin MANPATH=\"{tool}:{outside}\"\n\
+             if [[ $1 == {tool}* ]]; then echo `{tool}/bin/tool`; fi # /nix/store/ é\n\n"
+        )
+    };
+    let names = BTreeMap::from([
+        (&tool[STORE.len()..], "/private/tool"),
+        (&source[STORE.len()..], "/private/source"),
+    ]);
+    assert_eq!(
+        relocated_hook(&hook(&tool, &source), &names),
+        hook("/private/tool", "/private/source")
+    );
+    // Text that would name another object after the change: none of it is changed.
+    let names = BTreeMap::from([
+        (&tool[STORE.len()..], "/private/AB"),
+        (&source[STORE.len()..], "/private/ABX"),
+    ]);
+    let refused = format!("cat {source}; cat {tool}X");
+    assert!(environment_value(&refused, &names).is_err());
+    assert_eq!(relocated_hook(&refused, &names), refused);
+}
+
 #[test]
 fn rewrites_only_complete_selected_references() {
     let name = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-tool";

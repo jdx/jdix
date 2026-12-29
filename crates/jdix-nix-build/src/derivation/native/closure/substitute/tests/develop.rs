@@ -471,10 +471,15 @@ fn environment_capture_refuses_an_old_bash_and_inputs_relocate_for_the_host() {
 
 #[test]
 fn reused_inputs_capture_the_setup_environment_as_data() {
-    let (fixture, _) = stage(
+    let (mut fixture, _) = stage(
         "set -eu\nexport answer=40 PATH=\"$nativeBuildInputs\"\n\
          export LEAKED=\"$PWD/lib\"\nlocal_only=1\nphaseFunction() { :; }\n",
     );
+    let root = fixture.closure.drv_path.clone();
+    let env = &mut fixture.closure.derivations.get_mut(&root).unwrap().json["env"];
+    let tool = env["nativeBuildInputs"].as_str().unwrap().to_owned();
+    let hook = |tool: &str| format!("PATH={tool}/bin:$PATH # '{tool}'\ncat \"{tool}\"/x");
+    env["shellHook"] = hook(&tool).into();
     let objects = dev_shell_inputs(
         &fixture.closure,
         &fixture.client,
@@ -499,7 +504,8 @@ fn reused_inputs_capture_the_setup_environment_as_data() {
     assert!(env.dropped.iter().any(|name| name == "LEAKED"));
     assert!(!env.variables.contains_key("local_only"));
     assert!(env.functions.contains("phaseFunction"), "{env:?}");
-    assert_eq!(env.hook.as_deref(), Some("exit 77"));
+    // The hook runs on the host too, so it names the same directory.
+    assert_eq!(env.hook, Some(hook(&env.variables["nativeBuildInputs"])));
     assert_eq!(fixture.prefix.read_dir().unwrap().count(), 0);
     assert_eq!(
         plan.capture_env_reused(Path::new(inputs), &fixture.prefix)

@@ -29,11 +29,18 @@ const ROOT: &str = "lib/racket/compiled";
 /// The modification time of everything in a Nix store, in seconds.
 const STORE_MTIME: i64 = 1;
 
-/// A link below the root `lib/racket/compiled` of a copy.
-pub(super) struct Link {
-    /// The path of the copied object, without the first `/`.
-    parts: Vec<OsString>,
-    target: PathBuf,
+/// A link that relocation adds to a copy, which the original doesn't have.
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct AddedLink {
+    /// The directory of the original that the copy has with one more entry, relative to
+    /// the object.
+    pub directory: PathBuf,
+    /// The names from that directory to the link. All but the last are new directories
+    /// with only the next name in them.
+    pub parts: Vec<OsString>,
+    /// The text of the link.
+    pub target: PathBuf,
 }
 
 /// The link to add to the copy of the directory `input`, which is `depth` levels below
@@ -41,17 +48,26 @@ pub(super) struct Link {
 ///
 /// Renaming the store keeps every name, so a build finds what it would in the
 /// original store only if that is what it asks for.
-pub(super) fn link(input: &Path, depth: usize, paths: &Paths, source: &str) -> Option<Link> {
+pub(super) fn link(input: &Path, depth: usize, paths: &Paths, source: &str) -> Option<AddedLink> {
     if depth != Path::new(ROOT).components().count() || !input.ends_with(ROOT) {
         return None;
     }
     let object = input
         .ancestors()
         .nth(Path::new(ROOT).components().count())?;
-    if paths.renames_store() || !compiled(object, source) {
+    if paths.renames_store() {
         return None;
     }
-    let local = paths.by_source.get(source)?;
+    added(object, source, paths.by_source.get(source)?)
+}
+
+/// The link that the copy `local` of the object `source` gets, whose original is the tree
+/// `object`. Not for a copy that only renames the store.
+pub(crate) fn added(object: &Path, source: &str, local: &Path) -> Option<AddedLink> {
+    if !compiled(object, source) {
+        return None;
+    }
+    // The path of the copied object, without the first `/`.
     let parts: Vec<_> = (local.components())
         .filter_map(|part| match part {
             Component::Normal(name) => Some(name.to_owned()),
@@ -61,12 +77,13 @@ pub(super) fn link(input: &Path, depth: usize, paths: &Paths, source: &str) -> O
     // A home directory below `/nix`, or a name that is the same on a file system
     // that ignores case. Racket still works without the link.
     let first = parts.first()?;
-    let mut entries = input.read_dir().ok()?;
+    let mut entries = object.join(ROOT).read_dir().ok()?;
     if entries.any(|entry| entry.is_ok_and(|e| e.file_name().eq_ignore_ascii_case(first))) {
         return None;
     }
     let up: PathBuf = vec![".."; parts.len() - 1].into_iter().collect();
-    Some(Link {
+    Some(AddedLink {
+        directory: ROOT.into(),
         target: up.join(&source[1..]),
         parts,
     })
@@ -86,7 +103,7 @@ fn compiled(object: &Path, source: &str) -> bool {
     })
 }
 
-impl Link {
+impl AddedLink {
     /// The entry that the root gets.
     pub(super) fn name(&self) -> &OsString {
         &self.parts[0]

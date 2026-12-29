@@ -1,4 +1,5 @@
 use super::invalid;
+use jdix_relocate::AddedLink;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs::{File, FileType, Metadata};
@@ -6,41 +7,102 @@ use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
+fn entries(dir: &Path) -> io::Result<BTreeMap<OsString, FileType>> {
+    dir.read_dir()?
+        .map(|entry| {
+            let entry = entry?;
+            Ok((entry.file_name(), entry.file_type()?))
+        })
+        .collect()
+}
+
+fn changed(dir: &Path) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!(
+            "destination changed names or file types in {}",
+            dir.display()
+        ),
+    )
+}
+
 // The relocation digest covers the exact input filename bytes. A lookup by
 // name can succeed even when the destination normalized those bytes on write.
 // Enumerate both directories and never descend through links.
-pub(super) fn verify_names(source: &Path, staged: &Path) -> io::Result<()> {
-    fn entries(dir: &Path) -> io::Result<BTreeMap<OsString, FileType>> {
-        dir.read_dir()?
-            .map(|entry| {
-                let entry = entry?;
-                Ok((entry.file_name(), entry.file_type()?))
-            })
-            .collect()
-    }
-
+//
+// `added` is the only difference that relocation makes, and it has to be there.
+pub(super) fn verify_names(
+    source: &Path,
+    staged: &Path,
+    added: Option<&AddedLink>,
+) -> io::Result<()> {
     let kind = source.symlink_metadata()?.file_type();
     if kind != staged.symlink_metadata()?.file_type() {
         return Err(invalid("relocated object changed type"));
     }
-    if kind.is_dir() {
-        let names = entries(source)?;
-        if names != entries(staged)? {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "destination changed names or file types in {}",
-                    source.display()
-                ),
-            ));
+    if !kind.is_dir() {
+        return match added {
+            Some(_) => Err(changed(source)),
+            None => Ok(()),
+        };
+    }
+    verify_directory(source, staged, Path::new(""), added)?;
+    match added {
+        Some(link) => verify_added(source, staged, link),
+        None => Ok(()),
+    }
+}
+
+fn verify_directory(
+    source: &Path,
+    staged: &Path,
+    below: &Path,
+    added: Option<&AddedLink>,
+) -> io::Result<()> {
+    let dir = source.join(below);
+    let names = entries(&dir)?;
+    let mut there = entries(&staged.join(below))?;
+    if let Some(link) = added.filter(|link| link.directory == below) {
+        // `verify_added` checks what it is.
+        let first = link.parts.first().ok_or_else(|| changed(&dir))?;
+        if names.contains_key(first) || there.remove(first).is_none() {
+            return Err(changed(&dir));
         }
-        for (name, kind) in names {
-            if kind.is_dir() {
-                verify_names(&source.join(&name), &staged.join(&name))?;
-            }
+    }
+    if names != there {
+        return Err(changed(&dir));
+    }
+    for (name, kind) in names {
+        if kind.is_dir() {
+            verify_directory(source, staged, &below.join(name), added)?;
         }
     }
     Ok(())
+}
+
+// The new directories have nothing but the way to the link.
+fn verify_added(source: &Path, staged: &Path, link: &AddedLink) -> io::Result<()> {
+    let changed = || changed(&source.join(&link.directory));
+    let (last, directories) = link.parts.split_last().ok_or_else(changed)?;
+    let mut path = staged.join(&link.directory);
+    for (at, name) in link.parts.iter().enumerate() {
+        let there = entries(&path)?;
+        let kind = there.get(name).ok_or_else(changed)?;
+        let expected = match at < directories.len() {
+            true => kind.is_dir(),
+            false => kind.is_symlink(),
+        };
+        if !expected || at > 0 && there.len() != 1 {
+            return Err(changed());
+        }
+        if at < directories.len() {
+            path.push(name);
+        }
+    }
+    match path.join(last).read_link()?.as_os_str() == link.target.as_os_str() {
+        true => Ok(()),
+        false => Err(changed()),
+    }
 }
 
 pub(super) fn same_dir(a: &Metadata, b: &Metadata) -> bool {
