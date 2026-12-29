@@ -222,7 +222,7 @@ int main(void) {
 
 #[test]
 fn a_second_signal_does_not_wait_for_the_builds() {
-    let Some(fx) = fixture(&format!("\"$src\"\n{DEAF}")) else {
+    let Some(fx) = fixture(&format!("\"$src\" || exit 1\n{DEAF}")) else {
         return;
     };
     let source = fx.base.join("keeper.c");
