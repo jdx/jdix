@@ -17,10 +17,10 @@ pub enum ArchiveProfile {
     /// source, 2,097,152 tokens, 8 MiB per JSON document and 480 times the
     /// basic work budget. Two larger modules, such as the Hackage package
     /// set, can have up to 20 MiB each. Depth and stack are those of
-    /// [Self::Nixpkgs]. It also limits copied text and lists to 640 MiB and
+    /// [Self::Nixpkgs]. It also limits copied text and lists to 768 MiB and
     /// evaluation to 5,242,880 thunks. The worst hostile expressions measured
-    /// on x86_64 Linux had a peak of 1.9 GiB or took 10 seconds. Don't use it
-    /// for a source that a project chooses.
+    /// had a peak just below 2 GiB, or took 15 seconds on x86_64 Linux and 19
+    /// on an Apple M4. Don't use it for a source that a project chooses.
     NixpkgsSelection,
 }
 
@@ -289,10 +289,16 @@ impl ArchiveProfile {
             // 4,245,396 thunks and a 7,590,571-byte JSON index of R packages.
             // Tools written in Haskell need the Hackage set. yt-dlp needs
             // most among the common tools: 2.54 billion work units and
-            // 594,748,072 copied bytes, 89% of that limit. Three of the
-            // random packages need more. The worst hostile expression found
-            // takes 1,900 MiB: dense syntax and many small sets, then one
-            // long string. The slowest one formats floats for 10 seconds.
+            // 594,748,072 copied bytes.
+            //
+            // The limit for copies is 768 MiB because aider-chat needs 749 MiB
+            // for aarch64-darwin (687 for x86_64-linux). It must keep the peak
+            // of a hostile expression below 2 GiB. The worst one found takes
+            // 2,018 MiB, which leaves 30 MiB: dense syntax and many small
+            // sets, then one long string. The slowest one formats floats for
+            // up to 15 seconds. Of all 28,868 top-level names for x86_64-linux,
+            // 17 usable packages still exceed a limit, such as TeX Live's full
+            // set. haskell-language-server needs 820 MiB for aarch64-darwin.
             ArchiveProfile::NixpkgsSelection => Limits {
                 large_set: true,
                 json_bytes: MAX_MANIFEST,
@@ -303,7 +309,7 @@ impl ArchiveProfile {
                 tokens: 2 << 20,
                 // Not above usize::MAX on 32-bit targets.
                 work: eval::WORK_BUDGET.saturating_mul(480),
-                bulk: 640 << 20,
+                bulk: 768 << 20,
                 thunks: 5 << 20,
                 ..ArchiveProfile::Nixpkgs.limits()
             },
