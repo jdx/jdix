@@ -348,11 +348,32 @@ impl State {
                 false => file.try_lock(),
             };
             match locked {
-                Ok(()) => return Ok(Some(FileLock::held(file))),
+                Ok(()) => {
+                    let lock = FileLock::held(file);
+                    self.still_holds(name, &lock)?;
+                    return Ok(Some(lock));
+                }
                 Err(fs::TryLockError::WouldBlock) => return Ok(None),
                 Err(fs::TryLockError::Error(e)) if e.kind() == io::ErrorKind::Interrupted => (),
                 Err(fs::TryLockError::Error(e)) => return Err(e),
             }
+        }
+    }
+
+    /// Fail if `lock` is no longer on the file `name`: somebody removed the directory, so
+    /// builds that start now know nothing of the one that has this.
+    fn still_holds(&self, name: &str, lock: &FileLock) -> io::Result<()> {
+        let path = self.at(name);
+        let held = lock.file().metadata()?;
+        match path.symlink_metadata() {
+            Ok(there) if (there.dev(), there.ino()) == (held.dev(), held.ino()) => Ok(()),
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+            _ => Err(io::Error::other(format!(
+                "{} was removed or replaced while a build used it. Only delete {} while no \
+                 build runs. Restart the Mac, then build again.",
+                path.display(),
+                self.config.state.display()
+            ))),
         }
     }
 
@@ -632,12 +653,16 @@ impl State {
             let Some(_running) = self.try_lock("running", false)? else {
                 return Ok(());
             };
-            if self.found()? != Found::Pool {
-                return Ok(());
-            }
-            self.put_away(&old)?;
             let pool = self.at("pool");
-            self.remove_left(&pool, &old)?;
+            match self.found()? {
+                Found::Pool => {
+                    self.put_away(&old)?;
+                    self.remove_left(&pool, &old)?;
+                }
+                // A build that was alone has put it away. Nobody uses it without `running`.
+                Found::Nothing if pool.try_exists()? => (),
+                _ => return Ok(()),
+            }
             let added = self.at(ADDED);
             if added.try_exists()? {
                 self.evict(&pool, &old)?;
@@ -1070,9 +1095,18 @@ impl<'a> Place<'a> {
         self.private.is_none()
     }
 
+    /// Fail if other builds no longer see that this one runs.
+    pub(super) fn is_known(&self) -> io::Result<()> {
+        match &self.locks {
+            Some([_, running]) => self.state.still_holds("running", running),
+            None => Ok(()),
+        }
+    }
+
     /// Fail if an input is not what it was when the build started. The caller has moved
     /// the outputs out of reach of all processes of the build.
     pub(super) fn check(&self) -> Result<(), BuildError> {
+        self.is_known()?;
         match self.inputs.changed()?.first() {
             None => Ok(()),
             Some(path) => Err(Invalid(format!(

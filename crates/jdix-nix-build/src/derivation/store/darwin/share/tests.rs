@@ -8,6 +8,7 @@ use crate::derivation::host_system;
 use crate::derivation::store::StoreInputs;
 use crate::test_support::temp_dir;
 use crate::{BuildCache, BuildGraph, Input, LocalObject};
+use jdix_core::progress::{Recorder, scoped};
 use serde_json::json;
 use std::os::unix::fs::symlink;
 use std::sync::atomic::AtomicUsize;
@@ -191,7 +192,17 @@ impl World {
         assert!(compiled.unwrap().success());
         inputs.objects.push(object(HAUNT_OUT, haunt, &[]));
         // As long as the real one, and never a hash either.
-        let name = format!("u{}", random_name(b"0123456789abcdefghij", 4).unwrap());
+        // Of this test alone: cargo-nextest runs several at once, and each removes its own.
+        let name = loop {
+            let name = format!("u{}", random_name(b"0123456789abcdefghij", 4).unwrap());
+            let made = fs::DirBuilder::new()
+                .mode(0o700)
+                .create(format!("{STATE}test-{name}"));
+            match made {
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (),
+                made => break made.map(|()| name).unwrap(),
+            }
+        };
         let config = Config {
             store: Path::new("/tmp").join(&name),
             state: format!("{STATE}test-{name}").into(),
@@ -214,6 +225,7 @@ impl World {
     /// One that goes on with what a killed one left, which wrote its path to `said`.
     fn left(said: &Path) -> Self {
         let mut world = Self::new();
+        fs::remove_dir(&world.config.state).unwrap();
         world.config.store = fs::read_to_string(said).unwrap().into();
         let name = world.config.store.file_name().unwrap().to_str().unwrap();
         world.config.state = format!("{STATE}test-{name}").into();
@@ -396,6 +408,22 @@ fn json(out: &str, script: &str, more: &[LocalObject]) -> serde_json::Value {
     json!({ "version": 4, "derivations": { drv(out): node } })
 }
 
+/// Start `build` and return what it says while it runs, too.
+fn recorded<'scope, R: Send + 'scope>(
+    scope: &'scope std::thread::Scope<'scope, '_>,
+    build: impl FnOnce() -> R + Send + 'scope,
+) -> (std::thread::ScopedJoinHandle<'scope, R>, Arc<Recorder>) {
+    let said = Arc::new(Recorder::default());
+    let sink = said.clone();
+    (scope.spawn(move || scoped(sink, build)), said)
+}
+
+/// Whether the build named `name` has said that it waits until no other runs, to add an input.
+fn waits_to_add(recorder: &Recorder, name: &str) -> bool {
+    let label = format!("waiting for all other builds, to copy an input of {name} safely");
+    recorder.labels().contains(&label)
+}
+
 /// The build directory of the derivation with the output `out`.
 fn top(out: &str) -> PathBuf {
     use sha2::{Digest, Sha256};
@@ -576,7 +604,7 @@ fn a_process_left_running_can_not_change_a_later_build() {
 
 #[test]
 fn builds_that_need_or_make_the_same_path_wait_for_each_other() {
-    use jdix_core::progress::{Event, Recorder};
+    use jdix_core::progress::Event;
     let _serial = serial();
     let world = World::new();
     let [made, user] = [path('1', "made"), path('2', "user")];
@@ -629,7 +657,7 @@ fn builds_that_need_or_make_the_same_path_wait_for_each_other() {
 /// All for builds whose inputs can't be added to the shared directory.
 #[test]
 fn builds_that_fail_to_share_run_alone_and_list_only_what_is_theirs() {
-    use jdix_core::progress::{Event, Recorder};
+    use jdix_core::progress::Event;
     let _serial = serial();
     let world = World::new();
     let [other, alone, later] = [path('1', "other"), path('2', "alone"), path('3', "later")];
@@ -785,8 +813,8 @@ fn builds_with_a_derived_file_have_their_own_directory_and_never_wait() {
         assert_eq!(nodes.unwrap(), [&b"good"[..], private(&user).as_bytes()]);
         assert_eq!(built(&input, &[&file]), private(&user));
         // One that nobody said this about still waits, in the shared directory.
-        let waits = scope.spawn(|| world.build(&other, store, &input[..1]));
-        std::thread::sleep(Duration::from_secs(2));
+        let (waits, said) = recorded(scope, || world.build(&other, store, &input[..1]));
+        wait_until(|| waits.is_finished() || waits_to_add(&said, "other"));
         let ended = [waits.is_finished(), running.is_finished()];
         go(&slow);
         assert_eq!(ended, [false; 2], "{:?}", waits.join());
@@ -1140,6 +1168,45 @@ fn inputs_that_no_build_uses_go_when_others_are_added() {
     let kept = [0, 1, 2].map(|number| world.kept(&inputs[number]).is_some());
     assert_eq!(kept, [true, false, true]);
     assert!(!world.config.state.join(ADDED).exists());
+
+    // The next build is alone, so the directory was away before that ended.
+    old(&inputs[2], 15);
+    fs::write(world.config.state.join(ADDED), "").unwrap();
+    world.set(|config| config.rounds = 0);
+    world.build(&out, r#"printf x > "$out""#, &[]).unwrap();
+    world.assert_idle();
+    let kept = [0, 1, 2].map(|number| world.kept(&inputs[number]).is_some());
+    assert_eq!(kept, [true, false, false]);
+    assert!(!world.config.state.join(ADDED).exists());
+}
+
+/// Builds that start then know nothing of one that runs, so that one may not succeed.
+#[test]
+fn a_build_fails_if_the_state_directory_is_removed_meanwhile() {
+    let _serial = serial();
+    let world = World::new();
+    let [slow, next] = [path('1', "slow"), path('2', "next")];
+    let print = r#"printf x > "$out""#;
+    for again in [false, true] {
+        std::thread::scope(|scope| {
+            let running = scope.spawn(|| world.build(&slow, &format!("{WAIT}{print}"), &[]));
+            // The builder is in its records by then, or the build fails without this.
+            let records = world.config.state.join("builds").join(&slow[STORE.len()..]);
+            let recorded = || fs::read(records.join(BUILDER)).is_ok_and(|text| !text.is_empty());
+            wait_until(|| ready(&slow) && recorded());
+            remove_tree(&world.config.state).unwrap();
+            if again {
+                assert_eq!(world.build(&next, print, &[]).unwrap(), "x");
+            }
+            // It can have ended: the other build replaces its inputs, also the program that waits.
+            let _ = fs::write(top(&slow).join("go"), "");
+            let text = "was removed or replaced while a build used it";
+            let error = running.join().unwrap().unwrap_err().to_string();
+            assert!(error.contains(text), "{error}");
+        });
+        assert_eq!(world.build(&slow, print, &[]).unwrap(), "x");
+        world.assert_idle();
+    }
 }
 
 #[test]
@@ -1607,10 +1674,10 @@ fn an_input_that_a_process_may_write_to_is_added_while_no_build_runs() {
         std::thread::scope(|scope| {
             let first = scope.spawn(|| world.build(&slow, &format!("{WAIT}{print}"), &[]));
             wait_until(|| ready(&slow));
-            let second = scope.spawn(|| world.build(&user, read, input).unwrap());
+            let (second, said) = recorded(scope, || world.build(&user, read, input).unwrap());
             if expected {
-                std::thread::sleep(Duration::from_secs(2));
-                assert!(!second.is_finished());
+                wait_until(|| second.is_finished() || waits_to_add(&said, "user"));
+                assert!(!second.is_finished() && !first.is_finished());
             } else {
                 // However slow this machine is.
                 wait_until(|| second.is_finished());

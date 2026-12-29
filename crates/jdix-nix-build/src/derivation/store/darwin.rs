@@ -625,6 +625,10 @@ impl StorePlan {
         // hold open: stop waiting for it after a moment.
         let _ = Pid::from_raw(group as i32)
             .map(|group| rustix::process::kill_process_group(group, Signal::KILL));
+        if let Some((place, _)) = site.place {
+            // Says why the records are gone, too.
+            place.is_known()?;
+        }
         let outputs: BTreeSet<&str> = self.outputs.values().map(String::as_str).collect();
         let done = site.records.join(DONE);
         fs::DirBuilder::new().mode(0o700).create(&done)?;
