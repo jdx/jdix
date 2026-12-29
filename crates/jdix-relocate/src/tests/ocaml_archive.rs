@@ -926,6 +926,11 @@ pub(super) fn macho_strings(path: &str) -> Vec<u8> {
     macho_library(macho(&macho_unit(path)))
 }
 
+pub(super) fn macho_object(path: &str) -> Vec<u8> {
+    let (sections, symbols) = macho(&macho_unit(path));
+    macho_archive::object(&sections, &[symbols])
+}
+
 /// C code in a library of OCaml has line tables too.
 #[test]
 fn ocaml_archive_removes_the_hashes_of_split_paths_in_macho_objects() {

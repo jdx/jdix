@@ -36,6 +36,7 @@ mod large;
 mod link;
 mod loose_object;
 mod macho_archive;
+mod macho_gaps;
 mod nixpkgs;
 mod nul_list;
 mod ocaml;
