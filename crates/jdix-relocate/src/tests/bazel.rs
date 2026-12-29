@@ -156,6 +156,35 @@ impl Installed {
     }
 }
 
+/// What Java's documentation says that `String.hashCode` returns.
+fn hash_code(text: &str) -> u32 {
+    text.encode_utf16().fold(0, |code: u32, unit| {
+        code.wrapping_mul(31).wrapping_add(unit.into())
+    })
+}
+
+/// A compiler puts the hash code of each text of a `switch` in the code.
+#[test]
+fn a_class_with_the_hash_code_of_a_path_is_refused() {
+    let path = &jq()[0].store_path;
+    let program = |text: &str, code: u32| {
+        let mut server = server();
+        let code = [b"\xab", &code.to_be_bytes()[..], b"x"].concat();
+        server[1].contents = class(&["PATH", text], &code);
+        program(server).build()
+    };
+    // Characters with one to three bytes.
+    for text in [path.clone(), format!("\u{e9}\u{20ac}={path}/bin")] {
+        let error = refused("hash code", &program(&text, hash_code(&text)));
+        assert!(error.contains("hash code"), "{error}");
+        let other = program(&text, hash_code(&text) ^ 1);
+        Installed::new(&other).relocate().unwrap();
+    }
+    // One of a text that stays.
+    let file = program(path, hash_code("PATH"));
+    Installed::new(&file).relocate().unwrap();
+}
+
 /// The key in Bazel's program, the last member.
 fn key(file: &[u8]) -> String {
     let central = memchr::memmem::rfind(file, b"PK\x01\x02").unwrap();
@@ -203,6 +232,22 @@ fn bazel_is_rewritten_with_all_it_unpacks() {
     keys.sort();
     keys.dedup();
     assert_eq!(keys.len(), 3);
+}
+
+/// The same path is in both, but not all else.
+#[test]
+fn the_key_depends_on_every_member() {
+    let paths = Paths::new(Path::new("/home/user/.p"), &jq()).unwrap();
+    let new_key = |build: &str| {
+        let mut zip = program(server());
+        zip.members[2].contents = build.into();
+        let file = zip.build();
+        let report = &mut Report::default();
+        let new = binary::bazel::rewrite(&file, &paths, report, || None).unwrap();
+        key(&new.unwrap())
+    };
+    assert_eq!(new_key("a"), new_key("a"));
+    assert_ne!(new_key("a"), new_key("b"));
 }
 
 /// Another version of the compressor writes other bytes.
@@ -351,9 +396,25 @@ fn a_damaged_bazel_is_refused() {
         .script
         .extend(archive(vec![member("a", "b", false)]).build());
     refused("another archive", &another.build());
+    let path = &jq()[0].store_path;
+    let hidden = archive(vec![member("a", path.repeat(3), true)]).build();
+    // An extra field of an unknown kind.
+    let field = [b"xx", &(hidden.len() as u16).to_le_bytes()[..], &hidden].concat();
+    let mut extra = program(server());
+    extra.members[2].extra = field.clone();
+    let error = refused("archive in an extra field", &extra.build());
+    assert!(error.contains("another ZIP"), "{error}");
+    let mut inner = server();
+    inner[5].extra = field;
+    refused("the same in the server", &program(inner).build());
     let mut stream = program(server());
     stream.members[3].streamed = true;
-    refused("stream", &stream.build());
+    let error = refused("stream", &stream.build());
+    assert!(error.contains("stream"), "{error}");
+    let mut tool = program(server());
+    // The size of the first segment.
+    tool.members[3].contents[96..104].fill(0xff);
+    refused("damaged tool", &tool.build());
     let mut two = program(server());
     two.members
         .insert(0, member("install_base_key", KEY, false));
