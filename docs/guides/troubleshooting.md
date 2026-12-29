@@ -83,7 +83,7 @@ jdix build path:.
 jdix run --gpu nixpkgs#alacritty
 ```
 
-`jdix` never builds Mesa for `--gpu`. If none of your binary caches has the Mesa of that nixpkgs, use another revision. For a program of your own project, run `jdix update nixpkgs`. For one named directly, put the revision in the reference: `github:NixOS/nixpkgs/<revision>#alacritty`. Or leave out `--gpu`.
+`jdix` never builds Mesa for `--gpu`. If none of your binary caches has the Mesa of that nixpkgs, use another revision. For a program of your own project, run `jdix update nixpkgs`. For one named directly, put the revision in the reference: `github:NixOS/nixpkgs/<revision>#alacritty`. To run it without Mesa, leave out `--gpu`. If your settings turn it on, set `JDIX_GPU=false` too.
 
 See [OpenGL and Vulkan programs on Linux](/guides/flakes#opengl-and-vulkan-programs-on-linux) for NVIDIA and environment-variable caveats.
 

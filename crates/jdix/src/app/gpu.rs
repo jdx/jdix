@@ -33,6 +33,15 @@ pub fn wanted(ctx: &Context, flag: bool) -> Result<bool> {
     }
 }
 
+/// How to turn it off. It is on without the flag, too, if the user's settings say so.
+fn off(ctx: &Context) -> &'static str {
+    if ctx.config.gpu {
+        "set JDIX_GPU=false and leave out --gpu"
+    } else {
+        "leave out --gpu"
+    }
+}
+
 /// The nixpkgs a flake's programs come from.
 #[derive(Debug, PartialEq)]
 enum Nixpkgs {
@@ -371,11 +380,7 @@ fn mesa(ctx: &Context, dir: &Path, source: &Source) -> Result<(PathBuf, PathBuf)
             }
         }
     };
-    // It is on without the flag, too, if the user's settings say so.
-    let off = match ctx.config.gpu {
-        true => "set JDIX_GPU=false and leave out --gpu",
-        false => "leave out --gpu",
-    };
+    let off = off(ctx);
     let failed = |err: &dyn std::fmt::Display| {
         let mut text = err.to_string();
         if let Nixpkgs::Locked(_, outside) = &source.nixpkgs {
@@ -384,7 +389,7 @@ fn mesa(ctx: &Context, dir: &Path, source: &Source) -> Result<(PathBuf, PathBuf)
         // Without where the flake that jdix wrote throws it.
         let missing = no_mesa(&session.system());
         if text.contains(&missing) {
-            text = missing;
+            text = format!("{missing}. To run the program without Mesa, {off}");
         }
         not_cached(&mut text, session.settings.offline, off);
         Error::msg(format!(

@@ -246,7 +246,8 @@ fn a_program_does_not_start_without_the_mesa_it_asked_for() {
     // Not where the flake that jdix makes for it is.
     assert!(!stderr(&out).contains("flake.nix"), "{}", stderr(&out));
     let says = format!(
-        "--gpu could not get Mesa from the program's nixpkgs: it has no package 'mesa' for {}",
+        "--gpu could not get Mesa from the program's nixpkgs: it has no package 'mesa' for {}. \
+         To run the program without Mesa, leave out --gpu",
         system()
     );
     refused(out, &says);
