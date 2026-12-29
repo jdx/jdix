@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.10.0](https://github.com/jdx/jdix/compare/jdix-nix-build-v1.9.0...jdix-nix-build-v1.10.0) - 2026-12-29
+
+### Added
+
+- polish library APIs and docs for mise integration ([#1237](https://github.com/jdx/jdix/pull/1237))
+- *(deps)* feature-gate brew, conda, and nix-runtime for slimmer embedding ([#1236](https://github.com/jdx/jdix/pull/1236))
+
+### Fixed
+
+- *(dev)* notice too much setup output after the shell has ended ([#1231](https://github.com/jdx/jdix/pull/1231))
+- *(eval)* allow projects 17% more evaluation work ([#1225](https://github.com/jdx/jdix/pull/1225))
+- *(lock)* use a separate pin where an input declares follows ([#1224](https://github.com/jdx/jdix/pull/1224))
+- *(dev)* limit what the setup of a shell can leave ([#1221](https://github.com/jdx/jdix/pull/1221))
+
+### Other
+
+- *(nix-build)* read the whole device list on macOS ([#1219](https://github.com/jdx/jdix/pull/1219))
+- *(store)* say that direct reads of a NAR file are not checked ([#1218](https://github.com/jdx/jdix/pull/1218))
+- *(store)* hash and index a large source while it is written ([#1216](https://github.com/jdx/jdix/pull/1216))
+
 ## [1.9.0](https://github.com/jdx/jdix/compare/jdix-nix-build-v1.8.1...jdix-nix-build-v1.9.0) - 2026-12-28
 
 ### Added
