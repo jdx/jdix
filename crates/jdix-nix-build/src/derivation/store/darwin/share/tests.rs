@@ -676,10 +676,16 @@ fn builds_that_wait_to_replace_the_same_input_run_side_by_side() {
         wait_until(|| ready(&first));
         let others = [&second, &third].map(|out| {
             let (world, script, new) = (&world, &script, &new);
-            scope.spawn(move || world.build(out, script, new))
+            recorded(scope, move || world.build(out, script, new))
         });
-        // Both have seen by then that the input is not theirs.
-        std::thread::sleep(Duration::from_secs(1));
+        // Both have seen that the input is not theirs.
+        let replaces = format!(
+            "waiting for another build that makes or uses {}",
+            path('4', "input")
+        );
+        for (other, said) in &others {
+            wait_until(|| other.is_finished() || said.labels().contains(&replaces));
+        }
         assert!(!ready(&second) && !ready(&third));
         go(&first);
         assert_eq!(running.join().unwrap().unwrap(), "old");
@@ -687,7 +693,7 @@ fn builds_that_wait_to_replace_the_same_input_run_side_by_side() {
         wait_until(|| ready(&second) && ready(&third));
         go(&second);
         go(&third);
-        for other in others {
+        for (other, _) in others {
             assert_eq!(other.join().unwrap().unwrap(), "new");
         }
     });
