@@ -29,6 +29,7 @@ pub struct Tool {
     /// Whether the package itself names the main program.
     declared: bool,
     ignored_output: Option<String>,
+    man: Option<Output>,
 }
 
 /// Select a tool without consulting a catalog or running Nix. Prefer the
@@ -132,6 +133,7 @@ pub fn select_tool_with_profile(
         name: main_program,
         declared,
         ignored_output,
+        man,
     } = program.ok_or(ToolError::Invalid("it has no main program"))?;
     if matches!(main_program.as_str(), "" | "." | "..")
         || main_program.len() > 255
@@ -147,6 +149,7 @@ pub fn select_tool_with_profile(
         main_program,
         declared,
         ignored_output,
+        man,
     })
 }
 
@@ -203,6 +206,15 @@ impl Tool {
     /// lock is replayed.
     pub fn ignored_output(&self) -> Option<&str> {
         self.ignored_output.as_deref()
+    }
+
+    /// The output with the man pages, if the package has one of its own and lists it in
+    /// `meta.outputsToInstall`. [Self::install] doesn't include it, and [Self::record]
+    /// doesn't name it. Install it with [Output::install], which makes the same checks,
+    /// into a prefix of its own. The pages are in `share/man`. That can lead to another
+    /// package of its closure.
+    pub fn man_output(&self) -> Option<&Output> {
+        self.man.as_ref()
     }
 
     /// Use [Output::resolve] to verify cache availability without downloading NARs.

@@ -190,6 +190,8 @@ struct Program {
     declared: bool,
     /// The output that the attribute names, if it is not the selected one.
     ignored_output: Option<String>,
+    /// The output `man`, if the package wants users to have it.
+    man: Option<Output>,
 }
 
 enum Request<'a> {
@@ -253,6 +255,11 @@ fn evaluate_outputs(
                  [
                    (pkg ? meta.mainProgram)
                    (pkg.meta.mainProgram or (pkg.pname or (builtins.parseDrvName pkg.name).name))
+                   (let
+                     asked = builtins.tryEval (let
+                       names = pkg.meta.outputsToInstall or null;
+                     in builtins.isList names && builtins.elem "man" names);
+                   in asked.success && asked.value)
                  ]
                else null"#,
         ),
@@ -357,7 +364,7 @@ fn evaluate_outputs(
         },
         _ => return invalid("its version is not a printable string"),
     };
-    let outputs = store_paths.into_iter().map(|(name, store_path)| {
+    let output = |name: &str, store_path: &str| {
         Output(Record {
             source_nar_hash: source.nar_hash().into(),
             system: system.into(),
@@ -365,16 +372,22 @@ fn evaluate_outputs(
             output: name.into(),
             version: version.clone(),
             drv_path: drv_path.clone(),
-            store_path: store_path.clone(),
+            store_path: store_path.into(),
         })
-    });
-    let outputs: Vec<_> = outputs.collect();
+    };
+    let outputs: Vec<_> = (store_paths.iter())
+        .map(|(name, store_path)| output(name, store_path))
+        .collect();
     let program = match (request, program) {
         (Request::Tool, Value::List(fields)) => match fields.as_slice() {
-            [Value::Bool(declared), Value::String(name)] => Some(Program {
+            [Value::Bool(declared), Value::String(name), Value::Bool(man)] => Some(Program {
                 name: name.clone(),
                 declared: *declared,
                 ignored_output: ignored_output(attr, default_name, &outputs[0].0.output),
+                // Only from the derivation: what the package has as `man` can be anything.
+                man: (derivation.outputs.get("man"))
+                    .filter(|_| *man)
+                    .map(|store_path| output("man", store_path)),
             }),
             _ => return invalid("its main program is not a string"),
         },
