@@ -1,6 +1,6 @@
 //! The shared answer: the pair of entries, the refusal file and their order.
 use super::super::answer::STEP;
-use super::super::store::{FAULT, sys};
+use super::super::store::{FAULT, NO_FLUSH, sys};
 use super::*;
 use Answer::{ContentsOnly, Declined, Revoked, Trusted};
 use serde_json::{Value, json};
@@ -930,6 +930,7 @@ impl Model {
 /// effect that an older release has on the file.
 #[test]
 fn random_sequences_follow_the_rules() {
+    let _no_flush = WithoutFlush::new();
     let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
     let mut random = |below: u64| {
         seed ^= seed << 13;
@@ -1074,6 +1075,24 @@ fn with_faults<T>(fails: impl FnMut(&str, &Path) -> bool + 'static, run: impl Fn
     let result = run();
     FAULT.take();
     result
+}
+
+/// Until this is dropped, the store of this thread doesn't wait for the disk. For tests that
+/// change records thousands of times, which takes minutes on a busy disk. No test can
+/// see whether something is on disk already, and [with_faults] still sees every `sync`.
+struct WithoutFlush;
+
+impl WithoutFlush {
+    fn new() -> Self {
+        NO_FLUSH.set(true);
+        Self
+    }
+}
+
+impl Drop for WithoutFlush {
+    fn drop(&mut self) {
+        NO_FLUSH.set(false);
+    }
 }
 
 fn is_refusal(path: &Path) -> bool {
@@ -1737,6 +1756,7 @@ fn change(fx: &Fixture, change: Change) -> Outcome {
 #[test]
 fn a_change_never_acts_on_what_stood_before_it_had_the_lock() {
     use super::super::store::BEFORE_LOCK;
+    let _no_flush = WithoutFlush::new();
     let env = |name| Grant::env(name).unwrap();
     let commands = [
         Change::Trust,
@@ -1866,6 +1886,7 @@ fn looseness(f: &Fixture) -> (u8, Vec<String>) {
 #[test]
 fn a_change_that_fails_leaves_nothing_looser() {
     use std::{cell::Cell, rc::Rc};
+    let _no_flush = WithoutFlush::new();
     let env = |name| Grant::env(name).unwrap();
     let start = |f: &Fixture, n: usize| match n {
         0 => {}
@@ -2031,6 +2052,7 @@ fn damages() -> [(&'static str, Damage); 5] {
 #[test]
 fn a_change_of_a_damaged_record_can_stop_anywhere() {
     use std::{cell::Cell, rc::Rc};
+    let _no_flush = WithoutFlush::new();
     let changes = [
         (Change::Trust, Trusted),
         (Change::Contents(contents(B)), ContentsOnly),
