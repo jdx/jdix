@@ -12,6 +12,8 @@ mod develop;
 #[cfg(target_os = "linux")]
 #[path = "closure/directory.rs"]
 mod directory;
+#[path = "closure/doubts.rs"]
+mod doubts;
 #[path = "closure/earlier.rs"]
 mod earlier;
 #[path = "closure/earlier_builds.rs"]

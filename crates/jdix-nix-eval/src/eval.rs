@@ -260,7 +260,7 @@ struct Eval<'a> {
     unwind: Vec<(Id, Thunk<'a>)>,
     // The innermost binding with a known position whose evaluation failed.
     // Cleared again when tryEval or a fallback catches the error.
-    error_at: Option<&'a crate::parse::Position>,
+    error_at: Option<crate::parse::Position>,
 }
 
 const GLOBAL_FETCHERS: [&str; 4] = ["fetchGit", "fetchTarball", "fetchTree", "fetchMercurial"];
@@ -721,7 +721,7 @@ impl<'a> Eval<'a> {
     /// limits and unsupported features, still propagates.
     fn recover<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<Option<T>> {
         let start = self.unwind.len();
-        let located = self.error_at;
+        let located = self.error_at.clone();
         self.catching += 1;
         let result = f(self);
         self.catching -= 1;
@@ -759,7 +759,18 @@ impl<'a> Eval<'a> {
     // bindings parsed from archive modules have recorded positions.
     fn locate(&mut self, id: Id) {
         if let Some(pos) = self.positions.get(id) {
-            self.error_at = pos;
+            self.error_at = pos.cloned();
+        }
+    }
+
+    // Name the place in the user's own flake that uses a name which isn't there. An error
+    // from inside of the value already has the place of its binding.
+    #[cfg(feature = "verified-sources")]
+    fn locate_use(&mut self, place: usize) {
+        if self.error_at.is_none()
+            && let Some(imports) = &self.imports
+        {
+            self.error_at = imports.bundle.use_position(place);
         }
     }
 

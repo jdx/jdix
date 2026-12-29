@@ -201,6 +201,8 @@ impl<'a> Eval<'a> {
                 _ => return Err(Error::Type("attribute set in with")),
             }
         }
+        #[cfg(feature = "verified-sources")]
+        self.locate_use(crate::parse::uses::variable(name));
         Err(Error::Undefined(name.into()))
     }
 }
