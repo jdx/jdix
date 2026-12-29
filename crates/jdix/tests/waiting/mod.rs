@@ -134,11 +134,15 @@ fn listing(dir: &Path) -> BTreeMap<PathBuf, (u64, i64, i64, u32)> {
 }
 
 /// The directories of the root that have a prefix.
-fn prefixes(fx: &Fixture) -> usize {
+fn prefix_dirs(fx: &Fixture) -> impl Iterator<Item = PathBuf> {
     let entries = fs::read_dir(&fx.root).unwrap();
     entries
-        .filter(|entry| entry.as_ref().unwrap().path().join("marker.json").exists())
-        .count()
+        .map(|entry| entry.unwrap().path())
+        .filter(|dir| dir.join("marker.json").exists())
+}
+
+fn prefixes(fx: &Fixture) -> usize {
+    prefix_dirs(fx).count()
 }
 
 /// Its package `local` is a program that prints the source's line and the data of a
@@ -332,6 +336,11 @@ fn a_finished_result_is_not_used_against_no_build() {
 fn a_program_that_did_not_wait_keeps_its_files() {
     let Some(fx) = program() else { return };
     assert_success(&run(&fx, "local").output().unwrap());
+    // What held the prefix for this run ends a moment later. Wait for it, so that only
+    // the next run keeps the prefix.
+    for dir in prefix_dirs(&fx) {
+        drop(FileLock::exclusive(File::open(dir).unwrap()).unwrap());
+    }
     let held = hold(&fx);
     let mut command = run(&fx, "local");
     command.args(["--", "wait"]);
