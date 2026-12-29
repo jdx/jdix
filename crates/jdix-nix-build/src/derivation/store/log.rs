@@ -14,7 +14,8 @@ pub(super) use linux::run;
 
 /// How much of a line without a newline is kept before it is reported, bounding
 /// memory when a builder emits binary data or `\r`-only progress. A character
-/// that begins within it is kept whole, with up to 3 bytes more.
+/// that begins within it is kept whole, with up to 3 bytes more, and a line that
+/// ends there is not split.
 pub(super) const MAX_LINE_BYTES: usize = 64 << 10;
 
 /// Splits a builder's output into lines, and a line longer than
@@ -456,6 +457,22 @@ pub(super) mod tests {
                     assert_eq!(valid, !replaced);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn a_line_that_ends_with_the_character_at_the_limit_is_whole() {
+        let line = format!("{}é", "a".repeat(MAX_LINE_BYTES - 1));
+        assert_eq!(line.len(), MAX_LINE_BYTES + 1);
+        for size in [1, 7, 8192] {
+            let whole = reported(format!("{line}\n").as_bytes(), size);
+            assert_eq!(whole, [(None, line.clone())]);
+            let longer = reported(format!("{line}b\n").as_bytes(), size);
+            let pieces = [
+                (Some(LinePart::Start), line.clone()),
+                (Some(LinePart::End), "b".to_owned()),
+            ];
+            assert_eq!(longer, pieces);
         }
     }
 

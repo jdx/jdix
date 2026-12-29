@@ -111,10 +111,16 @@ pub trait Sink: Send + Sync {
     fn event(&self, event: &Event);
 
     /// Receives a piece of a line of a child process's output that is too
-    /// long to report at once: more than 64 KiB for a builder. Such a line
-    /// has a [LinePart::Start], any number of [LinePart::Middle] and a
-    /// [LinePart::End]. The texts of its pieces, put together, are the line.
-    /// No character is split between two pieces.
+    /// long to report at once. Such a line has a [LinePart::Start], any
+    /// number of [LinePart::Middle] and a [LinePart::End]. The texts of its
+    /// pieces, put together, are the line. No character is split between two
+    /// pieces.
+    ///
+    /// For a builder, an [Event::Log] line and a piece each have at most
+    /// 64 KiB of its output, plus up to 3 bytes so that a character that
+    /// begins within them stays whole. So a line that is only these bytes
+    /// longer is still an [Event::Log]. The text can be longer than that if
+    /// the output is not valid UTF-8, because U+FFFD replaces what is not.
     ///
     /// The default passes the first piece to [Sink::event] as an [Event::Log]
     /// and drops the others. A sink that implements this gets no [Event::Log]
