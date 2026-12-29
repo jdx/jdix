@@ -67,9 +67,9 @@ impl<'a> Eval<'a> {
         match self.force(id, depth)? {
             Head::Path(path) => Ok(path),
             // LLVM patch lists in nixpkgs use toString and interpolation.
-            // Permit only hashing an exact file in a verified closure.
+            // Permit only hashing an exact file in a verified archive.
             // Neither filtering API may use plain strings to walk a tree.
-            Head::String(text) if !filtered && self.identities.records.is_some() => {
+            Head::String(text) if !filtered && self.archive_mode() => {
                 self.charge(128 + text.len())?;
                 // Public archive strings can extend a filename as well as a
                 // directory. Generated trees are hidden from archive_tree_of

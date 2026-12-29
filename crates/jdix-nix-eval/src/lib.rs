@@ -661,6 +661,8 @@ impl CompatibilityTarget {
     /// It grants no authority to import, read or copy archive entries.
     /// Explicit `toString` uses the logical `fetchTree` path for the complete
     /// archive named `source`. Rendering a path grants no filesystem access.
+    /// Only `builtins.path` without a filter takes such a string, if it names
+    /// a regular file exactly, and computes the store path of its copy.
     /// A module uses its resolved archive path as its origin, even when
     /// imported via a link. The calling expression is separate from the tree.
     /// `__curPos` and `builtins.unsafeGetAttrPos` report the resolved logical source filename
