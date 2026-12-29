@@ -41,7 +41,7 @@ const ROOT: &[u8] = b"\n [\"root\"]=\"";
 
 /// The entries of a directory whose names change in the copy, and those the
 /// copy leaves out.
-pub(super) type Renames = BTreeMap<OsString, Option<OsString>>;
+pub type Renames = BTreeMap<OsString, Option<OsString>>;
 
 /// The entries to rename or leave out of the directory `input`, which is
 /// `depth` levels below the object `source`.

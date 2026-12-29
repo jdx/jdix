@@ -32,7 +32,7 @@ pub use pool::StorePool;
 pub use restore::{Restored, restore_store};
 pub use shared::{SharedObject, SharedObjects, refused_trees};
 #[doc(hidden)]
-pub use tree::racket::AddedLink;
+pub use tree::{NameChanges, racket::AddedLink};
 
 /// Maximum byte length of a relocation prefix guaranteed to fit every valid
 /// store path, including any dangling reference (`/nix/store/<32>-x`).
@@ -502,12 +502,27 @@ pub fn relocate_linked(
     walk_store_with(extracted, output, prefix, &paths, closure, state)
 }
 
-/// The one entry that a copy of [relocate] or [relocate_linked] has and its original
-/// doesn't, for a caller that compares both. `extracted` is the original tree of `object`,
-/// which is still what was relocated.
+/// The names that a copy of [relocate] or [relocate_linked] has, for a caller that compares
+/// them with the original. The code that makes the copy decides them.
 #[doc(hidden)]
-pub fn added_link(extracted: &Path, object: &RelocatedObject) -> Option<AddedLink> {
-    tree::racket::added(extracted, &object.source.store_path, &object.path)
+pub struct CopiedNames(paths::Paths);
+
+impl CopiedNames {
+    /// For a copy of `closure` at `prefix`.
+    pub fn new(prefix: &Path, closure: &[StoreObject]) -> io::Result<Self> {
+        paths::Paths::new(prefix, closure).map(Self)
+    }
+
+    /// What the copy changes in the extracted `directory`, which is `depth` levels below
+    /// the object `store_path` and still what was relocated.
+    pub fn changes(
+        &self,
+        directory: &Path,
+        depth: usize,
+        store_path: &str,
+    ) -> io::Result<NameChanges> {
+        NameChanges::new(directory, depth, &self.0, store_path)
+    }
 }
 
 /// Remove a relocated tree, a prefix or partial output, including read-only

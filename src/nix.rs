@@ -13,17 +13,17 @@ mod stage;
 mod tests;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub use {
-    jdix_relocate::{Report, has_safe_prefix_chars},
-    jdix_store::{CacheSource, CachedObject, Client, Installed, Object, gc, system},
-};
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 use {
-    jdix_relocate::{StoreObject, relocate},
+    jdix_relocate::{CopiedNames, StoreObject, relocate},
     paths::{same_dir, validate_paths, verify_names},
     stage::{Stage, recover_stage},
     std::io::{self, Read},
     std::path::Path,
+};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub use {
+    jdix_relocate::{Report, has_safe_prefix_chars},
+    jdix_store::{CacheSource, CachedObject, Client, Installed, Object, gc, system},
 };
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -174,6 +174,8 @@ fn verify_and_publish(
     stage: Stage,
     report: &Report,
 ) -> io::Result<()> {
+    let closure: Vec<_> = report.objects.iter().map(|o| o.source.clone()).collect();
+    let copied = CopiedNames::new(prefix, &closure)?;
     for object in &report.objects {
         let upstream = Path::new(&object.source.store_path);
         let source = store.join(
@@ -185,8 +187,8 @@ fn verify_and_publish(
             .path
             .file_name()
             .ok_or_else(|| invalid("missing relocated name"))?;
-        let added = jdix_relocate::added_link(&source, object);
-        verify_names(&source, &stage.tree.join(local), added.as_ref())?;
+        let staged = stage.tree.join(local);
+        verify_names(&source, &staged, &copied, &object.source.store_path)?;
     }
     // Keep a descriptor open so a replacement cannot reuse the same inode.
     // Rename also refuses to replace a nonempty directory.
