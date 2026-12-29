@@ -47,7 +47,7 @@ fn header(number: usize) -> usize {
 }
 
 /// Moves the addresses of the sections from this number on, with their symbols.
-fn shift(object: &mut [u8], from: usize, by: i64) {
+pub(super) fn shift(object: &mut [u8], from: usize, by: i64) {
     let count = count(object);
     add(object, HEADER + 32, by);
     for number in from..=count {
