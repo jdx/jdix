@@ -787,8 +787,9 @@ fn builds_with_a_derived_file_have_their_own_directory_and_never_wait() {
         // One that nobody said this about still waits, in the shared directory.
         let waits = scope.spawn(|| world.build(&other, store, &input[..1]));
         std::thread::sleep(Duration::from_secs(2));
-        assert!(!waits.is_finished() && !running.is_finished());
+        let ended = [waits.is_finished(), running.is_finished()];
         go(&slow);
+        assert_eq!(ended, [false; 2], "{:?}", waits.join());
         assert_eq!(running.join().unwrap().unwrap(), shared);
         assert_eq!(waits.join().unwrap().unwrap(), shared);
     });
