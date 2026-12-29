@@ -193,7 +193,7 @@ fn has_end_record(bytes: &[u8], before: u64) -> bool {
 
 /// Whether there is a store reference in UTF-16, of either byte order: from
 /// the first slash to the last character, every other byte is zero in both.
-fn has_wide_reference(bytes: &[u8]) -> bool {
+pub(super) fn has_wide_reference(bytes: &[u8]) -> bool {
     memmem::find_iter(bytes, b"/\0n\0i\0x\0/\0s\0t\0o\0r\0e\0/").any(|at| {
         let wide = &bytes[at..bytes.len().min(at + 2 * REFERENCE)];
         let text: Vec<u8> = wide.iter().copied().step_by(2).collect();
