@@ -20,7 +20,7 @@ import subprocess
 import sys
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 
-from catalog import r2
+from catalog import SYSTEMS, r2
 
 REVIEW = Path(__file__).with_name("review.json")
 LIMITS = {"roots": r2.ROOT_LIMIT, "buckets": r2.BUCKET_LIMIT, "tools": r2.TOOL_LIMIT}
@@ -305,7 +305,7 @@ def additions(base: Path, bundle: Path, store: Path, wanted: list[str]) -> bool:
             return False
         rows = json.loads(_required(bundle, "tools", new))
         # A single pin needs no preferred mark, so its keys are the pin's own.
-        if sorted(row.get("system", "") for row in rows) != ["aarch64-darwin", "x86_64-linux"]:
+        if sorted(row.get("system", "") for row in rows) != sorted(SYSTEMS):
             return False
         if any((row["tool"], row["attr"]) != (tool, tool) for row in rows):
             return False

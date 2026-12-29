@@ -1,6 +1,6 @@
 //! Build a trusted Nix package in a private prefix.
 //!
-//! [StorePlan::from_runtime] and [BuildGraph] mount verified, unrelocated
+//! `StorePlan::from_runtime` and [BuildGraph] mount verified, unrelocated
 //! [LocalObject]s read-only at their original `/nix/store` paths inside Linux
 //! Bubblewrap, as Nix's sandbox does. Builders keep their real store paths in
 //! shebangs, rpaths and wrappers, and create every output at its original
@@ -27,7 +27,7 @@
 //! reference. The caller owns evaluation, verification, relocation (including
 //! scripts and symlinks) and publication for pre-evaluated plans.
 //! [BuildPlan::from_locked_flake] and [BuildPlan::from_locked_flake_bundle]
-//! evaluate pinned inputs in memory. These constructors, [BuildPlan::from_runtime]
+//! evaluate pinned inputs in memory. These constructors, `BuildPlan::from_runtime`
 //! and [RelocatedBuildGraph] require the host sandbox: Bubblewrap on Linux,
 //! `sandbox-exec` (Seatbelt) on macOS.
 //! [BuildPlan::from_json] relies on caller-provided isolation.

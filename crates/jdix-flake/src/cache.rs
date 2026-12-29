@@ -296,7 +296,7 @@ impl SourceCache for Cache {
         let Some(file) = self.open_path(self.path("r-", key))? else {
             return Ok(None);
         };
-        let bytes = crate::http::read_limited(file, MAX_RECORD)?;
+        let bytes = crate::transport::read_limited(file, MAX_RECORD)?;
         String::from_utf8(bytes)
             .map(Some)
             .map_err(|_| io::Error::other("invalid cache record"))

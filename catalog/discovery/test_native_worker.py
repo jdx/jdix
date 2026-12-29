@@ -369,6 +369,17 @@ class NativeWorker(unittest.TestCase):
         self.assertEqual(receipts[-1]["status"], "timeout")
         self.assertEqual(json.loads((output / "summary.json").read_bytes())["native_passes"], 1)
 
+    def test_aarch64_linux_sandbox_omits_missing_lib64(self):
+        with patch.object(Path, "is_dir", return_value=False):
+            command = worker.sandbox("aarch64-linux", Path("/c"), Path("/k"), Path("/w"))
+        self.assertEqual(command[0], "/usr/bin/bwrap")
+        self.assertNotIn("/usr/lib64", command)
+        self.assertIn("/usr/lib", command)
+
+        with patch.object(Path, "is_dir", return_value=True):
+            command = worker.sandbox("aarch64-linux", Path("/c"), Path("/k"), Path("/w"))
+        self.assertIn("/usr/lib64", command)
+
     def test_reject_other_sources_before_artifact_lookup(self):
         run = dict(id=42, path=native_plan.scheduled.WORKFLOW, head_branch="main", event="schedule",
                    repository=dict(full_name="jdx/jdix"), head_repository=dict(full_name="jdx/jdix"),

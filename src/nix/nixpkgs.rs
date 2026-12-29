@@ -30,13 +30,13 @@ mod tool;
 
 pub use tool::{
     Tool, ToolError, ToolRecord, select_tool, select_tool_explained, select_tool_locked,
-    select_tool_suggesting,
+    select_tool_locked_with_profile, select_tool_suggesting, select_tool_with_profile,
 };
 
 use super::{Client, InstallError, Object, Report};
 use crate::group;
-use jdix_nix_eval::{ArchiveProfile, CompatibilityTarget, Value};
-pub use jdix_nix_eval::{Suggestion, Suggestions};
+pub use jdix_nix_eval::{ArchiveProfile, Suggestion, Suggestions};
+use jdix_nix_eval::{CompatibilityTarget, Value};
 pub use jdix_store::source::LargeSource;
 use serde::{Deserialize, Serialize};
 use std::io::{self, Read};
@@ -86,7 +86,33 @@ pub fn select(
     attr: &str,
     output: &str,
 ) -> Result<Output, SelectError> {
-    Ok(evaluate(source, system, attr, Some(output), None)?.0)
+    select_with_profile(
+        source,
+        system,
+        attr,
+        output,
+        ArchiveProfile::NixpkgsSelection,
+    )
+}
+
+/// Like [select], with an explicit [ArchiveProfile].
+///
+/// Full `nixpkgs` package selection opens roughly 2,000 files and 3,000 paths,
+/// so it requires [ArchiveProfile::NixpkgsSelection] (after the caller has
+/// pinned or explicitly trusted the project's locked `nixpkgs` source).
+/// [ArchiveProfile::Nixpkgs] (512 files / 1,024 paths) and
+/// [ArchiveProfile::Standard] lower file, path, token and work limits (while
+/// [ArchiveProfile::NixpkgsSelection] also enforces explicit copied-data and
+/// thunk ceilings); they are suitable only for smaller expressions or minimal
+/// package sets, and will hit resource limits on full `nixpkgs`.
+pub fn select_with_profile(
+    source: &LargeSource<'_>,
+    system: &str,
+    attr: &str,
+    output: &str,
+    profile: ArchiveProfile,
+) -> Result<Output, SelectError> {
+    Ok(evaluate_with_profile(source, system, attr, Some(output), profile, None)?.0)
 }
 
 /// Select a library in discovery order from one evaluation. Require `out`
@@ -98,7 +124,24 @@ pub fn select_library(
     system: &str,
     attr: &str,
 ) -> Result<Vec<Output>, SelectError> {
-    Ok(evaluate_outputs(source, system, attr, Request::Library, None)?.0)
+    select_library_with_profile(source, system, attr, ArchiveProfile::NixpkgsSelection)
+}
+
+/// Like [select_library], with an explicit [ArchiveProfile].
+///
+/// Full `nixpkgs` package selection requires [ArchiveProfile::NixpkgsSelection]
+/// (after the caller has pinned or explicitly trusted the source); profiles
+/// such as [ArchiveProfile::Nixpkgs] (512 files / 1,024 paths) lower file,
+/// path, token and work limits (while [ArchiveProfile::NixpkgsSelection] also
+/// enforces explicit copied-data and thunk ceilings) and are intended only for
+/// smaller expressions or minimal package sets.
+pub fn select_library_with_profile(
+    source: &LargeSource<'_>,
+    system: &str,
+    attr: &str,
+    profile: ArchiveProfile,
+) -> Result<Vec<Output>, SelectError> {
+    Ok(evaluate_outputs(source, system, attr, Request::Library, profile, None)?.0)
 }
 
 /// Re-evaluate the library independently of the lock. Require the exact
@@ -109,7 +152,31 @@ pub fn select_library_locked(
     attr: &str,
     locked: &[Record],
 ) -> Result<Vec<Output>, SelectError> {
-    let outputs = select_library(source, system, attr)?;
+    select_library_locked_with_profile(
+        source,
+        system,
+        attr,
+        locked,
+        ArchiveProfile::NixpkgsSelection,
+    )
+}
+
+/// Like [select_library_locked], with an explicit [ArchiveProfile].
+///
+/// Full `nixpkgs` package selection requires [ArchiveProfile::NixpkgsSelection]
+/// (after the caller has pinned or explicitly trusted the source); profiles
+/// such as [ArchiveProfile::Nixpkgs] (512 files / 1,024 paths) lower file,
+/// path, token and work limits (while [ArchiveProfile::NixpkgsSelection] also
+/// enforces explicit copied-data and thunk ceilings) and are intended only for
+/// smaller expressions or minimal package sets.
+pub fn select_library_locked_with_profile(
+    source: &LargeSource<'_>,
+    system: &str,
+    attr: &str,
+    locked: &[Record],
+    profile: ArchiveProfile,
+) -> Result<Vec<Output>, SelectError> {
+    let outputs = select_library_with_profile(source, system, attr, profile)?;
     if !outputs.iter().map(Output::record).eq(locked) {
         return Err(SelectError::LockMismatch);
     }
@@ -129,15 +196,16 @@ enum Request<'a> {
     Library,
 }
 
-fn evaluate(
+fn evaluate_with_profile(
     source: &LargeSource<'_>,
     system: &str,
     attr: &str,
     requested: Option<&str>,
+    profile: ArchiveProfile,
     suggestions: Option<&Suggestions>,
 ) -> Result<(Output, Option<Program>), ToolError> {
     let request = requested.map_or(Request::Tool, Request::Named);
-    let (outputs, program) = evaluate_outputs(source, system, attr, request, suggestions)?;
+    let (outputs, program) = evaluate_outputs(source, system, attr, request, profile, suggestions)?;
     let [output] = outputs
         .try_into()
         .map_err(|_| ToolError::Invalid("it has several outputs"))?;
@@ -149,6 +217,7 @@ fn evaluate_outputs(
     system: &str,
     attr: &str,
     request: Request<'_>,
+    profile: ArchiveProfile,
     suggestions: Option<&Suggestions>,
 ) -> Result<(Vec<Output>, Option<Program>), ToolError> {
     // Interpolate only bounded literal components, always double quoted.
@@ -223,7 +292,7 @@ fn evaluate_outputs(
     let found = CompatibilityTarget::Nix2_36.evaluate_archive_suggesting(
         &expr,
         source,
-        ArchiveProfile::NixpkgsSelection,
+        profile,
         suggestions,
     )?;
     let invalid = |reason| Err(ToolError::Invalid(reason));
@@ -330,7 +399,33 @@ pub fn select_locked(
     output: &str,
     locked: &Record,
 ) -> Result<Output, SelectError> {
-    let selected = select(source, system, attr, output)?;
+    select_locked_with_profile(
+        source,
+        system,
+        attr,
+        output,
+        locked,
+        ArchiveProfile::NixpkgsSelection,
+    )
+}
+
+/// Like [select_locked], with an explicit [ArchiveProfile].
+///
+/// Full `nixpkgs` package selection requires [ArchiveProfile::NixpkgsSelection]
+/// (after the caller has pinned or explicitly trusted the source); profiles
+/// such as [ArchiveProfile::Nixpkgs] (512 files / 1,024 paths) lower file,
+/// path, token and work limits (while [ArchiveProfile::NixpkgsSelection] also
+/// enforces explicit copied-data and thunk ceilings) and are intended only for
+/// smaller expressions or minimal package sets.
+pub fn select_locked_with_profile(
+    source: &LargeSource<'_>,
+    system: &str,
+    attr: &str,
+    output: &str,
+    locked: &Record,
+    profile: ArchiveProfile,
+) -> Result<Output, SelectError> {
+    let selected = select_with_profile(source, system, attr, output, profile)?;
     if selected.record() != locked {
         return Err(SelectError::LockMismatch);
     }
