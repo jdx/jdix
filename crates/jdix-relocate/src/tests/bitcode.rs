@@ -1144,6 +1144,14 @@ fn bitcode_refuses_the_name_of_a_source_file_it_cannot_place() {
     let many = |count| gnu(&[("a.o", Module::file(&vec![&module; count]))]);
     rewritten(private().path(), &many(8)).unwrap();
     super::gnu_archive::refused("nine modules", many(9));
+    // Also if each has a table of its own. Only the first has the file's header.
+    let bytes = module.bytes();
+    let apart = |count| {
+        let bytes = [&bytes[..4], &bytes[4..].repeat(count)].concat();
+        gnu(&[("a.o", bytes)])
+    };
+    rewritten(private().path(), &apart(8)).unwrap();
+    super::gnu_archive::refused("nine tables", apart(9));
     // An index in another file could have identifiers made from the name.
     refused_alone("a file of its own", &compiled(8));
 }

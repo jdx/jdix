@@ -1655,12 +1655,16 @@ fn macho_image(
     let defined = || {
         (table.iter()).filter(|symbol| !symbol.is_stab() && symbol.n_type.typ() == macho::N_SECT)
     };
+    let names = usize::try_from(symbols.stroff.get(LE)).ok()?;
+    let names = object.get(names..)?;
+    let names = names.get(..usize::try_from(symbols.strsize.get(LE)).ok()?)?;
     // The section and address of the only symbol with a name. C symbols start
-    // with `_`.
+    // with `_`. Names aren't read to their end, as many can share a long one.
     let find = |name: &[u8]| {
+        let name = [b"_", name, b"\0"].concat();
         let mut named = defined().filter(|symbol| {
-            (symbol.name(LE, table.strings()).ok())
-                .is_some_and(|symbol| symbol.strip_prefix(b"_") == Some(name))
+            let text = usize::try_from(symbol.n_strx.get(LE)).ok();
+            (text.and_then(|at| names.get(at..))).is_some_and(|text| text.starts_with(&name))
         });
         let symbol = named.next()?;
         named.next().is_none().then_some(())?;

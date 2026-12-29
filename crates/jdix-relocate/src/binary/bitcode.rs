@@ -439,8 +439,9 @@ const STRINGS: u64 = 35;
 /// bits.
 const FIELDS: usize = 64;
 const SHAPES: usize = 256;
-/// The most names of source files with a store path. The table of strings is
-/// searched for each. Clang writes at most two modules in a file.
+/// The most names of source files with a store path in a file. The table of strings
+/// is searched for each, and the name of every symbol is compared with each. Clang
+/// writes at most two modules in a file.
 const SOURCES: usize = 8;
 /// The longest name of a target, if a source file has a store path. Such names
 /// have less than 100 characters. One can take 8 times its bytes in the file.
@@ -800,7 +801,9 @@ impl<'a> Walk<'a> {
             let at = self.at;
             let name = self.characters(count, width)?;
             if next_reference(&name, 0).is_some() {
-                (self.sources.len() < SOURCES && self.target.len() <= TARGET_LEN).then_some(())?;
+                // Those before the last table are in `copies`.
+                let count = self.sources.len() + self.copies.len();
+                (count < SOURCES && self.target.len() <= TARGET_LEN).then_some(())?;
                 let source = [&self.target[..], &name].concat();
                 self.sources.push((self.target.len(), source));
             }
