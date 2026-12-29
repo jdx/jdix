@@ -9,6 +9,16 @@ pub(super) enum Access<'a> {
     Presence,
 }
 
+/// The error for a selection of `name`, which `set` does not have.
+fn absent(set: &Head, name: &[u8]) -> Error {
+    match set {
+        Head::Set(_) | Head::Builtins | Head::FlakeSelf(_) | Head::Raw(..) => {
+            Error::Missing(String::from_utf8_lossy(name).into_owned())
+        }
+        _ => Error::Type("attribute set"),
+    }
+}
+
 impl<'a> Eval<'a> {
     pub(super) fn access(
         &mut self,
@@ -30,7 +40,18 @@ impl<'a> Eval<'a> {
                 }
             };
             head = match mode {
-                Access::Required => self.select(head, key, depth)?,
+                Access::Required => match self.try_select(&head, key, depth)? {
+                    Some(value) => value,
+                    None => {
+                        let error = absent(&head, key);
+                        // Not for an error from inside of a value or a fallback.
+                        #[cfg(feature = "verified-sources")]
+                        if matches!(error, Error::Missing(_)) {
+                            self.locate_use(crate::parse::uses::selection(path));
+                        }
+                        return Err(error);
+                    }
+                },
                 Access::Presence if index + 1 == path.len() => {
                     return Ok(Head::Bool(self.has_field(&head, key, depth)?));
                 }
@@ -84,12 +105,7 @@ impl<'a> Eval<'a> {
     ) -> Result<Head<'a>> {
         let name = name.as_ref();
         self.try_select(&set, name, depth)?
-            .ok_or_else(|| match set {
-                Head::Set(_) | Head::Builtins | Head::FlakeSelf(_) | Head::Raw(..) => {
-                    Error::Missing(String::from_utf8_lossy(name).into_owned())
-                }
-                _ => Error::Type("attribute set"),
-            })
+            .ok_or_else(|| absent(&set, name))
     }
 
     // Only failure to traverse the path permits a fallback. Forcing an existing
