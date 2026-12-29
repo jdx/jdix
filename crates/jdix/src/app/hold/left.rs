@@ -41,13 +41,15 @@ pub fn wait(prefixes: &[PathBuf]) {
     let mut left = BTreeMap::new();
     let mut failures = 0;
     // A process can be missed while another takes its place, so look twice.
-    for look in 0_u64.. {
-        let first = look < 2;
+    let mut looks = 0;
+    loop {
+        let first = looks < 2;
         match processes() {
             Ok(found) => {
                 failures = 0;
                 left = remaining(&left, &found, first, |process| places.used_by(process));
-                if left.is_empty() && look > 0 {
+                looks += u32::from(first);
+                if left.is_empty() && looks == 2 {
                     return;
                 }
             }
