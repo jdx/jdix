@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.11.0](https://github.com/jdx/jdix/compare/jdix-relocate-v1.10.0...jdix-relocate-v1.11.0) - 2026-12-29
+
+### Added
+
+- *(relocate)* install Flutter by keeping source addresses in Dart snapshots ([#1265](https://github.com/jdx/jdix/pull/1265))
+- *(relocate)* relocate the OpenSSL path in .NET's static library on AArch64 ([#1255](https://github.com/jdx/jdix/pull/1255))
+- *(cli)* say before a build which dependency can't be relocated ([#1245](https://github.com/jdx/jdix/pull/1245))
+
+### Fixed
+
+- *(nix)* install Racket through the library again ([#1268](https://github.com/jdx/jdix/pull/1268))
+- *(relocate)* let Racket find its compiled files ([#1263](https://github.com/jdx/jdix/pull/1263))
+
 ## [1.10.0](https://github.com/jdx/jdix/compare/jdix-relocate-v1.9.0...jdix-relocate-v1.10.0) - 2026-12-29
 
 ### Added

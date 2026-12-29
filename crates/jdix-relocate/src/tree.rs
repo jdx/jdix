@@ -2255,7 +2255,7 @@ fn copy_directory(
     depth: usize,
     mut names: Vec<OsString>,
     state: &mut CopyState,
-    (renames, racket): (&context::Renames, Option<racket::Link>),
+    (renames, racket): (&context::Renames, Option<racket::AddedLink>),
     mut child: impl FnMut(&std::ffi::OsStr, &mut CopyState) -> io::Result<Copied>,
 ) -> io::Result<Copied> {
     if !renames.is_empty() {

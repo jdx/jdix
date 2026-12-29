@@ -31,6 +31,8 @@ pub use fingerprint::Check;
 pub use pool::StorePool;
 pub use restore::{Restored, restore_store};
 pub use shared::{SharedObject, SharedObjects, refused_trees};
+#[doc(hidden)]
+pub use tree::racket::AddedLink;
 
 /// Maximum byte length of a relocation prefix guaranteed to fit every valid
 /// store path, including any dangling reference (`/nix/store/<32>-x`).
@@ -498,6 +500,14 @@ pub fn relocate_linked(
     #[cfg(not(target_os = "linux"))]
     let _ = linkable;
     walk_store_with(extracted, output, prefix, &paths, closure, state)
+}
+
+/// The one entry that a copy of [relocate] or [relocate_linked] has and its original
+/// doesn't, for a caller that compares both. `extracted` is the original tree of `object`,
+/// which is still what was relocated.
+#[doc(hidden)]
+pub fn added_link(extracted: &Path, object: &RelocatedObject) -> Option<AddedLink> {
+    tree::racket::added(extracted, &object.source.store_path, &object.path)
 }
 
 /// Remove a relocated tree, a prefix or partial output, including read-only

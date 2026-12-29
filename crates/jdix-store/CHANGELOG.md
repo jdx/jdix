@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.11.0](https://github.com/jdx/jdix/compare/jdix-store-v1.10.0...jdix-store-v1.11.0) - 2026-12-29
+
+### Fixed
+
+- *(store)* keep the times of links after a power cut on ZFS ([#1257](https://github.com/jdx/jdix/pull/1257))
+- *(store)* drop the record of a deleted local build before a new install ([#1256](https://github.com/jdx/jdix/pull/1256))
+- *(store)* accept a cache that doesn't state FileHash and FileSize ([#1253](https://github.com/jdx/jdix/pull/1253))
+
+### Other
+
+- make the daily Linux tests pass and go on after a failure ([#1241](https://github.com/jdx/jdix/pull/1241))
+
 ## [1.10.0](https://github.com/jdx/jdix/compare/jdix-store-v1.9.0...jdix-store-v1.10.0) - 2026-12-29
 
 ### Added
