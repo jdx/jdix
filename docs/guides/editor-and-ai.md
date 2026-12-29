@@ -17,7 +17,7 @@ All five tools declare `readOnlyHint: true`, `destructiveHint: false`, `idempote
 
 | Tool | Parameters | What it returns |
 |---|---|---|
-| `doctor` | *(none)* | JSON report of sandbox availability, store root, source cache, binary caches, and `nix` symlink status |
+| `doctor` | *(none)* | JSON report of sandbox availability, store root, source cache, binary caches, and `nix` symlink status (`jdix doctor --json`). A problem that it finds is in the report, not an error |
 | `info` | `flake?: string` (default `"."`) | Flake description, locked source metadata, and inputs (`jdix info --json`) |
 | `ls` | `flake?: string`, `all_systems?: boolean` | Flake outputs as JSON (`jdix ls --json`) |
 | `eval` | `target?: string`, `expr?: string`, `apply?: string`, `raw?: boolean` | Evaluated flake attribute or pure Nix expression |

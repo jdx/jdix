@@ -47,10 +47,14 @@ impl Mcp {
         writeln!(self.stdin, "{message}").unwrap();
     }
 
-    fn eval(&mut self, id: &str, arguments: Value) {
+    fn call(&mut self, id: &str, tool: &str, arguments: Value) {
         self.send(json!({
-            "id": id, "method": "tools/call", "params": {"name": "eval", "arguments": arguments},
+            "id": id, "method": "tools/call", "params": {"name": tool, "arguments": arguments},
         }));
+    }
+
+    fn eval(&mut self, id: &str, arguments: Value) {
+        self.call(id, "eval", arguments);
     }
 
     fn cancel(&mut self, id: &str) {
@@ -130,6 +134,79 @@ fn a_client_can_cancel_a_tool_that_hangs() {
     mcp.cancel("one");
     mcp.eval("five", json!({"expr": "5"}));
     mcp.assert_answer("five", "5");
+    mcp.finish();
+}
+
+/// The report is the answer also if `jdix doctor` fails, and is what that prints.
+#[test]
+fn doctor_answers_its_report() {
+    let fx = Fixture::new();
+    let long = fx.base.join("x".repeat(100));
+    for (root, flags, healthy) in [
+        (&fx.root, &[][..], None),
+        (&long, &[][..], Some(false)),
+        (&long, &["--offline", "--no-warn-dirty"][..], Some(false)),
+    ] {
+        let command = || {
+            let mut command = fx.jdix();
+            command.env("JDIX_ROOT", root).args(flags);
+            command
+        };
+        let out = command().args(["doctor", "--json"]).output().unwrap();
+        let report: Value = serde_json::from_str(&stdout(&out)).unwrap();
+        assert!(healthy.is_none_or(|healthy| report["healthy"] == healthy));
+        assert_eq!(report["healthy"], out.status.success());
+        let mut mcp = Mcp::start(command());
+        mcp.call("one", "doctor", json!({}));
+        let answer = mcp.answer();
+        let text = stdout(&out).trim_end().to_owned();
+        let content = json!([{"type": "text", "text": text}]);
+        assert_eq!(
+            answer["result"],
+            json!({"content": content, "isError": false})
+        );
+        mcp.finish();
+    }
+}
+
+/// Settings that never end make `doctor` hang. The server reads them before.
+#[test]
+fn a_client_can_cancel_doctor() {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let fx = Fixture::new();
+    let mut mcp = Mcp::start(fx.jdix());
+    mcp.send(json!({"id": "ping", "method": "ping"}));
+    assert_eq!(mcp.answer()["id"], "ping");
+    let config = fx.config.join("jdix/config.toml");
+    fs::create_dir_all(config.parent().unwrap()).unwrap();
+    assert_success(&Command::new("mkfifo").arg(&config).output().unwrap());
+
+    mcp.call("one", "doctor", json!({}));
+    // Only works once something reads it.
+    let started = Instant::now();
+    let nonblock = rustix::fs::OFlags::NONBLOCK.bits() as i32;
+    let open = || {
+        let mut options = fs::OpenOptions::new();
+        options.write(true).custom_flags(nonblock).open(&config)
+    };
+    let writer = loop {
+        match open() {
+            Ok(writer) => break writer,
+            Err(err) => assert!(
+                started.elapsed() < WAIT,
+                "nothing reads the settings: {err}"
+            ),
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    mcp.send(json!({"id": "ping", "method": "ping"}));
+    assert_eq!(mcp.answer()["id"], "ping");
+    mcp.cancel("one");
+    mcp.send(json!({"id": "nope", "method": "tools/call", "params": {"name": "nope"}}));
+    // Not the report.
+    assert_eq!(mcp.answer()["id"], "nope");
+    drop(writer);
     mcp.finish();
 }
 

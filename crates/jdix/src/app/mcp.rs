@@ -1,6 +1,6 @@
 //! `jdix mcp`: stdio JSON-RPC 2.0 MCP server exposing read-only jdix tools. It runs one
 //! tool at a time. Meanwhile it answers what needs no tool, and ends one that is cancelled.
-use super::{Context, Result, doctor};
+use super::{Context, Result};
 use rustix::process::{Pid, Signal, getpgrp, getpid, kill_process_group};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -189,6 +189,18 @@ impl<W: Write> Server<'_, W> {
 
     /// The response to a tool call. None if it was cancelled.
     fn call(&mut self, id: Value, params: &Value) -> io::Result<Option<Value>> {
+        // The client may have cancelled it already.
+        while let Ok(event) = self.events.try_recv() {
+            match event {
+                Event::Line(line) => {
+                    if self.meanwhile(line, &id)? {
+                        return Ok(None);
+                    }
+                }
+                Event::Output(..) => {}
+                Event::End => self.ended = true,
+            }
+        }
         let Some(name) = params.get("name").and_then(Value::as_str) else {
             let message = "missing tool 'name'".to_owned();
             return Ok(Some(json_error(id, -32602, message)));
@@ -196,7 +208,7 @@ impl<W: Write> Server<'_, W> {
         let none = json!({});
         let args = params.get("arguments").unwrap_or(&none);
         let command = match name {
-            "doctor" => return Ok(Some(tool_result(id, call_doctor(self.ctx).into()))),
+            "doctor" => vec!["doctor".to_owned(), "--json".to_owned()],
             "info" => info(args),
             "ls" => ls(args),
             "eval" => eval(args),
@@ -209,7 +221,15 @@ impl<W: Write> Server<'_, W> {
         let mark = new_mark();
         let answer = match start(self.ctx, &command, &mark) {
             Ok(child) => match self.output(child, &id)? {
-                Some(output) => output.map(|output| answer(&output, &mark)),
+                Some(output) => output.map(|output| {
+                    let mut answer = answer(&output, &mark);
+                    if name == "doctor"
+                        && let Some(report) = doctor_report(&output)
+                    {
+                        answer.text = Ok(report);
+                    }
+                    answer
+                }),
                 None => return Ok(None),
             },
             Err(err) => Err(err),
@@ -483,9 +503,12 @@ fn tool_result(id: Value, result: Answer) -> Value {
     json_ok(id, answer)
 }
 
-fn call_doctor(ctx: &Context) -> std::result::Result<String, String> {
-    let report = doctor::collect(ctx);
-    serde_json::to_string_pretty(&report).map_err(|err| err.to_string())
+/// The report of `jdix doctor --json`, which fails if it finds a problem. That is an
+/// answer too.
+fn doctor_report(output: &Output) -> Option<String> {
+    let text = std::str::from_utf8(&output.stdout).ok()?.trim();
+    let report: Value = serde_json::from_str(text).ok()?;
+    report["checks"].is_array().then(|| text.to_owned())
 }
 
 fn info(args: &Value) -> Vec<String> {
@@ -695,19 +718,8 @@ mod tests {
     }
 
     #[test]
-    fn calls_doctor_tool_and_rejects_unknown_tools_and_methods() {
+    fn rejects_unknown_tools_and_methods() {
         let ctx = test_ctx();
-        let resp = handle_line(
-            &ctx,
-            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"doctor","arguments":{}}}"#,
-        )
-        .unwrap();
-        assert_eq!(resp["id"], 3);
-        assert_eq!(resp["result"]["isError"], false);
-        let text = resp["result"]["content"][0]["text"].as_str().unwrap();
-        let parsed: Value = serde_json::from_str(text).unwrap();
-        assert!(parsed["checks"].is_array());
-
         let unknown_tool = handle_line(
             &ctx,
             r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"nope"}}"#,
@@ -724,6 +736,46 @@ mod tests {
 
         let bad_json = handle_line(&ctx, "{not-json").unwrap();
         assert_eq!(bad_json["error"]["code"], -32700);
+    }
+
+    /// The cancel can come right after the call, before the server takes the call.
+    #[test]
+    fn a_cancel_that_is_there_already_counts() {
+        let ctx = test_ctx();
+        let (sender, events) = channel();
+        let line = |line: Value| sender.send(Event::Line(Ok(line.to_string()))).unwrap();
+        let cancel = |id| {
+            line(json!({"method": "notifications/cancelled", "params": {"requestId": id}}));
+        };
+        cancel(2);
+        line(json!({"id": 9, "method": "ping"}));
+        cancel(1);
+        line(json!({"id": 8, "method": "ping"}));
+        let mut server = Server {
+            ctx: &ctx,
+            writer: Vec::new(),
+            events,
+            sender: sender.clone(),
+            waiting: VecDeque::new(),
+            ended: false,
+            started: 0,
+        };
+        for tool in ["doctor", "nope"] {
+            let call = json!({"id": 1, "method": "tools/call", "params": {"name": tool}});
+            server.answer(&call.to_string()).unwrap();
+            let answers = String::from_utf8(std::mem::take(&mut server.writer)).unwrap();
+            let answers: Vec<Value> = (answers.lines())
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            assert_eq!(answers, [json_ok(json!(9), json!({}))], "{tool}");
+            assert_eq!(server.started, 0);
+            // The rest stays for later.
+            let next: Value = serde_json::from_str(&server.next().unwrap().unwrap()).unwrap();
+            assert_eq!(next["id"], 8);
+            line(json!({"id": 9, "method": "ping"}));
+            cancel(1);
+            line(json!({"id": 8, "method": "ping"}));
+        }
     }
 
     #[test]
