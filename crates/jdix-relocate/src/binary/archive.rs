@@ -1612,6 +1612,20 @@ fn macho_ocaml(
     let table = symbols
         .symbols::<macho::MachHeader64<LE>, _>(LE, object)
         .ok()?;
+    let names = object.get(usize::try_from(symbols.stroff.get(LE)).ok()?..)?;
+    let names = names.get(..usize::try_from(symbols.strsize.get(LE)).ok()?)?;
+    let last = memchr::memrchr(0, names);
+    // The name of a symbol after its `_`, with which C symbols start, and so those
+    // of OCaml. Any other name counts as empty and isn't read to its end, as many
+    // symbols can share a long one. Each has to end in the table.
+    let name = |symbol: &macho::Nlist64<LE>| {
+        let at = usize::try_from(symbol.n_strx.get(LE)).ok()?;
+        (at <= last?).then_some(())?;
+        match names[at] {
+            b'_' => symbol.name(LE, table.strings()).ok()?.strip_prefix(b"_"),
+            _ => Some(&[][..]),
+        }
+    };
     let address = section.addr.get(LE);
     let marks = table.iter().filter_map(|symbol| {
         // Debugger symbols use the other fields for other things.
@@ -1623,9 +1637,7 @@ fn macho_ocaml(
         }
         let at = symbol.n_value.get(LE).checked_sub(address);
         let at = at.and_then(|at| usize::try_from(at).ok());
-        // C symbols, and with them those of OCaml, start with `_`.
-        let name = symbol.name(LE, table.strings()).ok();
-        Some(at.zip(name.map(|name| name.strip_prefix(b"_").unwrap_or_default())))
+        Some(at.zip(name(symbol)))
     });
     let data = OcamlData {
         bytes: &object[range.clone()],

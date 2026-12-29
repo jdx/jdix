@@ -913,6 +913,12 @@ fn ocaml_archive_refuses_unknown_data_in_macho_objects() {
     data.unit("Config", "$", ROOT);
     data.bytes.extend_from_slice(format!("{ROOT}\0").as_bytes());
     rejected(macho_library(macho(&data)));
+    // A name of another symbol that nothing ends.
+    let (sections, mut symbols) = macho(&macho_unit(ROOT));
+    symbols.rotate_left(1);
+    let mut object = macho_archive::object(&sections, &[symbols]);
+    *object.last_mut().unwrap() = b'x';
+    rejected(macho_archive::archive(&object));
     // Without symbols, or with two tables of them.
     let (sections, symbols) = macho(&macho_unit(ROOT));
     for tables in [vec![], vec![symbols.clone(), symbols]] {
@@ -920,6 +926,34 @@ fn ocaml_archive_refuses_unknown_data_in_macho_objects() {
             &sections, &tables,
         )));
     }
+}
+
+/// Without a `_` at its start, a name can't be one of OCaml's. Reading this one to its
+/// end for every symbol would be 12.8 TB.
+#[test]
+fn ocaml_archive_reads_no_shared_long_name_in_macho_objects() {
+    const COUNT: usize = 200_000;
+    let (sections, mut symbols) = macho(&macho_unit(ROOT));
+    let symbol = |name| Symbol {
+        name,
+        ..symbols[0].clone()
+    };
+    let mut shared = vec![symbol("x".repeat(64_000_000))];
+    shared.resize(COUNT, symbol(String::new()));
+    shared.append(&mut symbols);
+    let mut object = macho_archive::object(&sections, &[shared]);
+    // The command after the sections says where the symbols are. The first name
+    // is at one.
+    let command = 32 + 72 + 80 * sections.len();
+    let table = u32::from_le_bytes(object[command + 8..command + 12].try_into().unwrap());
+    for i in 0..COUNT {
+        put(&mut object, table as usize + 16 * i, 1, 4);
+    }
+    let mut bytes = macho_archive::archive(&object);
+    let prefix = private();
+    let paths = Paths::new(prefix.path(), &[source()]).unwrap();
+    binary::rewrite(&mut bytes, &paths, &mut Report::default()).unwrap();
+    assert!(memchr::memmem::find(&bytes, ROOT.as_bytes()).is_none());
 }
 
 pub(super) fn macho_strings(path: &str) -> Vec<u8> {
