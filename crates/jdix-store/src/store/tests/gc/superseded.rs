@@ -1,5 +1,6 @@
 //! Local outputs at the path of a signed object that was removed before.
 use super::*;
+use crate::gc::INODE;
 
 const LONE: &str = "/nix/store/22222222222222222222222222222222-lone";
 const TOP: &str = "/nix/store/33333333333333333333333333333333-top";
@@ -40,15 +41,20 @@ impl Fixture {
         fixture
     }
 
-    fn install(&self, path: &str) -> Object {
-        let fetch = |key: &str| {
-            let info = |path: &str| key.starts_with(&path[PREFIX.len()..][..32]);
-            let found = self.caches.iter().find(|(path, _)| info(path));
-            Ok(found.unwrap_or(&self.caches[0]).1.fetch(key))
-        };
+    fn fetch(&self, key: &str) -> &[u8] {
+        let info = |path: &str| key.starts_with(&path[PREFIX.len()..][..32]);
+        let found = self.caches.iter().find(|(path, _)| info(path));
+        found.unwrap_or(&self.caches[0]).1.fetch(key)
+    }
+
+    fn try_install(&self, path: &str) -> Result<Object, Error> {
         let client = &self.caches[0].1.client;
-        let guard = self.registry.install(client, path, fetch).unwrap();
-        guard.root().clone()
+        let guard = (self.registry).install(client, path, |key| Ok(self.fetch(key)))?;
+        Ok(guard.root().clone())
+    }
+
+    fn install(&self, path: &str) -> Object {
+        self.try_install(path).unwrap()
     }
 
     fn store(&self) -> std::path::PathBuf {
@@ -494,4 +500,177 @@ fn a_preview_gets_past_what_a_killed_install_left() {
     assert_eq!(preview.unwrap().objects, 3);
     assert!(!stage.exists());
     assert_eq!(f.there(), [ROOT, DEP, LONE]);
+}
+
+/// Delete the entry of [ROOT] by hand.
+fn delete(f: &Fixture) {
+    fs::remove_file(f.store().join(NAME)).unwrap();
+}
+
+#[test]
+fn an_object_at_the_inode_of_a_deleted_output_is_installed() {
+    INODE.set(Some(7));
+    let f = Fixture::new();
+    f.remove_root();
+    f.build(ROOT, LONE);
+    // An output that is there is still refused.
+    let error = f.try_install(ROOT).unwrap_err().to_string();
+    assert!(error.contains("conflicting local inventory"), "{error}");
+    assert!(f.registry.local(ROOT).unwrap().is_some());
+    delete(&f);
+    let object = f.install(ROOT);
+    assert!(f.proof(ROOT).exists());
+    assert_eq!(f.registry.signed(ROOT).unwrap(), Some(object));
+    assert_eq!(f.registry.local(ROOT).unwrap(), None);
+}
+
+/// Without a proof, only the record could say what the new entry needs.
+#[test]
+fn an_unrecorded_object_at_the_inode_of_a_deleted_output_keeps_what_it_needs() {
+    INODE.set(Some(7));
+    let bytes = nar(&["(", "type", "regular", "contents", DEP, ")"]);
+    let mut f = Fixture::with(&bytes);
+    f.caches
+        .push((TOP, Cache::signed(TOP, ROOT, &bytes, &bytes)));
+    let lease = f
+        .registry
+        .install(&f.caches[0].1.client, TOP, |key| Ok(f.fetch(key)))
+        .unwrap();
+    delete(&f);
+    f.build(ROOT, LONE);
+    delete(&f);
+    f.caches[0]
+        .1
+        .client
+        .install(ROOT, &f.store(), |key| Ok(f.fetch(key)))
+        .unwrap();
+    assert_eq!(f.registry.local(ROOT).unwrap(), None);
+    // Nobody knows what [ROOT] needs, so nothing is removed until a proof says it.
+    let error = f.reclaim(101, 0, 10).unwrap_err().to_string();
+    assert!(error.contains(ROOT), "{error}");
+    assert_eq!(f.there(), [ROOT, DEP, LONE, TOP]);
+    f.install(ROOT);
+    assert_eq!(f.reclaim(102, 0, 10).unwrap(), 1);
+    assert_eq!(f.there(), [ROOT, DEP, TOP]);
+    drop(lease);
+}
+
+/// Each way to publish an entry in a store with a registry.
+#[test]
+fn every_install_drops_the_record_of_a_deleted_output() {
+    INODE.set(Some(7));
+    type Install = fn(&Fixture) -> bool;
+    let ways: [(&str, Install); 6] = [
+        ("registry", |f| f.try_install(ROOT).is_ok()),
+        ("client", |f| {
+            let client = &f.caches[0].1.client;
+            let done = client.install(ROOT, &f.store(), |key| Ok(f.fetch(key)));
+            done.is_ok()
+        }),
+        ("verbatim", |f| {
+            let client = &f.caches[0].1.client;
+            let done = client.install_verbatim(ROOT, &f.store(), |key| Ok(f.fetch(key)));
+            done.is_ok()
+        }),
+        ("closure", |f| {
+            let mut verified = VerifiedObjects::default();
+            let done = f.caches[0].1.client.install_verbatim_many_checked_after(
+                &[ROOT],
+                &f.store(),
+                &mut verified,
+                |key| Ok(f.fetch(key)),
+                |_: &[crate::CachedObject]| Ok::<_, Error>(()),
+            );
+            done.is_ok()
+        }),
+        ("concurrent closure", |f| {
+            let mut verified = VerifiedObjects::default();
+            let client = &f.caches[0].1.client;
+            let done = client.install_verbatim_many_checked_after_concurrent(
+                &[ROOT],
+                &f.store(),
+                &mut verified,
+                4,
+                |key: &str| Ok(f.fetch(key)),
+                |_: &[crate::CachedObject]| Ok::<_, Error>(()),
+            );
+            done.is_ok()
+        }),
+        ("import", |f| {
+            f.build(ROOT, DEP);
+            true
+        }),
+    ];
+    for (way, install) in ways {
+        let f = Fixture::new();
+        f.remove_root();
+        let old = f.build(ROOT, LONE);
+        delete(&f);
+        assert!(install(&f), "{way}");
+        let record = f.registry.local(ROOT).unwrap();
+        if way == "import" {
+            let record = record.unwrap();
+            assert_ne!(record.nar_hash, old);
+            assert_eq!(record.references, [DEP]);
+        } else {
+            assert_eq!(record, None, "{way}");
+        }
+        assert_eq!(f.proof(ROOT).exists(), way == "registry", "{way}");
+    }
+}
+
+#[test]
+fn an_install_leaves_the_record_of_an_output_published_meanwhile() {
+    INODE.set(Some(7));
+    let f = Fixture::new();
+    f.remove_root();
+    f.build(ROOT, LONE);
+    delete(&f);
+    // The output gets there after the install looked and before it publishes.
+    let mut hash = None;
+    let result = f.registry.install(&f.caches[0].1.client, ROOT, |key| {
+        if key.starts_with("nar/") && hash.is_none() {
+            hash = Some(f.build(ROOT, TOP));
+        }
+        Ok(f.fetch(key))
+    });
+    assert!(result.is_err());
+    assert_eq!(
+        f.registry.local(ROOT).unwrap().unwrap().nar_hash,
+        hash.unwrap()
+    );
+}
+
+#[test]
+fn an_import_and_an_install_at_once_leave_the_record_of_what_is_there() {
+    for _ in 0..50 {
+        let f = Fixture::new();
+        f.remove_root();
+        f.build(ROOT, LONE);
+        delete(&f);
+        let store = f.store();
+        let client = &f.caches[0].1.client;
+        let bytes = nar(&["(", "type", "regular", "contents", TOP, ")"]);
+        let hash = nix_hash(&Sha256::digest(&bytes).into());
+        let start = std::sync::Barrier::new(2);
+        let imported = std::thread::scope(|scope| {
+            let import = scope.spawn(|| {
+                INODE.set(Some(7));
+                start.wait();
+                let expected = (bytes.len() as u64, hash.as_str());
+                import_verbatim(&store, || Ok(()), ROOT, expected, &[], &bytes[..]).is_ok()
+            });
+            INODE.set(Some(7));
+            start.wait();
+            let installed = client.install(ROOT, &store, |key| Ok(f.fetch(key))).is_ok();
+            let imported = import.join().unwrap();
+            assert_ne!(installed, imported);
+            imported
+        });
+        let record = f.registry.local(ROOT).unwrap();
+        assert_eq!(
+            record.map(|object| object.nar_hash),
+            imported.then_some(hash)
+        );
+    }
 }

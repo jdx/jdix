@@ -36,15 +36,15 @@ pub use registry::{
 };
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) use registry::{
-    check_reuse, clear_local, linked, lock_publication, lock_registry, lock_reuse, missing_names,
-    preflight, record_local, references,
+    check_reuse, clear_local, forget_missing, linked, lock_publication, lock_registry, lock_reuse,
+    missing_names, preflight, record_local, references,
 };
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use registry::{ApplicationLease, ClaimError};
 
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
-pub(crate) use registry::INTERRUPT;
+pub(crate) use registry::{INODE, INTERRUPT};
 #[cfg(test)]
 mod tests;
 

@@ -2040,6 +2040,11 @@ fn publish_locked<'a, 'l>(
         stopped = Err(Error::Store { path, source });
     }
     let mut published = Vec::new();
+    let names = objects[..admitted].iter();
+    let names = names.map(|object| &object.store_path[PREFIX.len()..]);
+    if let Err(source) = crate::gc::forget_missing(ctx.store, names) {
+        return (published, Err(store_error(source)));
+    }
     for (object, path, links, mut staged) in batch.by_ref().take(admitted) {
         match rename_staged(&mut staged, &path, &links) {
             Ok(true) => published.push(object),
@@ -2890,6 +2895,9 @@ fn publish_staged(
     linked()?;
     let publication = crate::gc::lock_publication(links.store, basename)?;
     admit()?;
+    if publication.is_some() {
+        crate::gc::forget_missing(links.store, [basename])?;
+    }
     if !rename_staged(&mut staged, path, links)? {
         drop(publication);
         drop(staged);

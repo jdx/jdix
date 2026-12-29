@@ -301,6 +301,21 @@ fn entries(store: &Path) -> io::Result<HashMap<Hash, String>> {
     Ok(entries)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The inode number that every entry has on this thread, as if the
+    /// system had given a new one the number of a deleted one.
+    pub(crate) static INODE: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+fn inode(entry: &fs::Metadata) -> u64 {
+    #[cfg(test)]
+    if let Some(inode) = INODE.get() {
+        return inode;
+    }
+    entry.ino()
+}
+
 /// A recorded local output and the inode of the entry it was recorded for.
 struct Record {
     object: Object,
@@ -384,7 +399,7 @@ pub(super) fn current(
     entry: &fs::Metadata,
 ) -> io::Result<Option<Object>> {
     Ok(read(registry, path)?
-        .filter(|record| record.inode == entry.ino())
+        .filter(|record| record.inode == inode(entry))
         .map(|record| record.object))
 }
 
@@ -449,7 +464,7 @@ pub(crate) fn record(
         .ok_or_else(|| invalid("invalid local output path"))?;
     let path = store.join(name);
     let meta = path.symlink_metadata()?;
-    let inode = meta.ino();
+    let inode = inode(&meta);
     let mut references: BTreeSet<_> = references.iter().cloned().collect();
     if let Some(current) = current(&registry, store_path, &meta)? {
         if references.iter().all(|r| current.references.contains(r)) {
@@ -526,14 +541,11 @@ pub(super) fn forget(
     super::sync_directory(&store::open_private(&directory)?)
 }
 
-/// Before publishing a local output at `store_path` in `store`, drop a
-/// record left for an entry that is gone, so that a crash before the new
-/// record is written leaves the output unrecorded, so kept, rather than
-/// described by a record for another tree at a reused inode. The same goes
-/// for the signed proof of an object that was there before, unless it has
-/// the NAR size and hash `nar` of the output. The caller holds the name's
-/// publication lock, through writing the new record, so no concurrent
-/// import's record is dropped.
+/// Before publishing a local output at `store_path` in `store`, drop the
+/// signed proof of an object that was there before, unless it has the NAR
+/// size and hash `nar` of the output. [forget_missing] drops an old record.
+/// The caller holds the name's publication lock, through writing the new
+/// record.
 pub(crate) fn clear(
     store: &Path,
     store_path: &str,
@@ -549,17 +561,41 @@ pub(crate) fn clear(
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(e),
     }
-    inventory::supersede(&registry, store_path, nar, references)?;
-    let directory = registry.join(DIRECTORY);
-    match fs::remove_file(directory.join(key(store_path)?)) {
-        Ok(()) => super::sync_directory(&store::open_private(&directory)?),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => match store::open_private(&directory) {
-            Ok(dir) => super::sync_directory(&dir),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(e),
-        },
-        Err(e) => Err(e),
+    inventory::supersede(&registry, store_path, nar, references).map(drop)
+}
+
+/// Before publishing `names` in `store`, drop each record left for an entry
+/// that is gone, as when somebody deleted it by hand. The system can give the
+/// new entry the same inode number, and the record would then count as one of
+/// the new entry: a signed install would be refused, and GC would not know
+/// what the new entry needs. A crash before a new record is written leaves
+/// the entry unrecorded, so kept. The caller holds the registry's exclusive
+/// lock through the renames, so no concurrent import's record is dropped.
+pub(crate) fn forget_missing<'a>(
+    store: &Path,
+    names: impl IntoIterator<Item = &'a str>,
+) -> io::Result<()> {
+    let directory = store.join(super::DIRECTORY).join(DIRECTORY);
+    let dir = match store::open_private(&directory) {
+        Ok(dir) => dir,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    for name in names {
+        match store.join(name).symlink_metadata() {
+            Ok(_) => continue,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        let record = directory.join(key(&format!("{}{name}", metadata::PREFIX))?);
+        match fs::remove_file(record) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
     }
+    // Also if there was none: an earlier attempt may have stopped before
+    // this sync, which costs next to nothing if there is nothing to write.
+    super::sync_directory(&dir)
 }
 
 impl super::Registry {
