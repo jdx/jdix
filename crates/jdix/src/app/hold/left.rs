@@ -2,9 +2,10 @@
 //! still needs the prefixes after the program has ended.
 //!
 //! This finds most of them, not all. It misses a process that only has a file of a prefix
-//! open. On Linux it misses one that starts to use a prefix after the first two looks, and
-//! one that hides what it runs, as ssh-agent does. On macOS it misses a program of Apple
+//! open. On Linux it can miss one that starts to use a prefix after the first two looks,
+//! and one that hides what it runs, as ssh-agent does. On macOS it misses a program of Apple
 //! that has the prefix only in its environment, which the system doesn't show.
+use rustix::process::{Pid, test_kill_process};
 use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -34,7 +35,7 @@ struct Process {
 
 /// Wait for the processes that the program left. They are no longer below it, so this takes
 /// all that started after this process, which is older than the program's first one, and
-/// use one of the prefixes. Later ones count only if one of these started them.
+/// use one of the prefixes. Later ones count only if one of these started them, or may have.
 pub fn wait(prefixes: &[PathBuf]) {
     let places = Places::new(prefixes);
     let mut left = BTreeMap::new();
@@ -52,7 +53,8 @@ pub fn wait(prefixes: &[PathBuf]) {
             }
             Err(_) => {
                 failures += 1;
-                if failures == MAX_FAILURES {
+                // Without a list, a reused pid only keeps the prefixes a little longer.
+                if failures >= MAX_FAILURES && !left.keys().any(|pid| exists(*pid)) {
                     return;
                 }
             }
@@ -61,8 +63,14 @@ pub fn wait(prefixes: &[PathBuf]) {
     }
 }
 
+fn exists(pid: u32) -> bool {
+    let pid = i32::try_from(pid).ok().and_then(Pid::from_raw);
+    pid.is_some_and(|pid| test_kill_process(pid) != Err(rustix::io::Errno::SRCH))
+}
+
 /// The pid and start of those of `left` that still run, and of what they started. The
-/// `first` time also of any other that started late enough.
+/// `first` time also of any other that started late enough, and so when one has ended: what
+/// it started last has another parent now.
 fn remaining(
     left: &BTreeMap<u32, String>,
     found: &[Process],
@@ -71,13 +79,15 @@ fn remaining(
 ) -> BTreeMap<u32, String> {
     let known = |process: &Process| left.get(&process.pid) == Some(&process.start);
     let own = std::process::id();
+    let running = found.iter().filter(|process| known(process)).count();
+    let any = first || running < left.len();
     found
         .iter()
         .filter(|process| {
             known(process)
                 || process.pid != own
                     && process.later
-                    && (first || left.contains_key(&process.parent))
+                    && (any || left.contains_key(&process.parent))
                     && used_by(process)
         })
         .map(|process| (process.pid, process.start.clone()))
@@ -113,9 +123,12 @@ impl Places {
     /// Whether an environment or a command line names a prefix. The shared files don't
     /// count there: other shells have them too.
     fn named_in(&self, text: &str) -> bool {
-        self.prefixes
-            .iter()
-            .any(|place| text.contains(place.as_str()))
+        // A variable can have the prefix itself, without a slash after it.
+        let longer = |c: char| c.is_alphanumeric() || "._-+".contains(c);
+        (self.prefixes.iter()).any(|place| {
+            let place = place.trim_end_matches('/');
+            (text.match_indices(place)).any(|(at, _)| !text[at + place.len()..].starts_with(longer))
+        })
     }
 
     #[cfg(target_os = "linux")]
@@ -125,7 +138,8 @@ impl Places {
             std::fs::read(dir.join(name)).map(|text| String::from_utf8_lossy(&text).into_owned())
         };
         // Another jdix that waits here names its prefixes too.
-        if read("cmdline").is_ok_and(|line| line.split('\0').nth(1) == Some(super::ARG)) {
+        let line = read("cmdline").unwrap_or_default();
+        if line.split('\0').nth(1) == Some(super::ARG) {
             return false;
         }
         match dir.join("exe").read_link() {
@@ -135,7 +149,8 @@ impl Places {
             // with the program.
             Err(_) => return false,
         }
-        read("environ").is_ok_and(|text| self.named_in(&text))
+        self.named_in(&line)
+            || read("environ").is_ok_and(|text| self.named_in(&text))
             || read("maps").is_ok_and(|text| {
                 (text.lines()).any(|line| line.find('/').is_some_and(|at| self.have(&line[at..])))
             })
@@ -313,11 +328,31 @@ mod tests {
         let left = remaining(&left, &found, false, uses);
         assert_eq!(pids(&left), [daemon, child]);
 
-        // The daemon has ended, and another process has its pid.
-        let found = [process(daemon, 1, "12", true), process(child, 1, "9", true)];
+        // The daemon has ended, and an unrelated process has its pid. What the daemon
+        // started before has another parent.
+        let last = own + 6;
+        let found = [
+            process(daemon, 1, "12", false),
+            process(child, 1, "9", true),
+            process(last, 1, "11", true),
+        ];
         let left = remaining(&left, &found, false, uses);
-        assert_eq!(pids(&left), [child]);
+        assert_eq!(pids(&left), [child, last]);
         assert!(remaining(&left, &[], false, uses).is_empty());
+    }
+
+    #[test]
+    fn a_prefix_is_named_with_or_without_a_slash() {
+        let places = Places {
+            prefixes: vec!["/r/p/".into()],
+            shared: vec![],
+        };
+        for text in ["A=/r/p/bin", "A=/r/p", "A=/r/p\0B=1", "/r/p2:/r/p:/x"] {
+            assert!(places.named_in(text), "{text}");
+        }
+        for text in ["A=/r/p2/bin", "A=/r/p-1", "A=/r"] {
+            assert!(!places.named_in(text), "{text}");
+        }
     }
 
     #[test]
