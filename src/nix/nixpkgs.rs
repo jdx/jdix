@@ -189,6 +189,8 @@ struct Program {
     name: String,
     /// `meta.mainProgram` names it. Otherwise the name is a guess.
     declared: bool,
+    /// The output that the attribute names, if it is not the selected one.
+    ignored_output: Option<String>,
 }
 
 enum Request<'a> {
@@ -369,18 +371,27 @@ fn evaluate_outputs(
             store_path: store_path.clone(),
         })
     });
+    let outputs: Vec<_> = outputs.collect();
     let program = match (request, program) {
         (Request::Tool, Value::List(fields)) => match fields.as_slice() {
             [Value::Bool(declared), Value::String(name)] => Some(Program {
                 name: name.clone(),
                 declared: *declared,
+                ignored_output: ignored_output(attr, default_name, &outputs[0].0.output),
             }),
             _ => return invalid("its main program is not a string"),
         },
         (Request::Library | Request::Named(_), Value::Null) => None,
         _ => return invalid("its main program is not a string"),
     };
-    Ok((outputs.collect(), program))
+    Ok((outputs, program))
+}
+
+/// The output at the end of `attr`, as in `openssl.dev`, if it is not the `selected` one.
+/// Such an attribute is the same package with this output as its `default`.
+fn ignored_output(attr: &str, default: &Value, selected: &str) -> Option<String> {
+    let (_, last) = attr.rsplit_once('.')?;
+    (is(default, last) && last != selected).then(|| last.to_owned())
 }
 
 fn is(value: &Value, text: &str) -> bool {

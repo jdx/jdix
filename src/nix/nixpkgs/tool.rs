@@ -28,12 +28,15 @@ pub struct Tool {
     main_program: String,
     /// Whether the package itself names the main program.
     declared: bool,
+    ignored_output: Option<String>,
 }
 
 /// Select a tool without consulting a catalog or running Nix. Prefer the
 /// derivation's `bin` output, otherwise require `out`. The program name is
 /// `meta.mainProgram`, then `pname`, then the unversioned derivation name.
 /// The name is a prediction until [Tool::install] looks for the actual file.
+/// This doesn't change if the attribute names another output, as `openssl.dev` does:
+/// see [Tool::ignored_output].
 ///
 /// Only opt into this source on an explicit lookup miss. A failed signature,
 /// network request or lock replay must not trigger a new selection.
@@ -238,6 +241,7 @@ fn select_with(
     let Program {
         name: main_program,
         declared,
+        ignored_output,
     } = program.ok_or(ToolError::Invalid("it has no main program"))?;
     if matches!(main_program.as_str(), "" | "." | "..")
         || main_program.len() > 255
@@ -252,6 +256,7 @@ fn select_with(
         output,
         main_program,
         declared,
+        ignored_output,
     })
 }
 
@@ -300,6 +305,14 @@ impl Tool {
             selection: self.output.record().clone(),
             main_program: self.main_program.clone(),
         }
+    }
+
+    /// The output that the requested attribute names, if [Self::output] is another one:
+    /// `dev` for `openssl.dev`, which selects `bin`. Tell the user when they choose the
+    /// tool, since they get other files than they asked for. There is no need to when a
+    /// lock is replayed.
+    pub fn ignored_output(&self) -> Option<&str> {
+        self.ignored_output.as_deref()
     }
 
     /// Use [Output::resolve] to verify cache availability without downloading NARs.

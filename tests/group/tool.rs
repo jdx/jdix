@@ -60,6 +60,43 @@ fn chooses_the_declared_binary_and_a_single_program_name() {
     assert!(select(&source, SYSTEM, "invalid", "out").is_ok());
 }
 
+// As mkDerivation does, `split.dev` is the same package with another default output.
+#[test]
+fn a_named_output_that_is_not_selected_is_reported() {
+    let module = r#"{ system, ... }:
+      let
+        mk = outputs: derivation {
+          name = "demo-tool-2.0"; inherit system outputs; builder = "/never-run";
+        };
+        split = mk [ "bin" "dev" "out" ];
+        plain = mk [ "out" "dev" ];
+      in {
+        inherit split plain;
+        set = { inherit split; dev = plain; };
+      }"#;
+    let nar = archive(module);
+    let source = source(&nar);
+    for (attr, output, ignored) in [
+        ("split", "bin", None),
+        ("split.bin", "bin", None),
+        ("split.dev", "bin", Some("dev")),
+        ("split.out", "bin", Some("out")),
+        ("plain", "out", None),
+        ("plain.out", "out", None),
+        ("plain.dev", "out", Some("dev")),
+        ("set.split", "bin", None),
+        ("set.split.dev", "bin", Some("dev")),
+        // A package of that name, not an output.
+        ("set.dev", "out", None),
+    ] {
+        let tool = select_tool(&source, SYSTEM, attr).unwrap();
+        assert_eq!(tool.output().record().output, output, "{attr}");
+        assert_eq!(tool.ignored_output(), ignored, "{attr}");
+        // A lock goes on working.
+        assert!(select_tool_locked(&source, SYSTEM, attr, &tool.record()).is_ok());
+    }
+}
+
 // nixpkgs' nodejs takes over the attributes of nodejs-slim, drvAttrs and all
 // included. Its ruby has a set with `__toString` as its version.
 #[test]
