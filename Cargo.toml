@@ -73,7 +73,7 @@ include = ["/src/**", "/README.md", "/LICENSE", "/Cargo.toml", "/Cargo.lock"]
 default = ["brew", "conda"]
 brew = ["dep:jdix-brew"]
 conda = ["dep:jdix-conda", "dep:rattler_conda_types"]
-nix-eval = ["dep:jdix-nix-eval"]
+nix-eval = ["dep:jdix-nix-eval", "dep:serde_json"]
 
 [dependencies]
 jdix-core.workspace = true
@@ -99,6 +99,7 @@ jdix-relocate = { version = "=1.10.0", path = "crates/jdix-relocate" }
 rattler_conda_types = { version = "0.58", optional = true }
 rustix = { version = "1", features = ["fs", "process"] }
 serde.workspace = true
+serde_json = { version = "1", optional = true }
 tempfile = "3"
 
 [[test]]
