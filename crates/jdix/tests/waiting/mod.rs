@@ -479,13 +479,24 @@ struct Builders(std::sync::Arc<AtomicBool>, Vec<std::thread::JoinHandle<()>>);
 impl Builders {
     fn new(fx: &Fixture) -> Self {
         let going = std::sync::Arc::new(AtomicBool::new(true));
-        let builder = |_| {
+        let turns = std::sync::Arc::new([AtomicUsize::new(0), AtomicUsize::new(0)]);
+        let builder = |own: usize| {
             let (dir, going) = (fx.root.join("runtime"), going.clone());
+            let turns = turns.clone();
             std::thread::spawn(move || {
+                let others = || turns[1 - own].load(Ordering::Relaxed);
                 while going.load(Ordering::Relaxed) {
                     let held = FileLock::exclusive(File::open(&dir).unwrap()).unwrap();
+                    let before = others();
+                    turns[own].fetch_add(1, Ordering::Relaxed);
                     std::thread::sleep(Duration::from_millis(300));
                     drop(held);
+                    // The next build is another process, which takes a moment to start.
+                    // The system wakes those that wait, but a thread that asks again at
+                    // once can be faster than all of them, each time on a busy machine.
+                    while going.load(Ordering::Relaxed) && others() == before {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
                 }
             })
         };
@@ -545,10 +556,11 @@ fn an_overdue_collection_gets_its_turn_beside_builds() {
     let stamp = File::create(fx.root.join("gc.builds")).unwrap();
     let old = std::time::SystemTime::now() - Duration::from_secs(3 * 86_400);
     stamp.set_modified(old).unwrap();
-    for entry in fs::read_dir(&fx.root).unwrap() {
-        if entry.as_ref().unwrap().path().join("marker.json").exists() {
-            remove(&entry.unwrap().path());
-        }
+    for prefix in prefix_dirs(&fx).collect::<Vec<_>>() {
+        remove(&prefix);
+        // An id is only two random characters. If the next prefix got this one, the old
+        // build would stay with it.
+        File::create(&prefix).unwrap();
     }
     let _builders = Builders::new(&fx);
     edit(&fx, "third");
