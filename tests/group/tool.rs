@@ -60,6 +60,53 @@ fn chooses_the_declared_binary_and_a_single_program_name() {
     assert!(select(&source, SYSTEM, "invalid", "out").is_ok());
 }
 
+#[test]
+fn a_man_output_is_only_offered_if_users_should_have_it() {
+    let module = r#"{ system, ... }:
+      let
+        mk = outputs: derivation {
+          name = "demo-tool-2.0"; inherit system outputs; builder = "/never-run";
+        };
+        split = mk [ "bin" "man" "out" ];
+        wants = tool: outputsToInstall: tool // { meta = { inherit outputsToInstall; }; };
+        good = wants split [ "bin" "man" ];
+      in {
+        inherit good;
+        named = good.man // { inherit (good) meta; };
+        replaced = good // { man = throw "not an output"; };
+        unlisted = wants split [ "bin" ];
+        absent = wants (mk [ "bin" ]) [ "bin" "man" ];
+        text = wants split "man";
+        throws = wants split (throw "no");
+        element = wants split [ (throw "no") "man" ];
+        plain = split;
+        nometa = split // { meta = null; };
+      }"#;
+    let nar = archive(module);
+    let source = source(&nar);
+    let record = |attr: &str| {
+        let tool = select_tool(&source, SYSTEM, attr).unwrap();
+        assert_eq!(tool.output().record().output, "bin", "{attr}");
+        // Released versions read this record, so it stays as it was.
+        let lock = serde_json::to_value(tool.record()).unwrap();
+        assert_eq!(lock.as_object().unwrap().len(), 2);
+        assert!(select_tool_locked(&source, SYSTEM, attr, &tool.record()).is_ok());
+        tool.man_output().map(|man| man.record().clone())
+    };
+    for attr in ["good", "named", "replaced"] {
+        let man = record(attr).unwrap();
+        assert_eq!((man.attr.as_str(), man.output.as_str()), (attr, "man"));
+        let good = select(&source, SYSTEM, "good", "man").unwrap();
+        assert_eq!(man.store_path, good.record().store_path);
+        assert_eq!(man.drv_path, good.record().drv_path);
+    }
+    for attr in [
+        "unlisted", "absent", "text", "throws", "element", "plain", "nometa",
+    ] {
+        assert_eq!(record(attr), None, "{attr}");
+    }
+}
+
 // As mkDerivation does, `split.dev` is the same package with another default output.
 #[test]
 fn a_named_output_that_is_not_selected_is_reported() {

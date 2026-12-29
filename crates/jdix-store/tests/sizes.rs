@@ -11,6 +11,10 @@ fn path(id: usize) -> String {
 }
 
 fn resolve(sizes: &[&str], transfer: &str) -> Result<Vec<Object>, Error> {
+    resolve_with(sizes, &format!("FileSize: {transfer}\n"))
+}
+
+fn resolve_with(sizes: &[&str], transfer: &str) -> Result<Vec<Object>, Error> {
     let key = SigningKey::from_bytes(&[19; 32]);
     let public = BASE64_STANDARD.encode(key.verifying_key().as_bytes());
     let client = Client::new(&format!("fixture:{public}"))?;
@@ -26,7 +30,7 @@ fn resolve(sizes: &[&str], transfer: &str) -> Result<Vec<Object>, Error> {
         let reference = next.trim_start_matches("/nix/store/");
         Ok(std::io::Cursor::new(format!(
             "StorePath: {root}\nNarSize: {size}\nNarHash: {HASH}\nReferences: {reference}\n\
-             URL: nar/{}.nar.zst\nCompression: zstd\nFileHash: {HASH}\nFileSize: {transfer}\nSig: fixture:{signature}\n",
+             URL: nar/{}.nar.zst\nCompression: zstd\nFileHash: {HASH}\n{transfer}Sig: fixture:{signature}\n",
             &HASH[7..]
         )))
     })
@@ -59,6 +63,18 @@ fn large_nars_count_in_full_for_resolution_and_gc() {
     ));
     assert!(matches!(
         resolve(&["1"; 17], &GIB.to_string()),
+        Err(Error::Limit)
+    ));
+}
+
+#[test]
+fn transfers_without_a_size_are_not_estimated() {
+    let max = (4 * GIB).to_string();
+    let objects = resolve_with(&[max.as_str(); 4], "").unwrap();
+    assert!(objects.iter().all(|object| object.file_size == 0));
+    // The signed sizes still count.
+    assert!(matches!(
+        resolve_with(&[&max, &max, &max, &max, "1"], ""),
         Err(Error::Limit)
     ));
 }

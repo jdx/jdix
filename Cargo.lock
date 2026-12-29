@@ -2019,6 +2019,7 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 name = "jdix"
 version = "1.10.0"
 dependencies = [
+ "agent-bridle-fdguard",
  "base64",
  "console",
  "ed25519-dalek",
@@ -2036,6 +2037,7 @@ dependencies = [
  "jdix-ui",
  "jiff 0.2.46",
  "mimalloc",
+ "nix",
  "rcgen",
  "rustix",
  "rustls",
