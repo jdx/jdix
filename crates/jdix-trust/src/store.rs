@@ -450,6 +450,8 @@ thread_local! {
     /// Says for a test which `write`, `delete` or `sync` of a path fails.
     pub(super) static FAULT: std::cell::RefCell<Option<Fault>> =
         const { std::cell::RefCell::new(None) };
+    /// Whether a test does without flushing to disk.
+    pub(super) static NO_FLUSH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Fail here if a test wants that.
@@ -460,6 +462,15 @@ fn fault(what: &str, path: &Path) -> Result<()> {
     }
     let _ = (what, path);
     Ok(())
+}
+
+/// Bring a file or a directory to disk with `sync`.
+fn flush(sync: impl FnOnce() -> std::io::Result<()>) -> std::io::Result<()> {
+    #[cfg(test)]
+    if NO_FLUSH.get() {
+        return Ok(());
+    }
+    sync()
 }
 
 #[derive(Clone, Copy)]
@@ -483,7 +494,7 @@ enum Checks {
 pub(super) mod sys {
     use super::super::FOREIGN_OWNER;
     use super::super::{Error, Result};
-    use super::{Checks, Expect, MAX_FILE, PROJECTS, REFUSALS, TrustStore, fault};
+    use super::{Checks, Expect, MAX_FILE, PROJECTS, REFUSALS, TrustStore, fault, flush};
     use rustix::fs::{AtFlags, CWD, FileType, FlockOperation, Mode, OFlags};
     use rustix::io::Errno;
     use std::fs::File;
@@ -646,7 +657,7 @@ pub(super) mod sys {
 
     fn sync_dir(dir: &File, path: &Path) -> Result<()> {
         fault("sync", path)?;
-        rustix::fs::fsync(dir).map_err(|e| Error::io(path, e))
+        flush(|| Ok(rustix::fs::fsync(dir)?)).map_err(|e| Error::io(path, e))
     }
 
     /// Write `bytes` to a temporary file in `dir`, fsync it, rename it
@@ -683,7 +694,7 @@ pub(super) mod sys {
                 .map_err(|e| Error::io(&temp_path, e))?;
             file.write_all(bytes)
                 .map_err(|e| Error::io(&temp_path, e))?;
-            file.sync_all().map_err(|e| Error::io(&temp_path, e))?;
+            flush(|| file.sync_all()).map_err(|e| Error::io(&temp_path, e))?;
             rustix::fs::renameat(projects, temp.as_str(), projects, name)
                 .map_err(|e| Error::io(dir_path.join(name), e))
         })();
@@ -938,7 +949,7 @@ pub(super) mod sys {
 pub(super) mod sys {
     use super::super::FOREIGN_OWNER;
     use super::super::{Error, Result};
-    use super::{Checks, Expect, MAX_FILE, PROJECTS, REFUSALS, TrustStore, fault};
+    use super::{Checks, Expect, MAX_FILE, PROJECTS, REFUSALS, TrustStore, fault, flush};
     use std::fs::{self, File, OpenOptions};
     use std::io::{self, Read, Write};
     use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
@@ -1124,7 +1135,7 @@ pub(super) mod sys {
                 .map_err(|e| Error::io(&temp_path, e))?;
             file.write_all(bytes)
                 .map_err(|e| Error::io(&temp_path, e))?;
-            file.sync_all().map_err(|e| Error::io(&temp_path, e))?;
+            flush(|| file.sync_all()).map_err(|e| Error::io(&temp_path, e))?;
             drop(file);
             fs::rename(&temp_path, dir_path.join(name))
                 .map_err(|e| Error::io(dir_path.join(name), e))
