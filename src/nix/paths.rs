@@ -1,5 +1,5 @@
 use super::invalid;
-use jdix_relocate::AddedLink;
+use jdix_relocate::{AddedLink, CopiedNames};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs::{File, FileType, Metadata};
@@ -30,79 +30,85 @@ fn changed(dir: &Path) -> io::Error {
 // name can succeed even when the destination normalized those bytes on write.
 // Enumerate both directories and never descend through links.
 //
-// `added` is the only difference that relocation makes, and it has to be there.
+// The names have to be exactly those that relocation gives the copy.
 pub(super) fn verify_names(
     source: &Path,
     staged: &Path,
-    added: Option<&AddedLink>,
+    copied: &CopiedNames,
+    store_path: &str,
 ) -> io::Result<()> {
     let kind = source.symlink_metadata()?.file_type();
     if kind != staged.symlink_metadata()?.file_type() {
         return Err(invalid("relocated object changed type"));
     }
-    if !kind.is_dir() {
-        return match added {
-            Some(_) => Err(changed(source)),
-            None => Ok(()),
-        };
-    }
-    verify_directory(source, staged, Path::new(""), added)?;
-    match added {
-        Some(link) => verify_added(source, staged, link),
-        None => Ok(()),
+    match kind.is_dir() {
+        true => verify_directory(source, staged, 0, copied, store_path),
+        false => Ok(()),
     }
 }
 
 fn verify_directory(
     source: &Path,
     staged: &Path,
-    below: &Path,
-    added: Option<&AddedLink>,
+    depth: usize,
+    copied: &CopiedNames,
+    store_path: &str,
 ) -> io::Result<()> {
-    let dir = source.join(below);
-    let names = entries(&dir)?;
-    let mut there = entries(&staged.join(below))?;
-    if let Some(link) = added.filter(|link| link.directory == below) {
-        // `verify_added` checks what it is.
-        let first = link.parts.first().ok_or_else(|| changed(&dir))?;
-        if names.contains_key(first) || there.remove(first).is_none() {
-            return Err(changed(&dir));
-        }
+    let changed = || changed(source);
+    let changes = copied.changes(source, depth, store_path)?;
+    let mut there = entries(staged)?;
+    if let Some(link) = &changes.added {
+        verify_added(staged, link)?
+            .then_some(())
+            .ok_or_else(changed)?;
+        let first = link.parts.first().ok_or_else(changed)?;
+        there.remove(first).ok_or_else(changed)?;
     }
-    if names != there {
-        return Err(changed(&dir));
-    }
-    for (name, kind) in names {
-        if kind.is_dir() {
-            verify_directory(source, staged, &below.join(name), added)?;
-        }
-    }
-    Ok(())
-}
-
-// The new directories have nothing but the way to the link.
-fn verify_added(source: &Path, staged: &Path, link: &AddedLink) -> io::Result<()> {
-    let changed = || changed(&source.join(&link.directory));
-    let (last, directories) = link.parts.split_last().ok_or_else(changed)?;
-    let mut path = staged.join(&link.directory);
-    for (at, name) in link.parts.iter().enumerate() {
-        let there = entries(&path)?;
-        let kind = there.get(name).ok_or_else(changed)?;
-        let expected = match at < directories.len() {
-            true => kind.is_dir(),
-            false => kind.is_symlink(),
+    for (name, kind) in entries(source)? {
+        let new = match changes.renamed.get(&name) {
+            Some(None) => continue,
+            Some(Some(new)) => new,
+            None => &name,
         };
-        if !expected || at > 0 && there.len() != 1 {
+        if there.remove(new) != Some(kind) {
             return Err(changed());
         }
-        if at < directories.len() {
-            path.push(name);
+        if kind.is_dir() {
+            verify_directory(
+                &source.join(&name),
+                &staged.join(new),
+                depth + 1,
+                copied,
+                store_path,
+            )?;
         }
     }
-    match path.join(last).read_link()?.as_os_str() == link.target.as_os_str() {
+    match there.is_empty() {
         true => Ok(()),
         false => Err(changed()),
     }
+}
+
+// Whether `link` is below `staged`, and the new directories have nothing but the way to it.
+fn verify_added(staged: &Path, link: &AddedLink) -> io::Result<bool> {
+    let Some((last, directories)) = link.parts.split_last() else {
+        return Ok(false);
+    };
+    let mut path = staged.to_owned();
+    for (at, name) in directories.iter().enumerate() {
+        let there = entries(&path)?;
+        if !there.get(name).is_some_and(FileType::is_dir) || at > 0 && there.len() != 1 {
+            return Ok(false);
+        }
+        path.push(name);
+    }
+    let there = entries(&path)?;
+    if !there.get(last).is_some_and(FileType::is_symlink)
+        || !directories.is_empty() && there.len() != 1
+    {
+        return Ok(false);
+    }
+    Ok(path.join(last).read_link()?.as_os_str() == link.target.as_os_str())
 }
 
 pub(super) fn same_dir(a: &Metadata, b: &Metadata) -> bool {

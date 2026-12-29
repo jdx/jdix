@@ -1056,26 +1056,25 @@ fn copy_node(
             state.created();
         }
         let names = directory_names(input)?;
-        let renames = context::renames(input, depth, paths, source)
-            .and_then(|renames| Ok((renames, fontconfig::renames(input, &names, paths)?)));
+        let changes = name_changes(input, &names, depth, paths, source);
         #[cfg(target_os = "linux")]
         state.walked(paths, at, input);
-        let (mut renames, fonts) =
-            renames.map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", input.display())))?;
+        let (mut renames, fonts, added) =
+            changes.map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", input.display())))?;
         state.font_caches.renamed(&fonts);
         renames.extend(fonts);
-        let racket = racket::link(input, depth, paths, source);
+        let renames = &renames;
         let copied = copy_directory(
             input,
             output,
             depth,
             names,
             state,
-            (&renames, racket),
+            (renames, added),
             |name, state| {
                 copy_node(
                     &input.join(name),
-                    &output.join(copied_name(&renames, name)),
+                    &output.join(copied_name(renames, name)),
                     paths,
                     source,
                     state,
@@ -2186,6 +2185,46 @@ fn directory_names(dir: &Path) -> io::Result<Vec<std::ffi::OsString>> {
         .collect::<io::Result<Vec<_>>>()?;
     names.sort();
     Ok(names)
+}
+
+/// How the names in the copy of a directory differ from those of the original.
+#[derive(Debug, Default)]
+#[non_exhaustive]
+pub struct NameChanges {
+    /// The entries with a new name, and those the copy leaves out.
+    pub renamed: context::Renames,
+    /// One more entry.
+    pub added: Option<racket::AddedLink>,
+}
+
+impl NameChanges {
+    /// Those of the directory `input`, which is `depth` levels below the object `source`.
+    pub(crate) fn new(input: &Path, depth: usize, paths: &Paths, source: &str) -> io::Result<Self> {
+        let names = directory_names(input)?;
+        let (mut renamed, fonts, added) = name_changes(input, &names, depth, paths, source)?;
+        renamed.extend(fonts);
+        Ok(Self { renamed, added })
+    }
+}
+
+/// The renamed entries of ConTeXt and of Fontconfig, and an added one, in the copy of the
+/// directory `input` with the entries `names`.
+fn name_changes(
+    input: &Path,
+    names: &[OsString],
+    depth: usize,
+    paths: &Paths,
+    source: &str,
+) -> io::Result<(
+    context::Renames,
+    context::Renames,
+    Option<racket::AddedLink>,
+)> {
+    Ok((
+        context::renames(input, depth, paths, source)?,
+        fontconfig::renames(input, names, paths)?,
+        racket::link(input, depth, paths, source),
+    ))
 }
 
 /// The name in the copy of an entry that the copy has.

@@ -33,11 +33,8 @@ const STORE_MTIME: i64 = 1;
 #[derive(Debug)]
 #[non_exhaustive]
 pub struct AddedLink {
-    /// The directory of the original that the copy has with one more entry, relative to
-    /// the object.
-    pub directory: PathBuf,
-    /// The names from that directory to the link. All but the last are new directories
-    /// with only the next name in them.
+    /// The names from the directory with one more entry to the link. All but the last are
+    /// new directories with only the next name in them.
     pub parts: Vec<OsString>,
     /// The text of the link.
     pub target: PathBuf,
@@ -55,18 +52,10 @@ pub(super) fn link(input: &Path, depth: usize, paths: &Paths, source: &str) -> O
     let object = input
         .ancestors()
         .nth(Path::new(ROOT).components().count())?;
-    if paths.renames_store() {
+    if paths.renames_store() || !compiled(object, source) {
         return None;
     }
-    added(object, source, paths.by_source.get(source)?)
-}
-
-/// The link that the copy `local` of the object `source` gets, whose original is the tree
-/// `object`. Not for a copy that only renames the store.
-pub(crate) fn added(object: &Path, source: &str, local: &Path) -> Option<AddedLink> {
-    if !compiled(object, source) {
-        return None;
-    }
+    let local = paths.by_source.get(source)?;
     // The path of the copied object, without the first `/`.
     let parts: Vec<_> = (local.components())
         .filter_map(|part| match part {
@@ -77,13 +66,12 @@ pub(crate) fn added(object: &Path, source: &str, local: &Path) -> Option<AddedLi
     // A home directory below `/nix`, or a name that is the same on a file system
     // that ignores case. Racket still works without the link.
     let first = parts.first()?;
-    let mut entries = object.join(ROOT).read_dir().ok()?;
+    let mut entries = input.read_dir().ok()?;
     if entries.any(|entry| entry.is_ok_and(|e| e.file_name().eq_ignore_ascii_case(first))) {
         return None;
     }
     let up: PathBuf = vec![".."; parts.len() - 1].into_iter().collect();
     Some(AddedLink {
-        directory: ROOT.into(),
         target: up.join(&source[1..]),
         parts,
     })
