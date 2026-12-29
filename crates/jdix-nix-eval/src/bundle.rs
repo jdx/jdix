@@ -64,6 +64,12 @@ impl Origin {
         }
     }
 
+    /// The path of a file in the root's own tree.
+    #[cfg(feature = "verified-sources")]
+    pub(crate) fn root_path(&self) -> Option<&str> {
+        (self.tree == ROOT_TREE).then_some(&self.path)
+    }
+
     #[cfg(feature = "verified-sources")]
     pub(crate) fn local_root() -> Self {
         Self {
@@ -226,6 +232,12 @@ impl<'a> Bundle<'a> {
 
     pub(crate) fn order(&self) -> &parse::IdentifierOrder {
         &self.state.order
+    }
+
+    /// Where the user's own flake has the variable or selection at this address.
+    #[cfg(feature = "verified-sources")]
+    pub(crate) fn use_position(&self, place: usize) -> Option<parse::Position> {
+        self.state.uses.position(place)
     }
 
     pub(crate) fn root(&self) -> Result<&Expr> {

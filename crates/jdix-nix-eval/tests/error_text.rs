@@ -51,7 +51,7 @@ fn names_are_escaped_once_on_one_line() {
         column: 2,
         error: Box::new(Error::Overflow),
     };
-    let expected = format!("integer overflow\n  while evaluating the binding at {SHOWN}:1:2");
+    let expected = format!("integer overflow\n  while evaluating the code at {SHOWN}:1:2");
     assert_eq!(at.to_string(), expected);
 }
 

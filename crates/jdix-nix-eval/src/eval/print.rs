@@ -254,7 +254,7 @@ impl<'a> Eval<'a> {
         depth: usize,
         output: Output,
     ) -> Result<Printed> {
-        let located = self.error_at;
+        let located = self.error_at.clone();
         let result = self
             .force(id, depth.saturating_sub(1))
             .and_then(|item| self.printed(item, seen, depth, output));
@@ -281,7 +281,7 @@ impl<'a> Eval<'a> {
         let Some(kind) = self.lookup(fields, "type")? else {
             return Ok(None);
         };
-        let located = self.error_at;
+        let located = self.error_at.clone();
         let kind = match self.force(kind, depth) {
             Ok(kind) => kind,
             Err(err) if output == Output::Display => match inline_error(&err) {

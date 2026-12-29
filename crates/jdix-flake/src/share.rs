@@ -24,7 +24,7 @@ use std::path::{Path, PathBuf};
 /// As short as possible, since the names in it need the room, but longer than
 /// a prefix's. jdix 1.5 and earlier leave it alone. A root can be any directory of
 /// the user, such as `~/.local`, so nothing else may have this name.
-const DIR: &str = "jdixs";
+pub(crate) const DIR: &str = "jdixs";
 /// In [DIR]: the fingerprint of each shared object, by its name. A directory without
 /// it is not jdix's, whatever it is called.
 const STATE: &str = ".jdix";

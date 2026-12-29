@@ -94,7 +94,15 @@ fn relocated_into(
     for (name, target) in links {
         symlink(target, root.join(name)).unwrap();
     }
-    let report = relocate(source.path(), prefix.path(), prefix.path(), &objects)?;
+    let trees = objects.clone().map(|o| {
+        let tree = input(source.path(), &o);
+        (o, tree)
+    });
+    let early = crate::refused_trees(&trees, prefix.path())?;
+    let relocated = relocate(source.path(), prefix.path(), prefix.path(), &objects);
+    // It says nothing about what works, and here sees all that doesn't.
+    assert_eq!(early.is_empty(), relocated.is_ok(), "{early:?}");
+    let report = relocated?;
     report.verify_at(prefix.path())?;
     let again = crate::verify_relocated(source.path(), prefix.path(), &objects)?;
     assert_eq!(again, report);

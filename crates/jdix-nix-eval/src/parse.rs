@@ -2,6 +2,8 @@
 pub(crate) mod large;
 mod lexer;
 mod number;
+#[cfg(feature = "verified-sources")]
+pub(crate) mod uses;
 mod validate;
 pub(crate) use validate::validate;
 mod position;
@@ -367,6 +369,8 @@ pub(crate) struct ParseState {
     module_bytes: usize,
     remaining: Cell<usize>,
     pub(crate) order: IdentifierOrder,
+    #[cfg(feature = "verified-sources")]
+    pub(crate) uses: uses::Uses,
 }
 
 impl ParseState {
@@ -387,6 +391,8 @@ impl ParseState {
             module_bytes: MAX_SOURCE,
             remaining: Cell::new(MAX_TOKENS),
             order: IdentifierOrder::default(),
+            #[cfg(feature = "verified-sources")]
+            uses: uses::Uses::default(),
         }
     }
 }
@@ -433,6 +439,11 @@ pub(crate) fn parse_module(
     let mut parser = Parser {
         #[cfg(feature = "verified-sources")]
         compact: None,
+        #[cfg(feature = "verified-sources")]
+        uses: origin
+            .as_ref()
+            .filter(|_| state.archive)
+            .and_then(|origin| state.uses.record(origin)),
         stop: 0,
         tokens: &tokens,
         cursor: file
@@ -444,6 +455,8 @@ pub(crate) fn parse_module(
     let expr = parser.expression(0)?;
     parser.expect("", "end of expression")?;
     state.order.note_operators(&parser);
+    #[cfg(feature = "verified-sources")]
+    state.uses.keep(parser.uses.take());
     Ok(expr)
 }
 
@@ -451,6 +464,9 @@ struct Parser<'a> {
     // The flat sets of a large module, except while parsing their fields.
     #[cfg(feature = "verified-sources")]
     compact: Option<large::Sets<'a>>,
+    // Where names are used, in a file of the user's own flake.
+    #[cfg(feature = "verified-sources")]
+    uses: Option<uses::Recorded>,
     // Large-set headers and fields each have a token window. Ordinary
     // parsing keeps zero tokens in reserve.
     stop: usize,
@@ -471,6 +487,13 @@ impl<'a> Parser<'a> {
         self.cursor
             .as_mut()
             .map(|cursor| cursor.at(self.tokens[0].offset))
+    }
+
+    #[cfg(feature = "verified-sources")]
+    fn note_use(&mut self, place: usize, start: &Position) {
+        if let Some(uses) = &mut self.uses {
+            uses.push((place, start.clone()));
+        }
     }
 
     fn peek(&self, n: usize) -> &'a str {
@@ -822,6 +845,11 @@ impl<'a> Parser<'a> {
         if depth >= 64 {
             return Err(Error::Limit);
         }
+        #[cfg(feature = "verified-sources")]
+        let start = (self.uses.is_some()).then(|| self.position()).flatten();
+        // A name in parentheses has its own position already.
+        #[cfg(feature = "verified-sources")]
+        let parenthesized = self.peek(0) == "(";
         let value = match self.peek(0) {
             "[" => {
                 self.take();
@@ -881,6 +909,12 @@ impl<'a> Parser<'a> {
             text if number::starts(text.as_bytes()) => number::literal(self.take())?,
             _ => return Err(self.syntax("expression")),
         };
+        #[cfg(feature = "verified-sources")]
+        if let (Expr::Var(name, _), Some(start)) = (&value, &start)
+            && !parenthesized
+        {
+            self.note_use(uses::variable(name), start);
+        }
         // Without an attribute path, a following `or` is no fallback but an
         // argument, the variable of that name. It binds tighter than other
         // arguments: `f g or x` is `f (g or) x`.
@@ -892,6 +926,10 @@ impl<'a> Parser<'a> {
             return Ok(value);
         }
         let path = self.path(depth)?;
+        #[cfg(feature = "verified-sources")]
+        if let Some(start) = &start {
+            self.note_use(uses::selection(&path), start);
+        }
         // The fallback is itself a selection. Application and infix operators
         // outside parentheses apply to the result of the entire selection.
         let fallback = if self.eat("or") {
