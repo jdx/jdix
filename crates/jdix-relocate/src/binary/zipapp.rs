@@ -191,6 +191,11 @@ fn has_end_record(bytes: &[u8], before: u64) -> bool {
     })
 }
 
+/// Whether `contents` have a header of a member or the end of an archive.
+pub(super) fn has_archive(contents: &[u8]) -> bool {
+    headers(contents).next().is_some() || has_end_record(contents, 0)
+}
+
 /// Whether there is a store reference in UTF-16, of either byte order: from
 /// the first slash to the last character, every other byte is zero in both.
 pub(super) fn has_wide_reference(bytes: &[u8]) -> bool {
@@ -205,7 +210,7 @@ pub(super) fn has_wide_reference(bytes: &[u8]) -> bool {
 }
 
 /// Whether contents that start with `head` are an archive or compressed.
-fn is_packed(head: &[u8]) -> bool {
+pub(super) fn is_packed(head: &[u8]) -> bool {
     let magic: [&[u8]; 19] = [
         b"\x1f\x8b",           // gzip
         b"\x1f\x9d",           // compress
@@ -322,31 +327,33 @@ fn adler32(bytes: &[u8]) -> u32 {
     b << 16 | a
 }
 
-struct Archive<'a> {
+pub(super) struct Archive<'a> {
     /// From the first member to the end of the comment.
-    range: Range<usize>,
+    pub(super) range: Range<usize>,
     /// Every member in the order of its place in the file.
-    members: Vec<Member<'a>>,
+    pub(super) members: Vec<Member<'a>>,
     /// Where the central directory starts.
-    central: usize,
+    pub(super) central: usize,
     /// Where the end record starts.
-    end: usize,
+    pub(super) end: usize,
     /// Where each header of a member starts, sorted.
     headers: Vec<usize>,
 }
 
-struct Member<'a> {
+pub(super) struct Member<'a> {
     /// The member's place in the file, from its local header to the end of its
     /// data or of the data descriptor after it.
-    start: usize,
-    end: usize,
+    pub(super) start: usize,
+    pub(super) end: usize,
     /// Where its header in the central directory starts.
-    header: usize,
-    name: &'a [u8],
-    data: &'a [u8],
-    deflated: bool,
-    crc: u32,
-    size: u32,
+    pub(super) header: usize,
+    pub(super) name: &'a [u8],
+    pub(super) data: &'a [u8],
+    pub(super) deflated: bool,
+    /// A data descriptor follows the data.
+    pub(super) streamed: bool,
+    pub(super) crc: u32,
+    pub(super) size: u32,
 }
 
 const END: usize = 22;
@@ -399,7 +406,7 @@ impl<'a> Archive<'a> {
     }
 
     /// The archive of the last end record.
-    fn find(bytes: &'a [u8]) -> Option<Self> {
+    pub(super) fn find(bytes: &'a [u8]) -> Option<Self> {
         let tail = bytes.len().saturating_sub(END + usize::from(u16::MAX));
         let end = tail + memmem::rfind(&bytes[tail..], b"PK\x05\x06")?;
         let record = bytes.get(end..end + END)?;
@@ -469,6 +476,7 @@ impl<'a> Archive<'a> {
                 name,
                 data: local.get(from..to)?,
                 deflated: short(fixed, 10) == 8,
+                streamed,
                 crc: word(fixed, 16),
                 size: word(fixed, 24),
             });
@@ -510,7 +518,7 @@ fn short(bytes: &[u8], at: usize) -> usize {
     usize::from(u16::from_le_bytes([bytes[at], bytes[at + 1]]))
 }
 
-fn word(bytes: &[u8], at: usize) -> u32 {
+pub(super) fn word(bytes: &[u8], at: usize) -> u32 {
     u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap())
 }
 

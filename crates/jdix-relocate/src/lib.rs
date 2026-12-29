@@ -429,6 +429,11 @@ impl Report {
 /// compressed data in a member is not read. So is an ELF image that has one ZIP
 /// in its data or after it, if every store path is outside that archive. It is
 /// refused if a member is an archive or compressed itself.
+/// Bazel's program on Linux is one with store paths inside the archive. Those in
+/// ELF files, and in ELF and Java class files of an unsigned JAR file in it,
+/// are rewritten, the members that change are compressed again, and the key
+/// that names the directory Bazel unpacks to is replaced by one for the new
+/// contents.
 /// The names of files in the uncompressed dumps of TeX and Metafont in TeX Live
 /// are rewritten. The formats of its other engines are compressed and keep the
 /// original names.

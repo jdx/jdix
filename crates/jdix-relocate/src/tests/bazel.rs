@@ -1,0 +1,400 @@
+//! Bazel's program, with the server and the tools that it unpacks in a ZIP
+//! archive behind it.
+
+use super::zipapp::{Member, Zip, member};
+use super::{Temp, input, jq, private, relocate, support};
+use crate::{Report, StoreObject, binary, paths::Paths, tree, verify_relocated};
+use std::fs;
+use std::io::{ErrorKind, Result};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+
+const KEY: &str = "0123456789abcdef0123456789abcdef";
+
+/// An ELF file with a loader and libraries in the store.
+fn tool() -> Vec<u8> {
+    let path = &jq()[0].store_path;
+    support::elf(&format!("{path}/lib/ld.so"), &format!("{path}/lib"))
+}
+
+/// A class file with every kind of constant and `strings`, and `rest` behind
+/// the constants.
+fn class(strings: &[&str], rest: &[u8]) -> Vec<u8> {
+    let mut constants = Vec::new();
+    let mut count = 1_u16;
+    let sizes = [
+        (3, 4),
+        (4, 4),
+        (5, 8),
+        (6, 8),
+        (7, 2),
+        (8, 2),
+        (9, 4),
+        (10, 4),
+        (11, 4),
+        (12, 4),
+        (15, 3),
+        (16, 2),
+        (17, 4),
+        (18, 4),
+        (19, 2),
+        (20, 2),
+    ];
+    for (tag, size) in sizes {
+        constants.push(tag);
+        constants.extend(vec![1; size]);
+        count += 1 + u16::from(size == 8);
+    }
+    for string in strings {
+        constants.push(1);
+        constants.extend((string.len() as u16).to_be_bytes());
+        constants.extend(string.as_bytes());
+        count += 1;
+    }
+    let mut class = b"\xca\xfe\xba\xbe\0\0\0\x41".to_vec();
+    class.extend(count.to_be_bytes());
+    class.extend(constants);
+    class.extend(rest);
+    class
+}
+
+fn archive(members: Vec<Member>) -> Zip {
+    Zip {
+        members,
+        own_offsets: true,
+        ..Zip::default()
+    }
+}
+
+/// A static library with one member.
+fn library(contents: &[u8]) -> Vec<u8> {
+    let header = format!(
+        "{:<16}{:<12}{:<6}{:<6}{:<8}{:<10}`\n",
+        "a.o/",
+        0,
+        0,
+        0,
+        644,
+        contents.len()
+    );
+    let mut file = [b"!<arch>\n", header.as_bytes(), contents].concat();
+    file.resize(file.len().next_multiple_of(2), b'\n');
+    file
+}
+
+/// The server's members. The archive in it has Bazel's built-in rules.
+fn server() -> Vec<Member> {
+    let path = &jq()[0].store_path;
+    let rules = archive(vec![member("rules.bzl", "def rule(): pass", false)]);
+    vec![
+        member("META-INF/MANIFEST.MF", "Manifest-Version: 1.0\r\n", false),
+        member(
+            "Rules.class",
+            class(&["PATH", &format!("{path}/bin:{path}/sbin"), "x"], b"code"),
+            false,
+        ),
+        member("libunix_jni.so", tool(), false),
+        member("libnetty.a", library(b"\x7fELF and more"), false),
+        member("builtins_bzl.zip", rules.build(), false),
+        member("deflated", vec![5; 9000], true),
+    ]
+}
+
+fn program(server: Vec<Member>) -> Zip {
+    Zip {
+        script: tool(),
+        ..archive(vec![
+            member("A-server.jar", archive(server).build(), true),
+            member("build-label.txt", "8.7.0", false),
+            member("tools/BUILD", vec![b'#'; 5000], true),
+            member("process-wrapper", tool(), true),
+            member("stored-tool", tool(), false),
+            member("install_base_key", KEY, false),
+        ])
+    }
+}
+
+/// A closure with `file` as a program in it, before and after relocation.
+struct Installed {
+    source: Temp,
+    prefix: Temp,
+    objects: Vec<StoreObject>,
+}
+
+impl Installed {
+    fn new(file: &[u8]) -> Self {
+        let (source, prefix, objects) = (private(), private(), jq());
+        for object in &objects {
+            fs::create_dir(input(source.path(), object)).unwrap();
+        }
+        let program = input(source.path(), &objects[5]).join("bazel");
+        fs::write(&program, file).unwrap();
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+        Self {
+            source,
+            prefix,
+            objects,
+        }
+    }
+
+    fn relocate(&self) -> Result<Report> {
+        let prefix = self.prefix.path();
+        relocate(self.source.path(), prefix, prefix, &self.objects)
+    }
+
+    fn verify(&self) -> Result<Report> {
+        verify_relocated(self.source.path(), self.prefix.path(), &self.objects)
+    }
+
+    fn paths(&self) -> Paths {
+        Paths::new(self.prefix.path(), &self.objects).unwrap()
+    }
+
+    fn program(&self) -> PathBuf {
+        let object = &self.paths().by_source[&self.objects[5].store_path];
+        self.prefix.path().join(object).join("bazel")
+    }
+}
+
+/// The key in Bazel's program, the last member.
+fn key(file: &[u8]) -> String {
+    let central = memchr::memmem::rfind(file, b"PK\x01\x02").unwrap();
+    let name = memchr::memmem::rfind(&file[..central], b"install_base_key").unwrap() + 16;
+    String::from_utf8(file[name..name + 32].to_vec()).unwrap()
+}
+
+/// `zip` as it must be in a prefix, with `key`.
+fn expected(mut zip: Zip, mut server: Vec<Member>, paths: &Paths, key: &str) -> Zip {
+    let change = |contents: &mut Vec<u8>| {
+        assert!(paths.rewrite(contents).unwrap());
+    };
+    change(&mut zip.script);
+    change(&mut server[1].contents);
+    change(&mut server[2].contents);
+    change(&mut zip.members[3].contents);
+    change(&mut zip.members[4].contents);
+    zip.members[0].contents = archive(server).build();
+    zip.members[5].contents = key.into();
+    zip
+}
+
+#[test]
+fn bazel_is_rewritten_with_all_it_unpacks() {
+    let mut keys = Vec::new();
+    // Offsets from the start of the archive or of the file.
+    for own_offsets in [true, false, true] {
+        let zip = || Zip {
+            own_offsets,
+            ..program(server())
+        };
+        let installed = Installed::new(&zip().build());
+        let report = installed.relocate().unwrap();
+        assert_eq!(report.elf_files_changed, 1);
+        let file = fs::read(installed.program()).unwrap();
+        let key = key(&file);
+        assert!(key.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+        let expected = expected(zip(), server(), &installed.paths(), &key);
+        assert!(file == expected.build());
+        assert_eq!(installed.verify().unwrap(), report);
+        assert_ne!(key, KEY);
+        keys.push(key);
+    }
+    // Every prefix here has another name.
+    keys.sort();
+    keys.dedup();
+    assert_eq!(keys.len(), 3);
+}
+
+/// Another version of the compressor writes other bytes.
+#[test]
+fn an_existing_bazel_can_be_compressed_otherwise() {
+    let base = || {
+        let mut zip = program(server());
+        // The one deflated member that doesn't change is the same at any level.
+        zip.members[2].contents.clear();
+        zip
+    };
+    let installed = Installed::new(&base().build());
+    installed.relocate().unwrap();
+    let path = installed.program();
+    let file = fs::read(&path).unwrap();
+    let write = |zip: &Zip| {
+        let data = zip.build();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(&path, &data).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o555)).unwrap();
+        data
+    };
+    let make = |change: &dyn Fn(&mut Zip)| {
+        let mut zip = expected(base(), server(), &installed.paths(), &key(&file));
+        change(&mut zip);
+        zip
+    };
+    let other = write(&make(&|zip| zip.fast = true));
+    assert_ne!(other.len(), file.len());
+    installed.verify().unwrap();
+    // Not with other contents.
+    write(&make(&|zip| {
+        zip.fast = true;
+        *zip.members[3].contents.last_mut().unwrap() ^= 1;
+    }));
+    installed.verify().unwrap_err();
+    write(&make(&|zip| zip.members[5].contents = KEY.into()));
+    installed.verify().unwrap_err();
+}
+
+fn refused(what: &str, file: &[u8]) -> String {
+    let installed = Installed::new(file);
+    let error = installed.relocate().expect_err(what);
+    assert_eq!(error.kind(), ErrorKind::Unsupported, "{what}: {error}");
+    error.to_string()
+}
+
+#[test]
+fn bazel_with_a_reference_that_cannot_be_changed_is_refused() {
+    let path = &jq()[0].store_path;
+    let wide: Vec<u8> = path.bytes().flat_map(|byte| [byte, 0]).collect();
+    let gzip = b"\x1f\x8b\x08\0\0\0\0\0\0\0".to_vec();
+    let compressed = archive(vec![member("a", path.repeat(3), true)]).build();
+    let mut unusual = archive(vec![member("a\0b", path.repeat(3), true)]).build();
+    // No header that looks like one, but the end record.
+    unusual[4] = 64;
+    let kinds: [(&str, Vec<u8>); 10] = [
+        ("text", path.clone().into()),
+        ("UTF-16", wide),
+        ("gzip", gzip.clone()),
+        ("static library", library(path.as_bytes())),
+        ("compressed file in a library", library(&gzip)),
+        ("cut library", library(b"abcdef")[..70].to_vec()),
+        ("compressed member", compressed.clone()),
+        ("archive in a file", [b"x", &compressed[..]].concat()),
+        ("archive with another start", unusual),
+        ("code of a class", class(&["x"], path.as_bytes())),
+    ];
+    for (what, contents) in kinds {
+        for deflated in [false, true] {
+            // Beside the server, and in it.
+            let mut zip = program(server());
+            let new = member("new", contents.clone(), deflated);
+            zip.members.insert(1, new);
+            refused(what, &zip.build());
+            let mut server = server();
+            server.push(member("new", contents.clone(), deflated));
+            refused(what, &program(server).build());
+        }
+    }
+    // A deflated member of the server would get another length.
+    let mut compressed = server();
+    compressed[2].deflated = true;
+    let error = refused("deflated library", &program(compressed).build());
+    assert!(error.contains("A-server.jar"), "{error}");
+
+    let mut names = server();
+    names.push(member(path, "", false));
+    refused("name in the server", &program(names).build());
+    let mut names = program(server());
+    names.members.push(member(path, "", false));
+    refused("name", &names.build());
+    let mut comment = program(server());
+    comment.comment = path.clone().into();
+    refused("comment", &comment.build());
+}
+
+#[test]
+fn a_signed_server_is_refused() {
+    for (name, contents) in [
+        (
+            "META-INF/MANIFEST.MF",
+            "Name: a\r\nSHA-256-Digest: eA==\r\n",
+        ),
+        ("META-INF/KEY.SF", "Signature-Version: 1.0\r\n"),
+        ("meta-inf/key.rsa", "x"),
+        ("META-INF/SIG-KEY", "x"),
+    ] {
+        let mut server = server();
+        server.push(member(name, contents, true));
+        let error = refused(name, &program(server).build());
+        assert!(error.contains("signed"), "{error}");
+    }
+}
+
+#[test]
+fn a_damaged_bazel_is_refused() {
+    let file = program(server()).build();
+    let start = tool().len();
+    let wrapper = memchr::memmem::find(&file, b"process-wrapper").unwrap();
+    let stored = memchr::memmem::find(&file, b"stored-tool").unwrap();
+    for (what, at) in [
+        ("CRC-32", start + 14),
+        ("deflated data", wrapper + 40),
+        ("stored data", stored + 100),
+    ] {
+        let mut damaged = file.clone();
+        damaged[at] ^= 1;
+        refused(what, &damaged);
+    }
+    let central = memchr::memmem::rfind(&file, b"install_base_key").unwrap() - 46;
+    let first = {
+        let mut at = central;
+        while let Some(before) = memchr::memmem::rfind(&file[..at], b"PK\x01\x02") {
+            at = before;
+            if file[at + 46..].starts_with(b"A-server.jar") {
+                break;
+            }
+        }
+        at
+    };
+    refused("gap", &[&file[..first], b"x", &file[first..]].concat());
+    refused("data behind it", &[&file[..], b"x"].concat());
+    let mut another = program(server());
+    another
+        .script
+        .extend(archive(vec![member("a", "b", false)]).build());
+    refused("another archive", &another.build());
+    let mut stream = program(server());
+    stream.members[3].streamed = true;
+    refused("stream", &stream.build());
+    let mut two = program(server());
+    two.members
+        .insert(0, member("install_base_key", KEY, false));
+    refused("two keys", &two.build());
+    for key in ["", "0123", &KEY.to_uppercase(), &KEY.replace('0', "g")] {
+        let mut zip = program(server());
+        zip.members[5].contents = key.into();
+        refused("another key", &zip.build());
+    }
+    tree::with_input_limit(file.len() as u64 + 5000, || refused("limit", &file));
+}
+
+/// The rewrite is only for programs that would be refused.
+#[test]
+fn bazel_that_needs_no_new_archive_keeps_it() {
+    // No path that a search finds, as in a Bazel from elsewhere.
+    let mut zip = program(server());
+    zip.script = support::elf("/lib64/ld.so", "/lib");
+    zip.members.remove(4);
+    let file = zip.build();
+    let installed = Installed::new(&file);
+    installed.relocate().unwrap();
+    assert!(fs::read(installed.program()).unwrap() == file);
+
+    // Only the program itself has one. The server's archives are fine too.
+    let mut plain = server();
+    plain.drain(1..3);
+    let mut zip = program(plain);
+    zip.members.drain(3..5);
+    let file = zip.build();
+    let installed = Installed::new(&file);
+    installed.relocate().unwrap();
+    assert!(installed.paths().rewrite(&mut zip.script).unwrap());
+    assert!(fs::read(installed.program()).unwrap() == zip.build());
+}
+
+/// Renaming the store directory, for a build, still refuses it.
+#[test]
+fn a_renamed_store_refuses_bazel() {
+    let paths = Paths::store(Path::new("/tmp/abcde"), &jq()).unwrap();
+    let mut file = program(server()).build();
+    let error = binary::rewrite(&mut file, &paths, &mut Report::default()).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Unsupported, "{error}");
+}
