@@ -44,6 +44,7 @@ automerge = true
 cargo = ["*"]
 source_urls = ["https://github.com/jdx/*"]
 bump = true
+breaking = "separate"
 minimum_release_age = "0s"
 automerge = true
 
@@ -64,6 +65,7 @@ automerge = true
 dir = "fuzz"
 cargo = ["*"]
 bump = true
+breaking = "separate"
 automerge = true
 
 # No automerge: final does not build the docs.
