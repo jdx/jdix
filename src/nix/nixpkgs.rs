@@ -304,7 +304,7 @@ fn evaluate_outputs(
           version = if !(pkg ? version) then (builtins.parseDrvName pkg.name).version
             else if builtins.isAttrs pkg.version && pkg.version ? __toString
             then builtins.toString pkg.version else pkg.version;
-        in if pkg.type != "derivation" then null else [
+        in if pkg == null then false else if pkg.type != "derivation" then null else [
           pkg.drvPath pkg.system pkg.outputName
           (if builtins.elem pkg.outputName names then pkg.outPath else null)
           (builtins.map (o: [ o.name o.drvPath o.outputName o.outPath ]) outputs)
@@ -319,6 +319,10 @@ fn evaluate_outputs(
         suggestions,
     )?;
     let invalid = |reason| Err(ToolError::Invalid(reason));
+    // As nixpkgs has for fuse2fs on macOS.
+    if found.value == Value::Bool(false) {
+        return Err(jdix_nix_eval::Error::no_package(attr, system).into());
+    }
     let Value::List(fields) = &found.value else {
         return invalid("it is not a derivation");
     };

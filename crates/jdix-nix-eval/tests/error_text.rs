@@ -29,6 +29,7 @@ fn names_are_escaped_once_on_one_line() {
             drv_path: name(),
             output: name(),
         },
+        Error::no_package(name(), "x86_64-linux"),
     ] {
         let text = error.to_string();
         assert!(text.contains(SHOWN), "{text:?}");

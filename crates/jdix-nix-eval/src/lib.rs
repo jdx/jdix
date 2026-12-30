@@ -325,6 +325,14 @@ pub enum Error {
     /// its cache file changed after verification.
     SourceRead(String),
     InvalidPackage(&'static str),
+    /// nixpkgs has `null` where the requested package would be. It does that for a
+    /// package that it doesn't have on this system. The evaluator never raises this
+    /// itself, only a caller that selects a package.
+    #[non_exhaustive]
+    NoPackage {
+        attr: String,
+        system: String,
+    },
     Overflow,
     DivisionByZero,
     Throw(String),
@@ -367,6 +375,14 @@ pub enum Error {
 }
 
 impl Error {
+    /// [Self::NoPackage] for the attribute path `attr` of nixpkgs.
+    pub fn no_package(attr: impl Into<String>, system: impl Into<String>) -> Self {
+        Self::NoPackage {
+            attr: attr.into(),
+            system: system.into(),
+        }
+    }
+
     pub(crate) fn worker(stack_bytes: usize, err: &std::io::Error) -> Self {
         Self::Worker {
             stack_bytes,
@@ -451,6 +467,12 @@ impl fmt::Display for Error {
                 f.write_str("expected a version 7 flake lock with only the root node")
             }
             Self::InvalidPackage(reason) => write!(f, "invalid package: {reason}"),
+            Self::NoPackage { attr, system } => write!(
+                f,
+                "nixpkgs has no package '{}' for {}",
+                printable_text(attr),
+                printable_text(system)
+            ),
             Self::DivisionByZero => f.write_str("division by zero"),
             Self::Overflow => f.write_str("integer overflow"),
             Self::Throw(message) => f.write_str(&printable_lines(message)),
