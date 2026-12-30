@@ -234,6 +234,20 @@ fn fresh_process() {
             (&dest, &dest),
         )
     };
+    // The build was made with another recipe than the one that it is replayed for.
+    let mut other: serde_json::Value =
+        serde_json::from_slice(&fs::read(dir.join("receipt")).unwrap()).unwrap();
+    other["built"][0]["recipe_id"] = other["built"][1]["recipe_id"].clone();
+    fs::remove_file(dir.join("receipt")).unwrap();
+    let result = super::earlier::open_receipt(&dirs, &other).replay(
+        &root,
+        (&closure, "out"),
+        &client,
+        dirs.build_dirs(),
+        PlanOptions::new(),
+        (&dest, &dest),
+    );
+    assert!(matches!(result, Err(BuildError::Invalid(m)) if m == "changed local recipe"));
     let cached = dirs.store.join(base(&first.cached[0].store_path));
     // A missing signed object cannot fall back to a build or download.
     let moved = dirs.store.join("moved");

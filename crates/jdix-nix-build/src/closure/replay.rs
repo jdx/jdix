@@ -1284,7 +1284,7 @@ impl LocalBuildReceipt {
         };
         if git != inputs.git
             || target != inputs.target
-            || root.nar_hash() != inputs.snapshot
+            || !(options.other_sources || root.nar_hash() == inputs.snapshot)
             || closure.attribute != inputs.attribute
             || closure.drv_path != inputs.drv
             || selected != Some(&inputs.store_path)
@@ -1325,13 +1325,14 @@ impl LocalBuildReceipt {
             signed_store: options.signed_store,
             shared_inputs: options.shared_inputs,
             present: options.present,
+            other_sources: options.other_sources,
             earlier: None,
             checked: None,
             restoring: options.checked.filter(|_| !options.present),
             #[cfg(target_os = "linux")]
             go_vendors: &[],
         };
-        let recorded = RecordedPlan::prepare_with(
+        let mut recorded = RecordedPlan::prepare_with(
             root,
             closure,
             (target, inputs.go_vendors.clone()),
@@ -1347,6 +1348,9 @@ impl LocalBuildReceipt {
                 _ => Err(crate::MissingOfflineInput::new(key).into()),
             },
         )?;
+        if options.other_sources {
+            recorded.inputs.snapshot.clone_from(&inputs.snapshot);
+        }
         if &recorded.inputs != inputs {
             return Err(Invalid("changed local receipt inputs".into()));
         }

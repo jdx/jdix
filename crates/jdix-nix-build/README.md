@@ -941,6 +941,8 @@ let saved = LocalBuildReceipt::open(&receipt_path, pin)?;
 let plan = saved.restore_dev_shell(&root, &closure, &client, dirs, PlanOptions::new())?;
 ```
 
+A local build receipt is only for the snapshot that it was recorded with. After an edit that leaves the shell's derivation as it is, `PlanOptions::with_other_sources` restores it for the current snapshot. The rest of the selection has to be the same: attribute, derivation, target and Go vendors. A plan with `with_shallow_git` still needs a new receipt after any edit, because its selection key covers the hash of the flake. The plan is made again from that, and all recipes and outputs are checked as always.
+
 Pass `PlanOptions::new().with_fetches(&fetches)` with the same `LockedFetches` trees when evaluation fetched sources itself. This works on Linux and macOS.
 
 On Linux, an explicitly selected group of installed libraries can share the

@@ -164,7 +164,7 @@ impl Earlier {
     }
 }
 
-fn open_receipt(dirs: &Dirs, receipt: &Value) -> LocalBuildReceipt {
+pub(super) fn open_receipt(dirs: &Dirs, receipt: &Value) -> LocalBuildReceipt {
     let path = dirs.store.parent().unwrap().join("receipt");
     let bytes = serde_json::to_vec(receipt).unwrap();
     fs::write(&path, &bytes).unwrap();
