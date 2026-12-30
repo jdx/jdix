@@ -97,6 +97,22 @@ fn started(mut command: Command, count: usize) -> (Running, Vec<Builder>) {
     (running, builders)
 }
 
+/// Keep the directory that builds share at its place, with what a killed build left in it.
+/// Otherwise any build that is the last to end puts it away and removes that, also one of
+/// another test. Only for a builder that runs: its jdix has the same lock, so this needs no
+/// waiting, and nobody who waits for all builds to end can hold up its start.
+/// None if the builder has a store directory of its own.
+fn stay(builder: &Builder) -> Option<fs::File> {
+    if !builder.dirs[0].parent().unwrap().ends_with("ujdix") {
+        return None;
+    }
+    let uid = rustix::process::getuid().as_raw();
+    let lock = format!("/private/var/tmp/jdix-builds-{uid}/running");
+    let lock = fs::File::open(lock).unwrap();
+    lock.try_lock_shared().unwrap();
+    Some(lock)
+}
+
 /// As Ctrl-C in a terminal, which signals the whole group of the command.
 fn send(running: &Running, signal: Signal) {
     kill_process_group(Pid::from_child(&running.0), signal).unwrap();
@@ -255,6 +271,7 @@ fn a_second_signal_does_not_wait_for_the_builds() {
         .unwrap();
     assert!(compiled.success());
     let (mut running, builders) = started(command(&fx, "local"), 1);
+    let _stay = stay(&builders[0]);
     send(&running, Signal::INT);
     std::thread::sleep(Duration::from_secs(2));
     assert!(running.0.try_wait().unwrap().is_none());
