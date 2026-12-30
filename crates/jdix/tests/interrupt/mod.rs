@@ -276,6 +276,7 @@ fn a_second_signal_does_not_wait_for_the_builds() {
     std::thread::sleep(Duration::from_secs(2));
     assert!(running.0.try_wait().unwrap().is_none());
     let second = Instant::now();
+    let jdix = running.0.id();
     send(&running, Signal::INT);
     let (status, said) = ended(running);
     assert_eq!(status.signal(), Some(Signal::INT.as_raw()), "{said:#?}");
@@ -287,4 +288,14 @@ fn a_second_signal_does_not_wait_for_the_builds() {
         assert!(dir.exists());
         jdix_relocate::remove_tree(dir).unwrap();
     }
+    // So does its marker, for a build of anything.
+    fs::write(fx.flake.join("script"), COPY).unwrap();
+    edit(&fx, "second");
+    assert_success(&build(&fx));
+    let marker = format!("mise-pkg-marker-{jdix}-");
+    let mut left = fs::read_dir("/tmp").unwrap();
+    assert!(!left.any(|entry| {
+        let name = entry.unwrap().file_name();
+        name.to_string_lossy().starts_with(&marker)
+    }));
 }

@@ -360,7 +360,7 @@ pub enum DevShellProgram<'a> {
 pub struct DevShellLaunch<'a> {
     /// The complete environment of the session. Nothing else is inherited.
     /// A session that starts Bash leaves out `SHELLOPTS` and `BASHOPTS`, and
-    /// exports `POSIXLY_CORRECT` only after the hook (see [STARTUP]).
+    /// exports `POSIXLY_CORRECT` only after the hook.
     pub env: &'a BTreeMap<OsString, OsString>,
     /// The Bash that runs the hook and, for [DevShellProgram::Bash], the
     /// session.
