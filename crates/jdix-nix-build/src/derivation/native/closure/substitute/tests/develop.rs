@@ -579,6 +579,29 @@ fn a_capture_finds_its_inputs_in_two_directories() {
     assert_eq!(capture().unwrap(), env);
 }
 
+#[test]
+fn a_capture_tells_a_failed_setup_from_what_failed_before_it() {
+    let (fixture, _) = stage("echo broken >&2; exit 81");
+    let objects = dev_shell_inputs(
+        &fixture.closure,
+        &fixture.client,
+        &fixture.store,
+        &BTreeMap::new(),
+        |key| fixture.fetch(key),
+    )
+    .unwrap();
+    let plan = DevShellPlan::new(&fixture.closure, &objects).unwrap();
+    let inputs = fixture.prefix.parent().unwrap().join("i");
+    fs::DirBuilder::new().mode(0o700).create(&inputs).unwrap();
+    let error = plan
+        .capture_env_reused(&inputs, &fixture.prefix)
+        .unwrap_err();
+    assert!(error.to_string().contains("81): broken"), "{error}");
+    assert!(error.may_have_started_setup(), "{error}");
+    let error = plan.capture_env_reused(&inputs, &inputs).unwrap_err();
+    assert!(!error.may_have_started_setup(), "{error}");
+}
+
 /// The Linux tests have the same for every way to run setup.
 #[test]
 fn a_capture_has_a_limit() {
@@ -603,6 +626,7 @@ fn a_capture_has_a_limit() {
     };
     capture(63 << 20).unwrap();
     let error = capture(64 << 20).unwrap_err();
+    assert!(error.may_have_started_setup());
     assert!(
         error.to_string().contains("leaves more than 64 MiB"),
         "{error}"

@@ -27,6 +27,7 @@ mod reuse;
 mod share;
 #[doc(hidden)]
 pub use capture::SANDBOX_ONLY as DEV_SHELL_SANDBOX_ONLY;
+pub(crate) use capture::is_after_setup_started;
 pub use capture::{DataVariables, DevShellEnv};
 mod environment;
 #[cfg(target_os = "linux")]

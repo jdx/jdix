@@ -238,7 +238,24 @@ impl BuildError {
         }
         matches!(self, Self::Sandbox(SandboxError::Command(_)))
     }
+
+    /// Whether the setup of a development shell may have started before this error of a
+    /// capture, such as [DevShellPlan::capture_env]: it failed, or left something that
+    /// can't be captured. Another capture of the same shell would then most likely fail
+    /// the same way. Any other error is from before, except for a rare one of the system while
+    /// setup runs ([SandboxError::Launch] on Linux), so a capture with the inputs in another
+    /// place can work.
+    ///
+    /// Setup that Bubblewrap or `sandbox-exec` couldn't start inside of the sandbox counts as
+    /// started, as it looks the same.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    pub fn may_have_started_setup(&self) -> bool {
+        self.may_have_launched() || derivation::is_after_setup_started(self)
+    }
 }
+
+/// How the message of a failed setup of a development shell starts. Its end is from the shell.
+const SETUP_FAILED: &str = "development shell setup failed (";
 
 /// The message of [BuildError::Unsupported] or [BuildError::Invalid]. They also carry
 /// the errors about a flake's lock and inputs, where no derivation is involved,
@@ -291,7 +308,7 @@ impl std::fmt::Display for Message<'_> {
             return write!(f, "{}{}", self.derivation, lines());
         }
         // The end of what setup printed.
-        if starts(&["development shell setup failed ("]) {
+        if starts(&[SETUP_FAILED]) {
             return write!(f, "{}{}", self.derivation, lines());
         }
         let prefix = if starts(&[
