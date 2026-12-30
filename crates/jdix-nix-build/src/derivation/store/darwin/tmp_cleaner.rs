@@ -11,9 +11,11 @@
 //! And what launchd prints is not a stable interface.
 
 use super::stop;
+use rustix::io::Errno;
+use rustix::process::{Pid, test_kill_process};
 use std::fs;
 use std::io::{self, Read};
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::mpsc;
@@ -29,8 +31,9 @@ const PROGRAM: &str = "/usr/libexec/tmp_cleaner";
 /// administrator has unloaded it.
 const NO_JOB: i32 = 113;
 
-/// The start of the name of the directory with a [Marker]. The job removes one that a
-/// killed build left.
+/// The start of the name of the directory with a [Marker]. The number of its process and a
+/// random part follow, so that [remove_left] knows whose it is. Up to jdix 1.12 there was
+/// no number. The job removes such a one, but only after days.
 const PREFIX: &str = "mise-pkg-marker-";
 
 /// How long to wait for the end of the job. It usually takes seconds.
@@ -149,6 +152,31 @@ fn ask(program: &str, args: &[&str]) -> io::Result<(ExitStatus, String)> {
     Ok((status, String::from_utf8_lossy(&text).into_owned()))
 }
 
+/// Remove the markers in `tmp` whose process is gone. It was killed, or a second signal
+/// ended it before its builds. Best effort: a process with the same number only delays it.
+fn remove_left(tmp: &Path) {
+    let uid = rustix::process::getuid().as_raw();
+    for entry in fs::read_dir(tmp).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let pid = (name.to_str())
+            .and_then(|name| name.strip_prefix(PREFIX)?.split_once('-')?.0.parse().ok())
+            .and_then(Pid::from_raw);
+        let Some(pid) = pid else {
+            continue;
+        };
+        // Nobody else can replace this user's directory in a sticky one.
+        let own = (entry.metadata()).is_ok_and(|found| found.is_dir() && found.uid() == uid);
+        if own && test_kill_process(pid) == Err(Errno::SRCH) {
+            // They have to be empty, as all that jdix makes there is.
+            let _ = fs::remove_dir(entry.path().join(OLD));
+            let _ = fs::remove_dir(entry.path());
+        }
+    }
+}
+
+/// The name of the marker itself.
+const OLD: &str = "old";
+
 /// An empty directory with the oldest date, in a private one beside the store directory.
 /// The builder can't write there.
 pub(super) struct Marker {
@@ -172,12 +200,13 @@ impl Marker {
     /// [Self::touched] says so at the end, whatever became of the marker.
     pub(super) fn place(physical: &Path) -> io::Result<Self> {
         let tmp = physical.parent().unwrap_or(physical);
+        remove_left(tmp);
         let parent = tempfile::Builder::new()
-            .prefix(PREFIX)
+            .prefix(&format!("{PREFIX}{}-", std::process::id()))
             .permissions(fs::Permissions::from_mode(0o700))
             .tempdir_in(tmp)?;
         let mut marker = Self {
-            path: parent.path().join("old"),
+            path: parent.path().join(OLD),
             _parent: parent,
             runs: Err(UNKNOWN),
             #[cfg(test)]
@@ -254,7 +283,6 @@ impl Marker {
 mod tests {
     use super::*;
     use crate::test_support::temp_dir;
-    use std::os::unix::fs::MetadataExt;
 
     /// Let `answers` say in turn what launchd knows, the last one again and again.
     fn stand_in(physical: &Path, answers: Vec<Option<Job>>) {
@@ -374,6 +402,49 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(30));
         let (status, text) = ask("/bin/echo", &["x"]).unwrap();
         assert_eq!((status.code(), &*text), (Some(0), "x\n"));
+    }
+
+    #[test]
+    fn a_marker_goes_once_its_process_is_gone() {
+        let _serial = super::super::tests::serial();
+        let dir = temp_dir();
+        let tmp = dir.path();
+        let store = &tmp.join("store");
+        stand_in(store, vec![job(false, 4)]);
+        let mut ended = Command::new("/usr/bin/true").spawn().unwrap();
+        ended.wait().unwrap();
+        let ended = ended.id();
+        let make = |name: String| {
+            let path = tmp.join(name);
+            fs::create_dir_all(path.join(OLD)).unwrap();
+            path
+        };
+        let left = make(format!("{PREFIX}{ended}-abcdef"));
+        // The job has already been there.
+        let emptied = make(format!("{PREFIX}{ended}-ghijkl"));
+        fs::remove_dir(emptied.join(OLD)).unwrap();
+        // Of a process that runs, of an earlier jdix, and what jdix didn't make.
+        let mut others = vec![
+            make(format!("{PREFIX}{}-abcdef", std::process::id())),
+            make(format!("{PREFIX}abcdef")),
+            make(format!("other-{ended}-abcdef")),
+        ];
+        let more = make(format!("{PREFIX}{ended}-mnopqr"));
+        fs::write(more.join("file"), "").unwrap();
+        others.push(more.join("file"));
+        let elsewhere = make("elsewhere".into());
+        let link = tmp.join(format!("{PREFIX}{ended}-stuvwx"));
+        std::os::unix::fs::symlink(&elsewhere, &link).unwrap();
+        others.extend([link, elsewhere.join(OLD)]);
+
+        let first = Marker::place(store).unwrap();
+        let second = Marker::place(store).unwrap();
+        assert!(first.is_there() && second.is_there());
+        assert!(!left.exists() && !emptied.exists());
+        for other in others {
+            assert!(other.symlink_metadata().is_ok(), "{}", other.display());
+        }
+        set(None);
     }
 
     #[test]
