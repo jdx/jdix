@@ -44,15 +44,16 @@ automerge = true
 cargo = ["*"]
 source_urls = ["https://github.com/jdx/*"]
 bump = true
+breaking = "separate"
 minimum_release_age = "0s"
 automerge = true
 
-# These share types, so a breaking release of one needs the others. No
-# automerge: a breaking one can need a newer Rust than mise supports, and mise
-# could then not take the next jdix release.
+# These share types, so a breaking release of one needs the others. No bump: the
+# next breaking ones can need a newer Rust than mise supports (1.97), and mise
+# could then not take the next jdix release. Once a mise release has `bump_when`
+# (jdx/mise#17941), bump again with a condition on the Rust version.
 [upgrade_prs.groups.rattler]
 cargo = ["rattler*", "resolvo"]
-bump = true
 
 [upgrade_prs.groups.cargo]
 cargo = ["*"]
@@ -64,6 +65,7 @@ automerge = true
 dir = "fuzz"
 cargo = ["*"]
 bump = true
+breaking = "separate"
 automerge = true
 
 # No automerge: final does not build the docs.
