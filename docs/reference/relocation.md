@@ -99,13 +99,20 @@ A relocated path keeps the name of its package, such as `gcc-16.2.0`, because a 
 
 ### Split constants in ELF binaries
 
-Compilers sometimes emit a path string as overlapping 16-byte constants.
+Compilers sometimes emit a path string as 16-byte constants. The last one can overlap the one before it, and on x86-64 an instruction can hold the end of the string.
 
-- When the last constant starts inside a store name, `jdix` rewrites it if it directly follows a store path of the closure, repeats the end of the preceding constants, and either completes the store name or continues a path the same file also names whole. Without this, Clang 21 libraries fail to locate their resource directory (`'stddef.h' file not found`).
+- When the last constant starts inside a store name, `jdix` rewrites it if it directly follows a store path of the closure, repeats the end of the preceding constants, and either completes the store name or continues a path the same file also names whole. The path can start inside a constant, as in `-L/nix/store/...`. Without this, Clang 21 libraries fail to locate their resource directory (`'stddef.h' file not found`).
+- When the constants end inside a store name of the closure and the code of an x86-64 program has the rest of the name in an instruction, `jdix` rewrites the constants. The instruction stays as it is, because the local path has the same end. Known cases are `bazel_7` (the path of its settings), `gdb` (its `auto-load safe-path`), `gegl`, `gimp`, `latte-integrale`, `ldc`, `nest` and `ppl`.
 - In static archives (x86-64), only the resource-directory copy in `clang::driver::Driver::GetResourcesPath` (or `clang::GetResourcesPath` in Clang 22) is read and rewritten as a whole. An archive where a whole store path appears in split constants of any other function is refused.
 - In the static library `libSystem.Security.Cryptography.Native.OpenSsl.a` of .NET's SDK (Linux on x86-64 and AArch64), the OpenSSL path that one function copies is rewritten if the whole function has the known machine code, as in nixpkgs' SDKs 10.0.302 (x86-64), 10.0.404 (AArch64) and 11.0.100 (both). Otherwise the SDK is refused.
 - In Go archives (`mime.a` and the like of Go 1.16 to 1.19), a path must be a whole string constant that one place uses from its start, or the loader path in the directives for the linker. An archive that uses a path in any other way is refused, and so is any other path, such as one that you compile into a package of your own with these versions. On AArch64, only Go 1.19 of nixpkgs relocates: the C objects in `net.a` of 1.16 to 1.18 name folders in DWARF 4 line tables, which are not rewritten.
-- **Known limits:** Constants without that evidence keep their original bytes, so a program may look for a missing path (known cases: the default plugin directory in `libheif` and one configuration path in `libcamera`). The same applies to constants of 8 bytes or less inside x86-64/aarch64 instructions, ELF files over 512 MiB, and Mach-O binaries. Conversely, unrelated text matching all of those conditions is also rewritten. If a package fails this way, use `/nix/store` mode.
+- **Known limits:** In these cases the program looks for a path that does not exist, and `jdix` reports no error:
+  - The constants have the whole hash and part of the name, but `jdix` does not find the rest. They get a path that never exists, like a reference to an unknown object.
+  - A constant ends inside the hash, or the last one starts inside it and is not a 16-byte constant directly behind the others. They keep their original bytes. This can happen with names of up to 4 characters, with names of up to 14 if other text is before the path, and with constants of 32 bytes (AVX). The only known case is a comparison in `mysqld` on AArch64.
+  - The path is only in instructions, in parts of 8 bytes or less, or in the constants of an ELF file over 512 MiB or of a Mach-O file.
+  - The prefix is so long that local paths lose the start of the names, and the last constant or the instruction has some of that start.
+
+  Conversely, unrelated text matching all of the conditions above is also rewritten. If a package fails this way, use `/nix/store` mode.
 
 ### Erlang and Elixir modules
 

@@ -489,44 +489,34 @@ fn a_damaged_bazel_is_refused() {
     tree::with_input_limit(file.len() as u64 + 5000, || refused("limit", &file));
 }
 
-/// A path in constants of 16 bytes, in the launcher and in a tool. If the last
-/// one repeats the end of the one before, it can be rewritten. If the end of
-/// the name is in the code, the launcher would look for another path.
+/// The launcher of Bazel 7 has the path of its settings in constants of 16
+/// bytes, and the end of the name in an instruction.
 #[test]
-fn a_cut_path_in_bazel_is_rewritten_or_refused() {
+fn a_path_that_ends_in_an_instruction_of_bazel_is_rewritten() {
     let path = &jq()[0].store_path;
-    let cut = (path.len() - 1) / 16 * 16;
-    assert!(cut > 45);
-    let with = |rest: &str| {
-        let mut file = tool();
-        assert!(file.len().is_multiple_of(16));
-        file.extend(format!("{}{rest}", &path[..cut]).into_bytes());
-        file
-    };
-    let last = &path[path.len() - 16..];
-    let fine = format!("{last}src/main.cc\0");
-    let missing = "src/main.cc\0";
+    let (constants, rest) = path.split_at((path.len() - 1) / 16 * 16);
+    let at = tool().len();
+    assert!(at.is_multiple_of(16) && constants.len() > 45);
+    let mut file = tool();
+    // movabs, between the headers and the path of the loader.
+    let code = [&[0x48, 0xb9], rest.as_bytes()].concat();
+    file[0x100..0x100 + code.len()].copy_from_slice(&code);
+    file.extend(format!("{constants}src/main.cc\0").into_bytes());
 
     let mut zip = program(server());
-    zip.script = with(&fine);
-    zip.members[3].contents = with(&fine);
+    zip.script = file.clone();
+    zip.members[4].contents = file.clone();
     let installed = Installed::new(&zip.build());
     installed.relocate().unwrap();
-    let file = fs::read(installed.program()).unwrap();
-    let local = &installed.paths().by_source[path];
+    let new = fs::read(installed.program()).unwrap();
+    let local = installed.paths().by_source[path].clone();
     let local = local.to_str().unwrap();
-    let expected = format!("{}{}", &local[..cut], &local[path.len() - 16..]);
-    let at = tool().len();
-    assert_eq!(&file[at..at + cut + 16], expected.as_bytes());
-
-    let mut zip = program(server());
-    zip.script = with(missing);
-    let error = refused("launcher", &zip.build());
-    assert!(error.contains("cut into parts"), "{error}");
-    let mut zip = program(server());
-    zip.members[3].contents = with(missing);
-    let error = refused("tool", &zip.build());
-    assert!(error.contains("process-wrapper"), "{error}");
+    assert!(local.ends_with(rest));
+    let expected = [&local[..constants.len()], "src/main.cc\0"].concat();
+    let found: Vec<_> = memchr::memmem::find_iter(&new, &expected).collect();
+    assert_eq!((found.len(), found[0]), (2, at));
+    assert_eq!(new[0x100..0x100 + code.len()], code);
+    assert!(memchr::memmem::find(&new, b"/nix/store").is_none());
 }
 
 /// A digest or a signature of a file that changes would be wrong then.

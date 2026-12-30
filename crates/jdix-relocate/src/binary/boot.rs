@@ -52,6 +52,11 @@ pub(super) fn rewrite(
             )));
         }
         let parts = hash_parts(bytes, paths);
+        if parts.len() >= MOST_PARTS {
+            return Err(unsupported(
+                "too many parts of store paths in an UEFI image",
+            ));
+        }
         let split = split::rewrite(bytes, paths);
         let left = parts.iter().any(|&part| {
             let patch = split.range(..=part).next_back();
@@ -91,7 +96,11 @@ fn has_only_strings(bytes: &[u8], sections: &[Range<usize>]) -> bool {
     true
 }
 
-/// Where a part of a hash is outside of a store reference: several characters,
+/// No program has as many [hash_parts]. More would take much memory.
+const MOST_PARTS: usize = 1 << 16;
+
+/// Where a part of a hash is outside of a store reference, for the first
+/// [MOST_PARTS]: several characters,
 /// or the last one with the start of the name behind it. The hash can be one of
 /// the closure's or of a reference in `bytes`.
 ///
@@ -127,7 +136,9 @@ fn hash_parts(bytes: &[u8], paths: &Paths) -> Vec<usize> {
         // Most places have a character that no hash has.
         for hash in text.split(|byte| !NIX32.contains(byte)) {
             let windows = hash.windows(PART).enumerate();
-            parts.extend(windows.filter_map(|(n, part)| hashes.contains(part).then_some(at + n)));
+            let windows = windows.filter(|(_, part)| hashes.contains(part));
+            let left = MOST_PARTS - parts.len();
+            parts.extend(windows.map(|(n, _)| at + n).take(left));
             at += hash.len() + 1;
         }
         for at in memchr::memchr_iter(b'-', text).filter_map(|dash| dash.checked_sub(1)) {
@@ -135,7 +146,7 @@ fn hash_parts(bytes: &[u8], paths: &Paths) -> Vec<usize> {
             // All of a short name, which other text can continue.
             let short = (3..end.len())
                 .any(|len| !end[len].is_ascii_alphanumeric() && ends.contains(&end[..len]));
-            if short || ends.contains(end) {
+            if parts.len() < MOST_PARTS && (short || ends.contains(end)) {
                 parts.push(start + at);
             }
         }

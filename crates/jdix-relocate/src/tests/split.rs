@@ -1,7 +1,8 @@
 use super::{input, private, support};
-use crate::{StoreObject, relocate};
+use crate::{Report, StoreObject, binary, paths::Paths, relocate};
 use std::fs;
 use std::io;
+use std::path::Path;
 
 const LIBC: &str = "/nix/store/00000000000000000000000000000001-glibc-2.42";
 const PATCH: &str = "/nix/store/00000000000000000000000000000002-patch-2.7.6";
@@ -12,18 +13,36 @@ const SOURCE: &str = "/nix/store/00000000000000000000000000000005-source-highlig
 /// Relocate an ELF file that ends with `data`, which starts at a multiple of
 /// 16 bytes. Returns the new data and the aliases of the objects above.
 fn relocated(runpath: &str, data: &[u8]) -> io::Result<(Vec<u8>, [String; 5])> {
-    let objects = [LIBC, PATCH, CLANG, OTHER, SOURCE].map(|path| StoreObject {
+    relocated_with(b"", runpath, data)
+}
+
+fn objects() -> [StoreObject; 5] {
+    [LIBC, PATCH, CLANG, OTHER, SOURCE].map(|path| StoreObject {
         store_path: path.into(),
         nar_hash: format!("sha256:{}", "0".repeat(52)),
-    });
+    })
+}
+
+/// The same with `code` in the executable segment.
+fn program(code: &[u8], runpath: &str, data: &[u8]) -> Vec<u8> {
+    let mut file = support::elf(&format!("{LIBC}/lib/ld-linux-x86-64.so.2"), runpath);
+    assert!(file.len().is_multiple_of(16));
+    // Between the headers and the path of the interpreter.
+    let free = &mut file[0x100..0x200];
+    assert!(free.iter().all(|&byte| byte == 0));
+    free[..code.len()].copy_from_slice(code);
+    file.extend_from_slice(data);
+    file
+}
+
+fn relocated_with(code: &[u8], runpath: &str, data: &[u8]) -> io::Result<(Vec<u8>, [String; 5])> {
+    let objects = objects();
     let source = private();
     for object in &objects {
         fs::create_dir(input(source.path(), object)).unwrap();
     }
-    let mut file = support::elf(&format!("{LIBC}/lib/ld-linux-x86-64.so.2"), runpath);
-    let start = file.len();
-    assert!(start.is_multiple_of(16));
-    file.extend_from_slice(data);
+    let file = program(code, runpath, data);
+    let start = file.len() - data.len();
     fs::write(input(source.path(), &objects[1]).join("file"), &file).unwrap();
     let prefix = private();
     let report = relocate(source.path(), prefix.path(), prefix.path(), &objects)?;
@@ -36,6 +55,7 @@ fn relocated(runpath: &str, data: &[u8]) -> io::Result<(Vec<u8>, [String; 5])> {
     let aliases = [0, 1, 2, 3, 4].map(|i| report.objects[i].path.to_str().unwrap().to_owned());
     let bytes = fs::read(report.objects[1].path.join("file")).unwrap();
     assert_eq!(bytes.len(), file.len());
+    assert_eq!(bytes[0x100..0x200], file[0x100..0x200]);
     Ok((bytes[start..].to_vec(), aliases))
 }
 
@@ -176,4 +196,112 @@ fn a_cut_name_without_its_continuation_is_not_completed() {
         assert!(!new.contains("/nix/store/"), "{new:?}");
         assert_eq!(new.len(), data.len());
     }
+}
+
+#[test]
+fn a_name_cut_inside_a_longer_string_is_rewritten() {
+    // The path starts anywhere in a constant.
+    for before in ["-", "-L", "data_path=", "-I/include -L"] {
+        // The last constant starts in the hash, at the dash or in the name.
+        for after in ["/l", "/lib", "/share"] {
+            let data = constants(&format!("{before}{PATCH}{after}"));
+            assert!(!data.contains(PATCH), "{data}");
+            let (new, [_, patch, ..]) = relocated("", data.as_bytes()).unwrap();
+            let local = constants(&format!("{before}{patch}{after}"));
+            assert_eq!(new, local.as_bytes(), "{data}");
+        }
+    }
+}
+
+/// `text` in an instruction.
+fn code(opcode: &[u8], text: &str) -> Vec<u8> {
+    [b"\x90\x90", opcode, text.as_bytes(), b"\x0f\x11"].concat()
+}
+
+const MOVABS: &[u8] = b"\x48\xb8";
+
+#[test]
+fn a_name_that_ends_in_an_instruction_is_rewritten() {
+    assert_eq!(&PATCH[47..], "ch-2.7.6");
+    // What is before the path, and the code that writes the rest of the string.
+    let cases = [
+        ("", code(MOVABS, "ch-2.7.6")),
+        ("", code(MOVABS, "h-2.7.6\0")),
+        ("", code(b"\x49\xbf", "h-2.7.6/")),
+        // mov dword ptr [rax + 48], and the same with rsp and r12
+        ("", code(b"\xc7\x40\x30", "h-2.")),
+        ("", code(b"\xc7\x44\x24\x30", "h-2.")),
+        ("", code(b"\x41\xc7\x44\x24\x30", "h-2.")),
+        ("", code(b"\xc7\x43\x2e", "tch-")),
+        // The start of the string is 32 bytes behind the register.
+        ("", code(b"\xc7\x40\x50", "h-2.")),
+        // The path starts 10 to 12 bytes behind the start of a constant.
+        ("012345678a", code(b"\xc6\x40\x40", "6")),
+        ("012345678a", code(b"\xc7\x40\x40", "6/li")),
+        ("012345678ab", code(b"\x66\xc7\x40\x40", ".6")),
+        ("012345678ab", code(b"\x66\x41\xc7\x40\x40", ".6")),
+        ("012345678abc", code(b"\xc7\x40\x3f", ".7.6")),
+        ("012345678abc", code(b"\xc7\x40\x40", "7.6\0")),
+        ("012345678abc", code(MOVABS, "7.6/lib/")),
+    ];
+    for (before, code) in cases {
+        let text = format!("{before}{PATCH}");
+        let len = text.len() / 16 * 16;
+        // Followed by a number, or by a constant that starts like the rest.
+        for after in ["\0\0\0\x01", "h-1.0 is too old"] {
+            let data = format!("{}{after:\0<16}", &text[..len]);
+            let (new, [_, patch, ..]) = relocated_with(&code, "", data.as_bytes()).unwrap();
+            let local = format!("{before}{patch}");
+            assert_eq!(&new[..len], &local.as_bytes()[..len], "{code:x?}");
+            assert_eq!(new[len..], data.as_bytes()[len..]);
+        }
+    }
+}
+
+#[test]
+fn a_name_without_its_end_in_the_code_is_not_completed() {
+    let cases = [
+        // Another version, a longer name, and one that is cut.
+        code(MOVABS, "ch-2.7.7"),
+        code(MOVABS, "h-2.7.6-"),
+        code(MOVABS, "h-2.7\0\0\0"),
+        // Part of the hash, which the new path doesn't have.
+        code(MOVABS, "2-patch-"),
+        // For another place in the string, and too little.
+        code(b"\xc7\x40\x31", "h-2."),
+        code(b"\x66\xc7\x40\x30", "h-"),
+        code(b"\xc6\x40\x30", "h"),
+        // Not one of these instructions.
+        code(b"\x90\x90", "ch-2.7.6"),
+        // Cut off.
+        [&[0; 247], MOVABS, b"ch-2.7."].concat(),
+    ];
+    for code in cases {
+        let (new, [_, patch, ..]) = relocated_with(&code, "", &PATCH.as_bytes()[..48]).unwrap();
+        assert!(!new.starts_with(b"/nix/store/"));
+        assert_ne!(new, patch.as_bytes()[..48], "{code:x?}");
+    }
+    // The bytes are data, or code for another processor.
+    let data = [&PATCH.as_bytes()[..48], &code(MOVABS, "ch-2.7.6")].concat();
+    let (new, [_, patch, ..]) = relocated("", &data).unwrap();
+    assert_ne!(new[..48], patch.as_bytes()[..48]);
+}
+
+#[test]
+fn an_end_in_an_instruction_must_be_the_same_in_the_new_path() {
+    let prefix = Path::new("/home/user/a-prefix-without-room-for-the-names");
+    let paths = Paths::new(prefix, &objects()).unwrap();
+    let (_, local) = paths.object(PATCH).unwrap();
+    // It has lost the start of the name.
+    assert!(local.ends_with(b"h-2.7.6") && !local.ends_with(b"ch-2.7.6"));
+    for (text, same) in [("h-2.7.6\0", true), ("ch-2.7.6", false)] {
+        let mut file = program(&code(MOVABS, text), "", &PATCH.as_bytes()[..48]);
+        binary::rewrite(&mut file, &paths, &mut Report::default()).unwrap();
+        assert_eq!(file.ends_with(&local[..48]), same, "{text}");
+    }
+    // Code for another processor.
+    let mut file = program(&code(MOVABS, "h-2.7.6\0"), "", &PATCH.as_bytes()[..48]);
+    file[18] = 183;
+    binary::rewrite(&mut file, &paths, &mut Report::default()).unwrap();
+    assert!(!file.ends_with(&local[..48]));
 }

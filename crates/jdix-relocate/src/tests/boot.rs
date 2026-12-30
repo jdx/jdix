@@ -170,6 +170,24 @@ fn a_path_in_pieces_is_rewritten_or_refused() {
     file[PATH..].fill(0);
     put(&mut file, PATH + 8, &constants);
     refused("not aligned", &file);
+    // The path starts inside a constant.
+    file[PATH..].fill(0);
+    let old = format!("\0\0{}/lib", jq()[0].store_path);
+    let mut new = old.clone().into_bytes();
+    paths().rewrite(&mut new).unwrap();
+    let mut expected = file.clone();
+    put(&mut file, PATH, &pieces(old.as_bytes()));
+    put(&mut expected, PATH, &pieces(&new));
+    assert_eq!(rewritten(&file), expected);
+}
+
+#[test]
+fn too_many_parts_of_paths_are_refused() {
+    let path = jq()[0].store_path.clone();
+    let mut file = uefi();
+    file.extend(path.as_bytes()[11..43].repeat(1 << 13));
+    let error = binary::rewrite(&mut file, &paths(), &mut Report::default()).unwrap_err();
+    assert!(error.to_string().contains("too many parts"), "{error}");
 }
 
 /// Beside a whole path, one in pieces that show no whole path.
