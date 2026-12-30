@@ -88,6 +88,26 @@ impl DevShellPlan {
         self.capture_env_with(scratch, Inputs::Relocated(inputs))
     }
 
+    /// Like [Self::capture_env_reused], for inputs of which some are in `shared`, from
+    /// [Self::shared_objects_by_closure], and only the others in `inputs`, which can stay
+    /// empty. The caller has just checked that the shared ones are in their
+    /// directory with [SharedObjects::check], and keeps them there unchanged for as
+    /// long as the environment is used. `store` is a canonical directory that holds
+    /// both. The environment has it as `NIX_STORE`. Setup can't read anything else there.
+    pub fn capture_env_beside(
+        &self,
+        shared: &SharedObjects,
+        inputs: &Path,
+        store: &Path,
+        scratch: &Path,
+    ) -> Result<super::DevShellEnv, BuildError> {
+        private_dir(inputs)?;
+        check_sandbox()?;
+        let own = super::reuse::reused_inputs_beside(self, shared, inputs)?;
+        let placed = self.placed(shared, &own, store)?;
+        self.capture_env_with(scratch, Inputs::Placed(&placed, store))
+    }
+
     fn capture_env_with(
         &self,
         scratch: &Path,

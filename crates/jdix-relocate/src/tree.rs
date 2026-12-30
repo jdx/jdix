@@ -1062,6 +1062,9 @@ fn copy_node(
             fs::create_dir(output)?;
             // Creation modes are filtered through the caller's umask.
             fs::set_permissions(output, Permissions::from_mode(0o700))?;
+            #[cfg(target_os = "linux")]
+            state.writes.created_dir(output);
+            #[cfg(not(target_os = "linux"))]
             state.created();
         }
         let names = directory_names(input)?;

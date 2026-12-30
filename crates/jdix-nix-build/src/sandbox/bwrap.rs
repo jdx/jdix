@@ -1218,6 +1218,19 @@ fn dev_file(child_fd: i32, contents: &[u8], terminate: bool) -> io::Result<comma
     })
 }
 
+/// Show the store object at `from`, which can itself be a link, at `to`.
+fn mount_object(sandbox: &mut Command, from: &Path, to: &Path) -> io::Result<()> {
+    match from.symlink_metadata() {
+        Ok(meta) if meta.is_symlink() => {
+            sandbox.arg("--symlink").arg(fs::read_link(from)?).arg(to);
+        }
+        _ => {
+            sandbox.arg("--ro-bind").arg(from).arg(to);
+        }
+    }
+    Ok(())
+}
+
 impl StorePlan {
     /// The objects to mount, by store name.
     #[cfg(target_os = "linux")]
@@ -1519,7 +1532,7 @@ impl StorePlan {
     pub(crate) fn relocated_dev_command(
         &self,
         etc: &Path,
-        inputs: &Path,
+        inputs: &[&Path],
         builder: &str,
         env: &std::collections::BTreeMap<String, String>,
         files: &[(String, String)],
@@ -1530,7 +1543,9 @@ impl StorePlan {
         sandbox.args(["--tmpfs", "/build"]);
         chmod(launcher, &mut sandbox, "0700", "/build");
         chmod(launcher, &mut sandbox, "1777", "/dev/shm");
-        sandbox.arg("--ro-bind").arg(inputs).arg(inputs);
+        for path in inputs {
+            mount_object(&mut sandbox, path, path)?;
+        }
         make_parents(&mut sandbox, ["/bin/sh"]);
         sandbox.arg("--ro-bind").arg(builder).arg("/bin/sh");
         let mut mappings = Vec::new();
@@ -1559,20 +1574,7 @@ impl StorePlan {
 
     fn mount_closure(&self, sandbox: &mut Command) -> io::Result<()> {
         for (name, object) in &self.closure {
-            match object.path.symlink_metadata() {
-                Ok(meta) if meta.is_symlink() => {
-                    sandbox
-                        .arg("--symlink")
-                        .arg(fs::read_link(&object.path)?)
-                        .arg(format!("/nix/store/{name}"));
-                }
-                _ => {
-                    sandbox
-                        .arg("--ro-bind")
-                        .arg(&object.path)
-                        .arg(format!("/nix/store/{name}"));
-                }
-            }
+            mount_object(sandbox, &object.path, format!("/nix/store/{name}").as_ref())?;
         }
         Ok(())
     }

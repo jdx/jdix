@@ -311,8 +311,26 @@ pub(crate) struct ResolvedLink<'a> {
 
 impl Paths {
     pub fn new(prefix: &Path, closure: &[StoreObject]) -> io::Result<Self> {
+        Self::named(prefix, sources(prefix, closure)?)
+    }
+
+    /// As [Self::new], with names from the digest `keys` has for each store path
+    /// instead of its NAR hash.
+    pub fn with_keys(
+        prefix: &Path,
+        closure: &[StoreObject],
+        keys: &BTreeMap<String, String>,
+    ) -> io::Result<Self> {
+        let mut sources = sources(prefix, closure)?;
+        for (path, key) in &mut sources {
+            *key = (keys.get(*path))
+                .ok_or_else(|| invalid(format!("missing closure object {path}")))?;
+        }
+        Self::named(prefix, sources)
+    }
+
+    fn named(prefix: &Path, sources: BTreeMap<&String, &String>) -> io::Result<Self> {
         let root = prefix.as_os_str().as_bytes();
-        let sources = sources(prefix, closure)?;
         // How many objects have an alias of each length.
         let mut widths = BTreeMap::<usize, usize>::new();
         for path in sources.keys() {

@@ -514,6 +514,55 @@ fn reused_inputs_capture_the_setup_environment_as_data() {
     );
 }
 
+/// What a cache signed is in a directory that other shells use too.
+#[test]
+fn a_capture_finds_its_inputs_in_two_directories() {
+    let (fixture, _) = stage("set -eu\nexport PATH=\"$nativeBuildInputs\" STORE=\"$NIX_STORE\"\n");
+    let objects = dev_shell_inputs(
+        &fixture.closure,
+        &fixture.client,
+        &fixture.store,
+        &BTreeMap::new(),
+        |key| fixture.fetch(key),
+    )
+    .unwrap();
+    let plan = DevShellPlan::new(&fixture.closure, &objects).unwrap();
+    // Names in the shared directory need a short path.
+    let temp = tempfile::Builder::new()
+        .prefix("s")
+        .rand_bytes(5)
+        .tempdir_in("/private/tmp")
+        .unwrap();
+    fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let root = temp.path().to_owned();
+    let private = |name: &str| {
+        let dir = root.join(name);
+        fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        dir
+    };
+    let (share, state, stage) = (private("s"), private("m"), private("t"));
+    assert!(plan.shared_objects_by_closure(&share).is_err());
+    let plan = plan.with_signed(&objects);
+    let shared = plan.shared_objects_by_closure(&share).unwrap();
+    let wanted = shared
+        .objects()
+        .map(|(o, _)| o.store_path.clone())
+        .collect();
+    shared.relocate(&wanted, &stage).unwrap();
+    for (_, path) in shared.objects() {
+        let staged = stage.join(path.file_name().unwrap());
+        jdix_core::sealed::rename_path_noreplace(&staged, path).unwrap();
+    }
+    assert!(shared.check(&state, false).unwrap().is_empty());
+    let inputs = private("i");
+    let capture = || plan.capture_env_beside(&shared, &inputs, &root, &fixture.prefix);
+    let env = capture().unwrap();
+    assert_eq!(env.variables["STORE"], root.to_str().unwrap());
+    assert!(Path::new(&env.variables["PATH"]).starts_with(&share));
+    assert_eq!(inputs.read_dir().unwrap().count(), 0);
+    assert_eq!(capture().unwrap(), env);
+}
+
 /// The Linux tests have the same for every way to run setup.
 #[test]
 fn a_capture_has_a_limit() {

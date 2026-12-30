@@ -320,6 +320,83 @@ phaseFunction() { :; }
 
 #[test]
 #[ignore = "requires Linux Bubblewrap, glibc Bash and MISE_PKG_TEST_STATIC_SH pointing to a trusted static BusyBox"]
+fn a_capture_finds_its_inputs_in_two_directories() {
+    use jdix_relocate::{SharedObject, SharedObjects, StoreObject};
+    use std::os::unix::fs::DirBuilderExt;
+
+    // Names in the shared directory need a short path.
+    let temp = tempfile::Builder::new()
+        .prefix("s")
+        .rand_bytes(5)
+        .tempdir_in("/tmp")
+        .unwrap();
+    fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let (closure, objects) = fixture(&root);
+    stage_bash(&objects[1]);
+    fs::write(
+        objects[0].path.join("setup"),
+        r#"
+[[ $stdenv == "$NIX_STORE"/s/* && $nativeBuildInputs == "$NIX_STORE"/i/* ]] || exit 81
+# Nothing else of either directory shows.
+[[ ! -e $NIX_STORE/s/other && ! -e /nix/store ]] || exit 82
+export PATH="$nativeBuildInputs/bin"
+"#,
+    )
+    .unwrap();
+    let plan = DevShellPlan::new(&closure, &objects).unwrap();
+    let private = |name: &str| {
+        let dir = root.join(name);
+        fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        dir
+    };
+    let (share, state, stage, inputs) = (private("s"), private("m"), private("t"), private("i"));
+    fs::write(share.join("other"), "").unwrap();
+    let signed = objects[..2].iter().map(|object| {
+        let source = StoreObject {
+            store_path: object.store_path.clone(),
+            nar_hash: object.nar_hash.clone(),
+        };
+        SharedObject::new(source, object.path.clone(), object.references.clone())
+    });
+    let shared = SharedObjects::by_closure(&share, signed.collect()).unwrap();
+    let wanted = shared
+        .objects()
+        .map(|(o, _)| o.store_path.clone())
+        .collect();
+    shared.relocate(&wanted, &stage).unwrap();
+    for (_, path) in shared.objects() {
+        let staged = stage.join(path.file_name().unwrap());
+        jdix_core::sealed::rename_path_noreplace(&staged, path).unwrap();
+    }
+    assert!(shared.check(&state, false).unwrap().is_empty());
+
+    let env = plan.capture_env_beside(&shared, &inputs, &root).unwrap();
+    assert_eq!(env.variables["NIX_STORE"], root.to_str().unwrap());
+    let path = env.variables["PATH"].strip_suffix("/bin").unwrap();
+    assert!(Path::new(path).starts_with(&inputs) && Path::new(path).is_dir());
+    assert_eq!(inputs.read_dir().unwrap().count(), 1);
+    // A second capture verifies them and leaves them alone.
+    let before: Vec<_> = walk(&inputs);
+    assert_eq!(
+        plan.capture_env_beside(&shared, &inputs, &root).unwrap(),
+        env
+    );
+    assert_eq!(walk(&inputs), before);
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(matches!(
+        plan.capture_env_beside(&shared, &inputs, &root),
+        Err(BuildError::Io(_))
+    ));
+    // Both have to be below the directory that the environment names.
+    assert!(matches!(
+        plan.capture_env_beside(&shared, &private("n"), &share),
+        Err(BuildError::Invalid(_))
+    ));
+}
+
+#[test]
+#[ignore = "requires Linux Bubblewrap, glibc Bash and MISE_PKG_TEST_STATIC_SH pointing to a trusted static BusyBox"]
 fn capture_cache_binds_linux_host_visible_inputs_to_slot_fill() {
     use jdix_nix_build::capture_cache::{CaptureCache, CaptureKey};
 

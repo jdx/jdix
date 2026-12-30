@@ -39,6 +39,7 @@ use std::io::{self, Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 /// How reuse checks an existing prefix.
 #[derive(Clone, Copy, Debug)]
@@ -112,12 +113,19 @@ thread_local! {
 
 /// Record the fingerprint of `prefix`, which a relocation into it has just
 /// written and sealed, as [reuse] does after a full check.
-pub(crate) fn sealed(prefix: &Path, manifest: &Path, report: &Report) -> io::Result<()> {
+/// `beside` is for what the prefix refers to outside of it, as for [bound_with].
+pub(crate) fn sealed(
+    prefix: &Path,
+    manifest: &Path,
+    report: &Report,
+    beside: Option<StoreObject>,
+) -> io::Result<()> {
     if report.transform_version != TRANSFORM_VERSION {
         return Err(invalid("unexpected relocation version"));
     }
     crate::tree::check_prefix(prefix)?;
-    let closure: Vec<StoreObject> = report.objects.iter().map(|o| o.source.clone()).collect();
+    let own = report.objects.iter().map(|o| o.source.clone());
+    let closure: Vec<StoreObject> = own.chain(beside).collect();
     let walked = walk(prefix, true)?;
     // What the full check requires besides the bytes: a label it would
     // refuse as Unsupported is not recorded as reusable.
@@ -129,6 +137,8 @@ pub(crate) fn sealed(prefix: &Path, manifest: &Path, report: &Report) -> io::Res
 /// An object of a directory that many prefixes share, with its own manifest.
 pub(crate) struct Alone<'a> {
     pub(crate) object: &'a StoreObject,
+    /// What else decides its bytes, if its name doesn't have that, see [bound_with].
+    pub(crate) closure: Option<StoreObject>,
     pub(crate) path: PathBuf,
     /// Where it is now, if not at `path`, where the caller moves it.
     pub(crate) held: Option<PathBuf>,
@@ -137,7 +147,12 @@ pub(crate) struct Alone<'a> {
 
 impl Alone<'_> {
     fn binding(&self) -> Vec<u8> {
-        binding(&self.path, std::slice::from_ref(self.object))
+        binding(&self.path, &self.bound())
+    }
+
+    fn bound(&self) -> Vec<StoreObject> {
+        let object = std::iter::once(self.object.clone());
+        object.chain(self.closure.clone()).collect()
     }
 
     fn now(&self) -> &Path {
@@ -207,7 +222,7 @@ impl Alone<'_> {
         // The kinds that version counts, which can be others.
         let counted = input.chunk()?;
         let mut bound = Vec::new();
-        put_bound(&mut bound, &self.path, std::slice::from_ref(self.object));
+        put_bound(&mut bound, &self.path, &self.bound());
         // An empty report: its version, the number of objects, each count and the
         // number of dangling paths.
         let counts = counted.iter().filter(|&&byte| byte == b',').count();
@@ -217,6 +232,31 @@ impl Alone<'_> {
             && input.bytes(empty)?.iter().all(|&byte| byte == 0);
         same.then(|| input.chunk())?
     }
+}
+
+/// [Alone::unchanged] for each of `objects`, several at once: most have few files.
+pub(crate) fn each_unchanged(objects: &[Alone<'_>]) -> Vec<bool> {
+    let unchanged: Vec<_> = objects.iter().map(|_| AtomicBool::new(false)).collect();
+    let next = AtomicUsize::new(0);
+    let check = || {
+        while let Some(n) =
+            Some(next.fetch_add(1, Ordering::Relaxed)).filter(|&n| n < objects.len())
+        {
+            unchanged[n].store(objects[n].unchanged(), Ordering::Relaxed);
+        }
+    };
+    let threads = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZero::get)
+        .min(CHECK_THREADS)
+        .min(objects.len());
+    std::thread::scope(|scope| {
+        for _ in 1..threads {
+            // This thread checks what no other does.
+            let _ = std::thread::Builder::new().spawn_scoped(scope, check);
+        }
+        check();
+    });
+    unchanged.into_iter().map(AtomicBool::into_inner).collect()
 }
 
 /// Whether each of `objects`, with their manifests in `dir`, is [Alone::in_place].
@@ -414,6 +454,15 @@ pub(crate) fn recorded_size(path: &Path) -> Option<u64> {
         Some(if kind == b"f" { size } else { 0 })
     };
     entries.iter().map(size).sum()
+}
+
+/// Binds a manifest to a digest of more than the objects in it. No object has such
+/// a store path.
+pub(crate) fn bound_with(digest: String) -> StoreObject {
+    StoreObject {
+        store_path: "closure".into(),
+        nar_hash: digest,
+    }
 }
 
 /// What a manifest is bound to.

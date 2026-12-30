@@ -719,7 +719,7 @@ pub fn relocate_trees(
 /// may change it. The manifest's directory must be private to the owner,
 /// outside the prefix. When this fails, the next reuse reads every byte.
 pub fn record_fingerprint(prefix: &Path, report: &Report, manifest: &Path) -> io::Result<()> {
-    fingerprint::sealed(prefix, manifest, report)
+    fingerprint::sealed(prefix, manifest, report, None)
 }
 
 /// Remove the fingerprint manifest at `manifest`, as when its prefix is

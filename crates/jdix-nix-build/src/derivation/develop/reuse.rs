@@ -4,7 +4,7 @@
 use crate::BuildError::{self, Invalid};
 use crate::derivation::STORE;
 use crate::derivation::store::{StorePlan, bound_name, references, relocation_trees, remove_tree};
-use jdix_relocate::RelocatedObject;
+use jdix_relocate::{RelocatedObject, Report, SharedObjects};
 use std::collections::BTreeMap;
 #[cfg(test)]
 use std::fs;
@@ -39,6 +39,51 @@ pub(super) fn reused_inputs(
         return verify_reused_inputs(plan, inputs);
     }
     let trees = relocation_trees(plan.closure.values());
+    relocate_reusable(
+        inputs,
+        || jdix_relocate::relocate_trees(&trees, inputs, inputs),
+        |report, manifest| jdix_relocate::record_fingerprint(inputs, report, manifest),
+    )
+}
+
+/// As [reused_inputs], for the inputs that are not in `shared`, which the caller has
+/// checked. There can be none.
+pub(super) fn reused_inputs_beside(
+    plan: &super::DevShellPlan,
+    shared: &SharedObjects,
+    inputs: &Path,
+) -> Result<Vec<RelocatedObject>, BuildError> {
+    let trees = plan.trees_beside(shared);
+    let is_empty = inputs.read_dir()?.next().is_none();
+    if trees.is_empty() {
+        if is_empty {
+            return Ok(Vec::new());
+        }
+        let extra = format!("unexpected files in {}", inputs.display());
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, extra).into());
+    }
+    if !is_empty {
+        let manifest = fingerprint(inputs);
+        let check = (manifest.as_deref()).map_or(
+            jdix_relocate::Check::Full,
+            jdix_relocate::Check::Fingerprint,
+        );
+        return Ok(shared.verify_trees_with(&trees, inputs, check)?.objects);
+    }
+    relocate_reusable(
+        inputs,
+        || shared.relocate_trees(&trees, inputs),
+        |report, manifest| shared.record_trees(report, inputs, manifest),
+    )
+}
+
+/// Fill the empty `inputs` with `relocate`, for later runs to verify, and `record` its
+/// fingerprint.
+fn relocate_reusable(
+    inputs: &Path,
+    relocate: impl FnOnce() -> std::io::Result<Report>,
+    record: impl FnOnce(&Report, &Path) -> std::io::Result<()>,
+) -> Result<Vec<RelocatedObject>, BuildError> {
     // Tidiness only: a fingerprint of an earlier relocation can never
     // vouch for this one, whose entries all have new inodes or change
     // times. So a manifest that cannot be removed, as in a parent
@@ -47,7 +92,7 @@ pub(super) fn reused_inputs(
     // A prefix no later run could verify, such as one the host labels, is
     // refused before anything is written, rather than after a first use.
     jdix_relocate::check_reusable_prefix(inputs)?;
-    match jdix_relocate::relocate_trees(&trees, inputs, inputs) {
+    match relocate() {
         Ok(report) => {
             // Files the host labels as they are made, under a prefix it did
             // not label, would pass this run and fail every later one, so
@@ -55,7 +100,10 @@ pub(super) fn reused_inputs(
             if let Err(err) = jdix_relocate::check_reusable_tree(inputs) {
                 return Err(rolled_back(inputs, err));
             }
-            record_fingerprint(inputs, &report);
+            // Failing to costs only the next reuse a full check.
+            if let Some(manifest) = fingerprint(inputs) {
+                let _ = record(&report, &manifest);
+            }
             Ok(report.objects)
         }
         Err(err) => Err(rolled_back(inputs, err)),
@@ -96,15 +144,6 @@ fn fingerprint(prefix: &Path) -> Option<PathBuf> {
     let mut name = std::ffi::OsString::from(FINGERPRINT);
     name.push(prefix.file_name()?);
     Some(prefix.with_file_name(name))
-}
-
-/// Record the fingerprint of a relocation that has just finished directly
-/// into `prefix` and sealed it. Failing to costs only the next reuse a full
-/// check.
-fn record_fingerprint(prefix: &Path, report: &jdix_relocate::Report) {
-    if let Some(manifest) = fingerprint(prefix) {
-        let _ = jdix_relocate::record_fingerprint(prefix, report, &manifest);
-    }
 }
 
 /// Remove the fingerprint of `prefix`, which is being emptied or replaced,

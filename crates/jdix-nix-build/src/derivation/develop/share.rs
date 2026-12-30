@@ -1,10 +1,10 @@
 //! A development shell whose signed inputs are in a directory that other
 //! prefixes use too.
 use super::{BuildError, DevShellPlan, LocalObject};
-use crate::derivation::store::{relocation_trees, shared_objects};
-use jdix_relocate::SharedObjects;
+use crate::derivation::store::{relocation_trees, shared_objects, with_signed_closure};
+use jdix_relocate::{SharedObjects, StoreObject};
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 impl DevShellPlan {
     /// Say which of the inputs a binary cache signed. An input with other contents
@@ -32,6 +32,14 @@ impl DevShellPlan {
         shared_objects(dir, self.inputs().filter(signed))
     }
 
+    /// As [Self::shared_objects], for a `dir` that projects with different binary caches use:
+    /// see [SharedObjects::by_closure]. For [Self::capture_env_beside].
+    pub fn shared_objects_by_closure(&self, dir: &Path) -> Result<SharedObjects, BuildError> {
+        let signed = |object: &&LocalObject| self.signed.contains(&object.store_path);
+        let objects = with_signed_closure(self.inputs().filter(signed))?;
+        Ok(SharedObjects::by_closure(dir, objects)?)
+    }
+
     /// As [Self::relocate_inputs], but only the inputs that are not in `shared`, from
     /// [Self::shared_objects]. The `prefix` can stay empty. The shared ones must be
     /// in their directory before anything runs. Pass the report and `shared` to
@@ -41,8 +49,37 @@ impl DevShellPlan {
         shared: &SharedObjects,
         prefix: &Path,
     ) -> Result<jdix_relocate::Report, BuildError> {
+        Ok(shared.relocate_trees(&self.trees_beside(shared), prefix)?)
+    }
+
+    /// The inputs that are not in `shared`, with their trees.
+    pub(super) fn trees_beside(&self, shared: &SharedObjects) -> Vec<(StoreObject, PathBuf)> {
         let shared_paths: BTreeSet<_> = shared.objects().map(|(o, _)| &o.store_path).collect();
         let own = (self.inputs()).filter(|object| !shared_paths.contains(&object.store_path));
-        Ok(shared.relocate_trees(&relocation_trees(own), prefix)?)
+        relocation_trees(own)
+    }
+
+    /// Where each input is: in the directory of `shared`, or in `own`, all of them
+    /// below `store`.
+    pub(super) fn placed<'a>(
+        &self,
+        shared: &'a SharedObjects,
+        own: &'a [jdix_relocate::RelocatedObject],
+        store: &Path,
+    ) -> Result<BTreeMap<&'a str, &'a Path>, BuildError> {
+        let own = own.iter().map(|object| (&object.source, &*object.path));
+        let placed: BTreeMap<_, _> = (shared.objects().chain(own))
+            .map(|(source, path)| (&*source.store_path, path))
+            .collect();
+        for object in self.inputs() {
+            let path = &*object.store_path;
+            if !placed
+                .get(path)
+                .is_some_and(|place| place.starts_with(store))
+            {
+                return Err(BuildError::Invalid(format!("{path} is not in its place")));
+            }
+        }
+        Ok(placed)
     }
 }
