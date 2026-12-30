@@ -35,8 +35,8 @@ tar = { version = "0.4", default-features = false }
 toml = { version = "1", default-features = false, features = ["display", "parse", "serde"] }
 sha2 = "0.11"
 tempfile = "3"
-usage-config = { version = "7.7", features = ["toml"] }
-usage-rs = { version = "7.7", features = ["completions", "config", "diagnostics"] }
+usage-config = { version = "8", features = ["toml"] }
+usage-rs = { version = "8", features = ["completions", "config", "diagnostics"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # Reports the end of a process that is not a child, which rustix does only in unsafe code.

@@ -193,3 +193,23 @@ fn a_damaged_janet_image_only_changes_in_paths() {
     survives_damage(&elf(&string).library());
     survives_damage(&macho(&string));
 }
+
+/// Its symbols say where the image is.
+#[test]
+fn janets_image_in_an_object_with_a_gap_is_refused() {
+    let object = |path: &str| {
+        let (mut sections, symbols) = parts(&string(&texts(path)[0]));
+        sections.push(section("__LD", "__compact_unwind", &[0; 8]));
+        object(&sections, &[symbols])
+    };
+    macho_archive::accepted(|path| archive(&object(path)));
+    // Before the image, before the number with its length, and after both.
+    for from in [2, 3, 4] {
+        // Also further than the object is long.
+        for by in [0x40, 0x10_0000] {
+            let mut object = object(ROOT);
+            super::macho_gaps::shift(&mut object, from, by);
+            rejected(archive(&object));
+        }
+    }
+}

@@ -52,7 +52,7 @@ Unchanged files are deduplicated via reflinks (`FICLONE` / `clonefile`) or hard 
 A relocated path keeps the name of its package, such as `gcc-16.2.0`, because a linker can store another string (such as the version `16.2.0`) as the trailing suffix of that path.
 
 - The alias prefix is the store root plus five more bytes.
-- Up to **41 bytes** keeps the entire package name (**40** with more than 32 packages in an installation; **39** with more than 1,024).
+- Up to **41 bytes** keeps the entire package name (**40** with more than 32 packages in an installation; **39** with more than 1,024; **38** with more than 32,768).
 - A longer prefix keeps as much of the end of the name as fits. An ELF binary that refers to the lost start of a name is refused with an error naming the longest prefix that preserves that string.
 - In ARM32 binaries and code for architectures other than x86 and AArch64, this is only detected for addresses in data sections.
 
@@ -77,6 +77,7 @@ A relocated path keeps the name of its package, such as `gcc-16.2.0`, because a 
 - **Sources compiled in `/nix/store`:** Clang names those as the folder `/nix/store` and the file or folder `<hash>-...`. An archive with the 32 characters of a store path's hash and a dash, but not after a folder `store/`, is refused, and the error names the hash.
 - Split paths are only looked for in an archive with a store path in `__debug_str`, in OCaml strings or in Janet's image. Such an archive is refused if it is over 512 MiB or has bitcode as well.
 - **Known limit:** in any other archive, split paths and the names of such sources in line tables go unnoticed and stay.
+- **Stripped objects:** the `strip` that nixpkgs uses removes debug information from an object, but leaves the addresses of the sections behind it as they were. Such gaps are accepted in an object with a store path if the addresses of its sections still rise and end inside the segment, and no two sections overlap, neither in addresses nor in the file. Two sections may not be further apart in the file than their addresses are. Every symbol, relocation, linker hint and range of data in code must then be inside the section it belongs to. Such an address in a gap stops the install, and so does a store path in OCaml strings or Janet's image in an object with a gap.
 
 ### WebAssembly objects in static archives
 
@@ -194,6 +195,16 @@ ConTeXt locates files via databases under `share/texmf-var/*-cache/context`, nam
 - With a longer prefix or a collision, a shorter relocated name could be reused by a different package later; `jdix` drops the prebuilt cache so Fontconfig builds its own cache in the user-owned cache directory instead.
 - Supports Fontconfig 2.13–2.18 caches for 64-bit little-endian hosts. Unknown versions, mismatched cache names, and symlinks to caches from elsewhere or through another symlink stop the install.
 
+### Boot disks and boot programs
+
+SYSLINUX and iPXE from nixpkgs have files for computers that start from a disk or the network. Their build tools leave store paths in some, which nothing reads at boot. `jdix` rewrites them at the same length:
+
+- **Disk images** with a FAT12 or FAT16 file system, such as `ipxe-efi.usb`: store paths in ELF files on the disk are rewritten. The install stops if there is one anywhere else, such as in a text file or deleted data, if one is in UTF-16, if the file isn't in one piece, or if the file system is damaged or has an archive or compressed file that `jdix` recognizes by its first bytes. A disk without a visible store path isn't checked and stays unchanged, also if a compressed file on it has one.
+- **UEFI programs**, such as `syslinux.efi`: store paths that are whole strings in a section are rewritten, unless the file is signed or has a checksum. If it has a store path, another one anywhere else stops the install, also in UTF-16. One in pieces, as compilers copy them, is rewritten or stops the install. A file with paths only in UTF-16 or pieces stays unchanged and isn't noticed. Programs for Windows and Linux kernels for x86, which have a checksum at their end, are refused as well.
+  - They are refused with a prefix that is too long to [keep the whole name](#prefix-length-names-shared-strings) of a package, so with more than 41 bytes. Large installations need longer names for their packages, so the limit is 40 bytes for more than 32 packages, 39 for more than 1,024 and 38 for more than 32,768. The error names the limit.
+- **DOS programs**, such as `syslinux.com`: store paths in little-endian 32-bit ELF files inside the program are rewritten if the file ends with its section headers, directly behind its sections. The program's own header must have no relocations and no checksum, and must say that DOS loads the whole file. Others are refused.
+- **Not covered:** FAT32, disks with partitions, and other file systems such as ISO 9660. They stop the install if they have a visible store path. As in other files, a path in compressed data of a boot program isn't noticed.
+
 ### Checksummed archives & embedded ZIPs
 
 - Checksummed archives (ZIP, JAR, tar) whose checksums would break under byte rewriting are detected and refused rather than silently corrupted.
@@ -201,3 +212,9 @@ ConTeXt locates files via databases under `share/texmf-var/*-cache/context`, nam
 - **Script + ZIP** (such as an Erlang escript or Python zipapp): accepted when only the script prefix names store paths. `jdix` inflates ZIP members (one level deep; nested archives are not unpacked) to verify none contains a store path.
   - Members that were written as a stream, as in most JAR files, have their checksum and sizes in a data descriptor behind the data. `jdix` accepts them if they are deflated, and if the descriptor has its signature and agrees with the archive's directory. Such a member is refused if its local header has a ZIP64 extra field or extra fields that `jdix` can't read.
 - **ELF + embedded ZIP** (such as MuPDF's hyphenation patterns): accepted under the same condition when the ELF contains at most one ZIP, and refused if there is a second ZIP or if a member is itself an archive/compressed file or embeds a store path in UTF-16.
+- **Bazel on Linux**: its program has a ZIP archive behind it with the server and tools that it unpacks to `~/.cache/bazel` and runs. `jdix` rewrites store paths in the ELF files there, and in the ELF and Java class files of the server's JAR file. It compresses the members that change again and records their checksums, so the program's size can change.
+  - Bazel names the directory it unpacks to after a key in the archive, and doesn't unpack again if that directory is there. If a file in the archive changes, `jdix` replaces the key by a digest of all of them, so every prefix has a directory of its own, and none is shared with a Bazel in `/nix/store`. If none changes, the key stays, as every prefix unpacks the same files.
+  - A store path anywhere else in the archive stops the install, and so does a signed JAR file, UTF-16, or a file that could hide a path because it is compressed. A file in the server's JAR file that has to change must be stored there without compression, as in nixpkgs. A Java class with a string that changes is refused if it also uses `hashCode`, as a `switch` on strings does: the hash code in it would be wrong.
+  - `jdix` only reads the archive if a store path is visible in the program: in the launcher or in an uncompressed file. A Bazel whose only store paths are in compressed files stays unchanged, **without an error**.
+  - **Not covered:** Bazel on macOS, and `parser_deploy.jar`, which `bazel-execlog` uses. A library in it has a store path in a compressed member, which stays **without an error**.
+  - Checking an existing installation compares the contents of the changed members, not their compressed bytes, as these can differ between versions of `jdix`.

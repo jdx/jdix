@@ -20,7 +20,7 @@ use std::collections::{BTreeMap, BTreeSet};
 const CONSTANT: usize = 16;
 
 /// New bytes by offset.
-type Patches = BTreeMap<usize, Vec<u8>>;
+pub(super) type Patches = BTreeMap<usize, Vec<u8>>;
 
 /// A complete store reference in a file.
 struct Visible {
@@ -33,7 +33,8 @@ struct Visible {
 
 /// Rewrite the constants of an ELF file that hold part of a store name.
 /// Call this before the references, which identify them, are rewritten.
-pub(super) fn rewrite(bytes: &mut [u8], paths: &Paths) -> bool {
+/// Returns what it wrote.
+pub(super) fn rewrite(bytes: &mut [u8], paths: &Paths) -> Patches {
     let visible = visible(bytes);
     // The first rule is about names of objects, the second about other names.
     let mut patches = repeated_names(bytes, paths, &visible);
@@ -41,7 +42,7 @@ pub(super) fn rewrite(bytes: &mut [u8], paths: &Paths) -> bool {
     for (at, new) in &patches {
         bytes[*at..at + new.len()].copy_from_slice(new);
     }
-    !patches.is_empty()
+    patches
 }
 
 fn path_byte(byte: u8) -> bool {
