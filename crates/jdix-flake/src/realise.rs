@@ -2874,8 +2874,8 @@ impl Session {
         Ok(relocated)
     }
 
-    /// Returns whether it had to build, too. `gone` becomes an object that a finished build
-    /// can't be restored without, if one is no longer in the shared store.
+    /// Returns whether it had to build, too. If `gone` is None, it becomes an object that a
+    /// finished build can't be restored without, if one is no longer in the shared store.
     fn build_locally(
         &self,
         wanted: Wanted<'_>,
@@ -2900,11 +2900,15 @@ impl Session {
             Err(Unrestored::Stop(err)) => return Err(err),
             Err(Unrestored::Stale(err)) => {
                 self.report.debug(&format!("restoring {logical}: {err}"));
-                // Not from `err`: once a new build has failed, that is about its receipt.
-                let saved = runtime.usable::<Local>(&*self.report);
-                let shared = saved.ok().flatten().and_then(|saved| saved.shared);
-                let mut objects = shared.into_iter().flat_map(|shared| shared.objects);
-                *gone = objects.find(|path| is_gone(&runtime.store, path));
+                // The package itself from a cache comes first: with that, nothing that the
+                // build here needs has to be downloaded.
+                if gone.is_none() {
+                    // Not from `err`: once a new build has failed, that is about its receipt.
+                    let saved = runtime.usable::<Local>(&*self.report);
+                    let shared = saved.ok().flatten().and_then(|saved| saved.shared);
+                    let mut objects = shared.into_iter().flat_map(|shared| shared.objects);
+                    *gone = objects.find(|path| is_gone(&runtime.store, path));
+                }
             }
         }
         let work = self.root.join("local").join(&key);

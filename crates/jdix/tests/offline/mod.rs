@@ -3,7 +3,7 @@
 use crate::inputs::{Requests, serve_as};
 use crate::sharing::{
     COPY, archives, build, collecting, command, damage, data, edit, fixture, name_of, names,
-    remove, shared, text,
+    record, remove, shared, text,
 };
 use crate::support::{
     Fixture, KEY_NAME, Node, UNTRUSTED, assert_success, publish_with, stderr, stdout,
@@ -277,6 +277,40 @@ fn a_package_whose_download_is_gone_says_that_it_needs_the_network() {
         let out = offline_command(&fx, attr, None).output().unwrap();
         assert_eq!(text_or_file(&out), first);
     }
+}
+
+/// A package can be built here first and come from a cache later. Its own download is what
+/// it needs then, whether the inputs of the build are still there or not.
+#[test]
+fn a_download_that_is_gone_is_named_beside_an_older_build() {
+    let Some(fx) = fixture(COPY) else { return };
+    assert_eq!(text(&build(&fx)), "first\n");
+    let tree = Node::File(b"first\n".to_vec(), false);
+    fx.publish("local", &tree, &fx.trusted);
+    assert_eq!(text(&build(&fx)), "first\n");
+    let signed = shared(&fx).join(name_of(&fx, "local"));
+    assert!(signed.exists() && record(&fx).exists());
+
+    installed_by_another_version(&fx);
+    remove(&signed);
+    // Neither the finished build nor a new one can replace it.
+    remove(&fx.root.join("local"));
+    remove(&kept(&fx));
+    let named = format!(
+        "/nix/store/{}, which jdix downloaded",
+        name_of(&fx, "local")
+    );
+    let check = || {
+        let err = refused(&offline(&fx));
+        assert!(err.contains(&named), "{err}");
+        assert!(err.contains("run this once without --offline"), "{err}");
+    };
+    // With the inputs of the build, and without them.
+    check();
+    remove(&shared(&fx));
+    check();
+    assert_eq!(text(&build(&fx)), "first\n");
+    assert_eq!(text(&offline(&fx)), "first\n");
 }
 
 /// [text], or that of the only file in a package that is a directory.
