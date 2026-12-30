@@ -13,6 +13,8 @@ pub use develop::DEV_SHELL_SANDBOX_ONLY;
 #[cfg(target_os = "linux")]
 pub use develop::DevShellLibraries;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) use develop::is_after_setup_started;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use develop::{
     DataVariables, DevEnvironment, DevShellEnv, DevShellLaunch, DevShellOutput, DevShellPlan,
     DevShellProgram, HookExports, ShellVariable,

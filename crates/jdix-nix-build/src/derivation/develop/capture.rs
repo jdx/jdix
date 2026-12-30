@@ -1,7 +1,7 @@
 //! The environment a development shell's stdenv setup leaves behind,
 //! captured once in the sandbox and kept as data.
 
-use crate::BuildError;
+use crate::{BuildError, SETUP_FAILED};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -377,7 +377,7 @@ impl DevShellEnv {
                 .nth(4095)
                 .map_or(&*tail, |(at, _)| &tail[at..]);
             return Err(BuildError::Invalid(format!(
-                "development shell setup failed ({}): {}",
+                "{SETUP_FAILED}{}): {}",
                 output.status,
                 tail.trim_end()
             )));
@@ -459,12 +459,26 @@ fn parse_function_names(output: &str) -> Result<Vec<String>, BuildError> {
 }
 
 fn malformed() -> BuildError {
-    BuildError::Invalid("malformed development shell capture".into())
+    BuildError::Invalid(MALFORMED.into())
+}
+
+const MALFORMED: &str = "malformed development shell capture";
+const NOT_UTF8: &str = "non-UTF-8 development shell environment";
+
+/// Whether [output::collect](super::output::collect) or [DevShellEnv::parse] raised
+/// `error`, by its message: another variant or field would break callers in 1.x.
+pub(crate) fn is_after_setup_started(error: &BuildError) -> bool {
+    match error {
+        BuildError::Invalid(text) => text.starts_with(SETUP_FAILED) || text == MALFORMED,
+        BuildError::Unsupported(text) => {
+            text == NOT_UTF8 || *text == super::output::too_much().to_string()
+        }
+        _ => false,
+    }
 }
 
 fn text(bytes: &[u8]) -> Result<String, BuildError> {
-    String::from_utf8(bytes.to_vec())
-        .map_err(|_| BuildError::Unsupported("non-UTF-8 development shell environment".into()))
+    String::from_utf8(bytes.to_vec()).map_err(|_| BuildError::Unsupported(NOT_UTF8.into()))
 }
 
 fn decode_records(raw: Vec<(&[u8], Option<&[u8]>)>) -> Result<Vec<Record>, BuildError> {
@@ -1161,15 +1175,13 @@ mod tests {
             b"Ndeclare -f a\n\0Ffunctions",
             b"Ndeclare -f a\n\0Fa\0b\0",
         ] {
-            assert!(
-                DevShellEnv::parse(output(stdout), None, "/build", []).is_err(),
-                "{stdout:?}"
-            );
+            let error = DevShellEnv::parse(output(stdout), None, "/build", []).unwrap_err();
+            assert!(error.may_have_started_setup(), "{stdout:?}: {error}");
         }
-        assert!(matches!(
-            DevShellEnv::parse(output(b"Ebad\0\xff\0N\0F\0"), None, "/build", []),
-            Err(BuildError::Unsupported(_))
-        ));
+        let error =
+            DevShellEnv::parse(output(b"Ebad\0\xff\0N\0F\0"), None, "/build", []).unwrap_err();
+        assert!(matches!(error, BuildError::Unsupported(_)));
+        assert!(error.may_have_started_setup());
         let failed = Output {
             status: ExitStatus::from_raw(3 << 8),
             stdout: Vec::new(),

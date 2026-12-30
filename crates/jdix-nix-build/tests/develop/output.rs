@@ -40,10 +40,39 @@ fn setup_that_leaves_too_much_is_an_error() {
     for (n, result) in run(64 << 20).into_iter().enumerate() {
         let error = result.expect_err(&n.to_string());
         assert!(!error.may_have_launched(), "{n}: {error}");
+        assert!(error.may_have_started_setup(), "{n}: {error}");
         let error = error.to_string();
         assert!(error.contains("leaves more than 64 MiB"), "{n}: {error}");
     }
     for (n, result) in run(63 << 20).into_iter().enumerate() {
         assert!(result.is_ok(), "{n}: {result:?}");
+    }
+}
+
+#[test]
+fn a_capture_tells_a_failed_setup_from_what_failed_before_it() {
+    for (setup, says) in [
+        ("echo broken >&2; exit 81", "(exit status: 81): broken"),
+        ("export BAD=$'\\xff'", "non-UTF-8"),
+    ] {
+        let temp = TempDir::from(tempfile::tempdir().unwrap());
+        let Some((closure, objects, inputs)) = shell(temp.path(), setup) else {
+            return;
+        };
+        let plan = DevShellPlan::new(&closure, &objects).unwrap();
+        for result in [plan.capture_env(), plan.capture_env_reused(&inputs)] {
+            let error = result.unwrap_err();
+            assert!(error.to_string().contains(says), "{error}");
+            assert!(error.may_have_started_setup(), "{error}");
+            assert!(!error.may_have_launched(), "{error}");
+        }
+        // A directory that overlaps an input, and one that changed.
+        let error = plan.capture_env_reused(&objects[0].path).unwrap_err();
+        assert!(matches!(error, BuildError::Invalid(_)));
+        assert!(!error.may_have_started_setup(), "{error}");
+        let first = inputs.read_dir().unwrap().next().unwrap().unwrap().path();
+        fs::set_permissions(first, fs::Permissions::from_mode(0o700)).unwrap();
+        let error = plan.capture_env_reused(&inputs).unwrap_err();
+        assert!(!error.may_have_started_setup(), "{error}");
     }
 }
