@@ -3,7 +3,7 @@
 use crate::inputs::{Requests, serve_as};
 use crate::sharing::{
     COPY, archives, build, collecting, command, damage, data, edit, fixture, name_of, names,
-    remove, shared, text,
+    record, remove, shared, text,
 };
 use crate::support::{
     Fixture, KEY_NAME, Node, UNTRUSTED, assert_success, publish_with, stderr, stdout,
@@ -205,6 +205,122 @@ fn a_damaged_object_is_not_used_offline() {
     assert_eq!(text(&build(&fx)), "second\n");
     edit(&fx, "third");
     assert_eq!(text(&offline(&fx)), "third\n");
+}
+
+/// As if another version had installed it.
+fn installed_by_another_version(fx: &Fixture) {
+    let other = jdix_relocate::TRANSFORM_VERSION - 1;
+    let change = |path: &Path| {
+        let bytes = fs::read(path).unwrap();
+        let mut json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        if let Some(version) = json.get_mut("transform_version") {
+            *version = other.into();
+            fs::write(path, json.to_string()).unwrap();
+        }
+    };
+    for entry in fs::read_dir(fx.root.join("runtime")).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_some_and(|e| e == "json") {
+            change(&path);
+        }
+    }
+    for prefix in fx.prefixes() {
+        change(&prefix.join("marker.json"));
+    }
+}
+
+/// The error was only about the build that jdix tried instead.
+#[test]
+fn a_package_whose_download_is_gone_says_that_it_needs_the_network() {
+    let Some(fx) = fixture(COPY) else { return };
+    // One from a cache, and one that was built here with inputs from there.
+    for (attr, needed, commands) in [
+        ("other", &["other"][..], 3),
+        ("local", &["sh", "stdenv"], 2),
+    ] {
+        let out = command(&fx, attr).output().unwrap();
+        let first = text_or_file(&out);
+        let old = PathBuf::from(stdout(&out).trim());
+        installed_by_another_version(&fx);
+        // With the download, it needs nothing else.
+        let out = offline_command(&fx, attr, None).output().unwrap();
+        assert_eq!(text_or_file(&out), first);
+        assert_ne!(PathBuf::from(stdout(&out).trim()), old);
+
+        installed_by_another_version(&fx);
+        remove(&shared(&fx));
+        let again = || offline_command(&fx, attr, None);
+        let mut no_build = fx.jdix();
+        no_build
+            .args(["--offline", "build", "--no-build", ".#other"])
+            .env("NIX_CONFIG", config_of(&again()));
+        // The second one finds what the first one left.
+        for mut command in [again(), again(), no_build].into_iter().take(commands) {
+            let err = refused(&command.output().unwrap());
+            let store = fx.canonical_root().join("runtime/store");
+            let gone = |attr: &&str| {
+                let gone = format!("/nix/store/{}, which jdix downloaded", name_of(&fx, attr));
+                err.contains(&gone)
+            };
+            assert!(needed.iter().any(gone), "{err}");
+            let place = format!("no longer in {}", store.display());
+            assert!(err.contains(&place), "{err}");
+            assert!(err.contains("run this once without --offline"), "{err}");
+            assert!(err.contains("It can't be built here instead: "), "{err}");
+        }
+        // Without the option, the reason is that no cache answers.
+        let err = refused(&unreachable(&fx, attr).output().unwrap());
+        assert!(!err.contains("without --offline"), "{err}");
+        // The old copy still works, and once online it can be had again.
+        assert!(old.exists());
+        assert_eq!(text_or_file(&command(&fx, attr).output().unwrap()), first);
+        let out = offline_command(&fx, attr, None).output().unwrap();
+        assert_eq!(text_or_file(&out), first);
+    }
+}
+
+/// A package can be built here first and come from a cache later. Its own download is what
+/// it needs then, whether the inputs of the build are still there or not.
+#[test]
+fn a_download_that_is_gone_is_named_beside_an_older_build() {
+    let Some(fx) = fixture(COPY) else { return };
+    assert_eq!(text(&build(&fx)), "first\n");
+    let tree = Node::File(b"first\n".to_vec(), false);
+    fx.publish("local", &tree, &fx.trusted);
+    assert_eq!(text(&build(&fx)), "first\n");
+    let signed = shared(&fx).join(name_of(&fx, "local"));
+    assert!(signed.exists() && record(&fx).exists());
+
+    installed_by_another_version(&fx);
+    remove(&signed);
+    // Neither the finished build nor a new one can replace it.
+    remove(&fx.root.join("local"));
+    remove(&kept(&fx));
+    let named = format!(
+        "/nix/store/{}, which jdix downloaded",
+        name_of(&fx, "local")
+    );
+    let check = || {
+        let err = refused(&offline(&fx));
+        assert!(err.contains(&named), "{err}");
+        assert!(err.contains("run this once without --offline"), "{err}");
+    };
+    // With the inputs of the build, and without them.
+    check();
+    remove(&shared(&fx));
+    check();
+    assert_eq!(text(&build(&fx)), "first\n");
+    assert_eq!(text(&offline(&fx)), "first\n");
+}
+
+/// [text], or that of the only file in a package that is a directory.
+fn text_or_file(out: &Output) -> String {
+    assert_success(out);
+    let path = PathBuf::from(stdout(out).trim());
+    match path.is_dir() {
+        true => fs::read_to_string(path.join("file")).unwrap(),
+        false => fs::read_to_string(path).unwrap(),
+    }
 }
 
 /// A cache on this machine can send a damaged object, also if it lacks the
