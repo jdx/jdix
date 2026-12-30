@@ -7,6 +7,7 @@ mod beam;
 mod beside;
 mod big_endian;
 mod bitcode;
+mod boot;
 mod certificates;
 mod clone;
 mod compact;
@@ -18,6 +19,7 @@ mod elf32;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod elf_segments;
 mod existing;
+mod fat;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod fhs;
 mod fingerprint;
@@ -29,12 +31,14 @@ mod ghc_pkg_db;
 mod gnu_archive;
 mod go;
 mod info;
+mod janet;
 mod jimage;
 mod large;
 #[cfg(target_os = "linux")]
 mod link;
 mod loose_object;
 mod macho_archive;
+mod macho_gaps;
 mod nixpkgs;
 mod nul_list;
 mod ocaml;
@@ -63,6 +67,7 @@ mod terminfo;
 mod tex;
 mod typelib;
 mod universal;
+mod wasm;
 mod zipapp;
 mod zsh;
 

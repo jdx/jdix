@@ -4,13 +4,17 @@ mod archive;
 pub(crate) mod bazel;
 mod beam;
 mod bitcode;
+mod boot;
 mod certificates;
 mod constants;
 mod dart;
 mod digests;
+mod fat;
 pub(crate) mod fontconfig;
+mod gaps;
 mod go;
 mod info;
+mod janet;
 mod jimage;
 mod ocaml;
 pub(crate) mod openssl_shim;
@@ -22,6 +26,7 @@ mod shared;
 pub(crate) mod snapshot;
 mod split;
 mod tex;
+mod wasm;
 mod zipapp;
 pub(crate) mod zsh;
 
@@ -300,6 +305,23 @@ fn relocate(bytes: &mut [u8], paths: &Paths, report: &mut Report) -> io::Result<
         report.phar_files_changed += usize::from(changed);
         return Ok(Rewritten::changed(changed));
     }
+    // The caller refuses a change if the image is also an archive.
+    let mut inner = |program: &mut [u8]| {
+        // A damaged one is a kind of file that can't be changed, like any other
+        // on the disk.
+        let rewritten = rewrite_file(program, paths, report, || Ok(None))
+            .map_err(|error| unsupported(error.to_string()))?;
+        if !rewritten.checksums.is_empty() {
+            return Err(unsupported("V8 startup snapshot in a disk image"));
+        }
+        Ok(rewritten.changed)
+    };
+    if let Some(changed) = fat::rewrite(bytes, &mut inner)? {
+        return Ok(Rewritten::changed(changed));
+    }
+    if let Some(changed) = boot::rewrite(bytes, paths, &mut inner)? {
+        return Ok(Rewritten::changed(changed));
+    }
     let text = !bytes.starts_with(b"\x7fELF")
         && !is_macho(bytes)
         && (is_relocatable_text(bytes) || is_nul_list(bytes) || info::is_info(bytes));
@@ -354,7 +376,7 @@ fn relocate(bytes: &mut [u8], paths: &Paths, report: &mut Report) -> io::Result<
 /// its tables afterwards.
 fn rewrite_program(bytes: &mut [u8], paths: &Paths) -> io::Result<bool> {
     shared::check(&*bytes, paths)?;
-    let split = split::rewrite(bytes, paths);
+    let split = !split::rewrite(bytes, paths).is_empty();
     Ok(paths.rewrite(bytes)? || split)
 }
 

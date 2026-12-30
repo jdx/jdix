@@ -7,8 +7,10 @@
 //! [Walk] reads it as <https://llvm.org/docs/BitCodeFormat.html> describes.
 //! Text is stored in 8 or 7 bits a character and can start at any bit.
 //!
-//! Two kinds of text may name the store: strings of constants, and those of
-//! debug information. [scan] looks for store paths at every bit without
+//! Three kinds of text may name the store: strings of constants, those of
+//! debug information and, in a member of an archive, the name of the source
+//! file. That is in a record of the module and once more in the file's table of
+//! strings, right after the name of the target. [scan] looks for store paths at every bit without
 //! knowing the format, so a path anywhere else is noticed and refused. Nothing
 //! moves, as each character keeps its width. Afterwards [scan] and
 //! [has_piece], which know nothing about records either, must not find any
@@ -108,7 +110,7 @@ fn relocate(
     let refused = || unsupported("unsupported LLVM bitcode or store reference outside its strings");
     let Walk {
         texts, names, hash, ..
-    } = Walk::read(data, hashes).ok_or_else(refused)?;
+    } = Walk::read(data, hashes, !clear).ok_or_else(refused)?;
     if !clear && hash.is_some() {
         return Err(refused());
     }
@@ -399,9 +401,27 @@ const FUNCTION: u64 = 12;
 const METADATA: u64 = 15;
 /// In an index: the names of modules, and their hashes.
 const MODULE_NAMES: u64 = 19;
+/// The table with the names of symbols, which their place and length refer to.
+const STRING_TABLE: u64 = 23;
+/// A copy of the symbols for linkers.
+const SYMBOL_TABLE: u64 = 25;
 /// A record of a [MODULE]: a SHA-1 of its contents, as numbers of 32 bits.
 const HASH: u64 = 17;
+/// Records of a [MODULE]: the name of the target, and that of the source file.
+/// LLVM derives the identifiers of local symbols from the second when it
+/// reads a file. An index in another file can hold those, so only a member
+/// of an archive may change.
+const TARGET: u64 = 2;
+const SOURCE: u64 = 16;
+/// The records that start with the place and length of a symbol's name in the table
+/// of strings, and where the same for the name of its partition follows: variables,
+/// functions, aliases of two kinds and indirect functions. Groups have no partition.
+const NAMED: [(u64, usize); 6] = [(7, 16), (8, 19), (9, 10), (14, 11), (18, 8), (12, 0)];
+/// How many of their values tell about names.
+const NAMED_LEN: usize = 21;
 const HASH_LEN: usize = 5;
+/// The record of a [STRING_TABLE] or [SYMBOL_TABLE].
+const TABLE: u64 = 1;
 /// Records of [CONSTANTS].
 const INTEGER: u64 = 4;
 const WIDE_INTEGER: u64 = 5;
@@ -419,6 +439,13 @@ const STRINGS: u64 = 35;
 /// bits.
 const FIELDS: usize = 64;
 const SHAPES: usize = 256;
+/// The most names of source files with a store path in a file. The table of strings
+/// is searched for each, and the name of every symbol is compared with each. Clang
+/// writes at most two modules in a file.
+const SOURCES: usize = 8;
+/// The longest name of a target, if a source file has a store path. Such names
+/// have less than 100 characters. One can take 8 times its bytes in the file.
+const TARGET_LEN: usize = 256;
 /// Modules hold functions, which hold constants and metadata.
 const DEPTH: usize = 16;
 
@@ -444,14 +471,34 @@ struct Walk<'a> {
     folder: bool,
     /// The bits of the module's hash.
     hash: Option<Range<usize>>,
+    /// Whether the name of a source file may have a store path.
+    may_name: bool,
+    /// The name of the module's target, up to one character over [TARGET_LEN].
+    target: Vec<u8>,
+    /// How long that is, and it with the name of the source file after it, for
+    /// each module that has a store path in the second.
+    sources: Vec<(usize, Vec<u8>)>,
+    /// Where those are in the table of strings.
+    copies: Vec<Copy>,
+    /// The copies that no symbol's name may share a byte with.
+    apart: Vec<Copy>,
+}
+
+/// The name of a source file in the table of strings, from its start.
+#[derive(Clone, Eq, PartialEq)]
+struct Copy {
+    /// How long the name of the target before it is.
+    target: usize,
+    name: Range<usize>,
 }
 
 impl<'a> Walk<'a> {
     /// Read a whole file, and sort the strings with a store path by position.
     /// `None` for a file that isn't understood to its end, has several hashes
     /// of its modules or those of other modules, or has a part of one of
-    /// `hashes` in numbers.
-    fn read(data: &'a [u8], hashes: &[[u8; 32]]) -> Option<Self> {
+    /// `hashes` in numbers. The names of source files only count if they `may_name`
+    /// a store path.
+    fn read(data: &'a [u8], hashes: &[[u8; 32]], may_name: bool) -> Option<Self> {
         data.starts_with(MAGIC).then_some(())?;
         let mut pieces: Vec<_> = hashes
             .iter()
@@ -462,17 +509,41 @@ impl<'a> Walk<'a> {
             })
             .collect();
         pieces.sort_unstable();
+        let mut walk = Self::pass(data, pieces, hashes.len(), may_name, Vec::new())?;
+        // The names of symbols come before and after, and can be many. So look at
+        // them once it is known which bytes change.
+        if !walk.copies.is_empty() {
+            let copies = std::mem::take(&mut walk.copies);
+            Self::pass(data, Vec::new(), 0, may_name, copies)?;
+        }
+        walk.texts.sort_unstable_by_key(|text| text.at);
+        Some(walk)
+    }
+
+    /// Read a file from its start to its end.
+    fn pass(
+        data: &'a [u8],
+        pieces: Vec<([u8; 4], usize, usize)>,
+        hashes: usize,
+        may_name: bool,
+        apart: Vec<Copy>,
+    ) -> Option<Self> {
         let mut walk = Self {
             data,
             at: 32,
             seen: vec![false; pieces.len()],
-            spelled: vec![0; hashes.len()],
+            spelled: vec![0; hashes],
             pieces,
             shapes: BTreeMap::new(),
             texts: Vec::new(),
             names: Vec::new(),
             folder: false,
             hash: None,
+            may_name,
+            target: Vec::new(),
+            sources: Vec::new(),
+            copies: Vec::new(),
+            apart,
         };
         while walk.at < data.len() * 8 {
             // Outside of blocks, codes have two bits.
@@ -481,8 +552,8 @@ impl<'a> Walk<'a> {
             // Each module has its own.
             walk.shapes.clear();
             walk.folder = false;
+            walk.target.clear();
         }
-        walk.texts.sort_unstable_by_key(|text| text.at);
         Some(walk)
     }
 
@@ -652,6 +723,7 @@ impl<'a> Walk<'a> {
             }
             Last::Bytes => {
                 (block != [MODULE] || code != HASH).then_some(())?;
+                self.names_are_apart(block, code, &values)?;
                 let len = self.size(6)?;
                 self.align()?;
                 let start = self.at / 8;
@@ -664,6 +736,12 @@ impl<'a> Walk<'a> {
                         return None;
                     };
                     self.strings(block, start..end, count, offset)?;
+                }
+                if block == [STRING_TABLE] && code == TABLE {
+                    self.source_copies(start..end);
+                }
+                if block == [SYMBOL_TABLE] && !self.apart.is_empty() {
+                    self.symbols_are_apart(&self.data[start..end])?;
                 }
                 Some(())
             }
@@ -695,6 +773,43 @@ impl<'a> Walk<'a> {
             self.hash = Some(start..self.at);
             return Some(());
         }
+        if block == [MODULE] && code == TARGET && values.is_empty() {
+            self.target.clear();
+            for _ in 0..count {
+                let byte = self.value(field)?.try_into();
+                if self.target.len() <= TARGET_LEN {
+                    self.target.push(byte.unwrap_or_default());
+                }
+            }
+            return Some(());
+        }
+        if block == [MODULE] && !self.apart.is_empty() {
+            let more = count.min(NAMED_LEN.saturating_sub(values.len()));
+            let mut first = values.to_vec();
+            for _ in 0..more {
+                first.push(self.value(field)?);
+            }
+            self.names_are_apart(block, code, &first)?;
+            return self.skip(count - more, field);
+        }
+        if let Field::Fixed(width @ (7 | 8)) = field
+            && self.may_name
+            && block == [MODULE]
+            && code == SOURCE
+            && values.is_empty()
+        {
+            let at = self.at;
+            let name = self.characters(count, width)?;
+            if next_reference(&name, 0).is_some() {
+                // Those before the last table are in `copies`.
+                let count = self.sources.len() + self.copies.len();
+                (count < SOURCES && self.target.len() <= TARGET_LEN).then_some(())?;
+                let source = [&self.target[..], &name].concat();
+                self.sources.push((self.target.len(), source));
+            }
+            self.keep(at, width, name);
+            return Some(());
+        }
         if block.last() != Some(&CONSTANTS) {
             return self.skip(count, field);
         }
@@ -703,13 +818,7 @@ impl<'a> Walk<'a> {
                 if values.is_empty() && Self::is_known(block) =>
             {
                 let at = self.at;
-                // Checked before anything of this size is allocated.
-                let len = count.checked_mul(width)?;
-                (len <= self.data.len() * 8 - at).then_some(())?;
-                let mut bytes = Vec::with_capacity(count);
-                for _ in 0..count {
-                    bytes.push(self.fixed(width)? as u8);
-                }
+                let bytes = self.characters(count, width)?;
                 self.keep(at, width, bytes);
                 Some(())
             }
@@ -729,6 +838,102 @@ impl<'a> Walk<'a> {
             }
             _ => self.skip(count, field),
         }
+    }
+
+    /// The next `count` characters of up to eight bits.
+    fn characters(&mut self, count: usize, width: usize) -> Option<Vec<u8>> {
+        // Checked before anything of this size is allocated.
+        let len = count.checked_mul(width)?;
+        (len <= self.data.len() * 8 - self.at).then_some(())?;
+        let mut bytes = Vec::with_capacity(count);
+        for _ in 0..count {
+            bytes.push(self.fixed(width)? as u8);
+        }
+        Some(bytes)
+    }
+
+    /// Keep the copies of the names of source files in the table of strings at the
+    /// bytes `range`.
+    fn source_copies(&mut self, range: Range<usize>) {
+        for (target, source) in std::mem::take(&mut self.sources) {
+            let copies: Vec<_> = memmem::find_iter(&self.data[range.clone()], &source).collect();
+            // LLVM writes each once.
+            if let [at] = copies[..]
+                && target > 0
+            {
+                let name = at + target..at + source.len();
+                self.keep((range.start + name.start) * 8, 8, source[target..].to_vec());
+                self.copies.push(Copy { target, name });
+            }
+        }
+    }
+
+    /// Check that text in the table of strings, with its place and length, shares no
+    /// byte with a name of a source file that changes.
+    fn is_apart(&self, [start, len]: [u64; 2]) -> Option<()> {
+        let end = start.saturating_add(len);
+        let shares =
+            |copy: &Copy| len > 0 && start < copy.name.end as u64 && (copy.name.start as u64) < end;
+        (!self.apart.iter().any(shares)).then_some(())
+    }
+
+    /// The same for the names in the first `values` of a record of a module.
+    fn names_are_apart(&self, block: &[u64], code: u64, values: &[u64]) -> Option<()> {
+        let named = NAMED.iter().find(|(named, _)| *named == code);
+        let Some((_, partition)) = named.filter(|_| block == [MODULE]) else {
+            return Some(());
+        };
+        [0, *partition]
+            .iter()
+            .try_for_each(|at| match values.get(*at..at + 2) {
+                Some(&[start, len]) => self.is_apart([start, len]),
+                _ => Some(()),
+            })
+    }
+
+    /// The same for all texts that the table of symbols refers to, except for the
+    /// name of the source file itself. The table is numbers of 32 bits: a version,
+    /// then the place and length of each text, or the place and number of entries
+    /// of each list. One that doesn't name the source file where it is has
+    /// another layout.
+    fn symbols_are_apart(&self, table: &[u8]) -> Option<()> {
+        const HEADER: usize = 76;
+        let pair = |at: usize| {
+            let bytes = table.get(at..at.checked_add(8)?)?;
+            let word = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+            Some([word(0), word(4)])
+        };
+        let text = |at: usize| self.is_apart(pair(at)?.map(u64::from));
+        let [modules, _] = pair(12)?;
+        let ([target, target_len], [source, source_len]) = (pair(44)?, pair(52)?);
+        let named = Copy {
+            target: target_len as usize,
+            name: source as usize..(source as usize).checked_add(source_len as usize)?,
+        };
+        (modules as usize == HEADER
+            && target.checked_add(target_len)? == source
+            && self.apart.contains(&named))
+        .then_some(())?;
+        // Who wrote it, the target, and options for the linker.
+        text(4)?;
+        text(44)?;
+        text(60)?;
+        // Groups, symbols with two names, symbols with two texts after two numbers,
+        // and libraries: the size of an entry, and where its texts are.
+        for (list, size, texts) in [
+            (20, 12, &[0][..]),
+            (28, 24, &[0, 8]),
+            (36, 24, &[8, 16]),
+            (68, 8, &[0]),
+        ] {
+            let [start, count] = pair(list)?.map(|n| n as usize);
+            let end = count.checked_mul(size)?.checked_add(start)?;
+            (end <= table.len()).then_some(())?;
+            for entry in (start..end).step_by(size) {
+                texts.iter().try_for_each(|at| text(entry + at))?;
+            }
+        }
+        Some(())
     }
 
     fn keep(&mut self, at: usize, width: usize, bytes: Vec<u8>) {

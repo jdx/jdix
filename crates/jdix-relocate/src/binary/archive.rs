@@ -16,12 +16,16 @@
 //! parts are not found and keep the original bytes, as in linked programs.
 //! The one text in constants of 16 bytes that counts is Clang's resource
 //! directory, see [constants]. The one array that counts although code copies
-//! it is the path of OpenSSL in .NET, see [openssl_shim].
+//! it is the path of OpenSSL in .NET, see [openssl_shim]. The one array that
+//! counts although it is not text is Janet's image, see [janet].
+//! A GNU archive can also hold WebAssembly objects, see [wasm].
 //! Validate the entire archive against the original bytes before mapping a
 //! single path.
 use super::bitcode;
 use super::constants::{self, Text};
+use super::janet;
 use super::openssl_shim;
+use super::wasm;
 use crate::paths::{NAME_AT, NIX32, Paths, SHORTEST_REFERENCE, STORE, next_reference};
 use crate::source::Source;
 use crate::unsupported;
@@ -365,6 +369,7 @@ fn check<S: Source + ?Sized>(archive: &S, first: usize) -> Option<Checked> {
         let bytes = archive.get_framed(member.header..end.min(archive.size()), len)?;
         let base = member.data.start - member.header;
         let data = &bytes[base..member.data.end - member.header];
+        let mut names = None;
         match (member.kind, style) {
             (Kind::Symbols, _) => symbols::<4>(data, &objects)?,
             (Kind::Symbols64, _) => symbols::<8>(data, &objects)?,
@@ -385,6 +390,15 @@ fn check<S: Source + ?Sized>(archive: &S, first: usize) -> Option<Checked> {
                 checked.bitcode.push(start + inner.start..start + inner.end);
                 continue;
             }
+            // Also only in an archive read whole, to look for bare hashes.
+            (Kind::Object, Style::Gnu)
+                if S::SECTIONS == usize::MAX && data.starts_with(wasm::MAGIC) =>
+            {
+                names = Some(wasm::names(data)?);
+                if checked.bare.is_none() {
+                    checked.bare = bare_hash(data, STORE);
+                }
+            }
             (Kind::Object, Style::Gnu) => elf_object(data).map(drop)?,
             (Kind::Object, Style::Bsd) => macho_object(data).map(drop)?,
         }
@@ -401,6 +415,10 @@ fn check<S: Source + ?Sized>(archive: &S, first: usize) -> Option<Checked> {
             return None;
         }
         let strings = match style {
+            Style::Gnu if let Some(ranges) = names => Strings {
+                ranges,
+                ..Strings::default()
+            },
             Style::Gnu => elf_strings(data, S::SECTIONS, member.function)?,
             Style::Bsd => {
                 let found = macho_strings(macho_object(data)?, data, S::SECTIONS)?;
@@ -424,7 +442,7 @@ fn check<S: Source + ?Sized>(archive: &S, first: usize) -> Option<Checked> {
         // in another way.
         (S::SECTIONS == usize::MAX && checked.bitcode.is_empty()).then_some(())?;
         let archive = archive.get(0..archive.size())?;
-        checked.bare = bare_hash(&archive);
+        checked.bare = bare_hash(&archive, "store/");
         if checked.bare.is_none() {
             checked.hashes = split_hashes(&archive, &members)?;
         }
@@ -432,13 +450,13 @@ fn check<S: Source + ?Sized>(archive: &S, first: usize) -> Option<Checked> {
     Some(checked)
 }
 
-// The first hash with a dash that doesn't follow the folder of the store. Clang
+// The first hash with a dash that doesn't follow the `folder` of the store. Clang
 // writes the name of a file in `/nix/store` that way, and the folder apart from
-// it. Those after a folder are for [split_hashes].
-fn bare_hash(archive: &[u8]) -> Option<String> {
+// it. In a Mach-O archive, those after `store/` are for [split_hashes].
+fn bare_hash(archive: &[u8], folder: &str) -> Option<String> {
     memchr::memchr_iter(b'-', archive).find_map(|dash| {
         let hash = dash.checked_sub(32)?;
-        let bare = is_hash(&archive[hash..]) && !archive[..hash].ends_with(b"store/");
+        let bare = is_hash(&archive[hash..]) && !archive[..hash].ends_with(folder.as_bytes());
         bare.then(|| String::from_utf8_lossy(&archive[hash..dash]).into_owned())
     })
 }
@@ -503,14 +521,60 @@ fn is_hash(bytes: &[u8]) -> bool {
 }
 
 /// Add where the hash starts in each name `store/<hash>-...` of a file in the
-/// folder `/nix`, in order. `section` has DWARF 4 line tables and starts at
-/// `base`. Other versions have other tables.
+/// folder `/nix`, in order. `section` has line tables and starts at `base`.
 fn split_names(section: &[u8], base: usize, found: &mut Vec<usize>) -> Option<()> {
     let in_folder = &STORE.as_bytes()[NIX.len() + 1..];
+    // Whether each folder of a table is `/nix`, a bit for each.
+    let mut folders: Vec<u64> = Vec::new();
+    line_tables(section, |name, entry| {
+        match entry {
+            Entry::Folder(number) => {
+                if number == 0 {
+                    folders.clear();
+                }
+                if number % 64 == 0 {
+                    folders.push(0);
+                }
+                let nix = &section[name] == NIX.as_bytes();
+                *folders.last_mut()? |= u64::from(nix) << (number % 64);
+            }
+            Entry::File(Some(folder)) => {
+                let hash = name.start + in_folder.len();
+                if folders[folder / 64] >> (folder % 64) & 1 == 1
+                    && section[name].starts_with(in_folder)
+                    && is_hash(&section[hash..])
+                {
+                    found.push(base + hash);
+                }
+            }
+            Entry::File(None) => {}
+        }
+        Some(())
+    })?;
+    Some(())
+}
+
+/// What a name in a line table is for.
+pub(super) enum Entry {
+    /// A folder and its number, counted from zero.
+    Folder(usize),
+    /// A file and the number of its folder, or `None` for the one of the
+    /// compilation.
+    File(Option<usize>),
+}
+
+/// Read the DWARF 4 line tables in `section`, and give `each` the names of every
+/// table: first its folders, then its files. Other versions have other tables.
+/// Returns where the programs of the tables are.
+pub(super) fn line_tables(
+    section: &[u8],
+    mut each: impl FnMut(Range<usize>, Entry) -> Option<()>,
+) -> Option<Vec<Range<usize>>> {
     let word = |at: usize| {
         let word = section.get(at..at.checked_add(4)?)?;
         usize::try_from(u32::from_le_bytes(word.try_into().ok()?)).ok()
     };
+    let mut programs = Vec::new();
     let mut start = 0;
     while start < section.len() {
         // The length has no table of 64 bits, as 0xffffffff is too long.
@@ -530,19 +594,13 @@ fn split_names(section: &[u8], base: usize, found: &mut Vec<usize>) -> Option<()
             *at += len + 1;
             Some(from..from + len)
         };
-        // Whether each folder is `/nix`, a bit for each.
-        let mut folders: Vec<u64> = Vec::new();
         let mut count = 0;
         loop {
             let folder = text(&mut at)?;
             if folder.is_empty() {
                 break;
             }
-            if count % 64 == 0 {
-                folders.push(0);
-            }
-            let nix = &table[folder] == NIX.as_bytes();
-            *folders.last_mut()? |= u64::from(nix) << (count % 64);
+            each(folder, Entry::Folder(count))?;
             count += 1;
         }
         loop {
@@ -555,26 +613,19 @@ fn split_names(section: &[u8], base: usize, found: &mut Vec<usize>) -> Option<()
             leb128(table, &mut at)?;
             leb128(table, &mut at)?;
             // Zero is the folder of the compilation.
-            let Some(folder) = folder.checked_sub(1) else {
-                continue;
-            };
-            (folder < count).then_some(())?;
-            let hash = name.start + in_folder.len();
-            if folders[folder / 64] >> (folder % 64) & 1 == 1
-                && table[name].starts_with(in_folder)
-                && is_hash(&table[hash..])
-            {
-                found.push(base + hash);
-            }
+            let folder = folder.checked_sub(1);
+            folder.is_none_or(|folder| folder < count).then_some(())?;
+            each(name, Entry::File(folder))?;
         }
         (at == program).then_some(())?;
+        programs.push(program..end);
         start = end;
     }
-    Some(())
+    Some(programs)
 }
 
 /// A number in groups of seven bits, the lowest first.
-fn leb128(bytes: &[u8], at: &mut usize) -> Option<usize> {
+pub(super) fn leb128(bytes: &[u8], at: &mut usize) -> Option<usize> {
     let mut number = 0_u64;
     for shift in (0..63).step_by(7) {
         let byte = *bytes.get(*at)?;
@@ -849,7 +900,7 @@ fn whole_strings(bytes: &[u8]) -> bool {
     bytes.last() == Some(&0) && bytes.split(|&b| b == 0).all(is_text)
 }
 
-fn is_text(bytes: &[u8]) -> bool {
+pub(super) fn is_text(bytes: &[u8]) -> bool {
     std::str::from_utf8(bytes)
         .is_ok_and(|text| text.chars().all(|c| c.is_whitespace() || !c.is_control()))
 }
@@ -886,7 +937,7 @@ pub(super) fn written(machine: elf::Machine, kind: elf::RelocationType) -> usize
 // The character arrays with a store reference in the sections of constants, by
 // section and sorted by start. The array is all the bytes of an object symbol:
 // text that may end in NULs, but need not, or a list of absolute paths that
-// each end in NUL. No other symbol may share some of
+// each end in NUL. Of [janet]'s array, only its strings count. No other symbol may share some of
 // its bytes, and no relocation may write to them. The names Clang gives to the
 // first value of a local array are refused, because code only ever copies such
 // an array, often in parts that hold some of its text themselves. This reads the symbols and
@@ -923,6 +974,7 @@ fn text_arrays<H: FileHeader<Endian = LE>>(
     };
     // The end of each array by section and start.
     let mut arrays = BTreeMap::new();
+    let mut image = None;
     for (at, symbol) in symbols.enumerate() {
         if let Some((index, range, true)) = named(at, symbol)?
             && referenced(&range)
@@ -930,6 +982,9 @@ fn text_arrays<H: FileHeader<Endian = LE>>(
             let name = symbol.name(LE, symbols.strings()).ok()?;
             *unread = unread.checked_sub(name.len())?;
             (!name.starts_with(b".L__const.")).then_some(())?;
+            if name == janet::ARRAY {
+                image = Some((index, range.start));
+            }
             arrays.insert((index, range.start), range.end);
             (arrays.len() <= most).then_some(())?;
         }
@@ -990,8 +1045,14 @@ fn text_arrays<H: FileHeader<Endian = LE>>(
         *unread = unread.checked_sub(bytes.len())?;
         let last = bytes.iter().rposition(|&b| b != 0)?;
         let text = &bytes[..=last];
-        (is_text(text) || last + 1 < bytes.len() && is_path_list(text)).then_some(())?;
-        found.entry(index).or_default().push(start..end);
+        let within = found.entry(index).or_default();
+        if is_text(text) || last + 1 < bytes.len() && is_path_list(text) {
+            within.push(start..end);
+        } else {
+            (image == Some((index, start))).then_some(())?;
+            let strings = janet::strings(bytes, most)?;
+            within.extend(strings.iter().map(|s| start + s.start..start + s.end));
+        }
     }
     Some(found)
 }
@@ -1307,10 +1368,10 @@ fn macho_object(object: &[u8]) -> Option<&macho::MachHeader64<LE>> {
 
 /// Where a Mach-O object may hold store references.
 struct MachoStrings {
-    /// The literals, the strings of debug information and those of OCaml, sorted
-    /// by start.
+    /// The literals, the strings of debug information and those of OCaml and
+    /// Janet, sorted by start.
     ranges: Vec<Range<usize>>,
-    /// Whether the strings of debug information or those of OCaml hold a store
+    /// Whether the strings of debug information or those of OCaml or Janet hold a store
     /// reference. Then split paths are looked for. Archives without one were
     /// accepted before, and changing what they become needs a new version.
     split: bool,
@@ -1350,12 +1411,17 @@ fn macho_strings(
             .then_some(())
     };
     let mut previous = start;
+    // How much further the addresses are along than the places in the file. A
+    // gap adds to it, see [gaps].
+    let mut skipped = 0;
     // Zero-fill entries may be interleaved with ordinary sections in the
     // table. Their virtual ranges follow the entire file-backed segment.
+    let mut zero_fill = None;
     let mut zero_fill_end = segment.filesize.get(LE);
     let mut strings = None;
     let mut debug = None;
     let mut ocaml = None;
+    let mut image = None;
     // The index of names in debug information.
     let mut indexes = Vec::new();
     let mut lines = Vec::new();
@@ -1371,14 +1437,21 @@ fn macho_strings(
             if cstring || offset != 0 || relocations != 0 || addr < zero_fill_end {
                 return None;
             }
+            zero_fill.get_or_insert(addr);
             zero_fill_end = addr.checked_add(section.size.get(LE))?;
             (zero_fill_end <= segment.vmsize.get(LE)).then_some(())?;
             continue;
         }
         let limit = offset.checked_add(usize::try_from(section.size.get(LE)).ok()?)?;
-        if offset < previous || limit > end || section.addr.get(LE) != (offset - start) as u64 {
+        if offset < previous || limit > end {
             return None;
         }
+        let gap = section.addr.get(LE).checked_sub((offset - start) as u64)?;
+        // So no address falls, and no two sections share one. This also refuses
+        // sections that are further apart in the file than their addresses are,
+        // which `strip` doesn't write.
+        (gap >= skipped).then_some(())?;
+        skipped = gap;
         previous = limit;
         outside(section.reloff.get(LE), u64::from(relocations) * 8)?;
         if cstring {
@@ -1418,8 +1491,21 @@ fn macho_strings(
             // The compiler writes a single one.
             ocaml.is_none().then_some(())?;
             ocaml = Some((index, section, offset..limit));
+        } else if &section.segname == b"__TEXT\0\0\0\0\0\0\0\0\0\0"
+            && &section.sectname == b"__const\0\0\0\0\0\0\0\0\0"
+            && next_reference(&object[offset..limit], 0).is_some()
+        {
+            // The compiler writes a single one, and no address into it.
+            (image.is_none()
+                && section.flags.get(LE) == macho::S_REGULAR.to_flags()
+                && relocations == 0)
+                .then_some(())?;
+            image = Some(index);
         }
     }
+    // The last of the addresses with contents, which are the highest.
+    let last = ((previous - start) as u64).checked_add(skipped)?;
+    (last <= zero_fill.unwrap_or(segment.vmsize.get(LE))).then_some(())?;
     let mut symbols = Vec::new();
     let mut used = first.cmdsize();
     while let Some(command) = commands.next().ok()? {
@@ -1452,13 +1538,31 @@ fn macho_strings(
     if let Some(debug) = &debug {
         not_indexed(&object[debug.clone()], &indexes, object)?;
     }
-    let split = debug.is_some() || ocaml.is_some();
+    let split = debug.is_some() || ocaml.is_some() || image.is_some();
     let mut ranges: Vec<_> = strings.into_iter().chain(debug).collect();
+    if skipped != 0 {
+        super::gaps::check(header, sections, object)?;
+        // Symbols say where the strings of a language's own data are, which is only
+        // read without gaps. A store path there is then in none of the ranges, and
+        // refused.
+        ranges.sort_unstable_by_key(|range| range.start);
+        return Some(MachoStrings {
+            ranges,
+            split,
+            lines,
+        });
+    }
     if let Some((index, section, range)) = ocaml {
         let [symbols] = symbols[..] else {
             return None;
         };
         ranges.extend(macho_ocaml(object, index, section, &range, symbols, most)?);
+    }
+    if let Some(index) = image {
+        let [symbols] = symbols[..] else {
+            return None;
+        };
+        ranges.extend(macho_image(object, sections, index, start, symbols, most)?);
     }
     ranges.sort_unstable_by_key(|range| range.start);
     Some(MachoStrings {
@@ -1558,4 +1662,80 @@ fn macho_ocaml(
         unread: object.len(),
     };
     data.strings(marks, referenced(&object[..range.end], range.start), most)
+}
+
+// The strings of [janet]'s array in `__const`, the section at `index`. `start` is where
+// the segment starts in the object. A symbol has no size here, so the array ends
+// where the library's own number of its bytes says.
+fn macho_image(
+    object: &[u8],
+    sections: &[macho::Section64<LE>],
+    index: usize,
+    start: usize,
+    symbols: &macho::SymtabCommand<LE>,
+    most: usize,
+) -> Option<Vec<Range<usize>>> {
+    let table = symbols
+        .symbols::<macho::MachHeader64<LE>, _>(LE, object)
+        .ok()?;
+    let defined = || {
+        (table.iter()).filter(|symbol| !symbol.is_stab() && symbol.n_type.typ() == macho::N_SECT)
+    };
+    let names = usize::try_from(symbols.stroff.get(LE)).ok()?;
+    let names = object.get(names..)?;
+    let names = names.get(..usize::try_from(symbols.strsize.get(LE)).ok()?)?;
+    // The section and address of the only symbol with a name. C symbols start
+    // with `_`. Names aren't read to their end, as many can share a long one.
+    let find = |name: &[u8]| {
+        let name = [b"_", name, b"\0"].concat();
+        let mut named = defined().filter(|symbol| {
+            let text = usize::try_from(symbol.n_strx.get(LE)).ok();
+            (text.and_then(|at| names.get(at..))).is_some_and(|text| text.starts_with(&name))
+        });
+        let symbol = named.next()?;
+        named.next().is_none().then_some(())?;
+        let section = usize::from(symbol.n_sect).checked_sub(1)?;
+        Some((section, symbol.n_value.get(LE)))
+    };
+    // Where `len` bytes at an address of a section are in the object. The caller
+    // checked that addresses count from `start`.
+    let place = |section: usize, at: u64, len: u64| {
+        let section = sections.get(section)?;
+        let zero_fill = matches!(
+            section.flags.get(LE).typ(),
+            macho::S_ZEROFILL | macho::S_THREAD_LOCAL_ZEROFILL
+        );
+        let end = at.checked_add(len)?;
+        let first = section.addr.get(LE);
+        let last = first.checked_add(section.size.get(LE))?;
+        (!zero_fill && first <= at && end <= last).then_some(())?;
+        let place = |address| start.checked_add(usize::try_from(address).ok()?);
+        Some(place(at)?..place(end)?)
+    };
+
+    let (section, at) = find(janet::SIZE)?;
+    let word = place(section, at, 8)?;
+    // The linker would write another number there.
+    let relocations = sections[section].relocations(LE, object).ok()?;
+    let offset = at - sections[section].addr.get(LE);
+    let moves = |relocation: &macho::Relocation<LE>| {
+        let at = u64::from(relocation.r_word0.get(LE));
+        at < offset + 8 && offset < at + 8
+    };
+    (!relocations.iter().any(moves)).then_some(())?;
+    let size = u64::from_le_bytes(object[word].try_into().ok()?);
+
+    let (section, first) = find(janet::ARRAY)?;
+    (section == index).then_some(())?;
+    let range = place(section, first, size)?;
+    let inside = |at: u64| first < at && at - first < size;
+    let shared = defined()
+        .any(|symbol| usize::from(symbol.n_sect) == index + 1 && inside(symbol.n_value.get(LE)));
+    (!shared).then_some(())?;
+    let strings = janet::strings(&object[range.clone()], most)?;
+    Some(
+        (strings.iter())
+            .map(|s| range.start + s.start..range.start + s.end)
+            .collect(),
+    )
 }

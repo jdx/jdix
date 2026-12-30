@@ -15,7 +15,7 @@ path = "src/main.rs"
 jdix-catalog = { version = "=1.11.0", path = "../jdix-catalog" }
 jdix-index = { version = "=1.11.0", path = "../jdix-index" }
 jdix-store = { version = "=1.11.0", path = "../jdix-store" }
-usage-rs = { version = "7", features = ["completions", "diagnostics"] }
+usage-rs = { version = "8", features = ["completions", "diagnostics"] }
 
 # Prompts are only for `store system`, which needs Linux or macOS.
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]

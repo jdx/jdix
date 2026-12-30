@@ -17,7 +17,7 @@ gix = { version = "0.91", default-features = false, features = ["sha1", "index",
 base64 = "0.23"
 agent-bridle-fdguard = "=0.8.0-rc.8"
 hex = "0.4"
-jiff = "0.2"
+jiff = "1"
 mimalloc = "0.1.52"
 jdix-core.workspace = true
 jdix-env = { version = "=1.11.0", path = "../jdix-env" }
@@ -35,8 +35,8 @@ tar = { version = "0.4", default-features = false }
 toml = { version = "1", default-features = false, features = ["display", "parse", "serde"] }
 sha2 = "0.11"
 tempfile = "3"
-usage-config = { version = "7.7", features = ["toml"] }
-usage-rs = { version = "7.7", features = ["completions", "config", "diagnostics"] }
+usage-config = { version = "8", features = ["toml"] }
+usage-rs = { version = "8", features = ["completions", "config", "diagnostics"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # Reports the end of a process that is not a child, which rustix does only in unsafe code.

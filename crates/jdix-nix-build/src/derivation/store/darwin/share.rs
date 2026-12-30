@@ -549,20 +549,21 @@ impl State {
         Ok(exposed)
     }
 
-    /// Those of the inputs `exposed` that have to be added. The caller has `gate`.
+    /// Those of the inputs `names`, by store path, that are missing or not as they were
+    /// recorded. The caller has `gate`.
     fn missing_of(
         &self,
         plan: &StorePlan,
-        exposed: &BTreeSet<String>,
+        names: &BTreeSet<String>,
     ) -> io::Result<BTreeSet<String>> {
-        if exposed.is_empty() {
+        if names.is_empty() {
             return Ok(BTreeSet::new());
         }
         let mut inputs = pool(plan, self, &self.at("records"))?;
         if self.found()? != Found::Pool {
             inputs = inputs.held_at(&self.at("pool"));
         }
-        Ok(&inputs.missing()? & exposed)
+        Ok(&inputs.missing()? & names)
     }
 
     /// Add the inputs `wanted` to the pool while it is in the state directory. A builder's
@@ -907,7 +908,8 @@ impl<'a> Place<'a> {
         Self::enter(plan, &config, Some(private), &BTreeSet::new(), &mut waiting)
     }
 
-    /// Wait until this build can start, and claim its names. Remove the inputs `altered`.
+    /// Wait until this build can start, and claim its names. Remove the inputs `altered`,
+    /// but not those that another build has replaced by then.
     fn enter(
         plan: &'a StorePlan,
         config: &Config,
@@ -950,7 +952,16 @@ impl<'a> Place<'a> {
             };
             // Or this has the old one and another build the new one.
             state.still_holds("gate", &gate)?;
-            if let Some(name) = state.conflict(plan, altered)? {
+            // Another build with the same inputs can have replaced them while this one waited.
+            // It uses them now, so waiting for it would be for nothing.
+            let altered = altered
+                .iter()
+                .map(|name| format!("{STORE}{name}"))
+                .collect();
+            let altered: BTreeSet<String> = (state.missing_of(plan, &altered)?.iter())
+                .filter_map(|path| path.strip_prefix(STORE).map(str::to_owned))
+                .collect();
+            if let Some(name) = state.conflict(plan, &altered)? {
                 drop((running, gate));
                 waiting.pause(&format!("another build that makes or uses {STORE}{name}"))?;
                 continue;

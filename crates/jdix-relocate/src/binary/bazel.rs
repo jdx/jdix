@@ -21,7 +21,7 @@
 use super::zipapp::{self, Archive, Member};
 use super::{digests::Digests, qcow2};
 use crate::tree::input_limit;
-use crate::{Report, paths, paths::NAME_AT, paths::Paths, unsupported};
+use crate::{Report, paths, paths::Paths, unsupported};
 use flate2::{Compression, Crc, Decompress, FlushDecompress, Status, write::DeflateEncoder};
 use memchr::memmem;
 use sha2::{Digest, Sha256};
@@ -77,7 +77,11 @@ pub(crate) fn rewrite(
     if zipapp::has_archive(&file) {
         return Err(unsupported("another ZIP archive in Bazel's program"));
     }
-    if !rewrite_elf(&mut file, paths, report)? {
+    let rewritten = super::rewrite_file(&mut file, paths, report, || Ok(None))?;
+    if !rewritten.checksums.is_empty() {
+        return Err(unsupported("V8 startup snapshot in Bazel's program"));
+    }
+    if !rewritten.changed {
         report.elf_files_changed += 1;
     }
     let mut seen = Seen {
@@ -109,39 +113,6 @@ pub(crate) fn rewrite(
     }
     append(&mut file, bytes, &archive, &changes, existing().as_deref())?;
     Ok(Some(file))
-}
-
-/// Rewrite the store references in the ELF file `file`. Returns whether there
-/// were any.
-///
-/// A compiler can cut a path into constants, with the end of the name in the
-/// code. Unlike [rewrite_file](super::rewrite_file) for other files, this
-/// refuses one that was not put together again. The launcher has the path of
-/// its settings, and wouldn't find Java without them.
-fn rewrite_elf(file: &mut [u8], paths: &Paths, report: &mut Report) -> io::Result<bool> {
-    let mut cut = Vec::new();
-    let mut offset = 0;
-    while let Some(found) = paths::next_reference(file, offset) {
-        offset = found.end;
-        let key = String::from_utf8_lossy(&file[found.clone()]).into_owned();
-        if paths.object(&key).is_none() && paths.with_hash_of(&key).next().is_some() {
-            cut.push((found.start, key));
-        }
-    }
-    let rewritten = super::rewrite_file(file, paths, report, || Ok(None))?;
-    if !rewritten.checksums.is_empty() {
-        return Err(unsupported("V8 startup snapshot in Bazel's program"));
-    }
-    for (start, key) in cut {
-        let mut objects = paths.with_hash_of(&key).peekable();
-        let named = objects.peek().map_or("", |(source, _)| source);
-        if !objects.any(|(_, local)| file[start..].starts_with(&local[..NAME_AT])) {
-            return Err(unsupported(format!(
-                "store path cut into parts in Bazel's program: {named}"
-            )));
-        }
-    }
-    Ok(rewritten.changed)
 }
 
 /// Add the archive in `bytes` to `file`, which has everything before it, with
@@ -393,9 +364,13 @@ fn rewrite_member(
     let mut contents = contents.to_vec();
     if contents.starts_with(b"\x7fELF") {
         // Counted with the program it is in.
+        let report = &mut Report::default();
         // A damaged one is a file that can't be changed, like any other here.
-        rewrite_elf(&mut contents, paths, &mut Report::default())
+        let rewritten = super::rewrite_file(&mut contents, paths, report, || Ok(None))
             .map_err(|error| unsupported(error.to_string()))?;
+        if !rewritten.checksums.is_empty() {
+            return Err(unsupported("V8 startup snapshot in Bazel's archive"));
+        }
     } else if contents.starts_with(&CLASS) {
         rewrite_class(&mut contents, paths)?;
     } else if is_text(&contents) {
