@@ -41,6 +41,9 @@ pub struct Tool {
 /// This doesn't change if the attribute names another output, as `openssl.dev` and
 /// `netcat` do: see [Tool::ignored_output] and [Tool::named_output].
 ///
+/// If nixpkgs has `null` for the attribute, as for `fuse2fs` on macOS, it has no such
+/// package for the system. Then the error is [jdix_nix_eval::Error::NoPackage].
+///
 /// Only opt into this source on an explicit lookup miss. A failed signature,
 /// network request or lock replay must not trigger a new selection.
 pub fn select_tool(

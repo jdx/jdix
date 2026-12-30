@@ -647,6 +647,63 @@ fn the_error_says_which_condition_failed() {
 }
 
 #[test]
+fn a_null_in_place_of_the_package_means_that_nixpkgs_has_none() {
+    let nar = archive(
+        r#"{ system, ... }:
+          let
+            tool = derivation { name = "a-1"; inherit system; builder = "/never-run"; };
+            for = wanted: if system == wanted then tool else null;
+          in {
+            linux = for "x86_64-linux";
+            nested.linux = for "x86_64-linux";
+            invalid = tool // { type = null; };
+            uses = tool // { type = null.type; };
+            version = tool // { version = null; };
+            drv = tool // { drvPath = null; };
+            no = false;
+          }"#,
+    );
+    let source = source(&nar);
+    let (linux, macos) = ("x86_64-linux", "aarch64-darwin");
+    let lock = select_tool(&source, linux, "linux").unwrap().record();
+    for attr in ["linux", "nested.linux"] {
+        assert!(select_tool(&source, linux, attr).is_ok());
+        let errors = [
+            select_tool(&source, macos, attr).unwrap_err(),
+            select_tool_locked(&source, macos, attr, &lock).unwrap_err(),
+            select_tool_explained(&source, macos, attr)
+                .unwrap_err()
+                .into(),
+            select_tool_suggesting(&source, macos, attr, &Suggestions::default())
+                .unwrap_err()
+                .into(),
+            select_tool_allowing(&source, macos, attr, |_| true)
+                .unwrap_err()
+                .into(),
+            select(&source, macos, attr, "out").unwrap_err(),
+            select_library(&source, macos, attr).unwrap_err(),
+        ];
+        for error in errors {
+            assert_eq!(
+                error.to_string(),
+                format!("cannot evaluate nixpkgs: nixpkgs has no package '{attr}' for {macos}")
+            );
+            assert!(is_no_package(&error));
+        }
+    }
+    // A `null` anywhere else says nothing about the package, nor does one above it.
+    for attr in ["invalid", "uses", "version", "drv", "no", "linux.out"] {
+        let error = select_tool(&source, macos, attr).unwrap_err();
+        assert!(!is_no_package(&error), "{attr}: {error}");
+    }
+}
+
+fn is_no_package(error: &SelectError) -> bool {
+    use jdix_nix_eval::Error::NoPackage;
+    matches!(error, SelectError::Evaluation(cause) if matches!(cause.root(), NoPackage { .. }))
+}
+
+#[test]
 fn replay_rechecks_the_source_output_and_program() {
     let nar = archive(MODULE);
     let snapshot = source(&nar);
