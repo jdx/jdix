@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.12.0](https://github.com/jdx/jdix/compare/jdix-v1.11.0...jdix-v1.12.0) - 2026-12-30
+
+### Added
+
+- *(build)* share relocated inputs between macOS builds ([#1266](https://github.com/jdx/jdix/pull/1266))
+
+### Other
+
+- *(deps)* update usage to v8 ([#1291](https://github.com/jdx/jdix/pull/1291))
+- *(deps)* update jiff to 1 ([#1280](https://github.com/jdx/jdix/pull/1280))
+- *(cli)* let the interrupt test's leftover process leave its group first ([#1270](https://github.com/jdx/jdix/pull/1270))
+
 ## [1.11.0](https://github.com/jdx/jdix/compare/jdix-v1.10.0...jdix-v1.11.0) - 2026-12-29
 
 ### Added

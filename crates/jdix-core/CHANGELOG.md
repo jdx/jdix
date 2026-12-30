@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.12.0](https://github.com/jdx/jdix/compare/jdix-core-v1.11.0...jdix-core-v1.12.0) - 2026-12-30
+
+### Added
+
+- *(progress)* report the rest of long build output lines ([#1275](https://github.com/jdx/jdix/pull/1275))
+
 ## [1.10.0](https://github.com/jdx/jdix/compare/jdix-core-v1.9.0...jdix-core-v1.10.0) - 2026-12-29
 
 ### Fixed

@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.12.0](https://github.com/jdx/jdix/compare/jdix-nix-runtime-v1.11.0...jdix-nix-runtime-v1.12.0) - 2026-12-30
+
+### Other
+
+- *(deps)* update lzma-rust2 to 0.27 ([#1281](https://github.com/jdx/jdix/pull/1281))
+
 ## [1.11.0](https://github.com/jdx/jdix/compare/jdix-nix-runtime-v1.10.0...jdix-nix-runtime-v1.11.0) - 2026-12-29
 
 ### Other
