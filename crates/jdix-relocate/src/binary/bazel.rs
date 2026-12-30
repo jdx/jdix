@@ -1,8 +1,8 @@
 //! Bazel's program on Linux: an ELF launcher with a ZIP archive behind it,
 //! read as PKWARE's published APPNOTE describes ZIP files. The archive has
 //! what the launcher unpacks to the user's cache and runs from there: Bazel's
-//! server, a JAR file, and tools written in C++. Nixpkgs builds them, so they
-//! name their loader, libraries and shell in the store.
+//! server, a JAR file, and tools: C++ programs, scripts and rules. Nixpkgs
+//! builds them, so they name their loader, libraries and shell in the store.
 //!
 //! Every member is read, also those in archives in it, and changed as the
 //! file it is. A changed member is compressed again, with its new CRC-32, and
@@ -19,15 +19,21 @@
 //! have the right contents, however they are compressed.
 
 use super::zipapp::{self, Archive, Member};
+use super::{
+    digests::{Digests, Search},
+    qcow2,
+};
 use crate::tree::input_limit;
 use crate::{Report, paths, paths::Paths, unsupported};
 use flate2::{Compression, Crc, Decompress, FlushDecompress, Status, write::DeflateEncoder};
 use memchr::memmem;
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io::{self, Write};
 
+/// The start of a file that is an archive.
+const ARCHIVE: &[u8] = b"PK\x03\x04";
 const KEY: &[u8] = b"install_base_key";
 /// The key is an MD5 digest as text.
 const KEY_LEN: usize = 32;
@@ -83,19 +89,41 @@ pub(crate) fn rewrite(
     if !rewritten.changed {
         report.elf_files_changed += 1;
     }
-    let mut left = input_limit();
+    let mut seen = Seen {
+        left: input_limit(),
+        digests: Digests::default(),
+    };
     let mut digest = Sha256::new();
     let mut changes = members(
         bytes,
         &archive,
         paths,
-        &mut left,
+        &mut seen,
         DEPTH,
         |name, contents| {
             digest.update(Sha256::digest(name));
             digest.update(Sha256::digest(contents));
         },
     )?;
+    if !changes.is_empty() {
+        // The key changes too.
+        if (archive.members.iter()).any(|member| signed_file(member.name).as_deref() == Some(KEY)) {
+            return Err(unsupported("Bazel's install_base_key is signed"));
+        }
+        if !seen.digests.change("install_base_key", member.data) {
+            return Err(too_many());
+        }
+    }
+    let search = seen.digests.search();
+    let found = match changes.is_empty() {
+        true => None,
+        false => (search.find(bytes)).or_else(|| digest_inside(&archive, &search)),
+    };
+    if let Some(name) = found {
+        return Err(unsupported(format!(
+            "{name}: store reference in a file whose checksum is in Bazel's program"
+        )));
+    }
     if !changes.is_empty() {
         let mut new = data_encoding::HEXLOWER.encode(&digest.finalize());
         new.truncate(KEY_LEN);
@@ -169,6 +197,10 @@ fn append(
     Ok(())
 }
 
+fn too_many() -> io::Error {
+    unsupported("too many files with a store reference in Bazel's archive")
+}
+
 fn too_large() -> io::Error {
     unsupported("Bazel's program gets too large")
 }
@@ -198,9 +230,36 @@ fn inflate(member: &Member<'_>) -> Option<Vec<u8>> {
     whole.then_some(contents)
 }
 
+/// A file that changes and has its digest in a compressed member of `archive`
+/// or of an archive in it. All else can be found without unpacking.
+fn digest_inside<'a>(archive: &Archive<'_>, search: &Search<'a>) -> Option<&'a str> {
+    archive.members.iter().find_map(|member| {
+        let contents = match member.deflated {
+            true => Cow::Owned(inflate(member)?),
+            false => Cow::Borrowed(member.data),
+        };
+        let found = match member.deflated {
+            true => search.find(&contents),
+            false => None,
+        };
+        // [members] has read it, and how deep they are in each other.
+        found.or_else(|| match contents.starts_with(ARCHIVE) {
+            true => digest_inside(&Archive::find(&contents)?, search),
+            false => None,
+        })
+    })
+}
+
+/// What was read so far of the program and all archives in it.
+struct Seen {
+    /// How much more may be unpacked.
+    left: u64,
+    digests: Digests,
+}
+
 /// Read every member of `archive`, which is in `bytes`, and rewrite those with
-/// store references. Counts what it unpacks towards `left`, and calls `each`
-/// with the name and new contents of every member.
+/// store references. Calls `each` with the name and new contents of every
+/// member.
 ///
 /// The archive must be accounted for to its last byte, and must have no
 /// reference in its headers.
@@ -208,7 +267,7 @@ fn members(
     bytes: &[u8],
     archive: &Archive<'_>,
     paths: &Paths,
-    left: &mut u64,
+    seen: &mut Seen,
     depth: usize,
     mut each: impl FnMut(&[u8], &[u8]),
 ) -> io::Result<Changes> {
@@ -242,7 +301,7 @@ fn members(
         let name = String::from_utf8_lossy(member.name);
         let named = |error: io::Error| io::Error::new(error.kind(), format!("{name}: {error}"));
         let damaged = || named(unsupported("damaged member of Bazel's archive"));
-        *left = (left.checked_sub(u64::from(member.size)))
+        seen.left = (seen.left.checked_sub(u64::from(member.size)))
             .ok_or_else(|| unsupported("Bazel's archive has too much to unpack"))?;
         // A descriptor behind the data would need the new sizes too.
         if member.streamed {
@@ -262,9 +321,12 @@ fn members(
             return Err(damaged());
         }
         signed |= is_signature(&name, &contents);
-        let new = rewrite_member(&contents, paths, left, depth).map_err(named)?;
+        let new = rewrite_member(&contents, paths, seen, depth).map_err(named)?;
         each(member.name, new.as_deref().unwrap_or(&contents));
         if let Some(new) = new {
+            if !seen.digests.change(&name, &contents) {
+                return Err(too_many());
+            }
             changes.insert(n, new);
         }
     }
@@ -274,8 +336,49 @@ fn members(
     if signed && !changes.is_empty() {
         return Err(unsupported("store reference in a signed JAR file"));
     }
+    let signed: HashSet<_> = (archive.members.iter())
+        .filter_map(|member| signed_file(member.name))
+        .collect();
+    for &n in changes.keys() {
+        let name = archive.members[n].name;
+        // A signature that changes is as wrong as one of a file that changes.
+        if signed_file(name).is_some() || signed.contains(&name.to_ascii_lowercase()) {
+            let name = String::from_utf8_lossy(name);
+            return Err(unsupported(format!(
+                "{name}: store reference in a signed file"
+            )));
+        }
+    }
     Ok(changes)
 }
+
+/// What the name of a file with a signature adds to that of the signed file.
+const SIGNATURES: [&[u8]; 7] = [
+    b".asc",
+    b".minisig",
+    b".p7s",
+    b".sig",
+    b".sign",
+    b".sigstore",
+    b".sigstore.json",
+];
+
+/// The file that `name` has a signature of by its name, both in lower case.
+fn signed_file(name: &[u8]) -> Option<Vec<u8>> {
+    let name = name.to_ascii_lowercase();
+    let signed = SIGNATURES.iter().find_map(|kind| name.strip_suffix(*kind));
+    signed.map(<[u8]>::to_vec)
+}
+
+/// The starts of signatures in a text: of OpenPGP, of OpenSSH, and of CMS under
+/// its three names.
+const SIGNATURE_BLOCKS: [&[u8]; 5] = [
+    b"-----BEGIN PGP SIGN",
+    b"-----BEGIN SSH SIGNATURE",
+    b"-----BEGIN PKCS7",
+    b"-----BEGIN PKCS #7",
+    b"-----BEGIN CMS",
+];
 
 /// Whether a member of a JAR file has digests of others, as the JAR File
 /// Specification describes them.
@@ -298,11 +401,11 @@ fn is_signature(name: &str, contents: &[u8]) -> bool {
 fn rewrite_member(
     contents: &[u8],
     paths: &Paths,
-    left: &mut u64,
+    seen: &mut Seen,
     depth: usize,
 ) -> io::Result<Option<Vec<u8>>> {
-    if contents.starts_with(b"PK\x03\x04") {
-        return rewrite_archive(contents, paths, left, depth);
+    if contents.starts_with(ARCHIVE) {
+        return rewrite_archive(contents, paths, seen, depth);
     }
     if zipapp::has_wide_reference(contents) {
         return Err(unsupported("store reference in UTF-16 in Bazel's archive"));
@@ -315,7 +418,13 @@ fn rewrite_member(
             false => Err(unsupported("static library in Bazel's archive")),
         };
     }
-    if zipapp::is_packed(contents) || zipapp::has_archive(contents) {
+    // The header of a disk image looks like one of LZMA.
+    let is_disk = contents.starts_with(qcow2::MAGIC);
+    if is_disk {
+        qcow2::check(contents)
+            .map_err(|why| unsupported(format!("QCOW2 disk image in Bazel's archive has {why}")))?;
+    }
+    if !is_disk && zipapp::is_packed(contents) || zipapp::has_archive(contents) {
         return Err(unsupported("compressed file in Bazel's archive"));
     }
     if !reference {
@@ -333,6 +442,13 @@ fn rewrite_member(
         }
     } else if contents.starts_with(&CLASS) {
         rewrite_class(&mut contents, paths)?;
+    } else if is_text(&contents) {
+        if (SIGNATURE_BLOCKS.iter()).any(|start| memmem::find(&contents, start).is_some()) {
+            return Err(unsupported("store reference in a signed text"));
+        }
+        // No line gets longer, so none exceeds the kernel's limit for the
+        // line that names a script's interpreter.
+        paths.rewrite(&mut contents)?;
     } else {
         return Err(unsupported(
             "store reference in an unsupported file in Bazel's archive",
@@ -346,7 +462,7 @@ fn rewrite_member(
 fn rewrite_archive(
     contents: &[u8],
     paths: &Paths,
-    left: &mut u64,
+    seen: &mut Seen,
     depth: usize,
 ) -> io::Result<Option<Vec<u8>>> {
     let refused = || unsupported("ZIP archive that can't be read in Bazel's archive");
@@ -356,7 +472,7 @@ fn rewrite_archive(
         return Err(refused());
     }
     let mut patches = Vec::new();
-    for (n, new) in members(contents, &archive, paths, left, depth, |_, _| ())? {
+    for (n, new) in members(contents, &archive, paths, seen, depth, |_, _| ())? {
         let member = &archive.members[n];
         if member.deflated {
             return Err(unsupported(
@@ -376,6 +492,14 @@ fn rewrite_archive(
         contents[at..at + new.len()].copy_from_slice(&new);
     }
     Ok(Some(contents))
+}
+
+/// Whether `contents` are a text: UTF-8, without control characters other than
+/// tabs and ends of lines.
+fn is_text(contents: &[u8]) -> bool {
+    std::str::from_utf8(contents).is_ok_and(|text| {
+        !text.contains(|c: char| c.is_control() && !matches!(c, '\t' | '\n' | '\r'))
+    })
 }
 
 /// Whether every member of a static library can be found, and none is an

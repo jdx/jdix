@@ -433,10 +433,11 @@ impl Report {
 /// in its data or after it, if every store path is outside that archive. It is
 /// refused if a member is an archive or compressed itself.
 /// Bazel's program on Linux is one with store paths inside the archive. Those in
-/// ELF files, and in ELF and Java class files of an unsigned JAR file in it,
+/// ELF files and texts, and in Java class files of an unsigned JAR file in it,
 /// are rewritten, the members that change are compressed again, and the key
 /// that names the directory Bazel unpacks to is replaced by one for the new
-/// contents.
+/// contents. It is refused if a file that changes has a checksum or signature
+/// in the archive.
 /// In a FAT12 or FAT16 disk image, ELF files in one piece are rewritten, and so
 /// are ELF files in a DOS program and the strings of an unsigned UEFI image
 /// without a checksum. A store path anywhere else in one is refused.
