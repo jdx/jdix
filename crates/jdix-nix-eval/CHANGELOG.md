@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.12.0](https://github.com/jdx/jdix/compare/jdix-nix-eval-v1.11.0...jdix-nix-eval-v1.12.0) - 2026-12-30
+
+### Added
+
+- *(nixpkgs)* allow package selections to copy 768 MiB ([#1274](https://github.com/jdx/jdix/pull/1274))
+
+### Fixed
+
+- *(nix-eval)* hash patch files named by strings when evaluating nixpkgs directly ([#1269](https://github.com/jdx/jdix/pull/1269))
+
 ## [1.11.0](https://github.com/jdx/jdix/compare/jdix-nix-eval-v1.10.0...jdix-nix-eval-v1.11.0) - 2026-12-29
 
 ### Added

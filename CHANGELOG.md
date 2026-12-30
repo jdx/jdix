@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.12.0](https://github.com/jdx/jdix/compare/v1.11.0...v1.12.0) - 2026-12-30
+
+### Added
+
+- *(nixpkgs)* offer the output that a tool's attribute names ([#1272](https://github.com/jdx/jdix/pull/1272))
+
+### Fixed
+
+- *(nix)* install packages with renamed ConTeXt and Fontconfig caches ([#1276](https://github.com/jdx/jdix/pull/1276))
+
+### Other
+
+- *(deps)* update usage to v8 ([#1291](https://github.com/jdx/jdix/pull/1291))
+- *(deps)* update jiff to 1 ([#1280](https://github.com/jdx/jdix/pull/1280))
+- *(deps)* update cargo dependencies ([#1279](https://github.com/jdx/jdix/pull/1279))
+- *(deps)* update lzma-rust2 to 0.27 ([#1281](https://github.com/jdx/jdix/pull/1281))
+
 ## [1.11.0](https://github.com/jdx/jdix/compare/v1.10.0...v1.11.0) - 2026-12-29
 
 ### Added

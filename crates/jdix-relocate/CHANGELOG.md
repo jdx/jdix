@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.12.0](https://github.com/jdx/jdix/compare/jdix-relocate-v1.11.0...jdix-relocate-v1.12.0) - 2026-12-30
+
+### Added
+
+- *(nix-build)* capture a shell whose signed inputs are shared ([#1297](https://github.com/jdx/jdix/pull/1297))
+- *(relocate)* install Bazel 7 on Linux ([#1295](https://github.com/jdx/jdix/pull/1295))
+- *(relocate)* rewrite store paths in boot disks and boot programs ([#1287](https://github.com/jdx/jdix/pull/1287))
+- *(relocate)* install mono, ldc and clang-tools on macOS ([#1289](https://github.com/jdx/jdix/pull/1289))
+- *(relocate)* install Bazel on Linux ([#1286](https://github.com/jdx/jdix/pull/1286))
+- *(relocate)* install Janet and Emscripten, whose static libraries were refused ([#1285](https://github.com/jdx/jdix/pull/1285))
+- *(build)* share relocated inputs between macOS builds ([#1266](https://github.com/jdx/jdix/pull/1266))
+
+### Fixed
+
+- *(build)* keep include paths that macOS builds spell through /private/tmp ([#1296](https://github.com/jdx/jdix/pull/1296))
+- *(relocate)* don't read a shared long symbol name again for every symbol in macOS OCaml libraries ([#1294](https://github.com/jdx/jdix/pull/1294))
+- *(relocate)* rewrite store paths that end in an instruction ([#1293](https://github.com/jdx/jdix/pull/1293))
+- *(nix)* install packages with renamed ConTeXt and Fontconfig caches ([#1276](https://github.com/jdx/jdix/pull/1276))
+
+### Other
+
+- *(relocate)* give the deepest tree a larger stack ([#1290](https://github.com/jdx/jdix/pull/1290))
+
 ## [1.11.0](https://github.com/jdx/jdix/compare/jdix-relocate-v1.10.0...jdix-relocate-v1.11.0) - 2026-12-29
 
 ### Added

@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.12.0](https://github.com/jdx/jdix/compare/jdix-nix-build-v1.11.0...jdix-nix-build-v1.12.0) - 2026-12-30
+
+### Added
+
+- *(nix-build)* tell a failed shell setup from errors before it ([#1298](https://github.com/jdx/jdix/pull/1298))
+- *(nix-build)* capture a shell whose signed inputs are shared ([#1297](https://github.com/jdx/jdix/pull/1297))
+- *(progress)* report the rest of long build output lines ([#1275](https://github.com/jdx/jdix/pull/1275))
+- *(build)* share relocated inputs between macOS builds ([#1266](https://github.com/jdx/jdix/pull/1266))
+
+### Fixed
+
+- *(build)* keep include paths that macOS builds spell through /private/tmp ([#1296](https://github.com/jdx/jdix/pull/1296))
+- *(build)* stop waiting on macOS for an input that is already replaced ([#1288](https://github.com/jdx/jdix/pull/1288))
+- *(develop)* name the relocated inputs in a captured shell's hook ([#1267](https://github.com/jdx/jdix/pull/1267))
+
+### Other
+
+- *(deps)* update lzma-rust2 to 0.27 ([#1281](https://github.com/jdx/jdix/pull/1281))
+
 ## [1.11.0](https://github.com/jdx/jdix/compare/jdix-nix-build-v1.10.0...jdix-nix-build-v1.11.0) - 2026-12-29
 
 ### Added
