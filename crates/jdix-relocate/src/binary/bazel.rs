@@ -105,6 +105,15 @@ pub(crate) fn rewrite(
             digest.update(Sha256::digest(contents));
         },
     )?;
+    if !changes.is_empty() {
+        // The key changes too.
+        if (archive.members.iter()).any(|member| signed_file(member.name).as_deref() == Some(KEY)) {
+            return Err(unsupported("Bazel's install_base_key is signed"));
+        }
+        if !seen.digests.change("install_base_key", member.data) {
+            return Err(too_many());
+        }
+    }
     let search = seen.digests.search();
     let found = match changes.is_empty() {
         true => None,
@@ -186,6 +195,10 @@ fn append(
         return Err(too_large());
     }
     Ok(())
+}
+
+fn too_many() -> io::Error {
+    unsupported("too many files with a store reference in Bazel's archive")
 }
 
 fn too_large() -> io::Error {
@@ -312,9 +325,7 @@ fn members(
         each(member.name, new.as_deref().unwrap_or(&contents));
         if let Some(new) = new {
             if !seen.digests.change(&name, &contents) {
-                return Err(unsupported(
-                    "too many files with a store reference in Bazel's archive",
-                ));
+                return Err(too_many());
             }
             changes.insert(n, new);
         }
@@ -330,7 +341,8 @@ fn members(
         .collect();
     for &n in changes.keys() {
         let name = archive.members[n].name;
-        if signed.contains(&name.to_ascii_lowercase()) {
+        // A signature that changes is as wrong as one of a file that changes.
+        if signed_file(name).is_some() || signed.contains(&name.to_ascii_lowercase()) {
             let name = String::from_utf8_lossy(name);
             return Err(unsupported(format!(
                 "{name}: store reference in a signed file"

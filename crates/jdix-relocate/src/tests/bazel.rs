@@ -610,7 +610,17 @@ fn a_signature_of_a_file_that_changes_is_refused() {
         // Of a file that stays.
         let file = with(&format!("tools/BUILD.{kind}"), "x");
         Installed::new(&file).relocate().unwrap();
+        // The signature itself has a store path.
+        let error = refused(kind, &with(&format!("tools/BUILD.{kind}"), &script()));
+        assert!(error.contains("signed file"), "{error}");
+        // The key changes with any other file.
+        let error = refused(kind, &with(&format!("install_base_key.{kind}"), "x"));
+        assert!(error.contains("install_base_key is signed"), "{error}");
     }
+    let digest = HEXLOWER.encode(&Sha256::digest(KEY));
+    let error = refused("key", &with("list", &digest));
+    assert!(error.contains("install_base_key"), "{error}");
+    assert!(error.contains("checksum"), "{error}");
     for kind in [
         "PGP SIGNATURE",
         "PGP SIGNED MESSAGE",
