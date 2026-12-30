@@ -546,6 +546,40 @@ fn a_kill_leaves_a_whole_package_and_the_next_refresh_cleans_up() -> Result {
     Ok(())
 }
 
+/// Otherwise the old package would stay, and nothing would find it again.
+#[test]
+fn a_record_that_cannot_be_read_stops_the_cleanup() -> Result {
+    let (_dir, parent) = private_parent()?;
+    let package = Package::installed(&parent)?;
+    package.make_old()?;
+    assert!(package.stopped_at("exchanged")?);
+
+    // A failure that says nothing about whose record it is.
+    let unreadable = parent.join(".mise-pkg-install-loop");
+    symlink(&unreadable, &unreadable)?;
+    for _ in 0..2 {
+        assert!(matches!(package.refresh(), Err(RefreshError::Local(_))));
+        rustix::fs::getxattr(package.prefix(), "user.mise-pkg.stage", &mut [0u8; 64][..])?;
+    }
+    fs::remove_file(unreadable)?;
+
+    // Other installations that have only begun, and what is no staging record.
+    let [masked, empty, file, odd] =
+        ["1", "2", "3", "4"].map(|name| parent.join(format!(".mise-pkg-install-{name}")));
+    fs::DirBuilder::new().mode(0o000).create(&masked)?;
+    fs::create_dir(&empty)?;
+    fs::write(&file, "")?;
+    fs::create_dir(&odd)?;
+    fs::write(odd.join("record"), "")?;
+    assert!(matches!(package.refresh()?, Refreshed::Same(_)));
+    for directory in [&masked, &empty] {
+        fs::remove_dir(directory)?;
+    }
+    fs::remove_file(file)?;
+    fs::remove_dir_all(odd)?;
+    package.check_no_leftovers()
+}
+
 /// Prefixes with one byte share one name for their stages.
 #[test]
 fn a_leftover_does_not_take_the_stage_of_another_prefix() -> Result {

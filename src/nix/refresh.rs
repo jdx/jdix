@@ -81,8 +81,10 @@ impl From<io::Error> for RefreshError {
 /// a directory of the old one open, or works in it, no longer finds files there.
 ///
 /// [RefreshError::Unsupported] says that this can't be done in place: the file system can't
-/// swap directories, relocation refuses the package now, or a directory in `prefix` would
-/// get another name or go away. Every package that jdix before 1.5 (transform version 26)
+/// swap directories, relocation refuses the package now, or the folder of a package of the
+/// closure, directly in `prefix`, would get another name or go away. Programs that were
+/// compiled against the package have those paths. Names further down, such as those of
+/// ConTeXt's cache folders, are a difference like any other and get corrected. Every package that jdix before 1.5 (transform version 26)
 /// relocated has other names. Install such a package anew.
 ///
 /// Needs the space of a second copy meanwhile, where files can't be shared. Hold exclusive
@@ -127,8 +129,8 @@ pub fn refresh(
     Ok(refreshed)
 }
 
-/// Refuse if a folder in `prefix` would get another name or go away, as programs can have
-/// its path.
+/// Refuse if something directly in `prefix`, where each package of the closure has a folder,
+/// would get another name or go away, as programs can have its path.
 fn check_folders(prefix: &Path, objects: &[Object]) -> io::Result<()> {
     let unsupported = |reason: String| Err(io::Error::new(io::ErrorKind::Unsupported, reason));
     let copied = CopiedNames::new(prefix, &closure(objects))?;

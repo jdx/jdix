@@ -135,9 +135,12 @@ pub(super) fn recover_exchange(current: &File, prefix: &Path) -> io::Result<()> 
             continue;
         }
         let marker = entry.path();
-        // Others can be at work in this directory, and end meanwhile.
-        let Ok(target) = fs::read_link(marker.join("record")) else {
-            continue;
+        // Others can be at work in this directory, and end meanwhile. Without the tag nothing
+        // finds the record again, so any other failure to read one has to stop this.
+        let target = match fs::read_link(marker.join("record")) {
+            Ok(target) => target,
+            Err(e) if not_a_record(e.kind()) => continue,
+            Err(e) => return Err(e),
         };
         let Some(leaf) = target
             .to_str()
@@ -153,6 +156,17 @@ pub(super) fn recover_exchange(current: &File, prefix: &Path) -> io::Result<()> 
     }
     rustix::fs::fremovexattr(current, STAGE_TAG)?;
     Ok(())
+}
+
+/// Whether reading the record of a staging directory fails so because there is none: no
+/// such file, something else than a directory or a link, or a directory that got no
+/// permissions yet, see [remove_masked_empty]. Those with a record are readable.
+fn not_a_record(kind: io::ErrorKind) -> bool {
+    use io::ErrorKind::{InvalidInput, NotADirectory, NotFound, PermissionDenied};
+    matches!(
+        kind,
+        NotFound | NotADirectory | InvalidInput | PermissionDenied
+    )
 }
 
 /// Remove the old package at `tree`, and then the record of the exchange in `marker`.
@@ -202,15 +216,17 @@ const STAGE_TAG: &str = "user.mise-pkg.stage";
 
 /// The nonce of a directory that is a stage, or was one until just now.
 fn stage_nonce(dir: &File) -> io::Result<Option<[u8; 16]>> {
-    use rustix::io::Errno;
+    use rustix::{buffer::spare_capacity, io::Errno};
     #[cfg(target_os = "macos")]
     const MISSING: Errno = Errno::NOATTR;
     #[cfg(not(target_os = "macos"))]
     const MISSING: Errno = Errno::NODATA;
-    let mut nonce = [0u8; 16];
-    match rustix::fs::fgetxattr(dir, STAGE_TAG, &mut nonce[..]) {
-        Ok(16) => Ok(Some(nonce)),
-        Ok(_) => Err(invalid("invalid staging nonce")),
+    let mut nonce = Vec::with_capacity(16);
+    match rustix::fs::fgetxattr(dir, STAGE_TAG, spare_capacity(&mut nonce)) {
+        Ok(_) => match nonce.try_into() {
+            Ok(nonce) => Ok(Some(nonce)),
+            Err(_) => Err(invalid("invalid staging nonce")),
+        },
         Err(MISSING) => Ok(None),
         Err(e) => Err(e.into()),
     }

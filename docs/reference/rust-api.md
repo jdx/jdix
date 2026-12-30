@@ -66,7 +66,7 @@ For zero-relocation installs into an opted-in single-user `/nix/store`, call `jd
 A later version of jdix can relocate some packages differently, which its `Report::transform_version` shows. `jdix_lib::nix::refresh` relocates an installed package again beside the old copy, compares the two, and returns `Refreshed::Same` or `Refreshed::Replaced`. Save the text of the signed narinfos when you install, as it needs them and never uses the network.
 
 - The old and the new directory are swapped in one step (`RENAME_EXCHANGE` on Linux, `RENAME_SWAP` on macOS). The path stays the same, and programs that run go on.
-- On an error the installed package is as it was. `RefreshError::MissingOriginal` and `MissingNarinfo` say that something isn't there, `Original` that a hash or signature is wrong, and `Unsupported` that this package can't be corrected in place. That includes every package that jdix before 1.5 installed, as its folders have other names.
+- On an error the installed package is as it was. `RefreshError::MissingOriginal` and `MissingNarinfo` say that something isn't there, `Original` that a hash or signature is wrong, and `Unsupported` that this package can't be corrected in place. That includes every package that jdix before 1.5 installed, as the folders of its packages, directly in the prefix, have other names. Names further down, such as those of cache folders, are corrected.
 - If the process is killed, the next call for the same prefix removes what is left.
 
 ### Deriving a cache metadata key
