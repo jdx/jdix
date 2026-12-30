@@ -118,6 +118,15 @@ pub(super) fn same_dir(a: &Metadata, b: &Metadata) -> bool {
 // Check both trees before handing any cache data to the store. In addition
 // to symlinks, reject aliases of a reserved directory through a bind mount.
 pub(super) fn validate_paths(store: &Path, prefix: &Path) -> io::Result<File> {
+    validate_with(store, prefix, false)
+}
+
+// [validate_paths] for a prefix that has a package, which must not be empty.
+pub(super) fn validate_installed(store: &Path, prefix: &Path) -> io::Result<File> {
+    validate_with(store, prefix, true)
+}
+
+fn validate_with(store: &Path, prefix: &Path, installed: bool) -> io::Result<File> {
     if prefix.iter().chain(store.iter()).any(|component| {
         let name = component.as_encoded_bytes();
         name.starts_with(b"@") || name.to_ascii_lowercase().starts_with(b".mise-pkg-install-")
@@ -145,8 +154,10 @@ pub(super) fn validate_paths(store: &Path, prefix: &Path) -> io::Result<File> {
     }
     let reserved = prefix.symlink_metadata()?;
     check_private(&reserved)?;
-    if prefix.read_dir()?.next().transpose()?.is_some() {
-        return Err(invalid("expected an empty installation prefix"));
+    match (prefix.read_dir()?.next().transpose()?, installed) {
+        (Some(_), false) => return Err(invalid("expected an empty installation prefix")),
+        (None, true) => return Err(invalid("expected an installed package")),
+        _ => {}
     }
     let existing = match store.symlink_metadata() {
         Ok(meta) => {

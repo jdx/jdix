@@ -504,15 +504,42 @@ pub fn relocate_linked(
 ) -> io::Result<Report> {
     let paths = paths::Paths::new(prefix, closure)?;
     check_targets(output, prefix)?;
-    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
-    let mut state = tree::CopyState::default();
-    #[cfg(target_os = "linux")]
-    {
-        state.linkable = Some(linkable.iter().map(|path| (*path).to_owned()).collect());
-    }
-    #[cfg(not(target_os = "linux"))]
-    let _ = linkable;
+    let state = linking(linkable);
     walk_store_with(extracted, output, prefix, &paths, closure, state)
+}
+
+/// Like [relocate_linked], for a `prefix` that has a package already, which the caller
+/// compares with `output` or replaces by it. The one difference is that `prefix` need not
+/// be empty. Nothing in it is read or changed, and `output` must be another directory,
+/// which must be empty. With nothing in `linkable`, every file is copied as by [relocate].
+pub fn relocate_beside(
+    extracted: &Path,
+    output: &Path,
+    prefix: &Path,
+    closure: &[StoreObject],
+    linkable: &[&str],
+) -> io::Result<Report> {
+    let paths = paths::Paths::new(prefix, closure)?;
+    tree::check_private(output)?;
+    tree::check_prefix(prefix)?;
+    if output.starts_with(prefix) || prefix.starts_with(output) {
+        return Err(invalid("expected an output beside the relocation prefix"));
+    }
+    let state = linking(linkable);
+    walk_store_with(extracted, output, prefix, &paths, closure, state)
+}
+
+/// A copy that can hard-link the files of the objects `linkable`, on Linux.
+#[cfg(target_os = "linux")]
+fn linking(linkable: &[&str]) -> tree::CopyState {
+    let mut state = tree::CopyState::default();
+    state.linkable = Some(linkable.iter().map(|path| (*path).to_owned()).collect());
+    state
+}
+
+#[cfg(not(target_os = "linux"))]
+fn linking(_linkable: &[&str]) -> tree::CopyState {
+    tree::CopyState::default()
 }
 
 /// The names that a copy of [relocate] or [relocate_linked] has, for a caller that compares
@@ -524,6 +551,16 @@ impl CopiedNames {
     /// For a copy of `closure` at `prefix`.
     pub fn new(prefix: &Path, closure: &[StoreObject]) -> io::Result<Self> {
         paths::Paths::new(prefix, closure).map(Self)
+    }
+
+    /// The path of the copy of each object in the prefix.
+    pub fn objects(&self) -> impl Iterator<Item = &Path> {
+        self.0.by_source.values().map(PathBuf::as_path)
+    }
+
+    /// The path of the copy of `store_path` in the prefix.
+    pub fn object(&self, store_path: &str) -> Option<&Path> {
+        self.0.by_source.get(store_path).map(PathBuf::as_path)
     }
 
     /// What the copy changes in the extracted `directory`, which is `depth` levels below

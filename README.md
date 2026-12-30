@@ -109,6 +109,8 @@ let key = jdix_lib::narinfo_path(path).unwrap();
 assert_eq!(key, "m3y7hqmy20nd1ps6qy8410a326255bf0.narinfo");
 ```
 
+After an update of jdix, `jdix_lib::nix::refresh` finds out whether the new version would relocate an installed package differently, and only then replaces it. It works offline from the originals in the store and the saved narinfos, verifies both again, and swaps the two directories with one system call, so the prefix always has a whole package at the same path. If an original is missing or damaged, or the file system can't swap directories, the installed package stays as it is.
+
 ### Opt-in `/nix/store`
 
 Rootless relocation is the default. A user who wants zero-relocation performance can opt into a single-user `/nix/store` managed without a daemon:

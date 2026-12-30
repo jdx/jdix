@@ -19,7 +19,7 @@ All `jdix-*` crates share one version, so upgrade them together.
 
 | Crate | Docs | Purpose |
 |---|---|---|
-| `jdix-lib` | [docs.rs](https://docs.rs/jdix-lib) | High-level package installation API (`nix::install`, `nix::install_in_system_store`, `group::lock`, `group::install`, `narinfo_path`) |
+| `jdix-lib` | [docs.rs](https://docs.rs/jdix-lib) | High-level package installation API (`nix::install`, `nix::refresh`, `nix::install_in_system_store`, `group::lock`, `group::install`, `narinfo_path`) |
 | `jdix-flake` | [docs.rs](https://docs.rs/jdix-flake) | Flake orchestration (`develop`, `build`, `run`, `shell`, trust policy hooks) used by `jdix` and `mise` |
 | `jdix-nix-eval` | [docs.rs](https://docs.rs/jdix-nix-eval) | Standalone lazy Nix language evaluator, flake lock-graph resolver, and derivation serializer |
 | `jdix-nix-build` | [docs.rs](https://docs.rs/jdix-nix-build) | Sandboxed derivation planner and executor (Bubblewrap on Linux, Seatbelt on macOS) |
@@ -60,6 +60,14 @@ fn install_jq(cache: &Path, store: &Path, prefix: &Path) -> Result<(), InstallEr
 - **Keep `Report` local:** Never serialize relocated prefix paths from `Report` into portable lockfiles.
 
 For zero-relocation installs into an opted-in single-user `/nix/store`, call `jdix_lib::nix::install_in_system_store` instead. On Linux, `jdix_lib::nix::gc::Registry::enable_links` opts a store into hard-linking unchanged read-only files where reflinks are unavailable — enable it **only** when your host manages every prefix that can link into the store, publishes prefixes read-only, and removes them whole with their links (making a hard-linked file writable would mutate the shared store inode).
+
+### Correcting an installed package
+
+A later version of jdix can relocate some packages differently, which its `Report::transform_version` shows. `jdix_lib::nix::refresh` relocates an installed package again beside the old copy, compares the two, and returns `Refreshed::Same` or `Refreshed::Replaced`. Save the text of the signed narinfos when you install, as it needs them and never uses the network.
+
+- The old and the new directory are swapped in one step (`RENAME_EXCHANGE` on Linux, `RENAME_SWAP` on macOS). The path stays the same, and programs that run go on.
+- On an error the installed package is as it was. `RefreshError::MissingOriginal` and `MissingNarinfo` say that something isn't there, `Original` that a hash or signature is wrong, and `Unsupported` that this package can't be corrected in place. That includes every package that jdix before 1.5 installed, as its folders have other names.
+- If the process is killed, the next call for the same prefix removes what is left.
 
 ### Deriving a cache metadata key
 

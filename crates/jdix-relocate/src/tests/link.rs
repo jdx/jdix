@@ -3,7 +3,7 @@
 //! them. Reuse checks accept a link only to the file's own input.
 use super::existing::check_reuse;
 use super::{StoreObject, fs, input, private, store::pyc};
-use crate::{relocate, relocate_linked, verify_relocated};
+use crate::{relocate, relocate_beside, relocate_linked, verify_relocated};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
 fn objects() -> [StoreObject; 2] {
@@ -194,4 +194,32 @@ fn timestamp_based_python_caches_never_fit_a_changed_source() {
         }
         check_reuse(to, verify_relocated(root, to, &objects), &report);
     }
+}
+
+#[test]
+fn a_copy_beside_a_package_is_the_same_and_leaves_it_alone() {
+    let objects = objects();
+    let sources = private();
+    let tree = input(sources.path(), &objects[0]);
+    fs::create_dir(&tree).unwrap();
+    write(&tree.join("self"), objects[1].store_path.as_bytes(), 0o444);
+    write(&input(sources.path(), &objects[1]), b"file object", 0o444);
+    let (prefix, stage) = (private(), private());
+    let report = relocate(sources.path(), prefix.path(), prefix.path(), &objects).unwrap();
+
+    let beside = |output: &std::path::Path| {
+        relocate_beside(sources.path(), output, prefix.path(), &objects, &[])
+    };
+    assert_eq!(beside(stage.path()).unwrap(), report);
+    report.verify_at(prefix.path()).unwrap();
+    for object in &report.objects {
+        let copy = stage.path().join(object.path.file_name().unwrap());
+        assert_eq!(crate::tree::digest(&copy, 0).unwrap(), object.tree_sha256);
+    }
+    // The output has to be empty and somewhere else, and others still refuse this prefix.
+    assert!(beside(stage.path()).is_err());
+    assert!(beside(prefix.path()).is_err());
+    let empty = private();
+    assert!(relocate(sources.path(), empty.path(), prefix.path(), &objects).is_err());
+    report.verify_at(prefix.path()).unwrap();
 }
