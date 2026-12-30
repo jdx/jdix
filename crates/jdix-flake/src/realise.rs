@@ -1488,6 +1488,37 @@ fn damaged_object(store: &Path, err: &BuildError) -> Option<Damaged> {
     })
 }
 
+/// Whether the object at the store path `path` is no longer in the shared `store`.
+fn is_gone(store: &Path, path: &str) -> bool {
+    path.strip_prefix("/nix/store/").is_some_and(|name| {
+        let found = store.join(name).symlink_metadata();
+        found.is_err_and(|err| err.kind() == io::ErrorKind::NotFound)
+    })
+}
+
+/// The object that a replay needs from the shared `store`, if it is no longer there.
+fn gone_object(store: &Path, err: &BuildError) -> Option<String> {
+    match err {
+        BuildError::Cache(jdix_store::Error::Store { path, .. }) if is_gone(store, path) => {
+            Some(path.clone())
+        }
+        _ => None,
+    }
+}
+
+/// `err` of building `logical` offline, if all it needed was to be relocated from what was
+/// downloaded before, but `gone` is no longer in the shared `store`. Alone, `err` is about
+/// a build that nobody asked for.
+fn needs_download(err: Error, logical: &str, gone: &str, store: &Path) -> Error {
+    Error::msg(format!(
+        "{} has to be relocated again, but {gone}, which jdix downloaded for it, is no longer \
+         in {}. jdix can't download it offline: run this once without --offline\n\
+         It can't be built here instead: {err}",
+        short_name(logical),
+        store.display()
+    ))
+}
+
 /// Receipts for one identity, under an exclusive lock on the runtime
 /// directory. Open one per process at a time: a second open waits for the
 /// first. Use [Self::read_for] and [Self::publish_for] for other records.
@@ -2280,6 +2311,7 @@ impl Session {
         let mut substituted = None;
         let mut fresh = false;
         let mut damaged = None;
+        let mut gone = None;
         // A replay records this version's relocation in the receipt, which
         // the publish below keeps.
         if let Some(mut saved) = saved {
@@ -2303,6 +2335,7 @@ impl Session {
                     task.fail();
                     self.report.debug(&format!("replaying {logical}: {err}"));
                     damaged = damaged_object(&runtime.store, &err);
+                    gone = gone_object(&runtime.store, &err);
                     dir = Prefix::new(&self.root)?;
                     prefix = dir.path();
                 }
@@ -2383,15 +2416,27 @@ impl Session {
             self.auto_gc(fresh && matches!(purpose, Purpose::Build(_)));
             return Ok(Realised { path });
         }
+        let store = runtime.store.clone();
         drop(runtime);
+        let offline = self.settings.offline || self.backend().offline();
+        let explained = |err, gone: Option<&str>| match gone {
+            // A cache on this machine can have sent it since.
+            Some(gone) if offline && is_gone(&store, gone) => {
+                needs_download(err, &logical, gone, &store)
+            }
+            _ => err,
+        };
         // Fixed-output derivations are fetched by pinned hash rather than built locally.
         if self.no_build && !fixed {
-            return Err(Error::msg(format!(
+            let err = Error::msg(format!(
                 "refusing to build '{}' locally (--no-build, --dry-run or max-jobs = 0) and no binary cache substituted it",
                 closure.drv_path
-            )));
+            ));
+            return Err(explained(err, gone.as_deref()));
         }
-        let built = (inputs.get(self)).and_then(|inputs| self.build_locally(wanted, inputs, dir));
+        let built = (inputs.get(self))
+            .and_then(|inputs| self.build_locally(wanted, inputs, dir, &mut gone))
+            .map_err(|err| explained(err, gone.as_deref()));
         let (path, built) = match built {
             Err(err) if fixed => {
                 match self.substitute_after_all(closure, purpose, &logical, again, refused) {
@@ -2829,12 +2874,14 @@ impl Session {
         Ok(relocated)
     }
 
-    /// Returns whether it had to build, too.
+    /// Returns whether it had to build, too. `gone` becomes an object that a finished build
+    /// can't be restored without, if one is no longer in the shared store.
     fn build_locally(
         &self,
         wanted: Wanted<'_>,
         inputs: &FetchedSources,
         mut dir: Prefix,
+        gone: &mut Option<String>,
     ) -> Result<(PathBuf, bool)> {
         let Wanted {
             flake,
@@ -2853,6 +2900,11 @@ impl Session {
             Err(Unrestored::Stop(err)) => return Err(err),
             Err(Unrestored::Stale(err)) => {
                 self.report.debug(&format!("restoring {logical}: {err}"));
+                // Not from `err`: once a new build has failed, that is about its receipt.
+                let saved = runtime.usable::<Local>(&*self.report);
+                let shared = saved.ok().flatten().and_then(|saved| saved.shared);
+                let mut objects = shared.into_iter().flat_map(|shared| shared.objects);
+                *gone = objects.find(|path| is_gone(&runtime.store, path));
             }
         }
         let work = self.root.join("local").join(&key);
