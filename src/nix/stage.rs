@@ -181,11 +181,16 @@ fn finish_exchange(
     // The record has the name for the old directory. [recover_stage] looks for that of the
     // one at the prefix, also when only the directory of the record is left. If the name
     // is taken, [recover_exchange] still finds the record while there is one.
-    let renamed = marker_path(marker.parent().unwrap_or(Path::new("/")), &meta);
+    let parent = marker
+        .parent()
+        .ok_or_else(|| invalid("missing installation parent"))?;
+    let renamed = marker_path(parent, &meta);
     let marker = match marker != renamed && move_exclusive(marker, &renamed).is_ok() {
         true => &renamed,
         false => marker,
     };
+    // The swap must not be lost to a power cut that the removal survives.
+    File::open(parent)?.sync_all()?;
     #[cfg(test)]
     tests::stop_at("renamed");
     let parked = marker.join("empty");
@@ -408,8 +413,6 @@ impl Stage {
         if !same_dir(&lock.metadata()?, &self.tree.symlink_metadata()?) {
             return Err(invalid("staging directory changed during the refresh"));
         }
-        // Before the step, as an error after it must not hide that it took place.
-        let parent = File::open(prefix.parent().unwrap_or(prefix))?;
         #[cfg(test)]
         tests::stop_at("staged");
         exchange(&self.tree, prefix).map_err(|e| match e.kind() {
@@ -422,19 +425,18 @@ impl Stage {
             ),
             _ => e,
         })?;
-        // The stage is the package now. What fails from here on is left for a later refresh.
+        // The stage is the package now. An error from here on must not hide that, and what
+        // it leaves is for a later refresh.
         let Some(lock) = self.lock.take() else {
             return Ok(());
         };
-        let _ = self.remove_old(lock.file(), old, &parent);
+        let _ = self.remove_old(lock.file(), old);
         Ok(())
     }
 
-    fn remove_old(&self, new: &File, old: &File, parent: &File) -> io::Result<()> {
+    fn remove_old(&self, new: &File, old: &File) -> io::Result<()> {
         #[cfg(test)]
         tests::stop_at("exchanged");
-        // The swap must not be lost to a power cut that the removal survives.
-        parent.sync_all()?;
         finish_exchange(&self.marker, &self.tree, new, Some(old))?;
         #[cfg(test)]
         tests::stop_at("removed");

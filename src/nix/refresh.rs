@@ -84,8 +84,9 @@ impl From<io::Error> for RefreshError {
 /// swap directories, relocation refuses the package now, or the folder of a package of the
 /// closure, directly in `prefix`, would get another name or go away. Programs that were
 /// compiled against the package have those paths. Names further down, such as those of
-/// ConTeXt's cache folders, are a difference like any other and get corrected. Every package that jdix before 1.5 (transform version 26)
-/// relocated has other names. Install such a package anew.
+/// ConTeXt's cache folders, are a difference like any other and get corrected. Every
+/// package that jdix before 1.5 (transform version 26) relocated has other names. Install
+/// such a package anew.
 ///
 /// Needs the space of a second copy meanwhile, where files can't be shared. Hold exclusive
 /// access to `prefix` against other installations and removals, and don't call this while
