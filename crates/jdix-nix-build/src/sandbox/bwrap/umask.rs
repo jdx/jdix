@@ -9,6 +9,7 @@ use super::shell;
 use nix::sched::{CloneFlags, unshare};
 use rustix::{fs::Mode, process::umask};
 use std::io;
+use std::os::unix::process::CommandExt;
 use std::process::{Child, Command};
 use std::sync::mpsc::{Sender, channel};
 
@@ -23,7 +24,12 @@ pub(crate) struct Started {
 /// Start the `command` of a build. If the host has a [shell], that is part of
 /// the command and sets the umask. Otherwise a thread does, unless a seccomp
 /// filter refuses it: then the build keeps the caller's umask.
+///
+/// The build gets a process group of its own, as on macOS. Otherwise Ctrl-C in the
+/// terminal also ends Bubblewrap, which can look like a failed build before the
+/// caller has even seen the signal.
 pub(crate) fn start_build(mut command: Command) -> io::Result<Started> {
+    command.process_group(0);
     if shell().is_some() {
         let child = command.spawn()?;
         return Ok(Started {
@@ -178,6 +184,27 @@ mod tests {
             });
             test.join().unwrap();
         });
+    }
+
+    /// So Ctrl-C reaches only the caller, which then ends the build.
+    #[test]
+    fn a_build_is_not_in_the_process_group_of_its_caller() {
+        if crate::check_sandbox().is_err() || !shell_runs_in_fixtures() {
+            return;
+        }
+        for shells in [true, false] {
+            if !shells {
+                hide_shells();
+            }
+            let root = tempfile::tempdir().unwrap();
+            let plan = plan(root.path(), "echo started; exec sleep 60");
+            let mut started = start_build(command(&plan, root.path())).unwrap();
+            let build = rustix::process::Pid::from_child(&started.child);
+            let group = rustix::process::getpgid(Some(build));
+            started.child.kill().unwrap();
+            started.child.wait().unwrap();
+            assert_eq!(group, Ok(build), "with a shell: {shells}");
+        }
     }
 
     #[test]
