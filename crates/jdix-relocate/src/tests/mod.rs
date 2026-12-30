@@ -46,6 +46,7 @@ mod ocaml_archive;
 mod openssl_shim;
 mod phar;
 mod pool;
+mod purity;
 mod pycache;
 mod qcow2;
 mod racket;
