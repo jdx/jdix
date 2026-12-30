@@ -273,13 +273,23 @@ fn a_name_without_its_end_in_the_code_is_not_completed() {
         code(b"\xc6\x40\x30", "h"),
         // Not one of these instructions.
         code(b"\x90\x90", "ch-2.7.6"),
-        // Cut off.
-        [&[0; 247], MOVABS, b"ch-2.7."].concat(),
     ];
     for code in cases {
         let (new, [_, patch, ..]) = relocated_with(&code, "", &PATCH.as_bytes()[..48]).unwrap();
         assert!(!new.starts_with(b"/nix/store/"));
         assert_ne!(new, patch.as_bytes()[..48], "{code:x?}");
+    }
+    // The last byte of the instruction is behind the segment, and in it.
+    let data = ["6".to_owned(), "\0".repeat(15), PATCH[..48].to_owned()].concat();
+    for (more, found) in [(0, false), (1, true)] {
+        let mut file = program(&[], "", data.as_bytes());
+        let end = file.len() - data.len();
+        file[end - 9..end].copy_from_slice(&[MOVABS, b"ch-2.7."].concat());
+        file[96..104].copy_from_slice(&(end as u64 + more).to_le_bytes());
+        let paths = Paths::new(Path::new("/home/user/.p"), &objects()).unwrap();
+        let (_, local) = paths.object(PATCH).unwrap();
+        binary::rewrite(&mut file, &paths, &mut Report::default()).unwrap();
+        assert_eq!(file.ends_with(&local[..48]), found, "{more}");
     }
     // The bytes are data, or code for another processor.
     let data = [&PATCH.as_bytes()[..48], &code(MOVABS, "ch-2.7.6")].concat();
