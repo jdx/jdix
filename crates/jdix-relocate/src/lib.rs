@@ -9,6 +9,7 @@ mod fhs;
 mod fingerprint;
 mod paths;
 mod pool;
+mod purity;
 mod restore;
 mod shared;
 mod shell;

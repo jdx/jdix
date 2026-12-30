@@ -211,6 +211,8 @@ pub(crate) struct Paths {
     store: Option<PathBuf>,
     /// Normal components in the canonical directory of `store`, when known.
     physical_store_depth: Option<usize>,
+    /// See [Self::before_store].
+    before_store: Option<String>,
     /// The prefix when dangling references may be rewritten, and the ones
     /// rewritten so far.
     dangling: Option<Dangling>,
@@ -418,6 +420,7 @@ impl Paths {
             whole,
             store: None,
             physical_store_depth: None,
+            before_store: None,
             dangling: Some(Dangling {
                 prefix: root.to_vec(),
                 found: Mutex::default(),
@@ -466,6 +469,7 @@ impl Paths {
             whole: self.whole,
             store: self.store.clone(),
             physical_store_depth: self.physical_store_depth,
+            before_store: self.before_store.clone(),
             dangling: self.dangling.as_ref().map(|dangling| Dangling {
                 prefix: dangling.prefix.clone(),
                 found: Mutex::default(),
@@ -496,6 +500,7 @@ impl Paths {
             whole: self.whole,
             store: self.store.clone(),
             physical_store_depth: self.physical_store_depth,
+            before_store: self.before_store.clone(),
             dangling: self.dangling.as_ref().map(|dangling| Dangling {
                 prefix: dangling.prefix.clone(),
                 found: Mutex::default(),
@@ -611,6 +616,14 @@ impl Paths {
                     .filter(|c| matches!(c, Component::Normal(_)))
                     .count()
             });
+        let before_store = physical
+            .and_then(|physical| physical.to_str()?.strip_suffix(prefix.to_str()?))
+            .filter(|before| before.starts_with('/'))
+            .filter(|before| {
+                // Goes into a script.
+                (before.bytes()).all(|b| b.is_ascii_alphanumeric() || b"/._-".contains(&b))
+            })
+            .map(str::to_owned);
         let by_source = sources(prefix, closure)?
             .into_keys()
             .map(|path| (path.clone(), prefix.join(&path[STORE.len()..])))
@@ -621,6 +634,7 @@ impl Paths {
             whole: true,
             store: Some(prefix.to_owned()),
             physical_store_depth,
+            before_store,
             dangling: None,
         })
     }
@@ -629,6 +643,12 @@ impl Paths {
     /// keeps every byte offset and length.
     pub fn renames_store(&self) -> bool {
         self.store.is_some()
+    }
+
+    /// What the canonical path of the directory of [Self::store_at] has before the one
+    /// that files embed: `/private` for `/tmp/abcde` on macOS.
+    pub fn before_store(&self) -> Option<&str> {
+        self.before_store.as_deref()
     }
 
     /// The local path of a complete, validated `/nix/store/<hash>-<name>`.

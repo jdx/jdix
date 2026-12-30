@@ -140,7 +140,7 @@ pub(crate) fn is_program(head: &[u8]) -> bool {
 /// What a rewrite did to a file.
 #[derive(Clone, Default)]
 pub(crate) struct Rewritten {
-    changed: bool,
+    pub(crate) changed: bool,
     /// The file is a changed Mach-O image, to be signed before publication.
     pub(crate) sign: bool,
     /// The file is a shell script with renamed words, to be written with the

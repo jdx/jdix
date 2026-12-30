@@ -1273,11 +1273,16 @@ fn rewrite_whole(
             return Ok(binary::Rewritten::changed(true));
         }
     }
-    binary::rewrite_file(data, paths, report, || {
+    let mut rewritten = binary::rewrite_file(data, paths, report, || {
         cache_source(input, depth, paths)?
             .map(|py| read_file(&py, input_limit()))
             .transpose()
-    })
+    })?;
+    if crate::purity::accept_canonical(input, data, depth, paths) && !rewritten.changed {
+        report.text_files_changed += 1;
+        rewritten.changed = true;
+    }
+    Ok(rewritten)
 }
 
 /// The index of the lazy-load database of R at `input`, from the `.rdx` file
