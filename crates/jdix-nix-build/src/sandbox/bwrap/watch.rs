@@ -374,7 +374,10 @@ mod tests {
         let log = fs::File::create(root.join("log")).unwrap();
         command.stdout(log.try_clone().unwrap()).stderr(log);
         // Vendoring waits for its release here, which never comes.
-        let _ = command.spawn().unwrap().wait();
+        let _ = match kind {
+            "build" => super::super::start_build(command).unwrap().child.wait(),
+            _ => command.spawn().unwrap().wait(),
+        };
         drop(held);
     }
 

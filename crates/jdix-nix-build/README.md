@@ -463,6 +463,8 @@ cargo test -p jdix-nix-build --lib host_sandbox -- --ignored --nocapture
 
 Installing from a binary cache never starts a sandbox: substituted packages and tools, cached flake outputs, and cached flake apps run without `--sandbox` need no user namespaces and no Bubblewrap. Local builds, development shells and sandboxed apps (`LocalPackage::sandboxed_app`) run in Bubblewrap, which needs an unprivileged user namespace. mise-pkg always runs `/usr/bin/bwrap`, or [on NixOS](#bubblewrap-on-nixos) the one of the system, never a `bwrap` found on `PATH`. A setuid Bubblewrap does not help, since every sandbox asks for a user namespace explicitly.
 
+A build's sandbox has a process group of its own, so Ctrl-C in a terminal reaches only the process that started the build. The sandbox ends with that process. A host that handles the signal and goes on must end the sandbox itself, for example by killing Bubblewrap's process.
+
 ### Bubblewrap on NixOS
 
 NixOS has no programs in `/usr/bin` and `/bin` but `env` and `sh`. Add Bubblewrap to the system and run `nixos-rebuild switch`:
