@@ -1,7 +1,7 @@
 //! Disk images in QCOW2 format, made as its specification describes them.
 
 use super::jq;
-use crate::binary::qcow2::is_plain;
+use crate::binary::qcow2::check;
 
 /// The smallest cluster.
 const CLUSTER: usize = 512;
@@ -13,6 +13,10 @@ const REFCOUNTS: usize = 2;
 const BLOCK: usize = 3;
 const L2: usize = 4;
 const DATA: usize = 6;
+
+fn is_plain(image: &[u8]) -> bool {
+    check(image).is_ok()
+}
 
 fn put(image: &mut [u8], at: usize, bytes: &[u8]) {
     image[at..at + bytes.len()].copy_from_slice(bytes);
@@ -276,5 +280,64 @@ fn a_disk_image_with_anything_unclear_is_refused() {
     let image = empty();
     for len in 0..image.len() {
         assert!(!is_plain(&image[..len]), "{len}");
+    }
+}
+
+/// Anything could be in it otherwise.
+#[test]
+fn a_table_with_names_of_features_has_nothing_else() {
+    let with = |entry: &[u8]| {
+        let mut image = base(3, L2, L2);
+        word(&mut image, 104, 0x6803_f857);
+        word(&mut image, 108, 48 * 2);
+        put(&mut image, 112, b"\0\x01corrupt bit");
+        put(&mut image, 112 + 48, entry);
+        check(&image)
+    };
+    let long = [&b"\x02\x3f"[..], &[b'~'; 46]].concat();
+    for fine in [&b"\x01\0lazy refcounts"[..], &long, b""] {
+        assert_eq!(with(fine), Ok(()));
+    }
+    for wrong in [
+        &b"\x03\0type"[..],
+        b"\0\x40bit",
+        b"\0\0\x1f\x8b\x08",
+        b"\0\0two\0names",
+        b"\0\0line\n",
+        "\0\0\u{e9}".as_bytes(),
+    ] {
+        let why = with(wrong).unwrap_err();
+        assert!(why.contains("names of features"), "{why}");
+    }
+    let mut image = base(3, L2, L2);
+    word(&mut image, 104, 0x6803_f857);
+    word(&mut image, 108, 47);
+    assert!(!is_plain(&image));
+}
+
+#[test]
+fn the_error_says_what_is_in_a_disk_image() {
+    type Change = fn(&mut Vec<u8>);
+    let kinds: [(&str, Change); 9] = [
+        ("a store path", |i| {
+            put(i, DATA * CLUSTER, jq()[0].store_path.as_bytes());
+        }),
+        ("an unknown version", |i| word(i, 4, 4)),
+        ("a backing file", |i| long(i, 8, 400)),
+        ("encryption", |i| word(i, 32, 2)),
+        ("snapshots", |i| word(i, 60, 1)),
+        ("features that aren't supported", |i| long(i, 72, 4)),
+        ("a compressed cluster", |i| {
+            long(i, L2 * CLUSTER + 8 * 63, offset(DATA) | 1 << 62);
+        }),
+        ("a compressed file or an archive", |i| {
+            put(i, DATA * CLUSTER, b"\x1f\x8b\x08");
+        }),
+        ("wrong reference counts", |i| i[BLOCK * CLUSTER + 1] = 2),
+    ];
+    for (why, change) in kinds {
+        let mut image = full(3, [b"one", b"two", b"three", b"four"]);
+        change(&mut image);
+        assert_eq!(check(&image), Err(why));
     }
 }

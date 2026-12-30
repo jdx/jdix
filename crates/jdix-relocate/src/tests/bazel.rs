@@ -3,11 +3,12 @@
 
 use super::zipapp::{Member, Zip, member};
 use super::{Temp, input, jq, private, qcow2, relocate, support};
+use crate::binary::digests::Digests;
 use crate::{Report, StoreObject, binary, paths::Paths, tree, verify_relocated};
-use data_encoding::{BASE64, HEXLOWER, HEXUPPER};
+use data_encoding::{BASE64, BASE64URL, HEXLOWER, HEXUPPER};
 use md5::{Digest, Md5};
 use sha1::Sha1;
-use sha2::{Sha256, Sha512};
+use sha2::{Sha256, Sha384, Sha512};
 use std::fs;
 use std::io::{ErrorKind, Result};
 use std::os::unix::fs::PermissionsExt;
@@ -519,19 +520,34 @@ fn a_path_that_ends_in_an_instruction_of_bazel_is_rewritten() {
     assert!(memchr::memmem::find(&new, b"/nix/store").is_none());
 }
 
-/// A digest or a signature of a file that changes would be wrong then.
+/// A digest of a file that changes would be wrong then.
 #[test]
 fn a_checksum_of_a_file_that_changes_is_refused() {
     let script = script();
+    let base64 = |digest: &[u8]| {
+        let url = BASE64URL.encode(digest);
+        [BASE64.encode(digest), url.replace('=', ""), url]
+    };
+    let [sha256, sha256_short, _] = base64(&Sha256::digest(&script));
+    let [sha384, ..] = base64(&Sha384::digest(&script));
+    let [sha512, sha512_short, sha512_url] = base64(&Sha512::digest(&script));
     let digests = [
         HEXLOWER.encode(&Md5::digest(&script)),
         HEXLOWER.encode(&Sha1::digest(&script)),
         HEXUPPER.encode(&Sha256::digest(&script)),
+        HEXLOWER.encode(&Sha384::digest(&script)),
         format!("sha512/{}", HEXLOWER.encode(&Sha512::digest(&script))),
         BASE64.encode(&Md5::digest(&script)),
         BASE64.encode(&Sha1::digest(&script)),
-        format!("sha256-{}", BASE64.encode(&Sha256::digest(&script))),
-        format!("sha512-{}", BASE64.encode(&Sha512::digest(&script))),
+        format!("sha256-{sha256}"),
+        format!("sha256/{sha256}"),
+        format!("sha384-{sha384}"),
+        format!("sha512-{sha512}"),
+        sha512_url,
+        // Behind the length of a string in a class file.
+        format!("+{sha256_short}"),
+        format!("X{sha512}"),
+        format!("V{sha512_short}"),
     ];
     for digest in digests {
         let lock = || member("lock.json", format!("{{\"tool\": \"{digest}\"}}"), true);
@@ -548,17 +564,90 @@ fn a_checksum_of_a_file_that_changes_is_refused() {
         let mut zip = program(self::server());
         zip.members.insert(
             1,
-            member("lock.json", digest.replace(['1', 'a', 'A'], "b"), true),
+            member("lock.json", digest.chars().rev().collect::<String>(), true),
         );
         Installed::new(&zip.build()).relocate().unwrap();
     }
-    for kind in ["asc", "minisig", "p7s", "sig", "sign"] {
+}
+
+#[test]
+fn a_checksum_in_a_header_or_an_inner_archive_is_refused() {
+    let digest = HEXLOWER.encode(&Sha256::digest(script()));
+    let name = format!("cas/{digest}");
+    let mut named = program(server());
+    named.members.insert(1, member(&name, "x", true));
+    let mut comment = program(server());
+    comment.comment = digest.clone().into_bytes();
+    let mut extra = program(server());
+    let len = u16::try_from(digest.len()).unwrap().to_le_bytes();
+    extra.members[1].extra = [b"xx", &len[..], digest.as_bytes()].concat();
+    // Compressed, in a stored and in a compressed archive.
+    let list = || archive(vec![member("list", digest.clone(), true)]).build();
+    let [stored, deflated] = [false, true].map(|deflated| {
         let mut zip = program(server());
-        let name = format!("tools/setup.sh.{kind}");
-        zip.members.insert(1, member(&name, "x", true));
-        let error = refused(kind, &zip.build());
-        assert!(error.contains("signed"), "{error}");
+        zip.members.insert(1, member("lists.zip", list(), deflated));
+        zip
+    });
+    for zip in [named, comment, extra, stored, deflated] {
+        let error = refused("digest", &zip.build());
+        assert!(error.contains("setup.sh"), "{error}");
+        assert!(error.contains("checksum"), "{error}");
     }
+}
+
+#[test]
+fn a_signature_of_a_file_that_changes_is_refused() {
+    let with = |name: &str, contents: &str| {
+        let mut zip = program(server());
+        zip.members.insert(1, member(name, contents, true));
+        zip.build()
+    };
+    let kinds = "asc ASC minisig p7s sig Sig sign sigstore sigstore.json";
+    for kind in kinds.split(' ') {
+        let error = refused(kind, &with(&format!("tools/setup.sh.{kind}"), "x"));
+        assert!(error.contains("setup.sh"), "{error}");
+        assert!(error.contains("signed file"), "{error}");
+        // Of a file that stays.
+        let file = with(&format!("tools/BUILD.{kind}"), "x");
+        Installed::new(&file).relocate().unwrap();
+    }
+    for kind in [
+        "PGP SIGNATURE",
+        "PGP SIGNED MESSAGE",
+        "SSH SIGNATURE",
+        "PKCS7",
+        "PKCS #7 SIGNED DATA",
+        "CMS",
+    ] {
+        let block = format!("-----BEGIN {kind}-----\nx\n-----END {kind}-----\n");
+        let error = refused(kind, &with("a", &format!("{}{block}", script())));
+        assert!(error.contains("signed text"), "{error}");
+        Installed::new(&with("a", &block)).relocate().unwrap();
+    }
+}
+
+/// Room for more would take much memory.
+#[test]
+fn only_so_many_files_can_change() {
+    let mut digests = Digests::default();
+    assert!((0..1 << 16).all(|n: u32| digests.change("a", &n.to_le_bytes())));
+    assert!(!digests.change("b", b"b"));
+    let text = |n: u32| HEXUPPER.encode(&Sha384::digest(n.to_le_bytes()));
+    let search = digests.search();
+    assert_eq!(search.find(text(1 << 15).as_bytes()), Some("a"));
+    assert_eq!(search.find(text(1 << 16).as_bytes()), None);
+}
+
+#[test]
+fn the_error_for_a_disk_image_says_why() {
+    let mut zip = program(server());
+    let image = qcow2::with(jq()[0].store_path.as_bytes());
+    zip.members.insert(1, member("a.zip", disk(image), false));
+    let error = refused("disk image", &zip.build());
+    assert!(
+        error.contains("snapshots.img: QCOW2 disk image in Bazel's archive has a store path"),
+        "{error}"
+    );
 }
 
 /// The rewrite is only for programs that would be refused.

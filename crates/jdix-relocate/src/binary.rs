@@ -8,7 +8,7 @@ mod boot;
 mod certificates;
 mod constants;
 mod dart;
-mod digests;
+pub(crate) mod digests;
 mod fat;
 pub(crate) mod fontconfig;
 mod gaps;

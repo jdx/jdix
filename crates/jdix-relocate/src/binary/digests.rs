@@ -2,61 +2,102 @@
 //! list of checksums. A file that has one there can't change, as the digest
 //! would be wrong then.
 //!
-//! These are MD5, SHA-1, SHA-256 and SHA-512, in hexadecimal digits or in
-//! base64. A digest as bytes, or of another kind, isn't found.
+//! These are MD5, SHA-1, SHA-256, SHA-384 and SHA-512, in hexadecimal digits or
+//! in either alphabet of base64. A digest as bytes, or of another kind, isn't
+//! found.
 
-use data_encoding::{BASE64_NOPAD, HEXLOWER};
+use data_encoding::{BASE64_NOPAD, BASE64URL_NOPAD, HEXLOWER};
 use md5::Md5;
 use sha1::Sha1;
-use sha2::{Digest, Sha256, Sha512};
-use std::collections::HashSet;
+use sha2::{Digest, Sha256, Sha384, Sha512};
+use std::collections::HashMap;
 
-/// How long they are as text, without padding.
-const HEX: [usize; 4] = [32, 40, 64, 128];
-const BASE64: [usize; 4] = [22, 27, 43, 86];
+/// How much of a digest's text to look for. Other text doesn't have it by
+/// chance, and a digest that was shortened to this would be wrong, too.
+const START: usize = 16;
+/// Sets the bit that differs between `A` and `a`, and leaves digits as they are.
+const LOWER: u128 = u128::from_ne_bytes([0x20; START]);
+/// No program has as many files that change. More would take much memory.
+const MOST: usize = 1 << 16;
 
+/// The digests of the old contents of files that change.
 #[derive(Default)]
-pub(super) struct Digests {
-    /// What is as long as one.
-    words: HashSet<Box<[u8]>>,
-    /// The files that change, with the digests of their old contents.
-    changed: Vec<(String, Vec<String>)>,
+pub(crate) struct Digests {
+    files: Vec<String>,
+    /// The starts of their texts, with the file.
+    starts: HashMap<u128, usize>,
 }
 
 impl Digests {
-    /// Note what could be a digest in `contents`.
-    pub(super) fn read(&mut self, contents: &[u8]) {
-        let is_word = |byte: &u8| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/');
-        for word in contents.split(|byte| !is_word(byte)) {
-            // A digest in hexadecimal digits can also be a part of a path.
-            for part in word.split(|byte| matches!(byte, b'+' | b'/')) {
-                if HEX.contains(&part.len()) && part.iter().all(u8::is_ascii_hexdigit) {
-                    self.words.insert(part.to_ascii_lowercase().into());
-                }
-            }
-            if BASE64.contains(&word.len()) {
-                self.words.insert(word.into());
-            }
+    /// Note that the file `name` with the old `contents` changes. Returns
+    /// whether there is room for it.
+    pub(crate) fn change(&mut self, name: &str, contents: &[u8]) -> bool {
+        if self.files.len() == MOST {
+            return false;
         }
-    }
-
-    /// Note that the file `name` with the old `contents` changes.
-    pub(super) fn change(&mut self, name: &str, contents: &[u8]) {
         let digests = [
             Md5::digest(contents).to_vec(),
             Sha1::digest(contents).to_vec(),
             Sha256::digest(contents).to_vec(),
+            Sha384::digest(contents).to_vec(),
             Sha512::digest(contents).to_vec(),
         ];
-        let texts = |digest: &Vec<u8>| [HEXLOWER.encode(digest), BASE64_NOPAD.encode(digest)];
-        let digests = digests.iter().flat_map(texts).collect();
-        self.changed.push((name.into(), digests));
+        for digest in &digests {
+            for encoding in [HEXLOWER, BASE64_NOPAD, BASE64URL_NOPAD] {
+                let text = encoding.encode(digest);
+                let start = text.as_bytes().first_chunk().expect("a longer digest");
+                self.starts
+                    .insert(u128::from_le_bytes(*start), self.files.len());
+            }
+        }
+        self.files.push(name.into());
+        true
     }
 
-    /// A file that changes and has its digest anywhere.
-    pub(super) fn stale(&self) -> Option<&str> {
-        let is_known = |digest: &String| self.words.contains(digest.as_bytes());
-        let (name, _) = (self.changed.iter()).find(|(_, digests)| digests.iter().any(is_known))?;
-        Some(name)
+    pub(crate) fn search(&self) -> Search<'_> {
+        let bits = (self.starts.len() * 16).next_power_of_two().max(1 << 16);
+        let mut search = Search {
+            digests: self,
+            filter: vec![0; bits / 64],
+            shift: 64 - bits.ilog2(),
+        };
+        for &start in self.starts.keys() {
+            let (at, bit) = search.slot(start);
+            search.filter[at] |= bit;
+        }
+        search
+    }
+}
+
+/// Finds all starts at once, in one pass over the bytes.
+pub(crate) struct Search<'a> {
+    digests: &'a Digests,
+    /// A bit for the hash of the first half of each start. Most places in a
+    /// file are ruled out by it.
+    filter: Vec<u64>,
+    shift: u32,
+}
+
+impl<'a> Search<'a> {
+    fn slot(&self, start: u128) -> (usize, u64) {
+        let hash = (start as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> self.shift;
+        ((hash / 64) as usize, 1 << (hash % 64))
+    }
+
+    /// A file that changes and has its digest in `bytes`.
+    pub(crate) fn find(&self, bytes: &[u8]) -> Option<&'a str> {
+        for window in bytes.windows(START) {
+            let text = u128::from_le_bytes(*window.first_chunk()?);
+            // Base64 as it is, and hexadecimal digits in lower case.
+            for text in [text, text | LOWER] {
+                let (at, bit) = self.slot(text);
+                if self.filter[at] & bit != 0
+                    && let Some(&file) = self.digests.starts.get(&text)
+                {
+                    return Some(&self.digests.files[file]);
+                }
+            }
+        }
+        None
     }
 }

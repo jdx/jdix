@@ -19,16 +19,21 @@
 //! have the right contents, however they are compressed.
 
 use super::zipapp::{self, Archive, Member};
-use super::{digests::Digests, qcow2};
+use super::{
+    digests::{Digests, Search},
+    qcow2,
+};
 use crate::tree::input_limit;
 use crate::{Report, paths, paths::Paths, unsupported};
 use flate2::{Compression, Crc, Decompress, FlushDecompress, Status, write::DeflateEncoder};
 use memchr::memmem;
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io::{self, Write};
 
+/// The start of a file that is an archive.
+const ARCHIVE: &[u8] = b"PK\x03\x04";
 const KEY: &[u8] = b"install_base_key";
 /// The key is an MD5 digest as text.
 const KEY_LEN: usize = 32;
@@ -88,7 +93,6 @@ pub(crate) fn rewrite(
         left: input_limit(),
         digests: Digests::default(),
     };
-    seen.digests.read(&bytes[..archive.range.start]);
     let mut digest = Sha256::new();
     let mut changes = members(
         bytes,
@@ -101,7 +105,12 @@ pub(crate) fn rewrite(
             digest.update(Sha256::digest(contents));
         },
     )?;
-    if let Some(name) = seen.digests.stale() {
+    let search = seen.digests.search();
+    let found = match changes.is_empty() {
+        true => None,
+        false => (search.find(bytes)).or_else(|| digest_inside(&archive, &search)),
+    };
+    if let Some(name) = found {
         return Err(unsupported(format!(
             "{name}: store reference in a file whose checksum is in Bazel's program"
         )));
@@ -208,6 +217,26 @@ fn inflate(member: &Member<'_>) -> Option<Vec<u8>> {
     whole.then_some(contents)
 }
 
+/// A file that changes and has its digest in a compressed member of `archive`
+/// or of an archive in it. All else can be found without unpacking.
+fn digest_inside<'a>(archive: &Archive<'_>, search: &Search<'a>) -> Option<&'a str> {
+    archive.members.iter().find_map(|member| {
+        let contents = match member.deflated {
+            true => Cow::Owned(inflate(member)?),
+            false => Cow::Borrowed(member.data),
+        };
+        let found = match member.deflated {
+            true => search.find(&contents),
+            false => None,
+        };
+        // [members] has read it, and how deep they are in each other.
+        found.or_else(|| match contents.starts_with(ARCHIVE) {
+            true => digest_inside(&Archive::find(&contents)?, search),
+            false => None,
+        })
+    })
+}
+
 /// What was read so far of the program and all archives in it.
 struct Seen {
     /// How much more may be unpacked.
@@ -282,7 +311,11 @@ fn members(
         let new = rewrite_member(&contents, paths, seen, depth).map_err(named)?;
         each(member.name, new.as_deref().unwrap_or(&contents));
         if let Some(new) = new {
-            seen.digests.change(&name, &contents);
+            if !seen.digests.change(&name, &contents) {
+                return Err(unsupported(
+                    "too many files with a store reference in Bazel's archive",
+                ));
+            }
             changes.insert(n, new);
         }
     }
@@ -292,13 +325,12 @@ fn members(
     if signed && !changes.is_empty() {
         return Err(unsupported("store reference in a signed JAR file"));
     }
+    let signed: HashSet<_> = (archive.members.iter())
+        .filter_map(|member| signed_file(member.name))
+        .collect();
     for &n in changes.keys() {
         let name = archive.members[n].name;
-        let signature = |member: &Member<'_>| {
-            let kind = member.name.strip_prefix(name);
-            kind.is_some_and(|kind| SIGNATURES.contains(&kind))
-        };
-        if archive.members.iter().any(signature) {
+        if signed.contains(&name.to_ascii_lowercase()) {
             let name = String::from_utf8_lossy(name);
             return Err(unsupported(format!(
                 "{name}: store reference in a signed file"
@@ -309,7 +341,32 @@ fn members(
 }
 
 /// What the name of a file with a signature adds to that of the signed file.
-const SIGNATURES: [&[u8]; 5] = [b".asc", b".minisig", b".p7s", b".sig", b".sign"];
+const SIGNATURES: [&[u8]; 7] = [
+    b".asc",
+    b".minisig",
+    b".p7s",
+    b".sig",
+    b".sign",
+    b".sigstore",
+    b".sigstore.json",
+];
+
+/// The file that `name` has a signature of by its name, both in lower case.
+fn signed_file(name: &[u8]) -> Option<Vec<u8>> {
+    let name = name.to_ascii_lowercase();
+    let signed = SIGNATURES.iter().find_map(|kind| name.strip_suffix(*kind));
+    signed.map(<[u8]>::to_vec)
+}
+
+/// The starts of signatures in a text: of OpenPGP, of OpenSSH, and of CMS under
+/// its three names.
+const SIGNATURE_BLOCKS: [&[u8]; 5] = [
+    b"-----BEGIN PGP SIGN",
+    b"-----BEGIN SSH SIGNATURE",
+    b"-----BEGIN PKCS7",
+    b"-----BEGIN PKCS #7",
+    b"-----BEGIN CMS",
+];
 
 /// Whether a member of a JAR file has digests of others, as the JAR File
 /// Specification describes them.
@@ -335,13 +392,12 @@ fn rewrite_member(
     seen: &mut Seen,
     depth: usize,
 ) -> io::Result<Option<Vec<u8>>> {
-    if contents.starts_with(b"PK\x03\x04") {
+    if contents.starts_with(ARCHIVE) {
         return rewrite_archive(contents, paths, seen, depth);
     }
     if zipapp::has_wide_reference(contents) {
         return Err(unsupported("store reference in UTF-16 in Bazel's archive"));
     }
-    seen.digests.read(contents);
     let reference = paths::next_reference(contents, 0).is_some();
     if contents.starts_with(b"!<arch>\n") {
         // Its members are in it as they are.
@@ -351,11 +407,12 @@ fn rewrite_member(
         };
     }
     // The header of a disk image looks like one of LZMA.
-    let hidden = match contents.starts_with(qcow2::MAGIC) {
-        true => !qcow2::is_plain(contents),
-        false => zipapp::is_packed(contents),
-    };
-    if hidden || zipapp::has_archive(contents) {
+    let is_disk = contents.starts_with(qcow2::MAGIC);
+    if is_disk {
+        qcow2::check(contents)
+            .map_err(|why| unsupported(format!("QCOW2 disk image in Bazel's archive has {why}")))?;
+    }
+    if !is_disk && zipapp::is_packed(contents) || zipapp::has_archive(contents) {
         return Err(unsupported("compressed file in Bazel's archive"));
     }
     if !reference {
@@ -374,6 +431,9 @@ fn rewrite_member(
     } else if contents.starts_with(&CLASS) {
         rewrite_class(&mut contents, paths)?;
     } else if is_text(&contents) {
+        if (SIGNATURE_BLOCKS.iter()).any(|start| memmem::find(&contents, start).is_some()) {
+            return Err(unsupported("store reference in a signed text"));
+        }
         // No line gets longer, so none exceeds the kernel's limit for the
         // line that names a script's interpreter.
         paths.rewrite(&mut contents)?;
@@ -423,11 +483,10 @@ fn rewrite_archive(
 }
 
 /// Whether `contents` are a text: UTF-8, without control characters other than
-/// tabs and ends of lines, and without a signature of itself.
+/// tabs and ends of lines.
 fn is_text(contents: &[u8]) -> bool {
     std::str::from_utf8(contents).is_ok_and(|text| {
         !text.contains(|c: char| c.is_control() && !matches!(c, '\t' | '\n' | '\r'))
-            && !text.contains("-----BEGIN PGP SIGN")
     })
 }
 
