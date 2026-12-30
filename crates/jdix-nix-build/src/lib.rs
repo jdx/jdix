@@ -240,7 +240,7 @@ impl BuildError {
     }
 
     /// Whether the setup of a development shell may have started before this error of a
-    /// capture with [DevShellPlan::capture_env] or another `capture_env_*` method: it failed,
+    /// capture with [DevShellPlan::capture_env_reused] or another `capture_env*` method: it failed,
     /// or left something that can't be captured. Another capture of the same shell would then
     /// most likely fail the same way. Any other error is from before, except for a rare one
     /// of the system while setup runs ([SandboxError::Launch] on Linux), so a capture with the
@@ -248,7 +248,7 @@ impl BuildError {
     /// `environment_trusted`, aren't covered.
     ///
     /// Too many or too long arguments for the sandbox count as started where they are a
-    /// [SandboxError::Command], as with [DevShellPlan::capture_env] and on macOS.
+    /// [SandboxError::Command]: with `DevShellPlan::capture_env` on Linux, and on macOS.
     /// Setup that Bubblewrap or `sandbox-exec` couldn't start inside of the sandbox counts as
     /// started, as it looks the same.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
