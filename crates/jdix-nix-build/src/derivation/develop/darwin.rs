@@ -102,6 +102,14 @@ impl DevShellPlan {
         scratch: &Path,
     ) -> Result<super::DevShellEnv, BuildError> {
         private_dir(inputs)?;
+        private_dir(scratch)?;
+        // Before anything is written, as launch_relocated does for one directory.
+        self.check_outside_inputs(inputs)?;
+        for dir in self.shared_dir(shared)?.into_iter().chain([inputs]) {
+            if dir.starts_with(scratch) || scratch.starts_with(dir) {
+                return Err(Invalid("scratch overlaps the relocated inputs".into()));
+            }
+        }
         check_sandbox()?;
         let own = super::reuse::reused_inputs_beside(self, shared, inputs)?;
         let placed = self.placed(shared, &own, store)?;

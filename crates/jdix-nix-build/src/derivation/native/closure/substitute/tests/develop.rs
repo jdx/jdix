@@ -528,12 +528,14 @@ fn a_capture_finds_its_inputs_in_two_directories() {
     .unwrap();
     let plan = DevShellPlan::new(&fixture.closure, &objects).unwrap();
     // Names in the shared directory need a short path.
-    let temp = tempfile::Builder::new()
-        .prefix("s")
-        .rand_bytes(5)
-        .tempdir_in("/private/tmp")
-        .unwrap();
-    fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let temp = TempDir::from(
+        tempfile::Builder::new()
+            .prefix("s")
+            .rand_bytes(5)
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir_in("/private/tmp")
+            .unwrap(),
+    );
     let root = temp.path().to_owned();
     let private = |name: &str| {
         let dir = root.join(name);
@@ -555,6 +557,20 @@ fn a_capture_finds_its_inputs_in_two_directories() {
     }
     assert!(shared.check(&state, false).unwrap().is_empty());
     let inputs = private("i");
+    // The directory for the build is apart from both, and the inputs from the originals.
+    let original = plan.inputs().next().unwrap().path.clone();
+    for (inputs, scratch) in [
+        (&inputs, &inputs),
+        (&inputs, &share),
+        (&original, &fixture.prefix),
+    ] {
+        assert!(matches!(
+            plan.capture_env_beside(&shared, inputs, &root, scratch),
+            Err(BuildError::Invalid(_))
+        ));
+        assert_eq!(share.read_dir().unwrap().count(), shared.objects().count());
+    }
+    assert_eq!(inputs.read_dir().unwrap().count(), 0);
     let capture = || plan.capture_env_beside(&shared, &inputs, &root, &fixture.prefix);
     let env = capture().unwrap();
     assert_eq!(env.variables["STORE"], root.to_str().unwrap());

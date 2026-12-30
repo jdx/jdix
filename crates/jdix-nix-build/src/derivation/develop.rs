@@ -178,6 +178,19 @@ struct Checked {
     bindings: BTreeMap<Input, String>,
 }
 
+/// The sandbox's build directory is private and every value naming it is dropped, so
+/// inputs there would lose their variables.
+#[cfg(target_os = "linux")]
+fn not_in_build(dir: &Path) -> Result<(), BuildError> {
+    if dir.starts_with("/build") {
+        return Err(Invalid(format!(
+            "relocated inputs cannot be under /build: {}",
+            dir.display()
+        )));
+    }
+    Ok(())
+}
+
 impl DevShellPlan {
     /// Maximum number of non-root files, directories and links combined
     /// in a development snapshot. Hosts can check this before staging inputs.
@@ -904,6 +917,10 @@ impl DevShellPlan {
     /// `store` is a canonical directory that holds both. The environment has it as
     /// `NIX_STORE`, since nixpkgs' linker wrapper lets a program find only the libraries below
     /// that. Setup sees nothing else there.
+    ///
+    /// Each input is a mount of its own. With more than Bubblewrap takes, this is an
+    /// [std::io::ErrorKind::Unsupported] error, before anything is written.
+    /// [Self::capture_env_reused] has no such limit.
     pub fn capture_env_beside(
         &self,
         shared: &jdix_relocate::SharedObjects,
@@ -911,6 +928,11 @@ impl DevShellPlan {
         store: &Path,
     ) -> Result<DevShellEnv, BuildError> {
         self.check_reused(inputs)?;
+        // Of the store, the inputs in it are what counts.
+        for dir in self.shared_dir(shared)?.into_iter().chain([store]) {
+            not_in_build(dir)?;
+        }
+        self.check_mounts()?;
         check_sandbox()?;
         let own = reuse::reused_inputs_beside(self, shared, inputs)?;
         let placed = self.placed(shared, &own, store)?;
@@ -948,23 +970,9 @@ impl DevShellPlan {
     }
 
     fn check_reused(&self, inputs: &Path) -> Result<(), BuildError> {
-        // The sandbox's build directory is private and every value naming
-        // it is dropped, so inputs there would lose their variables.
-        if inputs.starts_with("/build") {
-            return Err(Invalid(format!(
-                "the reused inputs cannot be under /build: {}",
-                inputs.display()
-            )));
-        }
+        not_in_build(inputs)?;
         super::store::private_dir(inputs)?;
-        if (self.plan)
-            .closure
-            .values()
-            .any(|object| inputs.starts_with(&object.path) || object.path.starts_with(inputs))
-        {
-            return Err(Invalid("the reused inputs overlap a shell input".into()));
-        }
-        Ok(())
+        self.check_outside_inputs(inputs)
     }
 
     /// Capture the environment with each input where `placed` has it, by store path. The

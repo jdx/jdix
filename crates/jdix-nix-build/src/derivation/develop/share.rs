@@ -33,11 +33,43 @@ impl DevShellPlan {
     }
 
     /// As [Self::shared_objects], for a `dir` that projects with different binary caches use:
-    /// see [SharedObjects::by_closure]. For [Self::capture_env_beside].
+    /// see [SharedObjects::by_closure]. For [Self::capture_env_beside], and `Unsupported`
+    /// also for a shell with more inputs than that can show to setup, nearly 3,000 on Linux.
     pub fn shared_objects_by_closure(&self, dir: &Path) -> Result<SharedObjects, BuildError> {
+        #[cfg(target_os = "linux")]
+        self.check_mounts()?;
         let signed = |object: &&LocalObject| self.signed.contains(&object.store_path);
         let objects = with_signed_closure(self.inputs().filter(signed))?;
         Ok(SharedObjects::by_closure(dir, objects)?)
+    }
+
+    /// Whether every input can be a mount of its own.
+    #[cfg(target_os = "linux")]
+    pub(super) fn check_mounts(&self) -> std::io::Result<()> {
+        // NIX_STORE is one more variable.
+        let others = self.plan.env.len() + 1 + self.plan.build_files.len();
+        crate::sandbox::check_dev_options(self.inputs().count() + others)
+    }
+
+    /// Refuse `dir` for relocated inputs if it is in an original one or holds one.
+    pub(super) fn check_outside_inputs(&self, dir: &Path) -> Result<(), BuildError> {
+        if (self.inputs())
+            .any(|object| dir.starts_with(&object.path) || object.path.starts_with(dir))
+        {
+            let overlap = format!("{} overlaps a shell input", dir.display());
+            return Err(BuildError::Invalid(overlap));
+        }
+        Ok(())
+    }
+
+    /// The directory of `shared`, unless it overlaps an original input.
+    pub(super) fn shared_dir<'a>(
+        &self,
+        shared: &'a SharedObjects,
+    ) -> Result<Option<&'a Path>, BuildError> {
+        let dir = shared.objects().next().and_then(|(_, path)| path.parent());
+        dir.map_or(Ok(()), |dir| self.check_outside_inputs(dir))?;
+        Ok(dir)
     }
 
     /// As [Self::relocate_inputs], but only the inputs that are not in `shared`, from

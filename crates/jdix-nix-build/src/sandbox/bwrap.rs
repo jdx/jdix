@@ -571,6 +571,25 @@ fn check_arguments(count: usize, paths: usize) -> Result<(), BuildError> {
     Ok(())
 }
 
+/// Room for all options of [StorePlan::relocated_dev_command] that don't depend on the
+/// shell. Far fewer are in use.
+#[cfg(target_os = "linux")]
+const DEV_ARGUMENTS: usize = 500;
+
+/// Whether a shell can have `options` mounts, files and variables, with three arguments
+/// for each. `Unsupported` if not, for a caller that has a way with fewer mounts.
+#[cfg(target_os = "linux")]
+pub(crate) fn check_dev_options(options: usize) -> io::Result<()> {
+    if options * 3 + DEV_ARGUMENTS > MAX_ARGUMENTS {
+        let many = format!(
+            "a sandbox with {options} mounts, files and variables can take more than \
+             Bubblewrap's limit of {MAX_ARGUMENTS} arguments"
+        );
+        return Err(io::Error::new(io::ErrorKind::Unsupported, many));
+    }
+    Ok(())
+}
+
 /// How many operands a Bubblewrap option takes, from bwrap(1) in
 /// Bubblewrap 0.11, or None for an option it doesn't have.
 fn operands(option: &str) -> Option<usize> {
@@ -1569,6 +1588,8 @@ impl StorePlan {
             sandbox.arg("--setenv").arg(key).arg(value);
         }
         sandbox.arg("--").arg(builder).args(&self.args);
+        let options = inputs.len() + files.len() + env.len();
+        debug_assert!(count_arguments(&sandbox, more) + 100 <= options * 3 + DEV_ARGUMENTS);
         watched(launcher, sandbox, mappings, more, false)
     }
 

@@ -17,21 +17,61 @@
 // small copy syncs its own files and directories instead, once they are sealed.
 // Each file stays open from before its first write until then, so its sync reports
 // every error of its writes. A copy with a link doesn't: nothing syncs a
-// symbolic link alone.
+// symbolic link alone. The threads of the copy do these syncs, so that the
+// filesystem can put several into one journal commit. That takes about 0.1 ms for
+// each on an idle NVMe disk, so only a copy with few files does it.
 use jdix_core::ordered::{MOST_JOBS, MOST_THREADS, Ordered};
 use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 /// The most files and directories that a copy syncs one by one.
-const SMALL: usize = 256;
+const SMALL: usize = 64;
+/// The most files that small copies keep open in this process, all together. At most a
+/// quarter of what it may open, see [Places].
+const MOST_HELD: usize = 4 * SMALL;
 
 /// All that a small copy made so far.
 struct Small {
-    files: Vec<File>,
+    places: Places,
+    files: Vec<(File, Held)>,
     dirs: Vec<PathBuf>,
+}
+
+/// How many files small copies may keep open, all together.
+#[derive(Clone, Copy)]
+struct Places {
+    taken: &'static AtomicUsize,
     most: usize,
+}
+
+impl Places {
+    fn of_process() -> Self {
+        static TAKEN: AtomicUsize = AtomicUsize::new(0);
+        let files = rustix::process::getrlimit(rustix::process::Resource::Nofile).current;
+        let quarter = files.map_or(MOST_HELD, |n| usize::try_from(n / 4).unwrap_or(MOST_HELD));
+        Self {
+            taken: &TAKEN,
+            most: quarter.min(MOST_HELD),
+        }
+    }
+
+    fn take(self) -> Option<Held> {
+        // Dropping it frees the place again.
+        let held = Held(self.taken);
+        (self.taken.fetch_add(1, Ordering::Relaxed) < self.most).then_some(held)
+    }
+}
+
+/// The place of one open file, free again when dropped.
+struct Held(&'static AtomicUsize);
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 #[derive(Default)]
@@ -63,13 +103,13 @@ impl Writes {
         }
         self.threads = Some(threads(self.batched));
         if self.batched {
-            let files = rustix::process::getrlimit(rustix::process::Resource::Nofile).current;
-            // The rest of the process needs some too.
-            let most = files.map_or(SMALL, |n| usize::try_from(n / 4).unwrap_or(SMALL));
+            let places = Places::of_process();
+            #[cfg(test)]
+            let places = PLACES.get().unwrap_or(places);
             self.small = Some(Arc::new(Mutex::new(Some(Small {
+                places,
                 files: Vec::new(),
                 dirs: Vec::new(),
-                most: most.min(SMALL),
             }))));
         }
         #[cfg(test)]
@@ -125,8 +165,9 @@ impl Writes {
         self.wrote = true;
         if self.batched {
             self.small(|small| {
-                small.files.push(file);
-                true
+                let held = small.places.take();
+                let kept = held.map(|held| small.files.push((file, held)));
+                kept.is_some()
             });
             return Ok(());
         }
@@ -178,12 +219,11 @@ impl Writes {
     }
 
     /// Add to what a small copy made, unless the copy is no longer one: `add` says no,
-    /// or there is too much.
+    /// or there is too much. That also closes its files.
     fn small(&self, add: impl FnOnce(&mut Small) -> bool) {
         let Some(small) = &self.small else { return };
         let mut small = small.lock().unwrap_or_else(PoisonError::into_inner);
-        let keep =
-            |small: &mut Small| add(small) && small.files.len() + small.dirs.len() <= small.most;
+        let keep = |small: &mut Small| add(small) && small.files.len() + small.dirs.len() <= SMALL;
         if !small.as_mut().is_some_and(keep) {
             *small = None;
         }
@@ -205,16 +245,30 @@ impl Writes {
             if super::SKIP_SYNC.with(|skip| skip.get()) {
                 return Ok(());
             }
-            for file in small.files {
-                #[cfg(test)]
-                if let Some(hook) = &self.hook {
-                    hook(0, &file)?;
+            let mut threads = threads(false);
+            let mut sync = |sync: Box<dyn FnOnce() -> io::Result<()> + Send>| {
+                threads.run(0, MOST_JOBS, Box::new(|_| sync()))
+            };
+            // An error here only says that one before failed.
+            let _ = (|| {
+                for (file, held) in small.files {
+                    #[cfg(test)]
+                    let hook = self.hook.clone();
+                    sync(Box::new(move || {
+                        let _held = held;
+                        #[cfg(test)]
+                        if let Some(hook) = hook {
+                            hook(0, &file)?;
+                        }
+                        file.sync_all()
+                    }))?;
                 }
-                file.sync_all()?;
-            }
-            for path in small.dirs {
-                File::open(path)?.sync_all()?;
-            }
+                for path in small.dirs {
+                    sync(Box::new(move || File::open(path)?.sync_all()))?;
+                }
+                io::Result::Ok(())
+            })();
+            threads.finish().map_or(Ok(()), |(_, error)| Err(error))?;
             return dir.sync_all();
         }
         #[cfg(test)]
@@ -292,6 +346,7 @@ thread_local! {
     /// For the copies of this thread.
     pub(crate) static HOOK: std::cell::RefCell<Option<Hook>> = const { std::cell::RefCell::new(None) };
     pub(crate) static LIMIT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    static PLACES: std::cell::Cell<Option<Places>> = const { std::cell::Cell::new(None) };
     pub(crate) static SYNCS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(crate) static FORCE_BATCHED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
@@ -336,6 +391,12 @@ mod tests {
 
     #[test]
     fn one_sync_covers_every_file_of_a_large_copy() {
+        // Not those of the process, which other tests take and its limit decides.
+        static TAKEN: AtomicUsize = AtomicUsize::new(0);
+        PLACES.set(Some(Places {
+            taken: &TAKEN,
+            most: SMALL,
+        }));
         let dir = tempfile::tempdir().unwrap();
         let synced = Arc::new(Mutex::new(0));
         let count = Arc::clone(&synced);
@@ -369,7 +430,55 @@ mod tests {
             writes.finish().unwrap();
             assert_eq!((*synced.lock().unwrap(), SYNCS.get()), (own, all));
         }
+        assert_eq!(TAKEN.load(Ordering::Relaxed), 0);
+        PLACES.set(None);
         HOOK.set(None);
+        FORCE_BATCHED.set(None);
+    }
+
+    #[test]
+    fn small_copies_at_once_leave_files_for_the_rest_of_the_process() {
+        use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+        const CHILD: &str = "JDIX_TEST_HELD_CHILD";
+        // The limit, and how many files are held, are of a whole process.
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "--test-threads=1"])
+                .arg(std::thread::current().name().unwrap())
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let text = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && text.contains("1 passed"),
+                "{text}"
+            );
+            return;
+        }
+        let maximum = getrlimit(Resource::Nofile).maximum;
+        let current = Some(200);
+        setrlimit(Resource::Nofile, Rlimit { current, maximum }).unwrap();
+        FORCE_BATCHED.set(Some(true));
+        let dir = tempfile::tempdir().unwrap();
+        // 480 files, and only 50 places. Each copy would fit alone.
+        let copies: Vec<_> = (0..12)
+            .map(|_| {
+                let mut writes = Writes::default();
+                writes.begin(dir.path()).unwrap();
+                for _ in 0..40 {
+                    let file = tempfile::tempfile_in(dir.path()).unwrap();
+                    writes.sync(file).unwrap();
+                }
+                writes
+            })
+            .collect();
+        let taken = || Places::of_process().taken.load(Ordering::Relaxed);
+        assert_eq!(taken(), 40);
+        for writes in copies {
+            writes.finish().unwrap();
+        }
+        // Only the first got places. They are free again.
+        assert_eq!((SYNCS.get(), taken()), (11, 0));
         FORCE_BATCHED.set(None);
     }
 

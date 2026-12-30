@@ -1,5 +1,16 @@
 use super::*;
 
+/// A private directory with a path short enough for names in a shared directory.
+fn short_temp_dir() -> TempDir {
+    let temp = tempfile::Builder::new()
+        .prefix("s")
+        .rand_bytes(5)
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in("/tmp")
+        .unwrap();
+    TempDir::from(temp)
+}
+
 #[test]
 #[ignore = "requires Linux Bubblewrap, glibc Bash and MISE_PKG_TEST_STATIC_SH pointing to a trusted static BusyBox"]
 fn hooks_are_explicit_and_scoped_to_one_command() {
@@ -325,12 +336,7 @@ fn a_capture_finds_its_inputs_in_two_directories() {
     use std::os::unix::fs::DirBuilderExt;
 
     // Names in the shared directory need a short path.
-    let temp = tempfile::Builder::new()
-        .prefix("s")
-        .rand_bytes(5)
-        .tempdir_in("/tmp")
-        .unwrap();
-    fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let temp = short_temp_dir();
     let root = temp.path().canonicalize().unwrap();
     let (closure, objects) = fixture(&root);
     stage_bash(&objects[1]);
@@ -388,11 +394,87 @@ export PATH="$nativeBuildInputs/bin"
         plan.capture_env_beside(&shared, &inputs, &root),
         Err(BuildError::Io(_))
     ));
+    // Values that name the build directory of the sandbox are dropped.
+    assert!(matches!(
+        plan.capture_env_beside(&shared, &private("b"), Path::new("/build")),
+        Err(BuildError::Invalid(message)) if message.contains("/build")
+    ));
     // Both have to be below the directory that the environment names.
     assert!(matches!(
         plan.capture_env_beside(&shared, &private("n"), &share),
         Err(BuildError::Invalid(_))
     ));
+}
+
+#[test]
+#[ignore = "requires Linux Bubblewrap, glibc Bash and MISE_PKG_TEST_STATIC_SH pointing to a trusted static BusyBox"]
+fn a_capture_with_more_inputs_than_bubblewrap_takes_is_unsupported() {
+    use jdix_relocate::{SharedObject, SharedObjects, StoreObject};
+    use std::os::unix::fs::DirBuilderExt;
+
+    let temp = short_temp_dir();
+    let root = temp.path().canonicalize().unwrap();
+    let (closure, mut objects) = fixture(&root);
+    stage_bash(&objects[1]);
+    fs::write(objects[0].path.join("setup"), "").unwrap();
+    // The last number that fits is about 2,800.
+    for (count, fits) in [(2780, true), (2990, false)] {
+        objects.truncate(3);
+        for n in 0..count {
+            let store_path = format!("/nix/store/{n:0>32}-extra");
+            let path = root.join("x").join(n.to_string());
+            fs::create_dir_all(&path).unwrap();
+            objects[2].references.insert(store_path.clone());
+            objects.push(LocalObject {
+                store_path,
+                path,
+                nar_hash: objects[0].nar_hash.clone(),
+                references: Default::default(),
+            });
+        }
+        let plan = DevShellPlan::new(&closure, &objects).unwrap();
+        assert_eq!(plan.inputs().count(), count + 3);
+        let private = |name: String| {
+            let dir = root.join(name);
+            fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+            dir
+        };
+        let (share, stage) = (private(format!("s{count}")), private(format!("t{count}")));
+        let inputs = private(format!("i{count}"));
+        // Not the shell itself, which stays in `inputs`.
+        let signed = objects[3..].iter().map(|object| {
+            let source = StoreObject {
+                store_path: object.store_path.clone(),
+                nar_hash: object.nar_hash.clone(),
+            };
+            SharedObject::new(source, object.path.clone(), Default::default())
+        });
+        let shared = SharedObjects::by_closure(&share, signed.collect()).unwrap();
+        if fits {
+            let wanted = shared
+                .objects()
+                .map(|(o, _)| o.store_path.clone())
+                .collect();
+            shared.relocate(&wanted, &stage).unwrap();
+            for (_, path) in shared.objects() {
+                let staged = stage.join(path.file_name().unwrap());
+                jdix_core::sealed::rename_path_noreplace(&staged, path).unwrap();
+            }
+            plan.capture_env_beside(&shared, &inputs, &root).unwrap();
+            continue;
+        }
+        assert!(matches!(
+            plan.capture_env_beside(&shared, &inputs, &root),
+            Err(BuildError::Io(err)) if err.kind() == std::io::ErrorKind::Unsupported
+        ));
+        // Asking for the shared ones already says so.
+        assert!(matches!(
+            plan.shared_objects_by_closure(&share),
+            Err(BuildError::Io(err)) if err.to_string().contains("9000")
+        ));
+        assert_eq!(inputs.read_dir().unwrap().count(), 0);
+        plan.capture_env_reused(&inputs).unwrap();
+    }
 }
 
 #[test]

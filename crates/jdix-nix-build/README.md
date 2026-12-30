@@ -127,12 +127,6 @@ A path inside a store object exports the whole object. The structured form reads
 
 The hashes and sizes always describe the store object, as its signed metadata or its local build recorded it. Where a builder or shell setup sees relocated inputs, in macOS store-path builds and in `DevShellPlan::capture_env_reused`, `capture_env_beside` and `capture_env_relocated`, `path` and `references` name the relocated copies, whose own hash can differ. A macOS build's output names the store paths again, so a graph saved there, as by `closureInfo`, matches the store objects.
 
-### Inputs that several shells share
-
-`DevShellPlan::capture_env_beside` captures the environment of a shell whose inputs are in two directories. Those that a binary cache signed are in one that other shells use too, so a second shell with the same compiler doesn't write it again. The others are in a directory for this shell alone. `NIX_STORE` is a directory above both, because nixpkgs' linker wrapper gives a program a run path only for libraries below it.
-
-`DevShellPlan::shared_objects_by_closure` returns the first ones as `SharedObjects`. Their names and fingerprints cover everything an object depends on, so two shells whose caches signed different builds of a dependency don't share what uses it. The host adds the missing ones (`relocate`, a rename into place, `record`) and checks the rest (`check`) before each capture, and removes those that no shell uses. `capture_env_beside` checks only the directory for this shell.
-
 These are refused, and the error names the attribute:
 
 - in a variable, an odd number of words, or a file name other than a letter or underscore followed by letters, digits and `_.-`, up to 255 bytes. That rules out `.attrs.json`, `.attrs.sh` and the `passAsFile` files, whose names start with a dot;
@@ -143,6 +137,12 @@ These are refused, and the error names the attribute:
 - more than 256 graphs, 10,000 objects in one graph, or 64 MiB for all graphs of a build;
 - in a development shell, a structured graph named like something the shell sets or reads (`shellHook`, `HOME`, `env`, `stdenv`, `outputs`, `PATH` and the other reserved variables), or a graph file named like an output directory (`out`). On macOS, every graph given as a variable;
 - any graph in a pre-relocated build, whose store paths are not the original ones.
+
+### Inputs that several shells share
+
+`DevShellPlan::capture_env_beside` captures the environment of a shell whose inputs are in two directories. Those that a binary cache signed are in one that other shells use too, so a second shell with the same compiler doesn't write it again. The others are in a directory for this shell alone. `NIX_STORE` is a directory above both, because nixpkgs' linker wrapper gives a program a run path only for libraries below it.
+
+`DevShellPlan::shared_objects_by_closure` returns the first ones as `SharedObjects`. Their names and fingerprints cover everything an object depends on, so two shells whose caches signed different builds of a dependency don't share what uses it. The host adds the missing ones (`relocate`, a rename into place, `record`) and checks the rest (`check`) before each capture, and removes those that no shell uses. `capture_env_beside` checks only the directory for this shell. On Linux each input is a mount of its own, so setup sees no package of another shell. A shell with more inputs than Bubblewrap has room for, nearly 3,000, is `Unsupported` and needs `capture_env_reused`.
 
 ### Reference constraints
 

@@ -12,6 +12,10 @@ use std::process::Command;
 
 const HOOK: &str = "echo should-not-run; exit 42";
 
+#[path = "support/temp.rs"]
+mod temp;
+use temp::TempDir;
+
 fn fixture(dir: &Path) -> (FlakeClosure, Vec<LocalObject>) {
     let system = format!("{}-linux", std::env::consts::ARCH);
     let flake = r#"{
