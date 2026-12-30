@@ -105,6 +105,37 @@ struct Out {
     err: String,
 }
 
+/// Shell code that starts jdix as a shell with job control does for a typed command: it
+/// leads a process group of its own, which has the terminal. Arguments can follow.
+#[cfg(target_os = "linux")]
+fn typed_jdix() -> String {
+    format!("set -m; '{}'", env!("CARGO_BIN_EXE_jdix"))
+}
+
+/// Shells make that group in the parent and in the child, whichever comes first. If both
+/// do it at the same time, macOS can refuse with EPERM, "child setpgid (P to P): Operation
+/// not permitted". Then jdix is in no group of its own, and rightly doesn't ask. So only
+/// the child does it here.
+#[cfg(target_os = "macos")]
+fn typed_jdix() -> String {
+    const START: &str = r#"
+        $SIG{TTOU} = "IGNORE";
+        my $pid = fork // die "fork: $!";
+        if (!$pid) {
+            setpgid(0, 0) or die "setpgid: $!";
+            tcsetpgrp(0, $$) or die "tcsetpgrp: $!";
+            $SIG{TTOU} = "DEFAULT";
+            exec @ARGV or die "exec: $!";
+        }
+        waitpid($pid, 0) == $pid or die "waitpid: $!";
+        my $status = $?;
+        tcsetpgrp(0, getpgrp) or die "tcsetpgrp: $!";
+        exit($status & 127 ? 128 + ($status & 127) : $status >> 8);
+    "#;
+    let jdix = env!("CARGO_BIN_EXE_jdix");
+    format!("/usr/bin/perl -MPOSIX -e '{START}' '{jdix}'")
+}
+
 /// Run `args` in `place`, and answer a question with `answer`. None without a
 /// terminal here.
 fn run_in(fx: &Fixture, place: Place, args: &str, answer: Option<&str>) -> Option<Out> {
@@ -136,9 +167,11 @@ fn run_in(fx: &Fixture, place: Place, args: &str, answer: Option<&str>) -> Optio
         Terminal => format!(" > '{}'", file.display()),
         _ => String::new(),
     };
-    // Only with this, the shell gives each command a process group.
-    let jobs = if place == Script { "" } else { "set -m; " };
-    let line = format!("{jobs}'{jdix}' {args}{to}; echo code=$?");
+    let start = match place {
+        Script => format!("'{jdix}'"),
+        _ => typed_jdix(),
+    };
+    let line = format!("{start} {args}{to}; echo code=$?");
     let all = on_terminal(script, &line, QUESTION, answer, || {})?.replace('\r', "");
     let (err, code) = all.rsplit_once("code=").unwrap();
     let text = match place {
@@ -677,7 +710,10 @@ fn a_project_cannot_hide_an_agent() {
     let jdix = env!("CARGO_BIN_EXE_jdix");
     let mut script = fx.command("script");
     script.env("CLAUDECODE", "1");
-    let line = format!("set -m; eval \"$('{jdix}' env)\"; '{jdix}' dev -- /bin/echo started");
+    let line = format!(
+        "eval \"$('{jdix}' env)\"; {} dev -- /bin/echo started",
+        typed_jdix()
+    );
     if let Some(text) = on_terminal(script, &line, QUESTION, None, || {}) {
         assert!(!text.contains("\nstarted"), "{text}");
         assert_eq!(answer(&fx), None);
@@ -1166,7 +1202,7 @@ fn without_a_place_for_records_programs_still_run() {
             script.env_remove("HOME").env_remove("XDG_STATE_HOME");
             script
         },
-        &format!("set -m; '{}' env; echo code=$?", env!("CARGO_BIN_EXE_jdix")),
+        &format!("{} env; echo code=$?", typed_jdix()),
         QUESTION,
         None,
         || {},
