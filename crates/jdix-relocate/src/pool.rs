@@ -161,6 +161,7 @@ impl StorePool {
     fn alone<'a>(&self, object: &'a StoreObject) -> Alone<'a> {
         let name = &object.store_path[crate::paths::STORE.len()..];
         Alone {
+            closure: None,
             object,
             path: self.dir.join(name),
             held: self.held.as_ref().map(|held| held.join(name)),

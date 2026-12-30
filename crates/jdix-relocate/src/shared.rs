@@ -6,13 +6,14 @@
 use crate::fingerprint::{self, Alone};
 use crate::paths::{self, Paths};
 use crate::{
-    Closure, RefusedDifferent, Report, StoreObject, canonical_object, check_overlap, copy_some,
-    invalid,
+    Check, Closure, RefusedDifferent, Report, StoreObject, TRANSFORM_VERSION, canonical_object,
+    check_overlap, copy_some, invalid,
 };
 use crate::{tree, unsupported};
 use jdix_core::checks;
 use jdix_core::ordered::{self, Ordered};
 use jdix_core::progress::Task;
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -50,8 +51,55 @@ impl SharedObject {
 #[derive(Clone)]
 pub struct SharedObjects {
     dir: Arc<Path>,
-    objects: Arc<BTreeMap<String, SharedObject>>,
+    pub(crate) objects: Arc<BTreeMap<String, SharedObject>>,
     paths: Arc<Paths>,
+    /// The digest of the closure of each, if their names come from that.
+    keys: Option<Arc<BTreeMap<String, String>>>,
+}
+
+/// A digest of each object, its references and theirs, and of [TRANSFORM_VERSION], by store
+/// path: all that decides the bytes of its relocation in a directory.
+fn closure_keys(objects: &[SharedObject]) -> io::Result<BTreeMap<String, String>> {
+    let objects: BTreeMap<_, _> = (objects.iter())
+        .map(|shared| (&*shared.object.store_path, shared))
+        .collect();
+    let mut keys = BTreeMap::<String, String>::new();
+    // Those whose references are being visited.
+    let mut open = BTreeSet::new();
+    let mut pending: Vec<_> = objects.keys().copied().collect();
+    while let Some(&path) = pending.last() {
+        if keys.contains_key(path) {
+            pending.pop();
+            continue;
+        }
+        let shared =
+            (objects.get(path)).ok_or_else(|| invalid(format!("missing closure object {path}")))?;
+        let references = || shared.references.iter().filter(|other| *other != path);
+        let before = pending.len();
+        pending.extend(
+            references()
+                .map(|r| &**r)
+                .filter(|r| !keys.contains_key(*r)),
+        );
+        if pending.len() > before {
+            if !open.insert(path) {
+                return Err(invalid(format!("{path} is among its own dependencies")));
+            }
+            continue;
+        }
+        let mut digest = Sha256::new()
+            .chain_update(b"jdix-shared-closure\0")
+            .chain_update(TRANSFORM_VERSION.to_be_bytes());
+        let own = [path, &shared.object.nar_hash];
+        for text in (own.into_iter()).chain(references().map(|other| keys[other].as_str())) {
+            digest.update((text.len() as u64).to_be_bytes());
+            digest.update(text);
+        }
+        let digest = data_encoding::HEXLOWER.encode(&digest.finalize());
+        keys.insert(path.to_owned(), digest);
+        pending.pop();
+    }
+    Ok(keys)
 }
 
 /// What [SharedObjects::compare] found, by store path. An object can be in both.
@@ -81,6 +129,26 @@ impl SharedObjects {
         tree::check_prefix(dir)?;
         let sources: Vec<_> = objects.iter().map(|shared| shared.object.clone()).collect();
         let paths = Paths::new(dir, &sources)?;
+        Self::hashed(dir, objects, paths)
+    }
+
+    /// As [Self::new], for a `dir` where the same object can have different
+    /// dependencies, such as from the binary caches of different projects. The name and the
+    /// fingerprint of each object cover its whole closure and
+    /// [TRANSFORM_VERSION], so each combination is an object of its own there, and so is
+    /// what another version of jdix writes. [Self::are_in_place] and [Self::are_unchanged]
+    /// know nothing about these fingerprints.
+    pub fn by_closure(dir: &Path, objects: Vec<SharedObject>) -> io::Result<Self> {
+        tree::check_prefix(dir)?;
+        let sources: Vec<_> = objects.iter().map(|shared| shared.object.clone()).collect();
+        let keys = closure_keys(&objects)?;
+        let paths = Paths::with_keys(dir, &sources, &keys)?;
+        let mut shared = Self::hashed(dir, objects, paths)?;
+        shared.keys = Some(keys.into());
+        Ok(shared)
+    }
+
+    fn hashed(dir: &Path, objects: Vec<SharedObject>, paths: Paths) -> io::Result<Self> {
         if !paths.hashed() {
             return Err(unsupported(
                 "the path of the shared directory is too long to name objects by digests",
@@ -121,6 +189,7 @@ impl SharedObjects {
             dir: dir.into(),
             objects: found.into(),
             paths: paths.into(),
+            keys: None,
         })
     }
 
@@ -239,6 +308,7 @@ impl SharedObjects {
         no_reserved_name(&self.dir)?;
         let mut different = BTreeMap::new();
         let mut unread = Vec::new();
+        let mut there = Vec::new();
         for (object, _) in self.sources(&wanted)? {
             let alone = self.alone(object, manifests);
             if let Err(error) = alone.path.symlink_metadata() {
@@ -248,10 +318,14 @@ impl SharedObjects {
                 different.insert(object.store_path.clone(), error);
                 continue;
             }
-            if every_byte || !alone.unchanged() {
-                unread.push(alone);
-            }
+            there.push(alone);
         }
+        let unchanged = match every_byte {
+            true => vec![false; there.len()],
+            false => fingerprint::each_unchanged(&there),
+        };
+        let checked = there.into_iter().zip(unchanged);
+        unread.extend(checked.filter_map(|(alone, unchanged)| (!unchanged).then_some(alone)));
         let compared = fingerprint::recording(
             manifests,
             &unread,
@@ -383,11 +457,13 @@ impl SharedObjects {
         fingerprint::recording(manifests, &objects, || Ok(()), |(), _| Some(true))
     }
 
-    fn alone<'a>(&self, object: &'a StoreObject, manifests: &Path) -> Alone<'a> {
+    pub(crate) fn alone<'a>(&self, object: &'a StoreObject, manifests: &Path) -> Alone<'a> {
         let path = self.paths.by_source[&object.store_path].clone();
         let manifest = manifests.join(path.file_name().unwrap());
+        let key = self.keys.as_ref().map(|keys| &keys[&object.store_path]);
         Alone {
             object,
+            closure: key.map(|key| fingerprint::bound_with(key.clone())),
             path,
             held: None,
             manifest,
@@ -419,6 +495,43 @@ impl SharedObjects {
         let report = self.rest(objects, prefix, state)?;
         existing.finish()?;
         Ok(report)
+    }
+
+    /// As [Self::verify_trees], reading every byte only when `check` says to, as for
+    /// [crate::verify_relocated_with].
+    pub fn verify_trees_with(
+        &self,
+        objects: &[(StoreObject, PathBuf)],
+        prefix: &Path,
+        check: Check<'_>,
+    ) -> io::Result<Report> {
+        let own = objects.iter().map(|(object, _)| object.clone());
+        let bound: Vec<_> = own.chain([self.bound()]).collect();
+        fingerprint::reuse(prefix, &bound, check, || self.verify_trees(objects, prefix))
+    }
+
+    /// Record the fingerprint of `prefix` for [Self::verify_trees_with], as
+    /// [crate::record_fingerprint] does: only with the report of the
+    /// [Self::relocate_trees] that has just written it.
+    pub fn record_trees(&self, report: &Report, prefix: &Path, manifest: &Path) -> io::Result<()> {
+        fingerprint::sealed(prefix, manifest, report, Some(self.bound()))
+    }
+
+    /// For the fingerprint of a prefix that refers to these objects.
+    fn bound(&self) -> StoreObject {
+        let mut digest = Sha256::new();
+        for (object, path) in self.objects() {
+            let place = path.as_os_str().as_encoded_bytes();
+            for bytes in [
+                object.store_path.as_bytes(),
+                object.nar_hash.as_bytes(),
+                place,
+            ] {
+                digest.update((bytes.len() as u64).to_be_bytes());
+                digest.update(bytes);
+            }
+        }
+        fingerprint::bound_with(data_encoding::HEXLOWER.encode(&digest.finalize()))
     }
 
     /// Check the prefix and its report again, as [Report::verify_at] does for
@@ -640,6 +753,7 @@ fn no_reserved_name(dir: &Path) -> io::Result<()> {
 fn alone_at<'a>(manifests: &Path, (object, path): (&'a StoreObject, PathBuf)) -> Alone<'a> {
     Alone {
         object,
+        closure: None,
         held: None,
         manifest: manifests.join(path.file_name().unwrap_or_default()),
         path,

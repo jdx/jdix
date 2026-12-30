@@ -178,6 +178,19 @@ struct Checked {
     bindings: BTreeMap<Input, String>,
 }
 
+/// The sandbox's build directory is private and every value naming it is dropped, so
+/// inputs there would lose their variables.
+#[cfg(target_os = "linux")]
+fn not_in_build(dir: &Path) -> Result<(), BuildError> {
+    if dir.starts_with("/build") {
+        return Err(Invalid(format!(
+            "relocated inputs cannot be under /build: {}",
+            dir.display()
+        )));
+    }
+    Ok(())
+}
+
 impl DevShellPlan {
     /// Maximum number of non-root files, directories and links combined
     /// in a development snapshot. Hosts can check this before staging inputs.
@@ -895,6 +908,41 @@ impl DevShellPlan {
         self.capture_env_with(inputs, reuse::reused_inputs)
     }
 
+    /// Like [Self::capture_env_reused], for inputs of which some are in `shared`, from
+    /// [Self::shared_objects_by_closure], and only the others in `inputs`, which can stay
+    /// empty. The caller has just checked that the shared ones are in their
+    /// directory with [jdix_relocate::SharedObjects::check], and keeps them there
+    /// unchanged for as long as the environment is used.
+    ///
+    /// `store` is a canonical directory that holds both. The environment has it as
+    /// `NIX_STORE`, since nixpkgs' linker wrapper lets a program find only the libraries below
+    /// that. Setup sees nothing else there.
+    ///
+    /// Each input is a mount of its own. With more than Bubblewrap takes, this is an
+    /// [std::io::ErrorKind::Unsupported] error, before anything is written.
+    /// [Self::capture_env_reused] has no such limit.
+    pub fn capture_env_beside(
+        &self,
+        shared: &jdix_relocate::SharedObjects,
+        inputs: &Path,
+        store: &Path,
+    ) -> Result<DevShellEnv, BuildError> {
+        self.check_reused(inputs)?;
+        // Of the store, the inputs in it are what counts.
+        for dir in self.shared_dir(shared)?.into_iter().chain([store]) {
+            not_in_build(dir)?;
+        }
+        self.check_mounts()?;
+        check_sandbox()?;
+        let own = reuse::reused_inputs_beside(self, shared, inputs)?;
+        let placed = self.placed(shared, &own, store)?;
+        self.capture_env_at(
+            &placed,
+            &placed.values().copied().collect::<Vec<_>>(),
+            store,
+        )
+    }
+
     /// Like [Self::capture_env_reused], for an `inputs` that no later run can verify, which
     /// that method refuses as `Unsupported`, such as where the host labels every new file.
     /// It must be empty and receives a read-only relocation, which this doesn't check for
@@ -912,41 +960,42 @@ impl DevShellPlan {
             &Path,
         ) -> Result<Vec<jdix_relocate::RelocatedObject>, BuildError>,
     ) -> Result<DevShellEnv, BuildError> {
-        use super::rewrite;
-        use super::store::{private_dir, store_name};
-
-        // The sandbox's build directory is private and every value naming
-        // it is dropped, so inputs there would lose their variables.
-        if inputs.starts_with("/build") {
-            return Err(Invalid(format!(
-                "the reused inputs cannot be under /build: {}",
-                inputs.display()
-            )));
-        }
-        private_dir(inputs)?;
-        let plan = &self.plan;
-        if plan
-            .closure
-            .values()
-            .any(|object| inputs.starts_with(&object.path) || object.path.starts_with(inputs))
-        {
-            return Err(Invalid("the reused inputs overlap a shell input".into()));
-        }
+        self.check_reused(inputs)?;
         check_sandbox()?;
-        let objects = provide(plan, inputs)?;
+        let objects = provide(&self.plan, inputs)?;
+        let placed = (objects.iter())
+            .map(|object| (&*object.source.store_path, &*object.path))
+            .collect();
+        self.capture_env_at(&placed, &[inputs], inputs)
+    }
+
+    fn check_reused(&self, inputs: &Path) -> Result<(), BuildError> {
+        not_in_build(inputs)?;
+        super::store::private_dir(inputs)?;
+        self.check_outside_inputs(inputs)
+    }
+
+    /// Capture the environment with each input where `placed` has it, by store path. The
+    /// sandbox shows `mounts` alone, which hold them all.
+    fn capture_env_at(
+        &self,
+        placed: &BTreeMap<&str, &Path>,
+        mounts: &[&Path],
+        store: &Path,
+    ) -> Result<DevShellEnv, BuildError> {
+        use super::{rewrite, store::store_name};
+
+        let plan = &self.plan;
         let mut names = BTreeMap::new();
-        for object in &objects {
-            names.insert(
-                store_name(&object.source.store_path)?,
-                super::physical(&object.path)?,
-            );
+        for (path, place) in placed {
+            names.insert(store_name(path)?, super::physical(place)?);
         }
         let shell = rewrite(&plan.builder, &names)?;
         let mut env = BTreeMap::new();
         for (key, value) in &plan.env {
             env.insert(key.clone(), reuse::environment_value(value, &names)?);
         }
-        env.insert("NIX_STORE".into(), super::physical(inputs)?.to_owned());
+        env.insert("NIX_STORE".into(), super::physical(store)?.to_owned());
         let mut files = Vec::with_capacity(plan.build_files.len());
         for (name, text) in &plan.build_files {
             files.push((name.clone(), reuse::environment_value(text, &names)?));
@@ -955,7 +1004,7 @@ impl DevShellPlan {
         StorePlan::write_etc(etc.path())?;
         // The script, its name and both directories.
         let mut command =
-            plan.relocated_dev_command(etc.path(), inputs, &shell, &env, &files, 4)?;
+            plan.relocated_dev_command(etc.path(), mounts, &shell, &env, &files, 4)?;
         command
             .arg(format!(
                 "{ENTER}{RUN_SETUP}{}{}",

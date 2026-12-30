@@ -165,6 +165,108 @@ fn a_prefix_refers_to_the_shared_objects() {
     assert!(shared.verify_at(&report, &prefix).is_err());
 }
 
+/// Two projects can get the same library with a different build of what it uses, one of
+/// them from a cache that the other doesn't trust.
+#[test]
+fn an_object_with_another_dependency_is_another_shared_object() {
+    let root = Root::new();
+    if !supports_reuse(&root.at("share")) {
+        return;
+    }
+    let shared = |lib: &StoreObject, tree: PathBuf| {
+        let tool = SharedObject::new(object(TOOL), root.tree(TOOL), [LIB.to_owned()].into());
+        let lib = SharedObject::new(lib.clone(), tree, BTreeSet::new());
+        SharedObjects::by_closure(&root.at("share"), vec![tool, lib]).unwrap()
+    };
+    let ours = shared(&object(LIB), root.tree(LIB));
+    let mut other = object(LIB);
+    other.nar_hash = other.nar_hash.replace('0', "1");
+    fs::create_dir(root.at("other")).unwrap();
+    fs::write(root.at("other").join("lib"), "other").unwrap();
+    let theirs = shared(&other, root.at("other"));
+
+    let state = root.at("state");
+    let wanted: BTreeSet<_> = [LIB.to_owned(), TOOL.to_owned()].into();
+    for (at, shared) in [("a", &theirs), ("b", &ours)] {
+        let missing = shared.check(&state, false).unwrap();
+        assert_eq!(missing.keys().cloned().collect::<BTreeSet<_>>(), wanted);
+        let stage = root.private(at);
+        shared.relocate(&wanted, &stage).unwrap();
+        for (_, path) in shared.objects() {
+            let staged = stage.join(path.file_name().unwrap());
+            jdix_core::sealed::rename_path_noreplace(&staged, path).unwrap();
+        }
+        shared.record(&wanted, &state).unwrap();
+        assert!(shared.check(&state, false).unwrap().is_empty());
+    }
+    assert_ne!(local(&ours, TOOL), local(&theirs, TOOL));
+    assert!(text(local(&ours, TOOL).join("tool")).contains(local(&ours, LIB).to_str().unwrap()));
+    assert!(theirs.check(&state, true).unwrap().is_empty());
+
+    // Even at the same place, the fingerprint of one doesn't vouch for the other.
+    let (at, theirs_at) = (local(&ours, TOOL), local(&theirs, TOOL));
+    let manifest = |path: &Path| state.join(path.file_name().unwrap());
+    let alone = |shared: &SharedObjects| {
+        let mut alone = shared.alone(&shared.objects[TOOL].object, &state);
+        (alone.path, alone.manifest) = (at.clone(), manifest(&at));
+        alone.unchanged()
+    };
+    assert!(alone(&ours) && !alone(&theirs));
+    assert_ne!(at, theirs_at);
+}
+
+#[test]
+fn a_closure_that_refers_to_itself_in_a_circle_is_refused() {
+    let root = Root::new();
+    let shared = |path: &str, of: &[&str]| {
+        let of = of.iter().map(|path| (*path).to_owned()).collect();
+        SharedObject::new(object(path), root.tree(path), of)
+    };
+    let dir = root.at("share");
+    // An object may name itself.
+    let own = vec![shared(TOOL, &[LIB, TOOL]), shared(LIB, &[LIB])];
+    assert!(SharedObjects::by_closure(&dir, own).is_ok());
+    let circle = vec![shared(TOOL, &[LIB]), shared(LIB, &[TOOL])];
+    assert!(SharedObjects::by_closure(&dir, circle).is_err());
+}
+
+#[test]
+fn an_unchanged_prefix_beside_shared_objects_is_not_read_again() {
+    let root = Root::new();
+    if !supports_reuse(&root.at("share")) {
+        return;
+    }
+    root.publish(&[LIB, TOOL]);
+    let shared = root.shared();
+    let prefix = root.private("p");
+    let manifest = root.at("state").join("own");
+    let report = shared.relocate_trees(&root.own(), &prefix).unwrap();
+    shared.record_trees(&report, &prefix, &manifest).unwrap();
+    let full = || crate::fingerprint::FULL_CHECKS.get();
+    let check = |shared: &SharedObjects| {
+        let check = crate::Check::Fingerprint(&manifest);
+        shared.verify_trees_with(&root.own(), &prefix, check)
+    };
+    let before = full();
+    assert_eq!(check(&shared).unwrap(), report);
+    assert_eq!(full(), before);
+    // The same own objects beside other shared ones need another look.
+    let mut lib = object(LIB);
+    lib.nar_hash = lib.nar_hash.replace('0', "1");
+    let tool = SharedObject::new(object(TOOL), root.tree(TOOL), [LIB.to_owned()].into());
+    let lib = SharedObject::new(lib, root.tree(LIB), BTreeSet::new());
+    let other = SharedObjects::new(&root.at("share"), vec![tool, lib]).unwrap();
+    assert!(check(&other).is_err());
+    assert_eq!(full(), before + 1);
+    // Without a fingerprint every byte is read, and a change is found.
+    assert_eq!(check(&shared).unwrap(), report);
+    let file = report.objects[0].path.join("app");
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+    fs::write(&file, text(file.clone()).replace("self", "SELF")).unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o444)).unwrap();
+    assert!(check(&shared).is_err());
+}
+
 // The library names the tool, which it has no reference to. Whoever needs it
 // first must not decide where that leads.
 #[test]
@@ -334,6 +436,7 @@ fn a_quick_look_refuses_what_a_check_found_different() {
         assert!(!look());
         // One that is good again but can't be recorded has no fingerprint.
         let alone = || crate::fingerprint::Alone {
+            closure: None,
             object: &wanted,
             path: lib.clone(),
             held: None,

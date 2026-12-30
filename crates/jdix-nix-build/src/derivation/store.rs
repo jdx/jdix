@@ -1226,6 +1226,15 @@ pub(crate) fn shared_objects<'a>(
     dir: &Path,
     signed: impl Iterator<Item = &'a LocalObject>,
 ) -> Result<jdix_relocate::SharedObjects, BuildError> {
+    let objects = with_signed_closure(signed)?;
+    Ok(jdix_relocate::SharedObjects::new(dir, objects)?)
+}
+
+/// Those of `signed` whose whole closure is among them.
+#[cfg(unix)]
+pub(crate) fn with_signed_closure<'a>(
+    signed: impl Iterator<Item = &'a LocalObject>,
+) -> Result<Vec<jdix_relocate::SharedObject>, BuildError> {
     let mut wanted: BTreeMap<_, _> = signed
         .map(|object| (object.store_path.as_str(), object))
         .collect();
@@ -1242,7 +1251,7 @@ pub(crate) fn shared_objects<'a>(
         let none = "no dependency is signed";
         return Err(std::io::Error::new(std::io::ErrorKind::Unsupported, none).into());
     }
-    let objects = (wanted.values())
+    Ok((wanted.values())
         .map(|object| {
             let source = jdix_relocate::StoreObject {
                 store_path: object.store_path.clone(),
@@ -1251,8 +1260,7 @@ pub(crate) fn shared_objects<'a>(
             let references = object.references.clone();
             jdix_relocate::SharedObject::new(source, object.path.clone(), references)
         })
-        .collect();
-    Ok(jdix_relocate::SharedObjects::new(dir, objects)?)
+        .collect())
 }
 
 #[cfg(unix)]
