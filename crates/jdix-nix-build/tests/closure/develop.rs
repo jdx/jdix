@@ -536,7 +536,21 @@ fn a_recorded_shell_is_restored_for_other_sources_on_request() {
     let mut other = shell.clone();
     other.drv_path = TOOL_DRV.into();
     mismatch(restore(&other, options));
-    // So is a changed file.
+    // So is a receipt with an answer of the cache that the plan doesn't ask for.
+    let path = dirs.tmp.path().join("receipt");
+    receipt.publish(&path).unwrap();
+    let mut more: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    more["inputs"]["narinfos"][format!("{}.narinfo", "0".repeat(32))] = Value::Null;
+    fs::remove_file(&path).unwrap();
+    let error = super::earlier::open_receipt(&dirs, &more)
+        .restore_dev_shell(&edited, &shell, &client, dirs.build_dirs(), options)
+        .map(|_| ())
+        .unwrap_err();
+    assert!(
+        matches!(&error, BuildError::Invalid(m) if m == "changed local receipt inputs"),
+        "{error}"
+    );
+    // And a changed file.
     let output = (dirs.builds.read_dir().unwrap())
         .map(|entry| entry.unwrap().path().join(base(src())))
         .find(|path| path.is_file())

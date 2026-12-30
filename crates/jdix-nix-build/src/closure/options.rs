@@ -427,8 +427,11 @@ impl<'a> PlanOptions<'a> {
     }
 
     /// Also restore a receipt that was recorded for a flake with other files, if it has
-    /// the same selection: attribute, derivation and target. Without this, any edit of the
-    /// flake needs a new receipt, also one that no derivation depends on.
+    /// the same selection: attribute, derivation, target and Go vendors. Without this, any
+    /// edit of the flake needs a new receipt, also one that no derivation depends on.
+    ///
+    /// A plan [Self::with_shallow_git] still needs a new one after any edit, as
+    /// [ShallowGitSources::selection_key] covers the hash of the flake.
     ///
     /// The path of the derivation covers all recipes and the contents of all sources that
     /// they use, and nothing else is different: the plan is made again from the current
