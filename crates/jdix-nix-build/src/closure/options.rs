@@ -295,6 +295,7 @@ pub struct PlanOptions<'a> {
     pub(crate) signed_store: Option<&'a Path>,
     pub(crate) shared_inputs: Option<&'a Path>,
     pub(crate) present: bool,
+    pub(crate) other_sources: bool,
     pub(crate) earlier: Option<&'a EarlierBuilds>,
     pub(crate) checked: Option<&'a CheckedObjects>,
     /// [Self::checked], but only while a receipt is restored.
@@ -320,6 +321,7 @@ impl<'a> PlanOptions<'a> {
             signed_store: None,
             shared_inputs: None,
             present: false,
+            other_sources: false,
             earlier: None,
             checked: None,
             restoring: None,
@@ -421,6 +423,21 @@ impl<'a> PlanOptions<'a> {
     #[must_use]
     pub const fn with_present_sources(mut self) -> Self {
         self.present = true;
+        self
+    }
+
+    /// Also restore a receipt that was recorded for a flake with other files, if it has
+    /// the same selection: attribute, derivation and target. Without this, any edit of the
+    /// flake needs a new receipt, also one that no derivation depends on.
+    ///
+    /// The path of the derivation covers all recipes and the contents of all sources that
+    /// they use, and nothing else is different: the plan is made again from the current
+    /// flake, which has to supply the sources that came from it, and must give the recorded
+    /// inputs. Every output is checked against its recorded hash. Only restoring a receipt
+    /// uses this.
+    #[must_use]
+    pub const fn with_other_sources(mut self) -> Self {
+        self.other_sources = true;
         self
     }
 

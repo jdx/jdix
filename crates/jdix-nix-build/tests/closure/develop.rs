@@ -491,6 +491,62 @@ fn a_shell_plan_rejects_what_it_cannot_build_before_anything_runs() {
 }
 
 #[test]
+fn a_recorded_shell_is_restored_for_other_sources_on_request() {
+    let (root, _) = super::replay::package("root\n");
+    let (edited, _) = super::replay::package("edited\n");
+    assert_ne!(root.nar_hash(), edited.nar_hash());
+    let shell = closure();
+    let mut cache = FakeCache::new();
+    populate(
+        &mut cache,
+        b"not executed",
+        &[BUSYBOX, TOOL, STDENV, BUILDER],
+    );
+    let client = cache.client();
+    let dirs = Dirs::new();
+    let options = PlanOptions::new();
+    let planned = root
+        .plan_dev_shell_recorded(&shell, &client, dirs.build_dirs(), options, |key| {
+            cache.fetch(key)
+        })
+        .unwrap();
+    let upstream = Upstream::new(SRC_URL, SRC_TEXT);
+    let (_, receipt) = planned
+        .realize_dev_shell_trusted_with_downloads(&shell, |url| upstream.get(url))
+        .unwrap();
+    let restore = |shell: &FlakeClosure, options| {
+        receipt.restore_dev_shell(&edited, shell, &client, dirs.build_dirs(), options)
+    };
+    let mismatch = |result: Result<_, BuildError>| {
+        let error = result
+            .map(|_: jdix_nix_build::DevShellPlan| ())
+            .unwrap_err();
+        assert!(
+            matches!(&error, BuildError::Invalid(m) if m == "local receipt selection mismatch"),
+            "{error}"
+        );
+    };
+    mismatch(restore(&shell, options));
+    let options = options.with_other_sources();
+    restore(&shell, options).unwrap();
+    // Another selection is refused as before.
+    let mut other = shell.clone();
+    other.attribute.push_str(".other");
+    mismatch(restore(&other, options));
+    let mut other = shell.clone();
+    other.drv_path = TOOL_DRV.into();
+    mismatch(restore(&other, options));
+    // So is a changed file.
+    let output = (dirs.builds.read_dir().unwrap())
+        .map(|entry| entry.unwrap().path().join(base(src())))
+        .find(|path| path.is_file())
+        .unwrap();
+    fs::set_permissions(&output, fs::Permissions::from_mode(0o644)).unwrap();
+    fs::write(&output, "tampered").unwrap();
+    assert!(restore(&shell, options).is_err());
+}
+
+#[test]
 fn a_recorded_shell_fetches_an_uncached_input_then_restores_offline() {
     let (root, _) = super::replay::package("root\n");
     let shell = closure();
