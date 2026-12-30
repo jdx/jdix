@@ -77,13 +77,19 @@ pub fn rename_path_noreplace_locked(lock: &FileLock, from: &Path, to: &Path) -> 
 /// has moved. Another error can also follow the swap, if `new` could not be
 /// sealed again.
 pub fn exchange_paths_locked(lock: &FileLock, new: &Path, old: &Path) -> io::Result<()> {
+    retrying_unsealed(CWD, new, Some(lock), || exchange_paths(new, old))
+}
+
+#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+/// Swap `new` and `old` in one step, so that neither name is ever free. If either is a
+/// directory, its owner must be able to write in it. After an error, which is Unsupported
+/// if the file system or the kernel can't do that, nothing has moved.
+pub fn exchange_paths(new: &Path, old: &Path) -> io::Result<()> {
     use rustix::io::Errno;
-    retrying_unsealed(CWD, new, Some(lock), || {
-        renameat_with(CWD, new, CWD, old, RenameFlags::EXCHANGE).map_err(|error| match error {
-            // Linux says INVAL of a file system without it.
-            Errno::INVAL | Errno::NOSYS | Errno::NOTSUP => io::ErrorKind::Unsupported.into(),
-            error => error.into(),
-        })
+    renameat_with(CWD, new, CWD, old, RenameFlags::EXCHANGE).map_err(|error| match error {
+        // Linux says INVAL of a file system without it.
+        Errno::INVAL | Errno::NOSYS | Errno::NOTSUP => io::ErrorKind::Unsupported.into(),
+        error => error.into(),
     })
 }
 

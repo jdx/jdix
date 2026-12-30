@@ -8,13 +8,15 @@ pub mod nixpkgs;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod paths;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+mod refresh;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod stage;
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod tests;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use {
-    jdix_relocate::{CopiedNames, StoreObject, relocate},
+    jdix_relocate::{CopiedNames, StoreObject, relocate, relocate_beside, relocate_linked},
     paths::{same_dir, validate_paths, verify_names},
     stage::{Stage, recover_stage},
     std::io::{self, Read},
@@ -24,6 +26,7 @@ use {
 pub use {
     jdix_relocate::{Report, has_safe_prefix_chars},
     jdix_store::{CacheSource, CachedObject, Client, Installed, Object, gc, system},
+    refresh::{RefreshError, Refreshed, refresh},
 };
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -84,14 +87,38 @@ pub fn install<R: Read>(
         .into_iter()
         .map(|installed| installed.object)
         .collect::<Vec<_>>();
-    let closure = objects
-        .iter()
-        .map(|object| StoreObject {
-            store_path: object.store_path.clone(),
-            nar_hash: object.nar_hash.clone(),
-        })
-        .collect::<Vec<_>>();
     let stage = Stage::create(prefix, marker)?;
+    let tree = stage.tree.clone();
+    let report = copy_leased(store, &tree, prefix, &objects, Copying::New, |report| {
+        verify_copy(store, prefix, &reservation, &stage, &report)?;
+        stage.publish(prefix)?;
+        Ok(report)
+    })?;
+    Ok(report)
+}
+
+/// What is at the prefix that a copy is for.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[derive(Clone, Copy)]
+enum Copying {
+    /// Nothing. It is a reserved, empty directory.
+    New,
+    /// A package, which stays there meanwhile.
+    Beside,
+}
+
+/// Relocate the verified `objects`, whose first one is the root, from `store` into the
+/// staging directory `tree`, for `prefix`. Then run `then`, while they are still leased.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn copy_leased<T>(
+    store: &Path,
+    tree: &Path,
+    prefix: &Path,
+    objects: &[Object],
+    copying: Copying,
+    then: impl FnOnce(Report) -> io::Result<T>,
+) -> io::Result<T> {
+    let closure = closure(objects);
     // Links only save space. Without the registry's records, such as in a
     // read-only registry, every file is copied instead. The lease is kept
     // through publication either way: repair waits for any live lease, so
@@ -104,19 +131,28 @@ pub fn install<R: Read>(
         .and_then(|registry| registry.lease(&objects[0]).ok());
     #[cfg(target_os = "linux")]
     let linkable = match (&registry, &lease) {
-        (Some(registry), Some(_)) => linkable(registry, &objects).unwrap_or_default(),
+        (Some(registry), Some(_)) => linkable(registry, objects).unwrap_or_default(),
         _ => Vec::new(),
     };
-    #[cfg(target_os = "linux")]
-    let report = if linkable.is_empty() {
-        relocate(store, &stage.tree, prefix, &closure)?
-    } else {
-        jdix_relocate::relocate_linked(store, &stage.tree, prefix, &closure, &linkable)?
-    };
     #[cfg(not(target_os = "linux"))]
-    let report = relocate(store, &stage.tree, prefix, &closure)?;
-    verify_and_publish(store, prefix, &reservation, stage, &report)?;
-    Ok(report)
+    let linkable: Vec<&str> = Vec::new();
+    let report = match copying {
+        Copying::Beside => relocate_beside(store, tree, prefix, &closure, &linkable)?,
+        Copying::New if linkable.is_empty() => relocate(store, tree, prefix, &closure)?,
+        Copying::New => relocate_linked(store, tree, prefix, &closure, &linkable)?,
+    };
+    then(report)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn closure(objects: &[Object]) -> Vec<StoreObject> {
+    objects
+        .iter()
+        .map(|object| StoreObject {
+            store_path: object.store_path.clone(),
+            nar_hash: object.nar_hash.clone(),
+        })
+        .collect()
 }
 
 /// Verify and install the closure of `root` verbatim into the user's
@@ -167,11 +203,12 @@ fn linking_registry(store: &Path) -> io::Result<Option<gc::Registry>> {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn verify_and_publish(
+/// Check the names in the finished copy in `stage`, and that `prefix` is still `reservation`.
+fn verify_copy(
     store: &Path,
     prefix: &Path,
     reservation: &std::fs::File,
-    stage: Stage,
+    stage: &Stage,
     report: &Report,
 ) -> io::Result<()> {
     let closure: Vec<_> = report.objects.iter().map(|o| o.source.clone()).collect();
@@ -195,7 +232,7 @@ fn verify_and_publish(
     if !same_dir(&reservation.metadata()?, &prefix.symlink_metadata()?) {
         return Err(invalid("reserved prefix changed during installation"));
     }
-    stage.publish(prefix)
+    Ok(())
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]

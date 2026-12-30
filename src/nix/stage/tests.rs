@@ -1,5 +1,20 @@
 use super::*;
 
+thread_local! {
+    /// Act as a file system that can't swap two directories.
+    pub(in crate::nix) static NO_EXCHANGE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// End this process at `point` without any cleanup, as if it was killed, if the test that
+/// started it says so.
+pub(super) fn stop_at(point: &str) {
+    if std::env::var_os("JDIX_TEST_STOP_AT").is_some_and(|at| at == point) {
+        std::process::exit(STOPPED);
+    }
+}
+
+pub(in crate::nix) const STOPPED: i32 = 42;
+
 fn interrupt(mut stage: Stage) -> PathBuf {
     // Model process exit: release the lock without running cleanup.
     stage.lock.take();
