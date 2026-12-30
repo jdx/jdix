@@ -537,7 +537,7 @@ fn a_recorded_shell_is_restored_for_other_sources_on_request() {
     other.drv_path = TOOL_DRV.into();
     mismatch(restore(&other, options));
     // So is a receipt with an answer of the cache that the plan doesn't ask for.
-    let path = dirs.tmp.path().join("receipt");
+    let path = dirs.store.parent().unwrap().join("receipt");
     receipt.publish(&path).unwrap();
     let mut more: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     more["inputs"]["narinfos"][format!("{}.narinfo", "0".repeat(32))] = Value::Null;
