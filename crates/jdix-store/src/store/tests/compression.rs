@@ -2,7 +2,7 @@ use super::*;
 
 #[test]
 fn installs_a_signed_xz_archive() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = crate::temp::tempdir().unwrap();
     let store = tmp.path().join("store");
     let nar = tree("bin", "bin");
     let cache = xz_cache(&nar, xz(&nar));
@@ -44,7 +44,7 @@ fn compressed_cache(signed: &[u8], archive: Vec<u8>, name: &str, extension: &str
 
 #[test]
 fn truncated_xz_is_rejected_even_when_transfer_fields_match() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = crate::temp::tempdir().unwrap();
     let store = tmp.path().join("store");
     let nar = tree("bin", "bin");
     let mut compressed = xz(&nar);
@@ -62,7 +62,7 @@ fn xz_checks_the_signed_nar_size_not_the_transfer_size() {
         &format!("FileSize: {}\n", cache.file.len()),
         &format!("FileSize: {}\n", cache.file.len() + 1),
     );
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = crate::temp::tempdir().unwrap();
     let installed = cache.install(&tmp.path().join("stale")).unwrap();
     assert_eq!(fs::read(installed[0].path.join("bin")).unwrap(), b"data");
 
@@ -82,7 +82,7 @@ fn xz_checks_the_signed_nar_size_not_the_transfer_size() {
 
 #[test]
 fn xz_does_not_request_the_body_before_verifying_the_signature() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = crate::temp::tempdir().unwrap();
     let store = tmp.path().join("store");
     let nar = tree("bin", "bin");
     let mut cache = xz_cache(&nar, xz(&nar));
@@ -116,7 +116,7 @@ fn bzip2_cache(signed: &[u8], archive: Vec<u8>) -> Cache {
 
 #[test]
 fn installs_signed_bzip2_archives() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = crate::temp::tempdir().unwrap();
     let nar = tree("bin", "bin");
     let (head, tail) = nar.split_at(nar.len() / 2);
     // One stream, and several as from a parallel compressor.
@@ -153,7 +153,7 @@ fn damaged_or_extended_bzip2_is_rejected_even_when_transfer_fields_match() {
         ("shorter", bzip2(&nar[..nar.len() - 1])),
         ("other format", xz(&nar)),
     ] {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::temp::tempdir().unwrap();
         let store = tmp.path().join("store");
         let result = bzip2_cache(&nar, archive).install(&store);
         assert!(matches!(result, Err(Error::Store { .. })), "{case}");
@@ -166,7 +166,7 @@ fn compression_and_url_suffix_must_agree() {
     let nar = tree("bin", "bin");
     let mut cache = bzip2_cache(&nar, bzip2(&nar));
     cache.info = cache.info.replace(".nar.bz2", ".nar.xz");
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = crate::temp::tempdir().unwrap();
     assert!(matches!(
         cache.install(&tmp.path().join("store")),
         Err(Error::Metadata {
@@ -178,7 +178,7 @@ fn compression_and_url_suffix_must_agree() {
 
 #[test]
 fn truncated_large_nar_is_streamed_and_never_published() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = crate::temp::tempdir().unwrap();
     let store = tmp.path().join("store");
     let bytes = tree("bin", "bin");
     let mut cache = Cache::new(&bytes, &bytes);

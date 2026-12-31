@@ -168,7 +168,7 @@ impl Fixture {
         let cache = base.join("cache");
         let home = base.join("home");
         let config = base.join("config");
-        for d in [&flake, &cache, &home, &config] {
+        for d in [&flake, &cache, &home, &config, &base.join("tmp")] {
             fs::create_dir(d).unwrap();
         }
         let text = FLAKE.replace("@SYSTEM@", &system()).replace("@PAD@", PAD);
@@ -238,6 +238,8 @@ impl Fixture {
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
             .env("HOME", &self.home)
+            // A shell that jdix starts leaves a directory there.
+            .env("TMPDIR", self.base.join("tmp"))
             .env("XDG_CACHE_HOME", self.base.join("xdg-cache"))
             .env("XDG_DATA_HOME", self.base.join("xdg-data"))
             .env("XDG_STATE_HOME", self.base.join("xdg-state"))

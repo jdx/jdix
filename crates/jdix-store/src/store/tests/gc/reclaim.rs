@@ -21,7 +21,7 @@ fn install(registry: &Registry, cache: &Cache) -> Object {
 
 #[test]
 fn an_object_of_a_cache_without_file_fields_is_kept_and_reclaimed() -> io::Result<()> {
-    let tmp = tempfile::tempdir()?;
+    let tmp = crate::temp::tempdir()?;
     let store = tmp.path().join("store");
     let registry = Registry::initialize(&store)?;
     let cache = package().without_file_fields();
@@ -39,7 +39,7 @@ fn an_object_of_a_cache_without_file_fields_is_kept_and_reclaimed() -> io::Resul
 
 #[test]
 fn committed_prefix_preserves_unrelated_ages_and_rechecks_consumers() -> io::Result<()> {
-    let tmp = tempfile::tempdir()?;
+    let tmp = crate::temp::tempdir()?;
     let store = tmp.path().join("store");
     let registry = Registry::initialize(&store)?;
     let library = fixture();
@@ -109,7 +109,7 @@ fn committed_prefix_preserves_unrelated_ages_and_rechecks_consumers() -> io::Res
 
 #[test]
 fn competing_reader_cannot_get_a_lease_on_a_reclaimed_tree() -> io::Result<()> {
-    let tmp = tempfile::tempdir()?;
+    let tmp = crate::temp::tempdir()?;
     let store = tmp.path().join("store");
     let registry = Registry::initialize(&store)?;
     let cache = package();
@@ -145,7 +145,7 @@ fn competing_reader_cannot_get_a_lease_on_a_reclaimed_tree() -> io::Result<()> {
 
 #[test]
 fn bad_inputs_and_an_active_publisher_veto_the_entire_batch() -> io::Result<()> {
-    let tmp = tempfile::tempdir()?;
+    let tmp = crate::temp::tempdir()?;
     let store = tmp.path().join("store");
     let registry = Registry::initialize(&store)?;
     let cache = fixture();
@@ -204,7 +204,7 @@ fn bad_inputs_and_an_active_publisher_veto_the_entire_batch() -> io::Result<()> 
 // make removing an unrelated object unsafe. Only selected objects are hashed.
 #[test]
 fn damage_inside_a_retained_object_never_blocks_unrelated_reclamation() -> io::Result<()> {
-    let tmp = tempfile::tempdir()?;
+    let tmp = crate::temp::tempdir()?;
     let store = tmp.path().join("store");
     let registry = Registry::initialize(&store)?;
     let kept = package();
@@ -277,7 +277,7 @@ fn damage_inside_a_retained_object_never_blocks_unrelated_reclamation() -> io::R
 // selection leaves every object in place, including undamaged candidates.
 #[test]
 fn a_damaged_selection_stops_reclamation_before_any_removal() -> io::Result<()> {
-    let tmp = tempfile::tempdir()?;
+    let tmp = crate::temp::tempdir()?;
     let store = tmp.path().join("store");
     let registry = Registry::initialize(&store)?;
     let first = package();
@@ -322,7 +322,7 @@ fn a_damaged_selection_stops_reclamation_before_any_removal() -> io::Result<()> 
 
 #[test]
 fn a_local_output_keeps_what_it_names_and_never_stops_reclaim() -> io::Result<()> {
-    let tmp = tempfile::tempdir()?;
+    let tmp = crate::temp::tempdir()?;
     let store = tmp.path().join("store");
     let registry = Registry::initialize(&store)?;
     let library = fixture();
@@ -401,7 +401,7 @@ fn reclaim_all<'a>(
 
 #[test]
 fn an_unused_local_output_is_removed_and_a_rooted_one_kept_with_what_it_names() -> io::Result<()> {
-    let tmp = tempfile::tempdir()?;
+    let tmp = crate::temp::tempdir()?;
     let store = tmp.path().join("store");
     let registry = Registry::initialize(&store)?;
     let library = fixture();
@@ -443,7 +443,7 @@ fn an_unused_local_output_is_removed_and_a_rooted_one_kept_with_what_it_names() 
 
 #[test]
 fn a_local_output_without_a_sound_record_is_kept_and_never_stops_reclaim() -> io::Result<()> {
-    let tmp = tempfile::tempdir()?;
+    let tmp = crate::temp::tempdir()?;
     let store = tmp.path().join("store");
     let registry = Registry::initialize(&store)?;
     let library = fixture();
@@ -482,7 +482,7 @@ fn a_local_output_without_a_sound_record_is_kept_and_never_stops_reclaim() -> io
 
 #[test]
 fn a_rooted_local_output_without_a_sound_record_never_stops_reclaim() -> io::Result<()> {
-    let tmp = tempfile::tempdir()?;
+    let tmp = crate::temp::tempdir()?;
     let store = tmp.path().join("store");
     let registry = Registry::initialize(&store)?;
     let library = fixture();
@@ -516,7 +516,7 @@ fn a_rooted_local_output_without_a_sound_record_never_stops_reclaim() -> io::Res
 
 #[test]
 fn a_caller_inventory_without_a_recorded_local_output_keeps_what_it_names() -> io::Result<()> {
-    let tmp = tempfile::tempdir()?;
+    let tmp = crate::temp::tempdir()?;
     let store = tmp.path().join("store");
     let registry = Registry::initialize(&store)?;
     let library = fixture();
@@ -542,7 +542,7 @@ fn a_caller_inventory_without_a_recorded_local_output_keeps_what_it_names() -> i
 
 #[test]
 fn an_output_imported_before_what_it_references_keeps_it() -> io::Result<()> {
-    let tmp = tempfile::tempdir()?;
+    let tmp = crate::temp::tempdir()?;
     let store = tmp.path().join("store");
     let registry = Registry::initialize(&store)?;
     let library = fixture();
@@ -597,7 +597,7 @@ fn an_output_imported_before_what_it_references_keeps_it() -> io::Result<()> {
 #[test]
 fn an_interrupted_removal_recovers_after_a_signed_install_at_its_name() -> io::Result<()> {
     for phase in ["prepared", "renamed", "unlinked", "purged"] {
-        let tmp = tempfile::tempdir()?;
+        let tmp = crate::temp::tempdir()?;
         let store = tmp.path().join("store");
         let registry = Registry::initialize(&store)?;
         let library = fixture();
@@ -641,7 +641,7 @@ fn an_interrupted_removal_recovers_after_a_signed_install_at_its_name() -> io::R
 #[test]
 fn an_interrupted_removal_keeps_the_record_of_an_identical_reimport() -> io::Result<()> {
     for phase in ["renamed", "unlinked", "purged"] {
-        let tmp = tempfile::tempdir()?;
+        let tmp = crate::temp::tempdir()?;
         let store = tmp.path().join("store");
         let registry = Registry::initialize(&store)?;
         let library = fixture();
@@ -687,7 +687,7 @@ fn an_interrupted_removal_keeps_the_record_of_an_identical_reimport() -> io::Res
 #[test]
 fn a_detach_that_stopped_before_its_rename_is_resealed() -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
-    let tmp = tempfile::tempdir()?;
+    let tmp = crate::temp::tempdir()?;
     let store = tmp.path().join("store");
     let registry = Registry::initialize(&store)?;
     let cache = package();
@@ -711,7 +711,7 @@ fn a_detach_that_stopped_before_its_rename_is_resealed() -> io::Result<()> {
 #[test]
 fn recovery_leaves_the_same_inode_with_other_contents_as_it_is() -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
-    let tmp = tempfile::tempdir()?;
+    let tmp = crate::temp::tempdir()?;
     let store = tmp.path().join("store");
     let registry = Registry::initialize(&store)?;
     let cache = package();
@@ -738,7 +738,7 @@ fn recovery_leaves_the_same_inode_with_other_contents_as_it_is() -> io::Result<(
 #[test]
 fn recovery_leaves_a_later_directory_at_the_name_as_it_is() -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
-    let tmp = tempfile::tempdir()?;
+    let tmp = crate::temp::tempdir()?;
     let store = tmp.path().join("store");
     let registry = Registry::initialize(&store)?;
     let cache = package();
@@ -764,7 +764,7 @@ fn recovery_leaves_a_later_directory_at_the_name_as_it_is() -> io::Result<()> {
 
 #[test]
 fn a_record_the_reader_would_refuse_is_never_written() -> io::Result<()> {
-    let tmp = tempfile::tempdir()?;
+    let tmp = crate::temp::tempdir()?;
     let store = tmp.path().join("store");
     Registry::initialize(&store)?;
     // Enough valid references to pass the 16 MiB a record may hold.
@@ -781,7 +781,7 @@ fn a_record_the_reader_would_refuse_is_never_written() -> io::Result<()> {
 #[test]
 fn an_interrupted_local_removal_recovers_after_a_reimport() -> io::Result<()> {
     for phase in ["staged", "prepared", "renamed", "unlinked", "purged"] {
-        let tmp = tempfile::tempdir()?;
+        let tmp = crate::temp::tempdir()?;
         let store = tmp.path().join("store");
         let registry = Registry::initialize(&store)?;
         let library = fixture();
@@ -817,7 +817,7 @@ fn an_interrupted_local_removal_recovers_after_a_reimport() -> io::Result<()> {
 
 #[test]
 fn an_import_drops_the_record_of_an_entry_that_is_gone() -> io::Result<()> {
-    let tmp = tempfile::tempdir()?;
+    let tmp = crate::temp::tempdir()?;
     let store = tmp.path().join("store");
     Registry::initialize(&store)?;
     import_local(&store, LOCAL_UNUSED, "unused")?;
@@ -837,7 +837,7 @@ fn an_import_drops_the_record_of_an_entry_that_is_gone() -> io::Result<()> {
 
 #[test]
 fn a_local_output_keeps_what_it_names_only_in_an_entry_name() -> io::Result<()> {
-    let tmp = tempfile::tempdir()?;
+    let tmp = crate::temp::tempdir()?;
     let store = tmp.path().join("store");
     let registry = Registry::initialize(&store)?;
     let library = fixture();
@@ -859,7 +859,7 @@ fn a_local_output_keeps_what_it_names_only_in_an_entry_name() -> io::Result<()> 
 
 #[test]
 fn an_unlisted_store_entry_of_another_type_fails_closed() -> io::Result<()> {
-    let tmp = tempfile::tempdir()?;
+    let tmp = crate::temp::tempdir()?;
     let store = tmp.path().join("store");
     let registry = Registry::initialize(&store)?;
     let library = fixture();

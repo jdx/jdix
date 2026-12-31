@@ -305,7 +305,7 @@ fn gc_candidates_refuse_a_claimed_name_without_a_proof() {
 
 #[test]
 fn a_file_beside_a_private_store_is_no_claim() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::temp::tempdir().unwrap();
     let store = temp.path().join("store");
     fs::DirBuilder::new().mode(0o700).create(&store).unwrap();
     fs::write(temp.path().join(".mise-pkg-state-store"), "unrelated").unwrap();
@@ -464,7 +464,7 @@ fn claim_path_is_gone(store: &SystemStore) -> bool {
 
 #[test]
 fn a_private_store_with_a_long_name_installs_without_claims() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::temp::tempdir().unwrap();
     // The store's name fits, but its state directory's name does not.
     let store = temp.path().join("s".repeat(240));
     fs::DirBuilder::new().mode(0o700).create(&store).unwrap();
@@ -1194,7 +1194,7 @@ fn a_claimed_output_moves_to_another_file_system() {
         eprintln!("no other file system to move to");
         return;
     };
-    let target = tempfile::tempdir_in(elsewhere).unwrap();
+    let target = crate::temp::tempdir_in(elsewhere).unwrap();
     let store = SystemStore::open_in(root.path()).unwrap();
     let mut claim = store.claim(BUILT).unwrap();
     sealed_output(&claim.path());

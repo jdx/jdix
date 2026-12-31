@@ -15,7 +15,7 @@ fn make_store_object(store: &Path, name: &str, payload: &[u8]) -> PathBuf {
 
 #[test]
 fn registry_auto_reclaim_throttles_and_respects_grace_and_roots() -> io::Result<()> {
-    let tmp = tempfile::tempdir()?;
+    let tmp = crate::temp::tempdir()?;
     let store = tmp.path().join("store");
     let registry = Registry::initialize(&store)?;
     let library = fixture();
@@ -101,7 +101,7 @@ fn registry_auto_reclaim_throttles_and_respects_grace_and_roots() -> io::Result<
 
 #[test]
 fn registry_auto_reclaim_skips_when_store_lock_is_held() -> io::Result<()> {
-    let tmp = tempfile::tempdir()?;
+    let tmp = crate::temp::tempdir()?;
     let store = tmp.path().join("store");
     let registry = Registry::initialize(&store)?;
     let cache = fixture();
@@ -141,7 +141,7 @@ fn registry_auto_reclaim_skips_when_store_lock_is_held() -> io::Result<()> {
 
 #[test]
 fn registry_auto_reclaim_min_free_overrides_interval_and_grace() -> io::Result<()> {
-    let tmp = tempfile::tempdir()?;
+    let tmp = crate::temp::tempdir()?;
     let store = tmp.path().join("store");
     let registry = Registry::initialize(&store)?;
     let library = fixture();
@@ -199,7 +199,7 @@ fn registry_auto_reclaim_min_free_overrides_interval_and_grace() -> io::Result<(
 
 #[test]
 fn plain_store_auto_collect_garbage_throttles_skips_busy_and_preserves_roots() -> io::Result<()> {
-    let tmp = tempfile::tempdir()?;
+    let tmp = crate::temp::tempdir()?;
     let store = tmp.path().join("store");
     fs::create_dir(&store)?;
     fs::set_permissions(&store, fs::Permissions::from_mode(0o700))?;
@@ -305,7 +305,7 @@ fn plain_store_auto_collect_garbage_throttles_skips_busy_and_preserves_roots() -
 
 #[test]
 fn plain_store_low_space_batches_by_max_deletions() -> io::Result<()> {
-    let tmp = tempfile::tempdir()?;
+    let tmp = crate::temp::tempdir()?;
     let store = tmp.path().join("store");
     fs::create_dir(&store)?;
     fs::set_permissions(&store, fs::Permissions::from_mode(0o700))?;

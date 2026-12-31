@@ -186,5 +186,9 @@ fn an_unusable_registry_falls_back_to_copies() -> Result<(), Box<dyn std::error:
         fs::set_permissions(&directory, fs::Permissions::from_mode(0o700))?;
         result?;
     }
+    // `TempDir` can't delete read-only directories.
+    for name in ["a", "b", "c", "store"] {
+        remove_prefix(&parent.join(name))?;
+    }
     Ok(())
 }

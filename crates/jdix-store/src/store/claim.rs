@@ -1432,7 +1432,7 @@ mod tests {
 
     #[test]
     fn a_mode_change_never_follows_a_link_swapped_in() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::temp::tempdir().unwrap();
         let dir = File::open(temp.path()).unwrap();
         let outside = temp.path().join("outside");
         fs::create_dir(&outside).unwrap();
@@ -1455,7 +1455,7 @@ mod tests {
 
     #[test]
     fn a_mode_change_opens_a_directory_sealed_against_everything() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::temp::tempdir().unwrap();
         let dir = File::open(temp.path()).unwrap();
         fs::create_dir(temp.path().join("a")).unwrap();
         fs::set_permissions(temp.path().join("a"), fs::Permissions::from_mode(0o000)).unwrap();

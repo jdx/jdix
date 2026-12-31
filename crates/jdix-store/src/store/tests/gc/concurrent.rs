@@ -113,8 +113,8 @@ impl Chain {
 
 use crate::gc;
 
-fn setup() -> (tempfile::TempDir, PathBuf, Registry) {
-    let temp = tempfile::tempdir().unwrap();
+fn setup() -> (crate::temp::TempDir, PathBuf, Registry) {
+    let temp = crate::temp::tempdir().unwrap();
     let store = temp.path().join("store");
     let registry = Registry::initialize(&store).unwrap();
     (temp, store, registry)

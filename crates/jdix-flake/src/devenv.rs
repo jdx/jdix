@@ -2162,6 +2162,8 @@ eval \"${shellHook:-}\"
             };
             let output = std::process::Command::new("/bin/bash")
                 .args(["--noprofile", "--norc", "-c", &check])
+                // The script makes a directory there.
+                .env("TMPDIR", dir.path())
                 .output()
                 .unwrap();
             let errors = String::from_utf8_lossy(&output.stderr);
@@ -2209,6 +2211,8 @@ eval \"${shellHook:-}\"
             );
             let output = std::process::Command::new("/bin/bash")
                 .args(["--noprofile", "--norc", "-c", &check])
+                // The script makes a directory there.
+                .env("TMPDIR", dir.path())
                 .output()
                 .unwrap();
             let errors = String::from_utf8_lossy(&output.stderr);
@@ -2615,9 +2619,12 @@ eval \"${shellHook:-}\"
             eprintln!("skipped: no /bin/bash");
             return None;
         }
+        // The script makes a directory there.
+        let temporary = tempfile::tempdir().unwrap();
         let output = std::process::Command::new(bash)
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
+            .env("TMPDIR", temporary.path())
             .args(["--noprofile", "--norc", "-c", script])
             .output()
             .unwrap();

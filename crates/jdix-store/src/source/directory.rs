@@ -325,7 +325,7 @@ mod tests {
 
     #[test]
     fn link_budget_counts_only_selected_targets_and_is_shared_across_directories() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::temp::tempdir().unwrap();
         let root = dir.path();
         std::fs::create_dir(root.join("sub")).unwrap();
         symlink("one", root.join("a")).unwrap();
@@ -354,7 +354,7 @@ mod tests {
         if !crate::dirs::with_descriptor_limit(32) {
             return;
         }
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::temp::tempdir().unwrap();
         let deepest = crate::dirs::nest(dir.path(), 60);
         std::fs::write(deepest.join("bottom"), "found").unwrap();
         let nar = nar_from_directory(dir.path(), |_| true).unwrap();
@@ -362,9 +362,9 @@ mod tests {
     }
 
     // More than stays in memory, with every kind of entry.
-    fn large_tree() -> tempfile::TempDir {
+    fn large_tree() -> crate::temp::TempDir {
         use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::temp::tempdir().unwrap();
         let root = dir.path();
         std::fs::create_dir_all(root.join("a/empty")).unwrap();
         std::fs::create_dir(root.join("module")).unwrap();
@@ -388,7 +388,7 @@ mod tests {
         let gitlinks = BTreeSet::from([PathBuf::from("module")]);
         let nar = nar_from_directory_with_empty_dirs(root, include, &gitlinks).unwrap();
         let hash = crate::source::nar_hash(&nar);
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::temp::tempdir().unwrap();
         let (spool, missing) = (Spool::new(dir.path()), Spool::new(dir.path().join("no")));
         // Without the directory, as before there was a file at all.
         for (spool, resident) in [(None, true), (Some(&missing), true), (Some(&spool), false)] {
@@ -411,7 +411,7 @@ mod tests {
     #[test]
     fn a_large_source_is_never_in_memory_as_a_whole() {
         let tree = large_tree();
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::temp::tempdir().unwrap();
         let spool = Spool::new(dir.path());
         let captured = capture_source(
             tree.path(),
@@ -437,7 +437,7 @@ mod tests {
             return;
         }
         let tree = large_tree();
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::temp::tempdir().unwrap();
         let spool = Spool::new(dir.path());
         let none = BTreeSet::new();
         let archive = PinnedArchive::capture(tree.path(), |_| true, &none, Some(&spool)).unwrap();
@@ -451,7 +451,7 @@ mod tests {
         let tree = large_tree();
         let root = tree.path();
         let none = BTreeSet::new();
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::temp::tempdir().unwrap();
         let dir = tmp.path().join("cache/inputs");
         let spool = Spool::made_on_use(&dir);
         let small = |path: &Path| path == Path::new("run");
@@ -491,7 +491,7 @@ mod tests {
             let err = err.unwrap_err().to_string();
             assert_eq!(err, "source file changed size");
         }
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::temp::tempdir().unwrap();
         let _socket = std::os::unix::net::UnixListener::bind(dir.path().join("s")).unwrap();
         let err = PinnedArchive::capture(dir.path(), |_| true, &BTreeSet::new(), None);
         let err = err.unwrap_err().to_string();

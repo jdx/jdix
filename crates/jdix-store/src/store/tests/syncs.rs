@@ -22,13 +22,13 @@ fn object() -> Vec<u8> {
 }
 
 struct Test {
-    _temp: tempfile::TempDir,
+    _temp: crate::temp::TempDir,
     store: PathBuf,
 }
 
 impl Test {
     fn new() -> Self {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::temp::tempdir().unwrap();
         let store = temp.path().canonicalize().unwrap().join("store");
         private_dir(&store).unwrap();
         Self { _temp: temp, store }

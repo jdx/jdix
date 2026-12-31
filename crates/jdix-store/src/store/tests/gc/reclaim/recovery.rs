@@ -6,7 +6,7 @@ fn interrupted_reclamation_child() -> io::Result<()> {
         return Ok(());
     }
     // Always create a new private fixture, even if the environment was inherited.
-    let tmp = tempfile::tempdir_in(".")?;
+    let tmp = crate::temp::tempdir_in(".")?;
     let registry = Registry::initialize(&tmp.path().join("store"))?;
     let cache = package();
     install(&registry, &cache);
@@ -42,7 +42,7 @@ fn interrupted(tmp: &Path, phase: &str) -> io::Result<PathBuf> {
 fn recover_each_commit_boundary_without_replaying_a_selection() -> io::Result<()> {
     let cache = package();
     for phase in ["staged", "prepared", "renamed", "unlinked", "purged"] {
-        let tmp = tempfile::tempdir()?;
+        let tmp = crate::temp::tempdir()?;
         let store = interrupted(tmp.path(), phase)?;
         let registry = Registry::open(&store)?;
         let directory = store.join(RECORD).parent().unwrap().to_owned();
@@ -64,7 +64,7 @@ fn recover_each_commit_boundary_without_replaying_a_selection() -> io::Result<()
 
 #[test]
 fn unsafe_staging_files_block_cleanup_without_unlinking() -> io::Result<()> {
-    let tmp = tempfile::tempdir()?;
+    let tmp = crate::temp::tempdir()?;
     let store = interrupted(tmp.path(), "staged")?;
     let registry = Registry::open(&store)?;
     let cache = package();
@@ -93,7 +93,7 @@ fn unsafe_staging_files_block_cleanup_without_unlinking() -> io::Result<()> {
 
 #[test]
 fn committed_cleanup_survives_an_incomplete_live_inventory() -> io::Result<()> {
-    let tmp = tempfile::tempdir()?;
+    let tmp = crate::temp::tempdir()?;
     let store = interrupted(tmp.path(), "renamed")?;
     let registry = Registry::open(&store)?;
     let cache = package();
@@ -117,7 +117,7 @@ fn committed_cleanup_survives_an_incomplete_live_inventory() -> io::Result<()> {
 fn unavailable_owners_block_new_removals_but_not_committed_cleanup() -> io::Result<()> {
     let cache = package();
     for limit in [0, 1] {
-        let tmp = tempfile::tempdir()?;
+        let tmp = crate::temp::tempdir()?;
         let store = interrupted(tmp.path(), "renamed")?;
         let registry = Registry::open(&store)?;
         let new = install(&registry, &cache);
@@ -139,7 +139,7 @@ fn unavailable_owners_block_new_removals_but_not_committed_cleanup() -> io::Resu
 fn owner_callback_cannot_switch_the_locked_store_or_registry() -> io::Result<()> {
     let cache = package();
     for replace_registry in [false, true] {
-        let tmp = tempfile::tempdir()?;
+        let tmp = crate::temp::tempdir()?;
         let store = tmp.path().join("store");
         let replacement = tmp.path().join("replacement");
         let registry = Registry::initialize(&store)?;
@@ -170,7 +170,7 @@ fn owner_callback_cannot_switch_the_locked_store_or_registry() -> io::Result<()>
 
 #[test]
 fn new_generation_is_independent_of_interrupted_cleanup() -> io::Result<()> {
-    let tmp = tempfile::tempdir()?;
+    let tmp = crate::temp::tempdir()?;
     let store = interrupted(tmp.path(), "renamed")?;
     let registry = Registry::open(&store)?;
     let cache = package();
@@ -188,7 +188,7 @@ fn new_generation_is_independent_of_interrupted_cleanup() -> io::Result<()> {
 
 #[test]
 fn damaged_detached_tree_or_proof_cannot_authorize_cleanup() -> io::Result<()> {
-    let tmp = tempfile::tempdir()?;
+    let tmp = crate::temp::tempdir()?;
     let store = interrupted(tmp.path(), "renamed")?;
     let registry = Registry::open(&store)?;
     let cache = package();
@@ -235,7 +235,7 @@ fn damaged_detached_tree_or_proof_cannot_authorize_cleanup() -> io::Result<()> {
 
 #[test]
 fn retry_after_detach_preserves_survivor_age_and_obeys_a_new_owner() -> io::Result<()> {
-    let tmp = tempfile::tempdir()?;
+    let tmp = crate::temp::tempdir()?;
     let store = tmp.path().join("store");
     let registry = Registry::initialize(&store)?;
     let cache = fixture();
@@ -290,7 +290,7 @@ fn a_leftover_that_stays_does_not_block_a_recovery() -> io::Result<()> {
         // Root can remove it.
         return Ok(());
     }
-    let tmp = tempfile::tempdir()?;
+    let tmp = crate::temp::tempdir()?;
     let store = interrupted(tmp.path(), "purged")?;
     let registry = Registry::open(&store)?;
     let journal = store.join(RECORD);
@@ -311,7 +311,7 @@ fn a_leftover_that_stays_does_not_block_a_recovery() -> io::Result<()> {
 
 #[test]
 fn prepared_removal_does_not_outlive_a_new_pin() -> io::Result<()> {
-    let tmp = tempfile::tempdir()?;
+    let tmp = crate::temp::tempdir()?;
     let store = interrupted(tmp.path(), "prepared")?;
     let registry = Registry::open(&store)?;
     let cache = package();
@@ -330,7 +330,7 @@ fn prepared_removal_does_not_outlive_a_new_pin() -> io::Result<()> {
 
 #[test]
 fn changed_inode_requires_offline_preservation_before_retry() -> io::Result<()> {
-    let tmp = tempfile::tempdir()?;
+    let tmp = crate::temp::tempdir()?;
     let store = interrupted(tmp.path(), "renamed")?;
     let registry = Registry::open(&store)?;
     let cache = package();

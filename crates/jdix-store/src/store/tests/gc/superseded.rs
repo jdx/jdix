@@ -7,7 +7,7 @@ const TOP: &str = "/nix/store/33333333333333333333333333333333-top";
 const REGISTRY: &str = ".mise-pkg-roots-v1";
 
 struct Fixture {
-    temp: tempfile::TempDir,
+    temp: crate::temp::TempDir,
     registry: Registry,
     caches: Vec<(&'static str, Cache)>,
 }
@@ -25,7 +25,7 @@ impl Fixture {
 
     /// Whose [DEP] refers to `reference`.
     fn referring(bytes: &[u8], reference: &str) -> Self {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::temp::tempdir().unwrap();
         let registry = Registry::initialize(&temp.path().join("store")).unwrap();
         let fixture = Self {
             temp,

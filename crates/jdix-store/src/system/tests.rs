@@ -12,8 +12,8 @@ fn uid() -> u32 {
 }
 
 /// A root with a complete system store for the current user.
-fn store_root() -> tempfile::TempDir {
-    let root = tempfile::tempdir().unwrap();
+fn store_root() -> crate::temp::TempDir {
+    let root = crate::temp::tempdir().unwrap();
     let nix = root.path().join("nix");
     fs::DirBuilder::new().mode(0o755).create(&nix).unwrap();
     fs::write(nix.join(".mise-pkg-store"), marker_text(uid())).unwrap();
@@ -157,7 +157,7 @@ fn refuses_a_store_others_can_reach_or_a_linked_one() {
 
 #[test]
 fn reports_a_missing_store() {
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::temp::tempdir().unwrap();
     let error = SystemStore::open_in(root.path()).unwrap_err();
     assert!(matches!(error, Refusal::Missing { .. }), "{error:?}");
     assert_eq!(io::Error::from(error).kind(), io::ErrorKind::NotFound);
@@ -165,7 +165,7 @@ fn reports_a_missing_store() {
 
 #[test]
 fn guards_every_store_under_nix() {
-    let outside = tempfile::tempdir().unwrap();
+    let outside = crate::temp::tempdir().unwrap();
     assert!(!guard(outside.path()).unwrap());
     for path in ["/nix/other", "/nix/store/x", "/nix", "/nix/var/nix/db"] {
         let error = guard(Path::new(path)).unwrap_err();
@@ -306,7 +306,7 @@ const LINUX_SETUP: [&str; 11] = [
 
 #[test]
 fn plans_a_fresh_linux_setup() {
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::temp::tempdir().unwrap();
     let host = Host::at_root(root.path(), 1000, 100, None);
     let plan = plan_for(Action::Setup, &host).unwrap();
     assert_eq!(commands(&plan), LINUX_SETUP);
@@ -320,7 +320,7 @@ fn plans_a_fresh_linux_setup() {
 
 #[test]
 fn setup_runs_only_what_is_left_and_then_nothing() {
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::temp::tempdir().unwrap();
     let host = linux(root.path());
     // A setup interrupted after the marker.
     fs::DirBuilder::new()
@@ -397,7 +397,7 @@ fn setup_runs_only_what_is_left_and_then_nothing() {
 
 #[test]
 fn teardown_reverses_setup() {
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::temp::tempdir().unwrap();
     let host = linux(root.path());
     let probe = || Ok(host.clone());
     let setup = plan_for(Action::Setup, &host).unwrap();
@@ -426,7 +426,7 @@ fn teardown_reverses_setup() {
 
 #[test]
 fn a_plan_stops_at_the_first_failure() {
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::temp::tempdir().unwrap();
     let host = linux(root.path());
     let plan = plan_for(Action::Setup, &host).unwrap();
     let mut runner = FakeRoot::new(root.path());
@@ -454,7 +454,7 @@ fn a_plan_stops_at_the_first_failure() {
 
 #[test]
 fn a_step_whose_result_is_missing_fails() {
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::temp::tempdir().unwrap();
     let host = linux(root.path());
     let plan = plan_for(Action::Setup, &host).unwrap();
     let mut runner = NoEffect(Vec::new());
@@ -479,7 +479,7 @@ fn a_set_up_store_needs_nothing() {
 
 #[test]
 fn plans_a_macos_setup_on_its_own_volume() {
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::temp::tempdir().unwrap();
     let host = mac(
         root.path(),
         MacHost {
@@ -517,7 +517,7 @@ fn plans_a_macos_setup_on_its_own_volume() {
 
 #[test]
 fn macos_setup_asks_for_a_reboot_when_it_cannot_create_nix() {
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::temp::tempdir().unwrap();
     // synthetic.conf names /nix, but it does not exist yet.
     let host = mac(
         root.path(),
@@ -578,7 +578,7 @@ fn macos_status_after_an_update_reset_the_mount_point() {
 
 #[test]
 fn setup_refuses_what_it_did_not_create() {
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::temp::tempdir().unwrap();
     for (host, expected) in [
         (
             mac(
@@ -676,7 +676,7 @@ fn linux_teardown_keeps_what_it_cannot_attribute() {
     let root = store_root();
     fs::remove_file(root.path().join("nix/.mise-pkg-store")).unwrap();
     assert!(plan_for(Action::Teardown, &linux(root.path())).is_err());
-    let clean = tempfile::tempdir().unwrap();
+    let clean = crate::temp::tempdir().unwrap();
     let plan = plan_for(Action::Teardown, &linux(clean.path())).unwrap();
     assert!(plan.is_done() && plan.notes.is_empty());
     // An empty /nix, as left when setup stopped before the marker or
@@ -752,7 +752,7 @@ fn plans_a_macos_teardown_that_keeps_other_entries() {
     );
     assert!(plan_for(Action::Teardown, &foreign).is_err());
     // Nor a synthetic entry that nothing ties to mise-pkg.
-    let clean = tempfile::tempdir().unwrap();
+    let clean = crate::temp::tempdir().unwrap();
     let unrelated = mac(
         clean.path(),
         MacHost {
@@ -1126,7 +1126,7 @@ impl Runner for FakeMac<'_> {
 
 #[test]
 fn macos_setup_and_teardown_run_to_completion() {
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::temp::tempdir().unwrap();
     let host = std::cell::RefCell::new(mac_as(
         root.path(),
         uid(),
@@ -1177,7 +1177,7 @@ fn macos_setup_and_teardown_run_to_completion() {
 
 #[test]
 fn refuses_what_teardown_cannot_attribute() {
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::temp::tempdir().unwrap();
     // A volume with mise-pkg's name but none of setup's evidence.
     let volume = mac(
         root.path(),
@@ -1194,14 +1194,14 @@ fn refuses_what_teardown_cannot_attribute() {
     assert!(plan.steps.is_empty());
     // A /nix that is a link is refused either way.
     fs::remove_dir(root.path().join("nix")).unwrap();
-    let elsewhere = tempfile::tempdir().unwrap();
+    let elsewhere = crate::temp::tempdir().unwrap();
     std::os::unix::fs::symlink(elsewhere.path(), root.path().join("nix")).unwrap();
     for action in [Action::Setup, Action::Teardown] {
         let error = plan_for(action, &linux(root.path())).unwrap_err();
         assert!(matches!(error, Refusal::Unsafe { .. }), "{error:?}");
     }
     // So is a synthetic.conf that makes /nix a link.
-    let clean = tempfile::tempdir().unwrap();
+    let clean = crate::temp::tempdir().unwrap();
     let linked = mac(
         clean.path(),
         MacHost {
@@ -1215,7 +1215,7 @@ fn refuses_what_teardown_cannot_attribute() {
 
 #[test]
 fn an_unmounted_volume_is_checked_once_mounted() {
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::temp::tempdir().unwrap();
     fs::DirBuilder::new()
         .mode(0o755)
         .create(root.path().join("nix"))
@@ -1259,13 +1259,13 @@ fn an_unmounted_volume_is_checked_once_mounted() {
 
 #[test]
 fn setup_refuses_links_that_root_would_follow() {
-    let elsewhere = tempfile::tempdir().unwrap();
+    let elsewhere = crate::temp::tempdir().unwrap();
     for path in [
         "nix/store",
         "nix/.mise-pkg-store",
         "nix/.metadata_never_index",
     ] {
-        let root = tempfile::tempdir().unwrap();
+        let root = crate::temp::tempdir().unwrap();
         fs::DirBuilder::new()
             .mode(0o755)
             .create(root.path().join("nix"))
@@ -1320,7 +1320,7 @@ fn filevault_only_blocks_creating_a_volume() {
 
 #[test]
 fn a_step_that_reports_failure_after_its_work_counts_as_done() {
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::temp::tempdir().unwrap();
     let host = linux(root.path());
     let plan = plan_for(Action::Setup, &host).unwrap();
     let mut runner = FakeRoot::new(root.path());
@@ -1333,7 +1333,7 @@ fn a_step_that_reports_failure_after_its_work_counts_as_done() {
 fn steps_after_a_pending_mount_are_pending() {
     // The volume exists but is not mounted: /nix is the empty mount point,
     // whose owner and mode say nothing about the volume's root.
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::temp::tempdir().unwrap();
     fs::DirBuilder::new()
         .mode(0o755)
         .create(root.path().join("nix"))
@@ -1363,7 +1363,7 @@ fn steps_after_a_pending_mount_are_pending() {
 
 #[test]
 fn a_config_file_changed_since_approval_stops_the_run() {
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::temp::tempdir().unwrap();
     let approved = mac(
         root.path(),
         MacHost {
@@ -1403,7 +1403,7 @@ impl Runner for Meddler<'_> {
 
 #[test]
 fn an_earlier_step_undone_during_the_run_stops_it() {
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::temp::tempdir().unwrap();
     let host = linux(root.path());
     let plan = plan_for(Action::Setup, &host).unwrap();
     let nix = root.path().join("nix");
@@ -1434,7 +1434,7 @@ fn teardown_removes_a_marker_whose_mode_setup_did_not_fix_yet() {
 
 #[test]
 fn a_volume_setup_cannot_attribute_is_refused() {
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::temp::tempdir().unwrap();
     let host = mac(
         root.path(),
         MacHost {
@@ -1457,7 +1457,7 @@ fn a_volume_setup_cannot_attribute_is_refused() {
 
 #[test]
 fn an_unknown_filevault_state_blocks_only_creating_a_volume() {
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::temp::tempdir().unwrap();
     let unknown = MacHost {
         filevault: None,
         ..clean_mac()
@@ -1478,7 +1478,7 @@ fn an_unknown_filevault_state_blocks_only_creating_a_volume() {
 
 #[test]
 fn setup_refuses_a_store_it_cannot_inspect() {
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::temp::tempdir().unwrap();
     let store = root.path().join("nix/store");
     fs::create_dir_all(store.join("object")).unwrap();
     fs::set_permissions(&store, fs::Permissions::from_mode(0o000)).unwrap();
@@ -1519,7 +1519,7 @@ const UUID: &str = "0A1B2C3D-4E5F-4A6B-8C7D-9E0F1A2B3C4D";
 
 #[test]
 fn with_filevault_on_the_volume_is_encrypted_and_unlocked_at_boot() {
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::temp::tempdir().unwrap();
     fs::create_dir_all(root.path().join("Library/LaunchDaemons")).unwrap();
     let host = std::cell::RefCell::new(mac_as(
         root.path(),
@@ -1601,7 +1601,7 @@ fn with_filevault_on_the_volume_is_encrypted_and_unlocked_at_boot() {
 
 #[test]
 fn the_unlock_daemon_takes_only_a_volume_uuid() {
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::temp::tempdir().unwrap();
     fs::create_dir_all(root.path().join("nix")).unwrap();
     let host = |uuid: &str| {
         mac(
@@ -1652,7 +1652,7 @@ fn add_nix() -> String {
 #[test]
 fn adding_nix_records_only_an_edit_it_made() {
     let run = |synthetic: Option<&str>, fstab: &str| {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::temp::tempdir().unwrap();
         let (syn, tab) = (dir.path().join("synthetic.conf"), dir.path().join("fstab"));
         if let Some(text) = synthetic {
             fs::write(&syn, text).unwrap();
@@ -1711,7 +1711,7 @@ fn a_step_shown_as_done_that_is_undone_stops_the_run() {
 
 #[test]
 fn an_empty_mount_point_left_by_teardown_is_nothing_set_up() {
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::temp::tempdir().unwrap();
     fs::DirBuilder::new()
         .mode(0o755)
         .create(root.path().join("nix"))
@@ -1722,7 +1722,7 @@ fn an_empty_mount_point_left_by_teardown_is_nothing_set_up() {
 
 #[test]
 fn a_same_named_volume_without_setup_record_is_never_adopted() {
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::temp::tempdir().unwrap();
     fs::DirBuilder::new()
         .mode(0o755)
         .create(root.path().join("nix"))
@@ -1763,7 +1763,7 @@ fn a_same_named_volume_without_setup_record_is_never_adopted() {
 
 #[test]
 fn an_empty_mount_point_with_filevault_on_is_nothing_set_up() {
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::temp::tempdir().unwrap();
     fs::DirBuilder::new()
         .mode(0o755)
         .create(root.path().join("nix"))
@@ -1787,7 +1787,7 @@ fn the_unlock_command_retries_and_succeeds_only_when_unlocked() {
     // `states` lists what `Locked` reads as on each inspection: `true`,
     // `false`, or `fail` for an inspection that fails.
     let run = |states: &[&str]| {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::temp::tempdir().unwrap();
         let d = dir.path().display().to_string();
         fs::write(dir.path().join("states"), states.join("\n") + "\n").unwrap();
         let stub = |name: &str, body: &str| {
@@ -1834,7 +1834,7 @@ fn the_unlock_command_retries_and_succeeds_only_when_unlocked() {
 
 #[test]
 fn a_nix_daemon_beside_an_empty_mount_point_is_still_refused() {
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::temp::tempdir().unwrap();
     fs::DirBuilder::new()
         .mode(0o755)
         .create(root.path().join("nix"))
@@ -1853,7 +1853,7 @@ fn a_nix_daemon_beside_an_empty_mount_point_is_still_refused() {
 /// stand-ins for diskutil and plutil and a copy of fstab.
 #[test]
 fn the_volume_record_goes_on_its_own_line() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::temp::tempdir().unwrap();
     let d = dir.path().display().to_string();
     let stub = |name: &str, body: &str| {
         let path = dir.path().join(name);
@@ -1912,12 +1912,12 @@ fn a_store_set_up_before_its_state_directory_needs_only_that() {
 
 #[test]
 fn setup_never_follows_a_linked_state_directory() {
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::temp::tempdir().unwrap();
     fs::DirBuilder::new()
         .mode(0o755)
         .create(root.path().join("nix"))
         .unwrap();
-    let elsewhere = tempfile::tempdir().unwrap();
+    let elsewhere = crate::temp::tempdir().unwrap();
     std::os::unix::fs::symlink(
         elsewhere.path(),
         root.path().join("nix/.mise-pkg-state-store"),
@@ -1929,7 +1929,7 @@ fn setup_never_follows_a_linked_state_directory() {
 
 #[test]
 fn an_unmarked_nix_with_only_a_store_and_its_state_is_set_up() {
-    let root = tempfile::tempdir().unwrap();
+    let root = crate::temp::tempdir().unwrap();
     for dir in ["nix", "nix/store", "nix/.mise-pkg-state-store"] {
         fs::DirBuilder::new()
             .mode(0o700)
@@ -1963,7 +1963,7 @@ fn the_daemon_plist_is_valid_xml_for_its_command() {
     assert!(plist.contains(&format!("<string>{escaped}</string>")));
     // Where plutil exists, it reads the command back exactly.
     if Path::new("/usr/bin/plutil").exists() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::temp::tempdir().unwrap();
         let path = dir.path().join("daemon.plist");
         fs::write(&path, &plist).unwrap();
         let lint = std::process::Command::new("/usr/bin/plutil")

@@ -39,6 +39,8 @@ mod source_nar;
 mod store;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod system;
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod temp;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use store::{
     Installed, InstalledSource, MAX_TEXT, Present, Replaced, VerifiedGroup, VerifiedObjects,
