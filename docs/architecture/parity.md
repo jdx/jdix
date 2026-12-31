@@ -36,7 +36,11 @@ On Linux, each build of 1.12.0 had 3 hours and 4 CPUs, and none reached that lim
 :::
 
 ::: warning Correction of the numbers for 1.7.0
-This page compared 178 selections that work with `jdix` 1.7.0 with only 165 for Nix. Nix's number was wrong: our test harness ran Nix with its sandbox off, and some projects fail that way. With plain Nix 2.36.0 and its own sandbox, 27 more work, so **Nix builds slightly more of them than `jdix`**. Of the 8 that work only with Nix, 6 need a build with network access, which can't be measured with `jdix` in our test container. The [scoreboard](https://github.com/jdx/jdix/blob/main/crates/jdix-nix-build/tests/real-flakes/SCOREBOARD.md) has the details.
+This page compared 178 selections that work with `jdix` 1.7.0 with only 165 for Nix. Nix's number was wrong: our test harness ran Nix with its sandbox off, and some projects fail that way. With plain Nix 2.36.0 and its own sandbox, 27 more work. That makes 192 for Nix, and 175 of them also worked with `jdix` 1.7.0.
+
+With `jdix` 1.12.0, 184 of the 192 work, so **Nix still builds slightly more of these selections than `jdix`**. Of the 8 that work only with Nix, 6 need a build with network access, which can't be measured with `jdix` in our test container.
+
+Nix's 192 combine two runs: 165 successes from the old harness and the 27 with plain Nix. Of the 165, a random sample of 10 was repeated with plain Nix, and all 10 work. The other 155 weren't repeated. The [scoreboard](https://github.com/jdx/jdix/blob/main/crates/jdix-nix-build/tests/real-flakes/SCOREBOARD.md) has the details.
 :::
 
 ### What the scoreboard verifies

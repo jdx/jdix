@@ -13,7 +13,7 @@ jdix 1.12.0 (the released `jdix` command) beside official Nix 2.36.0 on `x86_64-
 | Work with only one of the two | 3 | 8 |
 <!-- end totals -->
 
-Nix builds slightly more of these projects than jdix does.
+Nix builds slightly more of these selections than jdix does.
 
 "Works" means that the package, app or shell builds within 3 hours and its smoke command succeeds. A few packages have no command to run without their project's files, so they are only built.
 
@@ -47,7 +47,7 @@ Three selections, and none of them shows that jdix builds better:
 
 ## How both were measured
 
-- **jdix:** every selection was evaluated, built and run again with the released 1.12.0, as an ordinary user, with 4 CPUs and 16 GB. Two built selections and two evaluations failed at first because a server closed the connection; they worked when repeated.
+- **jdix:** all 465 selections were evaluated again with the released 1.12.0, and the 213 chosen for building were built and run, as an ordinary user, with 4 CPUs and 16 GB. Two built selections and two evaluations failed at first because a server closed the connection; they worked when repeated.
 - **Nix, 165 of the successes:** kept from the runs for 1.4.0 and 1.7.0 with our harness: Nix's sandbox off, no network while building, 1 core for 149 of them and 4 for the others.
 - **Nix, the 48 others:** run again on 2026-12-31 with plain Nix 2.36.0 from its official archive, as root of the container, with `sandbox = true` and no fallback, 4 cores, 16 GB, 3 hours for each selection and cache.nixos.org. A test build confirmed that the sandbox was on.
 - **A check the other way:** a random sample of 10 of the 165 with plain Nix. All 10 work.
