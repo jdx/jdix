@@ -43,6 +43,7 @@ If `jdix doctor` reports a long prefix, check the [path budget](#prefix-length-n
 | **Compiled Erlang & Elixir (`.beam`)** | Rewritten in uncompressed chunks (see [Erlang & Elixir caveats](#erlang-and-elixir-modules)). |
 | **TeX / Metafont dumps** | File names in uncompressed dumps (`tex.fmt`, `mf.base`). |
 | **Dart snapshots** | Kept as they are, with the addresses of the source files they were made from (see [Dart snapshots](#dart-snapshots)). |
+| **wrap-buddy files** | The dynamic linker and library path in the `.<program>.wrapbuddy` file beside a program for x86-64 or 64-bit ARM Linux and the path of the loader in wrap-buddy's own `stub.bin` and `stub32.bin` (see [wrap-buddy](#programs-patched-by-wrap-buddy)). |
 | **ConTeXt & Fontconfig caches** | Rehashed for the private store paths (see below). |
 
 Unchanged files are deduplicated via reflinks (`FICLONE` / `clonefile`) or hard links from the private store.
@@ -141,6 +142,14 @@ A snapshot of Dart's VM, such as Flutter's `flutter_tools.snapshot`, has the add
 - **Why they aren't rewritten:** Dart's table of symbols is in the order of the hashes of its strings, and the rest of the file refers to them by their place in it.
 - **What you can notice:** the debugger shows paths that don't exist on a computer without `/nix/store`. On one with Nix, such a path can lead to the original source file. It never leads into the private store.
 - **Refused:** any other store path in a snapshot, such as another scheme, a package whose name doesn't start with `pub-`, a file that doesn't end in `.dart`, or an address in another place than a whole string or the snapshot's list of source files. So is a kernel file (`.dill`) with store paths. Flutter 3.29 is refused because it has addresses in `dart-sdk-_macros`.
+
+### Programs patched by wrap-buddy
+
+[wrap-buddy](https://github.com/Mic92/wrap-buddy) lets programs that were not made for a Nix store run from one, such as `claude-code` and `opencode` in `llm-agents.nix`. It puts a small loader at the program's start and writes `.<program>.wrapbuddy` beside it, with the dynamic linker, the library path and the code that the loader puts back in memory.
+
+- **Rewritten:** the dynamic linker and the library path. Every path keeps its length, so the sizes in the file stay right.
+- **Checked first:** the file has no format mark, so all of its sizes, paths and names have to add up, and the program beside it has to start at the recorded address with code that names a `loader.bin` in a store object. With the original code back in its place, no store path may go over the border between that code and the rest of the program, because neither file would have the whole path. Any other binary file with a store path is refused as before, and so are files for 32-bit x86.
+- **`stub.bin` and `stub32.bin`:** the package of wrap-buddy itself has the code that it puts into programs. This is machine code without any format, so `jdix` can't check what the code does with the path. It changes only `lib/wrap-buddy/stub.bin` and `lib/wrap-buddy/stub32.bin`, and only if the file has at most 4 KB, its one store path is that of the matching loader in the same package, at the very end, and that loader is a regular file. The path keeps its length. If a later wrap-buddy uses the path in another way but keeps this layout, `jdix` doesn't notice, and programs that it patches might not start.
 
 ### Java's `jlink` and `jpackage`
 

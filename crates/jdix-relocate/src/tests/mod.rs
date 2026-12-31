@@ -69,6 +69,7 @@ mod tex;
 mod typelib;
 mod universal;
 mod wasm;
+mod wrapbuddy;
 mod zipapp;
 mod zsh;
 

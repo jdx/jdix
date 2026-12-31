@@ -27,6 +27,7 @@ pub(crate) mod snapshot;
 mod split;
 mod tex;
 mod wasm;
+pub(crate) mod wrapbuddy;
 mod zipapp;
 pub(crate) mod zsh;
 
