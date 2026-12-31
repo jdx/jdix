@@ -643,6 +643,91 @@ fn an_empty_output_hash_is_the_zero_digest_of_an_explicit_algorithm() {
 }
 
 #[test]
+fn a_null_output_hash_algorithm_is_read_from_the_hash() {
+    // The Nix manual allows null when outputHash is in SRI format.
+    let nar = fixture();
+    let source = LargeSource::verify(&nar, PIN).unwrap();
+    let eval = |attrs: &str| {
+        let expr = format!(
+            r#"let d = derivation {{
+                name = "null-algo"; system = "x86_64-linux"; builder = "/bin/sh"; {attrs}
+            }}; in [ d.drvPath d.outPath ]"#
+        );
+        Nix2_36.evaluate_archive(&expr, &source)
+    };
+    let sha256 = format!("sha256-{}=", "A".repeat(43));
+    let sha512 = format!("sha512-{}==", "A".repeat(86));
+    let hex = "0".repeat(64);
+    // Every path is from Nix 2.36.1 on this synthetic derivation.
+    for (attrs, drv, out) in [
+        (
+            format!(r#"outputHashAlgo = null; outputHash = "{sha256}";"#),
+            "wkqqqprcdpizywxd83i257m9v489cvbc",
+            "dkcb9abnfr5hnv66hkxyqhvlz8vkbsf1",
+        ),
+        // The empty string is the same recipe.
+        (
+            format!(r#"outputHashAlgo = ""; outputHash = "{sha256}";"#),
+            "wkqqqprcdpizywxd83i257m9v489cvbc",
+            "dkcb9abnfr5hnv66hkxyqhvlz8vkbsf1",
+        ),
+        (
+            format!(
+                r#"outputHashAlgo = null; outputHash = "{sha256}"; outputHashMode = "recursive";"#
+            ),
+            "yzrpijbyz0nz6f9bnnxhb2xpn7v2zsyw",
+            "3h3xhdriham7a7i1igsv0dj3ybiwzd6y",
+        ),
+        (
+            format!(r#"outputHashAlgo = null; outputHash = "{sha512}"; outputHashMode = "flat";"#),
+            "yhka4hzlxcfaf1xw5zszkmcfvn15aa0g",
+            "vrsdwlw73g5llkl1wr2rh28249fw05s2",
+        ),
+        (
+            format!(r#"outputHashAlgo = null; outputHash = "sha256:{hex}";"#),
+            "skv57yqp5pzqnabd2z22kppdjr7p52ns",
+            "dkcb9abnfr5hnv66hkxyqhvlz8vkbsf1",
+        ),
+        (
+            format!(r#"outputHashAlgo = null; outputHash = "{sha256}"; __ignoreNulls = true;"#),
+            "713i5rgvdja7v4avq5nsqk2vifc4zn37",
+            "dkcb9abnfr5hnv66hkxyqhvlz8vkbsf1",
+        ),
+    ] {
+        assert_eq!(
+            eval(&attrs),
+            Ok(Value::List(vec![
+                Value::String(format!("/nix/store/{drv}-null-algo.drv")),
+                Value::String(format!("/nix/store/{out}-null-algo")),
+            ])),
+            "{attrs}"
+        );
+    }
+    // Nix 2.36.1 refuses each of these too.
+    for attrs in [
+        format!(r#"outputHashAlgo = null; outputHash = "{hex}";"#),
+        format!(r#"outputHashAlgo = null; outputHash = "{sha256}"; __structuredAttrs = true;"#),
+        format!(r#"outputHashAlgo = null; outputHash = "{sha256}"; outputs = [ "out" "dev" ];"#),
+        format!(r#"outputHashMode = null; outputHash = "{sha256}";"#),
+        r#"outputHashAlgo = null; outputHash = null;"#.to_owned(),
+        r#"outputHashAlgo = null; __structuredAttrs = true;"#.to_owned(),
+    ] {
+        assert!(eval(&attrs).is_err(), "{attrs}");
+    }
+    // Nix accepts these. Without a hash to check, jdix still refuses.
+    for attrs in [
+        "outputHashAlgo = null;",
+        r#"outputHashAlgo = null; outputHashMode = "flat";"#,
+    ] {
+        assert_eq!(
+            eval(attrs),
+            Err(Error::Unsupported("hash attributes without an output hash")),
+            "{attrs}"
+        );
+    }
+}
+
+#[test]
 fn hash_string_drops_input_context_and_rejects_context_on_the_algorithm() {
     let nar = fixture();
     let source = LargeSource::verify(&nar, PIN).unwrap();

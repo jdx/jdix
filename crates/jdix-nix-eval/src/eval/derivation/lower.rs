@@ -347,8 +347,9 @@ impl<'a> Eval<'a> {
                     "name" | "system" | "outputHash" | "outputHashMode" | "outputHashAlgo",
                     Head::String(_),
                 ) => {}
-                // Null becomes the empty string here, as for any variable.
-                ("outputHash", Head::Null) if !structured => {}
+                // Null becomes the empty string here, as for any variable. As
+                // the algorithm it means that the hash names its own.
+                ("outputHash" | "outputHashAlgo", Head::Null) if !structured => {}
                 (
                     "name" | "system" | "outputHash" | "outputHashMode" | "outputHashAlgo",
                     Head::ByteString(_, None),
