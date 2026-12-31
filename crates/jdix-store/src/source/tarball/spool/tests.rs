@@ -207,6 +207,7 @@ fn a_full_disk_has_a_clear_error() {
             .open("/dev/full")
             .unwrap(),
         dir: "/data".into(),
+        room: Room::default(),
     };
     let err = full.write_all(b"x").unwrap_err();
     assert!(SpoolError::is_in(&err));
@@ -215,6 +216,51 @@ fn a_full_disk_has_a_clear_error() {
         err.to_string(),
         "not enough free disk space in /data to unpack a source"
     );
+}
+
+// A reserve that no disk has, instead of a disk that is nearly full.
+#[test]
+fn a_file_stops_before_the_disk_is_full() {
+    let dir = tempfile::tempdir().unwrap();
+    let spool = Spool::new(dir.path());
+    let limits = TarballLimits::default;
+    let (small, big) = (gzip(&tar(3)), gzip(&tar(BIG)));
+    let none = spool.clone().keep_free(u64::MAX);
+    // What stays in memory needs no disk.
+    unpack(&small, &none, 1 << 30, None, limits()).unwrap();
+    let err = unpack(&big, &none, 1 << 30, None, limits()).unwrap_err();
+    assert!(SpoolError::is_in(&err));
+    assert_eq!(err.kind(), io::ErrorKind::StorageFull);
+    let text = err.to_string();
+    assert!(text.contains("not enough free disk space in "), "{text}");
+    assert!(text.contains(" MiB are kept free)"), "{text}");
+    unpack(&big, &spool.clone().keep_free(1), 1 << 30, None, limits()).unwrap();
+
+    // It looks again after 64 MiB, and before a write that is larger.
+    let mut file = spool.keep_free(1).create().unwrap();
+    file.write_all(b"x").unwrap();
+    file.room.keep = u64::MAX;
+    assert_eq!(file.room.unchecked, ROOM_STEP - 1);
+    file.write_all(b"x").unwrap();
+    file.room.unchecked = 1;
+    file.write_all(b"x").unwrap();
+    let err = file.write_all(b"x").unwrap_err();
+    assert!(SpoolError::is_in(&err));
+    assert_eq!(file.file.metadata().unwrap().len(), 3);
+}
+
+// The files of a project need no other try.
+#[test]
+fn a_source_goes_on_in_memory_to_keep_the_disk_free() {
+    let dir = tempfile::tempdir().unwrap();
+    let nar = crate::source::nar_from_files([("a", &body(BIG)[..], false)]).unwrap();
+    for (keep, resident) in [(1, false), (u64::MAX, true)] {
+        let mut out = Spooled::new(Some(&Spool::new(dir.path()).keep_free(keep)));
+        out.write_all(&nar).unwrap();
+        let archive = out.archive().unwrap();
+        assert_eq!(archive.is_resident(), resident);
+        assert_eq!(archive.nar_hash(), crate::source::nar_hash(&nar));
+    }
 }
 
 #[test]
@@ -257,6 +303,7 @@ fn a_source_goes_on_in_memory_if_its_file_cannot_grow() {
         out.file = Some(SpoolFile {
             file: File::create_new(&path).unwrap(),
             dir: dir.path().to_owned(),
+            room: Room::default(),
         });
         for bytes in nar[..full].chunks(10_007) {
             out.write_all(bytes).unwrap();
@@ -294,6 +341,7 @@ fn a_file_that_changed_since_it_was_written_is_refused() {
                 .open(&path)
                 .unwrap(),
             dir: dir.path().to_owned(),
+            room: Room::default(),
         });
         let (first, rest) = nar.split_at(nar.len() - COPY - 1);
         for bytes in first.chunks(10_007) {
