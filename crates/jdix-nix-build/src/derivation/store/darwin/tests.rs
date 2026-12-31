@@ -1611,20 +1611,23 @@ fn only_esrch_shows_a_process_group_gone() {
     assert!(!super::group_gone(Ok(())));
     assert!(!super::group_gone(Err(Errno::PERM)));
     assert!(!super::group_gone(Err(Errno::INVAL)));
-    // A process group of root's: EPERM, so it counts as running. Not group
-    // 1, as signalling -1 means every process.
+    // A process group of root's: EPERM, so it counts as running. All of it has
+    // to be root's, as one process that takes the signal is enough for success:
+    // the group of an SSH session has one of the user's. Not group 1, as
+    // signalling -1 means every process.
     let listed = Command::new("/bin/ps")
-        .args(["-axo", "pgid=,uid="])
+        .args(["-axo", "pgid=,uid=,ruid="])
         .output()
         .unwrap();
-    let root = String::from_utf8(listed.stdout)
-        .unwrap()
-        .lines()
-        .filter_map(|line| {
-            let mut fields = line.split_whitespace();
-            Some((fields.next()?.parse::<i32>().ok()?, fields.next()?))
-        })
-        .find(|&(group, uid)| group > 1 && uid == "0")
+    let mut only_root = std::collections::BTreeMap::new();
+    for line in String::from_utf8(listed.stdout).unwrap().lines() {
+        let mut fields = line.split_whitespace();
+        let group: i32 = fields.next().unwrap().parse().unwrap();
+        *only_root.entry(group).or_insert(true) &= fields.all(|uid| uid == "0");
+    }
+    let root = only_root
+        .into_iter()
+        .find(|&(group, only_root)| group > 1 && only_root)
         .and_then(|(group, _)| rustix::process::Pid::from_raw(group))
         .expect("a process group of root");
     let signalled = rustix::process::test_kill_process_group(root);
