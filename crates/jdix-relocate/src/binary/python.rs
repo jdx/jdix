@@ -1,4 +1,4 @@
-// CPython 3.10 to 3.15 bytecode. Marshalled strings carry their own lengths, so a
+// CPython 3.8 to 3.15 bytecode. Marshalled strings carry their own lengths, so a
 // store path can end a string right before a tag byte such as `N` or `r`,
 // which the generic scan would take as part of the name. Walk the marshal
 // stream and rewrite only inside complete string payloads.
@@ -10,8 +10,8 @@ use std::ops::Range;
 // CPython's own limit on marshal nesting. The walk keeps its own stack, a
 // few entries per level, so deep input cannot exhaust the thread's.
 const MAX_DEPTH: usize = 2000;
-// 3.10's final release. Its code objects have another layout, and it hashes
-// sources with SipHash-2-4, which 3.11 replaced with SipHash-1-3.
+// 3.10's final release. Up to it, from 3.8, code objects have another layout,
+// and sources are hashed with SipHash-2-4, which 3.11 replaced with SipHash-1-3.
 pub(super) const PY310: u16 = 3439;
 // Slice constants from 3.14a1 (magic 3608), and frozendicts from 3.15, which
 // starts at magic 3650.
@@ -40,10 +40,10 @@ pub(super) fn rewrite(
 }
 
 /// The source hash in a hash-based file: CPython's `_imp.source_hash`,
-/// SipHash-1-3 (2-4 in 3.10) keyed with the header's first word and zero, in
+/// SipHash-1-3 (2-4 up to 3.10) keyed with the header's first word and zero, in
 /// the byte order of a little-endian host.
 pub(crate) fn source_hash(magic: u32, source: &[u8]) -> [u8; 8] {
-    let (rounds, last_rounds) = if magic as u16 == PY310 {
+    let (rounds, last_rounds) = if magic as u16 <= PY310 {
         (2, 4)
     } else {
         (1, 3)
@@ -204,10 +204,11 @@ impl<F: FnMut(&mut [u8]) -> io::Result<bool>> Walk<'_, F> {
             // Key and value pairs up to a NULL key: a dict or a frozendict.
             b'{' => pending.push(Pending::Pairs(inner)),
             b'}' if self.magic >= FROZENDICT => pending.push(Pending::Pairs(inner)),
-            // 3.10: argcount, posonlyargcount, kwonlyargcount, nlocals,
+            // 3.8 to 3.10: argcount, posonlyargcount, kwonlyargcount, nlocals,
             // stacksize and flags; code, consts, names, varnames, freevars,
-            // cellvars, filename and name; firstlineno; linetable.
-            b'c' if self.magic == PY310 => {
+            // cellvars, filename and name; firstlineno; linetable (lnotab
+            // before 3.10).
+            b'c' if self.magic <= PY310 => {
                 self.skip(6 * 4)?;
                 pending.extend([
                     Pending::Objects(1, inner),
@@ -247,7 +248,15 @@ mod tests {
     fn source_hash_matches_cpython() {
         let source = b"print(\"/nix/store/abc\")\n".as_slice();
         for (magic, data, hash) in [
-            (3439, b"".as_slice(), "8cc0cd2525e7fd27"),
+            (3413, b"".as_slice(), "81e4881b3643e8e9"),
+            (3413, b"1234567", "6cb74a124a81dd6e"),
+            (3413, b"12345678", "8f7469e1ec48a4ff"),
+            (3413, source, "6d49db95cb704e92"),
+            (3425, b"", "ac0bb7c83e5b1c5f"),
+            (3425, b"1234567", "1557a2e46f25e261"),
+            (3425, b"12345678", "f7c31b3518beedb5"),
+            (3425, source, "4714563d1ee98eac"),
+            (3439, b"", "8cc0cd2525e7fd27"),
             (3439, b"x", "844f8d016fe2e3c3"),
             (3439, b"1234567", "4ddf7317308ac8dc"),
             (3439, b"12345678", "b849ee5673b9ef96"),

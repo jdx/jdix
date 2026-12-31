@@ -34,7 +34,7 @@ If `jdix doctor` reports a long prefix, check the [path budget](#prefix-length-n
 | **WebAssembly objects** | 32-bit ones in GNU `ar` static archives, such as Emscripten's: the folders and files in DWARF 4 line tables (see [WebAssembly objects](#webassembly-objects-in-static-archives)). |
 | **LLVM bitcode** | In static archives (`clang -flto`, such as PostgreSQL's `libpgcommon.a` on Linux and macOS) and loose files (such as PostGIS' `.bc` files for PostgreSQL's JIT): string constants, the strings of debug information and, in archives, the names of source files, stored in 7 or 8 bits a character. |
 | **Compiled packages of Go 1.16 to 1.19** | The store paths that nixpkgs compiles into `mime`, `net`, `time`, `internal/buildcfg` and `runtime/cgo`, with the hashes Go records for them. |
-| **CPython `.pyc` bytecode** | CPython 3.10 to 3.15 bytecode, updating source hashes automatically (see [timestamp-based caches](#timestamp-based-cpython-caches)). |
+| **CPython `.pyc` bytecode** | CPython 3.8 to 3.15 bytecode, updating source hashes automatically (see [timestamp-based caches](#timestamp-based-cpython-caches)). |
 | **zsh wordcode dumps** | Rewritten in place. |
 | **PHP `.phar` archives** | Updates checksums and valid SHA-1, SHA-256, or SHA-512 signatures; refuses archives that name a store path anywhere outside their stub and uncompressed text files. |
 | **R's lazy-load databases** | The functions and data of R packages (`.rdb` with its `.rdx`), in records that are compressed with zlib or not at all (see [R packages](#r-packages)). |

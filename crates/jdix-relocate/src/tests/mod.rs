@@ -48,6 +48,7 @@ mod phar;
 mod pool;
 mod purity;
 mod pycache;
+mod python38;
 mod qcow2;
 mod racket;
 mod rdb;
@@ -829,11 +830,11 @@ fn cpython_bytecode_rewrites_whole_strings_and_keeps_its_width() {
     deep(1997, b")\0").unwrap();
 }
 
-// A 3.10 code object as `marshal` writes it: six ints, then code, consts,
+// A code object of 3.8 to 3.10 as `marshal` writes it: six ints, then code, consts,
 // names, varnames, freevars, cellvars, filename and name, firstlineno and
-// linetable. One constant is a nested code object.
+// linetable (lnotab before 3.10). One constant is a nested code object.
 #[test]
-fn cpython_3_10_bytecode_rewrites_its_older_code_objects() {
+fn cpython_3_8_to_3_10_bytecode_rewrites_its_older_code_objects() {
     let objects = jq();
     let paths = Paths::new(Path::new("/home/user/.p"), &objects).unwrap();
     let path = &objects[0].store_path;
@@ -863,27 +864,44 @@ fn cpython_3_10_bytecode_rewrites_its_older_code_objects() {
         data.extend(code(path, &[short(path), none, inner]));
         data
     };
-    for flags in [0, 1, 3] {
-        let mut data = pyc(3439, flags, path);
-        let mut report = Report::default();
-        assert!(!binary::rewrite(&mut data, &paths, &mut report).unwrap());
-        assert_eq!(data, pyc(3439, flags, &local));
-        assert_eq!(report.python_bytecode_changed, 1);
+    for magic in [3413, 3425, 3439] {
+        for flags in [0, 1, 3] {
+            let mut data = pyc(magic, flags, path);
+            let mut report = Report::default();
+            assert!(!binary::rewrite(&mut data, &paths, &mut report).unwrap());
+            assert_eq!(data, pyc(magic, flags, &local));
+            assert_eq!(report.python_bytecode_changed, 1);
+        }
+        // Undefined flags, unknown flags, something other than a code object,
+        // a trailing byte, a slice, a length past the end, and a stream cut
+        // off anywhere after the first path.
+        let whole = pyc(magic, 3, path);
+        let with = |at: usize, byte: u8| {
+            let mut data = whole.clone();
+            data[at] = byte;
+            data
+        };
+        let mut bad = vec![
+            pyc(magic, 2, path),
+            pyc(magic, 4, path),
+            with(16, b's'),
+            // The code's length, the tag of the constants and their number.
+            with(45, 0x7f),
+            with(46, b':'),
+            with(47, 0xff),
+            [&whole[..], b"N"].concat(),
+        ];
+        let first = 48 + 2 + path.len();
+        bad.extend((first..whole.len()).map(|end| whole[..end].to_vec()));
+        for mut data in bad {
+            let error = binary::rewrite(&mut data, &paths, &mut Report::default()).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::Unsupported);
+        }
     }
-    // Undefined flags, the same code object in a 3.9 or 3.11 file, a
-    // truncated stream and a trailing byte.
-    let mut truncated = pyc(3439, 3, path);
-    truncated.pop();
-    let mut trailing = pyc(3439, 3, path);
-    trailing.push(b'N');
-    for mut data in [
-        pyc(3439, 2, path),
-        pyc(3425, 3, path),
-        pyc(3495, 3, path),
-        truncated,
-        trailing,
-    ] {
-        let error = binary::rewrite(&mut data, &paths, &mut Report::default()).unwrap_err();
+    // The same code object in a 3.7, 3.11 or unreleased 3.9 file.
+    for magic in [3394, 3424, 3495] {
+        let error =
+            binary::rewrite(&mut pyc(magic, 3, path), &paths, &mut Report::default()).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::Unsupported);
     }
 }
