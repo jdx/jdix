@@ -431,7 +431,9 @@ impl Tree {
     // the contents are in one, or if it may itself be too large for memory: hard links
     // repeat contents, and many small files take more than they contain.
     fn finish_pinned(mut self, nar_hash: Option<&str>) -> io::Result<TarballNar> {
-        let entries = (self.entries + 1).saturating_mul(ENTRY_NAR);
+        // One more for the root, and one for the name of a lone file at the top, which
+        // `content` does not have.
+        let entries = (self.entries + 2).saturating_mul(ENTRY_NAR);
         let large = matches!(self.data, Data::File { .. })
             || self.content.saturating_add(entries) > SPOOL_THRESHOLD;
         let Some(spool) = self.spool.clone().filter(|_| large) else {

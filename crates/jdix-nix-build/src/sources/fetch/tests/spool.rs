@@ -1103,6 +1103,14 @@ fn an_error_names_the_memory_that_others_took_for_descriptors() {
 }
 
 #[test]
+fn an_unlimited_number_of_descriptors_is_enough() {
+    use crate::sources::fetch::free_descriptors;
+    assert_eq!(free_descriptors(Some(256), 40), 216);
+    assert_eq!(free_descriptors(Some(16), 40), 0);
+    assert!(free_descriptors(None, 40) > 1 << 30);
+}
+
+#[test]
 fn no_more_files_are_open_than_usual_if_their_number_is_unknown() {
     // Large enough for a file of their own while they are downloaded.
     let trees = ["a", "b", "c", "d"].map(|name| (name, sized_flake(9 << 20, name.as_bytes())));

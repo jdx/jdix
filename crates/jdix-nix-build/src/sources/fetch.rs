@@ -1241,21 +1241,30 @@ fn release_up_to(archive: &mut PinnedArchive, most: usize) -> Result<(), BuildEr
     Ok(())
 }
 
-// Remaining descriptors under the soft RLIMIT_NOFILE, when readable.
+// Remaining descriptors under the soft RLIMIT_NOFILE, unless nobody knows how many are open.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn descriptor_headroom() -> Option<usize> {
     #[cfg(test)]
     if let Some(headroom) = tests::HEADROOM.get() {
         return headroom;
     }
-    let soft = rustix::process::getrlimit(rustix::process::Resource::Nofile).current?;
-    let soft = usize::try_from(soft).ok()?;
+    let soft = rustix::process::getrlimit(rustix::process::Resource::Nofile).current;
     let open = match std::fs::read_dir("/dev/fd") {
         Ok(entries) => entries.count().saturating_sub(1),
         Err(err) if cache::exhausted(&err) => return Some(0),
         Err(_) => return None,
     };
-    Some(soft.saturating_sub(open))
+    Some(free_descriptors(soft, open))
+}
+
+// Without a limit there are enough. The system then has one of its own, and reaching that
+// frees some, as reaching any other does.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn free_descriptors(soft: Option<u64>, open: usize) -> usize {
+    soft.map_or(usize::MAX, |soft| {
+        usize::try_from(soft).unwrap_or(usize::MAX)
+    })
+    .saturating_sub(open)
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]

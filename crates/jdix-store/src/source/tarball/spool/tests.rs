@@ -361,6 +361,18 @@ fn a_nar_is_large_by_its_own_size() {
         }
     }
     assert_eq!(resident, 2);
+    // The name of a file without a directory counts too.
+    let size = SPOOL_THRESHOLD - 2 * ENTRY_NAR;
+    let mut tar = tar::Builder::new(Vec::new());
+    let mut header = tar::Header::new_gnu();
+    header.set_size(size as u64);
+    header.set_mode(0o755);
+    tar.append_data(&mut header, "n".repeat(255), &body(size)[..])
+        .unwrap();
+    let tar = tar.into_inner().unwrap();
+    let nar = unpack(&tar, &spool, 1 << 30, None, Default::default()).unwrap();
+    assert!(nar.archive.nar_size() > SPOOL_THRESHOLD);
+    assert!(!nar.archive.is_resident());
 }
 
 // Each file is written in full, and something else is in it when it is read back. Nothing
