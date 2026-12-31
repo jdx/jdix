@@ -7,7 +7,7 @@
 #[cfg(unix)]
 mod client;
 #[cfg(unix)]
-pub use client::{Client, ClientError};
+pub use client::{Client, ClientError, DamagedFile};
 
 use super::{Index, digest, valid_digest};
 use ed25519_dalek::{Signature, VerifyingKey};

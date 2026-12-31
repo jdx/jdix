@@ -276,10 +276,7 @@ fn recovered_saturation_allows_renewed_locked_shards_but_never_a_false_miss() {
         .unwrap();
     let path = demo_path(&dir, &renewed);
     fs::write(&path, b"tampered").unwrap();
-    assert!(matches!(
-        client.cached("demo", SYSTEM, 201),
-        Err(ClientError::Index(jdix_index::Error::Digest))
-    ));
+    hard(client.cached("demo", SYSTEM, 201));
     fs::remove_file(path).unwrap();
     hard(client.cached("demo", SYSTEM, 201));
     fs::write(state.join("history"), b"damaged").unwrap();

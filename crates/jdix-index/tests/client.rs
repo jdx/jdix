@@ -2,6 +2,8 @@
 
 #[path = "client/misses.rs"]
 mod misses;
+#[path = "client/repair.rs"]
+mod repair;
 #[path = "client/tree.rs"]
 mod tree;
 use std::{
