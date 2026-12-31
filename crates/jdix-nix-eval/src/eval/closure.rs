@@ -455,8 +455,9 @@ impl<'a> Eval<'a> {
         };
         self.charge(128 * fields.len())?;
         let outputs = self.push(Thunk::Done(Head::Set(fields.clone())));
-        let mut merged: BTreeMap<FieldName<'a>, Id> = self.observed(&fields)?.cloned().collect();
-        merged.extend(call.overlay.iter_unobserved().cloned()); // jdix made these names.
+        self.observe_update(&fields, &call.overlay)?;
+        let mut merged: BTreeMap<_, _> = fields.iter_unobserved().cloned().collect();
+        merged.extend(call.overlay.iter_unobserved().cloned());
         merged.insert(FieldName::from("outputs"), outputs);
         Ok(Head::Set(Rc::new(merged.into_iter().collect())))
     }

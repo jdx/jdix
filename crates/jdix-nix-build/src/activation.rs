@@ -1011,9 +1011,9 @@ impl From<&LocalGitRevision> for StoredGit {
     }
 }
 
-// Which metadata fields exist is compared even if the evaluation did not
-// look, as entries of an older evaluator do not tell. Their values matter
-// only if it looked at one, or at whether there is one.
+// The values of the metadata matter only if the evaluation looked at one, or
+// at whether there is one. Which fields exist is always compared, as a second
+// check that does not depend on the evaluator noticing every such look.
 fn git_matches(
     stored: &Option<StoredGit>,
     current: Option<&LocalGitRevision>,

@@ -311,7 +311,7 @@ This is only for flakes that you name on the command line. `jdix lock`, `jdix up
 `jdix dev`, `env`, `x`, `build`, `check`, `run` and `nix path-info` save the evaluation of a flake in the `evaluations` folder of the [cache directory](../cli/configuration.md#cache-dir), by default `$XDG_CACHE_HOME/jdix/evaluations`. The next run reuses it if all of these are the same:
 
 - every project file and directory listing that the evaluation read, including `flake.nix` and `flake.lock`
-- whether the Git tree is dirty, and the revision if the flake uses it (for example `self.rev`)
+- whether the Git tree is dirty, and the revision if the flake uses it (for example `self.rev`) or asks whether there is one (for example `self ? rev`)
 - for a remote flake, the reference, such as `github:owner/repo`. A new commit there only means a new evaluation if it changed one of the things above
 - the selected output and the system
 - the binary caches, trusted keys and accepted `nixConfig` settings

@@ -88,6 +88,7 @@ impl<'a> Eval<'a> {
         let (bundle, globals) = (imports.bundle, imports.globals.clone());
         let global_fields = imports.global_fields()?.clone();
         self.charge(128 + path.len() + 32 * (fields.len() + global_fields.len()))?;
+        // Recorded above.
         for (name, _) in fields.iter_unobserved() {
             self.charge(name.len())?;
         }
@@ -253,6 +254,7 @@ impl<'a> Eval<'a> {
     /// as an imported file does.
     pub(super) fn extra_expression(&mut self, expr: &'a crate::parse::Expr) -> Result<Id> {
         let imports = self.imports.as_ref().ok_or(Error::Unsupported("import"))?;
+        // The globals come from no source.
         let names = imports
             .global_fields()?
             .iter_unobserved()
@@ -273,6 +275,7 @@ impl<'a> Eval<'a> {
         }
         // Imported code starts with globals alone. Function arguments
         // are the only way to pass local bindings into the file.
+        // The globals come from no source.
         let names = imports
             .global_fields()?
             .iter_unobserved()

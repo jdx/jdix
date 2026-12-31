@@ -14,6 +14,9 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+#[path = "activation/random.rs"]
+mod random;
+
 const SYSTEM: &str = "x86_64-linux";
 const REV: &str = "0123456789abcdef0123456789abcdef01234567";
 const OTHER_REV: &str = "89abcdef0123456789abcdef0123456789abcdef";
@@ -948,6 +951,70 @@ fn the_first_commit_of_the_same_files_is_seen() {
         project.git = None;
         assert_eq!(project.miss(DEFAULT), Miss::Git, "{expr}");
         assert_eq!(before != after, differs, "{expr}");
+    }
+}
+
+/// The outputs of a flake can be another flake of the same tree. Its own metadata takes
+/// the place of that one's, so nothing is learned until code asks for it. In a flake of
+/// another tree, a name that only the local one has stays.
+#[test]
+fn a_flake_that_passes_on_another_one_records_what_that_shows() {
+    let wrap = r#"{ inputs.sub.url = "github:o/sub"; outputs = { self, sub }: sub; }"#;
+    let nar = nar_from_files([("flake.nix", wrap.as_bytes(), false)]).unwrap();
+    let hash = nar_hash(&nar);
+    let sources = Sources(vec![(hash.clone(), nar)]);
+    for (outputs, asked, metadata) in [
+        ("sub", "", false),
+        ("sub", "yes (self ? packages)", false),
+        ("sub", "yes (self ? rev)", true),
+        ("{ }", "yes (wrap ? packages)", true),
+        ("{ }", "yes (wrap ? dirtyRev)", true),
+    ] {
+        let mut project = Project::new();
+        project.write(
+            "flake.nix",
+            &format!(
+                r#"{{
+  inputs.sub.url = "path:./sub";
+  inputs.wrap = {{ url = "github:o/wrap"; inputs.sub.follows = "sub"; }};
+  outputs = {{ self, sub, wrap }}: let yes = b: if b then "yes" else "no"; in {outputs} // {{
+    packages.x86_64-linux.default = builtins.derivation {{
+      name = "probe";
+      system = "x86_64-linux";
+      builder = "/bin/sh";
+      args = [ ({asked}) ];
+    }};
+  }};
+}}
+"#,
+                asked = if asked.is_empty() { "sub.text" } else { asked },
+            ),
+        );
+        project.write(
+            "sub/flake.nix",
+            r#"{ outputs = { self }: { text = "sub"; }; }"#,
+        );
+        project.write(
+            "flake.lock",
+            &format!(
+                r#"{{"version":7,"root":"root","nodes":{{"root":{{"inputs":{{"sub":"sub","wrap":"wrap"}}}},
+  "sub":{{"original":{{"type":"path","path":"./sub"}},"locked":{{"type":"path","path":"./sub"}},"parent":[]}},
+  "wrap":{{"inputs":{{"sub":["sub"]}},"original":{{"type":"github","owner":"o","repo":"wrap"}},
+    "locked":{{"type":"github","owner":"o","repo":"wrap","rev":"{REV}","narHash":"{hash}"}}}}}}}}"#
+            ),
+        );
+        for git in git_states() {
+            project.git = git;
+            let flake = project.snapshot();
+            let inputs = flake
+                .fetch_with(&sources, |request| no_network(request.url))
+                .unwrap();
+            let traced = flake
+                .resolve_installable_traced(&inputs, SYSTEM, DEFAULT, None)
+                .unwrap();
+            let case = (outputs, asked, &project.git);
+            assert_eq!(traced.reads().metadata, metadata, "{case:?}");
+        }
     }
 }
 

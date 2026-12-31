@@ -40,7 +40,7 @@ Evaluates Nix expressions lazily on a dedicated large-stack worker thread with s
 - Supports Nix's full expression syntax, attribute sets, overlays, string context tracking, builtins, regex matching/splitting, flake lock graphs, `follows`, Git/tarball/FlakeHub fetchers, and import-from-derivation (IFD).
 - Evaluates the packages of one `jdix build` concurrently, each in its own evaluator, as far as CPUs and available memory allow. A NixOS system needs over 1 GB. Results keep the order of the command line.
 - Emits deterministic `.drv` graphs whose hashes and logical `/nix/store` output paths match upstream Nix 2.36.
-- Records a fine-grained **read trace** (exact files, directory entries, and forced Git metadata fields) so later runs can [reuse the evaluation](/guides/flakes#when-a-flake-is-evaluated-again) while everything the flake read is unchanged. `jdix-nix-build` saves and checks these evaluations.
+- Records a fine-grained **read trace** (exact files, directory entries, and whether the flake used Git metadata or asked if it exists) so later runs can [reuse the evaluation](/guides/flakes#when-a-flake-is-evaluated-again) while everything the flake read is unchanged. `jdix-nix-build` saves and checks these evaluations.
 
 ### Sandboxed local builder (`jdix-nix-build`)
 
