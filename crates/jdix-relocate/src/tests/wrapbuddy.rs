@@ -224,6 +224,34 @@ fn a_file_with_another_layout_is_refused() {
     refused(&then_zip(bytes), "an archive");
 }
 
+/// Each part is sound alone, and a store path goes over the border of two.
+#[test]
+fn a_store_path_across_two_parts_is_refused() {
+    let agent = program(62);
+    let refused = |config: &Config, what: &str| {
+        let bytes = config.bytes();
+        assert!(crate::paths::next_reference(&bytes, 0).is_some());
+        assert_refused(&[("agent", &agent), (".agent.wrapbuddy", &bytes)], what);
+    };
+    let (store, name) = LIBC.split_at("/nix/store/".len());
+
+    let mut config = Config::new();
+    config.code[STUB - store.len()..].copy_from_slice(store.as_bytes());
+    config.needed = format!("{name}\0").into_bytes();
+    refused(&config, "a path from the code to the names");
+
+    // The last two sizes of the header are the text `/nix`.
+    let mut config = Config::new();
+    let [libraries, needed] = [*b"/n", *b"ix"].map(|size| usize::from(u16::from_le_bytes(size)));
+    config.linker = LIBC["/nix".len()..].into();
+    config.libraries = format!("{LIBC}/");
+    let rest = libraries - 1 - config.libraries.len();
+    config.libraries.push_str(&"x".repeat(rest));
+    config.needed = [&vec![b'x'; needed - 1][..], b"\0"].concat();
+    assert!(config.bytes()[18..].starts_with(LIBC.as_bytes()));
+    refused(&config, "a path from the header to the linker");
+}
+
 #[test]
 fn a_file_without_its_program_is_refused() {
     let config = Config::new().bytes();
@@ -345,6 +373,11 @@ fn only_the_template_of_the_stub_is_rewritten() {
         assert!(after.ends_with(format!("/lib/wrap-buddy/{loader}\0").as_bytes()));
     }
     let (stub, good) = ("lib/wrap-buddy/stub.bin", own("loader.bin"));
+    let [elf, macho] = [
+        &b"\x7fELF\x02\x01\x01\0"[..],
+        b"\xcf\xfa\xed\xfe\x07\0\0\x01",
+    ]
+    .map(|head| [head, &good].concat());
     let second = [LIBC.as_bytes(), b"\0", &good].concat();
     // The limit is for the whole file.
     let most = [&vec![0x90; 4096 - good.len()][..], &good].concat();
@@ -394,6 +427,15 @@ fn only_the_template_of_the_stub_is_rewritten() {
     ] {
         let error = relocated(path, &bytes, loader).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::Unsupported, "{what}: {error}");
+    }
+    // Their own checks refuse them, with the same error whatever the name of the file.
+    for bytes in [elf, macho] {
+        let [error, other] = [stub, "lib/wrap-buddy/other.bin"]
+            .map(|path| relocated(path, &bytes, "loader.bin").unwrap_err());
+        assert_eq!(error.kind(), other.kind());
+        let [error, other] = [error, other].map(|e| e.to_string());
+        let end = |text: &str| text.rsplit(".bin: ").next().unwrap().to_owned();
+        assert_eq!(end(&error), end(&other));
     }
 }
 

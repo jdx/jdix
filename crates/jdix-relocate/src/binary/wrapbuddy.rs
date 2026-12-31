@@ -38,7 +38,8 @@ pub(crate) fn rewrite(input: &Path, bytes: &mut [u8], paths: &Paths) -> io::Resu
     let Some(program) = program(input) else {
         return Ok(false);
     };
-    if paths::next_reference(bytes, 0).is_none() {
+    // A program or library has its own checks, whatever its name.
+    if super::is_program(bytes) || paths::next_reference(bytes, 0).is_none() {
         return Ok(false);
     }
     let Some(config) = Config::parse(bytes) else {
@@ -72,7 +73,9 @@ pub(crate) fn rewrite_stub(
     let Some(code) = bytes.len().checked_sub(own.len()) else {
         return Ok(false);
     };
+    // A program or library has its own checks, whatever its name.
     let same = bytes.len() <= MAX_STUB
+        && !super::is_program(bytes)
         && input
             .parent()
             .is_some_and(|dir| dir.ends_with("lib/wrap-buddy"))
@@ -114,16 +117,17 @@ impl Config {
         let mut rest = bytes.get(HEADER..)?;
         let linker = rest.split_off(..usize::from(linker?))?;
         let libraries = rest.split_off(..usize::from(libraries?))?;
-        let code = rest.split_off(..stub)?;
+        rest.split_off(..stub)?;
+        let texts = HEADER..HEADER + linker.len() + libraries.len();
         let sound = rest.len() == usize::from(needed?)
             && is_path(linker.strip_suffix(b"\0")?)
             && is_library_path(libraries.strip_suffix(b"\0")?)
-            && paths::next_reference(code, 0).is_none()
-            && are_names(rest);
+            && are_names(rest)
+            && only_within(bytes, &texts);
         sound.then_some(Self {
             entry,
             stub,
-            code: HEADER + linker.len() + libraries.len(),
+            code: texts.end,
         })
     }
 
@@ -201,6 +205,19 @@ fn is_library_path(text: &[u8]) -> bool {
         part.starts_with(b"$ORIGIN") && is_plain(part) && paths::next_reference(part, 0).is_none()
     };
     text.is_empty() || (text.split(|b| *b == b':')).all(|part| is_path(part) || relative(part))
+}
+
+/// Whether each store path in the whole file is within `texts`. Looking at the parts one by
+/// one would miss a path that starts in one part and ends in the next.
+fn only_within(bytes: &[u8], texts: &std::ops::Range<usize>) -> bool {
+    let mut at = 0;
+    while let Some(found) = paths::next_reference(bytes, at) {
+        if found.start < texts.start || found.end > texts.end {
+            return false;
+        }
+        at = found.end;
+    }
+    true
 }
 
 fn is_plain(text: &[u8]) -> bool {
