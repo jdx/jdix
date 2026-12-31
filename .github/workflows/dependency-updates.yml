@@ -14,9 +14,10 @@ on:
         description: Groups to run, comma-separated; every group when empty
         required: false
         type: string
-  # `schedule` in mise.toml says what a daily run does.
+  # `schedule` in mise.toml says what a daily run does, by the UTC day it
+  # starts on. GitHub often starts it hours late, so it is set early in the day.
   schedule:
-    - cron: "41 13 * * *"
+    - cron: "41 1 * * *"
   # Someone ticked the rebase box of an update pull request.
   issue_comment:
     types: [edited]
