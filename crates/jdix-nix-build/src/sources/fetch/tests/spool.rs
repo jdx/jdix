@@ -209,7 +209,7 @@ fn a_plan_reads_a_large_input_from_its_file() {
         assert_eq!(loaded.store_path(name).unwrap(), *path);
         assert_eq!(nar.index().unwrap().file("bin/run").unwrap(), RUN);
     }
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::test_support::temp_dir();
     let base = dir.path().canonicalize().unwrap();
     let install = |name: &str, nar: SourceNar<'_>| {
         let store = base.join(name);

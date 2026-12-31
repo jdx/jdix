@@ -7,7 +7,7 @@ const LONE: &str = "/nix/store/22222222222222222222222222222222-lone";
 const PROOFS: &str = ".mise-pkg-roots-v1/narinfo-v1";
 
 struct Fixture {
-    temp: tempfile::TempDir,
+    temp: crate::temp::TempDir,
     registry: Registry,
     client: Client,
     objects: Vec<Object>,
@@ -27,7 +27,7 @@ fn installed_with(root: &[&str]) -> Fixture {
         (DEP, Cache::signed(DEP, "", &bytes, &bytes)),
         (LONE, Cache::signed(LONE, "", &bytes, &bytes)),
     ];
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::temp::tempdir().unwrap();
     let registry = Registry::initialize(&temp.path().join("store")).unwrap();
     registry.enable_links().unwrap();
     let client = caches[0].1.client.clone();

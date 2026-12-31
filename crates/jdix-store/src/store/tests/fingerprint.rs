@@ -3,7 +3,7 @@ use crate::store::fingerprint as manifests;
 use std::time::Duration;
 
 struct Fixture {
-    _temp: tempfile::TempDir,
+    _temp: crate::temp::TempDir,
     store: PathBuf,
     cache: Cache,
 }
@@ -20,7 +20,7 @@ impl Fixture {
 
     /// As [Self::at], with the object `bytes`, a NAR.
     fn holding(bytes: &[u8], store: impl FnOnce(&Path) -> PathBuf) -> Self {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::temp::tempdir().unwrap();
         let store = store(temp.path());
         let cache = Cache::new(bytes, bytes);
         let fixture = Self {
@@ -163,7 +163,7 @@ fn a_symlinked_state_directory_is_not_followed() {
 // writer to open it.
 #[test]
 fn forgetting_a_fifo_fails() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::temp::tempdir().unwrap();
     let fifo = temp.path().join("store");
     let made = std::process::Command::new("mkfifo")
         .arg(&fifo)
@@ -402,7 +402,7 @@ fn an_object_made_again_at_the_same_path_is_hashed_again() {
 
 #[test]
 fn only_verbatim_stores_record_fingerprints() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::temp::tempdir().unwrap();
     let store = temp.path().join("store");
     let bytes = tree("bin", "bin");
     let cache = Cache::new(&bytes, &bytes);
@@ -425,7 +425,7 @@ fn a_large_object_is_checked_on_several_threads() {
     }
     tokens.push(")");
     let bytes = nar(&tokens);
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::temp::tempdir().unwrap();
     let store = temp.path().join("store");
     let cache = Cache::new(&bytes, &bytes);
     let install = || {
@@ -738,7 +738,7 @@ fn a_manifest_with_an_acl_is_not_trusted() {
 
 #[test]
 fn settling_waits_for_the_clock_and_refuses_what_it_cannot_order() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::temp::tempdir().unwrap();
     let root = temp.path().join("object");
     fs::create_dir(&root).unwrap();
     fs::write(root.join("file"), b"").unwrap();
@@ -782,7 +782,7 @@ fn settling_waits_for_the_clock_and_refuses_what_it_cannot_order() {
 // late chunk of a large object fails that object alone.
 #[test]
 fn objects_are_matched_together_and_each_on_its_own() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::temp::tempdir().unwrap();
     let store = temp.path().join("store");
     fs::DirBuilder::new().mode(0o700).create(&store).unwrap();
     let names: Vec<String> = (0..20).map(|i| format!("{:032}-object{i}", i)).collect();
@@ -891,7 +891,7 @@ fn fetch_closure<'a>(dep: &'a Cache, root: &'a Cache) -> impl Fn(&str) -> io::Re
 // published on its own.
 #[test]
 fn a_fresh_closure_is_reused_without_a_full_hash() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::temp::tempdir().unwrap();
     let store = temp.path().join("store");
     let (dep, root) = closure();
     let fetch = fetch_closure(&dep, &root);
@@ -925,7 +925,7 @@ fn a_fresh_closure_is_reused_without_a_full_hash() {
 // checked again, and a missing one installed.
 #[test]
 fn objects_the_caller_verified_are_not_checked_again() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::temp::tempdir().unwrap();
     let store = temp.path().join("store");
     let (dep, root) = closure();
     let fetch = fetch_closure(&dep, &root);
@@ -1001,7 +1001,7 @@ fn objects_the_caller_verified_are_not_checked_again() {
 // signed NAR, the object is checked, not taken on the earlier record.
 #[test]
 fn an_object_replaced_while_it_is_recorded_is_checked() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::temp::tempdir().unwrap();
     let store = temp.path().join("store");
     let (dep, root) = closure();
     let fetch = fetch_closure(&dep, &root);
@@ -1056,7 +1056,7 @@ fn an_object_replaced_while_it_is_recorded_is_checked() {
 // so a published file is recorded by its first reuse instead.
 #[test]
 fn a_file_root_is_recorded_on_its_first_reuse() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::temp::tempdir().unwrap();
     let store = temp.path().join("store");
     let bytes = nar(&["(", "type", "regular", "contents", "data", ")"]);
     let cache = Cache::new(&bytes, &bytes);
@@ -1081,7 +1081,7 @@ fn a_file_root_is_recorded_on_its_first_reuse() {
 // anything else since the snapshot before the hash records nothing.
 #[test]
 fn a_tree_changed_before_its_publication_is_not_recorded() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::temp::tempdir().unwrap();
     let store = temp.path().join("store");
     fs::DirBuilder::new().mode(0o700).create(&store).unwrap();
     let key = (1, "sha256:0");
@@ -1122,7 +1122,7 @@ fn a_tree_changed_before_its_publication_is_not_recorded() {
 
 #[test]
 fn only_a_directory_root_may_change_its_change_time() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::temp::tempdir().unwrap();
     let root = temp.path().join("object");
     fs::create_dir(&root).unwrap();
     fs::write(root.join("file"), b"").unwrap();
@@ -1165,7 +1165,7 @@ fn only_a_directory_root_may_change_its_change_time() {
 
 #[test]
 fn a_symlink_root_is_recorded_on_publish_and_reused_without_hashing() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::temp::tempdir().unwrap();
     let store = temp.path().join("store");
     let dep_bytes = tree("file", ".");
     let dep = Cache::signed(DEP, "", &dep_bytes, &dep_bytes);
@@ -1337,7 +1337,7 @@ fn a_new_object_is_sealed_after_an_error_that_followed_the_swap() {
     let root = format!("{PREFIX}{NAME}");
     let one = |key: &str| Ok(fixture.cache.fetch(key));
     let client = &fixture.cache.client;
-    let outside = tempfile::tempdir().unwrap();
+    let outside = crate::temp::tempdir().unwrap();
     fs::set_permissions(outside.path(), fs::Permissions::from_mode(0o750)).unwrap();
     let mode = |path: &Path| path.metadata().unwrap().mode() & 0o777;
     let object = fixture.object();
@@ -1396,7 +1396,7 @@ fn what_a_swap_took_out_is_removed_later() {
         let client = &fixture.cache.client;
         client.replace_damaged(&fixture.store, &root, one)
     };
-    let outside = tempfile::tempdir().unwrap();
+    let outside = crate::temp::tempdir().unwrap();
     let mine = outside.path().join("mine");
     fs::write(&mine, "mine").unwrap();
     let entries = || fs::read_dir(&fixture.store).unwrap().count();
@@ -1489,7 +1489,7 @@ fn an_interrupted_removal_leaves_no_object() {
 fn a_damaged_object_of_any_depth_is_removed() {
     let fixture = Fixture::new();
     let root = format!("{PREFIX}{NAME}");
-    let outside = tempfile::tempdir().unwrap();
+    let outside = crate::temp::tempdir().unwrap();
     fs::write(outside.path().join("file"), "mine").unwrap();
     for interrupted in [false, true] {
         fs::set_permissions(fixture.object(), fs::Permissions::from_mode(0o755)).unwrap();
@@ -1529,7 +1529,7 @@ fn removal_waits_for_running_installs() {
 /// unless its root or its fingerprint is another one.
 #[test]
 fn a_source_checked_before_is_not_checked_again() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::temp::tempdir().unwrap();
     let store = temp.path().canonicalize().unwrap().join("store");
     fs::create_dir(&store).unwrap();
     fs::set_permissions(&store, fs::Permissions::from_mode(0o700)).unwrap();

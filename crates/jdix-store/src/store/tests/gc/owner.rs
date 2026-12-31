@@ -2,7 +2,7 @@ use super::*;
 
 #[test]
 fn overlapping_applications_retain_only_their_reachable_closure() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::temp::tempdir().unwrap();
     let store = temp.path().join("store");
     let registry = Registry::initialize(&store).unwrap();
     let bytes = nar(&["(", "type", "regular", "contents", "data", ")"]);
@@ -75,7 +75,7 @@ fn application_launcher_process() {
 
 #[test]
 fn lost_supervisor_cannot_release_a_surviving_application() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::temp::tempdir().unwrap();
     let store = temp.path().join("store");
     let registry = Registry::initialize(&store).unwrap();
     let object = fixture().install(&store).unwrap().remove(0).object;
@@ -115,7 +115,7 @@ fn lost_supervisor_cannot_release_a_surviving_application() {
 
 #[test]
 fn application_claims_are_checked_against_durable_roots_in_both_orders() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::temp::tempdir().unwrap();
     let store = temp.path().join("store");
     let registry = Registry::initialize(&store).unwrap();
     let original = fixture().install(&store).unwrap().remove(0).object;
@@ -148,7 +148,7 @@ fn application_consumer_process() {
 
 #[test]
 fn running_application_survives_warm_installs_and_repeated_plans() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::temp::tempdir().unwrap();
     let store = temp.path().join("store");
     let registry = Registry::initialize(&store).unwrap();
     let cache = fixture();
@@ -200,7 +200,7 @@ fn running_application_survives_warm_installs_and_repeated_plans() {
 
 #[test]
 fn damaged_application_cannot_be_mistaken_for_an_idle_lease() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::temp::tempdir().unwrap();
     let store = temp.path().join("store");
     let registry = Registry::initialize(&store).unwrap();
     let object = fixture().install(&store).unwrap().remove(0).object;
@@ -242,7 +242,7 @@ fn damaged_application_cannot_be_mistaken_for_an_idle_lease() {
 
 #[test]
 fn retiring_one_prefix_cannot_clear_another_or_a_new_installation() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::temp::tempdir().unwrap();
     let store = temp.path().join("store");
     let registry = Registry::initialize(&store).unwrap();
     let object = fixture().install(&store).unwrap().remove(0).object;
@@ -291,7 +291,7 @@ fn retiring_one_prefix_cannot_clear_another_or_a_new_installation() {
 
 #[test]
 fn invalid_retirements_and_retired_owners_cannot_affect_permanent_roots() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::temp::tempdir().unwrap();
     let store = temp.path().join("store");
     let registry = Registry::initialize(&store).unwrap();
     let object = fixture().install(&store).unwrap().remove(0).object;
@@ -322,7 +322,7 @@ fn invalid_retirements_and_retired_owners_cannot_affect_permanent_roots() {
 
 #[test]
 fn failed_claim_sync_can_be_cancelled_without_releasing_a_retry() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::temp::tempdir().unwrap();
     let store = temp.path().join("store");
     let registry = Registry::initialize(&store).unwrap();
     let object = fixture().install(&store).unwrap().remove(0).object;
@@ -356,7 +356,7 @@ fn failed_claim_sync_can_be_cancelled_without_releasing_a_retry() {
 
 #[test]
 fn retirement_history_is_only_read_for_the_requested_generation() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::temp::tempdir().unwrap();
     let store = temp.path().join("store");
     let registry = Registry::initialize(&store).unwrap();
     let object = fixture().install(&store).unwrap().remove(0).object;
@@ -417,7 +417,7 @@ fn interrupted_journal_process() {
 #[test]
 fn interrupted_journal_never_creates_an_unidentifiable_owner() {
     for when in ["before", "during", "after"] {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::temp::tempdir().unwrap();
         let store = temp.path().join("store");
         Registry::initialize(&store).unwrap();
         let object = fixture().install(&store).unwrap().remove(0).object;
@@ -456,7 +456,7 @@ fn interrupted_journal_never_creates_an_unidentifiable_owner() {
 
 #[test]
 fn failed_journal_write_leaves_only_an_inactive_generation() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::temp::tempdir().unwrap();
     let store = temp.path().join("store");
     let registry = Registry::initialize(&store).unwrap();
     let object = fixture().install(&store).unwrap().remove(0).object;
@@ -482,7 +482,7 @@ fn failed_journal_write_leaves_only_an_inactive_generation() {
 
 #[test]
 fn checking_a_generation_never_retires_it_and_allows_cleanup_retries() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::temp::tempdir().unwrap();
     let store = temp.path().join("store");
     let registry = Registry::initialize(&store).unwrap();
     let object = fixture().install(&store).unwrap().remove(0).object;

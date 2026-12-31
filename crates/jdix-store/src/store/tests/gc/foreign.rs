@@ -232,7 +232,7 @@ fn ownership_decides_before_damage_for_gc_install_and_repair() -> io::Result<()>
 }
 
 fn run(case: Case) -> io::Result<()> {
-    let tmp = tempfile::tempdir()?;
+    let tmp = crate::temp::tempdir()?;
     let store = tmp.path().join("store");
     let registry = Registry::initialize(&store)?;
     registry.enable_links()?;

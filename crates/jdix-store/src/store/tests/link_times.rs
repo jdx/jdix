@@ -69,7 +69,7 @@ fn an_install_restores_the_times_of_links() {
     let bytes = object();
     let cache = Cache::new(&bytes, &bytes);
     for way in WAYS {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::temp::tempdir().unwrap();
         let store = temp.path().join("store");
         install(&cache, &store, way).unwrap();
         let object = store.join(NAME);
@@ -122,7 +122,7 @@ fn another_install_can_restore_the_times_of_links_meanwhile() {
     let hash = nix_hash(&Sha256::digest(&bytes).into());
     let mut restored = Vec::new();
     for call in 1..=4 {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::temp::tempdir().unwrap();
         let store = temp.path().canonicalize().unwrap().join("store");
         install(&cache, &store, "linked").unwrap();
         let path = store.join(NAME);
@@ -154,7 +154,7 @@ fn an_error_of_the_system_during_the_repair_is_reported() {
     let bytes = object();
     let cache = Cache::new(&bytes, &bytes);
     let hash = nix_hash(&Sha256::digest(&bytes).into());
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::temp::tempdir().unwrap();
     let store = temp.path().canonicalize().unwrap().join("store");
     install(&cache, &store, "linked").unwrap();
     let path = store.join(NAME);
@@ -220,7 +220,7 @@ fn anything_else_that_is_wrong_is_still_refused() {
     ];
     for way in WAYS {
         for (what, change) in &damage {
-            let temp = tempfile::tempdir().unwrap();
+            let temp = crate::temp::tempdir().unwrap();
             let store = temp.path().join("store");
             install(&cache, &store, way).unwrap();
             let object = store.join(NAME);
@@ -246,7 +246,7 @@ fn anything_else_that_is_wrong_is_still_refused() {
 fn a_check_that_writes_nothing_leaves_the_times_of_links() {
     let bytes = object();
     let cache = Cache::new(&bytes, &bytes);
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::temp::tempdir().unwrap();
     let store = temp.path().canonicalize().unwrap().join("store");
     install(&cache, &store, "verbatim").unwrap();
     let link = store.join(NAME).join("outer");
@@ -272,7 +272,7 @@ fn links_are_synced_with_the_filesystem_before_the_object_is_published() {
         for (bytes, links) in [(object(), true), (plain.clone(), false)] {
             let cache = Cache::new(&bytes, &bytes);
             for way in WAYS {
-                let temp = tempfile::tempdir().unwrap();
+                let temp = crate::temp::tempdir().unwrap();
                 let store = temp.path().join("store");
                 BATCHED.set(Some(batched));
                 DEVICE_FLUSHES.set(0);

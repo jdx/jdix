@@ -8,7 +8,7 @@ fn signed_replay_checks_the_union_and_holds_collection() {
     let dep = tree("bin", "bin");
     let a = Cache::signed(ROOT, DEP, &root, &root);
     let b = Cache::signed(DEP, "", &dep, &dep);
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::temp::tempdir().unwrap();
     let store = dir.path().canonicalize().unwrap().join("store");
     let mut infos = BTreeMap::new();
     let installed = a

@@ -71,7 +71,7 @@ fn links_that_appear_during_a_check_need_a_record() {
     let cache = package();
     for replay in [false, true] {
         for meanwhile in [Linked, Unrecorded, Edited, LooseMode] {
-            let temp = tempfile::tempdir().unwrap();
+            let temp = crate::temp::tempdir().unwrap();
             let store = temp.path().canonicalize().unwrap().join("store");
             let registry = Registry::initialize(&store).unwrap();
             registry.enable_links().unwrap();
@@ -133,7 +133,7 @@ fn links_that_appear_during_a_check_need_a_record() {
 fn a_link_record_for_other_contents_stops_an_install() {
     let cache = package();
     for late in [false, true] {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::temp::tempdir().unwrap();
         let store = temp.path().canonicalize().unwrap().join("store");
         let registry = Registry::initialize(&store).unwrap();
         registry.enable_links().unwrap();
@@ -164,7 +164,7 @@ fn a_link_record_for_other_contents_stops_an_install() {
 /// private store, which collecting the package neither reads nor changes.
 #[test]
 fn collection_never_follows_a_climbing_link() -> io::Result<()> {
-    let tmp = tempfile::tempdir()?;
+    let tmp = crate::temp::tempdir()?;
     let store = tmp.path().join("a/b/store");
     fs::create_dir_all(store.parent().unwrap())?;
     let decoy = tmp.path().join("a/etc/environment");
@@ -192,7 +192,7 @@ fn collection_never_follows_a_climbing_link() -> io::Result<()> {
 fn an_object_that_links_to_a_folder_link_is_collected_before_its_dependency() -> io::Result<()> {
     for target in [format!("{DEP}/link"), format!("{DEP}/link/file")] {
         for limit in [1, 10] {
-            let tmp = tempfile::tempdir()?;
+            let tmp = crate::temp::tempdir()?;
             let store = tmp.path().join("store");
             let registry = Registry::initialize(&store)?;
             let (root, dep) = (tree("bin", &target), tree("file", "."));
@@ -228,7 +228,7 @@ fn an_object_that_links_to_a_folder_link_is_collected_before_its_dependency() ->
 
 #[test]
 fn a_recorded_linked_object_is_retained_until_its_prefix_is_removed() -> io::Result<()> {
-    let tmp = tempfile::tempdir()?;
+    let tmp = crate::temp::tempdir()?;
     let store = tmp.path().join("store");
     let registry = Registry::initialize(&store)?;
     let cache = package();
@@ -266,7 +266,7 @@ fn a_recorded_linked_object_is_retained_until_its_prefix_is_removed() -> io::Res
 #[test]
 fn an_unrecorded_extra_link_still_fails_closed() -> io::Result<()> {
     for enabled in [false, true] {
-        let tmp = tempfile::tempdir()?;
+        let tmp = crate::temp::tempdir()?;
         let store = tmp.path().join("store");
         let registry = Registry::initialize(&store)?;
         if enabled {
@@ -289,7 +289,7 @@ fn an_unrecorded_extra_link_still_fails_closed() -> io::Result<()> {
 
 #[test]
 fn a_conflicting_link_record_is_not_replaced() -> io::Result<()> {
-    let tmp = tempfile::tempdir()?;
+    let tmp = crate::temp::tempdir()?;
     let store = tmp.path().join("store");
     let registry = Registry::initialize(&store)?;
     registry.enable_links()?;
@@ -307,7 +307,7 @@ fn a_conflicting_link_record_is_not_replaced() -> io::Result<()> {
 
 #[test]
 fn an_edit_through_a_linked_prefix_is_detected_and_repaired() -> io::Result<()> {
-    let tmp = tempfile::tempdir()?;
+    let tmp = crate::temp::tempdir()?;
     let store = tmp.path().join("store");
     let registry = Registry::initialize(&store)?;
     registry.enable_links()?;
@@ -356,7 +356,7 @@ fn an_edit_through_a_linked_prefix_is_detected_and_repaired() -> io::Result<()> 
 
 #[test]
 fn repair_leaves_an_intact_tree_on_a_record_or_metadata_error() -> io::Result<()> {
-    let tmp = tempfile::tempdir()?;
+    let tmp = crate::temp::tempdir()?;
     let store = tmp.path().join("store");
     let registry = Registry::initialize(&store)?;
     registry.enable_links()?;
@@ -407,7 +407,7 @@ fn repair_moves_a_root_left_unreadable_or_unsealed() -> io::Result<()> {
     // Mode 000 cannot be opened for reading. Mode 0700 is what a crash
     // between unsealing a damaged root and moving it leaves behind.
     for mode in [0o000, 0o700] {
-        let tmp = tempfile::tempdir()?;
+        let tmp = crate::temp::tempdir()?;
         let store = tmp.path().join("store");
         let registry = Registry::initialize(&store)?;
         registry.enable_links()?;
@@ -443,7 +443,7 @@ fn repair_moves_a_root_left_unreadable_or_unsealed() -> io::Result<()> {
 
 #[test]
 fn repair_keeps_a_damaged_file_object_in_quarantine() -> io::Result<()> {
-    let tmp = tempfile::tempdir()?;
+    let tmp = crate::temp::tempdir()?;
     let store = tmp.path().join("store");
     let registry = Registry::initialize(&store)?;
     registry.enable_links()?;
@@ -466,7 +466,7 @@ fn repair_keeps_a_damaged_file_object_in_quarantine() -> io::Result<()> {
 
 #[test]
 fn repair_waits_for_active_installs_and_requires_the_object() -> io::Result<()> {
-    let tmp = tempfile::tempdir()?;
+    let tmp = crate::temp::tempdir()?;
     let store = tmp.path().join("store");
     let registry = Registry::initialize(&store)?;
     registry.enable_links()?;
@@ -492,7 +492,7 @@ fn repair_waits_for_active_installs_and_requires_the_object() -> io::Result<()> 
 #[test]
 fn a_record_without_links_retains_nothing() -> io::Result<()> {
     // An installer that crashed after recording but before linking.
-    let tmp = tempfile::tempdir()?;
+    let tmp = crate::temp::tempdir()?;
     let store = tmp.path().join("store");
     let registry = Registry::initialize(&store)?;
     registry.enable_links()?;
@@ -509,7 +509,7 @@ fn interrupted_linked_reclamation_child() -> io::Result<()> {
     if std::env::var_os("TEST_STORE_LINKED_PHASE").is_none() {
         return Ok(());
     }
-    let tmp = tempfile::tempdir_in(".")?;
+    let tmp = crate::temp::tempdir_in(".")?;
     let store = tmp.path().join("store");
     let registry = Registry::initialize(&store)?;
     registry.enable_links()?;
@@ -533,7 +533,7 @@ fn interrupted_linked_reclamation_child() -> io::Result<()> {
 fn interrupted_reclamation_of_a_recorded_object_recovers() -> io::Result<()> {
     let cache = package();
     for phase in ["staged", "prepared", "renamed", "unlinked", "purged"] {
-        let tmp = tempfile::tempdir()?;
+        let tmp = crate::temp::tempdir()?;
         let status = Command::new(std::env::current_exe()?)
             .args([
                 "--exact",
@@ -567,7 +567,7 @@ fn interrupted_reclamation_of_a_recorded_object_recovers() -> io::Result<()> {
 
 #[test]
 fn concurrent_linking_installs_and_collection_never_remove_a_linked_object() -> io::Result<()> {
-    let tmp = tempfile::tempdir()?;
+    let tmp = crate::temp::tempdir()?;
     let store = tmp.path().join("store");
     let registry = Registry::initialize(&store)?;
     registry.enable_links()?;
@@ -687,7 +687,7 @@ fn resigned(object: &Object) -> Object {
 
 #[test]
 fn link_records_follow_the_signed_identity_the_store_already_has() -> io::Result<()> {
-    let tmp = tempfile::tempdir()?;
+    let tmp = crate::temp::tempdir()?;
     let store = tmp.path().join("store");
     let registry = Registry::initialize(&store)?;
     registry.enable_links()?;
@@ -742,7 +742,7 @@ fn closure(registry: &Registry) -> (Cache, Vec<Object>) {
 
 #[test]
 fn repair_waits_for_any_live_lease() -> io::Result<()> {
-    let tmp = tempfile::tempdir()?;
+    let tmp = crate::temp::tempdir()?;
     let store = tmp.path().join("store");
     let registry = Registry::initialize(&store)?;
     registry.enable_links()?;
@@ -768,7 +768,7 @@ fn repair_waits_for_any_live_lease() -> io::Result<()> {
 
 #[test]
 fn repair_changes_nothing_without_links() -> io::Result<()> {
-    let tmp = tempfile::tempdir()?;
+    let tmp = crate::temp::tempdir()?;
     let store = tmp.path().join("store");
     let registry = Registry::initialize(&store)?;
     let cache = package();
@@ -793,7 +793,7 @@ fn repair_changes_nothing_without_links() -> io::Result<()> {
 #[test]
 fn a_link_retargeted_to_a_missing_file_is_repaired() -> io::Result<()> {
     use rustix::fs::{AtFlags, CWD, Timespec, Timestamps, utimensat};
-    let tmp = tempfile::tempdir()?;
+    let tmp = crate::temp::tempdir()?;
     let store = tmp.path().join("store");
     let registry = Registry::initialize(&store)?;
     registry.enable_links()?;
@@ -831,7 +831,7 @@ fn a_link_retargeted_to_a_missing_file_is_repaired() -> io::Result<()> {
 // a direct Client install that registers no root.
 #[test]
 fn a_repaired_object_does_not_keep_its_old_grace() -> io::Result<()> {
-    let tmp = tempfile::tempdir()?;
+    let tmp = crate::temp::tempdir()?;
     let store = tmp.path().join("store");
     let registry = Registry::initialize(&store)?;
     registry.enable_links()?;

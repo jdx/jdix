@@ -151,7 +151,7 @@ fn a_tree_check_refuses_an_object_before_it_is_published() {
         }
     };
     for concurrent in [false, true] {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::temp::tempdir().unwrap();
         let store = temp.path().join("store");
         let error = install(&refusing, &store, concurrent).unwrap_err();
         assert!(
@@ -197,7 +197,7 @@ fn a_tree_check_sees_every_object_of_a_concurrent_install() {
         Ok(if is_root { &root } else { &dep }.fetch(key))
     };
     for refused in [None, Some(ROOT), Some(DEP)] {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::temp::tempdir().unwrap();
         let store = temp.path().join("store");
         let seen = Arc::new(Mutex::new(Vec::new()));
         // Both are checked at the same time, unless the second waits in vain.
@@ -255,7 +255,7 @@ fn a_narinfo_is_compared_with_the_object_that_is_there() {
     let cache = Cache::new(&bytes, &bytes);
     let another = Cache::new(&other, &other);
     let stranger = Cache::signed_by(ROOT, "", &bytes, &bytes, 8);
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::temp::tempdir().unwrap();
     let store = temp.path().canonicalize().unwrap().join("store");
     fs::DirBuilder::new().mode(0o700).create(&store).unwrap();
     let check = |cache: &Cache, client: &Client| Present(&store).narinfo(client, KEY, &cache.info);
@@ -316,7 +316,7 @@ fn mixed_cache_install_keeps_each_archive_on_its_signing_origin() {
         [0, 1]
     );
 
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::temp::tempdir().unwrap();
     let store = temp.path().join("store");
     let (installed, events) = jdix_core::progress::Recorder::record(|| {
         Client::install_verbatim_from_caches(ROOT, &store, &mut caches)
@@ -373,7 +373,7 @@ fn a_cache_cannot_use_another_cache_key_for_its_response() {
 fn source_mtimes_are_normalized_and_verified_on_reuse() {
     use rustix::fs::{AtFlags, CWD, Timespec, Timestamps, UTIME_OMIT, utimensat};
 
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = crate::temp::tempdir().unwrap();
     let store = tmp.path().canonicalize().unwrap().join("store");
     fs::DirBuilder::new().mode(0o700).create(&store).unwrap();
     let source = tree("bin", "bin");
@@ -452,7 +452,7 @@ fn a_recovered_cache_cannot_replace_a_conflicting_fallback_object() {
         CacheSource::new(&primary.client, &mut fetch_primary),
         CacheSource::new(&fallback.client, &mut fetch_fallback),
     ];
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::temp::tempdir().unwrap();
     let store = temp.path().join("store");
     Client::install_verbatim_from_caches(ROOT, &store, &mut caches)
         .unwrap()
@@ -485,7 +485,7 @@ fn only_definite_narinfo_misses_advance_to_the_next_cache() {
     let mut miss = |_: &str| -> io::Result<Unreadable> { Err(io::ErrorKind::NotFound.into()) };
     let mut opened = |_: &str| Ok(Unreadable);
     let mut unused = |_: &str| -> io::Result<Unreadable> { panic!("unexpected fallback") };
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::temp::tempdir().unwrap();
     let store = temp.path().join("store");
     let result = Client::install_verbatim_from_caches(
         ROOT,
@@ -504,7 +504,7 @@ fn only_definite_narinfo_misses_advance_to_the_next_cache() {
 
 #[test]
 fn concurrent_publish_and_warm_verification() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::temp::tempdir().unwrap();
     let store = temp.path().join("store");
     let bytes = tree("bin", "bin");
     let cache = Cache::new(&bytes, &bytes);
@@ -544,7 +544,7 @@ fn concurrent_publish_and_warm_verification() {
 
 #[test]
 fn uncompressed_file_roots_are_read_only_and_reused() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::temp::tempdir().unwrap();
     let store = temp.path().join("store");
     let bytes = nar(&["(", "type", "regular", "contents", "data", ")"]);
     let mut cache = Cache::new(&bytes, &bytes);
@@ -571,7 +571,7 @@ fn uncompressed_file_roots_are_read_only_and_reused() {
 
 #[test]
 fn transport_and_signed_bytes_are_both_checked_before_publication() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::temp::tempdir().unwrap();
     let store = temp.path().join("store");
     let bytes = tree("bin", "bin");
     // A damaged transfer fails to decode, or decodes to unsigned bytes.
@@ -597,7 +597,7 @@ fn transport_and_signed_bytes_are_both_checked_before_publication() {
 fn unsigned_transfer_fields_may_be_stale() {
     // A cache recompressed the archive without updating FileHash and
     // FileSize, which the signature does not cover.
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::temp::tempdir().unwrap();
     let store = temp.path().join("store");
     let bytes = tree("bin", "bin");
     let mut cache = Cache::new(&bytes, &bytes);
@@ -620,7 +620,7 @@ fn unsigned_transfer_fields_may_be_stale() {
 
 #[test]
 fn a_transfer_without_a_stated_hash_and_size_is_checked_as_any_other() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::temp::tempdir().unwrap();
     let bytes = tree("bin", "bin");
     let cache = Cache::new(&bytes, &bytes).without_file_fields();
     assert!(!cache.info.contains("File"), "{}", cache.info);
@@ -655,8 +655,10 @@ fn transferred_bytes_count_against_the_closure_budget() {
 }
 
 fn transferred_bytes_count(cache: &Cache) {
-    let temp = tempfile::tempdir().unwrap();
-    let store = temp.path();
+    let temp = crate::temp::tempdir().unwrap();
+    // The store's state is beside it.
+    let store = &temp.path().join("store");
+    fs::create_dir(store).unwrap();
     let object = cache
         .client
         .resolve(ROOT, |key| Ok(cache.fetch(key)))
@@ -712,7 +714,7 @@ fn transferred_bytes_count(cache: &Cache) {
 /// Where objects are installed one after the other, as on macOS.
 #[test]
 fn an_install_of_one_object_reports_what_is_wrong_with_it() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::temp::tempdir().unwrap();
     let store = &temp.path().join("store");
     fs::create_dir(store).unwrap();
     let bytes = tree("bin", "bin");
@@ -760,7 +762,7 @@ fn an_install_of_one_object_reports_what_is_wrong_with_it() {
 
 #[test]
 fn even_signed_malformed_archives_never_escape_or_publish() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::temp::tempdir().unwrap();
     let store = temp.path().join("store");
     let mut padding = tree("bin", "bin");
     padding[23] = 1;
@@ -794,7 +796,7 @@ fn even_signed_malformed_archives_never_escape_or_publish() {
 
 #[test]
 fn reject_nonprivate_store_and_preexisting_symlinks() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::temp::tempdir().unwrap();
     let store = temp.path().join("store");
     let bytes = tree("bin", "bin");
     let cache = Cache::new(&bytes, &bytes);
@@ -815,7 +817,7 @@ fn reject_nonprivate_store_and_preexisting_symlinks() {
 
 #[test]
 fn reclaims_abandoned_read_only_stages_without_following_links() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::temp::tempdir().unwrap();
     let store = temp.path().join("store");
     private_dir(&store).unwrap();
     let other = store.join("other");
@@ -841,7 +843,7 @@ fn reclaims_abandoned_read_only_stages_without_following_links() {
 
 #[test]
 fn rejects_descendants_that_only_fit_under_a_short_stage_name() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::temp::tempdir().unwrap();
     let store = temp.path().join("store");
     let path_max = if cfg!(target_os = "macos") {
         1024
@@ -877,7 +879,7 @@ fn rejects_descendants_that_only_fit_under_a_short_stage_name() {
 // leaves behind: before the rename a stage, after it an unsealed object.
 #[test]
 fn a_publication_that_died_opened_up_is_cleared_or_refused() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::temp::tempdir().unwrap();
     let store = temp.path().join("store");
     private_dir(&store).unwrap();
     let writable = fs::Permissions::from_mode(0o755);
@@ -900,7 +902,7 @@ fn a_publication_that_died_opened_up_is_cleared_or_refused() {
 
 #[test]
 fn a_tree_that_cannot_be_sealed_again_fails_with_that_error() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::temp::tempdir().unwrap();
     let store = temp.path().join("store");
     let archive = tree("bin", "bin");
     let cache = Cache::new(&archive, &archive);
@@ -917,7 +919,7 @@ fn a_tree_that_cannot_be_sealed_again_fails_with_that_error() {
 
 #[test]
 fn stalled_cleanup_does_not_block_an_unrelated_install() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::temp::tempdir().unwrap();
     let store = temp.path().join("store");
     private_dir(&store).unwrap();
     let busy = Stage::new(&store, NAME.len()).unwrap();
@@ -931,7 +933,7 @@ fn stalled_cleanup_does_not_block_an_unrelated_install() {
 
 #[test]
 fn file_and_directory_stages_match_the_final_path_length() {
-    let store = tempfile::tempdir().unwrap();
+    let store = crate::temp::tempdir().unwrap();
     let dep_name = &DEP[PREFIX.len()..];
     fs::create_dir(store.path().join(dep_name)).unwrap();
     let mut dependencies = HashSet::new();
@@ -971,7 +973,7 @@ fn file_and_directory_stages_match_the_final_path_length() {
 
 #[test]
 fn relative_store_returns_absolute_paths() {
-    let dir = tempfile::tempdir_in(".").unwrap();
+    let dir = crate::temp::tempdir_in(".").unwrap();
     let relative = Path::new(dir.path().file_name().unwrap()).join("store");
     let bytes = nar(&["(", "type", "regular", "contents", "data", ")"]);
     let installed = Cache::new(&bytes, &bytes).install(&relative).unwrap();
@@ -1003,7 +1005,7 @@ fn install_link(
 #[test]
 fn dependency_links_are_relative_and_rehashed_as_signed() {
     let dep_name = &DEP[PREFIX.len()..];
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::temp::tempdir().unwrap();
     let store = temp.path().join("store");
     let bytes = tree("file", ".");
     let dep = Cache::signed(DEP, "", &bytes, &bytes);
@@ -1050,7 +1052,7 @@ fn a_link_can_name_a_whole_dependency() {
     let file = nar(&["(", "type", "regular", "contents", "data", ")"]);
     for (bytes, inside) in [(folder, "file"), (file, "")] {
         let dep = Cache::signed(DEP, "", &bytes, &bytes);
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::temp::tempdir().unwrap();
         let store = temp.path().join("store");
         let install = |target: &str, reference| install_link(&store, &dep, target, reference);
         for bad in [format!("{DEP}/"), format!("{DEP}/."), PREFIX.to_owned()] {
@@ -1096,7 +1098,7 @@ fn relative_links_into_a_referenced_object_keep_the_signed_spelling() {
             format!("./..//{dep_name}/file"),
         ),
     ] {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::temp::tempdir().unwrap();
         let store = temp.path().join("store");
         let install = |reference| install_link(&store, &dep, &target, reference);
         // The object it names must be a verified reference.
@@ -1133,7 +1135,7 @@ fn relative_links_into_a_referenced_object_keep_the_signed_spelling() {
         format!("../{dep_name}"),
         "../missing/file".to_owned(),
     ] {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::temp::tempdir().unwrap();
         let store = temp.path().join("store");
         assert!(install_link(&store, &dep, &bad, DEP).is_err(), "{bad}");
         assert!(!store.join(NAME).exists());
@@ -1149,7 +1151,7 @@ fn relative_links_into_a_referenced_object_keep_the_signed_spelling() {
 #[test]
 fn only_the_links_nixos_makes_may_leave_the_store() {
     let install = |bytes: &[u8], store: &Path| Cache::new(bytes, bytes).install(store);
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::temp::tempdir().unwrap();
     let store = temp.path().join("store");
     let bytes = tree("bin", "/dev/null");
     let installed = install(&bytes, &store).unwrap();
@@ -1221,7 +1223,7 @@ fn only_the_links_nixos_makes_may_leave_the_store() {
         "../../../dev/null",
         "bin/../../../../etc/environment",
     ] {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::temp::tempdir().unwrap();
         let store = temp.path().join("store");
         assert!(install(&tree("bin", bad), &store).is_err(), "{bad}");
         assert!(!store.join(NAME).exists());
@@ -1241,7 +1243,7 @@ fn only_the_links_nixos_makes_may_leave_the_store() {
         "/etc/bluetooth/main.conf",
         "/etc/bluetooth/network.conf",
     ] {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::temp::tempdir().unwrap();
         let store = temp.path().join("store");
         let bytes = tree("bin", target);
         let installed = install(&bytes, &store).unwrap();
@@ -1283,7 +1285,7 @@ fn only_the_links_nixos_makes_may_leave_the_store() {
     ] {
         let bytes = nar(&["(", "type", "symlink", "target", target, ")"]);
         let cache = Cache::new(&bytes, &bytes);
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::temp::tempdir().unwrap();
         let store = temp.path().join("store");
         let fetch = |key: &str| Ok(cache.fetch(key));
         let result = match verbatim {
@@ -1339,7 +1341,7 @@ fn a_link_climbing_to_etc_environment_is_only_text() {
         parts.extend([")"; 6]);
         nar(&parts)
     };
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::temp::tempdir().unwrap();
     let store = temp.path().join("a/b/store");
     fs::create_dir_all(store.parent().unwrap()).unwrap();
     // Where the link leads from there, with a mode that a repair would change.
@@ -1411,7 +1413,7 @@ fn verbatim_installs_keep_every_signed_link_target() {
         "../../elsewhere".to_owned(),
         "/etc/passwd".to_owned(),
     ] {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::temp::tempdir().unwrap();
         let store = temp.path().join("store");
         let link_bytes = tree("bin", &target);
         let root = Cache::signed(ROOT, DEP, &link_bytes, &link_bytes);
@@ -1460,7 +1462,7 @@ fn dependency_directory_and_library_alias_keep_the_signed_spelling() {
     bytes.extend(&nar(&[")", ")"])[header..]);
     let dep = Cache::signed(DEP, "", &bytes, &bytes);
     for suffix in ["lib", "lib/./link", "./lib/file"] {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::temp::tempdir().unwrap();
         let store = tmp.path().join("store");
         let target = format!("{DEP}/{suffix}");
         let install = || install_link(&store, &dep, &target, DEP);
@@ -1491,7 +1493,7 @@ fn dependency_directory_and_library_alias_keep_the_signed_spelling() {
 #[test]
 fn an_unclear_alias_in_a_dependency_is_refused() {
     for alias in ["link", "missing", "file/", "file/../file"] {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = crate::temp::tempdir().unwrap();
         let store = tmp.path().join("store");
         let bytes = tree("file", alias);
         let dep = Cache::signed(DEP, "", &bytes, &bytes);
@@ -1513,7 +1515,7 @@ fn an_unclear_alias_in_a_dependency_is_refused() {
 #[cfg(target_os = "linux")]
 #[test]
 fn local_source_requires_the_exact_recursive_identity_and_a_confined_tree() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::temp::tempdir().unwrap();
     let store = temp.path().canonicalize().unwrap().join("store");
     fs::DirBuilder::new().mode(0o700).create(&store).unwrap();
     let identity =
@@ -1556,7 +1558,7 @@ fn local_source_requires_the_exact_recursive_identity_and_a_confined_tree() {
 #[cfg(target_os = "linux")]
 #[test]
 fn local_file_rejects_symlink_store_and_preexisting_symlink_root() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::temp::tempdir().unwrap();
     let parent = temp.path().canonicalize().unwrap();
     let store = parent.join("store");
     fs::DirBuilder::new().mode(0o700).create(&store).unwrap();
@@ -1581,7 +1583,7 @@ fn local_file_rejects_symlink_store_and_preexisting_symlink_root() {
 fn verbatim_roots_share_one_traversal_even_with_a_cycle() {
     const OTHER: &str = "/nix/store/11111111111111111111111111111111-other";
     const SHARED: &str = "/nix/store/22222222222222222222222222222222-shared";
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::temp::tempdir().unwrap();
     let store = temp.path().join("store");
     let bytes = tree("bin", "bin");
     let first = Cache::signed(ROOT, SHARED, &bytes, &bytes);
@@ -1618,7 +1620,7 @@ fn verbatim_roots_share_one_traversal_even_with_a_cycle() {
 fn verbatim_roots_share_the_path_limit_before_fetching() {
     let roots: Vec<_> = (0..4097).map(|n| format!("{ROOT}-{n}")).collect();
     let paths: Vec<_> = roots.iter().map(String::as_str).collect();
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::temp::tempdir().unwrap();
     let result =
         Client::default().install_verbatim_many(&paths, temp.path(), |_| -> io::Result<&[u8]> {
             panic!("excessive roots should fail before fetching")
@@ -1653,7 +1655,7 @@ thread_local! {
 // source object syncs it before returning, as publishing one does.
 #[test]
 fn reused_sources_are_durable() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::temp::tempdir().unwrap();
     let store = temp.path().canonicalize().unwrap().join("store");
     fs::DirBuilder::new().mode(0o700).create(&store).unwrap();
     let bytes = tree("bin", "bin");
@@ -1678,7 +1680,7 @@ fn reused_sources_are_durable() {
 #[test]
 fn verified_objects_are_durable() {
     let dep_name = &DEP[PREFIX.len()..];
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::temp::tempdir().unwrap();
     let store = temp.path().join("store");
     let bytes = tree("file", ".");
     let dep = Cache::signed(DEP, "", &bytes, &bytes);
@@ -1749,7 +1751,7 @@ fn verified_objects_are_durable() {
 #[test]
 fn batched_verbatim_install_flushes_device_once() {
     let dep_name = &DEP[PREFIX.len()..];
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::temp::tempdir().unwrap();
     let store = temp.path().join("store");
     let bytes = tree("file", ".");
     let dep = Cache::signed(DEP, "", &bytes, &bytes);
@@ -1818,7 +1820,7 @@ fn batched_verbatim_reused_dependent_waits_for_staged_dependency() {
     let dep_name = &DEP[PREFIX.len()..];
     let reused_path = "/nix/store/22222222222222222222222222222222-reused";
     let reused_name = &reused_path[PREFIX.len()..];
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::temp::tempdir().unwrap();
     let store = temp.path().join("store");
     let dep_bytes = tree("file", ".");
     let dep = Cache::signed(DEP, "", &dep_bytes, &dep_bytes);
@@ -1907,7 +1909,7 @@ fn batched_verbatim_reused_dependent_waits_for_staged_dependency() {
 
 #[test]
 fn dropping_staged_restores_sealed_dirs_before_cleanup() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::temp::tempdir().unwrap();
     let store = temp.path().join("store");
     let _activity = private_dir(&store).unwrap();
     let bytes = nar(&[
@@ -1984,7 +1986,7 @@ fn dropping_staged_restores_sealed_dirs_before_cleanup() {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn one_device_flush_publishes_an_object_with_many_files() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::temp::tempdir().unwrap();
     let store = temp.path().join("store");
     let names = ["a", "b", "c", "d"];
     let mut tokens = vec!["(", "type", "directory"];
@@ -2051,7 +2053,7 @@ fn stacked_and_remote_filesystems_sync_each_node() {
 
 #[test]
 fn a_refused_store_keeps_its_stages_and_is_never_created() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::temp::tempdir().unwrap();
     let store = temp.path().join("store");
     let refuse = || Err(io::Error::other("refused"));
     assert!(super::locked_existing(&store, || Ok(())).is_err());
@@ -2071,7 +2073,7 @@ fn install_text_checks_name_contents_and_references_before_publishing() {
     use crate::derivation::{Derivation, Input};
     use std::collections::{BTreeMap, BTreeSet};
 
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::temp::tempdir().unwrap();
     let store = temp.path().canonicalize().unwrap().join("store");
     private_dir(&store).unwrap();
 
@@ -2200,7 +2202,7 @@ fn root_symlinks_into_verified_dependencies_install_and_rehash_as_signed() {
 
         // Relocating private store layout: relative to the store directory,
         // and re-encoded byte-for-byte as signed on warm reuse.
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::temp::tempdir().unwrap();
         let store = temp.path().join("store");
         let installed = root.client.install(ROOT, &store, fetch).unwrap();
         assert!(installed[0].path.symlink_metadata().unwrap().is_symlink());
@@ -2265,7 +2267,7 @@ fn root_symlinks_into_verified_dependencies_install_and_rehash_as_signed() {
             }
         };
         for verbatim in [false, true] {
-            let temp = tempfile::tempdir().unwrap();
+            let temp = crate::temp::tempdir().unwrap();
             let store = temp.path().join("store");
             let result = if verbatim {
                 root.client.install_verbatim(ROOT, &store, fetch)
@@ -2286,7 +2288,7 @@ fn root_symlinks_into_verified_dependencies_install_and_rehash_as_signed() {
     }
 
     // Reference-free source NARs never accept a symlink root.
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::temp::tempdir().unwrap();
     let store = temp.path().canonicalize().unwrap().join("sources");
     fs::DirBuilder::new().mode(0o700).create(&store).unwrap();
     let link_nar = root_nar(DEP);
@@ -2329,7 +2331,7 @@ fn links_through_symlink_root_dependencies_install_and_rehash_as_signed() {
                 Ok(root.fetch(key))
             }
         };
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::temp::tempdir().unwrap();
         let store = temp.path().join("store");
         let installed = root.client.install(ROOT, &store, fetch).unwrap();
         if root_bytes == tree("file", &format!("{MID}/file")) {
@@ -2361,7 +2363,7 @@ fn links_through_symlink_root_dependencies_install_and_rehash_as_signed() {
             Ok(root.fetch(key))
         }
     };
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::temp::tempdir().unwrap();
     assert!(
         root.client
             .install(ROOT, &temp.path().join("store"), fetch)
@@ -2371,7 +2373,7 @@ fn links_through_symlink_root_dependencies_install_and_rehash_as_signed() {
 
 #[test]
 fn concurrent_staging_enforces_transfer_budget() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::temp::tempdir().unwrap();
     let store = temp.path().join("store");
     let _activity = install_lock(&store, false).unwrap();
     let store_dir = File::open(&store).unwrap();
@@ -2557,7 +2559,7 @@ fn concurrent_installs_share_the_open_file_limit() {
 #[test]
 fn staging_continues_while_a_batch_is_published() {
     const WORKERS: usize = 4;
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::temp::tempdir().unwrap();
     let store = temp.path().join("store");
     let _activity = install_lock(&store, false).unwrap();
     let store_dir = File::open(&store).unwrap();
@@ -2673,7 +2675,7 @@ fn staging_continues_while_a_batch_is_published() {
 // publication never has to read it again.
 #[test]
 fn staging_verifies_the_extracted_tree() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::temp::tempdir().unwrap();
     let store = temp.path().join("store");
     let _activity = install_lock(&store, false).unwrap();
     let links = nar::Links {
@@ -2707,7 +2709,7 @@ fn staging_verifies_the_extracted_tree() {
 fn staged_snapshots_share_a_budget() {
     use super::fingerprint::{Budget, STAGED};
     static BUDGET: Budget = Budget::new(800);
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::temp::tempdir().unwrap();
     let store = temp.path().join("store");
     let _activity = install_lock(&store, false).unwrap();
     let links = nar::Links {
@@ -2754,7 +2756,7 @@ fn staged_snapshots_share_a_budget() {
 
 #[test]
 fn install_source_verbatim_preserves_interior_links_and_rejects_root_links() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::temp::tempdir().unwrap();
     let store = temp.path().canonicalize().unwrap().join("sources");
     fs::DirBuilder::new().mode(0o700).create(&store).unwrap();
     let identity =
@@ -2797,7 +2799,7 @@ fn install_source_verbatim_preserves_interior_links_and_rejects_root_links() {
 
 #[test]
 fn a_publication_keeps_to_the_entry_limit_it_is_given() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::temp::tempdir().unwrap();
     let store = temp.path().canonicalize().unwrap().join("store");
     fs::DirBuilder::new().mode(0o700).create(&store).unwrap();
     let bytes = crate::source::nar_from_files([("a/b", &b""[..], false)]).unwrap();
@@ -2823,7 +2825,7 @@ fn a_publication_keeps_to_the_entry_limit_it_is_given() {
 #[test]
 fn a_verified_nar_file_installs_like_its_bytes() {
     use crate::source::{TarballLimits, nar_from_files, nar_hash};
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::temp::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
     let new_store = |name: &str| {
         let store = root.join(name);
@@ -2925,7 +2927,7 @@ fn fhs_links_are_kept_only_in_their_place() {
     ];
     let install = |bytes: &[u8], store: &Path| Cache::new(bytes, bytes).install(store);
     for (place, target) in FHS {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::temp::tempdir().unwrap();
         let store = temp.path().join("store");
         let bytes = placed(place, target);
         let installed = install(&bytes, &store).unwrap();
@@ -2944,7 +2946,7 @@ fn fhs_links_are_kept_only_in_their_place() {
         assert!(install(&bytes, &store).is_err(), "{place}");
     }
     for (place, target) in NEAR_MISSES {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::temp::tempdir().unwrap();
         let store = temp.path().join("store");
         let result = install(&placed(place, target), &store);
         assert!(result.is_err(), "{place} -> {target}");
@@ -2952,7 +2954,7 @@ fn fhs_links_are_kept_only_in_their_place() {
     }
     // Never as the object itself.
     let bytes = nar(&["(", "type", "symlink", "target", "/usr/bin", ")"]);
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::temp::tempdir().unwrap();
     assert!(install(&bytes, &temp.path().join("store")).is_err());
 }
 
@@ -2960,7 +2962,7 @@ fn fhs_links_are_kept_only_in_their_place() {
 #[test]
 fn no_object_links_through_the_fhs_link_of_a_dependency() {
     for (place, target) in [("bin", "/usr/bin"), ("usr/lib", "/usr/lib64")] {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::temp::tempdir().unwrap();
         let store = temp.path().join("store");
         let bytes = placed(place, target);
         let dep = Cache::signed(DEP, "", &bytes, &bytes);

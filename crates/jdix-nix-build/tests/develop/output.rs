@@ -19,7 +19,7 @@ fn shell(temp: &Path, setup: &str) -> Option<(FlakeClosure, Vec<LocalObject>, Pa
 
 #[test]
 fn setup_that_leaves_too_much_is_an_error() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = TempDir::from(tempfile::tempdir().unwrap());
     let setup = "printf -v BIG '%*s' \"$SIZE\" ''; export BIG";
     let Some((mut closure, objects, inputs)) = shell(temp.path(), setup) else {
         return;

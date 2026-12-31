@@ -5841,6 +5841,7 @@ fn started_programs_find_the_certificates_of_macos() {
         let mut bash = std::process::Command::new("bash");
         bash.args(["--noprofile", "--norc", "-c"]);
         bash.arg(r#". "$1"; /usr/bin/env"#).arg("bash").arg(&script);
+        bash.env("TMPDIR", fx.base.join("tmp"));
         for name in [NAME, "SSL_CERT_FILE", "SSL_CERT_DIR"] {
             bash.env_remove(name);
         }
@@ -5853,7 +5854,8 @@ fn started_programs_find_the_certificates_of_macos() {
         assert_eq!(value(&text, NAME).as_deref(), expected);
     }
     // Only what the user names comes into an empty environment.
-    let pure = ["nix", "develop", "--ignore-environment", "-c", env];
+    let pure = ["nix", "develop", "--ignore-environment", "--keep"];
+    let pure = [&pure[..], &["TMPDIR", "-c", env]].concat();
     assert_eq!(value(&run(&pure, &[]), NAME), None);
     // Printed scripts decide where they are loaded. JSON can't.
     for args in [

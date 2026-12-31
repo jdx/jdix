@@ -48,7 +48,7 @@ fn reason(object: &Object, kind: RootKind) -> Reason<'_> {
 #[test]
 fn active_publishers_prevent_snapshots_in_both_layouts() {
     for verbatim in [false, true] {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::temp::tempdir().unwrap();
         let store = temp.path().join("store");
         let registry = Registry::initialize(&store).unwrap();
         let cache = fixture();
@@ -77,7 +77,7 @@ fn active_publishers_prevent_snapshots_in_both_layouts() {
 
 #[test]
 fn overlapping_leases_hand_off_to_durable_roots() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::temp::tempdir().unwrap();
     let store = temp.path().join("store");
     let registry = Registry::initialize(&store).unwrap();
     let cache = fixture();
@@ -117,7 +117,7 @@ fn overlapping_leases_hand_off_to_durable_roots() {
 
 #[test]
 fn a_signed_object_is_found_by_its_path_to_lease() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::temp::tempdir().unwrap();
     let store = temp.path().join("store");
     let registry = Registry::initialize(&store).unwrap();
     let cache = fixture();
@@ -186,7 +186,7 @@ fn lease_process() {
 
 #[test]
 fn process_exit_releases_lease_but_retains_committed_receipt() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::temp::tempdir().unwrap();
     let store = temp.path().join("store");
     let registry = Registry::initialize(&store).unwrap();
     let object = fixture().install(&store).unwrap().remove(0).object;
@@ -224,7 +224,7 @@ fn process_exit_releases_lease_but_retains_committed_receipt() {
 
 #[test]
 fn stale_inventory_or_corrupt_evidence_never_produces_a_plan() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::temp::tempdir().unwrap();
     let store = temp.path().join("store");
     let registry = Registry::initialize(&store).unwrap();
     let object = fixture().install(&store).unwrap().remove(0).object;
@@ -258,7 +258,7 @@ fn stale_inventory_or_corrupt_evidence_never_produces_a_plan() {
 
 #[test]
 fn only_uncommitted_private_staging_files_are_ignored() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::temp::tempdir().unwrap();
     let store = temp.path().join("store");
     let registry = Registry::initialize(&store).unwrap();
     let directory = store.join(".mise-pkg-roots-v1");
@@ -276,7 +276,7 @@ fn only_uncommitted_private_staging_files_are_ignored() {
 
 #[test]
 fn corrupt_or_redirected_receipts_fail_closed() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::temp::tempdir().unwrap();
     let store = temp.path().join("store");
     let registry = Registry::initialize(&store).unwrap();
     let object = fixture().install(&store).unwrap().remove(0).object;
@@ -314,7 +314,7 @@ fn corrupt_or_redirected_receipts_fail_closed() {
 
 #[test]
 fn a_durable_root_binds_the_signed_edges_even_when_nar_bytes_match() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::temp::tempdir().unwrap();
     let store = temp.path().join("store");
     let registry = Registry::initialize(&store).unwrap();
     let original = fixture().install(&store).unwrap().remove(0).object;
@@ -342,7 +342,7 @@ fn a_durable_root_binds_the_signed_edges_even_when_nar_bytes_match() {
 
 #[test]
 fn conflicting_pin_and_receipt_have_exactly_one_durable_winner() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::temp::tempdir().unwrap();
     let store = temp.path().join("store");
     let registry = Registry::initialize(&store).unwrap();
     let pin = fixture();
@@ -396,7 +396,7 @@ fn conflicting_pin_and_receipt_have_exactly_one_durable_winner() {
 
 #[test]
 fn a_duplicated_descriptor_does_not_extend_store_activity() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::temp::tempdir().unwrap();
     let store = temp.path().join("store");
     let activity = private_dir(&store).unwrap();
     assert!(matches!(
@@ -439,7 +439,7 @@ fn conflicting_durable_roots_cannot_poison_an_install_in_either_order() {
     let bytes = nar(&["(", "type", "regular", "contents", "edit", ")"]);
     let wrong = identity(&Cache::new(&bytes, &bytes));
     for install_first in [true, false] {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::temp::tempdir().unwrap();
         let store = temp.path().join("store");
         let registry = Registry::initialize(&store).unwrap();
         if install_first {
@@ -470,7 +470,7 @@ fn conflicting_durable_roots_cannot_poison_an_install_in_either_order() {
 
 #[test]
 fn conflicting_pin_racing_publication_cannot_claim_the_path() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::temp::tempdir().unwrap();
     let store = temp.path().join("store");
     let registry = Registry::initialize(&store).unwrap();
     let cache = fixture();
@@ -516,7 +516,7 @@ fn a_permanent_edge_requires_its_exact_installed_name() {
         .remove(0);
 
     for (path, cache) in [(ALIAS, &alias), (DEP, &dep)] {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::temp::tempdir().unwrap();
         let store = temp.path().join("store");
         let registry = Registry::initialize(&store).unwrap();
         let original = fixture().install(&store).unwrap().remove(0).object;
@@ -555,7 +555,7 @@ fn a_permanent_edge_requires_its_exact_installed_name() {
 
 #[test]
 fn racing_publishers_cannot_create_ambiguous_cache_keys() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::temp::tempdir().unwrap();
     let store = temp.path().join("store");
     let registry = Registry::initialize(&store).unwrap();
     let bytes = nar(&["(", "type", "regular", "contents", "data", ")"]);
@@ -585,7 +585,7 @@ fn racing_publishers_cannot_create_ambiguous_cache_keys() {
 
 #[test]
 fn warm_reuse_checks_the_exact_registered_store_name() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::temp::tempdir().unwrap();
     let store = temp.path().join("store");
     let bytes = nar(&["(", "type", "regular", "contents", "data", ")"]);
     let install = |store: &Path, path: &str| {
@@ -616,7 +616,7 @@ fn warm_reuse_checks_the_exact_registered_store_name() {
 
 #[test]
 fn warm_install_checks_every_name_in_a_closure() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::temp::tempdir().unwrap();
     let store = temp.path().join("store");
     let bytes = nar(&["(", "type", "regular", "contents", "data", ")"]);
     let root = Cache::signed(ROOT, DEP, &bytes, &bytes);
@@ -642,7 +642,7 @@ fn warm_install_checks_every_name_in_a_closure() {
 
 #[test]
 fn opt_in_tolerates_a_reserved_stage_but_planning_waits_for_recovery() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::temp::tempdir().unwrap();
     let store = temp.path().join("store");
     create_private(&store).unwrap();
     let stage = store.join(format!("{STAGE_PREFIX}{}", "a".repeat(32)));
@@ -661,7 +661,7 @@ fn opt_in_tolerates_a_reserved_stage_but_planning_waits_for_recovery() {
 
 #[test]
 fn bootstrap_retry_preserves_committed_records_and_rejects_redirection() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::temp::tempdir().unwrap();
     let store = temp.path().join("store");
     let object = fixture().install(&store).unwrap().remove(0).object;
     let directory = store.join(".mise-pkg-roots-v1");
@@ -685,7 +685,7 @@ fn bootstrap_retry_preserves_committed_records_and_rejects_redirection() {
 
 #[test]
 fn conflicting_dependency_names_stop_before_any_archive_is_published() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::temp::tempdir().unwrap();
     let store = temp.path().join("store");
     let registry = Registry::initialize(&store).unwrap();
     let bytes = nar(&["(", "type", "regular", "contents", "data", ")"]);
@@ -722,7 +722,7 @@ fn conflicting_dependency_names_stop_before_any_archive_is_published() {
 
 #[test]
 fn bootstrap_requires_an_existing_parent_and_creates_only_the_store() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::temp::tempdir().unwrap();
     let parent = temp.path().join("missing");
     let store = parent.join("store");
     assert!(matches!(
@@ -740,7 +740,7 @@ fn bootstrap_requires_an_existing_parent_and_creates_only_the_store() {
 
 #[test]
 fn registry_tracks_pins_and_reclaims_symlink_root_objects() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::temp::tempdir().unwrap();
     let store = temp.path().join("store");
     let registry = Registry::initialize(&store).unwrap();
     let dep_bytes = tree("file", ".");

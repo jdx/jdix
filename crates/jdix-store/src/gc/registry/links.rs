@@ -346,7 +346,7 @@ mod tests {
     // file's links. Needs bwrap and user namespaces, and skips without them.
     #[test]
     fn a_mount_inside_a_linked_tree_is_refused() -> io::Result<()> {
-        let tmp = tempfile::tempdir()?;
+        let tmp = crate::temp::tempdir()?;
         let store = tmp.path().join("store");
         fs::DirBuilder::new().mode(0o700).create(&store)?;
         let target = store.join(NAME).join("lib");
@@ -399,7 +399,7 @@ fn walks_deep_trees_with_few_descriptors() {
     if !crate::dirs::with_descriptor_limit(64) {
         return;
     }
-    let store = tempfile::tempdir().unwrap();
+    let store = crate::temp::tempdir().unwrap();
     fs::set_permissions(store.path(), fs::Permissions::from_mode(0o700)).unwrap();
     let name = "00000000000000000000000000000000-deep";
     let object = Object {

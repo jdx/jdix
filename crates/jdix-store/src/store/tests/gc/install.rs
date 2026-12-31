@@ -2,7 +2,7 @@ use super::*;
 
 #[test]
 fn simultaneous_installs_keep_a_shared_root_live_through_publication() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::temp::tempdir().unwrap();
     let store = temp.path().join("store");
     let registry = Registry::initialize(&store).unwrap();
     let cache = fixture();
@@ -57,7 +57,7 @@ fn simultaneous_installs_keep_a_shared_root_live_through_publication() {
 
 #[test]
 fn failures_on_either_side_of_receipt_commit_are_conservative() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::temp::tempdir().unwrap();
     let store = temp.path().join("store");
     let registry = Registry::initialize(&store).unwrap();
     let cache = fixture();
@@ -114,7 +114,7 @@ fn interrupted_publish_process() {
 
 #[test]
 fn exit_during_publication_leaves_a_receipt_without_a_live_lease() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::temp::tempdir().unwrap();
     let store = temp.path().join("store");
     Registry::initialize(&store).unwrap();
     let status = Command::new(std::env::current_exe().unwrap())
@@ -147,7 +147,7 @@ fn exit_during_publication_leaves_a_receipt_without_a_live_lease() {
 
 #[test]
 fn handoff_protects_the_dependency_closure_until_the_next_owner_exits() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::temp::tempdir().unwrap();
     let store = temp.path().join("store");
     let registry = Registry::initialize(&store).unwrap();
     let bytes = nar(&["(", "type", "regular", "contents", "data", ")"]);
@@ -184,7 +184,7 @@ fn handoff_protects_the_dependency_closure_until_the_next_owner_exits() {
 
 #[test]
 fn offline_objects_survive_last_owner_and_exclude_concurrent_installs() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::temp::tempdir().unwrap();
     let store = temp.path().join("store");
     let registry = Registry::initialize(&store).unwrap();
     let bytes = nar(&["(", "type", "regular", "contents", "data", ")"]);
@@ -236,7 +236,7 @@ fn offline_objects_survive_last_owner_and_exclude_concurrent_installs() {
 
 #[test]
 fn interrupted_evidence_requires_authenticated_warm_reuse() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::temp::tempdir().unwrap();
     let store = temp.path().join("store");
     let registry = Registry::initialize(&store).unwrap();
     let cache = fixture();
@@ -274,7 +274,7 @@ fn interrupted_evidence_requires_authenticated_warm_reuse() {
 #[test]
 fn signed_inventory_and_durable_owners_reject_conflicting_edges_in_both_orders() {
     for pin_first in [false, true] {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::temp::tempdir().unwrap();
         let store = temp.path().join("store");
         let registry = Registry::initialize(&store).unwrap();
         let cache = fixture();
@@ -322,7 +322,7 @@ fn signed_inventory_and_durable_owners_reject_conflicting_edges_in_both_orders()
 
 #[test]
 fn partial_archive_failure_keeps_evidence_only_for_verified_dependencies() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::temp::tempdir().unwrap();
     let store = temp.path().join("store");
     let registry = Registry::initialize(&store).unwrap();
     let bytes = nar(&["(", "type", "regular", "contents", "data", ")"]);
@@ -373,7 +373,7 @@ fn partial_archive_failure_keeps_evidence_only_for_verified_dependencies() {
 
 #[test]
 fn conflicting_inventory_cannot_block_an_existing_lease_handoff() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::temp::tempdir().unwrap();
     let store = temp.path().join("store");
     let registry = Registry::initialize(&store).unwrap();
     let bytes = nar(&["(", "type", "regular", "contents", "data", ")"]);
@@ -421,7 +421,7 @@ fn conflicting_inventory_cannot_block_an_existing_lease_handoff() {
 
 #[test]
 fn known_conflict_never_publishes_an_unrecorded_dependency() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::temp::tempdir().unwrap();
     let store = temp.path().join("store");
     let registry = Registry::initialize(&store).unwrap();
     let original = fixture();
@@ -450,7 +450,7 @@ fn known_conflict_never_publishes_an_unrecorded_dependency() {
 #[test]
 fn concurrent_conflict_preserves_the_winner_and_the_losers_verified_dependency() {
     for (same_bytes, pin) in [(true, false), (true, true), (false, true)] {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::temp::tempdir().unwrap();
         let store = temp.path().join("store");
         let registry = Registry::initialize(&store).unwrap();
         let original = fixture();
@@ -504,7 +504,7 @@ fn concurrent_conflict_preserves_the_winner_and_the_losers_verified_dependency()
 
 #[test]
 fn conflicting_lease_during_fetch_prevents_publication_without_proof() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::temp::tempdir().unwrap();
     let store = temp.path().join("store");
     let registry = Registry::initialize(&store).unwrap();
     let cache = fixture();
@@ -531,7 +531,7 @@ fn conflicting_lease_during_fetch_prevents_publication_without_proof() {
 
 #[test]
 fn dependency_has_its_proof_before_the_next_transport_call() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::temp::tempdir().unwrap();
     let store = temp.path().join("store");
     let registry = Registry::initialize(&store).unwrap();
     let bytes = nar(&["(", "type", "regular", "contents", "data", ")"]);
@@ -597,7 +597,7 @@ fn system_store_registry_installs_and_reclaims_verbatim_objects() {
     let cache = Cache::new(&link_nar, &link_nar);
 
     // Fail-closed: a regular non-system store still refuses the absolute link.
-    let regular_tmp = tempfile::tempdir().unwrap();
+    let regular_tmp = crate::temp::tempdir().unwrap();
     let regular_store = regular_tmp.path().join("store");
     let regular_registry = Registry::initialize(&regular_store).unwrap();
     assert_eq!(regular_registry.store(), regular_store.as_path());
@@ -615,7 +615,7 @@ fn system_store_registry_installs_and_reclaims_verbatim_objects() {
     // On the system store, both sequential and concurrent Registry installs
     // use the verbatim layout, record signed proofs, and allow GC reclamation.
     for concurrent in [false, true] {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::temp::tempdir().unwrap();
         let store = temp.path().join("store");
         fs::DirBuilder::new().mode(0o700).create(&store).unwrap();
         let store = std::path::absolute(&store).unwrap();
@@ -680,7 +680,7 @@ fn system_store_registry_rejects_signed_proof_omitting_local_references() {
         .nar_hash;
 
     for concurrent in [false, true] {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::temp::tempdir().unwrap();
         let store = temp.path().join("store");
         fs::DirBuilder::new().mode(0o700).create(&store).unwrap();
         let store = std::path::absolute(&store).unwrap();
@@ -789,7 +789,7 @@ fn system_store_import_nar_rejects_extra_references_omitted_by_existing_signed_p
         .remove(0)
         .nar_hash;
 
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::temp::tempdir().unwrap();
     let store = temp.path().join("store");
     fs::DirBuilder::new().mode(0o700).create(&store).unwrap();
     let store = std::path::absolute(&store).unwrap();

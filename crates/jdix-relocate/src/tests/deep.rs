@@ -73,13 +73,7 @@ fn restores_deep_trees_with_few_descriptors() {
     if !with_descriptor_limit(64) {
         return;
     }
-    // A directory exactly as long as `/nix/store`, like the builder uses.
-    let store = tempfile::Builder::new()
-        .prefix("")
-        .rand_bytes(5)
-        .permissions(fs::Permissions::from_mode(0o700))
-        .tempdir_in("/tmp")
-        .unwrap();
+    let store = super::store::store_dir();
     let built = store.path().join("0000000000000000000000000000000c-out");
     // Restoration allows 256 levels.
     let dirs = nest(&built, 200, false);

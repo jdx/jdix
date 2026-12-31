@@ -223,7 +223,7 @@ fn walks_deep_trees_with_few_descriptors() {
     if !crate::dirs::with_descriptor_limit(64) {
         return;
     }
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = crate::temp::tempdir().unwrap();
     let top = tmp.path().join("object");
     let deepest = crate::dirs::nest(&top, 300);
     // Damaged at the bottom: repair restores owner read and search.
@@ -236,7 +236,7 @@ fn walks_deep_trees_with_few_descriptors() {
 
 #[test]
 fn refused_restore_marks_tree_unverifiable_even_when_traversable() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = crate::temp::tempdir().unwrap();
     let top = tmp.path().join("object");
     let sub = top.join("sub");
     std::fs::create_dir_all(&sub).unwrap();

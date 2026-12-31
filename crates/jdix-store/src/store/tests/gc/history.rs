@@ -13,7 +13,7 @@ fn entries(objects: &[Object]) -> Vec<Entry<'_>> {
 #[test]
 fn transient_root_restarts_grace_for_its_closure_only() {
     const OTHER: &str = "/nix/store/22222222222222222222222222222222-other";
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::temp::tempdir().unwrap();
     let store = temp.path().join("store");
     let registry = Registry::initialize(&store).unwrap();
     let bytes = nar(&["(", "type", "regular", "contents", "data", ")"]);
@@ -93,7 +93,7 @@ fn transient_root_restarts_grace_for_its_closure_only() {
 
 #[test]
 fn short_lived_claims_and_concurrent_leases_interrupt_grace() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::temp::tempdir().unwrap();
     let store = temp.path().join("store");
     let registry = Registry::initialize(&store).unwrap();
     let object = fixture().install(&store).unwrap().remove(0).object;
@@ -143,7 +143,7 @@ fn interrupted_history_lease() {
 
 #[test]
 fn crash_and_invalid_observation_cannot_consume_a_touch() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::temp::tempdir().unwrap();
     let store = temp.path().join("store");
     let registry = Registry::initialize(&store).unwrap();
     let object = fixture().install(&store).unwrap().remove(0).object;
@@ -202,7 +202,7 @@ fn crash_and_invalid_observation_cannot_consume_a_touch() {
 
 #[test]
 fn unavailable_history_blocks_new_owners_until_reset_without_losing_roots() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::temp::tempdir().unwrap();
     let store = temp.path().join("store");
     let registry = Registry::initialize(&store).unwrap();
     let object = fixture().install(&store).unwrap().remove(0).object;

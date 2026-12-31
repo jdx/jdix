@@ -22,7 +22,7 @@ fn evaluated(flake: &LocalFlake) -> FlakeClosure {
 // Evaluating and installing a project never needs all of it in memory.
 #[test]
 fn a_large_project_stays_in_its_file() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = crate::test_support::temp_dir();
     let tmp = tmp.path().canonicalize().unwrap();
     let project = tmp.join("project");
     fs::create_dir_all(project.join("sub")).unwrap();

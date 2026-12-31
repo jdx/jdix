@@ -3,6 +3,7 @@
 use jdix_env::{activation, build_flags, from_output_roots, pkg_config_overlay, rpath_args};
 use std::fs;
 use std::io::ErrorKind;
+use std::path::PathBuf;
 use std::process::{Command, Output};
 
 fn run(command: &mut Command) -> Output {
@@ -114,6 +115,16 @@ fn link_and_load_a_private_library_without_a_loader_environment() {
 // A build that uses only `pkg-config --cflags --libs` must produce a program
 // that finds the private library itself. Otherwise the loader searches only
 // host directories, which may hold another library with the same soname.
+/// Removes a tree with read-only directories, which `TempDir` can't.
+struct Remove(PathBuf);
+
+impl Drop for Remove {
+    fn drop(&mut self) {
+        let removed = jdix_core::tree::remove(&self.0);
+        assert!(removed.is_ok() || std::thread::panicking(), "{removed:?}");
+    }
+}
+
 #[test]
 fn pkg_config_links_a_private_library_with_its_runtime_path() {
     let temp = tempfile::tempdir().unwrap();
@@ -183,6 +194,7 @@ fn pkg_config_links_a_private_library_with_its_runtime_path() {
 
     let package = from_output_roots([&dev, &runtime]).unwrap();
     let overlay = work.join("pc");
+    let _remove = Remove(overlay.clone());
     let package = pkg_config_overlay(&package, &overlay).unwrap();
     assert_eq!(package.pkg_config_dirs, std::slice::from_ref(&overlay));
     let overrides = activation(&[package], &Default::default()).unwrap();

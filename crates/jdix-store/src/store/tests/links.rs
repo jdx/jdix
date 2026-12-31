@@ -8,8 +8,8 @@ const B: &str = "22222222222222222222222222222222-b";
 const C: &str = "33333333333333333333333333333333-c";
 
 /// Files and links, and links that are a whole object, in a store.
-fn store_of(entries: &[(String, &str)]) -> tempfile::TempDir {
-    let store = tempfile::tempdir().unwrap();
+fn store_of(entries: &[(String, &str)]) -> crate::temp::TempDir {
+    let store = crate::temp::tempdir().unwrap();
     for (path, target) in entries {
         let path = store.path().join(path);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -355,7 +355,7 @@ fn a_link_to_a_folder_link_installs_and_repairs_as_signed() {
                 format!("../{dep_name}/link/./file"),
             ),
         ] {
-            let temp = tempfile::tempdir().unwrap();
+            let temp = crate::temp::tempdir().unwrap();
             let store = temp.path().canonicalize().unwrap().join("store");
             let objects = install(&target, &dep, concurrent, &store).unwrap();
             let link = store.join(NAME).join("link");
@@ -385,7 +385,7 @@ fn a_link_to_a_folder_link_installs_and_repairs_as_signed() {
             (format!("{DEP}/link/file"), &tree("file", "..")),
             (format!("{DEP}/link"), &tree("file", "file/.")),
         ] {
-            let temp = tempfile::tempdir().unwrap();
+            let temp = crate::temp::tempdir().unwrap();
             let store = temp.path().canonicalize().unwrap().join("store");
             let result = install(&target, dep, concurrent, &store);
             assert!(result.is_err(), "{target}");
@@ -460,7 +460,7 @@ fn a_chain_of_links_ends_after_seventeen_and_names_the_one_at_fault() {
 
 #[test]
 fn a_record_of_a_replaced_local_output_gives_no_references() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = crate::temp::tempdir().unwrap();
     let store = temp.path().join("store");
     Registry::initialize(&store).unwrap();
     let entry = store.join(A);
@@ -512,7 +512,7 @@ fn chained(registry: &Registry, concurrent: bool) -> Vec<Object> {
 #[test]
 fn a_link_through_a_dependency_installs_and_later_changes_are_noticed() {
     for concurrent in [false, true] {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::temp::tempdir().unwrap();
         let store = temp.path().join("store");
         let registry = Registry::initialize(&store).unwrap();
         registry.enable_links().unwrap();
@@ -612,7 +612,7 @@ fn a_link_can_name_its_own_object() {
     ];
     for concurrent in [false, true] {
         for (signed, stored) in &accepted {
-            let temp = tempfile::tempdir().unwrap();
+            let temp = crate::temp::tempdir().unwrap();
             let store = temp.path().canonicalize().unwrap().join("store");
             let registry = Registry::initialize(&store).unwrap();
             let bytes = own(signed);
@@ -655,7 +655,7 @@ fn a_link_can_name_its_own_object() {
     ];
     for target in &refused {
         let bytes = own(target);
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::temp::tempdir().unwrap();
         let store = temp.path().canonicalize().unwrap().join("store");
         let cache = Cache::signed(ROOT, ROOT, &bytes, &bytes);
         assert!(cache.install(&store).is_err(), "{target}");
@@ -665,7 +665,7 @@ fn a_link_can_name_its_own_object() {
     // An object that is only a link to itself.
     for target in [ROOT.to_owned(), format!("{ROOT}/x")] {
         let bytes = nar(&["(", "type", "symlink", "target", &target, ")"]);
-        let temp = tempfile::tempdir().unwrap();
+        let temp = crate::temp::tempdir().unwrap();
         let store = temp.path().canonicalize().unwrap().join("store");
         let cache = Cache::signed(ROOT, ROOT, &bytes, &bytes);
         assert!(cache.install(&store).is_err(), "{target}");

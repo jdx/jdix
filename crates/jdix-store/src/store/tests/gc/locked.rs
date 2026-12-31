@@ -2,7 +2,7 @@ use super::*;
 
 #[test]
 fn locked_order_rechecks_live_roots_and_grace_after_each_preview() -> io::Result<()> {
-    let tmp = tempfile::tempdir()?;
+    let tmp = crate::temp::tempdir()?;
     let store = tmp.path().join("store");
     let registry = Registry::initialize(&store)?;
     // Put the dependent last in path order, so path order would be unsafe.
@@ -84,7 +84,7 @@ fn locked_order_rechecks_live_roots_and_grace_after_each_preview() -> io::Result
 
 #[test]
 fn locked_observation_excludes_writers_until_inspection_returns() -> io::Result<()> {
-    let tmp = tempfile::tempdir()?;
+    let tmp = crate::temp::tempdir()?;
     let store = tmp.path().join("store");
     let registry = Registry::initialize(&store)?;
     let cache = fixture();
@@ -137,7 +137,7 @@ fn locked_observation_excludes_writers_until_inspection_returns() -> io::Result<
 
 #[test]
 fn locked_observation_refuses_incomplete_or_changed_evidence() -> io::Result<()> {
-    let tmp = tempfile::tempdir()?;
+    let tmp = crate::temp::tempdir()?;
     let store = tmp.path().join("store");
     let registry = Registry::initialize(&store)?;
     let cache = fixture();

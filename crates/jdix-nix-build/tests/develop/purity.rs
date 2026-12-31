@@ -53,7 +53,7 @@ fn seen(plan: &DevShellPlan, inputs: &Path) -> [Option<String>; 5] {
 fn a_shell_only_has_the_purity_setting_that_it_declares() {
     use std::os::unix::fs::DirBuilderExt;
 
-    let temp = tempfile::tempdir().unwrap();
+    let temp = TempDir::from(tempfile::tempdir().unwrap());
     let (mut closure, objects) = fixture(temp.path());
     if !stage_bash_with_cc(temp.path(), &objects[1]) {
         return;
