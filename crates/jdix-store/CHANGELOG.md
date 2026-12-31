@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.13.0](https://github.com/jdx/jdix/compare/jdix-store-v1.12.0...jdix-store-v1.13.0) - 2026-12-31
+
+### Fixed
+
+- *(nix-eval)* record when a flake sees that its tree has no Git revision ([#1311](https://github.com/jdx/jdix/pull/1311))
+
 ## [1.12.0](https://github.com/jdx/jdix/compare/jdix-store-v1.11.0...jdix-store-v1.12.0) - 2026-12-30
 
 ### Other
