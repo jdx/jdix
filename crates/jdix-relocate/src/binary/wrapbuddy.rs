@@ -29,6 +29,9 @@ const HEADER: usize = 22;
 /// The stub has about 400 bytes, and is padded to a multiple of 16.
 const MAX_STUB: usize = 4096;
 
+/// More than the longest store path, which has 254 bytes.
+const AROUND: usize = 512;
+
 /// Far more than the program headers that linkers write.
 const MAX_SEGMENTS: usize = 256;
 
@@ -39,14 +42,14 @@ pub(crate) fn rewrite(input: &Path, bytes: &mut [u8], paths: &Paths) -> io::Resu
         return Ok(false);
     };
     // A program or library has its own checks, whatever its name.
-    if super::is_program(bytes) || paths::next_reference(bytes, 0).is_none() {
+    if has_signature(bytes) || paths::next_reference(bytes, 0).is_none() {
         return Ok(false);
     }
     let Some(config) = Config::parse(bytes) else {
         return Ok(false);
     };
     // An archive has checksums, which the change would leave stale.
-    if super::archive_in(bytes)?.is_some() || !config.belongs_to(&program)? {
+    if super::archive_in(bytes)?.is_some() || !config.belongs_to(&program, bytes)? {
         return Ok(false);
     }
     // Every path keeps its length, and so do the texts.
@@ -75,7 +78,7 @@ pub(crate) fn rewrite_stub(
     };
     // A program or library has its own checks, whatever its name.
     let same = bytes.len() <= MAX_STUB
-        && !super::is_program(bytes)
+        && !has_signature(bytes)
         && input
             .parent()
             .is_some_and(|dir| dir.ends_with("lib/wrap-buddy"))
@@ -90,6 +93,28 @@ pub(crate) fn rewrite_stub(
         return Ok(false);
     }
     paths.rewrite(&mut bytes[code..])
+}
+
+/// Whether `bytes` start like an ELF file or a Mach-O file of any kind, also one that
+/// relocation doesn't support.
+fn has_signature(bytes: &[u8]) -> bool {
+    use object::macho::{FAT_CIGAM, FAT_CIGAM_64, FAT_MAGIC, FAT_MAGIC_64};
+    use object::macho::{MH_CIGAM, MH_CIGAM_64, MH_MAGIC, MH_MAGIC_64};
+    let macho = bytes.first_chunk().map(|magic| u32::from_be_bytes(*magic));
+    bytes.starts_with(b"\x7fELF")
+        || matches!(
+            macho,
+            Some(
+                MH_MAGIC
+                    | MH_CIGAM
+                    | MH_MAGIC_64
+                    | MH_CIGAM_64
+                    | FAT_MAGIC
+                    | FAT_CIGAM
+                    | FAT_MAGIC_64
+                    | FAT_CIGAM_64
+            )
+        )
 }
 
 /// The program that the file at `input` is for, by its name.
@@ -131,27 +156,49 @@ impl Config {
         })
     }
 
-    /// Whether the file at `path` is a program with a stub of this size at this address.
-    fn belongs_to(&self, path: &Path) -> io::Result<bool> {
+    /// Whether the file at `path` is a program with a stub of this size at this address,
+    /// where the original code can be put back. `config` is the file that `self` is from.
+    fn belongs_to(&self, path: &Path, config: &[u8]) -> io::Result<bool> {
         // A link isn't followed, since it can lead out of the store.
         match path.symlink_metadata() {
             Ok(meta) if meta.is_file() => (),
             Err(e) if e.kind() != ErrorKind::NotFound => return Err(e),
             _ => return Ok(false),
         }
-        match self.stub_in(&File::open(path)?) {
-            Ok(stub) => Ok(stub.is_some_and(|stub| names_loader(&stub))),
+        let code = &config[self.code..self.code + self.stub];
+        match self.has_stub(&File::open(path)?, code) {
+            Ok(found) => Ok(found),
             Err(e) if e.kind() == ErrorKind::UnexpectedEof => Ok(false),
             Err(e) => Err(e),
         }
     }
 
-    /// The bytes at the entry address of a 64-bit program for x86 or ARM.
-    fn stub_in(&self, file: &File) -> io::Result<Option<Vec<u8>>> {
-        let read = |at, size| {
-            let mut bytes = vec![0; size];
-            file.read_exact_at(&mut bytes, at).map(|()| bytes)
+    /// Whether the program has a stub that names a loader, and no store path would go over
+    /// a border of the original `code` in its place. The program and the file would each
+    /// have only a part of such a path, so nothing else would find it.
+    fn has_stub(&self, file: &File, code: &[u8]) -> io::Result<bool> {
+        let Some(at) = self.stub_at(file)? else {
+            return Ok(false);
         };
+        let before = at.min(AROUND as u64);
+        let start = at - before;
+        let end = (at + (self.stub + AROUND) as u64).min(file.metadata()?.len());
+        let size = usize::try_from(end.saturating_sub(start)).unwrap_or(0);
+        let mut part = read(file, start, size)?;
+        let place = before as usize..before as usize + self.stub;
+        let Some(stub) = part.get_mut(place.clone()) else {
+            return Ok(false);
+        };
+        if !names_loader(stub) {
+            return Ok(false);
+        }
+        stub.copy_from_slice(code);
+        Ok(none_touches(&part, &place))
+    }
+
+    /// Where the bytes at the entry address are in a 64-bit program for x86 or ARM.
+    fn stub_at(&self, file: &File) -> io::Result<Option<u64>> {
+        let read = |at, size| read(file, at, size);
         let head = read(0, 64)?;
         let segments = u16_at(&head, 56).map_or(0, usize::from);
         let known = head.starts_with(b"\x7fELF\x02\x01")
@@ -171,15 +218,21 @@ impl Config {
             return Ok(None);
         }
         // Loaded and executable.
-        let offset = table.iter().find_map(|part| {
+        Ok(table.iter().find_map(|part| {
             let runs = kind(part) == Some(1) && u32_at(part, 4)? & 1 == 1;
             let [offset, address, size] = [8, 16, 32].map(|at| u64_at(part, at));
             let inside = self.entry.checked_sub(address?)?;
             let end = inside.checked_add(self.stub as u64)?;
-            (runs && end <= size?).then_some(offset?.checked_add(inside)?)
-        });
-        offset.map(|at| read(at, self.stub)).transpose()
+            let at = offset?.checked_add(inside)?;
+            // Also far enough from the largest number for the sums above.
+            (runs && end <= size? && i64::try_from(at).is_ok()).then_some(at)
+        }))
     }
+}
+
+fn read(file: &File, at: u64, size: usize) -> io::Result<Vec<u8>> {
+    let mut bytes = vec![0; size];
+    file.read_exact_at(&mut bytes, at).map(|()| bytes)
 }
 
 /// Whether `stub` has one store path, which is that of a loader.
@@ -213,6 +266,18 @@ fn only_within(bytes: &[u8], texts: &std::ops::Range<usize>) -> bool {
     let mut at = 0;
     while let Some(found) = paths::next_reference(bytes, at) {
         if found.start < texts.start || found.end > texts.end {
+            return false;
+        }
+        at = found.end;
+    }
+    true
+}
+
+/// Whether no store path in `bytes` has a byte in `place`.
+fn none_touches(bytes: &[u8], place: &std::ops::Range<usize>) -> bool {
+    let mut at = 0;
+    while let Some(found) = paths::next_reference(bytes, at) {
+        if found.start < place.end && found.end > place.start {
             return false;
         }
         at = found.end;

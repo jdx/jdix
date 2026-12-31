@@ -252,6 +252,63 @@ fn a_store_path_across_two_parts_is_refused() {
     refused(&config, "a path from the header to the linker");
 }
 
+/// The loader puts the original code back, and only then is there a whole store path. The
+/// program and the file have a part of it each.
+#[test]
+fn a_store_path_across_the_original_code_is_refused() {
+    let path = LIBC.as_bytes();
+    let whole = |bytes: &[u8]| crate::paths::next_reference(bytes, 0).is_some();
+    let files = |cut: usize, starts_in_code: bool| {
+        let (mut agent, mut config) = (program(62), Config::new());
+        let (first, last) = path.split_at(cut);
+        if starts_in_code {
+            config.code[STUB - cut..].copy_from_slice(first);
+            agent[CODE + STUB..CODE + STUB + last.len()].copy_from_slice(last);
+        } else {
+            agent[CODE - cut..CODE].copy_from_slice(first);
+            config.code[..last.len()].copy_from_slice(last);
+        }
+        (agent, config)
+    };
+    for starts_in_code in [false, true] {
+        for cut in [1, 5, 11, 20, 43, 44, path.len() - 1] {
+            let (agent, config) = files(cut, starts_in_code);
+            let what = format!("{cut} bytes first, in the code: {starts_in_code}");
+            // Up to here no file has a path, so no other check could find it.
+            if cut < 45 {
+                assert!(!whole(&config.code) && !whole(&agent[CODE - 64..CODE]));
+                assert!(!whole(&agent[CODE + STUB..]), "{what}");
+            }
+            let config = config.bytes();
+            let files: [(&str, &[u8]); 2] = [("agent", &agent), (".agent.wrapbuddy", &config)];
+            match relocated(&files) {
+                Ok(_) => panic!("{what} was accepted"),
+                Err(e) => assert_eq!(e.kind(), ErrorKind::Unsupported, "{what}: {e}"),
+            }
+        }
+    }
+
+    // One that ends right before the code, or starts right after it, is the program's own.
+    let mut agent = program(62);
+    let end = format!("{LIBC}/lib\0");
+    agent[CODE - end.len()..CODE].copy_from_slice(end.as_bytes());
+    agent[CODE + STUB..CODE + STUB + end.len()].copy_from_slice(end.as_bytes());
+    let config = Config::new().bytes();
+    let (prefix, bin) = relocated(&[("agent", &agent), (".agent.wrapbuddy", &config)]).unwrap();
+    let agent = fs::read(bin.join("agent")).unwrap();
+    let root = prefix.path().to_str().unwrap().as_bytes();
+    assert!(agent[CODE - end.len()..].starts_with(root));
+    assert!(agent[CODE + STUB..].starts_with(root));
+
+    // A program that ends with the stub has nothing after it.
+    let mut agent = program(62);
+    agent.truncate(CODE + STUB);
+    for at in [208, 216] {
+        agent[at..at + 8].copy_from_slice(&(0x40 + STUB as u64).to_le_bytes());
+    }
+    relocated(&[("agent", &agent), (".agent.wrapbuddy", &config)]).unwrap();
+}
+
 #[test]
 fn a_file_without_its_program_is_refused() {
     let config = Config::new().bytes();
@@ -373,11 +430,19 @@ fn only_the_template_of_the_stub_is_rewritten() {
         assert!(after.ends_with(format!("/lib/wrap-buddy/{loader}\0").as_bytes()));
     }
     let (stub, good) = ("lib/wrap-buddy/stub.bin", own("loader.bin"));
-    let [elf, macho] = [
-        &b"\x7fELF\x02\x01\x01\0"[..],
-        b"\xcf\xfa\xed\xfe\x07\0\0\x01",
+    let programs = [
+        *b"\x7fELF\x02\x01\x01\0",
+        // Mach-O in 64 and 32 bits, and universal files, in both byte orders.
+        *b"\xcf\xfa\xed\xfe\x07\0\0\x01",
+        *b"\xfe\xed\xfa\xcf\x01\0\0\x07",
+        *b"\xce\xfa\xed\xfe\x07\0\0\0",
+        *b"\xfe\xed\xfa\xce\0\0\0\x07",
+        *b"\xca\xfe\xba\xbe\0\0\0\x01",
+        *b"\xbe\xba\xfe\xca\x01\0\0\0",
+        *b"\xca\xfe\xba\xbf\0\0\0\x01",
+        *b"\xbf\xba\xfe\xca\x01\0\0\0",
     ]
-    .map(|head| [head, &good].concat());
+    .map(|head| [&head[..], &good].concat());
     let second = [LIBC.as_bytes(), b"\0", &good].concat();
     // The limit is for the whole file.
     let most = [&vec![0x90; 4096 - good.len()][..], &good].concat();
@@ -429,7 +494,7 @@ fn only_the_template_of_the_stub_is_rewritten() {
         assert_eq!(error.kind(), ErrorKind::Unsupported, "{what}: {error}");
     }
     // Their own checks refuse them, with the same error whatever the name of the file.
-    for bytes in [elf, macho] {
+    for bytes in programs {
         let [error, other] = [stub, "lib/wrap-buddy/other.bin"]
             .map(|path| relocated(path, &bytes, "loader.bin").unwrap_err());
         assert_eq!(error.kind(), other.kind());
