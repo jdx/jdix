@@ -362,10 +362,12 @@ impl<'a> Eval<'a> {
                     Head::String(text.as_str().into())
                 }
             };
-            info.insert(
-                FieldName::from(*key),
-                observed(self, value, *key != "narHash"),
-            );
+            let is_hash = *key == "narHash";
+            let id = observed(self, value, !is_hash);
+            if traced && is_hash {
+                self.traced_hashes.push((id, tree));
+            }
+            info.insert(FieldName::from(*key), id);
         }
         let source_info: Fields<'a> = info.clone().into_iter().collect();
         let source_info = self.push(Thunk::Done(Head::Set(Rc::new(source_info))));

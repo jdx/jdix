@@ -32,7 +32,8 @@ pub struct SourceReads {
     /// store path or hash. That depends on every node.
     pub identity: bool,
     /// Whether caller-supplied metadata about the archive was exposed, such
-    /// as a Git revision. The archive's bytes do not determine it.
+    /// as a Git revision, or only whether it has some, as with `self ? rev`.
+    /// The archive's bytes do not determine it.
     pub metadata: bool,
 }
 

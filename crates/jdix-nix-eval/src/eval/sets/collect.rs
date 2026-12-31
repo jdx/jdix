@@ -54,6 +54,7 @@ impl<'a> Eval<'a> {
         for &item in items.iter() {
             self.charge(32)?;
             let fields = self.ordinary_fields(item, depth)?;
+            self.observe_names(&fields)?;
             for (name, value) in fields.iter() {
                 self.charge_insert(name, groups.len())?;
                 groups

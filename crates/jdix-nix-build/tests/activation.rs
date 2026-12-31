@@ -791,6 +791,117 @@ fn git_metadata_values_are_recorded_separately_from_the_tree() {
     assert_eq!(project.miss(DEFAULT), Miss::Git);
 }
 
+/// What the public trace says about the metadata when the default package is
+/// evaluated with `expr` as an argument, and the derivation it gives.
+fn metadata_read(expr: &str, git: Option<LocalGitRevision>) -> (bool, String) {
+    let mut project = Project::new();
+    project.write(
+        "flake.nix",
+        &format!(
+            r#"{{
+  outputs = {{ self }}: let yes = b: if b then "yes" else "no"; in {{
+    packages.x86_64-linux.default = builtins.derivation {{
+      name = "probe";
+      system = "x86_64-linux";
+      builder = "/bin/sh";
+      args = [ ({expr}) ];
+    }};
+  }};
+}}
+"#
+        ),
+    );
+    project.write("scoped.nix", "rev");
+    project.git = git;
+    project.last_modified = Some(1_700_000_000);
+    let traced = traced(&project.snapshot(), SYSTEM, DEFAULT);
+    let reads = traced.reads();
+    assert!(!reads.identity, "{expr}");
+    (reads.metadata, traced.into_resolved().closure.drv_path)
+}
+
+fn git_states() -> [Option<LocalGitRevision>; 4] {
+    [
+        None,
+        Some(LocalGitRevision::dirty(REV, 1_700_000_000).unwrap()),
+        Some(LocalGitRevision::clean(REV, 1_700_000_000, None).unwrap()),
+        Some(LocalGitRevision::clean(REV, 1_700_000_000, Some(3)).unwrap()),
+    ]
+}
+
+#[test]
+fn every_way_to_see_whether_git_metadata_exists_is_recorded() {
+    for expr in [
+        "self.rev or \"none\"",
+        "self.shortRev or \"none\"",
+        "self.dirtyRev or \"none\"",
+        "self.dirtyShortRev or \"none\"",
+        "toString (self.revCount or \"none\")",
+        "self.sourceInfo.rev or \"none\"",
+        "yes (self ? rev)",
+        "yes (self ? dirtyRev)",
+        "yes (self ? submodules)",
+        "yes (self.sourceInfo ? rev)",
+        "yes (self ? sourceInfo.revCount)",
+        "yes (builtins.hasAttr \"rev\" self)",
+        "yes (builtins.tryEval (self.rev or (throw \"none\"))).success",
+        "yes (builtins.unsafeGetAttrPos \"rev\" self == null && self ? rev)",
+        "({ rev ? \"none\", ... }: rev) self",
+        "({ rev ? \"none\", ... }@args: yes (args ? rev)) self.sourceInfo",
+        "with { rev = \"none\"; }; with self; rev",
+        "builtins.concatStringsSep \",\" (builtins.attrNames self)",
+        "builtins.concatStringsSep \",\" (builtins.attrNames self.sourceInfo)",
+        "toString (builtins.length (builtins.attrValues self))",
+        "toString (builtins.length (builtins.catAttrs \"rev\" [ self ]))",
+        // A set made from it still shows what it lacks.
+        "(self // { a = 1; }).rev or \"none\"",
+        "({ rev = \"none\"; } // self).rev",
+        "(self // { narHash = 1; }).rev or \"none\"",
+        "(self // { lastModified = 1; }).rev or \"none\"",
+        "yes ((builtins.mapAttrs (n: v: 1) self) ? rev)",
+        "yes ((removeAttrs self [ \"narHash\" ]) ? rev)",
+        "yes ((removeAttrs self [ \"lastModified\" \"outPath\" ]) ? rev)",
+        "yes ((builtins.intersectAttrs { rev = 1; } self) == { })",
+        "yes ((builtins.intersectAttrs self { rev = 1; }) == { })",
+        "yes ((builtins.intersectAttrs self (builtins.listToAttrs (builtins.genList (i: { name = if i == 0 then \"rev\" else toString i; value = i; }) 40))) == { })",
+        "yes ((builtins.zipAttrsWith (n: v: 1) [ self ]) ? rev)",
+        "yes (self.sourceInfo == { })",
+        "yes ({ } == self.sourceInfo)",
+        "builtins.scopedImport ({ rev = \"none\"; } // self.sourceInfo) ./scoped.nix",
+        "yes (let x = builtins.listToAttrs (map (name: { inherit name; value = 1; }) (builtins.attrNames self)); in x ? rev)",
+    ] {
+        for git in git_states() {
+            assert!(metadata_read(expr, git.clone()).0, "{expr}: {git:?}");
+        }
+    }
+}
+
+#[test]
+fn sets_that_do_not_show_git_metadata_do_not_record_it() {
+    for expr in [
+        "\"plain\"",
+        "yes (self ? packages)",
+        "yes (self ? missing)",
+        "yes (self.outputs ? rev)",
+        "toString (builtins.length (builtins.attrNames self.outputs))",
+        "yes ({ a = 1; } ? rev)",
+        "{ a = \"none\"; }.rev or \"none\"",
+        "({ rev ? \"none\", ... }: rev) { a = 1; }",
+        "yes ((self // { a = 1; }) ? a)",
+        "yes ((removeAttrs self [ \"rev\" ]) ? packages)",
+        "yes ((builtins.mapAttrs (n: v: 1) self.inputs) ? rev)",
+        "yes ({ inherit self; } ? rev)",
+        "yes ((builtins.intersectAttrs { packages = 1; } self) == { })",
+    ] {
+        let [first, rest @ ..] = git_states().map(|git| {
+            let (read, drv) = metadata_read(expr, git.clone());
+            assert!(!read, "{expr}: {git:?}");
+            drv
+        });
+        assert!(rest.iter().all(|drv| *drv == first), "{expr}");
+    }
+}
+
 #[test]
 fn nested_flakes_and_gitlinks_follow_the_snapshot_rules() {
     let mut project = Project::new();

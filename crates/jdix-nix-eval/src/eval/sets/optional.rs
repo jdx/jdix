@@ -15,6 +15,9 @@
 //!
 //! The thunk therefore only ever has a name from `MAYBE_ABSENT_FIELDS`, and
 //! a set can be checked without visiting its other fields.
+//!
+//! The same operations record whether code learned of a traced tree's Git
+//! metadata, see `revision`.
 
 use crate::eval::{Eval, Fields, Id, MAYBE_ABSENT, MAYBE_ABSENT_FIELDS, Thunk};
 use crate::{Error, Result};
@@ -38,6 +41,7 @@ impl<'a> Eval<'a> {
     /// Refuse to reveal the names or the number of a set's fields when Nix
     /// might omit one of them.
     pub(in crate::eval) fn all_certain(&mut self, fields: &Fields<'a>) -> Result<()> {
+        self.observe_names(fields)?;
         if self.optional_count(fields)? > 0 {
             return Err(REFUSED);
         }
@@ -60,6 +64,8 @@ impl<'a> Eval<'a> {
     /// Whether two sets have equally many fields. This is known to be false
     /// if it is false whichever fields Nix omits.
     pub(in crate::eval) fn same_size(&mut self, a: &Fields<'a>, b: &Fields<'a>) -> Result<bool> {
+        self.observe_names(a)?;
+        self.observe_names(b)?;
         let fewest_a = a.len() - self.optional_count(a)?;
         let fewest_b = b.len() - self.optional_count(b)?;
         if a.len() < fewest_b || b.len() < fewest_a {

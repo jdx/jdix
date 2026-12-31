@@ -74,6 +74,8 @@ impl<'a> Eval<'a> {
         // Nix demands the set, even for a file that never uses it. Its fields
         // stay lazy.
         let fields = self.ordinary_fields(scope, depth)?;
+        // The file sees which names the scope has.
+        self.observe_names(&fields)?;
         // The names of a scope appear in no source, so note here those that
         // replace an operator or `<name>`.
         for name in OPERATOR_NAMES {

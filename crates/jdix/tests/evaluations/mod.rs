@@ -516,6 +516,11 @@ fn every_flake_and_kind_of_source_has_its_own_evaluation() {
         project.write(&format!("{dir}/flake.nix"), &flake(dir));
         project.write(&format!("{dir}/name"), "one");
     }
+    // Does not ask for the revision, so it is the same after a commit.
+    fs::create_dir(project.dir.join("c")).unwrap();
+    let plain = flake("c").replace(r#"${if self ? rev then "git" else "path"}"#, "any");
+    project.write("c/flake.nix", &plain);
+    project.write("c/name", "one");
     project.commit();
     let root = project.dir.display();
     let of = |scheme: &str, dir: &str| format!("{scheme}{root}?dir={dir}");
@@ -539,22 +544,23 @@ fn every_flake_and_kind_of_source_has_its_own_evaluation() {
         assert_eq!(project.dry_run(&[reference]), expected, "{reference}");
     }
 
-    // The lock of the root is not the one of `a`, whose own lock counts from
+    // The lock of the root is not the one of `c`, whose own lock counts from
     // the moment it exists.
+    assert_eq!(project.dry_run(&[&of("", "c")]).0, "c-one-any");
     let lock = fs::read_to_string(project.dir.join("flake.lock")).unwrap();
     project.write("flake.lock", &format!("{lock}\n"));
     project.commit();
-    let a = of("", "a");
-    assert_eq!(project.dry_run(&[&a]), ("a-one-git".into(), true));
+    let c = of("", "c");
+    assert_eq!(project.dry_run(&[&c]), ("c-one-any".into(), true));
     assert_eq!(project.dry_run(&[]), ("dep-one".into(), false));
     for text in [r#"{"nodes":{"root":{}},"root":"root","version":7}"#, "{"] {
-        project.write("a/flake.lock", text);
+        project.write("c/flake.lock", text);
         project.commit();
-        let out = project.jdix(&["-v", "build", "--dry-run", "--json", &a]);
+        let out = project.jdix(&["-v", "build", "--dry-run", "--json", &c]);
         if text == "{" {
             assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
         } else {
-            assert_eq!(built(&out), ("a-one-git".into(), false));
+            assert_eq!(built(&out), ("c-one-any".into(), false));
         }
     }
 }

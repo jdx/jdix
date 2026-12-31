@@ -125,6 +125,7 @@ impl<'a> Eval<'a> {
         if right.is_empty() {
             return Ok(left);
         }
+        self.observe_update(&left, &right)?;
         // Every path pays for what it allocates first. The binary and linear
         // paths compare the same keys as if both sets were contiguous.
         let whole = (left.len() + right.len()) * size_of::<(FieldName, Id)>();

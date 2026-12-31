@@ -1,6 +1,7 @@
 mod closure;
 mod collect;
 mod optional;
+mod revision;
 
 use super::{Eval, FieldName, Fields, Head, Id, Thunk};
 use crate::{Error, Result};
@@ -23,6 +24,7 @@ impl<'a> Eval<'a> {
 
     pub(super) fn map_attrs(&mut self, function: Id, set: Id, depth: usize) -> Result<Head<'a>> {
         let fields = self.ordinary_fields(set, depth)?;
+        self.observe_names(&fields)?;
         self.charge(32 * fields.len())?;
         let mut mapped = Vec::with_capacity(fields.len());
         for (name, value) in fields.iter() {
@@ -69,6 +71,9 @@ impl<'a> Eval<'a> {
         if removed.is_empty() {
             return Ok(Head::Set(fields));
         }
+        if removed.contains(b"narHash".as_slice()) {
+            self.observe_names(&fields)?;
+        }
         let mut kept = Vec::new();
         for (name, value) in fields.iter() {
             self.charge_insert(name, removed.len())?;
@@ -95,9 +100,12 @@ impl<'a> Eval<'a> {
         } else {
             (&right, &left)
         };
+        // The result shows which names of the small set the large one has.
+        self.observe_names(small)?;
         let mut result = Vec::new();
         for (name, id) in small.iter() {
             self.charge(32)?;
+            self.observe_name(large, name.as_bytes())?;
             if let Some(other) = self.find(large, name)? {
                 self.charge(64 + name.len())?;
                 let (key, value) = if scan_left {
