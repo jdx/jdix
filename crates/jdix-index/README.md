@@ -161,8 +161,15 @@ catalog::select_locked(&cached, "jq", "x86_64-linux", "jq", "1.8.2", "bin", &loc
   The callback receives relative paths under `v1/<key-sha256>/`. Stream bytes
   from a fixed trusted origin, reject redirects off origin and unsuccessful
   responses, and enforce timeouts. The client limits each read before parsing.
-  A failed download or corrupt cached object fails the request. It never
-  silently retries with older state. Immutable files accumulate across renewals.
+  A failed download fails the request. It never silently retries with older
+  state. Immutable files accumulate across renewals.
+- A saved snapshot, signature, root, bucket or shard that fails verification
+  counts as missing. The client fetches it once more, holds it to the same
+  check and replaces the damaged file. Up to 1.13 it failed the request and
+  left the repair to the host, so a damaged file stopped every later request
+  as well. A missing file was always fetched again, so this trusts nothing
+  new. Offline, the error has a `DamagedFile` with the path. The checkpoint
+  and its history hold the rollback floor. The client never repairs those.
 
 ### Distinguish offline misses
 
@@ -208,8 +215,8 @@ The new checkpoint may already be visible even though the call failed. Once
 storage recovers, call `checkpoint()` to confirm the effective floor and use
 `current` to fetch any missing objects at that floor. Repeat the exact lock
 checks above. If expired, refresh explicitly to a valid snapshot retaining
-the required records. If an immutable file is corrupt, repair it under
-exclusive host control with the correct authenticated bytes before retrying.
+the required records. `refresh` and `current` also replace a corrupt
+immutable file.
 Never restore a previous pointer, reset the floor or assume an earlier
 snapshot is still usable because its files remain on disk.
 

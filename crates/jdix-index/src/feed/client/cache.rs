@@ -1,8 +1,9 @@
 mod history;
 
-use super::{Checkpoint, Error, Result, bounded};
+use super::{Checkpoint, ClientError, DamagedFile, Error, Result, bounded};
 use history::History;
 use jdix_core::FileLock;
+use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -11,10 +12,18 @@ pub(super) struct Cache(PathBuf);
 
 pub(super) struct Object {
     pub(super) bytes: Vec<u8>,
-    pending: Option<PathBuf>,
+    path: PathBuf,
+    /// Read from the cache. Otherwise downloaded, and not saved before a commit.
+    pub(super) saved: bool,
 }
 
 impl Object {
+    /// The error for a saved file that `reason` makes unusable.
+    pub(super) fn damaged(self, reason: impl fmt::Display) -> ClientError {
+        let (path, reason) = (self.path, reason.to_string());
+        io::Error::new(io::ErrorKind::InvalidData, DamagedFile { path, reason }).into()
+    }
+
     pub(super) fn signature(&self) -> Result<&[u8; 64]> {
         self.bytes
             .as_slice()
@@ -94,30 +103,38 @@ impl Cache {
         }
     }
 
-    pub(super) fn object<R: Read>(
-        &self,
-        relative: &str,
-        limit: usize,
-        fetch: impl FnOnce() -> io::Result<Option<R>>,
-    ) -> Result<Option<Object>> {
-        // Only fixed protocol names and authenticated or validated hex IDs.
-        // Flatten the path to avoid following any intermediate directory links.
-        let path = self.0.join(relative.replace('/', "-"));
+    // Only fixed protocol names and authenticated or validated hex IDs.
+    // Flatten the path to avoid following any intermediate directory links.
+    fn path(&self, relative: &str) -> PathBuf {
+        self.0.join(relative.replace('/', "-"))
+    }
+
+    /// The unverified file of an earlier commit. One over the limit keeps
+    /// enough bytes to fail verification.
+    pub(super) fn saved(&self, relative: &str, limit: usize) -> Result<Option<Object>> {
+        let path = self.path(relative);
         match regular(&path) {
-            Ok(()) => Ok(Some(Object {
-                bytes: bounded(File::open(path)?, limit)?,
-                pending: None,
-            })),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                let Some(reader) = fetch()? else {
-                    return Ok(None);
-                };
-                Ok(Some(Object {
-                    bytes: bounded(reader, limit)?,
-                    pending: Some(path),
-                }))
-            }
-            Err(e) => Err(e.into()),
+            Ok(()) => (),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        }
+        let mut bytes = Vec::new();
+        File::open(&path)?
+            .take(limit as u64 + 1)
+            .read_to_end(&mut bytes)?;
+        Ok(Some(Object {
+            bytes,
+            path,
+            saved: true,
+        }))
+    }
+
+    /// A download to verify. Only [Self::commit] saves it.
+    pub(super) fn downloaded(&self, relative: &str, bytes: Vec<u8>) -> Object {
+        Object {
+            bytes,
+            path: self.path(relative),
+            saved: false,
         }
     }
 
@@ -139,8 +156,8 @@ impl Cache {
             .into_iter()
             .chain(fills.into_iter().map(|(_, data)| data))
         {
-            if let Some(path) = object.pending {
-                self.replace(&path, &object.bytes)?;
+            if !object.saved {
+                self.replace(&object.path, &object.bytes)?;
             }
         }
         if added || target != &history.floor {
