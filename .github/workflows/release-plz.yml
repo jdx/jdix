@@ -221,6 +221,7 @@ jobs:
       title: ${{ steps.notes.outputs.title }}
     permissions:
       contents: read
+      id-token: write # signs in to Claude
       pull-requests: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -240,10 +241,12 @@ jobs:
         env:
           TAG: ${{ needs.release.outputs.tag }}
           GITHUB_TOKEN: ${{ github.token }}
-          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          # The rule only accepts this workflow on main.
+          ANTHROPIC_FEDERATION_RULE_ID: ${{ vars.ANTHROPIC_FEDERATION_RULE_ID }}
+          ANTHROPIC_ORGANIZATION_ID: ${{ vars.ANTHROPIC_ORGANIZATION_ID }}
         run: |
-          if [[ -z "$ANTHROPIC_API_KEY" ]]; then
-            echo "::warning::Keeping release-plz notes because ANTHROPIC_API_KEY is unavailable"
+          if [[ -z "$ANTHROPIC_FEDERATION_RULE_ID" ]]; then
+            echo "::warning::Keeping release-plz notes because ANTHROPIC_FEDERATION_RULE_ID is unavailable"
             exit 0
           fi
           report="$RUNNER_TEMP/communique-coverage.md"
