@@ -51,7 +51,7 @@ Three selections, and none of them shows that jdix builds better:
 - **Nix, 165 of the successes:** kept from the runs for 1.4.0 and 1.7.0 with our harness: Nix's sandbox off, no network while building, 1 core for 149 of them and 4 for the others.
 - **Nix, the 48 others:** run again on 2026-12-31 with plain Nix 2.36.0 from its official archive, as root of the container, with `sandbox = true` and no fallback, 4 cores, 16 GB, 3 hours for each selection and cache.nixos.org. A test build confirmed that the sandbox was on.
 - **A check the other way:** a random sample of 10 of the 165 with plain Nix. All 10 work.
-- The same smoke commands and the same list of allowed hosts for both.
+- The same smoke commands for both, and the same list of allowed hosts except for Nix's 149 successes from the run for 1.4.0, which is older than that list.
 
 ## What changed since 1.7.0
 
@@ -61,7 +61,7 @@ Three selections, and none of them shows that jdix builds better:
 
 ## Offline audit
 
-All 187 built selections that work were run again under `strace` with `--offline`: none opened a network connection, none ran a host's Nix (the container has none), and the outputs were the same.
+All 187 built selections that work were run again under `strace` with `--offline`: none opened a network connection, and none ran a host's Nix (the container has none). The 83 packages gave the same output paths, and the 91 shells and 13 apps ran their command again without an error.
 
 **Without `--offline`, 93 of the 187 opened one connection**, although everything was already there. Where the proxy's log could be matched (44 of them), it went to cache.nixos.org and moved about 5 KB. These are packages and apps that were built here: `jdix` asks the binary caches for the package each time before it uses its own finished build. Development shells don't do this.
 
