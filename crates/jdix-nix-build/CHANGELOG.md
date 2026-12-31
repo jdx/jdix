@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.13.0](https://github.com/jdx/jdix/compare/jdix-nix-build-v1.12.0...jdix-nix-build-v1.13.0) - 2026-12-31
+
+### Added
+
+- *(nix-build)* restore a local build receipt after an edit that no derivation depends on ([#1308](https://github.com/jdx/jdix/pull/1308))
+
+### Fixed
+
+- *(nix-eval)* record when a flake sees that its tree has no Git revision ([#1311](https://github.com/jdx/jdix/pull/1311))
+- *(nix-build)* remove the markers that killed macOS builds left in /tmp ([#1304](https://github.com/jdx/jdix/pull/1304))
+- *(nix-build)* give Linux builds a process group of their own ([#1302](https://github.com/jdx/jdix/pull/1302))
+
 ## [1.12.0](https://github.com/jdx/jdix/compare/jdix-nix-build-v1.11.0...jdix-nix-build-v1.12.0) - 2026-12-30
 
 ### Added

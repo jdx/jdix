@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.13.0](https://github.com/jdx/jdix/compare/jdix-flake-v1.12.0...jdix-flake-v1.13.0) - 2026-12-31
+
+### Fixed
+
+- *(flake)* say that an offline conversion needs a download that is gone ([#1303](https://github.com/jdx/jdix/pull/1303))
+
 ## [1.11.0](https://github.com/jdx/jdix/compare/jdix-flake-v1.10.0...jdix-flake-v1.11.0) - 2026-12-29
 
 ### Added

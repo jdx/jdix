@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.13.0](https://github.com/jdx/jdix/compare/v1.12.0...v1.13.0) - 2026-12-31
+
+### Added
+
+- *(nix)* correct an installed package in place if this version relocates it differently ([#1306](https://github.com/jdx/jdix/pull/1306))
+- *(nixpkgs)* report a null attribute as a package that nixpkgs doesn't have ([#1305](https://github.com/jdx/jdix/pull/1305))
+
 ## [1.12.0](https://github.com/jdx/jdix/compare/v1.11.0...v1.12.0) - 2026-12-30
 
 ### Added
