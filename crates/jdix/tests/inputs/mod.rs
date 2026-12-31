@@ -563,7 +563,7 @@ fn an_unusable_response_for_an_unused_input_is_a_warning() {
     // One input and all of them may have less on 32-bit hosts.
     let (one, all) = match usize::BITS {
         32 => ("512 MiB", "1 GiB"),
-        _ => ("3 GiB", "4 GiB"),
+        _ => ("3 GiB", "6 GiB"),
     };
     let over_limit = format!(
         "source archive content exceeds size limit (limits: {one} and 1,000,000 entries for \

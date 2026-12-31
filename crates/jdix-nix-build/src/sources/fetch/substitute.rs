@@ -120,7 +120,7 @@ pub(super) fn substitute<R: Read>(
     for (nar_hash, labels) in paths {
         // The fetch verifies an existing entry, refuses a damaged one and tells the
         // cache, which then reports a miss here.
-        match cache::open(cache, nar_hash, false, false) {
+        match cache::open(cache, nar_hash, false, usize::MAX) {
             Ok(None) => {}
             Ok(Some(_)) => continue,
             Err(err) if cache::is_damage(&err) => continue,
@@ -220,7 +220,13 @@ pub(super) fn substitute<R: Read>(
                 Ok(archive)
             } else {
                 let most = LargeSource::MAX_NAR;
-                Err(too_much(&archive, label, "a substituted input", most))
+                Err(too_much(
+                    &archive,
+                    label,
+                    "a substituted input",
+                    (most, MAX_NAR_BYTES),
+                    "",
+                ))
             }
         });
         let archive = match found {

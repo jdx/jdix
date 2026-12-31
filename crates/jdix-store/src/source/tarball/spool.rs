@@ -12,7 +12,8 @@ pub use stream::UnpackedDownload;
 use sha2::{Digest, Sha256};
 
 use super::{
-    Data, Packed, SPOOL_THRESHOLD, TarballLimits, TarballNar, TarballWork, Tree, read_packed,
+    Data, ENTRY_NAR, Packed, SPOOL_THRESHOLD, TarballLimits, TarballNar, TarballWork, Tree,
+    read_packed,
 };
 use crate::nar;
 use crate::source::{
@@ -27,6 +28,8 @@ use std::path::{Component, Path, PathBuf};
 /// nixpkgs.
 const DOWNLOAD_MEMORY: usize = 64 << 20;
 const COPY: usize = 256 << 10;
+/// How much a file grows before the free space is looked at again.
+const ROOM_STEP: u64 = 64 << 20;
 
 /// The directory for the temporary files of large sources. Use a private
 /// directory on a disk: the system's directory for temporary files is often in
@@ -40,6 +43,8 @@ pub struct Spool {
     dir: PathBuf,
     // Make the directory when a file needs it.
     make: bool,
+    // The free space to leave on the disk.
+    keep: u64,
 }
 
 impl Spool {
@@ -48,6 +53,7 @@ impl Spool {
         Self {
             dir: dir.into(),
             make: false,
+            keep: 0,
         }
     }
 
@@ -57,7 +63,19 @@ impl Spool {
         Self {
             dir: dir.into(),
             make: true,
+            keep: 0,
         }
+    }
+
+    /// Leave `bytes` of the disk free for others. A file that would take more stops
+    /// with [io::ErrorKind::StorageFull] in a [SpoolError], as if the disk were full.
+    ///
+    /// Each file looks at the free space before its first write and then every 64 MiB,
+    /// and stops up to 64 MiB early for that. What other files and programs write in
+    /// between is not known to it. If the free space cannot be read, there is no limit.
+    pub fn keep_free(mut self, bytes: u64) -> Self {
+        self.keep = bytes;
+        self
     }
 
     pub fn dir(&self) -> &Path {
@@ -80,6 +98,10 @@ impl Spool {
         Ok(SpoolFile {
             file,
             dir: self.dir.clone(),
+            room: Room {
+                keep: self.keep,
+                unchecked: 0,
+            },
         })
     }
 }
@@ -154,7 +176,12 @@ impl std::fmt::Display for SpoolError {
         let dir = self.dir.display();
         match self.source.kind() {
             io::ErrorKind::StorageFull => {
-                write!(f, "not enough free disk space in {dir} to unpack a source")
+                write!(f, "not enough free disk space in {dir} to unpack a source")?;
+                match self.source.get_ref() {
+                    // From [Room], and not from the system.
+                    Some(reason) => write!(f, " ({reason})"),
+                    None => Ok(()),
+                }
             }
             io::ErrorKind::QuotaExceeded => {
                 write!(f, "disk quota exceeded in {dir} while unpacking a source")
@@ -170,10 +197,51 @@ impl std::error::Error for SpoolError {
     }
 }
 
+/// The free space that a temporary file leaves on its disk.
+#[derive(Default)]
+struct Room {
+    keep: u64,
+    // What the file may still write before the next look.
+    unchecked: u64,
+}
+
+impl Room {
+    fn check(&mut self, file: &File, next: usize) -> io::Result<()> {
+        let next = next as u64;
+        if self.keep == 0 {
+            return Ok(());
+        }
+        if let Some(left) = self.unchecked.checked_sub(next) {
+            self.unchecked = left;
+            return Ok(());
+        }
+        let step = ROOM_STEP.max(next);
+        if free_space(file).is_some_and(|free| free < self.keep.saturating_add(step)) {
+            return Err(io::Error::new(
+                io::ErrorKind::StorageFull,
+                format!("{} MiB are kept free", self.keep >> 20),
+            ));
+        }
+        self.unchecked = step - next;
+        Ok(())
+    }
+}
+
+// None if the file system does not say.
+fn free_space(file: &File) -> Option<u64> {
+    let disk = rustix::fs::fstatvfs(file).ok()?;
+    let block = match disk.f_frsize {
+        0 => disk.f_bsize,
+        size => size,
+    };
+    (disk.f_blocks > 0).then(|| disk.f_bavail.saturating_mul(block))
+}
+
 /// A temporary file whose own failures are told apart from those of the source.
 pub(super) struct SpoolFile {
     file: File,
     dir: PathBuf,
+    room: Room,
 }
 
 impl SpoolFile {
@@ -189,7 +257,9 @@ impl SpoolFile {
 
 impl Write for SpoolFile {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.file.write(buf).map_err(|err| match err.kind() {
+        let written = self.room.check(&self.file, buf.len());
+        let written = written.and_then(|()| self.file.write(buf));
+        written.map_err(|err| match err.kind() {
             io::ErrorKind::Interrupted => err,
             _ => SpoolError::wrap(&self.dir, err),
         })
@@ -358,9 +428,14 @@ impl Download {
 
 impl Tree {
     // Like [Self::finish], and check the NAR. Write it to a temporary file if
-    // the contents are in one, or if hard links repeat them until they would be.
+    // the contents are in one, or if it may itself be too large for memory: hard links
+    // repeat contents, and many small files take more than they contain.
     fn finish_pinned(mut self, nar_hash: Option<&str>) -> io::Result<TarballNar> {
-        let large = matches!(self.data, Data::File { .. }) || self.content > SPOOL_THRESHOLD;
+        // One more for the root, and one for the name of a lone file at the top, which
+        // `content` does not have.
+        let entries = (self.entries + 2).saturating_mul(ENTRY_NAR);
+        let large = matches!(self.data, Data::File { .. })
+            || self.content.saturating_add(entries) > SPOOL_THRESHOLD;
         let Some(spool) = self.spool.clone().filter(|_| large) else {
             // This NAR stays in memory.
             self.limits.nar_bytes = self.limits.nar_bytes.min(LargeSource::MAX_NAR);
@@ -382,7 +457,7 @@ impl Tree {
             left: limits.nar_bytes,
         };
         let (top_level, last_modified) = self.finish_to(&mut out)?;
-        let SpoolFile { file, dir } = out.inner.into_inner().map_err(|err| err.into_error())?;
+        let SpoolFile { file, dir, .. } = out.inner.into_inner().map_err(|err| err.into_error())?;
         let archive = limits.read_own_file(file, nar_hash, &dir)?;
         Ok(TarballNar {
             archive,
@@ -488,7 +563,7 @@ impl Spooled {
         if self.file.is_some() {
             self.settle(0)?;
         }
-        let (Some(SpoolFile { file, dir }), Some(seen)) = (self.file, self.seen) else {
+        let (Some(SpoolFile { file, dir, .. }), Some(seen)) = (self.file, self.seen) else {
             let mut archive = LIMITS.hash_nar(self.bytes)?;
             // A small one belongs there.
             archive.unspooled = self

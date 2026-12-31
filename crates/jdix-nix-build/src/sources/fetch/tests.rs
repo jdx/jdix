@@ -6,6 +6,12 @@ use serde_json::json;
 use std::cell::RefCell;
 use std::io::Write;
 
+// What `descriptor_headroom` says instead of the real number.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+thread_local! {
+    pub(super) static HEADROOM: Cell<Option<Option<usize>>> = const { Cell::new(None) };
+}
+
 const REV: &str = "0123456789abcdef0123456789abcdef01234567";
 const FLAKE: &[u8] = b"{ outputs = { self }: { }; }\n";
 const RUN: &[u8] = b"#!/bin/sh\necho hi\n";
