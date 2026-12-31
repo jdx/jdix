@@ -112,9 +112,6 @@ fn link_and_load_a_private_library_without_a_loader_environment() {
     run(Command::new(executable).current_dir(work).env_clear());
 }
 
-// A build that uses only `pkg-config --cflags --libs` must produce a program
-// that finds the private library itself. Otherwise the loader searches only
-// host directories, which may hold another library with the same soname.
 /// Removes a tree with read-only directories, which `TempDir` can't.
 struct Remove(PathBuf);
 
@@ -125,6 +122,9 @@ impl Drop for Remove {
     }
 }
 
+// A build that uses only `pkg-config --cflags --libs` must produce a program
+// that finds the private library itself. Otherwise the loader searches only
+// host directories, which may hold another library with the same soname.
 #[test]
 fn pkg_config_links_a_private_library_with_its_runtime_path() {
     let temp = tempfile::tempdir().unwrap();
