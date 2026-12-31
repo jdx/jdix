@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.13.0](https://github.com/jdx/jdix/compare/jdix-v1.12.0...jdix-v1.13.0) - 2026-12-31
+
+### Fixed
+
+- *(nix-eval)* record when a flake sees that its tree has no Git revision ([#1311](https://github.com/jdx/jdix/pull/1311))
+- *(flake)* say that an offline conversion needs a download that is gone ([#1303](https://github.com/jdx/jdix/pull/1303))
+- *(nix-build)* remove the markers that killed macOS builds left in /tmp ([#1304](https://github.com/jdx/jdix/pull/1304))
+
+### Other
+
+- *(cli)* start typed commands on macOS without a race for the process group ([#1300](https://github.com/jdx/jdix/pull/1300))
+- *(cli)* keep the shared store directory while the second-signal test looks at it ([#1299](https://github.com/jdx/jdix/pull/1299))
+
 ## [1.12.0](https://github.com/jdx/jdix/compare/jdix-v1.11.0...jdix-v1.12.0) - 2026-12-30
 
 ### Added

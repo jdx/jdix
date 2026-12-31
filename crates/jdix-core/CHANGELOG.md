@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.13.0](https://github.com/jdx/jdix/compare/jdix-core-v1.12.0...jdix-core-v1.13.0) - 2026-12-31
+
+### Added
+
+- *(nix)* correct an installed package in place if this version relocates it differently ([#1306](https://github.com/jdx/jdix/pull/1306))
+
 ## [1.12.0](https://github.com/jdx/jdix/compare/jdix-core-v1.11.0...jdix-core-v1.12.0) - 2026-12-30
 
 ### Added
