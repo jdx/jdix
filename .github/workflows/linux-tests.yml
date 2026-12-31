@@ -111,7 +111,7 @@ jobs:
         run: sudo apt-get update -qq && sudo apt-get install -y bubblewrap busybox-static passt fish direnv strace
       - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
         with:
-          min_version: 2026.12.15
+          min_version: 2026.12.22
           # The cargo wrapper needs mr-boxington.
           install_args: mr-boxington cargo-nextest
           cache: false
@@ -150,7 +150,7 @@ jobs:
         run: sudo apt-get update -qq && sudo apt-get install -y bubblewrap busybox-static passt fish direnv strace
       - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
         with:
-          min_version: 2026.12.15
+          min_version: 2026.12.22
           # The cargo wrapper needs mr-boxington.
           install_args: mr-boxington cargo-nextest
           cache: false

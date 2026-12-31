@@ -1,4 +1,4 @@
-min_version = "2026.12.15"
+min_version = "2026.12.22"
 
 [tools]
 bats = "1.14.0"
@@ -25,28 +25,12 @@ mr-boxington = { version = "latest", minimum_release_age = "0s" }
 tak = { version = "latest", minimum_release_age = "0s", lazy = true }
 
 # Update pull requests, opened by .github/workflows/dependency-updates.yml with
-# `mise upgrade --pr`. A package goes to the first group that matches it.
-# Preview them with `MISE_EXPERIMENTAL=1 mise upgrade --pr --dry-run`.
+# `mise upgrade --pr`. The groups below change the shared ones or come before
+# them. Preview them with `MISE_EXPERIMENTAL=1 mise upgrade --pr --dry-run`.
 # automerge merges a pull request once the required check, Buildkite's final,
-# passes. A breaking update that breaking = "separate" splits off never merges
-# on its own.
+# passes.
 [upgrade_prs]
-minimum_release_age = "7d"
-
-# bump, because most tools above are pinned to an exact version.
-[upgrade_prs.groups.tools]
-tools = ["*"]
-bump = true
-automerge = true
-
-# Crates jdx releases need no waiting period. This group also runs daily.
-[upgrade_prs.groups.cargo-jdx]
-cargo = ["*"]
-source_urls = ["https://github.com/jdx/*"]
-bump = true
-breaking = "separate"
-minimum_release_age = "0s"
-automerge = true
+extends = "git::https://github.com/jdx/workflows.git//upgrade-prs.toml"
 
 # These share types, so a breaking release of one needs the others. No bump: the
 # next breaking ones can need a newer Rust than mise supports (1.97), and mise
@@ -54,31 +38,23 @@ automerge = true
 # (jdx/mise#17941), bump again with a condition on the Rust version.
 [upgrade_prs.groups.rattler]
 cargo = ["rattler*", "resolvo"]
-
-[upgrade_prs.groups.cargo]
-cargo = ["*"]
-bump = true
-breaking = "separate"
-automerge = true
+automerge = false
 
 [upgrade_prs.groups.fuzz]
 dir = "fuzz"
 cargo = ["*"]
 bump = true
 breaking = "separate"
-automerge = true
+
+# The perf workflows also print this image's digest, which has to change with it,
+# so it is updated by hand.
+[upgrade_prs.groups.docker]
+exclude_packages = ["ghcr.io/jdx/perf-runner"]
 
 # No automerge: final does not build the docs.
 [upgrade_prs.groups.docs]
-dir = "docs"
-npm = ["*"]
-bump = true
-
-[upgrade_prs.groups.actions]
-github-actions = ["*"]
-bump = true
-breaking = "separate"
-automerge = true
+breaking = "together"
+automerge = false
 
 [wrappers.cargo]
 command = "mbx"
