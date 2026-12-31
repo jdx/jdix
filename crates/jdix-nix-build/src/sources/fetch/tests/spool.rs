@@ -1102,6 +1102,42 @@ fn an_error_names_the_memory_that_others_took_for_descriptors() {
     );
 }
 
+// Without a free descriptor, a cached input is read into memory although it could be
+// in a file.
+#[test]
+fn an_error_names_the_limit_for_a_cached_input_that_no_file_may_be_open_for() {
+    let trees = ["a", "b"].map(|name| (name, sized_flake(4 << 20, name.as_bytes())));
+    let lock = lock_of(&trees);
+    let cache = Spooling::new();
+    FetchedSources::fetch_available(&lock, digest(&lock), &cache, serve(&trees)).unwrap();
+    // What is left beside the first one is 1 MiB in memory, or 1 MiB in all and more in
+    // memory, which is not enough either.
+    for (nar_bytes, in_memory, named) in [(16, 5, 5), (5, 6, 5), (6, 5, 5), (5, 5, 5), (6, 7, 6)] {
+        let accept = Accept {
+            nar_bytes: nar_bytes << 20,
+            in_memory: in_memory << 20,
+            ..Accept::AVAILABLE
+        };
+        HEADROOM.set(Some(None));
+        let inputs = FetchedSources::fetch_inner(
+            &lock,
+            digest(&lock),
+            &cache,
+            accept,
+            0,
+            |request| -> io::Result<io::Empty> { panic!("requested {}", request.url) },
+        );
+        HEADROOM.set(None);
+        let inputs = inputs.unwrap();
+        let reasons = inputs.unavailable();
+        assert_eq!(reasons.len(), 1, "{nar_bytes} {in_memory}: {reasons:?}");
+        for reason in reasons.values() {
+            let limit = format!(", {named} MiB and 2,000,000 entries for all inputs");
+            assert!(reason.contains(&limit), "{nar_bytes} {in_memory}: {reason}");
+        }
+    }
+}
+
 #[test]
 fn an_unlimited_number_of_descriptors_is_enough() {
     use crate::sources::fetch::free_descriptors;

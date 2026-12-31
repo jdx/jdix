@@ -532,15 +532,19 @@ impl FetchedSources {
                 }
                 (limits, if file { MAX_FILE } else { LargeSource::MAX_NAR })
             };
-            // The limit for all inputs that an error names, for what is left in memory.
+            // The limit for all inputs that an error names, for one that is read into what
+            // is left in memory.
             let named = |limits: TarballLimits, memory| {
-                if !in_file && limits.nar_bytes == memory && memory < all {
+                if limits.nar_bytes == memory && memory < all {
                     accept.in_memory
                 } else {
                     all
                 }
             };
-            let mut of_all = named(limits, memory);
+            let mut of_all = match in_file {
+                true => all,
+                false => named(limits, memory),
+            };
             // What the input costs the others if it is refused, and what it may read.
             let waits = waited.contains_key(shared[0]);
             let share = if waits {
@@ -557,8 +561,14 @@ impl FetchedSources {
             let cached = cached
                 .map(|cached| {
                     let mut limits = limits;
+                    let mut of_all = of_all;
                     if stream {
-                        limits.nar_bytes = limits.nar_bytes.min(accept.ordinary).min(memory);
+                        let ordinary = limits.nar_bytes.min(accept.ordinary);
+                        limits.nar_bytes = ordinary.min(memory);
+                        // If the total allows no more than the memory, name the total.
+                        if memory < ordinary {
+                            of_all = named(limits, memory);
+                        }
                     }
                     cached
                         .and_then(|cached| cache::verify(cached, nar_hash, limits, shared[0], file))
