@@ -14,8 +14,10 @@ on:
         description: Groups to run, comma-separated; every group when empty
         required: false
         type: string
+  # `schedule` in mise.toml says what a daily run does, by the UTC day it
+  # starts on. GitHub often starts it hours late, so it is set early in the day.
   schedule:
-    - cron: "41 13 * * *"
+    - cron: "41 1 * * *"
   # Someone ticked the rebase box of an update pull request.
   issue_comment:
     types: [edited]
@@ -59,11 +61,9 @@ jobs:
           READ_TOKEN: ${{ github.token }}
       - uses: jdx/mise-action/upgrade@c722c743dbd892aaee8cd40b27c07c71f159aa28 # v5.7.0
         with:
-          min_version: 2026.12.22
+          min_version: 2026.12.23
           # Pull requests opened with the workflow's own token start no CI.
           # Updating actions also needs this token to have workflow access.
           token: ${{ secrets.RELEASE_PLZ_TOKEN }}
-          groups: ${{ inputs.group }}
-          # The crates jdx releases. Every group runs on Tuesday.
-          daily_groups: cargo-jdx
-          weekly_day: tuesday
+          # Started by hand, it runs every group, whatever day it is.
+          groups: ${{ inputs.group || github.event_name == 'workflow_dispatch' && '*' || '' }}
