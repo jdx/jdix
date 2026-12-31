@@ -63,7 +63,7 @@ Three selections, and none of them shows that jdix builds better:
 
 All 187 built selections that work were run again under `strace` with `--offline`: none opened a network connection, none ran a host's Nix (the container has none), and the outputs were the same.
 
-**Without `--offline`, 93 of the 187 opened one connection**, although everything was already there. Where the proxy's log could be matched (44 of them), it went to cache.nixos.org and moved about 5 KB. We don't know yet which step does this.
+**Without `--offline`, 93 of the 187 opened one connection**, although everything was already there. Where the proxy's log could be matched (44 of them), it went to cache.nixos.org and moved about 5 KB. These are packages and apps that were built here: `jdix` asks the binary caches for the package each time before it uses its own finished build. Development shells don't do this.
 
 ## What this run doesn't show
 
