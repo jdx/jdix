@@ -3366,3 +3366,40 @@ fn a_flake_file_over_its_limit_is_not_read() {
         assert_eq!(err, format!("input 'dep': '{large}' is too large"));
     }
 }
+
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn only_sources_in_files_have_more_than_may_be_in_memory() {
+    let attrs = |kind: &str| {
+        serde_json::json!({ "type": kind })
+            .as_object()
+            .unwrap()
+            .clone()
+    };
+    let bytes = |left: &Remaining, kind| left.limits(&attrs(kind)).nar_bytes;
+    assert_eq!(Remaining::new(false).limits.nar_bytes, 4 << 30);
+    let mut left = Remaining::new(true);
+    assert_eq!(left.limits.nar_bytes, 6 << 30);
+    let nar = jdix_store::source::nar_from_files([]).unwrap();
+    let hash = jdix_store::source::nar_hash(&nar);
+    let archive = left.limits.verify_nar(nar, &hash).unwrap();
+    let size = archive.nar_size();
+    left.in_memory = size;
+    for kind in ["git", "path", "file"] {
+        assert_eq!(bytes(&left, kind), size);
+    }
+    for kind in ["github", "tarball"] {
+        assert_eq!(bytes(&left, kind), LargeSource::MAX_FILE_NAR);
+    }
+    left.charge(&archive, "a").unwrap();
+    assert_eq!(
+        (bytes(&left, "git"), left.limits.nar_bytes),
+        (0, (6 << 30) - size)
+    );
+    let err = left.charge(&archive, "a").unwrap_err().to_string();
+    assert!(err.contains("input 'a': too much"), "{err}");
+    assert!(
+        err.contains("4 GiB and 2,000,000 entries for all inputs"),
+        "{err}"
+    );
+}

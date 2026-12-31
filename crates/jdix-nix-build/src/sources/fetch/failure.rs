@@ -100,8 +100,8 @@ impl Failure {
         self
     }
 
-    /// Name the limits of such an input, `kind`, if it is over one.
-    pub(super) fn naming_limits(mut self, kind: &str, nar_bytes: usize) -> Self {
+    /// Name the limits of such an input, `kind`, and of `all` inputs, if it is over one.
+    pub(super) fn naming_limits(mut self, kind: &str, nar_bytes: usize, all: usize) -> Self {
         if !self.is_limit() {
             return self;
         }
@@ -116,7 +116,7 @@ impl Failure {
         let limits = format!(
             "(limits: {}{entries} for {kind}, {} and 2,000,000 entries for all inputs)",
             gib(nar_bytes),
-            gib(super::MAX_NAR_BYTES),
+            gib(all),
         );
         self.error = match self.error {
             BuildError::Invalid(text) => BuildError::Invalid(format!("{text} {limits}")),

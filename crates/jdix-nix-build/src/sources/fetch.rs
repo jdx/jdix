@@ -9,14 +9,19 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{self, Read};
 use std::sync::OnceLock;
 
-// Room for several nixpkgs-sized inputs next to ordinary ones (matching
-// LockedFetchPolicy::default). Each archive is further limited by
+// Room for several nixpkgs-sized inputs next to ordinary ones in memory (matching
+// LockedFetchPolicy::default). With SourceCache::spool, inputs in files may take
+// what MAX_FILE_NAR_BYTES has beyond that. Each archive is further limited by
 // LargeSource: 1 GiB on 64-bit (512 MiB on 32-bit), or 3 GiB if it stays in a
 // file, and 1,000,000 entries.
 #[cfg(target_pointer_width = "64")]
 const MAX_NAR_BYTES: usize = 4 << 30;
+#[cfg(target_pointer_width = "64")]
+const MAX_FILE_NAR_BYTES: usize = 6 << 30;
 #[cfg(not(target_pointer_width = "64"))]
 const MAX_NAR_BYTES: usize = 1 << 30;
+#[cfg(not(target_pointer_width = "64"))]
+const MAX_FILE_NAR_BYTES: usize = MAX_NAR_BYTES;
 const MAX_ENTRIES: usize = 2_000_000;
 // Cache files kept open for on-demand reads. Further inputs are read into
 // memory, so a large lock cannot exhaust the process's descriptors.
@@ -187,7 +192,8 @@ impl FetchedSources {
     ///
     /// Each transfer is limited to its NAR limit plus a quarter and 1 MiB for
     /// archive overhead. Across all labels the limits are 4 GiB of NAR bytes
-    /// (1 GiB on 32-bit targets) and 2,000,000 entries. An input over
+    /// (1 GiB on 32-bit targets) and 2,000,000 entries. With [SourceCache::spool],
+    /// 64-bit Linux and macOS allow 6 GiB, of which at most 4 GiB in memory. An input over
     /// `LargeSource::MAX_NAR` or 400,000 entries is counted after all others. One with
     /// more than 400,000 entries is then read again from the cache. This method has none:
     /// it downloads such an input twice, and can refuse one that would fit. Use
@@ -401,7 +407,11 @@ impl FetchedSources {
                 .1
                 .push(label);
         }
-        let mut budget = Budget::with_ordinary(accept.nar_bytes, accept.entries, accept.ordinary);
+        let all = match spool(cache) {
+            Some(_) => accept.nar_bytes,
+            None => accept.nar_bytes.min(accept.in_memory),
+        };
+        let mut budget = Budget::with_ordinary(all, accept.entries, accept.ordinary);
         budget.ordinary_entries = accept.ordinary_entries;
         let mut large = Vec::new();
         let mut downloads = 0;
@@ -506,10 +516,13 @@ impl FetchedSources {
                     budget.file_limits(copies)
                 };
                 (limits, LargeSource::MAX_FILE_NAR)
-            } else if file {
-                (budget.limits(copies), MAX_FILE)
             } else {
-                (budget.limits(copies), LargeSource::MAX_NAR)
+                let mut limits = budget.limits(copies);
+                if !cached.as_ref().is_some_and(is_file) {
+                    let left = accept.in_memory.saturating_sub(resident(&nars));
+                    limits.nar_bytes = limits.nar_bytes.min(left);
+                }
+                (limits, if file { MAX_FILE } else { LargeSource::MAX_NAR })
             };
             // What the input costs the others if it is refused, and what it may read.
             let waits = waited.contains_key(shared[0]);
@@ -531,7 +544,7 @@ impl FetchedSources {
                     }
                     cached
                         .and_then(|cached| cache::verify(cached, nar_hash, limits, shared[0], file))
-                        .map_err(|err| err.naming_limits(kind, most))
+                        .map_err(|err| err.naming_limits(kind, most, all))
                 })
                 .filter(|found| !(stream && found.as_ref().is_err_and(Failure::is_limit)));
             let hit = cached.is_some();
@@ -618,7 +631,7 @@ impl FetchedSources {
                         .into()),
                     },
                 }
-                .map_err(|err| err.naming_limits(kind, most))
+                .map_err(|err| err.naming_limits(kind, most, all))
             };
             let found = match found {
                 // It was read into what is only reserved, which large inputs may use.
@@ -626,7 +639,7 @@ impl FetchedSources {
                     let cached = if hit { "cached " } else { "" };
                     let label = shared[0];
                     let text = format!("{cached}source node {label:?}: NAR exceeds entry limit");
-                    Err(Failure::limit(BuildError::Invalid(text)).naming_limits(kind, most))
+                    Err(Failure::limit(BuildError::Invalid(text)).naming_limits(kind, most, all))
                 }
                 found => found,
             };
@@ -740,7 +753,7 @@ impl FetchedSources {
                 if spooled {
                     // The archive reads the file that the cache now has too.
                     let (mut archive, count) = input;
-                    if files == 0 {
+                    if files == 0 && has_room(&archive, &nars, accept.in_memory) {
                         release(&mut archive)?;
                     }
                     (archive, count)
@@ -773,8 +786,10 @@ impl FetchedSources {
                 task.advance(1);
                 continue;
             }
-            if !budget.keep(&archive, count, copies) {
-                let err = too_much(&archive, shared[0], kind, most);
+            if !fits_beside(&archive, &nars, accept.in_memory)
+                || !budget.keep(&archive, count, copies)
+            {
+                let err = too_much(&archive, shared[0], kind, (most, all));
                 let reason = match err.reason() {
                     Some(reason) if accept.unavailable => reason,
                     _ => return Err(err.into()),
@@ -804,14 +819,16 @@ impl FetchedSources {
         // A download must not replace what an earlier fetch used.
         large.sort_by_key(|(_, _, hit, ..)| !hit);
         for (archive, shared, _, answered, (kind, most)) in large {
-            if budget.admit(&archive, shared.len()) {
+            if fits_beside(&archive, &nars, accept.in_memory)
+                && budget.admit(&archive, shared.len())
+            {
                 for label in shared {
                     labels.insert(label.to_owned(), nars.len());
                 }
                 nars.push(archive);
                 continue;
             }
-            let err = too_much(&archive, shared[0], kind, most);
+            let err = too_much(&archive, shared[0], kind, (most, all));
             let reason = match err.reason() {
                 Some(reason) if accept.unavailable => reason,
                 _ => return Err(err.into()),
@@ -992,8 +1009,10 @@ struct Accept<'a> {
     /// What evaluation will get as `overridden_inputs` and `accept_replaced`. An input
     /// that it cannot use then is unavailable.
     replaced: (&'a [String], bool),
-    /// The NAR bytes of all inputs together.
+    /// The NAR bytes of all inputs together, if the cache has a [SourceCache::spool].
     nar_bytes: usize,
+    /// The NAR bytes of all inputs in memory together.
+    in_memory: usize,
     /// The entries of all inputs together.
     entries: usize,
     /// The NAR bytes of an input that can be in memory.
@@ -1007,7 +1026,8 @@ impl Accept<'_> {
         git: false,
         unavailable: false,
         replaced: (&[], false),
-        nar_bytes: MAX_NAR_BYTES,
+        nar_bytes: MAX_FILE_NAR_BYTES,
+        in_memory: MAX_NAR_BYTES,
         entries: MAX_ENTRIES,
         ordinary: LargeSource::MAX_NAR,
         ordinary_entries: budget::ORDINARY_ENTRIES,
@@ -1016,7 +1036,8 @@ impl Accept<'_> {
         git: true,
         unavailable: false,
         replaced: (&[], false),
-        nar_bytes: MAX_NAR_BYTES,
+        nar_bytes: MAX_FILE_NAR_BYTES,
+        in_memory: MAX_NAR_BYTES,
         entries: MAX_ENTRIES,
         ordinary: LargeSource::MAX_NAR,
         ordinary_entries: budget::ORDINARY_ENTRIES,
@@ -1025,7 +1046,8 @@ impl Accept<'_> {
         git: true,
         unavailable: true,
         replaced: (&[], false),
-        nar_bytes: MAX_NAR_BYTES,
+        nar_bytes: MAX_FILE_NAR_BYTES,
+        in_memory: MAX_NAR_BYTES,
         entries: MAX_ENTRIES,
         ordinary: LargeSource::MAX_NAR,
         ordinary_entries: budget::ORDINARY_ENTRIES,
@@ -1088,12 +1110,39 @@ fn locked_error(message: String, err: locked_inputs::Error) -> BuildError {
 
 // Read one retained archive into memory and close its file.
 fn release_one(nars: &mut [PinnedArchive]) -> Result<bool, BuildError> {
+    let left = MAX_NAR_BYTES.saturating_sub(resident(nars));
     let mut files = nars.iter_mut().rev();
-    let Some(archive) = files.find(|nar| !nar.is_resident() && fits_in_memory(nar)) else {
+    let Some(archive) =
+        files.find(|nar| !nar.is_resident() && fits_in_memory(nar) && nar.nar_size() <= left)
+    else {
         return Ok(false);
     };
     release(archive)?;
     Ok(true)
+}
+
+// The bytes of the archives that are in memory.
+fn resident(nars: &[PinnedArchive]) -> usize {
+    let nars = nars.iter().filter(|nar| nar.is_resident());
+    nars.map(PinnedArchive::nar_size).sum()
+}
+
+// Whether an archive may be read into memory beside `nars`.
+fn has_room(archive: &PinnedArchive, nars: &[PinnedArchive], in_memory: usize) -> bool {
+    archive.nar_size() <= in_memory.saturating_sub(resident(nars))
+}
+
+// The same for an archive that may be in a file.
+fn fits_beside(archive: &PinnedArchive, nars: &[PinnedArchive], in_memory: usize) -> bool {
+    !archive.is_resident() || has_room(archive, nars, in_memory)
+}
+
+fn is_file(cached: &Result<cache::Cached<'_>, Failure>) -> bool {
+    match cached {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        Ok(cache::Cached::File(_)) => true,
+        _ => false,
+    }
 }
 
 fn fits_in_memory(archive: &PinnedArchive) -> bool {
@@ -1242,13 +1291,19 @@ fn stays_in_file(location: &Location, cache: &dyn SourceCache) -> bool {
 }
 
 // Why an input that was read can't be used.
-fn too_much(archive: &PinnedArchive, label: &str, kind: &str, most: usize) -> Failure {
+// The limits are those of one input and of all.
+fn too_much(
+    archive: &PinnedArchive,
+    label: &str,
+    kind: &str,
+    (most, all): (usize, usize),
+) -> Failure {
     Failure::limit(BuildError::Invalid(format!(
         "source node {label:?}: unpacks to {} MiB and {} entries, too much beside the other inputs",
         archive.nar_size() >> 20,
         archive.entries()
     )))
-    .naming_limits(kind, most)
+    .naming_limits(kind, most, all)
 }
 
 // A plain file, and what it may have.

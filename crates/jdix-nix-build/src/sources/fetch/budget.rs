@@ -441,7 +441,7 @@ mod tests {
 
     #[test]
     fn only_an_input_in_a_file_may_be_large() {
-        let all = crate::sources::fetch::MAX_NAR_BYTES;
+        let all = crate::sources::fetch::MAX_FILE_NAR_BYTES;
         let mut budget = Budget::new(all, 2_000_000);
         assert_eq!(budget.limits(1).nar_bytes, LargeSource::MAX_NAR);
         assert_eq!(budget.file_limits(1).nar_bytes, LargeSource::MAX_FILE_NAR);

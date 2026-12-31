@@ -1,5 +1,5 @@
 //! Cache-only declaration check. This never constructs an evaluable source.
-use super::{MAX_ENTRIES, MAX_NAR_BYTES, SourceCache, inputs_text};
+use super::{MAX_ENTRIES, MAX_FILE_NAR_BYTES, SourceCache, inputs_text};
 use crate::{BuildError, FetchedSources};
 use jdix_nix_eval::locked_inputs::{self, FlakeInput};
 use jdix_store::source::TarballLimits;
@@ -49,7 +49,8 @@ impl FetchedSources {
             groups.entry(key).or_insert_with(Vec::new).push((id, pin));
         }
         let mut remaining = TarballLimits {
-            nar_bytes: MAX_NAR_BYTES,
+            // At most one entry is in memory at a time. A fetch may have allowed less.
+            nar_bytes: MAX_FILE_NAR_BYTES,
             entries: MAX_ENTRIES,
         };
         let mut inputs = BTreeMap::new();

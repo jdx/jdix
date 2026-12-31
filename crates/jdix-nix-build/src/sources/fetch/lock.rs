@@ -15,8 +15,8 @@ pub(super) mod reference;
 
 use super::failure::Failure;
 use super::{
-    MAX_ENTRIES, MAX_NAR_BYTES, Request, descriptor_headroom, download_key, forge_archive, get,
-    git, release, transfer_limit,
+    MAX_ENTRIES, MAX_FILE_NAR_BYTES, MAX_NAR_BYTES, Request, descriptor_headroom, download_key,
+    forge_archive, get, git, release, transfer_limit,
 };
 use crate::BuildError;
 use declare::Declaration;
@@ -111,7 +111,8 @@ const MAX_ARCHIVE_ENTRIES: usize = TarballLimits::MAX_ENTRIES;
 /// on 32-bit) of NAR and 1,000,000 entries. A downloaded archive, but no Git or
 /// local input, may have `LargeSource::MAX_FILE_NAR` (3 GiB on 64-bit) with
 /// [Self::with_spool]. A
-/// resolution to 4 GiB and 2,000,000 entries in total. Any transport,
+/// resolution to 4 GiB and 2,000,000 entries in total. With [Self::with_spool] it
+/// has 6 GiB on 64-bit, of which at most 4 GiB in memory. Any transport,
 /// unpacking or hash failure stops the resolution; nothing is written.
 #[derive(Debug, Clone)]
 pub struct FlakeLocker {
@@ -345,10 +346,7 @@ impl FlakeLocker {
             flake_nix: &self.flake_nix,
             parent_bytes: 0,
             fetched: HashMap::new(),
-            remaining: TarballLimits {
-                nar_bytes: MAX_NAR_BYTES,
-                entries: MAX_ENTRIES,
-            },
+            remaining: Remaining::new(self.spool.is_some()),
         };
         // The command line takes precedence over every declaration. A
         // later override of a path wins, so an earlier one is never parsed.
@@ -736,13 +734,18 @@ struct Fetched<'a> {
 }
 
 impl<'a> Fetched<'a> {
-    fn set_place(&self, mut source: Source, flake: bool) -> Result<(), BuildError> {
+    fn set_place(
+        &self,
+        mut source: Source,
+        flake: bool,
+        remaining: &mut Remaining,
+    ) -> Result<(), BuildError> {
         if flake {
             // Any number of inputs can stay open.
             if !source.archive.is_resident()
                 && descriptor_headroom().is_some_and(|free| free < KEPT_HEADROOM)
             {
-                release(&mut source.archive)?;
+                remaining.release(&mut source.archive)?;
             }
             self.place.replace(own::Place::of_input(source));
         }
@@ -806,7 +809,68 @@ struct Resolver<'a, S> {
     // The length of what [Resolver::reuse] put before the `parent` of nodes.
     parent_bytes: usize,
     fetched: HashMap<String, Rc<Fetched<'a>>>,
-    remaining: TarballLimits,
+    remaining: Remaining,
+}
+
+/// What the sources of one resolution may still use together.
+struct Remaining {
+    limits: TarballLimits,
+    // The NAR bytes of that for sources in memory.
+    in_memory: usize,
+}
+
+impl Remaining {
+    fn new(spooled: bool) -> Self {
+        Self {
+            limits: TarballLimits {
+                nar_bytes: if spooled {
+                    MAX_FILE_NAR_BYTES
+                } else {
+                    MAX_NAR_BYTES
+                },
+                entries: MAX_ENTRIES,
+            },
+            in_memory: MAX_NAR_BYTES,
+        }
+    }
+
+    /// The limits of the next source, by its type.
+    fn limits(&self, attrs: &Attrs) -> TarballLimits {
+        let most = match optional(attrs, "type") {
+            Some("git" | "path" | "file") => self.in_memory,
+            _ => LargeSource::MAX_FILE_NAR,
+        };
+        TarballLimits {
+            nar_bytes: self.limits.nar_bytes.min(most),
+            entries: self.limits.entries.min(MAX_ARCHIVE_ENTRIES),
+        }
+    }
+
+    fn charge(&mut self, archive: &PinnedArchive, label: &str) -> Result<(), BuildError> {
+        let limits = &mut self.limits;
+        limits.nar_bytes = limits.nar_bytes.saturating_sub(archive.nar_size());
+        limits.entries = limits.entries.saturating_sub(archive.entries());
+        if archive.is_resident() {
+            let left = self.in_memory.checked_sub(archive.nar_size());
+            self.in_memory = left.ok_or_else(|| {
+                let text = format!("input '{label}': too much beside the other inputs in memory");
+                let err = Failure::limit(BuildError::Invalid(text));
+                err.naming_limits("one input", LargeSource::MAX_NAR, MAX_NAR_BYTES)
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Read `archive` into memory if there is room for it.
+    fn release(&mut self, archive: &mut PinnedArchive) -> Result<(), BuildError> {
+        if !archive.is_resident() && archive.nar_size() <= self.in_memory {
+            release(archive)?;
+            if archive.is_resident() {
+                self.in_memory -= archive.nar_size();
+            }
+        }
+        Ok(())
+    }
 }
 
 impl<'a, S, R> Resolver<'a, S>
@@ -1743,7 +1807,7 @@ where
             Some(place) => Some(place),
             None => {
                 let source = self.locked_source(&original, &locked, &path.join("/"))?;
-                self.charge(&source.archive);
+                self.remaining.charge(&source.archive, &path.join("/"))?;
                 own::Place::of_input(source)
             }
         };
@@ -1849,7 +1913,7 @@ where
         locked: &Attrs,
         label: &str,
     ) -> Result<Source, BuildError> {
-        let limits = self.limits();
+        let limits = self.remaining.limits(locked);
         // An override can have replaced the local path that `original` names.
         if optional(original, "type") == Some("path")
             && names_local_path(original)
@@ -1929,18 +1993,6 @@ where
         Ok(Some((self.olds.len() - 1, ROOT)))
     }
 
-    fn limits(&self) -> TarballLimits {
-        TarballLimits {
-            nar_bytes: self.remaining.nar_bytes.min(LargeSource::MAX_FILE_NAR),
-            entries: self.remaining.entries.min(MAX_ARCHIVE_ENTRIES),
-        }
-    }
-
-    fn charge(&mut self, archive: &PinnedArchive) {
-        self.remaining.nar_bytes = self.remaining.nar_bytes.saturating_sub(archive.nar_size());
-        self.remaining.entries = self.remaining.entries.saturating_sub(archive.entries());
-    }
-
     fn fetch(
         &mut self,
         path: &[String],
@@ -1952,13 +2004,13 @@ where
             return Ok(fetched.clone());
         }
         let label = path.join("/");
-        let limits = self.limits();
+        let limits = self.remaining.limits(original);
         let source = resolve_source(&mut self.send, original, limits, self.spool, &label)?;
         if let Some(warning) = &source.warning {
             self.warn(warning.clone())?;
         }
         let fetched = self.finish(&source, flake, &label)?;
-        fetched.set_place(source, flake)?;
+        fetched.set_place(source, flake, &mut self.remaining)?;
         self.fetched.insert(key, fetched.clone());
         Ok(fetched)
     }
@@ -1970,10 +2022,10 @@ where
         flake: bool,
     ) -> Result<Rc<Fetched<'a>>, BuildError> {
         let label = path.join("/");
-        let limits = self.limits();
+        let limits = self.remaining.limits(locked);
         let source = fetch_locked_source(&mut self.send, locked, limits, self.spool, &label)?;
         let fetched = self.finish(&source, flake, &label)?;
-        fetched.set_place(source, flake)?;
+        fetched.set_place(source, flake, &mut self.remaining)?;
         Ok(fetched)
     }
 
@@ -1983,7 +2035,7 @@ where
         flake: bool,
         label: &str,
     ) -> Result<Rc<Fetched<'a>>, BuildError> {
-        self.charge(&source.archive);
+        self.remaining.charge(&source.archive, label)?;
         let files = read_flake(source, flake, label)?;
         Ok(Rc::new(Fetched {
             place: RefCell::default(),
@@ -2556,7 +2608,7 @@ fn archive_limits(limits: TarballLimits, spool: Option<&Spool>) -> TarballLimits
 }
 
 fn git_failure(err: Failure) -> BuildError {
-    err.naming_limits("a Git input", LargeSource::MAX_NAR)
+    err.naming_limits("a Git input", LargeSource::MAX_NAR, MAX_NAR_BYTES)
         .into()
 }
 
@@ -3067,12 +3119,12 @@ fn unpack(
     let tarball = archive
         .finish(hash.as_deref(), &mut TarballWork::default())
         .map_err(|err| {
-            let most = match spooled {
-                true => LargeSource::MAX_FILE_NAR,
-                false => LargeSource::MAX_NAR,
+            let (most, all) = match spooled {
+                true => (LargeSource::MAX_FILE_NAR, MAX_FILE_NAR_BYTES),
+                false => (LargeSource::MAX_NAR, MAX_NAR_BYTES),
             };
             let err = Failure::archive(&err, format!("input '{label}': {err}"));
-            BuildError::from(err.naming_limits("one input", most))
+            BuildError::from(err.naming_limits("one input", most, all))
         })?;
     let hash = hash.unwrap_or_else(|| tarball.archive.nar_hash());
     Ok((tarball.archive, hash, tarball.last_modified))

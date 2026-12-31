@@ -442,6 +442,50 @@ fn a_large_input_does_not_take_the_room_of_the_others() {
     }
 }
 
+/// The room beyond what may be in memory is only for inputs in files.
+#[test]
+fn all_inputs_may_have_more_with_temporary_files() {
+    const { assert!(MAX_FILE_NAR_BYTES >= MAX_NAR_BYTES) };
+    #[cfg(target_pointer_width = "64")]
+    const {
+        assert!(MAX_NAR_BYTES == 4 << 30 && MAX_FILE_NAR_BYTES == 6 << 30)
+    };
+    let trees = [
+        ("a", sized_flake(9 << 18, b"")),
+        ("b", sized_flake(16 << 18, b"")),
+    ];
+    let [a, b] = [0, 1].map(|at: usize| nar_size(&trees[at].1));
+    let lock = lock_of(&trees);
+    let accept = |nar_bytes, in_memory| Accept {
+        nar_bytes,
+        in_memory,
+        ..Accept::AVAILABLE
+    };
+    let left_out = |cache: &dyn SourceCache, accept, files| {
+        let inputs =
+            FetchedSources::fetch_inner(&lock, digest(&lock), cache, accept, files, serve(&trees))
+                .unwrap();
+        inputs.unavailable().keys().cloned().collect::<Vec<_>>()
+    };
+    let none: [&str; 0] = [];
+    // Each is in memory while it is read, and then in a file of the cache.
+    let (all, memory) = (a + b, b);
+    assert_eq!(left_out(&Spooling::new(), accept(all, memory), 64), none);
+    assert_eq!(
+        left_out(&Spooling::new(), accept(all - 1, memory), 64),
+        ["b"]
+    );
+    // Without free descriptors both stay in memory.
+    assert_eq!(left_out(&Spooling::new(), accept(all, all), 0), none);
+    let cache = Spooling::new();
+    assert_eq!(left_out(&cache, accept(all, all - 1), 0), ["b"]);
+    assert_eq!(left_out(&cache, accept(all, all - 1), 64), none);
+    // Without a directory for files, all of them only have what may be in memory.
+    let plain = || FileCache(tempfile::tempdir().unwrap());
+    assert_eq!(left_out(&plain(), accept(all, all), 64), none);
+    assert_eq!(left_out(&plain(), accept(all, all - 1), 64), ["b"]);
+}
+
 /// As when the disk is full while it is unpacked.
 #[test]
 fn a_large_input_that_cannot_be_stored_is_left_out() {

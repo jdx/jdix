@@ -220,7 +220,12 @@ pub(super) fn substitute<R: Read>(
                 Ok(archive)
             } else {
                 let most = LargeSource::MAX_NAR;
-                Err(too_much(&archive, label, "a substituted input", most))
+                Err(too_much(
+                    &archive,
+                    label,
+                    "a substituted input",
+                    (most, MAX_NAR_BYTES),
+                ))
             }
         });
         let archive = match found {
