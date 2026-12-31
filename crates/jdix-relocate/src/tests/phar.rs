@@ -119,6 +119,33 @@ fn php_archives_are_signed_again() {
     }
 }
 
+/// Its stub can start like a checked cache of Python 3.8 or 3.9 with the hash
+/// of the source beside it. That hash is under the signature.
+#[test]
+fn a_php_archive_that_starts_like_a_python_cache_keeps_its_stub() {
+    let (path, local, paths) = paths();
+    let source = format!("P = '{path}'\n");
+    for magic in [3413, 3425] {
+        let key = magic | 0x0a0d << 16;
+        let archive = |path: &str| {
+            let text = format!("{path}\n");
+            let files: &[File<'_>] = &[("a", text.as_bytes(), 0)];
+            let mut data = unsigned("0123456789abcdefc<?php ", "", files, 0x1_0000);
+            data[..4].copy_from_slice(&u32::to_le_bytes(key));
+            data[4..8].copy_from_slice(&[3, 0, 0, 0]);
+            data[8..16].copy_from_slice(&binary::python::source_hash(key, source.as_bytes()));
+            sign(3, data)
+        };
+        let mut data = archive(&path);
+        let mut report = Report::default();
+        let read = || Ok(Some(source.clone().into_bytes()));
+        binary::rewrite_file(&mut data, &paths, &mut report, read).unwrap();
+        assert!(data == archive(&local));
+        assert_eq!(report.phar_files_changed, 1);
+        assert_eq!(report.python_source_hashes_changed, 0);
+    }
+}
+
 /// A reference can end with its file when another file's bytes follow, which
 /// a rewrite does not change up to the next reference.
 #[test]

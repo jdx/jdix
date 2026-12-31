@@ -106,6 +106,7 @@ pub(crate) fn rewrite_file(
     } else {
         Vec::new()
     };
+    let caches = report.python_bytecode_changed;
     let mut rewritten = if paths.renames_store() {
         rename_store(bytes, paths, report)?
     } else {
@@ -118,7 +119,9 @@ pub(crate) fn rewrite_file(
             .collect();
     }
     // [old_python_bytecode] keeps its hash unless its strings changed.
-    let old = rewritten.changed && !paths.renames_store() && old_python_bytecode(bytes);
+    let old = report.python_bytecode_changed > caches
+        && !paths.renames_store()
+        && old_python_bytecode(bytes);
     if (python_bytecode(bytes) || old)
         && word(bytes, 4) == 3
         && let Some(source) = python_source()?
