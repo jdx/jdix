@@ -311,7 +311,9 @@ This is only for flakes that you name on the command line. `jdix lock`, `jdix up
 `jdix dev`, `env`, `x`, `build`, `check`, `run` and `nix path-info` save the evaluation of a flake in the `evaluations` folder of the [cache directory](../cli/configuration.md#cache-dir), by default `$XDG_CACHE_HOME/jdix/evaluations`. The next run reuses it if all of these are the same:
 
 - every project file and directory listing that the evaluation read, including `flake.nix` and `flake.lock`
-- whether the Git tree is dirty, and the revision if the flake uses it (for example `self.rev`) or asks whether any Git metadata exists (for example `self ? rev` or `self ? submodules`)
+- whether the source is a Git repository and its tree is dirty, and the revision if the flake uses it (for example `self.rev`) or asks whether any Git metadata exists (for example `self ? rev` or `self ? submodules`)
+- whether a clean Git tree has a commit count (`self.revCount`), also if the flake does not use it. A shallow clone has none, so the flake is evaluated again after you fetch the rest of the history
+- for a source without a commit that has a time, `self.lastModified`, under the same condition as the revision. These are tarballs from a URL and `path:` references with `?lastModified=`. A plain directory has no `self.lastModified`, so the times of its files do not matter
 - for a remote flake, the reference, such as `github:owner/repo`. A new commit there only means a new evaluation if it changed one of the things above
 - the selected output and the system
 - the binary caches, trusted keys and accepted `nixConfig` settings
