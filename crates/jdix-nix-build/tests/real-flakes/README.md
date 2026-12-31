@@ -408,6 +408,12 @@ Differences from the stages above:
 - Both sides build one derivation at a time with 4 cores. `scoreboard.py` takes
   Nix's number from `SCOREBOARD_NIX_CORES`.
 - There is no `strace` audit and no time in the report.
+- `nix.sh` runs Nix with `sandbox = false` inside Bubblewrap, as described above.
+  **Some projects fail that way and work with Nix's own sandbox**, so don't
+  count a failure here as one of Nix. For 1.12.0, every selection without a
+  success was repeated with plain Nix, as root of a fresh container, with
+  `sandbox = true` and `sandbox-fallback = false`. 27 of 48 worked. That step
+  isn't part of these scripts yet.
 - `REAL_FLAKES_KEEP_PROXY=1` lets the networked steps use the container's HTTP
   proxy.
 
