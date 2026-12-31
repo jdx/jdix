@@ -256,6 +256,9 @@ struct Eval<'a> {
     // Whether any set has a field that Nix might omit. Most evaluations
     // have none, and then skip every check for one.
     optional_fields: bool,
+    // The `narHash` of each source whose reads are traced, by which
+    // `sets::revision` knows the sets that have its Git metadata.
+    traced_hashes: Vec<(Id, crate::bundle::TreeId)>,
     // Open builtins.tryEval calls. While any is open, the undo log holds
     // the previous contents of each thunk marked Busy.
     catching: usize,
@@ -467,6 +470,7 @@ impl<'a> Eval<'a> {
             environment: None,
             imports: None,
             optional_fields: false,
+            traced_hashes: Vec::new(),
             catching: 0,
             unwind: Vec::new(),
             error_at: None,

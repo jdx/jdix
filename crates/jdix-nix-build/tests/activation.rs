@@ -14,6 +14,9 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+#[path = "activation/random.rs"]
+mod random;
+
 const SYSTEM: &str = "x86_64-linux";
 const REV: &str = "0123456789abcdef0123456789abcdef01234567";
 const OTHER_REV: &str = "89abcdef0123456789abcdef0123456789abcdef";
@@ -789,6 +792,256 @@ fn git_metadata_values_are_recorded_separately_from_the_tree() {
     assert_eq!(project.hit(DEFAULT), resolved);
     project.git = Some(LocalGitRevision::clean(REV, 1_700_000_001, Some(3)).unwrap());
     assert_eq!(project.miss(DEFAULT), Miss::Git);
+}
+
+/// What the public trace says about the metadata when the default package is
+/// evaluated with `expr` as an argument, and the derivation it gives.
+fn metadata_read(expr: &str, git: Option<LocalGitRevision>) -> (bool, String) {
+    let mut project = Project::new();
+    project.write(
+        "flake.nix",
+        &format!(
+            r#"{{
+  outputs = {{ self }}: let yes = b: if b then "yes" else "no"; in {{
+    packages.x86_64-linux.default = builtins.derivation {{
+      name = "probe";
+      system = "x86_64-linux";
+      builder = "/bin/sh";
+      args = [ ({expr}) ];
+    }};
+  }};
+}}
+"#
+        ),
+    );
+    project.write("scoped.nix", "rev");
+    project.git = git;
+    project.last_modified = Some(1_700_000_000);
+    let traced = traced(&project.snapshot(), SYSTEM, DEFAULT);
+    let reads = traced.reads();
+    assert!(!reads.identity, "{expr}");
+    (reads.metadata, traced.into_resolved().closure.drv_path)
+}
+
+fn git_states() -> [Option<LocalGitRevision>; 4] {
+    [
+        None,
+        Some(LocalGitRevision::dirty(REV, 1_700_000_000).unwrap()),
+        Some(LocalGitRevision::clean(REV, 1_700_000_000, None).unwrap()),
+        Some(LocalGitRevision::clean(REV, 1_700_000_000, Some(3)).unwrap()),
+    ]
+}
+
+#[test]
+fn every_way_to_see_whether_git_metadata_exists_is_recorded() {
+    for expr in [
+        "self.rev or \"none\"",
+        "self.shortRev or \"none\"",
+        "self.dirtyRev or \"none\"",
+        "self.dirtyShortRev or \"none\"",
+        "toString (self.revCount or \"none\")",
+        "self.sourceInfo.rev or \"none\"",
+        "yes (self ? rev)",
+        "yes (self ? dirtyRev)",
+        "yes (self ? submodules)",
+        "yes (self.sourceInfo ? rev)",
+        "yes (self ? sourceInfo.revCount)",
+        "yes (builtins.hasAttr \"rev\" self)",
+        "yes (builtins.tryEval (self.rev or (throw \"none\"))).success",
+        "yes (builtins.unsafeGetAttrPos \"rev\" self == null && self ? rev)",
+        "({ rev ? \"none\", ... }: rev) self",
+        "({ rev ? \"none\", ... }@args: yes (args ? rev)) self.sourceInfo",
+        "with { rev = \"none\"; }; with self; rev",
+        "builtins.concatStringsSep \",\" (builtins.attrNames self)",
+        "builtins.concatStringsSep \",\" (builtins.attrNames self.sourceInfo)",
+        "toString (builtins.length (builtins.attrValues self))",
+        "toString (builtins.length (builtins.catAttrs \"rev\" [ self ]))",
+        // A set made from it still shows what it lacks.
+        "(self // { a = 1; }).rev or \"none\"",
+        "({ rev = \"none\"; } // self).rev",
+        "(self // { narHash = 1; }).rev or \"none\"",
+        "(self // { lastModified = 1; }).rev or \"none\"",
+        "yes ((builtins.mapAttrs (n: v: 1) self) ? rev)",
+        "yes ((removeAttrs self [ \"narHash\" ]) ? rev)",
+        "yes ((removeAttrs self [ \"lastModified\" \"outPath\" ]) ? rev)",
+        "yes ((builtins.intersectAttrs { rev = 1; } self) == { })",
+        "yes ((builtins.intersectAttrs self { rev = 1; }) == { })",
+        "yes ((builtins.intersectAttrs self (builtins.listToAttrs (builtins.genList (i: { name = if i == 0 then \"rev\" else toString i; value = i; }) 40))) == { })",
+        "yes ((builtins.zipAttrsWith (n: v: 1) [ self ]) ? rev)",
+        "yes ((builtins.derivation (self.sourceInfo // { name = \"inner\"; system = \"x86_64-linux\"; builder = \"/bin/sh\"; outputs = [ \"narHash\" ]; })) ? rev)",
+        "yes (self.sourceInfo == { })",
+        "yes ({ } == self.sourceInfo)",
+        "builtins.scopedImport ({ rev = \"none\"; } // self.sourceInfo) ./scoped.nix",
+        "yes (let x = builtins.listToAttrs (map (name: { inherit name; value = 1; }) (builtins.attrNames self)); in x ? rev)",
+    ] {
+        for git in git_states() {
+            assert!(metadata_read(expr, git.clone()).0, "{expr}: {git:?}");
+        }
+    }
+}
+
+/// `narHash` is the only field that every tree has and that stays in `left`, so
+/// forcing each of its fields forces metadata only if there is a revision.
+#[test]
+fn the_first_commit_of_the_same_files_is_seen() {
+    let left = "removeAttrs self.sourceInfo [ \"outPath\" \"lastModified\" \"lastModifiedDate\" \"submodules\" ]";
+    let drv = "name = \"inner\"; system = \"x86_64-linux\"; builder = \"/bin/sh\";";
+    for (expr, differs) in [
+        ("builtins.toJSON left".to_owned(), true),
+        ("builtins.toJSON [ { a = left; } ]".to_owned(), true),
+        ("builtins.toXML left".to_owned(), true),
+        (
+            format!("(builtins.derivation (left // {{ {drv} }})).drvPath"),
+            true,
+        ),
+        (
+            format!(
+                "(builtins.derivation (left // {{ {drv} __structuredAttrs = true; }})).drvPath"
+            ),
+            true,
+        ),
+        (
+            format!(
+                "(builtins.derivation {{ {drv} __structuredAttrs = true; inherit left; }}).drvPath"
+            ),
+            true,
+        ),
+        ("yes (left == { inherit (left) narHash; })".to_owned(), true),
+        (
+            "builtins.concatStringsSep \",\" (map toString (builtins.attrValues left))".to_owned(),
+            true,
+        ),
+        // The result is the same, but every field was forced.
+        ("builtins.deepSeq left \"x\"".to_owned(), false),
+    ] {
+        let evaluate = |git: Option<LocalGitRevision>| {
+            let mut project = Project::new();
+            project.write(
+                "flake.nix",
+                &format!(
+                    r#"{{
+  outputs = {{ self }}: let
+    yes = b: if b then "yes" else "no";
+    left = {left};
+  in {{
+    packages.x86_64-linux.default = builtins.derivation {{
+      name = "probe";
+      system = "x86_64-linux";
+      builder = "/bin/sh";
+      args = [ ({expr}) ];
+    }};
+  }};
+}}
+"#
+                ),
+            );
+            project.git = git;
+            project.last_modified = Some(1_700_000_000);
+            let traced = traced(&project.snapshot(), SYSTEM, DEFAULT);
+            let reads = traced.reads();
+            assert!(reads.metadata, "{expr}: {reads:?}");
+            let drv = project.evaluate(DEFAULT, SYSTEM).closure.drv_path;
+            (project, drv)
+        };
+        let commit = LocalGitRevision::clean(REV, 1_700_000_000, Some(3)).unwrap();
+        let (mut project, before) = evaluate(None);
+        project.git = Some(commit.clone());
+        assert_eq!(project.miss(DEFAULT), Miss::Git, "{expr}");
+        let (mut project, after) = evaluate(Some(commit));
+        project.git = None;
+        assert_eq!(project.miss(DEFAULT), Miss::Git, "{expr}");
+        assert_eq!(before != after, differs, "{expr}");
+    }
+}
+
+/// The outputs of a flake can be another flake of the same tree. Its own metadata takes
+/// the place of that one's, so nothing is learned until code asks for it. In a flake of
+/// another tree, a name that only the local one has stays.
+#[test]
+fn a_flake_that_passes_on_another_one_records_what_that_shows() {
+    let wrap = r#"{ inputs.sub.url = "github:o/sub"; outputs = { self, sub }: sub; }"#;
+    let nar = nar_from_files([("flake.nix", wrap.as_bytes(), false)]).unwrap();
+    let hash = nar_hash(&nar);
+    let sources = Sources(vec![(hash.clone(), nar)]);
+    for (outputs, asked, metadata) in [
+        ("sub", "", false),
+        ("sub", "yes (self ? packages)", false),
+        ("sub", "yes (self ? rev)", true),
+        ("{ }", "yes (wrap ? packages)", true),
+        ("{ }", "yes (wrap ? dirtyRev)", true),
+    ] {
+        let mut project = Project::new();
+        project.write(
+            "flake.nix",
+            &format!(
+                r#"{{
+  inputs.sub.url = "path:./sub";
+  inputs.wrap = {{ url = "github:o/wrap"; inputs.sub.follows = "sub"; }};
+  outputs = {{ self, sub, wrap }}: let yes = b: if b then "yes" else "no"; in {outputs} // {{
+    packages.x86_64-linux.default = builtins.derivation {{
+      name = "probe";
+      system = "x86_64-linux";
+      builder = "/bin/sh";
+      args = [ ({asked}) ];
+    }};
+  }};
+}}
+"#,
+                asked = if asked.is_empty() { "sub.text" } else { asked },
+            ),
+        );
+        project.write(
+            "sub/flake.nix",
+            r#"{ outputs = { self }: { text = "sub"; }; }"#,
+        );
+        project.write(
+            "flake.lock",
+            &format!(
+                r#"{{"version":7,"root":"root","nodes":{{"root":{{"inputs":{{"sub":"sub","wrap":"wrap"}}}},
+  "sub":{{"original":{{"type":"path","path":"./sub"}},"locked":{{"type":"path","path":"./sub"}},"parent":[]}},
+  "wrap":{{"inputs":{{"sub":["sub"]}},"original":{{"type":"github","owner":"o","repo":"wrap"}},
+    "locked":{{"type":"github","owner":"o","repo":"wrap","rev":"{REV}","narHash":"{hash}"}}}}}}}}"#
+            ),
+        );
+        for git in git_states() {
+            project.git = git;
+            let flake = project.snapshot();
+            let inputs = flake
+                .fetch_with(&sources, |request| no_network(request.url))
+                .unwrap();
+            let traced = flake
+                .resolve_installable_traced(&inputs, SYSTEM, DEFAULT, None)
+                .unwrap();
+            let case = (outputs, asked, &project.git);
+            assert_eq!(traced.reads().metadata, metadata, "{case:?}");
+        }
+    }
+}
+
+#[test]
+fn sets_that_do_not_show_git_metadata_do_not_record_it() {
+    for expr in [
+        "\"plain\"",
+        "yes (self ? packages)",
+        "yes (self ? missing)",
+        "yes (self.outputs ? rev)",
+        "toString (builtins.length (builtins.attrNames self.outputs))",
+        "yes ({ a = 1; } ? rev)",
+        "{ a = \"none\"; }.rev or \"none\"",
+        "({ rev ? \"none\", ... }: rev) { a = 1; }",
+        "yes ((self // { a = 1; }) ? a)",
+        "yes ((removeAttrs self [ \"rev\" ]) ? packages)",
+        "yes ((builtins.mapAttrs (n: v: 1) self.inputs) ? rev)",
+        "yes ({ inherit self; } ? rev)",
+        "yes ((builtins.intersectAttrs { packages = 1; } self) == { })",
+    ] {
+        let [first, rest @ ..] = git_states().map(|git| {
+            let (read, drv) = metadata_read(expr, git.clone());
+            assert!(!read, "{expr}: {git:?}");
+            drv
+        });
+        assert!(rest.iter().all(|drv| *drv == first), "{expr}");
+    }
 }
 
 #[test]

@@ -78,7 +78,7 @@ impl<'a> Eval<'a> {
                     return self.structured_value(output, context, depth + 1, level + 1);
                 }
                 let mut map = Map::new();
-                for (key, id) in fields.iter() {
+                for (key, id) in self.observed(&fields)? {
                     self.charge(key.len().saturating_mul(16))?;
                     let key = key.try_str()?;
                     let item = self.force(*id, depth)?;

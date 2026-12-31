@@ -156,7 +156,7 @@ impl<'a> Eval<'a> {
         let Head::Set(args) = self.force(arg, depth)? else {
             return Err(REQUEST);
         };
-        for (key, _) in args.iter() {
+        for (key, _) in self.observed(&args)? {
             self.charge(64 + key.len())?;
         }
         let kind = self.text_field(&args, "type", depth, REQUEST)?;
@@ -177,7 +177,7 @@ impl<'a> Eval<'a> {
         let (url, sha256, name) = match self.force(arg, depth)?.without_context() {
             Head::String(url) => (url.to_string(), None, None),
             Head::Set(args) => {
-                for (key, _) in args.iter() {
+                for (key, _) in self.observed(&args)? {
                     self.charge(64 + key.len())?;
                     if !matches!(key.as_str(), Some("url" | "sha256" | "name")) {
                         return Err(Error::Unexpected(key.to_string()));
@@ -226,7 +226,7 @@ impl<'a> Eval<'a> {
         let (url, sha256, name) = match self.force(arg, depth)?.without_context() {
             Head::String(url) => (url.to_string(), None, None),
             Head::Set(args) => {
-                for (key, _) in args.iter() {
+                for (key, _) in self.observed(&args)? {
                     self.charge(64 + key.len())?;
                     if !matches!(key.as_str(), Some("url" | "sha256" | "name")) {
                         return Err(Error::Unexpected(key.to_string()));
@@ -269,7 +269,7 @@ impl<'a> Eval<'a> {
     }
 
     fn fetch_github(&mut self, args: &Rc<Fields<'a>>, depth: usize) -> Result<Head<'a>> {
-        for (key, _) in args.iter() {
+        for (key, _) in self.observed(args)? {
             if !matches!(
                 key.as_str(),
                 Some("type" | "owner" | "repo" | "rev" | "ref" | "narHash" | "lastModified")
@@ -324,7 +324,7 @@ impl<'a> Eval<'a> {
         depth: usize,
         kind: UrlKind,
     ) -> Result<Head<'a>> {
-        for (key, _) in args.iter() {
+        for (key, _) in self.observed(args)? {
             if !matches!(
                 key.as_str(),
                 Some("type" | "url" | "narHash" | "lastModified" | "rev" | "revCount" | "unpack")
@@ -398,7 +398,7 @@ impl<'a> Eval<'a> {
     ) -> Result<Head<'a>> {
         const FORGE: Error =
             Error::Unsupported("builtins.fetchTree of a GitLab or SourceHut input");
-        for (key, _) in args.iter() {
+        for (key, _) in self.observed(args)? {
             if !matches!(key.as_str(), Some("type" | "owner" | "repo" | "ref")) {
                 return Err(FORGE);
             }
@@ -491,7 +491,7 @@ impl<'a> Eval<'a> {
     fn unlocked_git(&mut self, args: &Rc<Fields<'a>>, depth: usize) -> Result<Head<'a>> {
         let mut query = Vec::new();
         let mut shallow = true;
-        for (key, _) in args.iter() {
+        for (key, _) in self.observed(args)? {
             match key.as_str() {
                 Some("type" | "url") => {}
                 Some("narHash") => {

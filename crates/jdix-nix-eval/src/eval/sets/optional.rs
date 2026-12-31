@@ -10,13 +10,16 @@
 //! - One that makes a set keeps the same thunk under the same name in its
 //!   result. Removing or replacing the field settles the question.
 //! - One that needs all the names or their number calls `all_certain`, or
-//!   compares sizes with `same_size`. One that forces every value fails
-//!   without a check, since the thunk does.
+//!   compares sizes with `same_size`. One that forces every value uses
+//!   `observed`. It fails without a check, since the thunk does.
 //!
 //! The thunk therefore only ever has a name from `MAYBE_ABSENT_FIELDS`, and
 //! a set can be checked without visiting its other fields.
+//!
+//! The same operations record whether code learned of a traced tree's Git
+//! metadata, see `revision`.
 
-use crate::eval::{Eval, Fields, Id, MAYBE_ABSENT, MAYBE_ABSENT_FIELDS, Thunk};
+use crate::eval::{Eval, FieldName, Fields, Id, MAYBE_ABSENT, MAYBE_ABSENT_FIELDS, Thunk};
 use crate::{Error, Result};
 
 const REFUSED: Error = Error::Unsupported(MAYBE_ABSENT);
@@ -36,12 +39,16 @@ impl<'a> Eval<'a> {
     }
 
     /// Refuse to reveal the names or the number of a set's fields when Nix
-    /// might omit one of them.
-    pub(in crate::eval) fn all_certain(&mut self, fields: &Fields<'a>) -> Result<()> {
+    /// might omit one of them. Otherwise give all fields.
+    pub(in crate::eval) fn all_certain<'f>(
+        &mut self,
+        fields: &'f Fields<'a>,
+    ) -> Result<impl Iterator<Item = &'f (FieldName<'a>, Id)> + use<'a, 'f>> {
+        let all = self.observed(fields)?;
         if self.optional_count(fields)? > 0 {
             return Err(REFUSED);
         }
-        Ok(())
+        Ok(all)
     }
 
     /// How many of a set's fields Nix might omit.
@@ -60,6 +67,8 @@ impl<'a> Eval<'a> {
     /// Whether two sets have equally many fields. This is known to be false
     /// if it is false whichever fields Nix omits.
     pub(in crate::eval) fn same_size(&mut self, a: &Fields<'a>, b: &Fields<'a>) -> Result<bool> {
+        self.observe_names(a)?;
+        self.observe_names(b)?;
         let fewest_a = a.len() - self.optional_count(a)?;
         let fewest_b = b.len() - self.optional_count(b)?;
         if a.len() < fewest_b || b.len() < fewest_a {

@@ -3,8 +3,8 @@
 //! A traced evaluation ([LocalFlake::resolve_installable_traced]) records
 //! every path of the snapshot it looked up, listed or copied, whether it
 //! exposed the identity of the whole snapshot (its store path or
-//! `narHash`), which depends on every tracked file, and whether it forced
-//! Git metadata or the tree's modification time. [ActivationCache::store] saves that trace with the result
+//! `narHash`), which depends on every tracked file, and whether it saw Git
+//! metadata or the tree's modification time, or that there is none. [ActivationCache::store] saves that trace with the result
 //! and a stat fingerprint and SHA-256 for each file it read.
 //! [ActivationCache::lookup] compares the host tree with the trace without
 //! taking a snapshot, fetching inputs or starting the evaluator. It
@@ -1011,8 +1011,9 @@ impl From<&LocalGitRevision> for StoredGit {
     }
 }
 
-// Which metadata fields exist is always visible, through `?` and `or`.
-// Their values are visible only when an evaluation forced one.
+// The values of the metadata matter only if the evaluation looked at one, or
+// at whether there is one. Which fields exist is always compared, as a second
+// check that does not depend on the evaluator noticing every such look.
 fn git_matches(
     stored: &Option<StoredGit>,
     current: Option<&LocalGitRevision>,

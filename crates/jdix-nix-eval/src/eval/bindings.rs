@@ -65,7 +65,8 @@ impl<'a> Eval<'a> {
         if fields.dynamic.is_empty() {
             return Ok(ids);
         }
-        let mut all: BTreeMap<_, _> = ids.iter().cloned().collect();
+        // The set is still being made, from names in its own source.
+        let mut all: BTreeMap<_, _> = ids.iter_unobserved().cloned().collect();
         for (key, value, pos) in &fields.dynamic {
             let name = match self.evaluate(key, &scope, depth + 1)? {
                 Head::Null => continue,
@@ -125,6 +126,7 @@ impl<'a> Eval<'a> {
         if right.is_empty() {
             return Ok(left);
         }
+        self.observe_update(&left, &right)?;
         // Every path pays for what it allocates first. The binary and linear
         // paths compare the same keys as if both sets were contiguous.
         let whole = (left.len() + right.len()) * size_of::<(FieldName, Id)>();
@@ -145,7 +147,9 @@ impl<'a> Eval<'a> {
         if let (Fields::Flat(a), Fields::Flat(b)) = (left.as_ref(), right.as_ref()) {
             return self.merge_dense(a.iter(), b.iter(), left.len() + right.len());
         }
-        self.merge_dense(left.iter(), right.iter(), left.len() + right.len())
+        // `observe_update` above has recorded what the result no longer shows.
+        let (a, b) = (left.iter_unobserved(), right.iter_unobserved());
+        self.merge_dense(a, b, left.len() + right.len())
     }
 
     pub(super) fn small_update(
@@ -286,12 +290,12 @@ impl<'a> Eval<'a> {
                 }
                 // A closed pattern also tests that no other field exists.
                 if !open {
-                    self.all_certain(&fields)?;
-                }
-                if !open && fields.len() != names.len() - defaults.len() {
-                    for (name, _) in fields.iter() {
-                        if !self.field_index(&bindings, name)?.1 {
-                            return Err(Error::Unexpected(name.to_string()));
+                    let given = self.all_certain(&fields)?;
+                    if fields.len() != names.len() - defaults.len() {
+                        for (name, _) in given {
+                            if !self.field_index(&bindings, name)?.1 {
+                                return Err(Error::Unexpected(name.to_string()));
+                            }
                         }
                     }
                 }

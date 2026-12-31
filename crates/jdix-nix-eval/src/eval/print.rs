@@ -126,9 +126,8 @@ impl<'a> Eval<'a> {
                         return Ok(Printed::Repeated(number));
                     }
                 }
-                self.all_certain(&fields)?;
                 let mut attrs = BTreeMap::new();
-                for (name, id) in fields.iter() {
+                for (name, id) in self.all_certain(&fields)? {
                     self.charge(128 + name.len())?;
                     let name = name.try_str()?;
                     let value = if name == "type"
@@ -216,9 +215,8 @@ impl<'a> Eval<'a> {
                         return Ok(Printed::Repeated(number));
                     }
                 }
-                self.all_certain(&fields)?;
                 let mut attrs = BTreeMap::new();
-                for (name, id) in fields.iter() {
+                for (name, id) in self.all_certain(&fields)? {
                     self.charge(128 + name.len())?;
                     let name = name.try_str()?;
                     let item = self.unforced_item(*id, seen, depth + 1)?;

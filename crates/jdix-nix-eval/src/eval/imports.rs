@@ -74,6 +74,8 @@ impl<'a> Eval<'a> {
         // Nix demands the set, even for a file that never uses it. Its fields
         // stay lazy.
         let fields = self.ordinary_fields(scope, depth)?;
+        // The file sees which names the scope has.
+        self.observe_names(&fields)?;
         // The names of a scope appear in no source, so note here those that
         // replace an operator or `<name>`.
         for name in OPERATOR_NAMES {
@@ -86,7 +88,8 @@ impl<'a> Eval<'a> {
         let (bundle, globals) = (imports.bundle, imports.globals.clone());
         let global_fields = imports.global_fields()?.clone();
         self.charge(128 + path.len() + 32 * (fields.len() + global_fields.len()))?;
-        for (name, _) in fields.iter() {
+        // Recorded above.
+        for (name, _) in fields.iter_unobserved() {
             self.charge(name.len())?;
         }
         let (_, expr, bytes) = bundle.load_sized(tree, &path)?;
@@ -94,7 +97,7 @@ impl<'a> Eval<'a> {
         self.charge(bytes)?;
         let names = [&global_fields, &fields].map(|fields| {
             fields
-                .iter()
+                .iter_unobserved()
                 .filter_map(|(name, _)| name.as_str())
                 .collect()
         });
@@ -251,9 +254,10 @@ impl<'a> Eval<'a> {
     /// as an imported file does.
     pub(super) fn extra_expression(&mut self, expr: &'a crate::parse::Expr) -> Result<Id> {
         let imports = self.imports.as_ref().ok_or(Error::Unsupported("import"))?;
+        // The globals come from no source.
         let names = imports
             .global_fields()?
-            .iter()
+            .iter_unobserved()
             .filter_map(|(name, _)| name.as_str())
             .collect();
         validate(expr, &mut vec![names])?;
@@ -271,9 +275,10 @@ impl<'a> Eval<'a> {
         }
         // Imported code starts with globals alone. Function arguments
         // are the only way to pass local bindings into the file.
+        // The globals come from no source.
         let names = imports
             .global_fields()?
-            .iter()
+            .iter_unobserved()
             .filter_map(|(name, _)| name.as_str())
             .collect();
         validate(expr, &mut vec![names])?;

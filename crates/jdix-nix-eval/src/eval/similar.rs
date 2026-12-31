@@ -95,9 +95,10 @@ impl<'a> Eval<'a> {
         suggestions.add(error, similar.finish().map(Suggestion::SimilarNames));
     }
 
-    /// Without those that Nix might not have.
+    /// Without those that Nix might not have. The evaluation has failed, so
+    /// there is no result that depends on them.
     fn names<'s>(&'s self, fields: &'s Fields<'a>) -> impl Iterator<Item = &'s str> {
-        (fields.iter())
+        (fields.iter_unobserved())
             .filter(|(_, id)| !self.is_optional(*id))
             .filter_map(|(name, _)| name.as_str())
     }
@@ -235,7 +236,8 @@ impl<'a> Eval<'a> {
         // Every system has a dash in its name, also those that [is_system] doesn't know.
         let is_other = |name: &str| name != system && name.contains('-');
         let others: Vec<String> = match names {
-            Names::Known(fields) => (fields.iter())
+            // As in `names`, only for the message of an error.
+            Names::Known(fields) => (fields.iter_unobserved())
                 .filter_map(|(name, _)| name.as_str())
                 .filter(|name| is_other(name))
                 .map(str::to_owned)

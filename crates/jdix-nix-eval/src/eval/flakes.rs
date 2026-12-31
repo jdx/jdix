@@ -82,7 +82,8 @@ impl<'a> Eval<'a> {
         self.charge(256 + 128 * call.inputs.len())?;
         let root = self.force(call.entry, depth + 1)?;
         let outputs = self.select(root, "outputs", depth + 1)?;
-        let mut args = call.inputs.iter().cloned().collect::<Vec<_>>();
+        // The names come from the lock file.
+        let mut args = call.inputs.iter_unobserved().cloned().collect::<Vec<_>>();
         let at = args.partition_point(|(key, _)| key.as_bytes() < b"self".as_slice());
         args.insert(at, ("self".into(), this));
         let arg = self.push(Thunk::Done(Head::Set(Rc::new(args.into()))));

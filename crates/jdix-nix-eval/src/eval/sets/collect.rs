@@ -6,11 +6,11 @@ use std::rc::Rc;
 impl<'a> Eval<'a> {
     pub(in crate::eval) fn attr_values(&mut self, set: Id, depth: usize) -> Result<Head<'a>> {
         let fields = self.ordinary_fields(set, depth)?;
-        self.all_certain(&fields)?;
+        let all = self.all_certain(&fields)?;
         // Fields already have the same key order as attrNames.
         self.charge(fields.len() * size_of::<(super::FieldName, super::Id)>())?;
         let mut values = Vec::with_capacity(fields.len());
-        for (_, value) in fields.iter() {
+        for (_, value) in all {
             values.push(*value);
         }
         Ok(self.list(values))
@@ -54,7 +54,7 @@ impl<'a> Eval<'a> {
         for &item in items.iter() {
             self.charge(32)?;
             let fields = self.ordinary_fields(item, depth)?;
-            for (name, value) in fields.iter() {
+            for (name, value) in self.observed(&fields)? {
                 self.charge_insert(name, groups.len())?;
                 groups
                     .entry(name.clone())

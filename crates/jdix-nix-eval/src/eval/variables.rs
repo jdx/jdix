@@ -16,6 +16,8 @@ impl<'a> Eval<'a> {
         fields: &Fields<'a>,
         name: impl AsRef<[u8]>,
     ) -> Result<Option<Id>> {
+        let name = name.as_ref();
+        self.observe_name(fields, name)?;
         let found = self.find(fields, name)?;
         if let Some(id) = found {
             self.certain(id)?;

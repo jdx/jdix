@@ -1,6 +1,7 @@
 mod closure;
 mod collect;
 mod optional;
+mod revision;
 
 use super::{Eval, FieldName, Fields, Head, Id, Thunk};
 use crate::{Error, Result};
@@ -25,7 +26,7 @@ impl<'a> Eval<'a> {
         let fields = self.ordinary_fields(set, depth)?;
         self.charge(32 * fields.len())?;
         let mut mapped = Vec::with_capacity(fields.len());
-        for (name, value) in fields.iter() {
+        for (name, value) in self.observed(&fields)? {
             // mapAttrs defers even the callback type check until selection.
             self.charge(name.len())?;
             let result = if self.is_optional(*value) {
@@ -69,8 +70,12 @@ impl<'a> Eval<'a> {
         if removed.is_empty() {
             return Ok(Head::Set(fields));
         }
+        if removed.contains(b"narHash".as_slice()) {
+            self.observe_names(&fields)?;
+        }
         let mut kept = Vec::new();
-        for (name, value) in fields.iter() {
+        // The result keeps `narHash`, or the names were recorded above.
+        for (name, value) in fields.iter_unobserved() {
             self.charge_insert(name, removed.len())?;
             if !removed.contains(name.as_bytes()) {
                 kept.push((name.clone(), *value));
@@ -95,9 +100,11 @@ impl<'a> Eval<'a> {
         } else {
             (&right, &left)
         };
+        // The result shows which names of the small set the large one has.
         let mut result = Vec::new();
-        for (name, id) in small.iter() {
+        for (name, id) in self.observed(small)? {
             self.charge(32)?;
+            self.observe_name(large, name.as_bytes())?;
             if let Some(other) = self.find(large, name)? {
                 self.charge(64 + name.len())?;
                 let (key, value) = if scan_left {
@@ -115,9 +122,8 @@ impl<'a> Eval<'a> {
 
     pub(super) fn attr_names(&mut self, arg: Id, depth: usize) -> Result<Head<'a>> {
         let fields = self.ordinary_fields(arg, depth)?;
-        self.all_certain(&fields)?;
         let mut names = Vec::new();
-        for (name, _) in fields.iter() {
+        for (name, _) in self.all_certain(&fields)? {
             self.charge(128 + name.len())?;
             self.count_text(name.len())?;
             names.push(self.push(Thunk::Done(name.to_head())));

@@ -33,7 +33,7 @@ impl<'a> Eval<'a> {
             Some(id) => Some(self.source_filter(id, depth)?),
             None => None,
         };
-        for (key, id) in args.iter() {
+        for (key, id) in self.observed(&args)? {
             self.charge(64 + key.len())?;
             match key.as_str() {
                 Some("name" | "path" | "filter") => {}
