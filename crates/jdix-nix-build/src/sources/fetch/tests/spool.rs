@@ -1,6 +1,7 @@
 //! Large inputs go through temporary files.
 use super::*;
 use crate::SourceCache;
+use crate::sources::fetch::peak;
 use jdix_store::source::Spool;
 use std::fs::{self, File};
 
@@ -478,7 +479,7 @@ fn all_inputs_may_have_more_with_temporary_files() {
     // Without free descriptors both stay in memory.
     assert_eq!(left_out(&Spooling::new(), accept(all, all), 0), none);
     let cache = Spooling::new();
-    assert_eq!(left_out(&cache, accept(all, all - 1), 0), ["b"]);
+    assert_eq!(left_out(&cache, accept(all, all - 1), 0), none);
     assert_eq!(left_out(&cache, accept(all, all - 1), 64), none);
     // Without a directory for files, all of them only have what may be in memory.
     let plain = || FileCache(tempfile::tempdir().unwrap());
@@ -848,7 +849,7 @@ fn an_entry_too_large_for_memory_stays_a_file() {
     ] {
         let file = File::create(cache.cache.path("big")).unwrap();
         file.set_len(size).unwrap();
-        let entry = open(&cache, "big", false, false).unwrap().unwrap();
+        let entry = open(&cache, "big", false, usize::MAX).unwrap().unwrap();
         assert_eq!(matches!(entry, Cached::File(_)), stays);
     }
 }
@@ -957,4 +958,161 @@ fn a_broken_transfer_costs_at_most_what_an_ordinary_input_can() {
     let trees = [("a", text_flake("a", 30)), ("s", text_flake("s", 11))];
     let inputs = fetch_broken(&Spooling::new(), &trees, 32 * UNIT, 22 * UNIT);
     assert!(inputs.source("s").is_err());
+}
+
+// Six inputs, of which two may be in memory and one more file may be open or none.
+#[test]
+fn no_more_is_in_memory_than_allowed_at_any_time() {
+    let names = ["a", "b", "c", "d", "e", "f"];
+    let trees: Vec<_> = (0..names.len())
+        .map(|i| (names[i], sized_flake((100 + 7 * i) << 10, b"")))
+        .collect();
+    let sizes: Vec<_> = trees.iter().map(|(_, tree)| nar_size(tree)).collect();
+    let (all, two) = (sizes.iter().sum(), 2 * sizes[5]);
+    let lock = lock_of(&trees);
+    // The inputs are ordinary ones, or large by their entries.
+    for ordinary_entries in [1000, 1] {
+        for (files, cached) in [(0, false), (0, true), (1, false), (1, true), (64, true)] {
+            let cache = Spooling::new();
+            let fetch = |accept, files| {
+                FetchedSources::fetch_inner(
+                    &lock,
+                    digest(&lock),
+                    &cache,
+                    accept,
+                    files,
+                    serve(&trees),
+                )
+                .unwrap()
+            };
+            if cached {
+                fetch(Accept::AVAILABLE, 64);
+            }
+            peak::take();
+            let accept = Accept {
+                nar_bytes: all,
+                in_memory: two,
+                ordinary_entries,
+                ..Accept::AVAILABLE
+            };
+            let inputs = fetch(accept, files);
+            let peak = peak::take();
+            assert!(peak <= two, "{ordinary_entries} {files} {cached}: {peak}");
+            // The others stay in files.
+            assert!(
+                inputs.unavailable().is_empty(),
+                "{:?}",
+                inputs.unavailable()
+            );
+        }
+    }
+}
+
+// A file input is always in memory, so the limit for that is the one to name.
+#[test]
+fn an_error_names_the_limit_that_was_reached() {
+    let contents = vec![b'x'; 3 << 19];
+    let mut nar = Vec::new();
+    for token in [
+        b"nix-archive-1".as_slice(),
+        b"(",
+        b"type",
+        b"regular",
+        b"contents",
+        &contents,
+        b")",
+    ] {
+        nar.extend((token.len() as u64).to_le_bytes());
+        nar.extend(token);
+        nar.resize(nar.len().next_multiple_of(8), 0);
+    }
+    let mut nodes = json!({ "root": { "inputs": { "a": "a", "b": "b" } } });
+    for name in ["a", "b"] {
+        let original = json!({ "type": "file", "url": format!("https://example.org/{name}") });
+        nodes[name] = json!({ "flake": false, "original": original, "locked": original });
+        nodes[name]["locked"]["narHash"] = sri(&nar).into();
+    }
+    let lock = json!({ "version": 7, "root": "root", "nodes": nodes }).to_string();
+    let reason = |nar_bytes, in_memory| {
+        let accept = Accept {
+            nar_bytes,
+            in_memory,
+            ..Accept::AVAILABLE
+        };
+        let cache = Spooling::new();
+        let inputs = FetchedSources::fetch_inner(&lock, digest(&lock), &cache, accept, 0, |_| {
+            Ok(io::Cursor::new(&contents))
+        })
+        .unwrap();
+        inputs.unavailable().values().next().cloned()
+    };
+    assert_eq!(reason(8 << 20, 8 << 20), None);
+    let memory = reason(8 << 20, 1 << 20).unwrap();
+    assert!(
+        memory.contains(", 1 MiB and 2,000,000 entries for all inputs"),
+        "{memory}"
+    );
+    let all = reason(1 << 20, 8 << 20).unwrap();
+    assert!(all.contains(", 1 MiB and"), "{all}");
+}
+
+#[test]
+fn random_locks_keep_to_the_memory_limit() {
+    let names = ["a", "b", "c", "d", "e", "f", "g"];
+    let mut state = std::env::var("SEED").map_or(1u64, |seed| seed.parse().unwrap());
+    let mut random = |below: usize| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state % below as u64) as usize
+    };
+    let runs = std::env::var("RUNS").map_or(100, |runs| runs.parse().unwrap());
+    for run in 0..runs {
+        let trees: Vec<_> = names[..2 + random(6)]
+            .iter()
+            .map(|name| (*name, sized_flake((5 + random(60)) << 10, name.as_bytes())))
+            .collect();
+        let sizes: Vec<_> = trees.iter().map(|(_, tree)| nar_size(tree)).collect();
+        let sum: usize = sizes.iter().sum();
+        let in_memory = sum / 4 + random(sum);
+        let ordinary_entries = [1, 1000][random(2)];
+        let ordinary = [LargeSource::MAX_NAR, 40 << 10][random(2)];
+        let files = [0, 1, 2, 64][random(4)];
+        let cached: Vec<_> = trees.iter().filter(|_| random(2) == 0).cloned().collect();
+        let fetch = |nar_bytes| {
+            let cache = Spooling::new();
+            if !cached.is_empty() {
+                let lock = lock_of(&cached);
+                let send = serve(&cached);
+                FetchedSources::fetch_available(&lock, digest(&lock), &cache, send).unwrap();
+            }
+            peak::take();
+            let accept = Accept {
+                nar_bytes,
+                in_memory,
+                ordinary_entries,
+                ordinary,
+                ..Accept::AVAILABLE
+            };
+            let lock = lock_of(&trees);
+            let inputs = FetchedSources::fetch_inner(
+                &lock,
+                digest(&lock),
+                &cache,
+                accept,
+                files,
+                serve(&trees),
+            )
+            .unwrap();
+            (inputs.unavailable().len(), peak::take())
+        };
+        let (before, now) = (fetch(in_memory), fetch(in_memory * 3 / 2));
+        let what = format!(
+            "run {run}: {sizes:?}, {in_memory} in memory, {files} files, {ordinary_entries} \
+             entries, {ordinary} bytes, {} cached: {before:?} {now:?}",
+            cached.len()
+        );
+        assert!(now.1 <= in_memory, "{what}");
+        assert!(before.0 > 0 || now.0 == 0, "{what}");
+    }
 }

@@ -191,30 +191,29 @@ impl Cached<'_> {
     }
 }
 
-/// Prefer a file for a directory input while `keep` allows retaining one, and
+/// Use a file for a directory input of more than `most` bytes, and
 /// always for one that is too large for memory. Few of those fit into a lock.
 /// A regular-file input is small and always read into memory, as is a
-/// directory input once no more files may stay open: its file is then read
-/// like a stream and closed. A failed [SourceCache::open_file] falls back
+/// smaller directory input: its file is then read like a stream and closed. A failed [SourceCache::open_file] falls back
 /// to [SourceCache::open], which is verified the same way. If that fails
 /// for lack of descriptors too, the caller can free some and retry.
 pub(super) fn open<'a>(
     cache: &'a dyn SourceCache,
     hash: &str,
     file: bool,
-    keep: bool,
+    most: usize,
 ) -> io::Result<Option<Cached<'a>>> {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     if !file && let Ok(Some(mut entry)) = cache.open_file(hash) {
         let size = entry.metadata().map_or(0, |entry| entry.len());
-        if keep || size > jdix_store::source::LargeSource::MAX_NAR as u64 {
+        if most == 0 || size > most.min(jdix_store::source::LargeSource::MAX_NAR) as u64 {
             return Ok(Some(Cached::File(entry)));
         }
         // Positional reads ignore the cursor; a stream starts from it.
         io::Seek::rewind(&mut entry)?;
         return Ok(Some(Cached::Reader(Box::new(entry))));
     }
-    let _ = (file, keep);
+    let _ = (file, most);
     Ok(cache.open(hash)?.map(Cached::Reader))
 }
 

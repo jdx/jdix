@@ -413,7 +413,10 @@ impl FetchedSources {
         };
         let mut budget = Budget::with_ordinary(all, accept.entries, accept.ordinary);
         budget.ordinary_entries = accept.ordinary_entries;
-        let mut large = Vec::new();
+        // What may still be read into memory. Each archive that stays there is counted
+        // once, also one that waits in `large`.
+        let mut memory = accept.in_memory;
+        let mut large: Vec<(PinnedArchive, _, _, _, _)> = Vec::new();
         let mut downloads = 0;
         let mut nars = Vec::with_capacity(unique.len());
         let mut labels = BTreeMap::new();
@@ -424,7 +427,7 @@ impl FetchedSources {
         // opened again when its group is processed, one at a time.
         let mut groups = Vec::with_capacity(unique.len());
         for (key, (pin, shared)) in unique {
-            let (present, size) = match cache::open(cache, key.1, key.2, true) {
+            let (present, size) = match cache::open(cache, key.1, key.2, 0) {
                 Ok(entry) => (entry.is_some(), entry.map_or(0, |entry| entry.file_size())),
                 Err(err) if cache::is_damage(&err) => (true, 0),
                 Err(err) => return Err(err.into()),
@@ -493,8 +496,14 @@ impl FetchedSources {
             let cached = if absent || refetch {
                 None
             } else {
-                match with_room(&mut nars, &mut files, |files| {
-                    cache::open(cache, nar_hash, file, files > 0)
+                match with_room(&mut nars, &mut files, &mut memory, |files, memory| {
+                    // Without room in memory, use one more file than usual.
+                    let most = match files {
+                        0 if has_descriptors() => memory,
+                        0 => usize::MAX,
+                        _ => 0,
+                    };
+                    cache::open(cache, nar_hash, file, most)
                 }) {
                     Ok(entry) => entry.map(Ok),
                     Err(BuildError::Io(err)) if cache::is_damage(&err) => {
@@ -519,10 +528,15 @@ impl FetchedSources {
             } else {
                 let mut limits = budget.limits(copies);
                 if !cached.as_ref().is_some_and(is_file) {
-                    let left = accept.in_memory.saturating_sub(resident(&nars));
-                    limits.nar_bytes = limits.nar_bytes.min(left);
+                    limits.nar_bytes = limits.nar_bytes.min(memory);
                 }
                 (limits, if file { MAX_FILE } else { LargeSource::MAX_NAR })
+            };
+            // The limit for all inputs that an error names.
+            let of_all = if !in_file && limits.nar_bytes == memory && memory < all {
+                accept.in_memory
+            } else {
+                all
             };
             // What the input costs the others if it is refused, and what it may read.
             let waits = waited.contains_key(shared[0]);
@@ -540,11 +554,11 @@ impl FetchedSources {
                 .map(|cached| {
                     let mut limits = limits;
                     if stream {
-                        limits.nar_bytes = limits.nar_bytes.min(accept.ordinary);
+                        limits.nar_bytes = limits.nar_bytes.min(accept.ordinary).min(memory);
                     }
                     cached
                         .and_then(|cached| cache::verify(cached, nar_hash, limits, shared[0], file))
-                        .map_err(|err| err.naming_limits(kind, most, all))
+                        .map_err(|err| err.naming_limits(kind, most, of_all))
                 })
                 .filter(|found| !(stream && found.as_ref().is_err_and(Failure::is_limit)));
             let hit = cached.is_some();
@@ -596,7 +610,8 @@ impl FetchedSources {
                                 )
                             }
                         } else {
-                            make_room(&mut nars, &mut files, TRANSPORT_HEADROOM)?;
+                            make_room(&mut nars, &mut files, &mut memory, TRANSPORT_HEADROOM)?;
+                            let limits = within(limits, memory);
                             git::download_counted(
                                 &mut send,
                                 &git::Pin {
@@ -615,8 +630,9 @@ impl FetchedSources {
                     }
                     _ => match url {
                         Some(url) => {
-                            make_room(&mut nars, &mut files, TRANSPORT_HEADROOM)?;
+                            make_room(&mut nars, &mut files, &mut memory, TRANSPORT_HEADROOM)?;
                             if file {
+                                let limits = within(limits, memory);
                                 download_file(&mut send, url, nar_hash, limits, shared[0])
                             } else {
                                 download(
@@ -631,7 +647,7 @@ impl FetchedSources {
                         .into()),
                     },
                 }
-                .map_err(|err| err.naming_limits(kind, most, all))
+                .map_err(|err| err.naming_limits(kind, most, of_all))
             };
             let found = match found {
                 // It was read into what is only reserved, which large inputs may use.
@@ -639,15 +655,20 @@ impl FetchedSources {
                     let cached = if hit { "cached " } else { "" };
                     let label = shared[0];
                     let text = format!("{cached}source node {label:?}: NAR exceeds entry limit");
-                    Err(Failure::limit(BuildError::Invalid(text)).naming_limits(kind, most, all))
+                    Err(Failure::limit(BuildError::Invalid(text)).naming_limits(kind, most, of_all))
                 }
                 found => found,
             };
             let stores = !hit && found.is_ok();
             let found = match found {
                 Ok(input) if stores => {
-                    let stored =
-                        with_room(&mut nars, &mut files, |_| store(cache, nar_hash, &input.0));
+                    // It is in memory too while others are read into it.
+                    let held = in_memory(&input.0).min(memory);
+                    memory -= held;
+                    let stored = with_room(&mut nars, &mut files, &mut memory, |_, _| {
+                        store(cache, nar_hash, &input.0)
+                    });
+                    memory += held;
                     match stored {
                         Ok(file) => {
                             spooled = Some(file);
@@ -753,11 +774,11 @@ impl FetchedSources {
                 if spooled {
                     // The archive reads the file that the cache now has too.
                     let (mut archive, count) = input;
-                    if files == 0 && has_room(&archive, &nars, accept.in_memory) {
+                    if files == 0 && archive.nar_size() <= memory {
                         release(&mut archive)?;
                     }
                     (archive, count)
-                } else if files > 0 {
+                } else if files > 0 || (in_memory(&input.0) > memory && has_descriptors()) {
                     reopen(cache, nar_hash, limits, file).unwrap_or(input)
                 } else {
                     input
@@ -767,7 +788,19 @@ impl FetchedSources {
             };
             // An archive that is dropped below closes its file again.
             let open = usize::from(!archive.is_resident());
-            if budget.is_large(&archive) {
+            let held = in_memory(&archive);
+            #[cfg(test)]
+            {
+                // A small download can be there for a moment before it is a file.
+                let read = if hit || !in_file {
+                    held
+                } else {
+                    held.min(memory)
+                };
+                peak::note(&nars, large.iter().map(|(archive, ..)| archive), read);
+            }
+            let fits = held <= memory;
+            if fits && budget.is_large(&archive) {
                 if !waits && !budget.is_large_size(archive.nar_size()) {
                     if !hit {
                         budget.downloaded_large(count);
@@ -782,22 +815,33 @@ impl FetchedSources {
                 };
                 budget.reserve(&archive, copies);
                 files = files.saturating_sub(open);
+                memory -= held;
                 large.push((archive, shared, hit, answered, (kind, most)));
                 task.advance(1);
                 continue;
             }
-            if !fits_beside(&archive, &nars, accept.in_memory)
-                || !budget.keep(&archive, count, copies)
-            {
-                let err = too_much(&archive, shared[0], kind, (most, all));
+            if !fits || !budget.keep(&archive, count, copies) {
+                let err = if fits {
+                    too_much(&archive, shared[0], kind, (most, all), "")
+                } else {
+                    too_much(
+                        &archive,
+                        shared[0],
+                        kind,
+                        (most, accept.in_memory),
+                        " in memory",
+                    )
+                };
                 let reason = match err.reason() {
                     Some(reason) if accept.unavailable => reason,
                     _ => return Err(err.into()),
                 };
-                budget.waste(Work {
-                    bytes: archive.nar_size(),
-                    entries: count.min(share.entries),
-                });
+                if !waits {
+                    budget.waste(Work {
+                        bytes: archive.nar_size(),
+                        entries: count.min(share.entries),
+                    });
+                }
                 for label in shared {
                     if answered.get() {
                         unusable.insert(label.to_owned());
@@ -812,6 +856,7 @@ impl FetchedSources {
                 labels.insert(label.to_owned(), nars.len());
             }
             files = files.saturating_sub(open);
+            memory -= held;
             nars.push(archive);
             task.advance(1);
         }
@@ -819,16 +864,14 @@ impl FetchedSources {
         // A download must not replace what an earlier fetch used.
         large.sort_by_key(|(_, _, hit, ..)| !hit);
         for (archive, shared, _, answered, (kind, most)) in large {
-            if fits_beside(&archive, &nars, accept.in_memory)
-                && budget.admit(&archive, shared.len())
-            {
+            if budget.admit(&archive, shared.len()) {
                 for label in shared {
                     labels.insert(label.to_owned(), nars.len());
                 }
                 nars.push(archive);
                 continue;
             }
-            let err = too_much(&archive, shared[0], kind, (most, all));
+            let err = too_much(&archive, shared[0], kind, (most, all), "");
             let reason = match err.reason() {
                 Some(reason) if accept.unavailable => reason,
                 _ => return Err(err.into()),
@@ -1108,33 +1151,38 @@ fn locked_error(message: String, err: locked_inputs::Error) -> BuildError {
     }
 }
 
-// Read one retained archive into memory and close its file.
-fn release_one(nars: &mut [PinnedArchive]) -> Result<bool, BuildError> {
-    let left = MAX_NAR_BYTES.saturating_sub(resident(nars));
+// Read one retained archive into memory and close its file, if `memory` has room for one.
+fn release_one(nars: &mut [PinnedArchive], memory: &mut usize) -> Result<bool, BuildError> {
     let mut files = nars.iter_mut().rev();
     let Some(archive) =
-        files.find(|nar| !nar.is_resident() && fits_in_memory(nar) && nar.nar_size() <= left)
+        files.find(|nar| !nar.is_resident() && fits_in_memory(nar) && nar.nar_size() <= *memory)
     else {
         return Ok(false);
     };
     release(archive)?;
+    *memory -= in_memory(archive);
     Ok(true)
 }
 
-// The bytes of the archives that are in memory.
-fn resident(nars: &[PinnedArchive]) -> usize {
-    let nars = nars.iter().filter(|nar| nar.is_resident());
-    nars.map(PinnedArchive::nar_size).sum()
+// The bytes that an archive has in memory.
+fn in_memory(archive: &PinnedArchive) -> usize {
+    match archive.is_resident() {
+        true => archive.nar_size(),
+        false => 0,
+    }
 }
 
-// Whether an archive may be read into memory beside `nars`.
-fn has_room(archive: &PinnedArchive, nars: &[PinnedArchive], in_memory: usize) -> bool {
-    archive.nar_size() <= in_memory.saturating_sub(resident(nars))
+// The limits of an input that is read into memory.
+fn within(limits: TarballLimits, memory: usize) -> TarballLimits {
+    TarballLimits {
+        nar_bytes: limits.nar_bytes.min(memory),
+        ..limits
+    }
 }
 
-// The same for an archive that may be in a file.
-fn fits_beside(archive: &PinnedArchive, nars: &[PinnedArchive], in_memory: usize) -> bool {
-    !archive.is_resident() || has_room(archive, nars, in_memory)
+// Whether one more file can stay open.
+fn has_descriptors() -> bool {
+    descriptor_headroom().is_none_or(|free| free > TRANSPORT_HEADROOM)
 }
 
 fn is_file(cached: &Result<cache::Cached<'_>, Failure>) -> bool {
@@ -1192,13 +1240,14 @@ fn descriptor_headroom() -> Option<usize> {
 fn make_room(
     nars: &mut [PinnedArchive],
     files: &mut usize,
+    memory: &mut usize,
     needed: usize,
 ) -> Result<(), BuildError> {
     while nars.iter().any(|nar| !nar.is_resident())
         && descriptor_headroom().is_some_and(|free| free < needed)
     {
         *files = 0;
-        if !release_one(nars)? {
+        if !release_one(nars, memory)? {
             break;
         }
     }
@@ -1230,13 +1279,14 @@ fn claims_metadata(location: &Location) -> bool {
 fn with_room<T>(
     nars: &mut [PinnedArchive],
     files: &mut usize,
-    mut op: impl FnMut(usize) -> io::Result<T>,
+    memory: &mut usize,
+    mut op: impl FnMut(usize, usize) -> io::Result<T>,
 ) -> Result<T, BuildError> {
     loop {
-        match op(*files) {
+        match op(*files, *memory) {
             Err(err) if cache::exhausted(&err) => {
                 *files = 0;
-                if !release_one(nars)? {
+                if !release_one(nars, memory)? {
                     return Err(err.into());
                 }
             }
@@ -1290,16 +1340,17 @@ fn stays_in_file(location: &Location, cache: &dyn SourceCache) -> bool {
     matches!(location, Location::Forge { .. } | Location::Tarball { .. }) && spool(cache).is_some()
 }
 
-// Why an input that was read can't be used.
-// The limits are those of one input and of all.
+// Why an input that was read can't be used. The limits are those of one input and of
+// all inputs `place`, such as in memory.
 fn too_much(
     archive: &PinnedArchive,
     label: &str,
     kind: &str,
     (most, all): (usize, usize),
+    place: &str,
 ) -> Failure {
     Failure::limit(BuildError::Invalid(format!(
-        "source node {label:?}: unpacks to {} MiB and {} entries, too much beside the other inputs",
+        "source node {label:?}: unpacks to {} MiB and {} entries, too much beside the other inputs{place}",
         archive.nar_size() >> 20,
         archive.entries()
     )))
@@ -1589,3 +1640,24 @@ fn read_local_git(
 
 #[cfg(test)]
 mod tests;
+
+// The most that archives had in memory at once, counted from the archives themselves.
+#[cfg(test)]
+mod peak {
+    use super::{Cell, PinnedArchive, in_memory};
+
+    thread_local! { static PEAK: Cell<usize> = const { Cell::new(0) }; }
+
+    pub(super) fn note<'a>(
+        nars: &'a [PinnedArchive],
+        large: impl Iterator<Item = &'a PinnedArchive>,
+        read: usize,
+    ) {
+        let now = nars.iter().chain(large).map(in_memory).sum::<usize>() + read;
+        PEAK.set(PEAK.get().max(now));
+    }
+
+    pub(super) fn take() -> usize {
+        PEAK.take()
+    }
+}
