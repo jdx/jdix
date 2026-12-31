@@ -6,7 +6,7 @@
 use super::graph::Node;
 use super::graph::{KeptPath, PathBudget};
 use super::reference::Attrs;
-use super::{FlakeFiles, MAX_FLAKE_NIX, Source, declare, names_local_path, optional};
+use super::{FlakeFiles, Held, MAX_FLAKE_NIX, Source, declare, names_local_path, optional};
 use super::{flake_directory, read_flake_in, same_declaration};
 use crate::BuildError;
 use jdix_core::redact;
@@ -65,10 +65,10 @@ impl<'a> Place<'a> {
     }
 
     /// The flake of an input, unless evaluation refuses its directory.
-    pub(super) fn of_input(source: Source) -> Option<Self> {
+    pub(super) fn of_input(source: Source, held: Held) -> Option<Self> {
         Some(Self {
             dir: directory(&source)?,
-            tree: Tree::Input(Rc::new(source.archive)),
+            tree: Tree::Input(Rc::new((source.archive, held))),
         })
     }
 
@@ -84,7 +84,7 @@ impl<'a> Place<'a> {
     pub(super) fn nar_hash(&self) -> Option<String> {
         match &self.tree {
             Tree::Root(_) => None,
-            Tree::Input(archive) => Some(archive.nar_hash()),
+            Tree::Input(input) => Some(input.0.nar_hash()),
         }
     }
 
@@ -169,14 +169,15 @@ pub(super) fn parent(node: &Node) -> Option<Vec<String>> {
 #[derive(Clone)]
 enum Tree<'a> {
     Root(&'a LargeSource<'a>),
-    Input(Rc<PinnedArchive>),
+    // The archive is first, so that it is gone when its bytes are given back.
+    Input(Rc<(PinnedArchive, Held)>),
 }
 
 impl Tree<'_> {
     fn with<T>(&self, read: impl FnOnce(&LargeSource<'_>) -> T) -> Option<T> {
         match self {
             Tree::Root(source) => Some(read(source)),
-            Tree::Input(archive) => archive.index().ok().map(|source| read(&source)),
+            Tree::Input(input) => input.0.index().ok().map(|source| read(&source)),
         }
     }
 }
@@ -233,7 +234,7 @@ impl<'a> OwnFlakes<'a> {
     pub(super) fn read_absolute(
         &mut self,
         path: &[String],
-        source: Source,
+        (source, held): (Source, Held),
         flake_nix: &str,
         paths: &PathBudget,
     ) -> Result<(), BuildError> {
@@ -246,7 +247,7 @@ impl<'a> OwnFlakes<'a> {
         let place = dir
             .filter(|_| references.iter().any(relative))
             .map(|dir| Place {
-                tree: Tree::Input(Rc::new(source.archive)),
+                tree: Tree::Input(Rc::new((source.archive, held))),
                 dir,
             });
         self.add(path, references, place, paths)

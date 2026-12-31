@@ -676,6 +676,11 @@ enum Node {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 const SPOOL_THRESHOLD: usize = 8 << 20;
 
+// The most that a NAR has for one entry besides its name and its contents or target,
+// which is an executable file's.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const ENTRY_NAR: usize = 222;
+
 // Also holds a download.
 enum Data {
     Memory(Vec<u8>),

@@ -12,7 +12,8 @@ pub use stream::UnpackedDownload;
 use sha2::{Digest, Sha256};
 
 use super::{
-    Data, Packed, SPOOL_THRESHOLD, TarballLimits, TarballNar, TarballWork, Tree, read_packed,
+    Data, ENTRY_NAR, Packed, SPOOL_THRESHOLD, TarballLimits, TarballNar, TarballWork, Tree,
+    read_packed,
 };
 use crate::nar;
 use crate::source::{
@@ -427,9 +428,12 @@ impl Download {
 
 impl Tree {
     // Like [Self::finish], and check the NAR. Write it to a temporary file if
-    // the contents are in one, or if hard links repeat them until they would be.
+    // the contents are in one, or if it may itself be too large for memory: hard links
+    // repeat contents, and many small files take more than they contain.
     fn finish_pinned(mut self, nar_hash: Option<&str>) -> io::Result<TarballNar> {
-        let large = matches!(self.data, Data::File { .. }) || self.content > SPOOL_THRESHOLD;
+        let entries = (self.entries + 1).saturating_mul(ENTRY_NAR);
+        let large = matches!(self.data, Data::File { .. })
+            || self.content.saturating_add(entries) > SPOOL_THRESHOLD;
         let Some(spool) = self.spool.clone().filter(|_| large) else {
             // This NAR stays in memory.
             self.limits.nar_bytes = self.limits.nar_bytes.min(LargeSource::MAX_NAR);

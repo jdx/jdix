@@ -6,7 +6,7 @@ use super::graph::{Graph, PathBudget};
 use super::*;
 use flate2::{Compression, write::GzEncoder};
 use sha2::{Digest, Sha256};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::io::Write;
 use std::path::PathBuf;
 
@@ -22,6 +22,11 @@ mod overridden;
 mod relative_flakes;
 mod relative_parents;
 mod relative_paths;
+
+thread_local! {
+    // The NAR bytes that sources in memory may have, instead of the real limit.
+    pub(super) static MOST_IN_MEMORY: Cell<Option<usize>> = const { Cell::new(None) };
+}
 
 const REV_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const REV_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
@@ -3376,7 +3381,7 @@ fn only_sources_in_files_have_more_than_may_be_in_memory() {
             .unwrap()
             .clone()
     };
-    let bytes = |left: &Remaining, kind| left.limits(&attrs(kind)).nar_bytes;
+    let bytes = |left: &Remaining, kind| left.limits(&attrs(kind)).one.nar_bytes;
     assert_eq!(Remaining::new(false).limits.nar_bytes, 4 << 30);
     let mut left = Remaining::new(true);
     assert_eq!(left.limits.nar_bytes, 6 << 30);
@@ -3384,22 +3389,78 @@ fn only_sources_in_files_have_more_than_may_be_in_memory() {
     let hash = jdix_store::source::nar_hash(&nar);
     let archive = left.limits.verify_nar(nar, &hash).unwrap();
     let size = archive.nar_size();
-    left.in_memory = size;
+    left.in_memory.set(size);
     for kind in ["git", "path", "file"] {
         assert_eq!(bytes(&left, kind), size);
     }
     for kind in ["github", "tarball"] {
         assert_eq!(bytes(&left, kind), LargeSource::MAX_FILE_NAR);
     }
-    left.charge(&archive, "a").unwrap();
+    let held = left.charge(&archive, "a").unwrap();
     assert_eq!(
         (bytes(&left, "git"), left.limits.nar_bytes),
         (0, (6 << 30) - size)
     );
-    let err = left.charge(&archive, "a").unwrap_err().to_string();
+    let err = left.charge(&archive, "a").err().unwrap().to_string();
     assert!(err.contains("input 'a': too much"), "{err}");
     assert!(
         err.contains("4 GiB and 2,000,000 entries for all inputs"),
         "{err}"
     );
+    // Its room is free again with the source, but it still counts for all inputs.
+    drop(held);
+    assert_eq!(
+        (bytes(&left, "git"), left.limits.nar_bytes),
+        (size, (6 << 30) - 2 * size)
+    );
+}
+
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn a_git_input_names_the_limit_that_it_reached() {
+    let repo = GitRepo::new();
+    repo.commit(&[("flake.nix", DEP_FLAKE)], TIME);
+    let original = serde_json::json!({
+        "type": "git", "url": format!("file://{}", repo.path().display())
+    });
+    let original = original.as_object().unwrap();
+    let reason = |all, memory| {
+        let mut left = Remaining::new(true);
+        left.limits.nar_bytes = all;
+        left.in_memory.set(memory);
+        let limits = left.limits(original);
+        let source = resolve_source(&mut offline, original, limits, None, "g");
+        source.err().unwrap().to_string()
+    };
+    for (all, memory, named) in [(100, 200, "6 GiB"), (200, 100, "4 GiB")] {
+        let reason = reason(all, memory);
+        let named = format!("for a Git input, {named} and 2,000,000 entries for all inputs");
+        assert!(reason.contains(&named), "{reason}");
+    }
+}
+
+#[test]
+fn a_source_only_takes_memory_while_it_is_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let lock = |first: &str| {
+        let mut urls = String::new();
+        for (name, flake) in [("a", first), ("b", "{ outputs = _: { }; }"), ("c", first)] {
+            let path = dir.path().join(name);
+            std::fs::create_dir_all(path.join("sub")).unwrap();
+            std::fs::write(path.join("flake.nix"), flake).unwrap();
+            std::fs::write(path.join("sub/flake.nix"), "{ outputs = _: { }; }").unwrap();
+            std::fs::write(path.join("data"), vec![b'x'; 1 << 20]).unwrap();
+            urls += &format!("inputs.{name}.url = \"path:{}\"; ", path.display());
+        }
+        let flake = format!("{{ {urls} outputs = _: {{ }}; }}");
+        MOST_IN_MEMORY.set(Some(3 << 19));
+        let outcome = FlakeLocker::new(&flake, None).resolve(offline);
+        MOST_IN_MEMORY.set(None);
+        outcome.map(drop)
+    };
+    // Each fits, but not two at once.
+    lock("{ outputs = _: { }; }").unwrap();
+    // The inputs of this one need its source until the end.
+    let err = lock(r#"{ inputs.sub.url = "path:./sub"; outputs = _: { }; }"#).unwrap_err();
+    assert!(err.to_string().contains("input 'b'"), "{err}");
 }

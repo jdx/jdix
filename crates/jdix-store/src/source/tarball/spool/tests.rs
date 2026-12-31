@@ -322,6 +322,47 @@ fn a_source_goes_on_in_memory_if_its_file_cannot_grow() {
     }
 }
 
+// The contents are small in all of these.
+#[test]
+fn a_nar_is_large_by_its_own_size() {
+    let archive = |files: u32, executable| {
+        let mut tar = tar::Builder::new(Vec::new());
+        for i in 0..files {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(0);
+            header.set_mode(if executable { 0o755 } else { 0o644 });
+            // A name of nine bytes has the most padding.
+            header.set_path(format!("t/{i:09}")).unwrap();
+            header.set_cksum();
+            tar.append(&header, &[][..]).unwrap();
+        }
+        tar.into_inner().unwrap()
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let spool = Spool::new(dir.path());
+    let mut resident = 0;
+    for (files, executable) in [
+        (1000, true),
+        (36_000, true),
+        (40_000, true),
+        (100_000, false),
+    ] {
+        let tar = archive(files, executable);
+        let (expected, hash) = nar_from_unpinned_tarball(&tar, Default::default()).unwrap();
+        let expected = expected.archive;
+        let nar = unpack(&tar, &spool, 1 << 30, Some(&hash), Default::default()).unwrap();
+        let nar = nar.archive;
+        assert_eq!(nar.nar_size(), expected.nar_size());
+        if nar.is_resident() {
+            resident += 1;
+            assert!(nar.nar_size() <= SPOOL_THRESHOLD, "{files}");
+        } else {
+            assert!(nar.nar_size() > SPOOL_THRESHOLD * 9 / 10, "{files}");
+        }
+    }
+    assert_eq!(resident, 2);
+}
+
 // Each file is written in full, and something else is in it when it is read back. Nothing
 // is read back before a file of the source is used.
 #[test]

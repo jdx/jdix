@@ -997,7 +997,9 @@ fn no_more_is_in_memory_than_allowed_at_any_time() {
             };
             let inputs = fetch(accept, files);
             let peak = peak::take();
-            assert!(peak <= two, "{ordinary_entries} {files} {cached}: {peak}");
+            let what = format!("{ordinary_entries} {files} {cached}: {peak:?}");
+            assert!(peak.limited <= two, "{what}");
+            assert!(peak.all <= two + sizes[5], "{what}");
             // The others stay in files.
             assert!(
                 inputs.unavailable().is_empty(),
@@ -1008,10 +1010,7 @@ fn no_more_is_in_memory_than_allowed_at_any_time() {
     }
 }
 
-// A file input is always in memory, so the limit for that is the one to name.
-#[test]
-fn an_error_names_the_limit_that_was_reached() {
-    let contents = vec![b'x'; 3 << 19];
+fn file_nar(contents: &[u8]) -> Vec<u8> {
     let mut nar = Vec::new();
     for token in [
         b"nix-archive-1".as_slice(),
@@ -1019,13 +1018,21 @@ fn an_error_names_the_limit_that_was_reached() {
         b"type",
         b"regular",
         b"contents",
-        &contents,
+        contents,
         b")",
     ] {
         nar.extend((token.len() as u64).to_le_bytes());
         nar.extend(token);
         nar.resize(nar.len().next_multiple_of(8), 0);
     }
+    nar
+}
+
+// A file input is always in memory, so the limit for that is the one to name.
+#[test]
+fn an_error_names_the_limit_that_was_reached() {
+    let contents = vec![b'x'; 3 << 19];
+    let nar = file_nar(&contents);
     let mut nodes = json!({ "root": { "inputs": { "a": "a", "b": "b" } } });
     for name in ["a", "b"] {
         let original = json!({ "type": "file", "url": format!("https://example.org/{name}") });
@@ -1054,6 +1061,86 @@ fn an_error_names_the_limit_that_was_reached() {
     );
     let all = reason(1 << 20, 8 << 20).unwrap();
     assert!(all.contains(", 1 MiB and"), "{all}");
+}
+
+// An input is only counted in memory once others had to go there to free descriptors.
+#[test]
+fn an_error_names_the_memory_that_others_took_for_descriptors() {
+    let contents = vec![b'x'; 1 << 20];
+    let tree = [("a", sized_flake(3 << 19, b""))];
+    let nar = file_nar(&contents);
+    let mut lock: serde_json::Value = serde_json::from_str(&lock_of(&tree)).unwrap();
+    let original = json!({ "type": "file", "url": "https://example.org/b" });
+    lock["nodes"]["b"] = json!({ "flake": false, "original": original, "locked": original });
+    lock["nodes"]["b"]["locked"]["narHash"] = sri(&nar).into();
+    lock["nodes"]["root"]["inputs"]["b"] = "b".into();
+    let lock = lock.to_string();
+    let accept = Accept {
+        // Less is left of this than of the memory, until the cached one goes there.
+        nar_bytes: 3 << 20,
+        in_memory: 2 << 20,
+        ..Accept::AVAILABLE
+    };
+    let left_out = |headroom| {
+        let cache = Spooling::new();
+        // A cached input comes first.
+        let cached = lock_of(&tree);
+        FetchedSources::fetch_available(&cached, digest(&cached), &cache, serve(&tree)).unwrap();
+        HEADROOM.set(Some(headroom));
+        let inputs = FetchedSources::fetch_inner(&lock, digest(&lock), &cache, accept, 64, |_| {
+            Ok(io::Cursor::new(&contents))
+        });
+        HEADROOM.set(None);
+        inputs.unwrap().unavailable().clone()
+    };
+    assert!(left_out(Some(1000)).is_empty());
+    let reasons = left_out(Some(0));
+    assert_eq!(reasons.keys().collect::<Vec<_>>(), ["b"]);
+    assert!(
+        reasons["b"].contains(", 2 MiB and 2,000,000 entries for all inputs"),
+        "{reasons:?}"
+    );
+}
+
+#[test]
+fn no_more_files_are_open_than_usual_if_their_number_is_unknown() {
+    // Large enough for a file of their own while they are downloaded.
+    let trees = ["a", "b", "c", "d"].map(|name| (name, sized_flake(9 << 20, name.as_bytes())));
+    let lock = lock_of(&trees);
+    let size = nar_size(&trees[0].1);
+    let accept = Accept {
+        nar_bytes: 5 * size,
+        in_memory: size,
+        ..Accept::AVAILABLE
+    };
+    for cached in [false, true] {
+        let cache = Spooling::new();
+        if cached {
+            FetchedSources::fetch_available(&lock, digest(&lock), &cache, serve(&trees)).unwrap();
+        }
+        for (headroom, open, left_out) in [(Some(1000), 3, 0), (None, 1, 2), (Some(16), 1, 2)] {
+            let empty = Spooling::new();
+            let cache = if cached { &cache } else { &empty };
+            HEADROOM.set(Some(headroom));
+            let inputs =
+                FetchedSources::fetch_inner(&lock, digest(&lock), cache, accept, 1, |request| {
+                    assert!(!cached, "a cached input is requested");
+                    serve(&trees)(request)
+                });
+            HEADROOM.set(None);
+            let inputs = inputs.unwrap();
+            let files = inputs.nars.iter().filter(|nar| !nar.is_resident()).count();
+            let reasons = inputs.unavailable();
+            assert_eq!(
+                (files, reasons.len()),
+                (open, left_out),
+                "{cached} {headroom:?}: {reasons:?}"
+            );
+            for reason in reasons.values() {
+                assert!(reason.contains("(limits: "), "{reason}");
+            }
+        }
+    }
 }
 
 #[test]
@@ -1112,7 +1199,10 @@ fn random_locks_keep_to_the_memory_limit() {
              entries, {ordinary} bytes, {} cached: {before:?} {now:?}",
             cached.len()
         );
-        assert!(now.1 <= in_memory, "{what}");
+        assert!(now.1.limited <= in_memory, "{what}");
+        // One download more, which is small if it is in memory.
+        let one = sizes.iter().max().unwrap();
+        assert!(now.1.all <= in_memory + one, "{what}");
         assert!(before.0 > 0 || now.0 == 0, "{what}");
     }
 }
