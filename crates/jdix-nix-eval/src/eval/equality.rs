@@ -42,7 +42,8 @@ impl<'a> Eval<'a> {
     // been forced and inspecting it would do nothing. In particular,
     // recipes may have deferred output checks even when cached.
     fn cached_fields_equal(&mut self, fields: &Fields<'a>) -> Result<bool> {
-        for (_, id) in fields.iter() {
+        // `same_size` has recorded the names.
+        for (_, id) in fields.iter_unobserved() {
             self.charge(32)?;
             let Thunk::Done(value) = &self.heap[self.identity(*id)] else {
                 return Ok(false);
@@ -303,6 +304,9 @@ impl<'a> Eval<'a> {
         if self.is_derivation(left, depth)? && self.is_derivation(right, depth)? {
             return Err(Error::Unsupported("flake derivation comparison"));
         }
+        // The answer depends on how many fields both have.
+        self.observe_names(declared)?;
+        self.observe_names(other)?;
         let mut minimum = declared.len() - self.optional_count(declared)?;
         for key in ["_type", "inputs", "outputs"] {
             if self.lookup(declared, key)?.is_none() {
@@ -321,7 +325,7 @@ impl<'a> Eval<'a> {
         fields: &'s Fields<'a>,
     ) -> Result<Vec<(&'s [u8], Id)>> {
         let mut sorted = Vec::new();
-        for (name, id) in fields.iter() {
+        for (name, id) in self.observed(fields)? {
             self.charge(64 + name.len())?;
             sorted.push((name.as_bytes(), *id));
         }

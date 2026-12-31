@@ -88,7 +88,7 @@ impl<'a> Eval<'a> {
         let (bundle, globals) = (imports.bundle, imports.globals.clone());
         let global_fields = imports.global_fields()?.clone();
         self.charge(128 + path.len() + 32 * (fields.len() + global_fields.len()))?;
-        for (name, _) in fields.iter() {
+        for (name, _) in fields.iter_unobserved() {
             self.charge(name.len())?;
         }
         let (_, expr, bytes) = bundle.load_sized(tree, &path)?;
@@ -96,7 +96,7 @@ impl<'a> Eval<'a> {
         self.charge(bytes)?;
         let names = [&global_fields, &fields].map(|fields| {
             fields
-                .iter()
+                .iter_unobserved()
                 .filter_map(|(name, _)| name.as_str())
                 .collect()
         });
@@ -255,7 +255,7 @@ impl<'a> Eval<'a> {
         let imports = self.imports.as_ref().ok_or(Error::Unsupported("import"))?;
         let names = imports
             .global_fields()?
-            .iter()
+            .iter_unobserved()
             .filter_map(|(name, _)| name.as_str())
             .collect();
         validate(expr, &mut vec![names])?;
@@ -275,7 +275,7 @@ impl<'a> Eval<'a> {
         // are the only way to pass local bindings into the file.
         let names = imports
             .global_fields()?
-            .iter()
+            .iter_unobserved()
             .filter_map(|(name, _)| name.as_str())
             .collect();
         validate(expr, &mut vec![names])?;

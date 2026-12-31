@@ -865,6 +865,7 @@ fn every_way_to_see_whether_git_metadata_exists_is_recorded() {
         "yes ((builtins.intersectAttrs self { rev = 1; }) == { })",
         "yes ((builtins.intersectAttrs self (builtins.listToAttrs (builtins.genList (i: { name = if i == 0 then \"rev\" else toString i; value = i; }) 40))) == { })",
         "yes ((builtins.zipAttrsWith (n: v: 1) [ self ]) ? rev)",
+        "yes ((builtins.derivation (self.sourceInfo // { name = \"inner\"; system = \"x86_64-linux\"; builder = \"/bin/sh\"; outputs = [ \"narHash\" ]; })) ? rev)",
         "yes (self.sourceInfo == { })",
         "yes ({ } == self.sourceInfo)",
         "builtins.scopedImport ({ rev = \"none\"; } // self.sourceInfo) ./scoped.nix",
@@ -873,6 +874,80 @@ fn every_way_to_see_whether_git_metadata_exists_is_recorded() {
         for git in git_states() {
             assert!(metadata_read(expr, git.clone()).0, "{expr}: {git:?}");
         }
+    }
+}
+
+/// `narHash` is the only field that every tree has and that stays in `left`, so
+/// forcing each of its fields forces metadata only if there is a revision.
+#[test]
+fn the_first_commit_of_the_same_files_is_seen() {
+    let left = "removeAttrs self.sourceInfo [ \"outPath\" \"lastModified\" \"lastModifiedDate\" \"submodules\" ]";
+    let drv = "name = \"inner\"; system = \"x86_64-linux\"; builder = \"/bin/sh\";";
+    for (expr, differs) in [
+        ("builtins.toJSON left".to_owned(), true),
+        ("builtins.toJSON [ { a = left; } ]".to_owned(), true),
+        ("builtins.toXML left".to_owned(), true),
+        (
+            format!("(builtins.derivation (left // {{ {drv} }})).drvPath"),
+            true,
+        ),
+        (
+            format!(
+                "(builtins.derivation (left // {{ {drv} __structuredAttrs = true; }})).drvPath"
+            ),
+            true,
+        ),
+        (
+            format!(
+                "(builtins.derivation {{ {drv} __structuredAttrs = true; inherit left; }}).drvPath"
+            ),
+            true,
+        ),
+        ("yes (left == { inherit (left) narHash; })".to_owned(), true),
+        (
+            "builtins.concatStringsSep \",\" (map toString (builtins.attrValues left))".to_owned(),
+            true,
+        ),
+        // The result is the same, but every field was forced.
+        ("builtins.deepSeq left \"x\"".to_owned(), false),
+    ] {
+        let evaluate = |git: Option<LocalGitRevision>| {
+            let mut project = Project::new();
+            project.write(
+                "flake.nix",
+                &format!(
+                    r#"{{
+  outputs = {{ self }}: let
+    yes = b: if b then "yes" else "no";
+    left = {left};
+  in {{
+    packages.x86_64-linux.default = builtins.derivation {{
+      name = "probe";
+      system = "x86_64-linux";
+      builder = "/bin/sh";
+      args = [ ({expr}) ];
+    }};
+  }};
+}}
+"#
+                ),
+            );
+            project.git = git;
+            project.last_modified = Some(1_700_000_000);
+            let traced = traced(&project.snapshot(), SYSTEM, DEFAULT);
+            let reads = traced.reads();
+            assert!(reads.metadata, "{expr}: {reads:?}");
+            let drv = project.evaluate(DEFAULT, SYSTEM).closure.drv_path;
+            (project, drv)
+        };
+        let commit = LocalGitRevision::clean(REV, 1_700_000_000, Some(3)).unwrap();
+        let (mut project, before) = evaluate(None);
+        project.git = Some(commit.clone());
+        assert_eq!(project.miss(DEFAULT), Miss::Git, "{expr}");
+        let (mut project, after) = evaluate(Some(commit));
+        project.git = None;
+        assert_eq!(project.miss(DEFAULT), Miss::Git, "{expr}");
+        assert_eq!(before != after, differs, "{expr}");
     }
 }
 

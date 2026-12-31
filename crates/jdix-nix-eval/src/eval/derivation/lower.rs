@@ -294,7 +294,7 @@ impl<'a> Eval<'a> {
         let mut args = Vec::new();
         let mut context = Context::new();
         let mut outputs = BTreeSet::new();
-        for (key, id) in fields.iter() {
+        for (key, id) in self.observed(&fields)? {
             self.charge(256 + key.len().saturating_mul(8))?;
             let key = key.try_str()?;
             // Nix 2.36 consumes the enabled flag and stores builder args

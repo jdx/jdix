@@ -395,7 +395,7 @@ mod operations {
                 return Err(Error::Type("context attribute set"));
             };
             let mut roots = Vec::new();
-            for (path, id) in entries.iter() {
+            for (path, id) in self.observed(&entries)? {
                 self.charge(128 + path.len())?;
                 // Nix checks store validity even for a false path flag. The
                 // complete archives are our only verified objects, never

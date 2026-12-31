@@ -37,7 +37,7 @@ impl<'a> Eval<'a> {
         let url = self
             .lookup(&args, "url")?
             .ok_or_else(|| Error::Missing("url".into()))?;
-        for (name, _) in args.iter() {
+        for (name, _) in self.observed(&args)? {
             self.charge(64 + name.len())?;
             if name
                 .as_str()

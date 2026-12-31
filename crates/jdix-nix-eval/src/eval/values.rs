@@ -112,7 +112,7 @@ impl<'a> Eval<'a> {
                 }
                 ancestors.push(Head::Set(fields.clone()));
                 let mut result = BTreeMap::new();
-                for (name, id) in fields.iter() {
+                for (name, id) in self.observed(&fields)? {
                     self.charge(128 + name.len())?;
                     let name = name.try_str()?;
                     let value = self.force(*id, depth)?;

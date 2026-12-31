@@ -442,7 +442,8 @@ impl<'a> Eval<'a> {
         let entry = self.module(call.tree, &call.path)?;
         let module = self.force(entry, depth + 1)?;
         let outputs = self.select(module, "outputs", depth + 1)?;
-        let mut args = call.inputs.iter().cloned().collect::<Vec<_>>();
+        // The names come from the lock file.
+        let mut args = call.inputs.iter_unobserved().cloned().collect::<Vec<_>>();
         let at = args.partition_point(|(key, _)| key.as_bytes() < b"self".as_slice());
         if args.get(at).is_some_and(|(key, _)| key == "self") {
             return Err(Error::Duplicate("self".into()));
@@ -454,8 +455,8 @@ impl<'a> Eval<'a> {
         };
         self.charge(128 * fields.len())?;
         let outputs = self.push(Thunk::Done(Head::Set(fields.clone())));
-        let mut merged: BTreeMap<FieldName<'a>, Id> = fields.iter().cloned().collect();
-        merged.extend(call.overlay.iter().cloned());
+        let mut merged: BTreeMap<FieldName<'a>, Id> = self.observed(&fields)?.cloned().collect();
+        merged.extend(call.overlay.iter_unobserved().cloned()); // jdix made these names.
         merged.insert(FieldName::from("outputs"), outputs);
         Ok(Head::Set(Rc::new(merged.into_iter().collect())))
     }

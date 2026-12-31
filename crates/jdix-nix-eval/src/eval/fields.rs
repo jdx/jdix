@@ -60,7 +60,11 @@ impl<'a> Fields<'a> {
         self.len() == 0
     }
 
-    pub(super) fn iter(&self) -> impl Iterator<Item = &Pair<'a>> {
+    /// Every field, without a record that code learned which ones there are.
+    /// Evaluation uses `Eval::observed` or `Eval::all_certain` instead. Use
+    /// this only where the names don't reach a result, or where they are
+    /// recorded in another way, and say which at the call.
+    pub(super) fn iter_unobserved(&self) -> impl Iterator<Item = &Pair<'a>> {
         let (first, tail) = match self {
             Self::Flat(f) => (f.as_slice(), &[][..]),
             Self::Spans { parts, .. } => (&[][..], parts.as_ref()),
@@ -163,7 +167,7 @@ impl<'a> Eval<'a> {
         self.charge(most * size_of::<Part>())?;
         let mut parts = Vec::with_capacity(most);
         let mut start = 0;
-        for (i, (key, _)) in small.iter().enumerate() {
+        for (i, (key, _)) in small.iter_unobserved().enumerate() {
             let (index, found) = large.index_from(self, start, key)?;
             large.append(start..index, &mut parts);
             start = index;
@@ -182,7 +186,7 @@ impl<'a> Eval<'a> {
         if compact {
             self.charge(fields.len() * size_of::<Pair>())?;
             let mut result = Vec::with_capacity(fields.len());
-            result.extend(fields.iter().cloned());
+            result.extend(fields.iter_unobserved().cloned());
             return Ok(Rc::new(Fields::Flat(result)));
         }
         Ok(Rc::new(fields))
@@ -219,13 +223,16 @@ mod tests {
             // each of the eight incoming fields.
             let ranges = (1 + 2 * 8) * size_of::<Part>();
             assert_eq!(start - mid, mid - eval.budget + ranges);
-            assert!(result.iter().eq(contiguous.iter()));
-            let expected: std::collections::BTreeMap<_, _> =
-                left.iter().chain(right.iter()).cloned().collect();
+            assert!(result.iter_unobserved().eq(contiguous.iter_unobserved()));
+            let expected: std::collections::BTreeMap<_, _> = left
+                .iter_unobserved()
+                .chain(right.iter_unobserved())
+                .cloned()
+                .collect();
             let flat: Fields = expected.into_iter().collect();
             assert!(matches!(result.as_ref(), Fields::Spans { .. }));
             assert_eq!(result.len(), flat.len());
-            assert!(result.iter().eq(flat.iter()));
+            assert!(result.iter_unobserved().eq(flat.iter_unobserved()));
             for i in 0..8194 {
                 let key = format!("{i:05}");
                 let start = eval.budget;

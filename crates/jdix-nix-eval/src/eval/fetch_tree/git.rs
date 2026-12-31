@@ -172,7 +172,7 @@ impl<'a> Eval<'a> {
 
     fn git_request(&mut self, args: &Rc<Fields<'a>>, depth: usize) -> Result<Request> {
         let mut request = Request::default();
-        for (key, _) in args.iter() {
+        for (key, _) in self.observed(args)? {
             self.charge(64 + key.len())?;
             let Some(key) = key.as_str() else {
                 return Err(GIT);

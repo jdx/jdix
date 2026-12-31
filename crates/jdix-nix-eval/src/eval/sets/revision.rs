@@ -4,8 +4,14 @@
 //! it has some. A tree without a commit has neither. Forcing such a field is
 //! recorded by its own thunk (`Thunk::Observed`), but code also learns from
 //! whether one exists. Every operation on sets that shows this either finds
-//! the field by its name with `lookup`, or needs all the names. Both record
-//! it here, as the metadata of the tree.
+//! the field by its name with `lookup`, or goes through all of them. Both
+//! record it here, as the metadata of the tree. This holds even for one that
+//! forces every field, such as `toJSON`: the fields that are there may be
+//! only those that every tree has.
+//!
+//! `Fields` therefore has no plain iterator. `observed` goes through the
+//! fields and records it, and so does `all_certain`. `iter_unobserved` is for
+//! the few places that need no record, each of which says why.
 //!
 //! A set is known to have come from a traced tree by its `narHash`, which
 //! every tree has. An operation that keeps this thunk under its name leaves
@@ -13,7 +19,7 @@
 //! the metadata at once, since its result can still lack a field.
 
 use crate::Result;
-use crate::eval::{Eval, Fields, Id};
+use crate::eval::{Eval, FieldName, Fields, Id};
 
 const WITNESS: &str = "narHash";
 
@@ -40,6 +46,15 @@ impl<'a> Eval<'a> {
             return self.observe_names(fields);
         }
         Ok(())
+    }
+
+    /// All fields of a set, for code that learns which ones there are.
+    pub(in crate::eval) fn observed<'f>(
+        &mut self,
+        fields: &'f Fields<'a>,
+    ) -> Result<impl Iterator<Item = &'f (FieldName<'a>, Id)> + use<'a, 'f>> {
+        self.observe_names(fields)?;
+        Ok(fields.iter_unobserved())
     }
 
     /// Record that code learned the names or the number of a set's fields,

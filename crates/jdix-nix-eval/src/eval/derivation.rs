@@ -24,7 +24,7 @@ impl<'a> Eval<'a> {
             Rc::from([self.push(Thunk::Done(Head::String("out".into())))])
         };
         let mut fields = BTreeMap::new();
-        for (name, id) in attrs.iter() {
+        for (name, id) in self.observed(&attrs)? {
             self.charge_insert(name, fields.len())?;
             fields.insert(name.clone(), *id);
         }
@@ -87,7 +87,8 @@ impl<'a> Eval<'a> {
     ) -> Result<Head<'a>> {
         self.charge(64 * fields.len())?;
         let mut result = Vec::with_capacity(fields.len());
-        for (key, id) in fields.iter() {
+        // Recorded when `derivation_metadata` made this set.
+        for (key, id) in fields.iter_unobserved() {
             self.charge(key.len())?;
             result.push((
                 key.clone(),

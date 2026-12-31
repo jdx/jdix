@@ -128,7 +128,7 @@ impl<'a> Eval<'a> {
                     return Err(Error::Unsupported("derivation in toXML"));
                 }
                 xml.open("attrs")?;
-                for (name, item) in fields.iter() {
+                for (name, item) in self.observed(&fields)? {
                     self.charge(256 + 8 * xml.indent)?;
                     self.charge(name.len().saturating_mul(16))?;
                     let name = name.try_str()?;
