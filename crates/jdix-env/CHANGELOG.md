@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.14.0](https://github.com/jdx/jdix/compare/jdix-env-v1.13.0...jdix-env-v1.14.0) - 2026-12-31
+
+### Other
+
+- delete the temporary folders of the tests ([#1323](https://github.com/jdx/jdix/pull/1323))
+
 ## [1.10.0](https://github.com/jdx/jdix/compare/jdix-env-v1.9.0...jdix-env-v1.10.0) - 2026-12-29
 
 ### Added

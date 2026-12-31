@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.14.0](https://github.com/jdx/jdix/compare/jdix-relocate-v1.13.0...jdix-relocate-v1.14.0) - 2026-12-31
+
+### Added
+
+- *(relocate)* install programs that wrap-buddy patched ([#1315](https://github.com/jdx/jdix/pull/1315))
+
+### Other
+
+- delete the temporary folders of the tests ([#1323](https://github.com/jdx/jdix/pull/1323))
+
 ## [1.13.0](https://github.com/jdx/jdix/compare/jdix-relocate-v1.12.0...jdix-relocate-v1.13.0) - 2026-12-31
 
 ### Added

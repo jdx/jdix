@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.14.0](https://github.com/jdx/jdix/compare/jdix-index-v1.13.0...jdix-index-v1.14.0) - 2026-12-31
+
+### Fixed
+
+- *(index)* fetch a damaged saved index file again ([#1318](https://github.com/jdx/jdix/pull/1318))
+
 ## [1.0.0](https://github.com/jdx/jdix/compare/jdix-index-v0.0.4...jdix-index-v1.0.0) - 2026-12-20
 
 ### Fixed

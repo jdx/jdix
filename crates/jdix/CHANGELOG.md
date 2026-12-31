@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.14.0](https://github.com/jdx/jdix/compare/jdix-v1.13.0...jdix-v1.14.0) - 2026-12-31
+
+### Added
+
+- *(nix-build)* allow 6 GiB of flake inputs in files and keep disk space free ([#1314](https://github.com/jdx/jdix/pull/1314))
+
+### Other
+
+- delete the temporary folders of the tests ([#1323](https://github.com/jdx/jdix/pull/1323))
+
 ## [1.13.0](https://github.com/jdx/jdix/compare/jdix-v1.12.0...jdix-v1.13.0) - 2026-12-31
 
 ### Fixed

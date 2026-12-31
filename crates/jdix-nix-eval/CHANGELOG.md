@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.14.0](https://github.com/jdx/jdix/compare/jdix-nix-eval-v1.13.0...jdix-nix-eval-v1.14.0) - 2026-12-31
+
+### Fixed
+
+- *(nix-eval)* accept a null outputHashAlgo ([#1319](https://github.com/jdx/jdix/pull/1319))
+
 ## [1.13.0](https://github.com/jdx/jdix/compare/jdix-nix-eval-v1.12.0...jdix-nix-eval-v1.13.0) - 2026-12-31
 
 ### Added
