@@ -9,7 +9,7 @@ description = "Terminal prompts and progress output shared by the jdix and mise-
 # Only the command-line crates depend on this one. Library crates stay free
 # of terminal dependencies.
 [dependencies]
-clx = "3"
+clx = "4"
 console = "0.16"
 demand = "2.4"
 mise-agent-env = "2026.12"
