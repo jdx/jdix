@@ -5,6 +5,7 @@ use history::History;
 use jdix_core::FileLock;
 use std::fmt;
 use std::fs::{self, File};
+use std::io::ErrorKind::{PermissionDenied, ReadOnlyFilesystem};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
@@ -42,6 +43,11 @@ fn regular(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// `error` with the file that it is about.
+fn at(path: &Path) -> impl FnOnce(io::Error) -> io::Error {
+    move |error| io::Error::new(error.kind(), format!("{}: {error}", path.display()))
+}
+
 impl Cache {
     pub(super) fn new(path: PathBuf) -> Self {
         Self(path)
@@ -68,8 +74,14 @@ impl Cache {
         }
         let path = self.0.join("lock");
         regular(&path)?;
-        let lock = File::options().read(true).write(true).open(path)?;
-        Ok(FileLock::exclusive(lock)?)
+        // The lock doesn't need write access, so a saved index that can only be read works.
+        let lock = match File::options().read(true).write(true).open(&path) {
+            Err(error) if matches!(error.kind(), PermissionDenied | ReadOnlyFilesystem) => {
+                File::open(&path)
+            }
+            lock => lock,
+        };
+        Ok((lock.and_then(FileLock::exclusive)).map_err(at(&path))?)
     }
 
     pub(super) fn checkpoint(&self) -> Result<Checkpoint> {
@@ -119,7 +131,7 @@ impl Cache {
             Err(e) => return Err(e.into()),
         }
         let mut bytes = Vec::new();
-        File::open(&path)?
+        (File::open(&path).map_err(at(&path))?)
             .take(limit as u64 + 1)
             .read_to_end(&mut bytes)?;
         Ok(Some(Object {
@@ -168,16 +180,23 @@ impl Cache {
     }
 
     pub(super) fn sync(&self) -> Result<()> {
-        File::open(&self.0)?.sync_all()?;
+        let sync = |path: &Path| {
+            let folder = File::open(path);
+            folder.and_then(|f| f.sync_all()).map_err(at(path))
+        };
+        sync(&self.0)?;
         // Initialization may have exposed the namespace before syncing
         // its parent. Confirm that entry on retries as well.
-        File::open(self.0.parent().unwrap())?.sync_all()?;
-        Ok(())
+        Ok(sync(self.0.parent().unwrap())?)
     }
 
     // Only the serialized writer uses this temporary name. Discard an
     // interrupted write, never the previous committed checkpoint.
     fn replace(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
+        self.write(path, bytes).map_err(at(path))
+    }
+
+    fn write(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
         let temp = self.0.join("pending");
         match fs::remove_file(&temp) {
             Ok(()) => (),

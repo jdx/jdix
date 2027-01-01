@@ -2,7 +2,7 @@
 //! every accepted bucket and shard.
 //! Saturation can suppress an offline miss, never authorize a false one.
 //! Read and publish only under the cache lock or during private initialization.
-use super::{Cache, Checkpoint, Error, Result, bounded, regular};
+use super::{Cache, Checkpoint, Error, Result, at, bounded, regular};
 use crate::digest;
 use std::fs::{self, File};
 use std::io;
@@ -139,7 +139,8 @@ impl Cache {
 
     fn finish(&self) -> Result<()> {
         self.sync()?;
-        fs::rename(self.0.join(STAGED), self.0.join(HISTORY))?;
+        let path = self.0.join(HISTORY);
+        fs::rename(self.0.join(STAGED), &path).map_err(at(&path))?;
         self.sync()
     }
 }

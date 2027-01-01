@@ -239,3 +239,57 @@ fn clients_can_repair_the_same_file_at_the_same_time() {
         assert_eq!(files(&state), good);
     }
 }
+
+#[test]
+fn an_index_that_can_only_be_read_works_until_it_has_to_change() {
+    use std::os::unix::fs::PermissionsExt;
+
+    // TempDir needs write access to unlink the files even if an assertion panics.
+    struct Restore<'a>(&'a std::path::Path);
+    impl Drop for Restore<'_> {
+        fn drop(&mut self) {
+            let _ = fs::set_permissions(self.0, fs::Permissions::from_mode(0o700));
+        }
+    }
+
+    let feed = feed(2, "edge");
+    let (_dir, client, state) = prepared(&feed);
+    let _restore = Restore(&state);
+    let (file, _) = objects(&feed, &state).remove(0);
+    let paths: Vec<_> = files(&state).into_keys().chain([state.clone()]).collect();
+    let writable = |yes: bool| {
+        for path in &paths {
+            let mut mode = fs::metadata(path).unwrap().permissions();
+            mode.set_mode(if yes { 0o700 } else { 0o500 });
+            fs::set_permissions(path, mode).unwrap();
+        }
+    };
+    writable(false);
+    // Root can write anyway.
+    if fs::write(state.join("probe"), "").is_ok() {
+        return;
+    }
+    let refresh = || client.refresh("demo", SYSTEM, NOW, |path| feed.fetch(path));
+    assert_demo(&client.cached("demo", SYSTEM, NOW).unwrap(), "edge");
+    assert_demo(&refresh().unwrap(), "edge");
+
+    writable(true);
+    fs::write(&file, b"damaged").unwrap();
+    writable(false);
+    let error = refresh().err().unwrap();
+    writable(true);
+    assert!(matches!(&error, ClientError::Io(e) if e.kind() == io::ErrorKind::PermissionDenied));
+    assert!(
+        error.to_string().contains(file.to_str().unwrap()),
+        "{error}"
+    );
+
+    // An interrupted write has to be finished first.
+    let history = state.join("history");
+    fs::rename(&history, state.join("history.next")).unwrap();
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o500)).unwrap();
+    let error = client.cached("demo", SYSTEM, NOW).err().unwrap();
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+    let named = format!("{}: ", history.display());
+    assert!(error.to_string().contains(&named), "{error}");
+}
