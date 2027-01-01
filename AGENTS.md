@@ -80,8 +80,10 @@ Run mise run advisories when changing dependencies or deny.toml.
 Use mise run ci for the combined checks. Use usage-rs for the internal CLI in
 crates/mise-pkg-cli and update mise-pkg.usage.kdl with mise run render. Keep CLI
 dependencies out of the library.
-Keep action SHAs pinned and regenerate .github/workflows/actions.lock with
-gh-actions-lock --no-narrow after changes to action references.
+Keep action SHAs pinned in `.github/workflows/actions.lock` and regenerate it
+with `gh-actions-lock --no-narrow` after changes to action references.
+Reusable workflows from `jdx/workflows` follow `@v1` so shared fixes reach
+the callers without a separate update.
 CI runs on Buildkite from .buildkite/pipeline.yml. Each step runs one mise task
 through .buildkite/run.sh, so add checks to the mise tasks rather than the
 pipeline. The pipeline's UI steps upload that file and report the build as the
