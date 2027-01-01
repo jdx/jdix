@@ -10,8 +10,8 @@
 #
 # If a run stops halfway, repeat its failed jobs: what is out already isn't
 # published twice. To change a release that isn't out, merge the fix into main,
-# wait for `final` there, reject the run if it still waits, and run
-# start-release.yml with `replace`. Once the tag exists, a run only merges the
+# wait for `final` there, stop the old run (cancel it, or reject it if it waits
+# for the confirmation), and run start-release.yml with `replace`. Once the tag exists, a run only merges the
 # release back, so a conflict with main can be resolved on the release branch,
 # followed by a new run.
 name: Release jdix

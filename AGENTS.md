@@ -110,9 +110,10 @@ integration lead. No releases from subsystem branches.
 - Never tag, publish or change the workspace version by hand, and don't edit
   CHANGELOG.md. The release does that.
 - To change a release that isn't out, merge the fix into main and wait until final has
-  passed there, because a release never starts from an untested commit. If the old run
-  still waits for the confirmation, have the maintainer reject it on the release site, or
-  the new one waits behind it. Then run start-release.yml with replace.
+  passed there, because a release never starts from an untested commit. Then stop
+  the old run, or the new one waits behind it: cancel it if it is still building, or have
+  the maintainer reject it on the release site if it waits for the confirmation. After
+  that, run start-release.yml with replace.
 - If a job failed for another reason, repeat the failed jobs of the run.
 - If a published release conflicts with main, merge main into its branch, resolve the
   conflict, push, and run release-plz.yml for the branch again. Once the tag exists, it
