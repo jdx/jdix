@@ -240,8 +240,31 @@ class JournalTests(unittest.TestCase):
         unfinished = "main's Buildkite final check has not finished"
         self.assertEqual(self.build_states(None), (unfinished, 900))
         self.assertEqual(self.build_states("missing"), (unfinished, 900))
-        advanced = "main advanced; run the workflow again"
-        self.assertEqual(self.build_states(None, "success", head="new"), (advanced, 30))
+        with patch.dict(os.environ, clear=True):
+            message, elapsed = self.build_states(None, "success", head="new")
+        self.assertEqual(elapsed, 30)
+        self.assertIn("current main", message)
+        self.assertNotIn("nix-index.yml", message)
+
+    def test_stale_index_reports_only_the_failed_job_in_log_and_summary(self):
+        for job, inputs in (
+            ("publish", "publish=true, propose=false"),
+            ("propose", "publish=false, propose=true"),
+            ("stage", "publish=false, propose=false"),
+        ):
+            with self.subTest(job=job), TemporaryDirectory() as tmp:
+                summary = Path(tmp) / "summary"
+                summary.write_text("Earlier results\n")
+                with patch.dict(os.environ, NIX_INDEX_RECOVERY=job, GITHUB_STEP_SUMMARY=str(summary)):
+                    message, elapsed = self.build_states(None, "success", head="new")
+                self.assertEqual(elapsed, 30)
+                self.assertIn("main advanced", message)
+                self.assertIn("Do not rerun", message)
+                self.assertIn("current main", message)
+                self.assertIn("https://github.com/jdx/jdix/actions/workflows/nix-index.yml", message)
+                self.assertIn(inputs, message)
+                self.assertIn("Earlier results\n", summary.read_text())
+                self.assertIn(message, summary.read_text())
 
 
 class CaptureTests(unittest.TestCase):

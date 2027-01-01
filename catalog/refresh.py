@@ -249,6 +249,25 @@ def check_unmoved():
                 raise RuntimeError(f"main changed {name}; dispatch the list again")
 
 
+def stale_main_error():
+    message = (
+        "main advanced. Do not rerun this attempt because it uses the same stale commit. "
+        "Dispatch a new run on current main."
+    )
+    inputs = {
+        "publish": "publish=true, propose=false",
+        "propose": "publish=false, propose=true",
+        "stage": "publish=false, propose=false",
+    }.get(os.environ.get("NIX_INDEX_RECOVERY"))
+    if inputs:
+        workflow = "https://github.com/jdx/jdix/actions/workflows/nix-index.yml"
+        message += f" Open {workflow} and select Run workflow with {inputs} for this job."
+        if summary := os.environ.get("GITHUB_STEP_SUMMARY"):
+            with open(summary, "a") as file:
+                file.write(f"\n### Nix index stopped\n\n{message}\n")
+    return RuntimeError(message)
+
+
 def check_build(wait=0, listed=False):
     # Deployment must follow a successful Buildkite run on this exact main commit.
     # Allow up to `wait` seconds for an unfinished build. A failed one stops at once.
@@ -258,7 +277,7 @@ def check_build(wait=0, listed=False):
         if listed:
             check_unmoved()
         elif github("git/ref/heads/main")["object"]["sha"] != sha:
-            raise RuntimeError("main advanced; run the workflow again")
+            raise stale_main_error()
         checks = github(f"commits/{sha}/check-runs?check_name=final&filter=latest")
         conclusions = [
             r["conclusion"]

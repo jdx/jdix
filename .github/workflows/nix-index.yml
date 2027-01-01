@@ -27,6 +27,8 @@ jobs:
     runs-on: ubuntu-latest
     # Up to 15 of these minutes can go to waiting for main's Buildkite build.
     timeout-minutes: 30
+    env:
+      NIX_INDEX_RECOVERY: ${{ (inputs.propose || (github.event_name == 'schedule' && vars.NIX_INDEX_ENABLED == 'true')) && 'propose' || 'stage' }}
     # Serializes proposal opening with nix-propose.yml. The publish job is
     # not in this group, so a proposal never displaces a pending publish.
     concurrency:
@@ -251,6 +253,8 @@ jobs:
     runs-on: ubuntu-latest
     # Up to 15 of these minutes can go to waiting for main's Buildkite build.
     timeout-minutes: 35
+    env:
+      NIX_INDEX_RECOVERY: publish
     environment: nix-index
     permissions:
       checks: read
