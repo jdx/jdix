@@ -243,8 +243,18 @@ fn clients_can_repair_the_same_file_at_the_same_time() {
 #[test]
 fn an_index_that_can_only_be_read_works_until_it_has_to_change() {
     use std::os::unix::fs::PermissionsExt;
+
+    // TempDir needs write access to unlink the files even if an assertion panics.
+    struct Restore<'a>(&'a std::path::Path);
+    impl Drop for Restore<'_> {
+        fn drop(&mut self) {
+            let _ = fs::set_permissions(self.0, fs::Permissions::from_mode(0o700));
+        }
+    }
+
     let feed = feed(2, "edge");
     let (_dir, client, state) = prepared(&feed);
+    let _restore = Restore(&state);
     let (file, _) = objects(&feed, &state).remove(0);
     let paths: Vec<_> = files(&state).into_keys().chain([state.clone()]).collect();
     let writable = |yes: bool| {
