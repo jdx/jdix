@@ -4,7 +4,7 @@ name: linux-tests
 # Once a day, this runs our Rust tests on x86-64 and ARM, and the command-line
 # tests also against both kinds of ARM file. The files come from the same build
 # steps as in release.yml, but they aren't the published ones, which are built
-# from the release's tag. Nothing waits for this: read the result before a
+# from the release's commit. Nothing waits for this: read the result before a
 # release.
 on:
   schedule:

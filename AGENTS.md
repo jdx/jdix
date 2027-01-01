@@ -69,7 +69,7 @@ Keep changes focused and testable. No external PRs.
   builds on the host, so review macOS-only API, the CLI, file formats and behavior by
   hand.
 - Don't use ! or a BREAKING CHANGE footer in a commit or PR title for a 1.x change.
-  release-plz would propose 2.0.0. Only the maintainer decides to start a major release.
+  The next release would become 2.0.0. Only the maintainer decides to start a major release.
 
 ## Development
 
@@ -79,7 +79,7 @@ bans licenses sources. Clippy and cargo-deny warnings fail CI.
 Run mise run advisories when changing dependencies or deny.toml.
 Use mise run ci for the combined checks. Use usage-rs for the internal CLI in
 crates/mise-pkg-cli and update mise-pkg.usage.kdl with mise run render. Keep CLI
-dependencies out of the library. Use Communiqué for GitHub release notes.
+dependencies out of the library.
 Keep action SHAs pinned and regenerate .github/workflows/actions.lock with
 gh-actions-lock --no-narrow after changes to action references.
 CI runs on Buildkite from .buildkite/pipeline.yml. Each step runs one mise task
@@ -91,6 +91,41 @@ Use separate codex/ branches and ready-for-review PRs against main. Monitor each
 through successful checks and address actionable review feedback. Follow jdx's
 AI disclosure rules for GitHub content. Coordinate Cargo.lock conflicts through the
 integration lead. No releases from subsystem branches.
+
+## Releases
+
+- start-release.yml takes the newest commit on main that passed final, sets the version
+  there and pushes it as release/<version> with a pull request. It runs every day, and
+  starts a release once the last one is about a week old and a fix or feat commit has
+  landed. By hand it starts one at any time. communique.toml has the rules.
+- It then starts release-plz.yml for that branch. That one waits for final on the
+  release commit, tests it on macOS 15, compiles the crates, writes the notes with
+  Communiqué, lets Claude look for malware and builds the files. Then it waits until the
+  maintainer confirms the commit on the release site. Only after that it signs and
+  publishes, and merges the branch back into main with a merge commit.
+- Later merges into main don't change the release. They go into the next one.
+- Never merge, squash, rebase or push to a release pull request by hand, except for the
+  conflict below. A squash would take the tag out of main's history, and the next
+  release could not start.
+- Never tag, publish or change the workspace version by hand, and don't edit
+  CHANGELOG.md. The release does that.
+- To change a release that isn't out, merge the fix into main and wait until final has
+  passed there, because a release never starts from an untested commit. Then stop
+  the old run, or the new one waits behind it: cancel it if it is still building, or have
+  the maintainer reject it on the release site if it waits for the confirmation. After
+  that, run start-release.yml with replace.
+- If a job failed for another reason, repeat the failed jobs of the run.
+- If a published release conflicts with main, merge main into its branch, resolve the
+  conflict, push, and run release-plz.yml for the branch again. Once the tag exists, it
+  only merges back.
+- A crate or a dependency between our crates that main got while a release was open still
+  has the old version after the merge back. If main fails for that, set the version and
+  update both lockfiles in a pull request.
+- Don't rename release-plz.yml or release.yml. crates.io only accepts crates from the
+  first, which no longer uses release-plz, and installers such as mise only accept files
+  signed by the second on main.
+- No job with the environment release, a token to publish or the permission id-token may
+  compile anything or run a build script.
 
 When you reply to someone about a fix for a problem they reported, end the reply with
 this text, above any AI disclosure: "If this works for you, a 👍 is all we need. No

@@ -15,7 +15,6 @@ cargo-deny = { version = "latest", lazy = true }
 "github:obi1kenobi/cargo-semver-checks" = { version = "latest", lazy = true, lazy_bins = ["cargo-semver-checks"] }
 # Built from crates.io: the GitHub releases have no arm64 builds.
 "cargo:cargo-fuzz" = { version = "0.13.2", lazy = true, lazy_bins = ["cargo-fuzz"] }
-communique = { version = "latest", minimum_release_age = "0s" }
 hk = { version = "latest", minimum_release_age = "0s" }
 arbitre = { version = "latest", minimum_release_age = "0s" }
 # Relocks .github/workflows/actions.lock when the actions group below runs. Not
@@ -205,7 +204,7 @@ run = [
   "sc=$(mise which shellcheck) && arbitre --shellcheck \"$sc\"",
   # Catch release packaging failures on PRs rather than mid-release. Local
   # runs may have uncommitted changes; the release itself stays strict.
-  # Skip the build: until release-plz raises the versions, Cargo builds each
+  # Skip the build: until a release raises the versions, Cargo builds each
   # crate against the already published members of the same version, so any
   # PR using new API from another member would fail.
   "bash scripts/package-publishable.sh --allow-dirty --no-verify",

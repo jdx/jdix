@@ -1,327 +1,177 @@
+# Tests the commit of a release branch, publishes it once the maintainer has
+# confirmed it on the release site, and merges it back into main.
+# start-release.yml makes the branch and starts this. release.yml makes the files.
+#
+# This runs on main, not on the release branch: mise's registry accepts only what
+# a workflow on main has signed.
+#
+# This doesn't use release-plz. The file keeps its name because crates.io only
+# lets this workflow file publish the crates.
+#
+# If a run stops halfway, repeat its failed jobs: what is out already isn't
+# published twice. To change a release that isn't out, merge the fix into main,
+# wait for `final` there, stop the old run (cancel it, or reject it if it waits
+# for the confirmation), and run start-release.yml with `replace`. Once the tag exists, a run only merges the
+# release back, so a conflict with main can be resolved on the release branch,
+# followed by a new run.
 name: Release jdix
 
 on:
-  push:
-    branches: [main]
   workflow_dispatch:
     inputs:
-      release_pr:
-        description: Prepare a release PR. Leave unchecked to verify crates.io authentication.
+      branch:
+        description: Release branch, such as release/1.14.0
         required: true
-        type: boolean
-        default: false
-      retry_sha:
-        description: Retry publishing a merged release PR by full main commit SHA.
         type: string
-        required: false
 
 permissions: {}
 
+# A run that waits for its confirmation holds this. Reject it there to let a
+# newer one through.
 concurrency:
-  group: release-plz
+  group: publish-release
   cancel-in-progress: false
   queue: max
 
-jobs:
-  verify:
-    if: >-
-      github.repository == 'jdx/jdix' && github.ref == 'refs/heads/main' &&
-      github.event_name == 'workflow_dispatch' && !inputs.release_pr && !inputs.retry_sha
-    runs-on: ubuntu-latest
-    environment: crates-io
-    timeout-minutes: 15
-    permissions:
-      contents: read
-      id-token: write
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      # Main's versions match the published crates until a release PR raises
-      # them, and Cargo would build against those. The release job builds.
-      - run: bash scripts/package-publishable.sh --no-verify
-      - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+env:
+  CARGO_TERM_COLOR: always
+  RELEASE_SITE: https://releases.jdx.dev
 
-  # Closed PR events can deploy from refs/pull/*/merge. Keep the crates-io
-  # environment restricted to main and identify the merged PR on its push.
-  select:
-    if: >-
-      github.repository == 'jdx/jdix' && github.ref == 'refs/heads/main' &&
-      (github.event_name == 'push' || inputs.release_pr || inputs.retry_sha)
+jobs:
+  # Tells the release site which commit this run publishes. All later jobs use it.
+  plan:
+    if: github.repository == 'jdx/jdix' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
       contents: read
-      pull-requests: read
+      id-token: write # signs in to the release site
     outputs:
-      commit: ${{ steps.select.outputs.commit }}
+      tag: ${{ steps.release.outputs.tag }}
+      commit: ${{ steps.release.outputs.commit }}
+      publish: ${{ steps.release.outputs.publish }}
     steps:
-      - id: select
-        env:
-          GH_TOKEN: ${{ github.token }}
-          PREPARE: ${{ inputs.release_pr }}
-          RETRY: ${{ inputs.retry_sha }}
-        run: |
-          set -euo pipefail
-          if [[ "$PREPARE" == true ]]; then
-            [[ -z "$RETRY" ]] || { echo "::error::Choose either preparation or retry"; exit 1; }
-            exit 0
-          fi
-          sha=${RETRY:-$GITHUB_SHA}
-          [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::Expected a full commit SHA"; exit 1; }
-          repo="repos/$GITHUB_REPOSITORY"
-          if [[ -n "$RETRY" ]]; then
-            base=$(gh api "$repo/compare/$sha...$GITHUB_SHA" --jq .merge_base_commit.sha)
-            [[ "$base" == "$sha" ]] || { echo "::error::Commit is outside main"; exit 1; }
-          fi
-          # GitHub can index a squash merge after delivering the push. Wait
-          # for a matching merged PR before deciding which job may run.
-          for delay in 0 3 6 12 24 48; do
-            sleep "$delay"
-            pulls=$(gh api --paginate --slurp "$repo/commits/$sha/pulls")
-            source=$(jq -r --arg repo "$GITHUB_REPOSITORY" --arg sha "$sha" '
-              first(.[][] | select(.merged_at != null and .merge_commit_sha == $sha and
-                .base.ref == "main" and .base.repo.full_name == $repo) |
-                if .head.repo.full_name == $repo and (.head.ref | startswith("release-plz-"))
-                then "release" else "ordinary" end) // empty
-            ' <<<"$pulls")
-            if [[ "$source" == release ]]; then
-              echo "commit=$sha" >> "$GITHUB_OUTPUT"
-              exit 0
-            elif [[ "$source" == ordinary ]]; then
-              [[ -z "$RETRY" ]] && exit 0
-              break
-            fi
-          done
-          # A direct push has no PR. It cannot have bumped the workspace
-          # version if the root manifest is unchanged from the first parent.
-          if [[ -z "$RETRY" ]]; then
-            before=$(gh api "$repo/contents/Cargo.toml?ref=$sha~1" --jq .sha)
-            after=$(gh api "$repo/contents/Cargo.toml?ref=$sha" --jq .sha)
-            [[ -n "$before" && "$before" == "$after" ]] && exit 0
-          fi
-          echo "::error::Could not confirm a matching merge. Rerun after GitHub indexes it, or dispatch release_pr for a direct manifest change."
-          exit 1
+      - uses: jdx/communique/release-commit@f15a0595252d3ef3b58cf1c48d82680421cc0917 # v1.19.0
+        id: release
+        with:
+          branch: ${{ inputs.branch }}
+          site: ${{ env.RELEASE_SITE }}
 
-  release-pr:
-    needs: select
-    if: needs.select.outputs.commit == ''
+  # Buildkite builds the release commit itself, not its merge with main.
+  checks:
+    name: Wait for Buildkite
+    needs: plan
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 100
     permissions:
+      checks: read
       contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          # Queued pushes and reruns must refresh the PR from current main.
-          ref: refs/heads/main
-          fetch-depth: 0
           persist-credentials: false
-      - uses: release-plz/action@9e6a522cd311cdbedafbbb111a9aa82d2f97f90b # v0.5.149
-        with:
-          command: release-pr
-          version: 0.5.0
+      - run: bash scripts/wait-for-final.sh "$COMMIT"
         env:
-          GITHUB_TOKEN: ${{ secrets.RELEASE_PLZ_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+          COMMIT: ${{ needs.plan.outputs.commit }}
 
-  release:
-    needs: select
-    if: needs.select.outputs.commit != '' && vars.RELEASE_PLZ_RELEASE == 'true'
+  macos-15:
+    name: macOS 15
+    needs: plan
+    if: needs.plan.outputs.publish == 'true'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/macos-15.yml
+    with:
+      ref: ${{ needs.plan.outputs.commit }}
+
+  # Compiles the crates as crates.io will get them. Build scripts of dependencies
+  # run here, so this job has no token to publish or sign with.
+  crates:
+    name: Crates
+    needs: plan
+    if: needs.plan.outputs.publish == 'true'
     runs-on: ubuntu-latest
-    environment: crates-io
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    outputs:
+      sums: ${{ steps.crates.outputs.sums }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.plan.outputs.commit }}
+          persist-credentials: false
+      # jdix-lib is at the top, so without names cargo would pack only that one.
+      - name: List the crates
+        id: list
+        run: |
+          set -o pipefail
+          crates=$(cargo metadata --locked --no-deps --format-version 1 |
+            jq -er '[.packages[] | select(.publish != []) | .name] | join(" ") | select(. != "")')
+          echo "crates=$crates" | tee -a "$GITHUB_OUTPUT"
+      - uses: jdx/communique/release-crates@f15a0595252d3ef3b58cf1c48d82680421cc0917 # v1.19.0
+        id: crates
+        with:
+          commit: ${{ needs.plan.outputs.commit }}
+          packages: ${{ steps.list.outputs.crates }}
+
+  # Its own job, so that repeating a failed publish doesn't pay for new notes.
+  notes:
+    name: Release notes
+    needs: [plan, checks, macos-15]
+    if: needs.plan.outputs.publish == 'true'
+    runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
-      contents: write
-      id-token: write
-      pull-requests: read
-    outputs:
-      commit: ${{ needs.select.outputs.commit }}
-      tag: ${{ steps.root.outputs.tag }}
-      prerelease: ${{ steps.root.outputs.prerelease }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ needs.select.outputs.commit }}
-          fetch-depth: 0
-          persist-credentials: false
-      # The release PR's checks ran the tests.
-      # Use the packaging check from this workflow's commit, so a retry of an
-      # older release commit gets the current check. Write it to a file first:
-      # a failed `git show` must fail the step, not run an empty script.
-      - run: |
-          git show "$GITHUB_SHA:scripts/package-publishable.sh" > "$RUNNER_TEMP/package-publishable.sh"
-          bash "$RUNNER_TEMP/package-publishable.sh"
-      # release-plz orders runtime dependencies, but Cargo also resolves the
-      # versioned dev-dependency on store when packaging jdix-nix-build.
-      # jdix-store itself depends on jdix-core, so include both here.
-      # Use the same release logic for retries and leave tagging to the root.
-      - name: Select the store crate before its test consumers
-        run: |
-          cat > "$RUNNER_TEMP/store-first.toml" <<'TOML'
-          [workspace]
-          release = false
-          release_always = false
-          git_tag_enable = false
-          git_release_enable = false
-
-          [[package]]
-          name = "jdix-core"
-          release = true
-
-          [[package]]
-          name = "jdix-store"
-          release = true
-          TOML
-      - name: Publish jdix-core and jdix-store
-        uses: release-plz/action@9e6a522cd311cdbedafbbb111a9aa82d2f97f90b # v0.5.149
-        with:
-          command: release
-          config: ${{ runner.temp }}/store-first.toml
-          version: 0.5.0
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-      - uses: release-plz/action@9e6a522cd311cdbedafbbb111a9aa82d2f97f90b # v0.5.149
-        id: publish
-        with:
-          command: release
-          version: 0.5.0
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-      - name: Select the workspace release
-        id: root
-        env:
-          RELEASES: ${{ steps.publish.outputs.releases }}
-        run: |
-          set -euo pipefail
-          expected=$(cargo metadata --locked --no-deps --format-version 1 |
-            jq -er '.packages[] | select(.name == "jdix-lib") | "v" + .version')
-          tag=$(jq -r '.[] | select(.package_name == "jdix-lib") | .tag // empty' <<<"$RELEASES")
-          if [[ -z "$tag" ]]; then
-            # On a rerun release-plz skips crates it already published. The full
-            # checkout includes the earlier tag. Never use a different commit.
-            tag=$(git tag --points-at HEAD --list "$expected")
-            [[ -n "$tag" ]] || exit 0
-          fi
-          [[ "$tag" == "$expected" ]]
-          echo "tag=$tag" >> "$GITHUB_OUTPUT"
-          # A dash in build metadata alone does not indicate a prerelease.
-          if [[ "${tag%%+*}" == *-* ]]; then
-            echo "prerelease=true" >> "$GITHUB_OUTPUT"
-          fi
-
-  enhance-release:
-    name: Enhance release notes
-    needs: release
-    if: needs.release.outputs.tag != ''
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    continue-on-error: true
-    outputs:
-      body: ${{ steps.notes.outputs.body }}
-      title: ${{ steps.notes.outputs.title }}
-    permissions:
       contents: read
-      id-token: write # signs in to Claude
+      id-token: write # signs in to Claude and to the release site
+      issues: read
       pull-requests: read
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: jdx/communique/release-notes@f15a0595252d3ef3b58cf1c48d82680421cc0917 # v1.19.0
         with:
-          ref: ${{ needs.release.outputs.commit }}
-          fetch-depth: 0
-          persist-credentials: false
-      - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
-        with:
-          min_version: 2026.12.23
-          install_args: communique
-          cache: false
+          tag: ${{ needs.plan.outputs.tag }}
+          commit: ${{ needs.plan.outputs.commit }}
+          site: ${{ env.RELEASE_SITE }}
         env:
-          MISE_LOCKED: "1"
-      - name: Prepare release notes with Communiqué
-        id: notes
-        env:
-          TAG: ${{ needs.release.outputs.tag }}
-          GITHUB_TOKEN: ${{ github.token }}
-          # The rule only accepts this workflow on main.
+          # The rule only accepts this workflow file on main.
           ANTHROPIC_FEDERATION_RULE_ID: ${{ vars.ANTHROPIC_FEDERATION_RULE_ID }}
           ANTHROPIC_ORGANIZATION_ID: ${{ vars.ANTHROPIC_ORGANIZATION_ID }}
-        run: |
-          if [[ -z "$ANTHROPIC_FEDERATION_RULE_ID" ]]; then
-            echo "::warning::Keeping release-plz notes because ANTHROPIC_FEDERATION_RULE_ID is unavailable"
-            exit 0
-          fi
-          report="$RUNNER_TEMP/communique-coverage.md"
-          trap 'if [[ -f "$report" ]]; then cat "$report" >> "$GITHUB_STEP_SUMMARY"; fi' EXIT
-          set -euo pipefail
-          draft="$RUNNER_TEMP/notes.json"
-          communique generate "$TAG" --draft "$draft" --review-report "$report" >/dev/null
-          # Only the Markdown is passed to the writer, never a target URL or tag.
-          body=$(jq -er --arg tag "$TAG" 'select(.tag == $tag) | .release_body |
-            select(type == "string" and test("\\S") and utf8bytelength <= 90000) | @base64' "$draft")
-          echo "body=$body" >> "$GITHUB_OUTPUT"
-          # Communiqué writes titles as "<tag>: <description>". Anything else,
-          # including a multi-line or oversized title, falls back to the tag.
-          title=$(jq -r --arg tag "$TAG" 'select(.tag == $tag) | .release_title |
-            select(type == "string" and startswith($tag + ": ") and
-              (test("[[:cntrl:]]") | not) and utf8bytelength <= 200) |
-            @base64' "$draft")
-          if [[ -z "$title" ]]; then
-            echo "::warning::Using the tag as the release title because Communiqué returned no usable title"
-          fi
-          echo "title=$title" >> "$GITHUB_OUTPUT"
 
-  draft-release:
-    name: Draft the workspace release
-    needs: [release, enhance-release]
-    # Always draft the tag's release even if optional note generation failed.
-    if: >-
-      !cancelled() && needs.release.result == 'success' && needs.release.outputs.tag != ''
+  # Looks for obvious malware and shows its report on the release site, never in
+  # this log. It only informs, so nothing waits for it, and a failed review doesn't
+  # count as a failed release. The site shows that the report is missing.
+  review:
+    name: Review
+    continue-on-error: true
+    needs: [plan, checks, macos-15]
+    if: needs.plan.outputs.publish == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 60
     permissions:
-      contents: write
+      contents: read
+      id-token: write # signs in to Claude and to the release site
     steps:
-      - name: Create draft release once without editing existing release notes
+      # Less than the job's own limit: that would cancel the job, and so the run,
+      # and continue-on-error only covers a failure.
+      - uses: jdx/communique/release-review@f15a0595252d3ef3b58cf1c48d82680421cc0917 # v1.19.0
+        timeout-minutes: 50
+        with:
+          commit: ${{ needs.plan.outputs.commit }}
+          site: ${{ env.RELEASE_SITE }}
+          max-cost: "5"
         env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          COMMIT: ${{ needs.release.outputs.commit }}
-          TAG: ${{ needs.release.outputs.tag }}
-          BODY: ${{ needs.enhance-release.outputs.body }}
-          TITLE: ${{ needs.enhance-release.outputs.title }}
-        run: |
-          set -euo pipefail
-          [[ "$(gh api "repos/$GH_REPO/commits/$TAG" --jq .sha)" == "$COMMIT" ]]
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            echo "Leaving the existing release for $TAG unchanged."
-            exit 0
-          fi
-          args=(--generate-notes)
-          if [[ -n "$BODY" ]]; then
-            printf '%s' "$BODY" | base64 --decode > notes.md
-            test -s notes.md
-            title=$TAG
-            if [[ -n "$TITLE" ]]; then
-              title=$(printf '%s' "$TITLE" | base64 --decode)
-            fi
-            args=(--title "$title" --notes-file notes.md)
-          fi
-          # A dash in build metadata alone does not indicate a prerelease.
-          if [[ "${TAG%%+*}" == *-* ]]; then
-            args+=(--prerelease --latest=false)
-          fi
-          # Draft first so users never see an asset-less release while binaries
-          # are still building. A concurrent creation can only cause this
-          # command to fail.
-          gh release create "$TAG" --verify-tag --draft "${args[@]}"
+          ANTHROPIC_FEDERATION_RULE_ID: ${{ vars.ANTHROPIC_FEDERATION_RULE_ID }}
+          ANTHROPIC_ORGANIZATION_ID: ${{ vars.ANTHROPIC_ORGANIZATION_ID }}
 
-  # Binaries are attached to the draft, then the draft is published — so a
-  # release is never visible without its assets.
-  upload-assets:
-    name: Upload assets
-    needs: [release, draft-release]
-    if: >-
-      !cancelled() && needs.draft-release.result == 'success' &&
-      needs.release.outputs.tag != ''
+  # Builds the files, and then waits in the environment `release` before it signs
+  # the packslip. This comes after the crates and the notes, so that nothing is
+  # left that can fail for its content once the maintainer is asked.
+  assets:
+    name: Assets
+    needs: [plan, checks, macos-15, crates, notes]
+    if: needs.plan.outputs.publish == 'true'
     permissions:
       contents: write
       # A called workflow's token can only be narrower than its caller's, so
@@ -330,47 +180,65 @@ jobs:
       attestations: write
     uses: ./.github/workflows/release.yml
     with:
-      tag: ${{ needs.release.outputs.tag }}
+      branch: ${{ inputs.branch }}
+      tag: ${{ needs.plan.outputs.tag }}
+      commit: ${{ needs.plan.outputs.commit }}
 
-  publish-release:
-    name: Publish release
-    needs: [release, upload-assets]
-    if: >-
-      !cancelled() && needs.upload-assets.result == 'success' &&
-      needs.release.outputs.tag != ''
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    permissions:
-      contents: write
-    steps:
-      - name: Undraft the GitHub release
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          TAG: ${{ needs.release.outputs.tag }}
-        run: gh release edit "$TAG" --repo "$GH_REPO" --draft=false
-
-  comment-release-fixes:
-    name: Comment on shipped fixes
-    needs: [release, publish-release]
-    # The release above is created and published with GITHUB_TOKEN, which emits
-    # no release event, so call the shared workflow here. It rejects prereleases.
-    if: >-
-      !cancelled() && needs.publish-release.result == 'success' &&
-      needs.release.outputs.prerelease != 'true'
-    # The group comment-release-fixes.yml uses, so a manual run for the same tag
-    # cannot post the same comments at the same time.
+  # First the crates, then the draft with the files, which also makes the tag.
+  publish:
+    name: Publish
+    needs: [plan, crates, notes, assets]
+    # The confirmation that let the packslip be signed also counts here, for a day.
+    environment: release
+    # Shared with start-release, so that this release isn't replaced meanwhile.
     concurrency:
-      group: comment release fixes-${{ needs.release.outputs.tag }}
+      group: release-branch
       cancel-in-progress: false
-      # A later manual run must not replace this one while it is pending.
       queue: max
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
     permissions:
       contents: read
-      pull-requests: read
-      issues: write
-      discussions: write
-    uses: jdx/workflows/.github/workflows/comment-release-fixes.yml@292d647ab33822f4f2f10b6704310f979ef80fb4 # v1.3.2
-    with:
-      tag: ${{ needs.release.outputs.tag }}
-      marker_prefix: mise-pkg-fixed-in
+      id-token: write # crates.io trusted publishing
+    steps:
+      # This publishes nothing if the branch is at another commit by now. The
+      # crates are packed again without compiling them, and compared.
+      #
+      # The built-in token may not make the tag if workflows have changed on main,
+      # and would start no workflow: comment-release-fixes waits for the release.
+      - uses: jdx/communique/release-publish@f15a0595252d3ef3b58cf1c48d82680421cc0917 # v1.19.0
+        with:
+          token: ${{ secrets.RELEASE_PLZ_TOKEN }}
+          branch: ${{ inputs.branch }}
+          commit: ${{ needs.plan.outputs.commit }}
+          crates: ${{ needs.crates.outputs.sums }}
+          files: ${{ needs.assets.outputs.files }}
+          # mise's registry accepts only this signer, down to the branch.
+          signer: .github/workflows/release.yml@refs/heads/main
+          notes: notes
+
+  finish:
+    name: Merge back
+    needs: [plan, checks, publish]
+    if: >-
+      !cancelled() && needs.checks.result == 'success' &&
+      (needs.publish.result == 'success' ||
+      (needs.publish.result == 'skipped' && needs.plan.outputs.publish == 'false'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          ref: ${{ needs.plan.outputs.commit }}
+          persist-credentials: false
+      # Only the tested commit is merged, with a merge commit. With the built-in
+      # token, the merge would start no workflows on main.
+      - uses: jdx/communique/release-finish@f15a0595252d3ef3b58cf1c48d82680421cc0917 # v1.19.0
+        with:
+          token: ${{ secrets.RELEASE_PLZ_TOKEN }}
+          release: ${{ needs.plan.outputs.tag }}
+          tested-commit: ${{ needs.plan.outputs.commit }}
+          wait: true

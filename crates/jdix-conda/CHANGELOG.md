@@ -5,7 +5,7 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+Releases after 1.13.0 are in the [changelog of all crates](https://github.com/jdx/jdix/blob/main/CHANGELOG.md).
 
 ## [0.0.3](https://github.com/jdx/mise-pkg/compare/mise-pkg-conda-v0.0.2...mise-pkg-conda-v0.0.3) - 2026-12-19
 

@@ -2,27 +2,27 @@ name: macos-15
 # macOS 15 refuses to rename a directory that its owner cannot write, which no
 # later macOS and no Linux does. The other checks run on newer systems, where
 # `mise run test:sealed-renames` imitates that. This runs the store, the build
-# sandbox and a real install on macOS 15 itself before each release: a failure
-# keeps auto-merge-release.yml from merging the release PR.
+# sandbox and a real install on macOS 15 itself before each release:
+# release-plz.yml calls it for the release commit and stops if it fails.
 on:
-  pull_request:
-    branches: [main]
+  workflow_call:
+    inputs:
+      ref:
+        description: Commit to test
+        required: true
+        type: string
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: macos-15-${{ github.ref }}
+  group: macos-15-${{ inputs.ref || github.ref }}
   cancel-in-progress: true
 
 jobs:
   install:
-    if: >-
-      github.repository == 'jdx/jdix' &&
-      (github.event_name == 'workflow_dispatch' ||
-       (startsWith(github.head_ref, 'release-plz-') &&
-        github.event.pull_request.head.repo.full_name == github.repository))
+    if: github.repository == 'jdx/jdix'
     runs-on: macos-15
     timeout-minutes: 30
     env:
@@ -33,6 +33,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.ref || github.sha }}
           persist-credentials: false
       - uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
         with:

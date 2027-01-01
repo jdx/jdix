@@ -14,3 +14,18 @@ and contributors other than @jdx by username when the source supports it.
 
 [defaults]
 emoji = false
+
+[release]
+# All crates share the version under [workspace.package]. Only commits that change
+# a file of a published crate call for a release.
+version = "cargo"
+# The fuzz targets have a lockfile of their own, with the crates' versions in it.
+after_version = "cargo update --workspace --manifest-path fuzz/Cargo.toml"
+title = "chore: release v{version}"
+labels = ["release"]
+# No `checks` here: without it, a commit needs what main requires, which is final from
+# Buildkite's app. A name alone would accept a check from any app.
+# The daily run of start-release.yml starts a release only then. Half a day is
+# subtracted, so that a release from just after that run's time isn't late.
+every = "7d"
+types = ["feat", "fix"]

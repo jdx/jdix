@@ -131,7 +131,7 @@ looks at all of this right before it merges. A change in the seconds between the
 isn't noticed.
 
 The merge uses the workflow's own token, so GitHub starts no Actions workflow
-for that push to main. Buildkite builds such pushes too. `release-plz`, `perf` and
+for that push to main. Buildkite builds such pushes too. `perf` and
 `link-discussions` run at the next other push, and the daily `nix-index` run
 publishes the rows.
 
