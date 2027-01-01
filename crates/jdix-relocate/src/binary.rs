@@ -106,6 +106,7 @@ pub(crate) fn rewrite_file(
     } else {
         Vec::new()
     };
+    let caches = report.python_bytecode_changed;
     let mut rewritten = if paths.renames_store() {
         rename_store(bytes, paths, report)?
     } else {
@@ -117,7 +118,12 @@ pub(crate) fn rewrite_file(
             .filter_map(|snapshot| snapshot::record(bytes, snapshot))
             .collect();
     }
-    if checked_python_bytecode(bytes)
+    // [old_python_bytecode] keeps its hash unless its strings changed.
+    let old = report.python_bytecode_changed > caches
+        && !paths.renames_store()
+        && old_python_bytecode(bytes);
+    if (python_bytecode(bytes) || old)
+        && word(bytes, 4) == 3
         && let Some(source) = python_source()?
         && python_source_hash(bytes, &source, paths)?
     {
@@ -130,6 +136,27 @@ pub(crate) fn rewrite_file(
         return Err(stale_archive(kind));
     }
     Ok(rewritten)
+}
+
+/// [relocate] for CPython bytecode with a store reference.
+fn relocate_python(bytes: &mut [u8], paths: &Paths, report: &mut Report) -> io::Result<Rewritten> {
+    if !python::rewrite(bytes, |string| paths.rewrite(string))? {
+        return Ok(Rewritten::UNCHANGED);
+    }
+    // The header keeps its flags. The tree records a relocated source's
+    // hash in checked files. A timestamp-based file keeps the time and
+    // size it records. The copy of a source that relocation changes has a
+    // new time, so CPython compiles that in memory. One that shares its
+    // file with the store keeps its time and its text, and this cache,
+    // whose constants now name the prefix, still belongs to it.
+    // PEP 552 does not define a check of the source without a hash.
+    if word(bytes, 4) == 2 {
+        return Err(unsupported(
+            "CPython bytecode with undefined flags and store references",
+        ));
+    }
+    report.python_bytecode_changed += 1;
+    Ok(Rewritten::changed(true))
 }
 
 /// Whether a file starts like an ELF or Mach-O image, which can hold a V8
@@ -182,25 +209,10 @@ fn relocate(bytes: &mut [u8], paths: &Paths, report: &mut Report) -> io::Result<
         return Ok(Rewritten::changed(changed));
     }
     if python_bytecode(bytes) {
-        if paths::next_reference(bytes, 0).is_none()
-            || !python::rewrite(bytes, |string| paths.rewrite(string))?
-        {
+        if paths::next_reference(bytes, 0).is_none() {
             return Ok(Rewritten::UNCHANGED);
         }
-        // The header keeps its flags. The tree records a relocated source's
-        // hash in checked files. A timestamp-based file keeps the time and
-        // size it records. The copy of a source that relocation changes has a
-        // new time, so CPython compiles that in memory. One that shares its
-        // file with the store keeps its time and its text, and this cache,
-        // whose constants now name the prefix, still belongs to it.
-        // PEP 552 does not define a check of the source without a hash.
-        if word(bytes, 4) == 2 {
-            return Err(unsupported(
-                "CPython bytecode with undefined flags and store references",
-            ));
-        }
-        report.python_bytecode_changed += 1;
-        return Ok(Rewritten::changed(true));
+        return relocate_python(bytes, paths, report);
     }
     if zsh::is_wordcode(bytes)
         && let Some(rewritten) = wordcode(bytes, paths, report)?
@@ -322,6 +334,9 @@ fn relocate(bytes: &mut [u8], paths: &Paths, report: &mut Report) -> io::Result<
     }
     if let Some(changed) = boot::rewrite(bytes, paths, &mut inner)? {
         return Ok(Rewritten::changed(changed));
+    }
+    if old_python_bytecode(bytes) {
+        return relocate_python(bytes, paths, report);
     }
     let text = !bytes.starts_with(b"\x7fELF")
         && !is_macho(bytes)
@@ -770,11 +785,24 @@ pub(crate) fn count_renamed(
 // an equal-width rewrite of complete strings keeps the file valid. nixpkgs
 // installs checked hash-based files.
 pub(crate) fn python_bytecode(bytes: &[u8]) -> bool {
+    is_python(bytes, &[python::PY310, 3495, 3531, 3571, 3627, 3666])
+}
+
+/// Whether `bytes` is CPython 3.8 or 3.9 bytecode, with the same header.
+///
+/// Every version of the transformation before these were supported refused one
+/// with a store reference in a prefix, and copied any other. To keep the
+/// results of this [crate::TRANSFORM_VERSION], only the former is read as
+/// bytecode. The source hash of the latter goes stale if relocation changes
+/// the source, and renaming the store directory treats them as any other file.
+/// Drop this distinction when the version changes for another reason.
+fn old_python_bytecode(bytes: &[u8]) -> bool {
+    is_python(bytes, &[3413, 3425])
+}
+
+fn is_python(bytes: &[u8], magics: &[u16]) -> bool {
     bytes.len() > 16
-        && matches!(
-            u16::from_le_bytes([bytes[0], bytes[1]]),
-            python::PY310 | 3495 | 3531 | 3571 | 3627 | 3666
-        )
+        && magics.contains(&u16::from_le_bytes([bytes[0], bytes[1]]))
         && bytes[2..4] == *b"\r\n"
         && word(bytes, 4) <= 3
         && bytes[16] & 0x7f == b'c'
@@ -782,11 +810,6 @@ pub(crate) fn python_bytecode(bytes: &[u8]) -> bool {
 
 fn word(bytes: &[u8], at: usize) -> u32 {
     u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap())
-}
-
-/// Whether `bytes` is CPython bytecode that checks its source's hash.
-pub(crate) fn checked_python_bytecode(bytes: &[u8]) -> bool {
-    python_bytecode(bytes) && word(bytes, 4) == 3
 }
 
 /// The modification time of a shell script with renamed words, in seconds.
