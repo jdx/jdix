@@ -9,8 +9,8 @@
 # lets this workflow file publish the crates.
 #
 # If a run stops halfway, repeat its failed jobs: what is out already isn't
-# published twice. To change a release that isn't out, merge the fix into main and
-# run start-release.yml with `replace`. Once the tag exists, a run only merges the
+# published twice. To change a release that isn't out, merge the fix into main,
+# reject the run if it still waits, and run start-release.yml with `replace`. Once the tag exists, a run only merges the
 # release back, so a conflict with main can be resolved on the release branch,
 # followed by a new run.
 name: Release jdix
@@ -139,9 +139,11 @@ jobs:
           ANTHROPIC_ORGANIZATION_ID: ${{ vars.ANTHROPIC_ORGANIZATION_ID }}
 
   # Looks for obvious malware and shows its report on the release site, never in
-  # this log. It only informs, so nothing waits for it.
+  # this log. It only informs, so nothing waits for it, and a failed review doesn't
+  # count as a failed release. The site shows that the report is missing.
   review:
     name: Review
+    continue-on-error: true
     needs: [plan, checks, macos-15]
     if: needs.plan.outputs.publish == 'true'
     runs-on: ubuntu-latest
