@@ -10,7 +10,8 @@
 #
 # If a run stops halfway, repeat its failed jobs: what is out already isn't
 # published twice. To change a release that isn't out, merge the fix into main,
-# reject the run if it still waits, and run start-release.yml with `replace`. Once the tag exists, a run only merges the
+# wait for `final` there, reject the run if it still waits, and run
+# start-release.yml with `replace`. Once the tag exists, a run only merges the
 # release back, so a conflict with main can be resolved on the release branch,
 # followed by a new run.
 name: Release jdix
@@ -152,7 +153,10 @@ jobs:
       contents: read
       id-token: write # signs in to Claude and to the release site
     steps:
+      # Less than the job's own limit: that would cancel the job, and so the run,
+      # and continue-on-error only covers a failure.
       - uses: jdx/communique/release-review@f15a0595252d3ef3b58cf1c48d82680421cc0917 # v1.19.0
+        timeout-minutes: 50
         with:
           commit: ${{ needs.plan.outputs.commit }}
           site: ${{ env.RELEASE_SITE }}
