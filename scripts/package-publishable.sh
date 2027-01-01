@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Package and verify every crate release-plz will publish. Extra arguments go
+# Package and verify every crate a release will publish. Extra arguments go
 # to `cargo package`.
 #
 # `cargo package --workspace` also packages `publish = false` members, and a
@@ -8,7 +8,7 @@
 # the publish itself does.
 #
 # Verification builds each crate against a temporary registry of the packaged
-# members, but only for versions not already on crates.io. Before release-plz
+# members, but only for versions not already on crates.io. Before a release
 # raises the versions, pass --no-verify: Cargo would otherwise build against
 # the published members and reject new API that one member uses from another.
 #

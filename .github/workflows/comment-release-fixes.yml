@@ -1,8 +1,7 @@
 name: comment release fixes
 
-# release-plz.yml calls the shared workflow itself, because a release created
-# with GITHUB_TOKEN does not emit a release event. This covers releases
-# published by hand, and repairs through workflow_dispatch.
+# release-plz.yml publishes with a token that starts this. A release published
+# with the built-in GITHUB_TOKEN would not. workflow_dispatch is for repairs.
 on:
   release:
     types: [published]
@@ -16,11 +15,12 @@ permissions: {}
 concurrency:
   group: ${{ github.workflow }}-${{ inputs.tag || github.event.release.tag_name }}
   cancel-in-progress: false
-  # Shared with release-plz.yml, whose pending run must not be replaced.
   queue: max
 
 jobs:
   comment:
+    # The shared workflow rejects prereleases.
+    if: ${{ !github.event.release.prerelease }}
     permissions:
       contents: read
       pull-requests: read

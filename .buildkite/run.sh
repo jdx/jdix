@@ -151,7 +151,7 @@ echo "--- Bootstrap"
 # shellcheck source=.buildkite/bootstrap.sh
 source .buildkite/bootstrap.sh
 # Install only what this task runs, so a failed install of an unrelated tool
-# (communique, hk) cannot stop it. mise run and mise x would otherwise install
+# (gh-actions-lock, hk) cannot stop it. mise run and mise x would otherwise install
 # every tool in mise.toml first. The cargo wrapper needs mr-boxington.
 case $task in
   lint) tools=(mr-boxington cargo-deny arbitre shellcheck github:obi1kenobi/cargo-semver-checks) ;;

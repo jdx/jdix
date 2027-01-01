@@ -1,14 +1,14 @@
 name: notify-release-failure
 
-# Release jdix runs on pushes to main and manual dispatch with no PR check:
-# a failed release PR update, crates.io publish, or GitHub release is silent.
+# start-release runs on a schedule and starts Release jdix, and GitHub mails nobody
+# when a run fails that another workflow started. So a failed release is silent.
 # Mail on every failure instead of waiting for someone to notice. facteur
 # checks the token that GitHub signs for the run, so no key is stored here.
 # read-only token, no checkout, and it only fires for completed release runs
 # arbitre ignore=dangerous-triggers
 on:
   workflow_run:
-    workflows: [Release jdix]
+    workflows: [start-release, Release jdix]
     types: [completed]
   workflow_dispatch: # started by hand, it sends a test mail
 
@@ -27,4 +27,4 @@ jobs:
     uses: jdx/facteur/.github/workflows/workflow-failed.yml@b3fba6c0438d6b73908147e62312d0504a9e4249 # v0.1.0
     with:
       url: https://facteur.jdx.dev
-      text: Some of what this release ships may not have gone out. Re-run the failed jobs once the cause is fixed.
+      text: The release of jdix stopped. The run says what to do next. If only some of it went out, re-run the failed jobs once the cause is fixed.

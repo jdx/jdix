@@ -1,30 +1,30 @@
+# Builds the files of a release, attaches them to a draft and signs the packslip.
+# release-plz.yml calls this on main and publishes the draft.
+#
+# Keep the name of this file, and run it on main only: installers compare the
+# workflow that signed the packslip, and mise's registry its branch too.
 name: release
 
-# Builds a binary per target and attaches them to an existing release.
-#
-# Normally called by release-plz.yml against the draft it just created, so the
-# release is only published once its assets are in place. `workflow_dispatch`
-# is there for re-running a build that failed after the tag already existed.
-
 permissions: {}
-
-# Never cancel an upload that is already running.
-concurrency:
-  group: release-${{ inputs.tag }}
-  cancel-in-progress: false
 
 on:
   workflow_call:
     inputs:
+      branch:
+        description: Release branch
+        required: true
+        type: string
       tag:
         required: true
         type: string
-  workflow_dispatch:
-    inputs:
-      tag:
-        description: "Tag to attach binaries to, e.g. v0.1.0"
+      commit:
+        description: The release commit
         required: true
         type: string
+    outputs:
+      files:
+        description: All files of the draft with their checksums
+        value: ${{ jobs.packslip.outputs.files }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -61,31 +61,18 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ inputs.tag }}
+          ref: ${{ inputs.commit }}
           persist-credentials: false
 
-      # A retry runs this workflow on the tag's own files. Tags up to v1.3.0
-      # have no dist profile and no PGO scripts, so build those as before.
-      - name: Choose the build profile
-        id: profile
-        run: |
-          set -euo pipefail
-          if grep -qxF '[profile.dist]' Cargo.toml; then
-            echo "name=dist" >> "$GITHUB_OUTPUT"
-          else
-            echo "::notice::This tag has no dist profile; building with the release profile and no PGO"
-            echo "name=release" >> "$GITHUB_OUTPUT"
-          fi
-
       - name: Install cross
-        if: matrix.pgo && steps.profile.outputs.name == 'dist' && endsWith(matrix.target, '-linux-musl')
+        if: matrix.pgo && endsWith(matrix.target, '-linux-musl')
         uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2.91.6
         with:
           tool: cross
 
       # Sets RUSTFLAGS for the build below.
       - name: Record a profile
-        if: matrix.pgo && steps.profile.outputs.name == 'dist'
+        if: matrix.pgo
         env:
           TARGET: ${{ matrix.target }}
           BUILD_TOOL: ${{ endsWith(matrix.target, '-linux-musl') && 'cross' || 'cargo' }}
@@ -95,15 +82,14 @@ jobs:
           rustup target add "$TARGET"
           scripts/pgo/record.sh "$TARGET" "$BUILD_TOOL" >> "$GITHUB_ENV"
 
-      # Cross-compiles and produces the archive. `dry-run` builds without
-      # uploading, so a later target failing cannot leave a half-populated
-      # release behind — everything is attached in one step at the end.
+      # Cross-compiles. The dry run makes the archive and leaves it here. The
+      # release doesn't exist yet, and the packslip job attaches everything at once.
       - uses: taiki-e/upload-rust-binary-action@f0d45ae91ee7b8ee928de7a9d04d893a08bcbec6 # v1
         with:
           package: jdix
           bin: jdix
           target: ${{ matrix.target }}
-          profile: ${{ steps.profile.outputs.name }}
+          profile: dist
           # `cross` for the aarch64 Linux targets and for x86_64 musl, plain
           # cargo elsewhere. x86_64 musl is the runner's own architecture, but
           # native dependencies (ring, zstd-sys) compile C/assembly with the
@@ -112,7 +98,7 @@ jobs:
           dry-run: true
 
       - name: Check that the profile was used
-        if: matrix.pgo && steps.profile.outputs.name == 'dist'
+        if: matrix.pgo
         env:
           TARGET: ${{ matrix.target }}
         run: scripts/pgo/check.sh "target/$TARGET/dist/jdix"
@@ -120,52 +106,28 @@ jobs:
       - name: Upload build artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: binary-${{ matrix.target }}
+          name: files-${{ matrix.target }}
           path: jdix-*.tar.gz
-          # Only needed long enough for the attach job to collect them.
-          retention-days: 1
           if-no-files-found: error
+          overwrite: true
+          retention-days: 35 # a release can wait 30 days for its confirmation
 
-  attach:
-    name: Attach to release
+  # This runs the program that is released, so it has no token to sign or publish.
+  completions:
+    name: CLI specification and completions
     needs: build
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 15
     permissions:
-      contents: write
-      # The packslip is signed with this job's OIDC identity and its
-      # artifacts are attested; neither is possible without these.
-      id-token: write
-      attestations: write
+      contents: read
+    outputs:
+      files: ${{ steps.sums.outputs.files }}
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          path: artifacts
-
-      - name: Collect assets
-        run: |
-          set -euo pipefail
-          mkdir -p release-assets
-          find artifacts -type f -name '*.tar.gz' \
-            -exec mv {} release-assets/ \;
-          ls -la release-assets/
-          # An empty upload would silently produce a release with no binaries.
-          [ -n "$(ls -A release-assets/)" ] || {
-            echo "::error::no binaries were produced"; exit 1; }
-
-      - name: Generate checksums
-        run: |
-          set -euo pipefail
-          cd release-assets
-          sha256sum -- * > SHA256SUMS
-          cat SHA256SUMS
-
-      - name: Attach to release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ inputs.tag }}
-          REPO: ${{ github.repository }}
-        run: gh release upload "$TAG" release-assets/* --repo "$REPO" --clobber
+          pattern: files-*
+          path: dist
+          merge-multiple: true
 
       - name: Install completion syntax checkers
         timeout-minutes: 5
@@ -181,91 +143,94 @@ jobs:
             sudo apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15 install -y powershell
           fi
 
-      - name: Publish the CLI specification and completions
-        id: cli-resources
+      - name: Make the CLI specification, completions and checksums
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ inputs.tag }}
-          REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          mkdir -p bin
-          tar -xzf release-assets/jdix-x86_64-unknown-linux-gnu.tar.gz -C bin
-
-          uploads=()
-          resources=()
-
-          if bin/jdix usage > jdix.usage.kdl 2>/dev/null && test -s jdix.usage.kdl; then
-            uploads+=(jdix.usage.kdl)
-            resources+=("cli-spec/usage=asset:jdix.usage.kdl")
-          else
-            rm -f jdix.usage.kdl
-            echo "::notice::jdix binary does not support 'usage'; skipping CLI spec upload"
-          fi
-
-          if bin/jdix completion bash > jdix.bash 2>/dev/null && test -s jdix.bash; then
-            for shell in bash zsh fish powershell; do
-              bin/jdix completion "$shell" > "jdix.$shell"
-              test -s "jdix.$shell"
-              grep -Fq '__complete_word__' "jdix.$shell"
-            done
-            bash -n jdix.bash
-            zsh -n jdix.zsh
-            fish --no-execute jdix.fish
-            cat > completion-syntax-check.ps1 <<'POWERSHELL'
+          mkdir bin extra
+          # Only of the archives, as before.
+          (cd dist && sha256sum -- *.tar.gz) | tee extra/SHA256SUMS
+          tar -xzf dist/jdix-x86_64-unknown-linux-gnu.tar.gz -C bin
+          [[ "v$(bin/jdix --version | awk '{print $2}')" == "$TAG" ]]
+          bin/jdix usage > extra/jdix.usage.kdl
+          test -s extra/jdix.usage.kdl
+          for shell in bash zsh fish powershell; do
+            bin/jdix completion "$shell" > "extra/jdix.$shell"
+            test -s "extra/jdix.$shell"
+            grep -Fq '__complete_word__' "extra/jdix.$shell"
+          done
+          bash -n extra/jdix.bash
+          zsh -n extra/jdix.zsh
+          fish --no-execute extra/jdix.fish
+          cat > completion-syntax-check.ps1 <<'POWERSHELL'
           $ErrorActionPreference = 'Stop'
-          foreach ($script in Get-ChildItem -LiteralPath "." -Filter '*.powershell') {
+          foreach ($script in Get-ChildItem -LiteralPath "extra" -Filter '*.powershell') {
             $parseErrors = $null
             [void][System.Management.Automation.Language.Parser]::ParseFile($script.FullName, [ref]$null, [ref]$parseErrors)
             if ($parseErrors.Count) { $parseErrors | Write-Error; exit 1 }
           }
           POWERSHELL
-            pwsh -NoProfile -NonInteractive -File completion-syntax-check.ps1
-            uploads+=(jdix.bash jdix.zsh jdix.fish jdix.powershell)
-            resources+=(
-              "completion/bash=asset:jdix.bash"
-              "completion/zsh=asset:jdix.zsh"
-              "completion/fish=asset:jdix.fish"
-              "completion/powershell=asset:jdix.powershell"
-            )
-          else
-            rm -f jdix.bash
-            echo "::notice::jdix binary does not support 'completion'; skipping shell completions upload"
-          fi
+          pwsh -NoProfile -NonInteractive -File completion-syntax-check.ps1
 
-          if ((${#uploads[@]} > 0)); then
-            gh release upload "$TAG" "${uploads[@]}" --repo "$REPO" --clobber
-          fi
+      # The draft gets exactly these files: five archives and six of the above.
+      - name: List the files with their checksums
+        id: sums
+        run: |
+          set -euo pipefail
+          cp extra/* dist/
+          cd dist
+          test "$(find . -type f | wc -l)" = 11
+          {
+            echo 'files<<END'
+            sha256sum -- *
+            echo END
+          } | tee -a "$GITHUB_OUTPUT"
 
-          if ((${#resources[@]} > 0)); then
-            {
-              echo "resources<<EOF"
-              printf '%s\n' "${resources[@]}"
-              echo "EOF"
-            } >> "$GITHUB_OUTPUT"
-          fi
-
-      # SHA256SUMS says the files did not change in transit; the packslip
-      # says who built them. It is one signed document holding every
-      # archive's digest, the executable inside it, the shared objects it
-      # needs from the host, and the build provenance of each file, signed
-      # keylessly with this job's identity. See https://packslip.dev.
-      - uses: jdx/packslip@0143771ed20a611e46ce3df90b8a60655a75af0b # v1.12.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          tag: ${{ inputs.tag }}
-          artifacts: release-assets/jdix-*.tar.gz
-          bin: jdix
-          resources: ${{ steps.cli-resources.outputs.resources }}
+          name: files-completions
+          path: extra/*
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 35 # a release can wait 30 days for its confirmation
 
-      # Called from release-plz.yml, undrafting is that workflow's job — it
-      # happens after this one returns. Run by hand, nothing else will do it,
-      # and the release would sit drafted forever. Since manual dispatch is the
-      # documented recovery for a build that failed after the tag existed, that
-      # would leave the recovery path itself broken.
-      - name: Publish the release
-        if: github.event_name == 'workflow_dispatch'
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ inputs.tag }}
-          REPO: ${{ github.repository }}
-        run: gh release edit "$TAG" --repo "$REPO" --draft=false
+  # SHA256SUMS says the files did not change in transit; the packslip
+  # says who built them. It is one signed document holding every
+  # archive's digest, the executable inside it, the shared objects it
+  # needs from the host, and the build provenance of each file, signed
+  # keylessly with this job's identity. See https://packslip.dev.
+  #
+  # Waits until the maintainer confirms this commit on the release site. Installers
+  # trust what is signed here, so nothing that was rejected may get a packslip.
+  packslip:
+    name: Draft and packslip
+    needs: [build, completions]
+    environment: release
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    outputs:
+      files: ${{ steps.stage.outputs.files }}
+    steps:
+      # Everything is attached before the release goes public. After that, GitHub
+      # doesn't let anybody change its files.
+      - uses: jdx/communique/release-stage@f15a0595252d3ef3b58cf1c48d82680421cc0917 # v1.19.0
+        id: stage
+        with:
+          branch: ${{ inputs.branch }}
+          commit: ${{ inputs.commit }}
+          artifacts: files-*
+          files: ${{ needs.completions.outputs.files }}
+          signer: .github/workflows/release.yml@refs/heads/main
+          archives: "*.tar.gz"
+          bin: jdix
+          resources: |
+            cli-spec/usage=asset:jdix.usage.kdl
+            completion/bash=asset:jdix.bash
+            completion/zsh=asset:jdix.zsh
+            completion/fish=asset:jdix.fish
+            completion/powershell=asset:jdix.powershell

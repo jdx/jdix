@@ -1,67 +1,84 @@
 #!/usr/bin/env bats
+# scripts/wait-for-final.sh against a stand-in for gh, so nothing reaches GitHub.
 
 setup() {
-  script="$BATS_TEST_DIRNAME/../scripts/release-fuzz-lock.sh"
-  export RUNNER_TEMP="$BATS_TEST_TMPDIR" GITHUB_REPOSITORY=fixture/pkg
-  export GITHUB_REF_NAME=release-plz-test
-  export GIT_AUTHOR_NAME=Fixture GIT_AUTHOR_EMAIL=fixture@example.com
-  export GIT_COMMITTER_NAME="$GIT_AUTHOR_NAME" GIT_COMMITTER_EMAIL="$GIT_AUTHOR_EMAIL"
-  export CARGO_NET_OFFLINE=true
-  git init -q -b main "$RUNNER_TEMP/repo"
-  cd "$RUNNER_TEMP/repo" || return 1
-  mkdir -p src fuzz/src
-  touch src/lib.rs fuzz/src/lib.rs
-  printf '[package]\nname="demo"\nversion="1.0.0"\nedition="2024"\n' > Cargo.toml
-  cat > fuzz/Cargo.toml <<'TOML'
-[package]
-name = "demo-fuzz"
-version = "0.0.0"
-edition = "2024"
-[workspace]
-[dependencies]
-demo = { path = ".." }
-TOML
-  cargo generate-lockfile --manifest-path fuzz/Cargo.toml
-  git add .
-  git commit -qm initial
-  git switch -qc release-plz-test
-  sed 's/1.0.0/1.0.1/' Cargo.toml > changed
-  mv changed Cargo.toml
-  git commit -qam release
-  GITHUB_SHA=$(git rev-parse HEAD)
-  export GITHUB_SHA
+  script="$BATS_TEST_DIRNAME/../scripts/wait-for-final.sh"
+  commit=1111111111111111111111111111111111111111
+  bin="$BATS_TEST_TMPDIR/bin"
+  mkdir -p "$bin"
+  # The Nth call prints the file answer.N, or fails if there is none.
+  cat >"$bin/gh" <<'SH'
+#!/usr/bin/env bash
+n=$(($(cat "$ANSWERS/count" 2>/dev/null || echo 0) + 1))
+echo "$n" >"$ANSWERS/count"
+echo "$*" >>"$ANSWERS/calls"
+cat "$ANSWERS/answer.$n"
+SH
+  chmod +x "$bin/gh"
 }
 
-@test "release updates only the fuzz lockfile and guards the exact generated head" {
-  bash "$script"
-  file="$RUNNER_TEMP/fuzz-lock-commit.json"
-  jq -e --arg head "$(git rev-parse HEAD)" '
-    .variables.input | .expectedHeadOid == $head and
-    .branch.branchName == "release-plz-test" and
-    (.fileChanges.additions | map(.path)) == ["fuzz/Cargo.lock"]
-  ' "$file"
-  jq -r '.variables.input.fileChanges.additions[0].contents' "$file" | base64 -d > fuzz/Cargo.lock
-  cargo metadata --manifest-path fuzz/Cargo.toml --locked --format-version 1 >/dev/null
+# conclusion as JSON, app, commit
+answer() {
+  count=$((${count:-0} + 1))
+  printf '{"check_runs":[{"name":"final","app":{"id":%s},"head_sha":"%s","conclusion":%s}]}\n' \
+    "${2:-805657}" "${3:-$commit}" "$1" >"$BATS_TEST_TMPDIR/answer.$count"
 }
 
-@test "release already carrying the updated lockfile needs no second commit" {
-  cargo update --workspace --manifest-path fuzz/Cargo.toml
-  git commit --amend --no-edit -qa
-  GITHUB_SHA=$(git rev-parse HEAD)
-  bash "$script"
-  [ ! -f "$RUNNER_TEMP/fuzz-lock-commit.json" ]
+wait_for_final() {
+  run env -i PATH="$bin:$PATH" ANSWERS="$BATS_TEST_TMPDIR" GITHUB_REPOSITORY=fixture/pkg \
+    WAIT_SECONDS=0 WAIT_TRIES="${tries:-3}" bash "$script" "${1-$commit}"
 }
 
-@test "release leaves a changed branch alone" {
-  git commit --allow-empty --amend -qm replacement
-  run bash "$script"
-  [ "$status" -ne 0 ]
-  [ ! -f "$RUNNER_TEMP/fuzz-lock-commit.json" ]
+@test "release waits until final has passed on the commit" {
+  echo '{"check_runs":[]}' >"$BATS_TEST_TMPDIR/answer.1"
+  count=1
+  answer null
+  answer '"success"'
+  wait_for_final
+  [ "$status" -eq 0 ]
+  [ "$(cat "$BATS_TEST_TMPDIR/count")" -eq 3 ]
+  grep -q "repos/fixture/pkg/commits/$commit/check-runs" "$BATS_TEST_TMPDIR/calls"
 }
 
-@test "release ignores temporary branches" {
-  export GITHUB_REF_NAME=release-plz-test-tmp-1
-  run bash "$script"
-  [ "$status" -ne 0 ]
-  [ ! -f "$RUNNER_TEMP/fuzz-lock-commit.json" ]
+@test "release stops when final did not succeed" {
+  for conclusion in failure cancelled skipped timed_out; do
+    rm -f "$BATS_TEST_TMPDIR/count"
+    count=0
+    answer "\"$conclusion\""
+    wait_for_final
+    [ "$status" -eq 1 ]
+    [[ $output == *"::error::final ended as $conclusion"* ]]
+  done
+}
+
+@test "release ignores final from another app or commit" {
+  answer '"success"' 1
+  answer '"success"' 805657 2222222222222222222222222222222222222222
+  tries=2
+  wait_for_final
+  [ "$status" -eq 1 ]
+  [[ $output == *"hasn't finished"* ]]
+}
+
+@test "release survives one failed request but not five" {
+  echo '{"message":"Server Error"}' >"$BATS_TEST_TMPDIR/answer.1"
+  count=1
+  answer '"success"'
+  wait_for_final
+  [ "$status" -eq 0 ]
+
+  rm "$BATS_TEST_TMPDIR"/answer.* "$BATS_TEST_TMPDIR/count"
+  tries=9
+  wait_for_final
+  [ "$status" -eq 1 ]
+  [[ $output == *"can't read the checks"* ]]
+  [ "$(cat "$BATS_TEST_TMPDIR/count")" -eq 5 ]
+}
+
+@test "release needs a full commit hash" {
+  for bad in "" main 1111111; do
+    wait_for_final "$bad"
+    [ "$status" -eq 1 ]
+  done
+  [ ! -e "$BATS_TEST_TMPDIR/count" ]
 }
