@@ -540,9 +540,9 @@ dependencies = [
 
 [[package]]
 name = "demand"
-version = "2.4.4"
+version = "2.4.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "561b552c08533c24d066793febd8205c13cd4507818f55896c8fcac77b063ce6"
+checksum = "1e5949076392f55ddd4a5dd9e72260313d0917a8c25c80493d11e25ab5ac1d7b"
 dependencies = [
  "console",
  "fuzzy-matcher",
