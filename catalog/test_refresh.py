@@ -280,6 +280,8 @@ class RecoveryInputTests(unittest.TestCase):
         """Return a one-line or folded value, or None if the key is absent."""
         found = re.search(rf"^ {{{indent}}}{name}: *(.*)\n((?: {{{indent + 1},}}.*\n)*)", text, re.M)
         if found:
+            # A quoted condition would otherwise pass as a string that is always true.
+            self.assertNotIn(found[1][:1], ("'", '"'), f"unquote {name}")
             return " ".join(found[2].split()) if found[1] == ">-" else found[1]
 
     def evaluate(self, expression, context):
@@ -328,18 +330,23 @@ class RecoveryInputTests(unittest.TestCase):
 
     def test_suggested_inputs_follow_the_conditions_of_the_failed_job(self):
         declared = re.findall(r"^      (\w+):\n", self.workflow.split("\npermissions:")[0], re.M)
-        seen = set()
-        for event, enabled, inputs in (
-            ("schedule", "true", {}),
-            ("schedule", "", {}),
-            *(
-                ("workflow_dispatch", enabled, {"publish": publish, "propose": propose})
-                for enabled in ("true", "")
-                for publish in (False, True)
-                for propose in (False, True)
-            ),
+        for event, enabled, inputs, expected in (
+            ("schedule", "true", (), {"discover": "propose", "publish": "publish"}),
+            ("schedule", "", (), {"discover": "stage"}),
+            ("workflow_dispatch", "true", (False, False), {"discover": "stage"}),
+            ("workflow_dispatch", "true", (False, True), {"discover": "propose"}),
+            ("workflow_dispatch", "true", (True, False), {"discover": "stage", "publish": "publish"}),
+            ("workflow_dispatch", "true", (True, True), {"discover": "propose", "publish": "publish"}),
+            ("workflow_dispatch", "", (False, False), {"discover": "stage"}),
+            ("workflow_dispatch", "", (False, True), {"discover": "propose"}),
+            ("workflow_dispatch", "", (True, False), {"discover": "stage"}),
+            ("workflow_dispatch", "", (True, True), {"discover": "propose"}),
         ):
-            for job, (mode, steps) in self.run_jobs(event, enabled, **inputs).items():
+            inputs = dict(zip(("publish", "propose"), inputs))
+            jobs = self.run_jobs(event, enabled, **inputs)
+            with self.subTest(event=event, enabled=enabled, **inputs):
+                self.assertEqual({job: mode for job, (mode, _) in jobs.items()}, expected)
+            for job, (mode, steps) in jobs.items():
                 with self.subTest(event=event, enabled=enabled, **inputs, job=job):
                     work = "publish" if job == "publish" else "propose" if "propose" in steps else "stage"
                     self.assertEqual(mode, work)
@@ -352,12 +359,6 @@ class RecoveryInputTests(unittest.TestCase):
                     # Recovering one job must not also publish or propose for the other.
                     self.assertEqual("publish" in recovery, job == "publish")
                     self.assertEqual("propose" in recovery["discover"][1], mode == "propose")
-                    seen.add((event, job, mode))
-        self.assertEqual(seen, {
-            (event, job, mode)
-            for event in ("schedule", "workflow_dispatch")
-            for job, mode in (("discover", "stage"), ("discover", "propose"), ("publish", "publish"))
-        })
 
 
 class CaptureTests(unittest.TestCase):
