@@ -2210,11 +2210,73 @@ impl<'a> CommitState<'a, '_, '_> {
 }
 
 struct StageWindow {
+    // First position not yet assigned, and positions assigned beyond it.
     next: usize,
+    early: BTreeMap<usize, u64>,
     commit: usize,
     first_err: usize,
     stop: bool,
     results: VecDeque<(usize, io::Result<Staged>)>,
+}
+
+impl StageWindow {
+    fn new(workers: usize) -> Self {
+        Self {
+            next: 0,
+            early: BTreeMap::new(),
+            commit: 0,
+            first_err: usize::MAX,
+            stop: false,
+            results: VecDeque::with_capacity(workers),
+        }
+    }
+
+    fn outstanding(&self) -> usize {
+        self.next - self.commit + self.early.len()
+    }
+
+    /// Start a few expensive archives while earlier objects are still staging.
+    /// Completed stages occupy a slot until the publisher reaches them. Keep
+    /// the front moving even if every early stage finishes immediately.
+    fn claim(&mut self, workers: usize, end: usize, size: impl Fn(usize) -> u64) -> usize {
+        // Bound the scan under the mutex. At default concurrency this sees
+        // eight windows ahead. Only large transfers justify jumping the queue.
+        const LOOKAHEAD: usize = 128;
+        const LARGE: u64 = 32 << 20;
+        if self.next != self.commit
+            && self.first_err == usize::MAX
+            && self.early.len() < (workers / 4).min(4)
+        {
+            // The early stages together may claim at most one maximum-size
+            // archive's worth of uncompressed data. They also count against
+            // the normal window and the shared transfer budget.
+            let room = MAX_NAR_SIZE - self.early.values().sum::<u64>();
+            let mut best = self.next;
+            let mut largest = size(best);
+            for pos in self.next + 1..end.min(self.next + LOOKAHEAD) {
+                let bytes = size(pos);
+                if bytes >= LARGE
+                    && bytes > largest
+                    && bytes <= room
+                    && !self.early.contains_key(&pos)
+                {
+                    best = pos;
+                    largest = bytes;
+                }
+            }
+            if best != self.next {
+                self.early.insert(best, largest);
+                return best;
+            }
+        }
+
+        let pos = self.next;
+        self.next += 1;
+        while self.early.remove(&self.next).is_some() {
+            self.next += 1;
+        }
+        pos
+    }
 }
 
 struct StopStageOnPanic<'a> {
@@ -2377,13 +2439,7 @@ fn run_plan_concurrent<'a, R: Read, E: From<Error>>(
     let share = commit.share;
     // How many objects staging may run ahead of the commits.
     let ahead = || workers + if batched { share.batch() } else { 0 };
-    let window = Mutex::new(StageWindow {
-        next: 0,
-        commit: 0,
-        first_err: usize::MAX,
-        stop: false,
-        results: VecDeque::with_capacity(workers),
-    });
+    let window = Mutex::new(StageWindow::new(workers));
     let cvar = Condvar::new();
     let progress = jdix_core::progress::context();
 
@@ -2412,10 +2468,10 @@ fn run_plan_concurrent<'a, R: Read, E: From<Error>>(
                                     stop_guard.armed = false;
                                     return;
                                 }
-                                if guard.next < guard.commit + ahead() {
-                                    let pos = guard.next;
-                                    guard.next += 1;
-                                    break pos;
+                                if guard.outstanding() < ahead() {
+                                    break guard.claim(workers, fetch_len, |pos| {
+                                        plan[fetch_indices[pos]].record.object.nar_size
+                                    });
                                 }
                                 guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
                             }

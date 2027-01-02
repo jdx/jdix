@@ -2372,6 +2372,52 @@ fn links_through_symlink_root_dependencies_install_and_rehash_as_signed() {
 }
 
 #[test]
+fn early_archives_use_window_slots_and_are_never_assigned_twice() {
+    let mut window = StageWindow::new(8);
+    let sizes = |i| match i {
+        7 => MAX_NAR_SIZE / 2,
+        9 => MAX_NAR_SIZE * 3 / 4,
+        12 => MAX_NAR_SIZE / 4,
+        15 => MAX_NAR_SIZE / 8,
+        _ => 1,
+    };
+    // The first archive is slow. Two workers can start large archives,
+    // but the two largest together exceed the allowance.
+    let mut order = Vec::new();
+    while window.outstanding() < 8 {
+        order.push(window.claim(8, 16, sizes));
+    }
+    assert_eq!(order, [0, 9, 12, 1, 2, 3, 4, 5]);
+    // Even after learning of a later failure, finish every earlier gap.
+    window.first_err = 12;
+    while window.next < window.first_err {
+        window.commit += 1;
+        order.push(window.claim(8, 16, sizes));
+        assert_eq!(window.outstanding(), 8);
+    }
+    assert_eq!(window.next, 13);
+    assert!(window.early.is_empty());
+    order.sort_unstable();
+    assert_eq!(order, (0..13).collect::<Vec<_>>());
+}
+
+#[test]
+fn staging_keeps_small_and_distant_archives_in_order() {
+    let mut window = StageWindow::new(4);
+    let sizes = |i| {
+        if i == 130 {
+            MAX_NAR_SIZE
+        } else {
+            1024 + i as u64
+        }
+    };
+    for pos in 0..3 {
+        assert_eq!(window.claim(4, 131, sizes), pos);
+    }
+    assert_eq!(window.claim(4, 131, sizes), 130);
+}
+
+#[test]
 fn concurrent_staging_enforces_transfer_budget() {
     let temp = crate::temp::tempdir().unwrap();
     let store = temp.path().join("store");

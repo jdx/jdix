@@ -876,6 +876,15 @@ mod install_nar_concurrent {
     }
 
     fn build_archive_fixture(count: usize, seed: u8, key_name: &str) -> ArchiveFixture {
+        archive_fixture_with_root_size(count, seed, key_name, None)
+    }
+
+    fn archive_fixture_with_root_size(
+        count: usize,
+        seed: u8,
+        key_name: &str,
+        root_size: Option<usize>,
+    ) -> ArchiveFixture {
         assert!(count >= 2);
         let key = SigningKey::from_bytes(&[seed; 32]);
         let pub_b64 = encode_base64(key.verifying_key().as_bytes());
@@ -913,7 +922,14 @@ mod install_nar_concurrent {
                 .iter()
                 .map(|p| p.strip_prefix("/nix/store/").expect("store path"))
                 .collect();
-            let fingerprint = format!("1;{path};{nar_hash};{};{}", nar.len(), refs.join(","));
+            // A test that fails the root transfer can advertise a large archive
+            // without constructing it.
+            let size = if i == 0 {
+                root_size.unwrap_or(nar.len())
+            } else {
+                nar.len()
+            };
+            let fingerprint = format!("1;{path};{nar_hash};{size};{}", refs.join(","));
             let sig = key.sign(fingerprint.as_bytes());
             let sig_b64 = encode_base64(&sig.to_bytes());
             let mut info = format!(
@@ -923,9 +939,8 @@ mod install_nar_concurrent {
                  FileHash: {file_hash}\n\
                  FileSize: {}\n\
                  NarHash: {nar_hash}\n\
-                 NarSize: {}\n",
+                 NarSize: {size}\n",
                 compressed.len(),
-                nar.len(),
             );
             if !refs_base.is_empty() {
                 info.push_str(&format!("References: {}\n", refs_base.join(" ")));
@@ -1183,6 +1198,59 @@ mod install_nar_concurrent {
             !store.join(&fixture.root["/nix/store/".len()..]).exists(),
             "root must not be published after dependency hash mismatch"
         );
+        assert!(!has_leaked_stages(&store));
+    }
+
+    #[test]
+    fn early_root_failure_still_publishes_every_dependency() {
+        let fixture = archive_fixture_with_root_size(20, 63, "large-root", Some(64 << 20));
+        let root_url = &fixture.nar_urls[&fixture.root];
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("store");
+        let started = std::sync::Mutex::new(false);
+        let wake = std::sync::Condvar::new();
+        let err = fixture
+            .client
+            .install_verbatim_many_checked_after_concurrent(
+                &[&fixture.root],
+                &store,
+                &mut VerifiedObjects::default(),
+                4,
+                |key| {
+                    if key == root_url {
+                        assert!(!std::mem::replace(&mut *started.lock().unwrap(), true));
+                        wake.notify_all();
+                        return Err(io::Error::other("root transfer failed"));
+                    }
+                    if key.starts_with("nar/") {
+                        // Hold the first transfers. FIFO would fill all four workers
+                        // before any could reach the large root at the end.
+                        let (ready, _) = wake
+                            .wait_timeout_while(
+                                started.lock().unwrap(),
+                                Duration::from_secs(5),
+                                |ready| !*ready,
+                            )
+                            .unwrap();
+                        if !*ready {
+                            return Err(io::Error::other("large root never started"));
+                        }
+                    }
+                    Ok(io::Cursor::new(&fixture.files[key]))
+                },
+                |_| Ok::<(), Error>(()),
+            )
+            .unwrap_err();
+        assert!(matches!(err, Error::Store { path, source }
+            if path == fixture.root && source.to_string() == "root transfer failed"));
+        for path in &fixture.order[1..] {
+            assert!(
+                store
+                    .join(path.strip_prefix("/nix/store/").unwrap())
+                    .exists(),
+                "{path}"
+            );
+        }
         assert!(!has_leaked_stages(&store));
     }
 
