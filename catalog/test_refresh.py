@@ -4,6 +4,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 from tempfile import TemporaryDirectory
 from threading import Barrier
 import unittest
@@ -265,6 +266,99 @@ class JournalTests(unittest.TestCase):
                 self.assertIn(inputs, message)
                 self.assertIn("Earlier results\n", summary.read_text())
                 self.assertIn(message, summary.read_text())
+
+
+class RecoveryInputTests(unittest.TestCase):
+    """A dispatch with the suggested inputs repeats the work of the job that failed.
+
+    Conditions are read from nix-index.yml, so changing only one of them fails here.
+    """
+
+    workflow = (refresh.ROOT / ".github/workflows/nix-index.yml").read_text()
+
+    def field(self, text, indent, name):
+        """Return a one-line or folded value, or None if the key is absent."""
+        found = re.search(rf"^ {{{indent}}}{name}: *(.*)\n((?: {{{indent + 1},}}.*\n)*)", text, re.M)
+        if found:
+            # A quoted condition would otherwise pass as a string that is always true.
+            self.assertNotIn(found[1][:1], ("'", '"'), f"unquote {name}")
+            return " ".join(found[2].split()) if found[1] == ">-" else found[1]
+
+    def evaluate(self, expression, context):
+        """Evaluate the GitHub operators these conditions use and refuse any other."""
+        # Like GitHub's, Python's `and` and `or` return one of their operands.
+        operators = {"&&": "and", "||": "or", "==": "==", "!=": "!=", "(": "(", ")": ")"}
+
+        def translate(token):
+            if token in operators or token.startswith("'"):
+                return operators.get(token, token)
+            self.assertIn(token, context, f"unsupported in {expression!r}")
+            return repr(context[token])
+
+        expression = expression.removeprefix("${{").removesuffix("}}")
+        tokens = re.findall(r"'[^'\\]*'|&&|\|\||[!=]=|[()]|[\w.-]+|\S", expression)
+        return eval(" ".join(map(translate, tokens)), {"__builtins__": {}})
+
+    def run_jobs(self, event, enabled, **inputs):
+        """Return the recovery mode and the steps of each job that checks main."""
+        context = {
+            "github.repository": "jdx/jdix", "github.ref": "refs/heads/main", "github.event_name": event,
+            "vars.NIX_INDEX_ENABLED": enabled, "inputs.publish": None, "inputs.propose": None,
+            # The reviewed rows still need staging, so every check of main can run.
+            "steps.rows.outputs.staged": "false",
+        } | {f"inputs.{name}": value for name, value in inputs.items()}
+
+        def runs(text, indent):
+            condition = self.field(text, indent, "if")
+            return condition is None or self.evaluate(condition, context)
+
+        result = {}
+        for job in re.split(r"^(?=  [\w-]+:\n)", self.workflow.split("\njobs:\n")[1], flags=re.M):
+            if "check_build" not in job or not runs(job, 4):
+                continue
+            settings, steps = job.split("\n    steps:\n")
+            # Indent the first key of each step like the others.
+            steps = ["        " + step for step in re.split(r"^      - ", steps, flags=re.M)[1:]]
+            mode = self.field(settings, 6, "NIX_INDEX_RECOVERY")
+            self.assertIsNotNone(mode, "a job that checks main needs a recovery mode")
+            if mode.startswith("${{"):
+                mode = self.evaluate(mode, context)
+            result[job.split(":")[0].strip()] = mode, [
+                self.field(step, 8, "id") or self.field(step, 8, "name") or step for step in steps if runs(step, 8)
+            ]
+        return result
+
+    def test_suggested_inputs_follow_the_conditions_of_the_failed_job(self):
+        declared = re.findall(r"^      (\w+):\n", self.workflow.split("\npermissions:")[0], re.M)
+        for event, enabled, inputs, expected in (
+            ("schedule", "true", (), {"discover": "propose", "publish": "publish"}),
+            ("schedule", "", (), {"discover": "stage"}),
+            ("workflow_dispatch", "true", (False, False), {"discover": "stage"}),
+            ("workflow_dispatch", "true", (False, True), {"discover": "propose"}),
+            ("workflow_dispatch", "true", (True, False), {"discover": "stage", "publish": "publish"}),
+            ("workflow_dispatch", "true", (True, True), {"discover": "propose", "publish": "publish"}),
+            ("workflow_dispatch", "", (False, False), {"discover": "stage"}),
+            ("workflow_dispatch", "", (False, True), {"discover": "propose"}),
+            ("workflow_dispatch", "", (True, False), {"discover": "stage"}),
+            ("workflow_dispatch", "", (True, True), {"discover": "propose"}),
+        ):
+            inputs = dict(zip(("publish", "propose"), inputs))
+            jobs = self.run_jobs(event, enabled, **inputs)
+            with self.subTest(event=event, enabled=enabled, **inputs):
+                self.assertEqual({job: mode for job, (mode, _) in jobs.items()}, expected)
+            for job, (mode, steps) in jobs.items():
+                with self.subTest(event=event, enabled=enabled, **inputs, job=job):
+                    work = "publish" if job == "publish" else "propose" if "propose" in steps else "stage"
+                    self.assertEqual(mode, work)
+                    with patch.dict(os.environ, {"NIX_INDEX_RECOVERY": mode}, clear=True):
+                        message = str(refresh.stale_main_error())
+                    suggested = {name: value == "true" for name, value in re.findall(r"(\w+)=(true|false)", message)}
+                    self.assertEqual(set(suggested), set(declared))
+                    recovery = self.run_jobs("workflow_dispatch", enabled, **suggested)
+                    self.assertEqual(recovery[job], (mode, steps))
+                    # Recovering one job must not also publish or propose for the other.
+                    self.assertEqual("publish" in recovery, job == "publish")
+                    self.assertEqual("propose" in recovery["discover"][1], mode == "propose")
 
 
 class CaptureTests(unittest.TestCase):
