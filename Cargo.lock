@@ -277,10 +277,11 @@ dependencies = [
 
 [[package]]
 name = "clx"
-version = "4.1.0"
+version = "4.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "68dbefdf295e1c3c419c35e6b451e28436704a17246f89fcef82bb8209471f37"
+checksum = "61be9ffb472a092981a701b40f50dcf1fd7720e7beceaa8f39b4d3dbb6eb34e6"
 dependencies = [
+ "clx-protocol",
  "console",
  "ctrlc",
  "is_ci",
@@ -288,12 +289,24 @@ dependencies = [
  "nix",
  "serde",
  "serde_json",
- "signal-hook 0.3.18",
+ "signal-hook",
  "strum",
  "tera",
  "thiserror",
  "unicode-segmentation",
  "unicode-width",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "clx-protocol"
+version = "4.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "513c876afbd16f179db1c5eeb298250fcbaf8d6776ffc4af157b5dc37a5d5bf2"
+dependencies = [
+ "libc",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -564,15 +577,15 @@ dependencies = [
 
 [[package]]
 name = "demand"
-version = "2.4.5"
+version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1e5949076392f55ddd4a5dd9e72260313d0917a8c25c80493d11e25ab5ac1d7b"
+checksum = "5a9868328a688c5c4140652e533e76d690f9daf6dec8509949ba14915662c899"
 dependencies = [
  "console",
  "fuzzy-matcher",
  "itertools 0.16.0",
  "libc",
- "signal-hook 0.4.6",
+ "signal-hook",
  "termcolor",
 ]
 
@@ -2086,7 +2099,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
- "signal-hook 0.4.6",
+ "signal-hook",
  "tar",
  "tempfile",
  "toml",
@@ -3602,16 +3615,6 @@ name = "shlex"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
-
-[[package]]
-name = "signal-hook"
-version = "0.3.18"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d881a16cf4426aa584979d30bd82cb33429027e42122b169753d6ef1085ed6e2"
-dependencies = [
- "libc",
- "signal-hook-registry",
-]
 
 [[package]]
 name = "signal-hook"
